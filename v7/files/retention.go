@@ -31,7 +31,16 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 	if s, ok := b.(*Store); ok {
 		s.expireUploads(cutoff)
 	}
-	refs, err := q.CondemnFiles(ctx, cutoff)
+	if ordered, ok := q.(interface {
+		SweepFiles(context.Context, time.Time, func(context.Context, contract.FileRef) error) error
+	}); ok {
+		return ordered.SweepFiles(ctx, cutoff, b.Remove)
+	}
+	local, ok := q.(contract.FileSweep)
+	if !ok {
+		return errors.New("queue has no retention driver")
+	}
+	refs, err := local.CondemnFiles(ctx, cutoff)
 	if err != nil {
 		return err
 	}
@@ -54,7 +63,7 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 		log.Printf("queue: file retention removed %d expired blobs (%d content bytes)", len(removed), bytes)
 	}
 	if len(refs) > 0 {
-		errs = append(errs, q.FinishFileSweep(context.WithoutCancel(ctx), removed))
+		errs = append(errs, local.FinishFileSweep(context.WithoutCancel(ctx), removed))
 	}
 	return errors.Join(errs...)
 }

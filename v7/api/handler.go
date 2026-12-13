@@ -30,6 +30,7 @@ import (
 // Options configures the handler. Join, Fleet and Dev are mounted only when
 // set; Resolve and Portability likewise.
 type Options struct {
+	Cluster        *contract.QueueCluster
 	WorkerTransfer contract.WorkerTransfer
 	Token          string
 	Fingerprint    string // pinned joining identity, echoed by /api/ping

@@ -65,13 +65,6 @@ type Queue interface {
 	Setting(ctx context.Context, key string) ([]byte, error)
 	SetSetting(ctx context.Context, key string, value []byte) error
 
-	// CondemnFiles fences expired files held by no live or retained job,
-	// checkpoint or extension. While fenced, references to them must retry.
-	CondemnFiles(ctx context.Context, before time.Time) ([]FileRef, error)
-	// FinishFileSweep drops index rows for successful unlinks and ends the
-	// condemnation. Rows for failed unlinks survive for the next sweep.
-	FinishFileSweep(ctx context.Context, removed []FileRef) error
-
 	// FileStored indexes bytes the store just placed, so an upload no job
 	// ever names is condemned too. It does not end a condemnation: the
 	// pending removal would unlink the fresh bytes. Package files calls it
@@ -190,13 +183,23 @@ type CompletionDelivery struct {
 	Expires time.Time
 }
 
+// DeliveryFence identifies the exact obligation and receiver selected before a POST.
+// It travels only between the queue and the local delivery loop.
+type DeliveryFence struct {
+	ID                 string
+	Row, Attempt, Term uint64
+	Digest             [32]byte
+	Receiver           string
+}
+
 type WebhookOutcome struct {
-	Delivered bool       `json:"delivered,omitempty"`
-	Expired   bool       `json:"expired,omitempty"`
-	Failures  int        `json:"failures,omitempty"`
-	Error     string     `json:"error,omitempty"`
-	Receiver  string     `json:"receiver,omitempty"` // digest of the registration the failures were against
-	RetryAt   *time.Time `json:"retry_at,omitempty"`
+	Fence     DeliveryFence `json:"-"`
+	Delivered bool          `json:"delivered,omitempty"`
+	Expired   bool          `json:"expired,omitempty"`
+	Failures  int           `json:"failures,omitempty"`
+	Error     string        `json:"error,omitempty"`
+	Receiver  string        `json:"receiver,omitempty"` // digest of the registration the failures were against
+	RetryAt   *time.Time    `json:"retry_at,omitempty"`
 }
 
 func (o WebhookOutcome) Settled() bool { return o.Delivered || o.Expired }
@@ -649,4 +652,14 @@ type LaunchRequest struct {
 type DemandPageRequest struct {
 	Version DemandVersion `json:"version"`
 	Page    int64         `json:"page"`
+}
+
+// FileSweep is the two-stage retention interface for a single writer.
+type FileSweep interface {
+	// CondemnFiles fences expired files held by no live or retained job,
+	// checkpoint or extension. While fenced, references to them must retry.
+	CondemnFiles(ctx context.Context, before time.Time) ([]FileRef, error)
+	// FinishFileSweep drops index rows for successful unlinks and ends the
+	// condemnation. Rows for failed unlinks survive for the next sweep.
+	FinishFileSweep(ctx context.Context, removed []FileRef) error
 }

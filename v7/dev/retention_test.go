@@ -27,12 +27,16 @@ type uploadInSweep struct {
 }
 
 func (q *uploadInSweep) CondemnFiles(ctx context.Context, before time.Time) ([]contract.FileRef, error) {
-	out, err := q.Queue.CondemnFiles(ctx, before)
+	out, err := q.Queue.(contract.FileSweep).CondemnFiles(ctx, before)
 	if q.during != nil && len(out) > 0 {
 		q.during()
 		q.during = nil
 	}
 	return out, err
+}
+
+func (q *uploadInSweep) FinishFileSweep(ctx context.Context, removed []contract.FileRef) error {
+	return q.Queue.(contract.FileSweep).FinishFileSweep(ctx, removed)
 }
 
 // An import can index a digest whose bytes were already missing. Retention

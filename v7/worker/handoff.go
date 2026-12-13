@@ -409,3 +409,55 @@ func (w *worker) stagingInventory(cache stagingCache) *stagingPublication {
 	})
 	return nil
 }
+
+func PinnedCluster(root string) (*contract.QueueCluster, error) {
+	raw, err := os.ReadFile(filepath.Join(root, "queue-cluster.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var profile contract.QueueCluster
+	if err := json.Unmarshal(raw, &profile); err != nil {
+		return nil, err
+	}
+	if !profile.Valid() {
+		return nil, errors.New("worker: invalid pinned queue cluster")
+	}
+	return &profile, nil
+}
+
+func (w *worker) pinCluster(ctx context.Context) error {
+	queue, ok := w.cfg.API.(interface {
+		QueueCluster(context.Context) (contract.QueueCluster, error)
+	})
+	if !ok {
+		return errors.New("worker: missing queue discovery transport")
+	}
+	ctx, cancel := context.WithTimeout(ctx, w.currentPeriod())
+	defer cancel()
+	profile, err := queue.QueueCluster(ctx)
+	if err != nil {
+		return err
+	}
+	if !profile.Valid() {
+		return errors.New("worker: invalid cluster announcement")
+	}
+	root := w.cfg.Node.StateRoot
+	pinned, err := PinnedCluster(root)
+	if err != nil {
+		return err
+	}
+	if pinned != nil {
+		if pinned.Cluster != profile.Cluster || !bytes.Equal(pinned.SealKey, profile.SealKey) {
+			return errors.New("worker: queue identity changed")
+		}
+		return nil
+	}
+	raw, err := json.Marshal(profile)
+	if err != nil {
+		return err
+	}
+	return replaceFile(filepath.Join(root, "queue-cluster.json"), raw, (*os.File).Sync)
+}

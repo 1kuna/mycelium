@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -26,6 +27,8 @@ type Member struct {
 	cluster string
 	mu      sync.Mutex
 	opened  readiness
+	contact *Queue
+	sweep   sync.Mutex
 	demand  demandReader
 }
 
@@ -83,6 +86,8 @@ func (m *Member) choices(term uint64, arrival int64) (command.Facts, error) {
 	now := m.clock.Now().UnixNano()
 	if term != m.opened.Term {
 		m.opened = readiness{term, now}
+		m.contact = queueImage(Config{Clock: m.clock})
+		m.contact.openedAt = time.Unix(0, now)
 	}
 	f := command.Facts{Canonicalizer: 1, OpenedAt: m.opened.OpenedAt, Clock: now, Arrival: arrival}
 	rand.Read(f.Seed[:])
@@ -162,7 +167,13 @@ func (m *Member) SetSetting(ctx context.Context, key string, value []byte) error
 }
 
 func (m *Member) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	m.mu.Lock()
+	contact := m.contact
+	m.mu.Unlock()
 	arrival := m.clock.Now().UnixNano()
+	if contact != nil {
+		arrival = contact.noteRound(c).UnixNano()
+	}
 	var reply contract.CheckinReply
 	err := m.request(ctx, command.Request{Op: command.Checkin}, c, arrival, false, func(v *paged.View, r decisionReceipt, committed *paged.Root) error {
 		if r.Round == nil || r.Round.Machine != c.Machine || r.Round.Session != c.Session || r.Round.Ledger != c.Ledger || r.Round.Round != c.Round {

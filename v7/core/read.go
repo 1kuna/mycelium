@@ -751,32 +751,9 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	seq := q.lastSeq
 	q.evmu.Unlock()
 	q.mu.Unlock()
-	ids := make([]string, len(reply.Jobs))
-	want := map[string]bool{}
-	for i, job := range reply.Jobs {
-		ids[i] = job.ID
-		want[job.ID] = true
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	events, err := q.Events(ctx, seq)
+	ids, err := waitForJobs(ctx, q.clock, q.Events, seq, r, reply)
 	if err != nil {
 		return contract.WaitReply{}, err
-	}
-	timer := q.clock.After(time.Duration(r.Seconds) * time.Second)
-	for done := false; !done; {
-		select {
-		case e, ok := <-events:
-			if !ok {
-				done = true // the queue closed: answer now
-			} else if e.Kind == "job" && want[e.Job] && e.Revision > r.After[e.Job] {
-				done = true
-			}
-		case <-timer:
-			done = true
-		case <-ctx.Done():
-			return contract.WaitReply{}, ctx.Err()
-		}
 	}
 	q.mu.Lock()
 	reply, _, err = q.local().waitStates(ids, r.After)
@@ -966,4 +943,35 @@ func (q queueView) jobRows(table, id string, after, through int64, limit int, vi
 		return nil
 	}
 	return err
+}
+
+func waitForJobs(ctx context.Context, clock contract.Clock, subscribe func(context.Context, uint64) (<-chan contract.Event, error), seq uint64, r contract.WaitRequest, reply contract.WaitReply) ([]string, error) {
+	ids := make([]string, len(reply.Jobs))
+	want := map[string]bool{}
+	for i, job := range reply.Jobs {
+		ids[i] = job.ID
+		want[job.ID] = true
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	events, err := subscribe(ctx, seq)
+	if err != nil {
+		return nil, err
+	}
+	timer := clock.After(time.Duration(r.Seconds) * time.Second)
+	for done := false; !done; {
+		select {
+		case e, ok := <-events:
+			if !ok {
+				done = true // the queue closed: answer now
+			} else if e.Kind == "job" && want[e.Job] && e.Revision > r.After[e.Job] {
+				done = true
+			}
+		case <-timer:
+			done = true
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return ids, nil
 }

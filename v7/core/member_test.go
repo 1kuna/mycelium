@@ -118,6 +118,7 @@ func TestMemberFailover(t *testing.T) {
 	var submitted string
 	request := contract.SubmitRequest{Spec: spec("admit")}
 	request.Spec.SubmissionKey = "retry"
+	request.NotifyTarget = "done"
 	request.Spec.Files = contract.FileManifest{"input": ref(3)}
 	e.blobs.add(ref(3))
 	completion := contract.AttemptResult{Ref: grant, Machine: "publisher", Session: "session", Success: true, Released: true}
@@ -135,6 +136,8 @@ func TestMemberFailover(t *testing.T) {
 		}
 		term := leader.LeaderTerm()
 		if round == 1 {
+			must(t, leader.SetReceiver(ctx, "p", "new", contract.Receiver{URL: "https://example.invalid/new", Event: contract.EventSubmitted}))
+			must(t, leader.SetReceiver(ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/done"}))
 			_, err := leader.AddExtension(ctx, demandBundle(1))
 			must(t, err)
 		}
@@ -148,6 +151,7 @@ func TestMemberFailover(t *testing.T) {
 		if round == 1 {
 			submitted = admitted.ID
 			e.blobs.expire(ref(3))
+			testMemberDelivery(t, ctx, leader, admitted.ID)
 		} else if admitted.ID != submitted {
 			t.Fatal("keyed retry created another job")
 		}
@@ -186,10 +190,33 @@ func TestMemberFailover(t *testing.T) {
 				t.Fatal("resume missing")
 			}
 		}
+		cursor := leader.EventSequence()
 		ack, err := leader.Cancel(ctx, queued.ID)
 		must(t, err)
 		if ack.JobID == nil || *ack.JobID != queued.ID || !ack.WillNotRun {
 			t.Fatalf("cancel %+v", ack)
+		}
+		if round == 1 {
+			stream, err := leader.Events(ctx, cursor+1)
+			must(t, err)
+			select {
+			case e, ok := <-stream:
+				if !ok || e.Job != queued.ID || e.Seq != cursor+1 || e.Kind != "job" {
+					t.Fatalf("cursor replay %+v", e)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+		status, err := leader.View(ctx)
+		must(t, err)
+		if status.Retained < 2 {
+			t.Fatalf("retained %d", status.Retained)
+		}
+		wait, err := leader.Wait(ctx, contract.WaitRequest{IDs: []string{queued.ID}})
+		must(t, err)
+		if len(wait.Jobs) != 1 || wait.Jobs[0].State != contract.StateCancelled {
+			t.Fatal("missing cancelled job")
 		}
 		reused, err := leader.FileReused(ctx, ref(1))
 		must(t, err)
@@ -244,7 +271,60 @@ func TestMemberFailover(t *testing.T) {
 			_, err = leader.Leave(ctx, report.Machine, true)
 			must(t, err)
 		}
+		must(t, leader.Tick(ctx))
+		file, found, err := leader.IndexedFile(ref(1).SHA256)
+		must(t, err)
+		if !found || file != ref(1) {
+			t.Fatal("checkpoint missing from the cold index")
+		}
+		must(t, leader.SweepFiles(ctx, time.Now().Add(-DefaultFileRetention), func(_ context.Context, f contract.FileRef) error {
+			t.Fatalf("unexpected removal %v", f)
+			return nil
+		}))
 		previous = term
 		must(t, leader.Close())
+	}
+}
+
+func testMemberDelivery(t *testing.T, ctx context.Context, m *Member, id string) {
+	t.Helper()
+	now := m.clock.Now()
+	heads, _, _, err := m.SubmissionHeads(ctx, now)
+	must(t, err)
+	if len(heads) != 1 {
+		t.Fatalf("submission heads %d", len(heads))
+	}
+	head := heads[0]
+	result := contract.WebhookOutcome{Fence: head.Outcome.Fence, Error: "receiver_http_503"}
+	must(t, m.RecordSubmissionDelivery(ctx, head.Payload.ID, result))
+	must(t, m.RecordSubmissionDelivery(ctx, head.Payload.ID, result))
+	heads, _, _, err = m.SubmissionHeads(ctx, now.Add(time.Hour))
+	must(t, err)
+	if len(heads) != 1 || heads[0].Outcome.Failures != 1 {
+		t.Fatal("delivery retried twice")
+	}
+	result = contract.WebhookOutcome{Fence: heads[0].Outcome.Fence, Delivered: true}
+	must(t, m.RecordSubmissionDelivery(ctx, head.Payload.ID, result))
+	_, err = m.Cancel(ctx, id)
+	must(t, err)
+	completions, _, err := m.CompletionHeads(ctx, m.clock.Now())
+	must(t, err)
+	if len(completions) != 1 || completions[0].Job.ID != id {
+		t.Fatal("completion head missing")
+	}
+	result = contract.WebhookOutcome{Fence: completions[0].Outcome.Fence, Delivered: true}
+	must(t, m.SetReceiver(ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/replaced"}))
+	must(t, m.RecordCompletionDelivery(ctx, id, result))
+	completions, _, err = m.CompletionHeads(ctx, m.clock.Now())
+	must(t, err)
+	if len(completions) != 1 {
+		t.Fatal("late outcome settled a replacement")
+	}
+	result.Fence = completions[0].Outcome.Fence
+	must(t, m.RecordCompletionDelivery(ctx, id, result))
+	completions, _, err = m.CompletionHeads(ctx, m.clock.Now())
+	must(t, err)
+	if len(completions) != 0 {
+		t.Fatal("completion remained due")
 	}
 }

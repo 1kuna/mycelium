@@ -46,11 +46,13 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 			return fmt.Errorf("api: health hook check failed: %w", err)
 		}
 		h := healthDelivery{q: q, clock: clock, hook: hook, due: map[string]time.Time{}, health: map[string]healthRecord{}}
-		if err := loadSetting(ctx, q, healthSetting, &h.health); err != nil {
-			return err
-		}
-		if h.health == nil {
-			h.health = map[string]healthRecord{}
+		if _, ordered := q.(orderedHealth); !ordered {
+			if err := loadSetting(ctx, q, healthSetting, &h.health); err != nil {
+				return err
+			}
+			if h.health == nil {
+				h.health = map[string]healthRecord{}
+			}
 		}
 		healthWake = make(chan struct{}, 1)
 		done := make(chan struct{})
@@ -247,7 +249,7 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 		if now.Before(expires) {
 			next = earliest(next, expires)
 		} else if d.active[receiverKey{p.Project, oldest.ReceiverName}] != p.ID {
-			if err := d.q.RecordSubmissionDelivery(ctx, p.ID, contract.WebhookOutcome{Expired: true}); err != nil {
+			if err := d.q.RecordSubmissionDelivery(ctx, p.ID, contract.WebhookOutcome{Expired: true, Fence: oldest.Outcome.Fence}); err != nil {
 				return next, err
 			}
 			next = now // bound cleanup to one expired row per pass
@@ -296,6 +298,10 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 			recv = contract.Receiver{} // this name has no completion receiver
 		}
 		digest := recv.Digest()
+		if fence := hook.outcome.Fence; fence.Row != 0 && fence.Receiver != digest {
+			next = now
+			continue
+		}
 		if hook.outcome.Receiver == digest && hook.outcome.RetryAt != nil && now.Before(*hook.outcome.RetryAt) {
 			next = earliest(next, earliest(*hook.outcome.RetryAt, hook.expires))
 			continue
@@ -340,6 +346,7 @@ func (d *deliverer) start(ctx context.Context, hook webhook, url, digest string)
 			expiry = hook.expires
 		}
 		rec := hook.outcome.AfterPost(d.clock.Now(), digest, failure, expiry)
+		rec.Fence = hook.outcome.Fence
 		d.mu.Lock()
 		d.finished = append(d.finished, postedWebhook{hook: hook, outcome: rec})
 		d.mu.Unlock()
@@ -362,18 +369,32 @@ type healthDelivery struct {
 
 type healthRecord = contract.HealthDelivery
 
+type orderedHealth interface {
+	DeliverHealth(context.Context, func(context.Context, contract.HealthDelivery) error) (time.Time, error)
+}
+
+func (d *healthDelivery) pass(ctx context.Context) (time.Time, error) {
+	if q, ok := d.q.(orderedHealth); ok {
+		return q.DeliverHealth(ctx, func(ctx context.Context, r contract.HealthDelivery) error { return RunHealthHook(ctx, d.hook, r) })
+	}
+	view, err := d.q.View(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := d.alerts(ctx, view); err != nil {
+		return time.Time{}, err
+	}
+	var next time.Time
+	for _, at := range d.due {
+		next = earliest(next, at)
+	}
+	return next, nil
+}
+
 func (d *healthDelivery) run(ctx context.Context, changed <-chan struct{}) {
 	for ctx.Err() == nil {
-		view, err := d.q.View(ctx)
-		if err == nil {
-			err = d.alerts(ctx, view)
-		}
-		var next time.Time
-		if err == nil {
-			for _, at := range d.due {
-				next = earliest(next, at)
-			}
-		} else if ctx.Err() == nil {
+		next, err := d.pass(ctx)
+		if err != nil && ctx.Err() == nil {
 			log.Printf("api: health hook pass failed, retrying: %v", err)
 			next = d.clock.Now().Add(retryBase)
 		}

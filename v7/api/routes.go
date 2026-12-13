@@ -81,7 +81,11 @@ func (s *server) routes() {
 }
 
 func (s *server) ping(w http.ResponseWriter, r *http.Request) {
-	reply(w, map[string]any{"version": 1, "fingerprint": s.o.Fingerprint, "queue_progress": s.prog.read()})
+	out := map[string]any{"version": 1, "fingerprint": s.o.Fingerprint, "queue_progress": s.prog.read()}
+	if s.o.Cluster != nil {
+		out["cluster"] = s.o.Cluster
+	}
+	reply(w, out)
 }
 
 // ---- jobs ---------------------------------------------------------------
@@ -380,6 +384,10 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 	var c contract.Checkin
 	if !decodeWorker(w, r, &c) {
+		return
+	}
+	if s.o.Cluster != nil && c.Round == 0 {
+		fail(w, refusal(http.StatusConflict, contract.CodeClusterRequired))
 		return
 	}
 	out, err := s.q.Checkin(r.Context(), c)

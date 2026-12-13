@@ -150,7 +150,14 @@ func (m *Member) Close() error {
 
 func (m *Member) Done() <-chan struct{}              { return m.done }
 func (m *Member) LeadershipChanged() <-chan struct{} { return m.driver.changed }
-func (m *Member) LeaderTerm() uint64                 { return m.driver.term.Load() }
+
+func (m *Member) FirstLeader() <-chan struct{} { return m.driver.firstLeader }
+
+// Leader is a forwarding hint. Only the receiver's term barrier can
+// authorize a read or a decision.
+func (m *Member) Leader() uint64 { return m.driver.lead.Load() }
+
+func (m *Member) LeaderTerm() uint64 { return m.driver.term.Load() }
 
 func (m *Member) Barrier(ctx context.Context, term uint64) (paged.Root, error) {
 	reply := m.submit(&decisionCall{ctx: ctx, term: term}, false)
@@ -191,4 +198,15 @@ func (m *Member) submit(call *decisionCall, background bool) decisionReply {
 	case <-d.done:
 		return decisionReply{err: ErrWithdrawn}
 	}
+}
+
+// Leadership ends for every subscriber when this member loses its term.
+func (m *Member) Leadership(term uint64) (context.Context, error) {
+	d := m.driver
+	d.termMu.Lock()
+	defer d.termMu.Unlock()
+	if term == 0 || term != d.term.Load() {
+		return nil, ErrUnavailable
+	}
+	return d.termContext, nil
 }

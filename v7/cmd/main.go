@@ -203,7 +203,7 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	q.Queue.StartServing()
+	q.StartServing()
 	go serve(plain)
 	if n.JoiningListen != "" {
 		l, err := net.Listen("tcp", n.JoiningListen)
@@ -271,6 +271,6 @@ func workerRole(args []string) error {
 		}
 		return err
 	}
-	return runPlatformWorker(ctx, dev.WorkerConfig{Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, hc),
+	return runPlatformWorker(ctx, dev.WorkerConfig{Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
 		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Restart: reexec})
 }

@@ -693,7 +693,7 @@ func runAdminHistory(t *testing.T, dir string, replaying bool) {
 	sum := fmt.Sprintf("%x", h.Sum(nil))
 	t.Logf("%s %s/%s, %d ordered commands, effects, roots and receipts %s", runtime.Version(), runtime.GOOS, runtime.GOARCH, position, sum)
 	// One cross-platform vector, including exact receipt bytes after each switch.
-	if sum != "1df2458736319da05004f5f4cffb76f72422d5af021f5798f11774e81d18f143" {
+	if sum != "272ec1149b2f93a19dce413bdcc81c8a2c90adc0e37f221f9f81a53367a47b04" {
 		t.Fatal("command history changed")
 	}
 }
@@ -4328,6 +4328,7 @@ func TestCommandLaunchCacheLoss(t *testing.T) {
 // queueAuthority includes the file store callbacks and cold index reads
 // wired directly by the node, in addition to the API and scheduler.
 type queueAuthority interface {
+	contract.FileSweep
 	contract.Queue
 	FileReused(context.Context, contract.FileRef) (bool, error)
 	RecordStoreRefusal(machine, stage, remedy string, bytes uint64) error

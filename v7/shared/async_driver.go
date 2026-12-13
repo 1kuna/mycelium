@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -51,7 +52,12 @@ type validationResult struct {
 type asyncDriver struct {
 	*asyncRound
 	bootState            *Node
+	firstLeader          chan struct{}
+	lead                 atomic.Uint64
 	term                 atomic.Uint64
+	termMu               sync.Mutex
+	termContext          context.Context
+	endTerm              context.CancelFunc
 	changed              chan struct{}
 	control, bulk        chan peerEvent
 	ticks                chan struct{}
@@ -92,7 +98,7 @@ func newAsyncDriver(ctx context.Context, cfg Config, disk *logStore, program Com
 	round := &asyncRound{asyncStorage: storage, program: program, debt: debt, preparePeer: prepare}
 	binary.BigEndian.PutUint64(round.boot[:8], cfg.Member)
 	binary.BigEndian.PutUint64(round.boot[8:], boot.boot)
-	d := &asyncDriver{asyncRound: round, bootState: boot, changed: make(chan struct{}, 1), control: make(chan peerEvent, 64), bulk: make(chan peerEvent, 8), ticks: make(chan struct{}, 1), commands: make(chan *decisionCall, 16), background: make(chan *decisionCall, 8), replyPeer: reply, done: make(chan struct{})}
+	d := &asyncDriver{firstLeader: make(chan struct{}), asyncRound: round, bootState: boot, changed: make(chan struct{}, 1), control: make(chan peerEvent, 64), bulk: make(chan peerEvent, 8), ticks: make(chan struct{}, 1), commands: make(chan *decisionCall, 16), background: make(chan *decisionCall, 8), replyPeer: reply, done: make(chan struct{})}
 	return d, nil
 }
 
@@ -303,9 +309,17 @@ func (d *asyncDriver) run(ctx context.Context) error {
 		}
 		d.maybeCompact(ctx)
 		status := d.owner.raw.BasicStatus()
+		d.lead.Store(status.Lead)
 		var foreground, background chan *decisionCall
 		if !d.bootState.rejoining && d.leader(status.Term) {
 			d.setTerm(status.Term)
+			select {
+			case <-d.firstLeader:
+			default:
+				if d.firstLeader != nil {
+					close(d.firstLeader)
+				}
+			}
 			if d.call == nil && !d.privateBusy && d.owner.pending == nil {
 				foreground, background = d.commands, d.background
 			}
@@ -425,7 +439,15 @@ func storageFault(err error) bool {
 }
 
 func (d *asyncDriver) setTerm(term uint64) {
+	d.termMu.Lock()
+	defer d.termMu.Unlock()
 	if d.term.Swap(term) != term {
+		if d.endTerm != nil {
+			d.endTerm()
+		}
+		if term != 0 {
+			d.termContext, d.endTerm = context.WithCancel(context.Background())
+		}
 		select {
 		case d.changed <- struct{}{}:
 		default:
