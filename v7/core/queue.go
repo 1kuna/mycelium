@@ -23,14 +23,12 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/plantrace"
 	"mycelium/v7/store"
 )
 
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	Trace       *plantrace.Recorder
 	DB          string // SQLite path
 	Clock       contract.Clock
 	Blobs       contract.Blobs                               // Stat outside the lock only
@@ -48,8 +46,6 @@ type Config struct {
 	StoreVolume       func() string // cached filesystem identity; no I/O under q.mu
 	StoreDemand       func() uint64 // atomic read of upload admission demand
 
-	legacyDisk      bool // pre-volume command programs replay their original placement and delivery
-	protectOpenings bool // candidate for recorded replay before MY-71 rollout
 }
 
 // DefaultFileRetention is MY-47's 72 hours.

@@ -54,7 +54,6 @@ func TestPreparedOpeningStaggered(t *testing.T) {
 				}
 				s := snapshot([]contract.MachineView{m}, jobs...)
 				s.Now = now
-				s.ProtectOpenings = true
 				return planChecked(t, s)
 			}
 			head.Opening = nil
@@ -108,7 +107,6 @@ func TestPreparedOpeningSlots(t *testing.T) {
 			head.GroupLimit, next.GroupLimit = 1, 1
 		}
 		s := snapshot([]contract.MachineView{m, peer}, active, head, next, free)
-		s.ProtectOpenings = true
 		if !group {
 			s.Policy.Limits = map[string]int{"p": 1}
 		}
@@ -128,7 +126,6 @@ func TestPreparedOpeningDiskAndPeer(t *testing.T) {
 	active := cpuJob("active", 1, 1)
 	run(&a, &active, t0)
 	s := snapshot([]contract.MachineView{a}, active, head, refill)
-	s.ProtectOpenings = true
 	original := planChecked(t, s).Openings[head.ID]
 	if original == nil {
 		t.Fatal("no initial opening")
@@ -161,7 +158,6 @@ func TestPreparedOpeningDelivery(t *testing.T) {
 	head.Variants[0].MinScratch = 4 * gb
 	small := cpuJob("small", 1, 1)
 	s := snapshot([]contract.MachineView{m}, a, b, head, small)
-	s.ProtectOpenings = true
 	p := planChecked(t, s)
 	st := startOf(p, small.ID)
 	if st == nil || len(st.AfterOpenings) != 1 || st.AfterOpenings[0] != head.ID {
@@ -197,7 +193,6 @@ func TestPreparedOpeningsShareOneResidualAllocation(t *testing.T) {
 	cold := cardJob("d", "cuda", 1, 1, 1, 1)
 	cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "build"}
 	s := snapshot([]contract.MachineView{m}, active, first, second, small, cold)
-	s.ProtectOpenings = true
 	p := planChecked(t, s)
 	a, b := p.Openings[first.ID], p.Openings[second.ID]
 	if a == nil || b == nil || len(a.Devices) != 1 || len(b.Devices) != 1 || a.Devices[0] == b.Devices[0] ||
@@ -232,7 +227,6 @@ func TestOpeningResourceTransitions(t *testing.T) {
 			head.Group, small.Group = "g", "g"
 			head.GroupLimit, small.GroupLimit = 2, 2
 			s := snapshot([]contract.MachineView{m}, a, b, head, small)
-			s.ProtectOpenings = true
 			s.Policy.Limits = map[string]int{"p": 2}
 			p := planChecked(t, s)
 			st := startOf(p, "small")
@@ -284,7 +278,6 @@ func TestOpeningPeerSlotAndOverdueRelease(t *testing.T) {
 	other := cpuJob("peer", 1, 1)
 	other.PinHost = "peer"
 	s := snapshot([]contract.MachineView{m, peer}, active, head, other)
-	s.ProtectOpenings = true
 	s.Policy.Limits = map[string]int{"p": 2}
 	p := planChecked(t, s)
 	st := startOf(p, other.ID)
@@ -371,7 +364,6 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 		local.Sample.Pools[0].FreeBytes = uint64(7+rng.IntN(5)) * gb
 		local.Sample.Pools[1].FreeBytes = uint64(7+rng.IntN(2)) * gb
 		s := snapshot([]contract.MachineView{remote, local}, x, y, first, second, cold, probe)
-		s.ProtectOpenings = true
 		s.Policy.Limits = map[string]int{"p": 1 + rng.IntN(2)}
 		pl := planChecked(t, s)
 		var heads []string
@@ -383,7 +375,6 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 			}
 		}
 		d := NewDelivery(t0, s.Policy, local, s.Jobs)
-		d.ProtectOpenings()
 		d.IncludePeer(remote)
 		before := heads
 		if early {
@@ -423,7 +414,6 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 			s.Policy.Limits["p"] = 1
 			fresh := planChecked(t, s)
 			next := NewDelivery(t0, s.Policy, local, s.Jobs)
-			next.ProtectOpenings()
 			next.IncludePeer(remote)
 			if built {
 				next.AdmitPreparation(before, "image", 2*gb)
@@ -450,7 +440,6 @@ func TestOpeningIndirectPeer(t *testing.T) {
 	other := cpuJob("other", 1, 1)
 	other.PinHost, other.Project = b.ID, "z"
 	s := snapshot([]contract.MachineView{a, b}, x, y, first, second, other)
-	s.ProtectOpenings = true
 	s.Policy.Limits = map[string]int{"p": 2}
 	initial := planChecked(t, s)
 	st := startOf(initial, other.ID)

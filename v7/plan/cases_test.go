@@ -1,9 +1,6 @@
 package plan
 
 import (
-	"crypto/sha256"
-	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -226,7 +223,7 @@ func TestInteractiveRestartPermission(t *testing.T) {
 	}
 }
 
-func TestReplicaWaitBoundsRestartOnlyBackfill(t *testing.T) {
+func TestReplicaWaitProtectsOneShotRelease(t *testing.T) {
 	m := node("a", 10, 64)
 	holder := cpuJob("holder", 6, 4)
 	run(&m, &holder, t0.Add(-time.Minute))
@@ -237,15 +234,14 @@ func TestReplicaWaitBoundsRestartOnlyBackfill(t *testing.T) {
 	for _, age := range []time.Duration{time.Hour, 30 * 24 * time.Hour} {
 		replica.Queued, batch.Queued = t0.Add(-age), t0.Add(-age)
 		p := planChecked(t, snapshot([]contract.MachineView{m}, holder, batch, replica))
-		if len(p.Stops) != 0 || len(p.Fences) != 0 || startOf(p, batch.ID) == nil {
-			t.Fatalf("open-ended holder blocked useful work after %v: %+v", age, p)
+		if len(p.Stops) != 0 || p.Openings[replica.ID] == nil || startOf(p, batch.ID) != nil {
+			t.Fatalf("lost one-shot opening after %v: %+v", age, p)
 		}
 	}
 	for _, remaining := range []time.Duration{15*time.Minute + time.Second, 15 * time.Minute, -time.Second} {
 		holder.WallTime = time.Minute + remaining
 		p := planChecked(t, snapshot([]contract.MachineView{m}, holder, batch, replica))
-		fenced := remaining == 15*time.Minute
-		if len(p.Stops) != 0 || (startOf(p, batch.ID) == nil) != fenced {
+		if len(p.Stops) != 0 || p.Openings[replica.ID] == nil || startOf(p, batch.ID) != nil {
 			t.Fatalf("holder has %v left: %+v", remaining, p)
 		}
 	}
@@ -255,8 +251,8 @@ func TestReplicaWaitBoundsRestartOnlyBackfill(t *testing.T) {
 	holder.Running.Launching = true
 	m.Running[0] = *holder.Running
 	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, batch, replica))
-	if len(p.Stops) != 0 || len(p.Fences) != 0 || startOf(p, batch.ID) == nil {
-		t.Fatalf("launching holder blocked backfill: %+v", p)
+	if len(p.Stops) != 0 || p.Openings[replica.ID] == nil || startOf(p, batch.ID) != nil {
+		t.Fatalf("lost launching holder: %+v", p)
 	}
 }
 
@@ -519,9 +515,8 @@ func TestTailRule(t *testing.T) {
 	}
 }
 
-// Backfill past a head's fence: work whose enforced time limit ends
-// before the head's start goes; longer or unknown work waits behind it.
-func TestBackfillUpperBound(t *testing.T) {
+// A forecast alone cannot promise a timely release before the head.
+func TestOpeningRejectsForecastOnlyBackfill(t *testing.T) {
 	m := node("a", 10, 64)
 	holder := cpuJob("holder", 6, 4)
 	known(&holder, "a", 0, time.Hour, time.Minute, 1)
@@ -537,13 +532,10 @@ func TestBackfillUpperBound(t *testing.T) {
 	known(&long, "a", 0, time.Hour, time.Minute, 1)
 	unknown := cpuJob("unknown", 2, 4)
 	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, head, short, long, unknown))
-	if r := p.Reasons["head"]; r.Code != contract.ReasonWaitingForRoom || !r.By.Equal(t0.Add(30*time.Minute)) {
+	if r := p.Reasons["head"]; r.Code != contract.ReasonWaitingForRoom || p.Openings[head.ID] == nil || !r.By.Equal(t0.Add(m.Allowance)) {
 		t.Fatalf("head %+v", r)
 	}
-	if startOf(p, "short") == nil {
-		t.Fatal("short work did not backfill")
-	}
-	for _, id := range []string{"long", "unknown"} {
+	for _, id := range []string{"short", "long", "unknown"} {
 		if r := p.Reasons[id]; r.Code != contract.ReasonBehindHigher || startOf(p, id) != nil {
 			t.Fatalf("%s: %+v", id, r)
 		}
@@ -880,8 +872,6 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 	}
 }
 
-// Compare the whole serialized plan with the same fixture run on the
-// parent revision f58c2ffeb, including cold preparation and RAM placement.
 func TestUnsharedParentPlacement(t *testing.T) {
 	ordinary := node("a", 8, 32)
 	ordinary.Sample.Pools[0].ReserveBytes = 4 * gb
@@ -895,21 +885,10 @@ func TestUnsharedParentPlacement(t *testing.T) {
 	cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
 	s := snapshot([]contract.MachineView{ordinary, gpu}, active, cold, cpuJob("fits", 2, 8), cpuJob("larger", 4, 12), cpuJob("waiting", 8, 48))
 	p := planChecked(t, s)
-	// Check the new delivery ordering metadata separately from the
-	// historical placement bytes.
-	for i, st := range p.Starts {
-		if (st.Machine == gpu.ID) != (st.AfterPrewarm == "image") {
-			t.Fatalf("wrong recipe order for %s: %q", st.Job, st.AfterPrewarm)
-		}
-		p.Starts[i].AfterPrewarm = ""
-	}
-	data, err := json.Marshal(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const parent = "1b988d36cb6e93734775eefabf4d057de9b13a8ebc46b138fdf27be10c870b4c"
-	if fmt.Sprintf("%x", sha256.Sum256(data)) != parent {
-		t.Fatalf("ordinary placement diverged from parent: %s", data)
+	if len(p.Starts) != 2 || p.Starts[0].Job != "fits" || p.Starts[0].Machine != ordinary.ID || p.Starts[0].AfterPrewarm != "" ||
+		p.Starts[1].Job != "larger" || p.Starts[1].Machine != gpu.ID || p.Starts[1].AfterPrewarm != "image" ||
+		p.Reasons["waiting"].Code != contract.ReasonWaitingForRoom || p.Openings["waiting"] != nil {
+		t.Fatalf("starts %v, waiting %v, openings %v", p.Starts, p.Reasons["waiting"], p.Openings)
 	}
 }
 
@@ -995,7 +974,7 @@ func TestHeadKeepsTheUnifiedDeviceItIsDueToGet(t *testing.T) {
 	known(&head, "mac", 0, time.Hour, time.Minute, 1)
 	low := metalJob("low", 2, 8)
 	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, head, low))
-	if r := p.Reasons["head"]; r.Code != contract.ReasonWaitingForRoom || !r.By.Equal(t0.Add(10*time.Minute)) {
+	if r := p.Reasons["head"]; r.Code != contract.ReasonWaitingForRoom || p.Openings[head.ID] == nil || !r.By.Equal(t0.Add(m.Allowance)) {
 		t.Fatalf("head %+v", r)
 	}
 	if s := startOf(p, "low"); s != nil {

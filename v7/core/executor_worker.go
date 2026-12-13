@@ -887,7 +887,6 @@ func (s *custodyStep) decide() error {
 	if err := s.image(q, jobs, grants); err != nil {
 		return err
 	}
-	q.cfg.protectOpenings = true
 	for id, m := range s.req.custodyBase.openingMachines {
 		if id != s.machine {
 			q.machines[id] = m

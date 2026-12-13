@@ -36,7 +36,7 @@ func (p *pass) admit(a admission, commit bool) verdict {
 	prior := m.volumes
 	cpu, disk, staging := m.cpu, m.disk, m.preparationDisk
 	var result verdict
-	if m.block != nil && (r != nil || p.s.ProtectOpenings) {
+	if m.block != nil {
 		return verdict{deficit: cmp.Or(m.block.Detail, m.block.Code)}
 	}
 	if r != nil {
@@ -72,8 +72,7 @@ func (p *pass) admit(a admission, commit bool) verdict {
 		}
 		m.preparationHeld, m.preparationKey = true, a.key
 		// A live build is already in the reading. Shared recipes charge
-		// the largest staging request once. Earlier executors reserved
-		// only a permit and positive RAM.
+		// the largest staging request once.
 		if m.volumes.space != nil {
 			demand := diskDemand{}
 			demand.share("env/"+a.key, uint64(a.disk))
@@ -82,12 +81,14 @@ func (p *pass) admit(a admission, commit bool) verdict {
 			}
 			m.volumes = m.volumes.charge(demand)
 		}
-		if p.s.ProtectOpenings && m.v.Environments[a.key].State != contract.EnvironmentBuilding && m.v.BuildRAM == 0 {
+		if m.v.Environments[a.key].State != contract.EnvironmentBuilding && m.v.BuildRAM == 0 {
 			m.preparationDisk = max(staging, a.disk)
 			if m.volumes.space == nil {
 				m.disk -= m.preparationDisk - staging
 			}
-			if key == "" {
+			// A replacement first asks the active builder to yield. Its
+			// core is already occupied until a fresh reading confirms exit.
+			if key == "" && contract.OtherPreparation(m.v.Environments, a.key) == "" {
 				m.cpu--
 			}
 			switch {

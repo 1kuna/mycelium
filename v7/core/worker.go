@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/plantrace"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -199,9 +198,6 @@ func legacyDiskSample(sample contract.Sample) contract.Sample {
 // are filled in by the transaction when it checks the retained attempt.
 func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *contract.CheckinReply) (bool, error) {
 	q := d.Queue
-	if q.cfg.legacyDisk {
-		c.Sample = legacyDiskSample(c.Sample)
-	}
 	m := q.machines[c.Machine]
 	if m == nil && c.Inventory == nil {
 		// A machine the queue doesn't know (new, or forgotten after it left
@@ -363,9 +359,6 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 				return err
 			}
 		}
-		if !q.cfg.protectOpenings && !c.Sample.HasVolumeLedger() && len(jobs) > 0 && q.legacyPreparationRoom(w, rec, c) {
-			q.offerPreparation(w, rec, c, jobs, reply)
-		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
 	})
@@ -375,18 +368,6 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 // publishCheckin installs volatile placement inputs after the custody write.
 func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	q.publishContact(c, now, changed, reply)
-	if trace := q.cfg.Trace; trace != nil {
-		contact := &plantrace.Contact{Machine: q.machineView(q.machines[c.Machine], now, nil), Session: c.Session, Round: c.Round, Preparation: reply.PrepareKey}
-		for _, a := range c.Attempts {
-			contact.Reports = append(contact.Reports, plantrace.Phase{Ref: a.Ref, Phase: a.Phase, Started: a.Started, StartedAt: a.StartedAt})
-		}
-		for _, d := range reply.Directives {
-			if d.Action == contract.ActStart {
-				contact.Starts = append(contact.Starts, d.Ref)
-			}
-		}
-		trace.Record(plantrace.Event{At: now, Contact: contact})
-	}
 	reply.Needed = q.collectDemand(true, func(live map[string]string) { releasePreparations(c, reply, live) })
 }
 
@@ -887,9 +868,6 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		jobs = append(jobs, v)
 	}
 	room := plan.NewDelivery(w.now, q.policy, *mv, jobs)
-	if q.cfg.protectOpenings {
-		room.ProtectOpenings()
-	}
 	for id := range remote {
 		room.IncludePeer(q.machineView(q.machines[id], w.now, peerRunning[id]))
 	}
@@ -914,13 +892,12 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		return true
 	})
 	sample := c.Sample
-	orderedBuilder := q.cfg.protectOpenings || sample.HasVolumeLedger()
-	if len(starts) == 0 && (!orderedBuilder || len(jobs) == 0) {
+	if len(starts) == 0 && len(jobs) == 0 {
 		return nil
 	}
 	var builderHeads []string
 	var builderDisk uint64
-	if recipe != "" && orderedBuilder {
+	if recipe != "" {
 		builderHeads, builderDisk = q.builderOpeningInputs(w, rec, c)
 	}
 	heads := slices.Clone(builderHeads)
@@ -947,7 +924,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 				return !delivery.CanStage(view, recipe)
 			})
 		}
-		if orderedBuilder && len(jobs) > 0 && delivery.AdmitPreparation(builderHeads, recipe, builderDisk) {
+		if len(jobs) > 0 && delivery.AdmitPreparation(builderHeads, recipe, builderDisk) {
 			q.offerPreparation(w, rec, c, jobs, reply)
 		}
 		recipe = ""
@@ -1019,7 +996,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		}
 		reply.Directives = append(reply.Directives, d)
 	}
-	if orderedBuilder && recipe != "" && len(jobs) > 0 {
+	if recipe != "" && len(jobs) > 0 {
 		offerBuilder()
 	}
 	return nil

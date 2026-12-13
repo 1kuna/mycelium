@@ -621,8 +621,6 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
-	LegacyDisk      bool `json:",omitempty"`
-	ProtectOpenings bool `json:",omitempty"`
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -285,40 +284,12 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, j
 	})
 }
 
-// A builder needs positive uncommitted RAM. Recheck the sample that would
-// deliver the preparation order, including grants made since the plan.
-func (q *Queue) legacyPreparationRoom(w *txn, m *store.Machine, c contract.Checkin) bool {
-	s := c.Sample
-	free := contract.SetupLimit(c.SetupPermits)
-	if rec := w.machines[m.ID]; rec != nil {
-		m = rec
-	}
-	if !m.MemoryStopAt.IsZero() && !s.At.After(m.MemoryStopAt) {
-		return false
-	}
-	var running []contract.RunningAttempt
-	for id := range q.attempts {
-		a := w.attemptOr(id)
-		if a.Machine == m.ID && a.Live() {
-			view := q.attemptView(a)
-			if view.Launching && !view.Exited {
-				free--
-			}
-			running = append(running, view)
-		}
-	}
-	return free > 0 && plan.PreparationFits(s, running)
-}
-
 // Only openings ahead of this recipe constrain its admission. Recompute
 // staging on the current worker evidence, including isolated copies.
 func (q *Queue) builderOpeningInputs(w *txn, m *store.Machine, c contract.Checkin) ([]string, uint64) {
 	recipe := q.plan.Prewarm[m.ID]
 	if recipe == nil {
 		return nil, 0
-	}
-	if !q.cfg.protectOpenings && c.Sample.HasVolumeLedger() {
-		return nil, recipe.BuildDisk(c.BuildStaging)
 	}
 	var heads []string
 	builds := q.plan.PrewarmJobs[m.ID]

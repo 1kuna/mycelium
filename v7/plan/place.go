@@ -71,9 +71,7 @@ func (p *pass) place(j *job) {
 		preparing = p.prewarm(j, cold)
 	}
 	if limit := p.limit(j); limit != "" {
-		if p.s.ProtectOpenings {
-			p.saveOpening(j, open)
-		}
+		p.saveOpening(j, open)
 		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, limit)
 		return
 	}
@@ -111,7 +109,7 @@ func (p *pass) place(j *job) {
 	}
 	// A nearest reason describes one wait. Every otherwise viable peer
 	// may have the idle cache that can clear it.
-	if !p.s.LegacyDisk && (preparing == nil || !slices.Contains(p.out.PrewarmJobs[preparing.m.v.ID], id)) {
+	if preparing == nil || !slices.Contains(p.out.PrewarmJobs[preparing.m.v.ID], id) {
 		for _, r := range routes {
 			if r.diskBlocked || r.missing != nil && r.m.v.Prewarm && r.allowsPreparation() && p.preparationDiskBlocked(r) {
 				p.reclaim(r)
@@ -119,23 +117,14 @@ func (p *pass) place(j *job) {
 		}
 	}
 	if len(wait) > 0 {
-		if p.s.ProtectOpenings && p.saveOpening(j, wait) {
+		if p.saveOpening(j, wait) {
 			return
 		}
 		b, _ := p.best(wait)
-		if p.s.ProtectOpenings || j.v.Replica && !p.replicaOpening(b) {
-			by := p.soon(b.m)
-			reason := p.reason(contract.ReasonWaitingForRoom, b.m.v.ID, &by, short(b))
-			reason.Next = "Mycelium rechecks capacity while other work can use the remaining room"
-			p.out.Reasons[id] = reason
-			return
-		}
-		until, g := b.start, p.releasedBy(b, b.start)
-		if !b.known {
-			until, g = p.soon(b.m), p.awaited(b)
-		}
-		p.head(j, b, contract.ReasonWaitingForRoom, until, b.known, g, short(b))
-		p.adviseEarlierGPU(b, open)
+		by := p.soon(b.m)
+		reason := p.reason(contract.ReasonWaitingForRoom, b.m.v.ID, &by, short(b))
+		reason.Next = "Mycelium rechecks capacity while other work can use the remaining room"
+		p.out.Reasons[id] = reason
 		return
 	}
 	if len(fenced) > 0 {
@@ -170,9 +159,6 @@ func (p *pass) place(j *job) {
 	for _, r := range routes {
 		if r.block == nearest {
 			p.readyEnvironment(j, r)
-			if p.s.LegacyDisk && r.diskBlocked {
-				p.reclaim(r)
-			}
 			break
 		}
 	}
@@ -331,20 +317,6 @@ func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, 
 		}
 	}
 	p.out.Reasons[j.v.ID] = p.reason(code, r.m.v.ID, &until, detail)
-}
-
-// Wait at most one first-save window for a natural opening. A forecast
-// based on a launch that hasn't started would slide forward on every pass.
-// Ordered stops have their own fixed release deadline in makeRoom.
-func (p *pass) replicaOpening(r *route) bool {
-	if !r.known || r.start.After(p.now.Add(firstSave)) {
-		return false
-	}
-	ended := endedBy(r.start)
-	_, fits := r.m.fit(r, func(h *holder) bool {
-		return h.a != nil && !h.a.Launching && !h.a.StartedAt.IsZero() && ended(h)
-	})
-	return fits
 }
 
 func (p *pass) fenceRoom(r *route, until time.Time, known bool, g gone) {

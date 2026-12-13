@@ -829,25 +829,6 @@ func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	return set, true
 }
 
-// awaited is what a head of unknown start waits for, and it gives r the
-// cards it gets then: every holder expected to end (or reclaimable backfill),
-// and the fewest non-interactive holders of unknown end, in holder order,
-// whose release makes it fit.
-func (p *pass) awaited(r *route) gone {
-	m := r.m
-	ends := func(h *holder) bool { return !h.end.IsZero() || p.reclaimable(r, h) }
-	var unbounded []*holder
-	for _, h := range m.holders {
-		if !ends(h) && !h.unconfirmedCustody() && !p.immovableInteractive(r, h) {
-			unbounded = append(unbounded, h)
-		}
-	}
-	set, _ := m.release(r, ends, unbounded)
-	g := func(h *holder) bool { return ends(h) || slices.Contains(set, h) }
-	r.devices, _ = m.fit(r, g)
-	return g
-}
-
 // fence keeps a machine's room for a head until its earliest start (R3).
 // The room is the head's route under the one room model, fit: whatever
 // lower-ranked work starts must leave the head able to fit at its start,

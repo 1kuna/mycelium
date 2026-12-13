@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -26,14 +27,11 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 		for k := range s.Machines {
 			s.Machines[k].Allowance = 5 * time.Second
 		}
-		candidate := s
-		candidate.ProtectOpenings = true
-		planChecked(t, candidate)
 		p := New().Plan(s)
 		for _, err := range Check(s, p) {
 			t.Errorf("snapshot %d: %v", i, err)
 		}
-		if again := New().Plan(s); fmt.Sprint(again) != fmt.Sprint(p) {
+		if again := New().Plan(s); !reflect.DeepEqual(again, p) {
 			t.Fatalf("snapshot %d: plan is not deterministic", i)
 		}
 		for _, slot := range p.Idle {
