@@ -1106,8 +1106,8 @@ verified by digest and cached by content identity), output collection
 globs), the worker-side checkpoint publisher (watch `generation.json`, write
 `.myce-sending.json`, upload, publish, write `.myce-accepted.json`, never
 delete anything newer than accepted), and the one disk sweep (`Sweeper`; the
-floor is about 40 GiB, and on small volumes the helper's
-`max(min(40 GiB, total/4), total/100, 256 MiB)`).
+floor is `max(40 GiB, total/100)` on macOS and
+`max(min(40 GiB, total/4), total/100, 256 MiB)` elsewhere).
 
 **Interface.**
 
