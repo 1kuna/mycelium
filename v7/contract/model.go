@@ -715,11 +715,12 @@ type JobView struct {
 	Work            WorkKey
 	MemoryWork      WorkKey
 	Variants        []Variant
-	Inputs          []string // input cache keys (InputKeys): the warm-cache tie
-	Group           string   // fan-out parent: its pieces share GroupLimit
-	GroupLimit      int      // the parent's max_concurrency, 0 = none
-	Replica         bool     // replica placement may displace only resumable work
-	Allowed         []string // project and job allow-lists, intersected; nil = any
+	Inputs          []string      // input cache keys (InputKeys): the warm-cache tie
+	Group           string        // fan-out parent: its pieces share GroupLimit
+	GroupLimit      int           // the parent's max_concurrency, 0 = none
+	ReplicaDrain    time.Duration `json:",omitempty"`
+	Replica         bool          // replica placement may displace only resumable work
+	Allowed         []string      // project and job allow-lists, intersected; nil = any
 	Excluded        []string
 	PinHost         string
 	PinDevice       string

@@ -370,6 +370,21 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(actual, native)
                 self.assertEqual((source / "config.toml").read_text(), caller)
 
+    async def test_cold_turn_requests_load_then_refreshes_allocation(self):
+        self.row.update(state="released", replicas=0, slots=0, resident_allocation=None)
+        self.status = 503
+        reply = await self.send()
+        self.assertEqual((reply.status, reply.headers["Retry-After"]), (503, "5"))
+        self.assertEqual((await reply.json())["error"]["code"], "not_ready")
+        self.row["state"] = "draining"
+        reply = await self.send()
+        self.assertEqual((reply.status, reply.headers["Retry-After"]), (503, "5"))
+        self.assertEqual((await reply.json())["error"]["code"], "not_ready")
+        self.row.update(state="resident", replicas=1, slots=1, resident_allocation="fresh")
+        self.status = 200
+        self.assertEqual((await self.send()).status, 200)
+        self.assertEqual([pin for pin, _ in self.calls], [None, "fresh"])
+
     async def test_fail_closed(self):
         self.assertEqual((await self.provider.post("/v1/responses", json=self.body)).status, 401)
         self.row["slots"] = 0
@@ -382,5 +397,5 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_implicit_retries(self):
         for count, status in enumerate((409, 503, 404, 302), 1):
             self.status = status
-            self.assertEqual((await self.send()).status, 400)
+            self.assertEqual((await self.send()).status, 503 if status == 503 else 400)
             self.assertEqual(len(self.calls), count)

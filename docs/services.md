@@ -75,13 +75,45 @@ The interactive pool serves Qwen4-35B-A3B with DFlash 2.
 
 ### Readiness
 
+An ordinary chat for a released model requests one engine through the
+interactive queue. HTTP 503 `not_ready` includes `Retry-After` in seconds.
+Retry the complete turn with the same model and conversation. The gateway
+shares an outstanding load across callers. Discovery and resident-only
+requests never start an engine.
+
 Authenticate `GET /v1/deployments?resident_only=1` and select the row whose
-`model` matches the requested alias. The model is ready when `context`
-covers the request and both `replicas` and `slots` are positive. `replicas`
-counts ready copies and `slots` their total concurrent capacity; busy slots
-can queue requests. `requested_replicas` also includes copies still waiting
-for resources. `GET /v1/models` can list a model with zero ready copies, so
-check readiness here.
+`model` matches the requested alias. Check `context` where advertised.
+The row’s `state` is `released`, `loading`, `resident` or `draining`.
+`replicas` and `slots` count ready capacity including busy slots.
+`loading` and `draining` count other engines. `requested_replicas` includes
+waiting copies. `replica_limit` is the ceiling. `GET /v1/models` includes
+released aliases.
+
+Every engine has the same idle window, two hours by default. A request
+on any slot resets it. An open turn keeps the whole engine resident through
+prefill and the end of streaming. Higher-ranked work can reclaim an idle
+engine sooner. The next ordinary chat can reload it.
+
+### Drain one engine
+
+Read the authenticated `GET /status` or `GET /v1/deployments`. Each model’s
+`engines` array lists its child `id`, `state`, `in_flight` request count
+and `streams` (the streaming subset). Send `POST /v1/drain` with
+`{"model":"chat","engine":"CHILD_ID"}`. Admission closes on that engine
+before the gateway waits for every slot to finish. With no other ready
+engine, new turns get HTTP 503 and `Retry-After`. The gateway requests
+release and returns `state: drained` with both counters zero after queue
+acknowledgement. The planner waits for physical handback before reusing
+memory. A subsequent ordinary turn can request another load.
+
+For voluntary reclaim, send `only_if_idle: true` on the drain. HTTP 409
+`engine_not_idle` leaves an active engine serving. To protect a scheduler
+turn, include its unique `hold_id` and `hold_until` (Unix time in seconds).
+The gateway journals the hold with the drain. HTTP 409 `capacity_changing`
+means another load or drain needs to settle first. While `reload_held` is
+true, other resident engines can serve, and growth gets HTTP 503. After
+handoff, send `POST /v1/resume` with `model` and that `hold_id`. The hold
+also expires at the supplied deadline. Neither event starts an engine.
 
 ### Resident-only turns
 
@@ -114,7 +146,7 @@ python -m mycelium.agent --origin "$HTTPS_ORIGIN" \
 Use the operator's certificate and private caller key file outside the
 project. The launcher keeps the bearer in the HTTPS client. A temporary
 loopback provider translates Codex Responses requests to Chat Completions,
-checks readiness and pins each request. It accepts only `qwen4-35b-a3b`
+checks readiness and pins ready allocations. A cold turn requests a load. It accepts only `qwen4-35b-a3b`
 at high effort. On 409 retry the turn for a fresh allocation. On 503 back
 off before retrying.
 
@@ -202,6 +234,9 @@ Keep the gateway's recovery file private. It contains the relay key and
 submission records. By default it lives under `~/.local/state/mycelium/serving`
 and is keyed by the absolute job file path. Use `--state-file PATH` for a
 stable location across releases. Run one gateway per file on Linux or macOS.
+On the first upgrade from a permanent pool, finish existing turns before
+restarting. The gateway withdraws those older jobs and keeps their count
+as a ceiling. The next request loads an engine with drain support.
 After a crash, restart with the same file. The gateway retries interrupted
 cancellations before serving and adopts matching sets, including queued
 copies. For a change of engine size, first send a queued request for the
@@ -217,31 +252,24 @@ the previous configuration.
 
 Use the origin plus `/v1` as the OpenAI base URL and the caller token as
 the API key. `GET /v1/models` lists the alias. The first chat request starts
-one copy. To size the pool in advance, send an authenticated
-`PUT /v1/replicas` to the same origin:
+one copy. Set `--idle-seconds` once on the gateway to change the idle window
+for every alias. Use authenticated `PUT /v1/replicas` to manage capacity.
 
-- `{"model":"chat","agents":40}` asks for four copies at ten slots each.
-- `{"model":"chat","replicas":4}` requests four copies directly. A repeat
-  reuses them. Growth returns success after all new engines are ready.
-  HTTP 409 reports total `error.available` and the reason in `error.message`.
-  A startup timeout cancels the new set and returns HTTP 503.
-- `{"model":"chat","replicas":4,"queue":true}` keeps four copies requested
-  even across a clean gateway restart. HTTP 202 reports `requested_replicas`
-  and the currently ready `replicas` and `slots`. Each ready copy can serve
-  immediately. Repeat to check progress or replace terminal copies. HTTP 200
-  means the count is ready. Use a smaller positive count with `queue: true`
-  to shrink. The gateway keeps ready copies in place, cancelling waiting
-  copies first. If cancellation times out, repeat the desired count.
-- `{"model":"chat","replicas":0}` cancels both waiting and running sets.
-  Release a persistent pool this way before retiring its gateway. A pool
-  started only with immediate admission releases on clean shutdown.
+- `{"model":"chat","replicas":4,"queue":true}` sets a ceiling of four.
+  HTTP 200 reports current capacity. Requests share one pending start and
+  can grow the pool when all ready slots are busy. A smaller ceiling
+  withdraws surplus copies, starting with waiting ones.
+- Without `queue: true`, a positive count requests immediate allocation
+  once and sets the ceiling on success. `agents` specifies concurrent
+  slots rounded up to whole engines. HTTP 409 reports `error.available`
+  and `error.message`. Startup timeout cancels growth and returns HTTP 503.
+- `{"model":"chat","replicas":0}` withdraws all demand. The configured
+  alias can start one engine on its next ordinary chat.
 
-Chats go to the ready engine with the fewest outstanding requests. When
-production takes a device, its relay drains and the replacement attempt
-rejoins after readiness. The gateway can retry buffered JSON and streams
-before the first byte on another engine. A visible stream has the worker's
-remaining stop grace to finish. If interrupted, its connection closes so
-the client can retry the complete turn.
+The planner applies normal priority rules. For a ranked reclaim, the relay
+stops accepting new turns and finishes admitted requests before handing
+back the engine. The queue retires that child. Only new demand reloads it.
+If a connection fails after visible output, retry the whole turn.
 
 ## Deploy from a Hugging Face link
 
@@ -284,7 +312,7 @@ ready `replicas`, `slots` and `requested_replicas`. Use the alias in
 and `PUT /v1/replicas` with the alias and new count to grow. Zero replicas
 unloads a model and removes an on-demand alias. The configured alias
 retains its cold-start behavior. After initial measurement, use
-`queue: true` on `PUT /v1/replicas` to wait for room or shrink a pool.
+`queue: true` on `PUT /v1/replicas` to set a ceiling or shrink a pool.
 On a two-backend service, existing copies on both backends count toward
 the request. Queued growth uses the primary job's targets.
 

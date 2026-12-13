@@ -391,47 +391,34 @@ holdout. These are proposed release thresholds.
   Propagate the same remaining deadline through the relay. A short
   fixed timeout would drop the measured long prefill. On overload or
   expiry release the waiter, cancel unused growth and return 503.
-- Preserve authenticated operator `PUT /v1/replicas` for prewarming,
-  separate from inference. A model, window and exact copy count or
-  minimum `agents` slots use the same recipes. Immediate growth takes one
-  homogeneous fan-out covering the delta, with atomic admission or 409
-  reporting capacity in the requested unit. Publish after all are ready.
-  Cancel just that growth on timeout. Immediate demand expires on release
-  or clean shutdown. `queue: true` persists the warm target, accepts mixed
-  parents and returns 202 while below target, then 200. Repetition
-  reconciles the same demand. A smaller queued count shrinks the target.
-  Zero withdraws prewarms and drains surplus. Preserve the existing
-  target at migration.
-- **The warm floor is a target for spare capacity.** Keep excess elastic
-  copies for one measured reload interval after last use. Under pressure
-  or contention the gateway voluntarily yields even the last idle warm
-  copy. Idle means no active, reserved or waiting turn, including pinned
-  turns. A lower tier never orders an interactive stop.
-- When another model, qualification job or batch job is blocked, pass
-  the gateway's unused queued and idle child IDs in preference order to
-  the read-only preview.
-  Core simulates their withdrawal against the ranked queue. Return only
-  the blocking subset needed for the waiter to start, preferring waiting
-  copies, then idle ones with the least reload benefit. If none helps,
-  keep the copies. Recheck idleness and desired generation while
-  unpublishing each chosen copy. Journal the yield, cancel just those
-  children and keep charging them until exact release. An uncertain
-  cancellation bars reuse.
-- Keep yielded demand in the journal across restart. Show requested,
-  ready and yielded counts and the blocking reason. Suppress warm-only
-  resubmission while the waiter still needs the opening. Keep unmet
-  prewarm targets at the gateway. On a capacity change restore them
-  one copy at a time using immediate admission. In core, condition all
-  warm-only admissions on spare room at commit. Refuse growth that
-  adds a stop or delays another runnable job compared with the same
-  snapshot without it. Reconsider on the next change. New calls still
-  create ordinary interactive demand.
-- Replicas can displace only lower-ranked resumable work through normal
-  planning. Wait for non-saving work. On production or higher-ranked
-  reclaim, remove the relay from selection and give current requests
-  the full interactive stop grace. Respect owner and safety stops and
-  cooperative XPU cleanup. Reuse the queue's restarted child after fresh
-  verification. Never manually move a victim. Retry an unpinned buffered
+- [Zach’s residency ruling, 2026-12-13](DECISIONS.md#model-idle)
+  makes replica and slot counts ceilings. Zero resident engines is normal.
+  A queued operator setting changes the ceiling. An explicit immediate
+  allocation requests one load, subject to the same expiry. A cold chat
+  requests one engine through ordinary qualified placement and gets
+  HTTP 503 with retry guidance until ready. Never start work for a read
+  or a resident-only turn. Share pending starts across callers.
+- Use one idle window for all engines, two hours by default. Each request
+  counts as activity. Hold an engine while any slot has an open turn,
+  including prefill, pinned turns and streams. Start the full window
+  again at completion. Expose per-engine in-flight and stream counts.
+  A targeted drain closes admission atomically and waits for both counts
+  to reach zero before requesting release. A conditional drain checks
+  idleness and closes admission in the same operation. If busy, refuse
+  without changing admission. Journal the scheduler’s hold ID and deadline
+  with the fence. Block new loads until handoff or expiry, including
+  across a gateway restart. Fence just the expired child, retain
+  the model identity and ceiling across restart, and retry uncertain
+  cancellations before reuse. Fresh demand can reload the last copy.
+- Only the planner’s existing priority and placement rules can reclaim
+  a replica for another job. Replicas can displace lower-ranked resumable
+  work and wait for non-saving work. On higher-ranked reclaim stop new
+  dispatch, finish admitted turns within their full request deadline and
+  release immediately when idle. Keep charging the engine through exact
+  release. End that child’s demand. Spare room alone never restarts it.
+  Respect owner and safety stops and cooperative XPU cleanup. A new
+  request goes through normal recipe and custody verification. Never
+  manually move a victim. Retry an unpinned buffered
   turn only before client-visible output, on another eligible replica
   within the original deadline. Propagate disconnect cancellation.
   [Interactive preemption](DECISIONS.md#interactive-preemption-2026-12-11)
@@ -567,11 +554,11 @@ and [replica scenarios](../v7/scenario/replicas_test.go).
    release through a cancellation timeout. Pass the [held-out accuracy
    gate](#forecast-acceptance) and prove a systematically slow forecast
    fails. With 117 GiB usable and four idle copies charged 27.2265625 GiB
-   each, about 8 GiB remains. In separate trials block a second model,
-   a qualification and a batch job each needing 32 GiB. Require one
-   idle release, the waiter starting after handback, no refill that
-   displaces it, and recovery to four after it exits. Restart during
-   yield and race a pinned turn. Verify active copies keep serving.
+   each, about 8 GiB remains. Queue a higher-ranked job needing 32 GiB.
+   Require one idle release, the waiter starting after handback and zero
+   automatic refill after it exits. Verify lower tiers cannot order a
+   stop. Restart during yield and race a pinned turn. Verify active copies
+   finish and a new request can load after the final idle expiry.
 6. **Storage integration.** Require fleet storage's scoped peer cache,
    claims and locality before enabling multi-host loading. Race two cold
    starts and a qualification for one origin fetch per shared file and
@@ -616,6 +603,3 @@ queue. Journal recovery restores capacity. Callers retry interrupted turns.
 
 - Which model should join the first one for native acceptance? I suggest
   a smaller vision model so the same run covers OCR and another host class.
-- Which models should stay warm, and should all idle copies yield when
-  other work needs the room? I recommend keeping the existing target,
-  letting even the last idle copy yield and refilling on spare capacity.

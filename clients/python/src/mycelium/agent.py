@@ -18,6 +18,8 @@ from aiohttp import web
 import tomli_w
 from yarl import URL
 
+from .serving import unavailable
+
 if sys.version_info >= (3, 11):
     import tomllib
 else:
@@ -259,16 +261,24 @@ async def stream_response(request, reply, names):
 @asynccontextmanager
 async def complete(client, payload):
     async with client.get("/v1/deployments?resident_only=1", allow_redirects=False) as reply:
+        if reply.status == 503:
+            raise web.HTTPServiceUnavailable(headers={"Retry-After": reply.headers.get("Retry-After", "5")})
         if reply.status != 200:
             raise ValueError(f"Gateway readiness HTTP {reply.status}. Check access and retry later.")
         rows = (await reply.json())["data"]
     row = next((r for r in rows if r["model"] == MODEL), None)
     if not row:
         raise ValueError("Shared model absent from gateway.")
-    if (row["context"] < CONTEXT or row["replicas"] < 1 or row["slots"] < 1
-            or not row.get("resident_allocation")):
+    if row["context"] < CONTEXT:
+        raise ValueError("Shared model context is too small.")
+    if row.get("state") == "draining":
+        raise web.HTTPServiceUnavailable()
+    if row.get("state") in {"released", "loading"} and not row["replicas"]:
+        headers = {}
+    elif row["replicas"] and row["slots"] and row.get("resident_allocation"):
+        headers = {"X-Mycelium-Resident-Only": row["resident_allocation"]}
+    else:
         raise ValueError("No ready allocation. Back off before retrying.")
-    headers = {"X-Mycelium-Resident-Only": row["resident_allocation"]}
     # Only the serving engine can count the rendered prompt and tools against
     # this slot's context. Leave generation open-ended unless a limit was given.
     limits = [value for value in (payload.get("max_tokens"), row.get("max_output_tokens"))
@@ -282,7 +292,7 @@ async def complete(client, payload):
         if reply.status == 409:
             raise ValueError("Allocation changed. Retry to refresh readiness.")
         if reply.status == 503:
-            raise ValueError("Pool unavailable. Back off before retrying.")
+            raise web.HTTPServiceUnavailable(headers={"Retry-After": reply.headers.get("Retry-After", "5")})
         if reply.status != 200:
             raise ValueError(f"Gateway chat HTTP {reply.status}.")
         yield reply
@@ -298,10 +308,14 @@ def endpoint(client, token):
                 if payload.get("stream"):
                     return await stream_response(request, reply, names)
                 events = response_events(await reply.json(), names)
+        except web.HTTPServiceUnavailable as exc:
+            response = unavailable()
+            response.headers["Retry-After"] = exc.headers.get("Retry-After", "5")
+            return response
         except PROTOCOL_ERRORS:
             raise web.HTTPBadRequest(text="Gateway or Codex protocol error.") from None
         except ValueError as error:
-            # A terminal turn error prevents the SDK from retrying a stale pin or a busy pool.
+            # A terminal turn error prevents the SDK from retrying a stale pin.
             raise web.HTTPBadRequest(text=str(error)) from None
         return web.Response(text=events, content_type="text/event-stream")
     return respond

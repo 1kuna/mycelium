@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -70,6 +71,42 @@ func TestReplicaQueuedBeforeExclusiveExperiment(t *testing.T) {
 	f.until("second replica takes the opening", func() bool { return m.runs(a) && m.runs(b) })
 	if f.state(batch.ID) != contract.StateQueued || f.job(batch.ID).Attempt != 0 {
 		t.Fatal("exclusive experiment took the opening")
+	}
+}
+
+func TestReplicaDrainOnPriorityReclaim(t *testing.T) {
+	single := xpuHost
+	single.devices = single.devices[:1]
+	f := newFleet(t, single)
+	m := f.machine("xpu-a")
+	s := replicaSpec("elastic")
+	s.FanOut.Pieces = s.FanOut.Pieces[:1]
+	s.ReplicaDrainSeconds = 1801
+	if status, _ := f.call("POST", "/api/jobs/replicas/queue", s); status != 400 {
+		t.Fatalf("unbounded drain accepted: %d", status)
+	}
+	s.ReplicaDrainSeconds = 1800
+	if status, _ := f.call("POST", "/api/jobs", s); status != 400 {
+		t.Fatalf("ordinary job requested replica drain: %d", status)
+	}
+	child := queueReplica(t, f, s).FanOut.Children[0]
+	f.until("engine starts", m.runsAny(child))
+	f.submit(xpuJob("batch", "experiment", ""))
+	f.step()
+	if m.stopped(child) != nil {
+		t.Fatal("lower tier drained replica")
+	}
+	incoming := f.submit(xpuJob("incoming", "production", ""))
+	f.until("planner requests drain", func() bool { return m.stopped(child) != nil })
+	if d := m.stopped(child); d.Cause != contract.StopPreempt || d.Grace < 30*time.Minute || m.runs(incoming.ID) {
+		t.Fatalf("unsafe drain: %+v", d)
+	}
+	if err := m.exit(child, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("production starts after handback", m.runsAny(incoming.ID))
+	if f.state(child) != contract.StateCancelled {
+		t.Fatal("requeued a yielded engine")
 	}
 }
 

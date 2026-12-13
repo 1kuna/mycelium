@@ -256,6 +256,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	if p := q.jobs[j.Parent]; p != nil && p.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = p.ID, p.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(p)
+		v.ReplicaDrain = time.Duration(s.ReplicaDrainSeconds) * time.Second
 	}
 	v.Allowed = q.allowedMachines(s)
 	v.PinHost, v.PinDevice = pinsOf(s)
