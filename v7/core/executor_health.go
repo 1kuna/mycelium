@@ -152,7 +152,7 @@ func (e *executor) nextHealth(ctx context.Context, at time.Time) (contract.Healt
 	var next healthRow
 	err := e.data.ReadControl(ctx, func(v *paged.View) error {
 		return eachHealth(v, func(row healthRow) error {
-			if (row.Closing || !row.Opened) && !at.Before(row.Due) && (next.ID == "" || row.Key < next.Key) {
+			if row.Ready(at, row.Due) && (next.ID == "" || row.Key < next.Key) {
 				next = row
 			}
 			return nil

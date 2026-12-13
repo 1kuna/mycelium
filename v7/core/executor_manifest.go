@@ -404,12 +404,7 @@ func (s *submissionInput) identities(ctx context.Context, r contract.SubmitReque
 	if err != nil {
 		return [32]byte{}, err
 	}
-	s.fp = hex.EncodeToString(fp[:])
-	if r.Replicas {
-		s.fp = replicaPrefix + s.fp
-	} else if r.QueueReplicas {
-		s.fp = replicaPrefix + "queue:" + s.fp
-	}
+	s.fp = submissionFingerprint(r, hex.EncodeToString(fp[:]))
 	raw, err = json.Marshal(r)
 	if err != nil {
 		return [32]byte{}, err

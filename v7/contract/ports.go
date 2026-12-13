@@ -172,6 +172,10 @@ type SubmissionWebhook struct {
 	SubmittedAt time.Time `json:"submitted_at"`
 }
 
+func (p SubmissionWebhook) Expires() time.Time {
+	return p.SubmittedAt.Add(WebhookRetention)
+}
+
 // SubmissionDelivery is a durable obligation to a named receiver.
 type SubmissionDelivery struct {
 	Payload      SubmissionWebhook `json:"payload"`

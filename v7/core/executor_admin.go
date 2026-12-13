@@ -894,7 +894,7 @@ func (a *adminCommand) delivery(v *paged.View, t *store.PagedTx, c *paged.Cursor
 		}
 		return next()
 	}
-	if submission && (event.Success == 1 || !now.Before(d.Payload.SubmittedAt.Add(contract.WebhookRetention))) {
+	if submission && (event.Success == 1 || !now.Before(d.Payload.Expires())) {
 		if projected {
 			return true, t.DeleteDelivery(row)
 		}
