@@ -98,7 +98,17 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 				if err := putColumn(b, table, row, col, class, bits, size, data); err != nil {
 					return err
 				}
-				if (table == Jobs || table == Attempts) && col == 2 && size > InlineLimit {
+				if table == Receivers && col == 1 && size > ReceiverInlineLimit {
+					var id bytes.Buffer
+					if err := b.View().Copy(columnKey(table, row, col), &id); err != nil {
+						return err
+					}
+					return indexReceiver(b, row, id.String())
+				}
+				if table == SubmissionDeliveries && col == 2 && size > InlineLimit {
+					return indexSubmission(b, row)
+				}
+				if (table == Jobs || table == Attempts) && col == 2 {
 					return indexControl(b, columnKey(table, row, col), table)
 				}
 				return nil
@@ -240,20 +250,6 @@ func PagedDigest(v *paged.View) ([32]byte, error) {
 	return [32]byte(ordered.Sum(nil)), nil
 }
 
-type matchBytes struct {
-	want     []byte
-	mismatch bool
-}
-
-func (m *matchBytes) Write(p []byte) (int, error) {
-	if !bytes.HasPrefix(m.want, p) {
-		m.mismatch = true
-	} else {
-		m.want = m.want[len(p):]
-	}
-	return len(p), nil
-}
-
 // LookupRows streams equal keys in source rowid order. A hash prefix
 // narrows the scan, then the actual class and bytes decide equality.
 func LookupRows(v *paged.View, table, name string, value any, visit func(int64) error) error {
@@ -274,11 +270,11 @@ func LookupRows(v *paged.View, table, name string, value any, visit func(int64) 
 	r, err := v.Seek(key)
 	for err == nil && r.Space == key.Space && r.Owner == key.Owner && r.Seq == key.Seq {
 		if r.Digest == digest && r.Attribute == attr && r.Size == int64(len(c.Bytes)) {
-			m := matchBytes{want: c.Bytes}
-			if err := v.Copy(r.Key, &m); err != nil {
+			equal, err := v.EqualInput(r.Key, c.Bytes)
+			if err != nil {
 				return err
 			}
-			if !m.mismatch && len(m.want) == 0 {
+			if equal {
 				if err := visit(int64(r.Ordinal ^ signBit)); err != nil {
 					return err
 				}

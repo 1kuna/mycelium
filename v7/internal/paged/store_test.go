@@ -348,6 +348,88 @@ func TestPagedAdmission(t *testing.T) {
 }
 
 func TestPagedPrivateStep(t *testing.T) {
+	t.Run("fixed continuation", func(t *testing.T) {
+		var cursor Cursor
+		for _, state := range []any{struct{ Names []string }{}, struct{ Next string }{}, [1025]byte{}} {
+			if err := cursor.SaveProgram(state); !errors.Is(err, ErrBase) {
+				t.Fatalf("accepted %T: %v", state, err)
+			}
+		}
+		s := open(t, t.TempDir())
+		src, work := Key{Space: Column}, Key{Space: Work}
+		long := strings.Repeat("x", PageSize+1)
+		update(t, s, func(b *Batch) error { return put(b, src, long) })
+		base := s.Current()
+		for _, write := range []func(*Batch) error{
+			func(b *Batch) error { return put(b, work, long) },
+			func(b *Batch) error { return b.Link(work, 0, src) },
+		} {
+			err := s.Update(t.Context(), base, Position{2, 1, 2}, write)
+			if !errors.Is(err, ErrCorrupt) || s.Current() != base {
+				t.Fatalf("oversized private fact: %v", err)
+			}
+		}
+	})
+	t.Run("derived value across collection", func(t *testing.T) {
+		dir := t.TempDir()
+		s := open(t, dir)
+		ctx := t.Context()
+		src, out := Key{Space: Column, Owner: 1}, Key{Space: Fragment, Owner: 2}
+		value := strings.Repeat("x", 65*PageSize+17)
+		update(t, s, func(b *Batch) error { return put(b, src, value) })
+		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("compose"))}
+		run := func(b *Batch, c *Cursor) (bool, error) {
+			return b.Compose(c, out, Part{Text: "prefix"}, Part{Key: src}, Part{Text: "suffix"})
+		}
+		for {
+			seal, done, err := s.Step(ctx, binding, 0, run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done {
+				if err := s.Publish(ctx, binding, seal); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s = open(t, dir)
+			if err := s.Collect(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkValue(t, s, out, "prefix"+value+"suffix")
+	})
+	t.Run("rebound reducer", func(t *testing.T) {
+		s := open(t, t.TempDir())
+		key := Key{Space: Column, Owner: 1}
+		other := Key{Space: Column, Owner: 2}
+		prefix := `{"payload":"` + strings.Repeat("a", 32*PageSize)
+		update(t, s, func(b *Batch) error {
+			if err := put(b, key, prefix+`","name":"before"}`); err != nil {
+				return err
+			}
+			return put(b, other, prefix+`","name":"after!"}`)
+		})
+		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("rebind"))}
+		run := func(b *Batch, c *Cursor) (bool, error) {
+			if c.Scan.Offset != 0 {
+				if err := b.Link(key, 0, other); err != nil {
+					return false, err
+				}
+			}
+			_, done, err := b.View().MatchStrings(key, &c.Scan, [2]string{"name", "after!"})
+			return done, err
+		}
+		for step := range 3 {
+			_, _, err := s.Step(t.Context(), binding, 0, run)
+			if step < 2 && err != nil || step == 2 && !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("step %d: %v", step, err)
+			}
+		}
+	})
 	t.Run("resumable reads", func(t *testing.T) {
 		dir := t.TempDir()
 		s := open(t, dir)

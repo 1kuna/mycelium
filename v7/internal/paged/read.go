@@ -2,6 +2,7 @@ package paged
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -217,12 +218,20 @@ func (v *View) Copy(k Key, dst io.Writer) error {
 	return v.copyValue(k, dst, nil)
 }
 
-// StringScan retains only top-level registration identifiers. Each has
-// at most 64 ASCII bytes, even when escaped as six-byte JSON sequences.
-// A bundled file can occupy arbitrarily many pages inside one string.
+// ValueScan binds every prefix to the same immutable object in the same
+// private generation. Rechecking only the final page digest would permit
+// a replacement with an identical prefix and different suffix.
+type ValueScan struct {
+	Record             Record
+	Generation, Object int64
+	Offset             int64
+	Hash               digestState
+}
+
+// StringScan retains only bounded top-level metadata. A bundled file can
+// occupy arbitrarily many pages inside one string.
 type StringScan struct {
-	Offset                int64
-	Hash                  digestState
+	ValueScan
 	Depth                 uint32
 	Quoted, Escape, Value bool
 	Length                uint16
@@ -240,7 +249,7 @@ func (v *View) MatchStrings(k Key, scan *StringScan, fields ...[2]string) (uint8
 		return 0, false, ErrBase
 	}
 	dst := stringMatcher{scan, fields}
-	if err := v.copyValue(k, &dst, scan); err != nil {
+	if err := v.copyValue(k, &dst, &scan.ValueScan); err != nil {
 		return 0, false, err
 	}
 	if scan.Offset != 0 {
@@ -332,7 +341,74 @@ func (m *stringMatcher) compare() error {
 	return nil
 }
 
-func (v *View) copyValue(k Key, dst io.Writer, partial *StringScan) error {
+type inputMatch struct {
+	want      []byte
+	different bool
+}
+
+func (m *inputMatch) Write(p []byte) (int, error) {
+	if !bytes.HasPrefix(m.want, p) {
+		m.different = true
+	} else {
+		m.want = m.want[len(p):]
+	}
+	return len(p), nil
+}
+
+// EqualInput exposes one bit, never the value. Literal keys are limited
+// by the command's input field budget. Larger comparisons use Compare.
+func (v *View) EqualInput(key Key, input []byte) (bool, error) {
+	m := inputMatch{want: input}
+	if v.step == nil || len(input) <= PageSize {
+		err := v.Copy(key, &m)
+		return !m.different && len(m.want) == 0, err
+	}
+	if len(input) > 32*PageSize {
+		return false, ErrBase
+	}
+	var scan ValueScan
+	if err := v.copyValue(key, &m, &scan); err != nil {
+		return false, err
+	}
+	if scan.Offset != 0 {
+		return false, ErrBusy
+	}
+	return !m.different && len(m.want) == 0, nil
+}
+
+// Compare walks two immutable values in lockstep. Even a long common
+// prefix or an index collision consumes at most one pair of pages per call.
+func (v *View) Compare(left, right Key, c *Cursor) (int, bool, error) {
+	var a, b bytes.Buffer
+	if err := v.copyPages(left, &a, &c.Pair[0], 1); err != nil {
+		return 0, false, err
+	}
+	if err := v.copyPages(right, &b, &c.Pair[1], 1); err != nil {
+		return 0, false, err
+	}
+	order := bytes.Compare(a.Bytes(), b.Bytes())
+	if order == 0 && c.Pair[0].Offset != 0 && c.Pair[1].Offset != 0 {
+		return 0, false, nil
+	}
+	if order == 0 {
+		order = cmp.Compare(c.Pair[0].Offset, c.Pair[1].Offset)
+	}
+	c.Pair = [2]ValueScan{}
+	return order, true, nil
+}
+
+// Reduce delivers a verified prefix to checkpointable reducers. The
+// caller publishes its result only after consuming the last page.
+func (v *View) Reduce(k Key, dst io.Writer, scan *ValueScan) (bool, error) {
+	err := v.copyPages(k, dst, scan, 8)
+	return err == nil && scan.Offset == 0, err
+}
+
+func (v *View) copyValue(k Key, dst io.Writer, partial *ValueScan) error {
+	return v.copyPages(k, dst, partial, 32)
+}
+
+func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) error {
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
         WHERE gen=? AND k=?`, v.gen.id, k.bytes())
 	r, id, err := scan(row)
@@ -350,11 +426,17 @@ func (v *View) copyValue(k Key, dst io.Writer, partial *StringScan) error {
 	end := r.Size
 	if partial != nil {
 		offset, state = partial.Offset, partial.Hash
+		if offset != 0 && (partial.Record != r || partial.Generation != v.gen.id || partial.Object != id) {
+			return ErrCorrupt
+		}
 		if v.step != nil {
-			end = min(end, offset+min(v.step.pages, 32)*PageSize)
+			end = min(end, offset+min(v.step.pages, pages)*PageSize)
 		} else {
 			end = min(end, offset+PageSize)
 		}
+	}
+	if end == offset && offset < r.Size {
+		return ErrBusy
 	}
 	if err := v.step.charge(end - offset); err != nil {
 		return err
@@ -380,9 +462,11 @@ func (v *View) copyValue(k Key, dst io.Writer, partial *StringScan) error {
 	}
 	if partial != nil {
 		if offset < r.Size {
+			partial.Record, partial.Generation, partial.Object = r, v.gen.id, id
 			partial.Offset = offset
 			return partial.Hash.save(h)
 		}
+		partial.Record, partial.Generation, partial.Object = Record{}, 0, 0
 		partial.Offset, partial.Hash = 0, digestState{}
 	}
 	if r.Digest != [32]byte(h.Sum(nil)) {
@@ -439,11 +523,15 @@ func (s *Store) Collect(ctx context.Context) error {
 			return err
 		}
 	}
+	liveQuery := "SELECT id,EXISTS(SELECT 1 FROM facts WHERE object=objects.id)"
+	if hasWork {
+		liveQuery += " OR EXISTS(SELECT 1 FROM private_work WHERE building=objects.id)"
+	}
+	liveQuery += " FROM objects WHERE id>? ORDER BY id LIMIT 1"
 	var id int64
 	for {
 		var live bool
-		err := s.db.QueryRowContext(ctx, `SELECT id,EXISTS(SELECT 1 FROM facts WHERE object=objects.id)
-            FROM objects WHERE id>? ORDER BY id LIMIT 1`, id).Scan(&id, &live)
+		err := s.db.QueryRowContext(ctx, liveQuery, id).Scan(&id, &live)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -491,7 +579,7 @@ func (v *View) ReadMetadata(k Key, scan *StringScan, field string, out any) (has
 		return nil, false, err
 	}
 	m := metadataReader{StringScan: scan, field: field, h: h}
-	if err := v.copyValue(k, &m, scan); err != nil {
+	if err := v.copyValue(k, &m, &scan.ValueScan); err != nil {
 		return nil, false, err
 	}
 	if scan.Offset != 0 {
@@ -603,7 +691,7 @@ type valueReader struct {
 	v    *View
 	key  Key
 	buf  bytes.Buffer
-	scan StringScan
+	scan ValueScan
 	done bool
 }
 

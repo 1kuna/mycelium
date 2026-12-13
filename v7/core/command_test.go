@@ -1733,3 +1733,698 @@ func TestCommandPieceCancellation(t *testing.T) {
 		}
 	}
 }
+
+// TestCommandDifferential runs the same operation on both sides of a real
+// migration. Compare the complete multiset of retained changes: even an
+// unexpected renewal of a file owned by another job is a difference.
+func TestCommandDifferential(t *testing.T) {
+	const overStep = 65 * paged.PageSize
+	big := strings.Repeat("x", overStep)
+	type trial struct {
+		prepare   func(*executor) string
+		req       command.Request
+		body      any
+		event     command.Event
+		method    string
+		canonical any
+		apply     func(command.Facts) (any, error)
+	}
+	cancelTrial := func(e *env, id string) trial {
+		short := id[:8]
+		return trial{req: command.Request{Op: command.Cancel, First: short}, method: "cancel", canonical: short, apply: func(command.Facts) (any, error) { return e.q.Cancel(e.ctx, short) }}
+	}
+	run := func(name string, seed func(*testing.T, *env) trial) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			source := newEnv(t)
+			tc := seed(t, source)
+			engine, journal, _ := migrateCommands(t, source)
+			if err := journal.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.prepare != nil {
+				tc = cancelTrial(source, tc.prepare(engine))
+			}
+			source.clock.Advance(time.Hour)
+			base := engine.data.Current()
+			next := base.Position
+			next.Index++
+			var after paged.Key
+			if err := engine.data.Update(ctx, base, next, func(b *paged.Batch) error {
+				last, err := b.View().Last(paged.Column, store.AfterRow("changes", 0).Owner)
+				if err != nil && err != io.EOF {
+					return err
+				}
+				if err == nil {
+					after = store.AfterRow("changes", store.RowNumber(last.Key))
+				}
+				return putJSON(b, paged.Key{Space: paged.Fence, Owner: 1}, command.Epoch{Number: 1, RetryThrough: 1 << 62})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var in command.Input
+			var wire []byte
+			if tc.event.Op != 0 {
+				var err error
+				in, err = tc.event.Input()
+				if err != nil {
+					t.Fatal(err)
+				}
+				tc.canonical = tc.event
+			} else {
+				tc.req.Epoch, tc.req.RetryID = 1, "request"
+				in, wire = captureAdmin(t, tc.req, tc.body)
+			}
+			f := testChoices(engine)
+			f.Clock = source.clock.Now().UnixNano()
+			wanted, err := tc.apply(f)
+			if err != nil {
+				t.Fatalf("standalone: %v", err)
+			}
+			commits, err := source.q.db.Changes(base.Sequence, 2)
+			if err != nil || len(commits) > 1 {
+				t.Fatalf("standalone history %d: %v", len(commits), err)
+			}
+			type effect struct {
+				key    string
+				digest [32]byte
+			}
+			want := map[effect]int{}
+			changeKey := func(table, id, op string) string { return table + "/" + id + "/" + op }
+			for _, commit := range commits {
+				for _, ch := range commit.Changes {
+					data := ch.Data
+					if ch.Table == store.Receivers {
+						var receiver contract.Receiver
+						if err := json.Unmarshal(data, &receiver); err != nil || len(receiver.Registration) != 16 {
+							t.Fatal("missing standalone registration")
+						}
+						receiver.Registration = derivedID(f.Seed, "receiver", 0)
+						data, _ = json.Marshal(receiver)
+					}
+					want[effect{changeKey(ch.Table, ch.ID, ch.Op), sha256.Sum256(data)}]++
+				}
+			}
+			x, _, err := engine.begin(ctx, in, bytes.NewReader(wire), f, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := finishCommand(t, x)
+			checkDecision(t, in, wire, result)
+			if err := x.publish(ctx, in, result); err != nil {
+				t.Fatal(err)
+			}
+			reply := []byte("null")
+			if wanted != nil {
+				reply, err = json.Marshal(wanted)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			op, _, err := ownRequest(ctx, tc.method, tc.canonical)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.req.Op == command.SetSetting {
+				op.Digest = sha256.Sum256(append([]byte(fmt.Sprintf("setting/%d/%s", len(tc.req.First), tc.req.First)), wire[len(tc.req.First)+len(tc.req.RetryID):]...))
+			}
+			if result.Semantic != op.Digest || !bytes.Equal(reply, x.receipt.Result) {
+				t.Fatalf("standalone result %.200s got %.200s, semantic %x want %x", reply, x.receipt.Result, result.Semantic, op.Digest)
+			}
+			if in.Epoch != 0 {
+				_, prior, err := engine.begin(ctx, in, bytes.NewReader(wire), testChoices(engine), false)
+				if err != nil || prior == nil || !reflect.DeepEqual(x.receipt, *prior) {
+					t.Fatalf("receipt replay: %v", err)
+				}
+			}
+			err = engine.data.Read(ctx, func(v *paged.View) error {
+				var receipt decisionReceipt
+				if err := readJSON(v, x.key, &receipt); err != nil {
+					return err
+				}
+				if receipt.Sequence != base.Sequence+1 || receipt.Canonicalizer != 1 || receipt.Semantic != op.Digest || string(receipt.ID) != tc.req.RetryID || !bytes.Equal(receipt.Result, reply) {
+					t.Fatal("stored receipt differs")
+				}
+				for {
+					n, more, err := store.NextRow(v, "changes", after)
+					if err != nil {
+						return err
+					}
+					if !more {
+						break
+					}
+					after = store.AfterRow("changes", n)
+					var cells [4]bytes.Buffer
+					for i, col := range []string{"tbl", "id", "op", "data"} {
+						if err := store.CopyColumn(v, "changes", n, col, &cells[i]); err != nil {
+							return err
+						}
+					}
+					table, id, action := cells[0].String(), cells[1].String(), cells[2].String()
+					data := cells[3].Bytes()
+					if action == "delete" {
+						if ok, err := store.PagedGet(v, table, id, io.Discard); ok || err != nil {
+							t.Fatalf("delete %s: %v", table, err)
+						}
+					}
+					if action == "put" {
+						var live bytes.Buffer
+						ok, err := store.PagedGet(v, table, id, &live)
+						if err != nil || !ok || !bytes.Equal(live.Bytes(), data) {
+							t.Fatalf("retained %s/%s differs from live: %v", table, id, err)
+						}
+					}
+					switch table {
+					case store.Observations:
+						data, err = loadObservation(v, data)
+						if err != nil {
+							return err
+						}
+					case store.Attempts:
+						data, err = loadAttempt(v, data)
+						if err != nil {
+							return err
+						}
+					case store.Ledger:
+						data, err = loadLedger(v, data)
+						if err != nil {
+							return err
+						}
+					case store.Jobs:
+						j, err := loadJob(v, id)
+						if err != nil {
+							return err
+						}
+						if err := j.streamFiles(v, func(name string, f contract.FileRef) error {
+							if j.Spec.Files == nil {
+								j.Spec.Files = contract.FileManifest{}
+							}
+							j.Spec.Files[name] = f
+							return nil
+						}); err != nil {
+							return err
+						}
+						data, err = json.Marshal(j.Job)
+						if err != nil {
+							return err
+						}
+					}
+					key := changeKey(table, id, action)
+					entry := effect{key, sha256.Sum256(data)}
+					if want[entry] == 0 {
+						t.Errorf("unexpected %.100s (%.240s)", key, data)
+					} else if want[entry] == 1 {
+						delete(want, entry)
+					} else {
+						want[entry]--
+					}
+				}
+				if len(want) != 0 {
+					t.Errorf("missing %d retained writes", len(want))
+				}
+				return v.Verify()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkPools(t, engine)
+		})
+	}
+	run("expired siblings", func(t *testing.T, e *env) trial {
+		s := spec("split")
+		s.FanOut = &contract.FanOut{}
+		for i := range 256 {
+			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece%03d", i), Args: []string{big[:overStep/256+1]}})
+		}
+		p := e.submit(s)
+		e.q.mu.Lock()
+		err := e.q.tx(func(w *txn) error {
+			for _, id := range p.FanOut.Children[:255] {
+				child := w.job(id)
+				child.LastHold = &contract.Hold{Code: "waiting", Reason: "waiting for room", Detail: big[:overStep/255+1]}
+				e.q.finish(w, child, contract.StateFailed, "expired", "start deadline expired")
+			}
+			e.q.pause(w, w.job(p.FanOut.Children[255]), contract.JobPause{Reason: "pause"})
+			return nil
+		})
+		e.q.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cancelTrial(e, p.FanOut.Children[255])
+	})
+	run("yield reason unrelated", func(t *testing.T, e *env) trial {
+		id := e.submit(spec("yield")).ID
+		if err := e.q.write(func(tx *store.Tx) error {
+			j, err := tx.Job(id)
+			if err != nil {
+				return err
+			}
+			j.State, j.Pause, j.Reason = contract.StatePaused, &contract.JobPause{Reason: big}, big
+			return tx.PutJob(j)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return cancelTrial(e, e.submit(spec("other")).ID)
+	})
+	for _, legacy := range []bool{false, true} {
+		run(fmt.Sprintf("nested keyed retry legacy=%t", legacy), func(t *testing.T, e *env) trial {
+			s := spec("archive")
+			s.SubmissionKey = "archive"
+			list := contract.FileManifest{}
+			for i := range 30000 {
+				list[fmt.Sprintf("dir/%06d/%064d", i, i)] = ref(i + 1)
+			}
+			s.SharedInputs = map[string]contract.SharedInput{"one": {NAS: "archive", Manifest: list}}
+			j := e.submit(s)
+			if legacy {
+				e.q.cfg.LegacyFingerprint = author.LegacyFingerprint
+				sub := store.Submission{Project: s.Project, Key: s.SubmissionKey, Legacy: author.LegacyFingerprint(s), Job: j.ID}
+				if err := e.q.write(func(tx *store.Tx) error { return tx.PutSubmission(&sub) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := contract.SubmitRequest{Spec: s}
+			return trial{req: command.Request{Op: command.Submit}, body: s, method: "submit", canonical: r, apply: func(command.Facts) (any, error) { j, err := e.q.Submit(e.ctx, r); return j.ID, err }}
+		})
+	}
+	// Grow sets as well as individual values. Each member itself spans a
+	// page, and traversing the set takes more than a full command step.
+	keys := make([]string, 65)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("%04d-%s", i, big[:paged.PageSize])
+	}
+	files := func() contract.FileManifest {
+		out := contract.FileManifest{}
+		for i, k := range keys {
+			out[k] = ref(i + 1)
+		}
+		return out
+	}
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedJob := func(t *testing.T, e *env, j store.Job) {
+		must(t, e.q.write(func(tx *store.Tx) error { return tx.PutJob(&j) }))
+		e.q.mu.Lock()
+		if j.State.Terminal() {
+			delete(e.q.jobs, j.ID)
+		} else {
+			e.q.jobs[j.ID] = &j
+		}
+		e.q.mu.Unlock()
+	}
+	admit := func(t *testing.T, e *env, r contract.SubmitRequest, f command.Facts) (any, error) {
+		a := foldSubmission(r)
+		must(t, e.q.prepareSubmission(e.ctx, a))
+		for i, j := range a.jobs {
+			j.ID = derivedID(f.Seed, "job", uint64(i))
+			if i != 0 {
+				j.Parent = a.jobs[0].ID
+				a.jobs[0].Children[i-1] = j.ID
+			}
+		}
+		rows, err := e.q.local().producerRows(a.spec.After)
+		must(t, err)
+		e.q.mu.Lock()
+		j, err := e.q.local().admit(a, rows)
+		e.q.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return j.ID, nil
+	}
+	for _, migrated := range []bool{false, true} {
+		run(fmt.Sprintf("effective overlay migrated=%t", migrated), func(t *testing.T, e *env) trial {
+			s := spec("piece")
+			s.SubmissionKey = "split"
+			s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+			s.Files = contract.FileManifest{"same": ref(1), "other": ref(2), piecePrefix + "a/same": ref(3), piecePrefix + "b/same": ref(4)}
+			e.blobs.add(refs(s.Files)...)
+			if migrated {
+				return cancelTrial(e, e.submit(s).FanOut.Children[0])
+			}
+			return trial{prepare: func(engine *executor) string {
+				f := testChoices(engine)
+				f.Clock = e.clock.Now().UnixNano()
+				_, err := admit(t, e, contract.SubmitRequest{Spec: s}, f)
+				must(t, err)
+				in, wire := captureAdmin(t, command.Request{Op: command.Submit}, s)
+				x, _, err := engine.begin(t.Context(), in, bytes.NewReader(wire), f, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := x.publish(t.Context(), in, finishCommand(t, x)); err != nil {
+					t.Fatal(err)
+				}
+				return derivedID(f.Seed, "job", 1)
+			}}
+		})
+
+	}
+	for _, op := range []command.Op{command.Submit, command.SubmitNotify, command.QueueReplicas} {
+		run(fmt.Sprintf("submission-%d", op), func(t *testing.T, e *env) trial {
+			for _, name := range []string{"z", "a" + big, "a" + big + "z"} {
+				must(t, e.q.SetReceiver(e.ctx, "p", name, contract.Receiver{Event: contract.EventSubmitted, URL: "https://example.invalid/" + big}))
+			}
+			s := spec("compile")
+			s.SubmissionKey = "key"
+			s.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "archive", Manifest: files()}}
+			r := contract.SubmitRequest{Spec: s}
+			if op == command.SubmitNotify {
+				r.NotifyTarget = "completed"
+				must(t, e.q.SetReceiver(e.ctx, "p", r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
+			}
+			if op == command.QueueReplicas {
+				r.QueueReplicas = true
+				r.Spec.Class, r.Spec.Preemptible = "interactive", true
+				r.Spec.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+			}
+			return trial{req: command.Request{Op: op, First: r.NotifyTarget}, body: r.Spec, method: "submit", canonical: r, apply: func(f command.Facts) (any, error) { return admit(t, e, r, f) }}
+		})
+	}
+	for _, op := range []command.Op{command.Cancel, command.CancelKey, command.Pause, command.Resume} {
+		run(fmt.Sprintf("control-%d", op), func(t *testing.T, e *env) trial {
+			s := spec("control")
+			s.SubmissionKey = "control"
+			if op == command.CancelKey {
+				s.Project = big[:paged.PageSize+1]
+			}
+			j := e.stored(e.submit(s).ID)
+			j.Spec.Files, j.Outputs = files(), files()
+			j.Outputs["unique-output"] = ref(101)
+			j.Checkpoint = &store.Checkpoint{Marker: ref(80), Files: files(), Machine: big}
+			j.Dependency = &contract.DependencyState{Job: "producer", Piece: "piece", State: "ready", Files: files()}
+			j.Spec.SharedInputs = map[string]contract.SharedInput{big: {Manifest: files(), SHA256: ref(81).SHA256}}
+			j.Reason, j.NeedsYou = big, big
+			j.LastHold = &contract.Hold{Reason: big}
+			if op == command.Resume {
+				j.State = contract.StatePaused
+				j.Pause = &contract.JobPause{Reason: big}
+				j.PauseRevision = 1
+			}
+			seedJob(t, e, j)
+			short := j.ID[:8]
+			switch op {
+			case command.CancelKey:
+				return trial{req: command.Request{Op: op}, body: map[string]string{"project": s.Project, "submission_key": s.SubmissionKey}, method: "cancel-key", canonical: [2]string{s.Project, s.SubmissionKey}, apply: func(command.Facts) (any, error) { return e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey) }}
+			case command.Pause:
+				r := contract.PauseJobRequest{Reason: strings.Repeat("&", 16000)}
+				return trial{req: command.Request{Op: op, First: short}, body: r, method: "pause", canonical: struct {
+					ID      string
+					Request contract.PauseJobRequest
+				}{short, r}, apply: func(command.Facts) (any, error) { got, err := e.q.Pause(e.ctx, short, r); return got.ID, err }}
+			case command.Resume:
+				r := contract.ResumeJobRequest{IfRevision: 1}
+				return trial{req: command.Request{Op: op, First: short}, body: r, method: "resume", canonical: struct {
+					ID      string
+					Request contract.ResumeJobRequest
+				}{short, r}, apply: func(command.Facts) (any, error) { got, err := e.q.Resume(e.ctx, short, r); return got.ID, err }}
+			}
+			return cancelTrial(e, j.ID)
+		})
+	}
+	for _, missing := range []bool{false, true} {
+		run(fmt.Sprintf("resolve-missing-%t", missing), func(t *testing.T, e *env) trial {
+			producer := e.stored(e.submit(spec("produce")).ID)
+			consumer := e.stored(e.submit(spec("consume")).ID)
+			producer.State, producer.FinishedAt = contract.StateSucceeded, tptr(e.clock.Now())
+			producer.Spec.Outputs = map[string]string{big: "output"}
+			if !missing {
+				producer.Outputs = contract.FileManifest{big: ref(2)}
+			}
+			consumer.Spec.After = &contract.PieceDependency{Job: producer.ID, Outputs: map[string]string{big + "dest": big}}
+			consumer.Dependency = &contract.DependencyState{State: "blocked"}
+			seedJob(t, e, producer)
+			seedJob(t, e, consumer)
+			return trial{event: command.Event{Op: command.ResolveOpened}, method: "resolve", apply: func(command.Facts) (any, error) { return nil, e.q.resolveOpened() }}
+		})
+	}
+	for _, op := range []command.Op{command.SetSetting, command.SetPolicy, command.SetReceiver, command.AddExtension, command.SetParity, command.RemoveParity} {
+		run(fmt.Sprintf("admin-%d", op), func(t *testing.T, e *env) trial {
+			ctx := e.ctx
+			req := command.Request{Op: op}
+			switch op {
+			case command.SetSetting:
+				req.First = "key"
+				must(t, e.q.SetSetting(ctx, req.First, []byte("\""+big+"\"")))
+				value := json.RawMessage(`{"value":true}`)
+				return trial{req: req, method: "setting", body: value, apply: func(command.Facts) (any, error) { return nil, e.q.SetSetting(ctx, req.First, value) }}
+			case command.SetPolicy:
+				old, err := e.q.SetPolicy(ctx, []byte(DefaultPolicy+"\n#"+big), e.q.policyDoc.Revision)
+				must(t, err)
+				in := contract.PolicyUpdate{YAML: DefaultPolicy, ExpectedRevision: &old.Revision}
+				return trial{req: req, method: "policy", canonical: in, body: in, apply: func(command.Facts) (any, error) {
+					_, err := e.q.SetPolicy(ctx, []byte(in.YAML), old.Revision)
+					return e.q.policyDoc, err
+				}}
+			case command.SetReceiver:
+				req.First, req.Second = "p", "hook"
+				must(t, e.q.SetReceiver(ctx, "p", "hook", contract.Receiver{URL: "https://example.invalid/" + big}))
+				r := contract.Receiver{URL: "https://example.invalid/new"}
+				return trial{req: req, method: "receiver", canonical: struct {
+					Key      string
+					Receiver contract.Receiver
+				}{"p/hook", r}, body: r, apply: func(command.Facts) (any, error) { return nil, e.q.SetReceiver(ctx, "p", "hook", r) }}
+			case command.AddExtension:
+				e.q.cfg.Register = environment.Register
+				bundle := func(version string) contract.Extension {
+					doc := "name: demo\nversion: '" + version + "'\npurpose: test\nplatforms: [cpu]\nrun: [demo]\n"
+					return contract.Extension{Files: map[string][]byte{"extension.yaml": []byte(doc)}}
+				}
+				old := bundle("1")
+				old.Files["source"] = []byte(big)
+				_, err := e.q.AddExtension(ctx, old)
+				must(t, err)
+				in := bundle("2")
+				return trial{req: req, method: "add-extension", canonical: in, body: in, apply: func(command.Facts) (any, error) { return e.q.AddExtension(ctx, in) }}
+			}
+			p := contract.ParityApproval{Project: "p", Work: "work", Kind: "cpu", Evidence: big}
+			must(t, e.q.SetParity(ctx, p, false))
+			p.Evidence = "new"
+			method := "set-parity"
+			if op == command.RemoveParity {
+				method = "remove-parity"
+			}
+			return trial{req: req, method: method, canonical: p, body: p, apply: func(command.Facts) (any, error) { return nil, e.q.SetParity(ctx, p, op == command.RemoveParity) }}
+		})
+	}
+	for _, op := range []command.Op{command.RecordCompletionDelivery, command.RecordSubmissionDelivery} {
+		for _, success := range []bool{false, true} {
+			run(fmt.Sprintf("delivery-%d-success-%t", op, success), func(t *testing.T, e *env) trial {
+				name := "hook" + big
+				r := contract.Receiver{URL: "https://example.invalid/" + big}
+				submission := op == command.RecordSubmissionDelivery
+				if submission {
+					r.Event = contract.EventSubmitted
+				}
+				must(t, e.q.SetReceiver(e.ctx, "p", name, r))
+				r, err := e.q.Receiver(e.ctx, "p", name)
+				must(t, err)
+				old := contract.WebhookOutcome{Failures: 2, Receiver: r.Digest(), Error: big}
+				j := store.Job{ID: "job", Spec: spec("run"), Queued: e.clock.Now(), FinishedAt: tptr(e.clock.Now()), Notify: name, State: contract.StateSucceeded}
+				id, finished := j.ID, strings.TrimSuffix(j.FinishedAt.UTC().Format(time.RFC3339Nano), "Z")
+				var value any = old
+				record := e.q.RecordCompletionDelivery
+				if submission {
+					d := submissionDelivery(&j, name)
+					d.Outcome = old
+					id, finished, value, record = d.Payload.ID, "", d, e.q.RecordSubmissionDelivery
+					must(t, e.q.write(func(tx *store.Tx) error { return tx.Put(store.SubmissionDeliveries, id, d) }))
+				} else {
+					seedJob(t, e, j)
+					must(t, record(e.ctx, id, old))
+				}
+				data, err := json.Marshal(value)
+				must(t, err)
+				ev := command.Event{Op: op, Ordinal: 1, Attempt: 3, Phase: 503, Digest: deliveryBinding(id, string(data), "p/"+name, finished, r.Digest())}
+				if success {
+					ev.Phase, ev.Success = 0, 1
+				}
+				return trial{event: ev, method: "delivery", apply: func(command.Facts) (any, error) {
+					at := e.clock.Now().Add(20 * time.Second)
+					out := contract.WebhookOutcome{Failures: 3, Error: "receiver_http_503", Receiver: r.Digest(), RetryAt: &at}
+					if success {
+						out = contract.WebhookOutcome{Delivered: true}
+					}
+					return nil, record(e.ctx, id, out)
+				}}
+			})
+		}
+	}
+	for _, unsent := range []bool{false, true} {
+		run(fmt.Sprintf("custody-unsent-%t", unsent), func(t *testing.T, e *env) trial {
+			s := spec("expire")
+			id := e.submit(s).ID
+			key := store.AttemptID(e.start("worker", "session"))
+			e.q.mu.Lock()
+			a := *e.q.attempts[key]
+			e.q.mu.Unlock()
+			e.clock.Advance(time.Minute)
+			if unsent {
+				a.StartedAt = nil
+				a.Unsent = true
+			} else {
+				a.ExpiredAt = tptr(e.clock.Now())
+				j := e.stored(id)
+				j.Spec.Project = big
+				j.WorkRecipe = ""
+				seedJob(t, e, j)
+			}
+			a.Machine, a.Session, a.VariantKey = "disconnected", big, big
+			a.Devices = keys
+			a.Kept = files()
+			must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
+			e.q.mu.Lock()
+			e.q.attempts[key] = &a
+			e.q.mu.Unlock()
+			return cancelTrial(e, id)
+		})
+	}
+	// Walk the durable schema rather than enumerating examples. For each
+	// independent text, map and slice, generate a value exceeding the step
+	// budget. Batch the mutations so every seed fits the snapshot limit.
+	// The identity/enum fields and relational objects use their protocol
+	// maxima and coherent edges in the command matrix above.
+	type mutation struct {
+		path string
+		fill func(reflect.Value)
+	}
+	type access func(reflect.Value, func(reflect.Value))
+	for _, typ := range []reflect.Type{reflect.TypeFor[store.Job](), reflect.TypeFor[store.Attempt]()} {
+		var fields []mutation
+		var walk func(reflect.Type, string, access)
+		walk = func(typ reflect.Type, path string, visit access) {
+			switch path {
+			case "Job.ID", "Job.State", "Job.Parent", "Job.Piece", "Job.Children", "Job.Pause", "Job.Dependency",
+				"Job.Spec.After", "Job.Spec.FanOut", "Job.Spec.Advanced", "Job.Spec.SubmissionKey", "Job.Spec.Class", "Job.Spec.Priority",
+				"Attempt.Ref", "Attempt.Stop.Cause", "Attempt.Outcome", "Attempt.Phase", "Attempt.WorkerStop":
+				return
+			}
+			if typ == reflect.TypeFor[time.Time]() || typ == reflect.TypeFor[contract.AttemptRef]() || typ == reflect.TypeFor[contract.FileRef]() {
+				return
+			}
+			add := func(fill func(reflect.Value)) {
+				fields = append(fields, mutation{path, func(root reflect.Value) { visit(root, fill) }})
+			}
+			switch typ.Kind() {
+			case reflect.Pointer:
+				walk(typ.Elem(), path, func(root reflect.Value, fill func(reflect.Value)) {
+					visit(root, func(v reflect.Value) {
+						if v.IsNil() {
+							v.Set(reflect.New(typ.Elem()))
+						}
+						fill(v.Elem())
+					})
+				})
+			case reflect.Struct:
+				for i := range typ.NumField() {
+					field := typ.Field(i)
+					if !field.IsExported() || field.Tag.Get("json") == "-" {
+						continue
+					}
+					walk(field.Type, path+"."+field.Name, func(root reflect.Value, fill func(reflect.Value)) {
+						visit(root, func(v reflect.Value) { fill(v.Field(i)) })
+					})
+				}
+			case reflect.String:
+				add(func(v reflect.Value) {
+					if path == "Job.Spec.StartWindow" {
+						v.SetString(strings.Repeat("0", overStep) + "1s")
+					} else {
+						v.SetString(big)
+					}
+				})
+			case reflect.Map:
+				add(func(v reflect.Value) {
+					if v.IsNil() {
+						v.Set(reflect.MakeMap(typ))
+					}
+					for i, key := range keys {
+						value := reflect.Zero(typ.Elem())
+						if typ.Elem() == reflect.TypeFor[contract.FileRef]() {
+							value = reflect.ValueOf(ref(i + 1))
+						}
+						v.SetMapIndex(reflect.ValueOf(key).Convert(typ.Key()), value)
+					}
+				})
+				walk(typ.Elem(), path+"[]", func(root reflect.Value, fill func(reflect.Value)) {
+					visit(root, func(v reflect.Value) {
+						if v.IsNil() {
+							v.Set(reflect.MakeMap(typ))
+						}
+						key := reflect.ValueOf("member").Convert(typ.Key())
+						value := reflect.New(typ.Elem()).Elem()
+						if old := v.MapIndex(key); old.IsValid() {
+							value.Set(old)
+						}
+						fill(value)
+						v.SetMapIndex(key, value)
+					})
+				})
+			case reflect.Slice:
+				switch typ.Elem().Kind() {
+				case reflect.Uint8:
+					add(func(v reflect.Value) {
+						if typ == reflect.TypeFor[json.RawMessage]() {
+							v.SetBytes([]byte("\"" + big + "\""))
+						} else {
+							v.SetBytes([]byte(big))
+						}
+					})
+				case reflect.String:
+					add(func(v reflect.Value) {
+						list := reflect.MakeSlice(typ, len(keys), len(keys))
+						for i, key := range keys {
+							list.Index(i).SetString(key)
+						}
+						v.Set(list)
+					})
+				default:
+					walk(typ.Elem(), path+"[]", func(root reflect.Value, fill func(reflect.Value)) {
+						visit(root, func(v reflect.Value) {
+							if v.Len() == 0 {
+								v.Set(reflect.MakeSlice(typ, 1, 1))
+							}
+							fill(v.Index(0))
+						})
+					})
+				}
+			}
+		}
+		walk(typ, typ.Name(), func(root reflect.Value, fill func(reflect.Value)) { fill(root) })
+		t.Logf("%s: %d oversized field paths", typ.Name(), len(fields))
+		for start := 0; start < len(fields); start += 7 {
+			group := fields[start:min(start+7, len(fields))]
+			run(fmt.Sprintf("schema-%s-%03d", typ.Name(), start), func(t *testing.T, e *env) trial {
+				inflate := func(record any) {
+					for _, field := range group {
+						t.Log(field.path)
+						field.fill(reflect.ValueOf(record).Elem())
+					}
+				}
+				id := e.submit(spec("schema")).ID
+				if typ == reflect.TypeFor[store.Job]() {
+					j := e.stored(id)
+					inflate(&j)
+					seedJob(t, e, j)
+				} else {
+					attempt := store.AttemptID(e.start("worker", "session"))
+					e.q.mu.Lock()
+					a := *e.q.attempts[attempt]
+					e.q.mu.Unlock()
+					a.Machine = "disconnected"
+					inflate(&a)
+					must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
+					e.q.mu.Lock()
+					e.q.attempts[attempt] = &a
+					e.q.mu.Unlock()
+				}
+				return cancelTrial(e, id)
+			})
+		}
+	}
+}
