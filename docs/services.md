@@ -118,7 +118,10 @@ checks readiness and pins each request. It accepts only `qwen4-35b-a3b`
 at high effort. On 409 retry the turn for a fresh allocation. On 503 back
 off before retrying.
 
-- Codex runs in a fresh home with workspace writes and on-request approval.
+- Codex runs in a fresh home with command networking disabled. Workspace
+  writes and on-request approval are the defaults. Stricter caller and
+  project restrictions apply. The launcher stops if it cannot combine
+  custom filesystem policies safely.
   It reads project instructions, user instructions, local skills and
   command rules. It discards session state when you exit.
 - Use `--mcp NAME` for each authorized, enabled server from your Codex
