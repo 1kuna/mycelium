@@ -127,6 +127,15 @@ client.download_results(job["id"], "accepted")  # verified {name: path}
 - For [shared chat](../../docs/services.md#readiness), send the model name
   to `POST /v1/chat/completions`. Mycelium loads the model on demand. On
   HTTP 503 `not_ready`, wait the `Retry-After` interval and retry the full turn.
+- For general interactive jobs, `client.submit(job, replicas=N)` requests
+  all-or-nothing admission of identical copies of a preemptible job with a
+  `submission_key`. A copy may wait for lower-priority work to release its
+  device. If immediate admission fails with HTTP 409 `model_not_loaded`,
+  catch `mycelium.ModelNotLoadedError` and inspect `error.reason`. A key
+  conflict raises `APIError` with code `submission_key_conflict`. Use
+  `client.submit(job, replicas=N, queue_replicas=True)` to let copies wait
+  in priority order and start independently. Cancel the returned parent to
+  withdraw the group.
 - `client.status()` returns the compact view; `sections=`, `jobs="all"`,
   `project=` and `before=` page and filter it. `client.get(id)`,
   `client.list(project=...)` and `client.ledger(id)` read jobs.
