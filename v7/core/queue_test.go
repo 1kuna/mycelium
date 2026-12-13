@@ -1142,6 +1142,9 @@ func TestRecordedDelivery(t *testing.T) {
 		t.Fatalf("offered withheld account: %v", got)
 	}
 	for i, s := range recorded {
+		// Each shortage retires undelivered grants. Restore room and replan.
+		check(reports[2])
+		e.tick()
 		var want []string
 		for _, st := range plan.New().Plan(s).Starts {
 			want = append(want, st.Job)
@@ -1156,19 +1159,19 @@ func TestRecordedDelivery(t *testing.T) {
 // a single plan's grants and their first offers. The winner comes from
 // the recorded plan, independently of the order workers return.
 func TestGrantTransitions(t *testing.T) {
-	for _, off := range []int{-1, 0, 1} {
+	for _, change := range []string{"none", "off-first", "off-second", "cpu-first", "cpu-second", "ram-first", "ineligible-first"} {
 		for _, limit := range []int{1, 2} {
 			for _, first := range []int{0, 1} {
 				for _, restart := range []bool{false, true} {
-					name := fmt.Sprintf("off=%d/limit=%d/first=%d/restart=%t", off, limit, first, restart)
-					t.Run(name, func(t *testing.T) { checkGrantTransition(t, off, limit, first, restart) })
+					name := fmt.Sprintf("%s/limit=%d/first=%d/restart=%t", change, limit, first, restart)
+					t.Run(name, func(t *testing.T) { checkGrantTransition(t, change, limit, first, restart) })
 				}
 			}
 		}
 	}
 }
 
-func checkGrantTransition(t *testing.T, off, limit, first int, restart bool) {
+func checkGrantTransition(t *testing.T, change string, limit, first int, restart bool) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
@@ -1194,6 +1197,13 @@ func checkGrantTransition(t *testing.T, off, limit, first int, restart bool) {
 		t.Fatalf("expected two grants: %+v", grants)
 	}
 	e.tick()
+	off := -1
+	switch change {
+	case "off-first":
+		off = 0
+	case "off-second":
+		off = 1
+	}
 	if off >= 0 {
 		if hs, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: grants[off].Machine, Off: true}); err != nil || !hs.Quiescent {
 			t.Fatalf("maintenance must withdraw before another check-in: %+v %v", hs, err)
@@ -1206,19 +1216,50 @@ func checkGrantTransition(t *testing.T, off, limit, first int, restart bool) {
 	if restart {
 		e.reopen()
 	}
-	for _, i := range []int{first, 1 - first} {
-		st := grants[i]
-		start := find(e.checkin(st.Machine, "s"), contract.ActStart)
-		want := i != off && (off == 0 || i < limit)
-		if (start != nil) != want || start != nil && start.Ref.Job != st.Job {
-			t.Errorf("grant %d: want offer %t, got %+v", i, want, start)
-		}
-		if i == off {
+	// Observe the original grants before allowing a replacement plan.
+	offers := 0
+	func() {
+		e.q.planMu.Lock()
+		defer e.q.planMu.Unlock()
+		for _, i := range []int{first, 1 - first} {
+			st := grants[i]
+			inv := inventory
+			sample := contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}
+			short := false
+			switch {
+			case change == "cpu-first" && i == 0, change == "cpu-second" && i == 1:
+				sample.FreeCPUs, short = 7, true
+			case change == "ram-first" && i == 0:
+				sample.Pools[0].FreeBytes, short = 0, true
+			case change == "ineligible-first" && i == 0:
+				inv.Kind.Arch, short = "arm64", true
+			}
+			reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: st.Machine, Session: "s", Inventory: &inv, Sample: sample})
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := find(reply, contract.ActStart)
+			earlierPending := i == 1 && first == 1 && off != 0
+			want := i != off && !short && offers < limit && !(earlierPending && limit == 1)
+			if (start != nil) != want || start != nil && start.Ref.Job != st.Job {
+				t.Fatalf("grant %d: want offer %t, got %+v", i, want, start)
+			}
+			if want {
+				offers++
+				continue
+			}
 			hs, err := e.q.HostState(e.ctx, st.Machine)
 			j := e.job(st.Job)
-			if err != nil || !hs.Quiescent || j.State != contract.StateQueued || j.Losses != 0 {
-				t.Fatalf("maintenance: host %+v job %s losses %d err %v", hs, j.State, j.Losses, err)
+			if err != nil || !hs.Quiescent || j.State != contract.StateQueued || j.Losses != 0 || j.InfrastructureRetries != 0 {
+				t.Fatalf("grant %d: host %+v job %s losses %d retries %d err %v", i, hs, j.State, j.Losses, j.InfrastructureRetries, err)
 			}
+		}
+	}()
+	if offers == 0 {
+		// The peer returned first and yielded to a grant that later failed.
+		e.tick()
+		if find(e.checkin(grants[1].Machine, "s"), contract.ActStart) == nil {
+			t.Fatal("withdrawn grant kept the peer from starting after replanning")
 		}
 	}
 }
@@ -1256,6 +1297,11 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	if got := find(check(3<<30), contract.ActStart); got != nil {
 		t.Fatalf("offered below the saved peak: %+v", got)
 	}
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 {
+		t.Fatalf("unreleased device grant: %s losses %d", got.State, got.Losses)
+	}
+	check(4 << 30)
+	e.tick()
 	st := find(check(4<<30), contract.ActStart)
 	if st == nil || !st.Launch.WholeDevices || len(st.Launch.Devices) != 1 {
 		t.Fatalf("start %+v", st)

@@ -27,12 +27,14 @@ func (d *Delivery) ReserveSlots(id string) {
 	d.p.countRunning(d.p.jobs[id].v, 1)
 }
 
-// Check charges a still-outstanding grant even if its permit has to wait.
-// A later grant cannot spend that room again. Disk refusals retire the
-// unsent grant in the caller, so they leave no charge.
+// Check charges only feasible first offers. The queue withdraws a refused
+// grant in the same transaction, leaving its room for the next grant.
 func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
 	v := j.v.Variants[st.Variant].ForInventory(m.v.Inventory)
+	if why := ruleOut(j.v, &v, m); why != "" {
+		return why, false
+	}
 	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
 		jobSlot: m.usesDarwinJobSlot(j, &v), grant: &st}
 	r.sizeHost()
@@ -48,16 +50,16 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 			r.card = clampBytes(1 + (need-1)/uint64(r.width))
 		}
 	}
-	lane, ok := m.v.Inventory.Lane(v.Target)
+	lane, _ := m.v.Inventory.Lane(v.Target)
 	for _, dev := range m.devices {
-		if dev.off == "" && lane.DeviceFor(v, *dev.d, "") && slices.Contains(st.Devices, dev.d.ID) {
+		if dev.off == "" && lane.DeviceFor(v, *dev.d, j.v.PinDevice) && slices.Contains(st.Devices, dev.d.ID) {
 			r.cands = append(r.cands, dev)
 		}
 	}
 	switch limit := d.p.limit(j); {
 	case m.block != nil:
 		deficit = cmp.Or(m.block.Detail, m.block.Code)
-	case !ok, lane.RAMPool != "" && st.Expected[lane.RAMPool] != st.Expected["ram"], lane.ExclusiveGPU && r.width > 0 && !st.Whole:
+	case lane.RAMPool != "" && st.Expected[lane.RAMPool] != st.Expected["ram"], lane.ExclusiveGPU && r.width > 0 && !st.Whole:
 		deficit = "execution lane changed"
 	case limit != "":
 		deficit = limit
@@ -66,7 +68,9 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 			deficit = short(r)
 		}
 	}
-	d.p.hold(r, st.Devices, &holder{})
+	if deficit == "" {
+		d.p.hold(r, st.Devices, &holder{})
+	}
 	return deficit, false
 }
 

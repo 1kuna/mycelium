@@ -37,10 +37,9 @@ estimate against measured slack. Driver overhead stays outside that slack.
 
 Before sending a start, the queue rechecks the pools named in the grant
 against the worker's current sample and the commitments ahead of it.
-A temporary shortage keeps the undelivered grant pending. The queue can
-replace a never-sent grant when a new reading invalidates its size. Exact
-release and a subsequent fresh reading establish the room available for
-the next grant. [Memory v2 R1–R3](../design-memory-v2.md)
+If the grant no longer fits, the queue withdraws it and requeues the job
+without spending a retry. An offered attempt keeps its charge until exact
+release and a subsequent fresh reading establish the available room. [Memory v2 R1–R3](../design-memory-v2.md)
 
 ## Learning
 

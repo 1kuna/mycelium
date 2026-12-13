@@ -237,6 +237,20 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, State: j.State,
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID]}
+	s := j.Spec
+	v.Allowed, v.Excluded = q.allowedMachines(s), s.ExcludedMachines
+	v.PinHost, v.PinDevice = pinsOf(s)
+	v.Recheck = len(s.ExtensionCheck) > 0
+	// A save resumes on the target that wrote it and those its
+	// resume_compatibility lists; a portable helper save, anywhere.
+	if c := j.Checkpoint; c != nil && !contract.PortableCheckpoint(c.Generation, c.Files) {
+		v.ResumeTargets = []contract.ExecutionTarget{c.Target}
+		if rc := s.ResumeCompatibility; rc != nil {
+			for _, t := range rc.Targets {
+				v.ResumeTargets = append(v.ResumeTargets, t.Target)
+			}
+		}
+	}
 	if parent != nil && parent.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
@@ -255,13 +269,13 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.StartBy = q.startBy(j, q.clock.Now())
 	v.GiveUpAt, v.Front = s.GiveUpAt, j.Front
 	v.Work, v.MemoryWork = q.work(j), memoryWork(j)
-	v.Inputs, v.Excluded = q.inputKeys(j), s.ExcludedMachines
+	v.Inputs = q.inputKeys(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.EnvironmentHeadroomUntil, v.RetryReasons = j.EnvironmentHeadroomUntil, j.RetryReasons
 	v.PlannedStops, v.LastPlannedStop, v.YieldTo = j.PlannedStops, j.LastPlannedStop, j.YieldTo
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
-	v.Recheck, v.Ephemeral = len(s.ExtensionCheck) > 0, s.WorkerData == contract.WorkerDataEphemeral
+	v.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
 	if s.WallTime != "" {
 		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
 			v.WallTime = d
@@ -270,22 +284,10 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	if !v.Ready {
 		v.Upstream = q.producer(j)
 	}
-	v.Allowed = q.allowedMachines(s)
-	v.PinHost, v.PinDevice = pinsOf(s)
 	for p := j; p.Spec.After != nil; {
 		v.Stage++
 		if p = q.jobs[p.Spec.After.Job]; p == nil {
 			break
-		}
-	}
-	// A save resumes on the target that wrote it and those its
-	// resume_compatibility lists; a portable helper save, anywhere.
-	if c := j.Checkpoint; c != nil && !contract.PortableCheckpoint(c.Generation, c.Files) {
-		v.ResumeTargets = []contract.ExecutionTarget{c.Target}
-		if rc := s.ResumeCompatibility; rc != nil {
-			for _, t := range rc.Targets {
-				v.ResumeTargets = append(v.ResumeTargets, t.Target)
-			}
 		}
 	}
 	v.Reason = coreReason(j)

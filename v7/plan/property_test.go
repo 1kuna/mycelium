@@ -38,7 +38,7 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 				t.Errorf("snapshot %d: idle slot %+v with expired wait %+v", i, slot, p.Reasons[slot.Job])
 			}
 		}
-		checkDeliveryReplay(t, i, s, p.Starts, "")
+		checkDeliveryReplay(t, i, s, p.Starts, "", "")
 		if len(p.Starts) > 1 && i%5 == 0 {
 			// Recover the saved grants, close one route and tighten each
 			// project's limit to one free slot beyond its existing offers.
@@ -59,7 +59,9 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 					s.Policy.Limits[j.Project]++
 				}
 			}
-			checkDeliveryReplay(t, i, s, recovered, recovered[i%len(recovered)].Machine)
+			affected := recovered[i%len(recovered)].Machine
+			checkDeliveryReplay(t, i, s, recovered, affected, "")
+			checkDeliveryReplay(t, i, s, recovered, "", affected)
 		}
 		starts, waits = starts+len(p.Starts), waits+len(p.Reasons)-len(p.Starts)
 		for _, st := range p.Stops {
@@ -80,7 +82,7 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 
 // Replay grants in plan order, accounting for earlier peer offers even
 // when the local machine checks in first. A withdrawn grant uses no slot.
-func checkDeliveryReplay(t *testing.T, index int, s contract.Snapshot, starts []contract.Start, off string) {
+func checkDeliveryReplay(t *testing.T, index int, s contract.Snapshot, starts []contract.Start, off, shortCPU string) {
 	t.Helper()
 	for _, m := range s.Machines {
 		if !slices.ContainsFunc(starts, func(st contract.Start) bool { return st.Machine == m.ID }) {
@@ -89,22 +91,26 @@ func checkDeliveryReplay(t *testing.T, index int, s contract.Snapshot, starts []
 		if m.ID == off {
 			m.Off = "maintenance"
 		}
+		if m.ID == shortCPU {
+			m.Sample.FreeCPUs = 0
+		}
 		d := NewDelivery(s.Now, s.Policy, m, s.Jobs)
 		seen := map[string]bool{}
 		for _, st := range starts {
-			if st.Machine == off && m.ID != off {
-				continue
-			}
 			project := d.p.jobs[st.Job].v.Project
-			want := m.ID != off && (off == "" || !seen[project])
-			seen[project] = true
+			want := st.Machine != off && st.Machine != shortCPU && !seen[project]
+			if want && (off != "" || shortCPU != "") {
+				seen[project] = true
+			}
 			if st.Machine != m.ID {
-				d.ReserveSlots(st.Job)
+				if want {
+					d.ReserveSlots(st.Job)
+				}
 				continue
 			}
 			deficit, _ := d.Check(st)
 			if (deficit == "") != want {
-				t.Fatalf("snapshot %d, offline %q: grant %+v, want offer %t, deficit %q", index, off, st, want, deficit)
+				t.Fatalf("snapshot %d, offline %q, CPU lost %q: grant %+v, want offer %t, deficit %q", index, off, shortCPU, st, want, deficit)
 			}
 		}
 	}

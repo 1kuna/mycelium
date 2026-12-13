@@ -207,15 +207,6 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			if old.Machine != c.Machine {
 				continue
 			}
-			// Older queues could leave a never-offered grant on a host
-			// or device already closed for maintenance.
-			if old.Unsent && (custodyIncomplete || rec.Off != "" || rec.Leaving ||
-				slices.ContainsFunc(old.Devices, func(id string) bool { return rec.DevicesOff[id] != "" })) {
-				a := w.attempt(id)
-				a.Released = true
-				q.endAttempt(w, a, contract.OutcomePlanned, nil, nil)
-				continue
-			}
 			if !related && old.Executable() {
 				q.expireGrant(w, w.attempt(id))
 				old = w.attemptOr(id)
@@ -261,7 +252,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			if present {
 				q.tryRecover(w, a, r)
 			} else if c.Ledger == "" || c.LedgerComplete || a.Unsent {
-				if d := q.unreported(w, a, &envMachine); d != nil && !(d.Action == contract.ActStart && c.Round != 0 && c.Sample.MemoryStale) {
+				if d := q.unreported(w, a, &envMachine); d != nil && !(d.Action == contract.ActStart && c.Retry && c.Sample.MemoryStale) {
 					reply.Directives = append(reply.Directives, *d)
 				}
 			}
@@ -307,7 +298,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		}
 		if m != nil {
 			q.recordBuildProgress(w, rec, c, m.period)
-			if err := q.admitStarts(w, m, envMachine.Inventory, c, reply); err != nil {
+			if err := q.admitStarts(w, rec, envMachine.Inventory, c, reply); err != nil {
 				return err
 			}
 		}
@@ -644,9 +635,7 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView) *
 				return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 			}
 			if a.Unsent {
-				wa := w.attempt(store.AttemptID(a.Ref))
-				wa.Released = true
-				q.endAttempt(w, wa, contract.OutcomePlanned, nil, nil)
+				q.withdrawGrant(w, a, nil)
 			}
 			return nil
 		}
@@ -711,7 +700,7 @@ func compareGrants(a, b *store.Attempt) int {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) error {
+func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) error {
 	pending := map[contract.AttemptRef]bool{}
 	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
 	var starts []contract.Directive
@@ -724,15 +713,11 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		return true
 	})
 	sample := c.Sample
-	// Reconciliation can advance the refusal floor or bind a successor
-	// in the transaction that also decides this offer.
-	rec := &m.rec
-	if staged := w.machines[c.Machine]; w.replicated() && staged != nil {
-		rec = staged
-	}
-	if len(starts) == 0 || rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || c.Ledger != "" && !c.LedgerComplete || awaitingRAM(rec, sample) || sample.MemoryStale {
+	if len(starts) == 0 {
 		return nil
 	}
+	mv.Ready, mv.AwaitingRAM = c.Ready, awaitingRAM(rec, sample)
+	mv.CustodyIncomplete = c.Ledger != "" && !c.LedgerComplete
 	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
 	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
@@ -798,35 +783,17 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		if !a.Executable() || !a.Live() {
 			continue
 		}
-		if w.custody != nil {
-			if a.Session != c.Session || a.Stop != nil || rec.Off != "" || rec.Leaving || d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy) {
-				if a.Unsent {
-					wa := w.attempt(id)
-					wa.Released = true
-					q.endAttempt(w, wa, contract.OutcomePlanned, nil, nil)
-				}
-				continue
-			}
-		}
-		if !allowsEnvironment(&inv, d.Launch.Variant) {
-			if a.Unsent {
-				wa := w.attempt(id)
-				wa.Released = true
-				q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
-			}
+		if a.Session != c.Session || a.Stop != nil || rec.Off != "" || rec.Leaving ||
+			rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || mv.CustodyIncomplete || mv.AwaitingRAM || sample.MemoryStale ||
+			d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy) {
+			q.withdrawGrant(w, a, nil)
 			continue
 		}
-		if (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
+		if !allowsEnvironment(&inv, d.Launch.Variant) || (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
 			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
-			if !a.Unsent {
-				continue
-			}
-			wa := w.attempt(id)
-			wa.Released = true
-			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
+			q.withdrawGrant(w, a, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady})
 			continue
 		}
-		var fits bool
 		if a.Unsent {
 			// Already offered work owns its slots. Merge unsent grants
 			// across hosts in the same order used within this check-in.
@@ -835,70 +802,51 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 				peers = peers[1:]
 			}
 			deficit, diskShort := delivery.Check(contract.Start{Job: a.Ref.Job, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks})
-			if diskShort {
-				wa := w.attempt(id)
-				wa.Released = true
-				q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}, nil)
+			if deficit != "" {
+				var cause *contract.Cause
+				if diskShort {
+					cause = &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}
+				}
+				q.withdrawGrant(w, a, cause)
 				continue
 			}
-			fits = deficit == ""
-		} else {
-			fits = delivery.ResendFits(a.Expected, a.Whole, a.Devices)
-		}
-		if fits {
-			if w.custody != nil {
-				ready, err := w.custody.authorize(&d, reply)
-				if err != nil {
-					return err
-				}
-				if !ready {
-					continue
-				}
-			}
-			if a.Unsent {
-				for _, old := range expired[a.Ref.Job] {
-					if old.EndedAt == nil || old.Machine != a.Machine {
-						previous := w.attempt(store.AttemptID(old.Ref))
-						q.settleExpiry(w, previous)
-						previous.PeerOffered = old.Machine != a.Machine
-					}
-				}
-				offered := w.attempt(id)
-				offered.Unsent, offered.Ledger = false, c.Ledger
-			}
-			reply.Directives = append(reply.Directives, d)
+		} else if !delivery.ResendFits(a.Expected, a.Whole, a.Devices) {
 			continue
 		}
-		if !a.Unsent {
-			continue // an omitted resend leaves the existing offer in custody
+		if w.custody != nil {
+			ready, err := w.custody.authorize(&d, reply)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				continue
+			}
 		}
-
-		if grantOutgrewPool(a, sample) {
-			wa := w.attempt(id)
-			wa.Released = true
-			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: "memory_reading_changed"}, nil)
+		if a.Unsent {
+			for _, old := range expired[a.Ref.Job] {
+				if old.EndedAt == nil || old.Machine != a.Machine {
+					previous := w.attempt(store.AttemptID(old.Ref))
+					q.settleExpiry(w, previous)
+					previous.PeerOffered = old.Machine != a.Machine
+				}
+			}
+			offered := w.attempt(id)
+			offered.Unsent, offered.Ledger = false, c.Ledger
 		}
+		reply.Directives = append(reply.Directives, d)
 	}
 	return nil
 }
 
-// A grant never sent to a worker can be replaced when fresh readings
-// invalidate its size. Ordinary contention keeps the existing grant.
-func grantOutgrewPool(a *store.Attempt, sample contract.Sample) bool {
-	for _, p := range sample.Pools {
-		bytes, held := a.Expected[p.Name]
-		if !held || a.Whole && slices.Contains(a.Devices, p.Name) {
-			continue
-		}
-		if bytes > p.Ceiling() {
-			return true
-		}
-		source := a.MemorySources[p.Name]
-		if (source == contract.MemoryCapacity || source == contract.MemoryMedian) && bytes > p.Reach(sample.Attempts) {
-			return true
-		}
+// A lost reply can leave an offered attempt running. Only a never-sent
+// grant is safe to release immediately and replan without a worker receipt.
+func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, cause *contract.Cause) {
+	if !a.Unsent {
+		return
 	}
-	return false
+	wa := w.attempt(store.AttemptID(a.Ref))
+	wa.Released = true
+	q.endAttempt(w, wa, contract.OutcomePlanned, cause, nil)
 }
 
 func awaitingRAM(m *store.Machine, s contract.Sample) bool {

@@ -164,7 +164,7 @@ func (l *Leader) Checkin(ctx context.Context, request contract.Checkin) (contrac
 	}
 	op.ID, op.Session, op.Round = checkinPrefix+c.Machine, c.Session, c.Round
 	if retry {
-		c.Sample.MemoryStale = true
+		c.Retry, c.Sample.MemoryStale = true, true
 	}
 	q := l.q
 	arrived := q.noteRound(c)
