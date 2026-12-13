@@ -29,6 +29,7 @@ type pendingStart struct {
 
 type comparison struct {
 	snapshot  contract.Snapshot
+	candidate contract.Plan
 	pending   []pendingStart
 	delivered map[contract.AttemptRef]bool
 	offers    int
@@ -146,6 +147,7 @@ func (c *comparison) decide(seq uint64, d *plantrace.Decision) error {
 	c.plans++
 	c.protected += len(p.Openings)
 	c.openings = p.Openings
+	c.candidate = p
 	c.snapshot = s
 	for i := range c.snapshot.Jobs {
 		j := &c.snapshot.Jobs[i]
@@ -245,13 +247,47 @@ func compareRecording(t *testing.T, path, digest string) {
 	}
 }
 
+// Reconstruct the preparation cost from the candidate recipe and the
+// worker's current staging measurements, in the planner's rank order.
+func (c *comparison) builderInputs(m contract.MachineView, jobs map[string]*contract.JobView) ([]string, uint64) {
+	builds := c.candidate.PrewarmJobs[m.ID]
+	var heads []string
+	for _, id := range c.candidate.Ranked {
+		if slices.Contains(builds, id) {
+			break
+		}
+		j := jobs[id]
+		if j != nil && j.State == contract.StateQueued && j.Opening != nil && j.Opening.Machine == m.ID {
+			heads = append(heads, id)
+		}
+	}
+	if len(heads) == 0 {
+		return nil, 0
+	}
+	recipe := c.candidate.Prewarm[m.ID]
+	disk := recipe.PreparationDisk(0, m.BuildStaging)
+	for _, id := range builds {
+		j := jobs[id]
+		if j == nil || j.State != contract.StateQueued {
+			continue
+		}
+		for _, v := range j.Variants {
+			v = v.ForInventory(m.Inventory)
+			if missing := v.MissingBeforeGrant(j.Ephemeral, &m, m.Ready); missing != nil && missing.Key == recipe.Key {
+				disk = max(disk, recipe.PreparationDisk(v.MinScratch, m.BuildStaging))
+			}
+		}
+	}
+	return heads, disk
+}
+
 // Check each first offer against the paired reading. The last decision
 // already includes older grants, so replace only unsent local charges
 // and replay them in durable order. Earlier peer offers keep their slots.
 func (c *comparison) checkin(e plantrace.Event) {
 	report := e.Contact
 	m := report.Machine
-	if len(c.pending) == 0 || m.Sample.MemoryStale || m.AwaitingRAM {
+	if c.plans == 0 {
 		return
 	}
 	s := c.snapshot
@@ -296,14 +332,36 @@ func (c *comparison) checkin(e plantrace.Event) {
 		}
 	}
 	d := plan.NewDelivery(e.At, s.Policy, m, jobs)
+	for _, peer := range s.Machines {
+		if peer.ID != m.ID {
+			peer.Running = slices.DeleteFunc(slices.Clone(peer.Running), func(a contract.RunningAttempt) bool { return pending[a.Ref] })
+			d.IncludePeer(peer)
+		}
+	}
+	preparation := report.Preparation
+	admitBuilder := func() {
+		recipe := c.candidate.Prewarm[m.ID]
+		if recipe == nil || recipe.Key != preparation {
+			c.uncertain(e.Sequence)
+			return
+		}
+		heads, disk := c.builderInputs(m, byID)
+		if !d.AdmitPreparation(heads, preparation, disk) {
+			c.uncertain(e.Sequence)
+		}
+	}
 	for _, x := range c.pending {
 		st := x.grant
 		if st.Machine != m.ID {
 			d.ReserveSlots(st.Job)
 			continue
 		}
-		if st.AfterPrewarm != "" && report.Preparation == st.AfterPrewarm {
-			d.ReservePreparation(st.AfterPrewarm)
+		if m.Sample.MemoryStale || m.AwaitingRAM {
+			continue
+		}
+		if preparation != "" && preparation == st.AfterPrewarm {
+			admitBuilder()
+			preparation = ""
 		}
 		why, _ := d.Check(st)
 		if !slices.Contains(report.Starts, x.ref) {
@@ -321,6 +379,9 @@ func (c *comparison) checkin(e plantrace.Event) {
 			Cores: st.Cores, Devices: st.Devices, Expected: st.Expected, Whole: st.Whole, Launching: true, StartedAt: e.At}
 		m.Running = append(m.Running, a)
 		byID[st.Job].Running = &a
+	}
+	if preparation != "" {
+		admitBuilder()
 	}
 	c.pending = slices.DeleteFunc(c.pending, func(x pendingStart) bool { return c.delivered[x.ref] })
 	c.snapshot.Jobs = jobs
@@ -340,6 +401,27 @@ func TestOpeningComparison(t *testing.T) {
 		Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 2, FirstRunHost: 1 << 30}}}
 	s := contract.Snapshot{Now: now, Jobs: []contract.JobView{j}, Machines: []contract.MachineView{m}}
 	ref := contract.AttemptRef{Job: j.ID, Attempt: 1}
+	t.Run("builder after protected head", func(t *testing.T) {
+		head := j
+		head.Opening = &contract.Opening{Machine: m.ID, Cores: 2, Expected: map[string]uint64{"ram": 1 << 30}}
+		builder := j
+		builder.ID = "builder"
+		candidate := contract.Plan{
+			Ranked:      []string{head.ID, builder.ID},
+			Prewarm:     map[string]*contract.EnvironmentRecipe{m.ID: {Key: "image"}},
+			PrewarmJobs: map[string][]string{m.ID: {builder.ID}},
+		}
+		for _, cores := range []int{3, 2} {
+			worker := m
+			worker.Inventory.LogicalCPUs = 3
+			worker.Sample.FreeCPUs = float64(cores)
+			c := comparison{plans: 1, candidate: candidate, snapshot: contract.Snapshot{Jobs: []contract.JobView{head, builder}}}
+			c.checkin(plantrace.Event{At: now, Sequence: 2, Contact: &plantrace.Contact{Machine: worker, Preparation: "image"}})
+			if (c.firstUncertain != 0) != (cores == 2) {
+				t.Fatalf("cores=%d, uncertainty=%d", cores, c.firstUncertain)
+			}
+		}
+	})
 	p := plan.New().Plan(s)
 	if len(p.Starts) != 1 {
 		t.Fatalf("fixture failed: %+v", p)
