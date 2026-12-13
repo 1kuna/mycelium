@@ -1289,6 +1289,15 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 			case change == "ineligible-first" && i == 0:
 				inv.Kind.Arch, short = "arm64", true
 			}
+			// A stale heartbeat can carry old zeroes. It must neither
+			// offer nor consume the grant before the paired report.
+			stale := contract.Checkin{Machine: st.Machine, Session: "s", Sample: contract.Sample{At: e.clock.Now(), MemoryStale: true}}
+			if reply, err := e.q.Checkin(e.ctx, stale); err != nil || find(reply, contract.ActStart) != nil {
+				t.Fatalf("stale delivery: %+v %v", reply, err)
+			}
+			if i != off && e.job(st.Job).State != contract.StateRunning {
+				t.Fatal("stale heartbeat withdrew a pending grant")
+			}
 			reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: st.Machine, Session: "s", Inventory: &inv, Sample: sample})
 			if err != nil {
 				t.Fatal(err)
@@ -1296,7 +1305,7 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 			start := find(reply, contract.ActStart)
 			earlierPending := i == 1 && first == 1 && off != 0
 			want := i != off && !short && offers < limit && !(earlierPending && limit == 1)
-			if (start != nil) != want || start != nil && start.Ref.Job != st.Job {
+			if (start != nil) != want || start != nil && (start.Ref.Job != st.Job || start.Ref.Attempt != 1) {
 				t.Fatalf("grant %d: want offer %t, got %+v", i, want, start)
 			}
 			if want {
@@ -3212,12 +3221,10 @@ func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
 }
 
 // #2932: a grant committed while its worker re-executed for an upgrade
-// never reached the old process. The successor has no RAM reading yet.
-// Replan on fresh capacity and run to success without a fault.
-func TestRestartReplansAGrantTheOldProcessNeverSaw(t *testing.T) {
+// never reached the old process. The successor rebinds it, carries its
+// start once RAM is read, and runs it to success without a fault.
+func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
-	e.reopen()
 	j := e.submit(spec("granted"))
 	e.checkin("m1", "s1")
 	e.tick() // granted under s1 while its process re-executes
@@ -3225,7 +3232,7 @@ func TestRestartReplansAGrantTheOldProcessNeverSaw(t *testing.T) {
 	if got.Attempt != 1 || got.Session != "s1" {
 		t.Fatalf("not granted to the old session: attempt %d session %s", got.Attempt, got.Session)
 	}
-	r := contract.AttemptRef{Job: j.ID, Attempt: 2}
+	r := contract.AttemptRef{Job: j.ID, Attempt: 1}
 	inv := inventory
 	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv})
 	if err != nil || len(reply.Stale) != 0 {
@@ -3234,23 +3241,18 @@ func TestRestartReplansAGrantTheOldProcessNeverSaw(t *testing.T) {
 	if d := find(reply, contract.ActStart); d != nil {
 		t.Fatalf("successor received a start without a RAM reading: %+v", d)
 	}
-	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 || got.InfrastructureRetries != 0 {
-		t.Fatalf("successor did not release unseen grant: %s losses %d retries %d", got.State, got.Losses, got.InfrastructureRetries)
-	}
-	e.checkin("m1", "s2")
-	e.tick()
 	reply = e.checkin("m1", "s2")
 	if d := find(reply, contract.ActStart); d == nil || d.Ref != r || d.Launch == nil {
-		t.Fatalf("missing replacement grant: %+v", reply.Directives)
+		t.Fatalf("the unseen grant's start was not sent again: %+v", reply.Directives)
 	}
-	if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != 2 || got.Session != "s2" {
+	if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != 1 || got.Session != "s2" {
 		t.Fatalf("after the restart: %s attempt %d session %s", got.State, got.Attempt, got.Session)
 	}
 	e.checkin("m1", "s2", running(r))
 	if err := e.complete("m1", "s2", r, true, "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Attempt != 2 {
+	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Attempt != 1 {
 		t.Fatalf("%s attempt %d", got.State, got.Attempt)
 	}
 }

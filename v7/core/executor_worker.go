@@ -866,7 +866,7 @@ func (s *custodyStep) decide() error {
 		}
 		small := report
 		report = s.req.custodyBase.report
-		report.Retry, report.Sample.MemoryStale = small.Retry, small.Sample.MemoryStale
+		report.Sample.MemoryStale = small.Sample.MemoryStale
 		if report.Incomplete && m == nil {
 			report.Inventory = &contract.Inventory{}
 		}

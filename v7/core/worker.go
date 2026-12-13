@@ -252,7 +252,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			if present {
 				q.tryRecover(w, a, r)
 			} else if c.Ledger == "" || c.LedgerComplete || a.Unsent {
-				if d := q.unreported(w, a, &envMachine); d != nil && !(d.Action == contract.ActStart && c.Retry && c.Sample.MemoryStale) {
+				if d := q.unreported(w, a, &envMachine); d != nil {
 					reply.Directives = append(reply.Directives, *d)
 				}
 			}
@@ -786,7 +786,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			continue
 		}
 		if a.Session != c.Session || a.Stop != nil || rec.Off != "" || rec.Leaving ||
-			rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || mv.CustodyIncomplete || mv.AwaitingRAM || sample.MemoryStale ||
+			rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || mv.CustodyIncomplete ||
 			d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy) {
 			q.withdrawGrant(w, a, nil)
 			continue
@@ -794,6 +794,12 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		if !allowsEnvironment(&inv, d.Launch.Variant) || (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
 			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
 			q.withdrawGrant(w, a, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady})
+			continue
+		}
+		// A stale report (including a retransmission) or the initial
+		// session handshake supplies no capacity verdict. Wait for the
+		// next paired sample before deciding whether to withdraw.
+		if sample.MemoryStale || mv.AwaitingRAM || sample.At.IsZero() && len(sample.Pools) == 0 {
 			continue
 		}
 		if a.Unsent {

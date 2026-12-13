@@ -771,12 +771,14 @@ func TestSchedulingModel(t *testing.T) {
 		if m.attempt(pend.ID) != nil {
 			t.Fatal("pending discrete-card grant launched after resident grew past card room")
 		}
-		// Card room returns after the queue withdraws the unsent grant.
-		if j := f.job(pend.ID); j.State != contract.StateQueued || j.Losses != 0 || j.InfrastructureRetries != 0 {
+		// The queue can already have replanned on the spare card.
+		if j := f.job(pend.ID); j.Losses != 0 || j.InfrastructureRetries != 0 || j.Starts != 0 {
 			t.Fatalf("grant withdrawal: %s losses %d retries %d", j.State, j.Losses, j.InfrastructureRetries)
 		}
-		ar.launch.Expected[dev] = 8 * gib
-		f.until("pending discrete-card grant starts once card room returns", m.runsAny(pend.ID))
+		f.until("replacement uses the spare card", m.runsAny(pend.ID))
+		if slices.Contains(m.attempt(pend.ID).launch.Devices, dev) {
+			t.Fatal("replacement used the short card")
+		}
 		if got := m.attempt(pend.ID).ref.Attempt; got != 2 {
 			t.Fatalf("replacement discrete-card grant used attempt %d, want 2", got)
 		}
