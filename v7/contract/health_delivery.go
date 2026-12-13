@@ -17,6 +17,10 @@ type HealthDelivery struct {
 	Failures int    `json:"failures,omitempty"`
 }
 
+func (r HealthDelivery) Ready(now, due time.Time) bool {
+	return (!r.Opened || r.Closing) && !now.Before(due)
+}
+
 func ReconcileHealth(records map[string]HealthDelivery, alerts []Alert) bool {
 	changed := false
 	current := map[string]bool{}

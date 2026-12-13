@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -308,11 +307,7 @@ func (a *adminCommand) prepareTick(q *Queue, f command.Facts) error {
 	s := custodyStep{custodyProgress: &state, jobStep: &jobStep{jobProgress: &state.Graph, req: a, f: f, now: q.clock.Now()}}
 	w, err := s.stage(q, func(w *txn) error {
 		w.custody = &custodyEffects{seed: f.Seed}
-		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
-			q.tickGrant(w, q.attempts[id], false)
-		}
-		q.tickStops(w)
-		q.tickJobs(w)
+		q.tickTimers(w, nil)
 		return nil
 	})
 	if err != nil || w == nil {

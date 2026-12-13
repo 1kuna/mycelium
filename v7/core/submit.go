@@ -93,13 +93,18 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 	if submitted.SubmissionKey != "" && !keyPattern.MatchString(submitted.SubmissionKey) {
 		keyErr = &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
 	}
-	fp := store.Fingerprint(submitted)
-	if r.Replicas {
-		fp = replicaPrefix + fp
-	} else if r.QueueReplicas {
-		fp = replicaPrefix + "queue:" + fp
-	}
+	fp := submissionFingerprint(r, store.Fingerprint(submitted))
 	return &admission{request: r, submitted: submitted, fp: fp, foldErr: foldErr, keyErr: keyErr}
+}
+
+func submissionFingerprint(r contract.SubmitRequest, fp string) string {
+	if r.Replicas {
+		return replicaPrefix + fp
+	}
+	if r.QueueReplicas {
+		return replicaPrefix + "queue:" + fp
+	}
+	return fp
 }
 
 func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
@@ -202,7 +207,11 @@ func (q queueView) checkCompletionTarget(project, target string) error {
 	if err != nil && !(errors.As(err, &api) && api.Status == 404) {
 		return err
 	}
-	if err != nil || receiver.Event == contract.EventSubmitted {
+	return completionTarget(project, target, receiver, err == nil)
+}
+
+func completionTarget(project, target string, receiver contract.Receiver, registered bool) error {
+	if !registered || receiver.Event == contract.EventSubmitted {
 		return fieldErr(contract.CodeCompletionTargetUnregistered, "notify",
 			fmt.Sprintf("register %q as a completion receiver for project %q before submitting", target, project))
 	}
@@ -355,9 +364,13 @@ func (q *Queue) resolveExtension(s *contract.Spec) (*contract.Extension, error) 
 	}
 	e, ok := q.exts[s.ExtensionDigest]
 	if !ok {
-		return nil, fieldErr("extension_unknown", "extension", fmt.Sprintf("extension %q is not registered", cmp.Or(s.Extension, s.ExtensionDigest)))
+		return nil, unknownExtension(*s)
 	}
 	return &e, nil
+}
+
+func unknownExtension(s contract.Spec) error {
+	return fieldErr("extension_unknown", "extension", fmt.Sprintf("extension %q is not registered", cmp.Or(s.Extension, s.ExtensionDigest)))
 }
 
 func fileStoreUnavailable(err error) bool {

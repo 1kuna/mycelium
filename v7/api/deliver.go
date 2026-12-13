@@ -243,7 +243,7 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 	next = earliest(next, retry)
 	if oldest != nil {
 		p := oldest.Payload
-		expires := p.SubmittedAt.Add(contract.WebhookRetention)
+		expires := p.Expires()
 		if now.Before(expires) {
 			next = earliest(next, expires)
 		} else if d.active[receiverKey{p.Project, oldest.ReceiverName}] != p.ID {
@@ -273,7 +273,7 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 	}
 	for _, sub := range submissions {
 		p := sub.Payload
-		expires := p.SubmittedAt.Add(contract.WebhookRetention)
+		expires := p.Expires()
 		if now.Before(expires) {
 			key := receiverKey{p.Project, sub.ReceiverName}
 			hooks[key] = webhook{receiverKey: key, id: p.ID, payload: p, submission: true, class: p.Class,
@@ -411,7 +411,7 @@ func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
 	}
 	for _, key := range mapKeys(d.health) {
 		rec := d.health[key]
-		if (rec.Opened && !rec.Closing) || d.clock.Now().Before(d.due[key]) {
+		if !rec.Ready(d.clock.Now(), d.due[key]) {
 			continue
 		}
 		err := RunHealthHook(ctx, d.hook, rec)

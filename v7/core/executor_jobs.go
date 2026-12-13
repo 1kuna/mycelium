@@ -464,7 +464,7 @@ func (s *jobStep) extension() error {
 	if version == "" && spec.ExtensionDigest == "" {
 		digest, err := store.LatestRegistration(s.v, name)
 		if errors.Is(err, paged.ErrMissing) {
-			return fieldErr("extension_unknown", "extension", "extension is not registered")
+			return unknownExtension(spec)
 		}
 		if err != nil {
 			return err
@@ -489,7 +489,7 @@ func (s *jobStep) extension() error {
 		return nil
 	}
 	if s.ExtensionRow == 0 {
-		return fieldErr("extension_unknown", "extension", "extension is not registered")
+		return unknownExtension(spec)
 	}
 	s.Phase = jobTarget
 	s.c.After = paged.Key{}
@@ -537,14 +537,14 @@ func (s *jobStep) notify() error {
 	}
 	if target := input.request.NotifyTarget; target != "" {
 		if s.TargetRow == 0 {
-			return fieldErr(contract.CodeCompletionTargetUnregistered, "notify", "register a completion receiver before submitting")
+			return completionTarget(spec.Project, target, contract.Receiver{}, false)
 		}
 		r, digest, done, err := readReceiver(s.v, s.c, store.Column(store.Receivers, s.TargetRow, "data"))
 		if err != nil || !done {
 			return err
 		}
-		if digest == "" || r.Event == contract.EventSubmitted {
-			return fieldErr(contract.CodeCompletionTargetUnregistered, "notify", "register a completion receiver before submitting")
+		if err := completionTarget(spec.Project, target, r, digest != ""); err != nil {
+			return err
 		}
 	}
 	s.Phase = jobSpec
