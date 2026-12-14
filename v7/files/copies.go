@@ -3,6 +3,7 @@ package files
 import (
 	"cmp"
 	"context"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // CopyHolder is one machine as it stands for one file the queue references.
@@ -24,7 +26,7 @@ type CopyHolder struct {
 	Releasing bool     // asked to drop: counts for nothing
 	Storage   bool     // the operator marked this machine as storage
 	WantsOut  bool     // a write on it was refused room that kept files occupy
-	Fixed     bool     // the queue's own store: only retention removes its files
+	Fixed     bool     // the queue's own store while its disk has room: clients read it without a hop
 	Room      uint64   // bytes it can still keep inside its reservation
 }
 
@@ -171,6 +173,9 @@ type copies struct {
 	reports   uint64              // listings applied so far
 	waiting   map[string]bool     // digests no free machine could take; true when under two copies
 	feeding   string              // the digest a machine is fetching from the store alone
+	ownOut    map[string]struct{} // the store's files to move off so its disk has room
+	ownReview map[string]struct{} // the store's files it may be able to drop
+	ownGoing  map[string]struct{} // the store's files being unlinked now
 	rescan    bool                // a machine came free: look at waiting again
 	wake      chan struct{}
 	lent      chan struct{} // closed when the first machine reports room to keep files
@@ -237,6 +242,8 @@ func (x *index) removed(sha string, condemned bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	delete(x.own, sha)
+	delete(x.ownGoing, sha)
+	delete(x.ownOut, sha)
 	if x.listing != nil {
 		x.listing[sha] = struct{}{}
 	}
@@ -514,7 +521,11 @@ func (x *index) mayDrop(sha, machine string) bool {
 func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyHolder {
 	var hs []CopyHolder
 	if _, ok := x.own[sha]; ok {
-		hs = append(hs, CopyHolder{Machine: storeName, Hosts: []string{x.host}, Present: true, Kept: true, Fixed: true})
+		c := CopyHolder{Machine: storeName, Hosts: []string{x.host}, Present: true, Kept: true}
+		_, c.WantsOut = x.ownOut[sha]
+		_, c.Releasing = x.ownGoing[sha]
+		c.Fixed = !c.WantsOut
+		hs = append(hs, c)
 	}
 	for name, h := range x.machines {
 		_, held := h.files[sha]
@@ -561,6 +572,8 @@ func (x *index) decide(sha string) {
 	for _, machine := range d.Drop {
 		if h := x.machines[machine]; h != nil {
 			h.review = set(h.review, sha)
+		} else if machine == storeName {
+			x.ownReview = set(x.ownReview, sha)
 		}
 	}
 	if d.Keep == "" {
@@ -655,15 +668,60 @@ func (x *index) settle() {
 	}
 }
 
-func (x *index) run(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-x.wake:
-			x.settle()
+// relieveOwn picks the store's files to move off when its disk is short
+// bytes of the room it should have, in a stable order.
+func (x *index) relieveOwn(short uint64) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if short == 0 && len(x.ownOut) == 0 {
+		return
+	}
+	for sha := range x.ownOut {
+		x.touch(sha)
+	}
+	x.ownOut = nil
+	var freed uint64
+	for _, sha := range slices.Sorted(maps.Keys(x.own)) {
+		if freed >= short {
+			break
+		}
+		x.ownOut = set(x.ownOut, sha)
+		freed += uint64(x.own[sha])
+		x.touch(sha)
+	}
+}
+
+// releaseOwn returns the store's files it may unlink now, each marked as
+// going so no other holder is dropped against it meanwhile.
+func (x *index) releaseOwn() []string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	var out []string
+	for sha := range x.ownReview {
+		if _, held := x.own[sha]; held && x.mayDrop(sha, storeName) {
+			x.ownGoing = set(x.ownGoing, sha)
+			out = append(out, sha)
 		}
 	}
+	x.ownReview = nil
+	return out
+}
+
+// elsewhere reports whether a present machine keeps sha at size (-1: any
+// size), and whether any machine, present or not, was last known to.
+func (x *index) elsewhere(sha string, size int64) (present, known bool) {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	for machine := range x.holders[sha] {
+		h := x.machines[machine]
+		if _, kept := h.kept[sha]; !kept || size >= 0 && h.files[sha] != size {
+			continue
+		}
+		_, suspect := h.suspect[sha]
+		known = true
+		present = present || h.host != "" && h.current(x.now()) && !suspect
+	}
+	return present, known
 }
 
 // protection counts the covered files by whether they are safe.
@@ -733,8 +791,48 @@ func (s *Store) KeepCopies(ctx context.Context, host string) {
 		}
 		files, condemned := s.list()
 		s.index.listed(files, condemned)
-		s.index.run(ctx)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.index.wake:
+			}
+			s.index.relieveOwn(s.short())
+			s.index.settle()
+			for _, sha := range s.index.releaseOwn() {
+				if err := s.release(sha); err != nil {
+					log.Printf("queue: could not release %s to the machines that keep it: %v", sha, err)
+				}
+			}
+		}
 	}()
+}
+
+// short is how far the store's disk is from the room it should have: the
+// headroom worker caches keep, or its floor plus the uploads now refused.
+func (s *Store) short() uint64 {
+	free, total, err := s.disk(s.root)
+	if err != nil {
+		return 0
+	}
+	floor := s.floor
+	if floor == 0 {
+		floor = Floor(total)
+	}
+	target := max(min(total/5, 150*gib), floor+min(s.Demand(), ^uint64(0)-floor))
+	return target - min(target, free)
+}
+
+// release unlinks one of the store's own files that two other machines
+// keep. No tombstone is left: the file is still stored, elsewhere.
+func (s *Store) release(sha string) error {
+	lock := s.placement(sha)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := s.local.removeStored(sha); err != nil {
+		return err
+	}
+	return localfs.SyncParent(s.blobPath(sha))
 }
 
 // list reads the store's file names and sizes once, outside every lock.

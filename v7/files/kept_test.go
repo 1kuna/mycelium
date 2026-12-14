@@ -428,3 +428,44 @@ func TestALentDiskIsReachedThroughItsMachine(t *testing.T) {
 		t.Fatal("a detached disk still reported its files")
 	}
 }
+
+// A queue disk short of room hands its files to the machines that keep
+// them, never below two copies, and still answers for them: a client that
+// knows only the queue reads the file through it.
+func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
+	f := newFleet(t)
+	f.join("a", lent, false)
+	f.settle(nil)
+	data := pattern(1 << 20)
+	ref := f.publish("a", data)
+	f.settle(nil)
+	f.want(ref.SHA256, "a", "queue-host")
+	hand := func() {
+		t.Helper()
+		x := f.q.store.index
+		x.relieveOwn(1)
+		f.settle(map[string]int{ref.SHA256: 2})
+		for _, sha := range x.releaseOwn() {
+			if err := f.q.store.release(sha); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	hand()
+	f.want(ref.SHA256, "a", "queue-host") // nowhere else to put it yet
+	f.join("b", lent, false)
+	hand()
+	hand()
+	f.want(ref.SHA256, "a", "b")
+
+	if ok, err := f.q.store.Stat(context.Background(), ref); !ok || err != nil {
+		t.Fatalf("the queue no longer vouches for the file: %v %v", ok, err)
+	}
+	dest := filepath.Join(t.TempDir(), "got")
+	if err := f.q.t.(*transfer).get(context.Background(), blobsPath+ref.SHA256, ref, dest, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
+		t.Fatal("wrong bytes through the queue")
+	}
+}

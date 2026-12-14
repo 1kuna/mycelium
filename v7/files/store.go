@@ -202,9 +202,17 @@ func (s *Store) Stat(_ context.Context, ref contract.FileRef) (bool, error) {
 	if !validRef(ref) {
 		return false, ErrIntegrity
 	}
-	f, _, _, err := s.find(ref.SHA256, ref.SizeBytes)
+	f, _, gone, err := s.find(ref.SHA256, ref.SizeBytes)
 	if f != nil {
 		return true, f.Close()
+	}
+	if err == nil && !gone {
+		// The store handed this file to the machines that keep it.
+		if present, known := s.index.elsewhere(ref.SHA256, ref.SizeBytes); known && !present {
+			return false, unavailable()
+		} else if present {
+			return true, nil
+		}
 	}
 	return false, err
 }
