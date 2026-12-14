@@ -124,7 +124,7 @@ func (s *Store) refreshSeed(ctx context.Context, base Root, pin string, sequence
 	batch := &Batch{store: s, id: c.Generation, ctx: ctx, seed: tx, remaining: math.MaxInt64, seedSequence: sequence}
 	// Keep changed paths across all the rows of this suffix. The page
 	// buffer flushes independently of the atomic publication boundary.
-	batch.seedIndex = &stepTx{Tx: tx, operations: math.MaxInt64, radix: &radixBatch{gen: c.Generation}}
+	batch.seedIndex = &stepTx{Tx: tx, shared: &s.pages, operations: math.MaxInt64, radix: &radixBatch{gen: c.Generation}}
 	if err := edit(batch); err != nil {
 		return err
 	}
@@ -144,7 +144,7 @@ func (s *Store) refreshSeed(ctx context.Context, base Root, pin string, sequence
 	if payload < 0 || c.Remaining < 0 {
 		return ErrBusy
 	}
-	if err := c.hashIndex(ctx, newStep(tx)); err != nil {
+	if err := c.hashIndex(ctx, newStep(tx, &s.pages)); err != nil {
 		return err
 	}
 	if expected != nil && *expected != c.Seal.Root {

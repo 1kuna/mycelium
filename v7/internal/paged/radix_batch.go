@@ -39,6 +39,23 @@ func (d directory) readPage(p pageRef) (radixPage, error) {
 	if p.ID <= 0 {
 		return radixPage{}, ErrCorrupt
 	}
+	shared, fill := d.sharedPages()
+	var epoch uint64
+	if shared != nil {
+		node, at, ok := shared.get(p.ID)
+		if ok {
+			if step, isStep := d.db.(*stepTx); isStep {
+				if err := step.spend(); err != nil {
+					return radixPage{}, err
+				}
+			}
+			if b != nil && b.bytes < 4<<20 {
+				b.remember(p.ID, node)
+			}
+			return node, nil
+		}
+		epoch = at
+	}
 	data, err := d.page(p)
 	if err != nil {
 		return radixPage{}, err
@@ -50,6 +67,9 @@ func (d directory) readPage(p pageRef) (radixPage, error) {
 			return radixPage{}, err
 		}
 		node.data = nil
+	}
+	if fill {
+		shared.put(p.ID, epoch, node)
 	}
 	if b != nil && b.bytes < 4<<20 {
 		b.remember(p.ID, node)

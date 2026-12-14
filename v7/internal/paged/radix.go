@@ -154,8 +154,18 @@ func (d directory) discard(p pageRef) error {
 	if p.ID == 0 {
 		return nil
 	}
-	_, err := d.db.ExecContext(d.ctx, "DELETE FROM index_pages WHERE id=? AND owner=?", p.ID, d.gen)
-	return err
+	res, err := d.db.ExecContext(d.ctx, "DELETE FROM index_pages WHERE id=? AND owner=?", p.ID, d.gen)
+	if err != nil {
+		return err
+	}
+	// Only this unpublished generation reads its own pages, so none is
+	// cached; drop it anyway because its ID can now be reused.
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if shared, _ := d.sharedPages(); n > 0 && shared != nil {
+		shared.drop(p.ID)
+	}
+	return nil
 }
 
 func (d directory) rewrite(p pageRef, edits []byte, remove bool) (pageRef, error) {
@@ -187,7 +197,8 @@ func (d directory) rewrite(p pageRef, edits []byte, remove bool) (pageRef, error
 		if remove {
 			edits = nil
 		}
-		data = slices.Replace(data, pos, end, edits...)
+		// Readers share the page's bytes; edit a copy.
+		data = slices.Replace(slices.Clone(data), pos, end, edits...)
 		if err := d.discard(p); err != nil {
 			return pageRef{}, err
 		}

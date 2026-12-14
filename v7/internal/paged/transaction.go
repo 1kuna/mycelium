@@ -82,14 +82,16 @@ func (v *View) sql() statements {
 	if v.step != nil {
 		return v.step
 	}
-	return v.store.db
+	return readDB{v.store.db, &v.store.pages}
 }
 
 const StepPages = 64
 
 type stepTx struct {
-	radix *radixBatch
-	cache *leafCache
+	radix    *radixBatch
+	cache    *leafCache
+	shared   *pageCache
+	readOnly bool // reads only committed pages, so it may fill shared
 	*sql.Tx
 	pages, reads, writes, operations int64
 	effects                          [32]byte
@@ -238,8 +240,8 @@ func (s *Store) startStep(tx *sql.Tx, b Binding, indexed bool) (checkpoint, erro
 	return c, err
 }
 
-func newStep(tx *sql.Tx) *stepTx {
-	return &stepTx{Tx: tx, pages: StepPages, operations: 512}
+func newStep(tx *sql.Tx, shared *pageCache) *stepTx {
+	return &stepTx{Tx: tx, shared: shared, pages: StepPages, operations: 512}
 }
 
 func (s *Store) recordStep(work *stepTx) {
@@ -275,7 +277,8 @@ func (v View) ReadStep(fn func(*View) error) error {
 		return err
 	}
 	defer tx.Rollback()
-	v.step = newStep(tx)
+	v.step = newStep(tx, &v.store.pages)
+	v.step.readOnly = true
 	v.step.cache = v.cache
 	defer v.store.recordStep(v.step)
 	if err := fn(&v); err != nil {
@@ -361,7 +364,7 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 		if err := stop.Err(); err != nil {
 			return Seal{}, false, err
 		}
-		work := newStep(tx)
+		work := newStep(tx, &s.pages)
 		if indexed {
 			// A packed edit can replace the primary leaf and both ownership
 			// leaves, including splits. Each walk has at most two nodes per

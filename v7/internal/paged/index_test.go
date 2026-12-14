@@ -184,3 +184,48 @@ func TestIndexedEditCost(t *testing.T) {
 		}
 	}
 }
+
+// Readers share decoded directory pages. A decision that replaces a row in
+// a cached leaf must not change what a view pinned before it reads.
+func TestSharedPagesKeepPinnedBytes(t *testing.T) {
+	ctx := t.Context()
+	s := open(t, t.TempDir())
+	key := Key{Space: Fact, Seq: 1}
+	update(t, s, func(b *Batch) error { return put(b, key, "seed") })
+	if err := s.PrepareIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	decide := func(n uint64, value string) {
+		binding := Binding{Base: s.Current(), Next: Position{n, 1, n}, Command: sha256.Sum256([]byte(value))}
+		for {
+			seal, done, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, _ *Cursor) (bool, error) {
+				return true, put(b, key, value)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done {
+				if err := s.Publish(ctx, binding, seal); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		}
+	}
+	decide(2, "old") // the base is now a packed directory
+	checkValue(t, s, key, "old")
+	if err := s.Read(ctx, func(v *View) error {
+		decide(3, "new")
+		var old bytes.Buffer
+		if err := v.Copy(key, &old); err != nil {
+			return err
+		}
+		if old.String() != "old" {
+			t.Fatalf("pinned view read %q", old.String())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, s, key, "new")
+}
