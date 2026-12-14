@@ -615,7 +615,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	c.After.Ordinal++
 	if n < len(p.workers) {
 		id := p.workers[n]
-		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, PrewarmJobs: map[string][]string{id: p.plan.PrewarmJobs[id]}}
+		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, PrewarmJobs: map[string][]string{id: p.plan.PrewarmJobs[id]}, Tools: p.plan.Tools}
 		for _, head := range p.plan.Ranked {
 			if p.plan.Openings[head] != nil || len(p.plan.Openings) > 0 && slices.Contains(p.plan.PrewarmJobs[id], head) {
 				plan.Ranked = append(plan.Ranked, head)

@@ -883,6 +883,7 @@ type Plan struct {
 	Ranked     []string                     // job IDs in rank order (status and tests read it)
 	VolumeNeed map[string]map[string]uint64 `json:",omitempty"` // worker -> volume -> headroom needed
 	DiskNeed   map[string]uint64            // worker -> scratch bytes wanted above the floor
+	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 
 	PrewarmJobs  map[string][]string               // worker -> jobs selected for the recipe in Prewarm
 	Prewarm      map[string]*EnvironmentRecipe     // one ranked recipe per worker

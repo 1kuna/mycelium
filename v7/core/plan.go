@@ -527,6 +527,7 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 		return nil
 	})
 	return func() {
+		p.Tools = q.liveTools()
 		q.plan = p
 		q.capacitySpells = spells
 	}, err
