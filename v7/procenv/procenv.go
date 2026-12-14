@@ -95,7 +95,7 @@ func Base(environ []string, layers ...map[string]string) map[string]string {
 // command with the same variables. run.env and the environment's activation
 // layer over the worker's allow-list, then the MYCE_* job variables, which
 // neither may override.
-func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act contract.Activation, inputs map[string]string, devices []contract.Device, machine string) map[string]string {
+func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act contract.Activation, staged contract.Staged, devices []contract.Device, machine string) map[string]string {
 	platform := l.Variant.Target.Platform
 	if l.Variant.Cards == 0 {
 		platform = "cpu"
@@ -154,7 +154,7 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 		job[contract.EnvExtensionCache] = cmp.Or(act.Env[contract.EnvExtensionCache], act.Dir)
 		job["PYTHONDONTWRITEBYTECODE"] = "1"
 	}
-	for k, v := range inputs { // MYCE_INPUT_* and MYCE_MODEL_*; the runtime adds MYCE_SIDECAR_*
+	for k, v := range staged.Env { // MYCE_INPUT_* and MYCE_MODEL_*; the runtime adds MYCE_SIDECAR_*
 		job[k] = v
 	}
 	env := Base(environ, l.Env, act.Env, job)
@@ -165,9 +165,9 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 			delete(env, k)
 		}
 	}
-	if l.Source != nil {
+	if staged.Source != "" {
 		// The worker builds the attempt environment after staging succeeds.
-		env[contract.EnvSourceDigest] = l.Source.SHA256
+		env[contract.EnvSourceDigest] = staged.Source
 	}
 	for _, k := range threadVariables {
 		if _, set := env[k]; !set {

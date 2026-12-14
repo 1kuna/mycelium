@@ -242,8 +242,8 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	}
 	s := NewStager(t.TempDir(), "", q.t, nil)
 	work := t.TempDir()
-	if _, err := s.Stage(ctx, launch, work); err != nil {
-		t.Fatal(err)
+	if st, err := s.Stage(ctx, launch, work); err != nil || st.Source != launch.Source.SHA256 {
+		t.Fatalf("staged source %q: %v", st.Source, err)
 	}
 	if b, _ := os.ReadFile(work + "/data/in.csv"); string(b) != "a,b\n" {
 		t.Fatalf("input %q", b)
@@ -294,8 +294,10 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		l := desc.Launch
 		l.Pin, l.InputFile = &version, file
 		dir := t.TempDir()
-		if _, err := s.Stage(ctx, l, dir); err != nil {
-			t.Fatal(err)
+		// MYCE_SOURCE_DIGEST comes from the pinned bundle; the launch
+		// itself carries no Source.
+		if st, err := s.Stage(ctx, l, dir); err != nil || st.Source != launch.Source.SHA256 {
+			t.Fatalf("staged source %q: %v", st.Source, err)
 		}
 		for name, want := range map[string]string{"cfg.json": "piece", "train.py": "print", "data/in.csv": "dependency"} {
 			if raw, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(raw) != want {

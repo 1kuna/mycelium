@@ -31,7 +31,7 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 	inputs := map[string]string{"MYCE_INPUT_CORPUS-V2": "/cache/trees/x"}
 	l.Extension = &contract.Extension{Name: "stage", Version: "3"}
 	devices := []contract.Device{{Selector: "2"}, {Selector: "5"}}
-	env := Attempt(environ, l, dirs, act, inputs, devices, "node-a")
+	env := Attempt(environ, l, dirs, act, contract.Staged{Env: inputs, Source: "abc"}, devices, "node-a")
 	for _, k := range []string{"MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE", "HTTPS_PROXY", "ALL_PROXY", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY"} {
 		if v, ok := env[k]; ok {
 			t.Errorf("%s=%q reached the job", k, v)
@@ -50,7 +50,7 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 		"MYCE_GPU_COUNT": "2", "MYCE_MACHINE": "node-a", "MYCE_CPUS": "3", "MYCE_MEMORY_LIMIT_BYTES": "1073741824",
 		"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "3", "TMPDIR": dirs.Tmp, "MYCE_SCRATCH_DIR": dirs.Scratch,
 		"MYCE_INPUT_CORPUS-V2": "/cache/trees/x", "TMP": dirs.Tmp, "TEMP": dirs.Tmp, "MYCE_DEVICES": "2,5",
-		"MYCE_PROGRESS_FILE": "/state/j-2/progress.json",
+		"MYCE_PROGRESS_FILE": "/state/j-2/progress.json", "MYCE_SOURCE_DIGEST": "abc",
 		// r6.77's extension stage variables (#2909).
 		"MYCE_EXTENSION_NAME": "stage", "MYCE_EXTENSION_VERSION": "3", "MYCE_WORK": "extension:stage",
 		"MYCE_EXTENSION_CACHE": "/env", "PYTHONDONTWRITEBYTECODE": "1",
@@ -65,7 +65,7 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 func TestSourceDigestAbsentWithoutArchive(t *testing.T) {
 	l := &contract.Launch{Env: map[string]string{contract.EnvSourceDigest: "authored"}}
 	act := contract.Activation{Env: map[string]string{"myce_source_digest": "activation"}}
-	for name := range Attempt(nil, l, contract.AttemptDirs{}, act, nil, nil, "") {
+	for name := range Attempt(nil, l, contract.AttemptDirs{}, act, contract.Staged{}, nil, "") {
 		if strings.EqualFold(name, contract.EnvSourceDigest) {
 			t.Errorf("unexpected provenance variable %s without an archive", name)
 		}

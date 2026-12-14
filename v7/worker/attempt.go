@@ -478,7 +478,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
 	attemptEnv := func(act contract.Activation) map[string]string {
-		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
+		return procenv.Attempt(w.environ, l, a.dirs, act, st, devices, w.cfg.Node.Host)
 	}
 	var act contract.Activation
 	var err error

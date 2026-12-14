@@ -443,7 +443,7 @@ func attemptEnv(t *testing.T, x *contract.Extension) func(contract.Activation) m
 	d := contract.AttemptDirs{Root: root, Work: root, Tmp: root, Checkpoint: root, Scratch: root}
 	l := &contract.Launch{Ref: contract.AttemptRef{Job: "job-1", Attempt: 1}, Extension: x, Variant: contract.Variant{Target: x.Variants[0].Target}}
 	return func(a contract.Activation) map[string]string {
-		return procenv.Attempt(os.Environ(), l, d, a, nil, nil, "m")
+		return procenv.Attempt(os.Environ(), l, d, a, contract.Staged{}, nil, "m")
 	}
 }
 

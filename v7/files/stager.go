@@ -109,11 +109,12 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 	}
 	var findings []error
 	if l.Pin != nil {
-		n, err := s.stagePin(ctx, dir, l)
+		n, source, err := s.stagePin(ctx, dir, l)
 		out.Bytes += n
 		if err != nil {
 			return out, err
 		}
+		out.Source = source
 	}
 	if l.Source != nil {
 		n, err := s.stageSource(ctx, *l.Source, dir)
@@ -121,6 +122,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		if err != nil {
 			findings = append(findings, nameInput(fmt.Sprintf("source bundle %s", l.Source.SHA256), err))
 		}
+		out.Source = l.Source.SHA256
 	}
 	var names []string
 	for _, dest := range sortedKeys(l.Inputs) {
@@ -165,13 +167,14 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 // Verify the entire launch and locate the optional source before writing
 // any work file. Merge inputs on a second pass, streaming the same input
 // names record consumed by Collect without retaining the dictionary.
-func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (uint64, error) {
+// It returns the digest of the pinned source bundle, if any.
+func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (uint64, string, error) {
 	if l.Pin.Ref != l.Ref || len(l.Inputs) != 0 || l.Source != nil {
-		return 0, launch.ErrInvalid
+		return 0, "", launch.ErrInvalid
 	}
 	pin, err := os.Open(l.InputFile)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	defer pin.Close()
 	var source *contract.FileRef
@@ -182,18 +185,20 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (u
 		return ctx.Err()
 	})
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	var total uint64
+	var digest string
 	if source != nil {
 		total, err = s.stageSource(ctx, *source, dir)
 		if err != nil {
-			return total, nameInput(fmt.Sprintf("source bundle %s", source.SHA256), err)
+			return total, "", nameInput(fmt.Sprintf("source bundle %s", source.SHA256), err)
 		}
+		digest = source.SHA256
 	}
 	record, err := os.CreateTemp(dir, ".myce-inputs-*")
 	if err != nil {
-		return total, err
+		return total, "", err
 	}
 	defer os.Remove(record.Name())
 	defer record.Close()
@@ -221,13 +226,13 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (u
 		return err
 	})
 	if err != nil || first {
-		return total, err
+		return total, digest, err
 	}
 	names.WriteByte(']')
 	if err := errors.Join(names.Flush(), record.Close()); err != nil {
-		return total, err
+		return total, "", err
 	}
-	return total, os.Rename(record.Name(), filepath.Join(dir, inputsRecord))
+	return total, digest, os.Rename(record.Name(), filepath.Join(dir, inputsRecord))
 }
 
 func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir string) (uint64, error) {

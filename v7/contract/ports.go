@@ -296,8 +296,9 @@ type Stager interface {
 
 // Staged is what staging gave one attempt.
 type Staged struct {
-	Bytes uint64            // fetched to this machine for it (cache misses)
-	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
+	Bytes  uint64            // fetched to this machine for it (cache misses)
+	Env    map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
+	Source string            // SHA-256 of the source bundle unpacked into the work folder
 }
 
 // Sweeper frees idle rebuildable entries on a volume until demand fits
