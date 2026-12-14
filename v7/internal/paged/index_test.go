@@ -44,8 +44,23 @@ func TestIndexedGenerations(t *testing.T) {
 		return true, b.Link(key(indexBatch+leafCapacity+1), 0, key(0))
 	}
 	var seal Seal
+	// Interrupt the first group after it has made real private edits. The
+	// next attempt must start at the original cursor and see all old keys.
+	_, _, err := s.AdvanceIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+		if c.Ordinal == 4 {
+			return false, ErrBusy
+		}
+		return edit(b, c)
+	})
+	if err != ErrBusy || s.Current() != base {
+		t.Fatalf("interrupted checkpoint: %v", err)
+	}
 	for step := 0; ; step++ {
-		next, done, err := s.StepIndexed(ctx, binding, 0, edit)
+		advance := s.StepIndexed
+		if step > leafCapacity/2 {
+			advance = s.AdvanceIndexed
+		}
+		next, done, err := advance(ctx, binding, 0, edit)
 		if err != nil {
 			t.Fatalf("step %d: %v", step, err)
 		}

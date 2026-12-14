@@ -377,8 +377,7 @@ func (x *execution) largeReceipt() bool {
 
 // A returned descriptor is a candidate only. Replay requires an exact
 // result match, including the step count, even on a durable seal hit.
-func (x *execution) step(ctx context.Context) (command.Facts, bool, error) {
-	s, done, err := x.owner.data.StepIndexed(ctx, x.binding, x.facts.Steps, x.run)
+func (x *execution) checkpoint(s paged.Seal, done bool, err error) (command.Facts, bool, error) {
 	if done || err != nil && !errors.Is(err, paged.ErrBusy) {
 		x.request.close()
 	}
