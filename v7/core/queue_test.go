@@ -2781,9 +2781,11 @@ func TestHostProfileInstalledSlice(t *testing.T) {
 	}
 }
 
+// A refused private attempt has no result to keep: its release lets the
+// worker delete what it staged, and the queue records the receipt.
 func TestPrivateGrantLostRefusalReply(t *testing.T) {
 	e := newEnv(t)
-	e.submit(spec("refusal"))
+	j := e.submit(spec("refusal"))
 	e.checkin("m1", "s")
 	e.tick()
 	d := find(e.checkin("m1", "s"), contract.ActStart)
@@ -2795,12 +2797,20 @@ func TestPrivateGrantLostRefusalReply(t *testing.T) {
 	for _, phase := range []contract.AttemptPhase{contract.PhaseRefused, contract.PhaseStaging, contract.PhaseExited} {
 		r.Phase = phase
 		release := find(e.checkin("m1", "s", r), contract.ActRelease)
-		if release == nil || !release.ResultAbandoned || release.ResultAccepted {
+		if release == nil || release.ResultAbandoned || !release.ResultAccepted {
 			t.Fatalf("unresolved %s: %+v", phase, release)
 		}
 	}
 	if reply := e.checkin("other", "s", r); len(reply.Stale) != 1 || find(reply, contract.ActRelease) != nil {
 		t.Fatal("another worker was authorized to discard a result")
+	}
+	r.Phase, r.Deletion = contract.PhaseReleased, &contract.DeletionReceipt{Machine: "m1", Verified: true, At: time.Now(),
+		Removed: []string{"attempt_tree", "custody_payload"}}
+	if reply := e.checkin("m1", "s", r); !slices.Contains(reply.DeletionAcks, d.Ref) {
+		t.Fatalf("deletion receipt not acknowledged: %+v", reply)
+	}
+	if got := e.job(j.ID).WorkerDataDeletions[d.Ref.Attempt]; !got.Verified {
+		t.Fatalf("job shows no deletion receipt: %+v", e.job(j.ID).WorkerDataDeletions)
 	}
 }
 
