@@ -24,6 +24,7 @@ type Holdings struct {
 	Kept    []string      `json:"kept,omitempty"`  // the digests among Files this machine never evicts; sent with Files
 	Moved   Moved         `json:"moved"`           // cumulative for Session
 
+	Via     string   `json:"via,omitempty"`     // the machine this one is reached through: a disk or share it lends
 	Storage bool     `json:"storage,omitempty"` // the operator marked this machine as storage
 	Room    int64    `json:"room,omitempty"`    // bytes it can still keep inside its reservation
 	Short   int64    `json:"short,omitempty"`   // bytes a write was refused that kept files occupy

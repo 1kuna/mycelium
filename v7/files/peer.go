@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"errors"
 	"log"
 	"math/big"
 	"net"
@@ -143,6 +144,8 @@ type Sharing struct {
 	Serve     bool    // serve them to other machines
 	Storage   bool    // the operator marked this machine as storage
 	Keeper    *Keeper // nil keeps no files for the queue
+	Via       string  // the machine a lent disk is reached through
+	marker    string  // a file that must exist before the cache is read: a detached share has none
 }
 
 // ReportHoldings tells the queue at base what the cache holds and keeps and
@@ -155,7 +158,8 @@ func ReportHoldings(ctx context.Context, base, token string, hc *http.Client, sh
 		hc = http.DefaultClient
 	}
 	r := reporter{base: strings.TrimRight(base, "/"), token: token, hc: hc, dir: filepath.Join(share.CacheRoot, "files"),
-		moved: moved, keeper: share.Keeper, report: contract.Holdings{Machine: share.Machine, Session: randomName(), Storage: share.Storage}}
+		moved: moved, keeper: share.Keeper, marker: share.marker,
+		report: contract.Holdings{Machine: share.Machine, Session: randomName(), Storage: share.Storage, Via: share.Via}}
 	if peers != nil {
 		r.report.Peer = peers.Endpoint()
 	}
@@ -181,6 +185,7 @@ type reporter struct {
 	dir         string
 	moved       *meter
 	keeper      *Keeper
+	marker      string
 	report      contract.Holdings
 	files       []contract.FileRef
 	kept        []string
@@ -220,6 +225,11 @@ func (r *reporter) once(ctx context.Context) (time.Duration, error) {
 // all of which change it. A kept file is reported whether or not the cache
 // still has an entry for it.
 func (r *reporter) scan() error {
+	if r.marker != "" {
+		if _, err := os.Stat(r.marker); err != nil {
+			return err
+		}
+	}
 	dirs := [2]string{r.dir, filepath.Join(filepath.Dir(r.dir), "kept")}
 	var modified [2]time.Time
 	for i, dir := range dirs {
@@ -304,4 +314,39 @@ func (t *transfer) Share(ctx context.Context, share Sharing) {
 		}
 	}
 	go ReportHoldings(ctx, t.base, t.token, t.hc, share, peers, &t.moved)
+}
+
+// diskMarker names a folder an operator lent as a storage disk. A share
+// that is not mounted has no marker, so nothing is ever written to the
+// empty folder under it.
+const diskMarker = ".myce-storage"
+
+// PrepareDisk marks root, an existing folder, as a lent storage disk.
+func PrepareDisk(root string) error {
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		return errors.Join(err, errors.New("storage disk must be an existing folder"))
+	}
+	return writeAtomic(filepath.Join(root, diskMarker), nil)
+}
+
+// LendDisk serves root, a folder on another disk or a mounted share, as a
+// storage machine of its own that only keeps the fleet's files, lent bytes
+// of it. It is reached through host, so a copy on it and a copy on host's
+// own disk count as one. A disk that is detached reports nothing and its
+// copies stop counting until it is back.
+func (t *transfer) LendDisk(ctx context.Context, host, root string, lent uint64) error {
+	marker := filepath.Join(root, diskMarker)
+	if _, err := os.Stat(marker); err != nil {
+		return err
+	}
+	moved := &meter{}
+	peers, err := ServePeers(root, t.token, moved)
+	if err != nil {
+		return err
+	}
+	context.AfterFunc(ctx, func() { peers.Close() })
+	share := Sharing{Machine: host + "+storage", Via: host, CacheRoot: root, Serve: true, Storage: true, marker: marker,
+		Keeper: NewStager(root, "", t, NewSweeper(lent)).Keep(lent)}
+	go ReportHoldings(ctx, t.base, t.token, t.hc, share, peers, moved)
+	return nil
 }

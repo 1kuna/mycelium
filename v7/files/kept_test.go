@@ -380,3 +380,51 @@ func TestADamagedCopyStopsCounting(t *testing.T) {
 	}
 	f.read(ref, data)
 }
+
+// A share lent through a machine is a storage machine of its own, but no
+// second copy beside that machine's own disk: both go when it does. When
+// the share is detached, its copies stop counting and nothing is written
+// to the folder left behind.
+func TestALentDiskIsReachedThroughItsMachine(t *testing.T) {
+	f := newFleet(t)
+	a := f.join("a", lent, false)
+	disk := t.TempDir()
+	if err := PrepareDisk(disk); err != nil {
+		t.Fatal(err)
+	}
+	tr := a.stager.t.(*transfer)
+	moved := &meter{}
+	peers, err := ServePeers(disk, "secret-token", moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { peers.Close() })
+	share := &fleetWorker{cache: disk, stager: NewStager(disk, "", tr, NewSweeper(lent)), peers: peers}
+	share.keeper = share.stager.Keep(lent)
+	share.r = &reporter{base: f.q.srv.URL, token: "secret-token", hc: f.q.srv.Client(), dir: filepath.Join(disk, "files"), moved: moved,
+		keeper: share.keeper, marker: filepath.Join(disk, diskMarker),
+		report: contract.Holdings{Machine: "a+storage", Via: "a", Session: randomName(), Storage: true, Peer: peers.Endpoint()}}
+	f.workers["a+storage"] = share
+	f.settle(nil)
+
+	ref := f.publish("a", pattern(1<<20))
+	f.settle(nil)
+	f.want(ref.SHA256, "a+storage", "queue-host") // the marked disk is preferred, and a is released
+	if err := f.q.store.removeStored(ref.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	f.settle(nil)
+	if c := f.q.store.Holdings().Copies; c.Under != 1 {
+		t.Fatalf("copies %+v: a and its disk are one copy", c)
+	}
+	f.join("b", lent, false)
+	f.settle(nil)
+	f.want(ref.SHA256, "a+storage", "b")
+
+	if err := os.Remove(filepath.Join(disk, diskMarker)); err != nil { // the share went away
+		t.Fatal(err)
+	}
+	if _, err := share.r.once(context.Background()); err == nil {
+		t.Fatal("a detached disk still reported its files")
+	}
+}

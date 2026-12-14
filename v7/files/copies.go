@@ -181,6 +181,7 @@ type keeper struct {
 	kept      map[string]struct{}
 	keptBytes int64
 	storage   bool
+	via       string // the machine it is reached through, when it is a lent disk
 	room      int64
 	short     int64
 	present   bool                        // serving and current at the last look
@@ -285,6 +286,14 @@ func (x *index) suspect(sha string, machines []string) {
 		}
 	}
 	x.nudge()
+}
+
+// hosts is every host a machine needs to be reachable.
+func (h *holding) hosts(name string) []string {
+	if h.via == "" {
+		return []string{name}
+	}
+	return []string{name, h.via}
 }
 
 // checks lists the files a machine should hash again.
@@ -396,7 +405,7 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 		return nil, nil
 	}
 	x.reports++
-	h.listed, h.storage = x.reports, r.Storage
+	h.listed, h.storage, h.via = x.reports, r.Storage, r.Via
 	if r.Room > h.room {
 		h.failed, x.rescan = nil, true
 	}
@@ -523,7 +532,7 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 		if !held && !keeping && (!candidates || !h.present || room < size || free && h.fetching != "") {
 			continue
 		}
-		c := CopyHolder{Machine: name, Hosts: []string{name}, Present: h.present, Cached: held, Keeping: keeping,
+		c := CopyHolder{Machine: name, Hosts: h.hosts(name), Present: h.present, Cached: held, Keeping: keeping,
 			Storage: h.storage, Room: uint64(max(room, 0))}
 		if _, kept := h.kept[sha]; kept {
 			c.Kept, c.Cached = true, false
@@ -689,7 +698,7 @@ func (x *index) protection(now time.Time) contract.Copies {
 			}
 		}
 		out.Copying += len(h.keeping)
-		if h.host != "" && h.current(now) && name != x.host {
+		if h.host != "" && h.current(now) && !slices.Contains(h.hosts(name), x.host) {
 			others++
 			room = room || h.room > 0
 		}

@@ -699,7 +699,11 @@ A worker with `storage_gb` that serves peers also keeps files for the queue
 inside the reservation ([two kept copies](files.md#two-kept-copies-with-or-without-a-nas)).
 Kept files are pinned until the queue releases them. To set a machine aside
 for them, install it with `--storage-role storage`; the queue then prefers
-it over other machines. Set `storage_gb` only after the queue runs a
+it over other machines. To lend a spare disk or a NAS share instead, mount
+it, create the folder, and install the worker that mounts it with
+`--storage-disk PATH --storage-disk-gb N`. Install marks the folder; the
+worker lends it only while that mark is readable, so an unmounted share is
+never written to. Set `storage_gb` only after the queue runs a
 release that keeps copies: an older queue refuses the report. Check
 protection with `myce file holdings` under `copies`.
 

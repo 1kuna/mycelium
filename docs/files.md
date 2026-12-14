@@ -159,6 +159,20 @@ a file only while two other machines on different hosts report it kept, or
 after retention has removed the file. A worker whose kept files leave no
 room for a job's write has them moved to another machine first.
 
+A machine can also lend a folder on another disk or a mounted share only
+for kept files: `--storage-disk PATH --storage-disk-gb N`. A NAS joins this
+way, through a machine that mounts it. The disk reports as a storage
+machine of its own, named after its machine, and is preferred like any
+storage machine. Because it is reached through that machine, a copy on the
+disk and a copy on the machine's own disk count as one. A detached share
+reports nothing, so its copies stop counting and are repaired elsewhere
+until it returns.
+
+A download whose bytes fail the digest names the machines it read from. The
+queue stops counting and offering their copies of that file and asks each to
+hash it again: a whole file counts again, a damaged one is removed and
+replaced from a whole copy.
+
 One machine at a time fetches a file that only the queue's store holds, and
 each machine fetches one file at a time, so repair adds one read stream to
 the queue's disk at most.

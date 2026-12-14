@@ -24,9 +24,11 @@ type NodeConfig struct {
 	Personal      bool          `json:"personal,omitempty"`
 	WSLDistro     string        `json:"wsl_distro,omitempty"`
 	PersonalApp   bool          `json:"personal_app,omitempty"`
-	ReserveGB     float64       `json:"reserve_gb,omitempty"` // ruled owner reserve (MY-48)
-	SliceGB       float64       `json:"slice_gb,omitempty"`   // shared host slice (MY-45, MY-62): RAM
-	StorageGB     float64       `json:"storage_gb,omitempty"` // disk the worker lends Mycelium; everything it stores lives inside (#3372)
+	ReserveGB     float64       `json:"reserve_gb,omitempty"`      // ruled owner reserve (MY-48)
+	SliceGB       float64       `json:"slice_gb,omitempty"`        // shared host slice (MY-45, MY-62): RAM
+	StorageGB     float64       `json:"storage_gb,omitempty"`      // disk the worker lends Mycelium; everything it stores lives inside (#3372)
+	StorageDisk   string        `json:"storage_disk,omitempty"`    // a folder on another disk or a mounted share, lent only to keep the fleet's files
+	StorageDiskGB float64       `json:"storage_disk_gb,omitempty"` // how much of it
 	SetupPermits  int           `json:"setup_permits,omitempty"`
 	SliceCores    float64       `json:"slice_cores,omitempty"` // shared host slice: CPU cores
 	Slice         string        `json:"slice,omitempty"`       // Linux: the worker's delegated cgroup v2 slice

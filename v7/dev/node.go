@@ -502,6 +502,13 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		}
 		sharer.Share(ctx, share)
 	}
+	if lender, ok := cfg.Transfer.(interface {
+		LendDisk(context.Context, string, string, uint64) error
+	}); ok && n.StorageDisk != "" {
+		if err := lender.LendDisk(ctx, n.Host, n.StorageDisk, files.LentBytes(n.StorageDiskGB)); err != nil {
+			log.Printf("worker: storage disk is not lent: %v", err)
+		}
+	}
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel)
 	if native.Disposable {
 		cache.(*env.Cache).DevVolumeProbe = func(ctx context.Context, uv string) error {

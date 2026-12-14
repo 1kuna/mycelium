@@ -34,8 +34,8 @@ const (
 	RouteInputClaim   = "POST /api/files/input-claims" // {project,class,file} -> {id,...}; any claim is good
 	RoutePreflight    = "POST /api/files/preflight"    // FileManifest -> {ok}; 507 file_store_capacity
 	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
-	RouteHoldings     = "POST /api/files/holdings"      // Holdings -> HoldingsReply; GET -> HoldingsSummary
-	RouteHolders      = "GET /api/files/holders/{hash}" // -> FileHolders: machines serving the file to peers
+	RouteHoldings     = "POST /api/files/holdings"       // Holdings -> HoldingsReply; GET -> HoldingsSummary
+	RouteHolders      = "GET /api/files/holders/{hash}"  // -> FileHolders: machines serving the file to peers
 	RouteSuspects     = "POST /api/files/holders/{hash}" // FileSuspects: holders whose bytes failed the digest
 
 	RouteQueueReplicas = "POST /api/jobs/replicas/queue" // place interactive copies as room opens
