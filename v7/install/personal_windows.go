@@ -37,7 +37,7 @@ func WindowsConfig() (string, error) {
 
 func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("choose join, off, status or move")
+		return errors.New("choose join, discover, off, status or move")
 	}
 	f := flag.NewFlagSet(WindowsPersonalCommand, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
@@ -61,7 +61,7 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 		return err
 	}
 	defer lock.Close()
-	if args[0] != "off" && args[0] != "status" {
+	if args[0] != "off" && args[0] != "status" && args[0] != "discover" {
 		if err := localfs.TryLock(lock); err != nil {
 			return errors.New("the worker or storage setup is active")
 		}
@@ -76,10 +76,12 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 		if _, err := os.Stat(marker); err == nil {
 			return nil
 		}
-		if err := joinWindows(ctx, config, n, *data, in); err != nil {
+		if err := joinWindows(ctx, config, n, *data, in, out); err != nil {
 			return err
 		}
 		return writeFile(marker, []byte("joined\n"), 0o600)
+	case "discover":
+		return discoverFleet(ctx, out)
 	case "off":
 		c, err := client.FromInstalled(config)
 		if err != nil {
@@ -102,50 +104,65 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 		}
 		return moveWindows(ctx, config, n, *data, windowsDistroMove{wsl.Terminate, wsl.Location, wsl.Move})
 	default:
-		return errors.New("choose join, off, status or move")
+		return errors.New("choose join, discover, off, status or move")
 	}
 }
 
-func joinWindows(ctx context.Context, config string, n contract.NodeConfig, data string, in io.Reader) error {
-	if n.Queue != "" {
-		return registerWindowsOff(ctx, config, n)
-	}
-	if n.JoiningFile != "" {
+// joinWindows claims the code first, so a mistyped or expired code fails in
+// seconds, then sets up the dedicated WSL2 distro and registers Off. A retry
+// after a later failure resumes from the saved enrollment.
+func joinWindows(ctx context.Context, config string, n contract.NodeConfig, data string, in io.Reader, out io.Writer) error {
+	step := stepWriter(out)
+	if n.Queue == "" && n.JoiningFile != "" {
 		joining, err := client.ReadJoining(n.JoiningFile)
 		if err == nil {
 			n.Queue = joining.Address
 			if err := writeJSON(config, n); err != nil {
 				return err
 			}
-			return registerWindowsOff(ctx, config, n)
-		}
-		if !errors.Is(err, os.ErrNotExist) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return errors.New("the saved Windows enrollment could not be read")
 		}
 	}
-	origin, pin, ticket, err := parseAppInvite(in)
-	if err != nil {
-		return err
-	}
-	if n.Host == "" {
-		dst, err := windowsDataPath(filepath.Dir(config), data)
+	if n.Queue == "" {
+		code, origin, err := readCode(in)
 		if err != nil {
 			return err
 		}
-		if err := os.Mkdir(dst, 0o700); err != nil {
-			return fmt.Errorf("choose a new directory: %w", err)
+		if n.Host == "" {
+			dst, err := windowsDataPath(filepath.Dir(config), data)
+			if err != nil {
+				return err
+			}
+			if err := os.Mkdir(dst, 0o700); err != nil {
+				return fmt.Errorf("choose a new directory: %w", err)
+			}
+			if err := localfs.ProtectWindowsData(dst); err != nil {
+				return err
+			}
+			id := strings.ToLower(rand.Text()[:16])
+			n = contract.NodeConfig{Host: "windows-" + id, WSLDistro: "Mycelium-" + id, Roles: []string{"worker"}, Path: os.Getenv("PATH"),
+				Role: "node", Personal: true, PersonalApp: true,
+				StateRoot: filepath.Join(dst, "data"), JoiningFile: filepath.Join(filepath.Dir(config), "joining.json")}
+			n.CacheRoot = filepath.Join(n.StateRoot, "cache")
+			if err := writeJSON(config, n); err != nil {
+				return err
+			}
 		}
-		if err := localfs.ProtectWindowsData(dst); err != nil {
+		addr, pin, token, err := claimCode(ctx, code, origin, n.Host, step)
+		if err != nil {
 			return err
 		}
-		id := strings.ToLower(rand.Text()[:16])
-		n = contract.NodeConfig{Host: "windows-" + id, WSLDistro: "Mycelium-" + id, Roles: []string{"worker"}, Path: os.Getenv("PATH"),
-			Role: "node", Personal: true, PersonalApp: true,
-			StateRoot: filepath.Join(dst, "data"), JoiningFile: filepath.Join(filepath.Dir(config), "joining.json")}
-		n.CacheRoot = filepath.Join(n.StateRoot, "cache")
+		if err := writeJSON(n.JoiningFile, client.Joining{Version: 1, Address: addr, Fingerprint: pin, Token: token}); err != nil {
+			return err
+		}
+		n.Queue = addr
 		if err := writeJSON(config, n); err != nil {
 			return err
 		}
+	} else {
+		step(Step{ID: "find", State: StepDone, Detail: n.Queue})
+		step(Step{ID: "verify", State: StepDone, Detail: "Accepted earlier; resuming"})
 	}
 	if err := os.MkdirAll(n.StateRoot, 0o700); err != nil {
 		return err
@@ -154,37 +171,40 @@ func joinWindows(ctx context.Context, config string, n contract.NodeConfig, data
 	if err != nil {
 		return err
 	}
-	if err := wsl.Provision(ctx, n.WSLDistro, filepath.Dir(n.StateRoot), filepath.Join(filepath.Dir(exe), "myce-linux-amd64")); err != nil {
+	step(Step{ID: "linux", State: StepRunning})
+	report := func(detail string, done, total int64) {
+		step(Step{ID: "linux", State: StepRunning, Detail: detail, Done: done, Total: total})
+	}
+	if err := wsl.Provision(ctx, n.WSLDistro, filepath.Dir(n.StateRoot), filepath.Join(filepath.Dir(exe), "myce-linux-amd64"), report); err != nil {
+		step(Step{ID: "linux", State: StepFailed, Detail: err.Error()})
 		return err
 	}
-	token, err := redeemAt(ctx, origin, pin, ticket, n.Host)
-	if err != nil {
-		return err
-	}
-	if err := writeJSON(n.JoiningFile, client.Joining{Version: 1, Address: origin, Fingerprint: pin, Token: token}); err != nil {
-		return err
-	}
-	n.Queue = origin
-	if err := writeJSON(config, n); err != nil {
-		return err
-	}
-	return registerWindowsOff(ctx, config, n)
+	step(Step{ID: "linux", State: StepDone})
+	return registerWindowsOff(ctx, config, n, step)
 }
 
-func registerWindowsOff(ctx context.Context, config string, n contract.NodeConfig) error {
+func registerWindowsOff(ctx context.Context, config string, n contract.NodeConfig, step func(Step)) error {
 	c, err := client.FromInstalled(config)
 	if err != nil {
 		return err
 	}
 	// Register with the WSL lane the worker runs jobs in. The bridge only
 	// starts when the guest has Linux confinement.
-	ready, cancel := context.WithTimeout(ctx, 45*time.Second)
-	guest, err := wsl.Open(ready, ctx, n.WSLDistro, n.StateRoot)
-	cancel()
-	if err != nil {
+	var guest *wsl.Client
+	if err := runStep(step, "sandbox", "Starting the WSL2 runtime and checking its job sandbox", func() error {
+		ready, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		guest, err = wsl.Open(ready, ctx, n.WSLDistro, n.StateRoot)
+		if err != nil {
+			return wsl.WithBridgeLog(ctx, n.WSLDistro, err)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	err = worker.RegisterOff(ctx, c, wsl.Probe{Prober: probe.Local(n), Guest: guest}, n, Version)
+	err = runStep(step, "register", "Registering this PC with the fleet, Off", func() error {
+		return worker.RegisterOff(ctx, c, wsl.Probe{Prober: probe.Local(n), Guest: guest}, n, Version)
+	})
 	return errors.Join(err, guest.Close(), wsl.Terminate(ctx, n.WSLDistro))
 }
 

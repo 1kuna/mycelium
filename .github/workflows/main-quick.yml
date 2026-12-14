@@ -10,6 +10,9 @@ on:
       - 'v7/**'
       - 'apps/windows-tray/**'
       - 'scripts/build-personal-windows.ps1'
+      - 'scripts/gate-checks.sh'
+      - 'scripts/gate-related.py'
+      - 'scripts/gate-test-*'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
       - go.sum
@@ -18,7 +21,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Each main commit keeps its own run: deploys read that commit's evidence.
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -89,6 +93,29 @@ jobs:
       - name: Check offline smoke with user namespaces enabled
         run: *offline-smoke
 
+  # Release evidence: every package's Linux-only tests. v7-deploy reads
+  # this job for the commit it ships instead of testing through the queue.
+  linux-release:
+    if: github.repository == '1kuna/mycelium'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Give the tests the confinement tools a Linux worker has
+        run: |
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu[@]}" update -qq
+          sudo apt-get "${ubuntu[@]}" install -y fuse2fs fuse3 e2fsprogs bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run the Linux-only release tests
+        run: bash scripts/gate-checks.sh release-linux
+
   windows:
     name: windows-${{ matrix.check }}
     strategy:
@@ -123,7 +150,9 @@ jobs:
       - name: Test Windows Job Object custody and default subprocess streams
         if: matrix.check == 'runtime'
         shell: pwsh
-        run: go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
+        run: |
+          go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
+          go test -v -count=1 -timeout=2m ./v7/install -run '^TestWindowsDiscovery$'
       - name: Exercise commands, Off and cross-volume recovery on an isolated NTFS volume
         if: matrix.check == 'commands' || matrix.check == 'storage'
         env:

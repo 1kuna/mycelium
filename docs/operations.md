@@ -92,7 +92,7 @@ Install takes only what it can't measure:
 | `--environment-config` | Where you keep the environment catalog the queue and workers share. |
 | `--device SEL` (worker) | The card this worker owns, when it shouldn't use them all. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
-| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. The downloadable app enrolls Off with `myce invite --app`. |
+| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. The downloadable app enrolls Off with a short code from `myce invite --app`. |
 | `--memory-gb GB` (worker) | Memory of a card that can't report it. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 | `--config PATH` | An existing installation outside the default place. |
@@ -197,24 +197,34 @@ machine reinstalls the worker once it and its jobs have exited. It keeps its
 saved identity when the custody ledger survives. For upgrades, use
 [release approval](#rolling-fleet-upgrades).
 
-**Personal Mac app.** Use `myce invite --app` to print a code for the signed
-[menu-bar installer](../apps/macos-menubar/README.md). Pass
-`--queue HTTPS_JOINING_ORIGIN` when the current queue address is unreachable
-from the new machine. The app joins Off and keeps the worker Off at login.
-Use `myce status --json` to see the personal machine's state.
+**Personal Mac app.** Run `myce invite --app` on a fleet machine. It prints a
+12-character join code such as `K7QM-4XHT-9RWD`. The code works once and
+expires after 15 minutes (`--expires` allows up to 1h). Open the
+[menu-bar app](../apps/macos-menubar/README.md) on the new Mac. It looks for
+the fleet on the local network, then asks only for the code. Off the fleet's
+network, pass `--queue HOST[:PORT]`; the code then ends in `@HOST:PORT`. The
+app shows each join step as it runs. It joins Off and keeps the worker Off at
+login. Use `myce status --json` to see the personal machine's state.
 
 **Personal Windows app.** Install the x64 MSI from [GitHub Releases](https://github.com/1kuna/mycelium/releases)
 on Windows 11 with WSL2 and the GPU driver already available. The installer
 upgrades earlier Windows MSI releases and removes the retired r6 Host Bridge
-for the installing user. Open Mycelium from Start, paste a fresh code from
-`myce invite --app`. The **Storage drive** list shows each fixed NTFS drive's
-capacity and available space. Mycelium suggests the drive with the most free
-space. Keep it or select another drive, then click **Join fleet**. Mycelium puts
-the worker data and its dedicated WSL2 disk on the chosen drive. It joins
-**Off** and runs qualification checks. Click
-**Turn On** to lend compute. Generate the code when the Windows user is ready
-to paste it and deliver it privately. Use `--queue HTTPS_JOINING_ORIGIN` if the
-Windows machine needs a different reachable HTTPS joining address.
+for the installing user. It ends on a finish page with **Launch Mycelium**.
+Enter a fresh code from `myce invite --app`. The **Storage drive** list shows
+each fixed NTFS drive's capacity and available space. Mycelium suggests the
+drive with the most free space. Keep it or select another drive, then click
+**Join fleet**. The window lists each step with its elapsed time: finding the
+fleet, verifying the code, setting up the dedicated WSL2 distro (with download
+progress), starting its runtime and job sandbox, registering, and the
+qualification checks. A failed step shows its error. Once the code is
+verified, **Join fleet** resumes from the failed step without a new code. The
+PC joins **Off**. Click **Turn On** to lend compute.
+
+The code never carries the fleet token, pin or ticket. The app proves the code
+to the queue over the TLS connection it reaches, and the queue proves it back
+before the app trusts that identity. A relay or lookalike queue can't
+complete the exchange, and a failed proof voids the code. Discovery only finds
+addresses; it grants nothing.
 
 **Option B: without a signed release.** Copy a `myce` binary for the new
 machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
@@ -307,18 +317,22 @@ Running attempts keep running. The command performs these steps in order.
 2. Signs the Mac binary with the Developer ID identity and the identifier
    `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
    Developer ID Application identity in the keychain, and never prints either.
-3. Runs `go vet ./...` and tests the Go packages affected since the running
-   queue release, including embedded skills and schemas. A module change or
-   unknown base selects every package. The signing Mac runs native tests.
-   Packages with Linux-specific tests also run through the Linux fleet gate.
-   The Linux run must pass at least one test from the Linux-specific files
-   of each routed package. For the Windows-only command tests, the signing
-   Mac uses `gh` to verify that both the `main-quick` workflow and its
-   `windows-commands` job passed on the main push of this exact commit.
+3. Qualifies the release without contacting the queue, so a fix can ship
+   while the queue is down. The base is the newest queue release recorded in
+   a deploy receipt; with none, every package is selected. It runs
+   `go vet ./...` and tests the Go packages affected since that base,
+   including embedded skills and schemas. A module change or unknown base
+   selects every package. The signing Mac runs native tests. Linux and
+   Windows evidence comes from the `main-quick` workflow on the main push of
+   this exact commit: its `linux-release` job runs every package's
+   Linux-only tests and must pass for any selected package with them, and
+   its `windows-commands` job must pass when the Windows-only command tests
+   are selected. The deploy waits up to 30 minutes for those jobs to finish.
    The test log lists packages with no test files. Each selected package
    with tests must pass with at least one passing test on each selected
    platform. Missing results, an all-skipped package, a failed check or a
-   change of checkout or running release stops publication.
+   change of checkout stops publication. Before approval the queue must
+   run a release whose changes the tests covered.
 4. Publishes over one SSH round trip. The artifacts go into a private folder on
    the publisher, the publisher signs the manifest with its own key (the key
    never leaves it), and the folder moves into place under the version.

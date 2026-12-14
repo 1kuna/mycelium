@@ -85,6 +85,41 @@ public struct MyceCLI: Sendable {
     }
 }
 
+extension MyceCLI {
+    /// Runs `myce` and hands each stdout line to `line` as it arrives.
+    /// stdout in the result is empty; stderr is collected as usual.
+    public func stream(_ arguments: [String], stdin: Data?, line: @escaping @Sendable (String) -> Void) async -> Output {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("MYCE_") }
+        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        process.environment = environment
+        let out = Pipe(), err = Pipe(), input = Pipe()
+        process.standardOutput = out
+        process.standardError = err
+        process.standardInput = stdin == nil ? FileHandle.nullDevice : input
+        do {
+            try process.run()
+        } catch {
+            return Output(status: -1, stdout: Data(), stderr: error.localizedDescription, timedOut: false)
+        }
+        if let stdin {
+            try? input.fileHandleForWriting.write(contentsOf: stdin)
+            try? input.fileHandleForWriting.close()
+        }
+        let box = ProcessBox(process)
+        let errors = Task.detached { (try? err.fileHandleForReading.readToEnd()) ?? Data() }
+        do {
+            for try await text in out.fileHandleForReading.bytes.lines { line(text) }
+        } catch {}
+        let stderr = await errors.value
+        await Task.detached { box.process.waitUntilExit() }.value
+        return Output(status: box.process.terminationStatus, stdout: Data(),
+                      stderr: String(decoding: stderr, as: UTF8.self), timedOut: false)
+    }
+}
+
 /// Process isn't Sendable; this box confines the few cross-thread touches.
 private final class ProcessBox: @unchecked Sendable {
     let process: Process

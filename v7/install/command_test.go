@@ -35,7 +35,7 @@ func TestCommandInstallRoutes(t *testing.T) {
 			mu.Lock()
 			delete(pending, route)
 			mu.Unlock()
-			io.WriteString(w, `{"ticket":"ticket","fingerprint":"pin","token":"fixture"}`)
+			io.WriteString(w, `{"ticket":"ticket","code":"K7QM4XHT9RWD","fingerprint":"pin","token":"fixture"}`)
 		})
 	}
 	server := httptest.NewServer(mux)

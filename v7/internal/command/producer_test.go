@@ -36,6 +36,9 @@ func TestCommandProducers(t *testing.T) {
 	}
 	for _, pattern := range []string{
 		contract.RouteInvite, contract.RouteRedeem, contract.RouteReleaseSet,
+		// Join-code claims consume their invite through the queue's
+		// SetSetting, which orders the write like any other setting.
+		contract.RouteClaim,
 		contract.RouteBlob, contract.RouteResumeFile, contract.RoutePreflight, contract.RouteUploads, wheelRoute,
 		// Read-only routes and submux mounts.
 		contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,

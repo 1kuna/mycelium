@@ -1,10 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using Forms = System.Windows.Forms;
 
@@ -14,6 +18,8 @@ public partial class WorkerWindow : Window
 {
     private readonly Forms.NotifyIcon tray;
     private readonly Forms.ToolStripMenuItem trayToggle;
+    private readonly ObservableCollection<JoinStep> steps = [];
+    private readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     private Process? worker;
     private bool busy;
     private bool stopping;
@@ -36,6 +42,8 @@ public partial class WorkerWindow : Window
             Visible = true,
         };
         tray.DoubleClick += (_, _) => Dispatcher.InvokeAsync(Reveal);
+        Steps.ItemsSource = steps;
+        clock.Tick += (_, _) => { foreach (var s in steps) s.Tick(); };
         Loaded += async (_, _) => await LoadStatus();
         Closed += (_, _) => { tray.Dispose(); menu.Dispose(); };
     }
@@ -89,6 +97,7 @@ public partial class WorkerWindow : Window
                 SetState("Join the fleet", StorageDrive.Items.Count == 0
                     ? "Mycelium needs a fixed local NTFS drive for worker data."
                     : "");
+                _ = LookForFleet();
             }
         }
         catch (Exception err)
@@ -97,14 +106,33 @@ public partial class WorkerWindow : Window
         }
     }
 
+    private async Task LookForFleet()
+    {
+        Network.Text = "Looking for a Mycelium fleet on this network…";
+        try
+        {
+            Network.Text = await Call("discover") == "found"
+                ? "A Mycelium fleet is on this network. Enter the code from myce invite --app."
+                : "No fleet answered on this network. Ask for a code with an address (myce invite --app --queue HOST).";
+        }
+        catch (Exception err)
+        {
+            Network.Text = "Could not look for a fleet on this network: " + err.Message;
+        }
+    }
+
+    private void CodeChanged(object sender, System.Windows.Controls.TextChangedEventArgs e) => SetState(State.Text, Detail.Text);
+
     private void SetState(string state, string detail)
     {
         State.Text = state;
         Detail.Text = detail;
         Detail.Visibility = detail.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         tray.Text = "Mycelium · " + state;
-        JoinButton.IsEnabled = !busy && StorageDrive.Items.Count > 0;
-        Invite.IsEnabled = !busy;
+        // Once the code is verified a retry resumes from the saved enrollment.
+        bool claimed = steps.Any(s => s.Id == "verify" && s.State == "done");
+        JoinButton.IsEnabled = !busy && StorageDrive.Items.Count > 0 && (claimed || Code.Text.Trim().Length > 0);
+        Code.IsEnabled = !busy;
         StorageDrive.IsEnabled = !busy;
         MoveButton.IsEnabled = !busy && worker == null;
         RetryButton.IsEnabled = !busy && worker == null;
@@ -158,9 +186,49 @@ public partial class WorkerWindow : Window
         if (string.Equals(Path.GetPathRoot(profile), drive.Root, StringComparison.OrdinalIgnoreCase))
             parent = profile;
         string path = Path.Combine(parent, "Mycelium");
-        string invite = Invite.Password;
-        Invite.Clear();
-        await Configure("join", path, invite, "Joining", "Setting up the dedicated WSL2 distro and joining the fleet.");
+        string code = Code.Text.Trim();
+        // A retry after the code was accepted keeps the finished steps.
+        if (!steps.Any(s => s.Id == "verify" && s.State == "done"))
+        {
+            steps.Clear();
+            foreach (var (id, title) in new[] {
+                ("find", "Find the fleet"), ("verify", "Verify the join code"),
+                ("linux", "Set up the Linux (WSL2) environment"), ("sandbox", "Start the runtime and check its job sandbox"),
+                ("register", "Register this PC with the fleet"), ("checks", "Check the GPU, storage and runtimes") })
+                steps.Add(new JoinStep(id, title));
+        }
+        Steps.Visibility = Visibility.Visible;
+        clock.Start();
+        busy = true;
+        SetState("Joining", "You can close this window. Mycelium keeps joining from the tray.");
+        try
+        {
+            await Stream("join", path, code, Apply);
+            Code.Clear();
+            busy = false;
+            await LoadStatus();
+        }
+        catch (Exception err)
+        {
+            busy = false;
+            if (steps.FirstOrDefault(s => s.Running) is JoinStep running)
+                running.Apply(new StepEvent(running.Id, "failed", err.Message, 0, 0));
+            bool claimed = steps.Any(s => s.Id == "verify" && s.State == "done");
+            SetState("Setup incomplete", claimed
+                ? "The code is already accepted. Fix the step below, then click Join fleet to continue."
+                : "Check the step below. A spent or expired code needs a new one from myce invite --app.");
+            Reveal();
+        }
+        finally
+        {
+            clock.Stop();
+        }
+    }
+
+    private void Apply(StepEvent e)
+    {
+        if (steps.FirstOrDefault(s => s.Id == e.Step) is JoinStep step)
+            step.Apply(e);
     }
 
     private async void Move(object sender, RoutedEventArgs e)
@@ -194,16 +262,22 @@ public partial class WorkerWindow : Window
         busy = true;
         Qualification.Text = "Checking the storage drive and Windows and WSL2 runtimes.";
         SetState("Off", "");
+        var checks = Steps.IsVisible ? steps.FirstOrDefault(s => s.Id == "checks") : null;
+        checks?.Apply(new StepEvent("checks", "running", "Checking the storage drive and Windows and WSL2 runtimes", 0, 0));
+        clock.Start();
         try
         {
             Qualification.Text = await Call("qualify", retry: retry);
+            checks?.Apply(new StepEvent("checks", "done", Qualification.Text, 0, 0));
         }
         catch (Exception err)
         {
             Qualification.Text = "Qualification unavailable. " + err.Message;
+            checks?.Apply(new StepEvent("checks", "failed", err.Message, 0, 0));
         }
         finally
         {
+            clock.Stop();
             busy = false;
             SetState("Off", "");
         }
@@ -271,6 +345,29 @@ public partial class WorkerWindow : Window
             if (!string.IsNullOrWhiteSpace(line))
                 detail = line;
         return detail;
+    }
+
+    /// Runs a command whose stdout is JSON step lines and reports each one.
+    private static async Task Stream(string action, string data, string input, Action<StepEvent> report)
+    {
+        using var proc = Start(action, data);
+        var errors = LastError(proc);
+        await proc.StandardInput.WriteLineAsync(input);
+        proc.StandardInput.Close();
+        while (await proc.StandardOutput.ReadLineAsync() is string line)
+        {
+            StepEvent? e = null;
+            try { e = JsonSerializer.Deserialize<StepEvent>(line); }
+            catch (JsonException) { }
+            if (e != null)
+                report(e);
+        }
+        await proc.WaitForExitAsync();
+        if (proc.ExitCode != 0)
+        {
+            string detail = await errors;
+            throw new InvalidOperationException(detail.Length > 0 ? detail : "The Mycelium command failed.");
+        }
     }
 
     private static async Task<string> Call(string action, string? data = null, string? input = null, bool retry = false)

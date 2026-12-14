@@ -3170,10 +3170,12 @@ func TestCommandRoundSnapshot(t *testing.T) {
 	if !replay.Binding.Replayed || !reflect.DeepEqual(replay.ReleaseAcks, first.ReleaseAcks) || len(replay.Directives) != 0 || successor.data.Current() != before {
 		t.Fatal("reinterpreted or replayed the original inventory")
 	}
+	// The round names the request. A retry that a later release reads
+	// differently (here, a changed reading) replays the round's decision.
 	different := report
 	different.Sample.FreeCPUs++
-	if _, _, err := workerCommand(t, successor, command.Checkin, wire(different, "8"), 3); !errors.Is(err, command.ErrConflict) {
-		t.Fatalf("changed known reading: %v", err)
+	if again := checkinCommand(t, successor, wire(different, "8"), 3); !again.Binding.Replayed || !reflect.DeepEqual(again.ReleaseAcks, first.ReleaseAcks) {
+		t.Fatal("a differently read retry was not its round's decision")
 	}
 	report.Round++
 	report.Retry = false

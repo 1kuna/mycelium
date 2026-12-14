@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Native checks. Fleet quick and the release script supply their selections.
+# Native checks. Fleet quick and the release script supply their selections;
+# CI runs release-linux for every package's Linux-only tests.
 set -euo pipefail
 usage() {
-  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full|release [PACKAGE...]]' >&2
+  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full|release [PACKAGE...]|release-linux]' >&2
   exit 2
 }
 mode=${1:-quick}
@@ -18,6 +19,7 @@ case "$mode" in
     ;;
   full) [[ $# == 1 ]] || usage ;;
   release) shift ;;
+  release-linux) [[ $# == 1 && $(uname -s) == Linux ]] || usage ;;
   *) usage ;;
 esac
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -79,6 +81,15 @@ if [[ $mode == release ]]; then
   fi
   exit 0
 fi
+if [[ $mode == release-linux ]]; then
+  python3 scripts/gate-related.py --linux-only > "$scratch/linux.tsv"
+  status=0
+  while IFS=$'\t' read -r package files; do
+    printf '\n== release %s ==\n' "$package"
+    release_linux_tests "$package" "$files" || status=1
+  done < "$scratch/linux.tsv"
+  exit "$status"
+fi
 
 status=0
 step() {
@@ -132,13 +143,10 @@ if [[ $mode == full ]]; then
   step python-client python_tests
   step ci-listener-regressions ci_listener_tests
 else
-  while IFS=$'\t' read -r package pattern linux_files || [[ -n $package ]]; do
+  while IFS=$'\t' read -r package pattern || [[ -n $package ]]; do
     [[ -n $package ]] || continue
     if [[ $package == @python-client ]]; then
       step python-client python_tests
-    elif [[ $package == @release-linux ]]; then
-      [[ $(uname -s) == Linux && $pattern == ./* && -n $linux_files ]] || usage
-      step "release $pattern" release_linux_tests "$pattern" "$linux_files"
     else
       step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
     fi

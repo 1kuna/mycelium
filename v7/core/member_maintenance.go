@@ -143,6 +143,33 @@ func (m *Member) SweepFiles(ctx context.Context, before time.Time, remove func(c
 	}
 }
 
+// timersDue runs the tick's timer pass on a pinned read, outside the
+// executor. Building that image took seconds under the executor lock every
+// second, and check-ins queued behind it (12-14). Only a tick that changes
+// something is ordered; the decision recomputes it at its own base, and a
+// timer that comes due after this read is caught by the next tick.
+func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
+	f, err := m.choices(term, 0)
+	if err != nil {
+		return false, err
+	}
+	f.Term = term
+	var due bool
+	err = m.bulkRead(ctx, func(v *paged.View) error {
+		q, p, _, err := m.exec.planImage(v, f)
+		if err != nil {
+			return err
+		}
+		a := &adminCommand{op: command.Tick, planning: p}
+		if err := a.prepareTick(q, f); err != nil {
+			return err
+		}
+		due = len(a.value.([]byte)) != 0
+		return nil
+	})
+	return due, err
+}
+
 func (m *Member) Tick(ctx context.Context) error {
 	term := m.LeaderTerm()
 	_, err := m.choices(term, 0)
@@ -230,8 +257,14 @@ func (m *Member) Tick(ctx context.Context) error {
 			return fmt.Errorf("machine %s event %d: %w", id, due.Op, err)
 		}
 	}
-	if err := m.orderEvent(ctx, term, command.Event{Op: command.Tick}, nil); err != nil {
-		return fmt.Errorf("tick decision: %w", err)
+	timers, err := m.timersDue(ctx, term)
+	if err != nil {
+		return fmt.Errorf("tick check: %w", err)
+	}
+	if timers {
+		if err := m.orderEvent(ctx, term, command.Event{Op: command.Tick}, nil); err != nil {
+			return fmt.Errorf("tick decision: %w", err)
+		}
 	}
 	// Reconstruct historical recipes on a pinned reader before taking
 	// the returned writer. Planning reads the tail at its actual base.
