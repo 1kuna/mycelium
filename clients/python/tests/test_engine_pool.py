@@ -59,9 +59,9 @@ class SizeTests(unittest.TestCase):
 class PoolTests(unittest.IsolatedAsyncioTestCase):
     async def test_admits_in_order_while_tokens_fit(self):
         pool = relay.Pool(WINDOW * 2, WINDOW, 8)
-        long = relay.Turn(262200, relay.OUTPUT_TOKENS, WINDOW)
+        long = relay.Turn(262200, 16384, WINDOW)
         await pool.admit(long)
-        shorts = [relay.Turn(40000, relay.OUTPUT_TOKENS, WINDOW) for _ in range(6)]
+        shorts = [relay.Turn(40000, 16384, WINDOW) for _ in range(6)]
         tasks = [asyncio.create_task(pool.admit(turn)) for turn in shorts]
         await asyncio.sleep(0)
         admitted = [turn for turn in shorts if turn in pool.turns]
@@ -99,28 +99,19 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         pool.release(first)
         self.assertEqual(pool.turns, set())
 
-    async def test_overrunning_turn_alone_is_stopped(self):
-        pool = relay.Pool(200000, 150000, 8)
-        steady = relay.Turn(60000, 20000, 150000)
-        runaway = relay.Turn(60000, 20000, 150000)
-        for turn in (steady, runaway):
-            turn.task = asyncio.create_task(asyncio.sleep(3600))
-            await pool.admit(turn)
-        pool.grow(steady, 15000)
-        pool.grow(runaway, 60000)
-        self.assertFalse(runaway.task.done())
-        pool.grow(runaway, 140000 - 60000 - 15000 - relay.MARGIN * 2 + 1)
+    async def test_unlimited_turn_holds_a_whole_window(self):
+        pool = relay.Pool(WINDOW * 2, WINDOW, 8)
+        first = relay.Turn(3000, None, WINDOW)
+        await pool.admit(first)
+        second = asyncio.create_task(pool.admit(relay.Turn(3000, None, WINDOW)))
+        limited = relay.Turn(3000, 20000, WINDOW)
+        third = asyncio.create_task(pool.admit(limited))
         await asyncio.sleep(0)
-        self.assertTrue(runaway.task.cancelled())
-        self.assertFalse(steady.task.done())
-        steady.task.cancel()
-
-    def test_reads_newest_completion_count_from_complete_lines(self):
-        stream = (b'data: {"choices":[],"timings":{"predicted_n":3}}\n\n'
-                  b'data: {"choices":[],"timings":{"predicted_n":4}}\n\ndata: {"choi')
-        latest, rest = relay.generated(stream)
-        self.assertEqual((latest, rest), (4, b'data: {"choi'))
-        self.assertEqual(relay.generated(rest + b'ces":[]}\n'), (None, b""))
+        # No room is lent against an open-ended turn, so none is ever stopped.
+        self.assertEqual(pool.turns, {first})
+        pool.release(first)
+        await asyncio.gather(second, third)
+        self.assertIn(limited, pool.turns)
 
 
 if __name__ == "__main__":

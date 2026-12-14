@@ -125,7 +125,7 @@ func TestPrepareWithdrawsIsolationWhenFuse2fsDisappears(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	c := NewWithProjectWheels(t.TempDir(), nil, isolatedProbeRunner{}, nil).(*Cache)
+	c := NewWithProjectWheels(t.TempDir(), nil, isolatedProbeRunner{}, nil, nil).(*Cache)
 	if !c.hasIsolatedBuildRuntime() {
 		t.Fatal("fixture must have a build runtime")
 	}
@@ -156,7 +156,7 @@ func TestPrepareWithdrawsIsolationWithoutFuseAccess(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", bin)
-	c := NewWithProjectWheels(t.TempDir(), nil, isolatedProbeRunner{}, nil).(*Cache)
+	c := NewWithProjectWheels(t.TempDir(), nil, isolatedProbeRunner{}, nil, nil).(*Cache)
 	r := sourceLockFixture(t, "registry")
 	r.ImageKey = isolatedImageKey(r, "fixture")
 	r.Key = r.ImageKey

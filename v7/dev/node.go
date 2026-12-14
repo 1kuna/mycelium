@@ -509,7 +509,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			log.Printf("worker: storage disk is not lent: %v", err)
 		}
 	}
-	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel)
+	images, _ := cfg.Transfer.(env.ImageShare)
+	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel, images)
 	if native.Disposable {
 		cache.(*env.Cache).DevVolumeProbe = func(ctx context.Context, uv string) error {
 			return probeVolume(ctx, native, uv)
