@@ -36,7 +36,7 @@ function Assert-Install([string] $Version) {
 
 # The finish page, read from the built MSI (decompiled by WiX's dark): a
 # "Launch Mycelium" box ticked by default, and Finish running the launch
-# action for the installed app.
+# action for the installed app while it is ticked.
 $wix = Join-Path ${env:ProgramFiles(x86)} 'WiX Toolset v3.14\bin'
 if ($env:WIX) { $wix = Join-Path $env:WIX 'bin' }
 $source = Join-Path $env:RUNNER_TEMP 'mycelium-msi.wxs'
@@ -50,7 +50,10 @@ function Msi-Property([string] $Name) {
 try {
 if ((Msi-Property 'WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT') -ne 'Launch Mycelium') { throw 'The finish page does not offer Launch Mycelium' }
 if ((Msi-Property 'WIXUI_EXITDIALOGOPTIONALCHECKBOX') -ne '1') { throw 'Launch Mycelium is not ticked by default' }
-if (@(Msi-Nodes "//*[@Event='DoAction' and @Value='LaunchMycelium']").Count -ne 1) { throw 'Finish does not run the launch action' }
+# dark leaves out WixUI's ControlEvent rows, so the Finish link is read from the installer source.
+$finish = @(Select-Xml -LiteralPath (Join-Path $PSScriptRoot '..\apps\windows-tray\Installer.wxs') `
+    -XPath "//*[local-name()='Publish' and @Dialog='ExitDialog' and @Control='Finish' and @Event='DoAction' and @Value='LaunchMycelium']" | ForEach-Object Node)
+if ($finish.Count -ne 1 -or $finish[0].InnerText -notmatch 'WIXUI_EXITDIALOGOPTIONALCHECKBOX\s*=\s*1') { throw 'Finish does not run the launch action while the box is ticked' }
 if (@(Msi-Nodes "//*[local-name()='CustomAction' and @Id='LaunchMycelium' and @DllEntry='WixShellExec']").Count -ne 1) { throw 'The launch action is not a shell launch' }
 if ((Msi-Property 'WixShellExecTarget') -ne '[#Tray]') { throw 'The launch action does not target the installed app' }
 if (@(Msi-Nodes "//*[local-name()='File' and @Id='Tray' and @Name='Mycelium.exe']").Count -ne 1) { throw 'The launch target is not Mycelium.exe' }
