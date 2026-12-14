@@ -111,6 +111,7 @@ func (s *Store) Freeze(ctx context.Context, fn func(*View, func() error) error) 
 		return ErrBusy
 	}
 	defer s.writer.Unlock()
+	ctx = uninterrupted(ctx)
 	return s.Read(ctx, func(v *View) error {
 		check := func() error {
 			if err := v.ctx.Err(); err != nil {

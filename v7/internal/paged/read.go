@@ -527,6 +527,7 @@ func (s *Store) Collect(ctx context.Context) error {
 		return ErrBusy
 	}
 	defer s.writer.Unlock()
+	ctx = uninterrupted(ctx)
 	if !s.reserve(preparation, workBytes, false) {
 		return ErrBusy
 	}

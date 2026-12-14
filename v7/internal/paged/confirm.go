@@ -16,6 +16,7 @@ func (s *Store) Confirm(ctx context.Context, b Binding, want Seal) error {
 		return ErrBusy
 	}
 	defer s.writer.Unlock()
+	ctx = uninterrupted(ctx)
 	if b.Base != s.Current() {
 		return ErrBase
 	}
@@ -80,6 +81,7 @@ func (s *Store) confirmedSeal(ctx context.Context, b Binding, verify bool) (Seal
 		return Seal{}, ErrBusy
 	}
 	defer s.writer.Unlock()
+	ctx = uninterrupted(ctx)
 	if b.Base != s.Current() {
 		return Seal{}, ErrBase
 	}

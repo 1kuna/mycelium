@@ -311,6 +311,8 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 		return Seal{}, false, ErrBusy
 	}
 	defer s.writer.Unlock()
+	stop := ctx
+	ctx = uninterrupted(ctx)
 	p := preparation
 	if expected != 0 {
 		p = apply
@@ -356,7 +358,7 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 	var pages int64
 	radix := radixBatch{gen: c.Generation}
 	for i := 0; i < limit; i++ {
-		if err := ctx.Err(); err != nil {
+		if err := stop.Err(); err != nil {
 			return Seal{}, false, err
 		}
 		work := newStep(tx)
@@ -549,6 +551,7 @@ func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
 		return ErrBusy
 	}
 	defer s.writer.Unlock()
+	ctx = uninterrupted(ctx)
 	if b.Base != s.Current() {
 		return ErrBase
 	}

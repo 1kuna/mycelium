@@ -358,6 +358,8 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 		return ErrBusy
 	}
 	defer s.writer.Unlock()
+	stop := ctx
+	ctx = uninterrupted(ctx)
 	pool := preparation
 	if snapshot != nil {
 		pool = apply
@@ -402,7 +404,7 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 	raw, _ := binary.Append(nil, binary.BigEndian, g.Root)
 	// A single autocommit statement moves the complete root including
 	// position, receipt and event indexes. No disk I/O under the pin lock.
-	if err := ctx.Err(); err != nil {
+	if err := stop.Err(); err != nil {
 		return err
 	}
 	if beforePublish != nil {
@@ -698,11 +700,19 @@ func (s *Store) Ingress(decode func() error) error {
 
 // Probe forces a real FULL-sync commit outside the published inventory.
 // A failed application volume may still allow ordinary read transactions.
+// A cancelled context interrupts SQLite mid-statement. The driver then
+// reports the connection unusable, database/sql discards it, and its open
+// write transaction keeps the WAL write lock: every later writer gets
+// SQLITE_BUSY until the process exits. Writers observe cancellation only
+// between statements.
+func uninterrupted(ctx context.Context) context.Context { return context.WithoutCancel(ctx) }
+
 func (s *Store) Probe(ctx context.Context) error {
 	if !s.writer.TryLock() {
 		return ErrBusy
 	}
 	defer s.writer.Unlock()
+	ctx = uninterrupted(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
