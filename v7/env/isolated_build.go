@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -44,7 +45,48 @@ func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
 	return hash(struct{ Project, Recipe string }{project, "isolated-python-image-v2:" + RecipeKey(r)})
 }
 
+// The queue compiles every live job's recipes on each plan; parsing the same
+// lock file each time held its decisions for seconds. The selection depends
+// only on the recipe and project.
+type isolatedSelection struct {
+	key      string
+	estimate uint64
+}
+
+var (
+	isolatedMu    sync.Mutex
+	isolatedCache = map[string]isolatedSelection{}
+)
+
 func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
+	raw, err := json.Marshal(struct {
+		R       *contract.EnvironmentRecipe
+		Project string
+	}{r, project})
+	if err != nil {
+		selectIsolatedRecipeUncached(r, project)
+		return
+	}
+	sum := sha256.Sum256(raw)
+	id := string(sum[:])
+	isolatedMu.Lock()
+	s, ok := isolatedCache[id]
+	isolatedMu.Unlock()
+	if !ok {
+		c := *r
+		selectIsolatedRecipeUncached(&c, project)
+		s = isolatedSelection{c.ImageKey, c.StagingEstimate}
+		isolatedMu.Lock()
+		if len(isolatedCache) >= 4096 {
+			clear(isolatedCache)
+		}
+		isolatedCache[id] = s
+		isolatedMu.Unlock()
+	}
+	r.ImageKey, r.StagingEstimate = s.key, s.estimate
+}
+
+func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string) {
 	r.ImageKey = isolatedImageKey(*r, project)
 	if r.ImageKey == "" {
 		return
