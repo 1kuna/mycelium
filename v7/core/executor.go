@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -18,11 +19,12 @@ import (
 
 // An executor has no queue, Raft owner, clock, random source or I/O hooks.
 type executor struct {
-	data     *paged.Store
-	scratch  string
-	planning sync.Mutex
-	alerts   func(contract.View) []contract.Alert
-	install  orderedInstaller
+	data         *paged.Store
+	scratch      string
+	planning     sync.Mutex
+	observations atomic.Pointer[observationPrefix]
+	alerts       func(contract.View) []contract.Alert
+	install      orderedInstaller
 }
 
 type orderedInstaller func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error)

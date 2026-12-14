@@ -102,7 +102,7 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		if v.Root() != base {
 			return paged.ErrBase
 		}
-		q, p, h, err := planImage(v, f)
+		q, p, h, err := e.planImage(v, f)
 		if err != nil {
 			return err
 		}
@@ -234,7 +234,10 @@ func (e *executor) planDemand(v *paged.View, clock int64) (map[string]string, er
 }
 
 func planRows(v *paged.View, table string, fn func(*paged.View, int64) error) error {
-	var after paged.Key
+	return planRowsAfter(v, table, paged.Key{}, fn)
+}
+
+func planRowsAfter(v *paged.View, table string, after paged.Key, fn func(*paged.View, int64) error) error {
 	for {
 		var row int64
 		var more bool
@@ -302,14 +305,26 @@ func (p *planExecution) readGrants(v *paged.View, q *Queue) error {
 	return nil
 }
 
-func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
-	if err := readPolicy(v, q); err != nil {
+// Only legacy custody reconciliation can remove an observation. Once that
+// migration is committed, every later committed view of this member shares
+// the prefix, even after snapshot installation. Older pins scan independently.
+type observationPrefix struct {
+	index uint64
+	after paged.Key
+	rows  []contract.Observation
+}
+
+func (e *executor) readObservations(v *paged.View, q *Queue) error {
+	var cacheable bool
+	if _, err := pagedRow(v, store.Settings, custodyModelVersion, &cacheable); err != nil {
 		return err
 	}
-	if err := readPlanMachines(v, q.machines, f.Term); err != nil {
-		return err
+	prior := e.observations.Load()
+	var after paged.Key
+	if cacheable && prior != nil && prior.index <= v.Root().Index {
+		q.obs, after = prior.rows, prior.after
 	}
-	if err := planRows(v, store.Observations, func(pin *paged.View, n int64) error {
+	err := planRowsAfter(v, store.Observations, after, func(pin *paged.View, n int64) error {
 		var raw bytes.Buffer
 		if err := pin.ReadStep(func(step *paged.View) error { return step.Copy(store.Column(store.Observations, n, "data"), &raw) }); err != nil {
 			return err
@@ -325,15 +340,29 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 			if err != nil && !errors.Is(err, paged.ErrMissing) {
 				return err
 			}
-			if err == nil {
+			if errors.Is(err, paged.ErrMissing) {
+				cacheable = false
+			} else {
 				if err := json.Unmarshal(data, &o.Observation); err != nil {
 					return err
 				}
 			}
 		}
 		q.obs = append(q.obs, o.Observation)
+		after = store.AfterRow(store.Observations, n)
 		return nil
-	}); err != nil {
+	})
+	if err == nil && cacheable && (prior == nil || v.Root().Index >= prior.index && after != prior.after) {
+		e.observations.CompareAndSwap(prior, &observationPrefix{v.Root().Index, after, slices.Clip(q.obs)})
+	}
+	return err
+}
+
+func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
+	if err := readPolicy(v, q); err != nil {
+		return err
+	}
+	if err := readPlanMachines(v, q.machines, f.Term); err != nil {
 		return err
 	}
 	if err := p.readGrants(v, q); err != nil {
@@ -608,7 +637,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	return true, nil
 }
 
-func planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
+func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
 	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
 	p := &planExecution{rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
@@ -621,6 +650,9 @@ func planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHist
 	q.capacitySpells = map[projectSlot]time.Time{}
 	for _, spell := range h.Spells {
 		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since
+	}
+	if err := e.readObservations(v, q); err != nil {
+		return nil, nil, h, err
 	}
 	if err := p.image(v, q, f); err != nil {
 		return nil, nil, h, err
