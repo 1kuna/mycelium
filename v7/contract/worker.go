@@ -634,6 +634,7 @@ type Launch struct {
 	Models           map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
 	Source           *FileRef                 `json:"source,omitempty"` // frozen source bundle (prepare_source)
 	Outputs          map[string]string        `json:"outputs,omitempty"`
+	KeepOutputs      bool                     `json:"keep_outputs,omitempty"` // a waiting job reads them: also keep them in this machine's input cache
 	KeepOnFailure    []KeepFile               `json:"keep_on_failure,omitempty"`
 	Resumable        bool                     `json:"resumable"`
 	CheckpointPolicy string                   `json:"checkpoint_policy,omitempty"` // local_files sets MYCE_CHECKPOINT_PROTOCOL
@@ -668,7 +669,8 @@ type AttemptResult struct {
 	Cause           *Cause              `json:"cause,omitempty"`
 	Outcome         Outcome             `json:"outcome"`
 	Outputs         FileManifest        `json:"outputs,omitempty"`
-	Kept            FileManifest        `json:"kept,omitempty"` // keep_on_failure files
+	Kept            FileManifest        `json:"kept,omitempty"`   // keep_on_failure files
+	Cached          []string            `json:"cached,omitempty"` // input cache keys the attempt added on its machine (Launch.KeepOutputs)
 	Peaks           map[string]PoolPeak `json:"peaks,omitempty"`
 	Run             time.Duration       `json:"run"`
 	Setup           time.Duration       `json:"setup"`   // grant to command start: staging + build + check

@@ -187,13 +187,14 @@ func TestCheckinsLandWhenTheQueueIsSlowerThanThePeriod(t *testing.T) {
 }
 
 // A lost reply re-delivers start; duplicates are ignored; the attempt runs
-// once, and its accepted result carries its outputs.
+// once, and its accepted result carries its outputs and, since a waiting job
+// reads them, the cache key it kept them under.
 func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	h := newHarness(t)
 	shared := filepath.Join(t.TempDir(), "input")
 	model := filepath.Join(t.TempDir(), "model")
 	h.w.cfg.Stager = fakeStager{env: map[string]string{"MYCE_INPUT_FIXTURE": shared, "MYCE_MODEL_FIXTURE": model}}
-	d := start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })
+	d := start(ref1, func(l *contract.Launch) { l.Outputs, l.KeepOutputs = map[string]string{"r.txt": "r.txt"}, true })
 	h.api.drop = 1
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}}) // lost on the way back
 	h.cycle()
@@ -222,7 +223,8 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	h.runner.proc(0).exit(contract.Exit{Code: 0})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	res, _ := h.api.result()
-	if !res.Success || res.Outcome != contract.OutcomeAccepted || res.Outputs["r.txt"].SizeBytes != 3 || !res.Released || res.Session != h.w.session {
+	if !res.Success || res.Outcome != contract.OutcomeAccepted || res.Outputs["r.txt"].SizeBytes != 3 || !res.Released || res.Session != h.w.session ||
+		!slices.Equal(res.Cached, []string{contract.FileKey(res.Outputs["r.txt"])}) {
 		t.Fatalf("result: %+v", res)
 	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})

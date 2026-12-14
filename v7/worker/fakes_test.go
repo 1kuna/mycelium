@@ -513,6 +513,9 @@ func (s fakeStager) Stage(context.Context, contract.Launch, string) (contract.St
 }
 func (fakeStager) Cached() []string { return nil }
 
+// Adopt takes every file it is offered, as a stager with idle room does.
+func (fakeStager) Adopt(context.Context, *os.File, bool) bool { return true }
+
 // fakeTransfer stores bytes by digest.
 type fakeTransfer struct {
 	mu     sync.Mutex

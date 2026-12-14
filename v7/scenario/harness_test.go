@@ -560,7 +560,14 @@ func (m *machine) exit(job string, exitCode int, outputs map[string]string) erro
 		res.Success, res.Outcome = true, contract.OutcomeAccepted
 		res.Outputs = contract.FileManifest{}
 		for name, data := range outputs {
-			res.Outputs[name] = m.f.put(data)
+			ref := m.f.put(data)
+			res.Outputs[name] = ref
+			if a.launch.KeepOutputs { // as the worker does after publishing
+				m.mu.Lock()
+				m.cached = append(m.cached, contract.FileKey(ref))
+				m.mu.Unlock()
+				res.Cached = append(res.Cached, contract.FileKey(ref))
+			}
 		}
 	default:
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &exitCode}

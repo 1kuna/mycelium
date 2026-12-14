@@ -245,6 +245,54 @@ func TestPlacement(t *testing.T) {
 			t.Fatal("ran where its input must be fetched")
 		}
 	})
+	t.Run("an after: child runs where its parent's outputs are", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		far := f.machine("cpu-a")
+		output := strings.Repeat("o", 1<<20)
+		consume := func() contract.Spec { return sized(command("consume"), 40) } // one per machine at a time
+		// The far machine learns the consumer's run time and a slow link:
+		// 1 MiB in ten minutes.
+		warm := f.submit(consume())
+		f.until("the first consumer starts", far.runsAny(warm.ID))
+		a := far.attempt(warm.ID)
+		a.staged, a.staging = 1<<20, 10*time.Minute
+		if err := far.exit(warm.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.step()
+		blocker := f.submit(sized(command("blocker"), 40))
+		f.until("the blocker takes the far machine", far.runsAny(blocker.ID))
+		maker := f.join(cpuBox, "maker")
+		p := sized(command("produce"), 40)
+		p.Outputs = map[string]string{"out.bin": "out.bin"}
+		prod := f.submit(p)
+		c := consume()
+		c.After = &contract.PieceDependency{Job: prod.ID, Outputs: map[string]string{"in.bin": "out.bin"}}
+		child := f.submit(c)
+		f.until("the producer runs", maker.runsAny(prod.ID))
+		if !maker.attempt(prod.ID).launch.KeepOutputs {
+			t.Fatal("the producer was not told a waiting job reads its outputs")
+		}
+		if err := far.exit(blocker.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.step()
+		if err := maker.exit(prod.ID, 0, map[string]string{"out.bin": output}); err != nil {
+			t.Fatal(err)
+		}
+		f.until("the child starts", func() bool { return maker.runs(child.ID) || far.runs(child.ID) })
+		if !maker.runs(child.ID) {
+			t.Fatal("the child fetched its parent's outputs to another machine")
+		}
+		in := maker.attempt(child.ID).launch.Inputs["in.bin"]
+		if !slices.Contains(maker.cached, contract.FileKey(in)) {
+			t.Fatalf("the child's input %v is not in the parent machine's cache", in)
+		}
+		// Durable publication still completed.
+		if got, err := f.fetch(f.job(prod.ID).OutputRefs["out.bin"]); err != nil || got != output {
+			t.Fatalf("published output: %d bytes, %v", len(got), err)
+		}
+	})
 	t.Run("jobs with a large input wait for its holder within a learned wait", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		far := f.machine("cpu-a")

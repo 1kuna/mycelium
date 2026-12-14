@@ -565,4 +565,4 @@ type imageShare struct {
 	cache *files.Stager
 }
 
-func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f) }
+func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f, false) }

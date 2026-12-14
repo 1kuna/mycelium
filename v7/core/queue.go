@@ -541,6 +541,7 @@ type txn struct {
 	replanRAM       string    // machine that retired a superseded grant in this transaction
 	kick            bool
 	fleet           *contract.FleetRelease
+	cached          map[string][]string // machine -> input cache keys a result added, until its next check-in lists them
 }
 
 // queueView binds lookups to the same snapshot as a decision or reply.
@@ -860,6 +861,15 @@ func (w *txn) install() {
 			q.attempts[id] = a
 		} else {
 			delete(q.attempts, id)
+		}
+	}
+	for id, keys := range w.cached {
+		if mm := q.machines[id]; mm != nil {
+			for _, k := range keys {
+				if !slices.Contains(mm.cached, k) {
+					mm.cached = append(slices.Clip(mm.cached), k)
+				}
+			}
 		}
 	}
 	for id, m := range w.machines {
