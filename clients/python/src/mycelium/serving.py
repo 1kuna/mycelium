@@ -23,6 +23,9 @@ from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMI
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
+# An agent between turns is still using its engine: tool calls and review
+# leave gaps of minutes. Queue handoff waits at least this long after a turn.
+ACTIVE_SECONDS = 10 * 60
 # Covers the relay's total HTTP deadline, including prefill.
 REQUEST_SECONDS = 1800
 
@@ -67,6 +70,7 @@ class PoolState:
         self.high_water = {}
         self.activity = {}
         self.reload_ms = {}
+        self.cold_ms = None  # the latest measured load, request to ready
         self.retiring = set()
         self.holds = {}
         self.persistent = False
@@ -78,6 +82,7 @@ class PoolState:
             self.keys = saved["keys"]
             self.activity = saved.get("activity", {})
             self.reload_ms = saved.get("reload_ms", {})
+            self.cold_ms = saved.get("cold_ms")
             self.holds = saved.get("holds", {})
             self.retiring = set(saved.get("retiring", []))
             self.recipe = saved["recipe"]
@@ -103,7 +108,7 @@ class PoolState:
             "deployment": self.deployment,
             "high_water": self.high_water,
             "persistent": self.persistent, "on_demand": True,
-            "reload_ms": self.reload_ms, "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
+            "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
             "slots": self.slots,
         }).encode())
 
@@ -196,6 +201,7 @@ class Replica:
         self.idle.set()
         self.pending = {}
         self.drain_started = asyncio.Event()
+        self.load = None  # the relay's admitted and queued turns, when it sizes them
 
     def deliver(self, key, frame):
         queue = self.pending.get(key)
@@ -221,6 +227,9 @@ class Replica:
                         self.drain_started.set()
                         for key in list(self.pending):
                             self.deliver(key, data)
+                        continue
+                    if "load" in data:
+                        self.load = data["load"]
                         continue
                     key = data["id"]
                 else:
@@ -425,7 +434,8 @@ class Gateway:
             return ws
         started = self.loading.pop(job, None)
         if started is not None:
-            self.state.reload_ms[job] = max(1, round(1000 * (time.monotonic() - started)))
+            self.state.reload_ms[job] = self.state.cold_ms = max(1, round(1000 * (time.monotonic() - started)))
+            self.state.activity[job] = self.clock()
             self.state.save()
         replica = self.connected[job] = Replica(ws, attempt, self.engine_model)
         self.changed.set()
@@ -734,7 +744,9 @@ async def handoff(pools):
                 for pool in pools if not (pool.replacement or pool.releasing or pool.closing)
                 for job, replica in pool.live().items()
                 if job in pool.published and job in pool.state.reload_ms
-                and not (replica.active or replica.pending or replica.streams)}
+                and not (replica.active or replica.pending or replica.streams)
+                and pool.clock() - pool.state.activity.get(job, 0)
+                >= max(ACTIVE_SECONDS, pool.state.reload_ms[job] / 1000)}
 
     offered = idle()
     if not offered:
@@ -871,7 +883,9 @@ def residency(pools, resident_only=False):
                 phase = "loaded"
             else:
                 phase = "loading"
-            if replica:
+            if replica and replica.load:
+                waiting += replica.load["waiting"]
+            elif replica:
                 waiting += max(0, replica.active - pool.slots)
             engines.append(dict(id=job, state=phase, in_flight=replica.active if replica else 0,
                                 streams=replica.streams if replica else 0))
@@ -985,7 +999,8 @@ def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
         secret.write_text(relay_key)
         inputs["relay.key"] = secret
         if relay:
-            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert})
+            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert,
+                           "engine_pool.py": Path(__file__).with_name("engine_pool.py")})
         for name, source in inputs.items():
             files[name] = client.upload_file(source, project=job["project"], class_="interactive")
     job["class"] = "interactive"
@@ -993,6 +1008,10 @@ def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
     job.setdefault("needs", {})["network"] = True
     if relay:
         run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
+        # engine_pool.py sizes the shared KV pool to the engine's device grant.
+        if "memory_gb" in job["needs"]:
+            engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
+            engine.setdefault("env", {})["ENGINE_MEMORY_GB"] = str(job["needs"]["memory_gb"])
     return job
 
 

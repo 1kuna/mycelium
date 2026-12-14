@@ -1430,15 +1430,21 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 await relay.close()
 
     async def test_queue_handoff_rechecks_the_entire_idle_set(self):
-        from mycelium.serving import Gateway, PoolState, handoff
+        from mycelium.serving import ACTIVE_SECONDS, Gateway, PoolState, handoff
 
         with tempfile.TemporaryDirectory() as tmp:
             client = self.one_worker()
             state = PoolState(Path(tmp, "state"), client, "fixture")
             state.keys = {"key": ["a", "b"]}
             state.reload_ms = {"a": 10, "b": 20}
+            # b answered a turn within the active window: an agent is still on it.
+            state.activity = {"a": 100 - ACTIVE_SECONDS, "b": 100 - ACTIVE_SECONDS + 1}
             pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 8, clock=lambda: 100)
             pool.connected = {name: self.replica() for name in ("a", "b")}
+            client._call.return_value = {}
+            await handoff([pool])
+            self.assertEqual([e["id"] for e in client._call.call_args.args[2]], ["a"])
+            state.activity["b"] -= 1
             refs = [dict(id=name, attempt=1) for name in ("a", "b")]
             advice = dict(head="waiting", engines=refs)
             for change in ("busy", "pending", "reconnect", "turn"):
@@ -1460,6 +1466,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(state.retiring or state.holds)
                 self.assertEqual(pool.published, {"a", "b"})
 
+            state.activity["b"] = 100 - ACTIVE_SECONDS
             client._call.return_value = advice
             def cancel(job):
                 self.assertFalse(pool.published)
@@ -1544,6 +1551,25 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             for i in range(64):
                 group.targets()[0].pending[i] = True
             self.assertEqual([len(r.pending) for r in group.targets()], [59, 5])
+
+    async def test_cold_admission_prefers_the_faster_measured_load(self):
+        from mycelium.deployments import Deployment
+        from mycelium.serving import Gateway, PoolState, request_capacity
+        from mycelium.gguf import TARGETS
+
+        client = self.one_worker()
+        client.submit.return_value = {"fan_out": {"children": ["engine"]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            def pool(name, cold_ms):
+                state = PoolState(Path(tmp, name), client, "fixture")
+                state.cold_ms = cold_ms
+                job = dict(project="fixture", name=name, targets=[TARGETS[1]], needs=dict(memory_gb=2))
+                return Gateway(client, job, "demo", "caller", state, 1)
+
+            slow, fast = pool("slow", 272000), pool("fast", 31000)
+            await request_capacity([slow, fast], Deployment(272000, [slow, fast]).reserve)
+            self.assertEqual(client.submit.call_args.args[0]["name"], "fast")
+            self.assertEqual(fast.published, {"engine"})
 
     async def test_retry_moves_only_an_unstarted_load(self):
         from mycelium.deployments import Deployment
@@ -1903,7 +1929,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             client.upload_file.assert_not_called()
             job = prepare(client, path, "https://localhost", fixtures / "transfer-cert.pem", "worker")
             self.assertEqual(base64.b64decode(job["environment"]["files"][lock.name]), lock.read_bytes())
-            self.assertEqual(set(job["files"]), {"relay.py", "relay.crt", "relay.key"})
+            self.assertEqual(set(job["files"]), {"relay.py", "relay.crt", "relay.key", "engine_pool.py"})
 
 
 @unittest.skipUnless(os.environ.get("MYCE_TEST_SERVING") == "1", "requires myce dev --workers 2")
