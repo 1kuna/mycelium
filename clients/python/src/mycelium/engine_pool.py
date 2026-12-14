@@ -51,9 +51,12 @@ def projected_args(args):
 
 def project(fit, args, parallel, pool):
     """Device bytes the loader would allocate, from llama.cpp's own estimate."""
-    command = [str(fit), "--fit-print", "on", *args, "--parallel", str(parallel),
-               "--ctx-size", str(pool), "--kv-unified"]
-    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
+    # The projection tool refuses --kv-unified. Split or unified, the pool
+    # has the same cells and one recurrent state per sequence.
+    command = [str(fit), "--fit-print", "on", *args, "--parallel", str(parallel), "--ctx-size", str(pool)]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=300)
+    if result.returncode:
+        raise RuntimeError("memory projection failed: " + result.stderr[-2000:])
     rows = [line.split() for line in result.stdout.splitlines() if line.strip()]
     if len(rows) != 2 or rows[1][0] != "Host" or any(len(row) != 4 for row in rows):
         raise ValueError("expected a single-device memory projection")
