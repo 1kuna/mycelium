@@ -441,13 +441,10 @@ const EnvironmentBuildLimit = 2 * time.Hour
 // EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
 const EnvironmentRetryDelay = time.Minute
 
-// EnvironmentBuildStagingBytes caps the preallocated isolated build volume
-// and the verified copy published from it.
-const EnvironmentBuildStagingBytes = 16 << 30
-
 // IsolatedStagingBytes sizes the bounded build volume. Leave at least
 // 512 MiB for Python, uv and filesystem overhead, and align the backing file
-// for both APFS and ext4. A measured build takes precedence over a lock estimate.
+// for both APFS and ext4. A measured build takes precedence over a lock
+// estimate. Only the host's room bounds it, through disk admission.
 func (r *EnvironmentRecipe) IsolatedStagingBytes(measured uint64) uint64 {
 	bytes := measured
 	if bytes == 0 {
@@ -457,17 +454,15 @@ func (r *EnvironmentRecipe) IsolatedStagingBytes(measured uint64) uint64 {
 		bytes = 1 << 30
 	}
 	const mib = 1 << 20
-	bytes = min(max(bytes, 512*mib), EnvironmentBuildStagingBytes)
-	return (bytes + mib - 1) / mib * mib
+	bytes = max(bytes, 512*mib)
+	return AddBytes(bytes, mib-1) / mib * mib
 }
 
 func (r *EnvironmentRecipe) PreparationDisk(scratch uint64, staging map[string]uint64) uint64 {
 	if r.IsolatedImage() {
-		if staging == nil {
-			return max(scratch, EnvironmentBuildStagingBytes) // older worker
-		}
 		// The verified copy and the preallocated volume coexist at publication.
-		return max(scratch, 2*r.IsolatedStagingBytes(staging[r.Key]))
+		staged := r.IsolatedStagingBytes(staging[r.Key])
+		return max(scratch, AddBytes(staged, staged))
 	}
 	return scratch
 }
