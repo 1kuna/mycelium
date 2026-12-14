@@ -128,7 +128,8 @@ func (c *Client) Has(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return nil
 	})
 	var api *contract.APIError
-	if errors.As(err, &api) && api.Status == http.StatusNotFound {
+	if errors.As(err, &api) && (api.Status == http.StatusNotFound ||
+		(api.Status == http.StatusGone && api.Code == contract.CodeResultExpired)) {
 		return false, nil
 	}
 	return ok, err
