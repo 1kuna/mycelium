@@ -324,6 +324,7 @@ func (s *Store) Current() Root {
 // A batch has one owner. An error, including a failed write that the
 // caller ignores, poisons the entire private generation.
 type Batch struct {
+	seedIndex    *stepTx
 	seedSequence uint64
 	origin       Key
 	seed         *sql.Tx

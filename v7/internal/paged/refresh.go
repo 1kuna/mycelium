@@ -116,11 +116,17 @@ func (s *Store) refreshSeed(ctx context.Context, base Root, pin string, sequence
 		return err
 	}
 	batch := &Batch{store: s, id: c.Generation, ctx: ctx, seed: tx, remaining: math.MaxInt64, seedSequence: sequence}
+	// Keep changed paths across all the rows of this suffix. The page
+	// buffer flushes independently of the atomic publication boundary.
+	batch.seedIndex = &stepTx{Tx: tx, operations: math.MaxInt64, radix: &radixBatch{gen: c.Generation}}
 	if err := edit(batch); err != nil {
 		return err
 	}
 	if batch.err != nil {
 		return batch.err
+	}
+	if err := batch.seedIndex.flushRadix(ctx); err != nil {
+		return err
 	}
 	var payload int64
 	if err := tx.QueryRow("SELECT payload FROM indexed WHERE gen=?", c.Generation).Scan(&payload); err != nil {
