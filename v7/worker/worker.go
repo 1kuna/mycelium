@@ -114,6 +114,8 @@ type worker struct {
 	session           string
 	ledger            string
 	rounds            workerRounds
+	checkinTimes      []time.Duration // owned by the check-in loop
+	checkinFailures   int
 	demand            demandState
 	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
@@ -689,8 +691,21 @@ func (w *worker) cycle(ctx context.Context) {
 	if seal := w.rounds.seal; seal != nil {
 		c.TerminalGeneration = seal.Generation
 	}
+	started := w.clock.Now()
 	reply, err := w.cfg.API.Checkin(heartbeat, c)
 	cancel()
+	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
+	if err != nil {
+		w.checkinFailures++
+	}
+	if len(w.checkinTimes) == 100 {
+		slices.Sort(w.checkinTimes)
+		slow, _ := slices.BinarySearch(w.checkinTimes, time.Second)
+		log.Printf("worker: 100 check-ins p99=%v max=%v >=1s=%d errors=%d",
+			w.checkinTimes[98], w.checkinTimes[99], 100-slow, w.checkinFailures)
+		w.checkinTimes = w.checkinTimes[:0]
+		w.checkinFailures = 0
+	}
 	if err != nil {
 		var api *contract.APIError
 		if errors.As(err, &api) && api.Code == contract.CodeClusterRequired && w.cfg.Cluster == "" && w.cfg.Restart != nil {

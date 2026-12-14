@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -151,9 +152,10 @@ func executable() (string, error) {
 // the approved release first: it returns errUpgraded, before serving or
 // after an approval, once that release's binary is in place.
 func queueRole(args []string) error {
-	var hook string
+	var hook, memberDir string
 	var allow []string
-	n, token, _, err := node(args, "queue", func(f *flag.FlagSet) {
+	n, token, pin, err := node(args, "queue", func(f *flag.FlagSet) {
+		f.StringVar(&memberDir, "member-dir", "", "private directory of an enrolled non-storage voter")
 		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start; default: the installed health_hook)")
 		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the installed notify_allow)", func(v string) error {
 			allow = append(allow, v)
@@ -162,6 +164,17 @@ func queueRole(args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if memberDir != "" {
+		if !filepath.IsAbs(memberDir) || filepath.Base(memberDir) != "member" || pin == "" {
+			return errors.New("queue peer requires its absolute member directory and installed queue pin")
+		}
+		if _, err := os.Stat(filepath.Join(memberDir, "member.json")); err != nil {
+			return err
+		}
+		n.DB = filepath.Join(filepath.Dir(memberDir), "queue.db")
+		n.NASRoot = ""
+		n.JoiningListen = ""
 	}
 	hook = cmp.Or(hook, n.HealthHook)
 	if len(allow) == 0 {
@@ -181,20 +194,34 @@ func queueRole(args []string) error {
 		return err
 	}
 	defer q.Close()
-	cert, pin, err := install.LoadIdentity(install.IdentityPath(root))
-	if err != nil {
-		return err
+	if q.RemoteMember() != (memberDir != "") {
+		return errors.New("queue member role differs from enrollment")
+	}
+	var cert tls.Certificate
+	if memberDir == "" {
+		cert, pin, err = install.LoadIdentity(install.IdentityPath(root))
+		if err != nil {
+			return err
+		}
 	}
 	exe, err := executable()
 	if err != nil {
 		return err
 	}
-	upgraded := false
-	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded = true; stop() }}
-	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
-		return errUpgraded
-	} else if err != nil {
-		fmt.Fprintln(os.Stderr, "myce queue: approved release not installed:", err)
+	var upgraded atomic.Bool
+	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded.Store(true); stop() }}
+	q.Converge = func(scope context.Context) {
+		if restart, err := self.Converge(scope, q.Queue); restart && err == nil {
+			self.Restart()
+		} else if err != nil && scope.Err() == nil {
+			fmt.Fprintln(os.Stderr, "myce queue: approved release not installed:", err)
+		}
+	}
+	if !q.Replicated() {
+		q.Converge(ctx)
+		if upgraded.Load() {
+			return errUpgraded
+		}
 	}
 	join, fleet := install.Handlers(q.Queue, pin, token, self) // they need the open queue
 	o := cfg.API
@@ -209,12 +236,14 @@ func queueRole(args []string) error {
 			errs <- err
 		}
 	}
-	plain, err := net.Listen("tcp", n.Listen)
-	if err != nil {
-		return err
+	if memberDir == "" {
+		plain, err := net.Listen("tcp", n.Listen)
+		if err != nil {
+			return err
+		}
+		q.StartServing()
+		go serve(plain)
 	}
-	q.StartServing()
-	go serve(plain)
 	if n.JoiningListen != "" {
 		l, err := net.Listen("tcp", n.JoiningListen)
 		if err != nil {
@@ -238,11 +267,14 @@ func queueRole(args []string) error {
 	}()
 	select {
 	case <-ctx.Done():
-		if upgraded {
+		if upgraded.Load() {
 			return errUpgraded
 		}
 		return nil
 	case err := <-errs:
+		if upgraded.Load() {
+			return errUpgraded
+		}
 		return err
 	}
 }
