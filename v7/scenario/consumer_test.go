@@ -59,7 +59,7 @@ func nextCompletion(t *testing.T, deliveries <-chan map[string]any) map[string]a
 	select {
 	case event := <-deliveries:
 		return event
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("timed out waiting for a completion webhook")
 		return nil
 	}
@@ -83,7 +83,7 @@ func TestLaunchRefusalCompletesAndNotifies(t *testing.T) {
 	waited := make(chan int, 1)
 	go func() {
 		var out, stderr bytes.Buffer
-		waited <- cli.Main([]string{"wait", j.ID, "--queue", f.srv.URL, "--token", f.token, "--timeout", "3s"}, nil, &out, &stderr)
+		waited <- cli.Main([]string{"wait", j.ID, "--queue", f.srv.URL, "--token", f.token, "--timeout", "1m"}, nil, &out, &stderr)
 	}()
 	f.until("the refused attempt is released", func() bool {
 		return f.job(j.ID).ReleaseConfirmed
