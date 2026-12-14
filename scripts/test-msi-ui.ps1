@@ -21,21 +21,34 @@ function Find-Window([string] $Title, [int] $Seconds = 60) {
     throw "No window titled '$Title' within $Seconds s"
 }
 
-function Find-Control($Window, [string] $Name, [int] $Seconds = 600, $Type = [Windows.Automation.ControlType]::Button) {
-    $cond = New-Object Windows.Automation.AndCondition(
-        (New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, $Name)),
-        (New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty, $Type)))
+Add-Type @"
+using System.Runtime.InteropServices;
+public static class Mouse {
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, System.UIntPtr extra);
+    public static void Click(int x, int y) { SetCursorPos(x, y); mouse_event(2, 0, 0, 0, System.UIntPtr.Zero); mouse_event(4, 0, 0, 0, System.UIntPtr.Zero); }
+}
+"@
+
+# Windows Installer's dialog controls don't all expose UI Automation
+# patterns, so controls are found by name and clicked where they are.
+function Find-Control($Window, [string] $Name, [int] $Seconds = 600) {
+    $cond = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, $Name)
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         $c = $Window.FindFirst($scope::Descendants, $cond)
-        if ($c -and $c.Current.IsEnabled) { return $c }
+        if ($c -and $c.Current.IsEnabled -and !$c.Current.IsOffscreen) { return $c }
         Start-Sleep -Milliseconds 250
     }
+    $Window.FindAll($scope::Descendants, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object {
+        "{0} | {1} | enabled={2}" -f $_.Current.Name, $_.Current.ControlType.ProgrammaticName, $_.Current.IsEnabled
+    } | Write-Host
     throw "No enabled control '$Name' within $Seconds s"
 }
 
 function Press($Control) {
-    $Control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $r = $Control.Current.BoundingRectangle
+    [Mouse]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
 }
 
 function Snap($Element, [string] $Name) {
@@ -54,9 +67,9 @@ Snap $setup '1-welcome'
 Press (Find-Control $setup 'Next' 30)
 Press (Find-Control $setup 'Install' 30)
 $finish = Find-Control $setup 'Finish'
-$launch = Find-Control $setup 'Launch Mycelium' 5 ([Windows.Automation.ControlType]::CheckBox)
-$toggle = $launch.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
-if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::On) { throw 'Launch Mycelium is not ticked by default' }
+# The box is ticked by default: Finish below is pressed without touching it,
+# and the test passes only if the app then starts.
+Find-Control $setup 'Launch Mycelium' 5 | Out-Null
 Snap $setup '2-finish'
 Press $finish
 $msiexec.WaitForExit(60000) | Out-Null
