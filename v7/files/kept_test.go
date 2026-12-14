@@ -477,3 +477,145 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 	f.q.store.WithColdTier(t.TempDir(), "", 100, &index, contract.NewFakeClock(time.Now()), nil)
 	through()
 }
+
+// loop runs the queue's own turn as KeepCopies does between reports.
+func (f *fleet) loop() {
+	f.t.Helper()
+	s := f.q.store
+	s.index.settle()
+	s.offerUnheld()
+	s.saveSuspects()
+}
+
+// Files only the store's cold tier has reach two machines one at a time,
+// each read from the store once and from a machine after that.
+func TestColdFilesReachTwoMachinesOneAtATime(t *testing.T) {
+	f := newFleet(t)
+	f.join("a", lent, false)
+	f.join("b", lent, false)
+	f.settle(nil)
+	s, x := f.q.store, f.q.store.index
+	index := coldInventory{}
+	cold := s.WithColdTier(t.TempDir(), "", 100, &index, contract.NewFakeClock(time.Now()), nil)
+	var refs []contract.FileRef
+	for i := range 3 {
+		data := append(pattern(1<<20), byte(i))
+		ref := refOf(data)
+		writeFile(t, blobPath(cold.path, ref.SHA256), data)
+		refs = append(refs, ref)
+	}
+	index = coldInventory(refs)
+	lost := refOf([]byte("referenced, and nowhere")) // passed over, not waited for
+	x.referenced(append(slices.Clone(refs), lost))
+	if c := s.Holdings().Copies; c.None != 4 {
+		t.Fatalf("status %+v, want four files with no copy", c)
+	}
+	for range 40 {
+		f.loop()
+		x.settle()
+		x.mu.RLock()
+		fetching, sha, host := 0, "", ""
+		for _, h := range x.machines {
+			if h.fetching != "" {
+				fetching, sha, host = fetching+1, h.fetching, h.host
+			}
+		}
+		x.mu.RUnlock()
+		if fetching > 1 {
+			t.Fatalf("%d machines read from the store at once", fetching)
+		}
+		// Only that machine's read of that file is paced as a background copy.
+		if fetching == 1 && (!x.feeds(sha, host) || x.feeds(sha, "192.0.2.1") || x.feeds(lost.SHA256, host)) {
+			t.Fatal("the read the store paces is not the one machine's fetch of the one file")
+		}
+		f.settle(nil)
+		if s.Holdings().Copies.Safe == 3 {
+			break
+		}
+	}
+	for _, ref := range refs {
+		f.want(ref.SHA256, "a", "b")
+	}
+	if c := s.Holdings().Copies; c.Safe != 3 || c.None != 1 || !slices.Equal(c.NoneSample, []string{lost.SHA256}) {
+		t.Fatalf("status %+v, want the three cold files safe and the lost one named", c)
+	}
+	if served := x.served.Load(); served > 3<<20+3 {
+		t.Fatalf("the store sent %d bytes for 3 MiB of files: second copies came from it too", served)
+	}
+}
+
+// A copy a download could not verify stays out of the count across a
+// queue restart, until its machine has hashed it.
+func TestASuspectCopyIsRememberedAcrossARestart(t *testing.T) {
+	f := newFleet(t)
+	f.join("a", lent, false)
+	f.settle(nil)
+	ref := f.publish("a", pattern(1<<20))
+	f.settle(nil)
+	s := f.q.store
+	s.index.suspect(ref.SHA256, []string{"a"})
+	f.loop()
+
+	// The queue restarts: a new index that knows only what was written.
+	s.index = newIndex()
+	s.index.now = func() time.Time { return f.now }
+	s.index.host = "queue-host"
+	s.loadSuspects()
+	s.index.listed(s.list())
+	a := f.workers["a"]
+	a.r.report.Version = "" // as after any queue restart, the full list is sent again
+	body := a.r.report
+	body.Files, body.Kept, body.Seq = a.r.files, a.r.kept, body.Seq+1
+	body.Version = contract.HoldingsVersion(body.Files, body.Kept)
+	reply := s.index.report(body, "127.0.0.1")
+	if len(reply.Check) != 1 || reply.Check[0].SHA256 != ref.SHA256 {
+		t.Fatalf("the restarted queue asked a to check %v, want the suspect file", reply.Check)
+	}
+	if got := s.Holders(ref.SHA256); len(got) != 0 {
+		t.Fatalf("the restarted queue offers the suspect copy on %v", got)
+	}
+	if c := s.Holdings().Copies; c.Safe != 0 {
+		t.Fatalf("status %+v counts the suspect copy", c)
+	}
+	// Hashed and found whole, it counts again, and the record is cleared.
+	f.settle(nil)
+	f.loop()
+	if c := s.Holdings().Copies; c.Safe != 1 {
+		t.Fatalf("status %+v after a hashed its file", c)
+	}
+	if data, _ := os.ReadFile(s.suspectsPath()); string(data) != "{}" {
+		t.Fatalf("suspects on disk are %s", data)
+	}
+}
+
+// An upload tried again does not copy the unchanged file into the cache
+// again.
+func TestAnUnchangedFileIsAdoptedOnce(t *testing.T) {
+	f := newFleet(t)
+	a := f.join("a", lent, false)
+	path := filepath.Join(t.TempDir(), "checkpoint")
+	writeFile(t, path, pattern(1<<20))
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	a.stager.Adopt(context.Background(), file)
+	cached := filepath.Join(a.cache, contract.FileKey(refOf(pattern(1<<20))))
+	before, err := os.Stat(cached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(a.cache, "tmp") // where a second copy would be written
+	quiet, err := os.Stat(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.stager.Adopt(context.Background(), file)
+	if now, err := os.Stat(tmp); err != nil || !now.ModTime().Equal(quiet.ModTime()) {
+		t.Fatal("the unchanged file was copied again")
+	}
+	if after, err := os.Stat(cached); err != nil || !os.SameFile(before, after) {
+		t.Fatal("the cached file was replaced")
+	}
+}

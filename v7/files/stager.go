@@ -39,6 +39,7 @@ import (
 type Stager struct {
 	private bool
 	keeps   bool // this machine keeps files for the queue (Keep)
+	adopted adoptions
 	root    string
 	nas     string
 	t       contract.Transfer

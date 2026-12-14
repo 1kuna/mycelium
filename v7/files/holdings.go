@@ -102,15 +102,23 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 		x.replace(r.Machine, h, full)
 		x.keeps(r.Machine, h, r.Kept)
 		h.version = r.Version
+		// What a previous queue process doubted of this machine's files
+		// is doubted still, until the machine has hashed them.
+		for _, sha := range x.doubted[r.Machine] {
+			if _, held := full[sha]; held {
+				x.doubt(h, sha)
+			}
+		}
+		if _, had := x.doubted[r.Machine]; had {
+			delete(x.doubted, r.Machine)
+			x.doubtful = true
+		}
 	}
 	// Until the list behind a new version arrives, what this machine is
 	// known to keep is out of date.
 	h.unlisted = h.version != r.Version
 	for _, sha := range r.Sound {
-		if _, was := h.suspect[sha]; was {
-			delete(h.suspect, sha)
-			x.touch(sha)
-		}
+		x.trust(h, sha)
 	}
 	if reply.Known = !h.unlisted; reply.Known {
 		reply.Keep, reply.Drop = x.instruct(r.Machine, h, r)
@@ -124,7 +132,7 @@ func (x *index) replace(machine string, h *holding, files map[string]int64) {
 		if _, ok := files[sha]; !ok {
 			x.drop(sha, machine)
 			x.touch(sha)
-			delete(h.suspect, sha)
+			x.trust(h, sha)
 		}
 	}
 	h.bytes = 0
@@ -241,12 +249,7 @@ func (s *Store) serveHoldings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ","); first != "" {
-		// A queue member forwarded the report; every caller here holds the
-		// fleet token, which is what a peer address is trusted with.
-		host, err = strings.TrimSpace(first), nil
-	}
+	host, err := callerHost(r)
 	if err != nil || net.ParseIP(host) == nil {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid holdings report")
 		return
@@ -285,6 +288,17 @@ func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// callerHost is the address a request came from, before any queue member
+// forwarded it. Every caller here holds the fleet token, which is what a
+// peer address is trusted with.
+func callerHost(r *http.Request) (string, error) {
+	if first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ","); first != "" {
+		return strings.TrimSpace(first), nil
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	return host, err
 }
 
 // requestHost is the host the caller addressed the queue by, before any

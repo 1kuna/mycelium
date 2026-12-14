@@ -188,6 +188,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		n.Blobs = remoteBlobs{Blobs: blobs, routes: n.routes}
 	}
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
+	blobs.PaceCopies(budget)
 	if cfg.FileStore.Mount != "" {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 		if cfg.FileStore.Migrate {
@@ -521,8 +522,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Envs:     cache,
 		Stager:   stager,
 		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
-		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
-			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
+		Publish: func(t contract.Transfer, ref contract.AttemptRef, dir, session string) worker.Publisher {
+			return files.NewPublisher(t, cfg.API, n.Host, session, dir, ref)
 		},
 		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Storage: cfg.Storage,
 	}
