@@ -82,7 +82,7 @@ func (f *FakeProber) Sample(ctx context.Context, attempts []contract.Process) (c
 		}
 	}
 	const disk = 1 << 40
-	s.Disk = []contract.DiskVolume{{ID: "fake", TotalBytes: disk, FreeBytes: disk, FloorBytes: Floor(disk)}}
+	s.Disk = []contract.DiskVolume{{ID: "fake", TotalBytes: disk, FreeBytes: disk, RoomBytes: disk, LentBytes: disk}}
 	f.mu.Lock()
 	s.Owner = f.owner
 	f.mu.Unlock()

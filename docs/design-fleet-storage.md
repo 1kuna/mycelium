@@ -4,6 +4,10 @@ This proposal for [#3244](https://github.com/1kuna/mycelium/issues/3244)
 extends the [shared queue's file contract](design-queue-consensus.md#files-stay-outside-raft)
 and supersedes the NAS-primary step in [#3001](https://github.com/1kuna/mycelium/issues/3001).
 
+The 2026-12-14 plan replaced this proposal's replication, repair, cold-tier
+and mirror parts with [two kept copies](files.md#two-kept-copies-with-or-without-a-nas),
+designed on the issue. The disk layout and capacity sections still apply.
+
 **Keep two verified copies on independent bases.** Prefer a healthy
 NAS and a disk near consumers, or two fleet disks. One machine can
 start alone with a visible single-copy limit. Owners can offer a disk

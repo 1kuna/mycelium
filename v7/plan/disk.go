@@ -47,7 +47,7 @@ func newDiskRoom(m *contract.MachineView) diskRoom {
 	d.shared = map[string]uint64{}
 	d.private = map[contract.AttemptRef]uint64{}
 	for _, v := range m.Sample.Disk {
-		room := volume{free: v.FreeBytes - min(v.FreeBytes, v.FloorBytes), limit: v.TotalBytes - min(v.TotalBytes, v.FloorBytes), below: v.FreeBytes < v.FloorBytes || v.WritesUnpaired}
+		room := volume{free: v.RoomBytes, limit: v.LentBytes, below: v.WritesUnpaired}
 		for _, row := range v.Writes {
 			room.committed = contract.AddBytes(room.committed, row.Remaining)
 			if row.Content != "" && v.ID == d.cache {

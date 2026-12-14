@@ -199,7 +199,7 @@ type custodyBase struct {
 	limits          map[string]int
 	plan            contract.Plan
 	live            map[string]string
-	prepareJobs     []string
+	heads           []string // queued openings the plan ranked, and this worker's build lead
 	machine         string
 	previous        *store.Machine
 	report          contract.Checkin
@@ -253,9 +253,6 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 			return paged.ErrCorrupt
 		}
 		b.previous = &rec
-		if rec.Preparation != nil {
-			b.prepareJobs = append(b.prepareJobs, rec.Preparation.Jobs...)
-		}
 		return nil
 	})
 	if err != nil {
@@ -298,8 +295,8 @@ func (a *adminCommand) bindRows(v *paged.View, f command.Facts) error {
 				return s.scanFleet()
 			case custodyDeletions:
 				return s.scanDeletions()
-			case custodyPreparation:
-				return s.scanPreparation()
+			case custodyHeads:
+				return s.scanHeads()
 			}
 			return paged.ErrCorrupt
 		}); err != nil {
@@ -329,7 +326,7 @@ const (
 	custodyPeers
 	custodyFleet
 	custodyDeletions
-	custodyPreparation
+	custodyHeads
 )
 
 const (
@@ -382,7 +379,7 @@ type custodyInputRow struct {
 	Measurement     *stagingMeasurement        `json:",omitempty"`
 	Slot            *peerSlot                  `json:",omitempty"`
 	Extension       *store.RegisteredExtension `json:",omitempty"`
-	Preparation     *pagedJob                  `json:",omitempty"`
+	Head            *pagedJob                  `json:",omitempty"`
 	Peer            *custodyPeer               `json:",omitempty"`
 	Retained        *store.PagedAttempt        `json:",omitempty"`
 	CheckpointBytes uint64                     `json:",omitempty"`
@@ -762,17 +759,19 @@ func (s *custodyStep) scanDeletions() error {
 		}
 		return s.addInput(custodyInputRow{Retained: &a})
 	}
-	s.c.Phase = custodyPreparation
+	s.c.Phase = custodyHeads
 	return nil
 }
 
-func (s *custodyStep) scanPreparation() error {
+// Openings ranked ahead of grants and builds are read-only inputs. Their
+// number follows the fleet's openings, not the queue's length.
+func (s *custodyStep) scanHeads() error {
 	base := s.req.custodyBase
-	if s.Preparation >= uint64(len(base.prepareJobs)) {
+	if s.Preparation >= uint64(len(base.heads)) {
 		s.c.Phase = custodyExtensions
 		return nil
 	}
-	id := base.prepareJobs[s.Preparation]
+	id := base.heads[s.Preparation]
 	s.Preparation++
 	j, err := loadWorkerJob(s.v, id)
 	if err != nil {
@@ -781,7 +780,7 @@ func (s *custodyStep) scanPreparation() error {
 	if err := s.selectExtension(j); err != nil {
 		return err
 	}
-	return s.addInput(custodyInputRow{Preparation: j})
+	return s.addInput(custodyInputRow{Head: j})
 }
 
 // One immutable registration per operation, even when every piece uses
@@ -877,7 +876,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 			q.exts[ext.Digest] = ext.Extension
 			continue
 		}
-		if j := row.Preparation; j != nil {
+		if j := row.Head; j != nil {
 			if _, active := jobs[j.ID]; !active {
 				jobs[j.ID] = *j
 			}
@@ -1931,7 +1930,7 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 			return err
 		}
 		b.plan = h.Plan
-		b.prepareJobs = slices.Clone(b.plan.Ranked)
+		b.heads = b.plan.Ranked
 		// A protected prefix can cross machines indirectly. Use planning's
 		// pinned readiness evidence, without giving the local transaction
 		// write authority over unrelated attempts.
@@ -1945,7 +1944,6 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 		if r == nil {
 			return nil
 		}
-		b.prepareJobs = append(b.prepareJobs, b.plan.PrewarmJobs[b.machine]...)
 		active := contract.OtherPreparation(b.report.Environments, r.Key)
 		if active == "" {
 			return nil

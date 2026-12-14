@@ -1,7 +1,11 @@
 import asyncio
+import importlib.util
 import unittest
 
-from mycelium import engine_pool as engine, relay
+if not importlib.util.find_spec("aiohttp"):
+    raise unittest.SkipTest("install the serving extra")
+
+from mycelium import engine_pool as engine, relay  # noqa: E402
 
 GIB = 1 << 30
 WINDOW = 272000

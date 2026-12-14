@@ -15,7 +15,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"mycelium/v7/contract"
 	"mycelium/v7/procenv"
 )
 
@@ -104,16 +103,18 @@ func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	}
 }
 
-func TestIsolatedPublishRejectsOversizedSparseFile(t *testing.T) {
+func TestIsolatedPublishChargesSparseFilesAtLogicalSize(t *testing.T) {
 	image := t.TempDir()
 	name := filepath.Join(image, "sparse")
 	if err := os.WriteFile(name, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Truncate(name, contract.EnvironmentBuildStagingBytes+1); err != nil {
+	const logical = 20 << 30
+	if err := os.Truncate(name, logical); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := isolatedPublishBytes(t.Context(), image, contract.EnvironmentBuildStagingBytes, nil); err == nil {
-		t.Fatal("copy admitted a file larger than the staging budget")
+	// The copy writes every byte, so admission must charge the logical size.
+	if n, err := isolatedPublishBytes(t.Context(), image, nil); err != nil || n < logical {
+		t.Fatalf("sparse copy measured %d bytes, error %v", n, err)
 	}
 }

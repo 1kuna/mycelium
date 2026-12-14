@@ -126,7 +126,7 @@ func (c *Cache) probeBuildVolume(ctx context.Context) error {
 	}
 	sweep := c.sweep
 	if sweep == nil {
-		sweep = files.NewSweeper()
+		sweep = files.NewSweeper(0)
 	}
 	hold, err := sweep.Reserve(ctx, contract.DiskWrite{
 		Path: filepath.Join(stage, buildVolumeBacking), Bytes: budget.Bytes, NoEvict: true,

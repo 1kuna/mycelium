@@ -83,10 +83,14 @@ type Inventory struct {
 
 const NoRetainedData = "no-retained-data"
 
+// StorageMachine is the storage role of a machine its operator set aside
+// to keep the fleet's files: the queue prefers it for kept copies.
+const StorageMachine = "storage"
+
 // RetainsData governs storage offers and worker file lifetime. A live
 // shared profile is independent of the installed role.
 func (inv Inventory) RetainsData(interactiveReserveGB uint64) bool {
-	return inv.StorageRole == "" && inv.Role != "interactive" && interactiveReserveGB == 0
+	return inv.StorageRole != NoRetainedData && inv.Role != "interactive" && interactiveReserveGB == 0
 }
 
 const DarwinRepairInterval = time.Hour
@@ -325,15 +329,20 @@ type DiskVolume struct {
 	Roots          []string       `json:"roots,omitempty"`
 	TotalBytes     uint64         `json:"total_bytes"`
 	FreeBytes      uint64         `json:"free_bytes"`
-	FloorBytes     uint64         `json:"floor_bytes"` // about 40 GiB (MY-58), smaller on small volumes
+	// RoomBytes is what Mycelium may still write on this volume without
+	// evicting: inside the worker's storage reservation and physically
+	// free. LentBytes is the most it may ever hold here (#3372).
+	RoomBytes uint64 `json:"room_bytes"`
+	LentBytes uint64 `json:"lent_bytes"`
 }
 
 func (s Sample) HasVolumeLedger() bool {
 	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.StateRoot || v.CacheRoot })
 }
 
-func (s Sample) AtDiskFloor() bool {
-	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.FreeBytes <= v.FloorBytes })
+// DiskFull reports a volume with no room left in the storage reservation.
+func (s Sample) DiskFull() bool {
+	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.RoomBytes == 0 })
 }
 
 // OwnerPresence drives lending and freeze (MY-65, MY-72).
@@ -739,10 +748,11 @@ type JobView struct {
 	LastPlannedStop time.Time
 	YieldTo         string `json:"-"` // job this attempt yielded to, until the next grant
 	Running         *RunningAttempt
-	Estimates       map[RouteKey]Estimate // filled by core from the Estimator
+	Estimates       map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator
 	Reason          *Reason               // set by core for paused / needs_you; planner keeps it
 	Extension       string                // the extension as submitted (name@version), named when its check fails
 	Recheck         bool                  // `myce extension check`: runs the check even where it failed
+	Logs            bool                  `json:",omitempty"` // keeps its logs, including a failed build's tail
 
 	SetupDisk   *SetupDisk `json:",omitempty"` // split of PrivateDisk.InputBytes on workers reporting volume roles
 	PrivateDisk DiskNeeds  // input manifests and job disk declarations before selecting a host
@@ -882,12 +892,25 @@ type Plan struct {
 	Capacity   []CapacityAction
 	Ranked     []string                     // job IDs in rank order (status and tests read it)
 	VolumeNeed map[string]map[string]uint64 `json:",omitempty"` // worker -> volume -> headroom needed
-	DiskNeed   map[string]uint64            // worker -> scratch bytes wanted above the floor
+	DiskNeed   map[string]uint64            // worker -> scratch room wanted in the storage reservation
 	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
+	Prefetch   map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
 
-	PrewarmJobs  map[string][]string               // worker -> jobs selected for the recipe in Prewarm
-	Prewarm      map[string]*EnvironmentRecipe     // one ranked recipe per worker
-	Environments map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+	PrewarmJobs   map[string][]string               // worker -> jobs selected for the recipe in Prewarm, in rank order
+	PrewarmDemand map[string]PrewarmDemand          // worker -> what those jobs need, for check-ins
+	Prewarm       map[string]*EnvironmentRecipe     // one ranked recipe per worker
+	Environments  map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+}
+
+// PrewarmDemand summarizes the jobs waiting on a worker's selected recipe.
+// A check-in reads this instead of the jobs, so its cost does not grow
+// with the number of waiting jobs.
+type PrewarmDemand struct {
+	Lead       string   // highest-ranked waiting job; openings ranked ahead of it constrain the builder
+	Production bool     `json:",omitempty"` // a production job waits; it can make another build yield
+	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
+	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
+	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
 // MemorySource names the evidence or rule that set a grant's pool charge.

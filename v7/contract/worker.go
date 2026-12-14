@@ -230,10 +230,6 @@ func SetupLimit(configured int) int {
 	return configured
 }
 
-// SetupSuspended closes new admissions on a worker with lost I/O controls.
-// Zero is reserved for older workers reporting the default permit count.
-const SetupSuspended = -1
-
 const CauseSetupBusy = "setup_busy"
 
 type AttemptReport struct {
@@ -379,7 +375,8 @@ type CheckinReply struct {
 	Release       *ReleaseTarget    `json:"release,omitempty"`
 	Stale         []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: stop and clean
 	Needed        map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
-	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
+	Prefetch      string            `json:"prefetch,omitempty"`  // a waiting job expected here: stage its inputs now (#3378)
+	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> room wanted in the storage reservation
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
 	// Release the reported builder or retry only for this exact preparation.
@@ -444,13 +441,10 @@ const EnvironmentBuildLimit = 2 * time.Hour
 // EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
 const EnvironmentRetryDelay = time.Minute
 
-// EnvironmentBuildStagingBytes caps the preallocated isolated build volume
-// and the verified copy published from it.
-const EnvironmentBuildStagingBytes = 16 << 30
-
 // IsolatedStagingBytes sizes the bounded build volume. Leave at least
 // 512 MiB for Python, uv and filesystem overhead, and align the backing file
-// for both APFS and ext4. A measured build takes precedence over a lock estimate.
+// for both APFS and ext4. A measured build takes precedence over a lock
+// estimate. Only the host's room bounds it, through disk admission.
 func (r *EnvironmentRecipe) IsolatedStagingBytes(measured uint64) uint64 {
 	bytes := measured
 	if bytes == 0 {
@@ -460,17 +454,15 @@ func (r *EnvironmentRecipe) IsolatedStagingBytes(measured uint64) uint64 {
 		bytes = 1 << 30
 	}
 	const mib = 1 << 20
-	bytes = min(max(bytes, 512*mib), EnvironmentBuildStagingBytes)
-	return (bytes + mib - 1) / mib * mib
+	bytes = max(bytes, 512*mib)
+	return AddBytes(bytes, mib-1) / mib * mib
 }
 
 func (r *EnvironmentRecipe) PreparationDisk(scratch uint64, staging map[string]uint64) uint64 {
 	if r.IsolatedImage() {
-		if staging == nil {
-			return max(scratch, EnvironmentBuildStagingBytes) // older worker
-		}
 		// The verified copy and the preallocated volume coexist at publication.
-		return max(scratch, 2*r.IsolatedStagingBytes(staging[r.Key]))
+		staged := r.IsolatedStagingBytes(staging[r.Key])
+		return max(scratch, AddBytes(staged, staged))
 	}
 	return scratch
 }

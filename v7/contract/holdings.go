@@ -21,7 +21,13 @@ type Holdings struct {
 	Version string        `json:"version"`         // HoldingsVersion(Files)
 	Peer    *PeerEndpoint `json:"peer,omitempty"`  // absent when this machine serves no peers
 	Files   []FileRef     `json:"files,omitempty"` // the complete set, only when the queue asked
+	Kept    []string      `json:"kept,omitempty"`  // the digests among Files this machine never evicts; sent with Files
 	Moved   Moved         `json:"moved"`           // cumulative for Session
+
+	Storage bool     `json:"storage,omitempty"` // the operator marked this machine as storage
+	Room    int64    `json:"room,omitempty"`    // bytes it can still keep inside its reservation
+	Short   int64    `json:"short,omitempty"`   // bytes a write was refused that kept files occupy
+	Failed  []string `json:"failed,omitempty"`  // digests it could not keep since the last report
 }
 
 // PeerEndpoint is where a machine serves its cache: a TLS port with a
@@ -32,11 +38,16 @@ type PeerEndpoint struct {
 	Pin  string `json:"pin"` // Fingerprint of the certificate
 }
 
-// HoldingsReply tells the worker whether the queue holds its Version and
-// when to report next.
+// HoldingsReply tells the worker whether the queue holds its Version, when
+// to report next, and which files to move between its cache and the files
+// it keeps. Keep and Drop are the only way a kept file appears or goes: a
+// worker makes each Keep durable before it reports it, and unlinks each
+// Drop before its next report.
 type HoldingsReply struct {
 	Known  bool          `json:"known"`
 	Period time.Duration `json:"period"`
+	Keep   []FileRef     `json:"keep,omitempty"`
+	Drop   []string      `json:"drop,omitempty"`
 }
 
 // FileHolder is one machine serving a file: GET /api/files/holders/SHA256.
@@ -82,6 +93,19 @@ type HoldingsSummary struct {
 	Machines       []MachineHolding `json:"machines"`
 	DistinctFiles  int              `json:"distinct_files"`
 	ReplicatedHeld int64            `json:"replicated_bytes"` // bytes held on more than one machine, counted once per extra copy
+	Copies         Copies           `json:"copies"`
+}
+
+// Copies is how the files the queue stores or has asked machines to keep
+// are protected. A file is safe when two machines that share no host keep
+// it; Waiting names why the rest are not there yet.
+type Copies struct {
+	Safe       int    `json:"safe_files"`
+	SafeBytes  int64  `json:"safe_bytes"`
+	Under      int    `json:"single_copy_files"`
+	UnderBytes int64  `json:"single_copy_bytes"`
+	Copying    int    `json:"copying"`
+	Waiting    string `json:"waiting,omitempty"`
 }
 
 // MachineHolding is one machine's entry in the summary.
@@ -91,18 +115,28 @@ type MachineHolding struct {
 	Files    int       `json:"files"`
 	Bytes    int64     `json:"bytes"`
 	Moved    Moved     `json:"moved"`
+	Kept     int       `json:"kept_files"`
+	KeptSize int64     `json:"kept_bytes"`
+	Storage  bool      `json:"storage,omitempty"`
+	Room     int64     `json:"room,omitempty"`
 	Reported time.Time `json:"reported"`
 	Current  bool      `json:"current"` // reported within two periods
 	Serving  bool      `json:"serving"`
 }
 
-// HoldingsVersion is the identity of a set of files, independent of order.
-func HoldingsVersion(files []FileRef) string {
+// HoldingsVersion is the identity of a set of files and which of them are
+// kept, independent of order.
+func HoldingsVersion(files []FileRef, kept []string) string {
 	sorted := slices.Clone(files)
 	slices.SortFunc(sorted, func(a, b FileRef) int { return strings.Compare(a.SHA256, b.SHA256) })
 	h := sha256.New()
 	for _, f := range sorted {
 		h.Write([]byte(f.SHA256 + " " + strconv.FormatInt(f.SizeBytes, 10) + "\n"))
+	}
+	kept = slices.Clone(kept)
+	slices.Sort(kept)
+	for _, sha := range kept {
+		h.Write([]byte("kept " + sha + "\n"))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -110,3 +144,7 @@ func HoldingsVersion(files []FileRef) string {
 // IdlePeriod is the check-in period of a machine where nothing changes. A
 // machine reports its holdings at the same pace.
 const IdlePeriod = 5 * time.Second
+
+// SilentPeriods is how many check-in periods the queue waits before it
+// calls a machine silent.
+const SilentPeriods = 3

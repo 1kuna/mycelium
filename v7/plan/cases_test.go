@@ -59,7 +59,7 @@ func TestWorkerRetryWait(t *testing.T) {
 // #2843: a 71 GB build with 150 GB free above the floor is not refused.
 func TestLargeBuildIsNotRefused(t *testing.T) {
 	m := node("a", 8, 64)
-	m.Sample.Disk[0].FreeBytes = 190 * gb // 150 above the 40 GiB floor
+	m.Sample.Disk[0].RoomBytes = 150 * gb
 	j := cpuJob("j", 2, 4)
 	j.Variants[0].MinScratch = 71 * gb
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env-1"}
@@ -77,7 +77,7 @@ func TestPrivateDiskRoutesAndRunningCharges(t *testing.T) {
 	m.Inventory.StorageRole = contract.NoRetainedData
 	m.Inventory.IsolatedEnvironmentBuilds = "ready"
 	m.Prewarm = true
-	m.Sample.Disk[0].FreeBytes = m.Sample.Disk[0].FloorBytes + 10*gb
+	m.Sample.Disk[0].RoomBytes = 10 * gb
 	j := cpuJob("job", 1, 1)
 	j.PrivateDisk = contract.DiskNeeds{InputBytes: 2 * gb, OutputBytes: gb, ScratchBytes: gb, CheckpointBytes: gb}
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "plain", ImageKey: "isolated"}
@@ -87,7 +87,7 @@ func TestPrivateDiskRoutesAndRunningCharges(t *testing.T) {
 	if len(p.Starts) != 1 || len(p.Prewarm) != 0 {
 		t.Fatalf("exact fit must start without prewarm: %+v", p)
 	}
-	m.Sample.Disk[0].FreeBytes--
+	m.Sample.Disk[0].RoomBytes--
 	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
 	if len(p.Starts) != 0 || p.DiskNeed[m.ID] != 10*gb {
 		t.Fatalf("missing private disk charge: %+v", p)
@@ -104,7 +104,7 @@ func TestPrivateDiskRoutesAndRunningCharges(t *testing.T) {
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, j, other)); len(p.Starts) != 0 {
 		t.Fatalf("spent the running job's write allowance: %+v", p)
 	}
-	m.Sample.Disk[0].FreeBytes++
+	m.Sample.Disk[0].RoomBytes++
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, j, other)); len(p.Starts) != 1 {
 		t.Fatalf("already staged inputs charged twice: %+v", p)
 	}
@@ -136,15 +136,6 @@ func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
 	p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
 	if p.Prewarm[m.ID] == nil || len(p.Starts) != 1 {
 		t.Fatalf("default should allow prewarm and one start: %+v", p)
-	}
-	m.SetupPermits = contract.SetupSuspended
-	delivery := NewDelivery(t0, contract.Policy{}, m, jobs)
-	if why, _ := delivery.Check(p.Starts[0]); why == "" || delivery.AdmitPreparation([]string{cold.ID}, "image", 0) {
-		t.Fatal("lost controls allowed delivery")
-	}
-	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
-	if len(p.Starts)+len(p.Prewarm) != 0 {
-		t.Fatal("lost controls allowed planning")
 	}
 	m.SetupPermits = 0
 	m.Sample.Pools[0].FreeBytes = gb
@@ -319,7 +310,7 @@ func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 		t.Fatalf("job did not wait for its own recipe already building: %+v", p)
 	}
 	cold.Environments = nil
-	cold.Sample.Disk[0].FreeBytes = cold.Sample.Disk[0].FloorBytes
+	cold.Sample.Disk[0].RoomBytes = 0
 	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
 	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID || p.Prewarm[cold.ID] != nil {
 		t.Fatalf("warm retry did not run when the cold peer's disk was at its floor: %+v", p)
@@ -1382,9 +1373,10 @@ func TestIdleVariantAdviceUsesOnlyAvailableCompatibleRoom(t *testing.T) {
 	if !slices.Equal(cards, []string{"xpu:0", "xpu:1"}) {
 		t.Fatalf("idle XPU cards = %v", cards)
 	}
-	b.Sample.Disk[0].FreeBytes = b.Sample.Disk[0].FloorBytes - gb
+	b.Sample.Disk[0].RoomBytes = 0
+	j.Variants[0].MinScratch = gb
 	p = planChecked(t, snapshot([]contract.MachineView{a, b, offline}, busy, j))
-	if got := p.Reasons[j.ID].VariantAdvice; !slices.Contains(got, "1 machine has 2 idle xpu cards. Add and test a variant targeting xpu once enough disk space is free above the machine's floor.") {
+	if got := p.Reasons[j.ID].VariantAdvice; !slices.Contains(got, "1 machine has 2 idle xpu cards. Add and test a variant targeting xpu once its storage reservation has room.") {
 		t.Fatalf("disk-floor advice: %v", got)
 	}
 	if slices.ContainsFunc(p.Idle, func(slot contract.IdleSlot) bool { return slot.Machine == b.ID && slot.Opportunity }) {
@@ -1484,7 +1476,7 @@ func TestWindowsAndWSLSharePhysicalLimits(t *testing.T) {
 
 func TestScratchHoldRequestsWorkerReclamation(t *testing.T) {
 	m := node("a", 8, 64)
-	m.Sample.Disk[0].FreeBytes = 39 * gb
+	m.Sample.Disk[0].RoomBytes = 0
 	j := cpuJob("j", 2, 4)
 	j.Variants[0].MinScratch = 2 * gb
 	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
@@ -1492,7 +1484,7 @@ func TestScratchHoldRequestsWorkerReclamation(t *testing.T) {
 		t.Fatalf("below the floor: starts %v, disk demand %v", p.Starts, p.DiskNeed)
 	}
 
-	m.Sample.Disk[0].FreeBytes = 42 * gb
+	m.Sample.Disk[0].RoomBytes = 2 * gb
 	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
 	if startOf(p, j.ID) == nil || len(p.DiskNeed) != 0 {
 		t.Fatalf("after reclamation: starts %v, disk demand %v", p.Starts, p.DiskNeed)
@@ -1632,7 +1624,7 @@ func TestSourceRecipePrefersColdIsolatedWorker(t *testing.T) {
 		t.Fatalf("standalone older worker should retain its ordinary route: %+v", st)
 	}
 	j.Variants[0].MinScratch = 2 * gb
-	capable.Sample.Disk[0].FreeBytes = capable.Sample.Disk[0].FloorBytes + gb
+	capable.Sample.Disk[0].RoomBytes = gb
 	p = planChecked(t, snapshot([]contract.MachineView{legacy, capable}, j))
 	if st := startOf(p, j.ID); st != nil || p.DiskNeed[capable.ID] != 2*gb {
 		t.Fatalf("expected disk reclamation for the ready isolated image, start=%+v disk=%v", st, p.DiskNeed)
@@ -1669,8 +1661,8 @@ func TestDeliveryDeficits(t *testing.T) {
 		{"cores", func(m *contract.MachineView) { m.Sample.FreeCPUs = 1 }, "cores:"},
 		{"slot", func(m *contract.MachineView) { m.Sample.DarwinJobsUnavailable = []contract.AttemptRef{{}} }, "plain macOS"},
 		{"volume", func(m *contract.MachineView) {
-			m.Sample.Disk = append(m.Sample.Disk, contract.DiskVolume{ID: "work", TotalBytes: 100 * gb, FreeBytes: 2*gb - 1, FloorBytes: gb})
-		}, "disk above"},
+			m.Sample.Disk = append(m.Sample.Disk, contract.DiskVolume{ID: "work", TotalBytes: 100 * gb, FreeBytes: 2*gb - 1, RoomBytes: gb - 1, LentBytes: 99 * gb})
+		}, "room in the storage reservation"},
 		{"exclusive", func(m *contract.MachineView) { m.Running[0].Whole = true }, "1 free cuda card"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

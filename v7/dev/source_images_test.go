@@ -311,7 +311,7 @@ time.sleep(60)
 		t.Fatal(err)
 	}
 	cacheRoot := filepath.Join(root, "workers", "fake-1", "cache", "environments")
-	sweep := files.NewSweeper()
+	sweep := files.NewSweeper(0)
 	env.NewWithProjectWheels(cacheRoot, sweep, nil, nil)
 	sweep.SetNeeded(checkin.Needed)
 	if err := sweep.Trim(ctx, cacheRoot, true); err != nil {

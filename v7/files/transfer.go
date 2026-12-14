@@ -590,7 +590,7 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return false, fail("input_staging", "io_error", "", err)
 	}
-	n, err := io.Copy(downloadWriter{t, f}, io.LimitReader(res.Body, ref.SizeBytes-offset))
+	n, err := io.Copy(downloadWriter{t, f, newDrain(f, offset)}, io.LimitReader(res.Body, ref.SizeBytes-offset))
 	t.count(src, n)
 	return n > 0, err
 }
@@ -600,10 +600,14 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 type downloadWriter struct {
 	t *transfer
 	f *os.File
+	d *drain
 }
 
 func (w downloadWriter) Write(b []byte) (int, error) {
 	n, err := w.t.writePart(w.f, b)
+	if err == nil {
+		err = w.d.advance(n)
+	}
 	if err != nil {
 		return n, fail("input_staging", "io_error", "", err)
 	}
@@ -725,7 +729,7 @@ func (t *transfer) fetchChunks(ctx context.Context, p *pace, src source, endpoin
 		p = &pace{}
 	}
 	got := false
-	w := downloadWriter{t, f}
+	w := downloadWriter{t, f, newDrain(f, start)}
 	for k < len(rec) {
 		if b, ok := t.chunks.read(rec[k]); ok {
 			if _, err := w.Write(b); err != nil {

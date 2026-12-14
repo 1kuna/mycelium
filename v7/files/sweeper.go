@@ -2,16 +2,25 @@ package files
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io/fs"
+	"log"
+	"os"
+	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/learn"
 )
 
-// sweeper is the one disk sweep per machine (MY-58). The floor is the only
-// fixed disk number: every cache and store shares the room above it, none
-// has a size of its own, and any of them that needs room asks here.
+// sweeper is the one disk sweep per machine. The worker lends Mycelium
+// one storage reservation (#3372): every cache and store shares it, none
+// has a size of its own, and any of them that needs room asks here. Only
+// what a live attempt holds is pinned; everything else is evictable.
 type sweeper struct {
 	pass      sync.Mutex // one pass at a time
 	mu        sync.RWMutex
@@ -19,18 +28,119 @@ type sweeper struct {
 	guard     contract.EvictionGuard
 	needed    map[string]string // current keys protected by the queue
 	spaceMu   sync.Mutex        // serialize the free-space sample and reservation
+	lent      uint64            // the reservation; 0: none given, MY-58's headroom rule applies
+	refused   atomic.Uint64     // the write the reservation last had no room for
+	stored    uint64            // entries' bytes at the last count, plus cache writes released since
+	counted   bool              // stored counts every registered owner
 	nextWrite uint64
 	reserved  map[uint64]map[*diskReservation]struct{}
 	disk      func(string) (free, total uint64, err error)
+
+	learnMu sync.Mutex
+	assets  learn.Assets // what reads taught about each entry's value (#3373)
+	learned string       // where assets persist; "" keeps them in memory
+	dirty   bool
 }
 
-// NewSweeper returns the machine's sweep. It decides by need and recency,
-// never by elapsed time, so it reads no clock.
-func NewSweeper() contract.Sweeper {
-	return &sweeper{disk: usage, reserved: make(map[uint64]map[*diskReservation]struct{})}
+// NewSweeper returns the machine's sweep inside a reservation of lent
+// bytes. It decides by need and recency, never by elapsed time, so it
+// reads no clock.
+func NewSweeper(lent uint64) contract.Sweeper {
+	return &sweeper{lent: lent, disk: usage, reserved: make(map[uint64]map[*diskReservation]struct{})}
 }
 
-// SetNeeded publishes the latest cache keys protected by the queue.
+// Learn loads what earlier reads taught from path and keeps it there.
+func Learn(sweep contract.Sweeper, path string) error {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return nil
+	}
+	s.learnMu.Lock()
+	defer s.learnMu.Unlock()
+	s.learned = path
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		if err = json.Unmarshal(raw, &s.assets); err != nil {
+			s.assets = learn.Assets{} // the next pass rewrites it
+		}
+	}
+	return err
+}
+
+// Ran starts an attempt's reads of the machine's caches.
+func Ran(sweep contract.Sweeper) {
+	if s, ok := sweep.(*sweeper); ok {
+		s.learnMu.Lock()
+		s.assets.Ran()
+		s.dirty = true
+		s.learnMu.Unlock()
+	}
+}
+
+// Produced records what fetching an entry ahead of need took.
+func Produced(sweep contract.Sweeper, key string, produced time.Duration, bytes uint64) {
+	if s, ok := sweep.(*sweeper); ok {
+		s.learnMu.Lock()
+		s.assets.Produced(key, produced, bytes)
+		s.dirty = true
+		s.learnMu.Unlock()
+	}
+}
+
+// Read records an attempt reading a cache entry: produced is how long a
+// miss took to fetch or build it, zero on a hit.
+func Read(sweep contract.Sweeper, key string, produced time.Duration, bytes uint64) {
+	if s, ok := sweep.(*sweeper); ok {
+		s.learnMu.Lock()
+		s.assets.Read(key, produced, bytes)
+		s.dirty = true
+		s.learnMu.Unlock()
+	}
+}
+
+// remember forgets absent entries' faded history and persists the rest.
+// It runs with each count, outside the space lock.
+func (s *sweeper) remember(all []candidate) {
+	s.learnMu.Lock()
+	defer s.learnMu.Unlock()
+	stored := make(map[string]bool, len(all))
+	for _, c := range all {
+		stored[c.entry.Key] = true
+	}
+	before := len(s.assets.Keys)
+	s.assets.Forget(func(key string) bool { return stored[key] })
+	if s.learned == "" || !s.dirty && before == len(s.assets.Keys) {
+		return
+	}
+	raw, err := json.Marshal(&s.assets)
+	if err == nil {
+		err = writeAtomic(s.learned, raw)
+	}
+	if err != nil {
+		log.Printf("files: cache value history: %v", err)
+		return
+	}
+	s.dirty = false
+}
+
+// LentBytes converts a configured reservation in GB.
+func LentBytes(gb float64) uint64 {
+	return uint64(max(gb, 0) * gib)
+}
+
+// Lend changes the reservation. A store left past it shrinks at the next
+// trim and on the next write that needs room.
+func (s *sweeper) Lend(lent uint64) {
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	s.lent = lent
+}
+
+// SetNeeded publishes the latest cache keys the queue's waiting work reads.
+// They go last, and only when a write needs their room.
 func (s *sweeper) SetNeeded(needed map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -47,11 +157,14 @@ func (s *sweeper) Register(e contract.Evictable) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.owners = append(s.owners, e)
+	s.spaceMu.Lock()
+	s.counted = false
+	s.spaceMu.Unlock()
 }
 
-// ErrNoRoom: the demand doesn't fit above the floor even after every
-// rebuildable entry nobody is using went.
-var ErrNoRoom = errors.New("not enough disk above the floor")
+// ErrNoRoom: the demand doesn't fit in the reservation even after every
+// entry nobody is using went.
+var ErrNoRoom = errors.New("not enough room in the storage reservation")
 
 // Need reserves bytes on the volume for writes without an exclusive target.
 func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) (contract.DiskReservation, error) {
@@ -79,11 +192,31 @@ func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskR
 	reservation.receipt.Peak = reservation.receipt.Remaining
 	reservation.receipt.Owner, _ = ctx.Value(attemptKey{}).(contract.AttemptRef)
 	reservation.receipt.Content, _ = ctx.Value(contentKey{}).(string)
-	dev, err := s.sweep(ctx, volume, fitsAboveFloor(reservation.receipt.Remaining), true, reservation)
+	mode := sweepWrite
+	if background(ctx) {
+		mode = sweepAhead
+	}
+	dev, err := s.sweep(ctx, volume, mode, reservation)
+	if mode == sweepWrite {
+		var refused uint64
+		if errors.Is(err, ErrNoRoom) {
+			refused = reservation.receipt.Peak
+		}
+		s.refused.Store(refused)
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &heldDiskReservation{sweep: s, device: dev, reservation: reservation}, nil
+}
+
+// Refused is the size of the last write that needed room now and found
+// none in the reservation, or 0 once such a write fits again.
+func Refused(sweep contract.Sweeper) uint64 {
+	if s, ok := sweep.(*sweeper); ok {
+		return s.refused.Load()
+	}
+	return 0
 }
 
 type heldDiskReservation struct {
@@ -126,55 +259,116 @@ func (h *heldDiskReservation) Finish() {
 func (h *heldDiskReservation) Release() {
 	h.sweep.spaceMu.Lock()
 	defer h.sweep.spaceMu.Unlock()
+	if _, held := h.sweep.reserved[h.device][h.reservation]; held && h.reservation.receipt.Content != "" {
+		// The write is now a cache entry; the next count measures it.
+		h.sweep.stored = contract.AddBytes(h.sweep.stored, h.reservation.receipt.Peak)
+	}
 	delete(h.sweep.reserved[h.device], h.reservation)
 	if len(h.sweep.reserved[h.device]) == 0 {
 		delete(h.sweep.reserved, h.device)
 	}
 }
 
-func fitsAboveFloor(bytes uint64) func(free, total uint64) bool {
-	return func(free, total uint64) bool {
-		floor := Floor(total)
-		return free >= floor && free-floor >= bytes
-	}
-}
+type sweepMode int
+
+const (
+	sweepWrite sweepMode = iota // a write that needs room now: may take what waiting work reads
+	sweepAhead                  // a write ahead of need: takes only entries nobody reads
+	sweepTrim                   // bring the store back inside the reservation, or MY-58's headroom without one
+	sweepAll                    // the operator's request: every entry nobody is using
+)
 
 // Trim is best effort. Only foreground writes are refused for lack of room.
 func (s *sweeper) Trim(ctx context.Context, volume string, all bool) error {
-	_, err := s.sweep(ctx, volume, func(free, total uint64) bool {
-		return !all && free >= max(Floor(total), min(total/5, 150*gib))
-	}, false, nil)
+	mode := sweepTrim
+	if all {
+		mode = sweepAll
+	}
+	_, err := s.sweep(ctx, volume, mode, nil)
 	return err
 }
 
-func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, total uint64) bool, required bool, reserve *diskReservation) (uint64, error) {
+// roomLocked is what may still be written on dev before the pending writes
+// held there: free above the MY-58 floor, and inside the reservation once
+// every held write elsewhere lands. Over reports a volume below its floor
+// or a store past its reservation, which a lowered reservation leaves.
+// Caller holds spaceMu.
+func (s *sweeper) roomLocked(dev uint64, free, total uint64) (room, lent uint64, over bool) {
+	floor := Floor(total)
+	room, lent, over = free-min(free, floor), total-min(total, floor), free < floor
+	if s.lent == 0 {
+		return room, lent, over
+	}
+	used := s.usedLocked(dev)
+	return min(room, s.lent-min(s.lent, used)), min(lent, s.lent), over || used > s.lent
+}
+
+// usedLocked is what the store holds against the reservation, leaving
+// out the pending part of the writes held on dev.
+func (s *sweeper) usedLocked(dev uint64) uint64 {
+	used := s.stored
+	for d, holds := range s.reserved {
+		for hold := range holds {
+			used = contract.AddBytes(used, hold.receipt.Peak)
+			if d == dev {
+				used -= min(used, hold.receipt.Remaining)
+			}
+		}
+	}
+	return used
+}
+
+// shortOfBudgetLocked reports whether the reservation, not dev's free
+// space, refuses the write, so freeing entries on any volume helps.
+func (s *sweeper) shortOfBudgetLocked(dev uint64, bytes uint64) bool {
+	return s.lent > 0 && contract.AddBytes(s.usedLocked(dev), contract.AddBytes(s.pendingLocked(dev), bytes)) > s.lent
+}
+
+func (s *sweeper) pendingLocked(dev uint64) uint64 {
+	var n uint64
+	for hold := range s.reserved[dev] {
+		n = contract.AddBytes(n, hold.receipt.Remaining)
+	}
+	return n
+}
+
+func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, reserve *diskReservation) (uint64, error) {
 	path := existing(volume)
 	dev, err := device(path)
 	if err != nil {
 		return 0, err
 	}
-	fits := func() (bool, error) {
+	var bytes uint64
+	if reserve != nil {
+		bytes = reserve.receipt.Remaining
+	}
+	// fits also reports whether the reservation, not this volume's free
+	// space, is what is short.
+	fits := func() (bool, bool, error) {
 		s.spaceMu.Lock()
 		defer s.spaceMu.Unlock()
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, false, err
 		}
 		free, total, err := s.disk(path)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
-		for hold := range s.reserved[dev] {
-			if reserve != nil && hold.overlaps(reserve) {
-				return false, errReservationOverlap
+		if reserve != nil {
+			for hold := range s.reserved[dev] {
+				if hold.overlaps(reserve) {
+					return false, false, errReservationOverlap
+				}
 			}
-			free -= min(free, hold.receipt.Remaining)
 		}
-		if !enough(free, total) {
-			return false, nil
+		room, _, over := s.roomLocked(dev, free, total)
+		if mode == sweepAll || over || contract.AddBytes(s.pendingLocked(dev), bytes) > room ||
+			mode == sweepTrim && s.lent == 0 && free < headroom(total) {
+			return false, s.shortOfBudgetLocked(dev, bytes), nil
 		}
 		if reserve != nil {
 			if err := reserve.checkNewTargets(); err != nil {
-				return false, err
+				return false, false, err
 			}
 			if s.reserved[dev] == nil {
 				s.reserved[dev] = make(map[*diskReservation]struct{})
@@ -183,115 +377,197 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 			reserve.receipt.ID = s.nextWrite
 			s.reserved[dev][reserve] = struct{}{}
 		}
-		return true, nil
+		return true, false, nil
 	}
-	// A foreground stage that already fits needn't wait for background unlinks.
-	if ok, err := fits(); err != nil || ok {
+	// A foreground stage that already fits needn't wait for background
+	// unlinks. Background passes recount what the store holds first.
+	s.spaceMu.Lock()
+	counted := s.counted
+	s.spaceMu.Unlock()
+	if (mode == sweepWrite || mode == sweepAhead) && counted {
+		if ok, _, err := fits(); err != nil || ok {
+			return dev, err
+		}
+	}
+	s.pass.Lock()
+	defer s.pass.Unlock()
+	s.mu.RLock()
+	owners, guard := s.owners, s.guard
+	s.mu.RUnlock()
+	all := s.count(owners)
+	ok, budget, err := fits()
+	if err != nil || ok {
 		return dev, err
 	}
 	if reserve != nil && reserve.noEvict {
 		return dev, fail("disk", "storage_full", "", ErrNoRoom)
 	}
-	s.pass.Lock()
-	defer s.pass.Unlock()
-	s.mu.RLock()
-	owners, needed, guard := s.owners, s.needed, s.guard
-	s.mu.RUnlock()
-	if ok, err := fits(); err != nil || ok {
-		return dev, err
-	}
-	type candidate struct {
-		owner contract.Evictable
-		entry contract.CacheEntry
-		tier  int
-	}
-	var all []candidate
 	devices := map[string]uint64{}
-	for _, owner := range owners {
-		for _, e := range owner.Entries() {
-			if e.InUse || guard == nil && protectedEntry(needed, e) {
-				continue
+	onDevice := func(e contract.CacheEntry) bool {
+		d, ok := devices[e.Volume]
+		if !ok {
+			var err error
+			if d, err = device(e.Volume); err != nil {
+				return false
 			}
-			d, ok := devices[e.Volume]
-			if !ok {
-				if d, err = device(e.Volume); err != nil {
-					continue
-				}
-				devices[e.Volume] = d
-			}
-			if d == dev {
-				tier := 0
-				if e.Failure {
-					tier = 1
-				}
-				all = append(all, candidate{owner, e, tier})
-			}
+			devices[e.Volume] = d
 		}
+		return d == dev
 	}
-	sort.SliceStable(all, func(i, j int) bool {
-		a, b := all[i], all[j]
-		if a.tier != b.tier {
-			return a.tier < b.tier
-		}
-		if !a.entry.LastUsed.Equal(b.entry.LastUsed) {
-			return a.entry.LastUsed.Before(b.entry.LastUsed)
-		}
-		return a.entry.Key < b.entry.Key
-	})
+	all = slices.DeleteFunc(all, func(c candidate) bool { return c.entry.InUse })
+	s.evictionOrder(all)
 	var failed []error
+	// held collects what waiting work reads. It goes only for a write
+	// that needs the room, after everything else.
+	var held []candidate
+	removeUnchanged := func(c candidate) error {
+		// Large content-addressed stores can check the original
+		// identity under their own key lock in a single lookup.
+		if owner, ok := c.owner.(interface {
+			RemoveIfUnchanged(context.Context, contract.CacheEntry) error
+		}); ok {
+			return owner.RemoveIfUnchanged(ctx, c.entry)
+		}
+		for _, now := range c.owner.Entries() {
+			if now == c.entry && !now.InUse {
+				return c.owner.Remove(ctx, now.Key)
+			}
+		}
+		return nil
+	}
+	evict := func(c candidate, remove func(candidate) (bool, error)) (bool, error) {
+		if !budget && !onDevice(c.entry) {
+			return false, nil // frees nothing on the volume that is short
+		}
+		removed, err := remove(c)
+		if err != nil {
+			failed = append(failed, err)
+			return false, nil
+		}
+		if removed {
+			s.forget(c.entry)
+		}
+		ok, b, err := fits()
+		budget = b
+		return ok, err
+	}
 	var permit contract.EvictionPermit
 	for i, c := range all {
 		if err := ctx.Err(); err != nil {
 			return dev, err
 		}
-		if guard != nil {
-			if i%contract.DemandBatch == 0 {
-				batch := all[i:min(i+contract.DemandBatch, len(all))]
-				pairs := make([]contract.DemandPair, len(batch))
-				for j, entry := range batch {
-					pairs[j] = contract.DemandPair{Key: entry.entry.Key, ProtectionKey: entry.entry.ProtectionKey}
-				}
-				permit = guard(ctx, pairs)
+		if guard != nil && i%contract.DemandBatch == 0 {
+			batch := all[i:min(i+contract.DemandBatch, len(all))]
+			pairs := make([]contract.DemandPair, len(batch))
+			for j, entry := range batch {
+				pairs[j] = contract.DemandPair{Key: entry.entry.Key, ProtectionKey: entry.entry.ProtectionKey}
 			}
-			if permit == nil {
-				continue
-			}
-			err = permit(i%contract.DemandBatch, func() error {
-				// Large content-addressed stores can check the original
-				// identity under their own key lock in a single lookup.
-				if owner, ok := c.owner.(interface {
-					RemoveIfUnchanged(context.Context, contract.CacheEntry) error
-				}); ok {
-					return owner.RemoveIfUnchanged(ctx, c.entry)
-				}
-				for _, now := range c.owner.Entries() {
-					if now == c.entry && !now.InUse {
-						return c.owner.Remove(ctx, now.Key)
-					}
-				}
-				return nil
-			})
-		} else {
-			s.mu.RLock()
-			held := protectedEntry(s.needed, c.entry)
-			s.mu.RUnlock()
-			if held {
-				continue
-			}
-			err = c.owner.Remove(ctx, c.entry.Key)
+			permit = guard(ctx, pairs)
 		}
-		if err != nil {
-			failed = append(failed, err)
-			continue
-		}
-		if ok, err := fits(); err != nil || ok {
+		ok, err := evict(c, func(c candidate) (bool, error) {
+			if guard == nil {
+				s.mu.RLock()
+				protected := protectedEntry(s.needed, c.entry)
+				s.mu.RUnlock()
+				if protected {
+					held = append(held, c)
+					return false, nil
+				}
+				return true, c.owner.Remove(ctx, c.entry.Key)
+			}
+			removed := false
+			var err error
+			if permit != nil {
+				err = permit(i%contract.DemandBatch, func() error {
+					removed = true
+					return removeUnchanged(c)
+				})
+			}
+			if !removed {
+				held = append(held, c)
+			}
+			return removed, err
+		})
+		if err != nil || ok {
 			return dev, err
 		}
 	}
-	if required {
+	if mode == sweepAhead {
+		return dev, fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
+	}
+	if mode == sweepWrite {
+		for _, c := range held {
+			if err := ctx.Err(); err != nil {
+				return dev, err
+			}
+			ok, err := evict(c, func(c candidate) (bool, error) { return true, removeUnchanged(c) })
+			if err != nil || ok {
+				return dev, err
+			}
+		}
 		return dev, fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
 	}
 	return dev, errors.Join(failed...)
+}
+
+// headroom is MY-58's free-space target for a worker that lends no
+// reservation: 20% of the volume or 150 GiB, whichever is smaller, and
+// never below the floor. A reservation replaces it.
+func headroom(total uint64) uint64 {
+	return max(Floor(total), min(total/5, 150*gib))
+}
+
+type candidate struct {
+	owner contract.Evictable
+	entry contract.CacheEntry
+}
+
+// count lists every entry and makes their bytes the store's measured size.
+func (s *sweeper) count(owners []contract.Evictable) []candidate {
+	var all []candidate
+	var stored uint64
+	for _, owner := range owners {
+		for _, e := range owner.Entries() {
+			stored = contract.AddBytes(stored, e.Bytes)
+			all = append(all, candidate{owner, e})
+		}
+	}
+	s.spaceMu.Lock()
+	s.stored, s.counted = stored, true
+	s.spaceMu.Unlock()
+	s.remember(all)
+	return all
+}
+
+func (s *sweeper) forget(e contract.CacheEntry) {
+	s.spaceMu.Lock()
+	s.stored -= min(s.stored, e.Bytes)
+	s.spaceMu.Unlock()
+}
+
+// evictionOrder puts the entries to give up first at the front: retained
+// failure files after ordinary entries, each lowest learned value first,
+// then least recently used.
+func (s *sweeper) evictionOrder(all []candidate) {
+	value := make(map[string]float64, len(all))
+	s.learnMu.Lock()
+	for _, c := range all {
+		value[c.entry.Key] = s.assets.Value(c.entry.Key, c.entry.Bytes, c.entry.Recreate)
+	}
+	s.learnMu.Unlock()
+	sort.SliceStable(all, func(i, j int) bool {
+		a, b := all[i].entry, all[j].entry
+		if a.Failure != b.Failure {
+			return !a.Failure
+		}
+		if value[a.Key] != value[b.Key] {
+			return value[a.Key] < value[b.Key]
+		}
+		if !a.LastUsed.Equal(b.LastUsed) {
+			return a.LastUsed.Before(b.LastUsed)
+		}
+		return a.Key < b.Key
+	})
 }
 
 func protectedEntry(needed map[string]string, e contract.CacheEntry) bool {

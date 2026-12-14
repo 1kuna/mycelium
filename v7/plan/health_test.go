@@ -16,7 +16,7 @@ func TestCapacityActionsUseOtherwiseRunnableRoutes(t *testing.T) {
 	memory.Sample.Pools[0].ReserveBytes = 2 * gb
 	memory.Sample.Pools[0].OwnersPeakBytes = 20 * gb
 	disk := node("disk", 8, 32)
-	disk.Sample.Disk[0].FreeBytes = 42 * gb
+	disk.Sample.Disk[0].RoomBytes = 2 * gb
 	port := node("port", 8, 32, card{"xpu:0", "xpu", 24})
 	owner := node("off", 8, 32)
 	owner.Sample.Owner.Personal, owner.Lending = true, false
@@ -55,7 +55,7 @@ func TestCapacityActionsUseOtherwiseRunnableRoutes(t *testing.T) {
 // holds the cores, even when that attempt has a known finish time.
 func TestCapacityAdviceRequiresRoomNow(t *testing.T) {
 	m := node("a", 4, 32)
-	m.Sample.Disk[0].FreeBytes = m.Sample.Disk[0].FloorBytes
+	m.Sample.Disk[0].RoomBytes = 0
 	busy := cpuJob("busy", 3, 4)
 	known(&busy, m.ID, 0, time.Hour, time.Minute, 1)
 	run(&m, &busy, t0.Add(-time.Minute))

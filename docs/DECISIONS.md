@@ -6,6 +6,11 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 ### Environment preparation and start windows
 
+- Zach, 2026-12-14: "why is there a 16gb limit? there shouldnt be a limit
+  for jobs that doesnt even make sense". No fixed size ceiling on a job's
+  environment build or data; the only bound is the room the host actually
+  has (free space above its floor, or its Mycelium storage reservation).
+
 - Implementer's reading for #3024, 2026-12-11. A relative production start
   window pauses during a required build while the queue has fresh evidence
   that the worker is running its installer. Waiting for the build slot,
@@ -143,6 +148,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - The agents' workstation accepts test jobs within a small allowance. (MY-62)
 - Mycelium uses the memory a machine actually has free, as any app would, with no fixed per-machine ceiling. The agents' workstation slice (MY-45, MY-62) and the CUDA node's 4 GB reserve (MY-48) stay. (MY-63)
 - Machines join and leave seamlessly per the [seamless-membership design](design-seamless-membership.md). When the owner returns, a lent machine's jobs freeze; those that can save move and continue elsewhere, the rest stay frozen. A plugged-in lending machine stays awake. Mycelium gets a menu-bar icon. (MY-65)
+- Served models get no reasoning budget or thinking cap. Generation length is bounded only by the caller's harness context limits and compaction.
 - Collapse duplicate paths to the one the [approved cut list](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/single-path.md) names: one status reason and renderer; the measured-memory rule only (declared sizes and `job resize` go); remove production leases, the `/v1` model endpoint and catalog, NAS output delivery and scoped credentials; one `inputs` map (shared inputs and model snapshots fold in); adapter entries with variants for extensions; accepted backends plus one reasoned pin; `leave` plus one off-limits switch; `local_files` checkpoints; `myce result` with 3-day retention; reservations as a job asking for its machine alone; one pause/resume. (MY-69)
 
 <details><summary>Sources</summary>
@@ -158,6 +164,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-62, 2026-11-28: “uhh if we can allocate some small amount of space i guess the agents mac can accept test jobs”.
 - MY-63, 2026-11-29: “i dont like this fixed ceiling that we keep assigning to machines icl. like why cant mycelium use what the machine supports just as any app would be able to?”
 - MY-65, 2026-11-29: “yes for all but 4. i think menu bar icon should be something we add for mycelium definitely.”
+- 2026-12-14: “we should never set a reasoning budget. it should be unlimited. if its gonna compact then it'll compact based on the harness limits we set”.
 - MY-69, 2026-12-01, on the cut list (items 1, 2, 5, 6, 7, 9–13, 16): “i think i approve them all”.
 
 </details>

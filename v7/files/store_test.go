@@ -441,7 +441,7 @@ func checkDownloadFailures(t *testing.T, cases []downloadFailure) {
 					return full.Write(b)
 				}
 			}
-			sweep := NewSweeper().(*sweeper)
+			sweep := NewSweeper(0).(*sweeper)
 			sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib, 1000 * gib, nil }
 			s := NewStager(t.TempDir(), "", tr, sweep)
 			work := t.TempDir()

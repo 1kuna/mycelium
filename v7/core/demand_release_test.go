@@ -56,7 +56,7 @@ func testConfirmedChurn(t *testing.T) {
 		{Key: released, Volume: dir},
 		{Key: "image", ProtectionKey: protection, Volume: dir},
 	}}
-	sweep := files.NewSweeper()
+	sweep := files.NewSweeper(0)
 	sweep.Register(cache)
 	calls := 0
 	var accept func(contract.CheckinReply)

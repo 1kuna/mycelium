@@ -92,7 +92,7 @@ func TestGetResumesFromTheQueueWhenAPeerGoesAway(t *testing.T) {
 	cut.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	cut.StartTLS()
 	t.Cleanup(cut.Close)
-	q.store.index.report(contract.Holdings{Machine: "flaky", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{ref}),
+	q.store.index.report(contract.Holdings{Machine: "flaky", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{ref}, nil),
 		Files: []contract.FileRef{ref}, Peer: &contract.PeerEndpoint{Port: portOf(t, cut.URL), Pin: pin}}, "127.0.0.1")
 	before := q.store.index.served.Load()
 
@@ -146,7 +146,7 @@ func TestHoldingsIndex(t *testing.T) {
 	x.now = func() time.Time { return now }
 	a, b := refOf([]byte("a")), refOf([]byte("b"))
 	report := func(session string, files ...contract.FileRef) contract.Holdings {
-		return contract.Holdings{Machine: "m", Session: session, Version: contract.HoldingsVersion(files),
+		return contract.Holdings{Machine: "m", Session: session, Version: contract.HoldingsVersion(files, nil),
 			Peer: &contract.PeerEndpoint{Port: 9, Pin: a.SHA256}}
 	}
 	r := report("s1", a, b)
@@ -239,7 +239,7 @@ func TestGetDropsAPeerWithWrongBytes(t *testing.T) {
 	liar.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	liar.StartTLS()
 	t.Cleanup(liar.Close)
-	q.store.index.report(contract.Holdings{Machine: "liar", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{ref}),
+	q.store.index.report(contract.Holdings{Machine: "liar", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{ref}, nil),
 		Files: []contract.FileRef{ref}, Peer: &contract.PeerEndpoint{Port: portOf(t, liar.URL), Pin: pin}}, "127.0.0.1")
 	dest := filepath.Join(t.TempDir(), "got")
 	if err := q.t.Get(context.Background(), ref, dest); err != nil {
@@ -255,7 +255,7 @@ func TestGetDropsAPeerWithWrongBytes(t *testing.T) {
 func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
 	x := newIndex()
 	a := refOf([]byte("a"))
-	r := contract.Holdings{Machine: "queue-host", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{a}),
+	r := contract.Holdings{Machine: "queue-host", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{a}, nil),
 		Files: []contract.FileRef{a}, Peer: &contract.PeerEndpoint{Port: 9, Pin: a.SHA256}}
 	x.report(r, "127.0.0.1")
 	r.Machine = "other"

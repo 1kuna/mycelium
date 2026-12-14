@@ -33,6 +33,7 @@ type index struct {
 	machines map[string]*holding
 	holders  map[string]map[string]struct{} // digest → machines holding it
 	retired  contract.Moved                 // earlier sessions' counts
+	copies                                  // which of them are kept, and where the next copy goes
 }
 
 type holding struct {
@@ -43,10 +44,14 @@ type holding struct {
 	bytes            int64
 	moved            contract.Moved
 	reported         time.Time
+	keeper           // what it keeps and was asked to keep or drop
 }
 
+var emptyHoldings = contract.HoldingsVersion(nil, nil)
+
 func newIndex() *index {
-	return &index{since: time.Now(), now: time.Now, machines: map[string]*holding{}, holders: map[string]map[string]struct{}{}}
+	return &index{since: time.Now(), now: time.Now, machines: map[string]*holding{}, holders: map[string]map[string]struct{}{},
+		copies: newCopies()}
 }
 
 // current: reported within two periods. One lost report never drops a
@@ -66,6 +71,9 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 			full[f.SHA256] = f.SizeBytes
 		}
 	}
+	if full == nil && r.Version == emptyHoldings {
+		full = map[string]int64{} // an empty list does not survive the wire
+	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	h := x.machines[r.Machine]
@@ -84,9 +92,15 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 	}
 	if full != nil {
 		x.replace(r.Machine, h, full)
+		x.keeps(r.Machine, h, r.Kept)
 		h.version = r.Version
 	}
-	reply.Known = h.version == r.Version
+	// Until the list behind a new version arrives, what this machine is
+	// known to keep is out of date.
+	h.unlisted = h.version != r.Version
+	if reply.Known = !h.unlisted; reply.Known {
+		reply.Keep, reply.Drop = x.instruct(r.Machine, h, r)
+	}
 	return reply
 }
 
@@ -94,6 +108,7 @@ func (x *index) replace(machine string, h *holding, files map[string]int64) {
 	for sha := range h.files {
 		if _, ok := files[sha]; !ok {
 			x.drop(sha, machine)
+			x.touch(sha)
 		}
 	}
 	h.bytes = 0
@@ -104,7 +119,10 @@ func (x *index) replace(machine string, h *holding, files map[string]int64) {
 			set = map[string]struct{}{}
 			x.holders[sha] = set
 		}
-		set[machine] = struct{}{}
+		if _, held := set[machine]; !held {
+			set[machine] = struct{}{}
+			x.touch(sha)
+		}
 	}
 	h.files = files
 }
@@ -156,6 +174,7 @@ func (x *index) Summary() contract.HoldingsSummary {
 	for name, h := range x.machines {
 		out.Moved = out.Moved.Add(h.moved)
 		m := contract.MachineHolding{Machine: name, Files: len(h.files), Bytes: h.bytes,
+			Kept: len(h.kept), KeptSize: h.keptBytes, Storage: h.storage, Room: h.room,
 			Moved: h.moved, Reported: h.reported, Current: h.current(now), Serving: h.host != ""}
 		if m.Serving {
 			m.URL = h.url("")
@@ -169,6 +188,7 @@ func (x *index) Summary() contract.HoldingsSummary {
 		}
 	}
 	slices.SortFunc(out.Machines, func(a, b contract.MachineHolding) int { return strings.Compare(a.Machine, b.Machine) })
+	out.Copies = x.protection(now)
 	return out
 }
 
@@ -189,8 +209,13 @@ func (s *Store) serveHoldings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if report.Machine == "" || report.Session == "" || report.Version == "" ||
-		report.Files != nil && contract.HoldingsVersion(report.Files) != report.Version ||
+		report.Files != nil && contract.HoldingsVersion(report.Files, report.Kept) != report.Version ||
 		report.Peer != nil && (report.Peer.Port <= 0 || report.Peer.Port > 65535 || !validSHA(report.Peer.Pin)) {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid holdings report")
+		return
+	}
+	invalid := func(sha string) bool { return !validSHA(sha) }
+	if slices.ContainsFunc(report.Kept, invalid) || slices.ContainsFunc(report.Failed, invalid) || report.Room < 0 || report.Short < 0 {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid holdings report")
 		return
 	}

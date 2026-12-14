@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -549,7 +550,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			c.Inventory.Kind.MemoryLayout = "discrete"
 			c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}
 			c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
-			c.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 100 << 30, FreeBytes: 90 << 30, FloorBytes: 40 << 30}}
+			c.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 100 << 30, FreeBytes: 90 << 30, RoomBytes: 50 << 30, LentBytes: 60 << 30}}
 			c.Environments = map[string]contract.EnvironmentPreparation{active: {State: contract.EnvironmentBuilding, PrepareID: "active"}}
 			c.BuildStaging = map[string]uint64{target: 1 << 30}
 			// Keep the inline path for older workers. On the competing
@@ -634,6 +635,151 @@ func TestCommandPrewarmPriority(t *testing.T) {
 				t.Fatal("missing replacement build")
 			}
 		})
+	}
+}
+
+// A check-in reads the plan's summary of the jobs waiting on its worker's
+// build, never the jobs. Loading each waiting job once refused every
+// check-in once their rows filled one step. A failed build then reaches
+// those jobs through the next plan pass, and production windows pause on
+// the receipt the plan joins them to.
+func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
+	packed := map[int]int{}
+	for _, n := range []int{2, 8} {
+		e := demandOracle(t)
+		e.q.cfg.Planner = plan.New()
+		e.q.cfg.Learn = learn.Build
+		bundle := demandBundle(1) // a shared GPU environment builds before the grant
+		bundle.Files["extension.yaml"] = bytes.ReplaceAll(bundle.Files["extension.yaml"], []byte("platform: cpu"), []byte("platform: cuda"))
+		_, err := e.q.AddExtension(t.Context(), bundle)
+		must(t, err)
+		key := e.q.exts[e.q.latestExt["shared"]].Variants[0].Environments["one"].Key
+		var jobs []string
+		for i := range n {
+			s := spec(fmt.Sprintf("waiting-%d", i))
+			s.Extension, s.Class = "shared@1", "production"
+			// 8 rows fit one step; the 16 a second offer used to load do not.
+			s.Args = []string{strings.Repeat("x", 384<<10)}
+			jobs = append(jobs, e.submit(s).ID)
+		}
+		r, j, _ := migrateCommands(t, e)
+		must(t, j.Close())
+		c := workerRound(1)
+		c.Prewarm, c.PrewarmReceipts, c.SupportsSharedHost = true, true, true
+		c.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
+		c.Inventory.Kind.MemoryLayout = "discrete"
+		c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}
+		c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
+		c.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 100 << 30, FreeBytes: 90 << 30, RoomBytes: 50 << 30, LentBytes: 60 << 30}}
+		c.BuildStaging = map[string]uint64{key: 1 << 30}
+		check := func() contract.CheckinReply {
+			t.Helper()
+			c.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
+			in, raw := captureAdmin(t, command.Request{Op: command.Checkin}, c)
+			x, prior, err := r.begin(t.Context(), in, bytes.NewReader(raw), workerChoices(r, 2), false)
+			must(t, err)
+			if prior != nil {
+				t.Fatal("check-in replayed a prior receipt")
+			}
+			for {
+				got, done, err := x.step(t.Context())
+				must(t, err)
+				if done {
+					checkDecision(t, in, raw, got)
+					must(t, x.publish(t.Context(), in, got))
+					break
+				}
+			}
+			packed[n] = max(packed[n], x.request.custodyBase.packed.Len())
+			var reply contract.CheckinReply
+			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+				reply, err = x.receipt.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: 2}, &x.seal.Root)
+				return err
+			}))
+			c.Round++
+			return reply
+		}
+		job := func(id string) (j pagedJob) {
+			t.Helper()
+			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+				row, err := loadControl(v, id)
+				if err == nil {
+					j = *row
+				}
+				return err
+			}))
+			return j
+		}
+		check()
+		p := replayPlan(t, r, 2)
+		if d := p.PrewarmDemand[c.Machine]; p.Prewarm[c.Machine] == nil || p.Prewarm[c.Machine].Key != key || d.Lead == "" || !d.Production {
+			t.Fatalf("plan selected no build for the waiting jobs: %+v", p.PrewarmDemand)
+		}
+		offer := check()
+		if offer.Recipe == nil || offer.PrepareKey != key || offer.PrepareID == "" || !offer.PrepareLogs {
+			t.Fatalf("missing build offer: %+v", offer)
+		}
+		elapsed := time.Duration(0)
+		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding, PrepareID: offer.PrepareID, BuildElapsed: &elapsed}}
+		if again := check(); again.PrepareKey != key {
+			t.Fatalf("building worker lost its recipe: %+v", again)
+		}
+		replayPlan(t, r, 2)
+		var deadline time.Time
+		for _, id := range jobs {
+			got := job(id)
+			if got.StartBuildWait == nil || got.StartBuildWait.Receipt != offer.PrepareID || got.BuildPauseDeadlines[key].IsZero() {
+				t.Fatalf("plan did not pause %s on its build: %+v", id, got.Job)
+			}
+			if deadline.IsZero() {
+				deadline = got.BuildPauseDeadlines[key]
+			} else if !got.BuildPauseDeadlines[key].Equal(deadline) {
+				t.Fatal("jobs on one receipt got different cutoffs")
+			}
+		}
+		retry := time.Unix(0, workerChoices(r, 2).Clock).Add(time.Minute)
+		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: offer.PrepareID,
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+				DetailCode: contract.BuildDiagnosticHashMismatch, Reason: "hash mismatch"}}}
+		c.PreparationLog = &contract.PreparationLog{PrepareID: offer.PrepareID, Tail: "installer tail"}
+		check()
+		if got := job(jobs[0]); got.Losses != 0 {
+			t.Fatalf("the check-in charged a waiting job: %+v", got.Job)
+		}
+		replayPlan(t, r, 2)
+		check() // a replayed report spends nothing more
+		replayPlan(t, r, 2)
+		for _, id := range jobs {
+			if got := job(id); got.Losses != 1 || got.Refused[c.Machine] != 1 || got.StartBuildWait != nil {
+				t.Fatalf("failed build was not charged once to %s: %+v", id, got.Job)
+			}
+		}
+		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			logged := map[string]int{}
+			var after paged.Key
+			for {
+				n, more, err := store.NextRow(v, store.Logs, after)
+				if err != nil || !more {
+					break
+				}
+				var log store.LogRow
+				must(t, readJSON(v, store.Column(store.Logs, n, "data"), &log))
+				if !strings.Contains(log.Contents(), "installer tail") {
+					t.Fatalf("log without the installer tail: %q", log.Contents())
+				}
+				logged[log.Job]++
+				after = store.AfterRow(store.Logs, n)
+			}
+			for _, id := range jobs {
+				if logged[id] != 1 {
+					t.Fatalf("build log for %s: %d rows", id, logged[id])
+				}
+			}
+			return nil
+		}))
+	}
+	if packed[2] != packed[8] {
+		t.Fatalf("check-in input grew with waiting jobs: %v", packed)
 	}
 }
 

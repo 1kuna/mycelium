@@ -335,13 +335,31 @@ func comparePrunePass(t *testing.T, first, want int64) {
 		must(t, err)
 	}
 	r, _, _ := migrateCommands(t, e)
-	n, err := e.q.db.Prune(before.Add(time.Second), 1000)
-	must(t, err)
-	got := applyEvent(t, r, command.Event{Op: command.Prune, Cutoff: before.Add(time.Second).UnixNano()}, testChoices(r))
-	var pruned pruneResult
-	must(t, json.Unmarshal(got.Result, &pruned))
-	if pruned.Removed != uint64(n) || n != want {
-		t.Fatalf("pruned %s want %d", got.Result, n)
+	cutoff := before.Add(time.Second)
+	// Both stores drain the backlog in bounded passes and remove the same rows.
+	var n int64
+	for {
+		removed, err := e.q.db.Prune(cutoff, pruneBatch)
+		must(t, err)
+		if n += removed; removed < pruneBatch {
+			break
+		}
+	}
+	var drained uint64
+	for {
+		got := applyEvent(t, r, command.Event{Op: command.Prune, Cutoff: cutoff.UnixNano()}, testChoices(r))
+		var pruned pruneResult
+		must(t, json.Unmarshal(got.Result, &pruned))
+		if pruned.Removed > pruneDecision {
+			t.Fatalf("one decision pruned %d rows, bound %d", pruned.Removed, pruneDecision)
+		}
+		if pruned.Removed == 0 {
+			break
+		}
+		drained += pruned.Removed
+	}
+	if drained != uint64(n) || n != want {
+		t.Fatalf("paged pruned %d, standalone %d, want %d", drained, n, want)
 	}
 }
 

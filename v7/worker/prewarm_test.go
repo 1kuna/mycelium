@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -483,51 +482,6 @@ func TestPreparationCleanupHold(t *testing.T) {
 				t.Fatalf("stale cleanup hold: %+v", c)
 			}
 		})
-	}
-}
-
-type suspendedRunner struct {
-	contract.Runner
-	probes  atomic.Int32
-	blocked bool
-}
-
-func (r *suspendedRunner) SetupBlocked() bool {
-	r.probes.Add(1)
-	return r.blocked
-}
-
-func TestSetupSuspension(t *testing.T) {
-	h := newHarness(t)
-	w := h.w
-	h.cycle()
-	runner := &suspendedRunner{Runner: h.runner, blocked: true}
-	w.cfg.Runner = runner
-	w.checkin()
-	if runner.probes.Load() != 0 {
-		t.Fatal("idle check-in probed setup controls")
-	}
-	r := &contract.EnvironmentRecipe{Key: "cold"}
-	w.applyPreparation(contract.CheckinReply{Recipe: r, PrepareKey: r.Key})
-	if w.preparation != nil {
-		t.Fatal("started builder")
-	}
-	if c := w.checkin(); c.SetupPermits != contract.SetupSuspended {
-		t.Fatal("still offering setup after blocked build")
-	}
-	w.apply(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.until(h.phase(ref1, contract.PhaseRefused), false)
-	if c := w.checkin(); len(c.Attempts) != 1 || c.Attempts[0].Cause.Code != contract.CauseSetupBusy {
-		t.Fatalf("late start: %+v", c.Attempts)
-	}
-	runner.blocked = false
-	if c := w.checkin(); c.SetupPermits != w.cfg.Node.SetupPermits {
-		t.Fatal("setup did not reopen")
-	}
-	before := runner.probes.Load()
-	w.checkin()
-	if runner.probes.Load() != before {
-		t.Fatal("continued probing after recovery")
 	}
 }
 

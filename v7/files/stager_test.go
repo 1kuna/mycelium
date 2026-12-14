@@ -71,7 +71,7 @@ func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 	archive := tarGz(t, map[string]string{"data/a.txt": string(payload)})
 	writeFile(t, filepath.Join(nas, "corpus.tar.gz"), archive)
 	ref := refOf(archive)
-	sweep := NewSweeper().(*sweeper)
+	sweep := NewSweeper(0).(*sweeper)
 	sampledAfterDownload := false
 	sweep.disk = func(string) (uint64, uint64, error) {
 		free := uint64(40*gib + 12*mib)
@@ -147,7 +147,7 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 		"listed":  {NAS: "trees/v1", ManifestFile: "trees/v1.manifest.json", SHA256: refOf(manifest).SHA256, SizeBytes: int64(len(manifest)), UnpackedBytes: 6},
 		"one_raw": {NAS: "trees/v1/two.bin", SHA256: refOf([]byte("two")).SHA256, SizeBytes: 3},
 	}}
-	sweep := NewSweeper()
+	sweep := NewSweeper(0)
 	s := NewStager(t.TempDir(), nas, nil, sweep)
 	work := t.TempDir()
 	got, err := s.Stage(ctx, launch, work)
@@ -423,7 +423,7 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			}))
 			defer server.Close()
 			root := t.TempDir()
-			sweep := NewSweeper().(*sweeper)
+			sweep := NewSweeper(0).(*sweeper)
 			sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 3*mib, 1000 * gib, nil }
 			stager := NewStager(root, "", nil, sweep, WithHub(server.URL, "", server.Client()))
 			stager.hub.idle = 250 * time.Millisecond
@@ -576,7 +576,7 @@ func TestCrashDuringExtraction(t *testing.T) {
 		}
 		return names
 	}
-	sw := NewSweeper().(*sweeper)
+	sw := NewSweeper(0).(*sweeper)
 	sw.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
 	ctx := t.Context()
 	if child {
@@ -602,5 +602,49 @@ func TestCrashDuringExtraction(t *testing.T) {
 	}
 	if readEnvFile(t, got.Env, "MYCE_INPUT_CORPUS", "data/a.txt") != "a" || readEnvFile(t, got.Env, "MYCE_INPUT_CORPUS", "data/b.txt") != "b" || len(sw.reserved) != 0 {
 		t.Fatal("retry failed to publish exactly the clean tree and release its holds")
+	}
+}
+
+// The acceptance for #3378: a waiting job's inputs fetched ahead of its
+// start leave it nothing to fetch, and the fetch ahead is not a read.
+func TestPrefetchedJobStartsWithNothingToFetch(t *testing.T) {
+	ctx := context.Background()
+	q := newQueueSide(t)
+	put := func(data []byte) contract.FileRef {
+		ref := refOf(data)
+		if err := q.store.Put(ctx, bytes.NewReader(data), ref); err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	var src bytes.Buffer
+	tw := tar.NewWriter(&src)
+	tw.WriteHeader(&tar.Header{Name: "train.py", Typeflag: tar.TypeReg, Mode: 0o755, Size: 5})
+	tw.Write([]byte("print"))
+	tw.Close()
+	launch := contract.Launch{
+		Source: ptr(put(src.Bytes())),
+		Inputs: contract.FileManifest{"data/in.csv": put(make([]byte, mib)), "cfg.json": put([]byte("{}"))},
+	}
+	sweep := NewSweeper(0)
+	s := NewStager(t.TempDir(), "", q.t, sweep)
+	if err := s.Prefetch(ctx, launch); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range s.Entries() {
+		if e.InUse {
+			t.Fatalf("a finished prefetch left %s in use", e.Key)
+		}
+	}
+	if v := sweep.(*sweeper).assets.Value(contract.FileKey(launch.Inputs["data/in.csv"]), mib, 0); v != 0 {
+		t.Fatalf("a fetch ahead of need counted as a read: value %g", v)
+	}
+	Ran(sweep)
+	staged, err := s.Stage(ctx, launch, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged.Bytes != 0 {
+		t.Fatalf("the job fetched %d bytes after its inputs were prefetched", staged.Bytes)
 	}
 }

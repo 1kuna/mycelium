@@ -22,7 +22,9 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/plan"
+	"mycelium/v7/probe"
 )
 
 var ref1 = contract.AttemptRef{Job: "job-1", Attempt: 1}
@@ -135,6 +137,51 @@ func TestStalledCheckinLeavesTimeForAnotherHeartbeat(t *testing.T) {
 		h.w.cycle(ctx)
 		if got := len(h.api.checkins); got != 2 {
 			t.Fatalf("delivered %d check-ins, want one before and one after the stall", got)
+		}
+	})
+}
+
+// slowQueue answers each check-in after its delay, as a queue does when
+// its commits wait on a stalled disk.
+type slowQueue struct {
+	contract.WorkerAPI
+	delay time.Duration
+}
+
+func (api *slowQueue) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	select {
+	case <-time.After(api.delay):
+		return api.WorkerAPI.Checkin(ctx, c)
+	case <-ctx.Done():
+		return contract.CheckinReply{}, ctx.Err()
+	}
+}
+
+// On Dec 14 queue commits took about 1.5 s while every busy worker gave its
+// check-in 1 s, so each one was cancelled and every machine fell silent.
+func TestCheckinsLandWhenTheQueueIsSlowerThanThePeriod(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.api.push(contract.CheckinReply{Period: time.Second})
+		h.w.cycle(h.ctx)
+		h.w.cfg.API = &slowQueue{WorkerAPI: h.api, delay: 1500 * time.Millisecond}
+		for range 3 {
+			h.w.cycle(h.ctx)
+		}
+		if got := len(h.api.checkins); got < 2 {
+			t.Fatalf("no check-in landed against a queue slower than the period")
+		}
+		h.w.cfg.API = &slowQueue{WorkerAPI: h.api, delay: time.Hour}
+		before := len(h.api.checkins)
+		started := time.Now()
+		for range 10 {
+			h.w.cycle(h.ctx)
+		}
+		if waited := time.Since(started); waited > 10*maxCheckinWait {
+			t.Fatalf("unanswered check-ins waited %v, want each bounded by %v", waited, maxCheckinWait)
+		}
+		if len(h.api.checkins) != before {
+			t.Fatalf("a check-in landed against a queue that never answers")
 		}
 	})
 }
@@ -607,7 +654,7 @@ func TestPlannerSharedGrantLaunches(t *testing.T) {
 			LogicalCPUs: 8, RAMBytes: 64 * gib, Chassis: "server", Devices: []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 24 * gib}}},
 		Sample: contract.Sample{At: now, FreeCPUs: 6,
 			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 60 * gib}, {Name: "fake:0", CapacityBytes: 24 * gib, FreeBytes: 16 * gib}},
-			Disk:     []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, FloorBytes: 40 * gib}},
+			Disk:     []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, RoomBytes: 460 * gib, LentBytes: 960 * gib}},
 			Attempts: []contract.AttemptReading{{Ref: held.Ref, Footprint: held.Expected, HighWater: held.Expected, Clean: true}}}}
 	p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
 	if len(p.Starts) != 1 || p.Starts[0].Job != "prod" || len(p.Stops) != 0 {
@@ -1119,6 +1166,58 @@ func (e liveQualification) Prepare(ctx context.Context, r contract.EnvRequest) (
 	// The old worker goes away without its supervised tree exiting.
 	<-ctx.Done()
 	return contract.Activation{}, ctx.Err()
+}
+
+type checkEnvCapture struct {
+	fakeEnvs
+	env chan map[string]string
+}
+
+func (e checkEnvCapture) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if r.Check {
+		e.env <- r.JobEnv(contract.Activation{})
+	}
+	return e.fakeEnvs.Prepare(ctx, r)
+}
+
+// A machine's first job on an unqualified extension runs the check in its
+// own attempt. The verdict is reused for later jobs, so the check gets the
+// job's models but never its input data.
+func TestQualificationCheckNeverSeesJobInputs(t *testing.T) {
+	h := newHarness(t)
+	capture := checkEnvCapture{env: make(chan map[string]string, 1)}
+	h.w.cfg.Envs = capture
+	h.w.cfg.Stager = fakeStager{env: map[string]string{"MYCE_INPUT_RECORDING": "/job/recording", "MYCE_MODEL_LLM": "/models/llm"}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Extension = &contract.Extension{Name: "x", Version: "1"}
+		l.Check = true
+	})}})
+	h.cycle()
+	check := <-capture.env
+	if _, ok := check["MYCE_INPUT_RECORDING"]; ok || check["MYCE_MODEL_LLM"] != "/models/llm" || check[contract.EnvJobID] == "" {
+		t.Fatalf("check environment = %v", check)
+	}
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if h.runner.spec(0).Env["MYCE_INPUT_RECORDING"] != "/job/recording" {
+		t.Fatalf("the job's command lost its input: %v", h.runner.spec(0).Env)
+	}
+}
+
+// A check job's declared inputs are its check data.
+func TestCheckJobSeesItsOwnInputs(t *testing.T) {
+	h := newHarness(t)
+	capture := checkEnvCapture{env: make(chan map[string]string, 1)}
+	h.w.cfg.Envs = capture
+	h.w.cfg.Stager = fakeStager{env: map[string]string{"MYCE_INPUT_FIXTURE": "/job/fixture"}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Extension = &contract.Extension{Name: "x", Version: "1"}
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Check, l.CheckOnly = true, true
+	})}})
+	h.cycle()
+	if check := <-capture.env; check["MYCE_INPUT_FIXTURE"] != "/job/fixture" {
+		t.Fatalf("check job environment = %v", check)
+	}
 }
 
 func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
@@ -2574,8 +2673,8 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	h := newHarness(t)
 	sweep := recordingDiskSweep{needed: make(chan uint64, 8)}
 	h.w.cfg.Sweeper = sweep
-	setFree := func(free uint64) {
-		h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", Roots: []string{h.root}, FreeBytes: free, FloorBytes: 40 << 30}}
+	setRoom := func(room uint64) {
+		h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", Roots: []string{h.root}, FreeBytes: 100 << 30, RoomBytes: room}}
 	}
 	awaitSweep := func(want uint64) {
 		t.Helper()
@@ -2588,7 +2687,7 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 			t.Fatal("maintenance did not sweep")
 		}
 	}
-	setFree(41 << 30)
+	setRoom(1 << 30)
 	h.cycle()
 	done := make(chan struct{})
 	go func() {
@@ -2597,7 +2696,7 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	}()
 	defer func() { h.stop(); <-done }()
 	awaitSweep(0)
-	setFree(39 << 30)
+	setRoom(0) // the reservation is full
 	h.cycle()
 	awaitSweep(0)
 
@@ -2811,7 +2910,7 @@ func TestSweepRemovesOnlyReleasedLaunchCopies(t *testing.T) {
 	h.w.wg.Wait()
 	cfg := h.config()
 	cfg.Node.CacheRoot = t.TempDir()
-	cfg.Sweeper = files.NewSweeper()
+	cfg.Sweeper = files.NewSweeper(0)
 	w, err := newWorker(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -2871,7 +2970,7 @@ func TestNoRetainedDataCrashDuringCleanup(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
 	w.inventory.StorageRole = contract.NoRetainedData
-	sweep := files.NewSweeper()
+	sweep := files.NewSweeper(0)
 	cache := filepath.Join(h.root, "cache")
 	stager := files.NewStager(cache, "", h.xfer, sweep)
 	w.cfg.Sweeper, w.cfg.Stager = sweep, stager
@@ -2988,7 +3087,11 @@ func TestNoRetainedDataQueueAbandonsGrant(t *testing.T) {
 			h.until(h.phase(ref1, phase), false)
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: !refused}}})
 			h.cycle()
-			h.until(h.gone(ref1), false)
+			h.until(h.phase(ref1, contract.PhaseReleased), false)
+			h.cycle()
+			if r, ok := h.report(ref1); !ok || r.Deletion == nil || !r.Deletion.Verified {
+				t.Fatalf("abandoned grant sent no deletion receipt: %+v", r)
+			}
 			if _, err := os.Stat(attemptDirs(h.root, "job-1-1").Root); !os.IsNotExist(err) {
 				t.Fatalf("abandoned grant: %v", err)
 			}
@@ -3014,6 +3117,30 @@ func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	h.restart()
 	if b, err := os.ReadFile(output); err != nil || string(b) != "local result" {
 		t.Fatalf("preserved result after stale settlement and restart: %q, %v", b, err)
+	}
+}
+
+// A data-retaining host deletes an ephemeral attempt the queue abandoned
+// (lost contact, moved) and reports a verified receipt, as it does after an
+// accepted result: no ephemeral attempt ends without proof.
+func TestAbandonedEphemeralAttemptSendsReceipt(t *testing.T) {
+	h := newHarness(t)
+	h.api.custodyProofs = true
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	root := h.runner.spec(0).Dirs.Root
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: true}}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.cycle()
+	if r, ok := h.report(ref1); !ok || r.Deletion == nil || !r.Deletion.Verified {
+		t.Fatalf("abandoned ephemeral attempt sent no deletion receipt: %+v", r)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("abandoned ephemeral tree remains: %v", err)
 	}
 }
 
@@ -3441,6 +3568,56 @@ func TestDeletionReceiptIncludesViewAndSidecarFallback(t *testing.T) {
 	}
 }
 
+type gatedEnvs struct {
+	fakeEnvs
+	entered, release chan struct{}
+}
+
+func (e gatedEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	e.entered <- struct{}{}
+	select {
+	case <-e.release:
+	case <-ctx.Done():
+		return contract.Activation{}, ctx.Err()
+	}
+	return e.fakeEnvs.Prepare(ctx, req)
+}
+
+// An ephemeral attempt whose lock cannot become a reusable image installs
+// into its own folder. Status names that while the install runs (a
+// production start window once expired with no explanation) and the
+// deletion receipt keeps it.
+func TestPrivateInstallReasonShowsDuringPreparation(t *testing.T) {
+	h := newHarness(t)
+	gate := gatedEnvs{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	h.w.cfg.Envs = gate
+	recipe := contract.EnvironmentRecipe{Key: "env", Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
+		Files: map[string][]byte{"requirements.txt": []byte("--index-url https://pypi.org/simple\npackaging==25.0\n")}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Extension = &contract.Extension{}
+		l.Variant.Environment = &recipe
+	})}})
+	h.cycle()
+	<-gate.entered
+	h.cycle()
+	r, _ := h.report(ref1)
+	if r.Phase != contract.PhasePreparing || r.EnvironmentView == nil ||
+		!strings.Contains(r.EnvironmentView.Reason, "for this attempt only") || !strings.Contains(r.EnvironmentView.Reason, "SHA-256 hashes") {
+		t.Fatalf("preparing report = phase %s, view %+v", r.Phase, r.EnvironmentView)
+	}
+	want := *r.EnvironmentView
+	close(gate.release)
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.cycle()
+	r, _ = h.report(ref1)
+	if r.Deletion == nil || !r.Deletion.Verified || r.Deletion.EnvironmentView == nil || *r.Deletion.EnvironmentView != want {
+		t.Fatalf("deletion receipt lost the private install reason: %+v", r.Deletion)
+	}
+}
+
 func TestDeletionReceiptVerifiesRemovalOfProtectedLaunchCopy(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
@@ -3633,7 +3810,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sizes.json"), []byte(`{"image":4294967296}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	w.cfg.Envs = env.New(dir, files.NewSweeper(), h.runner)
+	w.cfg.Envs = env.New(dir, files.NewSweeper(0), h.runner)
 	const gb = 1 << 30
 	now := w.clock.Now()
 	m := contract.MachineView{
@@ -3644,7 +3821,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 		},
 		Sample: contract.Sample{At: now, FreeCPUs: 8,
 			Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 * gb, FreeBytes: 32 * gb}},
-			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 100 * gb, FreeBytes: 43 * gb, FloorBytes: 40 * gb}},
+			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 100 * gb, FreeBytes: 43 * gb, RoomBytes: 3 * gb, LentBytes: 60 * gb}},
 		},
 	}
 	j := contract.JobView{
@@ -3755,7 +3932,7 @@ variants:
 			now := w.clock.Now()
 			m := contract.MachineView{ID: "a", Role: "node", Fresh: true, Lending: true, Prewarm: true,
 				Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}, MemoryLayout: "discrete"}, LogicalCPUs: 8, RAMBytes: 32 * gb, Chassis: "server", Fingerprint: "fp", Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 * gb}}},
-				Sample:    contract.Sample{At: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 * gb, FreeBytes: 32 * gb}, {Name: "cuda:0", CapacityBytes: 24 * gb, FreeBytes: 24 * gb}}, Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 100 * gb, FreeBytes: 90 * gb, FloorBytes: 40 * gb}}}}
+				Sample:    contract.Sample{At: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 * gb, FreeBytes: 32 * gb}, {Name: "cuda:0", CapacityBytes: 24 * gb, FreeBytes: 24 * gb}}, Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 100 * gb, FreeBytes: 90 * gb, RoomBytes: 50 * gb, LentBytes: 60 * gb}}}}
 			j := contract.JobView{ID: "job", Project: "p", Class: "experiment", State: contract.StateQueued, Ready: true, Queued: now.Add(-time.Hour), Work: "work",
 				Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, FirstRunDevice: gb, CPUCores: 1, FirstRunHost: gb, Environment: &contract.EnvironmentRecipe{Key: "new-build"}}}}
 
@@ -3807,5 +3984,114 @@ func TestDiskFreshnessCachePublication(t *testing.T) {
 	h.w.observe(h.ctx, true)
 	if c := h.w.checkin(); !slices.Contains(c.Ready, "build") || !slices.Contains(c.Cached, "files/new") || c.Sample.Disk[0].FreeBytes != 43<<30 {
 		t.Fatal("published inventory missing from next full disk sample")
+	}
+}
+
+// The owner changes the storage reservation in the installed config; the
+// running worker applies it at its next disk pass, without a restart.
+func TestStorageReservationChangesWithoutRestart(t *testing.T) {
+	h := newHarness(t)
+	sweep := files.NewSweeper(files.LentBytes(500))
+	h.w.cfg.Sweeper = sweep
+	h.w.cfg.Node.StorageGB = 500
+	installed := 500.0
+	h.w.cfg.Storage = func() (float64, error) { return installed, nil }
+	lent := func() uint64 {
+		id, err := localfs.Volume(h.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{h.root}}})[0].LentBytes
+	}
+	if h.w.lend() || lent() > 500<<30 {
+		t.Fatalf("an unchanged reservation changed: lent %d", lent())
+	}
+	installed = 1
+	if !h.w.lend() || lent() != 1<<30 {
+		t.Fatalf("the new reservation did not apply: lent %d", lent())
+	}
+}
+
+type prefetchStager struct {
+	fakeStager
+	fetched chan contract.Launch
+}
+
+func (s prefetchStager) Prefetch(_ context.Context, l contract.Launch) error {
+	s.fetched <- l
+	return nil
+}
+
+type jobAPI struct {
+	*fakeAPI
+	spec contract.Spec
+}
+
+func (a jobAPI) Job(_ context.Context, id, _ string) (contract.Job, error) {
+	return contract.Job{ID: id, Spec: a.spec}, nil
+}
+
+// The queue names a waiting job expected here; the worker stages its
+// inputs once, not again on the next check-in naming the same job.
+func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
+	h := newHarness(t)
+	model := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 7}
+	source := contract.FileRef{SHA256: strings.Repeat("b", 64), SizeBytes: 9}
+	stager := prefetchStager{fetched: make(chan contract.Launch, 4)}
+	h.w.cfg.Stager = stager
+	h.w.cfg.API = jobAPI{h.api, contract.Spec{Files: contract.FileManifest{"model.bin": model, contract.SourceBundle: source}}}
+	h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+	h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+	h.cycle()
+	select {
+	case l := <-stager.fetched:
+		if l.Inputs["model.bin"] != model || l.Source == nil || *l.Source != source || len(l.Inputs) != 1 {
+			t.Fatalf("prefetch staged %+v", l)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the check-in started no prefetch")
+	}
+	h.cycle()
+	select {
+	case l := <-stager.fetched:
+		t.Fatalf("prefetched the same job again: %+v", l)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+type laneProber struct {
+	contract.Prober
+	lanes []contract.ExecutionLane
+}
+
+func (p laneProber) Inventory(ctx context.Context) (contract.Inventory, error) {
+	inv, err := p.Prober.Inventory(ctx)
+	inv.Sandbox, inv.Lanes = nil, p.lanes
+	return inv, err
+}
+
+type registerAPI struct{ checkins []contract.Checkin }
+
+func (a *registerAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	a.checkins = append(a.checkins, c)
+	return contract.CheckinReply{}, nil
+}
+func (a *registerAPI) Leave(context.Context, string, bool) (bool, error) { return true, nil }
+
+// The Windows app's host has no sandbox; its WSL lane does (Dec 14 join failure).
+func TestRegisterOffAcceptsASandboxedLane(t *testing.T) {
+	n := contract.NodeConfig{Host: "windows-test", StateRoot: t.TempDir()}
+	windows := contract.ExecutionLane{Kind: contract.MachineKind{OS: "windows"}, PlainCommands: true}
+	linux := contract.ExecutionLane{Kind: contract.MachineKind{OS: "linux"}, Sandbox: []string{"bwrap"}, PlainCommands: true}
+	api := &registerAPI{}
+	if err := RegisterOff(t.Context(), api, laneProber{probe.Fake(4, 8, nil), []contract.ExecutionLane{linux, windows}}, n, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.checkins) != 1 || len(api.checkins[0].Inventory.Lanes) != 2 {
+		t.Fatalf("registration did not carry both lanes: %+v", api.checkins)
+	}
+	err := RegisterOff(t.Context(), &registerAPI{}, laneProber{probe.Fake(4, 8, nil), []contract.ExecutionLane{windows}}, n, "test")
+	if err == nil || !strings.Contains(err.Error(), "kernel sandbox") {
+		t.Fatalf("an unsandboxed worker joined: %v", err)
 	}
 }

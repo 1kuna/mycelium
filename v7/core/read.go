@@ -445,6 +445,7 @@ func (q queueView) history(out contract.Job, ck *store.Checkpoint, lastGranted i
 		return out, nil
 	}
 	live := out.Machine != ""
+	ephemeral := out.Spec.WorkerData == contract.WorkerDataEphemeral
 	err := q.jobAttempts(out.ID, func(a *store.Attempt) error {
 		if !live && a.Ref.Attempt == out.Attempt {
 			current(&out, ck, a)
@@ -457,6 +458,12 @@ func (q queueView) history(out contract.Job, ck *store.Checkpoint, lastGranted i
 				out.WorkerDataDeletions = map[int]contract.DeletionReceipt{}
 			}
 			out.WorkerDataDeletions[a.Ref.Attempt] = *a.Deletion
+		} else if ephemeral && a.Machine != "" && a.EndedAt != nil {
+			// Released without proof yet: the host still owes the receipt.
+			if out.WorkerDataPending == nil {
+				out.WorkerDataPending = map[int]string{}
+			}
+			out.WorkerDataPending[a.Ref.Attempt] = a.Machine
 		}
 		if len(a.Kept) > 0 {
 			if out.KeptFiles == nil {

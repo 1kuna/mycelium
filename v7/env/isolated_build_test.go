@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 type stalledBuildStep struct {
@@ -288,8 +289,11 @@ func (s *buildAdmission) Reserve(_ context.Context, writes ...contract.DiskWrite
 	return fakeDiskReservation{}, s.err
 }
 
+// Only the host's room bounds a build volume. A host without room for the
+// measured size refuses the reservation as a disk headroom wait, never as a
+// build disk limit.
 func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
-	sweep := &buildAdmission{err: errors.New("fixture has no room")}
+	sweep := &buildAdmission{err: files.ErrNoRoom}
 	c := newCacheAt(t.TempDir(), sweep, nil, nil)
 	recipe := sourceLockFixture(t, "registry")
 	wheel := `wheels = [{ url = "https://example.org/docopt.whl", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491", size = 1048576 }]`
@@ -311,25 +315,33 @@ func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(6 << 30)
+	if err := c.recordBytes(recipe.Key, 64<<30); err != nil {
+		t.Fatal(err)
+	}
+	check(128 << 30)
+	_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
+	var failure *contract.CauseError
+	if !errors.Is(err, files.ErrNoRoom) || errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
+		t.Fatalf("a full host must read as disk headroom: %v", err)
+	}
 }
 
-func TestIsolatedStagingCeilingStopsCorrectiveRetries(t *testing.T) {
+// Each corrective build grows the volume fourfold, past any fixed size.
+func TestIsolatedStagingGrowsWithoutCeiling(t *testing.T) {
 	c := newCacheAt(t.TempDir(), nil, nil, nil)
 	const key = "fixture"
 	staging := uint64(512 << 20)
-	for _, want := range []uint64{2 << 30, 8 << 30, contract.EnvironmentBuildStagingBytes} {
+	for _, want := range []uint64{2 << 30, 8 << 30, 32 << 30, 128 << 30} {
 		err := c.recordDiskOverage(key, staging, 4*staging, errIsolatedImageBudget)
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || failure.Cause.Class != contract.BuildReservationGrew || c.measuredBytes(key) != want {
 			t.Fatalf("staging %d should grow to %d: measured %d, error %v", staging, want, c.measuredBytes(key), err)
 		}
+		r := contract.EnvironmentRecipe{Key: key, ImageKey: key}
+		if got := r.PreparationDisk(0, map[string]uint64{key: want}); got != 2*want {
+			t.Fatalf("admission for a %d-byte build = %d", want, got)
+		}
 		staging = want
-	}
-	err := c.recordDiskOverage(key, staging, 4*staging, errIsolatedImageBudget)
-	var failure *contract.CauseError
-	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit ||
-		failure.Cause.Class == contract.BuildReservationGrew || c.measuredBytes(key) != staging {
-		t.Fatalf("ceiling should count as a disk limit failure: measured %d, error %v", c.measuredBytes(key), err)
 	}
 }
 
