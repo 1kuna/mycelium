@@ -119,20 +119,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ArgumentTypeError):
                 agent.effort_override(value)
 
-    async def test_output_limits_follow_each_allocation_and_codex(self):
-        for advertised, requested, expected in (
-            (None, None, None),
-            (None, 32000, 32000),
-            (None, 500000, self.row["context"]),
-            (64000, None, 64000),
-            (32000, 64000, 32000),
-            (64000, 16000, 16000),
-        ):
-            with self.subTest(advertised=advertised, requested=requested):
-                if advertised is None:
-                    self.row.pop("max_output_tokens", None)
-                else:
-                    self.row["max_output_tokens"] = advertised
+    async def test_only_codex_limits_output(self):
+        self.row["max_output_tokens"] = 16000  # A deployment never caps reasoning or output.
+        for requested, expected in ((None, None), (32000, 32000), (500000, self.row["context"])):
+            with self.subTest(requested=requested):
                 self.body["max_output_tokens"] = requested
                 self.assertEqual((await self.send()).status, 200)
                 payload = self.calls[-1][1]

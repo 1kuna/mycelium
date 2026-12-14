@@ -353,7 +353,7 @@ func (s *Store) placeLocked(ref contract.FileRef, path string) error {
 	if err := s.local.install(ref, path); err != nil {
 		return err
 	}
-	s.index.stored(ref)
+	s.index.landed(ref)
 	return nil
 }
 
