@@ -122,6 +122,9 @@ func (m *Member) jobAt(v *paged.View, id string) (contract.Job, error) {
 	if err != nil {
 		return contract.Job{}, err
 	}
+	if err := m.exec.readObservations(v, q.Queue); err != nil {
+		return contract.Job{}, err
+	}
 	j, err := q.find(id)
 	if err != nil {
 		return contract.Job{}, err

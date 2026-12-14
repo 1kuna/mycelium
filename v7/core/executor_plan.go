@@ -116,6 +116,9 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		if a.op == command.CondemnFiles {
 			return a.holdFiles(v, q, p)
 		}
+		if err := e.readObservations(v, q); err != nil {
+			return err
+		}
 		if err := materializeStaging(v, q, q.variants); err != nil {
 			return err
 		}
@@ -650,9 +653,6 @@ func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecu
 	q.capacitySpells = map[projectSlot]time.Time{}
 	for _, spell := range h.Spells {
 		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since
-	}
-	if err := e.readObservations(v, q); err != nil {
-		return nil, nil, h, err
 	}
 	if err := p.image(v, q, f); err != nil {
 		return nil, nil, h, err

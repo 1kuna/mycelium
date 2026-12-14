@@ -231,5 +231,14 @@ func (m *Member) Tick(ctx context.Context) error {
 	if err := m.orderEvent(ctx, term, command.Event{Op: command.Tick}, nil); err != nil {
 		return err
 	}
+	// Reconstruct historical recipes on a pinned reader before taking
+	// the returned writer. Planning reads the tail at its actual base.
+	if m.seal != nil && m.exec.observations.Load() == nil {
+		if err := m.bulkRead(ctx, func(v *paged.View) error {
+			return m.exec.readObservations(v, &Queue{})
+		}); err != nil {
+			return err
+		}
+	}
 	return m.orderEvent(ctx, term, command.Event{Op: command.Plan}, nil)
 }

@@ -339,7 +339,13 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 
 // sweep runs the retention sweep outside the queue lock.
 func (n *QueueNode) sweep(ctx context.Context) error {
-	for next := n.cfg.Clock.After(0); ; {
+	// A member scans the file inventory in an ordered decision. Give
+	// returning workers the first round before regular retention starts.
+	first := time.Duration(0)
+	if _, member := n.Queue.(*core.Member); member {
+		first = sweepEvery
+	}
+	for next := n.cfg.Clock.After(first); ; {
 		select {
 		case <-ctx.Done():
 			return nil
