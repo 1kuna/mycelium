@@ -50,6 +50,10 @@ func seedDirectoryID(dir *os.Root) (string, error) {
 // OpenSeed opens an existing marked copy without running schema changes
 // or independent migrations. Its sequence is the starting cursor for replay.
 func OpenSeed(path string) (*DB, error) {
+	return OpenSeedContext(context.Background(), path)
+}
+
+func OpenSeedContext(ctx context.Context, path string) (*DB, error) {
 	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return nil, err
@@ -59,7 +63,7 @@ func OpenSeed(path string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := inspectSeed(context.Background(), d.r); err != nil {
+	if _, _, err := inspectSeed(ctx, d.r); err != nil {
 		d.Close()
 		return nil, err
 	}

@@ -468,6 +468,12 @@ func (q *Queue) extensionFor(s contract.Spec) *contract.Extension {
 	return nil
 }
 
+// StartMigration uses the same publication cursor as standalone writes.
+// The caller must stop following and close the journal before Queue.Close.
+func (q *Queue) StartMigration() (*store.Journal, error) {
+	return q.db.StartJournalWithLimit(1 << 30)
+}
+
 // Close stops background plan passes and closes the database.
 func (q *Queue) Close() error {
 	q.mu.Lock()

@@ -479,6 +479,14 @@ func TestOnlineSeedReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkProjection(t, p, d)
+	remoteDir := t.TempDir()
+	check(paged.CopySeed(t.Context(), dir, filepath.Join(remoteDir, "projection.db")))
+	remote := projection(t, remoteDir, bridgeLimits)
+	check(remote.VerifySeedCopy(t.Context()))
+	base := remote.Current()
+	if base != p.Current() {
+		t.Fatal("copy missed publication")
+	}
 	// Simulate a process exit between durable SQL replay and publication.
 	write("")
 	check(j.ReplayNext(t.Context(), seed))
@@ -490,6 +498,20 @@ func TestOnlineSeedReplay(t *testing.T) {
 	p = projection(t, dir, bridgeLimits)
 	check(j.CatchUp(t.Context(), seed, p))
 	checkProjection(t, p, d)
+	write("next")
+	check(j.CatchUp(t.Context(), seed, p))
+	var patch bytes.Buffer
+	check(paged.SendSeed(t.Context(), dir, base, &patch))
+	bad := bytes.Clone(patch.Bytes())
+	bad[len(bad)-1] ^= 1
+	if err := remote.ReceiveSeed(t.Context(), bytes.NewReader(bad)); err == nil || remote.Current() != base {
+		t.Fatal("damaged transfer published")
+	}
+	check(remote.ReceiveSeed(t.Context(), &patch))
+	if remote.Current() != p.Current() {
+		t.Fatal("destination missed changes")
+	}
+	checkProjection(t, remote, d)
 	rebuilt := projection(t, t.TempDir(), bridgeLimits)
 	check(seed.ConvertSeed(t.Context(), rebuilt))
 	if rebuilt.Current() != p.Current() {

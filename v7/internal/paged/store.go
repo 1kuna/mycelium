@@ -324,14 +324,15 @@ func (s *Store) Current() Root {
 // A batch has one owner. An error, including a failed write that the
 // caller ignores, poisons the entire private generation.
 type Batch struct {
-	origin    Key
-	seed      *sql.Tx
-	remaining int64
-	step      *stepTx
-	store     *Store
-	ctx       context.Context
-	id        int64
-	err       error
+	seedSequence uint64
+	origin       Key
+	seed         *sql.Tx
+	remaining    int64
+	step         *stepTx
+	store        *Store
+	ctx          context.Context
+	id           int64
+	err          error
 }
 
 func (b *Batch) fail(err error) error {
