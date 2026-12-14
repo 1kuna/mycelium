@@ -169,7 +169,8 @@ func (m *Member) Tick(ctx context.Context) error {
 				return err
 			}
 			id := host.rec.ID
-			machines[id], rows[id] = host, uint64(n)
+			// A loss event names the machine by its key, as decisions decode it.
+			machines[id], rows[id] = host, store.AfterRow(store.Machines, n).Seq
 			var receipt decisionReceipt
 			key := checkinPrefix + id
 			err := readWorkerJSON(pin, workerKey(workerReceipt, key), &receipt)
