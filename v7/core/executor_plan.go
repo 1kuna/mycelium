@@ -111,7 +111,7 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 			return a.prepareTick(q, f)
 		}
 		if a.op == command.HealthPass {
-			return a.prepareHealth(v, q, &e.finished, e.alerts, f)
+			return a.prepareHealth(v, q, e.alerts, f)
 		}
 		if a.op == command.CondemnFiles {
 			return a.holdFiles(v, q, p)

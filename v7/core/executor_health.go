@@ -68,23 +68,11 @@ func eachHealth(v *paged.View, visit func(healthRow) error) error {
 
 // Project the same machine, live job and retained job facts that the
 // standalone hook sees. The producer contributes only the timer.
-func (a *adminCommand) prepareHealth(v *paged.View, q *Queue, finished *finishedJobs, alerts func(contract.View) []contract.Alert, f command.Facts) error {
-	view, live := q.liveView(q.clock.Now(), f.Sequence)
+// Alerts read live jobs and machines. A finished job record carries no
+// machine, so retained jobs can't raise one; the pass reads none of them.
+func (a *adminCommand) prepareHealth(v *paged.View, q *Queue, alerts func(contract.View) []contract.Alert, f command.Facts) error {
+	view, _ := q.liveView(q.clock.Now(), f.Sequence)
 	view.ResultRetention = q.resultRetention()
-	cutoff := view.At.Add(-view.ResultRetention)
-	if err := finished.retained(v, cutoff.UnixNano(), func(n int64, _ string) error {
-		var j store.Job
-		if err := readJSON(v, store.Column(store.Jobs, n, "data"), &j); err != nil {
-			return err
-		}
-		if !live[j.ID] && j.State.Terminal() && j.FinishedAt != nil && !j.FinishedAt.Before(cutoff) {
-			view.Jobs = append(view.Jobs, q.record(&j))
-			view.Retained++
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
 	records := map[string]contract.HealthDelivery{}
 	prior := map[string]healthRow{}
 	changes := new(healthChanges)
