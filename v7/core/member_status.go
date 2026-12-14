@@ -29,6 +29,10 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 		if err := m.exec.extensions.read(v, q.Queue); err != nil {
 			return err
 		}
+		m.mu.Lock()
+		contact := m.contact
+		m.mu.Unlock()
+		q.heardFrom(contact)
 		q.mu.Lock()
 		out, err = q.view(q.clock.Now(), v.Root().Sequence)
 		return err
@@ -148,4 +152,20 @@ func (m *Member) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wai
 	r.IDs = ids
 	err = m.bulkRead(ctx, read)
 	return reply, err
+}
+
+// heardFrom counts a check-in from when it reached the queue, as loss
+// deadlines do. A check-in still waiting for its decision means the queue
+// is late, not that the machine is silent.
+func (q *Queue) heardFrom(contact *Queue) {
+	if contact == nil {
+		return
+	}
+	contact.contactMu.Lock()
+	defer contact.contactMu.Unlock()
+	for id, c := range contact.contacts {
+		if m := q.machines[id]; m != nil && c.arrived.After(m.lastSeen) {
+			m.lastSeen = c.arrived
+		}
+	}
 }
