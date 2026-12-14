@@ -844,32 +844,6 @@ func (j *pagedJob) ManifestOwner() uint64 { return (*store.PagedJob)(j).Manifest
 
 // streamFiles merges two already ordered ranges. The parent sees all
 // names, including the original qualified names of the piece files.
-// sourceBundle is the job's frozen source bundle, if any. A worker
-// projection omits spec files, and the launch carries the bundle as Source
-// rather than as an input, so the worker sets MYCE_SOURCE_DIGEST. Shared
-// manifests are ordered by name, so the scan stops past the bundle's name.
-func (j *pagedJob) sourceBundle(v *paged.View) (*contract.FileRef, error) {
-	if j.SpecRef == 0 {
-		if r, ok := j.Spec.Files[contract.SourceBundle]; ok {
-			return &r, nil
-		}
-		return nil, nil
-	}
-	it := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}}
-	for {
-		if err := it.advance(v); err != nil {
-			return nil, err
-		}
-		if !it.valid || it.file.Name > contract.SourceBundle {
-			return nil, nil
-		}
-		if it.file.Name == contract.SourceBundle {
-			r := it.file.Ref
-			return &r, nil
-		}
-	}
-}
-
 func (j *pagedJob) streamFiles(v *paged.View, visit func(string, contract.FileRef) error) error {
 	if j.SpecRef == 0 {
 		for _, name := range slices.Sorted(maps.Keys(j.Spec.Files)) {
