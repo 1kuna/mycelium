@@ -84,6 +84,7 @@ func (f *finishedJobs) syncViews(v *paged.View) error {
 
 type finishedState struct {
 	index    uint64
+	seq      uint64 // events through seq are applied
 	after    paged.Key
 	live     map[int64]bool
 	done     map[int64]finishedJob
@@ -147,6 +148,9 @@ func (st *finishedState) advance(v *paged.View) error {
 	if st.index != 0 && v.Root().Index <= st.index {
 		return nil
 	}
+	if st.index != 0 {
+		return st.advanceEvents(v)
+	}
 	live := map[int64]bool{}
 	if err := store.LookupRows(v, store.Jobs, "live", int64(1), func(row int64) error {
 		live[row] = true
@@ -196,7 +200,89 @@ func (st *finishedState) advance(v *paged.View) error {
 	}); err != nil {
 		return err
 	}
-	st.live, st.after, st.index = live, after, v.Root().Index
+	st.live, st.after, st.index, st.seq = live, after, v.Root().Index, v.Root().Sequence
+	return nil
+}
+
+// advanceEvents applies the jobs named by events since the last update and
+// rows created since. A job missing an event stays in live, where the job
+// walk reads it from the decision's own view.
+func (st *finishedState) advanceEvents(v *paged.View) error {
+	through := v.Root().Sequence
+	classify := func(row int64, id string) error {
+		if _, seen := st.done[row]; seen {
+			delete(st.live, row)
+			return nil
+		}
+		j, err := loadControl(v, id)
+		if err != nil {
+			return err
+		}
+		if !j.State.Terminal() {
+			st.live[row] = true
+			return nil
+		}
+		delete(st.live, row)
+		at := int64(-1 << 63)
+		if j.FinishedAt != nil {
+			at = j.FinishedAt.UnixNano()
+		}
+		st.done[row] = finishedJob{id: j.ID, finished: at}
+		if j.Parent != "" {
+			s := st.families[j.Parent]
+			s.Ran = s.Ran || j.Attempt != 0
+			if j.State != contract.StateSucceeded {
+				s.Failed++
+			}
+			st.families[j.Parent] = s
+		}
+		return nil
+	}
+	ids := map[string]bool{}
+	r, err := v.Seek(paged.Key{Space: paged.Event, Seq: st.seq + 1})
+	for ; err == nil && r.Space == paged.Event && r.Seq <= through; r, err = v.Next(r.Key) {
+		var e contract.Event
+		if err := readJSON(v, r.Key, &e); err != nil {
+			return err
+		}
+		if e.Job != "" {
+			ids[e.Job] = true
+		}
+	}
+	if err != nil && err != io.EOF {
+		return err
+	}
+	for _, id := range slices.Sorted(maps.Keys(ids)) {
+		k, err := store.PagedData(v, store.Jobs, id)
+		if errors.Is(err, paged.ErrMissing) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := classify(store.RowNumber(k), id); err != nil {
+			return err
+		}
+	}
+	after := st.after
+	for {
+		row, more, err := store.NextRow(v, store.Jobs, after)
+		if err != nil {
+			return err
+		}
+		if !more {
+			break
+		}
+		after = store.AfterRow(store.Jobs, row)
+		var id bytes.Buffer
+		if err := store.CopyColumn(v, store.Jobs, row, "id", &id); err != nil {
+			return err
+		}
+		if err := classify(row, id.String()); err != nil {
+			return err
+		}
+	}
+	st.after, st.index, st.seq = after, v.Root().Index, through
 	return nil
 }
 

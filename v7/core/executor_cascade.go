@@ -158,14 +158,9 @@ func (s *jobStep) indexLive() (bool, error) {
 	}
 	rows := map[int64]bool{}
 	ok, err := s.req.finished.at(s.req.base, func(f *finishedState) error {
+		// A job live in this decision's view was live at base or is new.
 		for row := range f.live {
 			rows[row] = true
-		}
-		if err := store.LookupRows(s.v, store.Jobs, "live", int64(1), func(row int64) error {
-			rows[row] = true
-			return nil
-		}); err != nil {
-			return err
 		}
 		for after := f.after; ; {
 			row, more, err := store.NextRow(s.v, store.Jobs, after)
