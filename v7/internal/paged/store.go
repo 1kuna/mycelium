@@ -166,6 +166,8 @@ type Store struct {
 	pages   pageCache
 	stats   Stats
 	closed  bool
+	freed   chan struct{} // closed when a read slot frees
+
 	// Only used to select intern candidates. Equality always checks bytes.
 	bucket func([32]byte) [32]byte
 }
@@ -321,6 +323,7 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.wake()
 	s.mu.Unlock()
 	return errors.Join(s.db.Close(), s.lock.Close())
 }
