@@ -242,6 +242,24 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	}
 }
 
+// A queue outage during a check's wait leaves the job queued (#3345).
+func TestExtensionCheckWaitFailureKeepsJobQueued(t *testing.T) {
+	f, url := newFake(t)
+	f.resolveEligible, f.waitFailure = true, http.StatusInternalServerError
+	f.add(contract.Job{ID: jobID, State: contract.StateQueued})
+	_, diagnostic, code := runCLI(t, url, "", "extension", "check", "--gpu", "cpu", "--host", "m1", "fixture@1")
+	var id string
+	for _, j := range f.jobs {
+		if j.Spec.Project == checkProject {
+			id = j.ID
+		}
+	}
+	if code == 0 || id == "" || f.jobs[id].State != contract.StateQueued || slices.Contains(f.requests, "POST /api/jobs/cancel") ||
+		!strings.Contains(diagnostic, "re-attach: myce wait "+id) {
+		t.Fatalf("exit %d, requests %v: %q", code, f.requests, diagnostic)
+	}
+}
+
 func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {
 	h := contract.Reason{Code: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Detail: "producer", Next: "nothing: it starts when the producer is accepted"}.Hold()
 	for _, args := range [][]string{{"wait", jobID}, {"status", jobID}, {"logs", "--follow", jobID}} {

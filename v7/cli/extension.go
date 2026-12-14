@@ -284,11 +284,17 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		return reportHold(s, w, changed)
 	})
 	if err != nil {
-		// Interrupted or lost: end the check rather than leave it queued.
+		// Only Ctrl-C ends the check; a failed wait never costs the job its
+		// place in the queue.
+		if !userInterrupted(ctx) {
+			return fmt.Errorf("%w; check job %s continues; re-attach: myce wait %s", err, job.ID, job.ID)
+		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		c.CancelKey(cleanup, checkProject, spec.SubmissionKey)
-		cancel()
-		return err
+		defer cancel()
+		if _, cerr := c.CancelKey(cleanup, checkProject, spec.SubmissionKey); cerr != nil {
+			return fmt.Errorf("interrupted; cancelling check job %s failed: %w; cancel explicitly: myce cancel %s", job.ID, cerr, job.ID)
+		}
+		return fmt.Errorf("interrupted; cancelled check job %s", job.ID)
 	}
 	var cursor int64
 	drainLogs(ctx, c, job.ID, &cursor, func(l contract.Log) error { _, err := fmt.Fprint(s.err, l.Text); return err })

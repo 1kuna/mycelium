@@ -79,7 +79,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "unknown command %q\n%s\n", name, usage)
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalContext()
 	defer stop()
 	err := cmd(ctx, stdio{stdin, stdout, stderr}, args[1:])
 	if err == nil || errors.Is(err, flag.ErrHelp) {
@@ -87,6 +87,33 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stderr, redact(err.Error()))
 	return exitCode(err)
+}
+
+// signalCause is the context cause when a signal ended the command.
+type signalCause struct{ os.Signal }
+
+func (s signalCause) Error() string { return "received " + s.Signal.String() }
+
+// signalContext ends on SIGINT or SIGTERM and records which one as its cause.
+func signalContext() (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case sig := <-ch:
+			cancel(signalCause{sig})
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() { signal.Stop(ch); cancel(nil) }
+}
+
+// userInterrupted reports whether the user pressed Ctrl-C (SIGINT). A
+// SIGTERM, a lost connection or an unreachable queue is not an interrupt.
+func userInterrupted(ctx context.Context) bool {
+	var s signalCause
+	return errors.As(context.Cause(ctx), &s) && s.Signal == os.Interrupt
 }
 
 // exitError carries an exit code other than 1.
