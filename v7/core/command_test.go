@@ -3346,7 +3346,7 @@ variants:
 				local, err := e.q.Job(t.Context(), j.ID)
 				must(t, err)
 				must(t, r.data.Read(t.Context(), func(v *paged.View) error {
-					q, _, _, err := r.planImage(v, workerChoices(r, 2))
+					q, _, _, err := r.planImage(v, workerChoices(r, 2), false)
 					if err != nil {
 						return err
 					}
