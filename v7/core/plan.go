@@ -296,6 +296,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.Work, v.MemoryWork = q.work(j), memoryWork(j)
 	v.Inputs = q.inputKeys(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
+	v.Logs = s.Logs != "none"
 	v.EnvironmentHeadroomUntil, v.RetryReasons = j.EnvironmentHeadroomUntil, j.RetryReasons
 	v.PlannedStops, v.LastPlannedStop, v.YieldTo = j.PlannedStops, j.LastPlannedStop, j.YieldTo
 	v.Running = running
@@ -503,8 +504,12 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 	err := q.change(func(w *txn) error {
 		recordCapacityChanges(w, q.plan, p)
 		recordClosedCapacitySpells(w, q.plan.At, q.capacitySpells, spells)
+		q.settleBuilds(w)
 		for order, st := range p.Starts {
-			w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
+			// A failed build can end a job this plan was about to start.
+			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued {
+				w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
+			}
 		}
 		for _, sp := range p.Stops {
 			q.applyStop(w, sp)

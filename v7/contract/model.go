@@ -739,10 +739,11 @@ type JobView struct {
 	LastPlannedStop time.Time
 	YieldTo         string `json:"-"` // job this attempt yielded to, until the next grant
 	Running         *RunningAttempt
-	Estimates       map[RouteKey]Estimate // filled by core from the Estimator
+	Estimates       map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator
 	Reason          *Reason               // set by core for paused / needs_you; planner keeps it
 	Extension       string                // the extension as submitted (name@version), named when its check fails
 	Recheck         bool                  // `myce extension check`: runs the check even where it failed
+	Logs            bool                  `json:",omitempty"` // keeps its logs, including a failed build's tail
 
 	SetupDisk   *SetupDisk `json:",omitempty"` // split of PrivateDisk.InputBytes on workers reporting volume roles
 	PrivateDisk DiskNeeds  // input manifests and job disk declarations before selecting a host
@@ -885,9 +886,21 @@ type Plan struct {
 	DiskNeed   map[string]uint64            // worker -> scratch bytes wanted above the floor
 	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 
-	PrewarmJobs  map[string][]string               // worker -> jobs selected for the recipe in Prewarm
-	Prewarm      map[string]*EnvironmentRecipe     // one ranked recipe per worker
-	Environments map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+	PrewarmJobs   map[string][]string               // worker -> jobs selected for the recipe in Prewarm, in rank order
+	PrewarmDemand map[string]PrewarmDemand          // worker -> what those jobs need, for check-ins
+	Prewarm       map[string]*EnvironmentRecipe     // one ranked recipe per worker
+	Environments  map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+}
+
+// PrewarmDemand summarizes the jobs waiting on a worker's selected recipe.
+// A check-in reads this instead of the jobs, so its cost does not grow
+// with the number of waiting jobs.
+type PrewarmDemand struct {
+	Lead       string   // highest-ranked waiting job; openings ranked ahead of it constrain the builder
+	Production bool     `json:",omitempty"` // a production job waits; it can make another build yield
+	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
+	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
+	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
 // MemorySource names the evidence or rule that set a grant's pool charge.

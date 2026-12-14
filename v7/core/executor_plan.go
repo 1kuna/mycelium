@@ -630,9 +630,14 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	c.After.Ordinal++
 	if n < len(p.workers) {
 		id := p.workers[n]
-		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, PrewarmJobs: map[string][]string{id: p.plan.PrewarmJobs[id]}, Tools: p.plan.Tools}
+		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, Tools: p.plan.Tools}
+		demand, ok := p.plan.PrewarmDemand[id]
+		if ok {
+			plan.PrewarmDemand = map[string]contract.PrewarmDemand{id: demand}
+		}
+		// The lead marks where openings stop constraining this worker's build.
 		for _, head := range p.plan.Ranked {
-			if p.plan.Openings[head] != nil || len(p.plan.Openings) > 0 && slices.Contains(p.plan.PrewarmJobs[id], head) {
+			if p.plan.Openings[head] != nil || len(p.plan.Openings) > 0 && ok && head == demand.Lead {
 				plan.Ranked = append(plan.Ranked, head)
 			}
 		}
@@ -705,6 +710,16 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	if n < len(w.custody.Misses) {
 		m := w.custody.Misses[n]
 		return false, appendPaged(t, store.CapacityMisses, m, m.At.UnixNano())
+	}
+	n -= len(w.custody.Misses)
+	if n < len(w.custody.Logs) {
+		log := w.custody.Logs[n]
+		return false, appendPaged(t, store.Logs, log, log.Job, log.At.UnixNano())
+	}
+	n -= len(w.custody.Logs)
+	if n < len(w.see) {
+		step := jobStep{tx: t, v: t.Batch().View(), now: w.now, f: f}
+		return false, step.see(w.see[n])
 	}
 	c.After = paged.Key{}
 	return true, nil

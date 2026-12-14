@@ -228,15 +228,22 @@ func Fingerprint(s contract.Spec) string {
 // SubmissionID is the row ID of a (project, key) pair.
 func SubmissionID(project, key string) string { return project + "\x00" + key }
 
-// Preparation is the durable receipt slot for a worker's one builder.
-// Jobs records the queued owners at the moment the queue requests the build.
+// Preparation is the durable receipt slot for a worker's one builder. It
+// describes the build only. The plan joins it to the jobs waiting on it.
 type Preparation struct {
-	DiskBytes     uint64    `json:"disk_bytes,omitempty"`
-	ID            string    `json:"id"`
-	Key           string    `json:"key"`
-	Jobs          []string  `json:"jobs"`
-	Deadline      time.Time `json:"deadline"`                // fixed when the queue issues the receipt
-	ProgressUntil time.Time `json:"progress_until,omitzero"` // freshness of the latest installer report
+	DiskBytes     uint64      `json:"disk_bytes,omitempty"`
+	ID            string      `json:"id"`
+	Key           string      `json:"key"`
+	Deadline      time.Time   `json:"deadline"`                // fixed when the queue issues the receipt
+	ProgressUntil time.Time   `json:"progress_until,omitzero"` // end of the latest installer progress
+	Fault         *BuildFault `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
+}
+
+// BuildFault is a failed build's cause and, for an installer failure, the
+// log text each waiting job keeps.
+type BuildFault struct {
+	Cause *contract.Cause `json:"cause"`
+	Log   string          `json:"log,omitempty"`
 }
 
 // BuildWait links a paused start window to shared preparation progress.
