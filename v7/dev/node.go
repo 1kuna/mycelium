@@ -54,6 +54,8 @@ type Authority interface {
 
 // QueueNode is a running queue authority and its HTTP surface.
 type QueueNode struct {
+	// Converge runs once a new leader has a quorum for release reads.
+	Converge func(context.Context)
 	routes   *memberRoutes
 	inputs   func(context.Context, contract.Spec) []error
 	cluster  *contract.QueueCluster
@@ -262,6 +264,9 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		if err == nil {
 			scope, cancel := context.WithCancel(ctx)
 			stop := context.AfterFunc(term, cancel)
+			if n.Converge != nil {
+				n.Converge(scope)
+			}
 			err = n.run(scope, m)
 			stop()
 			cancel()

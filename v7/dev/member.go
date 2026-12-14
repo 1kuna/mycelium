@@ -44,6 +44,14 @@ type memberAddress struct {
 	Listen, Address, APIAddress string
 }
 
+func (n *QueueNode) Replicated() bool { return n.routes != nil }
+
+// RemoteMember serves only the authenticated member transport. The
+// joining identity and the public file endpoints stay on the store owner.
+func (n *QueueNode) RemoteMember() bool {
+	return n.routes != nil && n.routes.remoteStore()
+}
+
 func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Authority, error) {
 	dir := filepath.Join(filepath.Dir(config.DB), "member")
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {

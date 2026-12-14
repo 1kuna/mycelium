@@ -164,6 +164,9 @@ func TestInstalledQueueMembers(t *testing.T) {
 	for i, base := range bases {
 		node, err := NewQueue(QueueConfig{DB: filepath.Join(base, "queue.db"), Clock: clock, API: api.Options{Token: "test"}})
 		check(err)
+		if node.RemoteMember() != (i != 0) {
+			t.Fatal("wrong member listener role")
+		}
 		nodes[i] = node
 		t.Cleanup(func() {
 			if node.data == nil {

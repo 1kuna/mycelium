@@ -832,6 +832,13 @@ three member files are durable. The first issuance fences standalone.
 Interrupted issuance can spend a vote even if the destination never
 starts. Keep the source fenced and follow recovery below.
 
+On the file owner use the ordinary queue service. Start each additional
+voter with its own binary and service manager under the existing installation
+account. Use `myce queue -member-dir /absolute/path/to/member` with the
+installed worker's joining profile. This starts only mutually authenticated
+peer listeners. Keep the executable separate so a queue upgrade can replace
+it independently of the worker.
+
 To return to a single writer run `python3 scripts/v7-queue-return.py CONFIG`.
 The private JSON file contains a `members` array, file owner first. Give each
 entry the absolute member `dir` and argument arrays `myce`, `stop`, `start`
