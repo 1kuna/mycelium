@@ -125,12 +125,26 @@ func (m *Member) jobAt(v *paged.View, id string) (contract.Job, error) {
 	if err != nil {
 		return contract.Job{}, err
 	}
-	if err := m.exec.readObservations(v, q.Queue); err != nil {
+	return m.exec.jobAt(v, q, id)
+}
+
+// jobAt reads one job from a projection. The plan image loads only live
+// jobs' extensions, so a finished job's own registration is read here; its
+// status names the extension it ran exactly as it did while running (#2050).
+func (e *executor) jobAt(v *paged.View, q queueView, id string) (contract.Job, error) {
+	if err := e.readObservations(v, q.Queue); err != nil {
 		return contract.Job{}, err
 	}
 	j, err := q.find(id)
 	if err != nil {
 		return contract.Job{}, err
+	}
+	if digest := j.Spec.ExtensionDigest; digest != "" && q.exts[digest].Digest == "" {
+		ext, err := demandExtension(v, digest)
+		if err != nil {
+			return contract.Job{}, err
+		}
+		q.exts[digest] = *ext
 	}
 	for _, child := range j.Children {
 		if q.jobs[child] == nil {
