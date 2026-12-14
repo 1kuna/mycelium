@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -40,6 +41,7 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc(contract.RouteHoldings, s.serveHoldings)
 	mux.HandleFunc("GET "+holdingsPath, s.serveHoldings)
 	mux.HandleFunc(contract.RouteHolders, s.serveHolders)
+	mux.HandleFunc(contract.RouteSuspects, s.serveSuspects)
 	return mux
 }
 
@@ -113,12 +115,68 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f == nil {
-		writeError(w, http.StatusNotFound, "file_unknown", "no stored file has this digest")
+		s.relayBlob(w, r, sha)
 		return
 	}
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
 	http.ServeContent(counted{w, &s.index.served}, r, "", time.Time{}, f)
+}
+
+// relayBlob answers for a file the store handed to the machines that keep
+// it, by passing the request to one of them with the caller's own token.
+// The caller verifies the digest as it does for the store's bytes.
+func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
+	present, known := s.index.elsewhere(sha, -1)
+	if !known {
+		writeError(w, http.StatusNotFound, "file_unknown", "no stored file has this digest")
+		return
+	}
+	if present && r.Method == http.MethodHead && s.reused != nil {
+		// A sender is about to reuse these bytes: their retention age
+		// starts again, as it does for bytes in the store.
+		s.index.mu.RLock()
+		size, _ := s.index.file(sha)
+		s.index.mu.RUnlock()
+		if ok, err := s.reused(r.Context(), contract.FileRef{SHA256: sha, SizeBytes: size}); err != nil {
+			writeFailure(w, err)
+			return
+		} else if !ok {
+			writeError(w, http.StatusNotFound, "file_unknown", "no stored file has this digest")
+			return
+		}
+	}
+	if present {
+		for _, h := range s.index.Holders(sha, "") {
+			req, err := http.NewRequestWithContext(r.Context(), r.Method, h.URL+blobsPath+sha, nil)
+			if err != nil {
+				continue
+			}
+			for _, name := range []string{"Authorization", "Range", "If-Range"} {
+				if v := r.Header.Get(name); v != "" {
+					req.Header.Set(name, v)
+				}
+			}
+			res, err := (&http.Client{Transport: contract.PinnedTransport(h.Pin)}).Do(req)
+			if err != nil {
+				continue
+			}
+			if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
+				res.Body.Close()
+				continue
+			}
+			for _, name := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Cache-Control"} {
+				if v := res.Header.Get(name); v != "" {
+					w.Header().Set(name, v)
+				}
+			}
+			w.WriteHeader(res.StatusCode)
+			_, _ = io.Copy(w, res.Body)
+			res.Body.Close()
+			return
+		}
+	}
+	writeFailure(w, unavailable())
 }
 
 // counted adds the body bytes written through it to n.

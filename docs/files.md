@@ -129,8 +129,8 @@ the queue store's bytes in and out, and cache hits and misses.
 
 ## Two kept copies, with or without a NAS
 
-A file the queue stores is safe when two machines that share no host keep
-it. The queue's own store is one. The other is a worker that lends storage
+A file the queue's index references is safe when two machines that share
+no host keep it. The queue's own store is one. The other is a worker that lends storage
 (`--storage-gb`) and serves peers. No NAS is needed, and a fleet of one
 machine works at one copy.
 
@@ -159,14 +159,53 @@ a file only while two other machines on different hosts report it kept, or
 after retention has removed the file. A worker whose kept files leave no
 room for a job's write has them moved to another machine first.
 
+A copy counts only at the file's own size, which the queue's index or its
+store gives. Reports are numbered within a worker's session, and one that
+arrives after a later one is ignored, so an old list never brings back a
+copy the worker has since dropped.
+
+A machine can also lend a folder on another disk or a mounted share only
+for kept files: `--storage-disk PATH --storage-disk-gb N`. A NAS joins this
+way, through a machine that mounts it. The disk reports as a storage
+machine of its own, named after its machine, and is preferred like any
+storage machine. Because it is reached through that machine, a copy on the
+disk and a copy on the machine's own disk count as one. Install writes an
+ID into the folder's mark, and every machine that mounts the share reports
+that ID, so one share lent by several machines is still one copy. A detached
+share reports nothing, so its copies stop counting and are repaired
+elsewhere until it returns.
+
+A download whose bytes fail the digest names the machines it read from. The
+queue stops counting and offering their copies of that file and asks each to
+hash it again: a whole file counts again, a damaged one is removed and
+replaced from a whole copy. Only a hash that ran to the end and differs
+removes a file. A file that could not be read stays, does not count, and is
+hashed again at the next report. A kept file of the wrong size is treated
+the same way.
+
+The queue's store keeps its copy while its disk has room, so clients read
+it without a hop. When the disk is short of its headroom, the store hands
+files to the machines that keep them under the same rule: a copy is added
+elsewhere first, and the store unlinks its own only while two other machines
+on different hosts keep the file, which it decides again just before each
+unlink. The queue still answers for a file it
+handed off. It relays the request to a holder with the caller's token, and
+reports the file as stored to a submission that names it. With every holder
+away the read is `file_store_unavailable`, not unknown.
+
 One machine at a time fetches a file that only the queue's store holds, and
 each machine fetches one file at a time, so repair adds one read stream to
 the queue's disk at most.
 
-`myce file holdings` shows the result under `copies`: files and bytes at two
-copies, files and bytes at one, copies in progress, and the reason any are
-waiting. Each machine's entry shows what it keeps, its room and whether it
-is marked as storage.
+`myce file holdings` shows the result under `copies`, for every file the
+queue's index references: files and bytes at two copies
+(`safe_files`), at one (`single_copy_files`), and with no copy that counts
+(`no_copy_files`, the first twenty named in `no_copy_sample`), then copies
+in progress and the reason any are waiting. A file has no copy that counts
+when the queue's store does not hold it and no machine that is reporting
+keeps it, for example a file only on the cold tier or one whose holders are
+all away. The queue reads its index again every minute. Each machine's
+entry shows what it keeps, its room and whether it is marked as storage.
 
 ## How long files stay
 

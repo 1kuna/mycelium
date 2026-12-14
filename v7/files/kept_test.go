@@ -99,7 +99,7 @@ func (f *fleet) settle(floor map[string]int) {
 			}
 			for busy := true; busy; time.Sleep(time.Millisecond) {
 				w.keeper.mu.Lock()
-				busy = len(w.keeper.fetching) > 0
+				busy = len(w.keeper.fetching)+len(w.keeper.checking) > 0
 				w.keeper.mu.Unlock()
 			}
 			x.settle()
@@ -112,7 +112,7 @@ func (f *fleet) settle(floor map[string]int) {
 		x.mu.RLock()
 		quiet := len(x.dirty) == 0 && len(x.fresh) == 0
 		for _, h := range x.machines {
-			quiet = quiet && len(h.keeping) == 0 && len(h.releasing) == 0 && len(h.review) == 0
+			quiet = quiet && len(h.keeping) == 0 && len(h.releasing) == 0 && len(h.review) == 0 && len(h.suspect) == 0
 		}
 		x.mu.RUnlock()
 		if quiet {
@@ -334,5 +334,138 @@ func TestADropNeedsTwoCurrentLists(t *testing.T) {
 	x.settle()
 	if reply := report("c", true); !slices.Equal(reply.Drop, kept) {
 		t.Fatalf("c was told to drop %v with two current copies elsewhere, want %v", reply.Drop, kept)
+	}
+}
+
+// A kept file that went bad on disk stops counting as soon as a fetcher
+// cannot verify it: the holder hashes it, removes it, and another machine
+// takes the copy from the one that is whole.
+func TestADamagedCopyStopsCounting(t *testing.T) {
+	f := newFleet(t)
+	a := f.join("a", lent, false)
+	f.join("b", lent, false)
+	f.settle(nil)
+	data := pattern(1 << 20)
+	ref := f.publish("a", data)
+	f.settle(nil)
+	if err := f.q.store.removeStored(ref.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	f.settle(nil)
+	f.want(ref.SHA256, "a", "b")
+	f.join("c", lent, false)
+
+	bad := keptPath(a.cache, ref.SHA256)
+	if err := os.Chmod(bad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, pattern(1<<20-1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.q.t.(*transfer).suspect(context.Background(), ref, contract.FileSuspects{Machines: []string{"a", "b"}})
+	if holders := f.q.store.Holders(ref.SHA256); len(holders) != 0 {
+		t.Fatalf("suspects are still offered: %v", holders)
+	}
+	f.settle(nil)
+	// b was whole and counts again; a's bytes went, and a second whole copy
+	// was fetched from b.
+	got := f.keepers(ref.SHA256)
+	if len(got) != 2 || !slices.Contains(got, "b") {
+		t.Fatalf("kept on %v, want b and one more", got)
+	}
+	for _, machine := range got {
+		if kept, _ := os.ReadFile(keptPath(f.workers[machine].cache, ref.SHA256)); !bytes.Equal(kept, data) {
+			t.Fatalf("%s keeps damaged bytes", machine)
+		}
+	}
+	f.read(ref, data)
+}
+
+// A share lent through a machine is a storage machine of its own, but no
+// second copy beside that machine's own disk: both go when it does. When
+// the share is detached, its copies stop counting and nothing is written
+// to the folder left behind.
+func TestALentDiskIsReachedThroughItsMachine(t *testing.T) {
+	f := newFleet(t)
+	a := f.join("a", lent, false)
+	disk := t.TempDir()
+	if err := PrepareDisk(disk); err != nil {
+		t.Fatal(err)
+	}
+	tr := a.stager.t.(*transfer)
+	moved := &meter{}
+	peers, err := ServePeers(disk, "secret-token", moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { peers.Close() })
+	share := &fleetWorker{cache: disk, stager: NewStager(disk, "", tr, NewSweeper(lent)), peers: peers}
+	share.keeper = share.stager.Keep(lent)
+	share.r = &reporter{base: f.q.srv.URL, token: "secret-token", hc: f.q.srv.Client(), dir: filepath.Join(disk, "files"), moved: moved,
+		keeper: share.keeper, marker: filepath.Join(disk, diskMarker),
+		report: contract.Holdings{Machine: "a+storage", Via: "a", Session: randomName(), Storage: true, Peer: peers.Endpoint()}}
+	f.workers["a+storage"] = share
+	f.settle(nil)
+
+	ref := f.publish("a", pattern(1<<20))
+	f.settle(nil)
+	f.want(ref.SHA256, "a+storage", "queue-host") // the marked disk is preferred, and a is released
+	if err := f.q.store.removeStored(ref.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	f.settle(nil)
+	if c := f.q.store.Holdings().Copies; c.Under != 1 {
+		t.Fatalf("copies %+v: a and its disk are one copy", c)
+	}
+	f.join("b", lent, false)
+	f.settle(nil)
+	f.want(ref.SHA256, "a+storage", "b")
+
+	if err := os.Remove(filepath.Join(disk, diskMarker)); err != nil { // the share went away
+		t.Fatal(err)
+	}
+	if _, err := share.r.once(context.Background()); err == nil {
+		t.Fatal("a detached disk still reported its files")
+	}
+}
+
+// A queue disk short of room hands its files to the machines that keep
+// them, never below two copies, and still answers for them: a client that
+// knows only the queue reads the file through it.
+func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
+	f := newFleet(t)
+	f.join("a", lent, false)
+	f.settle(nil)
+	data := pattern(1 << 20)
+	ref := f.publish("a", data)
+	f.settle(nil)
+	f.want(ref.SHA256, "a", "queue-host")
+	hand := func() {
+		t.Helper()
+		x := f.q.store.index
+		x.relieveOwn(1)
+		f.settle(map[string]int{ref.SHA256: 2})
+		for _, sha := range x.releaseOwn() {
+			if err := f.q.store.release(sha); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	hand()
+	f.want(ref.SHA256, "a", "queue-host") // nowhere else to put it yet
+	f.join("b", lent, false)
+	hand()
+	hand()
+	f.want(ref.SHA256, "a", "b")
+
+	if ok, err := f.q.store.Stat(context.Background(), ref); !ok || err != nil {
+		t.Fatalf("the queue no longer vouches for the file: %v %v", ok, err)
+	}
+	dest := filepath.Join(t.TempDir(), "got")
+	if err := f.q.t.(*transfer).get(context.Background(), blobsPath+ref.SHA256, ref, dest, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
+		t.Fatal("wrong bytes through the queue")
 	}
 }

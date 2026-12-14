@@ -30,6 +30,7 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/worker"
 )
 
@@ -187,6 +188,8 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		f.StringVar(&n.StorageRole, "storage-role", "", "storage prefers this machine for the fleet's kept files; no-retained-data keeps job files only through attempt settlement and keeps none")
 		f.Float64Var(&n.SliceGB, "slice-gb", 0, "interactive host: the RAM slice it lends")
 		f.Float64Var(&n.StorageGB, "storage-gb", 0, storageUsage)
+		f.StringVar(&n.StorageDisk, "storage-disk", "", "an existing folder on another disk or a mounted share, lent only to keep the fleet's files (a NAS joins this way)")
+		f.Float64Var(&n.StorageDiskGB, "storage-disk-gb", 0, "how much of the storage disk to lend, in GB")
 		f.IntVar(&n.SetupPermits, "setup-permits", 0, "maximum concurrent staging, installs and background builds (default 2)")
 		f.Float64Var(&n.SliceCores, "slice-cores", 0, "interactive host: the CPU cores it lends")
 		f.StringVar(&n.Slice, "cgroup-slice", "", "Linux: the worker's delegated cgroup v2 slice")
@@ -217,6 +220,14 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	if n.StorageRole != "" && n.StorageRole != contract.NoRetainedData && n.StorageRole != contract.StorageMachine {
 		return errors.New("storage-role must be storage, no-retained-data or empty for automatic selection")
+	}
+	if (n.StorageDisk == "") != (n.StorageDiskGB <= 0) {
+		return errors.New("storage-disk and storage-disk-gb go together")
+	}
+	if isSet(f, "storage-disk") && n.StorageDisk != "" {
+		if err := files.PrepareDisk(n.StorageDisk); err != nil {
+			return err
+		}
 	}
 	token, pin := prev.authority()
 	token = cmpOr(os.Getenv(contract.EnvToken), token)
@@ -317,6 +328,8 @@ type previous struct {
 	StorageRole   string   `json:"storage_role"`
 	SliceGB       float64  `json:"slice_gb"`
 	StorageGB     float64  `json:"storage_gb"` // v7
+	StorageDisk   string   `json:"storage_disk"`
+	StorageDiskGB float64  `json:"storage_disk_gb"`
 	SetupPermits  int      `json:"setup_permits"`
 	SliceCores    float64  `json:"slice_cores"`
 	Slice         string   `json:"slice"` // v7: the delegated cgroup; r6.77: a systemd Slice=, not carried
@@ -339,6 +352,9 @@ func (p previous) carryStorage(n *contract.NodeConfig, set func(string) bool) {
 	}
 	if !set("storage-gb") && p.StorageGB != 0 {
 		n.StorageGB = p.StorageGB
+	}
+	if !set("storage-disk") && !set("storage-disk-gb") {
+		n.StorageDisk, n.StorageDiskGB = p.StorageDisk, p.StorageDiskGB
 	}
 }
 

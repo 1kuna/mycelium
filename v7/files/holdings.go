@@ -38,6 +38,7 @@ type index struct {
 
 type holding struct {
 	session, version string
+	seq              uint64 // the session's latest report applied
 	host, pin        string // host "" serves no peers
 	port             int
 	files            map[string]int64
@@ -83,8 +84,15 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 	}
 	if h.session != r.Session {
 		x.retired = x.retired.Add(h.moved)
-		h.session, h.moved, h.version = r.Session, contract.Moved{}, ""
+		h.session, h.moved, h.version, h.seq = r.Session, contract.Moved{}, "", 0
 	}
+	if r.Seq < h.seq {
+		// An earlier report arriving late says nothing about now: applied,
+		// it would bring back files this machine has since dropped.
+		reply.Known = true
+		return reply
+	}
+	h.seq = r.Seq
 	h.moved, h.reported = r.Moved, x.now()
 	h.host, h.port, h.pin = "", 0, ""
 	if r.Peer != nil {
@@ -98,8 +106,15 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 	// Until the list behind a new version arrives, what this machine is
 	// known to keep is out of date.
 	h.unlisted = h.version != r.Version
+	for _, sha := range r.Sound {
+		if _, was := h.suspect[sha]; was {
+			delete(h.suspect, sha)
+			x.touch(sha)
+		}
+	}
 	if reply.Known = !h.unlisted; reply.Known {
 		reply.Keep, reply.Drop = x.instruct(r.Machine, h, r)
+		reply.Check = h.checks()
 	}
 	return reply
 }
@@ -109,6 +124,7 @@ func (x *index) replace(machine string, h *holding, files map[string]int64) {
 		if _, ok := files[sha]; !ok {
 			x.drop(sha, machine)
 			x.touch(sha)
+			delete(h.suspect, sha)
 		}
 	}
 	h.bytes = 0
@@ -156,7 +172,7 @@ func (x *index) Holders(sha, queueHost string) []contract.FileHolder {
 	var out []contract.FileHolder
 	for machine := range x.holders[sha] {
 		h := x.machines[machine]
-		if h.host != "" && h.current(now) {
+		if _, suspect := h.suspect[sha]; h.host != "" && h.current(now) && !suspect {
 			out = append(out, contract.FileHolder{Machine: machine, URL: h.url(queueHost), Pin: h.pin})
 		}
 	}
@@ -215,7 +231,7 @@ func (s *Store) serveHoldings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	invalid := func(sha string) bool { return !validSHA(sha) }
-	if slices.ContainsFunc(report.Kept, invalid) || slices.ContainsFunc(report.Failed, invalid) || report.Room < 0 || report.Short < 0 {
+	if slices.ContainsFunc(report.Kept, invalid) || slices.ContainsFunc(report.Failed, invalid) || slices.ContainsFunc(report.Sound, invalid) || report.Room < 0 || report.Short < 0 || len(report.Disk) > 64 {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid holdings report")
 		return
 	}
@@ -249,6 +265,20 @@ func (s *Store) serveHolders(w http.ResponseWriter, r *http.Request) {
 		holders = []contract.FileHolder{}
 	}
 	writeJSON(w, contract.FileHolders{Holders: holders})
+}
+
+func (s *Store) serveSuspects(w http.ResponseWriter, r *http.Request) {
+	sha := r.PathValue("hash")
+	var report contract.FileSuspects
+	if !decodeJSON(w, r, &report) {
+		return
+	}
+	if !validSHA(sha) {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
+		return
+	}
+	s.index.suspect(sha, report.Machines)
+	writeJSON(w, struct{}{})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

@@ -18,16 +18,20 @@ import (
 type Holdings struct {
 	Machine string        `json:"machine"`
 	Session string        `json:"session"`         // new on every process start
+	Seq     uint64        `json:"seq"`             // counts the session's reports: one that arrives after a later one is ignored
 	Version string        `json:"version"`         // HoldingsVersion(Files)
 	Peer    *PeerEndpoint `json:"peer,omitempty"`  // absent when this machine serves no peers
 	Files   []FileRef     `json:"files,omitempty"` // the complete set, only when the queue asked
 	Kept    []string      `json:"kept,omitempty"`  // the digests among Files this machine never evicts; sent with Files
 	Moved   Moved         `json:"moved"`           // cumulative for Session
 
+	Via     string   `json:"via,omitempty"`     // the machine this one is reached through: a disk or share it lends
+	Disk    string   `json:"disk,omitempty"`    // that disk's own ID, the same through every machine that mounts it
 	Storage bool     `json:"storage,omitempty"` // the operator marked this machine as storage
 	Room    int64    `json:"room,omitempty"`    // bytes it can still keep inside its reservation
 	Short   int64    `json:"short,omitempty"`   // bytes a write was refused that kept files occupy
 	Failed  []string `json:"failed,omitempty"`  // digests it could not keep since the last report
+	Sound   []string `json:"sound,omitempty"`   // digests it checked again and found whole
 }
 
 // PeerEndpoint is where a machine serves its cache: a TLS port with a
@@ -48,6 +52,15 @@ type HoldingsReply struct {
 	Period time.Duration `json:"period"`
 	Keep   []FileRef     `json:"keep,omitempty"`
 	Drop   []string      `json:"drop,omitempty"`
+	Check  []FileRef     `json:"check,omitempty"` // files a fetcher could not verify from this machine: hash them again
+}
+
+// FileSuspects is POST /api/files/holders/SHA256: the machines a download
+// read from before its bytes failed the digest. None of them counts as a
+// copy, or is offered to fetchers, until it has hashed its file again: a
+// whole file is reported Sound, a damaged one is removed.
+type FileSuspects struct {
+	Machines []string `json:"machines"`
 }
 
 // FileHolder is one machine serving a file: GET /api/files/holders/SHA256.
@@ -95,16 +108,22 @@ type HoldingsSummary struct {
 	Copies         Copies           `json:"copies"`
 }
 
-// Copies is how the files the queue stores or has asked machines to keep
-// are protected. A file is safe when two machines that share no host keep
-// it; Waiting names why the rest are not there yet.
+// Copies is how the files the queue's index references, its store holds
+// or machines keep are protected. A file is safe when two machines that
+// share no host keep it; Waiting names why the single copies are not there
+// yet. None counts the referenced files that no present machine keeps and
+// the store does not hold, whatever else may have their bytes; NoneSample
+// names the first of them.
 type Copies struct {
-	Safe       int    `json:"safe_files"`
-	SafeBytes  int64  `json:"safe_bytes"`
-	Under      int    `json:"single_copy_files"`
-	UnderBytes int64  `json:"single_copy_bytes"`
-	Copying    int    `json:"copying"`
-	Waiting    string `json:"waiting,omitempty"`
+	Safe       int      `json:"safe_files"`
+	SafeBytes  int64    `json:"safe_bytes"`
+	Under      int      `json:"single_copy_files"`
+	UnderBytes int64    `json:"single_copy_bytes"`
+	None       int      `json:"no_copy_files"`
+	NoneBytes  int64    `json:"no_copy_bytes"`
+	NoneSample []string `json:"no_copy_sample,omitempty"`
+	Copying    int      `json:"copying"`
+	Waiting    string   `json:"waiting,omitempty"`
 }
 
 // MachineHolding is one machine's entry in the summary.
