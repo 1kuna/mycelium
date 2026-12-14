@@ -114,7 +114,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		// Isolated build helpers can report a signal without wrapping cancellation.
 		pressureStoppedBuild := errors.Is(cancellation, errPreparationPressure) &&
 			(isolated || errors.Is(err, context.Canceled) || errors.Is(err, errPreparationPressure))
-		retry := w.clock.Now().Add(contract.EnvironmentRetryDelay)
+		// A failed build waits as long as it ran before this worker tries it
+		// again. A build stopped for room retries as soon as the worker's
+		// own room checks pass.
+		now := w.clock.Now()
+		retry := now.Add(now.Sub(p.started))
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
 		case !buildFailed && headroom == nil && errors.Is(cancellation, context.DeadlineExceeded):
@@ -123,7 +127,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
 		case !buildFailed && (pressureStoppedBuild || headroom != nil):
-			report.Detail = "waiting for host or disk headroom to retry the build"
+			report.Detail, report.RetryAt = "waiting for host or disk headroom to retry the build", nil
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"
 		case isolated && cancellation == nil && failure.Code == contract.CauseIsolatedBuildUnavailable:

@@ -241,10 +241,11 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 			return r
 		}
 	}
-	if until := j.v.EnvironmentHeadroomUntil[m.v.ID]; p.now.Before(until) {
+	if at, ok := j.v.RetryAfterReport[m.v.ID]; ok && !m.v.Reported.After(at) {
 		detail := cmp.Or(j.v.RetryReasons[m.v.ID], "the worker could not prepare or launch the job")
-		reason := p.reason(contract.ReasonRetrying, m.v.ID, &until, detail)
-		reason.Clears = "the worker's retry delay expires"
+		by := p.soon(m)
+		reason := p.reason(contract.ReasonRetrying, m.v.ID, &by, detail)
+		reason.Clears = "the worker reports again"
 		reason.Next = "Mycelium retries automatically on an eligible worker"
 		r.block = &reason
 		return r

@@ -47,7 +47,7 @@ observed by the planner.
 | `releasing` | mycelium | A stopping attempt still holds resources. The queue is waiting for exact release. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
-| `retrying` | mycelium | Requeued after an attempt ended, or a worker asked for a retry delay (launch or environment-preparation headroom). Mycelium places it again automatically once an eligible worker's delay has passed; other eligible workers can take it sooner. |
+| `retrying` | mycelium | Requeued after an attempt ended, or a worker refused it for room or a launcher fault. Mycelium offers it to that worker again after the worker's next report; other eligible workers can take it sooner. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
 | `paused` | consumer | Resume it when ready, or wait for the pause to expire. |
 | `needs_you` | consumer | Fix the spec, inputs, lock or recipe that `hold.detail` names. |
@@ -126,9 +126,10 @@ consumes the window. `start_by` and `give_up_at` never pause.
 For a cold isolated Python build, `myce status` shows the bytes needed
 and the bytes available above the disk floor. A `build_disk_limit` failure
 can retry with a larger reservation learned by the worker.
-Infrastructure interruptions requeue it at most
-twice; its own failures don't retry. Other classes fail at the third
-infrastructure loss.
+Infrastructure interruptions (a lost machine, a launcher fault) always
+requeue, in every class, and never fail the job; its own failures don't
+retry. An environment build that fails without a recipe fault fails the job
+only once every machine that can run it has failed the build twice in a row.
 
 ## Job reply fields
 

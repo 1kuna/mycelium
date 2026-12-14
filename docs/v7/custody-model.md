@@ -131,8 +131,7 @@ Expiry leaves usage and retry accounting open while the original can
 return. Restoration continues the original attempt and its runtime clock.
 Closing the expired attempt posts usage through expiry and counts a loss
 when a start was known and no planned stop applies. Expired pre-start grants
-spend no infrastructure retry. If no retry remains, expiry settles the job
-at once. A recovered attempt contributes one observation when it settles.
+count no loss. A loss never fails the job. A recovered attempt contributes one observation when it settles.
 The queue commits custody and accounting changes together, uses the injected
 clock, and verifies file bytes outside the queue lock.
 

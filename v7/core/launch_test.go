@@ -41,7 +41,7 @@ func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
 			got := e.job(j.ID)
 			if got.State != contract.StateQueued || got.Losses != 0 || got.ExecutionCause == nil ||
 				got.ExecutionCause.Code != contract.CauseDiskHeadroom || got.Hold == nil || got.Hold.Scope != "m1" ||
-				got.Hold.By == nil || !got.Hold.By.Equal(t0.Add(contract.EnvironmentRetryDelay)) {
+				got.Hold.By == nil {
 				t.Fatalf("disk refusal after restart: state %s, losses %d, cause %+v, hold %+v", got.State, got.Losses, got.ExecutionCause, got.Hold)
 			}
 		})
@@ -101,13 +101,18 @@ func TestLaunchFailureBackoff(t *testing.T) {
 				second := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDiskHeadroom, Reason: "worker disk is full"}
 				e.checkin("m2", "s2", contract.AttemptReport{Ref: retry.Ref, Phase: contract.PhaseRefused, Cause: second})
 				e.reopen()
-				e.checkin("m1", "s1")
 				e.checkin("m2", "s2")
 				e.tick()
 				got = e.job(j.ID)
 				if got.Hold == nil || got.Hold.Scope != "m1" || !strings.Contains(got.Hold.Detail, cause.Reason) ||
 					got.ExecutionCause == nil || *got.ExecutionCause != *second {
 					t.Fatalf("mixed up the next worker and the last failure: hold %+v, cause %+v", got.Hold, got.ExecutionCause)
+				}
+				// m1 has not reported since its fault; its next report ends the wait.
+				e.checkin("m1", "s1")
+				e.tick()
+				if again := find(e.checkin("m1", "s1"), contract.ActStart); again == nil || again.Ref.Job != j.ID {
+					t.Fatalf("m1 was not offered the job after it reported again: %+v", again)
 				}
 			})
 		}
@@ -119,7 +124,7 @@ func TestUpgradeKeepsExistingHeadroomDelay(t *testing.T) {
 	e.cfg.Planner = plan.New()
 	// The old row has a deadline alone, without per-worker reasons.
 	j := e.stored(e.submit(spec("x")).ID)
-	j.EnvironmentHeadroomUntil = map[string]time.Time{"m1": t0.Add(contract.EnvironmentRetryDelay)}
+	j.RetryAfterReport = map[string]time.Time{"m1": t0.Add(time.Minute)}
 	if err := e.q.write(func(tx *store.Tx) error { return tx.PutJob(&j) }); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +134,7 @@ func TestUpgradeKeepsExistingHeadroomDelay(t *testing.T) {
 	if first := find(e.checkin("m1", "s1"), contract.ActStart); first != nil {
 		t.Fatal("upgrade dropped the existing wait")
 	}
-	e.clock.Advance(contract.EnvironmentRetryDelay)
+	e.clock.Advance(time.Minute + time.Second)
 	e.checkin("m1", "s1")
 	e.tick()
 	first := find(e.checkin("m1", "s1"), contract.ActStart)
@@ -143,19 +148,23 @@ func TestUpgradeKeepsExistingHeadroomDelay(t *testing.T) {
 	}
 }
 
-func TestRepeatedLaunchRefusalUsesInfrastructureBudget(t *testing.T) {
+// A launcher fault is the machine's, not the job's: however often it
+// repeats, the job waits for the worker's next report and is never failed
+// for it. Each loss is still counted in the job's history.
+func TestRepeatedLaunchRefusalNeverFailsTheJob(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
 	s := spec("x")
 	s.Class = "production"
 	j := e.submit(s)
-	for n := 1; n <= 3; n++ {
+	const refusals = 5
+	for n := 1; n <= refusals; n++ {
 		e.checkin("m1", "s1")
 		e.tick()
 		start := find(e.checkin("m1", "s1"), contract.ActStart)
 		if start == nil || start.Ref.Attempt != n {
-			t.Fatalf("expected offer %d, got %+v", n, start)
+			t.Fatalf("expected offer %d, got %+v (job %s %s)", n, start, e.job(j.ID).State, e.job(j.ID).DiagnosticCode)
 		}
 		refusal := contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
 			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launch_unavailable"}}
@@ -164,11 +173,10 @@ func TestRepeatedLaunchRefusalUsesInfrastructureBudget(t *testing.T) {
 		if retry := find(e.checkin("m1", "s1", refusal), contract.ActStart); retry != nil {
 			t.Fatalf("refusal loop on attempt %d", n)
 		}
-		e.clock.Advance(contract.EnvironmentRetryDelay)
+		e.clock.Advance(time.Second)
 	}
 	e.reopen()
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
-		got.Losses != 3 || got.InfrastructureRetries != 2 || got.Starts != 0 {
-		t.Fatalf("unexpected final state %s (%s), losses %d, retries %d, starts %d", got.State, got.DiagnosticCode, got.Losses, got.InfrastructureRetries, got.Starts)
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != refusals || got.Starts != 0 {
+		t.Fatalf("unexpected final state %s (%s), losses %d, starts %d", got.State, got.DiagnosticCode, got.Losses, got.Starts)
 	}
 }

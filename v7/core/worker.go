@@ -809,7 +809,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	mv.Ready, mv.Cached, mv.AwaitingRAM = c.Ready, c.Cached, awaitingRAM(rec, sample)
 	mv.CustodyIncomplete = c.Ledger != "" && !c.LedgerComplete
 	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
-	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
+	mv.DevicesOff, mv.Off, mv.Fresh, mv.Reported = rec.DevicesOff, rec.Off, true, w.now
 	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
 	expired := map[string][]*store.Attempt{}
 	var peers []*store.Attempt
@@ -897,7 +897,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 			v.Group, v.GroupLimit = j.Parent, j.Opening.GroupLimit
 		}
 		setDisk(&v, j)
-		v.EnvironmentHeadroomUntil = j.EnvironmentHeadroomUntil
+		v.RetryAfterReport = j.RetryAfterReport
 		v.Ephemeral = j.Spec.WorkerData == contract.WorkerDataEphemeral
 		index[id] = len(jobs)
 		jobs = append(jobs, v)

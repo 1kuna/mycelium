@@ -170,7 +170,7 @@ func TestPreparationFailureCheckin(t *testing.T) {
 			report := c.Environments[p.key]
 			if tc.pressure {
 				if report.Detail != "waiting for host or disk headroom to retry the build" || report.Cause != nil ||
-					report.RetryAt == nil || report.PrepareID != p.id || !w.isolatesBuilds || w.inventory.IsolatedEnvironmentBuilds != "ready" {
+					report.RetryAt != nil || report.PrepareID != p.id || !w.isolatesBuilds || w.inventory.IsolatedEnvironmentBuilds != "ready" {
 					t.Fatalf("canceled detach should wait without withdrawing isolation: report %+v, inventory %+v", report, c.Inventory)
 				}
 				return
@@ -221,7 +221,10 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 			p := &preparation{key: "image", id: "request", cancel: cancel, done: make(chan struct{})}
 			w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, ImageKey: p.key}, 1)
 			report := w.checkin().Environments[p.key]
-			if report.State != contract.EnvironmentFailed || report.PrepareID != p.id || report.RetryAt == nil {
+			// A build stopped for room retries once the worker's room checks
+			// pass; a failed build waits as long as it ran.
+			roomWait := report.Detail == "waiting for host or disk headroom to retry the build"
+			if report.State != contract.EnvironmentFailed || report.PrepareID != p.id || (report.RetryAt == nil) != roomWait {
 				t.Fatalf("preparation did not settle its receipt: %+v", report)
 			}
 			if tc.diagnostic == "" {

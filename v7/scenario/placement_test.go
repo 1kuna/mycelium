@@ -56,7 +56,7 @@ func TestLaunchHostOOMRaisesNextGrant(t *testing.T) {
 		t.Fatalf("lost kernel peak: %+v", j.MemoryAttempts)
 	}
 	f.restart()
-	f.clock.Advance(contract.EnvironmentRetryDelay)
+	f.clock.Advance(time.Second)
 	m.checkin()
 	f.until("retry with more room", func() bool { a := m.attempt(j.ID); return a != nil && a.ref.Attempt == 2 })
 	if got := m.attempt(j.ID).launch.Expected["ram"]; got != 4*gib {

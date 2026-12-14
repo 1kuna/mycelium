@@ -814,7 +814,7 @@ func (j *PagedJob) Restore(source Job) {
 		if j.OriginalOpening {
 			j.Opening = source.Opening
 		}
-		j.Refused, j.EnvironmentHeadroomUntil, j.RetryReasons = source.Refused, source.EnvironmentHeadroomUntil, source.RetryReasons
+		j.Refused, j.RetryAfterReport, j.RetryReasons = source.Refused, source.RetryAfterReport, source.RetryReasons
 		j.BuildPauseDeadlines, j.ReplacementRelease = source.BuildPauseDeadlines, source.ReplacementRelease
 		j.LastHold, j.PieceHolds, j.Outputs = source.LastHold, source.PieceHolds, source.Outputs
 		j.Checkpoint, j.Cause = source.Checkpoint, source.Cause
