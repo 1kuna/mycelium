@@ -6,6 +6,11 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 ### Environment preparation and start windows
 
+- Zach, 2026-12-14: "why is there a 16gb limit? there shouldnt be a limit
+  for jobs that doesnt even make sense". No fixed size ceiling on a job's
+  environment build or data; the only bound is the room the host actually
+  has (free space above its floor, or its Mycelium storage reservation).
+
 - Implementer's reading for #3024, 2026-12-11. A relative production start
   window pauses during a required build while the queue has fresh evidence
   that the worker is running its installer. Waiting for the build slot,
