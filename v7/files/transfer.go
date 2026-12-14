@@ -17,7 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 
 	"mycelium/v7/contract"
 )
@@ -279,6 +282,7 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 		return -1, err
 	}
 	placed := res.Header.Get(verifiedHead) == ref.SHA256
+	reads := res.Header.Get(acceptHeader) == encodingZstd
 	done()
 	if placed {
 		return ref.SizeBytes, nil
@@ -302,9 +306,13 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 	if err1 != nil || err2 != nil || length != ref.SizeBytes || offset < 0 || offset > length {
 		return -1, fmt.Errorf("invalid upload offset")
 	}
-	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, io.NewSectionReader(f, offset, ref.SizeBytes-offset), ref.SizeBytes-offset, map[string]string{
-		"Tus-Resumable": tusVersion, "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": tusContent,
-	})
+	body, size := io.Reader(io.NewSectionReader(f, offset, ref.SizeBytes-offset)), ref.SizeBytes-offset
+	patch := map[string]string{"Tus-Resumable": tusVersion, "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": tusContent}
+	if reads && compressible(sampleAt(f, offset, ref.SizeBytes)) {
+		body, size = t.compress(body, ref.SizeBytes-offset), -1
+		patch[encodingHeader] = encodingZstd
+	}
+	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, body, size, patch)
 	if err != nil {
 		return offset, err
 	}
@@ -562,7 +570,7 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	if offset == ref.SizeBytes {
 		return false, nil
 	}
-	headers := map[string]string{}
+	headers := map[string]string{acceptHeader: encodingZstd}
 	if offset > 0 {
 		headers["Range"] = "bytes=" + strconv.FormatInt(offset, 10) + "-"
 	}
@@ -590,9 +598,49 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return false, fail("input_staging", "io_error", "", err)
 	}
-	n, err := io.Copy(downloadWriter{t, f}, io.LimitReader(res.Body, ref.SizeBytes-offset))
-	t.count(src, n)
+	n, err := t.receive(src, res, downloadWriter{t, f}, ref.SizeBytes-offset)
 	return n > 0, err
+}
+
+// compress streams r through zstd, counting what it keeps off the wire.
+func (t *transfer) compress(r io.Reader, original int64) io.Reader {
+	pr, pw := io.Pipe()
+	go func() {
+		var wire atomic.Int64
+		enc, err := zstd.NewWriter(countWriter{pw, &wire}, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+		if err == nil {
+			var n int64
+			n, err = io.Copy(enc, r)
+			if cerr := enc.Close(); err == nil {
+				err = cerr
+			}
+			if err == nil {
+				t.moved.saved.Add(max(n-wire.Load(), 0))
+			}
+		}
+		pw.CloseWithError(err)
+	}()
+	return pr
+}
+
+// receive copies up to limit original bytes of a reply to w, counting the
+// bytes that crossed the wire by source and what compression kept off it.
+func (t *transfer) receive(src source, res *http.Response, w io.Writer, limit int64) (int64, error) {
+	var wire atomic.Int64
+	body, closeBody, err := decoded(res, &wire)
+	if err != nil {
+		return 0, err
+	}
+	defer closeBody()
+	// Read to the end, so an encoded frame's trailer is checked and counted.
+	n, err := io.Copy(w, &bounded{r: body, left: limit})
+	if src.peer != nil {
+		t.moved.peer.Add(wire.Load())
+	} else {
+		t.moved.queue.Add(wire.Load())
+	}
+	t.moved.saved.Add(max(n-wire.Load(), 0))
+	return n, err
 }
 
 // Mark destination failures at the write boundary. io.Copy also returns
@@ -752,7 +800,7 @@ func (t *transfer) fetchChunks(ctx context.Context, p *pace, src source, endpoin
 
 // fetchRange copies bytes [start, end) of the file to w.
 func (t *transfer) fetchRange(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef, w io.Writer, start, end int64) (int64, error) {
-	res, done, err := t.doAt(ctx, src, p, http.MethodGet, endpoint, nil, 0, map[string]string{
+	res, done, err := t.doAt(ctx, src, p, http.MethodGet, endpoint, nil, 0, map[string]string{acceptHeader: encodingZstd,
 		"Range": "bytes=" + strconv.FormatInt(start, 10) + "-" + strconv.FormatInt(end-1, 10)})
 	if err != nil {
 		return 0, err
@@ -764,20 +812,11 @@ func (t *transfer) fetchRange(ctx context.Context, p *pace, src source, endpoint
 	if etag := res.Header.Get("ETag"); etag != "" && etag != `"`+ref.SHA256+`"` {
 		return 0, ErrIntegrity
 	}
-	n, err := io.Copy(w, io.LimitReader(res.Body, end-start))
-	t.count(src, n)
+	n, err := t.receive(src, res, w, end-start)
 	if err == nil && n != end-start {
 		err = io.ErrUnexpectedEOF
 	}
 	return n, err
-}
-
-func (t *transfer) count(src source, n int64) {
-	if src.peer != nil {
-		t.moved.peer.Add(n)
-	} else {
-		t.moved.queue.Add(n)
-	}
 }
 
 // sha256Hex is the digest of data.

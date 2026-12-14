@@ -67,13 +67,9 @@ func writeFile(t *testing.T, path string, data []byte) {
 	}
 }
 
-func pattern(n int) []byte {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = byte(i*7 + i/251)
-	}
-	return b
-}
+// pattern is n deterministic bytes that do not compress, so transfers of
+// it move exactly its bytes.
+func pattern(n int) []byte { return noise(uint64(n), n) }
 
 // fakeQueue is the queue's file reference index, enough to drive retention:
 // it learns uploads through OnStored, holds live jobs' inputs, condemns the

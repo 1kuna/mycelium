@@ -136,9 +136,18 @@ while it verifies a file it fetched. A list is never taken from a sender,
 and the queue never reads a stored file again to cut one. A list is
 kept as long as its file.
 
+Downloads and uploads compress on the wire with zstd when a 128 KiB sample
+of the payload shrinks by at least a quarter. Logs, text, JSON and sparse
+or integer arrays usually qualify. Media, archives and model weights go as
+they are, at the cost of the sample (tens of microseconds). Offsets,
+ranges, sizes and digests always count the original bytes. An upload
+compresses only for a queue that says it reads compressed bodies.
+
 `myce file holdings` prints the index and, since the queue started, the
 bytes each path moved (queue, peer, NAS, model hub), bytes served to peers,
-the queue store's bytes in and out, and cache hits and misses.
+the queue store's bytes in and out, bytes reused from cached chunks, bytes
+compression kept off the wire, and cache hits and misses. Byte counts are
+what crossed the wire.
 
 ## How long files stay
 
