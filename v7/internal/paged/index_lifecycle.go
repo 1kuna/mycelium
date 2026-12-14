@@ -183,6 +183,10 @@ func (s *Store) markIndex(ctx context.Context) error {
 			return err
 		}
 	}
+	// A collected page's ID can be reused, so forget every cached page,
+	// and again after the delete so no read begun meanwhile fills it.
+	s.pages.clear()
+	defer s.pages.clear()
 	_, err := s.db.ExecContext(ctx, "DELETE FROM index_pages WHERE id NOT IN (SELECT id FROM live_pages)")
 	return err
 }

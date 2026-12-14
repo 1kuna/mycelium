@@ -150,6 +150,7 @@ type Store struct {
 	head     generation
 	changed  chan struct{}
 	pins     map[int64]int
+	pages    pageCache
 	stats    Stats
 	closed   bool
 	// Only used to select intern candidates. Equality always checks bytes.
