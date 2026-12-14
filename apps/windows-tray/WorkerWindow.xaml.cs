@@ -187,12 +187,16 @@ public partial class WorkerWindow : Window
             parent = profile;
         string path = Path.Combine(parent, "Mycelium");
         string code = Code.Text.Trim();
-        steps.Clear();
-        foreach (var (id, title) in new[] {
-            ("find", "Find the fleet"), ("verify", "Verify the join code"),
-            ("linux", "Set up the Linux (WSL2) environment"), ("sandbox", "Start the runtime and check its job sandbox"),
-            ("register", "Register this PC with the fleet"), ("checks", "Check the GPU, storage and runtimes") })
-            steps.Add(new JoinStep(id, title));
+        // A retry after the code was accepted keeps the finished steps.
+        if (!steps.Any(s => s.Id == "verify" && s.State == "done"))
+        {
+            steps.Clear();
+            foreach (var (id, title) in new[] {
+                ("find", "Find the fleet"), ("verify", "Verify the join code"),
+                ("linux", "Set up the Linux (WSL2) environment"), ("sandbox", "Start the runtime and check its job sandbox"),
+                ("register", "Register this PC with the fleet"), ("checks", "Check the GPU, storage and runtimes") })
+                steps.Add(new JoinStep(id, title));
+        }
         Steps.Visibility = Visibility.Visible;
         clock.Start();
         busy = true;

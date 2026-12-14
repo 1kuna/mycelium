@@ -160,6 +160,9 @@ func joinWindows(ctx context.Context, config string, n contract.NodeConfig, data
 		if err := writeJSON(config, n); err != nil {
 			return err
 		}
+	} else {
+		step(Step{ID: "find", State: StepDone, Detail: n.Queue})
+		step(Step{ID: "verify", State: StepDone, Detail: "Accepted earlier; resuming"})
 	}
 	if err := os.MkdirAll(n.StateRoot, 0o700); err != nil {
 		return err
