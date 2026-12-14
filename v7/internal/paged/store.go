@@ -252,7 +252,7 @@ func (s *Store) load(cluster [16]byte, pages int64) error {
 		return err
 	}
 	if actual > pages {
-		return busy("step pages exhausted (batch)")
+		return busy("step pages exhausted")
 	}
 	var tables, pageSize int
 	if err := s.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
@@ -538,7 +538,7 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 		return b.fail(ErrCorrupt)
 	}
 	if !b.store.reserve(ingress, workBytes, false) {
-		return b.fail(busy("ingress pool full (put)"))
+		return b.fail(busy("ingress pool full"))
 	}
 	defer b.store.release(ingress, workBytes)
 	id, err := b.put(size, src)

@@ -149,7 +149,7 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 		return after, ErrBase
 	}
 	if !s.reserve(response, streamBytes, true) {
-		return after, busy("read slots full (subscribe)")
+		return after, busy("read slots full")
 	}
 	defer s.release(response, streamBytes)
 	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
@@ -524,12 +524,12 @@ func write(dst io.Writer, data []byte) error {
 // by the same queries on restart. A new pin can only name the active root.
 func (s *Store) Collect(ctx context.Context) error {
 	if !s.writer.TryLock() {
-		return busy("writer busy (collect)")
+		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)
 	if !s.reserve(preparation, workBytes, false) {
-		return busy("preparation pool full (collect)")
+		return busy("preparation pool full")
 	}
 	defer s.release(preparation, workBytes)
 	s.mu.Lock()

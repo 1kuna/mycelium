@@ -13,7 +13,7 @@ import (
 // A different term may leave a second pin until commitment resolves both.
 func (s *Store) Confirm(ctx context.Context, b Binding, want Seal) error {
 	if !s.writer.TryLock() {
-		return busy("writer busy (confirm)")
+		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)
@@ -55,7 +55,7 @@ func (s *Store) Confirm(ctx context.Context, b Binding, want Seal) error {
 		return err
 	}
 	if want.Root.Bytes > s.limits.PinnedBytes-pinned {
-		return busy("pinned bytes full (confirm)")
+		return busy("pinned bytes full")
 	}
 	if _, err := tx.Exec("INSERT INTO confirmations VALUES(?,?,?,?)", c.BaseID, b.Next.Term, b.Command[:], want.Root.Bytes); err != nil {
 		return err
@@ -78,7 +78,7 @@ func (s *Store) ConfirmedSeal(ctx context.Context, b Binding) (Seal, error) {
 
 func (s *Store) confirmedSeal(ctx context.Context, b Binding, verify bool) (Seal, error) {
 	if !s.writer.TryLock() {
-		return Seal{}, busy("writer busy (confirm)")
+		return Seal{}, busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)
@@ -86,7 +86,7 @@ func (s *Store) confirmedSeal(ctx context.Context, b Binding, verify bool) (Seal
 		return Seal{}, ErrBase
 	}
 	if !s.reserve(apply, workBytes, false) {
-		return Seal{}, busy("apply pool full (confirm)")
+		return Seal{}, busy("apply pool full")
 	}
 	defer s.release(apply, workBytes)
 	tx, err := s.db.BeginTx(ctx, nil)

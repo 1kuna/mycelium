@@ -311,7 +311,7 @@ func (s *Store) AdvanceIndexed(ctx context.Context, b Binding, expected uint64, 
 
 func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error), indexed bool, limit int) (Seal, bool, error) {
 	if !s.writer.TryLock() {
-		return Seal{}, false, busy("writer busy (step)")
+		return Seal{}, false, busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	stop := ctx
@@ -530,7 +530,7 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 				}
 			}
 			if r.Size > c.Remaining {
-				return busy("snapshot space exhausted (step)")
+				return busy("snapshot space exhausted")
 			}
 			c.Remaining -= r.Size
 		}
@@ -551,7 +551,7 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 // an ordered decision, never the result of a partial step.
 func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
 	if !s.writer.TryLock() {
-		return busy("writer busy (publish)")
+		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)
@@ -672,7 +672,7 @@ func (b *Batch) Compose(c *Cursor, key Key, parts ...Part) (bool, error) {
 		if p.source != nil {
 			n := min(p.source.Size()-a.Offset, min(8, available/2)*PageSize)
 			if n <= 0 {
-				return false, busy("step pages exhausted (copy)")
+				return false, busy("step pages exhausted")
 			}
 			if err := b.View().ReserveInput(n); err != nil {
 				return false, err

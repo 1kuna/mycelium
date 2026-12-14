@@ -239,7 +239,7 @@ func (s *Store) InstallRaft(ctx context.Context, src io.Reader, boundary Root, c
 
 func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, commitLog func(*View) error) error {
 	if !s.reserve(ingress, streamBytes, false) {
-		return busy("ingress pool full (snapshot)")
+		return busy("ingress pool full")
 	}
 	defer s.release(ingress, streamBytes)
 	base := s.Current()
