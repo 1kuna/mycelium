@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,134 +83,11 @@ func ownCgroup() (string, error) {
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
-// On a bandwidth-limited worker, reserve one share for running jobs.
-// Installers occupy setup permits. The worker stages inputs for the other
-// permits in a single leaf. Leave uncapped devices and IOPS policies alone.
-func bandwidth(slice string) ([]byte, error) {
-	data, err := os.ReadFile(filepath.Join(slice, "io.max"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	return data, err
-}
-
-func rates(data []byte, shares uint64) ([]string, error) {
-	var limits []string
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		limit := fields[:1]
-		for _, field := range fields[1:] {
-			key, value, _ := strings.Cut(field, "=")
-			if (key != "rbps" && key != "wbps") || value == "max" {
-				continue
-			}
-			rate, err := strconv.ParseUint(value, 10, 64)
-			if err != nil {
-				return nil, err
-			}
-			limit = append(limit, key+"="+strconv.FormatUint(max(1, rate/shares), 10))
-		}
-		if len(limit) > 1 {
-			limits = append(limits, strings.Join(limit, " "))
-		}
-	}
-	slices.Sort(limits)
-	return limits, nil
-}
-
-func setupBandwidth(slice string, budget []byte, permits int) ([]string, error) {
-	if permits < 0 {
-		return nil, fmt.Errorf("invalid setup permits %d", permits)
-	}
-	limits, err := rates(budget, uint64(contract.SetupLimit(permits))+1)
-	if err != nil || len(limits) == 0 {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte("+io"), 0); err != nil {
-		return nil, err
-	}
-	self, err := ownCgroup()
-	if err != nil {
-		return nil, err
-	}
-	if self == filepath.Join(slice, "worker") {
-		worker := cgroupGroup{path: self}
-		if err := worker.limitBandwidth(limits); err != nil {
-			return nil, err
-		}
-	}
-	return limits, nil
-}
-
-// SetupBlocked verifies the installed controls before new bulk work. An
-// existing tree keeps its cgroup and can still save, exit and clean up.
-func (r *Runner) SetupBlocked() bool {
-	if r.cfg.Slice == "" {
-		return false
-	}
-	if r.init() != nil {
-		return true
-	}
-	return r.host.(linuxHost).setupBlocked()
-}
-
-func (h linuxHost) setupBlocked() bool {
-	if len(h.setupIO) == 0 {
-		return false
-	}
-	self, err := ownCgroup()
-	if err != nil || self != filepath.Join(h.slice, "worker") {
-		return true
-	}
-	return !h.setupIntact(self)
-}
-
-func (h linuxHost) setupIntact(leaf string) bool {
-	parent, err := bandwidth(h.slice)
-	if err != nil || !slices.Equal(parent, h.budget) {
-		return false
-	}
-	data, err := bandwidth(leaf)
-	if err != nil {
-		return false
-	}
-	actual, err := rates(data, 1)
-	if err != nil || !slices.Equal(actual, h.setupIO) {
-		return false
-	}
-	for path, before := range h.roots {
-		now, err := os.Stat(path)
-		if err != nil || !os.SameFile(before, now) {
-			return false
-		}
-	}
-	return true
-}
-
-func (g *cgroupGroup) limitBandwidth(limits []string) error {
-	for _, limit := range limits {
-		if err := g.write("io.max", limit); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 	name := attemptCgroup(p.Ref)
 	g := &cgroupGroup{path: filepath.Join(h.slice, name), weight: cpuWeight(p.Cores)}
 	if err := os.Mkdir(g.path, 0o755); err != nil {
 		return nil, fmt.Errorf("runtime: attempt cgroup: %w", err)
-	}
-	// Limit the outer group before configure descends into the memory leaf.
-	if strings.HasPrefix(name, "attempt-env-") {
-		if err := g.limitBandwidth(h.setupIO); err != nil {
-			g.close()
-			return nil, err
-		}
 	}
 	weight := g.weight
 	if p.Background {

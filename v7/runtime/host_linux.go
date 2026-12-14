@@ -23,9 +23,6 @@ import (
 // with Landlock and seccomp where namespaces are refused.
 type linuxHost struct {
 	probePidfd func() error
-	setupIO    []string
-	budget     []byte
-	roots      map[string]os.FileInfo
 	slice      string // "" = no containment
 	enforcer   string // bwrap | landlock | ""
 	tool       string
@@ -59,26 +56,6 @@ func newHost(cfg Config) (host, error) {
 			return nil, err
 		}
 		h.slice = slice
-		h.budget, err = bandwidth(slice)
-		if err != nil {
-			return nil, err
-		}
-		h.setupIO, err = setupBandwidth(slice, h.budget, cfg.SetupPermits)
-		if err != nil {
-			return nil, fmt.Errorf("runtime: setup bandwidth: %w", err)
-		}
-		if len(h.setupIO) > 0 {
-			h.roots = map[string]os.FileInfo{}
-			for _, path := range []string{cfg.StateRoot, cfg.BuildDataRoot, cfg.EnvironmentCache} {
-				if path == "" {
-					continue
-				}
-				h.roots[path], err = os.Stat(path)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
 	}
 	return h, nil
 }
@@ -142,9 +119,6 @@ func (h linuxHost) checkControl() error {
 }
 
 func (h linuxHost) admit(p *plan) error {
-	if h.setupBlocked() {
-		return &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseSetupBusy}, Err: fmt.Errorf("runtime: worker I/O controls unavailable")}
-	}
 	if err := h.checkControl(); err != nil {
 		return fmt.Errorf("runtime: pidfd process control: %w", err)
 	}
