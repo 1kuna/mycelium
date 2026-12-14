@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -255,6 +256,14 @@ func TestMemberFailover(t *testing.T) {
 		must(t, err)
 		if host.Machine != report.Machine {
 			t.Fatal("lost machine registration")
+		}
+		// A view after an accepted, non-replayed check-in shows the machine fresh.
+		if round == 1 {
+			view, err := leader.View(ctx)
+			must(t, err)
+			if !slices.ContainsFunc(view.Machines, func(m contract.MachineView) bool { return m.ID == report.Machine && m.Fresh }) {
+				t.Fatalf("checked-in machine not fresh in view: %+v", view.Machines)
+			}
 		}
 		approval := contract.ParityApproval{Project: "sample", Work: "demo", Kind: "cpu", Evidence: "fixture"}
 		if round == 1 {
