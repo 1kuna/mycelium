@@ -281,7 +281,7 @@ func (c *Cache) fetchImage(ctx context.Context, req contract.EnvRequest, logs io
 	}
 	if record.Published() {
 		start := time.Now()
-		m, err := c.installImage(ctx, req, record)
+		m, err := c.installImage(ctx, req, record, logs)
 		if err == nil {
 			fmt.Fprintf(logs, "environment %s: fetched verified image %s (%d bytes) in %s\n",
 				short(r.Key), short(record.Tree), record.Archive.SizeBytes, time.Since(start).Round(time.Millisecond))
@@ -303,7 +303,7 @@ func (c *Cache) fetchImage(ctx context.Context, req contract.EnvRequest, logs io
 	return marker{}, false
 }
 
-func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, published contract.EnvironmentImage) (_ marker, err error) {
+func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, published contract.EnvironmentImage, logs io.Writer) (_ marker, err error) {
 	r := req.Recipe
 	var m marker
 	if err := json.Unmarshal(published.Marker, &m); err != nil {
@@ -352,6 +352,9 @@ func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, publi
 		return marker{}, err
 	}
 	m.Bytes = treeBytes(image)
+	if err := c.shareFiles(ctx, image, r.Key, logs); err != nil {
+		return marker{}, err
+	}
 	b, err := json.Marshal(m)
 	if err != nil {
 		return marker{}, err

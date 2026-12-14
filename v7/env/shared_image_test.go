@@ -221,3 +221,46 @@ func TestUnpackStaysInsideTheImage(t *testing.T) {
 		})
 	}
 }
+
+// Identical package files are stored once per host: a newly published
+// image links to the copies another image holds, and keeps them when
+// that image is evicted. Files naming the image's own path stay its own.
+func TestImagesStoreSharedFilesOnce(t *testing.T) {
+	c := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+	first := contract.EnvironmentRecipe{Key: strings.Repeat("1", 64)}
+	second := contract.EnvironmentRecipe{Key: strings.Repeat("2", 64)}
+	writeFixtureImage(t, c.public, first)
+	writeFixtureImage(t, c.public, second)
+	stage := filepath.Join(c.public.root, publicBuilds, second.Key)
+	if err := os.MkdirAll(filepath.Dir(stage), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(c.public.envDir(second.Key), stage); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := c.public.linkSharedFiles(t.Context(), stage)
+	if err != nil || saved != uint64(len("interpreter")+len("value = 1\n")) {
+		t.Fatalf("saved %d bytes, %v", saved, err)
+	}
+	inode := func(path string) os.FileInfo {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	module := filepath.Join("venv", "lib", "python3.12", "site-packages", "pkg", "__init__.py")
+	if !os.SameFile(inode(filepath.Join(stage, module)), inode(filepath.Join(c.public.envDir(first.Key), module))) {
+		t.Fatal("identical package file stored twice")
+	}
+	cfg := filepath.Join("venv", "pyvenv.cfg")
+	if os.SameFile(inode(filepath.Join(stage, cfg)), inode(filepath.Join(c.public.envDir(first.Key), cfg))) {
+		t.Fatal("linked a file that names its image's path")
+	}
+	if err := os.RemoveAll(c.public.envDir(first.Key)); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(stage, module)); err != nil || string(b) != "value = 1\n" {
+		t.Fatalf("after evicting the other image: %q, %v", b, err)
+	}
+}

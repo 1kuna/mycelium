@@ -205,6 +205,12 @@ a cache miss, and the worker builds. Images that refer to paths outside
 themselves, such as a system Python, aren't published. Fetched images
 count against the disk floor and are evicted like built ones.
 
+Images in one cache store identical files once. Before a worker publishes
+an image, it hard-links each file whose path, mode and bytes match a file
+in an already published image. Published images are never written in
+place, so no image can change another's files. Evicting an image keeps
+every file that another image still links to.
+
 A worker-side build failure can retry on another eligible worker. Status and
 history report the build finding, including failures before the first attempt.
 `myce status JOB --json` puts the finding in `execution_cause.detail_code`.

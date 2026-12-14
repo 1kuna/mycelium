@@ -395,7 +395,7 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 			return marker{}, false, publicStep("could not retain selected wheels", err, ctx)
 		}
 	}
-	m, err = c.publishPublic(ctx, stage, m, start)
+	m, err = c.publishPublic(ctx, stage, m, start, logs)
 	if err != nil {
 		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
 	}
@@ -646,7 +646,7 @@ func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs
 	return m, nil
 }
 
-func (c *Cache) publishPublic(ctx context.Context, stage string, m marker, start time.Time) (marker, error) {
+func (c *Cache) publishPublic(ctx context.Context, stage string, m marker, start time.Time, logs io.Writer) (marker, error) {
 	image := filepath.Join(stage, "image")
 	if err := normalizeImageLinks(ctx, image); err != nil {
 		return marker{}, err
@@ -658,6 +658,9 @@ func (c *Cache) publishPublic(ctx context.Context, stage string, m marker, start
 		return marker{}, err
 	}
 	m.Build = time.Since(start)
+	if err := c.shareFiles(ctx, image, m.Key, logs); err != nil {
+		return marker{}, err
+	}
 	m.Bytes = treeBytes(image)
 	markerBytes, err := json.Marshal(m)
 	if err != nil {
