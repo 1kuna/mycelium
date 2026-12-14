@@ -343,9 +343,9 @@ func (e *executor) readObservations(v *paged.View, q *Queue) error {
 			if err != nil && !errors.Is(err, paged.ErrMissing) {
 				return err
 			}
-			if errors.Is(err, paged.ErrMissing) {
-				cacheable = false
-			} else {
+			// A recipe missing from a committed view never returns, so the
+			// prefix stays cacheable without it.
+			if !errors.Is(err, paged.ErrMissing) {
 				if err := json.Unmarshal(data, &o.Observation); err != nil {
 					return err
 				}
