@@ -1,6 +1,7 @@
 package env
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -113,6 +114,7 @@ func lockFiles(backend, lock string) ([]string, error) {
 type buildStep struct {
 	argv     []string
 	activate map[string]string // paths this step makes available to later steps and jobs
+	pixi     string            // the Pixi environment this step installs; Pixi reports its activation
 }
 
 // plan gives each frozen install step the activation it produces.
@@ -121,6 +123,9 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 	var steps []buildStep
 	add := func(act map[string]string, argv ...string) {
 		steps = append(steps, buildStep{argv: argv, activate: act})
+	}
+	addPixi := func(name string, argv ...string) {
+		steps = append(steps, buildStep{argv: argv, pixi: name})
 	}
 	switch {
 	case r.LockFile == "" && r.Binary == "" && len(r.Build) == 0:
@@ -131,10 +136,10 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 		if name == "" {
 			name = "default"
 		}
-		add(pixiActivation(name), "pixi", "install", "--frozen", "--environment", name)
+		addPixi(name, "pixi", "install", "--frozen", "--environment", name)
 	case r.Backend == "npm":
 		if len(r.Files["pixi.lock"]) > 0 {
-			add(pixiActivation("default"), "pixi", "install", "--frozen")
+			addPixi("default", "pixi", "install", "--frozen")
 		}
 		add(map[string]string{"PATH": filepath.Join("node_modules", ".bin"), "NODE_PATH": "node_modules"},
 			"npm", "ci", "--cache", filepath.Join(root, "downloads", "npm"), "--prefer-offline", "--no-audit", "--no-fund")
@@ -178,14 +183,67 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 	return steps, nil
 }
 
-func pixiActivation(name string) map[string]string {
-	prefix := filepath.Join(".pixi", "envs", name)
-	bins := []string{filepath.Join(prefix, "bin")}
-	if runtime.GOOS == "windows" {
-		bins = []string{prefix, filepath.Join(prefix, "Library", "bin"), filepath.Join(prefix, "Scripts")}
+// pixiActivation is what Pixi gives a command in an installed environment:
+// its own variables, [activation] entries and whatever the packages'
+// activation scripts set, such as a toolchain that lives outside bin/.
+// The result is stored relative to dir: new PATH entries as an activation
+// layer and the other changed variables with {root} for dir.
+func (c *Cache) pixiActivation(ctx context.Context, pixi, name, dir string, environ map[string]string, req contract.EnvRequest) (map[string]string, map[string]string, error) {
+	output := installerOutput{limit: 1 << 20}
+	argv := []string{pixi, "shell-hook", "--frozen", "--json", "--environment", name}
+	if _, err := c.exec(ctx, argv, dir, environ, nil, nil, true, req, req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain); err != nil {
+		return nil, nil, installerFailure(filepath.Base(dir), err, output, installerLock{}, nil)
 	}
-	return map[string]string{"PATH": joinPath(bins...), "CONDA_PREFIX": prefix}
+	var hook struct {
+		Variables map[string]string `json:"environment_variables"`
+	}
+	lines := strings.Split(string(output.tail), "\n")
+	for i := len(lines) - 1; i >= 0 && hook.Variables == nil; i-- {
+		_ = json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &hook)
+	}
+	if hook.Variables == nil {
+		return nil, nil, fmt.Errorf("pixi shell-hook printed no activation: %.1024s", output.tail)
+	}
+	roots := []string{dir}
+	if real, err := filepath.EvalSymlinks(dir); err == nil && real != dir {
+		roots = append(roots, real) // Pixi may report the resolved path
+	}
+	slices.SortFunc(roots, func(a, b string) int { return len(b) - len(a) }) // a link's target can contain it
+	relative := func(v string) string {
+		for _, root := range roots {
+			v = strings.ReplaceAll(v, root, rootPlaceholder)
+		}
+		return v
+	}
+	var path []string
+	vars := map[string]string{}
+	for k, v := range hook.Variables {
+		if !strings.EqualFold(k, "PATH") {
+			if environ[k] != v {
+				vars[k] = relative(v)
+			}
+			continue
+		}
+		before := filepath.SplitList(environ["PATH"])
+		for _, entry := range filepath.SplitList(v) {
+			if slices.Contains(before, entry) || slices.Contains(path, entry) {
+				continue
+			}
+			for _, root := range roots {
+				if rel, err := filepath.Rel(root, entry); err == nil && filepath.IsLocal(rel) {
+					entry = rel
+					break
+				}
+			}
+			path = append(path, entry)
+		}
+	}
+	return map[string]string{"PATH": joinPath(path...)}, vars, nil
 }
+
+// rootPlaceholder stands for the environment dir in recorded variables, so
+// the record stays true when the environment is viewed from another path.
+const rootPlaceholder = "{root}"
 
 func joinPath(paths ...string) string {
 	return strings.Join(slices.DeleteFunc(paths, func(p string) bool { return p == "" }), string(os.PathListSeparator))
@@ -207,7 +265,9 @@ func absoluteActivation(dir string, active map[string]string) map[string]string 
 		if name == "PATH" {
 			bins := filepath.SplitList(value)
 			for i, bin := range bins {
-				bins[i] = filepath.Join(dir, bin)
+				if !filepath.IsAbs(bin) {
+					bins[i] = filepath.Join(dir, bin)
+				}
 			}
 			out[name] = joinPath(bins...)
 		} else {
