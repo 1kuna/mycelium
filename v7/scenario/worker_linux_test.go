@@ -10,6 +10,7 @@ import (
 )
 
 func TestLaunchFullCustodyDisk(t *testing.T) {
+	t.Parallel()
 	if _, err := os.Stat("/dev/full"); os.IsNotExist(err) {
 		t.Skip("requires /dev/full to fail the first custody write with ENOSPC")
 	}

@@ -19,6 +19,7 @@ import (
 // uploads and verifies. MYCE_SCENARIO_UPLOAD_BYTES runs the same journey at
 // another size, such as several GiB.
 func TestPythonClientUploadsPastDecodedBodyLimit(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not installed")
 	}

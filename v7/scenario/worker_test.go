@@ -33,7 +33,34 @@ import (
 // The test binary is also the runtime's attempt supervisor and launcher.
 func TestMain(m *testing.M) {
 	runtime.RunChild()
-	os.Exit(m.Run())
+	os.Exit(runTests(m))
+}
+
+// Every test runs in parallel, so the process environment is fixed here:
+// no submitter default webhook, and a fake uv for the only environment
+// build these scenarios run.
+func runTests(m *testing.M) int {
+	bin, err := os.MkdirTemp("", "myce-scenario-bin")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(bin)
+	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(`#!/bin/sh
+set -eu
+if [ "$1" = pip ]; then
+    mkdir -p "$UV_CACHE_DIR"
+    printf 'download\n' >> "$UV_CACHE_DIR/package"
+    printf 'locked package\n' > installed-package
+else
+    mkdir -p venv/bin venv/lib/python3.12/site-packages
+    touch venv/bin/python
+fi
+`), 0700); err != nil {
+		panic(err)
+	}
+	os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	os.Unsetenv("MYCE_NOTIFY")
+	return m.Run()
 }
 
 // The worker journeys run real commands on two machines of a dev-style
@@ -268,6 +295,7 @@ func processState(pid string) string {
 // TestScenarioWorker runs the planned stop, owner return, sleep, refused
 // launch and restart journeys on real processes.
 func TestScenarioWorker(t *testing.T) {
+	t.Parallel()
 	t.Run("a planned stop moves a saving job, which resumes from its last save", func(t *testing.T) {
 		t.Parallel()
 		l := newLive(t)
@@ -363,6 +391,7 @@ func TestScenarioWorker(t *testing.T) {
 }
 
 func TestLaunchSidecarExhaustsAttemptCap(t *testing.T) {
+	t.Parallel()
 	l := newLive(t)
 	limit := 0.125
 	port := 0
@@ -397,8 +426,9 @@ time.sleep(20)`, l.marker},
 
 // An ephemeral job's transferred result survives the deletion of its worker data.
 func TestScenarioEphemeralWorkerData(t *testing.T) {
-	t.Run("job", func(t *testing.T) { testPrivateResult(t, false) })
-	t.Run("shared host", func(t *testing.T) { testPrivateResult(t, true) })
+	t.Parallel()
+	t.Run("job", func(t *testing.T) { t.Parallel(); testPrivateResult(t, false) })
+	t.Run("shared host", func(t *testing.T) { t.Parallel(); testPrivateResult(t, true) })
 }
 
 func (l *live) shareWorker(name string) {
@@ -580,26 +610,11 @@ func testPrivateResult(t *testing.T, shared bool) {
 }
 
 func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
+	t.Parallel()
 	sandboxes := runtime.Sandboxes()
 	if !slices.Contains(sandboxes, "seatbelt") && !slices.Contains(sandboxes, "bwrap") {
 		t.Skip("this host cannot expose a read-only cache to a plain command")
 	}
-	bin := t.TempDir()
-	uv := filepath.Join(bin, "uv")
-	if err := os.WriteFile(uv, []byte(`#!/bin/sh
-set -eu
-if [ "$1" = pip ]; then
-    mkdir -p "$UV_CACHE_DIR"
-    printf 'download\n' >> "$UV_CACHE_DIR/package"
-    printf 'locked package\n' > installed-package
-else
-    mkdir -p venv/bin venv/lib/python3.12/site-packages
-    touch venv/bin/python
-fi
-`), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	l := newLive(t, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Exercise the existing read-only public cache on an older worker

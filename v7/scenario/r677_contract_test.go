@@ -101,6 +101,7 @@ func present(want, got map[string]any, at string, missing *[]string) {
 // v7 through the consumer routes. Each answers in r6.77's shape and with
 // r6.77's content. Examples with no v7 situation are listed in skipped.
 func TestR677ExampleReplies(t *testing.T) {
+	t.Parallel()
 	seen := map[string]bool{}
 	check := func(kind pinned.Kind, example string, body []byte) map[string]any {
 		t.Helper()

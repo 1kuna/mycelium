@@ -66,6 +66,7 @@ func nextCompletion(t *testing.T, deliveries <-chan map[string]any) map[string]a
 }
 
 func TestLaunchRefusalCompletesAndNotifies(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
 	m.mu.Lock()
@@ -110,6 +111,7 @@ func TestLaunchRefusalCompletesAndNotifies(t *testing.T) {
 // a finished one, and never reruns it; a different spec under the key is a
 // conflict. A job states no sizes and still runs.
 func TestSubmit(t *testing.T) {
+	t.Parallel()
 	t.Run("collects independent preflight findings before admitting a job", func(t *testing.T) {
 		f := newFleet(t)
 		s := keyed(command("invalid"), "preflight")
@@ -180,6 +182,7 @@ func TestSubmit(t *testing.T) {
 // History (spec §2.8, §3.7): `myce status JOB --history` prints the job's
 // ledger, read exactly as the CLI reads it.
 func TestHistory(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
 	j := f.submit(command("traced"))
@@ -218,6 +221,7 @@ func TestHistory(t *testing.T) {
 
 // Run anywhere (spec §2.2, §2.4): a job states needs, not hosts.
 func TestRunAnywhere(t *testing.T) {
+	t.Parallel()
 	t.Run("an accelerator job with platform any runs on whatever card there is", func(t *testing.T) {
 		for _, k := range []kind{smallGPU, macGPU} {
 			f := newFleet(t, k)
@@ -280,6 +284,7 @@ func TestRunAnywhere(t *testing.T) {
 
 // Waiting (spec §3.1 myce wait, §3.2 POST /api/wait).
 func TestWait(t *testing.T) {
+	t.Parallel()
 	t.Run("wait sees running and the accepted completion", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
@@ -325,6 +330,7 @@ func TestWait(t *testing.T) {
 
 // Results (spec §3.4): only the accepted attempt's verified outputs.
 func TestResults(t *testing.T) {
+	t.Parallel()
 	t.Run("every declared file downloads verified, empty files too", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
@@ -379,6 +385,7 @@ func TestResults(t *testing.T) {
 
 // Cancellation (spec §2.2) is idempotent and confirms exact release.
 func TestCancel(t *testing.T) {
+	t.Parallel()
 	t.Run("a queued job will not run and needs no release", func(t *testing.T) {
 		f := newFleet(t)
 		j := f.submit(command("c"))
@@ -441,6 +448,7 @@ func TestCancel(t *testing.T) {
 // a finished job has left the live set, and its --notify receiver still
 // gets exactly one delivery, also when the queue restarts afterwards.
 func TestCompletionWebhook(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
 	deliveries := f.completionReceiver()

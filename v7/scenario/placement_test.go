@@ -17,6 +17,7 @@ import (
 )
 
 func TestPressureOnlyStopDoesNotTeachMemory(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, reason string
 		expected     uint64
@@ -29,6 +30,7 @@ func TestPressureOnlyStopDoesNotTeachMemory(t *testing.T) {
 }
 
 func TestLaunchHostOOMRaisesNextGrant(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
 	j := f.submit(sized(command("spike"), 1))
@@ -63,6 +65,7 @@ func TestLaunchHostOOMRaisesNextGrant(t *testing.T) {
 }
 
 func TestMemoryLearningFollowsTheSubmittedRecipe(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, macGPU)
 	m := f.machine("mac-a")
 	m.reserve = 4 * gib
@@ -205,6 +208,7 @@ func locked(name string) (contract.Spec, string) {
 // Placement (spec §2.4): hard facts veto, everything else is cost; with no
 // history a job places exactly by the tie order.
 func TestPlacement(t *testing.T) {
+	t.Parallel()
 	t.Run("CPU work goes to a CPU machine before a card machine", func(t *testing.T) {
 		f := newFleet(t, smallGPU, cpuBox)
 		j := f.submit(command("cpu-work"))
@@ -245,6 +249,7 @@ func TestPlacement(t *testing.T) {
 
 // Never stuck (spec §2.4 items 8-10, §7.2).
 func TestNeverStuck(t *testing.T) {
+	t.Parallel()
 	t.Run("a route that failed reruns on the only machine with no timer", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
@@ -315,6 +320,7 @@ func TestNeverStuck(t *testing.T) {
 // Memory (memory v2): first-run sizes never overcommit a pool, and a
 // measured peak replaces the declared size.
 func TestMemory(t *testing.T) {
+	t.Parallel()
 	t.Run("declared first-run sizes never overcommit RAM", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
@@ -523,6 +529,7 @@ func TestMemory(t *testing.T) {
 
 // Files (spec §2.3): uploaded inputs travel by digest and stage verified.
 func TestFiles(t *testing.T) {
+	t.Parallel()
 	t.Run("an uploaded input reaches the attempt and fetches verified", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
@@ -560,6 +567,7 @@ func TestFiles(t *testing.T) {
 
 // Rank (spec §2.4 item 1, MY-68, MY-70): rank is a hard order.
 func TestRankOrder(t *testing.T) {
+	t.Parallel()
 	t.Run("project weight orders heads of one tier", func(t *testing.T) {
 		f := newFleet(t)
 		doc := "version: 1\ntiers:\n  - {name: production, selectors: [\"*/production\"]}\n  - {name: rest, selectors: [\"*/*\"]}\nprojects:\n  heavy: {weight: 3}\n  light: {weight: 1}\n"
@@ -601,6 +609,7 @@ func TestRankOrder(t *testing.T) {
 
 // Admission (spec §3.2, §3.3): strict decoding and r6.77's validation codes.
 func TestAdmission(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t)
 	post := func(body string) (int, string) {
 		req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/api/jobs", strings.NewReader(body))
@@ -636,6 +645,7 @@ func TestAdmission(t *testing.T) {
 
 // Exclusive (advanced.exclusive: device): the job keeps its card alone.
 func TestExclusive(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, largeGPU)
 	m := f.machine("large-gpu-a")
 	s := gpu("alone", 8)
@@ -655,6 +665,7 @@ func TestExclusive(t *testing.T) {
 
 // Idle (MY-52): status shows idle-while-waiting slot-hours live.
 func TestIdle(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, cpuBox)
 	f.hostOff(contract.HostOff{Machine: "cpu-a", Off: true, Reason: "service"})
 	f.submit(command("waits"))
@@ -699,6 +710,7 @@ const weighted = "version: 1\ntiers:\n  - {name: production, selectors: [\"*/pro
 // use the measured move cost to decide when a same-tier higher-ranked job
 // can move resumable lower-ranked work.
 func TestRankPaths(t *testing.T) {
+	t.Parallel()
 	t.Run("same-tier higher-ranked work moves a resumable lower-ranked job after the move's cost", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		setPolicy(f, weighted)

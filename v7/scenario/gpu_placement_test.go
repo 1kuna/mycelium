@@ -12,6 +12,7 @@ import (
 // Exercise normal submission, planning, grant and release with the fleet's
 // injected clock. Each card in this inventory holds 24 GiB.
 func TestGPUPlacement(t *testing.T) {
+	t.Parallel()
 	job := func(name string, device float64) contract.Spec { return sized(gpu(name, device), 4) }
 	big := job("big", 30)
 	big.Needs.GPU = &contract.GPUSelection{Shardable: true}
@@ -146,6 +147,7 @@ func TestGPUPlacement(t *testing.T) {
 }
 
 func TestUnifiedGPUQueue(t *testing.T) {
+	t.Parallel()
 	unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 		devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
 	t.Run("first runs share the card and reserve host plus device RAM", func(t *testing.T) {
@@ -200,9 +202,11 @@ func TestUnifiedGPUQueue(t *testing.T) {
 		b := f.submit(sized(gpu("portable", 6), 20))
 		f.step()
 		got := f.job(b.ID)
+		// Priced port comparisons lead; the idle-room advice follows them.
+		idle := slices.DeleteFunc(slices.Clone(got.VariantAdvice), func(a string) bool { return strings.Contains(a, "could move the fleet") })
 		if got.Hold == nil || !strings.Contains(got.Hold.Detail, "exclusive") ||
-			len(got.VariantAdvice) < 3 || !strings.Contains(got.VariantAdvice[0], "2 idle xpu cards") ||
-			!strings.Contains(got.VariantAdvice[1], "metal") || !strings.Contains(got.VariantAdvice[2], "cpu") {
+			len(idle) < 3 || !strings.Contains(idle[0], "2 idle xpu cards") ||
+			!strings.Contains(idle[1], "metal") || !strings.Contains(idle[2], "cpu") {
 			t.Fatalf("wait: %+v, variant advice: %v", got.Hold, got.VariantAdvice)
 		}
 	})

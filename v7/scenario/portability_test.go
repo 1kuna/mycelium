@@ -14,10 +14,10 @@ import (
 )
 
 func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, smallGPU, cpuBox, macGPU)
 	holder := f.submit(gpu("fill-card", 16))
 	f.until("CUDA card in use", f.machine("small-gpu-a").runsAny(holder.ID))
-	t.Setenv("MYCE_NOTIFY", "")
 	call := func(command string, args ...string) (string, string) {
 		t.Helper()
 		var out, stderr bytes.Buffer
@@ -129,6 +129,7 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 }
 
 func TestSubmitterPortabilityWarnsOnlyWhenPlacementBlocksCapacity(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, cpuBox, macGPU)
 	portable := f.submit(command("portable"))
 	if p := portable.Portability; p != nil || f.job(portable.ID).Portability != nil {

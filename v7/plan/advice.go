@@ -16,7 +16,7 @@ const (
 
 type opportunity struct {
 	code, action, slot string
-	platform           string // missing accelerator variant
+	platform           string // missing variant's platform; cpu for any host-only route
 	slack              int64  // remaining memory on the fullest pool
 	idle, diskWait     bool
 }
@@ -100,8 +100,10 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 				}
 			}
 		}
+		// Accelerator variants come before host-only and pin or memory advice.
+		accelerator := func(f adviceFit) bool { return f.platform != "" && f.platform != "cpu" }
 		slices.SortFunc(fits, func(a, b adviceFit) int {
-			return cmp.Or(compareBool(a.platform == "", b.platform == ""), compareBool(a.diskWait, b.diskWait),
+			return cmp.Or(compareBool(!accelerator(a), !accelerator(b)), compareBool(a.diskWait, b.diskWait),
 				cmp.Compare(a.slack, b.slack), cmp.Compare(a.action, b.action))
 		})
 		var advice []string

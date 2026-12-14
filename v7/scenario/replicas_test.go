@@ -29,6 +29,7 @@ func queueReplica(t *testing.T, f *fleet, s contract.Spec) contract.Job {
 }
 
 func TestReplicaQueuedBeforeExclusiveExperiment(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	exclusive := xpuJob("exclusive", "experiment", "")
@@ -75,6 +76,7 @@ func TestReplicaQueuedBeforeExclusiveExperiment(t *testing.T) {
 }
 
 func TestOnDemandReclaim(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                            string
 		drain                           int
@@ -132,6 +134,7 @@ func TestOnDemandReclaim(t *testing.T) {
 }
 
 func TestReplicaDrainOnPriorityReclaim(t *testing.T) {
+	t.Parallel()
 	single := xpuHost
 	single.devices = single.devices[:1]
 	f := newFleet(t, single)
@@ -172,6 +175,7 @@ func TestReplicaDrainOnPriorityReclaim(t *testing.T) {
 }
 
 func TestReplicaResizeBeforeRelease(t *testing.T) {
+	t.Parallel()
 	single := xpuHost
 	single.devices = single.devices[:1]
 	f := newFleet(t, single)
@@ -205,6 +209,7 @@ func TestReplicaResizeBeforeRelease(t *testing.T) {
 }
 
 func TestReplicaAdmission(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	const path = "/api/jobs/replicas"
@@ -309,6 +314,7 @@ func TestReplicaAdmission(t *testing.T) {
 }
 
 func TestReplicaAdmissionUsesLearnedPeak(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	seed := replicaSpec("seed")
@@ -341,6 +347,7 @@ func TestReplicaAdmissionUsesLearnedPeak(t *testing.T) {
 }
 
 func TestReplicaRefusalDiscardsStop(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	batch := xpuJob("holder", "experiment", "")
@@ -365,6 +372,7 @@ func TestReplicaRefusalDiscardsStop(t *testing.T) {
 }
 
 func TestReplicaAdmissionReclaimsResumableWork(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	a := f.submit(resumable(xpuJob("train-a", "experiment", "")))
@@ -427,6 +435,7 @@ func TestReplicaAdmissionReclaimsResumableWork(t *testing.T) {
 }
 
 func TestReplicaAdmissionConcurrent(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, xpuHost)
 	outcomes := make(chan error, 2)
 	for _, key := range []string{"a", "b"} {
@@ -453,6 +462,7 @@ func TestReplicaAdmissionConcurrent(t *testing.T) {
 }
 
 func TestReplicaAdmissionBetweenReleaseAndSample(t *testing.T) {
+	t.Parallel()
 	single := xpuHost
 	single.devices = single.devices[:1]
 	f := newFleet(t, single)
@@ -490,6 +500,7 @@ func TestReplicaAdmissionBetweenReleaseAndSample(t *testing.T) {
 // Each independently measured engine needs its own accepted attempt. A
 // memory failure on the shared device must remain visible after handback.
 func TestReplicaEvalSharesCardAndKeepsSeparateOutcomes(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	spec := xpuJob("measure", "eval", "xpu:0")
