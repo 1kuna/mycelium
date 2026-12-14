@@ -70,7 +70,7 @@ func ServePeers(cacheRoot, token string, moved *meter) (*Peers, error) {
 	p := &Peers{cache: cacheRoot, token: token, pin: pin, moved: moved}
 	p.ln = tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}})
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+blobsPath+"{hash}", p.serveBlob)
+	mux.HandleFunc(contract.RouteBlob, p.serveBlob)
 	p.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(discard{}, "", 0)}
 	go func() { _ = p.server.Serve(p.ln) }()
 	return p, nil
