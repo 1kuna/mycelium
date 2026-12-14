@@ -4416,3 +4416,50 @@ func TestCommandCheckinNamesRelease(t *testing.T) {
 		t.Fatalf("release %+v, want %+v", got, target)
 	}
 }
+
+// Carried evidence lives only within the session's bound contact in one
+// term. After a sleep or loss, or in a new term, an incomplete round
+// starts over unverified, and a host never reads as quiescent from it.
+func TestCommandIncompleteRoundCarry(t *testing.T) {
+	e := newEnv(t)
+	c := workerRound(1)
+	_, err := e.q.Checkin(t.Context(), c)
+	must(t, err)
+	r, _, _ := migrateCommands(t, e)
+	checkinCommand(t, r, c, 2)
+	stored := func(x *executor, term uint64) (placementSample, *machine) {
+		t.Helper()
+		var row placementSample
+		m := &machine{rec: store.Machine{ID: c.Machine, Session: c.Session, Ledger: c.Ledger}}
+		must(t, x.data.Read(t.Context(), func(v *paged.View) error {
+			if err := readJSON(v, workerKey(workerSample, c.Machine), &row); err != nil {
+				return err
+			}
+			return m.restoreSample(v, term, false)
+		}))
+		return row, m
+	}
+	pending := func() contract.Checkin {
+		c.Round++
+		p := c
+		p.DetachEvidence()
+		p.Incomplete, p.LedgerComplete = true, false
+		return p
+	}
+	checkinCommand(t, r, pending(), 2)
+	if row, m := stored(r, 2); !row.Report.LedgerComplete || m.custodyIncomplete || !m.inFlight {
+		t.Fatalf("same-session round lost the verified ledger or read as settled: %+v", row.Report)
+	}
+	next := planCopy(t, r)
+	checkinCommand(t, next, pending(), 3)
+	if row, _ := stored(next, 3); row.Term != 3 || row.Report.LedgerComplete {
+		t.Fatal("a new term carried the previous term's evidence")
+	}
+	if _, _, err := workerCommand(t, r, command.Sleep, contract.SleepNotice{Machine: c.Machine, Session: c.Session}, 2); err != nil {
+		t.Fatal(err)
+	}
+	checkinCommand(t, r, pending(), 2)
+	if row, m := stored(r, 2); row.Report.LedgerComplete || !m.custodyIncomplete {
+		t.Fatal("a round after sleep carried evidence from before it")
+	}
+}

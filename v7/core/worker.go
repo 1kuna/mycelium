@@ -388,7 +388,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		(m.buildStaging == nil) != (c.BuildStaging == nil) {
 		q.kickLocked()
 	}
-	m.custodyIncomplete = custodyIncomplete
+	m.custodyIncomplete, m.inFlight = custodyIncomplete, c.Incomplete
 	if !m.lastSeen.IsZero() {
 		m.gaps = append(m.gaps, now.Sub(m.lastSeen))
 		if len(m.gaps) > gapWindow {

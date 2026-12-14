@@ -428,7 +428,25 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 				// While the holder's changed evidence is in flight, its
 				// rounds omit the attempt list. The machine stays placeable
 				// and the head keeps its opening, and nothing is released by
-				// omission (12-14: every flip rebuilt the openings).
+				// omission (12-14: every flip rebuilt the openings). As in
+				// production, the last complete round's evidence was
+				// uploaded on its own, so planning restores it by pointer.
+				full := c
+				round++
+				full.Round = round
+				bulk := full.DetachEvidence()
+				raw, err = json.Marshal(bulk)
+				must(t, err)
+				version := contract.VersionOf(raw)
+				if _, _, err := workerCommand(t, r, command.WorkerInventory, bulk, 2); err != nil {
+					t.Fatal(err)
+				}
+				full.Evidence = &version
+				full.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
+				checkinCommand(t, r, full, 2)
+				if again := replayPlan(t, r, 2); again.Openings[head.ID] == nil || again.Openings[head.ID].Generation != o.Generation {
+					t.Fatalf("uploaded evidence rebuilt the opening: %+v", again.Openings)
+				}
 				for range 3 {
 					pending := c
 					pending.Round = round + 1

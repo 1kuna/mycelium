@@ -175,7 +175,7 @@ func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error
 	m.lost = row.Lost
 	m.sample, m.ready, m.cached, m.reported = c.Sample, c.Ready, c.Cached, len(c.Attempts)
 	m.period, m.lastSeen, m.gaps = row.Period, row.LastSeen, row.Gaps
-	m.custodyIncomplete = !c.LedgerComplete
+	m.custodyIncomplete, m.inFlight = !c.LedgerComplete, c.Incomplete
 	m.preparing, m.buildRAM, m.replanRAM = row.Preparing, row.BuildRAM, row.ReplanRAM
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments, m.buildStaging = c.Prewarm, c.Environments, c.BuildStaging

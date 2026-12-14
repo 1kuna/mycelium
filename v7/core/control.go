@@ -530,6 +530,6 @@ func (q *Queue) hostState(id string) contract.HostState {
 		}
 	}
 	fresh := !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
-	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0 && !m.preparing && !m.custodyIncomplete
+	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0 && !m.preparing && !m.custodyIncomplete && !m.inFlight
 	return s
 }
