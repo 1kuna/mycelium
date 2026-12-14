@@ -21,8 +21,10 @@ function Find-Window([string] $Title, [int] $Seconds = 60) {
     throw "No window titled '$Title' within $Seconds s"
 }
 
-function Find-Control($Window, [string] $Name, [int] $Seconds = 600) {
-    $cond = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, $Name)
+function Find-Control($Window, [string] $Name, [int] $Seconds = 600, $Type = [Windows.Automation.ControlType]::Button) {
+    $cond = New-Object Windows.Automation.AndCondition(
+        (New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, $Name)),
+        (New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty, $Type)))
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         $c = $Window.FindFirst($scope::Descendants, $cond)
@@ -52,7 +54,7 @@ Snap $setup '1-welcome'
 Press (Find-Control $setup 'Next' 30)
 Press (Find-Control $setup 'Install' 30)
 $finish = Find-Control $setup 'Finish'
-$launch = Find-Control $setup 'Launch Mycelium' 5
+$launch = Find-Control $setup 'Launch Mycelium' 5 ([Windows.Automation.ControlType]::CheckBox)
 $toggle = $launch.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
 if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::On) { throw 'Launch Mycelium is not ticked by default' }
 Snap $setup '2-finish'
