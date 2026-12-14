@@ -107,7 +107,11 @@ func (r *memberRoutes) handler(n *QueueNode, h http.Handler) http.Handler {
 			http.Error(w, "queue election", http.StatusServiceUnavailable)
 			return
 		}
-		proxy := httputil.ReverseProxy{Transport: p.transport, Rewrite: func(pr *httputil.ProxyRequest) { pr.Out.Header.Del("X-Queue-Internal"); pr.SetURL(p.target) }}
+		proxy := httputil.ReverseProxy{Transport: p.transport, Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.Header.Del("X-Queue-Internal")
+			pr.SetURL(p.target)
+			pr.SetXForwarded() // the file index records where a worker reports from
+		}}
 		proxy.ServeHTTP(w, req)
 	})
 }

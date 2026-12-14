@@ -388,7 +388,7 @@ func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
 func queueHost(ctx context.Context, queue, token, pin, host string) (queuedHost, error) {
 	hc := &http.Client{Transport: http.DefaultTransport}
 	if pin != "" {
-		hc.Transport = client.PinnedTransport(pin)
+		hc.Transport = contract.PinnedTransport(pin)
 	}
 	c, err := client.New(client.Config{Queue: queue, Token: token, HTTP: hc})
 	if err != nil {

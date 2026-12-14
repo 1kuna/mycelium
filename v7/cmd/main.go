@@ -313,7 +313,7 @@ func workerRole(args []string) error {
 	}
 	hc := &http.Client{Transport: http.DefaultTransport}
 	if pin != "" {
-		hc.Transport = client.PinnedTransport(pin)
+		hc.Transport = contract.PinnedTransport(pin)
 	}
 	c, err := client.New(client.Config{Queue: n.Queue, Token: token, HTTP: hc})
 	if err != nil {

@@ -698,9 +698,12 @@ func notify(ctx context.Context, s stdio, args []string) error {
 }
 
 func file(ctx context.Context, s stdio, args []string) error {
-	const usage = "usage: myce file put [--project NAME --wheel] FILE | get --size-bytes N SHA256 DEST"
+	const usage = "usage: myce file put [--project NAME --wheel] FILE | get --size-bytes N SHA256 DEST | holdings"
 	if len(args) == 0 {
 		return errors.New(usage)
+	}
+	if args[0] == "holdings" {
+		return holdings(ctx, s, args[1:])
 	}
 	if args[0] != "put" && args[0] != "get" {
 		return fail(2, "unknown command %q", "file "+args[0])
@@ -750,4 +753,27 @@ func file(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	return printJSON(s.out, ref)
+}
+
+// holdings prints where files are held and the bytes each path moved
+// since the queue started: the transfer baseline.
+func holdings(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "file holdings")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return errors.New("usage: myce file holdings")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	var out contract.HoldingsSummary
+	if err := c.Call(ctx, "GET", "/api/files/holdings", nil, &out); err != nil {
+		return err
+	}
+	enc := json.NewEncoder(s.out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(out)
 }

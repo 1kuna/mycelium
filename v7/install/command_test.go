@@ -12,7 +12,6 @@ import (
 	"sync"
 	"testing"
 
-	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 )
@@ -50,7 +49,7 @@ func TestCommandInstallRoutes(t *testing.T) {
 	}
 	join := httptest.NewTLSServer(mux)
 	defer join.Close()
-	if _, err := redeemAt(ctx, join.URL, client.Fingerprint(join.Certificate().Raw), "ticket", "worker"); err != nil {
+	if _, err := redeemAt(ctx, join.URL, contract.Fingerprint(join.Certificate().Raw), "ticket", "worker"); err != nil {
 		t.Fatal(err)
 	}
 

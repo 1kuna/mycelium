@@ -1,0 +1,215 @@
+package files
+
+import (
+	"encoding/json"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// Routes of the content location index (contract.Holdings).
+const (
+	holdingsPath = "/api/files/holdings"
+	holdersPath  = "/api/files/holders/"
+)
+
+// index is where verified whole files are, as machines report them. It is
+// soft state with its own lock: the queue's decisions never wait on it, and
+// a restarted queue relearns it within one period.
+type index struct {
+	since time.Time
+	now   func() time.Time
+
+	served, received atomic.Int64 // the store's own blob bytes out and upload bytes in
+
+	mu       sync.RWMutex
+	machines map[string]*holding
+	holders  map[string]map[string]struct{} // digest → machines holding it
+	retired  contract.Moved                 // earlier sessions' counts
+}
+
+type holding struct {
+	session, version string
+	url, pin         string
+	files            map[string]int64
+	bytes            int64
+	moved            contract.Moved
+	reported         time.Time
+}
+
+func newIndex() *index {
+	return &index{since: time.Now(), now: time.Now, machines: map[string]*holding{}, holders: map[string]map[string]struct{}{}}
+}
+
+// current: reported within two periods. One lost report never drops a
+// holder; a machine that left stops being offered.
+func (h *holding) current(now time.Time) bool {
+	return now.Sub(h.reported) <= 2*contract.IdlePeriod
+}
+
+// report applies one machine's report. host is the address the report came
+// from; a serving machine is reached there on its own port.
+func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply {
+	reply := contract.HoldingsReply{Period: contract.IdlePeriod}
+	var full map[string]int64
+	if r.Files != nil {
+		full = make(map[string]int64, len(r.Files))
+		for _, f := range r.Files {
+			full[f.SHA256] = f.SizeBytes
+		}
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	h := x.machines[r.Machine]
+	if h == nil {
+		h = &holding{files: map[string]int64{}}
+		x.machines[r.Machine] = h
+	}
+	if h.session != r.Session {
+		x.retired = x.retired.Add(h.moved)
+		h.session, h.moved, h.version = r.Session, contract.Moved{}, ""
+	}
+	h.moved, h.reported = r.Moved, x.now()
+	h.url, h.pin = "", ""
+	if r.Peer != nil {
+		h.url, h.pin = "https://"+net.JoinHostPort(host, strconv.Itoa(r.Peer.Port)), r.Peer.Pin
+	}
+	if full != nil {
+		x.replace(r.Machine, h, full)
+		h.version = r.Version
+	}
+	reply.Known = h.version == r.Version
+	return reply
+}
+
+func (x *index) replace(machine string, h *holding, files map[string]int64) {
+	for sha := range h.files {
+		if _, ok := files[sha]; !ok {
+			x.drop(sha, machine)
+		}
+	}
+	h.bytes = 0
+	for sha, size := range files {
+		h.bytes += size
+		set := x.holders[sha]
+		if set == nil {
+			set = map[string]struct{}{}
+			x.holders[sha] = set
+		}
+		set[machine] = struct{}{}
+	}
+	h.files = files
+}
+
+func (x *index) drop(sha, machine string) {
+	if set := x.holders[sha]; set != nil {
+		delete(set, machine)
+		if len(set) == 0 {
+			delete(x.holders, sha)
+		}
+	}
+}
+
+// Holders lists the current serving machines holding sha, by machine name.
+func (x *index) Holders(sha string) []contract.FileHolder {
+	now := x.now()
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	var out []contract.FileHolder
+	for machine := range x.holders[sha] {
+		h := x.machines[machine]
+		if h.url != "" && h.current(now) {
+			out = append(out, contract.FileHolder{Machine: machine, URL: h.url, Pin: h.pin})
+		}
+	}
+	slices.SortFunc(out, func(a, b contract.FileHolder) int { return strings.Compare(a.Machine, b.Machine) })
+	return out
+}
+
+// Summary is the index and the bytes moved since the queue started.
+func (x *index) Summary() contract.HoldingsSummary {
+	now := x.now()
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	out := contract.HoldingsSummary{Since: x.since, QueueServed: x.served.Load(), QueueReceived: x.received.Load(),
+		Moved: x.retired, DistinctFiles: len(x.holders), Machines: []contract.MachineHolding{}}
+	for name, h := range x.machines {
+		out.Moved = out.Moved.Add(h.moved)
+		out.Machines = append(out.Machines, contract.MachineHolding{Machine: name, URL: h.url, Files: len(h.files), Bytes: h.bytes,
+			Moved: h.moved, Reported: h.reported, Current: h.current(now), Serving: h.url != ""})
+	}
+	for sha, set := range x.holders {
+		for machine := range set {
+			out.ReplicatedHeld += int64(len(set)-1) * x.machines[machine].files[sha]
+			break
+		}
+	}
+	slices.SortFunc(out.Machines, func(a, b contract.MachineHolding) int { return strings.Compare(a.Machine, b.Machine) })
+	return out
+}
+
+// Holders lists the machines currently serving sha.
+func (s *Store) Holders(sha string) []contract.FileHolder { return s.index.Holders(sha) }
+
+// Holdings summarizes the content location index.
+func (s *Store) Holdings() contract.HoldingsSummary { return s.index.Summary() }
+
+func (s *Store) serveHoldings(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		writeJSON(w, s.index.Summary())
+		return
+	}
+	var report contract.Holdings
+	if !decodeJSON(w, r, &report) {
+		return
+	}
+	if report.Machine == "" || report.Session == "" || report.Version == "" ||
+		report.Files != nil && contract.HoldingsVersion(report.Files) != report.Version ||
+		report.Peer != nil && (report.Peer.Port <= 0 || report.Peer.Port > 65535 || !validSHA(report.Peer.Pin)) {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid holdings report")
+		return
+	}
+	for _, f := range report.Files {
+		if !validRef(f) {
+			writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid holdings report")
+			return
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ","); first != "" {
+		// A queue member forwarded the report; every caller here holds the
+		// fleet token, which is what a peer address is trusted with.
+		host, err = strings.TrimSpace(first), nil
+	}
+	if err != nil || net.ParseIP(host) == nil {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid holdings report")
+		return
+	}
+	writeJSON(w, s.index.report(report, host))
+}
+
+func (s *Store) serveHolders(w http.ResponseWriter, r *http.Request) {
+	sha := r.PathValue("hash")
+	if !validSHA(sha) {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
+		return
+	}
+	holders := s.index.Holders(sha)
+	if holders == nil {
+		holders = []contract.FileHolder{}
+	}
+	writeJSON(w, contract.FileHolders{Holders: holders})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(v)
+}

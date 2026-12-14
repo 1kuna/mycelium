@@ -477,8 +477,16 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}); ok {
 		getProjectWheel = transfer.GetProjectWheel
 	}
-	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
+	inputs := filepath.Join(n.CacheRoot, "inputs")
+	stager := files.NewStager(inputs, n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
+	if sharer, ok := cfg.Transfer.(interface {
+		Share(context.Context, string, string, bool)
+	}); ok {
+		// Machines that keep data serve it to peers; personal machines
+		// and those that keep none only report what they move.
+		sharer.Share(ctx, n.Host, inputs, n.StorageRole == "" && n.Role != "interactive" && !n.Personal)
+	}
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel)
 	if native.Disposable {
 		cache.(*env.Cache).DevVolumeProbe = func(ctx context.Context, uv string) error {

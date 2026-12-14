@@ -94,7 +94,6 @@ func start(o Options) (Running, error) {
 		if err != nil {
 			return err
 		}
-		transfer := files.NewTransfer(queue, o.Token, nil)
 		errs := make(chan error, o.Workers)
 		for i := range o.Workers {
 			name := fmt.Sprintf("fake-%d", i+1)
@@ -104,7 +103,8 @@ func start(o Options) (Running, error) {
 			devices := []probe.FakeDevice{{Platform: "fake", MemoryGB: o.MemoryGB, Unified: o.Unified && i == 0}}
 			prober := probe.Fake(goruntime.NumCPU(), o.MemoryGB, devices)
 			go func() {
-				errs <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: transfer, Prober: prober,
+				// Each worker has its own transfer, as each machine's process does.
+				errs <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: files.NewTransfer(queue, o.Token, nil), Prober: prober,
 					Clock: o.Clock, Version: Version, disposable: true})
 			}()
 		}

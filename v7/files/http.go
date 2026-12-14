@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -34,6 +35,9 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc("GET /api/files/checkpoint/resume/{hash}", s.serveBlob)
 	mux.HandleFunc("POST /api/files/preflight", s.servePreflight)
 	mux.HandleFunc("POST /api/files/input-claims", serveClaim)
+	mux.HandleFunc("POST "+holdingsPath, s.serveHoldings)
+	mux.HandleFunc("GET "+holdingsPath, s.serveHoldings)
+	mux.HandleFunc("GET "+holdersPath+"{hash}", s.serveHolders)
 	return mux
 }
 
@@ -112,7 +116,19 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
-	http.ServeContent(w, r, "", time.Time{}, f)
+	http.ServeContent(counted{w, &s.index.served}, r, "", time.Time{}, f)
+}
+
+// counted adds the body bytes written through it to n.
+type counted struct {
+	http.ResponseWriter
+	n *atomic.Int64
+}
+
+func (c counted) Write(b []byte) (int, error) {
+	n, err := c.ResponseWriter.Write(b)
+	c.n.Add(int64(n))
+	return n, err
 }
 
 // servePreflight answers whether a manifest's missing files fit above the
@@ -345,7 +361,10 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		return
 	}
 	if st.Offset < st.Size {
-		if st, err = s.appendUpload(st, r.Body); err != nil {
+		before := st.Offset
+		st, err = s.appendUpload(st, r.Body)
+		s.index.received.Add(st.Offset - before)
+		if err != nil {
 			writeFailure(w, err)
 			return
 		}
