@@ -82,6 +82,24 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 		if err != nil && !expired || err == nil && !job.State.Terminal() {
 			continue
 		}
+		if n, perr := strconv.Atoi(name[i+1:]); err == nil && perr == nil && job.Spec.WorkerData == contract.WorkerDataEphemeral {
+			// An ephemeral attempt's folder ends with a receipt like any
+			// other: the queue shows it pending until one arrives.
+			ref := contract.AttemptRef{Job: name[:i], Attempt: n}
+			a := w.newAttempt(contract.Launch{Ref: ref}, record{Ref: ref, Session: w.session, Dirs: attemptDirs(w.cfg.Node.StateRoot, name), PrivateData: true})
+			a.phase, a.cleaning, a.settled = contract.PhaseExited, true, true
+			w.mu.Lock()
+			w.attempts[ref] = a
+			w.mu.Unlock()
+			w.finishDeletion(a)
+			w.mu.Lock()
+			deleted := a.phase == contract.PhaseReleased
+			w.mu.Unlock()
+			if deleted {
+				os.Remove(receipt)
+			}
+			continue
+		}
 		if err := w.removeReleasedTree(kept.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Printf("worker: reclaim preserved %s: %v", kept.Path, err)
 			continue
