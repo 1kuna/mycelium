@@ -214,11 +214,11 @@ func (x *index) nudge() {
 	}
 }
 
-// stored and removed follow the store's own files as they land and go. A
+// landed and removed follow the store's own files as they land and go. A
 // file that just landed is decided once every present machine has listed
 // its files since: its producer put the bytes in its cache before the
 // upload, and a decision that has not heard so would fetch them back.
-func (x *index) stored(ref contract.FileRef) {
+func (x *index) landed(ref contract.FileRef) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if _, held := x.own[ref.SHA256]; held {

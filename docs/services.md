@@ -173,8 +173,10 @@ Other values fail before the gateway call.
 
 Qwen4's template puts the selected effort in a system instruction.
 With llama.cpp b13171, switching from high to xhigh changes that
-instruction while keeping the same reasoning token budget. Actual
-reasoning length and quality can vary.
+instruction. Reasoning has no token budget at any effort: the gateway
+drops `reasoning_budget_tokens` and `thinking_budget_tokens`, and a turn
+ends at the model's stop, the caller's own `max_tokens` or the context
+window. Actual reasoning length and quality can vary.
 
 - Codex resolves project trust, sandboxing, networking and approvals from
   your settings and the project, just as in a native session. Check that
@@ -192,9 +194,8 @@ reasoning length and quality can vary.
   declines requests that need a person. Keep transcripts private.
 - The engine counts the rendered prompt and tools against the context window.
   Reasoning and visible output share the remaining space. The adapter sends
-  the smaller of Codex's and the deployment's `max_output_tokens` limits
-  when both are present, the sole limit when one is present, and omits
-  `max_tokens` when neither is present.
+  `max_tokens` only when Codex sets `max_output_tokens`; a deployment
+  never caps output.
   A chat `length` finish surfaces as `max_output_tokens`. Ask for a smaller step.
   For a timeout, lost connection or stream ending before `[DONE]`, check
   the worktree and any completed actions before continuing. In an open
@@ -276,12 +277,12 @@ projection (plus any draft model) to fill the grant. The pool always holds
 one full window, so a single request can use the whole context. The
 remaining room holds typical agent turns of about 32K tokens, which sets
 the number of turns that decode together. The relay counts each turn's
-prompt with the engine's template and tokenizer. It admits turns in arrival
-order while their prompt and output allowance fit the pool, and queues the
-rest; a waiting turn is never passed by later ones. A full pool would abort
-every turn on the engine, so a streamed turn that outgrows its allowance
-when nothing is left is the only one stopped. Raise `needs.memory_gb` to
-hold more simultaneous turns.
+prompt with the engine's template and tokenizer. A turn holds its prompt
+plus its own `max_tokens`, or the whole window when it sets none, so the
+pool never fills and no turn is stopped for its length. Turns are admitted
+in arrival order while they fit and the rest queue; a waiting turn is never
+passed by later ones. Open-ended turns therefore decode together only when
+the pool holds a window for each. Raise `needs.memory_gb` to hold more.
 
 Keep the gateway's recovery file private. It contains the relay key and
 submission records. By default it lives under `~/.local/state/mycelium/serving`
