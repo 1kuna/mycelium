@@ -126,10 +126,11 @@ type DB struct {
 	role  databaseRole
 	seed  *seedFile
 
-	wmu     sync.Mutex // serializes writes and publication
-	seq     uint64
-	subs    []func(Commit)
-	streams []func(Commit)
+	wmu      sync.Mutex // serializes writes and publication
+	seq      uint64
+	subs     []func(Commit)
+	streams  []func(Commit)
+	advanced chan struct{}
 
 	migration sync.RWMutex // drains seed copies before ownership changes
 	owner     *Journal
@@ -335,6 +336,7 @@ func (t *Tx) record(c Commit) error {
 
 func (d *DB) publish(c Commit, streamed bool) {
 	d.seq = c.Seq
+	d.wakeReaders()
 	stream := c
 	if streamed {
 		stream.Changes = nil
