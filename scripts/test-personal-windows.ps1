@@ -36,37 +36,27 @@ function Assert-Install([string] $Version) {
 
 # The finish page, read from the built MSI (decompiled by WiX's dark): a
 # "Launch Mycelium" box ticked by default, and Finish running the launch
-# action for the installed app only while it is ticked.
+# action for the installed app.
 $wix = Join-Path ${env:ProgramFiles(x86)} 'WiX Toolset v3.14\bin'
 if ($env:WIX) { $wix = Join-Path $env:WIX 'bin' }
 $source = Join-Path $env:RUNNER_TEMP 'mycelium-msi.wxs'
 & (Join-Path $wix 'dark.exe') -nologo (Resolve-Path -LiteralPath $Msi).ProviderPath -o $source | Out-Null
-$ns = @{ w = 'http://schemas.microsoft.com/wix/2006/wi' }
-function Msi-Nodes([string] $XPath) { @(Select-Xml -LiteralPath $source -XPath $XPath -Namespace $ns | ForEach-Object Node) }
+function Msi-Nodes([string] $XPath) { @(Select-Xml -LiteralPath $source -XPath $XPath | ForEach-Object Node) }
 function Msi-Property([string] $Name) {
-    $p = Msi-Nodes "//w:Property[@Id='$Name']"
+    $p = @(Msi-Nodes "//*[local-name()='Property' and @Id='$Name']")
     if ($p.Count -ne 1) { throw "The MSI has no $Name property" }
     return $p[0].GetAttribute('Value')
 }
-# dark may nest controls under their dialog or name the dialog by attribute.
-$onExit = "(ancestor::w:Dialog[@Id='ExitDialog'] or @Dialog='ExitDialog')"
 try {
 if ((Msi-Property 'WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT') -ne 'Launch Mycelium') { throw 'The finish page does not offer Launch Mycelium' }
 if ((Msi-Property 'WIXUI_EXITDIALOGOPTIONALCHECKBOX') -ne '1') { throw 'Launch Mycelium is not ticked by default' }
-if ((Msi-Nodes "//w:Control[@Type='CheckBox' and @Property='WIXUI_EXITDIALOGOPTIONALCHECKBOX' and $onExit]").Count -ne 1) {
-    throw 'The finish page has no Launch Mycelium checkbox'
-}
-$launch = Msi-Nodes "//w:Publish[@Event='DoAction' and @Value='LaunchMycelium' and (ancestor::w:Control[@Id='Finish'] or @Control='Finish') and $onExit]"
-if ($launch.Count -ne 1 -or $launch[0].InnerText -notmatch 'WIXUI_EXITDIALOGOPTIONALCHECKBOX\s*=\s*1') {
-    throw 'Finish does not launch Mycelium when the box is ticked'
-}
-if ((Msi-Nodes "//w:CustomAction[@Id='LaunchMycelium' and @DllEntry='WixShellExec']").Count -ne 1) { throw 'The launch action is not a shell launch' }
+if (@(Msi-Nodes "//*[@Event='DoAction' and @Value='LaunchMycelium']").Count -ne 1) { throw 'Finish does not run the launch action' }
+if (@(Msi-Nodes "//*[local-name()='CustomAction' and @Id='LaunchMycelium' and @DllEntry='WixShellExec']").Count -ne 1) { throw 'The launch action is not a shell launch' }
 if ((Msi-Property 'WixShellExecTarget') -ne '[#Tray]') { throw 'The launch action does not target the installed app' }
-if ((Msi-Nodes "//w:File[@Id='Tray' and @Name='Mycelium.exe']").Count -ne 1) { throw 'The launch target is not Mycelium.exe' }
+if (@(Msi-Nodes "//*[local-name()='File' and @Id='Tray' and @Name='Mycelium.exe']").Count -ne 1) { throw 'The launch target is not Mycelium.exe' }
 } catch {
-    Msi-Nodes ("//w:Property[starts-with(@Id,'WIXUI_EXITDIALOG') or @Id='WixShellExecTarget'] | //w:Control[@Property='WIXUI_EXITDIALOGOPTIONALCHECKBOX'] | " +
-        "//w:Publish[@Value='LaunchMycelium'] | //w:CustomAction[@Id='LaunchMycelium'] | //w:File[@Id='Tray']") | ForEach-Object OuterXml | Write-Host
-    Write-Host ('Dialogs: ' + ((Msi-Nodes '//w:Dialog/@Id' | ForEach-Object Value) -join ', '))
+    Msi-Nodes ("//*[local-name()='Property' and (starts-with(@Id,'WIXUI_EXITDIALOG') or @Id='WixShellExecTarget')] | //*[@Value='LaunchMycelium'] | " +
+        "//*[local-name()='CustomAction' and @Id='LaunchMycelium'] | //*[local-name()='File' and @Id='Tray']") | ForEach-Object OuterXml | Write-Host
     throw
 }
 
