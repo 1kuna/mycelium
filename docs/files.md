@@ -173,6 +173,15 @@ queue stops counting and offering their copies of that file and asks each to
 hash it again: a whole file counts again, a damaged one is removed and
 replaced from a whole copy.
 
+The queue's store keeps its copy while its disk has room, so clients read
+it without a hop. When the disk is short of its headroom, the store hands
+files to the machines that keep them under the same rule: a copy is added
+elsewhere first, and the store unlinks its own only while two other machines
+on different hosts keep the file. The queue still answers for a file it
+handed off. It relays the request to a holder with the caller's token, and
+reports the file as stored to a submission that names it. With every holder
+away the read is `file_store_unavailable`, not unknown.
+
 One machine at a time fetches a file that only the queue's store holds, and
 each machine fetches one file at a time, so repair adds one read stream to
 the queue's disk at most.
