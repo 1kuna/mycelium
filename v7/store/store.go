@@ -430,7 +430,9 @@ func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
 	return out, rows.Err()
 }
 
-// Prune removes complete sequences even before journaling starts.
+// Prune removes the oldest changes before before, at most limit rows, even
+// before journaling starts. A commit larger than limit goes over several
+// calls, so no write is longer than limit rows.
 func (d *DB) Prune(before time.Time, limit int) (int64, error) {
 	var n int64
 	_, err := d.Write(func(t *Tx) (err error) {
@@ -440,13 +442,13 @@ func (d *DB) Prune(before time.Time, limit int) (int64, error) {
 	return n, err
 }
 
-// Prune records exact event keys for replication. Finish the last sequence
-// even when that takes the deleted row count past limit.
+// Prune records exact event keys for replication. It follows the (at, seq)
+// index, so it reads only the rows it removes.
 func (t *Tx) Prune(before time.Time, limit int) (int64, error) {
 	if !t.write {
 		return 0, errReadOnly
 	}
-	return t.remove("changes", "seq IN (SELECT seq FROM changes WHERE at < ? ORDER BY at,seq LIMIT ?)", before.UnixNano(), limit)
+	return t.remove("changes", "rowid IN (SELECT rowid FROM changes WHERE at < ? ORDER BY at, seq, rowid LIMIT ?)", before.UnixNano(), limit)
 }
 
 // Expire removes rows past retention. Expiry is not an edit of the

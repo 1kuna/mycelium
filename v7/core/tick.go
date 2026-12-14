@@ -244,6 +244,6 @@ type pruningStore interface {
 	Prune(time.Time, int) (int64, error)
 }
 
-// pruneBatch is the target row count per standalone transaction. Event
-// pruning finishes the last sequence.
-const pruneBatch = 1000
+// pruneBatch is the row count of one standalone maintenance write or lock
+// hold: a check-in waits behind at most one batch, even on a loaded host.
+const pruneBatch = 100

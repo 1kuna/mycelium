@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"slices"
 	"strconv"
@@ -398,12 +399,8 @@ func (q queueView) oldestFiles() ([]contract.FileRef, error) {
 func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.FileRef, error) {
 	q.sweep.Lock() // one pass owns the epoch and the named set
 	defer q.sweep.Unlock()
+	q.releaseCondemned()
 	q.mu.Lock()
-	q.epoch++
-	for sha := range q.condemned {
-		q.fence[sha] = q.epoch
-	}
-	q.condemned = map[string]bool{}
 	// A finished job holds its files for the retention after it finished;
 	// finishing names them again, so their seen time is that recent.
 	if q.cfg.FileRetention == 0 {
@@ -430,25 +427,57 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 			return nil
 		})
 	})
-
-	q.mu.Lock()
-	named := q.named
-	q.named = nil
 	if err != nil {
+		q.mu.Lock()
+		q.named = nil
 		q.mu.Unlock()
 		return nil, err
 	}
-	held := q.held()
-	var out []contract.FileRef
+	// Holders and names are read under the lock; the backlog is filtered
+	// outside it. Files named meanwhile are dropped when publishing.
+	q.mu.Lock()
+	named, held := maps.Clone(q.named), q.held()
+	q.mu.Unlock()
+	condemned := make(map[string]bool, len(found))
 	for _, f := range found {
 		if !held[f.SHA256] && !named[f.SHA256] {
-			out = append(out, f)
-			q.condemned[f.SHA256], q.fence[f.SHA256] = true, q.epoch
+			condemned[f.SHA256] = true
 		}
 	}
+	q.mu.Lock()
+	for sha := range q.named {
+		delete(condemned, sha)
+	}
+	q.named, q.condemned = nil, condemned
 	q.mu.Unlock()
-
+	var out []contract.FileRef
+	for _, f := range found {
+		if condemned[f.SHA256] {
+			out = append(out, f)
+		}
+	}
 	return out, nil
+}
+
+// releaseCondemned ends the current condemnation. Each released file is
+// fenced at the next epoch, so a caller that read its bytes before the
+// release retries. Fences are written in short holds while the files are
+// still condemned, then the epoch and the empty set publish together.
+// Caller holds q.sweep.
+func (q *Queue) releaseCondemned() {
+	q.mu.Lock()
+	old, next := q.condemned, q.epoch+1
+	q.mu.Unlock()
+	for chunk := range slices.Chunk(slices.Collect(maps.Keys(old)), pruneBatch) {
+		q.mu.Lock()
+		for _, sha := range chunk {
+			q.fence[sha] = next
+		}
+		q.mu.Unlock()
+	}
+	q.mu.Lock()
+	q.epoch, q.condemned = next, map[string]bool{}
+	q.mu.Unlock()
 }
 
 // FinishFileSweep removes index rows only for files whose bytes were removed.
@@ -460,16 +489,8 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 	q.mu.Lock()
 	fenced := q.condemned
 	q.mu.Unlock()
-	defer func() {
-		q.mu.Lock()
-		q.epoch++
-		for sha := range fenced {
-			q.fence[sha] = q.epoch
-		}
-		q.condemned = map[string]bool{}
-		q.mu.Unlock()
-	}()
-	for rows := range slices.Chunk(removed, condemnBatch) {
+	defer q.releaseCondemned()
+	for rows := range slices.Chunk(removed, pruneBatch) {
 		_, err := q.maintenance().Write(func(tx *store.Tx) error {
 			for _, f := range rows {
 				if !fenced[f.SHA256] {

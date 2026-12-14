@@ -273,7 +273,9 @@ func TestBatchRejectsDivergence(t *testing.T) {
 	}
 }
 
-func TestPruneWholeSequence(t *testing.T) {
+// Prune is bounded by rows, even inside one large commit, and a peer
+// applying the leader's prune matches the standalone result.
+func TestPruneBoundedRows(t *testing.T) {
 	now := time.Unix(1000, 0).UTC()
 	standalone := batchDB(t, filepath.Join(t.TempDir(), "standalone.db"), now)
 	leader := batchDB(t, filepath.Join(t.TempDir(), "leader.db"), now)
@@ -293,12 +295,12 @@ func TestPruneWholeSequence(t *testing.T) {
 		}
 	}
 	before := now.Add(time.Second)
-	if n, err := standalone.Prune(before, 1000); err != nil || n != 1001 {
+	if n, err := standalone.Prune(before, 1000); err != nil || n != 1000 {
 		t.Fatalf("standalone removed %d changes: %v", n, err)
 	}
 	batch := prepare(t, leader, "prune", func(tx *Tx) error {
 		n, err := tx.Prune(before, 1000)
-		if n != 1001 {
+		if n != 1000 {
 			t.Fatalf("leader selected %d changes: %v", n, err)
 		}
 		return err
@@ -308,8 +310,8 @@ func TestPruneWholeSequence(t *testing.T) {
 	}
 	for _, db := range []*DB{standalone, peer} {
 		got, err := db.Changes(0, 10)
-		if err != nil || len(got) != 1 || got[0].Seq != 2 || len(got[0].Changes) != 1 {
-			t.Fatalf("expected only the second tied sequence, got %d commits: %v", len(got), err)
+		if err != nil || len(got) != 2 || got[0].Seq != 1 || len(got[0].Changes) != 1 || got[1].Seq != 2 {
+			t.Fatalf("expected the last row of the first commit and the second, got %+v: %v", got, err)
 		}
 	}
 }
@@ -337,9 +339,9 @@ func TestBatchMigrationAndPrune(t *testing.T) {
 		if err := tx.migrateCompletions(now); err != nil {
 			return err
 		}
-		n, err := tx.Prune(now.Add(time.Second), 1)
+		n, err := tx.Prune(now.Add(time.Second), 10)
 		if n != 2 {
-			t.Fatalf("split sequence: removed %d events, %v", n, err)
+			t.Fatalf("removed %d events, %v", n, err)
 		}
 		return err
 	})
