@@ -102,17 +102,7 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 		x.replace(r.Machine, h, full)
 		x.keeps(r.Machine, h, r.Kept)
 		h.version = r.Version
-		// What a previous queue process doubted of this machine's files
-		// is doubted still, until the machine has hashed them.
-		for _, sha := range x.doubted[r.Machine] {
-			if _, held := full[sha]; held {
-				x.doubt(h, sha)
-			}
-		}
-		if _, had := x.doubted[r.Machine]; had {
-			delete(x.doubted, r.Machine)
-			x.doubtful = true
-		}
+		x.recall(r.Machine, h)
 	}
 	// Until the list behind a new version arrives, what this machine is
 	// known to keep is out of date.

@@ -20,6 +20,9 @@ func WithBackground(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backgroundKey{}, true)
 }
 
+// backgroundHeader marks a request made for background work.
+const backgroundHeader = "Myce-Background"
+
 func background(ctx context.Context) bool {
 	b, _ := ctx.Value(backgroundKey{}).(bool)
 	return b

@@ -208,8 +208,11 @@ for these one at a time, while a machine is free and nothing else is
 waiting on the store, and gives each its first kept copy by the same single
 paced stream. Its second copy then comes from that machine. The bytes go
 from the share to the machine without touching the queue's disk. A file
-that is not there is passed over and looked for again when the index is
-next read.
+that is not there, or that no free machine can take or could fetch, is
+passed over and looked for again when the index is next read. The share is
+read on its own turn, so a share that stops answering never delays the
+placing of files that are somewhere. Only a fetch made ahead of need is
+paced: a job reading the same file at the same time is not.
 
 `myce file holdings` shows the result under `copies`, for every file the
 queue's index references: files and bytes at two copies

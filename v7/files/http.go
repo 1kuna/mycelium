@@ -130,9 +130,10 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
 	var content io.ReadSeeker = f
-	if host, err := callerHost(r); err == nil && s.index.feeds(sha, host) {
+	if host, err := callerHost(r); err == nil && r.Header.Get(backgroundHeader) != "" && s.index.feeds(sha, host) {
 		// A machine taking the copy only the store can give reads at the
-		// pace of the queue's other background copies.
+		// pace of the queue's other background copies. A job on that
+		// machine reading the same file is not held to it.
 		content = pacedFile{f, s.pace.reader(r.Context(), f)}
 	}
 	http.ServeContent(counted{w, &s.index.served}, r, "", time.Time{}, content)

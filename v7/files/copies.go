@@ -119,8 +119,8 @@ func PlaceCopies(size uint64, condemned bool, hs []CopyHolder) CopyDecision {
 	}
 
 	for _, target := range hs {
-		if !target.Present || target.Kept || target.Room < size {
-			continue
+		if target.Machine == storeName || !target.Present || target.Kept || target.Room < size {
+			continue // the store keeps what it holds and is never asked to keep more
 		}
 		added := target
 		added.Kept, added.Releasing = true, false
@@ -301,9 +301,7 @@ func (x *index) referenced(refs []contract.FileRef) {
 	x.refs = now
 	x.unheld = x.unheld[:0]
 	for sha := range now {
-		_, own := x.own[sha]
-		_, read := x.readable[sha]
-		if !own && !read && len(x.holders[sha]) == 0 {
+		if x.nowhere(sha) {
 			x.unheld = append(x.unheld, sha)
 		}
 	}
@@ -328,34 +326,54 @@ func (x *index) nextUnheld() (contract.FileRef, bool) {
 		return contract.FileRef{}, false
 	}
 	if x.offered != "" {
-		_, changed := x.dirty[x.offered]
-		_, waits := x.waiting[x.offered]
-		if changed || waits {
+		if _, changed := x.dirty[x.offered]; changed {
 			return contract.FileRef{}, false
+		}
+		if _, waits := x.waiting[x.offered]; waits {
+			// No machine could take it after all. The files behind it go
+			// on; this one is looked for again later.
+			delete(x.waiting, x.offered)
+			delete(x.readable, x.offered)
 		}
 		x.offered = ""
 	}
-	var room int64 // the largest file a free machine can take now
-	for _, h := range x.machines {
-		if h.present && h.fetching == "" {
-			room = max(room, h.room)
+	x.unheld = slices.DeleteFunc(x.unheld, func(sha string) bool { return !x.nowhere(sha) })
+	// A file no free machine can take now, for its size or because the
+	// machine already failed to fetch it, stays in line; the files behind
+	// it go first.
+	i := slices.IndexFunc(x.unheld, func(sha string) bool {
+		for _, h := range x.machines {
+			_, failed := h.failed[sha]
+			if h.present && h.fetching == "" && h.room > 0 && h.room >= x.refs[sha] && !failed {
+				return true
+			}
 		}
-	}
-	unheld := func(sha string) bool {
-		_, referenced := x.refs[sha]
-		_, own := x.own[sha]
-		return referenced && !own && len(x.holders[sha]) == 0
-	}
-	x.unheld = slices.DeleteFunc(x.unheld, func(sha string) bool { return !unheld(sha) })
-	// A file too large for any free machine stays in line; smaller files
-	// behind it go first.
-	i := slices.IndexFunc(x.unheld, func(sha string) bool { return x.refs[sha] <= room })
+		return false
+	})
 	if i < 0 {
 		return contract.FileRef{}, false
 	}
 	sha := x.unheld[i]
 	x.unheld = slices.Delete(x.unheld, i, i+1)
 	return contract.FileRef{SHA256: sha, SizeBytes: x.refs[sha]}, true
+}
+
+// nowhere reports a referenced file whose bytes the store does not hold
+// and no present machine reports, and that the store is not already the
+// source for.
+func (x *index) nowhere(sha string) bool {
+	_, referenced := x.refs[sha]
+	_, own := x.own[sha]
+	_, read := x.readable[sha]
+	if !referenced || own || read {
+		return false
+	}
+	for machine := range x.holders[sha] {
+		if x.machines[machine].present {
+			return false
+		}
+	}
+	return true
 }
 
 // offer records that the store can read ref, so a machine may fetch it.
@@ -435,6 +453,27 @@ func (x *index) remember(doubted map[string][]string) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.doubted = doubted
+	for machine, h := range x.machines {
+		if h.version != "" {
+			x.recall(machine, h) // it listed its files before the record was read
+		}
+	}
+}
+
+// recall doubts what a previous queue process doubted of machine's files,
+// now that it has listed them, until the machine has hashed them.
+func (x *index) recall(machine string, h *holding) {
+	shas, had := x.doubted[machine]
+	if !had {
+		return
+	}
+	for _, sha := range shas {
+		if _, held := h.files[sha]; held {
+			x.doubt(h, sha)
+		}
+	}
+	delete(x.doubted, machine)
+	x.doubtful = true
 }
 
 // listed completes own with what the store held when it opened.
@@ -512,6 +551,7 @@ func (x *index) keeps(machine string, h *holding, kept []string) {
 		h.keptBytes += size
 		if _, was := h.kept[sha]; !was {
 			x.touch(sha)
+			delete(x.readable, sha) // its first copy exists: the next comes from this machine
 		}
 		if _, asked := h.keeping[sha]; asked {
 			delete(h.keeping, sha)
@@ -1060,6 +1100,7 @@ func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]cont
 	s.index.host = host
 	s.index.mu.Unlock()
 	s.loadSuspects()
+	seek := make(chan struct{}, 1)
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -1100,8 +1141,24 @@ func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]cont
 					log.Printf("queue: could not release %s to the machines that keep it: %v", sha, err)
 				}
 			}
-			s.offerUnheld()
 			s.saveSuspects()
+			select {
+			case seek <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	// Looking for a file in the store's cold tier can wait on a share for
+	// as long as the share likes. It has its own turn, so the files that
+	// are somewhere are never placed late because of it.
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-seek:
+				s.offerUnheld()
+			}
 		}
 	}()
 }
