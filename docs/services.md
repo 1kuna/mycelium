@@ -11,10 +11,11 @@ server as a sidecar instead, as below.
 
 ## Plan one qualified engine per machine
 
-To share weights across simultaneous requests, [qualify](../clients/python/README.md#measure-a-serving-candidate)
+A gateway engine launched through `engine_pool.py` sizes its own
+[concurrency](#concurrent-turns). To compare fixed-width engines instead,
+[qualify](../clients/python/README.md#measure-a-serving-candidate)
 each proposed batch width with the same pinned target, draft and context.
-Use continuous batching with unified KV and a fixed limit per request.
-The runner reserves the full window for every concurrent turn. Each width
+These engines reserve the full window for every concurrent turn. Each width
 needs independent cases through full occupancy, including simultaneous
 full windows. Qualify shorter windows separately.
 
@@ -253,6 +254,31 @@ gateway. It trusts the first certificate in the chain, verifies its hostname
 and dates, and reconnects on the same attempt after a lost connection.
 Supply the leaf first, followed by any intermediates. The caller token, TLS
 private key and queue credential stay on the gateway.
+
+### Concurrent turns
+
+Let Mycelium size a llama.cpp engine's concurrency. The gateway also
+supplies `engine_pool.py` and gives the engine sidecar the job's
+`needs.memory_gb` as `ENGINE_MEMORY_GB`. Launch the server through it,
+naming the per-request window, and leave out `--parallel`, `--ctx-size`,
+`--fit` and the unified-KV flags:
+
+```json
+"command": ["python3", "engine_pool.py", "--window", "272000", "--",
+            "engine/llama-server", "-m", "MODEL.gguf", "--flash-attn", "on"]
+```
+
+All turns share one unified KV pool, sized from llama.cpp's own memory
+projection (plus any draft model) to fill the grant. The pool always holds
+one full window, so a single request can use the whole context. The
+remaining room holds typical agent turns of about 32K tokens, which sets
+the number of turns that decode together. The relay counts each turn's
+prompt with the engine's template and tokenizer. It admits turns in arrival
+order while their prompt and output allowance fit the pool, and queues the
+rest; a waiting turn is never passed by later ones. A full pool would abort
+every turn on the engine, so a streamed turn that outgrows its allowance
+when nothing is left is the only one stopped. Raise `needs.memory_gb` to
+hold more simultaneous turns.
 
 Keep the gateway's recovery file private. It contains the relay key and
 submission records. By default it lives under `~/.local/state/mycelium/serving`

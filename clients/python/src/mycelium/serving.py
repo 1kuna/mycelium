@@ -196,6 +196,7 @@ class Replica:
         self.idle.set()
         self.pending = {}
         self.drain_started = asyncio.Event()
+        self.load = None  # the relay's admitted and queued turns, when it sizes them
 
     def deliver(self, key, frame):
         queue = self.pending.get(key)
@@ -221,6 +222,9 @@ class Replica:
                         self.drain_started.set()
                         for key in list(self.pending):
                             self.deliver(key, data)
+                        continue
+                    if "load" in data:
+                        self.load = data["load"]
                         continue
                     key = data["id"]
                 else:
@@ -871,7 +875,9 @@ def residency(pools, resident_only=False):
                 phase = "loaded"
             else:
                 phase = "loading"
-            if replica:
+            if replica and replica.load:
+                waiting += replica.load["waiting"]
+            elif replica:
                 waiting += max(0, replica.active - pool.slots)
             engines.append(dict(id=job, state=phase, in_flight=replica.active if replica else 0,
                                 streams=replica.streams if replica else 0))
@@ -985,7 +991,8 @@ def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
         secret.write_text(relay_key)
         inputs["relay.key"] = secret
         if relay:
-            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert})
+            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert,
+                           "engine_pool.py": Path(__file__).with_name("engine_pool.py")})
         for name, source in inputs.items():
             files[name] = client.upload_file(source, project=job["project"], class_="interactive")
     job["class"] = "interactive"
@@ -993,6 +1000,10 @@ def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
     job.setdefault("needs", {})["network"] = True
     if relay:
         run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
+        # engine_pool.py sizes the shared KV pool to the engine's device grant.
+        if "memory_gb" in job["needs"]:
+            engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
+            engine.setdefault("env", {})["ENGINE_MEMORY_GB"] = str(job["needs"]["memory_gb"])
     return job
 
 

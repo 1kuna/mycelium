@@ -1903,7 +1903,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             client.upload_file.assert_not_called()
             job = prepare(client, path, "https://localhost", fixtures / "transfer-cert.pem", "worker")
             self.assertEqual(base64.b64decode(job["environment"]["files"][lock.name]), lock.read_bytes())
-            self.assertEqual(set(job["files"]), {"relay.py", "relay.crt", "relay.key"})
+            self.assertEqual(set(job["files"]), {"relay.py", "relay.crt", "relay.key", "engine_pool.py"})
 
 
 @unittest.skipUnless(os.environ.get("MYCE_TEST_SERVING") == "1", "requires myce dev --workers 2")

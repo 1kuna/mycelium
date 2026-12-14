@@ -1,0 +1,123 @@
+import asyncio
+import unittest
+
+from mycelium import engine_pool as engine, relay
+
+GIB = 1 << 30
+WINDOW = 272000
+
+
+def linear(base=22 * GIB, per_token=11 * 1024, per_sequence=70 << 20):
+    calls = []
+
+    def measure(parallel, pool):
+        calls.append((parallel, pool))
+        return base + per_token * pool + per_sequence * parallel
+    return measure, calls
+
+
+class SizeTests(unittest.TestCase):
+    def test_fills_grant_beside_one_full_window(self):
+        measure, _ = linear()
+        budget = 29 * GIB
+        parallel, pool = engine.size(measure, budget, WINDOW)
+        self.assertGreaterEqual(pool, WINDOW)
+        self.assertLessEqual(measure(parallel, pool), budget)
+        self.assertLessEqual(parallel, engine.parallel_for(pool, WINDOW))
+        self.assertGreater(parallel, 4)
+        # Most of the grant goes to the pool, not to unused headroom.
+        self.assertGreater(measure(parallel, pool), budget - 256 * 11 * 1024 - (70 << 20))
+
+    def test_exact_window_runs_one_turn(self):
+        measure, _ = linear()
+        parallel, pool = engine.size(measure, measure(1, WINDOW), WINDOW)
+        self.assertEqual((parallel, pool), (1, WINDOW))
+
+    def test_grant_below_one_window_refuses(self):
+        measure, _ = linear()
+        with self.assertRaises(RuntimeError):
+            engine.size(measure, measure(1, WINDOW) - 1, WINDOW)
+
+    def test_underestimated_slope_shrinks_until_the_projection_fits(self):
+        slopes = linear(per_token=8 * 1024)[0]
+        actual = linear(per_token=14 * 1024)[0]
+        calls = iter(range(10**6))
+
+        def measure(parallel, pool):
+            # The first three readings set the slopes; later ones are real.
+            return slopes(parallel, pool) if next(calls) < 3 else actual(parallel, pool)
+        budget = 30 * GIB
+        parallel, pool = engine.size(measure, budget, WINDOW)
+        self.assertLessEqual(actual(parallel, pool), budget)
+        self.assertGreaterEqual(pool, WINDOW)
+
+
+class PoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admits_in_order_while_tokens_fit(self):
+        pool = relay.Pool(WINDOW * 2, WINDOW, 8)
+        long = relay.Turn(262200, relay.OUTPUT_TOKENS, WINDOW)
+        await pool.admit(long)
+        shorts = [relay.Turn(40000, relay.OUTPUT_TOKENS, WINDOW) for _ in range(6)]
+        tasks = [asyncio.create_task(pool.admit(turn)) for turn in shorts]
+        await asyncio.sleep(0)
+        admitted = [turn for turn in shorts if turn in pool.turns]
+        # Six 56K turns cannot all fit beside a full window in two windows.
+        self.assertEqual(len(admitted), (WINDOW * 2 - relay.MARGIN - WINDOW) // 56384)
+        self.assertEqual(pool.load_frame()["load"]["waiting"], 6 - len(admitted))
+        pool.release(long)
+        await asyncio.gather(*tasks)
+        self.assertEqual(pool.turns, set(shorts))
+
+    async def test_head_of_line_turn_is_not_starved_by_later_small_turns(self):
+        pool = relay.Pool(100000, 90000, 8)
+        first = relay.Turn(50000, 0, 90000)
+        await pool.admit(first)
+        big = relay.Turn(80000, 0, 90000)
+        small = relay.Turn(1000, 0, 90000)
+        waiting = [asyncio.create_task(pool.admit(big)), asyncio.create_task(pool.admit(small))]
+        await asyncio.sleep(0)
+        self.assertNotIn(small, pool.turns)
+        pool.release(first)
+        await asyncio.gather(*waiting)
+        self.assertEqual(pool.turns, {big, small})
+
+    async def test_parallel_limit_and_cancelled_waiter(self):
+        pool = relay.Pool(WINDOW * 4, WINDOW, 1)
+        first = relay.Turn(10, 10, WINDOW)
+        await pool.admit(first)
+        second = relay.Turn(10, 10, WINDOW)
+        task = asyncio.create_task(pool.admit(second))
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(list(pool.waiting), [])
+        pool.release(first)
+        self.assertEqual(pool.turns, set())
+
+    async def test_overrunning_turn_alone_is_stopped(self):
+        pool = relay.Pool(200000, 150000, 8)
+        steady = relay.Turn(60000, 20000, 150000)
+        runaway = relay.Turn(60000, 20000, 150000)
+        for turn in (steady, runaway):
+            turn.task = asyncio.create_task(asyncio.sleep(3600))
+            await pool.admit(turn)
+        pool.grow(steady, 15000)
+        pool.grow(runaway, 60000)
+        self.assertFalse(runaway.task.done())
+        pool.grow(runaway, 140000 - 60000 - 15000 - relay.MARGIN * 2 + 1)
+        await asyncio.sleep(0)
+        self.assertTrue(runaway.task.cancelled())
+        self.assertFalse(steady.task.done())
+        steady.task.cancel()
+
+    def test_reads_newest_completion_count_from_complete_lines(self):
+        stream = (b'data: {"choices":[],"timings":{"predicted_n":3}}\n\n'
+                  b'data: {"choices":[],"timings":{"predicted_n":4}}\n\ndata: {"choi')
+        latest, rest = relay.generated(stream)
+        self.assertEqual((latest, rest), (4, b'data: {"choi'))
+        self.assertEqual(relay.generated(rest + b'ces":[]}\n'), (None, b""))
+
+
+if __name__ == "__main__":
+    unittest.main()
