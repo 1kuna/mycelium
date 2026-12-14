@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
@@ -136,13 +137,16 @@ func (f *finishedJobs) advanceBuilt(v *paged.View) error {
 	return f.st.advance(v)
 }
 
-// prime builds the index on a bulk reader before the first decision needs it.
-func (e *executor) prime(ctx context.Context) {
-	go func() {
-		if err := e.data.Read(ctx, e.finished.refresh); err != nil && ctx.Err() == nil {
-			log.Printf("queue: finished-job index not primed: %v", err)
-		}
-	}()
+// prime builds the index before the member serves. Built in the
+// background, readers that held pins while waiting for it starved the
+// build, and every completion fell back to walking all jobs.
+func (e *executor) prime(ctx context.Context) error {
+	start := time.Now()
+	if err := e.data.Read(ctx, e.finished.refresh); err != nil {
+		return err
+	}
+	log.Printf("queue: finished-job index built in %v", time.Since(start).Round(time.Millisecond))
+	return nil
 }
 
 // at runs fn with the index exactly at a committed base, or reports false.
