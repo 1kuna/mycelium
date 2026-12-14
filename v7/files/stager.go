@@ -93,6 +93,9 @@ func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweepe
 func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (contract.Staged, error) {
 	s.staging.RLock()
 	defer s.staging.RUnlock()
+	if l.WorkerData != contract.WorkerDataEphemeral {
+		Ran(s.sweep)
+	}
 	if l.WorkerData == contract.WorkerDataEphemeral {
 		// Nothing fetched for this attempt enters the shared cache. The work
 		// folder and this cache are siblings under the same custody root.
@@ -579,9 +582,11 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 	if info, err := os.Stat(path); err == nil && info.Size() == ref.SizeBytes {
 		touch(path)
 		s.moved.hits.Add(1)
+		s.read(key, 0, uint64(ref.SizeBytes))
 		return path, 0, nil
 	}
 	s.moved.misses.Add(1)
+	start := time.Now()
 	release, err := s.reserveFile(s.content(ctx, key), s.root, "tmp/file/data", uint64(ref.SizeBytes))
 	if err != nil {
 		return "", 0, err
@@ -602,7 +607,15 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 	if err := os.Rename(tmp, path); err != nil {
 		return "", 0, err
 	}
+	s.read(key, time.Since(start), uint64(ref.SizeBytes))
 	return path, uint64(ref.SizeBytes), nil
+}
+
+// read teaches the sweep what a shared cache entry is worth.
+func (s *Stager) read(key string, produced time.Duration, bytes uint64) {
+	if !s.private {
+		Read(s.sweep, key, produced, bytes)
+	}
 }
 
 // tree returns the cached tree for key, building it on a miss. bytes is
@@ -619,9 +632,11 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if info, err := os.Stat(path); err == nil && info.IsDir() {
 		touch(path)
 		s.moved.hits.Add(1)
+		s.read(key, 0, bytes)
 		return path, 0, nil
 	}
 	s.moved.misses.Add(1)
+	start := time.Now()
 	var releases []func()
 	defer func() {
 		for _, release := range releases {
@@ -668,6 +683,7 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if err := os.Rename(tmp, path); err != nil {
 		return "", 0, err
 	}
+	s.read(key, time.Since(start), n)
 	return path, n, nil
 }
 

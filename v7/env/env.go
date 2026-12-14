@@ -707,6 +707,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		defer c.mu.Unlock()
 		if m, err := readMarker(dir); err == nil && m.matches(r) && !m.needsWheelCheck() {
 			c.inUse[r.Key]++
+			files.Read(c.sweep, r.Key, 0, m.Bytes)
 			now := time.Now()
 			_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
 			act := activation(dir, m)
@@ -742,6 +743,9 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	if m, err := readMarker(dir); err == nil && m.matches(r) {
 		now := time.Now()
 		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
+		if req.BackgroundRAM == 0 {
+			files.Read(c.sweep, r.Key, 0, m.Bytes) // its build time is its cost (marker)
+		}
 		act := activation(dir, m)
 		act.ViewReason = viewReason
 		return act, nil
@@ -799,6 +803,9 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	m, err := c.build(ctx, r, req, logs, hold)
 	if err != nil {
 		return contract.Activation{ViewReason: viewReason}, err
+	}
+	if req.BackgroundRAM == 0 {
+		files.Read(c.sweep, r.Key, m.Build, m.Bytes)
 	}
 	act := activation(dir, m)
 	act.ViewReason = viewReason
@@ -1565,7 +1572,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			if err != nil {
 				continue
 			}
-			entry.Bytes, entry.LastUsed = m.Bytes, info.ModTime()
+			entry.Bytes, entry.LastUsed, entry.Recreate = m.Bytes, info.ModTime(), m.Build
 			if m.IsolatedBuild && m.RecipeKey != "" {
 				entry.ProtectionKey = contract.RegisteredImageProtection(m.RecipeKey)
 			}

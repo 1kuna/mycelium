@@ -341,7 +341,8 @@ type CacheEntry struct {
 	Bytes         uint64
 	InUse         bool // a live attempt holds it: never removed
 	LastUsed      time.Time
-	Failure       bool // retained failure files
+	Recreate      time.Duration // measured time to produce it again (a build), when the owner knows
+	Failure       bool          // retained failure files
 }
 
 // RegisteredImageProtection identifies an extension recipe independently of

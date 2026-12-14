@@ -472,6 +472,9 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		runner = runtime.New(native)
 	}
 	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))
+	if err := files.Learn(sweeper, filepath.Join(n.StateRoot, "cache-value.json")); err != nil {
+		log.Printf("worker: cache value history unreadable, learning afresh: %v", err)
+	}
 	var getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	if transfer, ok := cfg.Transfer.(interface {
 		GetProjectWheel(context.Context, string, contract.FileRef, string) error
