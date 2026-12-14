@@ -335,7 +335,7 @@ func inviteCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			line = codeTag(inv.Code, o)
 		}
 		_, err := fmt.Fprintf(stdout, "%s\n", line)
-		fmt.Fprintf(stderr, "Enter this code in the Mycelium app within %s. It works once.\n", ttl.Round(time.Minute))
+		fmt.Fprintf(stderr, "Enter this code in the Mycelium app within %d minutes. It works once.\n", int(ttl.Minutes()))
 		return err
 	}
 	join := cmpOr(*origin, c.Queue())
