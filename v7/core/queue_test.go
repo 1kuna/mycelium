@@ -2023,6 +2023,7 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: detail, Reason: reason},
 		}
 		check(host)
+		e.tick() // the plan pass settles the report on the jobs waiting on that build
 		if got := e.job(j.ID); got.Losses != losses {
 			t.Fatalf("build on %s did not consume exactly one loss: %+v", host, got)
 		}
@@ -2031,7 +2032,13 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	if r := check(first); r.PrepareID != request {
 		t.Fatalf("resending the request changed its receipt: %+v", r)
 	}
-	e.reopen() // the request must survive a queue restart before the result
+	// The receipt survives a queue restart. A standalone queue keeps no plan,
+	// so the result counts against the jobs that the next plan finds waiting on the build.
+	e.reopen()
+	for _, host := range hosts {
+		check(host)
+	}
+	e.tick()
 	fail(first, request, 1)
 	sibling := spec("later")
 	sibling.AllowedMachines = []string{first}

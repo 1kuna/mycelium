@@ -350,12 +350,12 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			q.recordBuildProgress(w, rec, c, m.period)
 		}
 		var recipe string
-		var jobs []string
+		var demand *contract.PrewarmDemand
 		if !q.settlePreparation(w, rec, c) {
-			recipe, jobs = q.selectedPreparation(w, rec, c, custodyIncomplete, reply)
+			recipe, demand = q.selectedPreparation(w, rec, c, custodyIncomplete, reply)
 		}
 		if m != nil {
-			if err := q.admitStarts(w, rec, envMachine.Inventory, c, recipe, jobs, reply); err != nil {
+			if err := q.admitStarts(w, rec, envMachine.Inventory, c, recipe, demand, reply); err != nil {
 				return err
 			}
 		}
@@ -530,9 +530,15 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		rec = w.machine(c.Machine)
 		switch {
 		case c.Session != rec.Session:
-			q.endBuildWaits(w, rec)
 			rec.RAMFloor = 0
-			rec.Leaving, rec.Previous, rec.Preparation = false, nil, nil
+			rec.Leaving, rec.Previous = false, nil
+			// The new session has no build. Keep the receipt with its
+			// progress ended, so a paused start window keeps its credit.
+			if p := rec.Preparation; p != nil && w.now.Before(p.ProgressUntil) {
+				ended := *p
+				ended.ProgressUntil = w.now
+				rec.Preparation = &ended
+			}
 			if m.succeeds(c.PreviousSession) {
 				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)
 			}
@@ -898,7 +904,7 @@ func deliveryStart(a *store.Attempt) contract.Start {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, recipe string, jobs []string, reply *contract.CheckinReply) error {
+func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, recipe string, demand *contract.PrewarmDemand, reply *contract.CheckinReply) error {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -910,7 +916,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		return true
 	})
 	sample := c.Sample
-	if len(starts) == 0 && len(jobs) == 0 {
+	if len(starts) == 0 && demand == nil {
 		return nil
 	}
 	var builderHeads []string
@@ -934,16 +940,9 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	// Deliver the builder at its original rank, using the same ledger as
 	// starts on both sides of it. A failed probe leaves no reservation.
 	offerBuilder := func() {
-		if sample.HasVolumeLedger() {
-			jobs = slices.DeleteFunc(jobs, func(id string) bool {
-				j := w.jobOr(id)
-				view := q.capacityJob(j, w.jobOr(j.Parent))
-				setDisk(&view, j)
-				return !delivery.CanStage(view, recipe)
-			})
-		}
-		if len(jobs) > 0 && delivery.AdmitPreparation(builderHeads, recipe, builderDisk) {
-			q.offerPreparation(w, rec, c, jobs, reply)
+		if demand != nil && (!sample.HasVolumeLedger() || demand.Stage != nil && delivery.CanStage(*demand.Stage, recipe)) &&
+			delivery.AdmitPreparation(builderHeads, recipe, builderDisk) {
+			q.offerPreparation(w, rec, c, demand, reply)
 		}
 		recipe = ""
 	}
@@ -1014,7 +1013,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		}
 		reply.Directives = append(reply.Directives, d)
 	}
-	if recipe != "" && len(jobs) > 0 {
+	if recipe != "" && demand != nil {
 		offerBuilder()
 	}
 	return nil

@@ -669,6 +669,19 @@ func (w *txn) machine(id string) *store.Machine {
 
 func (w *txn) note(job, reason string) { w.notes[job] = reason }
 
+// log commits a log row with the rest of the write, so a replay cannot
+// duplicate it.
+func (w *txn) log(row store.LogRow) {
+	if w.custody != nil {
+		w.custody.Logs = append(w.custody.Logs, row)
+		return
+	}
+	w.extra = append(w.extra, func(tx *store.Tx) error {
+		_, err := tx.Append(store.Logs, row, row.Job, row.At.UnixNano())
+		return err
+	})
+}
+
 // stage computes the private copies for one decision. The caller holds
 // q.mu and discards the whole transaction on any preparation failure.
 func (q *Queue) stage(fn func(*txn) error) (*txn, error) {

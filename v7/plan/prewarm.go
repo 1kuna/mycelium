@@ -78,9 +78,23 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 		p.admit(builder(r.m, r.missing.Key, r.preparationDisk()), true)
 		if p.out.Prewarm[m.ID].Key == r.missing.Key {
 			p.out.PrewarmJobs[m.ID] = append(p.out.PrewarmJobs[m.ID], j.v.ID)
+			p.out.PrewarmDemand[m.ID] = addDemand(p.out.PrewarmDemand[m.ID], j.v, r.v.MinScratch)
 		}
 	}
 	return r
+}
+
+// Jobs join in rank order, so the first is the lead. The lead keeps only
+// the fields a check-in needs to recheck its setup on the worker's volumes.
+func addDemand(d contract.PrewarmDemand, j *contract.JobView, scratch uint64) contract.PrewarmDemand {
+	if d.Lead == "" {
+		d.Lead = j.ID
+		d.Stage = &contract.JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral}
+	}
+	d.Production = d.Production || j.Class == "production"
+	d.Logs = d.Logs || j.Logs
+	d.Scratch = max(d.Scratch, scratch)
+	return d
 }
 
 func (p *pass) canChoosePreparation(r *route) bool {

@@ -308,7 +308,6 @@ func (q decision) leave(machine string, now bool) (bool, error) {
 		// belongs to this ID and needs exact release if it ever returns.
 		err := q.change(func(w *txn) error {
 			w.reportFence = machine
-			q.endBuildWaits(w, &q.machines[machine].rec)
 			if w.custody == nil {
 				w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
 			} else {
