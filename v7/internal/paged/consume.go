@@ -167,7 +167,7 @@ func StringField(src *io.SectionReader, check io.Writer, field string, limit int
 			return nil, nil, err
 		}
 		if meta.Len() >= limit {
-			return nil, nil, ErrBusy
+			return nil, nil, busy("consumer metadata exceeds its page")
 		}
 		whitespace := ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
 		if space && whitespace {
@@ -190,7 +190,7 @@ func StringField(src *io.SectionReader, check io.Writer, field string, limit int
 				if !selected {
 					raw, _ := json.Marshal(part)
 					if meta.Len()+len(raw) > limit {
-						return nil, nil, ErrBusy
+						return nil, nil, busy("consumer metadata exceeds its page")
 					}
 					meta.Write(raw[1 : len(raw)-1])
 				}

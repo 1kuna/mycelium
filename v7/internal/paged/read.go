@@ -86,7 +86,7 @@ func (v *View) Context() context.Context { return v.ctx }
 
 func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error {
 	if !s.reserve(response, streamBytes, bulk) {
-		return ErrBusy
+		return busy("read slots full")
 	}
 	defer s.release(response, streamBytes)
 	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
@@ -101,7 +101,7 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	if s.pins[g.id] == 0 {
 		if g.Bytes > s.limits.PinnedBytes-s.stats.PinnedBytes {
 			s.mu.Unlock()
-			return ErrBusy
+			return busy("pinned bytes full")
 		}
 		s.stats.PinnedBytes += g.Bytes
 		s.stats.PeakPinnedBytes = max(s.stats.PeakPinnedBytes, s.stats.PinnedBytes)
@@ -149,7 +149,7 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 		return after, ErrBase
 	}
 	if !s.reserve(response, streamBytes, true) {
-		return after, ErrBusy
+		return after, busy("read slots full (subscribe)")
 	}
 	defer s.release(response, streamBytes)
 	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
@@ -396,7 +396,7 @@ func (v *View) EqualInput(key Key, input []byte) (bool, error) {
 		return false, err
 	}
 	if scan.Offset != 0 {
-		return false, ErrBusy
+		return false, busy("scan exceeds one step")
 	}
 	return !m.different && len(m.want) == 0, nil
 }
@@ -472,7 +472,7 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 		}
 	}
 	if end == offset && offset < r.Size {
-		return ErrBusy
+		return busy("value exceeds one step")
 	}
 	if err := v.step.charge(end-offset, false); err != nil {
 		return err
@@ -524,12 +524,12 @@ func write(dst io.Writer, data []byte) error {
 // by the same queries on restart. A new pin can only name the active root.
 func (s *Store) Collect(ctx context.Context) error {
 	if !s.writer.TryLock() {
-		return ErrBusy
+		return busy("writer busy (collect)")
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)
 	if !s.reserve(preparation, workBytes, false) {
-		return ErrBusy
+		return busy("preparation pool full (collect)")
 	}
 	defer s.release(preparation, workBytes)
 	s.mu.Lock()

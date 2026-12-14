@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 
 	"mycelium/v7/internal/command"
@@ -49,7 +50,7 @@ func (x *execution) finishPrivate(ctx context.Context) (command.Facts, error) {
 		}
 		f, done, err := x.checkpoint(x.owner.data.AdvanceIndexed(ctx, x.binding, x.facts.Steps, x.run))
 		if err != nil || done {
-			if err == paged.ErrBusy {
+			if errors.Is(err, paged.ErrBusy) {
 				x.request.close()
 			}
 			return f, err

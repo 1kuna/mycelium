@@ -514,7 +514,7 @@ func (s *custodyStep) appendInput(part []byte) error {
 	// Reserve the packed decision image across all scans, including
 	// repeated reads of the same value. No individual row resets it.
 	if uint64(data.Len()+len(part))+s.Inputs*paged.PageSize > paged.StepPages*paged.PageSize {
-		return paged.ErrBusy
+		return fmt.Errorf("%w: custody input pages exceed one step", paged.ErrBusy)
 	}
 	data.Write(part)
 	return writeCustodyPages(s.tx.Batch(), custodyInput, &s.Inputs, data.Bytes())

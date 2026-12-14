@@ -44,6 +44,9 @@ var (
 	ErrMissing = errors.New("paged: missing fact")
 )
 
+// busy names the limit that refused. Callers match ErrBusy with errors.Is.
+func busy(limit string) error { return fmt.Errorf("%w: %s", ErrBusy, limit) }
+
 // Space selects an index. Large natural keys, like any other variable
 // field, are paged values under stable logical row ordinals. Physical
 // object and generation numbers never enter the logical root.
@@ -249,7 +252,7 @@ func (s *Store) load(cluster [16]byte, pages int64) error {
 		return err
 	}
 	if actual > pages {
-		return ErrBusy
+		return busy("step pages exhausted (batch)")
 	}
 	var tables, pageSize int
 	if err := s.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
@@ -292,20 +295,20 @@ func (s *Store) load(cluster [16]byte, pages int64) error {
 		return ErrBase
 	}
 	if s.head.Bytes > s.limits.PinnedBytes {
-		return ErrBusy
+		return busy("root exceeds pinned limit")
 	}
 	return nil
 }
 
 func (s *Store) Close() error {
 	if !s.writer.TryLock() {
-		return ErrBusy
+		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	s.mu.Lock()
 	if s.stats.Current != [pools]int64{} {
 		s.mu.Unlock()
-		return ErrBusy
+		return busy("writer busy")
 	}
 	if s.closed {
 		s.mu.Unlock()
@@ -356,7 +359,7 @@ func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *R
 
 func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position, snapshot *Root, clone bool, fn func(*Batch) error, beforePublish func(*View) error) error {
 	if !s.writer.TryLock() {
-		return ErrBusy
+		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	stop := ctx
@@ -366,7 +369,7 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 		pool = apply
 	}
 	if !s.reserve(pool, workBytes, false) {
-		return ErrBusy
+		return busy("work pool full")
 	}
 	defer s.release(pool, workBytes)
 	s.mu.Lock()
@@ -400,7 +403,7 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 	}
 	// A root must fit a single pin even after all old readers drain.
 	if g.Bytes > s.limits.PinnedBytes {
-		return ErrBusy
+		return busy("root exceeds pinned limit")
 	}
 	raw, _ := binary.Append(nil, binary.BigEndian, g.Root)
 	// A single autocommit statement moves the complete root including
@@ -475,7 +478,7 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 	var h frontier
 	left := s.limits.SnapshotBytes - int64(len(magic)+binary.Size(g.Root)+sha256.Size)
 	if left < 0 {
-		return ErrBusy
+		return busy("snapshot space exhausted")
 	}
 	recordSize := int64(binary.Size(snapshotRecord{}))
 	var key Key
@@ -497,12 +500,12 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 			return err
 		}
 		if left < recordSize {
-			return ErrBusy
+			return busy("snapshot space exhausted")
 		}
 		left -= recordSize
 		if source == row.Key {
 			if row.Size > left {
-				return ErrBusy
+				return busy("snapshot space exhausted")
 			}
 			left -= row.Size
 		}
@@ -535,7 +538,7 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 		return b.fail(ErrCorrupt)
 	}
 	if !b.store.reserve(ingress, workBytes, false) {
-		return b.fail(ErrBusy)
+		return b.fail(busy("ingress pool full (put)"))
 	}
 	defer b.store.release(ingress, workBytes)
 	id, err := b.put(size, src)
@@ -693,7 +696,7 @@ func (b *Batch) Delete(k Key) error {
 // Ingress admits one decoder, including its staging and sort buffers.
 func (s *Store) Ingress(decode func() error) error {
 	if !s.reserve(ingress, poolSize, false) {
-		return ErrBusy
+		return busy("ingress pool full")
 	}
 	defer s.release(ingress, poolSize)
 	return decode()
@@ -710,7 +713,7 @@ func uninterrupted(ctx context.Context) context.Context { return context.Without
 
 func (s *Store) Probe(ctx context.Context) error {
 	if !s.writer.TryLock() {
-		return ErrBusy
+		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)

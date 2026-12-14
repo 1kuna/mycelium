@@ -189,7 +189,7 @@ func planVersion(v *paged.View, clock int64) (contract.DemandVersion, error) {
 // identity also distinguishes clocks inside the same expiry interval.
 func (e *executor) planDemand(v *paged.View, clock int64) (map[string]string, error) {
 	if !e.planning.TryLock() {
-		return nil, paged.ErrBusy
+		return nil, fmt.Errorf("%w: plan demand busy", paged.ErrBusy)
 	}
 	defer e.planning.Unlock()
 	version, err := planVersion(v, clock)

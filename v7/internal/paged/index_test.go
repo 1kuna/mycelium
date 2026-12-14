@@ -3,6 +3,7 @@ package paged
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"testing"
 )
@@ -52,7 +53,7 @@ func TestIndexedGenerations(t *testing.T) {
 		}
 		return edit(b, c)
 	})
-	if err != ErrBusy || s.Current() != base {
+	if !errors.Is(err, ErrBusy) || s.Current() != base {
 		t.Fatalf("interrupted checkpoint: %v", err)
 	}
 	for step := 0; ; step++ {

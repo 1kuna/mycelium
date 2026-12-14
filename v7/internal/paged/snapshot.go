@@ -30,7 +30,7 @@ type snapshotFile struct {
 
 func (f *snapshotFile) Write(p []byte) (int, error) {
 	if int64(len(p)) > f.left {
-		return 0, ErrBusy
+		return 0, busy("snapshot space exhausted")
 	}
 	n, err := f.File.Write(p)
 	f.left -= int64(n)
@@ -58,7 +58,7 @@ func (s *Store) SaveAt(ctx context.Context, dir *os.Root) (Root, error) {
 // The owner can advance and publish another root during the copy.
 func (s *Store) SaveBound(ctx context.Context, dir *os.Root, bind func(*View) error) (Root, error) {
 	if !s.snapshot.TryLock() {
-		return Root{}, ErrBusy
+		return Root{}, busy("snapshot busy")
 	}
 	defer s.snapshot.Unlock()
 	var result Root
@@ -239,7 +239,7 @@ func (s *Store) InstallRaft(ctx context.Context, src io.Reader, boundary Root, c
 
 func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, commitLog func(*View) error) error {
 	if !s.reserve(ingress, streamBytes, false) {
-		return ErrBusy
+		return busy("ingress pool full (snapshot)")
 	}
 	defer s.release(ingress, streamBytes)
 	base := s.Current()

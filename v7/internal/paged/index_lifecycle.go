@@ -14,12 +14,12 @@ import (
 // side index. Positive generations keep their original facts for replay.
 func (s *Store) PrepareIndex(ctx context.Context) error {
 	if !s.writer.TryLock() {
-		return ErrBusy
+		return busy("writer busy (index)")
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)
 	if !s.reserve(preparation, workBytes, false) {
-		return ErrBusy
+		return busy("preparation pool full (index)")
 	}
 	defer s.release(preparation, workBytes)
 	gen := s.head.id
