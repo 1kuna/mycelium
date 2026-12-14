@@ -268,7 +268,7 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		if report.Evidence == nil && (len(report.BuildTimes) != 0 || len(report.Progress) != 0) {
 			return nil, command.ErrFormat
 		}
-		if report.Incomplete && (report.Evidence != nil || report.LedgerComplete || !report.Sample.MemoryStale) {
+		if report.Incomplete && (report.Evidence != nil || report.LedgerComplete) {
 			return nil, command.ErrFormat
 		}
 		a.value = report

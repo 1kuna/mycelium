@@ -175,7 +175,7 @@ func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error
 	m.lost = row.Lost
 	m.sample, m.ready, m.cached, m.reported = c.Sample, c.Ready, c.Cached, len(c.Attempts)
 	m.period, m.lastSeen, m.gaps = row.Period, row.LastSeen, row.Gaps
-	m.custodyIncomplete = !c.LedgerComplete
+	m.custodyIncomplete, m.inFlight = !c.LedgerComplete, c.Incomplete
 	m.preparing, m.buildRAM, m.replanRAM = row.Preparing, row.BuildRAM, row.ReplanRAM
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments, m.buildStaging = c.Prewarm, c.Environments, c.BuildStaging
@@ -1031,7 +1031,18 @@ func (s *custodyStep) decide() error {
 			return command.ErrFormat
 		}
 		arrived := time.Unix(0, s.f.Arrival).UTC()
-		q.publishContact(report, arrived, changed, &reply)
+		placed := report
+		if report.Incomplete && previous == report.Session {
+			last, err := s.lastEvidence(report)
+			if err != nil {
+				return err
+			}
+			if last != nil {
+				placed.CarryEvidence(*last)
+				small.CarryEvidence(*last)
+			}
+		}
+		q.publishContact(placed, arrived, changed, &reply)
 		m = q.machines[s.machine]
 		sample := placementSample{Term: s.f.Term, Report: small, LastSeen: arrived, Gaps: m.gaps, Period: m.period, Preparing: m.preparing, BuildRAM: m.buildRAM, ReplanRAM: m.replanRAM}
 		if err := putJSON(s.tx.Batch(), workerKey(workerSample, s.machine), sample); err != nil {
@@ -1850,6 +1861,25 @@ func (s *custodyStep) loseMachine(d decision, event command.Event) error {
 		}
 		return nil
 	})
+}
+
+// lastEvidence is the session's last complete round in this term, which
+// an incomplete round keeps for placement while its own evidence is in
+// flight. A lost machine or another session starts over.
+func (s *custodyStep) lastEvidence(c contract.Checkin) (*contract.Checkin, error) {
+	var row placementSample
+	err := readWorkerJSON(s.v, workerKey(workerSample, c.Machine), &row)
+	if errors.Is(err, paged.ErrMissing) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	last := row.Report
+	if row.Term != s.f.Term || row.Lost || last.Machine != c.Machine || last.Session != c.Session || last.Ledger != c.Ledger || !last.LedgerComplete {
+		return nil, nil
+	}
+	return &last, nil
 }
 
 func (s *custodyStep) markLost(m *machine) error {
