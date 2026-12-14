@@ -641,6 +641,7 @@ func (s *custodyStep) scan() error {
 	}
 	row.Job = *job
 	if s.req.op == command.Checkin {
+
 		basis, size, err := launchRanges(s.v, *job)
 		if err != nil {
 			return err
@@ -1618,6 +1619,17 @@ func (s *custodyStep) authorize(c contract.Checkin, d *contract.Directive, reply
 		return false, nil
 	}
 	l := *d.Launch
+	// The launch's files arrive in the pin, but the worker sets
+	// MYCE_SOURCE_DIGEST from Source, which a worker projection omits.
+	if l.Source == nil {
+		job, err := loadWorkerJob(s.v, d.Ref.Job)
+		if err != nil {
+			return false, err
+		}
+		if l.Source, err = job.sourceBundle(s.v); err != nil {
+			return false, err
+		}
+	}
 	// The registered bundle is already in the launch. Its selected
 	// recipes must not expand the lock again in the immutable pin.
 	if l.Extension != nil {

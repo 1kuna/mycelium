@@ -3826,6 +3826,7 @@ func TestCommandStagedLaunch(t *testing.T) {
 	for i := range 4096 {
 		spec.Files[fmt.Sprintf("file/%04d/%sdata", i, pad)] = ref(1)
 	}
+	spec.Files[contract.SourceBundle] = ref(1)
 	e.blobs.add(ref(1))
 	j := e.submit(spec)
 	e.tick()
@@ -3887,6 +3888,10 @@ func TestCommandStagedLaunch(t *testing.T) {
 	}
 	if files != len(spec.Files) || header.Launch.Ref != grant || c.Round < 5 {
 		t.Fatalf("files=%d round=%d ref=%v", files, c.Round, header.Launch.Ref)
+	}
+	// The worker sets MYCE_SOURCE_DIGEST only from the launch's Source.
+	if header.Launch.Source == nil || *header.Launch.Source != spec.Files[contract.SourceBundle] {
+		t.Fatalf("paged launch lost its source bundle: %+v", header.Launch.Source)
 	}
 	c.Staged = []contract.LaunchVersion{version}
 	c.Staged[0].Bytes--
