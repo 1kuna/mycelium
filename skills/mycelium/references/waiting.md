@@ -141,7 +141,9 @@ infrastructure loss.
   Absent is not proof. It replaces r6.77's `execution_release`; the cancel
   reply's `release` (`pending`, `confirmed`, `not_applicable`) covers every
   attempt of a cancelled job.
-- `extension` (`name`, `version`, `digest`): the registered extension it runs.
+- `extension` (`name`, `version`, `digest`): the registered extension it runs,
+  from its first grant. It stays after the job succeeds, fails or is cancelled;
+  cite this `digest` as the exact extension a finished job ran.
 - `environment_preparation`: the worker preparing the next missing recipe
   and its state. A route needs its main and sidecar images ready before it
   can receive a grant. If a worker loses build isolation, the job can use

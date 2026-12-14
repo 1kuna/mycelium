@@ -3338,6 +3338,28 @@ variants:
 			if committed != nil || !reflect.DeepEqual(receipt, retry) {
 				t.Fatal("completion replay changed the receipt")
 			}
+			if digest != "" {
+				// A finished job's status names the extension it ran, on
+				// both the standalone and the returned-member read (#2050).
+				local, err := e.q.Job(t.Context(), j.ID)
+				must(t, err)
+				must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+					q, _, _, err := r.planImage(v, workerChoices(r, 2))
+					if err != nil {
+						return err
+					}
+					member, err := r.jobAt(v, queueView{Queue: q, pin: v, finished: &r.finished}, j.ID)
+					if err != nil {
+						return err
+					}
+					want := contract.ExtensionSelection{Name: "shared", Version: "1", Digest: digest}
+					if local.State != contract.StateSucceeded || member.State != contract.StateSucceeded ||
+						local.Extension == nil || *local.Extension != want || member.Extension == nil || *member.Extension != want {
+						t.Fatalf("finished extension local %s %+v member %s %+v, want %+v", local.State, local.Extension, member.State, member.Extension, want)
+					}
+					return nil
+				}))
+			}
 			if scenario == "retained inputs" {
 				syncClock()
 				c.Round++

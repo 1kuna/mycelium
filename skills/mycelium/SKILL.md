@@ -98,7 +98,7 @@ With `--notify TARGET`, hand back the IDs and let completion wake the project on
 
 ## 7. Read why a job waits or stopped
 
-**Before relaying a delay, run `myce status JOB_ID` again.** Quote the ID, client time, state, start count and current reason. A granted attempt can fail to start. Read `--json` for `hold`, `execution_cause` and `portability`, or `--history` for past attempts.
+**Before relaying a delay, run `myce status JOB_ID` again.** Quote the ID, client time, state, start count and current reason. A granted attempt can fail to start. Read `--json` for `hold`, `execution_cause` and `portability`, or `--history` for past attempts. For the exact extension a job ran, running or finished, read `extension.digest` ([reply fields](references/waiting.md#job-reply-fields)).
 
 Wait, attached runs, log followers, Python waits, extension checks and health show the same `hold` with `code`, `owner`, `detail`, `next` and `deadline`. Parents group identical child holds by count in `piece_holds`.
 
