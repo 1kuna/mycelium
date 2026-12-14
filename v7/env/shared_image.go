@@ -42,6 +42,14 @@ const (
 // is either a published image or a want: a machine of that kind needed
 // the image and found none.
 type ImageShare interface {
+	ImageRecords
+	// Adopt keeps a copy of an archive about to be uploaded in this
+	// machine's file cache, so peers can fetch it from here.
+	Adopt(ctx context.Context, f *os.File)
+}
+
+// ImageRecords moves image archives and their records through the queue.
+type ImageRecords interface {
 	contract.Transfer
 	GetEnvironmentImage(ctx context.Context, id string) (record contract.EnvironmentImage, found bool, err error)
 	PutEnvironmentImage(ctx context.Context, id string, record contract.EnvironmentImage) error
@@ -440,6 +448,7 @@ func (c *Cache) publishImage(ctx context.Context, r contract.EnvironmentRecipe, 
 	if err != nil {
 		return contract.FileRef{}, "", err
 	}
+	c.images.Adopt(ctx, f)
 	ref, err := c.images.Put(ctx, f)
 	if err != nil {
 		return contract.FileRef{}, "", err

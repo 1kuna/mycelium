@@ -160,6 +160,16 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 	return bulk
 }
 
+// CarryEvidence gives a round whose evidence is still in flight the bound
+// evidence of its session's last complete round. It serves placement only:
+// the round still cannot prove an omission, so custody ignores it.
+func (c *Checkin) CarryEvidence(prev Checkin) {
+	c.Evidence, c.LedgerComplete, c.Staged = prev.Evidence, prev.LedgerComplete, prev.Staged
+	c.BuildTimes, c.Progress = prev.BuildTimes, prev.Progress
+	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = prev.Inventory, prev.Ready, prev.Cached, prev.Attempts, prev.LegacyReleases
+	c.Environments, c.BuildStaging = prev.Environments, prev.BuildStaging
+}
+
 func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 	if c.Machine != b.Machine || c.Session != b.Session || c.Ledger != b.Ledger || c.Inventory != nil || c.Ready != nil ||
 		c.Cached != nil || c.Attempts != nil || c.LegacyReleases != nil || c.Environments != nil || c.PreparationLog != nil || c.BuildStaging != nil {

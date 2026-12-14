@@ -510,7 +510,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			log.Printf("worker: storage disk is not lent: %v", err)
 		}
 	}
-	images, _ := cfg.Transfer.(env.ImageShare)
+	var images env.ImageShare
+	if records, ok := cfg.Transfer.(env.ImageRecords); ok {
+		images = imageShare{records, stager}
+	}
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel, images)
 	if native.Disposable {
 		cache.(*env.Cache).DevVolumeProbe = func(ctx context.Context, uv string) error {
@@ -555,3 +558,12 @@ func wrapLoop(name string, err error) error {
 	}
 	return fmt.Errorf("%s: %w", name, err)
 }
+
+// imageShare publishes built environment images through the queue and
+// keeps each uploaded archive in this machine's file cache for peers.
+type imageShare struct {
+	env.ImageRecords
+	cache *files.Stager
+}
+
+func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f) }

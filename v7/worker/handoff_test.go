@@ -1428,7 +1428,8 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 		for i := 1; i <= 2; i++ {
 			h.cycle()
 			c := api.last()
-			if !c.Incomplete || c.LedgerComplete || !c.Sample.MemoryStale || c.Round != uint64(i) || c.Evidence != nil ||
+			// Only the evidence is in flight: the sample stays current.
+			if !c.Incomplete || c.LedgerComplete || c.Sample.MemoryStale || c.Round != uint64(i) || c.Evidence != nil ||
 				len(c.Frozen)+contract.ControlFraming > contract.ControlBytes {
 				t.Fatalf("unsafe partial report in round %d", i)
 			}

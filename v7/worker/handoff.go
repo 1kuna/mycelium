@@ -210,7 +210,7 @@ func (w *worker) freezeInventory(c *contract.Checkin) ([]byte, error) {
 		if ready == nil {
 			c.DetachEvidence()
 			c.BuildTimes, c.Progress, c.Staged = nil, nil, nil
-			c.Incomplete, c.LedgerComplete, c.Sample.MemoryStale = true, false, true
+			c.Incomplete, c.LedgerComplete = true, false
 		} else if ready.root.Bytes == 0 {
 			c.BuildStaging = map[string]uint64{}
 		} else {
@@ -244,7 +244,8 @@ func (w *worker) freezeInventory(c *contract.Checkin) ([]byte, error) {
 		c.Evidence = &version
 		rounds.evidence = bulk
 	} else {
-		c.Incomplete, c.LedgerComplete, c.Sample.MemoryStale = true, false, true
+		// The sample stays current: only the evidence is in flight.
+		c.Incomplete, c.LedgerComplete = true, false
 		c.BuildTimes, c.Progress = nil, nil
 		c.Staged = nil
 		if rounds.publishing == nil {
