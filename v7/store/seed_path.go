@@ -11,6 +11,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/memberfs"
+	"mycelium/v7/internal/quietsql"
 )
 
 var errSeedDirectory = errors.New("store: seed directory identity unavailable")
@@ -119,19 +120,12 @@ func (c seedConnector) Connect(context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, errors.Join(err, c.file.Close())
 	}
-	return &seedConn{sqliteConn: conn.(sqliteConn), file: c.file}, nil
+	return &seedConn{sqliteConn: quietsql.Wrap(conn.(sqliteConn)), file: c.file}, nil
 }
 
-type sqliteConn interface {
-	driver.Conn
-	driver.ConnBeginTx
-	driver.ConnPrepareContext
-	driver.ExecerContext
-	driver.QueryerContext
-	driver.Pinger
-	driver.SessionResetter
-	driver.Validator
-}
+// Queue database connections never pass cancellation to SQLite: a
+// cancelled query can leave its read transaction open (see quietsql).
+type sqliteConn = quietsql.Conn
 
 type seedConn struct {
 	sqliteConn
@@ -144,7 +138,7 @@ func (c *seedConn) Close() error {
 
 func (f *seedFile) pool(path, query string) (*sql.DB, error) {
 	if f == nil {
-		return sql.Open("sqlite", sqliteDSN(path, query))
+		return quietsql.Open(sqliteDSN(path, query)), nil
 	}
 	dsn := sqliteDSN(path, f.options+query)
 	// Use the registered driver, including its functions and hooks.

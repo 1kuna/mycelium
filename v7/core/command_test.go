@@ -97,8 +97,7 @@ func TestCommandRetryDigest(t *testing.T) {
 		if err := json.Unmarshal(spool.Bytes(), &report); err != nil {
 			t.Fatal(err)
 		}
-		report.Retry = false
-		op := requestDigest(t, "checkin", report)
+		op := requestDigest(t, "checkin", []any{report.Machine, report.Session, report.Ledger, report.Round})
 		other := requestDigest(t, "complete", report)
 		if op == other {
 			t.Fatal("method missing from digest")
@@ -2382,7 +2381,7 @@ func TestCommandDifferential(t *testing.T) {
 				c.Ledger = "ledger-" + c.Machine
 				c.Sample.At = e.clock.Now()
 				c.Attempts = []contract.AttemptReport{{Ref: r, Phase: contract.PhaseReleased}}
-				return trial{req: command.Request{Op: command.Checkin}, body: c, canonical: c, method: "checkin", apply: func(command.Facts) (any, error) {
+				return trial{req: command.Request{Op: command.Checkin}, body: c, canonical: []any{c.Machine, c.Session, c.Ledger, c.Round}, method: "checkin", apply: func(command.Facts) (any, error) {
 					reply, err := e.q.Checkin(e.ctx, c)
 					return checkinReceipt{Ledger: c.Ledger, ReleaseAcks: reply.ReleaseAcks, DeletionAcks: reply.DeletionAcks}, err
 				}}
@@ -4050,9 +4049,10 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 	if !checkinCommand(t, r, c, 3).Binding.Replayed {
 		t.Fatal("lost committed receipt")
 	}
+	// The round names the request, so a changed reading replays it too.
 	elapsed++
-	if _, _, err := workerCommand(t, r, command.Checkin, c, 3); !errors.Is(err, command.ErrConflict) || r.data.Current() != run.seal.Root {
-		t.Fatalf("changed measurement accepted after restart: %v", err)
+	if !checkinCommand(t, r, c, 3).Binding.Replayed || r.data.Current() != run.seal.Root {
+		t.Fatal("changed measurement was not its round's decision after restart")
 	}
 	t.Logf("full evidence replayed across restart at the inventory write, %d steps", run.seal.Steps)
 	checkPools(t, r)
