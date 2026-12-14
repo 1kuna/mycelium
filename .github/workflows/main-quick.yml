@@ -107,6 +107,12 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
+      - name: Give the tests the confinement tools a Linux worker has
+        run: |
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu[@]}" update -qq
+          sudo apt-get "${ubuntu[@]}" install -y fuse2fs fuse3 e2fsprogs bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the Linux-only release tests
         run: bash scripts/gate-checks.sh release-linux
 
