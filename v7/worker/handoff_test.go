@@ -345,33 +345,36 @@ func TestReplicatedRoundRetry(t *testing.T) {
 func TestReplicatedRetryBeforeCommit(t *testing.T) {
 	for _, outage := range []time.Duration{firstPeriod / 2, time.Minute} {
 		t.Run(outage.String(), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) { testRetryBeforeCommit(t, outage) })
+			testRetryBeforeCommit(t, outage)
 		})
 	}
 }
 
 func testRetryBeforeCommit(t *testing.T, outage time.Duration) {
 	h, api := replicatedWorker(t)
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 8 << 30}}
+	})
 	api.offline = true
 	h.cycle()
 	if api.sent.Sample.MemoryStale || api.sent.Retry {
 		t.Fatal("first request did not carry fresh capacity")
 	}
-	// Capacity can disappear while the first delivery is lost.
+	// Capacity can disappear even before the sample's age limit expires.
 	h.clock.Advance(outage)
-	h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 0 })
-	h.w.observe(h.ctx, false)
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 0}}
+	})
 	api.offline = false
+	// The first delivery never reached the queue. Even a non-replayed
+	// response carrying a start must not release it against that sample.
 	api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 	h.cycle()
-	synctest.Wait()
 	if c := api.last(); !c.Retry || c.Round != 1 {
-		t.Fatal("the lost delivery was not retransmitted as the same round")
+		t.Fatal("uncommitted retry did not mark old capacity stale")
 	}
-	// The queue planned on the retransmitted reading. The worker's own
-	// current reading decides the start.
-	if h.runner.count() != 0 || !h.phase(ref1, contract.PhaseRefused)() {
-		t.Fatal("started against capacity lost during the outage")
+	if !h.gone(ref1)() {
+		t.Fatal("started from a non-replayed retry after losing capacity")
 	}
 	h.cycle()
 	if c := api.last(); c.Retry || c.Round != 2 || c.Sample.Pools[0].FreeBytes != 0 {

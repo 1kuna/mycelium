@@ -3138,9 +3138,10 @@ func checkinCommand(t *testing.T, e *executor, body any, term uint64) contract.C
 	return reply
 }
 
-// A check-in the queue decides late, or receives as a retry, still carries
-// the worker's own reading. Queue latency must not withhold the machine
-// with "no current RAM reading" (12-14: 5-18 s check-ins withheld the fleet).
+// A check-in the queue decides late still carries the worker's own reading.
+// Queue latency must not withhold the machine with "no current RAM reading"
+// (12-14: 5-18 s check-ins withheld the fleet). A retransmission, which
+// follows a failure and can carry a reading frozen before it, is stale.
 func TestCommandSlowCheckinKeepsSample(t *testing.T) {
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
@@ -3157,8 +3158,8 @@ func TestCommandSlowCheckinKeepsSample(t *testing.T) {
 			if err := readJSON(v, workerKey(workerSample, c.Machine), &sample); err != nil {
 				return err
 			}
-			if sample.Report.Sample.MemoryStale || len(sample.Report.Sample.Pools) == 0 {
-				t.Fatalf("retry=%v: a slow check-in discarded the worker's reading", retry)
+			if sample.Report.Sample.MemoryStale != retry || len(sample.Report.Sample.Pools) == 0 {
+				t.Fatalf("retry=%v: stale=%v", retry, sample.Report.Sample.MemoryStale)
 			}
 			return nil
 		}))

@@ -162,6 +162,7 @@ type worker struct {
 	repairAccounts    []contract.AttemptRef
 	memoryAt          time.Time // when the last memory reading finished on this clock
 	diskFailed        bool      // the last full sample failed, so the disk reading predates it
+	fullSince         time.Time // when the full sample in flight began; zero when none is
 	reportFreshMemory bool      // the last check-in carried an old memory reading
 	probeGeneration   uint64    // changes invalidate a probe in flight
 	unpaired          int       // launches awaiting a measurable supervisor
@@ -837,7 +838,7 @@ func (w *worker) cycle(ctx context.Context) {
 	private := w.noRetainedData
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
 	w.mu.Unlock()
-	if w.cfg.Cluster != "" && !c.Sample.MemoryStale {
+	if w.cfg.Cluster != "" && !c.Retry && !c.Sample.MemoryStale {
 		w.acceptDemand(c, reply, private)
 		fresh = true
 	}
@@ -863,11 +864,14 @@ func (w *worker) cycle(ctx context.Context) {
 		w.prefetch(ctx, reply.Prefetch)
 	}
 	ready := c.LedgerComplete
-	if w.cfg.Cluster != "" && c.Sample.MemoryStale {
+	if w.cfg.Cluster != "" && (c.Retry || c.Sample.MemoryStale) {
 		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
 			return d.Action == contract.ActStart
 		})
 		ready = false
+		if !c.Sample.MemoryStale {
+			w.poke()
+		}
 	}
 	if w.cfg.Cluster != "" && w.cfg.FetchLaunch != nil {
 		w.resolveLaunches(c, &reply)
@@ -1153,9 +1157,12 @@ func (w *worker) observe(ctx context.Context, full bool) {
 			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
 		}
 	}
+	w.mu.Lock()
+	w.fullSince = w.clock.Now()
+	w.mu.Unlock()
 	s, err := w.cfg.Prober.Sample(ctx, procs)
 	w.mu.Lock()
-	w.diskFailed = err != nil
+	w.diskFailed, w.fullSince = err != nil, time.Time{}
 	w.mu.Unlock()
 	if err != nil {
 		log.Printf("worker: sample: %v", err)
@@ -1434,8 +1441,10 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	// A memory-only update never renews the disk reading. That reading is
-	// stale only once a full sample failed to replace it.
-	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed
+	// stale once a full sample failed to replace it, or one in flight has
+	// missed its period, as the memory rule below judges a missed reading.
+	hung := !w.fullSince.IsZero() && w.clock.Now().Sub(w.fullSince) > w.period
+	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed || hung
 	c.Sample.MemoryStale = w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period
 	w.reportFreshMemory = c.Sample.MemoryStale
 	if !w.sentInv {

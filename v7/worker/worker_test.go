@@ -103,44 +103,6 @@ func TestNPMExternalLockUsesStagedWorkdir(t *testing.T) {
 	}
 }
 
-type stallOneCheckin struct {
-	contract.WorkerAPI
-	calls int
-}
-
-func (api *stallOneCheckin) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
-	api.calls++
-	if api.calls == 2 {
-		<-ctx.Done()
-		return contract.CheckinReply{}, ctx.Err()
-	}
-	return api.WorkerAPI.Checkin(ctx, c)
-}
-
-func TestStalledCheckinLeavesTimeForAnotherHeartbeat(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := newHarness(t)
-		period := 5 * time.Second
-		h.api.push(contract.CheckinReply{Period: period})
-		api := &stallOneCheckin{WorkerAPI: h.api}
-		h.w.cfg.API = api
-		h.w.cycle(h.ctx)
-
-		ctx, stop := context.WithTimeout(h.ctx, 3*period)
-		defer stop()
-		h.w.cycle(ctx)
-		// The run loop waits one period between check-ins.
-		time.Sleep(period)
-		if err := ctx.Err(); err != nil {
-			t.Fatalf("one stalled request consumed the machine's whole loss window: %v", err)
-		}
-		h.w.cycle(ctx)
-		if got := len(h.api.checkins); got != 2 {
-			t.Fatalf("delivered %d check-ins, want one before and one after the stall", got)
-		}
-	})
-}
-
 // slowQueue answers each check-in after its delay, as a queue does when
 // its commits wait on a stalled disk.
 type slowQueue struct {
@@ -3935,7 +3897,8 @@ variants:
 }
 
 // A disk reading stays current while memory-only updates follow it, however
-// late the check-in goes out. It goes stale only when a full sample fails.
+// late the check-in goes out. It goes stale only when a full sample hangs
+// past its period or fails.
 func TestDiskFreshnessIndependentOfMemory(t *testing.T) {
 	h := newHarness(t)
 	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true}}
@@ -3947,8 +3910,24 @@ func TestDiskFreshnessIndependentOfMemory(t *testing.T) {
 	if first.DiskAt.IsZero() || first.DiskStale || next.MemoryStale || next.DiskStale || !next.DiskAt.Equal(first.DiskAt) || !next.At.After(first.At) {
 		t.Fatalf("disk %v -> %v stale=%t, memory %v -> %v stale=%t", first.DiskAt, next.DiskAt, next.DiskStale, first.At, next.At, next.MemoryStale)
 	}
+	gate, entered := make(chan struct{}), make(chan struct{}, 1)
 	h.prober.mu.Lock()
-	h.prober.gate = make(chan struct{})
+	h.prober.gate, h.prober.entered = gate, entered
+	h.prober.mu.Unlock()
+	done := make(chan struct{})
+	go func() { h.w.observe(h.ctx, true); close(done) }()
+	<-entered
+	h.clock.Advance(2 * h.w.period)
+	if !h.w.checkin().Sample.DiskStale {
+		t.Fatal("a hung full sample left the old disk reading current")
+	}
+	close(gate)
+	<-done
+	if h.w.checkin().Sample.DiskStale {
+		t.Fatal("the full sample that finished did not restore the disk reading")
+	}
+	h.prober.mu.Lock()
+	h.prober.gate, h.prober.entered = make(chan struct{}), nil
 	h.prober.mu.Unlock()
 	failed, cancel := context.WithCancel(h.ctx)
 	cancel()

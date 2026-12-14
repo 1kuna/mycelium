@@ -997,6 +997,10 @@ func (s *custodyStep) decide() error {
 				return command.ErrConflict
 			}
 		}
+		// A retransmission can carry a reading frozen before an outage.
+		if report.Retry {
+			report.Sample.MemoryStale = true
+		}
 		small := q.diskReport(report)
 		report = s.req.custodyBase.report
 		if s.req.custodyBase.stagingRoot != nil {
