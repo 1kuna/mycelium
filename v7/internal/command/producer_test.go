@@ -49,8 +49,11 @@ func TestCommandProducers(t *testing.T) {
 		// The content location index is soft state in memory beside the
 		// store; reports and reads never reach the queue's commands.
 		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders,
+		// Recipes are kept beside blobs and live as long as them; neither
+		// reading nor giving one is a queue command.
+		contract.RouteRecipe, contract.RouteRecipePut,
 		// A worker's peer server serves its own cache, outside the queue.
-		contract.RouteBlob,
+		contract.RouteBlob, contract.RouteRecipe,
 	} {
 		expected[pattern]++
 	}

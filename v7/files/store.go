@@ -109,6 +109,7 @@ func blobPath(root, sha string) string        { return filepath.Join(root, "blob
 func uploadPath(root, sha string) string      { return filepath.Join(root, "uploads", sha) }
 func (s *Store) blobPath(sha string) string   { return blobPath(s.root, sha) }
 func (s *Store) gonePath(sha string) string   { return s.blobPath(sha) + ".expired" }
+func (s *Store) recipePath(sha string) string { return filepath.Join(s.root, "recipes", sha[:2], sha) }
 func (s *Store) uploadPath(sha string) string { return uploadPath(s.root, sha) }
 func (s *Store) statePath(sha string) string  { return s.uploadPath(sha) + ".state" }
 
@@ -318,6 +319,7 @@ func (s *Store) removeStored(sha string) error {
 		return err
 	}
 	s.unsynced.Delete(s.blobPath(sha))
+	os.Remove(s.recipePath(sha)) // a recipe lives only as long as its blob
 	return nil
 }
 
