@@ -690,7 +690,10 @@ Everything inside is evictable except what is pinned: entries a live
 attempt or stage holds, and writes still reserved. A write that needs room
 evicts entries nobody uses first, then retained failure files, then
 entries only queued work reads; the queue fetches those again when it
-places that work. Background passes never take what queued work reads.
+places that work. Within each group the entry worth least goes first. Its
+value is how often and how recently this machine's attempts read it,
+times the seconds a fetch or build of it took, per byte. The worker keeps
+that history in `cache-value.json` in its state root. Background passes never take what queued work reads.
 At startup and hourly the worker brings the store back inside the
 reservation, retries outstanding demand and prunes abandoned staging.
 Staging asks the same sweep for room. The retired environment layout from #2948 is cleared once

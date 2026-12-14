@@ -3,9 +3,11 @@ package files
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -505,5 +507,102 @@ func TestFullReservationAdmitsNewWorkByEvictingCache(t *testing.T) {
 	s.disk = func(string) (uint64, uint64, error) { return 5 * gb, 4000 * gb, nil }
 	if _, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(vol, "full-disk"), Bytes: 6 * gb}); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("admitted a write the disk cannot hold: %v", err)
+	}
+}
+
+// The acceptance for #3373: replaying one access trace through the real
+// sweep, the learned value refetches fewer bytes than least recently used.
+// Each attempt reads a shared model most of the time, one of a few rotating
+// datasets, and a burst of one-off inputs that a recency rule mistakes for
+// the entries worth keeping.
+func TestLearnedValueRefetchesLessThanRecencyOnAReplayedTrace(t *testing.T) {
+	type read struct {
+		key   string
+		bytes uint64
+	}
+	rng := rand.New(rand.NewPCG(3373, 1))
+	var trace [][]read
+	for i := range 300 {
+		var attempt []read
+		if rng.IntN(10) < 7 {
+			attempt = append(attempt, read{"model", 40 * gib})
+		}
+		attempt = append(attempt, read{"dataset-" + strconv.Itoa(rng.IntN(4)), 15 * gib})
+		for j := range rng.IntN(3) {
+			attempt = append(attempt, read{"once-" + strconv.Itoa(i) + "-" + strconv.Itoa(j), 25 * gib})
+		}
+		trace = append(trace, attempt)
+	}
+	replay := func(learned bool) (refetched uint64) {
+		vol := t.TempDir()
+		cache := &shelf{freed: new(uint64)}
+		s := NewSweeper(120 * gib).(*sweeper)
+		s.disk = func(string) (uint64, uint64, error) { return 4000 * gib, 8000 * gib, nil }
+		s.Register(cache)
+		clock := time.Unix(0, 0)
+		for _, attempt := range trace {
+			if learned {
+				Ran(s)
+			}
+			for _, r := range attempt {
+				clock = clock.Add(time.Second)
+				i := slices.IndexFunc(cache.entries, func(e contract.CacheEntry) bool { return e.Key == r.key })
+				var produced time.Duration
+				if i < 0 {
+					hold, err := s.Reserve(WithWriteContent(t.Context(), r.key), contract.DiskWrite{Path: filepath.Join(vol, "fetch"), Bytes: r.bytes})
+					if err != nil {
+						t.Fatal(err)
+					}
+					hold.Finish()
+					hold.Release()
+					refetched += r.bytes
+					produced = time.Duration(r.bytes/(100*mib)) * time.Second
+					cache.entries = append(cache.entries, contract.CacheEntry{Key: r.key, Volume: vol, Bytes: r.bytes})
+					i = len(cache.entries) - 1
+				}
+				cache.entries[i].LastUsed = clock
+				if learned {
+					Read(s, r.key, produced, r.bytes)
+				}
+			}
+		}
+		return refetched
+	}
+	recency, value := replay(false), replay(true)
+	t.Logf("refetched %d GiB by recency, %d GiB by learned value", recency/gib, value/gib)
+	if value >= recency {
+		t.Fatalf("learned value refetched %d GiB, no fewer than recency's %d GiB", value/gib, recency/gib)
+	}
+}
+
+// What reads taught survives a worker restart, and history of entries long
+// gone is forgotten.
+func TestLearnedValuePersistsAcrossRestart(t *testing.T) {
+	vol, path := t.TempDir(), filepath.Join(t.TempDir(), "cache-value.json")
+	cache := &shelf{freed: new(uint64), entries: []contract.CacheEntry{{Key: "model", Volume: vol, Bytes: gib}}}
+	first := NewSweeper(0)
+	if err := Learn(first, path); err != nil {
+		t.Fatal(err)
+	}
+	first.Register(cache)
+	Ran(first)
+	Read(first, "model", time.Minute, gib)
+	Read(first, "gone", time.Minute, gib)
+	for range 100 {
+		Ran(first)
+	}
+	if err := first.Trim(t.Context(), vol, false); err != nil {
+		t.Fatal(err)
+	}
+	again := NewSweeper(0)
+	if err := Learn(again, path); err != nil {
+		t.Fatal(err)
+	}
+	learned := again.(*sweeper).assets
+	if learned.Value("model", gib, 0) == 0 || learned.Value("model", gib, 0) != first.(*sweeper).assets.Value("model", gib, 0) {
+		t.Fatalf("restart lost the stored entry's value: %+v", learned.Keys)
+	}
+	if _, kept := learned.Keys["gone"]; kept {
+		t.Fatal("kept the faded history of an entry no longer stored")
 	}
 }

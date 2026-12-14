@@ -2,12 +2,18 @@ package files
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io/fs"
+	"log"
+	"os"
 	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/learn"
 )
 
 // sweeper is the one disk sweep per machine. The worker lends Mycelium
@@ -27,6 +33,11 @@ type sweeper struct {
 	nextWrite uint64
 	reserved  map[uint64]map[*diskReservation]struct{}
 	disk      func(string) (free, total uint64, err error)
+
+	learnMu sync.Mutex
+	assets  learn.Assets // what reads taught about each entry's value (#3373)
+	learned string       // where assets persist; "" keeps them in memory
+	dirty   bool
 }
 
 // NewSweeper returns the machine's sweep inside a reservation of lent
@@ -34,6 +45,73 @@ type sweeper struct {
 // reads no clock.
 func NewSweeper(lent uint64) contract.Sweeper {
 	return &sweeper{lent: lent, disk: usage, reserved: make(map[uint64]map[*diskReservation]struct{})}
+}
+
+// Learn loads what earlier reads taught from path and keeps it there.
+func Learn(sweep contract.Sweeper, path string) error {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return nil
+	}
+	s.learnMu.Lock()
+	defer s.learnMu.Unlock()
+	s.learned = path
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		if err = json.Unmarshal(raw, &s.assets); err != nil {
+			s.assets = learn.Assets{} // the next pass rewrites it
+		}
+	}
+	return err
+}
+
+// Ran starts an attempt's reads of the machine's caches.
+func Ran(sweep contract.Sweeper) {
+	if s, ok := sweep.(*sweeper); ok {
+		s.learnMu.Lock()
+		s.assets.Ran()
+		s.dirty = true
+		s.learnMu.Unlock()
+	}
+}
+
+// Read records an attempt reading a cache entry: produced is how long a
+// miss took to fetch or build it, zero on a hit.
+func Read(sweep contract.Sweeper, key string, produced time.Duration, bytes uint64) {
+	if s, ok := sweep.(*sweeper); ok {
+		s.learnMu.Lock()
+		s.assets.Read(key, produced, bytes)
+		s.dirty = true
+		s.learnMu.Unlock()
+	}
+}
+
+// remember forgets absent entries' faded history and persists the rest.
+// It runs with each count, outside the space lock.
+func (s *sweeper) remember(all []candidate) {
+	s.learnMu.Lock()
+	defer s.learnMu.Unlock()
+	stored := make(map[string]bool, len(all))
+	for _, c := range all {
+		stored[c.entry.Key] = true
+	}
+	before := len(s.assets.Keys)
+	s.assets.Forget(func(key string) bool { return stored[key] })
+	if s.learned == "" || !s.dirty && before == len(s.assets.Keys) {
+		return
+	}
+	raw, err := json.Marshal(&s.assets)
+	if err == nil {
+		err = writeAtomic(s.learned, raw)
+	}
+	if err != nil {
+		log.Printf("files: cache value history: %v", err)
+		return
+	}
+	s.dirty = false
 }
 
 // LentBytes converts a configured reservation in GB.
@@ -304,7 +382,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		return d == dev
 	}
 	all = slices.DeleteFunc(all, func(c candidate) bool { return c.entry.InUse })
-	evictionOrder(all)
+	s.evictionOrder(all)
 	var failed []error
 	// held collects what waiting work reads. It goes only for a write
 	// that needs the room, after everything else.
@@ -421,6 +499,7 @@ func (s *sweeper) count(owners []contract.Evictable) []candidate {
 	s.spaceMu.Lock()
 	s.stored, s.counted = stored, true
 	s.spaceMu.Unlock()
+	s.remember(all)
 	return all
 }
 
@@ -431,12 +510,22 @@ func (s *sweeper) forget(e contract.CacheEntry) {
 }
 
 // evictionOrder puts the entries to give up first at the front: retained
-// failure files after ordinary entries, then least recently used.
-func evictionOrder(all []candidate) {
+// failure files after ordinary entries, each lowest learned value first,
+// then least recently used.
+func (s *sweeper) evictionOrder(all []candidate) {
+	value := make(map[string]float64, len(all))
+	s.learnMu.Lock()
+	for _, c := range all {
+		value[c.entry.Key] = s.assets.Value(c.entry.Key, c.entry.Bytes, c.entry.Recreate)
+	}
+	s.learnMu.Unlock()
 	sort.SliceStable(all, func(i, j int) bool {
 		a, b := all[i].entry, all[j].entry
 		if a.Failure != b.Failure {
 			return !a.Failure
+		}
+		if value[a.Key] != value[b.Key] {
+			return value[a.Key] < value[b.Key]
 		}
 		if !a.LastUsed.Equal(b.LastUsed) {
 			return a.LastUsed.Before(b.LastUsed)

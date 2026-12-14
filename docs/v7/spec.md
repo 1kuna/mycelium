@@ -378,7 +378,8 @@ maintenance:
   reservation the hourly pass keeps MY-58's headroom instead. Only entries
   a live attempt holds and reserved writes are pinned. One sweep per machine
   evicts on demand: unneeded entries, then retained failure files, then
-  entries only queued work reads.
+  entries only queued work reads, each lowest learned value first (reuse
+  decayed per attempt times seconds to produce again, per byte; #3373).
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
   background priority only when ordinary hosts can't take the work. Its
   RAM follows the same memory stop rule as other hosts.
