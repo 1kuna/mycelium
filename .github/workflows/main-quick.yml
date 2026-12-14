@@ -44,7 +44,10 @@ jobs:
           python3 scripts/gate-go-cache.py bash -e <<'CHECKS'
           go build ./...
           go vet ./...
-          go test -race -p=1 -count=1 ./v7/scenario ./skills
+          # Scenario fleets are disposable; keep their SQLite syncs off the shared runner disk.
+          scenario_tmp=$(mktemp -d -p /dev/shm myce-scenario.XXXXXX)
+          trap 'rm -rf "$scenario_tmp"' EXIT
+          TMPDIR=$scenario_tmp go test -race -p=1 -count=1 ./v7/scenario ./skills
           python3 scripts/check-doc-links.py
           CHECKS
 

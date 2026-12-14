@@ -673,7 +673,7 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 	for _, name := range []string{"first", "repeat"} {
 		s.Name = name
 		j := l.submit(s)
-		l.eventually("first attempt finishes", 20*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
+		l.eventually("first attempt finishes", time.Minute, func() bool { return l.job(j.ID).State.Terminal() })
 		j = l.job(j.ID)
 		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "locked package\nprivate\n" {
 			t.Fatalf("%s: unexpected reused result, state=%s attempt=%d code=%s", name, j.State, j.Attempt, j.DiagnosticCode)
@@ -705,7 +705,7 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 	for _, name := range []string{"private-first", "private-repeat"} {
 		s.Name = name
 		j := l.submit(s)
-		l.eventually("private release", 20*time.Second, func() bool {
+		l.eventually("private release", time.Minute, func() bool {
 			return l.job(j.ID).WorkerDataDeletions[1].Verified
 		})
 		j = l.job(j.ID)
