@@ -570,10 +570,12 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		case contract.PhaseRecovering:
 			return nil, false // the worker cannot yet signal the tree
 		case contract.PhaseReleased, contract.PhaseRefused:
-			q.releaseAttempt(w, w.attempt(id), nil)
+			wa := w.attempt(id)
+			q.releaseAttempt(w, wa, nil)
 			if r.Phase == contract.PhaseReleased {
 				return nil, false
 			}
+			a = refusedPrivate(wa, r)
 		default:
 			if alive && !r.PrivateData {
 				return nil, true
@@ -637,7 +639,8 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			q.refused(w, w.job(a.Ref.Job), a.Machine, r.Cause)
 		}
 		q.afterRelease(w, a.Ref.Job)
-		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
+		d := releaseDirective(refusedPrivate(wa, r))
+		return &d, false
 	case contract.PhaseReleased:
 		q.releaseAttempt(w, w.attempt(id), r.Cause)
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
@@ -645,6 +648,16 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		return nil, false // the result arrives through Complete
 	}
 	return stopDirective(a), false
+}
+
+// refusedPrivate: a refused attempt carries no result, so once released
+// the queue holds all it needs and the worker deletes the attempt's
+// private data with a receipt.
+func refusedPrivate(a *store.Attempt, r contract.AttemptReport) *store.Attempt {
+	if r.PrivateData {
+		a.ResultTransferred = true
+	}
+	return a
 }
 
 func releaseDirective(a *store.Attempt) contract.Directive {
