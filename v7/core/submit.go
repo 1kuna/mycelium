@@ -28,11 +28,6 @@ var (
 // piecePrefix names a piece's own stored files in a fan-out spec.
 const piecePrefix = ".myce-pieces/"
 
-const (
-	defaultStartWindow = 150 * time.Second
-	maxStartWindow     = time.Hour
-)
-
 // Submit creates a job, or returns the one already bound to its
 // (project, submission_key). The binding is committed before the reply.
 func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
@@ -525,8 +520,9 @@ func (q *Queue) initialize(w *txn, j *store.Job) {
 	}
 }
 
-// markReady starts a production job's start window: paused and `after:`
-// waits never count against it.
+// markReady starts a production job's start window when its caller set one:
+// paused and `after:` waits never count against it. Without one, production
+// waits for room like any job.
 func (q *Queue) markReady(w *txn, j *store.Job) {
 	if j.Spec.Class != "production" || j.StartBy != nil {
 		return
@@ -535,11 +531,9 @@ func (q *Queue) markReady(w *txn, j *store.Job) {
 		j.StartBy = j.Spec.StartBy
 		return
 	}
-	window := defaultStartWindow
 	if d, err := time.ParseDuration(j.Spec.StartWindow); err == nil && d > 0 {
-		window = d
+		j.StartBy = tptr(w.now.Add(d))
 	}
-	j.StartBy = tptr(w.now.Add(window))
 }
 
 // startBy is a production job's start deadline as of now. The relative
@@ -772,10 +766,6 @@ func validate(s contract.Spec) error {
 		d, err := time.ParseDuration(text)
 		if err != nil || d <= 0 {
 			findings = append(findings, fieldErr(contract.CodeRequestInvalid, field, field+" must be a positive duration"))
-			continue
-		}
-		if field == "start_window" && d > maxStartWindow {
-			findings = append(findings, fieldErr(contract.CodeRequestInvalid, field, "start_window is at most 1h"))
 		}
 	}
 	if s.MemoryLimitGB != nil && *s.MemoryLimitGB <= 0 {
