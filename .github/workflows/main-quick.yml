@@ -10,6 +10,9 @@ on:
       - 'v7/**'
       - 'apps/windows-tray/**'
       - 'scripts/build-personal-windows.ps1'
+      - 'scripts/gate-checks.sh'
+      - 'scripts/gate-related.py'
+      - 'scripts/gate-test-*'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
       - go.sum
@@ -18,7 +21,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Each main commit keeps its own run: deploys read that commit's evidence.
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -88,6 +92,23 @@ jobs:
           go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(SetupBandwidth|SetupSuspension|StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
       - name: Check offline smoke with user namespaces enabled
         run: *offline-smoke
+
+  # Release evidence: every package's Linux-only tests. v7-deploy reads
+  # this job for the commit it ships instead of testing through the queue.
+  linux-release:
+    if: github.repository == '1kuna/mycelium'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Run the Linux-only release tests
+        run: bash scripts/gate-checks.sh release-linux
 
   windows:
     name: windows-${{ matrix.check }}

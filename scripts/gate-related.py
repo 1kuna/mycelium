@@ -89,6 +89,10 @@ def select(base):
 if __name__ == "__main__":
     if sys.argv[1] == "--release":
         print(json.dumps(release_packages(sys.argv[2])))
+    elif sys.argv[1] == "--linux-only":
+        # Every package's Linux-only tests: CI's release evidence for any base.
+        for package, files in release_packages("")["linux"].items():
+            print(f"{package}\t{','.join(files)}")
     else:
         for package, pattern in select(sys.argv[1]):
             print(f"{package}\t{pattern}")
