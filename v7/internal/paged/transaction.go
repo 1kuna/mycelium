@@ -723,10 +723,11 @@ func (b *Batch) Compose(c *Cursor, key Key, parts ...Part) (bool, error) {
 	page := a.Size / PageSize
 	a.Size += int64(buf.Len() - start)
 	for n := page; buf.Len() != 0; n++ {
-		_, err := b.sql().ExecContext(b.ctx, "INSERT OR REPLACE INTO pages VALUES(?,?,?)", a.Object, n, buf.Next(PageSize))
-		if err != nil {
+		data := buf.Next(PageSize)
+		if _, err := b.sql().ExecContext(b.ctx, "INSERT OR REPLACE INTO pages VALUES(?,?,?)", a.Object, n, data); err != nil {
 			return false, err
 		}
+		b.store.written.Add(int64(len(data)))
 	}
 	if int(a.Part) < len(parts) {
 		return false, a.Hash.save(h)
