@@ -199,7 +199,7 @@ func copyVerifiedFile(src io.Reader, dest string, ref contract.FileRef) error {
 	}
 	defer os.Remove(tmp.Name())
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(src, ref.SizeBytes))
+	n, err := io.Copy(io.MultiWriter(drainingFile{newDrain(tmp, 0)}, h), io.LimitReader(src, ref.SizeBytes))
 	if err == nil && n == ref.SizeBytes {
 		var extra [1]byte
 		switch _, readErr := io.ReadFull(src, extra[:]); readErr {
