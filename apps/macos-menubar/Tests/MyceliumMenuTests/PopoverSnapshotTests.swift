@@ -61,11 +61,19 @@ struct PopoverSnapshotTests {
         #expect(Self.greenPixels(rep) == 0)
     }
 
-    @Test func menuBarRing() {
-        let off = MenuBarLabel.ring(phase: .off, share: 0)
-        let lending = MenuBarLabel.ring(phase: .lending, share: 0.38)
-        #expect(off.isTemplate && lending.isTemplate)
-        #expect(off.size == NSSize(width: 16, height: 16))
+    /// The mark from assets/logo draws as a template, fainter while Off.
+    @Test func menuBarMark() throws {
+        func ink(_ phase: Phase) throws -> Int {
+            let image = MenuBarLabel.icon(phase: phase)
+            #expect(image.isTemplate && image.size == NSSize(width: 18, height: 18))
+            let tiff = try #require(image.tiffRepresentation)
+            let rep = try #require(NSBitmapImageRep(data: tiff))
+            var sum = 0
+            for x in 0..<rep.pixelsWide { for y in 0..<rep.pixelsHigh { sum += Int((rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) * 255) } }
+            return sum
+        }
+        let on = try ink(.lending), off = try ink(.off)
+        #expect(on > 0 && off > 0 && off < on)
     }
 }
 

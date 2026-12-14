@@ -13,7 +13,7 @@
           <Component Id="Binaries" Guid="0D5A5717-2128-4DA9-B214-0A63F066E553" Win64="yes">
             <File Id="Tray" Source="$(var.Stage)\Mycelium.exe" KeyPath="yes">
               <Shortcut Id="OpenMycelium" Name="Mycelium" Directory="ProgramMenuFolder"
-                        Advertise="yes" WorkingDirectory="INSTALLDIR" />
+                        Advertise="yes" WorkingDirectory="INSTALLDIR" Icon="AppIcon" />
             </File>
             <File Id="Worker" Source="$(var.Stage)\myce.exe" />
             <File Id="LinuxWorker" Source="$(var.Stage)\myce-linux-amd64" />
@@ -45,6 +45,11 @@
     <Feature Id="App" Title="Mycelium" Level="1">
       <ComponentRef Id="Binaries" />
     </Feature>
+
+    <Icon Id="AppIcon" SourceFile="$(var.Icons)\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.Icons)\installer-dialog.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.Icons)\installer-banner.bmp" />
 
     <!-- Welcome, Install, progress, then a finish page that offers to open
          the app. Launch runs from the unelevated UI process as the user. -->

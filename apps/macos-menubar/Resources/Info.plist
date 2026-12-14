@@ -8,6 +8,8 @@
 	<string>Mycelium</string>
 	<key>CFBundleExecutable</key>
 	<string>Mycelium</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.1kuna.mycelium.personal</string>
 	<key>CFBundleInfoDictionaryVersion</key>

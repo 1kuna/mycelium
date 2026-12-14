@@ -11,6 +11,8 @@ on:
       - 'apps/windows-tray/**'
       - 'scripts/build-personal-windows.ps1'
       - 'scripts/test-personal-windows.ps1'
+      - 'scripts/build-icons.py'
+      - 'assets/logo/**'
       - go.mod
       - go.sum
 
