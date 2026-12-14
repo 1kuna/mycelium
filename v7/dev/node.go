@@ -313,7 +313,7 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
 	go n.pruneRecords(ctx)
 	if n.routes == nil || !n.routes.remoteStore() {
-		n.store.KeepCopies(ctx, n.host)
+		n.store.KeepCopies(ctx, n.host, n.Queue.OldestFiles)
 	}
 	if n.cold != nil {
 		pause := filepath.Join(filepath.Dir(n.cfg.DB), "file-store.pause")

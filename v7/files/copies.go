@@ -19,6 +19,7 @@ import (
 type CopyHolder struct {
 	Machine   string
 	Hosts     []string // every host this machine needs to be reachable, itself included
+	Disk      string   // the lent disk it is; two machines lending one disk hold the same bytes
 	Present   bool     // checking in, lending and allowed to retain data
 	Kept      bool     // reported kept by the machine's current session
 	Cached    bool     // holds the bytes in its evictable cache
@@ -58,8 +59,12 @@ func safe(hs []CopyHolder) bool {
 	return false
 }
 
-func without(hs []CopyHolder, machine string) []CopyHolder {
-	return slices.DeleteFunc(slices.Clone(hs), func(h CopyHolder) bool { return h.Machine == machine })
+// without is hs once gone drops the file: gone leaves, and so does every
+// other machine that lends the same disk, since they hold the same bytes.
+func without(hs []CopyHolder, gone CopyHolder) []CopyHolder {
+	return slices.DeleteFunc(slices.Clone(hs), func(h CopyHolder) bool {
+		return h.Machine == gone.Machine || gone.Disk != "" && h.Disk == gone.Disk
+	})
 }
 
 // better orders keepers: storage machines, then machines that already have
@@ -103,8 +108,8 @@ func PlaceCopies(size uint64, condemned bool, hs []CopyHolder) CopyDecision {
 	slices.SortStableFunc(leaving, func(a, b CopyHolder) int { return cmp.Compare(rank(b.WantsOut), rank(a.WantsOut)) })
 	remaining := hs
 	for _, h := range leaving {
-		if h.counts() && !h.Fixed && safe(without(remaining, h.Machine)) {
-			remaining = without(remaining, h.Machine)
+		if h.counts() && !h.Fixed && safe(without(remaining, h)) {
+			remaining = without(remaining, h)
 			d.Drop = append(d.Drop, h.Machine)
 		}
 	}
@@ -118,7 +123,7 @@ func PlaceCopies(size uint64, condemned bool, hs []CopyHolder) CopyDecision {
 		}
 		added := target
 		added.Kept, added.Releasing = true, false
-		with := append(without(hs, target.Machine), added)
+		with := append(slices.DeleteFunc(slices.Clone(hs), func(h CopyHolder) bool { return h.Machine == target.Machine }), added)
 		if !helps(hs, with, target) {
 			continue
 		}
@@ -147,7 +152,7 @@ func helps(before, with []CopyHolder, target CopyHolder) bool {
 		return safe(with) || !slices.ContainsFunc(before, func(h CopyHolder) bool { return h.counts() && !independent(h, target) })
 	}
 	for _, h := range before {
-		if h.counts() && !h.Fixed && (h.WantsOut || target.Storage && !h.Storage) && safe(without(with, h.Machine)) {
+		if h.counts() && !h.Fixed && (h.WantsOut || target.Storage && !h.Storage) && safe(without(with, h)) {
 			return true
 		}
 	}
@@ -159,13 +164,15 @@ func helps(before, with []CopyHolder, target CopyHolder) bool {
 const storeName = ""
 
 // copies is the queue's side of the two-copy rule, inside the location
-// index and under its lock. Every file the store holds or a machine keeps
-// should be kept by two machines that share no host. Like the index it is
+// index and under its lock. Every file the queue references, the store
+// holds or a machine keeps should be kept by two machines that share no
+// host. Like the index it is
 // soft state: what machines report after a restart rebuilds it, and nothing
 // here is a promise a machine has to remember.
 type copies struct {
 	host      string              // the queue's own machine; "" while the store keeps no copies
 	own       map[string]int64    // the store's own files
+	refs      map[string]int64    // the files the queue's index references, wherever their bytes are
 	listing   map[string]struct{} // files removed while own was first listed; nil once it is complete
 	condemned map[string]struct{} // digests retention removed and nothing stored again
 	dirty     map[string]struct{} // digests whose holders changed
@@ -187,6 +194,7 @@ type keeper struct {
 	keptBytes int64
 	storage   bool
 	via       string // the machine it is reached through, when it is a lent disk
+	disk      string // the lent disk's own ID, the same through every machine that mounts it
 	room      int64
 	short     int64
 	present   bool                        // serving and current at the last look
@@ -233,6 +241,9 @@ func (x *index) stored(ref contract.FileRef) {
 	}
 	x.own[ref.SHA256] = ref.SizeBytes
 	delete(x.condemned, ref.SHA256)
+	if x.refs != nil {
+		x.refs[ref.SHA256] = ref.SizeBytes // the queue indexes it before the upload is acknowledged
+	}
 	if x.host != "" {
 		x.fresh[ref.SHA256] = x.reports
 	}
@@ -249,8 +260,39 @@ func (x *index) removed(sha string, condemned bool) {
 	}
 	if condemned {
 		x.condemned[sha] = struct{}{}
+		delete(x.refs, sha)
 	}
 	x.touch(sha)
+	x.nudge()
+}
+
+// referenced replaces the files the queue's index references with a later
+// reading of it. A file the store took while the index was read stays.
+func (x *index) referenced(refs []contract.FileRef) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	now := make(map[string]int64, len(refs))
+	for _, ref := range refs {
+		if _, condemned := x.condemned[ref.SHA256]; !condemned {
+			now[ref.SHA256] = ref.SizeBytes
+		}
+	}
+	for sha, size := range x.refs {
+		if _, still := now[sha]; still {
+			continue
+		}
+		if _, held := x.own[sha]; held {
+			now[sha] = size
+		} else {
+			x.touch(sha)
+		}
+	}
+	for sha := range now {
+		if _, was := x.refs[sha]; !was {
+			x.touch(sha)
+		}
+	}
+	x.refs = now
 	x.nudge()
 }
 
@@ -297,10 +339,15 @@ func (x *index) suspect(sha string, machines []string) {
 
 // hosts is every host a machine needs to be reachable.
 func (h *holding) hosts(name string) []string {
-	if h.via == "" {
-		return []string{name}
+	hosts := []string{name}
+	if h.via != "" {
+		hosts = append(hosts, h.via)
 	}
-	return []string{name, h.via}
+	if h.disk != "" {
+		// A share mounted by several machines is one host however it is reached.
+		hosts = append(hosts, "disk:"+h.disk)
+	}
+	return hosts
 }
 
 // checks lists the files a machine should hash again.
@@ -412,7 +459,7 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 		return nil, nil
 	}
 	x.reports++
-	h.listed, h.storage, h.via = x.reports, r.Storage, r.Via
+	h.listed, h.storage, h.via, h.disk = x.reports, r.Storage, r.Via, r.Disk
 	if r.Room > h.room {
 		h.failed, x.rescan = nil, true
 	}
@@ -482,15 +529,28 @@ func (x *index) relieve(h *holding) {
 }
 
 // file is a digest's size, and whether the two-copy rule covers it: the
-// store holds it, or some machine keeps or is asked to keep it. A file
-// that is only in caches came from elsewhere and is not the queue's.
+// queue's index references it, the store holds it, or some machine keeps
+// it. A file that is only in caches came from elsewhere and is not the
+// queue's. The size is the index's or the store's; a file neither knows
+// takes the largest a keeper reports, so a truncated copy never sets it.
 func (x *index) file(sha string) (size int64, covered bool) {
-	size, covered = x.own[sha]
+	size, covered = x.refs[sha]
+	if own, held := x.own[sha]; held {
+		size, covered = own, true
+	}
+	known := covered
 	for machine := range x.holders[sha] {
 		h := x.machines[machine]
-		size = h.files[sha]
 		if _, kept := h.kept[sha]; kept {
 			covered = true
+			if !known {
+				size = max(size, h.files[sha])
+			}
+		}
+	}
+	if !covered {
+		for machine := range x.holders[sha] {
+			size = max(size, x.machines[machine].files[sha])
 		}
 	}
 	if _, condemned := x.condemned[sha]; condemned {
@@ -537,13 +597,13 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 		if _, failed := h.failed[sha]; failed {
 			room = 0
 		}
-		if _, suspect := h.suspect[sha]; suspect {
-			continue // unverified bytes are no copy, and no place to put one
+		if _, suspect := h.suspect[sha]; suspect || held && h.files[sha] != size {
+			continue // unverified or short bytes are no copy, and no place to put one
 		}
 		if !held && !keeping && (!candidates || !h.present || room < size || free && h.fetching != "") {
 			continue
 		}
-		c := CopyHolder{Machine: name, Hosts: h.hosts(name), Present: h.present, Cached: held, Keeping: keeping,
+		c := CopyHolder{Machine: name, Hosts: h.hosts(name), Disk: h.disk, Present: h.present, Cached: held, Keeping: keeping,
 			Storage: h.storage, Room: uint64(max(room, 0))}
 		if _, kept := h.kept[sha]; kept {
 			c.Kept, c.Cached = true, false
@@ -567,6 +627,13 @@ func (x *index) decide(sha string) {
 		return
 	}
 	_, condemned := x.condemned[sha]
+	for machine := range x.holders[sha] {
+		// Bytes of another size are not this file: their holder hashes
+		// them again, and removes what the hash proves wrong.
+		if h := x.machines[machine]; !condemned && h.files[sha] != size {
+			h.suspect = set(h.suspect, sha)
+		}
+	}
 	all := x.holdersOf(sha, size, true, false)
 	d := PlaceCopies(uint64(size), condemned, all)
 	for _, machine := range d.Drop {
@@ -696,6 +763,7 @@ func (x *index) relieveOwn(short uint64) {
 func (x *index) releaseOwn() []string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	x.look(x.now())
 	var out []string
 	for sha := range x.ownReview {
 		if _, held := x.own[sha]; held && x.mayDrop(sha, storeName) {
@@ -707,11 +775,40 @@ func (x *index) releaseOwn() []string {
 	return out
 }
 
+// confirmOwn decides again, as the store is about to unlink sha, whether
+// it still may: the holders it counted on may have left since releaseOwn.
+// A file that has to stay counts as the store's copy again.
+func (x *index) confirmOwn(sha string) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.look(x.now())
+	delete(x.ownGoing, sha)
+	if _, held := x.own[sha]; held && x.mayDrop(sha, storeName) {
+		x.ownGoing = set(x.ownGoing, sha)
+		return true
+	}
+	x.touch(sha)
+	x.nudge()
+	return false
+}
+
+// keepOwn puts back a file the store could not unlink.
+func (x *index) keepOwn(sha string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	delete(x.ownGoing, sha)
+	x.touch(sha)
+}
+
 // elsewhere reports whether a present machine keeps sha at size (-1: any
-// size), and whether any machine, present or not, was last known to.
+// size), and whether the file is known at all: the queue's index
+// references it, or a machine, present or not, was last known to keep it.
 func (x *index) elsewhere(sha string, size int64) (present, known bool) {
 	x.mu.RLock()
 	defer x.mu.RUnlock()
+	if ref, ok := x.refs[sha]; ok && (size < 0 || ref == size) {
+		known = true
+	}
 	for machine := range x.holders[sha] {
 		h := x.machines[machine]
 		if _, kept := h.kept[sha]; !kept || size >= 0 && h.files[sha] != size {
@@ -724,7 +821,10 @@ func (x *index) elsewhere(sha string, size int64) (present, known bool) {
 	return present, known
 }
 
-// protection counts the covered files by whether they are safe.
+// protection counts the covered files by how many copies count: two that
+// share no host, at least one, or none. A file the queue references whose
+// bytes no present machine keeps and the store does not hold has none,
+// wherever else its bytes may be.
 func (x *index) protection(now time.Time) contract.Copies {
 	var out contract.Copies
 	if !x.active() {
@@ -737,13 +837,33 @@ func (x *index) protection(now time.Time) contract.Copies {
 		}
 		seen[sha] = struct{}{}
 		size, _ := x.file(sha)
-		if safe(x.holdersOf(sha, size, false, false)) {
+		hs := x.holdersOf(sha, size, false, false)
+		for i := range hs {
+			// A machine that fell silent since anything last reported is
+			// away now, whether or not the rule has looked yet.
+			if h := x.machines[hs[i].Machine]; h != nil {
+				hs[i].Present = h.host != "" && h.current(now)
+			}
+		}
+		switch {
+		case safe(hs):
 			out.Safe++
 			out.SafeBytes += size
-		} else {
+		case slices.ContainsFunc(hs, CopyHolder.counts):
 			out.Under++
 			out.UnderBytes += size
+		default:
+			out.None++
+			out.NoneBytes += size
+			out.NoneSample = append(out.NoneSample, sha)
 		}
+	}
+	defer func() {
+		slices.Sort(out.NoneSample)
+		out.NoneSample = out.NoneSample[:min(len(out.NoneSample), 20)]
+	}()
+	for sha := range x.refs {
+		count(sha)
 	}
 	for sha := range x.own {
 		count(sha)
@@ -773,13 +893,19 @@ func (x *index) protection(now time.Time) contract.Copies {
 	return out
 }
 
+// refsPeriod is how often the files the queue's index references are read
+// again. Files the store takes or retention removes are followed as they
+// happen; the reading catches what changed any other way.
+const refsPeriod = time.Minute
+
 // KeepCopies starts the two-copy rule for this store, the kept files of the
-// queue's own machine host: it lists what the store holds, then answers
-// each machine's holdings report with the files to keep and drop until ctx
-// ends. The store is listed when the first machine offers room, so a fleet
-// that lends none pays nothing, and nothing is decided before the listing
-// is complete.
-func (s *Store) KeepCopies(ctx context.Context, host string) {
+// queue's own machine host: it reads the files the queue's index references
+// (refs, which takes no queue lock) and lists what the store holds, then
+// answers each machine's holdings report with the files to keep and drop
+// until ctx ends. Both are read when the first machine offers room, so a
+// fleet that lends none pays nothing, and nothing is decided before both
+// are complete.
+func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]contract.FileRef, error)) {
 	s.index.mu.Lock()
 	s.index.host = host
 	s.index.mu.Unlock()
@@ -789,12 +915,31 @@ func (s *Store) KeepCopies(ctx context.Context, host string) {
 			return
 		case <-s.index.lent:
 		}
+		for read := false; !read; {
+			referenced, err := refs()
+			if read = err == nil; read {
+				s.index.referenced(referenced)
+				continue
+			}
+			log.Printf("queue: could not read the file index, so no file is placed yet: %v", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(contract.IdlePeriod):
+			}
+		}
 		files, condemned := s.list()
 		s.index.listed(files, condemned)
+		again := time.NewTicker(refsPeriod)
+		defer again.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-again.C:
+				if referenced, err := refs(); err == nil {
+					s.index.referenced(referenced)
+				}
 			case <-s.index.wake:
 			}
 			s.index.relieveOwn(s.short())
@@ -824,12 +969,17 @@ func (s *Store) short() uint64 {
 }
 
 // release unlinks one of the store's own files that two other machines
-// keep. No tombstone is left: the file is still stored, elsewhere.
+// keep, decided again under the placement lock just before the unlink. No
+// tombstone is left: the file is still stored, elsewhere.
 func (s *Store) release(sha string) error {
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
+	if !s.index.confirmOwn(sha) {
+		return nil
+	}
 	if err := s.local.removeStored(sha); err != nil {
+		s.index.keepOwn(sha)
 		return err
 	}
 	return localfs.SyncParent(s.blobPath(sha))

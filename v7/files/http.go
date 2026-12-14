@@ -159,8 +159,8 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 			if err != nil {
 				continue
 			}
-			defer res.Body.Close()
 			if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
+				res.Body.Close()
 				continue
 			}
 			for _, name := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Cache-Control"} {
@@ -170,6 +170,7 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 			}
 			w.WriteHeader(res.StatusCode)
 			_, _ = io.Copy(w, res.Body)
+			res.Body.Close()
 			return
 		}
 	}

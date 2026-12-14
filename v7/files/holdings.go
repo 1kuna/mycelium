@@ -38,6 +38,7 @@ type index struct {
 
 type holding struct {
 	session, version string
+	seq              uint64 // the session's latest report applied
 	host, pin        string // host "" serves no peers
 	port             int
 	files            map[string]int64
@@ -83,8 +84,15 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 	}
 	if h.session != r.Session {
 		x.retired = x.retired.Add(h.moved)
-		h.session, h.moved, h.version = r.Session, contract.Moved{}, ""
+		h.session, h.moved, h.version, h.seq = r.Session, contract.Moved{}, "", 0
 	}
+	if r.Seq < h.seq {
+		// An earlier report arriving late says nothing about now: applied,
+		// it would bring back files this machine has since dropped.
+		reply.Known = true
+		return reply
+	}
+	h.seq = r.Seq
 	h.moved, h.reported = r.Moved, x.now()
 	h.host, h.port, h.pin = "", 0, ""
 	if r.Peer != nil {
@@ -223,7 +231,7 @@ func (s *Store) serveHoldings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	invalid := func(sha string) bool { return !validSHA(sha) }
-	if slices.ContainsFunc(report.Kept, invalid) || slices.ContainsFunc(report.Failed, invalid) || slices.ContainsFunc(report.Sound, invalid) || report.Room < 0 || report.Short < 0 {
+	if slices.ContainsFunc(report.Kept, invalid) || slices.ContainsFunc(report.Failed, invalid) || slices.ContainsFunc(report.Sound, invalid) || report.Room < 0 || report.Short < 0 || len(report.Disk) > 64 {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid holdings report")
 		return
 	}

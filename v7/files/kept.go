@@ -147,17 +147,21 @@ func (k *Keeper) takeFailed() (failed, sound []string) {
 	return failed, sound
 }
 
-// check hashes a file a fetcher could not verify from this machine. Bytes
-// that are not the file they are named for are no copy of it: both names
-// go. A whole file is reported sound.
+// check hashes a file a fetcher could not verify from this machine. Only a
+// hash that ran to the end and differs proves the bytes are not the file
+// they are named for: then the name goes. A file that could not be read
+// stays, unreported, and is hashed again when the queue next asks. A whole
+// file is reported sound.
 func (k *Keeper) check(ref contract.FileRef) {
 	whole := true
 	for _, path := range []string{keptPath(k.s.root, ref.SHA256), filepath.Join(k.s.root, contract.FileKey(ref))} {
 		got, err := hashFile(path)
-		if missing(err) {
-			continue
-		}
-		if err != nil || got != ref {
+		switch {
+		case missing(err):
+		case err != nil:
+			whole = false
+			log.Printf("files: could not check %s: %v", path, err)
+		case got != ref:
 			whole = false
 			log.Printf("files: %s does not match its digest; removing it", path)
 			_ = os.Remove(path)

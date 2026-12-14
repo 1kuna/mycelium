@@ -197,6 +197,7 @@ func (r *reporter) once(ctx context.Context) (time.Duration, error) {
 		return contract.IdlePeriod, err
 	}
 	r.report.Files, r.report.Kept, r.report.Moved = nil, nil, r.moved.now()
+	r.report.Seq++
 	if r.keeper != nil && r.report.Peer != nil {
 		r.report.Room, r.report.Short = r.keeper.room()
 	}
@@ -209,6 +210,7 @@ func (r *reporter) once(ctx context.Context) (time.Duration, error) {
 		if r.report.Files == nil {
 			r.report.Files = []contract.FileRef{}
 		}
+		r.report.Seq++
 		reply, err = r.post(ctx)
 	}
 	if err != nil {
@@ -226,9 +228,11 @@ func (r *reporter) once(ctx context.Context) (time.Duration, error) {
 // still has an entry for it.
 func (r *reporter) scan() error {
 	if r.marker != "" {
-		if _, err := os.Stat(r.marker); err != nil {
+		id, err := diskID(r.marker)
+		if err != nil {
 			return err
 		}
+		r.report.Disk = id
 	}
 	dirs := [2]string{r.dir, filepath.Join(filepath.Dir(r.dir), "kept")}
 	var modified [2]time.Time
@@ -316,17 +320,38 @@ func (t *transfer) Share(ctx context.Context, share Sharing) {
 	go ReportHoldings(ctx, t.base, t.token, t.hc, share, peers, &t.moved)
 }
 
-// diskMarker names a folder an operator lent as a storage disk. A share
-// that is not mounted has no marker, so nothing is ever written to the
-// empty folder under it.
+// diskMarker names a folder an operator lent as a storage disk, and holds
+// the disk's own ID. A share that is not mounted has no marker, so nothing
+// is ever written to the empty folder under it. Every machine that mounts
+// the share reads the same ID, so the queue counts it as one disk.
 const diskMarker = ".myce-storage"
 
-// PrepareDisk marks root, an existing folder, as a lent storage disk.
+// PrepareDisk marks root, an existing folder, as a lent storage disk. A
+// disk that already has an ID keeps it.
 func PrepareDisk(root string) error {
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
 		return errors.Join(err, errors.New("storage disk must be an existing folder"))
 	}
-	return writeAtomic(filepath.Join(root, diskMarker), nil)
+	marker := filepath.Join(root, diskMarker)
+	if _, err := diskID(marker); err == nil {
+		return nil
+	}
+	return writeAtomic(marker, []byte(randomName()+"\n"))
+}
+
+// diskID reads a lent disk's ID from its marker, each time it is needed:
+// two machines that prepared one share at once both end with the ID that
+// was written last.
+func diskID(marker string) (string, error) {
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(string(data))
+	if id == "" || len(id) > 64 {
+		return "", errors.New("storage disk has no ID: prepare it again")
+	}
+	return id, nil
 }
 
 // LendDisk serves root, a folder on another disk or a mounted share, as a
@@ -336,7 +361,7 @@ func PrepareDisk(root string) error {
 // copies stop counting until it is back.
 func (t *transfer) LendDisk(ctx context.Context, host, root string, lent uint64) error {
 	marker := filepath.Join(root, diskMarker)
-	if _, err := os.Stat(marker); err != nil {
+	if _, err := diskID(marker); err != nil {
 		return err
 	}
 	moved := &meter{}
