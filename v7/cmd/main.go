@@ -297,10 +297,12 @@ func workerRole(args []string) error {
 	if err := runtime.ReapInheritedChildren(); err != nil {
 		return fmt.Errorf("restore inherited child waits: %w", err)
 	}
-	n, token, pin, err := node(args, "worker", nil)
+	var flags *flag.FlagSet
+	n, token, pin, err := node(args, "worker", func(f *flag.FlagSet) { flags = f })
 	if err != nil {
 		return err
 	}
+	configPath := flags.Lookup("config").Value.String()
 	n.Slice = runtime.WorkerSlice(n.Slice)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -331,5 +333,9 @@ func workerRole(args []string) error {
 		return err
 	}
 	return runPlatformWorker(ctx, dev.WorkerConfig{Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
-		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Restart: reexec})
+		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Restart: reexec,
+		Storage: func() (float64, error) {
+			n, err := client.ReadInstalled(configPath)
+			return n.StorageGB, err
+		}})
 }

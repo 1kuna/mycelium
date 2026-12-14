@@ -673,17 +673,27 @@ succeed before allowing demotion. If restoration is deferred for hot disk
 capacity, remove the pause file after these checks so verified demotion
 can make room. Check that the upload-restoration marker is written.
 
-### v7 worker disk retention
+### v7 worker storage reservation
 
-The worker checks the disk floor on check-in and sweeps when a volume crosses
-below it or queued work needs more room. At startup and hourly, the worker
-also reclaims idle cache until free space reaches 20% of the cache volume or
-150 GiB, whichever is smaller, with the admission floor as a minimum. It
-retries outstanding pressure and prunes abandoned staging in the same pass.
-Staging can ask the same sweep for room.
-Running and queued work keep the entries they reference. Registered extension
-recipes are also protected because a production release can still reference
-them between jobs. The retired environment layout from #2948 is cleared once
+Each worker lends Mycelium one storage reservation, `storage_gb` in its
+config (`myce join --storage-gb N` or `myce install worker --storage-gb N`).
+Its caches, environments, inputs, models and attempt writes all count
+against it, and it never takes the volume below the MY-58 floor. Without
+`storage_gb`, writes may use the room above the floor and the hourly pass
+restores free space to 20% of the volume or 150 GiB, whichever is smaller.
+To change it,
+edit `storage_gb` in the installed config. The worker applies it at its
+next disk pass, at most an hour later. A lowered reservation trims the
+store back inside it.
+
+Everything inside is evictable except what is pinned: entries a live
+attempt or stage holds, and writes still reserved. A write that needs room
+evicts entries nobody uses first, then retained failure files, then
+entries only queued work reads; the queue fetches those again when it
+places that work. Background passes never take what queued work reads.
+At startup and hourly the worker brings the store back inside the
+reservation, retries outstanding demand and prunes abandoned staging.
+Staging asks the same sweep for room. The retired environment layout from #2948 is cleared once
 recovered attempts release custody. A build with unresolved process custody
 stays in place.
 
@@ -1226,9 +1236,9 @@ projects:
 
 ### Disk
 
-The disk floor (about 40 GiB free, MY-58) governs admission on each machine.
-The queue file store, environment, file and model caches, and retained attempt
-files share the room above it; nothing needs sizing at install. Installed
+Each worker's storage reservation governs its admission (see
+[the worker storage reservation](#v7-worker-storage-reservation)). The queue
+file store keeps the disk floor (about 40 GiB free, MY-58) as its limit. Installed
 services may still pass the retired `--file-store-bytes`,
 `--file-store-production-reserve`, `--environment-cache-bytes` and
 `--file-cache-bytes` for one release; they are ignored.

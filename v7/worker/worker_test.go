@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/plan"
 )
 
@@ -652,7 +653,7 @@ func TestPlannerSharedGrantLaunches(t *testing.T) {
 			LogicalCPUs: 8, RAMBytes: 64 * gib, Chassis: "server", Devices: []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 24 * gib}}},
 		Sample: contract.Sample{At: now, FreeCPUs: 6,
 			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 60 * gib}, {Name: "fake:0", CapacityBytes: 24 * gib, FreeBytes: 16 * gib}},
-			Disk:     []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, FloorBytes: 40 * gib}},
+			Disk:     []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, RoomBytes: 460 * gib, LentBytes: 960 * gib}},
 			Attempts: []contract.AttemptReading{{Ref: held.Ref, Footprint: held.Expected, HighWater: held.Expected, Clean: true}}}}
 	p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
 	if len(p.Starts) != 1 || p.Starts[0].Job != "prod" || len(p.Stops) != 0 {
@@ -2619,8 +2620,8 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	h := newHarness(t)
 	sweep := recordingDiskSweep{needed: make(chan uint64, 8)}
 	h.w.cfg.Sweeper = sweep
-	setFree := func(free uint64) {
-		h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", Roots: []string{h.root}, FreeBytes: free, FloorBytes: 40 << 30}}
+	setRoom := func(room uint64) {
+		h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", Roots: []string{h.root}, FreeBytes: 100 << 30, RoomBytes: room}}
 	}
 	awaitSweep := func(want uint64) {
 		t.Helper()
@@ -2633,7 +2634,7 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 			t.Fatal("maintenance did not sweep")
 		}
 	}
-	setFree(41 << 30)
+	setRoom(1 << 30)
 	h.cycle()
 	done := make(chan struct{})
 	go func() {
@@ -2642,7 +2643,7 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	}()
 	defer func() { h.stop(); <-done }()
 	awaitSweep(0)
-	setFree(39 << 30)
+	setRoom(0) // the reservation is full
 	h.cycle()
 	awaitSweep(0)
 
@@ -2856,7 +2857,7 @@ func TestSweepRemovesOnlyReleasedLaunchCopies(t *testing.T) {
 	h.w.wg.Wait()
 	cfg := h.config()
 	cfg.Node.CacheRoot = t.TempDir()
-	cfg.Sweeper = files.NewSweeper()
+	cfg.Sweeper = files.NewSweeper(0)
 	w, err := newWorker(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -2916,7 +2917,7 @@ func TestNoRetainedDataCrashDuringCleanup(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
 	w.inventory.StorageRole = contract.NoRetainedData
-	sweep := files.NewSweeper()
+	sweep := files.NewSweeper(0)
 	cache := filepath.Join(h.root, "cache")
 	stager := files.NewStager(cache, "", h.xfer, sweep)
 	w.cfg.Sweeper, w.cfg.Stager = sweep, stager
@@ -3678,7 +3679,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sizes.json"), []byte(`{"image":4294967296}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	w.cfg.Envs = env.New(dir, files.NewSweeper(), h.runner)
+	w.cfg.Envs = env.New(dir, files.NewSweeper(0), h.runner)
 	const gb = 1 << 30
 	now := w.clock.Now()
 	m := contract.MachineView{
@@ -3689,7 +3690,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 		},
 		Sample: contract.Sample{At: now, FreeCPUs: 8,
 			Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 * gb, FreeBytes: 32 * gb}},
-			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 100 * gb, FreeBytes: 43 * gb, FloorBytes: 40 * gb}},
+			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 100 * gb, FreeBytes: 43 * gb, RoomBytes: 3 * gb, LentBytes: 60 * gb}},
 		},
 	}
 	j := contract.JobView{
@@ -3800,7 +3801,7 @@ variants:
 			now := w.clock.Now()
 			m := contract.MachineView{ID: "a", Role: "node", Fresh: true, Lending: true, Prewarm: true,
 				Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}, MemoryLayout: "discrete"}, LogicalCPUs: 8, RAMBytes: 32 * gb, Chassis: "server", Fingerprint: "fp", Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 * gb}}},
-				Sample:    contract.Sample{At: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 * gb, FreeBytes: 32 * gb}, {Name: "cuda:0", CapacityBytes: 24 * gb, FreeBytes: 24 * gb}}, Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 100 * gb, FreeBytes: 90 * gb, FloorBytes: 40 * gb}}}}
+				Sample:    contract.Sample{At: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 * gb, FreeBytes: 32 * gb}, {Name: "cuda:0", CapacityBytes: 24 * gb, FreeBytes: 24 * gb}}, Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 100 * gb, FreeBytes: 90 * gb, RoomBytes: 50 * gb, LentBytes: 60 * gb}}}}
 			j := contract.JobView{ID: "job", Project: "p", Class: "experiment", State: contract.StateQueued, Ready: true, Queued: now.Add(-time.Hour), Work: "work",
 				Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, FirstRunDevice: gb, CPUCores: 1, FirstRunHost: gb, Environment: &contract.EnvironmentRecipe{Key: "new-build"}}}}
 
@@ -3852,5 +3853,30 @@ func TestDiskFreshnessCachePublication(t *testing.T) {
 	h.w.observe(h.ctx, true)
 	if c := h.w.checkin(); !slices.Contains(c.Ready, "build") || !slices.Contains(c.Cached, "files/new") || c.Sample.Disk[0].FreeBytes != 43<<30 {
 		t.Fatal("published inventory missing from next full disk sample")
+	}
+}
+
+// The owner changes the storage reservation in the installed config; the
+// running worker applies it at its next disk pass, without a restart.
+func TestStorageReservationChangesWithoutRestart(t *testing.T) {
+	h := newHarness(t)
+	sweep := files.NewSweeper(files.LentBytes(500))
+	h.w.cfg.Sweeper = sweep
+	h.w.cfg.Node.StorageGB = 500
+	installed := 500.0
+	h.w.cfg.Storage = func() (float64, error) { return installed, nil }
+	lent := func() uint64 {
+		id, err := localfs.Volume(h.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{h.root}}})[0].LentBytes
+	}
+	if h.w.lend() || lent() > 500<<30 {
+		t.Fatalf("an unchanged reservation changed: lent %d", lent())
+	}
+	installed = 1
+	if !h.w.lend() || lent() != 1<<30 {
+		t.Fatalf("the new reservation did not apply: lent %d", lent())
 	}
 }

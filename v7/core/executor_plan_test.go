@@ -550,7 +550,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			c.Inventory.Kind.MemoryLayout = "discrete"
 			c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}
 			c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
-			c.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 100 << 30, FreeBytes: 90 << 30, FloorBytes: 40 << 30}}
+			c.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 100 << 30, FreeBytes: 90 << 30, RoomBytes: 50 << 30, LentBytes: 60 << 30}}
 			c.Environments = map[string]contract.EnvironmentPreparation{active: {State: contract.EnvironmentBuilding, PrepareID: "active"}}
 			c.BuildStaging = map[string]uint64{target: 1 << 30}
 			// Keep the inline path for older workers. On the competing
@@ -670,7 +670,7 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		c.Inventory.Kind.MemoryLayout = "discrete"
 		c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}
 		c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
-		c.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 100 << 30, FreeBytes: 90 << 30, FloorBytes: 40 << 30}}
+		c.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 100 << 30, FreeBytes: 90 << 30, RoomBytes: 50 << 30, LentBytes: 60 << 30}}
 		c.BuildStaging = map[string]uint64{key: 1 << 30}
 		check := func() contract.CheckinReply {
 			t.Helper()

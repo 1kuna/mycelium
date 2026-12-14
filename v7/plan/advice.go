@@ -122,7 +122,7 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 			}
 			action := fit.action
 			if fit.diskWait {
-				action += " once enough disk space is free above the machine's floor"
+				action += " once its storage reservation has room"
 			}
 			advice = append(advice, fmt.Sprintf("%d %s %s. %s.", fit.machines, unit, room, action))
 		}

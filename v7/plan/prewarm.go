@@ -67,7 +67,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	case r.m.volumes.space != nil && p.preparationDiskBlocked(r):
 		state.Detail = "waiting for disk headroom on the state or cache volume"
 	case p.preparationDiskBlocked(r):
-		state.Detail = fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)",
+		state.Detail = fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes of room in the storage reservation)",
 			r.preparationDisk(), max(0, r.m.disk))
 	}
 	p.out.Environments[j.v.ID] = state
@@ -127,7 +127,7 @@ func (p *pass) canPrepare(r *route) bool {
 func (p *pass) preparationDiskBlocked(r *route) bool {
 	m := r.m
 	if m.volumes.space != nil {
-		return !r.diskFits() || m.v.Sample.AtDiskFloor()
+		return !r.diskFits() || m.v.Sample.DiskFull()
 	}
 	room, blocked := m.disk, r.diskBlocked
 	// The ledger has already debited a selected recipe. Share
@@ -136,7 +136,7 @@ func (p *pass) preparationDiskBlocked(r *route) bool {
 		room += m.preparationDisk
 		blocked = room < r.scratch
 	}
-	return blocked || m.v.Sample.AtDiskFloor() ||
+	return blocked || m.v.Sample.DiskFull() ||
 		m.v.Environments[r.missing.Key].State != contract.EnvironmentBuilding && room < clampBytes(r.preparationDisk())
 }
 

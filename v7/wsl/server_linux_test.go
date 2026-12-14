@@ -293,7 +293,7 @@ func TestGuestReservationDuringPrepare(t *testing.T) {
 			server := &testRunner{}
 			api := &guestAdmission{paired: make(chan struct{}), cancel: cancel}
 			runner := preparingGuest{guestRunner: guestRunner{call: bridge(t, server), stopAfterCommit: cancel}, paired: api.paired, ctx: ctx}
-			sweep := files.NewSweeper()
+			sweep := files.NewSweeper(0)
 			transfer := files.NewTransfer("", "", nil)
 			cache := t.TempDir()
 			err := worker.Run(ctx, worker.Config{

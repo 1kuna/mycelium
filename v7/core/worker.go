@@ -428,7 +428,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 				want, wanted = max(want, contract.AddBytes(pending, demand)), true
 			}
 		}
-		if wanted && (vol.FreeBytes < vol.FloorBytes || vol.FreeBytes-vol.FloorBytes < want) {
+		if wanted && vol.RoomBytes < want {
 			if reply.DiskNeed == nil {
 				reply.DiskNeed = map[string]uint64{}
 			}
@@ -756,7 +756,7 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.DiskStale != b.DiskStale || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || a.AtDiskFloor() != b.AtDiskFloor() || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.DiskStale != b.DiskStale || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || a.DiskFull() != b.DiskFull() || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
@@ -771,9 +771,9 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	for i, x := range a.Disk {
 		y := b.Disk[i]
 		fits := func(v contract.DiskVolume) bool {
-			return v.FreeBytes >= v.FloorBytes && v.FreeBytes-v.FloorBytes >= scratch
+			return v.RoomBytes >= scratch
 		}
-		if !slices.Equal(x.Writes, y.Writes) || x.WritesUnpaired != y.WritesUnpaired || x.StateRoot != y.StateRoot || x.CacheRoot != y.CacheRoot || x.ID != y.ID || x.FloorBytes != y.FloorBytes || x.TotalBytes != y.TotalBytes ||
+		if !slices.Equal(x.Writes, y.Writes) || x.WritesUnpaired != y.WritesUnpaired || x.StateRoot != y.StateRoot || x.CacheRoot != y.CacheRoot || x.ID != y.ID || x.LentBytes != y.LentBytes || x.TotalBytes != y.TotalBytes ||
 			x.FreeBytes>>30 != y.FreeBytes>>30 || scratch > 0 && x.FreeBytes != y.FreeBytes || fits(x) != fits(y) {
 			return true
 		}

@@ -230,7 +230,7 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 	case r.cores > cpuCapacity(m.v):
 		r.ruled = "too few cores"
 	case !r.diskPossible():
-		r.ruled = "too little disk above the floor"
+		r.ruled = "storage reservation too small"
 	}
 	if r.ruled != "" {
 		return r
@@ -646,9 +646,9 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 	}
 	room := newDiskRoom(mv)
 	if room.space != nil && !room.fits(setupDemand(j, *v, mv, nil, 0), true) || room.space == nil && slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
-		return j.PrivateDisk.DiskDemand(*v, mv, true) > vol.TotalBytes-min(vol.TotalBytes, vol.FloorBytes)
+		return j.PrivateDisk.DiskDemand(*v, mv, true) > vol.LentBytes
 	}) {
-		findings = append(findings, "too little disk above the floor")
+		findings = append(findings, "storage reservation too small")
 	}
 	if v.Cards > 0 {
 		m := &machine{v: mv, unified: unified}

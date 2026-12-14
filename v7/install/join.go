@@ -328,6 +328,7 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	pin := f.String("pin", "", "the queue's pinned identity")
 	ticket := f.String("ticket", "", "one-use invite ticket")
 	root := f.String("root", "", "install under this directory instead of / (tests)")
+	storage := f.Float64("storage-gb", 0, storageUsage)
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -338,8 +339,8 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
-	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop()}
-	readPrevious(l.Config()).carryStorageRole(&n, false)
+	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop(), StorageGB: *storage}
+	readPrevious(l.Config()).carryStorage(&n, func(name string) bool { return isSet(f, name) })
 	s, err := Plan(l, n)
 	if err != nil {
 		return err

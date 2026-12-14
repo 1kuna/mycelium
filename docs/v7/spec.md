@@ -372,10 +372,13 @@ maintenance:
 - **Maintenance**: `myce host off|on HOST [DEVICE]`, `--stop`, and
   `myce host status --wait` (succeeds only when fresh reports show no known
   work or cleanup left). Survives restart.
-- **Disk**: every machine keeps about 40 GiB free; that floor is the only disk
-  number (MY-58). One sweep per machine frees rebuildable entries nobody is
-  using: first unneeded, then retained failure files, then entries queued
-  work needs, production's last.
+- **Disk**: each worker lends one storage reservation, set at join and
+  changeable later (#3372). Everything the worker stores lives inside it,
+  and no machine goes below about 40 GiB free (MY-58). Without a
+  reservation the hourly pass keeps MY-58's headroom instead. Only entries
+  a live attempt holds and reserved writes are pinned. One sweep per machine
+  evicts on demand: unneeded entries, then retained failure files, then
+  entries only queued work reads.
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
   background priority only when ordinary hosts can't take the work. Its
   RAM follows the same memory stop rule as other hosts.
@@ -1116,9 +1119,10 @@ verified by digest and cached by content identity), output collection
 (files, folders, globs; refusing symlinks, empty folders and unmatched
 globs), the worker-side checkpoint publisher (watch `generation.json`, write
 `.myce-sending.json`, upload, publish, write `.myce-accepted.json`, never
-delete anything newer than accepted), and the one disk sweep (`Sweeper`; the
-floor is `max(40 GiB, total/100)` on macOS and
-`max(min(40 GiB, total/4), total/100, 256 MiB)` elsewhere).
+delete anything newer than accepted), and the one disk sweep (`Sweeper`)
+inside the worker's storage reservation. The worker's writes and the queue
+store keep the floor `max(40 GiB, total/100)` on macOS and
+`max(min(40 GiB, total/4), total/100, 256 MiB)` elsewhere.
 
 **Interface.**
 
@@ -1129,7 +1133,7 @@ func OpenStore(root string, floor uint64) (contract.Blobs, error)
 func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention time.Duration, clock contract.Clock) error // one pass
 func NewTransfer(base, token string, hc *http.Client) contract.Transfer
 func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper) contract.Stager
-func NewSweeper(clock contract.Clock) contract.Sweeper
+func NewSweeper(lent uint64) contract.Sweeper // 0: no reservation, MY-58 headroom
 func Collect(dir string, outputs map[string]string) (map[string]string, error) // name -> local path, contract checked
 
 // Publisher runs beside one resumable attempt.
