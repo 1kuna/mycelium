@@ -47,6 +47,7 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	}
 	m := &Member{memberOwner: owner, config: config, exec: e, clock: cfg.Clock, cluster: cfg.Cluster}
 	m.demand = demandReader{clock: cfg.Clock, data: data, dir: scratch, cluster: cfg.Cluster, barrier: m.transferBarrier}
+	e.prime(ctx)
 	return m, nil
 }
 

@@ -99,6 +99,17 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if err := e.data.PrepareIndex(ctx); err != nil {
 		return nil, nil, err
 	}
+	// Advance the finished-job index from the committed base; the job walk
+	// below reads it instead of every finished row. Members build it in the
+	// background at open, so a decision normally reads only the latest rows.
+	if err := e.data.ReadControl(ctx, func(v *paged.View) error {
+		if v.Root() != base {
+			return nil
+		}
+		return e.finished.refresh(v)
+	}); err != nil {
+		return nil, nil, err
+	}
 	data := &adminInput{in: in}
 	var body *io.SectionReader
 	if streamedBody(in.Op) {
@@ -189,6 +200,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if err != nil {
 		return nil, nil, err
 	}
+	a.finished, a.base = &e.finished, base.Index
 	keep := false
 	defer func() {
 		if !keep {

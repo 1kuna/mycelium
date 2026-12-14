@@ -14,6 +14,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
 
@@ -113,6 +114,17 @@ func (s *jobStep) family(id string) (familyState, paged.Key, error) {
 		err = readJSON(s.v, key, &f)
 		if errors.Is(err, paged.ErrMissing) {
 			err = nil
+			if s.Finished {
+				// Pieces finished at base were folded from the index, not walked.
+				var ok bool
+				ok, err = s.req.finished.at(s.req.base, func(x *finishedState) error {
+					f = x.families[id]
+					return nil
+				})
+				if err == nil && !ok {
+					err = shared.ErrUnavailable
+				}
+			}
 		}
 	}
 	return f, key, err
@@ -138,10 +150,53 @@ func (s *jobStep) countPiece(j *store.Job, before jobVersion) error {
 	return putJSON(s.tx.Batch(), key, f)
 }
 
+// indexLive walks only jobs live at base or created since, in row order.
+// Finished jobs never change; family() folds their pieces from the index.
+func (s *jobStep) indexLive() (bool, error) {
+	if s.After != (paged.Key{}) || s.req.key != "" || !s.req.workerCommand() || s.req.finished == nil {
+		return false, nil
+	}
+	rows := map[int64]bool{}
+	ok, err := s.req.finished.at(s.req.base, func(f *finishedState) error {
+		for row := range f.live {
+			rows[row] = true
+		}
+		if err := store.LookupRows(s.v, store.Jobs, "live", int64(1), func(row int64) error {
+			rows[row] = true
+			return nil
+		}); err != nil {
+			return err
+		}
+		for after := f.after; ; {
+			row, more, err := store.NextRow(s.v, store.Jobs, after)
+			if err != nil || !more {
+				return err
+			}
+			rows[row] = true
+			after = store.AfterRow(store.Jobs, row)
+		}
+	})
+	if !ok || err != nil {
+		return false, err
+	}
+	s.Finished = true
+	for _, row := range slices.Sorted(maps.Keys(rows)) {
+		if err := s.indexRow(row); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
 func (s *jobStep) index() error {
-	row, more, err := store.NextRow(s.v, store.Jobs, s.After)
-	if err != nil {
+	row, more := int64(0), false
+	if done, err := s.indexLive(); err != nil {
 		return err
+	} else if !done {
+		var err error
+		if row, more, err = store.NextRow(s.v, store.Jobs, s.After); err != nil {
+			return err
+		}
 	}
 	if !more {
 		s.After = paged.Key{}
@@ -165,11 +220,15 @@ func (s *jobStep) index() error {
 		}
 		return s.push(jobTask{ID: s.Selected, Op: controlRoot})
 	}
+	s.After = store.AfterRow(store.Jobs, row)
+	return s.indexRow(row)
+}
+
+func (s *jobStep) indexRow(row int64) error {
 	var id bytes.Buffer
 	if err := store.CopyColumn(s.v, store.Jobs, row, "id", &id); err != nil {
 		return err
 	}
-	s.After = store.AfterRow(store.Jobs, row)
 	if prefix := s.req.key; prefix != "" && strings.HasPrefix(id.String(), prefix) {
 		if s.Selected != "" {
 			s.Ambiguous = true

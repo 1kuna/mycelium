@@ -72,6 +72,8 @@ type adminCommand struct {
 	custodyBase          *custodyBase
 	planning             *planExecution
 	held                 map[string]bool
+	finished             *finishedJobs // finished-job index at base
+	base                 uint64
 }
 
 func streamedBody(op command.Op) bool {
