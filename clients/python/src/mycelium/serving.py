@@ -23,6 +23,9 @@ from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMI
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
+# An agent between turns is still using its engine: tool calls and review
+# leave gaps of minutes. Queue handoff waits at least this long after a turn.
+ACTIVE_SECONDS = 10 * 60
 # Covers the relay's total HTTP deadline, including prefill.
 REQUEST_SECONDS = 1800
 
@@ -67,6 +70,7 @@ class PoolState:
         self.high_water = {}
         self.activity = {}
         self.reload_ms = {}
+        self.cold_ms = None  # the latest measured load, request to ready
         self.retiring = set()
         self.holds = {}
         self.persistent = False
@@ -78,6 +82,7 @@ class PoolState:
             self.keys = saved["keys"]
             self.activity = saved.get("activity", {})
             self.reload_ms = saved.get("reload_ms", {})
+            self.cold_ms = saved.get("cold_ms")
             self.holds = saved.get("holds", {})
             self.retiring = set(saved.get("retiring", []))
             self.recipe = saved["recipe"]
@@ -103,7 +108,7 @@ class PoolState:
             "deployment": self.deployment,
             "high_water": self.high_water,
             "persistent": self.persistent, "on_demand": True,
-            "reload_ms": self.reload_ms, "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
+            "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
             "slots": self.slots,
         }).encode())
 
@@ -429,7 +434,8 @@ class Gateway:
             return ws
         started = self.loading.pop(job, None)
         if started is not None:
-            self.state.reload_ms[job] = max(1, round(1000 * (time.monotonic() - started)))
+            self.state.reload_ms[job] = self.state.cold_ms = max(1, round(1000 * (time.monotonic() - started)))
+            self.state.activity[job] = self.clock()
             self.state.save()
         replica = self.connected[job] = Replica(ws, attempt, self.engine_model)
         self.changed.set()
@@ -738,7 +744,9 @@ async def handoff(pools):
                 for pool in pools if not (pool.replacement or pool.releasing or pool.closing)
                 for job, replica in pool.live().items()
                 if job in pool.published and job in pool.state.reload_ms
-                and not (replica.active or replica.pending or replica.streams)}
+                and not (replica.active or replica.pending or replica.streams)
+                and pool.clock() - pool.state.activity.get(job, 0)
+                >= max(ACTIVE_SECONDS, pool.state.reload_ms[job] / 1000)}
 
     offered = idle()
     if not offered:

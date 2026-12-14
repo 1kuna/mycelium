@@ -122,8 +122,9 @@ class Deployment:
         if len(candidates) > 1:
             client = candidates[0][0].client
             machines = (await asyncio.to_thread(client.status, sections="machines"))["machines"]
-            # Prefer room already available over reclaim. Only the planner
-            # can grant it, including concurrent grants and ranked releases.
+            # Prefer room already available over reclaim, then the faster
+            # measured cold load. Only the planner grants room, including
+            # concurrent grants and ranked releases.
             candidates.sort(key=lambda pair: fit_order(*pair, machines), reverse=True)
             for pool, job in candidates:
                 try:
@@ -144,7 +145,8 @@ def fit_order(pool, job, machines):
     ready = [m for m in machines if (m.get("sample") or {}).get("free_cpus", 0) >= needs.get("cpu_cores", 0)]
     room = list(memory(ready, job["targets"]))
     eligible = bool(room) or any(memory(machines, job["targets"]))
-    return bool(capacity(batch, room)), eligible, pool.slots
+    # Among backends that fit, the one measured to load fastest answers first.
+    return bool(capacity(batch, room)), eligible, -(pool.state.cold_ms or 0), pool.slots
 
 
 async def machines_after(client, child, deadline):

@@ -43,8 +43,9 @@ before using a result.
 
 ## Placement
 
-The gateway submits an interactive job when a model is needed. The queue
-chooses a worker, accounting for its reserves, current grants and higher
+The gateway submits an interactive job when a model is needed. With
+several backends that fit, it tries the one measured to load fastest first.
+The queue chooses a worker, accounting for its reserves, current grants and higher
 priorities. A load can ask lower-ranked work to checkpoint or reclaim a
 batch that permits a restart. Production comes first. A pending load is shared across callers. The gateway reports
 readiness when the engine connects and accepts requests.
@@ -95,8 +96,10 @@ own their turns. `GET /v1/models` includes unloaded aliases.
 
 Every engine has the same idle window, two hours by default. Each turn
 resets it. An open turn keeps the whole engine resident through
-prefill and the end of streaming. Higher-ranked work can reclaim an idle
-engine sooner. The next ordinary chat can reload it.
+prefill and the end of streaming. Higher-ranked work that can run nowhere
+else can reclaim an idle engine sooner, but only once its last turn is at
+least ten minutes old, or its measured reload time if longer: an agent
+between turns is still using it. The next ordinary chat can reload it.
 
 ### Drain one engine
 
