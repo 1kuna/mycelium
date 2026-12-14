@@ -3,6 +3,7 @@ package command
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -110,13 +111,18 @@ func TestCommandHTTPRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
+	raw, err := json.Marshal(contract.WorkerEvidence{Machine: "worker", Session: "s", Ledger: "ledger"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, evidence := c.PublishEvidence(ctx, raw)
 	_, check := c.Checkin(ctx, contract.Checkin{Machine: "worker", Session: "s", Round: 1})
 	_, checkpoint := c.PublishCheckpoint(ctx, contract.CheckpointPublication{Machine: "worker", Session: "s"})
 	_, leave := c.Leave(ctx, "worker", true)
 	complete := c.Complete(ctx, contract.AttemptResult{Machine: "worker", Session: "s", Success: true})
 	logs := c.AppendLogs(ctx, contract.LogBatch{Machine: "worker", Session: "s", Chunks: []contract.LogChunk{{Text: "first\nsecond"}}})
 	sleep := c.Sleep(ctx, contract.SleepNotice{Machine: "worker", Session: "s"})
-	if err := errors.Join(check, checkpoint, leave, complete, logs, sleep); err != nil {
+	if err := errors.Join(evidence, check, checkpoint, leave, complete, logs, sleep); err != nil {
 		t.Fatal(err)
 	}
 
