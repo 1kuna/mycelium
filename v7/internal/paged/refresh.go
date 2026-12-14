@@ -10,11 +10,14 @@ import (
 )
 
 func (b *Batch) BeginSeed(pin string) error {
-	_, err := b.seed.Exec(`CREATE TABLE IF NOT EXISTS seed_source(id INTEGER PRIMARY KEY,pin TEXT NOT NULL,gen INTEGER NOT NULL);
+	_, err := b.seed.Exec(`CREATE TABLE IF NOT EXISTS seed_source(id INTEGER PRIMARY KEY,pin TEXT NOT NULL,gen INTEGER NOT NULL,verified INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS seed_keys(source BLOB NOT NULL,k BLOB NOT NULL,PRIMARY KEY(source,k)) WITHOUT ROWID;
  CREATE INDEX IF NOT EXISTS seed_by_key ON seed_keys(k);
+ CREATE TABLE IF NOT EXISTS seed_edits(k BLOB PRIMARY KEY,seq INTEGER NOT NULL) WITHOUT ROWID;
+ CREATE INDEX IF NOT EXISTS seed_by_sequence ON seed_edits(seq);
+ DELETE FROM seed_edits;
  DELETE FROM seed_keys;
- INSERT OR REPLACE INTO seed_source VALUES(1,?,?)`, pin, b.id)
+ INSERT OR REPLACE INTO seed_source VALUES(1,?,?,0)`, pin, b.id)
 	return err
 }
 
@@ -76,6 +79,10 @@ func (s *Store) CheckSeed(ctx context.Context, base Root, pin string) error {
 // and cursor change in the same transaction, so an interrupted refresh
 // can repeat the same source suffix.
 func (s *Store) RefreshSeed(ctx context.Context, base Root, pin string, sequence uint64, edit func(*Batch) error) error {
+	return s.refreshSeed(ctx, base, pin, sequence, nil, edit)
+}
+
+func (s *Store) refreshSeed(ctx context.Context, base Root, pin string, sequence uint64, expected *Root, edit func(*Batch) error) error {
 	if base.Index != 1 || base.Term != 1 || sequence <= base.Sequence {
 		return ErrBase
 	}
@@ -108,7 +115,7 @@ func (s *Store) RefreshSeed(ctx context.Context, base Root, pin string, sequence
 	if err := c.cloneDirectory(tx); err != nil {
 		return err
 	}
-	batch := &Batch{store: s, id: c.Generation, ctx: ctx, seed: tx, remaining: math.MaxInt64}
+	batch := &Batch{store: s, id: c.Generation, ctx: ctx, seed: tx, remaining: math.MaxInt64, seedSequence: sequence}
 	if err := edit(batch); err != nil {
 		return err
 	}
@@ -127,6 +134,9 @@ func (s *Store) RefreshSeed(ctx context.Context, base Root, pin string, sequence
 	}
 	if err := c.hashIndex(ctx, newStep(tx)); err != nil {
 		return err
+	}
+	if expected != nil && *expected != c.Seal.Root {
+		return ErrCorrupt
 	}
 	if c.Seal.Root.Bytes > s.limits.PinnedBytes {
 		return ErrBusy

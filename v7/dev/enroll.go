@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/core"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
@@ -32,25 +33,27 @@ type enrollmentPlan struct {
 // of issue/accept communicate over the operator's authenticated pipes.
 func EnrollQueue(ctx context.Context, dir, phase string, in io.Reader, out io.Writer) error {
 	switch phase {
-	case "prepare", "seal", "local", "issue", "accept":
+	case "prepare", "seal", "local", "issue", "accept", "copy", "send", "receive":
 	default:
 		return shared.ErrInvalidBootstrap
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "enrollment.json"))
+	plan, err := readEnrollment(dir)
 	if err != nil {
 		return err
 	}
-	var plan enrollmentPlan
-	if err := json.Unmarshal(raw, &plan); err != nil {
-		return err
-	}
 	c := plan.Config
-	if plan.Cluster == [16]byte{} || plan.Member == 0 || !slices.Contains(plan.Voters[:], plan.Member) || !slices.Contains(plan.Voters[:], c.StoreMember) || len(c.SealKey) != ed25519.PublicKeySize {
-		return shared.ErrInvalidBootstrap
-	}
 	e := shared.Enrollment{Voters: plan.Voters, Paths: memberfs.Paths{Queue: filepath.Join(dir, "seed.db"), Log: filepath.Join(dir, "raft.db")}}
 	projection := filepath.Join(dir, "projection")
-	if phase == "prepare" {
+	switch phase {
+	case "copy":
+		return paged.CopySeed(ctx, projection, filepath.Join(dir, "transfer.db"))
+	case "send":
+		var base paged.Root
+		if err := json.NewDecoder(io.LimitReader(in, 4096)).Decode(&base); err != nil {
+			return err
+		}
+		return paged.SendSeed(ctx, projection, base, out)
+	case "prepare":
 		if err := os.Mkdir(projection, 0700); err != nil {
 			return err
 		}
@@ -61,6 +64,18 @@ func EnrollQueue(ctx context.Context, dir, phase string, in io.Reader, out io.Wr
 	}
 	defer e.Data.Close()
 	c.Seed = e.Data.Current()
+	if phase == "receive" {
+		if plan.Member == c.StoreMember {
+			return shared.ErrInvalidBootstrap
+		}
+		if err := e.Data.VerifySeedCopy(ctx); err != nil {
+			return err
+		}
+		if err := json.NewEncoder(out).Encode(c.Seed); err != nil {
+			return err
+		}
+		return e.Data.ReceiveSeed(ctx, in)
+	}
 	if phase == "accept" {
 		if plan.Member == c.StoreMember {
 			return shared.ErrInvalidBootstrap
@@ -144,4 +159,82 @@ func EnrollQueue(ctx context.Context, dir, phase string, in io.Reader, out io.Wr
 	default:
 		return shared.ErrInvalidBootstrap
 	}
+}
+
+func readEnrollment(dir string) (enrollmentPlan, error) {
+	var plan enrollmentPlan
+	raw, err := os.ReadFile(filepath.Join(dir, "enrollment.json"))
+	if err != nil {
+		return plan, err
+	}
+
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		return plan, err
+	}
+	c := plan.Config
+	if plan.Cluster == [16]byte{} || plan.Member == 0 || !slices.Contains(plan.Voters[:], plan.Member) || !slices.Contains(plan.Voters[:], c.StoreMember) || len(c.SealKey) != ed25519.PublicKeySize {
+		return plan, shared.ErrInvalidBootstrap
+	}
+
+	return plan, nil
+}
+
+// The private staging directory sits beside member. It never selects
+// authority on restart. Only an installed member does that.
+func (n *QueueNode) followQueue(ctx context.Context) error {
+	dir := filepath.Join(filepath.Dir(n.cfg.DB), "staging")
+	plan, err := readEnrollment(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if plan.Source != n.cfg.DB || !filepath.IsAbs(plan.Source) || plan.Member != plan.Config.StoreMember {
+		return shared.ErrInvalidBootstrap
+	}
+	q, ok := n.Queue.(*core.Queue)
+	if !ok {
+		return shared.ErrInvalidBootstrap
+	}
+	j, err := q.StartMigration()
+	if err != nil {
+		return err
+	}
+	defer j.Close()
+	paths := memberfs.Paths{Queue: filepath.Join(dir, "seed.db"), Log: filepath.Join(dir, "raft.db")}
+	if _, err := os.Lstat(paths.Queue); errors.Is(err, os.ErrNotExist) {
+		if _, err := j.BackupSeed(ctx, paths); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	seed, err := store.OpenSeedContext(ctx, paths.Queue)
+	if err != nil {
+		return err
+	}
+	defer seed.Close()
+	projection := filepath.Join(dir, "projection")
+	if err := os.Mkdir(projection, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	data, err := paged.Open(projection, plan.Cluster, plan.Config.Limits)
+	if err != nil {
+		return err
+	}
+	defer data.Close()
+	return j.FollowSeed(ctx, seed, data, func(root paged.Root) error {
+		// Replace a status file atomically so an operator can compare this
+		// cursor with the serving queue before starting the transfer.
+		raw, err := json.Marshal(root)
+		if err != nil {
+			return err
+		}
+		temp := filepath.Join(dir, "cursor.tmp")
+		if err := os.WriteFile(temp, raw, 0600); err != nil {
+			return err
+		}
+		return os.Rename(temp, filepath.Join(dir, "cursor.json"))
+	})
 }

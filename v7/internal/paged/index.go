@@ -285,7 +285,8 @@ func (b *Batch) indexEdit(k Key, attr, object int64) error {
 		return err
 	}
 	if b.seed != nil {
-		return nil
+		_, err := b.seed.Exec("INSERT OR REPLACE INTO seed_edits VALUES(?,?)", k.bytes(), b.seedSequence)
+		return err
 	}
 	_, err = b.sql().ExecContext(b.ctx, "INSERT OR IGNORE INTO changed_keys VALUES(?,?)", b.id, k.bytes())
 	return err

@@ -812,6 +812,19 @@ Keep the Ed25519 seed for `SealKey` in the owner's private `return.key`.
 Install each member's own `member.crt`, `member.key` and the other two
 public pins as `peer-ID.der` on its host.
 
+For online staging place the owner's plan in a private `staging` directory
+beside the source database before normal startup. The standalone queue
+serves while it backs up the database and follows the journal.
+`staging/cursor.json` shows the latest published root. After it appears,
+run `myce queue enroll copy STAGING` and transfer the resulting closed
+`transfer.db` to each stopped destination as `projection/projection.db`.
+Give each destination its own plan, with `Source` omitted. Connect
+`myce queue enroll send STAGING` to `myce queue enroll receive DIR`
+over an authenticated duplex pipe. The first receive verifies the copy
+and subsequent transfers send only changed keys. Repeat while the queue
+serves. Staging alone leaves the source in charge.
+
+For offline enrollment use separate source directories as follows.
 Run `myce queue enroll prepare DIR` for each source directory. Check the
 three printed roots match. Run `myce queue enroll seal DIR` then
 `myce queue enroll local DIR` on the owner. For each remote voter copy
