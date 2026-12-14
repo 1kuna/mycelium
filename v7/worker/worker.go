@@ -162,6 +162,8 @@ type worker struct {
 	diskReady         []string
 	diskCached        []string
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
+	prefetchJob       string            // the waiting job whose inputs this worker last began staging
+	prefetchStop      context.CancelFunc
 	retiredCaches     []contract.RetiredCache
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
@@ -874,6 +876,9 @@ func (w *worker) cycle(ctx context.Context) {
 		w.requestDisk(c.Sample.Disk, reply.DiskNeed)
 		w.answerTools(reply.Tools)
 	}
+	if !private {
+		w.prefetch(ctx, reply.Prefetch)
+	}
 	ready := c.LedgerComplete
 	if w.cfg.Cluster != "" && (c.Retry || c.Sample.MemoryStale || w.clock.Now().After(w.rounds.freshUntil)) {
 		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -912,6 +917,55 @@ func (w *worker) cycle(ctx context.Context) {
 
 // requestDisk runs after the queue has supplied current cache custody. A
 // stable shortage does not rescan the caches on every check-in.
+// prefetch stages the inputs of the waiting job the queue expects here
+// next, so it starts with nothing to fetch (#3378). One runs at a time; a
+// different job replaces it, and a job that leaves the plan finishes its
+// fetch, since it may be starting here.
+func (w *worker) prefetch(ctx context.Context, job string) {
+	stager, ok := w.cfg.Stager.(interface {
+		Prefetch(context.Context, contract.Launch) error
+	})
+	jobs, known := w.cfg.API.(interface {
+		Job(ctx context.Context, id, view string) (contract.Job, error)
+	})
+	if !ok || !known || job == "" {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if job == w.prefetchJob {
+		return
+	}
+	if w.prefetchStop != nil {
+		w.prefetchStop()
+	}
+	run, stop := context.WithCancel(ctx)
+	w.prefetchJob, w.prefetchStop = job, stop
+	go func() {
+		defer stop()
+		j, err := jobs.Job(run, job, "")
+		if err == nil {
+			err = stager.Prefetch(run, prefetchInputs(j.Spec))
+		}
+		if err != nil && run.Err() == nil {
+			log.Printf("worker: prefetch %s: %v", job, err)
+		}
+	}()
+}
+
+// prefetchInputs names a spec's cached inputs as a launch would.
+func prefetchInputs(s contract.Spec) contract.Launch {
+	l := contract.Launch{SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, WorkerData: s.WorkerData, Inputs: contract.FileManifest{}}
+	for name, ref := range s.Files {
+		if name == contract.SourceBundle {
+			l.Source = &ref
+			continue
+		}
+		l.Inputs[name] = ref
+	}
+	return l
+}
+
 // lend applies a changed storage reservation from the installed config
 // and reports whether it changed.
 func (w *worker) lend() bool {

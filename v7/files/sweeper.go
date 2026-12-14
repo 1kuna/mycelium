@@ -78,6 +78,16 @@ func Ran(sweep contract.Sweeper) {
 	}
 }
 
+// Produced records what fetching an entry ahead of need took.
+func Produced(sweep contract.Sweeper, key string, produced time.Duration, bytes uint64) {
+	if s, ok := sweep.(*sweeper); ok {
+		s.learnMu.Lock()
+		s.assets.Produced(key, produced, bytes)
+		s.dirty = true
+		s.learnMu.Unlock()
+	}
+}
+
 // Read records an attempt reading a cache entry: produced is how long a
 // miss took to fetch or build it, zero on a hit.
 func Read(sweep contract.Sweeper, key string, produced time.Duration, bytes uint64) {
@@ -180,7 +190,11 @@ func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskR
 	reservation.receipt.Peak = reservation.receipt.Remaining
 	reservation.receipt.Owner, _ = ctx.Value(attemptKey{}).(contract.AttemptRef)
 	reservation.receipt.Content, _ = ctx.Value(contentKey{}).(string)
-	dev, err := s.sweep(ctx, volume, sweepWrite, reservation)
+	mode := sweepWrite
+	if background(ctx) {
+		mode = sweepAhead
+	}
+	dev, err := s.sweep(ctx, volume, mode, reservation)
 	if err != nil {
 		return nil, err
 	}
@@ -241,6 +255,7 @@ type sweepMode int
 
 const (
 	sweepWrite sweepMode = iota // a write that needs room now: may take what waiting work reads
+	sweepAhead                  // a write ahead of need: takes only entries nobody reads
 	sweepTrim                   // bring the store back inside the reservation, or MY-58's headroom without one
 	sweepAll                    // the operator's request: every entry nobody is using
 )
@@ -351,7 +366,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 	s.spaceMu.Lock()
 	counted := s.counted
 	s.spaceMu.Unlock()
-	if mode == sweepWrite && counted {
+	if (mode == sweepWrite || mode == sweepAhead) && counted {
 		if ok, _, err := fits(); err != nil || ok {
 			return dev, err
 		}
@@ -458,6 +473,9 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		if err != nil || ok {
 			return dev, err
 		}
+	}
+	if mode == sweepAhead {
+		return dev, fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
 	}
 	if mode == sweepWrite {
 		for _, c := range held {

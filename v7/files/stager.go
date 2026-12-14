@@ -582,7 +582,7 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 	if info, err := os.Stat(path); err == nil && info.Size() == ref.SizeBytes {
 		touch(path)
 		s.moved.hits.Add(1)
-		s.read(key, 0, uint64(ref.SizeBytes))
+		s.read(ctx, key, 0, uint64(ref.SizeBytes))
 		return path, 0, nil
 	}
 	s.moved.misses.Add(1)
@@ -607,15 +607,63 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 	if err := os.Rename(tmp, path); err != nil {
 		return "", 0, err
 	}
-	s.read(key, time.Since(start), uint64(ref.SizeBytes))
+	s.read(ctx, key, time.Since(start), uint64(ref.SizeBytes))
 	return path, uint64(ref.SizeBytes), nil
 }
 
-// read teaches the sweep what a shared cache entry is worth.
-func (s *Stager) read(key string, produced time.Duration, bytes uint64) {
-	if !s.private {
+// read teaches the sweep what a shared cache entry is worth. A fetch ahead
+// of need is not a read.
+func (s *Stager) read(ctx context.Context, key string, produced time.Duration, bytes uint64) {
+	switch {
+	case s.private:
+	case background(ctx):
+		Produced(s.sweep, key, produced, bytes)
+	default:
 		Read(s.sweep, key, produced, bytes)
 	}
+}
+
+// Prefetch fetches a waiting job's cached inputs into the shared cache
+// ahead of its start, at the lowest I/O priority and inside the storage
+// reservation, evicting only entries nobody reads (#3378). Staging the job
+// later finds them cached.
+func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
+	if s.private || l.WorkerData == contract.WorkerDataEphemeral {
+		return nil
+	}
+	s.staging.RLock()
+	defer s.staging.RUnlock()
+	restore := localfs.BackgroundIO()
+	defer restore()
+	ctx = WithBackground(ctx)
+	// A reader folder that goes with the fetch leaves the entries idle.
+	dir, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "prefetch-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	var errs []error
+	if l.Source != nil {
+		_, _, err := s.file(ctx, *l.Source, dir, s.fromQueue(ctx, *l.Source))
+		errs = append(errs, err)
+	}
+	for _, dest := range sortedKeys(l.Inputs) {
+		ref := l.Inputs[dest]
+		if !validRef(ref) {
+			continue
+		}
+		_, _, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
+		errs = append(errs, err)
+	}
+	for _, name := range sortedKeys(l.SharedInputs) {
+		_, _, err := s.shared(ctx, l.SharedInputs[name], dir)
+		errs = append(errs, err)
+	}
+	for _, name := range sortedKeys(l.Models) {
+		_, _, err := s.model(ctx, l.Models[name], dir)
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // tree returns the cached tree for key, building it on a miss. bytes is
@@ -632,7 +680,7 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if info, err := os.Stat(path); err == nil && info.IsDir() {
 		touch(path)
 		s.moved.hits.Add(1)
-		s.read(key, 0, bytes)
+		s.read(ctx, key, 0, bytes)
 		return path, 0, nil
 	}
 	s.moved.misses.Add(1)
@@ -683,7 +731,7 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if err := os.Rename(tmp, path); err != nil {
 		return "", 0, err
 	}
-	s.read(key, time.Since(start), n)
+	s.read(ctx, key, time.Since(start), n)
 	return path, n, nil
 }
 

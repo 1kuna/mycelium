@@ -604,3 +604,47 @@ func TestCrashDuringExtraction(t *testing.T) {
 		t.Fatal("retry failed to publish exactly the clean tree and release its holds")
 	}
 }
+
+// The acceptance for #3378: a waiting job's inputs fetched ahead of its
+// start leave it nothing to fetch, and the fetch ahead is not a read.
+func TestPrefetchedJobStartsWithNothingToFetch(t *testing.T) {
+	ctx := context.Background()
+	q := newQueueSide(t)
+	put := func(data []byte) contract.FileRef {
+		ref := refOf(data)
+		if err := q.store.Put(ctx, bytes.NewReader(data), ref); err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	var src bytes.Buffer
+	tw := tar.NewWriter(&src)
+	tw.WriteHeader(&tar.Header{Name: "train.py", Typeflag: tar.TypeReg, Mode: 0o755, Size: 5})
+	tw.Write([]byte("print"))
+	tw.Close()
+	launch := contract.Launch{
+		Source: ptr(put(src.Bytes())),
+		Inputs: contract.FileManifest{"data/in.csv": put(make([]byte, mib)), "cfg.json": put([]byte("{}"))},
+	}
+	sweep := NewSweeper(0)
+	s := NewStager(t.TempDir(), "", q.t, sweep)
+	if err := s.Prefetch(ctx, launch); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range s.Entries() {
+		if e.InUse {
+			t.Fatalf("a finished prefetch left %s in use", e.Key)
+		}
+	}
+	if v := sweep.(*sweeper).assets.Value(contract.FileKey(launch.Inputs["data/in.csv"]), mib, 0); v != 0 {
+		t.Fatalf("a fetch ahead of need counted as a read: value %g", v)
+	}
+	Ran(sweep)
+	staged, err := s.Stage(ctx, launch, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged.Bytes != 0 {
+		t.Fatalf("the job fetched %d bytes after its inputs were prefetched", staged.Bytes)
+	}
+}

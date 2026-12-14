@@ -29,6 +29,7 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p := newPass(&s)
 	p.placeRanked()
 	p.settle()
+	p.prefetch()
 	p.out.Idle = p.idle(p.advise())
 	p.replicaDevices()
 	return p.out

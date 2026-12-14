@@ -11,6 +11,19 @@ import (
 
 type attemptKey struct{}
 type contentKey struct{}
+type backgroundKey struct{}
+
+// WithBackground marks writes made ahead of need, such as a waiting job's
+// inputs (#3378). They may evict only entries nobody reads, and they teach
+// the sweep an entry's cost but not a read.
+func WithBackground(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundKey{}, true)
+}
+
+func background(ctx context.Context) bool {
+	b, _ := ctx.Value(backgroundKey{}).(bool)
+	return b
+}
 
 // WithWriteOwner associates subsequent setup reservations with a launch.
 func WithWriteOwner(ctx context.Context, ref contract.AttemptRef) context.Context {
