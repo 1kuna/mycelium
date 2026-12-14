@@ -2,7 +2,6 @@ package paged
 
 import (
 	"context"
-	"database/sql"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -11,6 +10,7 @@ import (
 	"path/filepath"
 
 	"mycelium/v7/internal/memberfs"
+	"mycelium/v7/internal/quietsql"
 )
 
 // Replace builds a fresh index from a verified seed. Reuse the object
@@ -232,10 +232,7 @@ func checkRole(dir string, dsn url.URL, info os.FileInfo, seal *Root) error {
 		return ErrBase
 	}
 	dsn.RawQuery = "mode=ro&_pragma=query_only(1)"
-	db, err := sql.Open("sqlite", dsn.String())
-	if err != nil {
-		return err
-	}
+	db := quietsql.Open(dsn.String())
 	defer db.Close()
 	var writer bool
 	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='writer')").Scan(&writer); err != nil {

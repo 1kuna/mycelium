@@ -21,7 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/localfs"
 )
 
@@ -226,11 +226,7 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	} else if !os.IsNotExist(err) || seal != nil {
 		return nil, errors.Join(err, lock.Close())
 	}
-	db, err := sql.Open("sqlite", dsn.String())
-	if err != nil {
-		lock.Close()
-		return nil, err
-	}
+	db := quietsql.Open(dsn.String())
 	db.SetMaxOpenConns(1)
 	s := &Store{
 		db: db, lock: lock, limits: limits, pins: make(map[int64]*pin),
