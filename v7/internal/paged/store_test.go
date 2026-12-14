@@ -370,13 +370,47 @@ func TestPagedAdmission(t *testing.T) {
 		if n > 0 {
 			return s.Read(ctx, func(*View) error { return read(n - 1) })
 		}
-		if err := s.Read(ctx, func(*View) error { return nil }); !errors.Is(err, ErrBusy) {
+		// A bulk reader past the quota waits for a slot instead of being
+		// refused; control reads still pass.
+		waiting, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer stop()
+		if err := s.Read(waiting, func(*View) error { return nil }); errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("bulk quota: %v", err)
 		}
 		return s.read(ctx, false, func(*View) error { return nil })
 	}
 	if err := read((poolSize - controlReserve) / streamBytes); err != nil {
 		t.Fatal(err)
+	}
+	checkReleased(t, s)
+
+	// A waiting reader runs as soon as a slot frees.
+	slots := (poolSize - controlReserve) / streamBytes
+	hold, held := make(chan struct{}), make(chan struct{}, slots)
+	done := make(chan error, slots)
+	for range slots {
+		go func() {
+			done <- s.Read(ctx, func(*View) error { held <- struct{}{}; <-hold; return nil })
+		}()
+	}
+	for range slots {
+		<-held
+	}
+	queued := make(chan error, 1)
+	go func() { queued <- s.Read(ctx, func(*View) error { return nil }) }()
+	select {
+	case err := <-queued:
+		t.Fatalf("read ran past a full pool: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(hold)
+	if err := <-queued; err != nil {
+		t.Fatalf("waiting reader: %v", err)
+	}
+	for range slots {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	}
 	checkReleased(t, s)
 	base := s.Current()

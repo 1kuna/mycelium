@@ -161,6 +161,7 @@ type Store struct {
 	written  atomic.Int64 // value page bytes written since open
 	pages    pageCache
 	stats    Stats
+	freed    chan struct{} // closed when a read slot frees; nil while none wait
 	closed   bool
 	// Only used to select intern candidates. Equality always checks bytes.
 	bucket func([32]byte) [32]byte
@@ -317,6 +318,7 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.wake()
 	s.mu.Unlock()
 	return errors.Join(s.db.Close(), s.lock.Close())
 }

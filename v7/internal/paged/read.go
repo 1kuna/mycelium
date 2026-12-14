@@ -38,15 +38,48 @@ func (s *Store) Stats() Stats {
 	return s.stats
 }
 
-// No wait queue. Refuse before allocating a cursor or its buffers.
+// admit takes a read slot, waiting while every slot is in use. A reader is
+// never refused for load: it waits until a slot frees, its context ends or
+// the store closes.
+func (s *Store) admit(ctx context.Context, bulk bool) error {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return busy("store closed")
+		}
+		if s.take(response, streamBytes, bulk) {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.freed == nil {
+			s.freed = make(chan struct{})
+		}
+		freed := s.freed
+		s.mu.Unlock()
+		select {
+		case <-freed:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+}
+
+// reserve takes writer-side working memory, refusing at once when the pool
+// is full: only one writer runs, so a full pool means the writer is busy.
 func (s *Store) reserve(p pool, n int64, bulk bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return !s.closed && s.take(p, n, bulk)
+}
+
+// take is reserve's accounting. The caller holds s.mu.
+func (s *Store) take(p pool, n int64, bulk bool) bool {
 	limit := int64(poolSize)
 	if p == response && bulk {
 		limit -= controlReserve
 	}
-	if s.closed || n > limit-s.stats.Current[p] {
+	if n > limit-s.stats.Current[p] {
 		return false
 	}
 	s.stats.Current[p] += n
@@ -58,6 +91,15 @@ func (s *Store) release(p pool, n int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stats.Current[p] -= n
+	s.wake()
+}
+
+// wake lets waiting readers retry. The caller holds s.mu.
+func (s *Store) wake() {
+	if s.freed != nil {
+		close(s.freed)
+		s.freed = nil
+	}
 }
 
 // View is valid only inside its Read callback, on one goroutine. A slow
@@ -85,8 +127,8 @@ func (s *Store) ReadControl(ctx context.Context, fn func(*View) error) error {
 func (v *View) Context() context.Context { return v.ctx }
 
 func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error {
-	if !s.reserve(response, streamBytes, bulk) {
-		return busy("read slots full")
+	if err := s.admit(ctx, bulk); err != nil {
+		return err
 	}
 	defer s.release(response, streamBytes)
 	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
@@ -196,14 +238,13 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 	if after.Space != Event {
 		return after, ErrBase
 	}
-	if !s.reserve(response, streamBytes, true) {
-		return after, busy("read slots full")
-	}
-	defer s.release(response, streamBytes)
 	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
 	defer cancel()
 	for {
 		var changed <-chan struct{}
+		if err := s.admit(ctx, true); err != nil {
+			return after, err
+		}
 		err := s.pinned(ctx, func(v *View) error {
 			for {
 				row, err := v.Next(after)
@@ -224,6 +265,7 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 				}
 			}
 		})
+		s.release(response, streamBytes)
 		if err != nil || changed == nil {
 			return after, err
 		}
