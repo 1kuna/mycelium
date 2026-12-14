@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log"
 	"maps"
 	"slices"
@@ -24,6 +25,52 @@ type finishedJobs struct {
 	build sync.Mutex // one first build; later builders reuse it
 	mu    sync.Mutex
 	st    *finishedState
+	views map[string]retainedView // expanded retained jobs for status
+}
+
+// A retained job is reused while its control records keep their digests.
+// Its specification and manifest are immutable.
+type retainedView struct {
+	sum [2][32]byte
+	job *store.Job
+}
+
+// expanded returns the retained job id at v, expanding it only when its
+// control records changed since the last read.
+func (f *finishedJobs) expanded(v *paged.View, id string, expand func() (*store.Job, error)) (*store.Job, error) {
+	k, err := store.PagedData(v, store.Jobs, id)
+	if err != nil {
+		return nil, err
+	}
+	var sum [2][32]byte
+	r, err := v.Seek(k)
+	if err != nil {
+		return nil, err
+	}
+	sum[0] = r.Digest
+	projected := paged.Key{Space: paged.JobSpec, Owner: k.Seq, Seq: 1}
+	if r, err := v.Seek(projected); err == nil && r.Key == projected {
+		sum[1] = r.Digest
+	} else if err != nil && err != io.EOF {
+		return nil, err
+	}
+	f.mu.Lock()
+	c, ok := f.views[id]
+	f.mu.Unlock()
+	if ok && c.sum == sum {
+		return c.job, nil
+	}
+	j, err := expand()
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	if f.views == nil {
+		f.views = map[string]retainedView{}
+	}
+	f.views[id] = retainedView{sum, j}
+	f.mu.Unlock()
+	return j, nil
 }
 
 type finishedState struct {
@@ -155,6 +202,8 @@ func (f *finishedJobs) retained(v *paged.View, cutoff int64, visit func(row int6
 	for row, j := range f.st.done {
 		if j.finished >= cutoff {
 			kept[row] = j.id
+		} else {
+			delete(f.views, j.id)
 		}
 	}
 	f.mu.Unlock()
