@@ -391,27 +391,38 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 	var after paged.Key
 	manifests := planManifests{}
 	// The finished-job index tracks live rows from the event log. At a
-	// decision's base it names exactly the rows the live lookup would walk;
-	// a view may read it one decision behind.
+	// decision's base it names exactly the rows the live lookup would walk.
+	// A view may be a decision ahead of it: rows that finished since stay
+	// in live and are skipped below, and rows created since lie past its
+	// last row, so the view reads those itself.
 	var rows []int64
 	indexed := false
 	if p.finished != nil {
 		indexed, _ = p.finished.upTo(v.Root().Index, func(st *finishedState) error {
-			rows = slices.Sorted(maps.Keys(st.live))
+			rows, after = slices.Sorted(maps.Keys(st.live)), st.after
 			return nil
 		})
 	}
 	for {
 		var data paged.Key
 		if indexed {
-			if len(rows) == 0 {
-				break
+			row := int64(0)
+			if len(rows) != 0 {
+				row, rows = rows[0], rows[1:]
+			} else {
+				next, more, err := store.NextRow(v, store.Jobs, after)
+				if err != nil {
+					return err
+				}
+				if !more {
+					break
+				}
+				row, after = next, store.AfterRow(store.Jobs, next)
 			}
 			var err error
-			if data, err = store.LiveJobData(v, rows[0]); err != nil {
+			if data, err = store.LiveJobData(v, row); err != nil {
 				return err
 			}
-			rows = rows[1:]
 		} else {
 			next, key, err := store.NextLiveJob(v, after)
 			if err == io.EOF {

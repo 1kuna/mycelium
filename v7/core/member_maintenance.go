@@ -156,12 +156,6 @@ func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 	f.Term = term
 	var due bool
 	err = m.bulkRead(ctx, func(v *paged.View) error {
-		// A decision advances the finished-job index as it begins, so the
-		// index can trail this view by the last decision. Bring it to the
-		// view, or a job that decision submitted is missed until the next.
-		if err := m.exec.finished.advanceBuilt(v); err != nil {
-			return err
-		}
 		q, p, _, err := m.exec.planImage(v, f)
 		if err != nil {
 			return err
