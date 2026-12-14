@@ -251,7 +251,7 @@ func TestAReferencedFileWithNoCopyIsCountedAndNamed(t *testing.T) {
 	f.handOff()
 	f.want(kept.SHA256, "a", "b")
 	f.kill("a")
-	f.now = f.now.Add(3 * contract.IdlePeriod)
+	f.advance(3 * contract.IdlePeriod)
 	if c := f.q.store.Holdings().Copies; c.Safe != 0 || c.None != 2 {
 		t.Fatalf("status %+v with every holder away, want both files counted with no copy", c)
 	}
@@ -402,7 +402,7 @@ func TestSuspectsApplyToAMachineThatReportedFirst(t *testing.T) {
 	// The queue restarts. Its server answers reports before Run starts
 	// the two-copy rule, which is where the record is read.
 	s.index = newIndex()
-	s.index.now = func() time.Time { return f.now }
+	s.index.now = f.clock
 	a := f.workers["a"]
 	body := a.r.report
 	body.Files, body.Kept, body.Seq = a.r.files, a.r.kept, body.Seq+1

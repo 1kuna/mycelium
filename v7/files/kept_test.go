@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 type fleet struct {
 	t       *testing.T
 	q       *queueSide
+	mu      sync.Mutex // now: the queue's own loop reads it when a test runs one
 	now     time.Time
 	workers map[string]*fleetWorker
 }
@@ -34,10 +36,22 @@ type fleetWorker struct {
 func newFleet(t *testing.T) *fleet {
 	f := &fleet{t: t, q: newQueueSide(t), now: time.Now(), workers: map[string]*fleetWorker{}}
 	x := f.q.store.index
-	x.now = func() time.Time { return f.now }
+	x.now = f.clock
 	x.host = "queue-host"
 	x.listed(f.q.store.list())
 	return f
+}
+
+func (f *fleet) clock() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.now
+}
+
+func (f *fleet) advance(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.now = f.now.Add(d)
 }
 
 func (f *fleet) join(machine string, lent uint64, storage bool) *fleetWorker {
@@ -72,7 +86,7 @@ func (f *fleet) kill(machine string) {
 	w := f.workers[machine]
 	w.peers.Close()
 	w.off = true
-	f.now = f.now.Add(3 * contract.IdlePeriod)
+	f.advance(3 * contract.IdlePeriod)
 	for _, live := range f.workers {
 		if !live.off {
 			if _, err := live.r.once(context.Background()); err != nil {
@@ -558,7 +572,7 @@ func TestASuspectCopyIsRememberedAcrossARestart(t *testing.T) {
 
 	// The queue restarts: a new index that knows only what was written.
 	s.index = newIndex()
-	s.index.now = func() time.Time { return f.now }
+	s.index.now = f.clock
 	s.index.host = "queue-host"
 	s.loadSuspects()
 	s.index.listed(s.list())
