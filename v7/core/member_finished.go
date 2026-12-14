@@ -343,7 +343,9 @@ func (f *finishedJobs) recent(v *paged.View, cutoff int64, visit func(*store.Job
 	slices.Sort(live)
 	for _, row := range live {
 		var id bytes.Buffer
-		if err := store.CopyColumn(v, store.Jobs, row, "id", &id); err != nil {
+		if err := store.CopyColumn(v, store.Jobs, row, "id", &id); errors.Is(err, paged.ErrMissing) {
+			continue // created after this view; the index may be newer
+		} else if err != nil {
 			return err
 		}
 		j, err := f.expanded(v, id.String(), load(id.String()))
