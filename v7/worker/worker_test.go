@@ -3880,3 +3880,50 @@ func TestStorageReservationChangesWithoutRestart(t *testing.T) {
 		t.Fatalf("the new reservation did not apply: lent %d", lent())
 	}
 }
+
+type prefetchStager struct {
+	fakeStager
+	fetched chan contract.Launch
+}
+
+func (s prefetchStager) Prefetch(_ context.Context, l contract.Launch) error {
+	s.fetched <- l
+	return nil
+}
+
+type jobAPI struct {
+	*fakeAPI
+	spec contract.Spec
+}
+
+func (a jobAPI) Job(_ context.Context, id, _ string) (contract.Job, error) {
+	return contract.Job{ID: id, Spec: a.spec}, nil
+}
+
+// The queue names a waiting job expected here; the worker stages its
+// inputs once, not again on the next check-in naming the same job.
+func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
+	h := newHarness(t)
+	model := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 7}
+	source := contract.FileRef{SHA256: strings.Repeat("b", 64), SizeBytes: 9}
+	stager := prefetchStager{fetched: make(chan contract.Launch, 4)}
+	h.w.cfg.Stager = stager
+	h.w.cfg.API = jobAPI{h.api, contract.Spec{Files: contract.FileManifest{"model.bin": model, contract.SourceBundle: source}}}
+	h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+	h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+	h.cycle()
+	select {
+	case l := <-stager.fetched:
+		if l.Inputs["model.bin"] != model || l.Source == nil || *l.Source != source || len(l.Inputs) != 1 {
+			t.Fatalf("prefetch staged %+v", l)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the check-in started no prefetch")
+	}
+	h.cycle()
+	select {
+	case l := <-stager.fetched:
+		t.Fatalf("prefetched the same job again: %+v", l)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

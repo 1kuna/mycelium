@@ -1,0 +1,41 @@
+package plan
+
+// prefetch names, for each worker, the highest-ranked waiting job the plan
+// expects there, fenced or most likely, whose cached inputs the worker
+// lacks. The worker stages them while the job waits, so it starts with
+// nothing left to fetch (#3378).
+func (p *pass) prefetch() {
+	starting := map[string]bool{}
+	for _, s := range p.out.Starts {
+		starting[s.Job] = true
+	}
+	cached := map[*machine]map[string]bool{}
+	for _, j := range p.order {
+		if len(p.out.Prefetch) == len(p.machines) {
+			return
+		}
+		r, ok := p.out.Reasons[j.v.ID]
+		m := p.byID[r.Machine]
+		if !ok || m == nil || starting[j.v.ID] || p.out.Prefetch[m.v.ID] != "" ||
+			j.v.Ephemeral || j.v.SetupDisk == nil || !m.v.Inventory.RetainsData(0) {
+			continue
+		}
+		have := cached[m]
+		if have == nil {
+			have = make(map[string]bool, len(m.v.Cached))
+			for _, key := range m.v.Cached {
+				have[key] = true
+			}
+			cached[m] = have
+		}
+		for key := range j.v.SetupDisk.Cache {
+			if !have[key] {
+				if p.out.Prefetch == nil {
+					p.out.Prefetch = map[string]string{}
+				}
+				p.out.Prefetch[m.v.ID] = j.v.ID
+				break
+			}
+		}
+	}
+}

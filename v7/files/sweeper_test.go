@@ -606,3 +606,29 @@ func TestLearnedValuePersistsAcrossRestart(t *testing.T) {
 		t.Fatal("kept the faded history of an entry no longer stored")
 	}
 }
+
+// A write ahead of need takes only entries nobody reads: never a running
+// attempt's, never one queued work reads, and it gives up instead.
+func TestPrefetchEvictsOnlyEntriesNobodyReads(t *testing.T) {
+	vol := t.TempDir()
+	gb := uint64(gib)
+	var freed uint64
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
+		{Key: "running", Volume: vol, Bytes: 40 * gb, InUse: true},
+		{Key: "queued", Volume: vol, Bytes: 40 * gb},
+		{Key: "idle", Volume: vol, Bytes: 20 * gb},
+	}}
+	s := NewSweeper(100 * gb).(*sweeper)
+	s.Register(cache)
+	s.SetNeeded(map[string]string{"queued": "experiment"})
+	s.disk = func(string) (uint64, uint64, error) { return 2000 * gb, 4000 * gb, nil }
+	ahead := WithBackground(t.Context())
+	hold, err := s.Reserve(ahead, contract.DiskWrite{Path: filepath.Join(vol, "next"), Bytes: 15 * gb})
+	if err != nil || !reflect.DeepEqual(cache.removed, []string{"idle"}) {
+		t.Fatalf("prefetch removed %v: %v", cache.removed, err)
+	}
+	hold.Release()
+	if _, err := s.Reserve(ahead, contract.DiskWrite{Path: filepath.Join(vol, "more"), Bytes: 30 * gb}); !errors.Is(err, ErrNoRoom) || len(cache.entries) != 2 {
+		t.Fatalf("prefetch took a running or queued entry: removed %v: %v", cache.removed, err)
+	}
+}

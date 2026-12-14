@@ -49,6 +49,24 @@ func (a *Assets) Read(key string, produced time.Duration, bytes uint64) {
 	}
 }
 
+// Produced records what fetching key ahead of any read took, without
+// counting a read.
+func (a *Assets) Produced(key string, produced time.Duration, bytes uint64) {
+	if a.Keys == nil {
+		a.Keys = map[string]*asset{}
+	}
+	e := a.Keys[key]
+	if e == nil {
+		e = &asset{At: a.Runs}
+		a.Keys[key] = e
+	}
+	if produced > 0 {
+		e.Seconds = produced.Seconds()
+		a.Bytes = a.Bytes*decay + float64(bytes)
+		a.Secs = a.Secs*decay + produced.Seconds()
+	}
+}
+
 func (e *asset) reuse(now uint64) float64 {
 	return e.Reuse * math.Pow(decay, float64(now-min(now, e.At)))
 }

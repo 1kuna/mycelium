@@ -693,7 +693,16 @@ entries only queued work reads; the queue fetches those again when it
 places that work. Within each group the entry worth least goes first. Its
 value is how often and how recently this machine's attempts read it,
 times the seconds a fetch or build of it took, per byte. The worker keeps
-that history in `cache-value.json` in its state root. Background passes never take what queued work reads.
+that history in `cache-value.json` in its state root.
+
+While a job waits, the plan names the machine it is fenced for or most
+likely to get. Each check-in names that machine's highest-ranked such job
+whose cached inputs it lacks. The worker fetches that job's source, files,
+shared inputs and models into its cache, one job at a time. On Linux it
+uses the idle I/O class. The fetch stays inside the reservation and may
+evict only entries nobody reads; it never takes a running attempt's or
+queued work's entries. A fetch ahead of need teaches an entry's cost but
+not a read. Ephemeral jobs and machines that keep no data never prefetch. Background passes never take what queued work reads.
 At startup and hourly the worker brings the store back inside the
 reservation, retries outstanding demand and prunes abandoned staging.
 Staging asks the same sweep for room. The retired environment layout from #2948 is cleared once
