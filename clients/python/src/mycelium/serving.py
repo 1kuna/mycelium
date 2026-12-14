@@ -186,6 +186,9 @@ def public_events(buffer, engine, alias):
         yield line
 
 
+REASONING_BUDGETS = ("reasoning_budget_tokens", "thinking_budget_tokens")
+
+
 class Replica:
     """One outbound connection multiplexes all the engine's batched requests."""
 
@@ -254,8 +257,10 @@ class Replica:
         streaming = False
         finished = False
         try:
+            # Reasoning is never budgeted here; the caller's context limit bounds a turn.
+            body = {name: value for name, value in body.items() if name not in REASONING_BUDGETS}
             if translate:
-                body = dict(body, model=self.engine_model)
+                body["model"] = self.engine_model
             await self.ws.send_json({"id": key, "body": body})
             chunks = bytearray()
             while True:
