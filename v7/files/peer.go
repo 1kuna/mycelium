@@ -28,12 +28,12 @@ import (
 // every holdings report carries it. A transfer owns one; the stager and
 // peer server over it count into the same one.
 type meter struct {
-	queue, peer, nas, hub, served, hits, misses atomic.Int64
+	queue, peer, nas, hub, served, reused, hits, misses atomic.Int64
 }
 
 func (m *meter) now() contract.Moved {
 	return contract.Moved{Queue: m.queue.Load(), Peer: m.peer.Load(), NAS: m.nas.Load(), Hub: m.hub.Load(),
-		Served: m.served.Load(), CacheHits: m.hits.Load(), CacheMisses: m.misses.Load()}
+		Served: m.served.Load(), Reused: m.reused.Load(), CacheHits: m.hits.Load(), CacheMisses: m.misses.Load()}
 }
 
 // meterOf is t's meter, or a fresh one for a transfer that keeps none.
@@ -72,6 +72,7 @@ func ServePeers(cacheRoot, token string, moved *meter) (*Peers, error) {
 	p.ln = tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}})
 	mux := http.NewServeMux()
 	mux.HandleFunc(contract.RouteBlob, p.serveBlob)
+	mux.HandleFunc(contract.RouteRecipe, p.serveRecipe)
 	p.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(discard{}, "", 0)}
 	go func() { _ = p.server.Serve(p.ln) }()
 	return p, nil
@@ -88,16 +89,17 @@ func (p *Peers) Endpoint() *contract.PeerEndpoint {
 
 func (p *Peers) Close() error { return p.server.Close() }
 
-func (p *Peers) serveBlob(w http.ResponseWriter, r *http.Request) {
+// open authenticates the caller and opens the cached file it names.
+func (p *Peers) open(w http.ResponseWriter, r *http.Request) (*os.File, string) {
 	credential, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !bearer || p.token == "" || subtle.ConstantTimeCompare([]byte(credential), []byte(p.token)) != 1 {
 		writeError(w, http.StatusUnauthorized, contract.CodeAuthRequired, "authentication requires a valid fleet token")
-		return
+		return nil, ""
 	}
 	sha := r.PathValue("hash")
 	if !validSHA(sha) {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
-		return
+		return nil, ""
 	}
 	f, err := os.Open(filepath.Join(p.cache, contract.FileKey(contract.FileRef{SHA256: sha})))
 	if err != nil {
@@ -105,6 +107,23 @@ func (p *Peers) serveBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusNotFound, "file_unknown", "no stored file has this digest")
+		return nil, ""
+	}
+	return f, sha
+}
+
+func (p *Peers) serveRecipe(w http.ResponseWriter, r *http.Request) {
+	f, sha := p.open(w, r)
+	if f == nil {
+		return
+	}
+	defer f.Close()
+	serveRecipe(w, f, sha, filepath.Join(p.cache, "recipes", sha))
+}
+
+func (p *Peers) serveBlob(w http.ResponseWriter, r *http.Request) {
+	f, sha := p.open(w, r)
+	if f == nil {
 		return
 	}
 	defer f.Close()
@@ -292,6 +311,7 @@ func (r *reporter) post(ctx context.Context) (contract.HoldingsReply, error) {
 // listen still reports what it holds and moves; it keeps nothing for the
 // queue, since no other machine could read it.
 func (t *transfer) Share(ctx context.Context, share Sharing) {
+	t.chunks = newChunkIndex(share.CacheRoot)
 	var peers *Peers
 	if share.Serve {
 		var err error

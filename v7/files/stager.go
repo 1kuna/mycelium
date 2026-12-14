@@ -870,6 +870,7 @@ func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.Cac
 	if err := os.RemoveAll(filepath.Join(s.root, key)); err != nil {
 		return err
 	}
+	os.Remove(filepath.Join(s.root, "recipes", name)) // the file's chunks went with it
 	return os.RemoveAll(s.usesDir(key))
 }
 

@@ -33,6 +33,7 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc("GET "+projectWheelsPath+"{scope}/{hash}", s.serveProjectWheel)
 	mux.HandleFunc("GET "+blobsPath+"{hash}", s.serveBlob)
 	mux.HandleFunc("GET /api/files/checkpoint/resume/{hash}", s.serveBlob)
+	mux.HandleFunc(contract.RouteRecipe, s.serveRecipe)
 	mux.HandleFunc("POST /api/files/preflight", s.servePreflight)
 	mux.HandleFunc("POST /api/files/input-claims", serveClaim)
 	mux.HandleFunc(contract.RouteHoldings, s.serveHoldings)
@@ -378,4 +379,34 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 	}
 	w.Header().Set("Upload-Offset", strconv.FormatInt(st.Offset, 10))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// serveRecipe serves a stored file's recipe, cut while its upload was
+// verified. The queue never reads a stored blob to cut one, and never takes
+// one from a sender; a file without one moves whole. A recipe lives as long
+// as its blob.
+func (s *Store) serveRecipe(w http.ResponseWriter, r *http.Request) {
+	sha := r.PathValue("hash")
+	if !validSHA(sha) {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
+		return
+	}
+	f, _, gone, err := s.find(sha, -1)
+	if f != nil {
+		defer f.Close()
+	}
+	switch {
+	case err != nil:
+		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
+		return
+	case gone:
+		writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
+		return
+	case f == nil:
+		writeError(w, http.StatusNotFound, "file_unknown", "no stored file has this digest")
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "private, immutable")
+	http.ServeFile(w, r, s.recipePath(sha))
 }

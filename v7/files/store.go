@@ -109,6 +109,7 @@ func blobPath(root, sha string) string        { return filepath.Join(root, "blob
 func uploadPath(root, sha string) string      { return filepath.Join(root, "uploads", sha) }
 func (s *Store) blobPath(sha string) string   { return blobPath(s.root, sha) }
 func (s *Store) gonePath(sha string) string   { return s.blobPath(sha) + ".expired" }
+func (s *Store) recipePath(sha string) string { return filepath.Join(s.root, "recipes", sha[:2], sha) }
 func (s *Store) uploadPath(sha string) string { return uploadPath(s.root, sha) }
 func (s *Store) statePath(sha string) string  { return s.uploadPath(sha) + ".state" }
 
@@ -319,6 +320,7 @@ func (s *Store) removeStored(sha string) error {
 		return err
 	}
 	s.unsynced.Delete(s.blobPath(sha))
+	os.Remove(s.recipePath(sha)) // a recipe lives only as long as its blob
 	s.index.removed(sha, false)
 	return nil
 }
@@ -507,6 +509,12 @@ type uploadState struct {
 	Size   int64  `json:"size"`
 	Offset int64  `json:"offset"`
 	Sum    []byte `json:"sum,omitempty"`
+	// A file large enough to share chunks is cut into its recipe in the
+	// same pass that hashes it: Cut is the chunker's state and Chunks the
+	// records already in the session's recipe file.
+	Recipe bool   `json:"recipe,omitempty"`
+	Cut    []byte `json:"cut,omitempty"`
+	Chunks int64  `json:"chunks,omitempty"`
 }
 
 func (s *Store) readUpload(sha string) (uploadState, error) {
@@ -588,6 +596,9 @@ func removeUpload(remove func(string) error, path string) error {
 	if err := remove(path + ".state"); err != nil && !missing(err) {
 		return err
 	}
+	if err := remove(path + ".recipe"); err != nil && !missing(err) {
+		return err
+	}
 	err := remove(path)
 	if missing(err) {
 		return nil
@@ -618,7 +629,7 @@ func (s *Store) createUpload(ref contract.FileRef) error {
 	if err := errors.Join(f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	return s.writeUpload(uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes})
+	return s.writeUpload(uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes, Recipe: chunked(ref.SizeBytes)})
 }
 
 var (
@@ -658,12 +669,48 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 			return st, err
 		}
 	}
+	var cut *chunker
+	chunks := st.Chunks
+	if st.Recipe {
+		rec, err := os.OpenFile(s.uploadPath(st.SHA256)+".recipe", os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return st, err
+		}
+		defer rec.Close()
+		if err := rec.Truncate(chunks * recipeRecord); err != nil {
+			return st, err
+		}
+		if _, err := rec.Seek(chunks*recipeRecord, io.SeekStart); err != nil {
+			return st, err
+		}
+		cut, err = resumeChunker(st.Cut, func(ch chunk) error {
+			chunks++
+			_, err := rec.Write(ch.append(nil))
+			return err
+		})
+		if err != nil {
+			return st, err
+		}
+		defer rec.Sync()
+	}
 	save := func(offset int64) error {
+		next := st
+		if cut != nil {
+			if offset == st.Size {
+				if err := cut.Close(); err != nil {
+					return err
+				}
+			}
+			state, err := cut.state()
+			if err != nil {
+				return err
+			}
+			next.Cut, next.Chunks = state, chunks
+		}
 		if err := f.Sync(); err != nil {
 			return err
 		}
 		sum, _ := h.(encoding.BinaryMarshaler).MarshalBinary()
-		next := st
 		next.Offset, next.Sum = offset, sum
 		// A lost final PATCH reply can expose even the complete offset
 		// through HEAD before finishUpload publishes the blob.
@@ -682,6 +729,11 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 				return st, err
 			}
 			h.Write(buf[:n])
+			if cut != nil {
+				if _, err := cut.Write(buf[:n]); err != nil {
+					return st, err
+				}
+			}
 			offset += int64(n)
 			if unsaved += int64(n); unsaved >= saveEvery {
 				if err := save(offset); err != nil {
@@ -721,7 +773,29 @@ func (s *Store) finishUpload(st uploadState) error {
 		return err
 	}
 	os.Remove(s.statePath(st.SHA256))
+	s.keepRecipe(st)
 	return nil
+}
+
+// keepRecipe publishes the recipe cut while the upload was hashed, now
+// that its digest verified. One that does not describe the file is dropped:
+// the file only moves whole.
+func (s *Store) keepRecipe(st uploadState) {
+	session := s.uploadPath(st.SHA256) + ".recipe"
+	defer os.Remove(session)
+	if !st.Recipe {
+		return
+	}
+	raw, err := os.ReadFile(session)
+	if err != nil {
+		return
+	}
+	if _, ok := parseRecipe(raw, st.Size); !ok {
+		return
+	}
+	if os.MkdirAll(filepath.Dir(s.recipePath(st.SHA256)), 0o700) == nil {
+		_ = os.Rename(session, s.recipePath(st.SHA256))
+	}
 }
 
 // expireUploads drops sessions that made no progress since before. An idle
