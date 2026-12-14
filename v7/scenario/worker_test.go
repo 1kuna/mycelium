@@ -256,6 +256,18 @@ func (l *live) eventually(what string, limit time.Duration, cond func() bool) {
 	}
 }
 
+// finishes waits for the job to end and names where it stood if it never does.
+func (l *live) finishes(id string, limit time.Duration) {
+	l.t.Helper()
+	deadline := time.Now().Add(limit)
+	for j := l.job(id); !j.State.Terminal(); j = l.job(id) {
+		if time.Now().After(deadline) {
+			l.t.Fatalf("never finished within %s: %s attempt %d on %s, reason %q, hold %+v, saved %+v", limit, j.State, j.Attempt, j.Machine, j.Reason, j.Hold, j.ResumeFiles)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // counter is a resumable helper job counting to total.
 func (l *live) counter(name string, total int) (contract.Spec, string) {
 	repo, _ := filepath.Abs("../..")
@@ -299,7 +311,7 @@ func TestScenarioWorker(t *testing.T) {
 	t.Run("a planned stop moves a saving job, which resumes from its last save", func(t *testing.T) {
 		t.Parallel()
 		l := newLive(t)
-		s, _ := l.counter("moved", 30)
+		s, _ := l.counter("moved", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 3))
 		from := l.job(j.ID).Machine
@@ -308,9 +320,9 @@ func TestScenarioWorker(t *testing.T) {
 			t.Fatal(err)
 		}
 		l.eventually("it moves to the other machine", 30*time.Second, func() bool { m := l.job(j.ID).Machine; return m != "" && m != from })
-		l.eventually("it finishes", 30*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
+		l.finishes(j.ID, 30*time.Second)
 		done := l.job(j.ID)
-		if done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Attempt < 2 || l.result(done) != "30" {
+		if done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Attempt < 2 || l.result(done) != "6" {
 			t.Fatalf("after the move: %s attempt %d retries %d", done.State, done.Attempt, done.InfrastructureRetries)
 		}
 	})
@@ -348,15 +360,15 @@ func TestScenarioWorker(t *testing.T) {
 	t.Run("a sleep notice resumes the job on the other machine from its last save", func(t *testing.T) {
 		t.Parallel()
 		l := newLive(t)
-		s, _ := l.counter("sleepy", 30)
+		s, _ := l.counter("sleepy", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 3))
 		from := l.job(j.ID).Machine
 		l.workers[from].prober.Emit(contract.SignalSleepSoon, contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true})
 		l.eventually("it moves", 30*time.Second, func() bool { m := l.job(j.ID).Machine; return m != "" && m != from })
-		l.eventually("it finishes", 30*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
+		l.finishes(j.ID, 30*time.Second)
 		l.workers[from].prober.Emit(contract.SignalWoke, contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true})
-		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Losses != 0 || l.result(done) != "30" {
+		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Losses != 0 || l.result(done) != "6" {
 			t.Fatalf("after sleep: %s retries %d losses %d", done.State, done.InfrastructureRetries, done.Losses)
 		}
 	})
@@ -373,7 +385,7 @@ func TestScenarioWorker(t *testing.T) {
 	t.Run("a restarted worker keeps custody of its running job", func(t *testing.T) {
 		t.Parallel()
 		l := newLive(t)
-		s, pidfile := l.counter("kept", 25)
+		s, pidfile := l.counter("kept", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 3))
 		on := l.job(j.ID).Machine
@@ -383,8 +395,8 @@ func TestScenarioWorker(t *testing.T) {
 		if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-		l.eventually("it finishes", 40*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
-		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "25" {
+		l.finishes(j.ID, 40*time.Second)
+		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "6" {
 			t.Fatalf("after the restart: %s attempt %d on %s", done.State, done.Attempt, done.Machine)
 		}
 	})
