@@ -21,8 +21,9 @@ import (
 // and rows that left the live index. The first build runs without the
 // mutex, so readers never wait on another reader's build.
 type finishedJobs struct {
-	mu sync.Mutex
-	st *finishedState
+	build sync.Mutex // one first build; later builders reuse it
+	mu    sync.Mutex
+	st    *finishedState
 }
 
 type finishedState struct {
@@ -41,6 +42,14 @@ type finishedJob struct {
 // refresh advances the index to the committed view v, building it first
 // if needed. A view older than the index leaves it unchanged.
 func (f *finishedJobs) refresh(v *paged.View) error {
+	f.mu.Lock()
+	if f.st != nil {
+		defer f.mu.Unlock()
+		return f.st.advance(v)
+	}
+	f.mu.Unlock()
+	f.build.Lock()
+	defer f.build.Unlock()
 	f.mu.Lock()
 	if f.st != nil {
 		defer f.mu.Unlock()
