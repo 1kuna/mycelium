@@ -89,7 +89,7 @@ func updateDemand(b *paged.Batch, group uint64, src DemandSource, remove bool) e
 		if json.Unmarshal(prior.Bytes(), &old) != nil || old.ID != src.ID || old.key(group) != key {
 			return paged.ErrCorrupt
 		}
-		if old == src && !remove || group == DemandLatest && old.Order > src.Order || group == DemandUse && old.Expiry >= src.Expiry {
+		if !remove && (old == src || group == DemandLatest && old.Order > src.Order || group == DemandUse && old.Expiry >= src.Expiry) {
 			return nil
 		}
 		if group == DemandUse {

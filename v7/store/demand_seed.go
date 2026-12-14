@@ -119,3 +119,66 @@ func seedProtection(t *Tx, b *paged.Batch) error {
 	})
 	return errors.Join(err, writeErr)
 }
+
+// Remove the old piece before replacing its control record. Other pieces
+// can still hold the same manifest, including unchanged siblings.
+func removeSeedJobDemand(b *paged.Batch, owner uint64) error {
+	key := paged.Key{Space: paged.JobSpec, Owner: owner, Seq: 1}
+	r, err := b.View().Seek(key)
+	if err == io.EOF || err == nil && r.Key != key {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var job PagedJob
+	if err := json.NewDecoder(b.View().Reader(key)).Decode(&job); err != nil {
+		return err
+	}
+	job.State = ""
+	return indexDemandJob(b, &job)
+}
+
+// Replay can remove the most recent registration or production use.
+// Subtract each old contribution from the shared root before rebuilding.
+func refreshProtection(t *Tx, b *paged.Batch) error {
+	v := b.View()
+	cursor := paged.Key{Space: paged.Demand, Owner: DemandLatest}
+	for {
+		r, err := v.Seek(cursor)
+		if err == io.EOF || err == nil && r.Space != paged.Demand {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		var source DemandSource
+		if err := json.NewDecoder(v.Reader(r.Key)).Decode(&source); err != nil {
+			return err
+		}
+		if source.key(r.Owner) != r.Key {
+			return paged.ErrCorrupt
+		}
+		if err := updateDemand(b, r.Owner, source, true); err != nil {
+			return err
+		}
+		cursor = r.Key
+	}
+	if err := seedProtection(t, b); err != nil {
+		return err
+	}
+	// A fresh conversion with no contributors has no root record.
+	root := paged.Key{Space: paged.Demand}
+	r, err := v.Seek(root)
+	if err == io.EOF || err == nil && r.Key != root {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	r, err = v.Next(root)
+	if err == io.EOF || err == nil && r.Space != paged.Demand {
+		return b.Delete(root)
+	}
+	return err
+}

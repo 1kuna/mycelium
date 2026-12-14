@@ -51,6 +51,11 @@ func (b *Batch) ResetSource(row Key) error {
 		if _, err := binary.Decode(raw, binary.BigEndian, &key); err != nil {
 			return ErrCorrupt
 		}
+		// Older seeds attributed shared demand groups to individual rows.
+		// Their contributions must be removed through the demand index.
+		if key.Space == Demand || key.Space == DemandMember || key.Space == Expiry {
+			continue
+		}
 		if err := b.Delete(key); err != nil {
 			return err
 		}

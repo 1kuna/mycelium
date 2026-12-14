@@ -436,6 +436,11 @@ func (seed *DB) refreshProjection(ctx context.Context, dst *paged.Store, pin str
 				meta = meta || table == "meta"
 				protect = protect || table == Extensions || table == Attempts || table == Jobs
 				key := columnKey(table, n, 0)
+				if table == Jobs {
+					if err := removeSeedJobDemand(b, key.Seq); err != nil {
+						return err
+					}
+				}
 				if err := b.ResetSource(key); err != nil {
 					return err
 				}
@@ -462,7 +467,7 @@ func (seed *DB) refreshProjection(ctx context.Context, dst *paged.Store, pin str
 				if err := b.ResetSource(protectionSource); err != nil {
 					return err
 				}
-				return seedProtection(t, b)
+				return refreshProtection(t, b)
 			}
 			return nil
 		})

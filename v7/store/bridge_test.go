@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
 )
 
@@ -418,6 +419,24 @@ func TestOnlineSeedReplay(t *testing.T) {
 		return seq
 	}
 	write("snapshot")
+	// Two pieces share one demand bitmap. Refreshing a live piece must
+	// replace its contribution without losing or duplicating its sibling.
+	parent := Job{ID: "family", State: contract.StateQueued}
+	parent.Spec.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	a := Job{ID: "first", Parent: parent.ID, Piece: "a", State: contract.StateQueued}
+	b := Job{ID: "second", Parent: parent.ID, Piece: "b", State: contract.StateQueued}
+	writeJobs := func(jobs ...Job) {
+		_, err := d.Write(func(tx *Tx) error {
+			for _, job := range jobs {
+				if err := tx.PutJob(&job); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		check(err)
+	}
+	writeJobs(parent, a, b)
 	j := startJournal(t, d)
 	_, path := backupSeed(t, j)
 	seed, err := OpenSeed(path)
@@ -453,6 +472,8 @@ func TestOnlineSeedReplay(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	a.State = contract.StateRunning
+	writeJobs(a)
 	write("updated")
 	write("")
 	last := write("caught up")
@@ -498,6 +519,8 @@ func TestOnlineSeedReplay(t *testing.T) {
 	p = projection(t, dir, bridgeLimits)
 	check(j.CatchUp(t.Context(), seed, p))
 	checkProjection(t, p, d)
+	a.State = contract.StateSucceeded
+	writeJobs(a)
 	write("next")
 	check(j.CatchUp(t.Context(), seed, p))
 	var patch bytes.Buffer

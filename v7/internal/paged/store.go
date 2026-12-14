@@ -640,7 +640,7 @@ func (b *Batch) bind(k Key, attr, id int64) error {
 		_, err = b.sql().ExecContext(b.ctx, `INSERT INTO facts VALUES(?,?,?,?)
         ON CONFLICT(gen,k) DO UPDATE SET attr=excluded.attr,object=excluded.object`, b.id, k.bytes(), attr, id)
 	}
-	if err == nil && b.origin.Space != 0 && k.Space != Column && k.Space != Lookup {
+	if err == nil && b.origin.Space != 0 && k.Space != Column && k.Space != Lookup && k.Space != Demand && k.Space != DemandMember && k.Space != Expiry {
 		_, err = b.seed.Exec("INSERT OR IGNORE INTO seed_keys VALUES(?,?)", b.origin.bytes(), k.bytes())
 	}
 	if err == nil && b.step != nil {
