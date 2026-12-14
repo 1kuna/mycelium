@@ -244,6 +244,9 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 		}
 	}
 	if m, ok, err := c.readyPublic(ctx, req.Recipe, resolved); ok || err != nil {
+		if ok && m.Key == req.Recipe.Key {
+			c.offerImage(req.Recipe, m)
+		}
 		return m, ok, err
 	}
 	if req.CacheOnly {
@@ -273,6 +276,14 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 	if resolved.document == nil {
 		if err := c.startPublicImage(ctx, req, recipe); err != nil {
 			return marker{}, false, err
+		}
+	}
+	// A hashed recipe names its image before any install, so a machine of
+	// the same kind may already have built and published it.
+	if resolved.document == nil {
+		if m, ok := c.fetchImage(ctx, req, logs); ok {
+			c.holdPublic(m.Key)
+			return m, false, nil
 		}
 	}
 	if req.Recipe.IsolatedImage() {
@@ -773,9 +784,9 @@ func (c *Cache) RecoverBuilds(ctx context.Context) error {
 	if c.public == nil {
 		return nil
 	}
-	err := c.public.recoverWheelBuilds(ctx)
+	err := errors.Join(c.public.recoverWheelBuilds(ctx), c.public.clearShares())
 	if c.project != nil {
-		err = errors.Join(err, c.project.recoverWheelBuilds(ctx))
+		err = errors.Join(err, c.project.recoverWheelBuilds(ctx), c.project.clearShares())
 	}
 	return err
 }

@@ -1,0 +1,223 @@
+package env
+
+import (
+	"archive/tar"
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/files"
+)
+
+// writeFixtureImage lays out a self-contained Python image at its
+// published path, the way a wheel or isolated build leaves it.
+func writeFixtureImage(t *testing.T, c *Cache, r contract.EnvironmentRecipe) marker {
+	t.Helper()
+	dir := c.envDir(r.Key)
+	site := filepath.Join(dir, "venv", "lib", "python3.12", "site-packages")
+	launcher := []byte("#!" + filepath.Join(dir, "venv", "bin", "python") + "\nimport pkg\n")
+	module := []byte("value = 1\n")
+	record := func(name string, b []byte) string {
+		sum := sha256.Sum256(b)
+		return fmt.Sprintf("%s,sha256=%s,%d\n", name, base64.RawURLEncoding.EncodeToString(sum[:]), len(b))
+	}
+	mustWrite(t, filepath.Join(dir, "python", "bin", "python3.12"), []byte("interpreter"), 0755)
+	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = "+filepath.Join(dir, "python", "bin")+"\n"), 0644)
+	mustWrite(t, filepath.Join(dir, "venv", "bin", "tool"), launcher, 0755)
+	if err := os.Symlink("../../python/bin/python3.12", filepath.Join(dir, "venv", "bin", "python")); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(site, "pkg", "__init__.py"), module, 0644)
+	mustWrite(t, filepath.Join(site, "pkg-1.0.dist-info", "RECORD"),
+		[]byte(record("pkg/__init__.py", module)+record("../../../bin/tool", launcher)+"pkg-1.0.dist-info/RECORD,,\n"), 0644)
+	m := marker{Key: r.Key, Public: true, WheelRecordsChecked: true, Build: time.Minute,
+		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
+	m.Bytes = treeBytes(dir)
+	b, _ := json.Marshal(m)
+	mustWrite(t, filepath.Join(dir, markerFile), b, 0600)
+	if err := checkWheelRecords(t.Context(), dir, m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func queueImageShare(t *testing.T) ImageShare {
+	t.Helper()
+	store, err := files.OpenStore(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(store.Handler())
+	t.Cleanup(srv.Close)
+	return files.NewTransfer(srv.URL, "", srv.Client()).(ImageShare)
+}
+
+func sharingCache(t *testing.T, root string, share ImageShare, run contract.Runner) *Cache {
+	c := newCacheWithClock(root, nil, run, contract.SystemClock{})
+	c.public.images, c.public.shareSlot = share, make(chan struct{}, 1)
+	return c
+}
+
+// #3377: a machine that needs an image asks for it; the machine that built
+// it publishes it on its next use; the asker then starts from it without
+// running an installer, and keeps it only once its relocated copy packs to
+// the published tree digest. Nobody uploads an image nobody asked for.
+func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
+	share := queueImageShare(t)
+	recipe := contract.EnvironmentRecipe{Platform: "cpu", LockFile: wheelPlanFile, Python: "3.12",
+		Files: map[string][]byte{wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n")}}
+	recipe.Key = publicRecipeKey(recipe)
+	id := sharedImageID(recipe)
+
+	builder := sharingCache(t, filepath.Join(t.TempDir(), "a"), share, &stepRunner{})
+	if err := builder.public.offer(t.Context(), recipe, writeFixtureImage(t, builder.public, recipe)); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := share.GetEnvironmentImage(t.Context(), id); found {
+		t.Fatal("published an image nobody asked for")
+	}
+
+	run := &stepRunner{}
+	peer := sharingCache(t, filepath.Join(t.TempDir(), "a-longer-path-for-the-peer-cache"), share, run)
+	if _, ok := peer.public.fetchImage(t.Context(), contract.EnvRequest{Recipe: recipe}, io.Discard); ok {
+		t.Fatal("fetched before anything was published")
+	}
+	if record, found, _ := share.GetEnvironmentImage(t.Context(), id); !found || record.Published() {
+		t.Fatalf("miss did not ask for the image: %+v, %v", record, found)
+	}
+	// The builder's next job using the image publishes it in the background.
+	use, err := builder.public.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder.public.shareSlot <- struct{}{} // waits for the offer to finish
+	<-builder.public.shareSlot
+	builder.public.Release(use.Key)
+	published, _, _ := share.GetEnvironmentImage(t.Context(), id)
+	if !published.Published() || len(published.Tree) != 64 {
+		t.Fatalf("wanted image not published: %+v", published)
+	}
+
+	logs := &bytes.Buffer{}
+	act, err := peer.public.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe, Logs: logs})
+	if err != nil {
+		t.Fatalf("prepare: %v\n%s", err, logs)
+	}
+	defer peer.public.Release(act.Key)
+	if len(run.starts) != 0 {
+		t.Fatalf("peer ran installer steps %v", run.starts)
+	}
+	if !strings.Contains(logs.String(), "fetched verified image") {
+		t.Fatalf("logs = %s", logs)
+	}
+	dir := peer.public.envDir(recipe.Key)
+	got, err := readMarker(dir)
+	if err != nil || got.Key != recipe.Key || got.Build != time.Minute {
+		t.Fatalf("installed marker = %+v, %v", got, err)
+	}
+	cfg, _ := os.ReadFile(filepath.Join(dir, "venv", "pyvenv.cfg"))
+	tool, _ := os.ReadFile(filepath.Join(dir, "venv", "bin", "tool"))
+	if !bytes.Contains(cfg, []byte(dir)) || !bytes.HasPrefix(tool, []byte("#!"+dir)) {
+		t.Fatalf("not relocated: %q %q", cfg, tool)
+	}
+	if err := checkWheelRecords(t.Context(), dir, got); err != nil {
+		t.Fatal(err)
+	}
+	again, err := packImage(t.Context(), dir, dir, io.Discard)
+	if err != nil || again != published.Tree {
+		t.Fatalf("installed image packs to %s, %v; published %s", again, err, published.Tree)
+	}
+}
+
+// A publication that does not pack back to its digest is a miss: nothing
+// is installed and the caller builds instead.
+func TestUnverifiedImageIsAMiss(t *testing.T) {
+	share := queueImageShare(t)
+	recipe := contract.EnvironmentRecipe{Platform: "cpu", Key: strings.Repeat("c", 64)}
+	builder := sharingCache(t, filepath.Join(t.TempDir(), "a"), share, &stepRunner{})
+	m := writeFixtureImage(t, builder.public, recipe)
+	ref, _, err := builder.public.publishImage(t.Context(), recipe, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(m)
+	forged := contract.EnvironmentImage{Archive: ref, Tree: strings.Repeat("d", 64), Marker: b}
+	if err := share.PutEnvironmentImage(t.Context(), sharedImageID(recipe), forged); err != nil {
+		t.Fatal(err)
+	}
+	peer := sharingCache(t, filepath.Join(t.TempDir(), "b"), share, &stepRunner{})
+	if _, ok := peer.public.fetchImage(t.Context(), contract.EnvRequest{Recipe: recipe}, io.Discard); ok {
+		t.Fatal("installed an image whose tree digest differs")
+	}
+	for _, path := range []string{peer.public.envDir(recipe.Key), filepath.Join(peer.public.root, publicBuilds, recipe.Key)} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s left behind: %v", path, err)
+		}
+	}
+	other := recipe
+	other.Platform = "cuda"
+	if _, ok := peer.public.fetchImage(t.Context(), contract.EnvRequest{Recipe: other}, io.Discard); ok {
+		t.Fatal("fetched an image built for another platform")
+	}
+}
+
+func TestPackRefusesImagesThatAreNotRelocatable(t *testing.T) {
+	for name, damage := range map[string]func(dir string){
+		"absolute link": func(dir string) {
+			os.Remove(filepath.Join(dir, "venv", "bin", "python"))
+			os.Symlink("/usr/bin/python3", filepath.Join(dir, "venv", "bin", "python"))
+		},
+		"own path in data": func(dir string) {
+			mustWrite(t, filepath.Join(dir, "venv", "share", "paths.txt"), []byte("prefix="+dir+"\n"), 0644)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+			recipe := contract.EnvironmentRecipe{Key: strings.Repeat("e", 64)}
+			writeFixtureImage(t, c.public, recipe)
+			dir := c.public.envDir(recipe.Key)
+			damage(dir)
+			if _, err := packImage(t.Context(), dir, dir, io.Discard); err == nil {
+				t.Fatal("packed an image that names a path outside itself")
+			}
+		})
+	}
+}
+
+func TestUnpackStaysInsideTheImage(t *testing.T) {
+	for name, entries := range map[string][]tar.Header{
+		"parent path":     {{Name: "../escape", Typeflag: tar.TypeReg}},
+		"escaping link":   {{Name: "up", Typeflag: tar.TypeSymlink, Linkname: "../.."}},
+		"absolute link":   {{Name: "abs", Typeflag: tar.TypeSymlink, Linkname: "/etc"}},
+		"device":          {{Name: "dev", Typeflag: tar.TypeChar}},
+		"marker override": {{Name: markerFile, Typeflag: tar.TypeReg}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var b bytes.Buffer
+			tw := tar.NewWriter(&b)
+			for _, h := range entries {
+				if err := tw.WriteHeader(&h); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tw.Close()
+			parent := t.TempDir()
+			if err := unpackImage(t.Context(), &b, filepath.Join(parent, "image")); err == nil {
+				t.Fatal("unpacked an entry that leaves the image")
+			}
+			if _, err := os.Lstat(filepath.Join(parent, "escape")); !os.IsNotExist(err) {
+				t.Fatalf("escaped: %v", err)
+			}
+		})
+	}
+}

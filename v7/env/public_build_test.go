@@ -915,7 +915,7 @@ func TestAttemptOnlyWheelBuildSkipsSharedImages(t *testing.T) {
 	}
 	cache := NewWithProjectWheels(t.TempDir(), nil, runner, func(context.Context, string, contract.FileRef, string) error {
 		return errors.New("unexpected project wheel download")
-	}).(*Cache)
+	}, nil).(*Cache)
 	for i := 1; i <= 2; i++ {
 		req.AttemptOnly, req.PrivateRoot = true, t.TempDir()
 		act, err := cache.Prepare(t.Context(), req)
@@ -968,7 +968,7 @@ func TestLateViewFailureDuringExtensionPreparation(t *testing.T) {
 			}
 			c := NewWithProjectWheels(root, nil, runner, func(context.Context, string, contract.FileRef, string) error {
 				return errors.New("unexpected wheel download")
-			}).(*Cache)
+			}, nil).(*Cache)
 			c.public.cloneTree = func(context.Context, string, string) string { return "" }
 			recipe := contract.EnvironmentRecipe{LockFile: wheelPlanFile, Python: "3.12",
 				Files: map[string][]byte{wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n")}}
@@ -1130,7 +1130,7 @@ func TestSidecarFallbackCarriesViewReason(t *testing.T) {
 	c := NewWithProjectWheels(cacheRoot, nil, &wheelSupportRunner{},
 		func(context.Context, string, contract.FileRef, string) error {
 			return errors.New("unexpected download")
-		}).(*Cache)
+		}, nil).(*Cache)
 	c.public.cloneTree = func(context.Context, string, string) string { return "" }
 	sidecar := contract.EnvironmentRecipe{LockFile: wheelPlanFile, Python: "3.12",
 		Files: map[string][]byte{wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n")}}

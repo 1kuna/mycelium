@@ -58,6 +58,9 @@ type Cache struct {
 	project         *Cache
 	sharedWheels    *Cache
 	getProjectWheel func(context.Context, string, contract.FileRef, string) error
+	images          ImageShare      // publishes and fetches built images; nil keeps them local
+	shareSlot       chan struct{}   // one image upload at a time per machine
+	wanted          map[string]bool // shared image IDs this process asked for
 	cloneTree       func(context.Context, string, string) string
 	publish         func(context.Context, string, func() error) error
 	stagingRevision atomic.Uint64
@@ -131,12 +134,17 @@ func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Envi
 }
 
 func NewWithProjectWheels(root string, sweep contract.Sweeper, run contract.Runner,
-	get func(context.Context, string, contract.FileRef, string) error) contract.Environments {
+	get func(context.Context, string, contract.FileRef, string) error, images ImageShare) contract.Environments {
 	c := newCacheWithClock(root, sweep, run, contract.SystemClock{})
 	c.project = newCacheAt(ProjectWheelCache(root), sweep, run, c.clock)
 	c.project.sharedWheels, c.project.getProjectWheel = c.public, get
 	c.public.buildTools, c.project.buildTools = c, c
 	c.project.publish = c.publish
+	if images != nil {
+		slot := make(chan struct{}, 1)
+		c.public.images, c.project.images = images, images
+		c.public.shareSlot, c.project.shareSlot = slot, slot
+	}
 	return c
 }
 
@@ -245,7 +253,7 @@ func (c *Cache) publishEnvironment(ctx context.Context, dir string, publish func
 
 func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
 	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, cloneTree: clonePublicTree,
-		inUse: map[string]int{}, keyLock: map[string]chan struct{}{}}
+		inUse: map[string]int{}, keyLock: map[string]chan struct{}{}, wanted: map[string]bool{}}
 	if sweep != nil {
 		sweep.Register(c)
 	}

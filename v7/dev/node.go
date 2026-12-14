@@ -502,7 +502,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		}
 		sharer.Share(ctx, share)
 	}
-	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel)
+	images, _ := cfg.Transfer.(env.ImageShare)
+	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel, images)
 	if native.Disposable {
 		cache.(*env.Cache).DevVolumeProbe = func(ctx context.Context, uv string) error {
 			return probeVolume(ctx, native, uv)

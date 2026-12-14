@@ -44,7 +44,7 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 		PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root),
 		EnvironmentCache: root, EnvironmentEntryParents: EnvironmentEntryParents(root),
 	})
-	c := NewWithProjectWheels(root, nil, run, nil).(*Cache)
+	c := NewWithProjectWheels(root, nil, run, nil, nil).(*Cache)
 	c.project.fixedStaging = 768 << 20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Fatal(reason)
@@ -138,7 +138,7 @@ esac
 
 	run := runtime.New(runtime.Config{StateRoot: state, BuildDataRoot: filepath.Dir(root), PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
 	sweep := files.NewSweeper(0)
-	c := NewWithProjectWheels(root, sweep, run, nil).(*Cache)
+	c := NewWithProjectWheels(root, sweep, run, nil, nil).(*Cache)
 	c.public.fixedStaging = 96 << 20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Skip(reason)
@@ -252,7 +252,7 @@ func (s *probeAdmission) Reserve(ctx context.Context, writes ...contract.DiskWri
 func TestIsolatedBuildProbePreservesInstallerReservationRefusal(t *testing.T) {
 	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
 	sweep := &probeAdmission{}
-	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil).(*Cache)
+	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	err := c.probeBuildVolume(t.Context())
 	if len(sweep.writes) != 2 || !sweep.writes[0].NoEvict || !sweep.writes[1].NoEvict ||
 		!strings.Contains(sweep.writes[1].Path, "/tools/uv-") {
@@ -269,7 +269,7 @@ func TestIsolatedBuildProbePreservesInstallerReservationRefusal(t *testing.T) {
 func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\necho 'uv fixture'\n")
-	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil).(*Cache)
+	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	if reason := c.IsolatedBuildStatus(t.Context()); reason == nil || reason.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
 		t.Fatalf("wanted a sandbox refusal in inventory, got %+v", reason)
 	}
@@ -585,7 +585,7 @@ func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
 	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil).(*Cache)
+	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
 	fetching := make(chan error, 1)
 	fetchTool = func(ctx context.Context, _ string) (io.ReadCloser, error) {
