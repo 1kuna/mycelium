@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -481,6 +482,24 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 	}
 	if digest != page.Manifest.Digest {
 		t.Fatal("bad resumed seal")
+	}
+	// A returned member stamps its seal generation on every binding. It
+	// must confirm those, and neither it nor a quorum confirms another's.
+	sealed := *first.Binding
+	sealed.Generation = "sealed"
+	req := contract.DemandRequest{ID: "sealed", Binding: sealed, Keys: []contract.DemandPair{{Key: "idle"}}}
+	if _, err := reader.confirm(t.Context(), req); !errors.Is(err, contract.ErrStale) {
+		t.Fatal("quorum confirmed a sealed binding", err)
+	}
+	reader.generation = "sealed"
+	answer, err := reader.confirm(t.Context(), req)
+	must(t, err)
+	if fmt.Sprint(answer.Held) != "[false]" {
+		t.Fatal(answer)
+	}
+	req.Binding = *first.Binding
+	if _, err := reader.confirm(t.Context(), req); !errors.Is(err, contract.ErrStale) {
+		t.Fatal("returned member confirmed a binding from another generation", err)
 	}
 	compareDemand(t, e, r, 2)
 }

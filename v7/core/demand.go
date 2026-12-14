@@ -439,14 +439,16 @@ func sealDemandPage(tx *sql.Tx, c *demandCursor) error {
 }
 
 // demandReader obtains a current-read barrier for each page and confirmation.
+// A returned member serves under its terminal seal's generation; a quorum
+// has none. A binding must name the generation that issued it.
 type demandReader struct {
-	clock        contract.Clock
-	data         *paged.Store
-	dir, cluster string
-	mu           sync.Mutex
-	target       contract.DemandVersion
-	expires      time.Time
-	barrier      func(context.Context) (uint64, uint64, error)
+	clock                    contract.Clock
+	data                     *paged.Store
+	dir, cluster, generation string
+	mu                       sync.Mutex
+	target                   contract.DemandVersion
+	expires                  time.Time
+	barrier                  func(context.Context) (uint64, uint64, error)
 }
 
 func (d *demandReader) fetch(ctx context.Context, version contract.DemandVersion, n int64) (contract.DemandReply, error) {
@@ -575,7 +577,7 @@ func (d *demandReader) confirm(ctx context.Context, req contract.DemandRequest) 
 			return err
 		}
 		r := receipt.Round
-		if binding.Generation != "" || r == nil || r.Machine != binding.Machine || r.Session != binding.Session || r.Ledger != binding.Ledger || r.Round != binding.Round {
+		if binding.Generation != d.generation || r == nil || r.Machine != binding.Machine || r.Session != binding.Session || r.Ledger != binding.Ledger || r.Round != binding.Round {
 			return contract.ErrStale
 		}
 		var machine store.Machine
