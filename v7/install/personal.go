@@ -1,16 +1,12 @@
 package install
 
 import (
-	"bufio"
 	"context"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -18,41 +14,10 @@ import (
 	"mycelium/v7/worker"
 )
 
-var invalidAppInvite = errors.New("paste the code from myce invite --app")
-
-func appInvite(origin, pin, ticket string) string {
-	query := url.Values{"queue": {origin}, "pin": {pin}, "ticket": {ticket}}
-	return "mycelium://join?" + query.Encode()
-}
-
-func parseAppInvite(in io.Reader) (origin, pin, ticket string, err error) {
-	line, readErr := bufio.NewReader(io.LimitReader(in, 4097)).ReadString('\n')
-	if readErr != nil && !errors.Is(readErr, io.EOF) || len(line) > 4096 {
-		return "", "", "", invalidAppInvite
-	}
-	u, err := url.Parse(strings.TrimSpace(line))
-	if err != nil || u.Scheme != "mycelium" || u.Host != "join" || u.User != nil || u.Path != "" || u.Fragment != "" {
-		return "", "", "", invalidAppInvite
-	}
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil || len(q) != 3 || len(q["queue"]) != 1 || len(q["pin"]) != 1 || len(q["ticket"]) != 1 {
-		return "", "", "", invalidAppInvite
-	}
-	origin, pin, ticket = q.Get("queue"), q.Get("pin"), q.Get("ticket")
-	addr, err := url.Parse(origin)
-	digest, pinErr := hex.DecodeString(pin)
-	if err != nil || addr.Scheme != "https" || addr.Hostname() == "" || addr.User != nil ||
-		addr.RawQuery != "" || addr.Fragment != "" || addr.Path != "" && addr.Path != "/" ||
-		pinErr != nil || len(digest) != 32 || ticket == "" {
-		return "", "", "", invalidAppInvite
-	}
-	return origin, pin, ticket, nil
-}
-
 // Version is set by the binary so the first registration identifies the build.
 var Version = "dev"
 
-func personalCmd(ctx context.Context, args []string, stdin io.Reader, stderr io.Writer) error {
+func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("usage: myce personal join|move")
 	}
@@ -64,7 +29,7 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stderr io.
 		return err
 	}
 	if f.NArg() != 0 {
-		return errors.New("paste the invite on standard input")
+		return errors.New("enter the join code on standard input")
 	}
 	l, err := localLayout(*root, "worker")
 	if err != nil {
@@ -88,11 +53,12 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stderr io.
 		if _, err := os.Stat(marker); err == nil {
 			return nil
 		}
+		step := stepWriter(stdout)
 		if readErr != nil {
 			if l.OS == "darwin" && *data == "" {
 				return errors.New("choose a Mac worker data directory")
 			}
-			origin, pin, ticket, err := parseAppInvite(stdin)
+			code, origin, err := readCode(stdin)
 			if err != nil {
 				return err
 			}
@@ -103,34 +69,39 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stderr io.
 			if err := s.checkWorkerIdle(ctx); err != nil {
 				return err
 			}
+			// Check storage before spending the one-use code.
 			if *data != "" {
 				if err := linkPersonalData(l, *data); err != nil {
 					return err
 				}
 			}
-			token, err := redeemAt(ctx, origin, pin, ticket, s.Node.Host)
+			addr, pin, token, err := claimCode(ctx, code, origin, s.Node.Host, step)
 			if err != nil {
 				return err
 			}
-			s.Authorize(origin, token, pin)
-			if err := s.Apply(ctx); err != nil {
+			if err := runStep(step, "install", "Installing the worker", func() error {
+				s.Authorize(addr, token, pin)
+				return s.Apply(ctx)
+			}); err != nil {
 				return err
 			}
 			n = s.Node
-		} else {
+		} else if err := runStep(step, "install", "Starting the installed worker", func() error {
 			s := Setup{Layout: l, Node: n, priorSlice: n.Slice}
 			if err := s.checkWorkerIdle(ctx); err != nil {
 				return err
 			}
-			if err := s.start(ctx); err != nil {
-				return err
-			}
-		}
-		c, err := client.FromInstalled(l.Config())
-		if err != nil {
+			return s.start(ctx)
+		}); err != nil {
 			return err
 		}
-		if err := worker.RegisterOff(ctx, c, probe.Local(n), n, Version); err != nil {
+		if err := runStep(step, "register", "Registering this machine with the fleet, Off", func() error {
+			c, err := client.FromInstalled(l.Config())
+			if err != nil {
+				return err
+			}
+			return worker.RegisterOff(ctx, c, probe.Local(n), n, Version)
+		}); err != nil {
 			return err
 		}
 		return writeFile(marker, []byte("joined\n"), 0o600)

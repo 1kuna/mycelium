@@ -68,7 +68,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		"install": installCmd, "uninstall": uninstallCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd,
 	}
 	commands["personal"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
-		return personalCmd(ctx, args, stdin, errOut)
+		return personalCmd(ctx, args, stdin, out, errOut)
 	}
 	err := commands[args[0]](ctx, args[1:], stdout, stderr)
 	if err == nil || errors.Is(err, flag.ErrHelp) {

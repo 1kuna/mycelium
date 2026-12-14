@@ -76,7 +76,7 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 		if _, err := os.Stat(marker); err == nil {
 			return nil
 		}
-		if err := joinWindows(ctx, config, n, *data, in); err != nil {
+		if err := joinWindows(ctx, config, n, *data, in, out); err != nil {
 			return err
 		}
 		return writeFile(marker, []byte("joined\n"), 0o600)
@@ -106,43 +106,55 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 	}
 }
 
-func joinWindows(ctx context.Context, config string, n contract.NodeConfig, data string, in io.Reader) error {
-	if n.Queue != "" {
-		return registerWindowsOff(ctx, config, n)
-	}
-	if n.JoiningFile != "" {
+// joinWindows claims the code first, so a mistyped or expired code fails in
+// seconds, then sets up the dedicated WSL2 distro and registers Off. A retry
+// after a later failure resumes from the saved enrollment.
+func joinWindows(ctx context.Context, config string, n contract.NodeConfig, data string, in io.Reader, out io.Writer) error {
+	step := stepWriter(out)
+	if n.Queue == "" && n.JoiningFile != "" {
 		joining, err := client.ReadJoining(n.JoiningFile)
 		if err == nil {
 			n.Queue = joining.Address
 			if err := writeJSON(config, n); err != nil {
 				return err
 			}
-			return registerWindowsOff(ctx, config, n)
-		}
-		if !errors.Is(err, os.ErrNotExist) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return errors.New("the saved Windows enrollment could not be read")
 		}
 	}
-	origin, pin, ticket, err := parseAppInvite(in)
-	if err != nil {
-		return err
-	}
-	if n.Host == "" {
-		dst, err := windowsDataPath(filepath.Dir(config), data)
+	if n.Queue == "" {
+		code, origin, err := readCode(in)
 		if err != nil {
 			return err
 		}
-		if err := os.Mkdir(dst, 0o700); err != nil {
-			return fmt.Errorf("choose a new directory: %w", err)
+		if n.Host == "" {
+			dst, err := windowsDataPath(filepath.Dir(config), data)
+			if err != nil {
+				return err
+			}
+			if err := os.Mkdir(dst, 0o700); err != nil {
+				return fmt.Errorf("choose a new directory: %w", err)
+			}
+			if err := localfs.ProtectWindowsData(dst); err != nil {
+				return err
+			}
+			id := strings.ToLower(rand.Text()[:16])
+			n = contract.NodeConfig{Host: "windows-" + id, WSLDistro: "Mycelium-" + id, Roles: []string{"worker"}, Path: os.Getenv("PATH"),
+				Role: "node", Personal: true, PersonalApp: true,
+				StateRoot: filepath.Join(dst, "data"), JoiningFile: filepath.Join(filepath.Dir(config), "joining.json")}
+			n.CacheRoot = filepath.Join(n.StateRoot, "cache")
+			if err := writeJSON(config, n); err != nil {
+				return err
+			}
 		}
-		if err := localfs.ProtectWindowsData(dst); err != nil {
+		addr, pin, token, err := claimCode(ctx, code, origin, n.Host, step)
+		if err != nil {
 			return err
 		}
-		id := strings.ToLower(rand.Text()[:16])
-		n = contract.NodeConfig{Host: "windows-" + id, WSLDistro: "Mycelium-" + id, Roles: []string{"worker"}, Path: os.Getenv("PATH"),
-			Role: "node", Personal: true, PersonalApp: true,
-			StateRoot: filepath.Join(dst, "data"), JoiningFile: filepath.Join(filepath.Dir(config), "joining.json")}
-		n.CacheRoot = filepath.Join(n.StateRoot, "cache")
+		if err := writeJSON(n.JoiningFile, client.Joining{Version: 1, Address: addr, Fingerprint: pin, Token: token}); err != nil {
+			return err
+		}
+		n.Queue = addr
 		if err := writeJSON(config, n); err != nil {
 			return err
 		}
@@ -154,21 +166,18 @@ func joinWindows(ctx context.Context, config string, n contract.NodeConfig, data
 	if err != nil {
 		return err
 	}
-	if err := wsl.Provision(ctx, n.WSLDistro, filepath.Dir(n.StateRoot), filepath.Join(filepath.Dir(exe), "myce-linux-amd64")); err != nil {
+	step(Step{ID: "linux", State: StepRunning})
+	report := func(detail string, done, total int64) {
+		step(Step{ID: "linux", State: StepRunning, Detail: detail, Done: done, Total: total})
+	}
+	if err := wsl.Provision(ctx, n.WSLDistro, filepath.Dir(n.StateRoot), filepath.Join(filepath.Dir(exe), "myce-linux-amd64"), report); err != nil {
+		step(Step{ID: "linux", State: StepFailed, Detail: err.Error()})
 		return err
 	}
-	token, err := redeemAt(ctx, origin, pin, ticket, n.Host)
-	if err != nil {
-		return err
-	}
-	if err := writeJSON(n.JoiningFile, client.Joining{Version: 1, Address: origin, Fingerprint: pin, Token: token}); err != nil {
-		return err
-	}
-	n.Queue = origin
-	if err := writeJSON(config, n); err != nil {
-		return err
-	}
-	return registerWindowsOff(ctx, config, n)
+	step(Step{ID: "linux", State: StepDone})
+	return runStep(step, "register", "Registering this PC with the fleet, Off", func() error {
+		return registerWindowsOff(ctx, config, n)
+	})
 }
 
 func registerWindowsOff(ctx context.Context, config string, n contract.NodeConfig) error {
