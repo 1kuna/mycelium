@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"slices"
@@ -305,6 +306,8 @@ func failWith(w http.ResponseWriter, err error, extra map[string]any) {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		e = refusal(http.StatusServiceUnavailable, "status_unavailable")
 	default:
+		// The cause stays private to callers but not to the operator.
+		log.Printf("api: request failed: %v", err)
 		e = refusal(http.StatusInternalServerError, "request_failed")
 	}
 	body := map[string]any{"error": e.Message, "code": e.Code}

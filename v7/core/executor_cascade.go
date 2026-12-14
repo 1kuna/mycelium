@@ -150,48 +150,63 @@ func (s *jobStep) countPiece(j *store.Job, before jobVersion) error {
 	return putJSON(s.tx.Batch(), key, f)
 }
 
-// indexLive walks only jobs live at base or created since, in row order.
+// indexLive walks only jobs live at base or created since, one row per
+// step in row order like the full walk, so a step stays inside its budget.
 // Finished jobs never change; family() folds their pieces from the index.
-func (s *jobStep) indexLive() (bool, error) {
-	if s.After != (paged.Key{}) || s.req.key != "" || !s.req.workerCommand() || s.req.finished == nil {
-		return false, nil
+// It reports whether it handled the step and whether rows remain.
+func (s *jobStep) indexLive() (handled, more bool, err error) {
+	if !s.Finished && (s.After != (paged.Key{}) || s.req.key != "" || !s.req.workerCommand() || s.req.finished == nil) {
+		return false, false, nil
 	}
-	rows := map[int64]bool{}
+	var next int64
+	found := false
+	consider := func(row int64) {
+		if row > s.LiveAfter && (!found || row < next) {
+			next, found = row, true
+		}
+	}
 	ok, err := s.req.finished.at(s.req.base, func(f *finishedState) error {
 		// A job live in this decision's view was live at base or is new.
 		for row := range f.live {
-			rows[row] = true
+			consider(row)
 		}
 		for after := f.after; ; {
 			row, more, err := store.NextRow(s.v, store.Jobs, after)
 			if err != nil || !more {
 				return err
 			}
-			rows[row] = true
+			consider(row)
 			after = store.AfterRow(store.Jobs, row)
 		}
 	})
-	if !ok || err != nil {
-		return false, err
+	if err != nil {
+		return true, false, err
+	}
+	if !ok {
+		if s.Finished {
+			return true, false, shared.ErrUnavailable
+		}
+		return false, false, nil
 	}
 	s.Finished = true
-	for _, row := range slices.Sorted(maps.Keys(rows)) {
-		if err := s.indexRow(row); err != nil {
-			return true, err
-		}
+	if !found {
+		s.LiveAfter = 0
+		return true, false, nil
 	}
-	return true, nil
+	s.LiveAfter = next
+	return true, true, s.indexRow(next)
 }
 
 func (s *jobStep) index() error {
 	row, more := int64(0), false
-	if done, err := s.indexLive(); err != nil {
+	if handled, rest, err := s.indexLive(); err != nil {
 		return err
-	} else if !done {
-		var err error
-		if row, more, err = store.NextRow(s.v, store.Jobs, s.After); err != nil {
-			return err
+	} else if handled {
+		if rest {
+			return nil
 		}
+	} else if row, more, err = store.NextRow(s.v, store.Jobs, s.After); err != nil {
+		return err
 	}
 	if !more {
 		s.After = paged.Key{}

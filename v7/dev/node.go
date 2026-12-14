@@ -333,8 +333,10 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 				return err
 			}
 		case <-clock.After(tickEvery):
+			// A tick is periodic and idempotent: a failed one is retried by
+			// the next instead of taking the queue down.
 			if err := n.Queue.Tick(ctx); err != nil && ctx.Err() == nil {
-				return wrapLoop("tick", err)
+				log.Printf("queue: tick failed, retrying: %v", err)
 			}
 		}
 	}

@@ -762,3 +762,31 @@ func TestCommandCapacityHistory(t *testing.T) {
 		t.Fatalf("old block: %+v", history)
 	}
 }
+
+// A member check-in sees only jobs touching its machine. It must still ask
+// about tools a queued job elsewhere needs, or a restarted worker never
+// reports them and the job waits forever on "missing tool".
+func TestCommandCheckinAsksQueuedTools(t *testing.T) {
+	e := demandOracle(t)
+	e.q.cfg.Planner = plan.New()
+	e.q.cfg.Learn = learn.Build
+	s := demandSpec(0, 1, 0)
+	s.Needs.Tools = []string{"python3"}
+	s.AllowedMachines = []string{"elsewhere"}
+	e.blobs.add(refs(s.Files)...)
+	e.submit(s)
+	r, j, _ := migrateCommands(t, e)
+	must(t, j.Close())
+	c := workerRound(1)
+	f := workerChoices(r, 2)
+	c.Sample.At = time.Unix(0, f.Arrival).UTC()
+	e.clock.Advance(c.Sample.At.Sub(e.clock.Now()))
+	checkinCommand(t, r, c, 2)
+	replayPlan(t, r, 2)
+	c = workerRound(2)
+	f = workerChoices(r, 2)
+	c.Sample.At = time.Unix(0, f.Arrival).UTC()
+	if reply := checkinCommand(t, r, c, 2); !slices.Contains(reply.Tools, "python3") {
+		t.Fatalf("check-in asked about %v, want python3", reply.Tools)
+	}
+}

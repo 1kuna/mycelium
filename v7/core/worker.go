@@ -465,9 +465,14 @@ func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
 }
 
 // tools names every tool a live job needs (needs.tools), the only PATH
-// facts placement reads; each worker reports which of them it has. The
-// caller holds q.mu.
+// facts placement reads; each worker reports which of them it has. A
+// member's check-in sees only the jobs touching that machine, so the plan
+// carries the fleet-wide names. The caller holds q.mu.
 func (q *Queue) tools() []string {
+	return slices.Compact(slices.Sorted(slices.Values(append(q.liveTools(), q.plan.Tools...))))
+}
+
+func (q *Queue) liveTools() []string {
 	var out []string
 	for id := range q.jobs {
 		for _, v := range q.variants[id] {

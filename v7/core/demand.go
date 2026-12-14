@@ -82,7 +82,7 @@ type demandBuild struct {
 
 func openDemand(path string) (*sql.DB, error) {
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	dsn := u.String() + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=cache_size(-2048)&_pragma=wal_autocheckpoint(128)&_pragma=max_page_count(32768)"
+	dsn := u.String() + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_pragma=cache_size(-2048)&_pragma=wal_autocheckpoint(128)&_pragma=max_page_count(32768)"
 	if path == "" {
 		dsn = ""
 	}

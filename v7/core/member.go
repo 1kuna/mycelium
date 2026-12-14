@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"sync"
 	"time"
 
@@ -53,7 +54,13 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	}
 	m := &Member{memberOwner: owner, config: config, exec: e, clock: cfg.Clock, cluster: cfg.Cluster}
 	m.demand = demandReader{clock: cfg.Clock, data: data, dir: scratch, cluster: cfg.Cluster, barrier: m.transferBarrier}
-	e.prime(ctx)
+	// A voter may not read its projection until it joins; it builds the
+	// index in the background and walks every row until then.
+	go func() {
+		if err := e.prime(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("queue: finished-job index not built: %v", err)
+		}
+	}()
 	return m, nil
 }
 
@@ -433,7 +440,11 @@ func publicationResult(dst any) func(*paged.View, decisionReceipt, *paged.Root) 
 }
 
 func (m *Member) Complete(ctx context.Context, r contract.AttemptResult) error {
-	return m.request(ctx, command.Request{Op: command.Complete}, r, 0, false, publicationResult(nil))
+	err := m.request(ctx, command.Request{Op: command.Complete}, r, 0, false, publicationResult(nil))
+	if err != nil && ctx.Err() == nil {
+		log.Printf("queue: completion of %s/%d from %s refused: %v", r.Ref.Job, r.Ref.Attempt, r.Machine, err)
+	}
+	return err
 }
 
 func (m *Member) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {

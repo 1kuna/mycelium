@@ -126,7 +126,9 @@ func TestStatusClearsSilentWorkerAfterCheckin(t *testing.T) {
 	}
 	period := checkin()
 	status(true, false)
-	clock.Advance(2 * period) // past the silence threshold, inside the measured allowance
+	clock.Advance(2 * period) // a late round trip stays inside the measured allowance
+	status(true, false)
+	clock.Advance(2 * period) // past the allowance: three periods, at least 3 s
 	status(false, true)
 	checkin()
 	status(true, false)

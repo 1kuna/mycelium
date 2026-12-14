@@ -98,6 +98,7 @@ func (s *Store) refreshSeed(ctx context.Context, base Root, pin string, sequence
 		return ErrBusy
 	}
 	defer s.writer.Unlock()
+	ctx = uninterrupted(ctx)
 	if s.head.Root != base {
 		return ErrBase
 	}

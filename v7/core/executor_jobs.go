@@ -85,7 +85,8 @@ type jobProgress struct {
 	AggregateFiles     uint64
 	SelectedRow        int64
 	Ambiguous          bool
-	Finished           bool // the walk read finished pieces from the index
+	Finished           bool  // the walk read finished pieces from the index
+	LiveAfter          int64 // last row the indexed walk visited
 	ProjectMatched     bool
 	Head, Tail         uint64
 	Child              uint64

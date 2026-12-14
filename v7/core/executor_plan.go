@@ -61,6 +61,8 @@ func (h *planHistory) remember(plan contract.Plan) {
 // The empty trigger and an immediate submission use the same immutable
 // input. Only the former replaces the last published scheduling pass.
 type planExecution struct {
+	live                               *livePass // expanded live jobs shared across images
+	finished                           *finishedJobs
 	write                              *txn
 	jobs, attempts, machines, projects []string
 	rows                               map[string]*pagedJob
@@ -373,33 +375,76 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 	}
 	var after paged.Key
 	manifests := planManifests{}
+	// The finished-job index tracks live rows from the event log. At a
+	// decision's base it names exactly the rows the live lookup would walk;
+	// a view may read it one decision behind.
+	var rows []int64
+	indexed := false
+	if p.finished != nil {
+		indexed, _ = p.finished.upTo(v.Root().Index, func(st *finishedState) error {
+			rows = slices.Sorted(maps.Keys(st.live))
+			return nil
+		})
+	}
 	for {
-		next, data, err := store.NextLiveJob(v, after)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		after = next
-		if data == (paged.Key{}) {
-			continue
-		}
-		var row pagedJob
-		if err := readJSON(v, data, &row); err != nil {
-			return err
-		}
-		j, err := expandJob(v, &row, true)
-		if err != nil {
-			return err
-		}
-		if j.SpecRef != 0 {
-			files, err := manifests.files(v, j)
+		var data paged.Key
+		if indexed {
+			if len(rows) == 0 {
+				break
+			}
+			var err error
+			if data, err = store.LiveJobData(v, rows[0]); err != nil {
+				return err
+			}
+			rows = rows[1:]
+		} else {
+			next, key, err := store.NextLiveJob(v, after)
+			if err == io.EOF {
+				break
+			}
 			if err != nil {
 				return err
 			}
-			j.Spec.Files = files
+			after, data = next, key
+			if data == (paged.Key{}) {
+				continue
+			}
 		}
+		digest, err := store.DataDigest(v, data)
+		if err != nil {
+			return err
+		}
+		cached, hit := p.live.get(data, digest)
+		var j *pagedJob
+		if hit {
+			if indexed && cached.job.State.Terminal() {
+				continue
+			}
+			c := *cached.job
+			j = &c
+		} else {
+			var row pagedJob
+			if err := readJSON(v, data, &row); err != nil {
+				return err
+			}
+			if j, err = expandJob(v, &row, true); err != nil {
+				return err
+			}
+			if indexed && j.State.Terminal() {
+				// A row the index still holds live finished without an event.
+				continue
+			}
+			if j.SpecRef != 0 {
+				files, err := manifests.files(v, j)
+				if err != nil {
+					return err
+				}
+				j.Spec.Files = files
+			}
+			c := *j
+			cached = &liveJob{digest: digest, job: &c}
+		}
+		p.live.keep(data, cached)
 		if j.PlannedStops > 0 && j.Attempt > 0 {
 			a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
 			if err != nil {
@@ -410,7 +455,7 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 			}
 		}
 		if digest := j.Spec.ExtensionDigest; digest != "" && q.exts[digest].Digest == "" {
-			ext, err := demandExtension(v, digest)
+			ext, err := p.live.extension(v, digest)
 			if err != nil {
 				return err
 			}
@@ -425,8 +470,18 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 		}
 		p.rows[j.ID] = j
 		q.jobs[j.ID] = &j.Job
-		q.compile(j.ID, j.Spec)
+		if hit {
+			q.variants[j.ID] = cached.variants
+			delete(q.specRefusals, j.ID)
+			if cached.refusal != nil {
+				q.specRefusals[j.ID] = cached.refusal
+			}
+		} else {
+			q.compile(j.ID, j.Spec)
+			cached.variants, cached.refusal = q.variants[j.ID], q.specRefusals[j.ID]
+		}
 	}
+	p.live.finish()
 	return nil
 }
 
@@ -560,7 +615,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	c.After.Ordinal++
 	if n < len(p.workers) {
 		id := p.workers[n]
-		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, PrewarmJobs: map[string][]string{id: p.plan.PrewarmJobs[id]}}
+		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, PrewarmJobs: map[string][]string{id: p.plan.PrewarmJobs[id]}, Tools: p.plan.Tools}
 		for _, head := range p.plan.Ranked {
 			if p.plan.Openings[head] != nil || len(p.plan.Openings) > 0 && slices.Contains(p.plan.PrewarmJobs[id], head) {
 				plan.Ranked = append(plan.Ranked, head)
@@ -643,7 +698,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
 	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
-	p := &planExecution{rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
+	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
 
 	h, err := readPlan(v, f.Term)
 	if err != nil {

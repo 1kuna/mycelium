@@ -723,3 +723,24 @@ func TestConfirmedRecovery(t *testing.T) {
 		t.Fatal("unresolved pin after commit")
 	}
 }
+
+// A writer whose request is cancelled mid-statement must not leave the
+// store unable to write (12-14 stall: every write SQLITE_BUSY until restart).
+func TestPagedCancelledWritersKeepStoreWritable(t *testing.T) {
+	s := open(t, t.TempDir())
+	deadline := time.Now().Add(3 * time.Second)
+	for i := 0; time.Now().Before(deadline); i++ {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Duration(i%3000)*time.Microsecond)
+		base := s.Current()
+		_ = s.Update(ctx, base, Position{base.Index + 1, 1, base.Sequence + 1}, func(b *Batch) error {
+			for j := range 40 {
+				if err := put(b, Key{Space: Fact, Owner: uint64(i), Seq: uint64(j)}, strings.Repeat("x", 3000)); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		cancel()
+	}
+	update(t, s, func(b *Batch) error { return put(b, Key{Space: Fact, Owner: 1 << 40}, "final") })
+}
