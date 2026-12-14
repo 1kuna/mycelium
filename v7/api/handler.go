@@ -78,7 +78,27 @@ var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteL
 // filesPrefix is every file route; package files serves them all.
 const filesPrefix = "/api/files/"
 
+// failure carries a request's private failure cause back to ServeHTTP,
+// which logs it for the operator without the fleet token.
+type failure struct {
+	http.ResponseWriter
+	cause error
+}
+
+func (f *failure) Unwrap() http.ResponseWriter { return f.ResponseWriter }
+
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f := &failure{ResponseWriter: w}
+	w = f
+	defer func() {
+		if f.cause != nil {
+			cause := f.cause.Error()
+			if s.o.Token != "" {
+				cause = strings.ReplaceAll(cause, s.o.Token, "[fleet token]")
+			}
+			log.Printf("api: request failed: %s", cause)
+		}
+	}()
 	if r.URL.Path != contract.RouteRedeem[len("POST "):] && !s.authorized(r) {
 		if r.URL.Path == "/" {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Mycelium", charset="UTF-8"`)
@@ -307,7 +327,9 @@ func failWith(w http.ResponseWriter, err error, extra map[string]any) {
 		e = refusal(http.StatusServiceUnavailable, "status_unavailable")
 	default:
 		// The cause stays private to callers but not to the operator.
-		log.Printf("api: request failed: %v", err)
+		if f, ok := w.(*failure); ok {
+			f.cause = err
+		}
 		e = refusal(http.StatusInternalServerError, "request_failed")
 	}
 	body := map[string]any{"error": e.Message, "code": e.Code}
