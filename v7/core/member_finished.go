@@ -346,7 +346,7 @@ func (f *finishedJobs) recent(v *paged.View, cutoff int64, visit func(*store.Job
 		if err := store.CopyColumn(v, store.Jobs, row, "id", &id); err != nil {
 			return err
 		}
-		j, err := load(id.String())()
+		j, err := f.expanded(v, id.String(), load(id.String()))
 		if err != nil {
 			return err
 		}

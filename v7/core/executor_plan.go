@@ -62,6 +62,7 @@ func (h *planHistory) remember(plan contract.Plan) {
 // input. Only the former replaces the last published scheduling pass.
 type planExecution struct {
 	live                               *livePass // expanded live jobs shared across images
+	finished                           *finishedJobs
 	write                              *txn
 	jobs, attempts, machines, projects []string
 	rows                               map[string]*pagedJob
@@ -374,17 +375,39 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 	}
 	var after paged.Key
 	manifests := planManifests{}
+	// The finished-job index tracks live rows from the event log. At this
+	// exact root it names the rows the live lookup would walk, in row order.
+	var rows []int64
+	indexed := false
+	if p.finished != nil {
+		indexed, _ = p.finished.at(v.Root().Index, func(st *finishedState) error {
+			rows = slices.Sorted(maps.Keys(st.live))
+			return nil
+		})
+	}
 	for {
-		next, data, err := store.NextLiveJob(v, after)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		after = next
-		if data == (paged.Key{}) {
-			continue
+		var data paged.Key
+		if indexed {
+			if len(rows) == 0 {
+				break
+			}
+			var err error
+			if data, err = store.LiveJobData(v, rows[0]); err != nil {
+				return err
+			}
+			rows = rows[1:]
+		} else {
+			next, key, err := store.NextLiveJob(v, after)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			after, data = next, key
+			if data == (paged.Key{}) {
+				continue
+			}
 		}
 		digest, err := store.DataDigest(v, data)
 		if err != nil {
@@ -393,6 +416,9 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 		cached, hit := p.live.get(data, digest)
 		var j *pagedJob
 		if hit {
+			if indexed && cached.job.State.Terminal() {
+				continue
+			}
 			c := *cached.job
 			j = &c
 		} else {
@@ -402,6 +428,10 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 			}
 			if j, err = expandJob(v, &row, true); err != nil {
 				return err
+			}
+			if indexed && j.State.Terminal() {
+				// A row the index still holds live finished without an event.
+				continue
 			}
 			if j.SpecRef != 0 {
 				files, err := manifests.files(v, j)
@@ -667,7 +697,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
 	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
-	p := &planExecution{live: e.live.pass(v.Root().Index), rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
+	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
 
 	h, err := readPlan(v, f.Term)
 	if err != nil {

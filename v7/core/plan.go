@@ -211,7 +211,9 @@ func admissionInventory(rec *store.Machine) contract.Inventory {
 
 func (q *Queue) machineView(m *machine, now time.Time, running []contract.RunningAttempt) contract.MachineView {
 	allowance := m.allowance()
-	elapsed, silentAfter := now.Sub(m.lastSeen), m.period+m.period/2
+	// Silence uses the measured allowance that admission and host state
+	// use: a busy period plus the round trip and decision is not a miss.
+	elapsed, silentAfter := now.Sub(m.lastSeen), m.allowance()
 	if m.lastSeen.IsZero() {
 		elapsed, silentAfter = now.Sub(q.openedAt), machineLossGrace
 	}
