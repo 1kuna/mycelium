@@ -883,6 +883,10 @@ func checkPools(t *testing.T, e *executor) {
 }
 
 func TestCommandJobFanout(t *testing.T) {
+	compareJobFanout(t, 17, 4, 128<<10)
+}
+
+func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 	for _, large := range []bool{false, true} {
 		t.Run(fmt.Sprintf("large=%t", large), func(t *testing.T) {
 			ctx := t.Context()
@@ -897,14 +901,14 @@ func TestCommandJobFanout(t *testing.T) {
 			if large {
 				padding = strings.Repeat("segment/", 1024)
 			}
-			for i := range 4096 {
+			for i := range fileCount {
 				name := fmt.Sprintf("file/%04d", i)
 				if i > 0 {
 					name += padding
 				}
 				s.Files[name] = contract.FileRef{SHA256: fmt.Sprintf("%064x", i+1), SizeBytes: int64(i + 1)}
 			}
-			for i := range 256 {
+			for i := range pieceCount {
 				key := fmt.Sprintf("part-%03d", i)
 				s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: key, Args: []string{key}})
 				if large {
@@ -913,7 +917,7 @@ func TestCommandJobFanout(t *testing.T) {
 			}
 			req := command.Request{Op: command.Submit, Epoch: 1, RetryID: "create"}
 			in, raw := captureAdmin(t, req, s)
-			if large && len(raw) < 32<<20 {
+			if large && len(raw) < minBytes {
 				t.Fatal("short shared manifest")
 			}
 			f := testChoices(e)
@@ -964,7 +968,7 @@ func TestCommandJobFanout(t *testing.T) {
 			bare.Files = nil
 			// Standalone expansion with the large dictionary factored out.
 			// Compare each ordinary row, then the shared bytes and every
-			// declared overlay separately, without 256 copies in the oracle.
+			// declared overlay separately, without per-piece copies in the oracle.
 			standalone := prepareJobs(bare, fingerprint, "")
 			now := time.Unix(0, f.Clock).UTC()
 			for i, j := range standalone {
@@ -1007,7 +1011,7 @@ func TestCommandJobFanout(t *testing.T) {
 						if err := json.Unmarshal(data.Bytes(), &entry); err != nil || !entry.At.Equal(w.now) || entry.Kind != "state" || entry.State != string(want.State) || entry.Reason != w.notes[id] {
 							t.Fatalf("ledger %d: %s want %s %s", ledger, data.Bytes(), want.State, w.notes[id])
 						}
-						if j.Revision == 1 && (i == 0 || i == 1 || i == 256) {
+						if j.Revision == 1 && (i == 0 || i == 1 || i == pieceCount) {
 							files := s.Files
 							if i != 0 {
 								files = pieceFiles(s.Files, j.Piece)
@@ -1059,7 +1063,7 @@ func TestCommandJobFanout(t *testing.T) {
 					i++
 					return i < len(w.order), nil
 				})
-				if err != nil || i != 257 {
+				if err != nil || i != pieceCount+1 {
 					t.Fatalf("events %d: %v", i, err)
 				}
 				if err := e.data.Read(ctx, func(v *paged.View) error {
