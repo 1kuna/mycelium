@@ -4036,3 +4036,49 @@ func TestEphemeralDependentPieceAbandonedAttemptReceipt(t *testing.T) {
 		t.Fatalf("receipt %v pending %v", got.WorkerDataDeletions, got.WorkerDataPending)
 	}
 }
+
+// An ephemeral production attempt still staging when its start window
+// closes is stopped with the job; its cancelled result settles the release
+// and the host's deletion receipt is recorded, never left pending.
+func TestEphemeralStartDeadlineAttemptEndsWithReceipt(t *testing.T) {
+	e := newEnv(t)
+	s := spec("x")
+	s.Class, s.StartWindow = "production", "30s"
+	s.Advanced = &contract.Advanced{WorkerData: contract.WorkerDataEphemeral}
+	j := e.submit(s)
+	e.checkin("m1", "s1")
+	e.tick()
+	st := find(e.checkin("m1", "s1"), contract.ActStart)
+	if st == nil {
+		t.Fatal("machine was not offered the job")
+	}
+	staging := contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseStaging, PrivateData: true}
+	e.clock.Advance(31 * time.Second) // the command never starts
+	e.checkin("m1", "s1", staging)
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+		t.Fatalf("after the start window: %s %q", got.State, got.DiagnosticCode)
+	}
+	if find(e.checkin("m1", "s1", staging), contract.ActStop) == nil {
+		t.Fatal("the failed job's attempt was not stopped")
+	}
+	// The failed job has left the live set: its result is refused.
+	err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: st.Ref, Machine: "m1", Session: "s1", Outcome: contract.OutcomeCancelled,
+		Cause: &contract.Cause{Operation: "stop", Class: "cancelled", Code: "cancel"}, Released: true})
+	if !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("result for the failed job: %v", err)
+	}
+	exited := contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseExited, PrivateData: true}
+	if d := find(e.checkin("m1", "s1", exited), contract.ActRelease); d == nil || !d.ResultAbandoned {
+		t.Fatalf("stopped attempt of a failed job not released: %+v", d)
+	}
+	done := contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseReleased, PrivateData: true,
+		Deletion: &contract.DeletionReceipt{Machine: "m1", Verified: true, At: t0, Removed: []string{"attempt_tree", "custody_payload"}}}
+	e.checkin("m1", "s1", done)
+	if reply := e.checkin("m1", "s1", done); !slices.Contains(reply.DeletionAcks, st.Ref) {
+		t.Fatalf("receipt not acknowledged: %+v", reply)
+	}
+	if got := e.job(j.ID); got.WorkerDataDeletions[st.Ref.Attempt].Machine != "m1" || len(got.WorkerDataPending) != 0 {
+		t.Fatalf("receipt %v pending %v", got.WorkerDataDeletions, got.WorkerDataPending)
+	}
+}

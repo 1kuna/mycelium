@@ -660,7 +660,15 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		q.releaseAttempt(w, w.attempt(id), r.Cause)
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
 	case contract.PhaseExited:
-		return nil, false // the result arrives through Complete
+		if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt {
+			return nil, false // the result arrives through Complete
+		}
+		// The job ended before its attempt (a failed job still stops it):
+		// Complete refuses the result, so release the attempt without it.
+		wa := w.attempt(id)
+		q.releaseAttempt(w, wa, nil)
+		d := releaseDirective(wa)
+		return &d, false
 	}
 	return stopDirective(a), false
 }
