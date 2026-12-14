@@ -161,20 +161,20 @@ func TestHoldingsIndex(t *testing.T) {
 	if !x.report(r, "10.0.0.1").Known {
 		t.Fatal("the same version was not known")
 	}
-	if h := x.Holders(a.SHA256); len(h) != 1 || h[0].URL != "https://10.0.0.1:9" {
+	if h := x.Holders(a.SHA256, ""); len(h) != 1 || h[0].URL != "https://10.0.0.1:9" {
 		t.Fatalf("holders %+v", h)
 	}
 	r2 := report("s1", a)
 	r2.Files = []contract.FileRef{a}
 	x.report(r2, "10.0.0.1")
-	if len(x.Holders(b.SHA256)) != 0 || len(x.Holders(a.SHA256)) != 1 {
+	if len(x.Holders(b.SHA256, "")) != 0 || len(x.Holders(a.SHA256, "")) != 1 {
 		t.Fatal("a removed file is still offered")
 	}
 	if x.report(report("s2", a), "10.0.0.1").Known {
 		t.Fatal("a new session was known without its files")
 	}
 	now = now.Add(3 * contract.IdlePeriod)
-	if len(x.Holders(a.SHA256)) != 0 {
+	if len(x.Holders(a.SHA256, "")) != 0 {
 		t.Fatal("a machine that stopped reporting is still offered")
 	}
 	if s := x.Summary(); len(s.Machines) != 1 || s.Machines[0].Current {
@@ -247,5 +247,32 @@ func TestGetDropsAPeerWithWrongBytes(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
 		t.Fatal("wrong bytes")
+	}
+}
+
+// The queue's own machine reports over loopback; each fetcher reaches it at
+// the address that fetcher reached the queue by.
+func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
+	x := newIndex()
+	a := refOf([]byte("a"))
+	r := contract.Holdings{Machine: "queue-host", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{a}),
+		Files: []contract.FileRef{a}, Peer: &contract.PeerEndpoint{Port: 9, Pin: a.SHA256}}
+	x.report(r, "127.0.0.1")
+	r.Machine = "other"
+	x.report(r, "10.0.0.7")
+	for queueHost, want := range map[string]string{"queue.example": "https://queue.example:9", "10.0.0.2": "https://10.0.0.2:9", "::1": "https://[::1]:9"} {
+		got := x.Holders(a.SHA256, queueHost)
+		if len(got) != 2 || got[1].URL != want || got[0].URL != "https://10.0.0.7:9" {
+			t.Fatalf("fetcher at %s: %+v", queueHost, got)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Host = "[fd00::5]:8443"
+	if h := requestHost(req); h != "fd00::5" {
+		t.Fatalf("requestHost %q", h)
+	}
+	req.Header.Set("X-Forwarded-Host", "queue.example:443")
+	if h := requestHost(req); h != "queue.example" {
+		t.Fatalf("forwarded requestHost %q", h)
 	}
 }
