@@ -724,7 +724,7 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView) *
 				return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 			}
 			if a.Unsent {
-				q.withdrawGrant(w, a, nil)
+				q.withdrawGrant(w, a, withdrawn("its granted variant is no longer offered"))
 			}
 			return nil
 		}
@@ -953,10 +953,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		if !a.Executable() || !a.Live() {
 			continue
 		}
-		if a.Session != c.Session || a.Stop != nil || rec.Off != "" || rec.Leaving ||
-			rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || mv.CustodyIncomplete ||
-			d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy) {
-			q.withdrawGrant(w, a, nil)
+		if why := undeliverable(a, rec, c, mv, d.Launch, w.now); why != "" {
+			q.withdrawGrant(w, a, withdrawn(why))
 			continue
 		}
 		if !allowsEnvironment(&inv, d.Launch.Variant) || (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
@@ -982,7 +980,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			}
 			deficit, diskShort := delivery.Check(deliveryStart(a))
 			if deficit != "" {
-				var cause *contract.Cause
+				cause := withdrawn("the machine's current reading no longer fits it: " + deficit)
 				if diskShort {
 					cause = &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}
 				}
@@ -1022,6 +1020,33 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 
 // A lost reply can leave an offered attempt running. Only a never-sent
 // grant is safe to release immediately and replan without a worker receipt.
+// withdrawn is the cause of a grant the queue takes back before the worker
+// received it. Nothing ran, so it is a planned move with a named reason.
+func withdrawn(why string) *contract.Cause {
+	return &contract.Cause{Operation: "grant", Class: "withdrawn", Reason: why}
+}
+
+// undeliverable names why a check-in can no longer deliver a grant, or "".
+func undeliverable(a *store.Attempt, rec *store.Machine, c contract.Checkin, mv *contract.MachineView, l *contract.Launch, now time.Time) string {
+	switch {
+	case a.Session != c.Session:
+		return "the worker restarted before it received the grant"
+	case a.Stop != nil:
+		return "the queue stopped it (" + string(a.Stop.Cause) + ") before delivery"
+	case rec.Off != "":
+		return "the machine is off for maintenance"
+	case rec.Leaving:
+		return "the machine is leaving"
+	case rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost:
+		return "the worker cannot share an interactive host"
+	case mv.CustodyIncomplete:
+		return "the worker has not reported its full custody"
+	case l.StartBy != nil && now.After(*l.StartBy):
+		return "its start deadline passed before delivery"
+	}
+	return ""
+}
+
 func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, cause *contract.Cause) {
 	if !a.Unsent {
 		return

@@ -96,7 +96,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if s.o.Token != "" {
 				cause = strings.ReplaceAll(cause, s.o.Token, "[fleet token]")
 			}
-			log.Printf("api: request failed: %s", cause)
+			log.Printf("api: %s %s failed: %s", r.Method, r.URL.Path, cause)
 		}
 	}()
 	if r.URL.Path != contract.RouteRedeem[len("POST "):] && !s.authorized(r) {

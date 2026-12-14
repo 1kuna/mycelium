@@ -1373,9 +1373,11 @@ refresh as `nehelper` "Local network allowed by preference for myce".
 
 ### NAS mounts
 
-The OS owns NAS mounts; Mycelium only probes them and holds work that needs a
-missing mount. When a mount comes back, held work starts without restarting
-anything.
+The OS owns NAS mounts. A worker whose NAS root is missing refuses work that
+stages a NAS input (`host_fault: input_staging storage_unavailable`); the
+queue then holds that job off that machine for the retry delay and offers it
+to other eligible machines. When the mount comes back, the next offer starts
+without restarting anything.
 
 - **Linux CIFS:** mount with `_netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=30s`
   and keep `soft`. Add [deploy/checkpoint-mount-start-limit.conf](../deploy/checkpoint-mount-start-limit.conf)
