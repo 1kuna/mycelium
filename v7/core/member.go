@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"sync"
 	"time"
 
@@ -433,7 +434,11 @@ func publicationResult(dst any) func(*paged.View, decisionReceipt, *paged.Root) 
 }
 
 func (m *Member) Complete(ctx context.Context, r contract.AttemptResult) error {
-	return m.request(ctx, command.Request{Op: command.Complete}, r, 0, false, publicationResult(nil))
+	err := m.request(ctx, command.Request{Op: command.Complete}, r, 0, false, publicationResult(nil))
+	if err != nil && ctx.Err() == nil {
+		log.Printf("queue: completion of %s/%d from %s refused: %v", r.Ref.Job, r.Ref.Attempt, r.Machine, err)
+	}
+	return err
 }
 
 func (m *Member) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
