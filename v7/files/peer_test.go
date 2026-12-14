@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"errors"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -274,5 +275,49 @@ func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
 	req.Header.Set("X-Forwarded-Host", "queue.example:443")
 	if h := requestHost(req); h != "queue.example" {
 		t.Fatalf("forwarded requestHost %q", h)
+	}
+}
+
+// A file a worker uploaded and kept is reported and served to peers; a file
+// whose bytes no longer match is not kept.
+func TestKeptUploadIsServedToPeers(t *testing.T) {
+	q := newQueueSide(t)
+	cache := t.TempDir()
+	holder := NewTransfer(q.srv.URL, "secret-token", q.srv.Client()).(*transfer)
+	holder.chunks = newChunkIndex(cache)
+	data := noise(11, 6<<20)
+	path := filepath.Join(cache, "tmp-archive")
+	writeFile(t, path, data)
+	ref, err := putPath(context.Background(), holder, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.Keep(path, ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("kept file left in place")
+	}
+	p, err := ServePeers(cache, "secret-token", &holder.moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	r := reporter{base: q.srv.URL, token: "secret-token", hc: q.srv.Client(), dir: filepath.Join(cache, "files"), moved: &holder.moved,
+		report: contract.Holdings{Machine: "builder", Session: "s", Peer: p.Endpoint()}}
+	if _, err := r.once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before := q.store.index.served.Load()
+	dest := filepath.Join(t.TempDir(), "got")
+	if err := q.t.Get(context.Background(), ref, dest); err != nil {
+		t.Fatal(err)
+	}
+	if q.store.index.served.Load() != before || holder.moved.served.Load() != ref.SizeBytes {
+		t.Fatal("the kept file was not served by its holder")
+	}
+	writeFile(t, path, []byte("changed after upload"))
+	if err := holder.Keep(path, ref); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("changed file kept: %v", err)
 	}
 }
