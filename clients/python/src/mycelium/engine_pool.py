@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 
 GIB = 1 << 30
@@ -23,8 +24,8 @@ MIB = 1 << 20
 # together beside one full window. Admission uses each turn's real size.
 ACTIVE_TOKENS = 32768
 MAX_PARALLEL = 16
-# Driver, workspace and the relay's growth margin stay outside the pool.
-DEVICE_HEADROOM = 768 * MIB
+# Driver, workspace and draft buffers stay outside the pool.
+DEVICE_HEADROOM = 1024 * MIB
 SIZED = {"-np", "--parallel", "-c", "--ctx-size", "-kvu", "--kv-unified", "--kv-unified-per-slot", "--fit"}
 # Arguments that change the memory projection. Others are server-only.
 PROJECTED = {"-m", "--model", "-ngl", "--n-gpu-layers", "--gpu-layers", "-ctk", "--cache-type-k",
@@ -61,6 +62,16 @@ def project(fit, args, parallel, pool):
     if len(rows) != 2 or rows[1][0] != "Host" or any(len(row) != 4 for row in rows):
         raise ValueError("expected a single-device memory projection")
     return sum(map(int, rows[0][1:])) * MIB
+
+
+def free_device(server):
+    """The one visible device's free memory, as the server's backend reports it."""
+    result = subprocess.run([server, "--list-devices"], capture_output=True, text=True, timeout=120)
+    found = [row for row in re.findall(r"^\s*\S+: .*\((\d+) MiB, (\d+) MiB free\)\s*$", result.stdout, re.M)
+             if int(row[0])]  # CPU-side entries such as BLAS report no memory
+    if result.returncode or len(found) != 1:
+        raise RuntimeError("expected one visible device: " + (result.stdout + result.stderr)[-2000:])
+    return int(found[0][1]) * MIB
 
 
 def parallel_for(pool, window):
@@ -109,14 +120,18 @@ def main(argv=None):
     # weights load on the same device beside it.
     draft = option(flags, DRAFT)
     extra = Path(draft).stat().st_size if draft else 0
-    budget = int(float(os.environ["ENGINE_MEMORY_GB"]) * GIB) - DEVICE_HEADROOM
+    # The grant bounds what the queue reserved; the device may hold less.
+    budget = min(int(float(os.environ["ENGINE_MEMORY_GB"]) * GIB), free_device(server)) - DEVICE_HEADROOM
 
     def measure(parallel, pool):
         return project(fit, projection, parallel, pool) + extra
 
     parallel, pool = size(measure, budget, args.window)
-    Path(POOL_FILE).write_text(json.dumps({"window": args.window, "pool": pool, "parallel": parallel}))
-    print(f"engine pool {pool} tokens, {parallel} parallel, {args.window}-token window", flush=True)
+    projected = measure(parallel, pool)
+    Path(POOL_FILE).write_text(json.dumps({"window": args.window, "pool": pool, "parallel": parallel,
+                                           "projected_bytes": projected, "budget_bytes": budget}))
+    print(f"engine pool {pool} tokens, {parallel} parallel, {args.window}-token window, "
+          f"projected {projected // MIB} of {budget // MIB} MiB", flush=True)
     os.execv(server, [server, *flags, "--fit", "off", "--parallel", str(parallel), "--ctx-size", str(pool),
                       "--kv-unified", "--kv-unified-per-slot", str(args.window)])
 
