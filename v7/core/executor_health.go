@@ -68,11 +68,11 @@ func eachHealth(v *paged.View, visit func(healthRow) error) error {
 
 // Project the same machine, live job and retained job facts that the
 // standalone hook sees. The producer contributes only the timer.
-func (a *adminCommand) prepareHealth(v *paged.View, q *Queue, alerts func(contract.View) []contract.Alert, f command.Facts) error {
+func (a *adminCommand) prepareHealth(v *paged.View, q *Queue, finished *finishedJobs, alerts func(contract.View) []contract.Alert, f command.Facts) error {
 	view, live := q.liveView(q.clock.Now(), f.Sequence)
 	view.ResultRetention = q.resultRetention()
 	cutoff := view.At.Add(-view.ResultRetention)
-	if err := planRows(v, store.Jobs, func(v *paged.View, n int64) error {
+	if err := finished.retained(v, cutoff.UnixNano(), func(n int64, _ string) error {
 		var j store.Job
 		if err := readJSON(v, store.Column(store.Jobs, n, "data"), &j); err != nil {
 			return err

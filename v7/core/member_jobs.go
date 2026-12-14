@@ -26,7 +26,7 @@ func (m *Member) projection(v *paged.View) (queueView, error) {
 		return queueView{}, err
 	}
 	q.cfg.Portability = environment.JobPortability
-	return queueView{Queue: q, pin: v}, nil
+	return queueView{Queue: q, pin: v, finished: &m.exec.finished}, nil
 }
 
 func resolveJob(v *paged.View, id string) (string, error) {
@@ -79,12 +79,8 @@ func (q queueView) pinnedJob(id string) (*store.Job, error) {
 }
 
 func (q queueView) pinnedRetained(cutoff int64, visit func(*store.Job) error) error {
-	return store.LookupRows(q.pin, store.Jobs, "live", int64(0), func(row int64) error {
-		var id bytes.Buffer
-		if err := store.CopyColumn(q.pin, store.Jobs, row, "id", &id); err != nil {
-			return err
-		}
-		j, err := loadControl(q.pin, id.String())
+	return q.finished.retained(q.pin, cutoff, func(_ int64, id string) error {
+		j, err := loadControl(q.pin, id)
 		if err != nil || j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
 			return err
 		}

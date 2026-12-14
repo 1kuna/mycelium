@@ -280,6 +280,11 @@ func (m *Member) RecordSubmissionDelivery(ctx context.Context, id string, r cont
 // per attempted hook. The network call holds no pin or queue lock.
 func (m *Member) DeliverHealth(ctx context.Context, send func(context.Context, contract.HealthDelivery) error) (time.Time, error) {
 	term := m.LeaderTerm()
+	// Advance the finished-job index on a pinned reader so the ordered
+	// pass reads only the decisions since.
+	if err := m.bulkRead(ctx, m.exec.finished.refresh); err != nil {
+		return time.Time{}, err
+	}
 	if err := m.orderEvent(ctx, term, command.Event{Op: command.HealthPass}, nil); err != nil {
 		return time.Time{}, err
 	}

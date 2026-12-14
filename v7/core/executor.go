@@ -23,6 +23,7 @@ type executor struct {
 	scratch      string
 	planning     sync.Mutex
 	observations atomic.Pointer[observationPrefix]
+	finished     finishedJobs
 	alerts       func(contract.View) []contract.Alert
 	install      orderedInstaller
 }

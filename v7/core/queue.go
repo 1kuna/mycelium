@@ -543,7 +543,8 @@ type txn struct {
 type queueView struct {
 	pin *paged.View
 	*Queue
-	read func(func(*store.Tx) error) error
+	read     func(func(*store.Tx) error) error
+	finished *finishedJobs // terminal job index of a pinned member view
 }
 
 // decision uses the same policy with immediate standalone commits or
