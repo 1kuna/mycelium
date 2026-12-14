@@ -843,11 +843,9 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 	}
 	s.retained = map[contract.AttemptRef]store.PagedAttempt{}
 	var data bytes.Buffer
-	packed := s.req.custodyBase.packed.Bytes()
-	if err := s.v.ReserveInput(int64(len(packed))); err != nil {
-		return err
-	}
-	data.Write(packed)
+	// The packed rows were read and metered at bind and are held in
+	// memory. Only the paged inputs below are read in this step.
+	data.Write(s.req.custodyBase.packed.Bytes())
 	for n := uint64(1); n <= s.Inputs; n++ {
 		if err := s.v.Copy(custodyPage(custodyInput, n), &data); err != nil {
 			return err
