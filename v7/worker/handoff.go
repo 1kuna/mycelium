@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -22,7 +21,6 @@ type workerRounds struct {
 	seal           *contract.TerminalSeal
 	switching      bool
 	pending        *contract.Checkin
-	freshUntil     time.Time
 	publishing     chan contract.WorkerVersion
 	published      contract.WorkerVersion
 	evidence       contract.WorkerEvidence
@@ -190,12 +188,6 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 	}
 	w.rounds.pending = &frozen
 	w.rounds.number = c.Round
-	if !c.Sample.MemoryStale && w.clock.Now().After(w.rounds.freshUntil) {
-		// The first intent write itself can outlast the capacity sample.
-		c = frozen
-		c.Retry = true
-		return c, nil
-	}
 	return frozen, nil
 }
 

@@ -380,14 +380,27 @@ func testRetryBeforeCommit(t *testing.T, outage time.Duration) {
 	if c := api.last(); c.Retry || c.Round != 2 || c.Sample.Pools[0].FreeBytes != 0 {
 		t.Fatal("next inventory did not report the memory loss")
 	}
-	api.edit = func(r *contract.CheckinReply) {
-		h.clock.Advance(time.Minute)
-		r.Directives = []contract.Directive{start(ref1)}
-	}
-	h.cycle()
-	if !h.gone(ref1)() {
-		t.Fatal("started after the outstanding sample expired")
-	}
+}
+
+// A reply decided seconds after a fresh reading still starts work the
+// worker's current reading fits (12-14: 5-18 s check-ins withheld the fleet).
+func TestReplicatedSlowCheckinStarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		api.edit = func(r *contract.CheckinReply) {
+			h.clock.Advance(18 * time.Second)
+			r.Directives = []contract.Directive{start(ref1)}
+		}
+		h.cycle()
+		api.edit = nil
+		synctest.Wait()
+		if c := api.sent; c.Retry || c.Sample.MemoryStale {
+			t.Fatal("expected a fresh round")
+		}
+		if h.runner.count() != 1 {
+			t.Fatal("a slow reply withheld a start that still fits")
+		}
+	})
 }
 
 type samplingStager struct {
@@ -920,23 +933,6 @@ func TestReplicatedRefusalRefresh(t *testing.T) {
 			t.Fatalf("missing refreshed reservation refusal: %+v", api.sent)
 		}
 	})
-}
-
-func TestReplicatedIntentOutlastsSample(t *testing.T) {
-	h, api := replicatedWorker(t)
-	stall := sync.OnceFunc(func() { h.clock.Advance(time.Minute) })
-	h.w.syncFile = func(f *os.File) error {
-		stall()
-		return f.Sync()
-	}
-	h.cycle()
-	if !api.last().Retry {
-		t.Fatal("sent fresh capacity after a stalled handoff sync")
-	}
-	h.cycle()
-	if api.last().Retry {
-		t.Fatal("stalled handoff poisoned the next sample")
-	}
 }
 
 func TestReplicatedHandoffIdentity(t *testing.T) {
