@@ -117,7 +117,9 @@ that file.
 
 Peers authenticate as the queue's file routes do: the caller sends the fleet
 token, and trusts only the certificate pin the queue handed it. Each worker
-makes that certificate when it starts. Personal machines, interactive
+makes that certificate when it starts. A machine that reports to the queue over
+loopback is the queue's own machine; each fetcher reaches it at the address
+that fetcher used to reach the queue. Personal machines, interactive
 machines and workers installed with `--storage-role no-retained-data` serve
 no peers but still report what they move.
 

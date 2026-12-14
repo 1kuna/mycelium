@@ -37,7 +37,8 @@ type index struct {
 
 type holding struct {
 	session, version string
-	url, pin         string
+	host, pin        string // host "" serves no peers
+	port             int
 	files            map[string]int64
 	bytes            int64
 	moved            contract.Moved
@@ -77,9 +78,9 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 		h.session, h.moved, h.version = r.Session, contract.Moved{}, ""
 	}
 	h.moved, h.reported = r.Moved, x.now()
-	h.url, h.pin = "", ""
+	h.host, h.port, h.pin = "", 0, ""
 	if r.Peer != nil {
-		h.url, h.pin = "https://"+net.JoinHostPort(host, strconv.Itoa(r.Peer.Port)), r.Peer.Pin
+		h.host, h.port, h.pin = host, r.Peer.Port, r.Peer.Pin
 	}
 	if full != nil {
 		x.replace(r.Machine, h, full)
@@ -117,16 +118,28 @@ func (x *index) drop(sha, machine string) {
 	}
 }
 
-// Holders lists the current serving machines holding sha, by machine name.
-func (x *index) Holders(sha string) []contract.FileHolder {
+// url is where a fetcher that reached the queue at queueHost reaches h. A
+// report that came over loopback came from the queue's own machine, which
+// each fetcher reaches at the address it reached the queue by.
+func (h *holding) url(queueHost string) string {
+	host := h.host
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() && queueHost != "" {
+		host = queueHost
+	}
+	return "https://" + net.JoinHostPort(host, strconv.Itoa(h.port))
+}
+
+// Holders lists the current serving machines holding sha, by machine name,
+// as a fetcher that reached the queue at queueHost reaches them.
+func (x *index) Holders(sha, queueHost string) []contract.FileHolder {
 	now := x.now()
 	x.mu.RLock()
 	defer x.mu.RUnlock()
 	var out []contract.FileHolder
 	for machine := range x.holders[sha] {
 		h := x.machines[machine]
-		if h.url != "" && h.current(now) {
-			out = append(out, contract.FileHolder{Machine: machine, URL: h.url, Pin: h.pin})
+		if h.host != "" && h.current(now) {
+			out = append(out, contract.FileHolder{Machine: machine, URL: h.url(queueHost), Pin: h.pin})
 		}
 	}
 	slices.SortFunc(out, func(a, b contract.FileHolder) int { return strings.Compare(a.Machine, b.Machine) })
@@ -142,8 +155,12 @@ func (x *index) Summary() contract.HoldingsSummary {
 		Moved: x.retired, DistinctFiles: len(x.holders), Machines: []contract.MachineHolding{}}
 	for name, h := range x.machines {
 		out.Moved = out.Moved.Add(h.moved)
-		out.Machines = append(out.Machines, contract.MachineHolding{Machine: name, URL: h.url, Files: len(h.files), Bytes: h.bytes,
-			Moved: h.moved, Reported: h.reported, Current: h.current(now), Serving: h.url != ""})
+		m := contract.MachineHolding{Machine: name, Files: len(h.files), Bytes: h.bytes,
+			Moved: h.moved, Reported: h.reported, Current: h.current(now), Serving: h.host != ""}
+		if m.Serving {
+			m.URL = h.url("")
+		}
+		out.Machines = append(out.Machines, m)
 	}
 	for sha, set := range x.holders {
 		for machine := range set {
@@ -155,8 +172,9 @@ func (x *index) Summary() contract.HoldingsSummary {
 	return out
 }
 
-// Holders lists the machines currently serving sha.
-func (s *Store) Holders(sha string) []contract.FileHolder { return s.index.Holders(sha) }
+// Holders lists the machines currently serving sha, at the addresses they
+// reported from.
+func (s *Store) Holders(sha string) []contract.FileHolder { return s.index.Holders(sha, "") }
 
 // Holdings summarizes the content location index.
 func (s *Store) Holdings() contract.HoldingsSummary { return s.index.Summary() }
@@ -201,7 +219,7 @@ func (s *Store) serveHolders(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
 		return
 	}
-	holders := s.index.Holders(sha)
+	holders := s.index.Holders(sha, requestHost(r))
 	if holders == nil {
 		holders = []contract.FileHolder{}
 	}
@@ -212,4 +230,17 @@ func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// requestHost is the host the caller addressed the queue by, before any
+// queue member forwarded the request.
+func requestHost(r *http.Request) string {
+	host := r.Host
+	if forwarded := r.Header.Get("X-Forwarded-Host"); forwarded != "" {
+		host = forwarded
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return strings.Trim(host, "[]")
 }
