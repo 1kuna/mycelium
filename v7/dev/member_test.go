@@ -43,9 +43,8 @@ func TestInstalledQueueMembers(t *testing.T) {
 	clock := contract.SystemClock{}
 	owner := t.TempDir()
 	db := filepath.Join(owner, "queue.db")
-	source, err := store.Open(db, clock)
+	live, err := NewQueue(QueueConfig{DB: db, Clock: clock, API: api.Options{Token: "test"}})
 	check(err)
-	check(source.Close())
 	cluster := [16]byte{2}
 	pub, signer, err := ed25519.GenerateKey(rand.Reader)
 	check(err)
@@ -64,6 +63,7 @@ func TestInstalledQueueMembers(t *testing.T) {
 	for _, l := range listeners {
 		check(l.Close())
 	}
+	var bases [3]string
 	var nodes [3]*QueueNode
 	var clients [3]*client.Client
 	var done []chan error
@@ -72,7 +72,11 @@ func TestInstalledQueueMembers(t *testing.T) {
 		if i != 0 {
 			base = t.TempDir()
 		}
+		bases[i] = base
 		dir := filepath.Join(base, "member")
+		if i == 0 {
+			dir = filepath.Join(base, "staging")
+		}
 		check(os.Mkdir(dir, 0700))
 		write := func(name string, data []byte) { t.Helper(); check(os.WriteFile(filepath.Join(dir, name), data, 0600)) }
 		config := memberConfig{SealKey: pub, StoreMember: 1, APIListen: addresses[i][i], BulkBytesPerSecond: 64 << 20, Limits: paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}}
@@ -88,21 +92,51 @@ func TestInstalledQueueMembers(t *testing.T) {
 			config.Peers = append(config.Peers, memberAddress{uint64(j + 1), addresses[i][j], addresses[j][i], addresses[j][j]})
 		}
 		plan := enrollmentPlan{Source: db, Member: uint64(i + 1), Voters: [3]uint64{1, 2, 3}, Cluster: cluster, Config: config}
-		issuer := dir
-		if i != 0 {
-			issuer = t.TempDir()
-		}
-		check(saveDecision(filepath.Join(issuer, "enrollment.json"), plan))
-		check(os.WriteFile(filepath.Join(issuer, "inventory"), []byte("inventory"), 0600))
-		check(EnrollQueue(ctx, issuer, "prepare", nil, io.Discard))
+		issuer := filepath.Join(owner, "member")
 		if i == 0 {
+			check(saveDecision(filepath.Join(dir, "enrollment.json"), plan))
+			write("inventory", []byte("inventory"))
 			write("return.key", signer.Seed())
-			check(EnrollQueue(ctx, dir, "seal", nil, io.Discard))
-			check(EnrollQueue(ctx, dir, "local", nil, io.Discard))
+			serve, stop := context.WithCancel(ctx)
+			defer stop()
+			check(live.followQueue(serve, func() error {
+				if err := EnrollQueue(ctx, dir, "copy", nil, io.Discard); err != nil {
+					return err
+				}
+				if err := live.Queue.SetSetting(ctx, "during-copy", []byte("true")); err != nil {
+					return err
+				}
+				if err := saveDecision(filepath.Join(dir, "cutover.json"), cluster); err != nil {
+					return err
+				}
+				stop()
+				return nil
+			}))
+			check(live.Close())
+			check(os.Rename(dir, issuer))
+			check(EnrollQueue(ctx, issuer, "local", nil, io.Discard))
+			stale, err := store.Open(db, clock)
+			check(err)
+			if _, err := stale.Write(func(tx *store.Tx) error { return tx.Put(store.Settings, "stale", true) }); err == nil {
+				t.Fatal("retired standalone accepted a write")
+			}
+			check(stale.Close())
 		} else {
 			plan.Source = ""
 			check(saveDecision(filepath.Join(dir, "enrollment.json"), plan))
-			check(os.CopyFS(filepath.Join(dir, "projection"), os.DirFS(filepath.Join(issuer, "projection"))))
+			check(os.Mkdir(filepath.Join(dir, "projection"), 0700))
+			image, err := os.ReadFile(filepath.Join(issuer, "transfer.db"))
+			check(err)
+			write("projection/projection.db", image)
+			src, dst := net.Pipe()
+			received := make(chan error, 1)
+			go func() {
+				defer dst.Close()
+				received <- EnrollQueue(ctx, dir, "receive", dst, dst)
+			}()
+			sendErr := EnrollQueue(ctx, issuer, "send", src, src)
+			src.Close()
+			check(errors.Join(sendErr, <-received))
 			local, remote := net.Pipe()
 			result := make(chan error, 1)
 			go func() {
@@ -110,13 +144,13 @@ func TestInstalledQueueMembers(t *testing.T) {
 				result <- EnrollQueue(ctx, dir, "accept", remote, remote)
 			}()
 			var transcript bytes.Buffer
-			err := EnrollQueue(ctx, issuer, "issue", local, io.MultiWriter(local, &transcript))
+			err = EnrollQueue(ctx, issuer, fmt.Sprintf("issue=%d", i+1), local, io.MultiWriter(local, &transcript))
 			local.Close()
 			check(errors.Join(err, <-result))
 			if i == 1 {
 				clone := t.TempDir()
 				check(saveDecision(filepath.Join(clone, "enrollment.json"), plan))
-				check(os.CopyFS(filepath.Join(clone, "projection"), os.DirFS(filepath.Join(issuer, "projection"))))
+				check(os.CopyFS(filepath.Join(clone, "projection"), os.DirFS(filepath.Join(dir, "projection"))))
 				if err := EnrollQueue(ctx, clone, "accept", &transcript, io.Discard); !errors.Is(err, shared.ErrInvalidBootstrap) {
 					t.Fatalf("replayed enrollment: %v", err)
 				}
@@ -126,6 +160,8 @@ func TestInstalledQueueMembers(t *testing.T) {
 			}
 
 		}
+	}
+	for i, base := range bases {
 		node, err := NewQueue(QueueConfig{DB: filepath.Join(base, "queue.db"), Clock: clock, API: api.Options{Token: "test"}})
 		check(err)
 		nodes[i] = node
@@ -230,6 +266,11 @@ func TestInstalledQueueMembers(t *testing.T) {
 	restarted, err := NewQueue(nodes[0].cfg)
 	check(err)
 	defer restarted.Close()
+	value, err := restarted.Queue.Setting(t.Context(), "during-copy")
+	check(err)
+	if string(value) != "true" {
+		t.Fatalf("lost the write after the initial copy: %q", value)
+	}
 	repeated, err := restarted.Queue.Checkin(t.Context(), report)
 	check(err)
 	if repeated.Binding == nil || repeated.Binding.Generation != first.Seal.Generation || repeated.Binding.Round != report.Round {

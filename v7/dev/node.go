@@ -241,7 +241,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			if err := n.followQueue(ctx); err != nil && ctx.Err() == nil {
+			if err := n.followQueue(ctx, nil); err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("queue: online enrollment stopped: %v", err)
 			}
 		}()
