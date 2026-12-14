@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"errors"
 	"log"
 	"math/big"
 	"net"
@@ -283,4 +284,44 @@ func (t *transfer) Share(ctx context.Context, machine, cacheRoot string, serve b
 		}
 	}
 	go ReportHoldings(ctx, t.base, t.token, t.hc, machine, cacheRoot, peers, &t.moved)
+}
+
+// Keep moves the file at path, which holds ref's bytes, into this machine's
+// shared cache, so the index reports it and peers can fetch it: for files a
+// worker made and uploaded, such as a built environment's archive, that it
+// would otherwise delete. It takes the file whatever the result. Only a
+// file on the cache's volume can be kept; it moves by rename, never copied.
+func (t *transfer) Keep(path string, ref contract.FileRef) error {
+	if t.chunks == nil {
+		os.Remove(path)
+		return errors.New("this transfer has no shared cache")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	got, rec, err := identify(f)
+	f.Close()
+	if err == nil && got != ref {
+		err = ErrIntegrity
+	}
+	dest := t.chunks.dataFile(ref.SHA256)
+	if err == nil {
+		err = os.Chmod(path, 0o444)
+	}
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(dest), 0o755)
+	}
+	if err == nil {
+		err = os.Rename(path, dest)
+	}
+	if err != nil {
+		os.Remove(path)
+		return err
+	}
+	touch(dest) // newest in the cache, as if just fetched
+	if rec != nil {
+		return t.chunks.save(ref.SHA256, rec)
+	}
+	return nil
 }
