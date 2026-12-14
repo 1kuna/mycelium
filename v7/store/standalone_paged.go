@@ -1496,6 +1496,16 @@ func NextLiveJob(v *paged.View, after paged.Key) (paged.Key, paged.Key, error) {
 	return nextLive(v, after, Jobs, paged.Key{Space: paged.JobSpec, Seq: 1})
 }
 
+// DataDigest is the content digest of a job's data record, which changes
+// whenever the job does.
+func DataDigest(v *paged.View, data paged.Key) ([32]byte, error) {
+	r, err := v.Seek(data)
+	if err == nil && r.Key != data {
+		err = paged.ErrMissing
+	}
+	return r.Digest, err
+}
+
 func nextLive(v *paged.View, after paged.Key, table string, projection paged.Key) (paged.Key, paged.Key, error) {
 	one := binary.LittleEndian.AppendUint64(nil, 1)
 	first := lookupKey(columnKey(table, math.MinInt64, 4), sha256.Sum256(one))
