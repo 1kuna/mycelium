@@ -1167,6 +1167,58 @@ func (e liveQualification) Prepare(ctx context.Context, r contract.EnvRequest) (
 	return contract.Activation{}, ctx.Err()
 }
 
+type checkEnvCapture struct {
+	fakeEnvs
+	env chan map[string]string
+}
+
+func (e checkEnvCapture) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if r.Check {
+		e.env <- r.JobEnv(contract.Activation{})
+	}
+	return e.fakeEnvs.Prepare(ctx, r)
+}
+
+// A machine's first job on an unqualified extension runs the check in its
+// own attempt. The verdict is reused for later jobs, so the check gets the
+// job's models but never its input data.
+func TestQualificationCheckNeverSeesJobInputs(t *testing.T) {
+	h := newHarness(t)
+	capture := checkEnvCapture{env: make(chan map[string]string, 1)}
+	h.w.cfg.Envs = capture
+	h.w.cfg.Stager = fakeStager{env: map[string]string{"MYCE_INPUT_RECORDING": "/job/recording", "MYCE_MODEL_LLM": "/models/llm"}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Extension = &contract.Extension{Name: "x", Version: "1"}
+		l.Check = true
+	})}})
+	h.cycle()
+	check := <-capture.env
+	if _, ok := check["MYCE_INPUT_RECORDING"]; ok || check["MYCE_MODEL_LLM"] != "/models/llm" || check[contract.EnvJobID] == "" {
+		t.Fatalf("check environment = %v", check)
+	}
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if h.runner.spec(0).Env["MYCE_INPUT_RECORDING"] != "/job/recording" {
+		t.Fatalf("the job's command lost its input: %v", h.runner.spec(0).Env)
+	}
+}
+
+// A check job's declared inputs are its check data.
+func TestCheckJobSeesItsOwnInputs(t *testing.T) {
+	h := newHarness(t)
+	capture := checkEnvCapture{env: make(chan map[string]string, 1)}
+	h.w.cfg.Envs = capture
+	h.w.cfg.Stager = fakeStager{env: map[string]string{"MYCE_INPUT_FIXTURE": "/job/fixture"}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Extension = &contract.Extension{Name: "x", Version: "1"}
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Check, l.CheckOnly = true, true
+	})}})
+	h.cycle()
+	if check := <-capture.env; check["MYCE_INPUT_FIXTURE"] != "/job/fixture" {
+		t.Fatalf("check job environment = %v", check)
+	}
+}
+
 func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 	for _, cancelled := range []bool{true, false} {
 		t.Run(fmt.Sprintf("cancelled=%t", cancelled), func(t *testing.T) {
@@ -3484,6 +3536,56 @@ func TestDeletionReceiptIncludesViewAndSidecarFallback(t *testing.T) {
 		Reason: "the worker could not create a copy-on-write environment view"}
 	if !ok || r.Deletion == nil || !r.Deletion.Verified || r.Deletion.EnvironmentView == nil || *r.Deletion.EnvironmentView != want {
 		t.Fatalf("deletion report lost the main view or sidecar fallback: %+v", r.Deletion)
+	}
+}
+
+type gatedEnvs struct {
+	fakeEnvs
+	entered, release chan struct{}
+}
+
+func (e gatedEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	e.entered <- struct{}{}
+	select {
+	case <-e.release:
+	case <-ctx.Done():
+		return contract.Activation{}, ctx.Err()
+	}
+	return e.fakeEnvs.Prepare(ctx, req)
+}
+
+// An ephemeral attempt whose lock cannot become a reusable image installs
+// into its own folder. Status names that while the install runs (a
+// production start window once expired with no explanation) and the
+// deletion receipt keeps it.
+func TestPrivateInstallReasonShowsDuringPreparation(t *testing.T) {
+	h := newHarness(t)
+	gate := gatedEnvs{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	h.w.cfg.Envs = gate
+	recipe := contract.EnvironmentRecipe{Key: "env", Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
+		Files: map[string][]byte{"requirements.txt": []byte("--index-url https://pypi.org/simple\npackaging==25.0\n")}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Extension = &contract.Extension{}
+		l.Variant.Environment = &recipe
+	})}})
+	h.cycle()
+	<-gate.entered
+	h.cycle()
+	r, _ := h.report(ref1)
+	if r.Phase != contract.PhasePreparing || r.EnvironmentView == nil ||
+		!strings.Contains(r.EnvironmentView.Reason, "for this attempt only") || !strings.Contains(r.EnvironmentView.Reason, "SHA-256 hashes") {
+		t.Fatalf("preparing report = phase %s, view %+v", r.Phase, r.EnvironmentView)
+	}
+	want := *r.EnvironmentView
+	close(gate.release)
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.cycle()
+	r, _ = h.report(ref1)
+	if r.Deletion == nil || !r.Deletion.Verified || r.Deletion.EnvironmentView == nil || *r.Deletion.EnvironmentView != want {
+		t.Fatalf("deletion receipt lost the private install reason: %+v", r.Deletion)
 	}
 }
 
