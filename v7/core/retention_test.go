@@ -18,13 +18,20 @@ import (
 // observation goes; the recent and live jobs and the learning stay.
 func TestCommandRecordRetention(t *testing.T) {
 	e := newEnv(t)
+	// Imported observations are not in time order: a young row leads.
+	young := contract.Observation{Machine: "m2", At: e.clock.Now().Add(RecordRetention + time.Hour), Outcome: contract.OutcomeAccepted, Work: "w", Run: time.Minute}
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		_, err := tx.Append(store.Observations, young, young.At.UnixNano())
+		return err
+	})
+	must(t, err)
 	done := e.submit(spec("x"))
 	ran := e.start("m1", "s1")
 	must(t, e.complete("m1", "s1", ran, true, contract.OutcomeAccepted, nil))
 	e.checkin("m1", "s1")
 	e.checkin("m1", "s1")
 	at := *e.stored(done.ID).FinishedAt
-	_, err := e.q.db.Write(func(tx *store.Tx) error {
+	_, err = e.q.db.Write(func(tx *store.Tx) error {
 		for range 3 * pruneLimit {
 			if _, err := tx.Append(store.Logs, store.LogRow{Job: done.ID, At: at, Text: "line"}, done.ID, at.UnixNano()); err != nil {
 				return err
@@ -52,7 +59,7 @@ func TestCommandRecordRetention(t *testing.T) {
 			if res.Removed > pruneLimit*2 {
 				t.Fatalf("phase %d removed %d in one decision", phase, res.Removed)
 			}
-			if phase == pruneJobs {
+			if phase == pruneJobs || phase == pruneObservations {
 				if next = res.Next; next == 0 {
 					break
 				}
@@ -77,8 +84,12 @@ func TestCommandRecordRetention(t *testing.T) {
 				t.Errorf("%s row %d of the expired job remains (%v)", table, n, err)
 			}
 		}
-		if _, more, err := store.NextRow(v, store.Observations, paged.Key{}); err != nil || more {
-			t.Errorf("observation kept: %v", err)
+		n, more, err := store.NextRow(v, store.Observations, paged.Key{})
+		if err != nil || !more {
+			t.Fatalf("young observation gone: %v", err)
+		}
+		if _, more, err := store.NextRow(v, store.Observations, store.AfterRow(store.Observations, n)); err != nil || more {
+			t.Errorf("expired observation kept: %v", err)
 		}
 		var state learn.State
 		if _, err := pagedRow(v, store.Settings, learnedSetting, &state); err != nil || state.Folded != 1 {

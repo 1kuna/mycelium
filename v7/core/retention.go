@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
+	"strconv"
 	"time"
 
 	"mycelium/v7/contract"
@@ -100,45 +100,64 @@ func (q *Queue) pruneWith(db pruningStore) error {
 	return q.expireJobs(db, cutoff)
 }
 
-// foldObservations folds the oldest observations past cutoff into the
-// learned state and removes them, a batch per write. q.obs holds the
-// observation rows in row order, so the batch is its head.
+// foldObservations folds observations past cutoff into the learned state
+// and removes them, a batch per write. q.obs holds the observation rows in
+// row order; imported rows are not in time order, so a batch is picked by
+// time wherever it sits.
 func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 	for {
 		q.mu.Lock()
-		k := 0
-		for k < len(q.obs) && k < pruneBatch && q.obs[k].At.Before(cutoff) {
-			k++
+		var picked []int
+		for i, o := range q.obs {
+			if len(picked) == pruneBatch {
+				break
+			}
+			if o.At.Before(cutoff) {
+				picked = append(picked, i)
+			}
 		}
-		batch, next := slices.Clone(q.obs[:k]), q.learned.Clone()
+		batch := make([]contract.Observation, len(picked))
+		for k, i := range picked {
+			batch[k] = q.obs[i]
+		}
+		next := q.learned.Clone()
 		live := make(map[string]bool, len(q.jobs))
 		for id := range q.jobs {
 			live[id] = true
 		}
 		q.mu.Unlock()
-		if k == 0 {
+		if len(picked) == 0 {
 			return nil
 		}
 		next.Fold(batch, func(job string) bool { return live[job] })
 		if _, err := db.Write(func(tx *store.Tx) error {
-			i := 0
-			if err := tx.Scan(store.Observations, "n > 0 ORDER BY n LIMIT ?", []any{k}, func(_ string, data []byte) error {
-				var o contract.Observation
-				if err := json.Unmarshal(data, &o); err != nil {
-					return err
-				}
-				if !o.At.Equal(batch[i].At) || o.Machine != batch[i].Machine {
-					return fmt.Errorf("observation %d is not the retained head", i)
+			var rows []any
+			i, k := 0, 0
+			if err := tx.Scan(store.Observations, "n > 0 ORDER BY n", nil, func(n string, data []byte) error {
+				if k < len(picked) && i == picked[k] {
+					var o contract.Observation
+					if err := json.Unmarshal(data, &o); err != nil {
+						return err
+					}
+					if !o.At.Equal(batch[k].At) || o.Machine != batch[k].Machine {
+						return fmt.Errorf("observation row %s is not retained observation %d", n, i)
+					}
+					row, err := strconv.ParseInt(n, 10, 64)
+					if err != nil {
+						return err
+					}
+					rows = append(rows, row)
+					k++
 				}
 				i++
 				return nil
 			}); err != nil {
 				return err
 			}
-			if i != k {
-				return fmt.Errorf("%d observation rows, want %d", i, k)
+			if k != len(picked) {
+				return fmt.Errorf("%d of %d observation rows found", k, len(picked))
 			}
-			if _, err := tx.Expire(store.Observations, "n IN (SELECT n FROM observations ORDER BY n LIMIT ?)", k); err != nil {
+			if _, err := tx.Expire(store.Observations, "n IN (SELECT value FROM json_each(?))", jsonList(rows)); err != nil {
 				return err
 			}
 			return tx.Put(store.Settings, learnedSetting, next)
@@ -146,9 +165,22 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 			return err
 		}
 		q.mu.Lock()
-		q.obs, q.learned, q.estimator = q.obs[k:], next, nil
+		kept := q.obs[:0:0]
+		for i, o := range q.obs {
+			if len(picked) > 0 && picked[0] == i {
+				picked = picked[1:]
+				continue
+			}
+			kept = append(kept, o)
+		}
+		q.obs, q.learned, q.estimator = kept, next, nil
 		q.mu.Unlock()
 	}
+}
+
+func jsonList(values []any) string {
+	raw, _ := json.Marshal(values)
+	return string(raw)
 }
 
 // expireJobs removes jobs that finished before cutoff with their
@@ -266,8 +298,8 @@ var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneCompletions, pruneOb
 // production copy a change row costs about 7 ms to remove.
 const pruneLimit = 8
 
-// pruneResult is a Prune decision's reply. Next is the jobs row to resume
-// from; a pass over jobs ends when it is zero.
+// pruneResult is a Prune decision's reply. For phases that walk their
+// table, Next is the row to resume from; the pass ends when it is zero.
 type pruneResult struct {
 	Removed uint64 `json:"removed"`
 	Next    uint64 `json:"next,omitempty"`
@@ -290,7 +322,7 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 			if err := m.orderResult(ctx, term, event, &r); err != nil {
 				return err
 			}
-			if phase == pruneJobs {
+			if phase == pruneJobs || phase == pruneObservations {
 				if next = r.Next; next == 0 {
 					break
 				}
@@ -330,74 +362,141 @@ func (m *Member) orderResult(ctx context.Context, term uint64, event command.Eve
 	return json.Unmarshal(receipt.Result, out)
 }
 
-// observationFold is prepared from the base: the head rows past cutoff and
-// the learned state with them folded in.
+// pruneScan bounds the rows one decision examines when a phase walks a
+// table whose rows are not in expiry order (observations imported from
+// r6.77, and jobs, which finish out of order). A pass resumes at Next.
+const pruneScan = 32
+
+// observationFold is prepared from the base: the rows past cutoff among
+// those examined, and the learned state with them folded in.
 type observationFold struct {
 	rows  []int64
 	state json.RawMessage
+	next  uint64
 }
 
 // jobNames are the jobs live jobs refer to, read from the base.
 type jobNames map[string]bool
 
-// preparePrune reads, from the base, what a phase decides on outside its
-// steps. Both reads are bounded: live jobs, and one batch of observations.
-func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged.Root) error {
-	switch a.event.Phase {
-	case pruneObservations:
-		return e.data.ReadControl(ctx, func(v *paged.View) error {
-			if v.Root() != base {
-				return paged.ErrBase
-			}
-			fold := &observationFold{}
-			a.value = fold
-			var batch []contract.Observation
-			after := paged.Key{}
-			for len(batch) < pruneLimit {
-				n, more, err := store.NextRow(v, store.Observations, after)
-				if err != nil || !more {
-					break
-				}
-				at, err := readInt(v, store.Observations, n, "at")
-				if err != nil {
-					return err
-				}
-				if at >= a.event.Cutoff {
-					break
-				}
-				o, err := readObservation(v, v, n)
-				if err != nil {
-					return err
-				}
-				batch, fold.rows, after = append(batch, o), append(fold.rows, n), store.AfterRow(store.Observations, n)
-			}
-			if len(batch) == 0 {
-				return nil
-			}
-			state := new(learn.State)
-			if _, err := pagedRow(v, store.Settings, learnedSetting, state); err != nil {
-				return err
-			}
-			live := map[string]bool{}
-			if err := visitLiveJobs(v, func(j *pagedJob) error { live[j.ID] = true; return nil }); err != nil {
-				return err
-			}
-			state.Fold(batch, func(job string) bool { return live[job] })
-			raw, err := json.Marshal(state)
-			fold.state = raw
-			return err
-		})
-	case pruneJobs:
-		return e.data.ReadControl(ctx, func(v *paged.View) error {
-			if v.Root() != base {
-				return paged.ErrBase
-			}
-			named := jobNames{}
-			a.value = named
-			return visitLiveJobs(v, func(j *pagedJob) error { namedByLive(&j.Job, named); return nil })
-		})
+// jobExpiry is prepared from the base: the expired jobs among the rows
+// examined. Reading a job and its attempts can take more than a step's
+// page budget, so steps only delete.
+type jobExpiry struct {
+	jobs []expiringJob
+	next uint64
+}
+
+type expiringJob struct {
+	row      int64
+	migrated bool   // the row came from the seed and owns its source records
+	binding  string // submission binding to release, if it still names the job
+}
+
+// scanRows visits up to pruneScan rows of table from row start (0 is the
+// first) and returns the row to resume from, 0 at the end of the table.
+func scanRows(v *paged.View, table string, start uint64, visit func(int64) (bool, error)) (uint64, error) {
+	after := paged.Key{}
+	if start > 0 {
+		after = store.AfterRow(table, int64(start)-1)
 	}
-	return nil
+	for range pruneScan {
+		n, more, err := store.NextRow(v, table, after)
+		if err != nil || !more {
+			return 0, err
+		}
+		after = store.AfterRow(table, n)
+		if full, err := visit(n); err != nil || full {
+			return uint64(n) + 1, err
+		}
+	}
+	n, more, err := store.NextRow(v, table, after)
+	if err != nil || !more {
+		return 0, err
+	}
+	return uint64(n), nil
+}
+
+// preparePrune reads from the base what a phase decides on, outside its
+// steps. Each read is bounded by pruneScan rows and the live jobs.
+func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged.Root) error {
+	if a.event.Phase != pruneObservations && a.event.Phase != pruneJobs {
+		return nil
+	}
+	return e.data.ReadControl(ctx, func(v *paged.View) error {
+		if v.Root() != base {
+			return paged.ErrBase
+		}
+		var named jobNames
+		names := func() (jobNames, error) {
+			if named != nil {
+				return named, nil
+			}
+			named = jobNames{}
+			return named, visitLiveJobs(v, func(j *pagedJob) error { namedByLive(&j.Job, named); return nil })
+		}
+		cutoff := time.Unix(0, a.event.Cutoff)
+		if a.event.Phase == pruneJobs {
+			x := &jobExpiry{}
+			a.value = x
+			var err error
+			x.next, err = scanRows(v, store.Jobs, a.event.Ordinal, func(n int64) (bool, error) {
+				j, ok, err := expirableRow(v, n, cutoff, names)
+				if err != nil || !ok {
+					return false, err
+				}
+				owner := store.Column(store.Jobs, n, "data").Seq
+				spec, err := v.Seek(paged.Key{Space: paged.JobSpec, Owner: owner})
+				if err != nil && err != io.EOF {
+					return false, err
+				}
+				job := expiringJob{row: n, migrated: j.SpecRef == owner || err == nil && spec.Space == paged.JobSpec && spec.Owner == owner}
+				if j.Spec.SubmissionKey != "" {
+					var sub store.Submission
+					binding := store.SubmissionID(j.Spec.Project, j.Spec.SubmissionKey)
+					found, err := pagedRow(v, store.Submissions, binding, &sub)
+					if err != nil {
+						return false, err
+					}
+					if found && sub.Job == j.ID {
+						job.binding = binding
+					}
+				}
+				x.jobs = append(x.jobs, job)
+				return false, nil
+			})
+			return err
+		}
+		fold := &observationFold{}
+		a.value = fold
+		var batch []contract.Observation
+		var err error
+		fold.next, err = scanRows(v, store.Observations, a.event.Ordinal, func(n int64) (bool, error) {
+			at, err := readInt(v, store.Observations, n, "at")
+			if err != nil || at >= a.event.Cutoff {
+				return false, err
+			}
+			o, err := readObservation(v, v, n)
+			if err != nil {
+				return false, err
+			}
+			batch, fold.rows = append(batch, o), append(fold.rows, n)
+			return len(batch) == pruneLimit, nil
+		})
+		if err != nil || len(batch) == 0 {
+			return err
+		}
+		state := new(learn.State)
+		if _, err := pagedRow(v, store.Settings, learnedSetting, state); err != nil {
+			return err
+		}
+		live := map[string]bool{}
+		if err := visitLiveJobs(v, func(j *pagedJob) error { live[j.ID] = true; return nil }); err != nil {
+			return err
+		}
+		state.Fold(batch, func(job string) bool { return live[job] })
+		fold.state, err = json.Marshal(state)
+		return err
+	})
 }
 
 func visitLiveJobs(v *paged.View, visit func(*pagedJob) error) error {
@@ -442,7 +541,7 @@ func (a *adminCommand) prune(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case pruneCompletions:
 		return pruneCompletionRows(v, t, c, time.Unix(0, f.Clock).Add(-contract.WebhookRetention), finish)
 	case pruneObservations:
-		return a.pruneObservations(t, c, finish)
+		return a.pruneObservations(t, c, &r, finish)
 	case pruneJobs:
 		return a.pruneJobs(v, t, c, &r, finish)
 	}
@@ -559,8 +658,9 @@ func pruneCompletionRows(v *paged.View, t *store.PagedTx, c *paged.Cursor, cutof
 
 // pruneObservations removes the prepared rows, then stores the state they
 // were folded into.
-func (a *adminCommand) pruneObservations(t *store.PagedTx, c *paged.Cursor, finish func() (bool, error)) (bool, error) {
+func (a *adminCommand) pruneObservations(t *store.PagedTx, c *paged.Cursor, r *pruneResult, finish func() (bool, error)) (bool, error) {
 	fold := a.value.(*observationFold)
+	r.Next = fold.next
 	if c.Phase < stageKey {
 		if c.Ordinal < uint64(len(fold.rows)) {
 			c.Ordinal++
@@ -579,10 +679,10 @@ func (a *adminCommand) pruneObservations(t *store.PagedTx, c *paged.Cursor, fini
 }
 
 // A job's removal spans steps: its attempts (with their log cursors and
-// migrated records), logs, ledger, the projection it owns, then the row.
+// migrated records), logs, ledger, its submission binding, the projection
+// it owns, then the row.
 const (
-	expireSelect = iota + 1
-	expireAttempts
+	expireAttempts = iota + 1
 	expireLogs
 	expireLedger
 	expireBinding
@@ -591,9 +691,8 @@ const (
 )
 
 type expireProgram struct {
-	Row      int64
-	Owned    uint64 // index into the job's owned key ranges
-	Migrated bool   // the row came from the seed and owns its source records
+	Job   uint64 // index into the prepared jobs
+	Owned uint64 // index into the job's owned key ranges
 }
 
 // errFirst stops an index walk at its first row.
@@ -611,84 +710,52 @@ func firstRow(v *paged.View, table, column, id string) (int64, error) {
 	return first, err
 }
 
-// pruneJobs walks job rows from the event's row, removing expired jobs.
-// A job's removal may span decisions; the next decision resumes at its row.
+// pruneJobs removes the prepared jobs. A removal can span decisions: once
+// the budget is spent, the next decision resumes at the unfinished job.
 func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Cursor, r *pruneResult, finish func() (bool, error)) (bool, error) {
-	cutoff := time.Unix(0, a.event.Cutoff)
+	x := a.value.(*jobExpiry)
 	var p expireProgram
 	if err := c.LoadProgram(&p); err != nil {
 		return false, err
 	}
-	if c.Phase == expireSelect && c.After == (paged.Key{}) && a.event.Ordinal != 0 {
-		c.After = store.AfterRow(store.Jobs, int64(a.event.Ordinal)-1)
-	}
-	if c.Ordinal >= pruneLimit {
-		// Resume at the job being removed, or after the last one read.
-		next := store.RowNumber(c.After) + 1
-		if c.Phase != expireSelect {
-			next = p.Row
-		}
-		r.Next = uint64(next)
+	if p.Job == uint64(len(x.jobs)) {
+		r.Next = x.next
 		return finish()
 	}
-	row := p.Row
+	job := x.jobs[p.Job]
+	if c.Ordinal >= pruneLimit {
+		r.Next = uint64(job.row)
+		return finish()
+	}
 	var id bytes.Buffer
-	if c.Phase != expireSelect {
-		if err := store.CopyColumn(v, store.Jobs, row, "id", &id); err != nil {
-			return false, err
-		}
+	if err := store.CopyColumn(v, store.Jobs, job.row, "id", &id); err != nil {
+		return false, err
 	}
 	switch c.Phase {
-	case expireSelect:
-		n, more, err := store.NextRow(v, store.Jobs, c.After)
-		if err != nil {
-			return false, err
-		}
-		if !more {
-			return finish()
-		}
-		c.After = store.AfterRow(store.Jobs, n)
-		c.Ordinal++
-		j, ok, err := expirableRow(v, n, cutoff, a.value.(jobNames))
-		if err != nil || !ok {
-			return false, err
-		}
-		c.Phase = expireAttempts
-		return false, c.SaveProgram(expireProgram{Row: n, Migrated: j.SpecRef == store.Column(store.Jobs, n, "data").Seq})
 	case expireAttempts, expireLogs, expireLedger:
 		table := map[uint64]string{expireAttempts: store.Attempts, expireLogs: store.Logs, expireLedger: store.Ledger}[c.Phase]
 		first, err := firstRow(v, table, "job", id.String())
 		if err != nil {
 			return false, err
 		}
-		c.Ordinal++
-		switch {
-		case first == 0:
+		if first == 0 {
 			c.Phase++
-			c.Ordinal--
 			return false, nil
-		case table == store.Attempts:
+		}
+		c.Ordinal++
+		if table == store.Attempts {
 			return false, expireAttemptStep(v, t, first)
 		}
 		return false, t.PruneRow(table, first)
 	case expireBinding:
-		j, err := loadControl(v, id.String())
-		if err != nil {
-			return false, err
-		}
 		c.Phase++
-		if j.Spec.SubmissionKey == "" {
+		if job.binding == "" {
 			return false, nil
 		}
-		var s store.Submission
-		binding := store.SubmissionID(j.Spec.Project, j.Spec.SubmissionKey)
-		found, err := pagedRow(v, store.Submissions, binding, &s)
-		if err != nil || !found || s.Job != j.ID {
-			return false, err
-		}
-		return false, t.Expire(store.Submissions, binding)
+		c.Ordinal++
+		return false, t.Expire(store.Submissions, job.binding)
 	case expireOwned:
-		owned := ownedRanges(row, p.Migrated)
+		owned := ownedRanges(job.row, job.migrated)
 		for ; p.Owned < uint64(len(owned)); p.Owned++ {
 			k := owned[p.Owned]
 			found, err := v.Seek(k)
@@ -708,13 +775,16 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 	case expireRow:
 		c.Ordinal++
 		r.Removed++
-		c.Phase = expireSelect
-		return false, t.PruneRow(store.Jobs, row)
+		c.Phase = expireAttempts
+		if err := c.SaveProgram(expireProgram{Job: p.Job + 1}); err != nil {
+			return false, err
+		}
+		return false, t.PruneRow(store.Jobs, job.row)
 	}
 	return false, paged.ErrCorrupt
 }
 
-func expirableRow(v *paged.View, row int64, cutoff time.Time, named jobNames) (*pagedJob, bool, error) {
+func expirableRow(v *paged.View, row int64, cutoff time.Time, names func() (jobNames, error)) (*pagedJob, bool, error) {
 	var id bytes.Buffer
 	if err := store.CopyColumn(v, store.Jobs, row, "id", &id); err != nil {
 		return nil, false, err
@@ -731,8 +801,12 @@ func expirableRow(v *paged.View, row int64, cutoff time.Time, named jobNames) (*
 			return nil, false, err
 		}
 	}
-	if !expiredJob(&j.Job, cutoff, func(id string) bool { return named[id] }, parent) {
+	if !expiredJob(&j.Job, cutoff, func(string) bool { return false }, parent) {
 		return j, false, nil
+	}
+	named, err := names()
+	if err != nil || named[j.ID] {
+		return j, false, err
 	}
 	released := true
 	err = store.LookupRows(v, store.Attempts, "job", j.ID, func(n int64) error {
