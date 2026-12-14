@@ -11,6 +11,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/memberfs"
+	"mycelium/v7/internal/quietsql"
 
 	"modernc.org/sqlite"
 )
@@ -318,7 +319,7 @@ func (d *DB) copySeed(ctx context.Context, stage seedStage, created os.FileInfo,
 		return err
 	}
 	err = conn.Raw(func(raw any) error {
-		src := raw.(interface {
+		src := quietsql.Raw(raw).(interface {
 			NewBackup(string) (*sqlite.Backup, error)
 		})
 		backup, err := src.NewBackup(sqliteDSN(file.path, file.options+"mode=rw"))

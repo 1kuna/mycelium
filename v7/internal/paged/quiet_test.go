@@ -25,10 +25,8 @@ func TestCancelledReadsLeaveWALCheckpointable(t *testing.T) {
 	if _, err := s.db.Exec("CREATE TABLE scratch(x BLOB)"); err != nil {
 		t.Fatal(err)
 	}
-	cancelled, finished := 0, 0
-	for range 400 {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Duration(rand.IntN(4000))*time.Microsecond)
-		err := s.Read(ctx, func(v *View) error {
+	step := func(ctx context.Context) error {
+		return s.Read(ctx, func(v *View) error {
 			return v.ReadStep(func(step *View) error {
 				var after Key
 				for range 300 {
@@ -42,6 +40,23 @@ func TestCancelledReadsLeaveWALCheckpointable(t *testing.T) {
 				return nil
 			})
 		})
+	}
+	// Cancel three reads in four at a random point within one step,
+	// whatever this host's speed (the race detector slows a step several
+	// times over). Every fourth read runs to completion.
+	start := time.Now()
+	if err := step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	whole := time.Since(start)
+	cancelled, finished := 0, 0
+	for i := range 160 {
+		limit := 2 * time.Minute
+		if i%4 != 0 {
+			limit = rand.N(whole)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
+		err := step(ctx)
 		cancel()
 		switch {
 		case err == nil:
