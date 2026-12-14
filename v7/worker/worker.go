@@ -342,6 +342,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			if err := w.cfg.Envs.PruneRetired(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: retired environments: %v", err)
 			}
+			w.reclaimPreserved(ctx)
 			if w.cfg.Node.CacheRoot != "" {
 				copies := w.releasedImageCopies()
 				for _, e := range copies.Entries() {

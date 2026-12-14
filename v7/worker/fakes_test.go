@@ -61,7 +61,8 @@ type fakeAPI struct {
 	busy              int           // the next n results are refused: retention is removing a named file
 	pendingCheckpoint bool          // the exact attempt's expired custody is awaiting proof
 	saves             []contract.CheckpointPublication
-	forgot            bool // the queue forgot this machine: it refuses check-ins until one carries the inventory
+	forgot            bool                         // the queue forgot this machine: it refuses check-ins until one carries the inventory
+	jobs              map[string]contract.JobState // job states the queue reports; others are running
 }
 
 func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -179,6 +180,16 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 }
 
 func (f *fakeAPI) Sleep(context.Context, contract.SleepNotice) error { return nil }
+
+func (f *fakeAPI) Job(_ context.Context, id, _ string) (contract.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	state, ok := f.jobs[id]
+	if !ok {
+		state = contract.StateRunning
+	}
+	return contract.Job{ID: id, State: state}, nil
+}
 
 func (f *fakeAPI) push(r ...contract.CheckinReply) {
 	f.mu.Lock()
