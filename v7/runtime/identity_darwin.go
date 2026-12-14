@@ -337,24 +337,35 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	return nil
 }
 
+// Job accounts have the locked /var/empty home in Directory Service. System
+// frameworks resolve the user's home through CoreFoundation, which ignores
+// HOME, so per-user caches such as compiled ML models could not be created.
+// CFFIXED_USER_HOME points CoreFoundation at the job's own home as well.
 func darwinAdjustJobEnvironment(p *plan, home string) {
 	for i := range p.Members {
 		env := p.Members[i].Env
-		hasHome := false
+		jobHome, hasHome, fixed := p.Dirs.Tmp, false, false
 		for j := range env {
-			if strings.HasPrefix(env[j], "HOME=") {
+			if value, ok := strings.CutPrefix(env[j], "HOME="); ok {
 				hasHome = true
-				if env[j] == "HOME="+home {
+				if value == home {
 					env[j] = "HOME=" + p.Dirs.Tmp
+				} else {
+					jobHome = value
 				}
 			}
+			fixed = fixed || strings.HasPrefix(env[j], "CFFIXED_USER_HOME=")
 			if env[j] == "MYCE_PROGRESS_FILE="+filepath.Join(p.Dirs.Root, "progress.json") {
 				env[j] = "MYCE_PROGRESS_FILE=" + filepath.Join(p.Dirs.Tmp, "progress.json")
 			}
 		}
 		if !hasHome {
-			p.Members[i].Env = append(env, "HOME="+p.Dirs.Tmp)
+			env = append(env, "HOME="+jobHome)
 		}
+		if !fixed {
+			env = append(env, "CFFIXED_USER_HOME="+jobHome)
+		}
+		p.Members[i].Env = env
 	}
 }
 

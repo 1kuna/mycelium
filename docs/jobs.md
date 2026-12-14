@@ -142,7 +142,9 @@ The command also gets `MYCE_JOB_ID`, `MYCE_ATTEMPT`, `MYCE_DEVICE`,
 does not inherit the worker's whole environment: only `PATH`, `HOME`, locale,
 time zone, GPU runtime settings, and proxy and CA settings (any containing `@`
 are dropped). `MYCE_TOKEN` is always removed. Pass anything else through
-`run.env`.
+`run.env`. A plain job on a macOS worker's job account gets the attempt's
+private temp directory as `HOME`, and `CFFIXED_USER_HOME` matches it so system
+frameworks such as Vision can keep their per-user caches there.
 
 ## Plain-command pieces
 

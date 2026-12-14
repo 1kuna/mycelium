@@ -127,3 +127,25 @@ func procEnv(pid int) (argv, env []string, err error) {
 	}
 	return argv, env, nil
 }
+
+// Vision's accurate text recognizer failed in plain jobs: CoreFoundation
+// resolved the account's /var/empty home and could not create its model cache.
+func TestPlainJobFrameworkHomeFollowsJobHome(t *testing.T) {
+	p := &plan{Dirs: contract.AttemptDirs{Root: "/attempt", Tmp: "/attempt/tmp"}, Members: []member{
+		{Env: []string{"HOME=/Users/worker"}},
+		{Env: []string{"PATH=/bin"}},
+		{Env: []string{"HOME=/custom"}},
+		{Env: []string{"HOME=/Users/worker", "CFFIXED_USER_HOME=/own"}},
+	}}
+	darwinAdjustJobEnvironment(p, "/Users/worker")
+	for i, want := range [][]string{
+		{"HOME=/attempt/tmp", "CFFIXED_USER_HOME=/attempt/tmp"},
+		{"PATH=/bin", "HOME=/attempt/tmp", "CFFIXED_USER_HOME=/attempt/tmp"},
+		{"HOME=/custom", "CFFIXED_USER_HOME=/custom"},
+		{"HOME=/attempt/tmp", "CFFIXED_USER_HOME=/own"},
+	} {
+		if !slices.Equal(p.Members[i].Env, want) {
+			t.Fatalf("member %d env = %v, want %v", i, p.Members[i].Env, want)
+		}
+	}
+}
