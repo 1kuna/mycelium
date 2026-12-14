@@ -14,7 +14,7 @@ import (
 )
 
 func TestRemainingReleaseEnvelope(t *testing.T) {
-	t.Run("prune", func(t *testing.T) { comparePrunePass(t, 1001, 1001) })
+	t.Run("prune", func(t *testing.T) { comparePrunePass(t, 1001, 1002) })
 	t.Run("sweep", compareSweepEnvelope)
 }
 
@@ -45,10 +45,17 @@ func compareSweepEnvelope(t *testing.T) {
 	}
 	seq := e.q.db.Seq()
 	must(t, e.q.FinishFileSweep(e.ctx, removed))
-	changes, err := e.q.db.Changes(seq, 10)
+	commits, err := e.q.db.Changes(seq, 1000)
 	must(t, err)
-	if len(changes) != 1 || len(changes[0].Changes) != 1000 {
-		t.Fatalf("standalone produced %d commits", len(changes))
+	fenced := 0
+	for _, c := range commits {
+		if len(c.Changes) > pruneBatch {
+			t.Fatalf("one standalone commit fenced %d files, bound %d", len(c.Changes), pruneBatch)
+		}
+		fenced += len(c.Changes)
+	}
+	if fenced != 1000 {
+		t.Fatalf("standalone fenced %d files in %d commits, want 1000", fenced, len(commits))
 	}
 	applyEvent(t, r, command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano()}, f)
 	// Exercise the result reducer 2,000 times in one fixture generation.
