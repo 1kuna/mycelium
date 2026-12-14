@@ -25,7 +25,8 @@ func writeFixtureImage(t *testing.T, c *Cache, r contract.EnvironmentRecipe) mar
 	t.Helper()
 	dir := c.envDir(r.Key)
 	site := filepath.Join(dir, "venv", "lib", "python3.12", "site-packages")
-	launcher := []byte("#!" + filepath.Join(dir, "venv", "bin", "python") + "\nimport pkg\n")
+	// uv's launcher form for any path length: the shell runs the interpreter.
+	launcher := []byte("#!/bin/sh\n'''exec' '" + filepath.Join(dir, "venv", "bin", "python") + "' \"$0\" \"$@\"\n' '''\nimport pkg\n")
 	module := []byte("value = 1\n")
 	record := func(name string, b []byte) string {
 		sum := sha256.Sum256(b)
@@ -127,7 +128,7 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	}
 	cfg, _ := os.ReadFile(filepath.Join(dir, "venv", "pyvenv.cfg"))
 	tool, _ := os.ReadFile(filepath.Join(dir, "venv", "bin", "tool"))
-	if !bytes.Contains(cfg, []byte(dir)) || !bytes.HasPrefix(tool, []byte("#!"+dir)) {
+	if !bytes.Contains(cfg, []byte(dir)) || !bytes.Contains(tool, []byte("'"+filepath.Join(dir, "venv", "bin", "python")+"'")) {
 		t.Fatalf("not relocated: %q %q", cfg, tool)
 	}
 	if err := checkWheelRecords(t.Context(), dir, got); err != nil {
