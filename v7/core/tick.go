@@ -243,7 +243,3 @@ type pruningStore interface {
 	Write(func(*store.Tx) error) (uint64, error)
 	Prune(time.Time, int) (int64, error)
 }
-
-// pruneBatch is the row count of one standalone maintenance write or lock
-// hold: a check-in waits behind at most one batch, even on a loaded host.
-const pruneBatch = 100

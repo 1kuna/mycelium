@@ -32,11 +32,15 @@ const HistoryRetention = 24 * time.Hour
 // learnedSetting holds the learn.State folded from expired observations.
 const learnedSetting = "core.learned"
 
-// PruneEvery spaces retention passes; pruneGap spaces the decisions of one
-// pass so check-ins and completions interleave.
+// PruneEvery spaces retention passes.
+const PruneEvery = 10 * time.Minute
+
+// Expiry writes are bounded so a check-in waits behind at most one short
+// write. A SQLite row costs microseconds to remove; a paged record (a row
+// with its index entries) about 7 ms on a full-size production projection.
 const (
-	PruneEvery = 10 * time.Minute
-	pruneGap   = 50 * time.Millisecond
+	pruneBatch    = 100 // rows per standalone write or lock hold
+	pruneDecision = 8   // records one member decision removes or examines
 )
 
 // expiredJob reports whether a terminal job's own record may go. Records a
@@ -157,7 +161,8 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 			if k != len(picked) {
 				return fmt.Errorf("%d of %d observation rows found", k, len(picked))
 			}
-			if _, err := tx.Expire(store.Observations, "n IN (SELECT value FROM json_each(?))", jsonList(rows)); err != nil {
+			list, _ := json.Marshal(rows)
+			if _, err := tx.Expire(store.Observations, "n IN (SELECT value FROM json_each(?))", string(list)); err != nil {
 				return err
 			}
 			return tx.Put(store.Settings, learnedSetting, next)
@@ -178,11 +183,6 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 	}
 }
 
-func jsonList(values []any) string {
-	raw, _ := json.Marshal(values)
-	return string(raw)
-}
-
 // expireJobs removes jobs that finished before cutoff with their
 // attempts, logs, ledger and submission binding, in finish order.
 func (q *Queue) expireJobs(db pruningStore, cutoff time.Time) error {
@@ -197,7 +197,7 @@ func (q *Queue) expireJobs(db pruningStore, cutoff time.Time) error {
 		var expired []*store.Job
 		var seen int
 		if err := db.Read(func(tx *store.Tx) error {
-			return tx.FinishedJobs(after, afterID, cutoff.UnixNano(), pruneLimit, func(id string, at int64) error {
+			return tx.FinishedJobs(after, afterID, cutoff.UnixNano(), pruneBatch, func(id string, at int64) error {
 				after, afterID = at, id
 				seen++
 				j, err := tx.Job(id)
@@ -233,7 +233,7 @@ func (q *Queue) expireJobs(db pruningStore, cutoff time.Time) error {
 				return err
 			}
 		}
-		if seen < pruneLimit {
+		if seen < pruneBatch {
 			return nil
 		}
 	}
@@ -278,7 +278,7 @@ func expireJob(db pruningStore, j *store.Job) error {
 // ---- Paged projection (members) ----
 
 // Each Prune decision removes one phase's oldest expired rows, at most
-// pruneLimit records, so no decision holds the writer for long. The caller
+// pruneDecision records, so no decision holds the writer for long. The caller
 // repeats a phase until a decision removes nothing.
 const (
 	pruneEvents       = iota // change log, its events and event receipts
@@ -293,10 +293,6 @@ const (
 // pruneOrder folds observations before their jobs go, so recipe recovery
 // still finds the job.
 var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneCompletions, pruneObservations, pruneJobs}
-
-// pruneLimit keeps one decision near an ordinary one: on a full-size
-// production copy a change row costs about 7 ms to remove.
-const pruneLimit = 8
 
 // pruneResult is a Prune decision's reply. For phases that walk their
 // table, Next is the row to resume from; the pass ends when it is zero.
@@ -319,9 +315,11 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 				event.Cutoff = m.clock.Now().Add(-RecordRetention).UnixNano()
 			}
 			var r pruneResult
+			start := m.clock.Now()
 			if err := m.orderResult(ctx, term, event, &r); err != nil {
 				return err
 			}
+			took := m.clock.Now().Sub(start)
 			if phase == pruneJobs || phase == pruneObservations {
 				if next = r.Next; next == 0 {
 					break
@@ -332,7 +330,7 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-m.clock.After(pruneGap):
+			case <-m.clock.After(took): // leave the writer free at least half the time
 			}
 		}
 	}
@@ -362,11 +360,9 @@ func (m *Member) orderResult(ctx context.Context, term uint64, event command.Eve
 	return json.Unmarshal(receipt.Result, out)
 }
 
-// pruneScan bounds the rows one decision examines when a phase walks a
-// table whose rows are not in expiry order (observations imported from
-// r6.77, and jobs, which finish out of order). A pass resumes at Next.
-const pruneScan = 32
-
+// Observations imported from r6.77 and jobs (which finish out of order) are
+// not in expiry order, so those phases walk their table, pruneDecision rows
+// per decision, and a pass resumes at Next.
 // observationFold is prepared from the base: the rows past cutoff among
 // those examined, and the learned state with them folded in.
 type observationFold struct {
@@ -392,14 +388,14 @@ type expiringJob struct {
 	binding  string // submission binding to release, if it still names the job
 }
 
-// scanRows visits up to pruneScan rows of table from row start (0 is the
+// scanRows visits up to pruneDecision rows of table from row start (0 is the
 // first) and returns the row to resume from, 0 at the end of the table.
 func scanRows(v *paged.View, table string, start uint64, visit func(int64) (bool, error)) (uint64, error) {
 	after := paged.Key{}
 	if start > 0 {
 		after = store.AfterRow(table, int64(start)-1)
 	}
-	for range pruneScan {
+	for range pruneDecision {
 		n, more, err := store.NextRow(v, table, after)
 		if err != nil || !more {
 			return 0, err
@@ -417,7 +413,7 @@ func scanRows(v *paged.View, table string, start uint64, visit func(int64) (bool
 }
 
 // preparePrune reads from the base what a phase decides on, outside its
-// steps. Each read is bounded by pruneScan rows and the live jobs.
+// steps. Each read is bounded by pruneDecision rows and the live jobs.
 func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged.Root) error {
 	if a.event.Phase != pruneObservations && a.event.Phase != pruneJobs {
 		return nil
@@ -480,7 +476,7 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 				return false, err
 			}
 			batch, fold.rows = append(batch, o), append(fold.rows, n)
-			return len(batch) == pruneLimit, nil
+			return len(batch) == pruneDecision, nil
 		})
 		if err != nil || len(batch) == 0 {
 			return err
@@ -550,7 +546,7 @@ func (a *adminCommand) prune(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 
 // pruneHead removes rows of an append-only table older than cutoff.
 func pruneHead(v *paged.View, t *store.PagedTx, c *paged.Cursor, table string, cutoff int64, finish func() (bool, error)) (bool, error) {
-	if c.Ordinal == pruneLimit {
+	if c.Ordinal == pruneDecision {
 		return finish()
 	}
 	n, more, err := store.NextRow(v, table, paged.Key{})
@@ -576,7 +572,7 @@ func pruneHead(v *paged.View, t *store.PagedTx, c *paged.Cursor, table string, c
 func (a *adminCommand) pruneHistory(v *paged.View, t *store.PagedTx, c *paged.Cursor, finish func() (bool, error)) (bool, error) {
 	const changes, commits = 1, 2
 	if c.Phase == changes {
-		if c.Ordinal < pruneLimit {
+		if c.Ordinal < pruneDecision {
 			n, more, err := store.NextRow(v, "changes", paged.Key{})
 			if err != nil {
 				return false, err
@@ -595,7 +591,7 @@ func (a *adminCommand) pruneHistory(v *paged.View, t *store.PagedTx, c *paged.Cu
 		c.Phase = commits
 		return false, nil
 	}
-	if c.Ordinal >= 2*pruneLimit {
+	if c.Ordinal >= pruneDecision {
 		return finish()
 	}
 	n, more, err := store.NextRow(v, "changes", paged.Key{})
@@ -624,7 +620,7 @@ func (a *adminCommand) pruneHistory(v *paged.View, t *store.PagedTx, c *paged.Cu
 // before cutoff. Rows are created when a job finishes; a reopened job's
 // row has no finish and is passed over.
 func pruneCompletionRows(v *paged.View, t *store.PagedTx, c *paged.Cursor, cutoff time.Time, finish func() (bool, error)) (bool, error) {
-	if c.Ordinal == pruneLimit {
+	if c.Ordinal == pruneDecision {
 		return finish()
 	}
 	n, more, err := store.NextRow(v, store.CompletionDeliveries, c.After)
@@ -723,7 +719,7 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		return finish()
 	}
 	job := x.jobs[p.Job]
-	if c.Ordinal >= pruneLimit {
+	if c.Ordinal >= pruneDecision {
 		r.Next = uint64(job.row)
 		return finish()
 	}

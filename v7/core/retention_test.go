@@ -32,7 +32,7 @@ func TestCommandRecordRetention(t *testing.T) {
 	e.checkin("m1", "s1")
 	at := *e.stored(done.ID).FinishedAt
 	_, err = e.q.db.Write(func(tx *store.Tx) error {
-		for range 3 * pruneLimit {
+		for range 3 * pruneDecision {
 			if _, err := tx.Append(store.Logs, store.LogRow{Job: done.ID, At: at, Text: "line"}, done.ID, at.UnixNano()); err != nil {
 				return err
 			}
@@ -56,7 +56,7 @@ func TestCommandRecordRetention(t *testing.T) {
 			decisions++
 			var res pruneResult
 			must(t, json.Unmarshal(got.Result, &res))
-			if res.Removed > pruneLimit*2 {
+			if res.Removed > pruneDecision {
 				t.Fatalf("phase %d removed %d in one decision", phase, res.Removed)
 			}
 			if phase == pruneJobs || phase == pruneObservations {
