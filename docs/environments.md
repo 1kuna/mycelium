@@ -197,7 +197,9 @@ kind has published it, the worker records that it wants it and builds it
 itself. A worker that holds the image publishes it the next time it uses
 it, so an image moves only after another machine asks for it. The
 published archive is a tar of the image with its own path replaced by a
-placeholder, and the SHA-256 of that tar identifies the build. A fetching
+placeholder, and the SHA-256 of that tar identifies the build. The
+publisher keeps the archive in its file cache, like any other upload, so
+peers can fetch it from there instead of from the queue. A fetching
 worker unpacks the archive, rewrites the paths for its own cache and
 checks the wheel records. It installs the image only if the result packs
 back to the same digest. A missing, expired or mismatched publication is

@@ -3,6 +3,7 @@ package env
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -52,7 +53,20 @@ func writeFixtureImage(t *testing.T, c *Cache, r contract.EnvironmentRecipe) mar
 	return m
 }
 
-func queueImageShare(t *testing.T) ImageShare {
+// adoptingShare records the archives a builder keeps for peers.
+type adoptingShare struct {
+	ImageRecords
+	adopted *[]string
+}
+
+func (a adoptingShare) Adopt(_ context.Context, f *os.File) {
+	h := sha256.New()
+	if _, err := io.Copy(h, io.NewSectionReader(f, 0, 1<<40)); err == nil {
+		*a.adopted = append(*a.adopted, fmt.Sprintf("%x", h.Sum(nil)))
+	}
+}
+
+func queueImageShare(t *testing.T) adoptingShare {
 	t.Helper()
 	store, err := files.OpenStore(t.TempDir(), 0)
 	if err != nil {
@@ -60,7 +74,7 @@ func queueImageShare(t *testing.T) ImageShare {
 	}
 	srv := httptest.NewServer(store.Handler())
 	t.Cleanup(srv.Close)
-	return files.NewTransfer(srv.URL, "", srv.Client()).(ImageShare)
+	return adoptingShare{files.NewTransfer(srv.URL, "", srv.Client()).(ImageRecords), new([]string)}
 }
 
 func sharingCache(t *testing.T, root string, share ImageShare, run contract.Runner) *Cache {
@@ -107,6 +121,9 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	published, _, _ := share.GetEnvironmentImage(t.Context(), id)
 	if !published.Published() || len(published.Tree) != 64 {
 		t.Fatalf("wanted image not published: %+v", published)
+	}
+	if *share.adopted == nil || (*share.adopted)[0] != published.Archive.SHA256 {
+		t.Fatalf("builder kept %v for peers; published %s", *share.adopted, published.Archive.SHA256)
 	}
 
 	logs := &bytes.Buffer{}
