@@ -2,7 +2,7 @@
 // variant, machine) the planner prices routes with (design-proposal.md,
 // "Never stuck: one estimate, one objective", and memory v2's R5 and R6).
 //
-// Build is pure: observations in, an Estimator out. No benchmark, probe or
+// Build is pure: a learned State and observations in, an Estimator out. No benchmark, probe or
 // forecast feeds it (MY-49); only attempts that ended for a job or machine
 // cause teach it. Planned and cancelled ends teach nothing.
 package learn
@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -26,27 +27,32 @@ const horizon = 20
 const decay = 1 - 1.0/horizon
 
 // moments is a decayed weighted mean and variance.
-type moments struct{ w, w2, s1, s2 float64 }
-
-func (m *moments) add(x float64) {
-	m.w = m.w*decay + 1
-	m.w2 = m.w2*decay*decay + 1
-	m.s1 = m.s1*decay + x
-	m.s2 = m.s2*decay + x*x
+type moments struct {
+	W  float64 `json:"w"`
+	W2 float64 `json:"w2"`
+	S1 float64 `json:"s1"`
+	S2 float64 `json:"s2"`
 }
 
-func (m *moments) known() bool { return m != nil && m.w > 0 }
+func (m *moments) add(x float64) {
+	m.W = m.W*decay + 1
+	m.W2 = m.W2*decay*decay + 1
+	m.S1 = m.S1*decay + x
+	m.S2 = m.S2*decay + x*x
+}
 
-func (m *moments) mean() float64 { return m.s1 / m.w }
+func (m *moments) known() bool { return m != nil && m.W > 0 }
+
+func (m *moments) mean() float64 { return m.S1 / m.W }
 
 // samples is the effective sample count, w^2 / sum of squared weights.
-func (m *moments) samples() float64 { return m.w * m.w / m.w2 }
+func (m *moments) samples() float64 { return m.W * m.W / m.W2 }
 
 // spread includes the uncertainty of the mean itself (mean/sqrt(n)), so a
 // single sample's spread is the sample, as the design asks.
 func (m *moments) spread() float64 {
 	mean := m.mean()
-	return math.Sqrt(max(0, m.s2/m.w-mean*mean) + mean*mean/m.samples())
+	return math.Sqrt(max(0, m.S2/m.W-mean*mean) + mean*mean/m.samples())
 }
 
 // route is everything learned for one work and variant in one scope: one
@@ -54,50 +60,188 @@ func (m *moments) spread() float64 {
 // machine, or one platform (the variant's OS, arch and backend plus the
 // machine's memory layout).
 type route struct {
-	run, cores, save moments
-	ok, ends         float64             // decayed accepted and attributed ends
-	setup            map[string]*moments // machine scope: by fingerprint; platform scope: by machine
+	Run   moments             `json:"run"`
+	Cores moments             `json:"cores"`
+	Save  moments             `json:"save"`
+	OK    float64             `json:"ok"`              // decayed accepted ends
+	Ends  float64             `json:"ends"`            // decayed attributed ends
+	Setup map[string]*moments `json:"setup,omitempty"` // machine scope: by fingerprint; platform scope: by machine
 }
 
 // window is memory v2's per-pool expected peak state for one work on one
 // platform family.
 type window struct {
-	peaks  []uint64 // last horizon clean accepted peaks, oldest first
-	raised uint64   // R5: 2 x max(peak, E) after a stop over E or a kernel kill
-	from   uint64   // max(peak, E) that the raise doubled
+	Peaks  []uint64 `json:"peaks,omitempty"`  // last horizon clean accepted peaks, oldest first
+	Raised uint64   `json:"raised,omitempty"` // R5: 2 x max(peak, E) after a stop over E or a kernel kill
+	From   uint64   `json:"from,omitempty"`   // max(peak, E) that the raise doubled
 }
 
 func (w *window) e() uint64 {
 	var e uint64
-	for _, p := range w.peaks {
+	for _, p := range w.Peaks {
 		e = max(e, p)
 	}
 	return e
 }
 
 func (w *window) addPeak(bytes uint64) {
-	w.peaks = append(w.peaks, bytes)
-	if len(w.peaks) > horizon {
-		w.peaks = w.peaks[1:]
+	w.Peaks = append(w.Peaks, bytes)
+	if len(w.Peaks) > horizon {
+		w.Peaks = w.Peaks[1:]
 	}
 }
 
-type estimator struct {
-	routes   map[string]*route
-	windows  map[string]*window
-	siblings map[string]*window  // work|family|pool -> clean peaks across siblings of same command + env
-	firsts   map[string][]uint64 // family|pool -> each work's first clean peak (R6 step 5)
-	rate     map[string]*ratio   // machine -> staging bytes over setup seconds
-	staged   map[contract.WorkKey]*moments
+type ratio struct {
+	Bytes float64 `json:"bytes"`
+	Secs  float64 `json:"secs"`
 }
 
-type ratio struct{ bytes, secs float64 }
+// PoolPeaks is the largest clean accepted peak of one work, per pool.
+type PoolPeaks struct {
+	RAM  uint64 `json:"ram,omitempty"`
+	Card uint64 `json:"card,omitempty"`
+}
 
-// Build folds observations into an Estimator. Observations dated after now
-// are not facts yet and are left out.
-func Build(obs []contract.Observation, now time.Time) contract.Estimator {
-	e := &estimator{routes: map[string]*route{}, windows: map[string]*window{}, siblings: map[string]*window{},
-		firsts: map[string][]uint64{}, rate: map[string]*ratio{}, staged: map[contract.WorkKey]*moments{}}
+// State is everything the queue learns from ended attempts. Folding an
+// observation into it is final: the raw record can then expire (7-day
+// record retention) without changing any estimate. Build starts from a
+// State and folds the observations still retained after it.
+type State struct {
+	Routes   map[string]*route             `json:"routes,omitempty"`
+	Windows  map[string]*window            `json:"windows,omitempty"`
+	Siblings map[string]*window            `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
+	Firsts   map[string][]uint64           `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
+	Seen     map[string]bool               `json:"seen,omitempty"`     // works already in Firsts
+	Rate     map[string]*ratio             `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
+	Staged   map[contract.WorkKey]*moments `json:"staged,omitempty"`
+	// Readers outside the estimator: the portability report's clean peaks
+	// and each machine's interruption count (host faults and planned ends).
+	CleanPeaks    map[contract.WorkKey]PoolPeaks `json:"clean_peaks,omitempty"`
+	Interruptions map[string]int                 `json:"interruptions,omitempty"`
+	Folded        int64                          `json:"folded"` // observations folded so far
+}
+
+func (s *State) init() {
+	if s.Routes == nil {
+		s.Routes = map[string]*route{}
+	}
+	if s.Windows == nil {
+		s.Windows = map[string]*window{}
+	}
+	if s.Siblings == nil {
+		s.Siblings = map[string]*window{}
+	}
+	if s.Firsts == nil {
+		s.Firsts = map[string][]uint64{}
+	}
+	if s.Seen == nil {
+		s.Seen = map[string]bool{}
+	}
+	if s.Rate == nil {
+		s.Rate = map[string]*ratio{}
+	}
+	if s.Staged == nil {
+		s.Staged = map[contract.WorkKey]*moments{}
+	}
+	if s.CleanPeaks == nil {
+		s.CleanPeaks = map[contract.WorkKey]PoolPeaks{}
+	}
+	if s.Interruptions == nil {
+		s.Interruptions = map[string]int{}
+	}
+}
+
+// Clone is a deep copy; a nil State clones to an empty one.
+func (s *State) Clone() *State {
+	out := &State{}
+	if s != nil {
+		out.Folded = s.Folded
+		out.Routes = make(map[string]*route, len(s.Routes))
+		for k, r := range s.Routes {
+			c := *r
+			c.Setup = make(map[string]*moments, len(r.Setup))
+			for f, m := range r.Setup {
+				m := *m
+				c.Setup[f] = &m
+			}
+			out.Routes[k] = &c
+		}
+		cloneWindows := func(in map[string]*window) map[string]*window {
+			o := make(map[string]*window, len(in))
+			for k, w := range in {
+				c := *w
+				c.Peaks = slices.Clone(w.Peaks)
+				o[k] = &c
+			}
+			return o
+		}
+		out.Windows, out.Siblings = cloneWindows(s.Windows), cloneWindows(s.Siblings)
+		out.Firsts = make(map[string][]uint64, len(s.Firsts))
+		for k, f := range s.Firsts {
+			out.Firsts[k] = slices.Clone(f)
+		}
+		out.Seen = maps.Clone(s.Seen)
+		out.Rate = make(map[string]*ratio, len(s.Rate))
+		for k, r := range s.Rate {
+			r := *r
+			out.Rate[k] = &r
+		}
+		out.Staged = make(map[contract.WorkKey]*moments, len(s.Staged))
+		for k, m := range s.Staged {
+			m := *m
+			out.Staged[k] = &m
+		}
+		out.CleanPeaks = maps.Clone(s.CleanPeaks)
+		out.Interruptions = maps.Clone(s.Interruptions)
+	}
+	out.init()
+	return out
+}
+
+// Fold adds observations to the state in time order (equal timestamps keep
+// commit order). A job's own routes only price that job's next attempt, so
+// they are dropped once live reports the job is gone or finished.
+func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
+	s.init()
+	sorted := make([]*contract.Observation, len(obs))
+	for i := range obs {
+		sorted[i] = &obs[i]
+	}
+	slices.SortStableFunc(sorted, func(a, b *contract.Observation) int { return a.At.Compare(b.At) })
+	for _, o := range sorted {
+		s.fold(o)
+		s.Folded++
+		if o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned {
+			s.Interruptions[o.Machine]++
+		}
+		if o.Outcome == contract.OutcomeAccepted && o.Work != "" {
+			p := s.CleanPeaks[o.Work]
+			if pk := o.Peaks["ram"]; pk.Clean {
+				p.RAM = max(p.RAM, pk.Bytes)
+			}
+			if pk := o.Peaks["card"]; pk.Clean {
+				p.Card = max(p.Card, pk.Bytes)
+			}
+			if p != (PoolPeaks{}) {
+				s.CleanPeaks[o.Work] = p
+			}
+		}
+	}
+	if live == nil {
+		return
+	}
+	for k := range s.Routes {
+		if job, scoped := jobOf(k); scoped && !live(job) {
+			delete(s.Routes, k)
+		}
+	}
+}
+
+// Build folds the observations retained after prior into an Estimator.
+// Observations dated after now are not facts yet and are left out. prior
+// is never modified.
+func Build(prior *State, obs []contract.Observation, now time.Time) contract.Estimator {
+	e := &estimator{State: prior.Clone()}
 	sorted := make([]*contract.Observation, 0, len(obs))
 	for i := range obs {
 		if !obs[i].At.After(now) {
@@ -107,33 +251,48 @@ func Build(obs []contract.Observation, now time.Time) contract.Estimator {
 	slices.SortStableFunc(sorted, func(a, b *contract.Observation) int {
 		return a.At.Compare(b.At) // equal timestamps keep commit order
 	})
-	seen := map[string]bool{}
 	for _, o := range sorted {
-		e.fold(o, seen)
+		e.fold(o)
 	}
 	return e
 }
 
-func (e *estimator) route(k string) *route {
-	r := e.routes[k]
+type estimator struct{ *State }
+
+func (s *State) route(k string) *route {
+	r := s.Routes[k]
 	if r == nil {
-		r = &route{setup: map[string]*moments{}}
-		e.routes[k] = r
+		r = &route{Setup: map[string]*moments{}}
+		s.Routes[k] = r
 	}
 	return r
 }
 
 func (r *route) addSetup(key string, d time.Duration) {
-	m := r.setup[key]
+	if r.Setup == nil {
+		r.Setup = map[string]*moments{}
+	}
+	m := r.Setup[key]
 	if m == nil {
 		m = &moments{}
-		r.setup[key] = m
+		r.Setup[key] = m
 	}
 	m.add(d.Seconds())
 }
 
+const jobScope = "\x00j:"
+
 func jobKey(job, variant, machine string) string {
-	return job + "\x00" + variant + "\x00j:" + machine
+	return job + "\x00" + variant + jobScope + machine
+}
+
+// jobOf reports the job of a job-scoped route key.
+func jobOf(k string) (string, bool) {
+	if !strings.Contains(k, jobScope) {
+		return "", false
+	}
+	job, _, _ := strings.Cut(k, "\x00")
+	return job, true
 }
 
 func machineKey(w contract.WorkKey, variant, machine string) string {
@@ -146,28 +305,28 @@ func platformKey(w contract.WorkKey, variant, layout string) string {
 
 func family(variant, layout string) string { return variant + "/" + layout }
 
-func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
+func (s *State) fold(o *contract.Observation) {
 	if o.Outcome != contract.OutcomeAccepted && o.Outcome != contract.OutcomeJobFault && o.Outcome != contract.OutcomeHostFault {
 		return // planned and cancelled ends teach nothing
 	}
 	layout := o.Platform.MemoryLayout
-	exact, plat := e.route(machineKey(o.Work, o.Variant, o.Machine)), e.route(platformKey(o.Work, o.Variant, layout))
+	exact, plat := s.route(machineKey(o.Work, o.Variant, o.Machine)), s.route(platformKey(o.Work, o.Variant, layout))
 	accepted := o.Outcome == contract.OutcomeAccepted
 	scopes := []*route{exact, plat}
 	if o.Job != "" {
-		scopes = append(scopes, e.route(jobKey(o.Job, o.Variant, o.Machine)))
+		scopes = append(scopes, s.route(jobKey(o.Job, o.Variant, o.Machine)))
 	}
 	for _, r := range scopes {
-		r.ok, r.ends = r.ok*decay, r.ends*decay+1
+		r.OK, r.Ends = r.OK*decay, r.Ends*decay+1
 		if accepted {
-			r.ok++
-			r.run.add(o.Run.Seconds())
+			r.OK++
+			r.Run.add(o.Run.Seconds())
 			if o.CPUCores > 0 {
-				r.cores.add(o.CPUCores)
+				r.Cores.add(o.CPUCores)
 			}
 		}
 		if o.SaveSeconds > 0 {
-			r.save.add(o.SaveSeconds)
+			r.Save.add(o.SaveSeconds)
 		}
 	}
 	// Setup is staging plus build and check: the build part is learned per
@@ -177,17 +336,17 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 		plat.addSetup(o.Machine, build)
 	}
 	if o.StagedBytes > 0 && o.Staging > 0 {
-		r := e.rate[o.Machine]
+		r := s.Rate[o.Machine]
 		if r == nil {
 			r = &ratio{}
-			e.rate[o.Machine] = r
+			s.Rate[o.Machine] = r
 		}
-		r.bytes, r.secs = r.bytes*decay+float64(o.StagedBytes), r.secs*decay+o.Staging.Seconds()
+		r.Bytes, r.Secs = r.Bytes*decay+float64(o.StagedBytes), r.Secs*decay+o.Staging.Seconds()
 	}
-	st := e.staged[o.Work]
+	st := s.Staged[o.Work]
 	if st == nil {
 		st = &moments{}
-		e.staged[o.Work] = st
+		s.Staged[o.Work] = st
 	}
 	st.add(float64(o.StagedBytes))
 	if o.MemoryWork == "" {
@@ -196,35 +355,35 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 	fam := family(o.Variant, layout)
 	for pool, pk := range o.Peaks {
 		k := string(o.MemoryWork) + "\x00" + fam + "\x00" + pool
-		w := e.windows[k]
+		w := s.Windows[k]
 		if w == nil {
 			w = &window{}
-			e.windows[k] = w
+			s.Windows[k] = w
 		}
 		switch {
 		case accepted && pk.Clean:
 			w.addPeak(pk.Bytes)
-			w.raised, w.from = 0, 0
+			w.Raised, w.From = 0, 0
 			if o.Work != "" {
 				sk := string(o.Work) + "\x00" + fam + "\x00" + pool
-				sw := e.siblings[sk]
+				sw := s.Siblings[sk]
 				if sw == nil {
 					sw = &window{}
-					e.siblings[sk] = sw
+					s.Siblings[sk] = sw
 				}
 				sw.addPeak(pk.Bytes)
 			}
 			fk := string(cmp.Or(o.Work, o.MemoryWork)) + "\x00" + fam + "\x00" + pool
-			if !seen[fk] {
-				seen[fk] = true
-				e.firsts[fam+"\x00"+pool] = append(e.firsts[fam+"\x00"+pool], pk.Bytes)
+			if !s.Seen[fk] {
+				s.Seen[fk] = true
+				s.Firsts[fam+"\x00"+pool] = append(s.Firsts[fam+"\x00"+pool], pk.Bytes)
 			}
 		case !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE):
-			w.from = max(pk.Bytes, pk.Expected)
+			w.From = max(pk.Bytes, pk.Expected)
 			if pk.Expected == 0 { // historical observations did not carry the grant
-				w.from = max(w.from, w.current())
+				w.From = max(w.From, w.current())
 			}
-			w.raised = w.from + min(w.from, ^uint64(0)-w.from)
+			w.Raised = w.From + min(w.From, ^uint64(0)-w.From)
 		}
 	}
 }
@@ -232,8 +391,8 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 // current is the E a stop is measured against: the raise while it stands,
 // else the window's maximum.
 func (w *window) current() uint64 {
-	if w.raised > 0 {
-		return w.raised
+	if w.Raised > 0 {
+		return w.Raised
 	}
 	return w.e()
 }
@@ -245,7 +404,7 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 	kind := m.Inventory.KindFor(v.Target)
 	vk := contract.VariantKeyOn(v, kind)
 	layout := kind.MemoryLayout
-	own, exact, plat := e.routes[jobKey(job, vk, m.ID)], e.routes[machineKey(work, vk, m.ID)], e.routes[platformKey(work, vk, layout)]
+	own, exact, plat := e.Routes[jobKey(job, vk, m.ID)], e.Routes[machineKey(work, vk, m.ID)], e.Routes[platformKey(work, vk, layout)]
 	pick := func(has func(*route) bool) *route {
 		for _, r := range []*route{own, exact, plat} {
 			if r != nil && has(r) {
@@ -256,19 +415,19 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 	}
 	out := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1,
 		Cores: float64(v.CPUCores), SaveTime: contract.Unknown}
-	if r := pick(func(r *route) bool { return r.run.known() }); r != nil {
-		out.Duration, out.Spread, out.Samples = secs(r.run.mean()), secs(r.run.spread()), r.run.samples()
+	if r := pick(func(r *route) bool { return r.Run.known() }); r != nil {
+		out.Duration, out.Spread, out.Samples = secs(r.Run.mean()), secs(r.Run.spread()), r.Run.samples()
 	}
-	if r := pick(func(r *route) bool { return r.ends > 0 }); r != nil {
+	if r := pick(func(r *route) bool { return r.Ends > 0 }); r != nil {
 		// One virtual success is the prior: no history is 1, and a route
 		// that only failed is costlier but never priced out of reach.
-		out.Success = (r.ok + 1) / (r.ends + 1)
+		out.Success = (r.OK + 1) / (r.Ends + 1)
 	}
-	if r := pick(func(r *route) bool { return r.cores.known() }); r != nil {
-		out.Cores = r.cores.mean()
+	if r := pick(func(r *route) bool { return r.Cores.known() }); r != nil {
+		out.Cores = r.Cores.mean()
 	}
-	if r := pick(func(r *route) bool { return r.save.known() }); r != nil {
-		out.SaveTime = secs(r.save.mean())
+	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
+		out.SaveTime = secs(r.Save.mean())
 	}
 	out.Setup = e.setup(work, v, m, exact, plat)
 	fam := family(vk, layout)
@@ -294,22 +453,22 @@ func secs(s float64) time.Duration { return time.Duration(s * float64(time.Secon
 // by fingerprint and never returns through the platform.
 func (e *estimator) setup(work contract.WorkKey, v contract.Variant, m contract.MachineView, exact, plat *route) time.Duration {
 	var staging time.Duration
-	if st, r := e.staged[work], e.rate[m.ID]; st.known() && st.mean() > 0 && r != nil && r.bytes > 0 {
-		staging = secs(st.mean() / (r.bytes / r.secs))
+	if st, r := e.Staged[work], e.Rate[m.ID]; st.known() && st.mean() > 0 && r != nil && r.Bytes > 0 {
+		staging = secs(st.mean() / (r.Bytes / r.Secs))
 	}
 	if contract.Prepared(v, m.Ready) {
 		return staging
 	}
 	if exact != nil {
-		if s := exact.setup[m.Inventory.Fingerprint]; s.known() {
+		if s := exact.Setup[m.Inventory.Fingerprint]; s.known() {
 			return staging + secs(s.mean())
 		}
 	}
 	var w, s1 float64
 	if plat != nil {
-		for _, machine := range slices.Sorted(maps.Keys(plat.setup)) { // sorted: float sums stay deterministic
-			if s := plat.setup[machine]; machine != m.ID {
-				w, s1 = w+s.w, s1+s.s1
+		for _, machine := range slices.Sorted(maps.Keys(plat.Setup)) { // sorted: float sums stay deterministic
+			if s := plat.Setup[machine]; machine != m.ID {
+				w, s1 = w+s.W, s1+s.S1
 			}
 		}
 	}
@@ -329,19 +488,19 @@ func (e *estimator) setup(work contract.WorkKey, v contract.Variant, m contract.
 //  6. cold unknown live reach (capacity: live RAM reach, or zero until the
 //     planner sizes the selected discrete card from its own readings).
 func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, maxCap, reach, typed uint64, useMedian bool) (uint64, contract.MemorySource) {
-	if w := e.windows[string(memoryWork)+"\x00"+fam+"\x00"+pool]; w != nil {
-		if w.raised > 0 {
-			if capped := min(w.raised, maxCap); capped > w.from {
+	if w := e.Windows[string(memoryWork)+"\x00"+fam+"\x00"+pool]; w != nil {
+		if w.Raised > 0 {
+			if capped := min(w.Raised, maxCap); capped > w.From {
 				return capped, contract.MemoryDoubled
 			}
-			return w.raised, contract.MemoryDoubled
+			return w.Raised, contract.MemoryDoubled
 		}
-		if len(w.peaks) > 0 {
+		if len(w.Peaks) > 0 {
 			return w.e(), contract.MemoryLearned
 		}
 	}
 	if work != "" {
-		if sw := e.siblings[string(work)+"\x00"+fam+"\x00"+pool]; sw != nil && len(sw.peaks) > 0 {
+		if sw := e.Siblings[string(work)+"\x00"+fam+"\x00"+pool]; sw != nil && len(sw.Peaks) > 0 {
 			return sw.e(), contract.MemorySibling
 		}
 	}
@@ -349,7 +508,7 @@ func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, ma
 		return typed, contract.MemoryDeclared
 	}
 	if useMedian {
-		if f := e.firsts[fam+"\x00"+pool]; len(f) > 0 {
+		if f := e.Firsts[fam+"\x00"+pool]; len(f) > 0 {
 			s := slices.Clone(f)
 			slices.Sort(s)
 			med := s[len(s)/2]

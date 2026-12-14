@@ -79,12 +79,12 @@ func (q decision) stagePlan() (func(), error) {
 // refreshEstimator learns without holding q.mu. The caller holds planMu.
 func (q *Queue) refreshEstimator() {
 	q.mu.Lock()
-	est, n, now := q.estimator, len(q.obs), q.clock.Now()
+	est, n, now, prior := q.estimator, len(q.obs), q.clock.Now(), q.learned
 	obs := q.obs[:n:n]
 	learned := est == nil || q.estAt != n
 	q.mu.Unlock()
 	if learned && q.cfg.Learn != nil {
-		est = q.cfg.Learn(obs, now)
+		est = q.cfg.Learn(prior, obs, now)
 		q.mu.Lock()
 		q.estimator, q.estAt = est, n
 		q.mu.Unlock()

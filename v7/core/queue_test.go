@@ -3353,67 +3353,69 @@ func TestProductionWindowPausesWhileItsPreemptionSaves(t *testing.T) {
 	}
 }
 
-// Log pruning reads only what it deletes: the reviewer's case of 100,000
-// recent rows for a finished job costs nothing, an old job's logs go in
-// bounded batches, and the cursor survives a restart.
-func TestPruneLogsIsBoundedByWhatItDeletes(t *testing.T) {
+// Record retention (Zach, 2026-12-14): a finished job's records go 7 days
+// after it finishes, logs in bounded writes; live and recent jobs stay, and
+// what the job taught the planner stays in the learned state.
+func TestRecordRetention(t *testing.T) {
 	e := newEnv(t)
-	old := e.submit(spec("x"))
-	e.q.Cancel(e.ctx, old.ID)
+	done := e.submit(spec("x"))
+	ran := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", ran, true, contract.OutcomeAccepted, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.checkin("m1", "s1")
+	e.checkin("m1", "s1")
+	at := *e.stored(done.ID).FinishedAt
+	if _, err := e.q.db.Write(func(tx *store.Tx) error {
+		for i := range 2*pruneBatch + 500 {
+			if _, err := tx.Append(store.Logs, store.LogRow{Job: done.ID, At: at, Text: "line"}, done.ID, at.Add(-time.Duration(i)).UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	e.clock.Advance(time.Hour)
 	recent := e.submit(spec("y"))
 	e.q.Cancel(e.ctx, recent.ID)
-	appendLogs := func(job string, n int) {
-		at := *e.stored(job).FinishedAt
-		if _, err := e.q.db.Write(func(tx *store.Tx) error {
-			for i := range n {
-				if _, err := tx.Append(store.Logs, store.LogRow{Job: job, At: at, Text: "line"}, job, at.Add(-time.Duration(i)).UnixNano()); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
+	live := e.submit(spec("z"))
+	count := func(table, where string, args ...any) (n int) {
+		t.Helper()
+		if err := e.q.db.Read(func(tx *store.Tx) (err error) { n, err = tx.Count(table, where, args...); return }); err != nil {
 			t.Fatal(err)
 		}
-	}
-	appendLogs(old.ID, 2*pruneBatch+500)
-	appendLogs(recent.ID, 100_000)
-	logs := func(job string) (n int) {
-		e.q.db.Read(func(tx *store.Tx) (err error) { n, err = tx.Count(store.Logs, "job = ?", job); return })
 		return n
 	}
-	// The old job finished past retention; the recent one inside it.
-	e.clock.Advance(e.cfg.FileRetention - 30*time.Minute)
-	var writes []store.Commit
-	e.q.db.Subscribe(func(c store.Commit) { writes = append(writes, c) })
+	e.clock.Advance(RecordRetention - 30*time.Minute)
 	if err := e.q.prune(); err != nil {
 		t.Fatal(err)
 	}
-	if n := logs(old.ID); n != 0 {
-		t.Fatalf("old job keeps %d log rows", n)
+	for _, c := range []struct {
+		table, where string
+		arg          any
+		want         int
+	}{
+		{store.Jobs, "id = ?", done.ID, 0}, {store.Attempts, "job = ?", done.ID, 0}, {store.Logs, "job = ?", done.ID, 0},
+		{store.Jobs, "id = ?", recent.ID, 1}, {store.Jobs, "id = ?", live.ID, 1}, {store.Observations, "n > ?", 0, 0},
+		{"changes", "at < ?", e.clock.Now().Add(-HistoryRetention).UnixNano(), 0},
+	} {
+		if n := count(c.table, c.where, c.arg); n != c.want {
+			t.Errorf("%s where %s %v: %d rows, want %d", c.table, c.where, c.arg, n, c.want)
+		}
 	}
-	if n := logs(recent.ID); n != 100_000 {
-		t.Fatalf("recent job has %d log rows, want 100000", n)
-	}
-	if len(writes) != 3 { // 1000 + 1000 + the last 500 with the cursor
-		t.Fatalf("%d prune writes, want 3", len(writes))
-	}
-	writes = nil
-	if err := e.q.prune(); err != nil || len(writes) != 0 {
-		t.Fatalf("a pass with nothing past retention wrote %d times: %v", len(writes), err)
+	if got := e.job(live.ID); got.State.Terminal() {
+		t.Fatalf("live job %s", got.State)
 	}
 	e.reopen()
-	e.clock.Advance(time.Hour)
-	if err := e.q.prune(); err != nil {
-		t.Fatal(err)
+	e.q.mu.Lock()
+	folded, kept := e.q.learned.Folded, len(e.q.obs)
+	e.q.mu.Unlock()
+	if folded != 1 || kept != 0 {
+		t.Fatalf("learned state folded %d, %d raw observations kept", folded, kept)
 	}
-	if n := logs(recent.ID); n != 0 {
-		t.Fatalf("recent job keeps %d log rows once past retention", n)
-	}
-	var cur logCursor
-	e.q.db.Read(func(tx *store.Tx) error { _, err := tx.Get(store.Settings, logCursorSetting, &cur); return err })
-	if cur.Job != recent.ID {
-		t.Fatalf("cursor %+v", cur)
+	if e.q.interruption(e.q.machines["m1"]) <= 0 {
+		t.Fatal("interruption estimate lost")
 	}
 }
 

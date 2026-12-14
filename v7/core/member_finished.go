@@ -17,8 +17,8 @@ import (
 
 // finishedJobs indexes terminal jobs so health, status and the job walk
 // visit only live jobs and the retained window instead of every job ever
-// recorded. A job never leaves a terminal state and paged decisions never
-// delete job rows, so an update reads only rows created since the last one
+// recorded. A job never leaves a terminal state and only record retention
+// deletes job rows, so an update reads only rows created since the last one
 // and rows that left the live index. The first build runs without the
 // mutex, so readers never wait on another reader's build.
 type finishedJobs struct {
@@ -239,10 +239,13 @@ func (st *finishedState) advance(v *paged.View) error {
 func (st *finishedState) advanceEvents(v *paged.View) error {
 	through := v.Root().Sequence
 	classify := func(row int64, id string) error {
-		if _, seen := st.done[row]; seen {
+		// Retention removes job rows, and a new job can take the number
+		// of an expired last row; only the same job is already done.
+		if done, seen := st.done[row]; seen && done.id == id {
 			delete(st.live, row)
 			return nil
 		}
+		delete(st.done, row)
 		j, err := loadControl(v, id)
 		if err != nil {
 			return err

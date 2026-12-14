@@ -124,11 +124,11 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		if err := materializeStaging(v, q, q.variants); err != nil {
 			return err
 		}
-		if h.LearnedAt == 0 || h.Observations != len(q.obs) {
+		if seen := int(q.learned.Folded) + len(q.obs); h.LearnedAt == 0 || h.Observations != seen {
 			h.LearnedAt = f.Clock
-			h.Observations = len(q.obs)
+			h.Observations = seen
 		}
-		q.estimator = learn.Build(q.obs, time.Unix(0, h.LearnedAt).UTC())
+		q.estimator = learn.Build(q.learned, q.obs, time.Unix(0, h.LearnedAt).UTC())
 		q.liveDemand, err = e.planDemand(v, f.Clock)
 		if err != nil {
 			return err
@@ -310,13 +310,15 @@ func (p *planExecution) readGrants(v *paged.View, q *Queue) error {
 	return nil
 }
 
-// Only legacy custody reconciliation can remove an observation. Once that
-// migration is committed, every later committed view of this member shares
-// the prefix, even after snapshot installation. Older pins scan independently.
+// Legacy custody reconciliation and record retention remove observations.
+// Once that migration is committed, every later committed view of this
+// member with the same folded count shares the prefix, even after snapshot
+// installation. Older pins scan independently.
 type observationPrefix struct {
-	index uint64
-	after paged.Key
-	rows  []contract.Observation
+	index  uint64
+	folded int64
+	after  paged.Key
+	rows   []contract.Observation
 }
 
 func (e *executor) readObservations(v *paged.View, q *Queue) error {
@@ -324,43 +326,56 @@ func (e *executor) readObservations(v *paged.View, q *Queue) error {
 	if _, err := pagedRow(v, store.Settings, custodyModelVersion, &cacheable); err != nil {
 		return err
 	}
+	q.learned = new(learn.State)
+	if _, err := pagedRow(v, store.Settings, learnedSetting, q.learned); err != nil {
+		return err
+	}
 	prior := e.observations.Load()
 	var after paged.Key
-	if cacheable && prior != nil && prior.index <= v.Root().Index {
+	if cacheable && prior != nil && prior.index <= v.Root().Index && prior.folded == q.learned.Folded {
 		q.obs, after = prior.rows, prior.after
 	}
 	err := planRowsAfter(v, store.Observations, after, func(pin *paged.View, n int64) error {
-		var raw bytes.Buffer
-		if err := pin.ReadStep(func(step *paged.View) error { return step.Copy(store.Column(store.Observations, n, "data"), &raw) }); err != nil {
+		o, err := readObservation(v, pin, n)
+		if err != nil {
 			return err
 		}
-		var o pagedObservation
-		if err := json.Unmarshal(raw.Bytes(), &o); err != nil {
-			return err
-		}
-		// Custody intentionally omitted immutable file dictionaries. Recover
-		// their recipe identities here, including jobs completed since the seed.
-		if o.GrantRef != 0 || o.Job != "" && (!isWorkRecipe(o.Work) || o.MemoryWork == "" && len(o.Peaks) > 0) {
-			data, err := loadObservation(v, raw.Bytes())
-			if err != nil && !errors.Is(err, paged.ErrMissing) {
-				return err
-			}
-			// A recipe missing from a committed view never returns, so the
-			// prefix stays cacheable without it.
-			if !errors.Is(err, paged.ErrMissing) {
-				if err := json.Unmarshal(data, &o.Observation); err != nil {
-					return err
-				}
-			}
-		}
-		q.obs = append(q.obs, o.Observation)
+		q.obs = append(q.obs, o)
 		after = store.AfterRow(store.Observations, n)
 		return nil
 	})
 	if err == nil && cacheable && (prior == nil || v.Root().Index >= prior.index && after != prior.after) {
-		e.observations.CompareAndSwap(prior, &observationPrefix{v.Root().Index, after, slices.Clip(q.obs)})
+		e.observations.CompareAndSwap(prior, &observationPrefix{v.Root().Index, q.learned.Folded, after, slices.Clip(q.obs)})
 	}
 	return err
+}
+
+// readObservation decodes observation row n. Custody intentionally omitted
+// immutable file dictionaries; recover their recipe identities from v,
+// including jobs completed since the seed.
+func readObservation(v, pin *paged.View, n int64) (contract.Observation, error) {
+	var raw bytes.Buffer
+	if err := pin.ReadStep(func(step *paged.View) error { return step.Copy(store.Column(store.Observations, n, "data"), &raw) }); err != nil {
+		return contract.Observation{}, err
+	}
+	var o pagedObservation
+	if err := json.Unmarshal(raw.Bytes(), &o); err != nil {
+		return contract.Observation{}, err
+	}
+	if o.GrantRef != 0 || o.Job != "" && (!isWorkRecipe(o.Work) || o.MemoryWork == "" && len(o.Peaks) > 0) {
+		data, err := loadObservation(v, raw.Bytes())
+		if err != nil && !errors.Is(err, paged.ErrMissing) {
+			return contract.Observation{}, err
+		}
+		// A recipe missing from a committed view never returns, so the
+		// prefix stays cacheable without it.
+		if !errors.Is(err, paged.ErrMissing) {
+			if err := json.Unmarshal(data, &o.Observation); err != nil {
+				return contract.Observation{}, err
+			}
+		}
+	}
+	return o.Observation, nil
 }
 
 func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {

@@ -100,10 +100,12 @@ func TestJournalSeed(t *testing.T) {
 		t.Fatalf("source migration sequence %d", d.Seq())
 	}
 	startJournal(t, d)
-	if n, err := d.Prune(now.Add(time.Second), 1); err != nil || n != 2 {
-		t.Fatalf("pruned %d, want a complete sequence: %v", n, err)
+	for _, want := range []int64{1, 1} {
+		if n, err := d.Prune(now.Add(time.Second), 1); err != nil || n != want {
+			t.Fatalf("pruned %d, want %d: %v", n, want, err)
+		}
 	}
-	if seq, err := d.Write(func(*Tx) error { return nil }); err != nil || seq != 3 {
+	if seq, err := d.Write(func(*Tx) error { return nil }); err != nil || seq != 4 { // each prune is a journaled write
 		t.Fatalf("empty write: %d %v", seq, err)
 	}
 	if _, err := d.Write(func(tx *Tx) error {

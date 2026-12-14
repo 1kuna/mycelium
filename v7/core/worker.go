@@ -1414,6 +1414,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 // its lifetime over the attempts it lost or moved, plus one.
 func (q *Queue) interruption(m *machine) time.Duration {
 	n := 1
+	if q.learned != nil {
+		n += q.learned.Interruptions[m.rec.ID]
+	}
 	for _, o := range q.obs {
 		if o.Machine == m.rec.ID && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
 			n++

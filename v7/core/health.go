@@ -204,7 +204,7 @@ func (q *Queue) pruneCapacity(db pruningStore) error {
 	for {
 		var n int64
 		_, err := db.Write(func(tx *store.Tx) (err error) {
-			n, err = tx.Exec(store.CapacityMisses, "n IN (SELECT n FROM capacity_misses WHERE at < ? ORDER BY at,n LIMIT ?)", cutoff.UnixNano(), pruneBatch)
+			n, err = tx.Expire(store.CapacityMisses, "n IN (SELECT n FROM capacity_misses WHERE at < ? ORDER BY at,n LIMIT ?)", cutoff.UnixNano(), pruneBatch)
 			return err
 		})
 		if err != nil || n < pruneBatch {

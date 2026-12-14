@@ -50,6 +50,7 @@ type Authority interface {
 	files.ColdIndex
 	FileReused(context.Context, contract.FileRef) (bool, error)
 	RecordStoreRefusal(string, string, string, uint64) error
+	PruneRecords(context.Context) error
 	Close() error
 }
 
@@ -308,6 +309,7 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 		return wrapLoop("delivery", api.Deliver(ctx, delivery, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
 	})
 	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
+	go n.pruneRecords(ctx)
 	if n.cold != nil {
 		pause := filepath.Join(filepath.Dir(n.cfg.DB), "file-store.pause")
 		go n.cold.Run(ctx, func() bool {
@@ -360,6 +362,21 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 		}
 		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil && ctx.Err() == nil {
 			log.Printf("queue: file retention: %v", err)
+		}
+	}
+}
+
+// pruneRecords expires queue records past retention (core.RecordRetention),
+// one bounded decision at a time. A failed pass is retried next period.
+func (n *QueueNode) pruneRecords(ctx context.Context) {
+	for {
+		if err := n.Queue.PruneRecords(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("queue: record retention: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.cfg.Clock.After(core.PruneEvery):
 		}
 	}
 }
