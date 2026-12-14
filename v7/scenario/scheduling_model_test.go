@@ -11,6 +11,7 @@ import (
 )
 
 func TestColdGPUCardReach(t *testing.T) {
+	t.Parallel()
 	const driverBytes = 40 << 20
 	for _, tc := range []struct {
 		name  string
@@ -64,6 +65,7 @@ func TestColdGPUCardReach(t *testing.T) {
 }
 
 func TestProductionRoutesAroundOverdueXPUMemoryStop(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	m.reserve = 4 * gib
@@ -111,6 +113,7 @@ func xpuJob(name, tier, device string) contract.Spec {
 }
 
 func TestProductionRoutesAroundOverdueXPULocalMemoryStop(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	original := f.submit(xpuJob("local-memory-victim", "experiment", "xpu:0"))
@@ -153,6 +156,7 @@ func TestProductionRoutesAroundOverdueXPULocalMemoryStop(t *testing.T) {
 }
 
 func TestProductionReplacementStopAcrossHosts(t *testing.T) {
+	t.Parallel()
 	for _, test := range []string{"original host below reserve", "release before fresh sample", "fresh sample with reduced room"} {
 		t.Run(test, func(t *testing.T) {
 			single := xpuHost
@@ -233,6 +237,7 @@ func TestProductionReplacementStopAcrossHosts(t *testing.T) {
 }
 
 func TestProductionReplacementStop(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"late release", "late release after restart", "hung replacement", "hung replacement after delayed check-in", "idle route"} {
 		t.Run(outcome, func(t *testing.T) {
 			three := xpuHost
@@ -303,6 +308,7 @@ func TestProductionReplacementStop(t *testing.T) {
 }
 
 func TestInteractivePreemption(t *testing.T) {
+	t.Parallel()
 	t.Run("exclusive experiment waits for the interactive card", func(t *testing.T) {
 		f := newFleet(t, smallGPU)
 		m := f.machine("small-gpu-a")
@@ -369,6 +375,7 @@ func TestInteractivePreemption(t *testing.T) {
 // model (docs/v7/scheduling-model.md). Every subtest is designed to fail on
 // the pre-model v7 implementation and pass under the unified model.
 func TestSchedulingModel(t *testing.T) {
+	t.Parallel()
 	// 1. 15-piece XPU fan-out (memory_gb: 0): cold first runs never set
 	// device_exclusive; once one piece is measured, siblings learn its
 	// host and card peaks and pack several per card across both cards.

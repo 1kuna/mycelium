@@ -75,6 +75,7 @@ func (f *fleet) conformJob(label, id string) map[string]any {
 // published job-v1 and the consumer-pinned copy). v7's first live hour
 // failed them all: batch had no concurrency, a dependency no job or piece.
 func TestJobRepliesSatisfyPinnedSchemas(t *testing.T) {
+	t.Parallel()
 	t.Run("plain job through its lifetime", func(t *testing.T) {
 		f := newFleet(t)
 		s := resumable(command("train"))
@@ -280,6 +281,7 @@ func TestJobRepliesSatisfyPinnedSchemas(t *testing.T) {
 
 // Jobs imported from r6.77 at cutover answer in the pinned shapes too.
 func TestImportedJobRepliesSatisfyPinnedSchemas(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	db := filepath.Join(root, "queue", "queue.db")
 	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
@@ -316,6 +318,7 @@ func TestImportedJobRepliesSatisfyPinnedSchemas(t *testing.T) {
 // A succeeded fan-out imported from r6.77 answers with every piece in
 // fan_out.results, as the r6.77 queue did.
 func TestImportedSucceededFanOutNamesItsPieces(t *testing.T) {
+	t.Parallel()
 	ref := `{"sha256":"` + strings.Repeat("d", 64) + `","size_bytes":2}`
 	spec := `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"outputs":{"o":"o"},"fan_out":{"pieces":[{"key":"a","args":["1"]}]}}`
 	child := `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep","1"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"outputs":{"o":"o"}}`

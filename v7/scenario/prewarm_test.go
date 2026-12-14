@@ -20,6 +20,7 @@ func gpuLock(name string) (contract.Spec, string) {
 }
 
 func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
+	t.Parallel()
 	gpuHost := smallGPU
 	gpuHost.sandbox = []string{"bwrap"}
 	f := newFleet(t, gpuHost)
@@ -82,6 +83,7 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 }
 
 func TestLongGPUEnvironmentBuildLeavesCardAvailable(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	s, key := gpuLock("slow environment")
@@ -142,6 +144,7 @@ func assertPreparation(t *testing.T, j contract.Job, state string) {
 }
 
 func TestPendingPreparationDoesNotPauseProductionWindow(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	relative, key := gpuLock("relative window")
@@ -170,6 +173,7 @@ func TestPendingPreparationDoesNotPauseProductionWindow(t *testing.T) {
 }
 
 func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	experiment, lower := gpuLock("experiment build")
@@ -203,6 +207,7 @@ func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
 }
 
 func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
+	t.Parallel()
 	for _, isolated := range []bool{false, true} {
 		name := "job scratch"
 		if isolated {
@@ -250,6 +255,7 @@ func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
 }
 
 func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{"worker restart", "resource wait"} {
 		t.Run(reason, func(t *testing.T) {
 			f := newFleet(t, smallGPU)
@@ -300,6 +306,7 @@ func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
 }
 
 func TestBuildHeartbeatsDoNotRewriteSharingJobs(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	s, key := gpuLock("shared environment")
@@ -332,6 +339,7 @@ func TestBuildHeartbeatsDoNotRewriteSharingJobs(t *testing.T) {
 }
 
 func TestPreparationReceiptBoundsProductionWindowAcrossRestart(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	s, key := gpuLock("long preparation")
@@ -365,6 +373,7 @@ func TestPreparationReceiptBoundsProductionWindowAcrossRestart(t *testing.T) {
 }
 
 func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	s, key := gpuLock("active build")
@@ -391,6 +400,7 @@ func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
 }
 
 func TestPreparationTimeoutSpendsOneRetry(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	s, key := gpuLock("build timed out")
@@ -415,6 +425,7 @@ func TestPreparationTimeoutSpendsOneRetry(t *testing.T) {
 }
 
 func TestUnavailableIsolatedBuildReplansOrdinaryPreparation(t *testing.T) {
+	t.Parallel()
 	host := cpuBox
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
 	f := newFleet(t, host)
@@ -447,6 +458,7 @@ func TestUnavailableIsolatedBuildReplansOrdinaryPreparation(t *testing.T) {
 }
 
 func TestExtensionPrewarmsEveryNamedSourceImageBeforeGrant(t *testing.T) {
+	t.Parallel()
 	host := cpuBox
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
 	f := newFleet(t, host)
@@ -510,6 +522,7 @@ variants:
 }
 
 func TestExtensionTrimProtectsLatestAndRecentProductionVersions(t *testing.T) {
+	t.Parallel()
 	host := cpuBox
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
 	f := newFleet(t, host)

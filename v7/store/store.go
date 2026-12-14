@@ -167,6 +167,20 @@ func sqlitePath(path string) (string, error) {
 	return path, nil
 }
 
+func createSchema(w *sql.DB) error {
+	tx, err := w.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, stmt := range schema() {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func sqliteDSN(path, query string) string {
 	u := url.URL{Scheme: "file", Path: path, RawQuery: query + "&_pragma=busy_timeout(10000)"}
 	return u.String()
@@ -192,11 +206,10 @@ func openDatabase(path string, file *seedFile, clock contract.Clock, role databa
 		return nil, errors.New("store: database role does not match seed marker")
 	}
 	if role == standalone {
-		for _, stmt := range schema() {
-			if _, err := w.Exec(stmt); err != nil {
-				w.Close()
-				return nil, fmt.Errorf("store schema: %w", err)
-			}
+		// One commit, so a fresh database pays one sync rather than one per statement.
+		if err := createSchema(w); err != nil {
+			w.Close()
+			return nil, fmt.Errorf("store schema: %w", err)
 		}
 	}
 	r, err := file.pool(path, "mode=ro&_pragma=query_only(1)")

@@ -31,6 +31,7 @@ func (f *fleet) hostOff(h contract.HostOff) contract.HostState {
 // Leaving (spec §2.6): leave stops new work at once and moves running
 // work; --now stops everything.
 func TestLeave(t *testing.T) {
+	t.Parallel()
 	t.Run("a machine that left takes no more work", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		if _, err := f.c.Leave(f.ctx, "cpu-a", false); err != nil {
@@ -71,6 +72,7 @@ func TestLeave(t *testing.T) {
 // operator makes it leave; a machine still checking in only leaves. Records
 // carried over from r6.77's per-GPU workers were such machines.
 func TestLeaveForgetsAGoneMachine(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, cpuBox, cpuBox)
 	f.machine("cpu-b").online = false
 	f.wait(10 * time.Minute)
@@ -107,6 +109,7 @@ func TestLeaveForgetsAGoneMachine(t *testing.T) {
 // capacity before interrupting anything, and preempts only through exact
 // release.
 func TestProduction(t *testing.T) {
+	t.Parallel()
 	t.Run("a host switched off keeps production queued until it is back on", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		f.hostOff(contract.HostOff{Machine: "cpu-a", Off: true, Reason: "service"})
@@ -225,6 +228,7 @@ func TestProduction(t *testing.T) {
 // Save and move (spec §2.5, §3.5): a saving job resumes from its newest
 // accepted save elsewhere, keeps its ID and spends no retry.
 func TestSaveAndMove(t *testing.T) {
+	t.Parallel()
 	t.Run("a stopped job resumes its newest accepted save on another machine", func(t *testing.T) {
 		f := newFleet(t, cpuBox, cpuBox)
 		a, b := f.machine("cpu-a"), f.machine("cpu-b")
@@ -446,6 +450,7 @@ func TestSaveAndMove(t *testing.T) {
 // Pipelines (spec §2.2): a consumer gets its producer's accepted bytes; a
 // fan-out returns one keyed result per piece.
 func TestPipeline(t *testing.T) {
+	t.Parallel()
 	t.Run("a consumer gets the producer's accepted output on another machine", func(t *testing.T) {
 		f := newFleet(t, cpuBox, cpuBox)
 		p := command("produce")
@@ -547,6 +552,7 @@ func TestPipeline(t *testing.T) {
 // confirms anything; after a restart nothing requeues before the workers
 // report, and keys still answer.
 func TestRestart(t *testing.T) {
+	t.Parallel()
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
 	j := f.submit(keyed(command("survivor"), "keep-1"))
@@ -576,6 +582,7 @@ func TestRestart(t *testing.T) {
 // attempt are stale; a restarted worker adopts its attempts with
 // previous_session; one machine runs one worker.
 func TestCustody(t *testing.T) {
+	t.Parallel()
 	t.Run("a stale report is refused and listed for cleanup", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
@@ -658,6 +665,7 @@ func (s *syncBuffer) String() string {
 }
 
 func TestStorageRoles(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		layout  string
 		workers int

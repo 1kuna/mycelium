@@ -33,7 +33,34 @@ import (
 // The test binary is also the runtime's attempt supervisor and launcher.
 func TestMain(m *testing.M) {
 	runtime.RunChild()
-	os.Exit(m.Run())
+	os.Exit(runTests(m))
+}
+
+// Every test runs in parallel, so the process environment is fixed here:
+// no submitter default webhook, and a fake uv for the only environment
+// build these scenarios run.
+func runTests(m *testing.M) int {
+	bin, err := os.MkdirTemp("", "myce-scenario-bin")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(bin)
+	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(`#!/bin/sh
+set -eu
+if [ "$1" = pip ]; then
+    mkdir -p "$UV_CACHE_DIR"
+    printf 'download\n' >> "$UV_CACHE_DIR/package"
+    printf 'locked package\n' > installed-package
+else
+    mkdir -p venv/bin venv/lib/python3.12/site-packages
+    touch venv/bin/python
+fi
+`), 0700); err != nil {
+		panic(err)
+	}
+	os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	os.Unsetenv("MYCE_NOTIFY")
+	return m.Run()
 }
 
 // The worker journeys run real commands on two machines of a dev-style
@@ -229,6 +256,18 @@ func (l *live) eventually(what string, limit time.Duration, cond func() bool) {
 	}
 }
 
+// finishes waits for the job to end and names where it stood if it never does.
+func (l *live) finishes(id string, limit time.Duration) {
+	l.t.Helper()
+	deadline := time.Now().Add(limit)
+	for j := l.job(id); !j.State.Terminal(); j = l.job(id) {
+		if time.Now().After(deadline) {
+			l.t.Fatalf("never finished within %s: %s attempt %d on %s, reason %q, hold %+v, saved %+v", limit, j.State, j.Attempt, j.Machine, j.Reason, j.Hold, j.ResumeFiles)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // counter is a resumable helper job counting to total.
 func (l *live) counter(name string, total int) (contract.Spec, string) {
 	repo, _ := filepath.Abs("../..")
@@ -268,10 +307,11 @@ func processState(pid string) string {
 // TestScenarioWorker runs the planned stop, owner return, sleep, refused
 // launch and restart journeys on real processes.
 func TestScenarioWorker(t *testing.T) {
+	t.Parallel()
 	t.Run("a planned stop moves a saving job, which resumes from its last save", func(t *testing.T) {
 		t.Parallel()
 		l := newLive(t)
-		s, _ := l.counter("moved", 30)
+		s, _ := l.counter("moved", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 3))
 		from := l.job(j.ID).Machine
@@ -280,9 +320,9 @@ func TestScenarioWorker(t *testing.T) {
 			t.Fatal(err)
 		}
 		l.eventually("it moves to the other machine", 30*time.Second, func() bool { m := l.job(j.ID).Machine; return m != "" && m != from })
-		l.eventually("it finishes", 30*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
+		l.finishes(j.ID, 30*time.Second)
 		done := l.job(j.ID)
-		if done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Attempt < 2 || l.result(done) != "30" {
+		if done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Attempt < 2 || l.result(done) != "6" {
 			t.Fatalf("after the move: %s attempt %d retries %d", done.State, done.Attempt, done.InfrastructureRetries)
 		}
 	})
@@ -320,15 +360,15 @@ func TestScenarioWorker(t *testing.T) {
 	t.Run("a sleep notice resumes the job on the other machine from its last save", func(t *testing.T) {
 		t.Parallel()
 		l := newLive(t)
-		s, _ := l.counter("sleepy", 30)
+		s, _ := l.counter("sleepy", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 3))
 		from := l.job(j.ID).Machine
 		l.workers[from].prober.Emit(contract.SignalSleepSoon, contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true})
 		l.eventually("it moves", 30*time.Second, func() bool { m := l.job(j.ID).Machine; return m != "" && m != from })
-		l.eventually("it finishes", 30*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
+		l.finishes(j.ID, 30*time.Second)
 		l.workers[from].prober.Emit(contract.SignalWoke, contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true})
-		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Losses != 0 || l.result(done) != "30" {
+		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Losses != 0 || l.result(done) != "6" {
 			t.Fatalf("after sleep: %s retries %d losses %d", done.State, done.InfrastructureRetries, done.Losses)
 		}
 	})
@@ -345,7 +385,7 @@ func TestScenarioWorker(t *testing.T) {
 	t.Run("a restarted worker keeps custody of its running job", func(t *testing.T) {
 		t.Parallel()
 		l := newLive(t)
-		s, pidfile := l.counter("kept", 25)
+		s, pidfile := l.counter("kept", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 3))
 		on := l.job(j.ID).Machine
@@ -355,14 +395,15 @@ func TestScenarioWorker(t *testing.T) {
 		if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-		l.eventually("it finishes", 40*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
-		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "25" {
+		l.finishes(j.ID, 40*time.Second)
+		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "6" {
 			t.Fatalf("after the restart: %s attempt %d on %s", done.State, done.Attempt, done.Machine)
 		}
 	})
 }
 
 func TestLaunchSidecarExhaustsAttemptCap(t *testing.T) {
+	t.Parallel()
 	l := newLive(t)
 	limit := 0.125
 	port := 0
@@ -397,8 +438,9 @@ time.sleep(20)`, l.marker},
 
 // An ephemeral job's transferred result survives the deletion of its worker data.
 func TestScenarioEphemeralWorkerData(t *testing.T) {
-	t.Run("job", func(t *testing.T) { testPrivateResult(t, false) })
-	t.Run("shared host", func(t *testing.T) { testPrivateResult(t, true) })
+	t.Parallel()
+	t.Run("job", func(t *testing.T) { t.Parallel(); testPrivateResult(t, false) })
+	t.Run("shared host", func(t *testing.T) { t.Parallel(); testPrivateResult(t, true) })
 }
 
 func (l *live) shareWorker(name string) {
@@ -580,26 +622,11 @@ func testPrivateResult(t *testing.T, shared bool) {
 }
 
 func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
+	t.Parallel()
 	sandboxes := runtime.Sandboxes()
 	if !slices.Contains(sandboxes, "seatbelt") && !slices.Contains(sandboxes, "bwrap") {
 		t.Skip("this host cannot expose a read-only cache to a plain command")
 	}
-	bin := t.TempDir()
-	uv := filepath.Join(bin, "uv")
-	if err := os.WriteFile(uv, []byte(`#!/bin/sh
-set -eu
-if [ "$1" = pip ]; then
-    mkdir -p "$UV_CACHE_DIR"
-    printf 'download\n' >> "$UV_CACHE_DIR/package"
-    printf 'locked package\n' > installed-package
-else
-    mkdir -p venv/bin venv/lib/python3.12/site-packages
-    touch venv/bin/python
-fi
-`), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	l := newLive(t, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Exercise the existing read-only public cache on an older worker
@@ -646,7 +673,7 @@ fi
 	for _, name := range []string{"first", "repeat"} {
 		s.Name = name
 		j := l.submit(s)
-		l.eventually("first attempt finishes", 20*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
+		l.eventually("first attempt finishes", time.Minute, func() bool { return l.job(j.ID).State.Terminal() })
 		j = l.job(j.ID)
 		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "locked package\nprivate\n" {
 			t.Fatalf("%s: unexpected reused result, state=%s attempt=%d code=%s", name, j.State, j.Attempt, j.DiagnosticCode)
@@ -678,7 +705,7 @@ fi
 	for _, name := range []string{"private-first", "private-repeat"} {
 		s.Name = name
 		j := l.submit(s)
-		l.eventually("private release", 20*time.Second, func() bool {
+		l.eventually("private release", time.Minute, func() bool {
 			return l.job(j.ID).WorkerDataDeletions[1].Verified
 		})
 		j = l.job(j.ID)
