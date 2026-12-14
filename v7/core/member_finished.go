@@ -9,7 +9,6 @@ import (
 	"maps"
 	"slices"
 	"sync"
-	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
@@ -24,8 +23,12 @@ import (
 // mutex, so readers never wait on another reader's build.
 type finishedJobs struct {
 	build sync.Mutex // one first build; later builders reuse it
-	mu    sync.Mutex
-	st    *finishedState
+	// mu guards st. Only decisions advance st, under the ordered writer;
+	// readers never hold mu across a paged read, so a decision never waits
+	// for a reader that waits for read admission.
+	mu  sync.Mutex
+	st  *finishedState
+	vmu sync.Mutex // guards views and viewSeq
 	// Retained jobs as views read them, valid through viewSeq. Every job
 	// change appends an event, which drops that job's entry.
 	views   map[string]*store.Job
@@ -38,9 +41,9 @@ func (f *finishedJobs) expanded(v *paged.View, id string, load func() (*store.Jo
 	if err := f.syncViews(v); err != nil {
 		return nil, err
 	}
-	f.mu.Lock()
+	f.vmu.Lock()
 	j, ok := f.views[id]
-	f.mu.Unlock()
+	f.vmu.Unlock()
 	if ok {
 		return j, nil
 	}
@@ -48,18 +51,18 @@ func (f *finishedJobs) expanded(v *paged.View, id string, load func() (*store.Jo
 	if err != nil {
 		return nil, err
 	}
-	f.mu.Lock()
+	f.vmu.Lock()
 	if v.Root().Sequence == f.viewSeq {
 		f.views[id] = j
 	}
-	f.mu.Unlock()
+	f.vmu.Unlock()
 	return j, nil
 }
 
 // syncViews drops cached jobs named by events after viewSeq through v.
 func (f *finishedJobs) syncViews(v *paged.View) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.vmu.Lock()
+	defer f.vmu.Unlock()
 	through := v.Root().Sequence
 	if f.views == nil {
 		f.views, f.viewSeq = map[string]*store.Job{}, through
@@ -97,23 +100,23 @@ type finishedJob struct {
 	finished int64
 }
 
-// refresh advances the index to the committed view v, building it first
-// if needed. A view older than the index leaves it unchanged.
+// refresh builds the index if it is absent. A built index advances only
+// in decisions (advanceBuilt), so readers see it at most a decision behind.
 func (f *finishedJobs) refresh(v *paged.View) error {
 	f.mu.Lock()
 	if f.st != nil {
-		defer f.mu.Unlock()
-		return f.st.advance(v)
+		f.mu.Unlock()
+		return nil
 	}
 	f.mu.Unlock()
 	f.build.Lock()
 	defer f.build.Unlock()
 	f.mu.Lock()
-	if f.st != nil {
-		defer f.mu.Unlock()
-		return f.st.advance(v)
-	}
+	built := f.st != nil
 	f.mu.Unlock()
+	if built {
+		return nil
+	}
 	st := &finishedState{live: map[int64]bool{}, done: map[int64]finishedJob{}, families: map[string]familyState{}}
 	if err := st.advance(v); err != nil {
 		return err
@@ -141,12 +144,23 @@ func (f *finishedJobs) advanceBuilt(v *paged.View) error {
 // background, readers that held pins while waiting for it starved the
 // build, and every completion fell back to walking all jobs.
 func (e *executor) prime(ctx context.Context) error {
-	start := time.Now()
 	if err := e.data.Read(ctx, e.finished.refresh); err != nil {
 		return err
 	}
-	log.Printf("queue: finished-job index built in %v", time.Since(start).Round(time.Millisecond))
+	log.Printf("queue: finished-job index built")
 	return nil
+}
+
+// upTo runs fn with the index at or behind index, or reports false. Plan
+// images use it: a decision's begin advances the index to its base, and a
+// view reads it at most a decision behind.
+func (f *finishedJobs) upTo(index uint64, fn func(*finishedState) error) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.st == nil || f.st.index > index {
+		return false, nil
+	}
+	return true, fn(f.st)
 }
 
 // at runs fn with the index exactly at a committed base, or reports false.

@@ -375,12 +375,13 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 	}
 	var after paged.Key
 	manifests := planManifests{}
-	// The finished-job index tracks live rows from the event log. At this
-	// exact root it names the rows the live lookup would walk, in row order.
+	// The finished-job index tracks live rows from the event log. At a
+	// decision's base it names exactly the rows the live lookup would walk;
+	// a view may read it one decision behind.
 	var rows []int64
 	indexed := false
 	if p.finished != nil {
-		indexed, _ = p.finished.at(v.Root().Index, func(st *finishedState) error {
+		indexed, _ = p.finished.upTo(v.Root().Index, func(st *finishedState) error {
 			rows = slices.Sorted(maps.Keys(st.live))
 			return nil
 		})

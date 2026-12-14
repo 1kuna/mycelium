@@ -10,7 +10,17 @@ import (
 	"mycelium/v7/shared"
 )
 
+// viewBuild admits one full view build at a time, before any paged pin, so
+// many status and admission callers can never hold every read slot.
+var viewBuild = make(chan struct{}, 1)
+
 func (m *Member) View(ctx context.Context) (out contract.View, err error) {
+	select {
+	case viewBuild <- struct{}{}:
+		defer func() { <-viewBuild }()
+	case <-ctx.Done():
+		return out, ctx.Err()
+	}
 	err = m.bulkRead(ctx, func(v *paged.View) error {
 		q, err := m.projection(v)
 		if err != nil {
