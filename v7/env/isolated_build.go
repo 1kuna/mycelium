@@ -29,6 +29,32 @@ import (
 	"mycelium/v7/procenv"
 )
 
+// PrivateInstallReason says why an attempt that keeps its worker data
+// private installs this recipe into its own folder instead of copying a
+// reusable image. It is empty when the recipe has an image.
+func PrivateInstallReason(r *contract.EnvironmentRecipe) string {
+	reason := ""
+	switch {
+	case r == nil || r.LockedWheels() || r.IsolatedImage():
+		return ""
+	case r.ImageKey != "":
+		reason = "this worker cannot build environment images"
+	case r.Backend != "" && r.Backend != "uv" || r.LockFile == "":
+		reason = "environment images need a uv lock or requirements.txt"
+	case len(r.Build) != 0 || r.Binary != "" || len(r.Assets) != 0:
+		reason = "environment images cannot include build steps, binaries or assets"
+	default:
+		var api *contract.APIError
+		if _, err := imageRecipeScope(*r); errors.As(err, &api) {
+			reason = api.Message
+		}
+	}
+	if reason == "" {
+		return ""
+	}
+	return "installing the environment for this attempt only: " + reason
+}
+
 func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
 	if r.LockedWheels() || r.Backend != "" && r.Backend != "uv" ||
 		r.LockFile == "" || len(r.Build) != 0 || r.Binary != "" || len(r.Assets) != 0 {

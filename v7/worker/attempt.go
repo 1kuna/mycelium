@@ -302,7 +302,10 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
 	if req.Extension != nil || req.Check || req.Recipe.LockFile == "" {
-		return w.cfg.Envs.Prepare(a.launchCtx, req)
+		if req.PrivateRoot == "" {
+			return w.cfg.Envs.Prepare(a.launchCtx, req)
+		}
+		return w.preparePrivately(a, req, privateInstallReason(a.launch.Variant))
 	}
 	if a.rec.PrivateData && !req.ForceImageCopy {
 		view := req
@@ -337,12 +340,31 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		if reason == "" {
 			return contract.Activation{}, err
 		}
-		act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
-		act.ViewReason = reason
-		return act, err
+		return w.preparePrivately(a, req, reason)
 	}
 	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
 	act.ViewReason = "the worker data policy uses an ordinary environment"
+	return act, err
+}
+
+// preparePrivately runs the ordinary installer for a reason status reports.
+// An attempt-owned install names it while it runs, not only afterwards.
+func (w *worker) preparePrivately(a *attempt, req contract.EnvRequest, reason string) (contract.Activation, error) {
+	if reason == "" {
+		return w.cfg.Envs.Prepare(a.launchCtx, req)
+	}
+	if req.PrivateRoot != "" {
+		w.lockRecord(a)
+		a.rec.EnvironmentView = &contract.EnvironmentView{Reason: reason}
+		err := w.writeRecordLocked(a, a.rec)
+		w.mu.Unlock()
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		w.poke()
+	}
+	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
+	act.ViewReason = reason
 	return act, err
 }
 
@@ -477,6 +499,14 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	attemptEnv := func(act contract.Activation) map[string]string {
 		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
 	}
+	// The check's data is its extension's fixture (MYCE_CHECK_INPUT). It
+	// keeps the job's models but never sees the job's inputs, so a verdict
+	// reused on this machine cannot depend on one job's data.
+	models := maps.Clone(st.Env)
+	maps.DeleteFunc(models, func(k, _ string) bool { return !strings.HasPrefix(k, contract.EnvModelPrefix) })
+	checkEnv := func(act contract.Activation) map[string]string {
+		return procenv.Attempt(w.environ, l, a.dirs, act, models, devices, w.cfg.Node.Host)
+	}
 	var act contract.Activation
 	var err error
 	npm := npmRecipe(l)
@@ -486,7 +516,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
-			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
+			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: checkEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != ""}
@@ -1350,6 +1380,18 @@ func (w *worker) giveUp(a *attempt, step string, err error) {
 // keepFiles preserves the only local copy when the exit was lost.
 func keepFiles(res *contract.AttemptResult) bool {
 	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown
+}
+
+func privateInstallReason(v contract.Variant) string {
+	if r := env.PrivateInstallReason(v.Environment); r != "" {
+		return r
+	}
+	for i := range v.SidecarEnvironments {
+		if r := env.PrivateInstallReason(&v.SidecarEnvironments[i]); r != "" {
+			return r
+		}
+	}
+	return ""
 }
 
 func privateEnvironmentRoot(d contract.AttemptDirs) string {

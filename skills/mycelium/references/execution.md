@@ -65,6 +65,15 @@ views until a fresh probe succeeds after restart.
 If the protected copy cannot be attached, `environment_not_ready` leaves the
 job waiting on that worker without spending a retry or recording a failed check.
 
+Only a lock the worker can verify becomes a reusable image. That means exact
+pins with SHA-256 hashes (`uv pip compile --generate-hashes`), a `uv.lock`,
+full Git commits or hashed archives. With any other lock, each attempt
+installs the whole environment into its own folder after the grant, and the
+install counts against the start window. While it runs,
+`environment_view.reason` starts with
+`installing the environment for this attempt only:` and names what the lock
+lacks. Plain `myce status` shows it on its `Environment:` line.
+
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.
 `environment_view.method` identifies how a view was created. Job status
@@ -103,7 +112,9 @@ job with `extension: NAME@VERSION` and `extension_digest`; the queue checks the
 target first. A failed check runs once per machine: the job then moves to
 another machine or waits as `cant_run_anywhere` naming the failed check. Fix
 the extension or the machine, then run `myce extension check` to decide it
-again (a new digest or a driver change also does). Put generated files in
+again (a new digest or a driver change also does). The check's data is the
+baseline `input` bundled in the extension folder (`MYCE_CHECK_INPUT`). It sees
+the job's models (`MYCE_MODEL_*`) but never the job's inputs. Put generated files in
 `MYCE_EXTENSION_CACHE`. For a check that needs a whole host, add `--reserve`.
 Only Ctrl-C cancels a waiting check. If the wait fails for any other reason
 (the queue is unreachable, the connection drops or the client is stopped), the
