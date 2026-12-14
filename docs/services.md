@@ -277,12 +277,12 @@ projection (plus any draft model) to fill the grant. The pool always holds
 one full window, so a single request can use the whole context. The
 remaining room holds typical agent turns of about 32K tokens, which sets
 the number of turns that decode together. The relay counts each turn's
-prompt with the engine's template and tokenizer. It admits turns in arrival
-order while their prompt and output allowance fit the pool, and queues the
-rest; a waiting turn is never passed by later ones. A full pool would abort
-every turn on the engine, so a streamed turn that outgrows its allowance
-when nothing is left is the only one stopped. Raise `needs.memory_gb` to
-hold more simultaneous turns.
+prompt with the engine's template and tokenizer. A turn holds its prompt
+plus its own `max_tokens`, or the whole window when it sets none, so the
+pool never fills and no turn is stopped for its length. Turns are admitted
+in arrival order while they fit and the rest queue; a waiting turn is never
+passed by later ones. Open-ended turns therefore decode together only when
+the pool holds a window for each. Raise `needs.memory_gb` to hold more.
 
 Keep the gateway's recovery file private. It contains the relay key and
 submission records. By default it lives under `~/.local/state/mycelium/serving`
