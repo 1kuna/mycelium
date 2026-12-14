@@ -572,7 +572,7 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return false, fail("input_staging", "io_error", "", err)
 	}
-	n, err := io.Copy(downloadWriter{t, f}, io.LimitReader(res.Body, ref.SizeBytes-offset))
+	n, err := io.Copy(downloadWriter{t, f, newDrain(f, offset)}, io.LimitReader(res.Body, ref.SizeBytes-offset))
 	if src.peer != nil {
 		t.moved.peer.Add(n)
 	} else {
@@ -586,10 +586,14 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 type downloadWriter struct {
 	t *transfer
 	f *os.File
+	d *drain
 }
 
 func (w downloadWriter) Write(b []byte) (int, error) {
 	n, err := w.t.writePart(w.f, b)
+	if err == nil {
+		err = w.d.advance(n)
+	}
 	if err != nil {
 		return n, fail("input_staging", "io_error", "", err)
 	}
