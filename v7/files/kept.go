@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -30,6 +31,7 @@ type Keeper struct {
 	mu       sync.Mutex
 	fetching map[string]struct{}
 	failed   []string
+	changed  atomic.Bool // a kept name appeared or went since the reporter last listed them
 }
 
 // Keep lets the queue ask this machine to keep files inside the lent
@@ -78,6 +80,11 @@ func (k *Keeper) room() (room, short int64) {
 // the next report never lists a file the queue was told is gone. Keeps that
 // need a transfer run on their own and report when they fail.
 func (k *Keeper) apply(ctx context.Context, reply contract.HoldingsReply) {
+	// A folder's modification time can be too coarse to show a change made
+	// just after a listing, so every keep and drop asks for a new one.
+	if len(reply.Drop)+len(reply.Keep) > 0 {
+		defer k.changed.Store(true)
+	}
 	for _, sha := range reply.Drop {
 		if validSHA(sha) {
 			k.drop(sha)
@@ -100,6 +107,7 @@ func (k *Keeper) apply(ctx context.Context, reply contract.HoldingsReply) {
 		}
 		go func() {
 			err := k.fetch(ctx, ref)
+			k.changed.Store(true)
 			k.mu.Lock()
 			delete(k.fetching, ref.SHA256)
 			k.mu.Unlock()

@@ -190,6 +190,7 @@ type keeper struct {
 	releasing map[string]struct{}         // asked to drop in its last reply
 	review    map[string]struct{}         // kept files to decide again at its next report
 	listed    uint64                      // copies.reports at its last listing
+	unlisted  bool                        // it reported a version whose list has not arrived
 	leaving   map[string]struct{}         // kept files to move off so its refused writes fit
 }
 
@@ -393,9 +394,14 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 	}
 	h.releasing = nil
 	for sha := range h.review {
-		if _, kept := h.kept[sha]; kept && x.decide(sha, machine) {
+		if _, kept := h.kept[sha]; !kept {
+			continue
+		}
+		if x.mayDrop(sha, machine) {
 			h.releasing = set(h.releasing, sha)
 			drop = append(drop, sha)
+		} else {
+			x.touch(sha) // perhaps later, once every list is current
 		}
 	}
 	h.review = nil
@@ -452,6 +458,22 @@ func (x *index) file(sha string) (size int64, covered bool) {
 	return size, covered
 }
 
+// mayDrop reports whether machine may drop sha now: retention removed the
+// file, or two other machines on different hosts keep it. Only machines
+// whose current list the queue holds count here, so a copy another machine
+// has since dropped never stands in for one.
+func (x *index) mayDrop(sha, machine string) bool {
+	size, _ := x.file(sha)
+	_, condemned := x.condemned[sha]
+	hs := x.holdersOf(sha, size, false, false)
+	for i := range hs {
+		if h := x.machines[hs[i].Machine]; h != nil && h.unlisted {
+			hs[i].Present = false
+		}
+	}
+	return slices.Contains(PlaceCopies(uint64(size), condemned, hs).Drop, machine)
+}
+
 // holdersOf lists the store and every machine that holds or is fetching
 // sha. With candidates it adds each present machine with room for it;
 // free leaves out the candidates that are busy with another fetch.
@@ -485,25 +507,22 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 	return hs
 }
 
-// decide places one file's copies and reports whether reporter, the
-// machine being answered now, may drop it. Other machines named for a
-// drop decide it again at their own report. A keep that needs a transfer
-// goes to a machine that is not already fetching; with none free the file
-// waits. One machine at a time fetches a file only the store holds, so
-// repair never multiplies the reads on the queue's disk.
-func (x *index) decide(sha, reporter string) (drop bool) {
+// decide places one file's copies. Machines it names for a drop decide
+// that themselves at their next report (mayDrop). A keep that needs a
+// transfer goes to a machine that is not already fetching; with none free
+// the file waits. One machine at a time fetches a file only the store
+// holds, so repair never multiplies the reads on the queue's disk.
+func (x *index) decide(sha string) {
 	size, covered := x.file(sha)
 	if !covered {
 		delete(x.waiting, sha)
-		return false
+		return
 	}
 	_, condemned := x.condemned[sha]
 	all := x.holdersOf(sha, size, true, false)
 	d := PlaceCopies(uint64(size), condemned, all)
 	for _, machine := range d.Drop {
-		if machine == reporter {
-			drop = true
-		} else if h := x.machines[machine]; h != nil {
+		if h := x.machines[machine]; h != nil {
 			h.review = set(h.review, sha)
 		}
 	}
@@ -511,25 +530,25 @@ func (x *index) decide(sha, reporter string) (drop bool) {
 		if delete(x.waiting, sha); d.Wants {
 			x.waiting[sha] = !safe(all)
 		}
-		return drop
+		return
 	}
 	ref := contract.FileRef{SHA256: sha, SizeBytes: size}
 	target := x.machines[d.Keep]
 	if _, cached := target.files[sha]; cached {
 		target.keeping = keepRef(target.keeping, ref)
 		delete(x.waiting, sha)
-		return drop
+		return
 	}
 	fromStore := !slices.ContainsFunc(d.Sources, func(machine string) bool { return machine != storeName })
 	if fromStore && x.feeding != "" {
 		x.waiting[sha] = !safe(all)
-		return drop
+		return
 	}
 	if target.fetching != "" {
 		d = PlaceCopies(uint64(size), false, x.holdersOf(sha, size, true, true))
 		if d.Keep == "" {
 			x.waiting[sha] = !safe(all)
-			return drop
+			return
 		}
 		target = x.machines[d.Keep]
 	}
@@ -538,7 +557,6 @@ func (x *index) decide(sha, reporter string) (drop bool) {
 		x.feeding = sha
 	}
 	delete(x.waiting, sha)
-	return drop
 }
 
 func keepRef(m map[string]contract.FileRef, ref contract.FileRef) map[string]contract.FileRef {
@@ -564,7 +582,7 @@ func (x *index) settleBatch(n int) bool {
 			return true
 		}
 		delete(x.dirty, sha)
-		x.decide(sha, storeName)
+		x.decide(sha)
 	}
 	if !x.rescan {
 		return false
@@ -576,7 +594,7 @@ func (x *index) settleBatch(n int) bool {
 				return false
 			}
 			if x.waiting[sha] == under {
-				x.decide(sha, storeName)
+				x.decide(sha)
 			}
 		}
 	}

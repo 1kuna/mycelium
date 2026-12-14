@@ -95,7 +95,10 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 		x.keeps(r.Machine, h, r.Kept)
 		h.version = r.Version
 	}
-	if reply.Known = h.version == r.Version; reply.Known {
+	// Until the list behind a new version arrives, what this machine is
+	// known to keep is out of date.
+	h.unlisted = h.version != r.Version
+	if reply.Known = !h.unlisted; reply.Known {
 		reply.Keep, reply.Drop = x.instruct(r.Machine, h, r)
 	}
 	return reply

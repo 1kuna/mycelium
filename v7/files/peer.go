@@ -229,7 +229,8 @@ func (r *reporter) scan() error {
 			modified[i] = info.ModTime()
 		}
 	}
-	if r.report.Version != "" && modified == r.modified {
+	changed := r.keeper != nil && r.keeper.changed.Swap(false)
+	if r.report.Version != "" && modified == r.modified && !changed {
 		return nil
 	}
 	sizes := map[string]int64{}

@@ -302,3 +302,37 @@ func TestKeptFilesMakeWayForWork(t *testing.T) {
 	f.settle(map[string]int{ref.SHA256: 2})
 	f.want(ref.SHA256, "b", "queue-host")
 }
+
+// A machine that announced a changed file list the queue has not received
+// may have dropped the file already, so it cannot be one of the two copies
+// that let another machine drop.
+func TestADropNeedsTwoCurrentLists(t *testing.T) {
+	x := newIndex()
+	x.host = "queue-host"
+	x.listed(nil, nil)
+	ref := refOf([]byte("kept"))
+	files, kept := []contract.FileRef{ref}, []string{ref.SHA256}
+	report := func(machine string, list bool) contract.HoldingsReply {
+		r := contract.Holdings{Machine: machine, Session: "s", Version: contract.HoldingsVersion(files, kept),
+			Peer: &contract.PeerEndpoint{Port: 1, Pin: ref.SHA256}, Room: 1}
+		if list {
+			r.Files, r.Kept = files, kept
+		} else {
+			r.Version = contract.HoldingsVersion(nil, nil) + "x"
+		}
+		return x.report(r, "127.0.0.1")
+	}
+	for _, machine := range []string{"a", "b", "c"} {
+		report(machine, true)
+	}
+	x.settle()
+	report("c", false) // c's files changed; its list is on the way
+	if reply := report("a", true); len(reply.Drop) != 0 {
+		t.Fatalf("a was told to drop %v while c's list was unknown", reply.Drop)
+	}
+	report("c", true)
+	x.settle()
+	if reply := report("a", true); !slices.Equal(reply.Drop, kept) {
+		t.Fatalf("a was told to drop %v with two current copies elsewhere, want %v", reply.Drop, kept)
+	}
+}
