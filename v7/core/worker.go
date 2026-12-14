@@ -1134,6 +1134,9 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 			q.started(w, a, *r.StartedAt) // the command began and ended between two check-ins
 		}
 		w.see = append(w.see, refs(r.Kept)...)
+		if r.Success {
+			w.addCached(r.Machine, r.Outputs, r.Cached)
+		}
 		j := w.job(r.Ref.Job)
 		a.ResultTransferred = true
 		outcome := r.Outcome
@@ -1153,6 +1156,20 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 		}
 		return nil
 	})
+}
+
+// addCached records the outputs the worker kept in its input cache, so the
+// plan that readies their consumers already sees where they are. Only keys
+// naming the attempt's own outputs count.
+func (w *txn) addCached(machine string, outputs contract.FileManifest, cached []string) {
+	for _, ref := range outputs {
+		if k := contract.FileKey(ref); slices.Contains(cached, k) {
+			if w.cached == nil {
+				w.cached = map[string][]string{}
+			}
+			w.cached[machine] = append(w.cached[machine], k)
+		}
+	}
 }
 
 // reconcileDeletion reads the retained attempt, which leaves the live set
@@ -1379,6 +1396,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		l.WorkerData = contract.WorkerDataEphemeral
 	}
 	ephemeral := l.WorkerData == contract.WorkerDataEphemeral
+	l.KeepOutputs = !ephemeral && len(l.Outputs) > 0 && slices.Contains(q.plan.Keep[a.Machine], j.ID)
 	l.RetainEnvironment = ephemeral && v.RetainsPublicEnvironment(mv)
 	l.CacheOnly = v.PreparesBeforeGrant(ephemeral, mv)
 	l.Check = a.Prepare && v.Extension != ""

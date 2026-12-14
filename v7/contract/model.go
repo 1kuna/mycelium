@@ -923,6 +923,7 @@ type Plan struct {
 	DiskNeed   map[string]uint64            // worker -> scratch room wanted in the storage reservation
 	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 	Prefetch   map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
+	Keep       map[string][]string          `json:",omitempty"` // worker -> its running or starting jobs whose outputs a waiting job reads
 
 	PrewarmJobs   map[string][]string               // worker -> jobs selected for the recipe in Prewarm, in rank order
 	PrewarmDemand map[string]PrewarmDemand          // worker -> what those jobs need, for check-ins

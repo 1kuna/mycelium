@@ -191,6 +191,13 @@ producer, map its output names directly. Status shows `dependency.state`
 dependents (`upstream_cancelled`); expired producer outputs give
 `result_expired`.
 
+When a stage is waiting at the time its producer launches, the producer's
+worker also keeps the published outputs in its own input cache. Placement
+then prefers that machine for the stage, which reads the outputs there
+without downloading them. The queue's copy is still published and stays
+the durable result. Submit later stages before the producer starts so its
+worker can keep the outputs.
+
 ## Keyed submission and cancellation
 
 Store the key and the identical spec before the first request; after a lost

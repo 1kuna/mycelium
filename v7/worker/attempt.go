@@ -1073,7 +1073,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		}
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
-		outputs, cause, err := w.uploadOutputs(a)
+		outputs, cached, cause, err := w.uploadOutputs(a)
 		switch {
 		case a.ctx.Err() != nil:
 			return nil
@@ -1084,7 +1084,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 				res.Outcome = contract.OutcomeHostFault
 			}
 		default:
-			res.Outputs = outputs
+			res.Outputs, res.Cached = outputs, cached
 		}
 	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
@@ -1177,26 +1177,32 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 // the command's fault: the outputs it left break their contract. Failing to
 // send is Mycelium's: the file store or the way to it refused for good, so
 // the cause is the host's.
-func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cause, error) {
+// It also lists the cache keys of the outputs this machine's cache now
+// holds, which a waiting job (Launch.KeepOutputs) can read without a fetch.
+func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, []string, *contract.Cause, error) {
 	if len(a.launch.Outputs) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	names, err := w.cfg.Collect(a.dirs.Work, a.launch.Outputs)
 	if err != nil {
-		return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+		return nil, nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
 	}
 	out := contract.FileManifest{}
+	var cached []string
 	for _, name := range names {
-		ref, err := w.putIn(a, a.dirs.Work, name)
+		ref, adopted, err := w.putIn(a, a.dirs.Work, name, a.launch.KeepOutputs)
 		switch {
 		case jobsFile(err):
-			return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+			return nil, nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
 		case err != nil:
-			return nil, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
+			return nil, nil, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
 		}
 		out[name] = ref
+		if adopted {
+			cached = append(cached, contract.FileKey(ref))
+		}
 	}
-	return out, nil, nil
+	return out, cached, nil, nil
 }
 
 // uploadKept publishes the keep_on_failure files that exist, opened beneath
@@ -1206,7 +1212,7 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cau
 func (w *worker) uploadKept(a *attempt) contract.FileManifest {
 	kept := contract.FileManifest{}
 	for _, k := range a.launch.KeepOnFailure {
-		ref, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path))
+		ref, _, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path), false)
 		if err != nil {
 			if !jobsFile(err) {
 				log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, k.Path, err)
@@ -1223,21 +1229,22 @@ func (w *worker) uploadKept(a *attempt) contract.FileManifest {
 
 // putIn uploads the job's file rel beneath dir from one confined handle,
 // retrying the upload as the queue allows.
-func (w *worker) putIn(a *attempt, dir, rel string) (contract.FileRef, error) {
+// wanted asks the cache to take the file even on a machine that lends no
+// room for kept files: a waiting job reads it. adopted says the cache holds it.
+func (w *worker) putIn(a *attempt, dir, rel string, wanted bool) (ref contract.FileRef, adopted bool, err error) {
 	f, err := confine.Open(dir, rel)
 	if err != nil {
-		return contract.FileRef{}, err
+		return contract.FileRef{}, false, err
 	}
 	defer f.Close()
-	var ref contract.FileRef
 	if cache, ok := w.cfg.Stager.(interface {
-		Adopt(context.Context, *os.File)
+		Adopt(context.Context, *os.File, bool) bool
 	}); ok && !a.rec.PrivateData && !a.launch.NoRetainedData {
 		// The producer's cache is the cheapest place for a second copy.
-		cache.Adopt(a.ctx, f)
+		adopted = cache.Adopt(a.ctx, f, wanted)
 	}
 	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
-	return ref, err
+	return ref, adopted && err == nil, err
 }
 
 // jobsFile: the job left no regular file there (missing, a symlink on the
@@ -1293,7 +1300,7 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 			// Retention is removing bytes the result names: send them
 			// again. Content addressing gives the same refs.
 			if res.Success {
-				if _, _, err := w.uploadOutputs(a); err != nil {
+				if _, _, _, err := w.uploadOutputs(a); err != nil {
 					return err
 				}
 			}

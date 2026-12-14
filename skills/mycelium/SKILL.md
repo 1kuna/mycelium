@@ -42,7 +42,7 @@ Changes for `no-retained-data` workers
 - The worker waits for process exit and queue acceptance or abandonment before removing the attempt tree. Pending results survive disconnects. Interrupted deletion resumes on restart.
 - Declare disk needs for inputs, scratch, checkpoints and outputs. Placement fits the cold build and staged copies into each worker's storage reservation and routes oversized jobs to other eligible hosts.
 
-Submit independent `pieces` together and chain dependent stages with `after`. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
+Submit independent `pieces` together and chain dependent stages with `after`. Submit every stage up front: a stage that is already waiting when its producer launches usually runs on the producer's machine and reads the outputs without a download. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
 
 For [local coding with Codex](https://github.com/1kuna/mycelium/blob/main/docs/services.md#run-codex-on-the-shared-model) on macOS or Linux, install Codex CLI and the Python client's `agent` extra. From the authorized project run `python -m mycelium.agent --origin "$HTTPS_ORIGIN" --cert "$GATEWAY_CERT_FILE" --key "$CALLER_KEY_FILE"`. Keep the caller file private outside the project. Codex resolves trust, sandboxing, networking and approvals as in a native session. Attach an authorized Codex server with `--mcp NAME`.
 

@@ -60,6 +60,7 @@ type pass struct {
 	group         map[string]int // fan-out parent -> live pieces, plus this pass's starts
 	out           contract.Plan
 	capacityIndex map[capacityKey]int
+	consumed      map[string]bool // producers whose outputs a waiting job reads
 }
 
 type job struct {
@@ -79,16 +80,25 @@ func newPass(s *contract.Snapshot) *pass {
 			p.next = a
 		}
 	}
+	p.consumed = map[string]bool{}
 	for i := range s.Jobs {
 		jv := &s.Jobs[i]
 		j := &job{v: jv, rank: p.rankOf(jv), here: map[string]contract.Reason{}}
 		p.jobs[jv.ID] = j
+		if jv.Upstream != "" && !jv.State.Terminal() {
+			p.consumed[jv.Upstream] = true
+		}
 		switch {
 		case jv.State.Terminal():
 		case jv.Running != nil:
 			p.countRunning(jv, 1)
 		case jv.State == contract.StateQueued:
 			p.order = append(p.order, j)
+		}
+	}
+	for i := range s.Jobs {
+		if jv := &s.Jobs[i]; jv.Running != nil && !jv.State.Terminal() {
+			p.keepOutputs(jv.ID, jv.Running.Machine)
 		}
 	}
 	slices.SortFunc(p.order, func(a, b *job) int { return a.rank.compare(b.rank) })
@@ -104,6 +114,17 @@ func newPass(s *contract.Snapshot) *pass {
 	}
 	p.scarcities()
 	return p
+}
+
+// keepOutputs tells job's worker to keep its outputs in its input cache
+// when a waiting job reads them, so that job can run there without a fetch.
+func (p *pass) keepOutputs(job, machine string) {
+	if p.consumed[job] {
+		if p.out.Keep == nil {
+			p.out.Keep = map[string][]string{}
+		}
+		p.out.Keep[machine] = append(p.out.Keep[machine], job)
+	}
 }
 
 func (p *pass) countRunning(j *contract.JobView, delta int) {

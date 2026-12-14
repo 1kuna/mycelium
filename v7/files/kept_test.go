@@ -167,7 +167,7 @@ func (f *fleet) publish(machine string, data []byte) contract.FileRef {
 	}
 	defer file.Close()
 	w := f.workers[machine]
-	w.stager.Adopt(context.Background(), file)
+	w.stager.Adopt(context.Background(), file, false)
 	ref, err := w.stager.t.Put(context.Background(), file)
 	if err != nil {
 		f.t.Fatal(err)
