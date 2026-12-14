@@ -95,12 +95,6 @@ const localNetworkHint = "worker: macOS is blocking this worker's local network 
 // protocol's "about 1 s while anything changes".
 const firstPeriod = time.Second
 
-// maxCheckinWait bounds a check-in that keeps timing out: the longest the
-// queue waits for an idle machine before calling it silent. A slow check-in
-// that lands widens the queue's allowance to twice the gap; one cancelled
-// every period never lands, and the machine falls silent while the queue is up.
-const maxCheckinWait = contract.SilentPeriods * contract.IdlePeriod
-
 // Run is the worker role. It returns when ctx ends, normally leaving running
 // attempts alive for the next worker process to adopt (MY-55), and with nil
 // once the machine has left the fleet (myce leave) and holds nothing: the
@@ -122,7 +116,6 @@ type worker struct {
 	rounds            workerRounds
 	checkinTimes      []time.Duration // owned by the check-in loop
 	checkinFailures   int
-	checkinWait       time.Duration // owned by the check-in loop; grows while check-ins time out
 	demand            demandState
 	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
@@ -168,6 +161,8 @@ type worker struct {
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
 	memoryAt          time.Time // when the last memory reading finished on this clock
+	diskFailed        bool      // the last full sample failed, so the disk reading predates it
+	fullSince         time.Time // when the full sample in flight began; zero when none is
 	reportFreshMemory bool      // the last check-in carried an old memory reading
 	probeGeneration   uint64    // changes invalidate a probe in flight
 	unpaired          int       // launches awaiting a measurable supervisor
@@ -697,24 +692,13 @@ func (w *worker) cycle(ctx context.Context) {
 		log.Printf("worker: prepare check-in: %v", err)
 		return
 	}
-	// The first try leaves room to retry on a fresh connection before the
-	// queue can declare this worker lost. After a timeout the next try waits
-	// longer, so a queue slower than the period still hears from it.
-	wait := max(w.currentPeriod(), w.checkinWait)
-	heartbeat, cancel := context.WithTimeout(ctx, wait)
+	// A slow queue still answers: wait for the reply. The client abandons
+	// the request only when the queue stops making progress.
 	if seal := w.rounds.seal; seal != nil {
 		c.TerminalGeneration = seal.Generation
 	}
 	started := w.clock.Now()
-	reply, err := w.cfg.API.Checkin(heartbeat, c)
-	timedOut := heartbeat.Err() != nil && ctx.Err() == nil
-	cancel()
-	switch {
-	case err == nil:
-		w.checkinWait = 0
-	case timedOut:
-		w.checkinWait = min(2*wait, maxCheckinWait)
-	}
+	reply, err := w.cfg.API.Checkin(ctx, c)
 	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
 	if err != nil {
 		w.checkinFailures++
@@ -854,7 +838,7 @@ func (w *worker) cycle(ctx context.Context) {
 	private := w.noRetainedData
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
 	w.mu.Unlock()
-	if w.cfg.Cluster != "" && !c.Retry && !c.Sample.MemoryStale && !w.clock.Now().After(w.rounds.freshUntil) {
+	if w.cfg.Cluster != "" && !c.Retry && !c.Sample.MemoryStale {
 		w.acceptDemand(c, reply, private)
 		fresh = true
 	}
@@ -880,7 +864,7 @@ func (w *worker) cycle(ctx context.Context) {
 		w.prefetch(ctx, reply.Prefetch)
 	}
 	ready := c.LedgerComplete
-	if w.cfg.Cluster != "" && (c.Retry || c.Sample.MemoryStale || w.clock.Now().After(w.rounds.freshUntil)) {
+	if w.cfg.Cluster != "" && (c.Retry || c.Sample.MemoryStale) {
 		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
 			return d.Action == contract.ActStart
 		})
@@ -1173,7 +1157,13 @@ func (w *worker) observe(ctx context.Context, full bool) {
 			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
 		}
 	}
+	w.mu.Lock()
+	w.fullSince = w.clock.Now()
+	w.mu.Unlock()
 	s, err := w.cfg.Prober.Sample(ctx, procs)
+	w.mu.Lock()
+	w.diskFailed, w.fullSince = err != nil, time.Time{}
+	w.mu.Unlock()
 	if err != nil {
 		log.Printf("worker: sample: %v", err)
 		return
@@ -1450,15 +1440,12 @@ func (w *worker) checkin() contract.Checkin {
 		}
 	}
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
-	// A memory-only update must never renew disk observations. Allow a
-	// complete check-in period plus the same scheduling slack as contact.
-	if !c.Sample.DiskAt.IsZero() && w.clock.Now().Sub(c.Sample.DiskAt) > w.period+w.period/2 {
-		c.Sample.DiskStale = true
-	}
+	// A memory-only update never renews the disk reading. That reading is
+	// stale once a full sample failed to replace it, or one in flight has
+	// missed its period, as the memory rule below judges a missed reading.
+	hung := !w.fullSince.IsZero() && w.clock.Now().Sub(w.fullSince) > w.period
+	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed || hung
 	c.Sample.MemoryStale = w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period
-	if w.cfg.Cluster != "" {
-		w.rounds.freshUntil = w.memoryAt.Add(w.period)
-	}
 	w.reportFreshMemory = c.Sample.MemoryStale
 	if !w.sentInv {
 		inv := w.inventory
@@ -1604,7 +1591,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		switch d.Action {
 		case contract.ActStart:
 			if a == nil && d.Launch != nil && d.Launch.Ref == d.Ref {
-				if d.Permit != nil && (w.clock.Now().After(w.rounds.freshUntil) || d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy)) {
+				if d.Permit != nil && d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy) {
 					continue
 				}
 				w.startLocked(*d.Launch)

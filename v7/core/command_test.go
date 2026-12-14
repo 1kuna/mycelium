@@ -3091,8 +3091,12 @@ func workerChoices(e *executor, term uint64) command.Facts {
 
 func workerCommand(t *testing.T, e *executor, op command.Op, body any, term uint64) (decisionReceipt, *paged.Root, error) {
 	t.Helper()
+	return workerCommandAt(t, e, op, body, workerChoices(e, term))
+}
+
+func workerCommandAt(t *testing.T, e *executor, op command.Op, body any, f command.Facts) (decisionReceipt, *paged.Root, error) {
+	t.Helper()
 	in, raw := captureAdmin(t, command.Request{Op: op}, body)
-	f := workerChoices(e, term)
 	x, prior, err := e.begin(t.Context(), in, bytes.NewReader(raw), f, false)
 	if err != nil {
 		return decisionReceipt{}, nil, err
@@ -3131,6 +3135,34 @@ func checkinCommand(t *testing.T, e *executor, body any, term uint64) contract.C
 		t.Fatal(err)
 	}
 	return reply
+}
+
+// A check-in the queue decides late still carries the worker's own reading.
+// Queue latency must not withhold the machine with "no current RAM reading"
+// (12-14: 5-18 s check-ins withheld the fleet). A retransmission, which
+// follows a failure and can carry a reading frozen before it, is stale.
+func TestCommandSlowCheckinKeepsSample(t *testing.T) {
+	e := testExecutor(t, t.TempDir())
+	commandBase(t, e)
+	for round, retry := range []bool{false, true} {
+		c := workerRound(uint64(round + 1))
+		c.Retry = retry
+		f := workerChoices(e, 2)
+		f.Arrival = f.Clock - int64(18*time.Second)
+		if _, _, err := workerCommandAt(t, e, command.Checkin, c, f); err != nil {
+			t.Fatal(err)
+		}
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			var sample placementSample
+			if err := readJSON(v, workerKey(workerSample, c.Machine), &sample); err != nil {
+				return err
+			}
+			if sample.Report.Sample.MemoryStale != retry || len(sample.Report.Sample.Pools) == 0 {
+				t.Fatalf("retry=%v: stale=%v", retry, sample.Report.Sample.MemoryStale)
+			}
+			return nil
+		}))
+	}
 }
 
 func TestCommandRoundSnapshot(t *testing.T) {

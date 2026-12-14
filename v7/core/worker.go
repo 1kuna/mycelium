@@ -350,7 +350,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			}
 		}
 		if m != nil {
-			q.recordBuildProgress(w, rec, c, m.period)
+			q.recordBuildProgress(w, rec, c, m.allowance())
 		}
 		var recipe string
 		var demand *contract.PrewarmDemand
@@ -974,7 +974,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			q.withdrawGrant(w, a, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady})
 			continue
 		}
-		// A stale report (including a retransmission) or the initial
+		// A stale report or the initial
 		// session handshake supplies no capacity verdict. Wait for the
 		// next paired sample before deciding whether to withdraw.
 		if sample.MemoryStale || sample.DiskStale || mv.AwaitingRAM || sample.At.IsZero() && len(sample.Pools) == 0 {
