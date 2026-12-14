@@ -16,6 +16,7 @@ import (
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/store"
 )
 
@@ -86,12 +87,9 @@ func openDemand(path string) (*sql.DB, error) {
 	if path == "" {
 		dsn = ""
 	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
+	db := quietsql.Open(dsn)
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(demandSchema); err != nil {
+	if _, err := db.Exec(demandSchema); err != nil {
 		db.Close()
 		return nil, err
 	}

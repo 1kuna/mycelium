@@ -12,6 +12,7 @@ import (
 
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/memberfs"
+	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
@@ -63,10 +64,7 @@ var ErrInvalidBootstrap = errors.New("shared: invalid durable bootstrap")
 // The bootstrap contains only two tables and a single member row. Build
 // it in memory so SQLite never has to reopen a staged pathname or sidecar.
 func initializeLog(id store.ReplicaID, conf pb.ConfState, custody string) ([]byte, error) {
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		return nil, err
-	}
+	db := quietsql.Open(":memory:")
 	defer db.Close()
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
@@ -102,7 +100,7 @@ func initializeLog(id store.ReplicaID, conf pb.ConfState, custody string) ([]byt
 	var data []byte
 	err = conn.Raw(func(raw any) error {
 		var err error
-		data, err = raw.(interface{ Serialize() ([]byte, error) }).Serialize()
+		data, err = quietsql.Raw(raw).(interface{ Serialize() ([]byte, error) }).Serialize()
 		return err
 	})
 	if err == nil && len(data) == 0 {

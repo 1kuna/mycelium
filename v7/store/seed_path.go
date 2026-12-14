@@ -141,16 +141,10 @@ func (f *seedFile) pool(path, query string) (*sql.DB, error) {
 		return quietsql.Open(sqliteDSN(path, query)), nil
 	}
 	dsn := sqliteDSN(path, f.options+query)
-	// Use the registered driver, including its functions and hooks.
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
 	seedFiles.Lock()
 	f.refs++
 	seedFiles.Unlock()
-	return sql.OpenDB(seedConnector{db.Driver(), f, dsn}), nil
+	return sql.OpenDB(seedConnector{quietsql.Driver, f, dsn}), nil
 }
 
 // Closing even a rejected writable SQLite connection can checkpoint a

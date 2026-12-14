@@ -20,6 +20,7 @@ import (
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/store"
 )
 
@@ -90,10 +91,7 @@ func (s *submissionInput) readFiles(ctx context.Context, d *json.Decoder, source
 		return err
 	}
 	if s.files == nil {
-		s.files, err = sql.Open("sqlite", "")
-		if err != nil {
-			return err
-		}
+		s.files = quietsql.Open("")
 		s.files.SetMaxOpenConns(1)
 		if _, err := s.files.ExecContext(ctx, "PRAGMA cache_size=-2048; PRAGMA max_page_count=65536; CREATE TABLE files(g INTEGER, name BLOB, ref BLOB NOT NULL, PRIMARY KEY(g,name)) WITHOUT ROWID"); err != nil {
 			return err
