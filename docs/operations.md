@@ -799,6 +799,37 @@ for a proof whose `observed_at` follows activation. This read works outside
 fleet upgrades. A pending, late, failed, unmanaged or missing row leaves
 activation unverified. See [queue runtime status](status.md#queue-runtime).
 
+### Enroll three queue members
+
+Use an absolute private member directory beside each queue database. Its
+presence selects replication on restart. Keep the source service stopped
+through issuance. Prepare one directory on the source per voter, using
+the actual member directory for the file owner. Each holds the same
+nonempty `inventory` and an `enrollment.json` with the absolute `Source`
+database, numeric `Member`, ordered three-element `Voters`, fresh 16-byte
+`Cluster` array and that voter's `Config` (see [memberConfig](../v7/dev/member.go)).
+Keep the Ed25519 seed for `SealKey` in the owner's private `return.key`.
+Install each member's own `member.crt`, `member.key` and the other two
+public pins as `peer-ID.der` on its host.
+
+Run `myce queue enroll prepare DIR` for each source directory. Check the
+three printed roots match. Run `myce queue enroll seal DIR` then
+`myce queue enroll local DIR` on the owner. For each remote voter copy
+its closed `projection` directory and plan to the destination, omitting
+`Source` there. Connect standard input and output of `myce queue enroll
+issue DIR` on the source to `myce queue enroll accept DIR` on its
+destination over an authenticated duplex channel. Each machine creates
+its own log in place. Start the services once all three member files are
+durable. An interrupted issuance can spend an identity even if the
+destination never starts. Keep the source fenced and follow recovery below.
+
+To return to a single writer run `python3 scripts/v7-queue-return.py CONFIG`.
+The private JSON file contains a `members` array, file owner first. Give each
+entry the absolute member `dir` and argument arrays `myce`, `stop`, `start`
+for that machine. The owner resumes from its applied projection after a
+second member has signed the same committed generation. Preserve the
+retirement records and the original projection through subsequent restarts.
+
 ### Recover interrupted replicated bootstrap
 
 Seed publication, replica binding, log bootstrap and replicated startup

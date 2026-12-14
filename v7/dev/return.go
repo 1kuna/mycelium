@@ -17,7 +17,6 @@ import (
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/localfs"
 	"mycelium/v7/shared"
-	"mycelium/v7/store"
 )
 
 type retirement struct {
@@ -75,19 +74,13 @@ func ReturnQueue(ctx context.Context, dir, phase string, in io.Reader, out io.Wr
 	if err := shared.CheckStopped(filepath.Join(dir, "raft.db"), c.Identity, root); err != nil {
 		return err
 	}
-	target := filepath.Join(dir, "returned")
+
 	id := c.Identity.Member
 	g := contract.TerminalGeneration{Cluster: c.Identity.Cluster, Term: root.Term, Index: root.Index, Root: root.Digest, Sequence: root.Sequence, Generation: c.Identity.Generation}
 	switch phase {
 	case "stage":
 		if id != c.StoreMember {
 			return shared.ErrInvalidBootstrap
-		}
-		if err := os.MkdirAll(target, 0700); err != nil {
-			return err
-		}
-		if err := store.ExportStandalone(ctx, data, target, c.Limits, root, paged.Format); err != nil {
-			return err
 		}
 		return json.NewEncoder(out).Encode(g)
 	case "vote":
@@ -144,17 +137,6 @@ func ReturnQueue(ctx context.Context, dir, phase string, in io.Reader, out io.Wr
 		}
 		if !verified {
 			return shared.ErrInvalidBootstrap
-		}
-		candidate, err := paged.OpenWriter(target, c.Limits, root)
-		if err != nil {
-			return err
-		}
-		defer candidate.Close()
-		if candidate.Current() != root {
-			return paged.ErrBase
-		}
-		if err := candidate.PrepareIndex(ctx); err != nil {
-			return err
 		}
 		key, err := os.ReadFile(filepath.Join(dir, "return.key"))
 		if err != nil {

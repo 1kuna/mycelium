@@ -71,7 +71,24 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 		if file.StoreMember != file.Identity.Member || record.Seal.Generation != file.Identity.Generation {
 			return nil, shared.ErrUnavailable
 		}
-		m, data, err := core.OpenReturnedMember(ctx, file.Identity.Member, record.Root, record.Seal, *n.cluster, filepath.Join(dir, "returned"), dir, file.Limits, config, api.Alerts, install.OrderedSetting)
+		projection := filepath.Join(dir, "projection")
+		if !record.Seal.Valid(file.SealKey, file.Identity.Cluster, 1) || record.Seal.Root != record.Root.Digest || record.Seal.Index != record.Root.Index || record.Seal.Term != record.Root.Term || record.Seal.Sequence != record.Root.Sequence {
+			return nil, shared.ErrInvalidBootstrap
+		}
+		// The signed receipt fences replicated startup before changing the
+		// local role. Resume here if power failed between those two commits.
+		if data, err := paged.Open(projection, file.Seed.Cluster, file.Limits); err == nil {
+			err = shared.CheckStopped(filepath.Join(dir, "raft.db"), file.Identity, record.Root)
+			if err == nil {
+				err = data.RetireWriter(ctx, record.Root)
+			}
+			if err = errors.Join(err, data.Close()); err != nil {
+				return nil, err
+			}
+		} else if !errors.Is(err, paged.ErrBase) {
+			return nil, err
+		}
+		m, data, err := core.OpenReturnedMember(ctx, file.Identity.Member, record.Root, record.Seal, *n.cluster, projection, dir, file.Limits, config, api.Alerts, install.OrderedSetting)
 		if err != nil {
 			return nil, err
 		}

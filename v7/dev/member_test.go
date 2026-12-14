@@ -9,7 +9,6 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -18,14 +17,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
+
 	"testing"
 	"time"
 
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/memberfs"
+
 	"mycelium/v7/internal/membertest"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
@@ -42,12 +41,11 @@ func TestInstalledQueueMembers(t *testing.T) {
 		}
 	}
 	clock := contract.SystemClock{}
-	source, err := store.Open(filepath.Join(t.TempDir(), "queue.db"), clock)
+	owner := t.TempDir()
+	db := filepath.Join(owner, "queue.db")
+	source, err := store.Open(db, clock)
 	check(err)
-	defer source.Close()
-	journal, err := source.StartJournal()
-	check(err)
-	defer journal.Close()
+	check(source.Close())
 	cluster := [16]byte{2}
 	pub, signer, err := ed25519.GenerateKey(rand.Reader)
 	check(err)
@@ -70,29 +68,14 @@ func TestInstalledQueueMembers(t *testing.T) {
 	var clients [3]*client.Client
 	var done []chan error
 	for i, cert := range certs {
-		base := t.TempDir()
+		base := owner
+		if i != 0 {
+			base = t.TempDir()
+		}
 		dir := filepath.Join(base, "member")
 		check(os.Mkdir(dir, 0700))
 		write := func(name string, data []byte) { t.Helper(); check(os.WriteFile(filepath.Join(dir, name), data, 0600)) }
-		paths := memberfs.Paths{Queue: filepath.Join(dir, "queue.db"), Log: filepath.Join(dir, "raft.db")}
-		_, err := journal.BackupSeed(ctx, paths)
-		check(err)
-		seed, err := store.OpenSeed(paths.Queue)
-		check(err)
 		config := memberConfig{SealKey: pub, StoreMember: 1, APIListen: addresses[i][i], BulkBytesPerSecond: 64 << 20, Limits: paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}}
-		check(os.Mkdir(filepath.Join(dir, "projection"), 0700))
-		data, err := paged.Open(filepath.Join(dir, "projection"), cluster, config.Limits)
-		check(err)
-		check(seed.ConvertSeed(ctx, data))
-		check(seed.Close())
-		config.Seed = data.Current()
-		enrollment := shared.Enrollment{Paths: paths, Data: data, Voters: [3]uint64{1, 2, 3}}
-		if i == 0 {
-			check(enrollment.Seal(ctx, journal, strings.NewReader("inventory")))
-		}
-		config.Identity, err = enrollment.Provision(ctx, journal, uint64(i+1), strings.NewReader("inventory"))
-		check(err)
-		check(data.Close())
 		der, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
 		check(err)
 		write("member.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
@@ -104,11 +87,44 @@ func TestInstalledQueueMembers(t *testing.T) {
 			write(fmt.Sprintf("peer-%d.der", j+1), peer.Certificate[0])
 			config.Peers = append(config.Peers, memberAddress{uint64(j + 1), addresses[i][j], addresses[j][i], addresses[j][j]})
 		}
-		raw, err := json.Marshal(config)
-		check(err)
-		write("member.json", raw)
+		plan := enrollmentPlan{Source: db, Member: uint64(i + 1), Voters: [3]uint64{1, 2, 3}, Cluster: cluster, Config: config}
+		issuer := dir
+		if i != 0 {
+			issuer = t.TempDir()
+		}
+		check(saveDecision(filepath.Join(issuer, "enrollment.json"), plan))
+		check(os.WriteFile(filepath.Join(issuer, "inventory"), []byte("inventory"), 0600))
+		check(EnrollQueue(ctx, issuer, "prepare", nil, io.Discard))
 		if i == 0 {
 			write("return.key", signer.Seed())
+			check(EnrollQueue(ctx, dir, "seal", nil, io.Discard))
+			check(EnrollQueue(ctx, dir, "local", nil, io.Discard))
+		} else {
+			plan.Source = ""
+			check(saveDecision(filepath.Join(dir, "enrollment.json"), plan))
+			check(os.CopyFS(filepath.Join(dir, "projection"), os.DirFS(filepath.Join(issuer, "projection"))))
+			local, remote := net.Pipe()
+			result := make(chan error, 1)
+			go func() {
+				defer remote.Close()
+				result <- EnrollQueue(ctx, dir, "accept", remote, remote)
+			}()
+			var transcript bytes.Buffer
+			err := EnrollQueue(ctx, issuer, "issue", local, io.MultiWriter(local, &transcript))
+			local.Close()
+			check(errors.Join(err, <-result))
+			if i == 1 {
+				clone := t.TempDir()
+				check(saveDecision(filepath.Join(clone, "enrollment.json"), plan))
+				check(os.CopyFS(filepath.Join(clone, "projection"), os.DirFS(filepath.Join(issuer, "projection"))))
+				if err := EnrollQueue(ctx, clone, "accept", &transcript, io.Discard); !errors.Is(err, shared.ErrInvalidBootstrap) {
+					t.Fatalf("replayed enrollment: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(clone, "raft.db")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("duplicate voter log")
+				}
+			}
+
 		}
 		node, err := NewQueue(QueueConfig{DB: filepath.Join(base, "queue.db"), Clock: clock, API: api.Options{Token: "test"}})
 		check(err)
@@ -192,7 +208,11 @@ func TestInstalledQueueMembers(t *testing.T) {
 	check(ReturnQueue(t.Context(), dirs[0], "commit", &vote, io.Discard))
 	returned, err := NewQueue(nodes[0].cfg)
 	check(err)
-	defer returned.Close()
+	t.Cleanup(func() {
+		if returned.data != nil {
+			check(returned.Close())
+		}
+	})
 	report := contract.Checkin{Machine: "worker", Session: "first", Ledger: "ledger", LedgerComplete: true, Round: 4}
 	first, err := returned.Queue.Checkin(t.Context(), report)
 	check(err)
@@ -204,5 +224,15 @@ func TestInstalledQueueMembers(t *testing.T) {
 	check(err)
 	if reply.Binding == nil || reply.Binding.Round != 4 || reply.Binding.Generation != first.Seal.Generation {
 		t.Fatal("failed to advance returned queue")
+	}
+	check(returned.Close())
+	returned.data = nil
+	restarted, err := NewQueue(nodes[0].cfg)
+	check(err)
+	defer restarted.Close()
+	repeated, err := restarted.Queue.Checkin(t.Context(), report)
+	check(err)
+	if repeated.Binding == nil || repeated.Binding.Generation != first.Seal.Generation || repeated.Binding.Round != report.Round {
+		t.Fatal("lost terminal generation on restart")
 	}
 }
