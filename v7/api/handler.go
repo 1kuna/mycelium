@@ -99,7 +99,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Printf("api: request failed: %s", cause)
 		}
 	}()
-	if r.URL.Path != contract.RouteRedeem[len("POST "):] && !s.authorized(r) {
+	if r.URL.Path != contract.RouteRedeem[len("POST "):] && r.URL.Path != contract.RouteClaim[len("POST "):] && !s.authorized(r) {
 		if r.URL.Path == "/" {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Mycelium", charset="UTF-8"`)
 		}

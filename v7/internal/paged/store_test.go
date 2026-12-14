@@ -144,7 +144,7 @@ func TestPagedConcurrentPins(t *testing.T) {
 	defer cancel()
 	s := open(t, t.TempDir())
 	const length = poolSize + PageSize + 7
-	s.limits.PinnedBytes = 151 * length
+	s.limits.PinnedBytes = 151*length + PageSize
 	key := Key{Space: Fact, Owner: 42}
 	update(t, s, func(b *Batch) error {
 		if err := b.Put(key, 0, length, pattern('x')); err != nil {
@@ -218,8 +218,9 @@ func TestPagedConcurrentPins(t *testing.T) {
 		}
 		return put(b, key, "new")
 	})
-	if err := s.Read(ctx, func(*View) error { return nil }); !errors.Is(err, ErrBusy) {
-		t.Fatalf("pin budget: %v", err)
+	// The old root's readers hold the disk. A reader of the new head adds none.
+	if err := s.Read(ctx, func(*View) error { return nil }); err != nil {
+		t.Fatalf("head reader refused beside old pins: %v", err)
 	}
 	if err := s.Update(ctx, old, Position{3, 1, 3}, func(*Batch) error { return nil }); !errors.Is(err, ErrBase) {
 		t.Fatalf("stale writer: %v", err)
@@ -251,10 +252,74 @@ func TestPagedConcurrentPins(t *testing.T) {
 	}
 	checkValue(t, s, key, "new")
 	stats := s.Stats()
-	if stats.PeakReaders != 4 || stats.PeakPinnedBytes != old.Bytes {
+	if stats.PeakReaders != 5 || stats.PeakPinnedBytes != old.Bytes+int64(len("new")) {
 		t.Fatalf("pin accounting: %+v", stats)
 	}
 	checkReleased(t, s)
+}
+
+// Slow readers that each started on a different head share almost every
+// page. Charging each its whole root once refused every read, control reads
+// included, with a tenth of the budget in use.
+func TestPagedReadersOnDistinctHeads(t *testing.T) {
+	s := open(t, t.TempDir())
+	ctx := t.Context()
+	const length = 4 * PageSize
+	big := Key{Space: Fact, Owner: 1}
+	update(t, s, func(b *Batch) error { return b.Put(big, 0, length, pattern('x')) })
+	s.limits.PinnedBytes = 2 * length
+	const readers = 12
+	var nest func(int) error
+	nest = func(n int) error {
+		if n == 0 {
+			if err := s.ReadControl(ctx, func(*View) error { return nil }); err != nil {
+				return fmt.Errorf("control read: %w", err)
+			}
+			if stats := s.Stats(); stats.Readers != readers || stats.PinnedBytes > length+readers {
+				return fmt.Errorf("pin accounting: %+v", stats)
+			}
+			return nil
+		}
+		return s.Read(ctx, func(v *View) error {
+			update(t, s, func(b *Batch) error { return put(b, Key{Space: Fact, Owner: 2}, "x") })
+			if err := nest(n - 1); err != nil {
+				return err
+			}
+			return v.Copy(big, io.Discard)
+		})
+	}
+	if err := nest(readers); err != nil {
+		t.Fatal(err)
+	}
+	checkReleased(t, s)
+}
+
+// The reader left behind is the one that gives way: its generation and
+// what was written since no longer fit together.
+func TestPagedDropsReaderBehindWrites(t *testing.T) {
+	s := open(t, t.TempDir())
+	ctx := t.Context()
+	const length = 4 * PageSize
+	key := Key{Space: Fact, Owner: 1}
+	update(t, s, func(b *Batch) error { return b.Put(key, 0, length, pattern('x')) })
+	s.limits.PinnedBytes = 2 * length
+	err := s.Read(ctx, func(v *View) error {
+		for i := range 2 {
+			update(t, s, func(b *Batch) error { return b.Put(key, 0, length, pattern('y'+byte(i))) })
+			if err := s.Read(ctx, func(v *View) error { return v.Copy(key, io.Discard) }); err != nil {
+				return fmt.Errorf("head reader %d: %w", i, err)
+			}
+		}
+		return v.Copy(key, io.Discard)
+	})
+	if !errors.Is(err, ErrBusy) || strings.Contains(err.Error(), "head reader") {
+		t.Fatalf("stale reader kept its pin: %v", err)
+	}
+	checkReleased(t, s)
+	if err := s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, s, key, strings.Repeat("z", length))
 }
 
 func TestPagedSubscription(t *testing.T) {

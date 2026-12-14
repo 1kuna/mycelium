@@ -1,7 +1,8 @@
 # Mycelium for the macOS menu bar
 
-The Apple silicon app includes the v7 worker. Enrollment uses a one-line
-`myce invite --app` code and registers the Mac as personal and Off. On starts
+The Apple silicon app includes the v7 worker. Enrollment uses the short
+code from `myce invite --app`, finds the fleet on the local network, shows each
+join step, and registers the Mac as personal and Off. On starts
 the personal launch agent. Off runs `myce leave --now` and shows Stopping
 until the worker finishes moving its work and exits.
 

@@ -4095,3 +4095,42 @@ func TestRegisterOffAcceptsASandboxedLane(t *testing.T) {
 		t.Fatalf("an unsandboxed worker joined: %v", err)
 	}
 }
+
+// A preserved ephemeral folder is reclaimed with a deletion receipt once its
+// job has ended, so the queue's pending entry settles.
+func TestReclaimedPreservedEphemeralAttemptSendsReceipt(t *testing.T) {
+	h := newHarness(t)
+	h.api.custodyProofs = true
+	dirs := attemptDirs(h.root, ref1.Job+"-1")
+	if err := makeDirs(dirs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirs.Work, "request.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.w.preserveAttempt(dirs.Root, "exit or result custody unconfirmed"); err != nil {
+		t.Fatal(err)
+	}
+	h.api.mu.Lock()
+	h.api.jobs = map[string]contract.JobState{ref1.Job: contract.StateFailed}
+	h.api.ephemeral = map[string]bool{ref1.Job: true}
+	h.api.mu.Unlock()
+	h.w.reclaimPreserved(h.ctx)
+	if _, err := os.Stat(dirs.Root); !os.IsNotExist(err) {
+		t.Fatalf("preserved ephemeral tree remains: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.root, "preserved", filepath.Base(dirs.Root)+".json")); !os.IsNotExist(err) {
+		t.Fatalf("kept the preservation note: %v", err)
+	}
+	h.cycle()
+	r, ok := h.report(ref1)
+	if !ok || r.Phase != contract.PhaseReleased || !r.PrivateData || r.Deletion == nil || !r.Deletion.Verified ||
+		!slices.Equal(r.Deletion.Removed, []string{"attempt_tree", "custody_payload"}) {
+		t.Fatalf("no deletion receipt for the reclaimed folder: %+v", r)
+	}
+	h.api.push(contract.CheckinReply{DeletionAcks: []contract.AttemptRef{ref1}})
+	h.cycle()
+	if _, err := os.Stat(recordPath(h.root, ref1)); !os.IsNotExist(err) {
+		t.Fatalf("acknowledged deletion record left: %v", err)
+	}
+}

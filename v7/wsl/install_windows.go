@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -67,14 +68,19 @@ func Location(name string) (string, error) {
 	return "", os.ErrNotExist
 }
 
-func Provision(ctx context.Context, distro, path, worker string) error {
+// Progress reports what Provision is doing; done and total count bytes
+// while the image downloads and are zero otherwise.
+type Progress func(detail string, done, total int64)
+
+func Provision(ctx context.Context, distro, path, worker string, report Progress) error {
 	vhd := filepath.Join(path, "wsl")
 	location, err := Location(distro)
 	if errors.Is(err, os.ErrNotExist) {
-		image, err := rootFS(ctx, path)
+		image, err := rootFS(ctx, path, report)
 		if err != nil {
 			return err
 		}
+		report("Importing the Mycelium WSL2 distro", 0, 0)
 		if err := wslRun(CommandLine(ctx, "--import", distro, vhd, image, "--version", "2"), "import the Mycelium WSL2 distro"); err != nil {
 			return err
 		}
@@ -92,6 +98,7 @@ func Provision(ctx context.Context, distro, path, worker string) error {
 
 	// The first boot only writes the distro policy. Stop this new dedicated
 	// guest so WSL applies the policy before we mount job storage.
+	report("Configuring the WSL2 distro", 0, 0)
 	cmd := GuestCommand(ctx, distro, "/bin/sh", "-ec", "cat > /etc/wsl.conf")
 	cmd.Stdin = strings.NewReader(wslConf)
 	if err := wslRun(cmd, "configure the Mycelium WSL2 distro"); err != nil {
@@ -100,6 +107,7 @@ func Provision(ctx context.Context, distro, path, worker string) error {
 	if err := Terminate(ctx, distro); err != nil {
 		return err
 	}
+	report("Installing the Linux runtime", 0, 0)
 	if err := RefreshRuntime(ctx, distro, worker); err != nil {
 		return err
 	}
@@ -108,6 +116,7 @@ func Provision(ctx context.Context, distro, path, worker string) error {
 	if err := wslRun(unit, "install the Linux runtime service"); err != nil {
 		return err
 	}
+	report("Installing Linux packages (bubblewrap, python3)", 0, 0)
 	packages := GuestCommand(ctx, distro, "/bin/sh", "-ec",
 		"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install bubblewrap ca-certificates python3")
 	if err := wslRun(packages, "install WSL confinement dependencies"); err != nil {
@@ -176,8 +185,9 @@ func Move(ctx context.Context, distro, to string) error {
 	return nil
 }
 
-func rootFS(ctx context.Context, dir string) (string, error) {
+func rootFS(ctx context.Context, dir string, report Progress) (string, error) {
 	file := filepath.Join(dir, "ubuntu.wsl")
+	report("Checking the Ubuntu image", 0, 0)
 	if err := checkImage(file); err == nil {
 		return file, nil
 	}
@@ -199,7 +209,8 @@ func rootFS(ctx context.Context, dir string) (string, error) {
 	}
 	defer os.Remove(out.Name())
 	h := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, 512<<20))
+	counter := &downloadCount{report: report, total: resp.ContentLength}
+	_, copyErr := io.Copy(io.MultiWriter(out, h, counter), io.LimitReader(resp.Body, 512<<20))
 	if err := errors.Join(copyErr, out.Close()); err != nil {
 		return "", err
 	}
@@ -223,4 +234,21 @@ func checkImage(name string) error {
 		return errors.New("WSL image checksum mismatch")
 	}
 	return nil
+}
+
+// downloadCount reports download progress at most every half second.
+type downloadCount struct {
+	report Progress
+	done   int64
+	total  int64
+	last   time.Time
+}
+
+func (d *downloadCount) Write(p []byte) (int, error) {
+	d.done += int64(len(p))
+	if now := time.Now(); now.Sub(d.last) >= 500*time.Millisecond || d.done == d.total {
+		d.last = now
+		d.report("Downloading the Ubuntu image", d.done, max(d.total, 0))
+	}
+	return len(p), nil
 }
