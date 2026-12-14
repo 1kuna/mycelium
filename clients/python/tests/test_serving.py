@@ -1151,13 +1151,17 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             async with TestClient(TestServer(app)) as http:
                 async def chat():
                     return await http.post("/v1/chat/completions", headers=headers,
-                                           json={"model": "demo", "stream": True})
+                                           json={"model": "demo", "stream": True, "reasoning_effort": "xhigh",
+                                                 "reasoning_budget_tokens": 64, "thinking_budget_tokens": 64})
 
                 self.assertEqual((await chat()).status, 503)
                 relay = await http.ws_connect("/replica/engine/1",
                                               headers={"Authorization": "Bearer " + state.relay_key})
                 turn = asyncio.create_task(chat())
-                key = (await relay.receive_json())["id"]
+                frame = await relay.receive_json()
+                key = frame["id"]
+                # The engine never receives a reasoning budget.
+                self.assertEqual(frame["body"], {"model": "demo", "stream": True, "reasoning_effort": "xhigh"})
                 await relay.send_json(dict(id=key, status=200, stream=True))
                 prefix = key.to_bytes(8, "big")
                 await relay.send_bytes(prefix + b"data: first\n\n")

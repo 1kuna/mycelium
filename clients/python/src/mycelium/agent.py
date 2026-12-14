@@ -307,13 +307,12 @@ async def complete(client, payload):
     else:
         raise ValueError("No ready allocation. Back off before retrying.")
     # Only the serving engine can count the rendered prompt and tools against
-    # the model context. Leave generation open-ended unless a limit was given.
-    limits = [value for value in (payload.get("max_tokens"), row.get("max_output_tokens"))
-              if value is not None]
-    if any(type(value) is not int or value <= 0 for value in limits):
-        raise ValueError("Expected a positive integer output token limit.")
-    if limits:
-        payload["max_tokens"] = min(row["context"], *limits)
+    # the model context. Generation is open-ended unless Codex set a limit.
+    limit = payload.get("max_tokens")
+    if limit is not None:
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("Expected a positive integer output token limit.")
+        payload["max_tokens"] = min(row["context"], limit)
     async with client.post("/v1/chat/completions", headers=headers, json=payload,
                            allow_redirects=False) as reply:
         if reply.status == 409:
