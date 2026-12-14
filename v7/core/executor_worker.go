@@ -841,6 +841,10 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 	if err := readPolicy(s.v, q); err != nil {
 		return err
 	}
+	// The reply names the approved release, so workers can upgrade.
+	if _, err := readWorkerRow(s.v, store.Settings, contract.SettingRelease, &q.fleet); err != nil {
+		return err
+	}
 	s.retained = map[contract.AttemptRef]store.PagedAttempt{}
 	var data bytes.Buffer
 	// The packed rows were read and metered at bind and are held in
