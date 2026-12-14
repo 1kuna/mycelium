@@ -184,7 +184,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	} else {
 		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
 		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
-		f.StringVar(&n.StorageRole, "storage-role", "", "no-retained-data keeps job files only through attempt settlement and excludes bases and fleet caches")
+		f.StringVar(&n.StorageRole, "storage-role", "", "storage prefers this machine for the fleet's kept files; no-retained-data keeps job files only through attempt settlement and keeps none")
 		f.Float64Var(&n.SliceGB, "slice-gb", 0, "interactive host: the RAM slice it lends")
 		f.Float64Var(&n.StorageGB, "storage-gb", 0, storageUsage)
 		f.IntVar(&n.SetupPermits, "setup-permits", 0, "maximum concurrent staging, installs and background builds (default 2)")
@@ -215,8 +215,8 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if n.SetupPermits < 0 || isSet(f, "setup-permits") && n.SetupPermits == 0 {
 		return errors.New("setup-permits must be positive")
 	}
-	if n.StorageRole != "" && n.StorageRole != contract.NoRetainedData {
-		return errors.New("storage-role must be no-retained-data or empty for automatic selection")
+	if n.StorageRole != "" && n.StorageRole != contract.NoRetainedData && n.StorageRole != contract.StorageMachine {
+		return errors.New("storage-role must be storage, no-retained-data or empty for automatic selection")
 	}
 	token, pin := prev.authority()
 	token = cmpOr(os.Getenv(contract.EnvToken), token)

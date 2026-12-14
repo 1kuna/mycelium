@@ -83,10 +83,14 @@ type Inventory struct {
 
 const NoRetainedData = "no-retained-data"
 
+// StorageMachine is the storage role of a machine its operator set aside
+// to keep the fleet's files: the queue prefers it for kept copies.
+const StorageMachine = "storage"
+
 // RetainsData governs storage offers and worker file lifetime. A live
 // shared profile is independent of the installed role.
 func (inv Inventory) RetainsData(interactiveReserveGB uint64) bool {
-	return inv.StorageRole == "" && inv.Role != "interactive" && interactiveReserveGB == 0
+	return inv.StorageRole != NoRetainedData && inv.Role != "interactive" && interactiveReserveGB == 0
 }
 
 const DarwinRepairInterval = time.Hour

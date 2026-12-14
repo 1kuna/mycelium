@@ -234,6 +234,9 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
 - A worker can join without a NAS mount. Where configured, the worker's
   NAS root mirrors accepted checkpoints and serves shared inputs. In shared
   mode every accepted portable generation needs verified shared backing.
+- Every file in the queue's store is also kept by a worker that lends
+  storage, on a different host, and copied again from the survivor when a
+  holder goes away ([two kept copies](../files.md#two-kept-copies-with-or-without-a-nas)).
 
 ### 2.4 Placement: never stuck, one estimate, one objective
 

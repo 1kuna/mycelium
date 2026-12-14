@@ -127,6 +127,47 @@ no peers but still report what they move.
 bytes each path moved (queue, peer, NAS, model hub), bytes served to peers,
 the queue store's bytes in and out, and cache hits and misses.
 
+## Two kept copies, with or without a NAS
+
+A file the queue stores is safe when two machines that share no host keep
+it. The queue's own store is one. The other is a worker that lends storage
+(`--storage-gb`) and serves peers. No NAS is needed, and a fleet of one
+machine works at one copy.
+
+Each worker's cache has two kinds of file. Cache files can be evicted. Kept
+files never are: a kept file is a name in `kept/` beside the cache, usually
+sharing its bytes with the cache entry. Only the queue adds or removes one,
+in its answer to the worker's holdings report:
+
+- **keep** makes a file kept. If the worker's cache already has it, nothing
+  is copied. Otherwise the worker fetches it from the nearest holder,
+  verifies it and syncs it before reporting it kept.
+- **drop** removes the kept name. The bytes stay as an ordinary cache entry.
+
+The queue picks the machine for a copy in this order: machines installed
+with `--storage-role storage`, then machines whose cache already has the
+bytes, then the most room left in the reservation. A worker copies each
+result into its cache before uploading it, so the second copy of a result is
+normally its producer's and nothing is sent for it. A job succeeds on the
+one verified copy in the queue's store, as before.
+
+When a holder stops reporting, its copies stop counting and the queue asks
+another machine to keep the file, fetched from the survivor. A holder that
+comes back reports its kept files again, and the queue drops the extra copy.
+A copy is always added before one is removed, and a machine is told to drop
+a file only while two other machines on different hosts report it kept, or
+after retention has removed the file. A worker whose kept files leave no
+room for a job's write has them moved to another machine first.
+
+One machine at a time fetches a file that only the queue's store holds, and
+each machine fetches one file at a time, so repair adds one read stream to
+the queue's disk at most.
+
+`myce file holdings` shows the result under `copies`: files and bytes at two
+copies, files and bytes at one, copies in progress, and the reason any are
+waiting. Each machine's entry shows what it keeps, its room and whether it
+is marked as storage.
+
 ## How long files stay
 
 Finished jobs' files are kept for 72 hours by default (queue
