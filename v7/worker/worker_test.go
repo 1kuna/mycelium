@@ -2013,6 +2013,21 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 		!strings.Contains(string(receipt), "exit or result custody unconfirmed") {
 		t.Fatalf("preservation receipt: %s, %v", receipt, err)
 	}
+	// The folder stays while the job is live and goes once it has ended.
+	h.w.reclaimPreserved(h.ctx)
+	if _, err := os.Stat(out); err != nil {
+		t.Fatalf("reclaimed the folder of a live job: %v", err)
+	}
+	h.api.mu.Lock()
+	h.api.jobs = map[string]contract.JobState{ref1.Job: contract.StateCancelled}
+	h.api.mu.Unlock()
+	h.w.reclaimPreserved(h.ctx)
+	if _, err := os.Stat(spec.Dirs.Root); !os.IsNotExist(err) {
+		t.Fatalf("kept the folder of an ended job: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.root, "preserved", filepath.Base(spec.Dirs.Root)+".json")); !os.IsNotExist(err) {
+		t.Fatalf("kept the preservation receipt: %v", err)
+	}
 }
 
 // The publisher restores the newest accepted generation before launch; a

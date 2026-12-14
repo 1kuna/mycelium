@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,6 +38,58 @@ func (w *worker) preserveAttempt(root, reason string) error {
 	}
 	log.Printf("worker: preserved %s: %s", root, reason)
 	return writeAtomic(path, data)
+}
+
+// reclaimPreserved removes a kept attempt folder once its job is no longer
+// live at the queue: the job ended, or its record expired. A folder is kept
+// only while the queue might still settle that attempt's exit or result;
+// nothing reads it after that.
+func (w *worker) reclaimPreserved(ctx context.Context) {
+	jobs, ok := w.cfg.API.(interface {
+		Job(context.Context, string, string) (contract.Job, error)
+	})
+	if !ok {
+		return
+	}
+	dir := filepath.Join(w.cfg.Node.StateRoot, "preserved")
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		receipt := filepath.Join(dir, e.Name())
+		var kept struct {
+			Path string `json:"path"`
+		}
+		data, err := os.ReadFile(receipt)
+		if err != nil || json.Unmarshal(data, &kept) != nil {
+			continue
+		}
+		name := filepath.Base(kept.Path)
+		i := strings.LastIndex(name, "-")
+		if i <= 0 || name+".json" != e.Name() || kept.Path != filepath.Join(attemptsDir(w.cfg.Node.StateRoot), name) {
+			continue
+		}
+		w.mu.Lock()
+		held := false
+		for _, a := range w.attempts {
+			held = held || a.dirs.Root == kept.Path
+		}
+		w.mu.Unlock()
+		if held {
+			continue
+		}
+		job, err := jobs.Job(ctx, name[:i], "status")
+		var api *contract.APIError
+		expired := errors.As(err, &api) && api.Status == http.StatusNotFound
+		if err != nil && !expired || err == nil && !job.State.Terminal() {
+			continue
+		}
+		if err := w.removeReleasedTree(kept.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("worker: reclaim preserved %s: %v", kept.Path, err)
+			continue
+		}
+		if err := os.Remove(receipt); err == nil {
+			log.Printf("worker: reclaimed preserved %s", kept.Path)
+		}
+	}
 }
 
 // finishDeletion keeps a crash-recoverable record with just the attempt
