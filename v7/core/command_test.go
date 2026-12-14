@@ -375,6 +375,10 @@ func captureAdmin(t *testing.T, req command.Request, body any) (command.Input, [
 	return in, spool.Bytes()
 }
 
+func (x *execution) step(ctx context.Context) (command.Facts, bool, error) {
+	return x.checkpoint(x.owner.data.StepIndexed(ctx, x.binding, x.facts.Steps, x.run))
+}
+
 func finishCommand(t *testing.T, x *execution) command.Facts {
 	t.Helper()
 	for {
@@ -925,7 +929,10 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			decision := finishCommand(t, x)
+			// Use the service's grouped checkpoints on the proposer. Replay
+			// one step at a time below to verify identical facts and roots.
+			decision, err := x.finishPrivate(ctx)
+			must(t, err)
 			checkDecision(t, in, raw, decision)
 			if err := x.publish(ctx, in, decision); err != nil {
 				t.Fatal(err)

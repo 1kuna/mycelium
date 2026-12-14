@@ -21,7 +21,7 @@ func (m *Member) projection(v *paged.View) (queueView, error) {
 	if err != nil {
 		return queueView{}, err
 	}
-	q, _, _, err := planImage(v, f)
+	q, _, _, err := m.exec.planImage(v, f)
 	if err != nil {
 		return queueView{}, err
 	}

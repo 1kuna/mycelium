@@ -47,7 +47,7 @@ func (x *execution) finishPrivate(ctx context.Context) (command.Facts, error) {
 			x.request.close()
 			return command.Facts{}, err
 		}
-		f, done, err := x.step(ctx)
+		f, done, err := x.checkpoint(x.owner.data.AdvanceIndexed(ctx, x.binding, x.facts.Steps, x.run))
 		if err != nil || done {
 			if err == paged.ErrBusy {
 				x.request.close()

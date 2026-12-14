@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -18,11 +19,12 @@ import (
 
 // An executor has no queue, Raft owner, clock, random source or I/O hooks.
 type executor struct {
-	data     *paged.Store
-	scratch  string
-	planning sync.Mutex
-	alerts   func(contract.View) []contract.Alert
-	install  orderedInstaller
+	data         *paged.Store
+	scratch      string
+	planning     sync.Mutex
+	observations atomic.Pointer[observationPrefix]
+	alerts       func(contract.View) []contract.Alert
+	install      orderedInstaller
 }
 
 type orderedInstaller func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error)
@@ -375,8 +377,7 @@ func (x *execution) largeReceipt() bool {
 
 // A returned descriptor is a candidate only. Replay requires an exact
 // result match, including the step count, even on a durable seal hit.
-func (x *execution) step(ctx context.Context) (command.Facts, bool, error) {
-	s, done, err := x.owner.data.StepIndexed(ctx, x.binding, x.facts.Steps, x.run)
+func (x *execution) checkpoint(s paged.Seal, done bool, err error) (command.Facts, bool, error) {
 	if done || err != nil && !errors.Is(err, paged.ErrBusy) {
 		x.request.close()
 	}

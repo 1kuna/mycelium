@@ -70,6 +70,52 @@ func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 	return h.Plan
 }
 
+func TestPlanObservationsPinnedPrefix(t *testing.T) {
+	e := testExecutor(t, t.TempDir())
+	commandBase(t, e)
+	ctx := t.Context()
+	add := func(machine string) {
+		base := e.data.Current()
+		next := base.Position
+		next.Index++
+		next.Sequence++
+		must(t, e.data.Update(ctx, base, next, func(b *paged.Batch) error {
+			_, err := store.EditPaged(b, next.Sequence, 1, &paged.Cursor{}, func(tx *store.PagedTx) (bool, error) {
+				if err := writeRow(tx, store.Settings, custodyModelVersion, true); err != nil {
+					return false, err
+				}
+				return true, appendPaged(tx, store.Observations, contract.Observation{Machine: machine}, int64(1))
+			})
+			return err
+		}))
+	}
+	read := func(v *paged.View, want ...string) {
+		q := new(Queue)
+		must(t, e.readObservations(v, q))
+		var got []string
+		for _, o := range q.obs {
+			got = append(got, o.Machine)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("observations %v, want %v", got, want)
+		}
+	}
+	add("first")
+	must(t, e.data.Read(ctx, func(old *paged.View) error {
+		read(old, "first")
+		add("next")
+		must(t, e.data.ReadControl(ctx, func(v *paged.View) error {
+			read(v, "first", "next")
+			return nil
+		}))
+		read(old, "first")
+		if prefix := e.observations.Load(); prefix == nil || len(prefix.rows) != 2 {
+			t.Fatal("older reader replaced committed prefix")
+		}
+		return nil
+	}))
+}
+
 func TestCommandPlanning(t *testing.T) {
 	for _, count := range []int{1, 3} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {

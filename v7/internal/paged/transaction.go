@@ -291,15 +291,22 @@ func (v View) ReadStep(fn func(*View) error) error {
 // expected count is a hard replay deadline. Neither a completed step nor
 // a sealed result changes the root visible to readers.
 func (s *Store) Step(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error)) (Seal, bool, error) {
-	return s.step(ctx, b, expected, run, false)
+	return s.step(ctx, b, expected, run, false, 1)
 }
 
 // StepIndexed uses the packed directory prepared before opening service.
 func (s *Store) StepIndexed(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error)) (Seal, bool, error) {
-	return s.step(ctx, b, expected, run, true)
+	return s.step(ctx, b, expected, run, true, 1)
 }
 
-func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error), indexed bool) (Seal, bool, error) {
+// AdvanceIndexed shares a durable checkpoint across a bounded group of
+// logical steps. Crash recovery repeats only the uncommitted group. Each
+// step still has its own page and statement budget and replay ordinal.
+func (s *Store) AdvanceIndexed(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error)) (Seal, bool, error) {
+	return s.step(ctx, b, expected, run, true, 32)
+}
+
+func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error), indexed bool, limit int) (Seal, bool, error) {
 	if !s.writer.TryLock() {
 		return Seal{}, false, ErrBusy
 	}
@@ -337,75 +344,97 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 	if expected != 0 && c.Seal.Steps >= expected {
 		return Seal{}, false, ErrCorrupt
 	}
-	work := newStep(tx)
+	var cache *leafCache
 	if indexed {
-		// A packed edit can replace the primary leaf and both ownership
-		// leaves, including splits. Each walk has at most two nodes per
-		// key byte. Allow three walks plus path copies per logical page.
-		work.operations = 1024 * StepPages
 		if s.workIndex.command != b.Command || s.workIndex.gen != c.Generation || s.workIndex.steps != c.Seal.Steps {
 			s.workIndex.pages = new(leafCache)
 		}
-		work.cache = s.workIndex.pages
+		cache = s.workIndex.pages
 		s.workIndex.pages = nil // failed steps discard all speculative replacements
 	}
-	work.effects = c.Seal.Effects
-	defer s.recordStep(work)
-	switch c.Phase {
-	case copyIndex:
+	var done bool
+	var pages int64
+	radix := radixBatch{gen: c.Generation}
+	for i := 0; i < limit; i++ {
+		if err := ctx.Err(); err != nil {
+			return Seal{}, false, err
+		}
+		work := newStep(tx)
 		if indexed {
-			err = c.cloneDirectory(tx)
-		} else {
-			err = c.clone(ctx, tx)
+			// A packed edit can replace the primary leaf and both ownership
+			// leaves, including splits. Each walk has at most two nodes per
+			// key byte. Allow three walks plus path copies per logical page.
+			work.operations = 1024 * StepPages
+			work.cache = cache
 		}
-	case execute:
-		if indexed {
-			work.radix = &radixBatch{gen: c.Generation}
-		}
-		batch := &Batch{store: s, ctx: ctx, id: c.Generation, step: work}
-		before := c.Cursor
-		var done bool
-		done, err = run(batch, &c.Cursor)
-		if err == nil {
-			err = batch.err
-		}
-		if done {
-			if c.Cursor.Build.Object != 0 {
-				return Seal{}, false, ErrCorrupt
-			}
-			c.Cursor = Cursor{}
-			c.Phase = measureRoot
+		work.effects = c.Seal.Effects
+
+		switch c.Phase {
+		case copyIndex:
 			if indexed {
-				c.Phase = verifyChanges
+				err = c.cloneDirectory(tx)
+			} else {
+				err = c.clone(ctx, tx)
 			}
-		} else if err == nil && before == c.Cursor {
+		case execute:
+			if indexed {
+				work.radix = &radix
+			}
+			batch := &Batch{store: s, ctx: ctx, id: c.Generation, step: work}
+			before := c.Cursor
+			var done bool
+			done, err = run(batch, &c.Cursor)
+			if err == nil {
+				err = batch.err
+			}
+			if done {
+				if c.Cursor.Build.Object != 0 {
+					return Seal{}, false, ErrCorrupt
+				}
+				c.Cursor = Cursor{}
+				c.Phase = measureRoot
+				if indexed {
+					c.Phase = verifyChanges
+				}
+			} else if err == nil && before == c.Cursor {
+				err = ErrCorrupt
+			}
+
+			c.Seal.Effects = work.effects
+		case verifyChanges:
+			err = c.verifyEdits(ctx, work)
+		case measureRoot:
+			if indexed {
+				err = c.hashIndex(ctx, work)
+			} else {
+				err = c.measure(ctx, work)
+			}
+		default:
 			err = ErrCorrupt
 		}
-		if err == nil {
-			err = work.flushRadix(ctx)
+		if err != nil {
+			return Seal{}, false, err
 		}
-		c.Seal.Effects = work.effects
-	case verifyChanges:
-		err = c.verifyEdits(ctx, work)
-	case measureRoot:
-		if indexed {
-			err = c.hashIndex(ctx, work)
-		} else {
-			err = c.measure(ctx, work)
+		s.recordStep(work)
+		c.Seal.Steps++
+		done = c.Phase == sealed
+		if expected != 0 && (c.Seal.Steps == expected) != done {
+			return Seal{}, false, ErrCorrupt
 		}
-	default:
-		err = ErrCorrupt
-	}
-	if err != nil {
-		return Seal{}, false, err
-	}
-	c.Seal.Steps++
-	done := c.Phase == sealed
-	if expected != 0 && (c.Seal.Steps == expected) != done {
-		return Seal{}, false, ErrCorrupt
-	}
-	if c.Seal.Root.Bytes > s.limits.PinnedBytes || c.Remaining < 0 || work.operations < 0 {
-		return Seal{}, false, ErrBusy
+		if c.Seal.Root.Bytes > s.limits.PinnedBytes || c.Remaining < 0 || work.operations < 0 {
+			return Seal{}, false, ErrBusy
+		}
+
+		pages += work.reads + work.writes
+		stop := done || i+1 == limit || pages >= StepPages
+		if stop || c.Phase != execute {
+			if err := work.flushRadix(ctx); err != nil {
+				return Seal{}, false, err
+			}
+		}
+		if stop {
+			break
+		}
 	}
 	_, err = tx.Exec(`INSERT INTO private_work VALUES(?,?,?,?,?)
 		ON CONFLICT(command) DO UPDATE SET state=excluded.state,building=excluded.building`, b.Command[:], c.Generation, c.BaseID, c.encode(), c.Cursor.Build.Object)
@@ -416,7 +445,7 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 		return Seal{}, false, err
 	}
 	if indexed && !done {
-		s.workIndex.command, s.workIndex.gen, s.workIndex.steps, s.workIndex.pages = b.Command, c.Generation, c.Seal.Steps, work.cache
+		s.workIndex.command, s.workIndex.gen, s.workIndex.steps, s.workIndex.pages = b.Command, c.Generation, c.Seal.Steps, cache
 	}
 	return c.Seal, done, nil
 }
