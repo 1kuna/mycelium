@@ -474,7 +474,7 @@ func TestJoiningFilePinsTheQueue(t *testing.T) {
 		}
 		c.period = 10 * time.Millisecond
 		err = c.Call(context.Background(), http.MethodGet, "/api/status", nil, nil)
-		if (err == nil) != ok || !ok && !errors.Is(err, ErrIdentity) {
+		if (err == nil) != ok || !ok && !errors.Is(err, contract.ErrIdentity) {
 			t.Errorf("pin %s: err %v", pin, err)
 		}
 	}

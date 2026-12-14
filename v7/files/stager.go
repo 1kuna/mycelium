@@ -43,6 +43,7 @@ type Stager struct {
 	t       contract.Transfer
 	sweep   contract.Sweeper
 	hub     hub
+	moved   *meter
 
 	staging sync.RWMutex
 	mu      sync.Mutex
@@ -70,8 +71,9 @@ func WithHub(endpoint, tokenFile string, hc *http.Client) StagerOption {
 // NewStager returns the machine's stager over cacheRoot, reading shared
 // inputs under nasRoot ("" = no NAS). It registers its cache with the sweep.
 func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper, opts ...StagerOption) *Stager {
-	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*sync.Mutex{},
-		hub: hub{idle: maxRetransmit, endpoint: defaultHub, hc: http.DefaultClient}}
+	moved := meterOf(t)
+	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*sync.Mutex{}, moved: moved,
+		hub: hub{idle: maxRetransmit, endpoint: defaultHub, hc: http.DefaultClient, moved: moved}}
 	for _, o := range opts {
 		o(st)
 	}
@@ -95,7 +97,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		// Nothing fetched for this attempt enters the shared cache. The work
 		// folder and this cache are siblings under the same custody root.
 		private := &Stager{private: true, root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
-			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, locks: map[string]*sync.Mutex{}}
+			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, moved: s.moved, locks: map[string]*sync.Mutex{}}
 		for _, sub := range []string{"files", "trees", "uses", "tmp"} {
 			if err := os.MkdirAll(filepath.Join(private.root, sub), 0700); err != nil {
 				return contract.Staged{}, err
@@ -411,6 +413,7 @@ func (s *Stager) fromNAS(rel string, ref contract.FileRef, dest string) error {
 	} else if err != nil {
 		return fail("input_staging", "io_error", "", err)
 	}
+	s.moved.nas.Add(ref.SizeBytes)
 	return nil
 }
 
@@ -575,8 +578,10 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 	path := filepath.Join(s.root, key)
 	if info, err := os.Stat(path); err == nil && info.Size() == ref.SizeBytes {
 		touch(path)
+		s.moved.hits.Add(1)
 		return path, 0, nil
 	}
+	s.moved.misses.Add(1)
 	release, err := s.reserveFile(s.content(ctx, key), s.root, "tmp/file/data", uint64(ref.SizeBytes))
 	if err != nil {
 		return "", 0, err
@@ -613,8 +618,10 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	path := filepath.Join(s.root, key)
 	if info, err := os.Stat(path); err == nil && info.IsDir() {
 		touch(path)
+		s.moved.hits.Add(1)
 		return path, 0, nil
 	}
+	s.moved.misses.Add(1)
 	var releases []func()
 	defer func() {
 		for _, release := range releases {

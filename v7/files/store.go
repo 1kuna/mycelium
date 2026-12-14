@@ -45,6 +45,7 @@ type Store struct {
 	disk       func(string) (free, total uint64, err error)
 	need       atomic.Uint64 // most recent attainable admission demand
 	pressure   chan struct{}
+	index      *index
 
 	mu       sync.Mutex // the upload writer table
 	writers  map[string]*writer
@@ -85,7 +86,7 @@ func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOpt
 // OpenStore opens (creating) the store at root. floor is the free space the
 // volume keeps; 0 uses the volume's measured Floor.
 func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
-	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1)}
+	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1), index: newIndex()}
 	s.local = s
 	for _, o := range opts {
 		o(s)

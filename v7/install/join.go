@@ -67,7 +67,7 @@ func LoadIdentity(path string) (tls.Certificate, string, error) {
 	if err != nil {
 		return tls.Certificate{}, "", fmt.Errorf("joining identity: %w", err)
 	}
-	return cert, client.Fingerprint(cert.Certificate[0]), nil
+	return cert, contract.Fingerprint(cert.Certificate[0]), nil
 }
 
 // TemporaryIdentity creates the identity for a disposable dev queue.
@@ -393,7 +393,7 @@ func redeem(ctx context.Context, queue, pin, ticket, host string) (string, strin
 }
 
 func redeemAt(ctx context.Context, addr, pin, ticket, host string) (string, error) {
-	c, err := client.New(client.Config{Queue: addr, HTTP: &http.Client{Transport: client.PinnedTransport(pin)}})
+	c, err := client.New(client.Config{Queue: addr, HTTP: &http.Client{Transport: contract.PinnedTransport(pin)}})
 	if err != nil {
 		return "", err
 	}

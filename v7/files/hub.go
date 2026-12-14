@@ -28,6 +28,7 @@ type hub struct {
 	endpoint  string
 	tokenFile string
 	hc        *http.Client
+	moved     *meter
 }
 
 type hubBody struct {
@@ -186,6 +187,7 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 		} else if err != nil {
 			return fail("input_staging", "io_error", "", err)
 		}
+		h.moved.hub.Add(ref.SizeBytes)
 		return nil
 	}
 	if len(f.BlobID) != 40 {
@@ -204,6 +206,7 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
+	h.moved.hub.Add(int64(len(data)))
 	return os.WriteFile(dest, data, 0o644)
 }
 

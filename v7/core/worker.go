@@ -17,7 +17,7 @@ import (
 // longer when nothing does. Placement and controls use the measured allowance.
 const (
 	busyPeriod = time.Second
-	idlePeriod = 5 * time.Second
+	idlePeriod = contract.IdlePeriod
 	gapWindow  = 16
 )
 

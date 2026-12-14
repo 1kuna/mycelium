@@ -98,6 +98,33 @@ switch, upload each input once (`myce file put PATH` prints its `sha256` and
 returns its results through the queue: fetch them with `myce result`, and its
 `after:` stages receive them by digest.
 
+## Files come from the nearest machine that holds them
+
+Every worker that keeps data serves the verified whole files in its input
+cache to other machines, and reports what it holds to the queue each check-in
+period: the digest of its file set, and the full list only when the queue
+does not have that set yet. The queue keeps this location index in memory;
+it never decides custody, and a restarted queue relearns it within one
+period.
+
+To download a file, a worker or `myce result` asks the queue who holds it,
+asks every holder at once, and reads from the first that confirms the exact
+size and digest, so the closest and least busy machine serves. The queue's
+store is the last source. A source that drops mid-file is replaced by the
+next one, resuming at the same byte offset. Bytes are verified by SHA-256
+before the file appears; a holder whose bytes fail is not used again for
+that file.
+
+Peers authenticate as the queue's file routes do: the caller sends the fleet
+token, and trusts only the certificate pin the queue handed it. Each worker
+makes that certificate when it starts. Personal machines, interactive
+machines and workers installed with `--storage-role no-retained-data` serve
+no peers but still report what they move.
+
+`myce file holdings` prints the index and, since the queue started, the
+bytes each path moved (queue, peer, NAS, model hub), bytes served to peers,
+the queue store's bytes in and out, and cache hits and misses.
+
 ## How long files stay
 
 Finished jobs' files are kept for 72 hours by default (queue

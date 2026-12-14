@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -36,7 +38,21 @@ type transfer struct {
 	hc        *http.Client
 	writePart func(*os.File, []byte) (int, error)
 	syncPart  func(*os.File) error
+
+	moved       meter
+	peers       sync.Map // pin → *http.Client trusting only that certificate
+	unreachable sync.Map // peer URL → when a connection to it last failed
 }
+
+// source is one place a download reads from: the queue, or a peer that
+// holds the bytes.
+type source struct {
+	base string
+	hc   *http.Client
+	peer *contract.FileHolder
+}
+
+func (t *transfer) queue() source { return source{base: t.base, hc: t.hc} }
 
 // NewTransfer returns the client- and worker-side transfer over a queue's
 // file routes, authenticating with token. hc nil uses http.DefaultClient.
@@ -119,11 +135,15 @@ func watchProgress(ctx context.Context, window time.Duration) (context.Context, 
 // request when neither body moves for the window; tick, called on every
 // body read, restarts it.
 func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
+	return t.doAt(ctx, t.queue(), p, method, path, body, size, headers)
+}
+
+func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
 	ctx, tick, stop := watchProgress(ctx, p.window())
 	if body != nil {
 		body = &ticker{r: body, tick: tick}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, t.base+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, src.base+path, body)
 	if err != nil {
 		stop()
 		return nil, nil, err
@@ -136,7 +156,7 @@ func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io
 		req.Header.Set(k, v)
 	}
 	started := time.Now()
-	res, err := t.hc.Do(req)
+	res, err := src.hc.Do(req)
 	if err != nil {
 		stop()
 		if context.Cause(ctx) == errStalled {
@@ -331,13 +351,22 @@ func (t *transfer) stored(ctx context.Context, p *pace, ref contract.FileRef) (b
 
 // ---- Get ------------------------------------------------------------------
 
-// Get downloads ref to dest, resuming a partial download with Range and
-// verifying size and SHA-256 before dest appears.
+// Get downloads ref to dest, from the nearest machine that holds it or
+// else the queue, resuming a partial download with Range from whichever
+// source comes next, and verifying size and SHA-256 before dest appears.
 func (t *transfer) Get(ctx context.Context, ref contract.FileRef, dest string) error {
-	return t.get(ctx, blobsPath+ref.SHA256, ref, dest)
+	return t.get(ctx, blobsPath+ref.SHA256, ref, dest, true)
 }
 
-func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRef, dest string) error {
+// sources is one download's view of who holds its bytes.
+type sources struct {
+	looked   bool
+	holders  []contract.FileHolder
+	excluded map[string]bool // peer URLs this download stopped using
+	used     map[string]bool // peer URLs that wrote part of the file
+}
+
+func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRef, dest string, peers bool) error {
 	if !validRef(ref) {
 		return ErrIntegrity
 	}
@@ -347,12 +376,20 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 	part := dest + ".myce-part"
 	p := &pace{}
 	restarted := false
+	from := sources{excluded: map[string]bool{}, used: map[string]bool{}}
 	for {
+		src := t.queue()
+		if peers {
+			src = t.nearest(ctx, ref, &from)
+		}
 		f, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			return fail("input_staging", "io_error", "", err)
 		}
-		got, err := t.fetch(ctx, p, endpoint, ref, f)
+		got, err := t.fetch(ctx, p, src, endpoint, ref, f)
+		if got && src.peer != nil {
+			from.used[src.peer.URL] = true
+		}
 		_, local := CauseOf(err)
 		// Sync even a prefix we intend to resume after a transport error.
 		// Reopening the file can lose evidence of a writeback failure.
@@ -370,6 +407,10 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 				return os.Rename(part, dest)
 			}
 			local = true
+			// Bytes that fail the digest never come from these peers again.
+			for url := range from.used {
+				from.excluded[url] = true
+			}
 		}
 		if local {
 			// A later Sync can succeed on the failed inode while a digest
@@ -386,6 +427,12 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if src.peer != nil {
+			// Another holder or the queue has the same bytes: go on from
+			// the same offset at once.
+			from.excluded[src.peer.URL] = true
+			continue
+		}
 		if !retryable(err) {
 			return err
 		}
@@ -399,9 +446,93 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 	}
 }
 
+// nearest is the holder that first confirms the exact bytes, or the queue.
+// Every remaining holder is asked at once; the first answer wins, so the
+// closest and least busy machine serves.
+func (t *transfer) nearest(ctx context.Context, ref contract.FileRef, from *sources) source {
+	if !from.looked {
+		from.looked, from.holders = true, t.holders(ctx, ref)
+	}
+	var asked []contract.FileHolder
+	for _, h := range from.holders {
+		if !t.down(h.URL) && !from.excluded[h.URL] {
+			asked = append(asked, h)
+		}
+	}
+	if len(asked) == 0 {
+		return t.queue()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	answers := make(chan source, len(asked))
+	for _, h := range asked {
+		go func() {
+			src := source{base: h.URL, hc: t.pinned(h.Pin), peer: &h}
+			if t.confirms(ctx, src, ref) {
+				answers <- src
+			} else {
+				answers <- source{}
+			}
+		}()
+	}
+	for range asked {
+		if src := <-answers; src.peer != nil {
+			return src
+		}
+	}
+	for _, h := range asked {
+		from.excluded[h.URL] = true
+	}
+	return t.queue()
+}
+
+// down: a connection to url failed within the time the index takes to
+// drop a machine that left (two periods), so it is not asked meanwhile.
+func (t *transfer) down(url string) bool {
+	at, ok := t.unreachable.Load(url)
+	return ok && time.Since(at.(time.Time)) < 2*contract.IdlePeriod
+}
+
+// confirms asks one peer for the exact bytes.
+func (t *transfer) confirms(ctx context.Context, src source, ref contract.FileRef) bool {
+	res, done, err := t.doAt(ctx, src, &pace{}, http.MethodHead, blobsPath+ref.SHA256, nil, 0, nil)
+	if err != nil {
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" || errors.Is(err, errStalled) || errors.Is(err, contract.ErrIdentity) {
+			t.unreachable.Store(src.base, time.Now())
+		}
+		return false
+	}
+	defer done()
+	return res.StatusCode == http.StatusOK && res.ContentLength == ref.SizeBytes && res.Header.Get("ETag") == `"`+ref.SHA256+`"`
+}
+
+// holders asks the queue who holds ref. A queue that cannot say leaves the
+// queue as the only source.
+func (t *transfer) holders(ctx context.Context, ref contract.FileRef) []contract.FileHolder {
+	res, done, err := t.do(ctx, &pace{}, http.MethodGet, holdersPath+ref.SHA256, nil, 0, nil)
+	if err != nil {
+		return nil
+	}
+	defer done()
+	var out contract.FileHolders
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, jsonLimit)).Decode(&out) != nil {
+		return nil
+	}
+	return out.Holders
+}
+
+func (t *transfer) pinned(pin string) *http.Client {
+	if hc, ok := t.peers.Load(pin); ok {
+		return hc.(*http.Client)
+	}
+	hc, _ := t.peers.LoadOrStore(pin, &http.Client{Transport: contract.PinnedTransport(pin)})
+	return hc.(*http.Client)
+}
+
 // fetch appends the rest of the blob to f and reports whether any byte
 // arrived. File failures carry a cause so get can discard the partial.
-func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref contract.FileRef, f *os.File) (bool, error) {
+func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef, f *os.File) (bool, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return false, fail("input_staging", "io_error", "", err)
@@ -417,7 +548,10 @@ func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref cont
 	if offset > 0 {
 		headers["Range"] = "bytes=" + strconv.FormatInt(offset, 10) + "-"
 	}
-	res, done, err := t.do(ctx, p, http.MethodGet, endpoint, nil, 0, headers)
+	if src.peer != nil {
+		p = &pace{} // a peer's pace is its own
+	}
+	res, done, err := t.doAt(ctx, src, p, http.MethodGet, endpoint, nil, 0, headers)
 	if err != nil {
 		return false, err
 	}
@@ -439,6 +573,11 @@ func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref cont
 		return false, fail("input_staging", "io_error", "", err)
 	}
 	n, err := io.Copy(downloadWriter{t, f}, io.LimitReader(res.Body, ref.SizeBytes-offset))
+	if src.peer != nil {
+		t.moved.peer.Add(n)
+	} else {
+		t.moved.queue.Add(n)
+	}
 	return n > 0, err
 }
 

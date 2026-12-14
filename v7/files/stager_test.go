@@ -388,7 +388,7 @@ func TestSnapshotProgress(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				h := hub{endpoint: defaultHub, idle: maxRetransmit, hc: &http.Client{Transport: tc.stream}}
+				h := hub{endpoint: defaultHub, idle: maxRetransmit, hc: &http.Client{Transport: tc.stream}, moved: &meter{}}
 				start := time.Now()
 				res, err := h.get(t.Context(), defaultHub)
 				if err != nil {

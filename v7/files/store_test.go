@@ -58,7 +58,7 @@ func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	c.mu.Unlock()
 	res, err := c.base.RoundTrip(r)
-	if err == nil && r.Method == http.MethodGet && !c.cut && res.ContentLength > 1 {
+	if err == nil && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, blobsPath) && !c.cut && res.ContentLength > 1 {
 		c.cut = true
 		res.Body = &cutBody{ReadCloser: res.Body, left: res.ContentLength / 2}
 	}

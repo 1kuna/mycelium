@@ -271,7 +271,7 @@ func TestInviteRedeemJoin(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 
-	c, _ := client.New(client.Config{Queue: srv.URL, Token: fleetToken, HTTP: &http.Client{Transport: client.PinnedTransport(pin)}})
+	c, _ := client.New(client.Config{Queue: srv.URL, Token: fleetToken, HTTP: &http.Client{Transport: contract.PinnedTransport(pin)}})
 	var inv Invitation
 	if err := c.Call(context.Background(), http.MethodPost, "/api/invites", map[string]int{"expires_seconds": 60}, &inv); err != nil || inv.Fingerprint != pin {
 		t.Fatalf("%+v %v", inv, err)
