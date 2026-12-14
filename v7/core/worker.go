@@ -533,12 +533,11 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		case c.Session != rec.Session:
 			rec.RAMFloor = 0
 			rec.Leaving, rec.Previous = false, nil
-			// The new session has no build. Keep the receipt with its
-			// progress ended, so a paused start window keeps its credit.
-			if p := rec.Preparation; p != nil && w.now.Before(p.ProgressUntil) {
-				ended := *p
-				ended.ProgressUntil = w.now
-				rec.Preparation = &ended
+			// The new session has no build. End the receipt rather than drop
+			// it, so a paused start window keeps its credit. A recorded
+			// failure stays for the plan to charge.
+			if p := rec.Preparation; p != nil && p.Fault == nil {
+				rec.Preparation = p.End(w.now)
 			}
 			if m.succeeds(c.PreviousSession) {
 				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)

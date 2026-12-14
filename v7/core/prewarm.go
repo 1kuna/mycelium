@@ -22,7 +22,7 @@ func (q *Queue) activeBuildWait(w *txn, p contract.Plan, j *store.Job) *store.Bu
 		return nil
 	}
 	receipt := m.rec.Preparation
-	if receipt == nil || receipt.Key != r.Key || receipt.Fault != nil {
+	if receipt == nil || receipt.Key != r.Key || receipt.Fault != nil || receipt.Ended {
 		return nil
 	}
 	if !w.now.Before(rememberBuildPause(w, j, receipt)) || state.State != contract.EnvironmentBuilding ||
@@ -51,7 +51,7 @@ func rememberBuildPause(w *txn, j *store.Job, p *store.Preparation) time.Time {
 // start window ends at the plan pass with credit up to this instant.
 func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin, period time.Duration) {
 	p := m.Preparation
-	if p == nil || p.Fault != nil {
+	if p == nil || p.Fault != nil || p.Ended {
 		return
 	}
 	report := c.Environments[p.Key]
@@ -85,32 +85,33 @@ func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
 	return inv.ProjectNPM && ok && v.AllowsNodeTarget(v.Target.On(lane.Kind)) && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
 }
 
-// settlePreparation records a failure report on its own receipt once. The
-// next plan pass applies it to the jobs waiting on that build. Until then
-// the receipt blocks another offer, so a replay cannot record it twice.
+// settlePreparation records a failure report on its own receipt once, or
+// ends a receipt whose build is over. The next plan pass applies either to
+// the jobs waiting on that build. Until then the receipt blocks another
+// offer, so a replay cannot record it twice.
 func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) bool {
 	p := m.Preparation
 	if p == nil {
 		return false
 	}
-	if p.Fault != nil {
+	if p.Fault != nil || p.Ended {
 		return true
 	}
 	if !m.Inventory.RetainsData(m.InteractiveReserveGB) {
-		w.machine(m.ID).Preparation = nil
+		w.machine(m.ID).Preparation = p.End(w.now)
 		return true
 	}
 	report := c.Environments[p.Key]
 	if report.State != contract.EnvironmentFailed || report.PrepareID != p.ID {
 		if slices.Contains(c.Ready, p.Key) || m.Leaving || m.Off != "" {
-			w.machine(m.ID).Preparation = nil
+			w.machine(m.ID).Preparation = p.End(w.now)
 			return true
 		}
 		return false
 	}
 	failure := report.Cause
 	if failure == nil {
-		w.machine(m.ID).Preparation = nil
+		w.machine(m.ID).Preparation = p.End(w.now)
 		return true // resource and cache waits carry a receipt but spend no retry
 	}
 	fault := &store.BuildFault{Cause: failure}
@@ -127,17 +128,19 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 	return true
 }
 
-// settleBuilds applies each recorded build failure to the jobs the last
-// plan had waiting on that build, then clears its receipt. Spending the
+// settleBuilds clears each ended or failed receipt and applies a recorded
+// failure to the jobs the last plan had waiting on that build. Spending the
 // retries and clearing the receipt share one write, so a replay is harmless.
+// Start windows paused on a cleared receipt end in this same pass, reading
+// the committed receipt for their credit.
 func (q *Queue) settleBuilds(w *txn) {
 	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
 		p := q.machines[id].rec.Preparation
-		if p == nil || p.Fault == nil {
+		if p == nil || p.Fault == nil && !p.Ended {
 			continue
 		}
 		w.machine(id).Preparation = nil
-		if r := q.plan.Prewarm[id]; r == nil || r.Key != p.Key {
+		if r := q.plan.Prewarm[id]; p.Fault == nil || r == nil || r.Key != p.Key {
 			continue
 		}
 		failure := p.Fault.Cause
