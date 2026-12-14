@@ -178,12 +178,12 @@ func (w *worker) resolveLaunches(c contract.Checkin, reply *contract.CheckinRepl
 		if slices.Contains(used, pin.version) {
 			return true // custody owns the file now
 		}
-		if c.Retry || c.Sample.MemoryStale || slices.Contains(reply.Offers, pin.version) {
+		if c.Sample.MemoryStale || slices.Contains(reply.Offers, pin.version) {
 			return false
 		}
 		return removePin(pin.path) == nil
 	})
-	if cache.fetching.Digest != "" && !c.Retry && !c.Sample.MemoryStale && !slices.Contains(reply.Offers, cache.fetching) {
+	if cache.fetching.Digest != "" && !c.Sample.MemoryStale && !slices.Contains(reply.Offers, cache.fetching) {
 		if cache.transfer != nil {
 			cache.cancel()
 			return

@@ -49,7 +49,7 @@ func rememberBuildPause(w *txn, j *store.Job, p *store.Preparation) time.Time {
 // recordBuildProgress extends one durable freshness bound, capped by the
 // queue's deadline. A report without progress ends it now, so a paused
 // start window ends at the plan pass with credit up to this instant.
-func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin, period time.Duration) {
+func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin, allowance time.Duration) {
 	p := m.Preparation
 	if p == nil || p.Fault != nil || p.Ended {
 		return
@@ -59,7 +59,7 @@ func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin
 	if report.State == contract.EnvironmentBuilding && report.PrepareID == p.ID &&
 		report.BuildElapsed != nil && *report.BuildElapsed >= 0 && w.now.Before(p.Deadline) &&
 		!c.Sample.MemoryStale && !c.Sample.DiskFull() && !m.Leaving && m.Off == "" && !slices.Contains(c.Ready, p.Key) {
-		until = w.now.Add(3 * max(period, busyPeriod))
+		until = w.now.Add(allowance)
 		if until.After(p.Deadline) {
 			until = p.Deadline
 		}

@@ -997,9 +997,6 @@ func (s *custodyStep) decide() error {
 				return command.ErrConflict
 			}
 		}
-		if report.Retry || s.f.Clock-s.f.Arrival > int64(busyPeriod) {
-			report.Sample.MemoryStale = true
-		}
 		small := q.diskReport(report)
 		report = s.req.custodyBase.report
 		if s.req.custodyBase.stagingRoot != nil {

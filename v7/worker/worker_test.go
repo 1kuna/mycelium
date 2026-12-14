@@ -157,31 +157,20 @@ func (api *slowQueue) Checkin(ctx context.Context, c contract.Checkin) (contract
 	}
 }
 
-// On Dec 14 queue commits took about 1.5 s while every busy worker gave its
-// check-in 1 s, so each one was cancelled and every machine fell silent.
+// On Dec 14 queue commits took 1.5 to 18 s. A check-in waits for its reply
+// however slow the queue is, so every round lands and none is resent.
 func TestCheckinsLandWhenTheQueueIsSlowerThanThePeriod(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
 		h.api.push(contract.CheckinReply{Period: time.Second})
 		h.w.cycle(h.ctx)
-		h.w.cfg.API = &slowQueue{WorkerAPI: h.api, delay: 1500 * time.Millisecond}
+		before := len(h.api.checkins)
+		h.w.cfg.API = &slowQueue{WorkerAPI: h.api, delay: 18 * time.Second}
 		for range 3 {
 			h.w.cycle(h.ctx)
 		}
-		if got := len(h.api.checkins); got < 2 {
-			t.Fatalf("no check-in landed against a queue slower than the period")
-		}
-		h.w.cfg.API = &slowQueue{WorkerAPI: h.api, delay: time.Hour}
-		before := len(h.api.checkins)
-		started := time.Now()
-		for range 10 {
-			h.w.cycle(h.ctx)
-		}
-		if waited := time.Since(started); waited > 10*maxCheckinWait {
-			t.Fatalf("unanswered check-ins waited %v, want each bounded by %v", waited, maxCheckinWait)
-		}
-		if len(h.api.checkins) != before {
-			t.Fatalf("a check-in landed against a queue that never answers")
+		if got := len(h.api.checkins) - before; got != 3 {
+			t.Fatalf("%d of 3 check-ins landed against a queue slower than the period", got)
 		}
 	})
 }
@@ -3945,6 +3934,8 @@ variants:
 	}
 }
 
+// A disk reading stays current while memory-only updates follow it, however
+// late the check-in goes out. It goes stale only when a full sample fails.
 func TestDiskFreshnessIndependentOfMemory(t *testing.T) {
 	h := newHarness(t)
 	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true}}
@@ -3953,8 +3944,20 @@ func TestDiskFreshnessIndependentOfMemory(t *testing.T) {
 	h.clock.Advance(2 * h.w.period)
 	h.w.observe(h.ctx, false)
 	next := h.w.checkin().Sample
-	if first.DiskAt.IsZero() || first.DiskStale || next.MemoryStale || !next.DiskStale || !next.DiskAt.Equal(first.DiskAt) || !next.At.After(first.At) {
+	if first.DiskAt.IsZero() || first.DiskStale || next.MemoryStale || next.DiskStale || !next.DiskAt.Equal(first.DiskAt) || !next.At.After(first.At) {
 		t.Fatalf("disk %v -> %v stale=%t, memory %v -> %v stale=%t", first.DiskAt, next.DiskAt, next.DiskStale, first.At, next.At, next.MemoryStale)
+	}
+	h.prober.mu.Lock()
+	h.prober.gate = make(chan struct{})
+	h.prober.mu.Unlock()
+	failed, cancel := context.WithCancel(h.ctx)
+	cancel()
+	h.w.observe(failed, true)
+	h.prober.mu.Lock()
+	h.prober.gate = nil
+	h.prober.mu.Unlock()
+	if !h.w.checkin().Sample.DiskStale {
+		t.Fatal("a failed full sample left the old disk reading current")
 	}
 	h.w.observe(h.ctx, true)
 	if got := h.w.checkin().Sample; got.DiskStale || !got.DiskAt.After(first.DiskAt) {

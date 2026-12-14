@@ -118,7 +118,6 @@ func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.Che
 	if err != nil {
 		return reply, err
 	}
-	// Only the worker can mark a retried inventory stale, including after a 429.
 	var header http.Header
 	if in.TerminalGeneration != "" {
 		header = http.Header{contract.TerminalGenerationHeader: []string{in.TerminalGeneration}}
