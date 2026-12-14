@@ -257,7 +257,7 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		method, canonical, a.value = "logs", batch, batch
 	case command.Checkin:
 		// This route is additive. Decode under the accepting release's
-		// field set, and exclude delivery information from retry identity.
+		// field set. The round, not the body, is its retry identity.
 		if in.Lengths[command.Body]+contract.ControlFraming > contract.ControlBytes {
 			return nil, command.ErrLimit
 		}
@@ -272,8 +272,8 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 			return nil, command.ErrFormat
 		}
 		a.value = report
-		report.Retry = false
-		method, canonical = "checkin", report
+		a.semantic = roundFence{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Round: report.Round}.semantic()
+		return a, nil
 	case command.Complete:
 		var result contract.AttemptResult
 		if err := decode(&result); err != nil {

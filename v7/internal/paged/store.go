@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -152,7 +153,12 @@ type Store struct {
 	mu       sync.Mutex
 	head     generation
 	changed  chan struct{}
-	pins     map[int64]int
+	pins     map[int64]*pin
+	// order and headMark describe the head: its publication order and the
+	// bytes written before it was published.
+	order    uint64
+	headMark int64
+	written  atomic.Int64 // value page bytes written since open
 	pages    pageCache
 	stats    Stats
 	closed   bool
@@ -227,7 +233,7 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{
-		db: db, lock: lock, limits: limits, pins: make(map[int64]int),
+		db: db, lock: lock, limits: limits, pins: make(map[int64]*pin),
 		changed: make(chan struct{}),
 		bucket:  func(d [32]byte) [32]byte { return d },
 	}
@@ -434,6 +440,14 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 func (s *Store) publish(g generation) {
 	s.mu.Lock()
 	s.head = g
+	s.order++
+	s.headMark = s.written.Load()
+	// The new head must stay readable beside whatever is still pinned.
+	for p := s.oldest(); p != nil && p.Bytes > s.limits.PinnedBytes-(s.headMark-p.mark); p = s.oldest() {
+		delete(s.pins, p.id)
+		p.drop(busy("pinned bytes full"))
+	}
+	s.account()
 	close(s.changed)
 	s.changed = make(chan struct{})
 	s.mu.Unlock()
@@ -578,6 +592,7 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 		if _, err := db.ExecContext(b.ctx, "INSERT INTO pages VALUES(?,?,?)", id, offset/PageSize, part); err != nil {
 			return 0, err
 		}
+		b.store.written.Add(int64(len(part)))
 		offset += int64(len(part))
 	}
 	sum := [32]byte(h.Sum(nil))

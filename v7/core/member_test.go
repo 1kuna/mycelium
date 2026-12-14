@@ -281,6 +281,28 @@ func TestMemberFailover(t *testing.T) {
 			must(t, err)
 		}
 		must(t, leader.Tick(ctx))
+		if round == 1 {
+			// The timer pass runs off the executor. An idle tick takes no
+			// decision; a due timer is still ordered and applied.
+			idle := leader.exec.data.Current()
+			must(t, leader.Tick(ctx))
+			if leader.exec.data.Current() != idle {
+				t.Fatal("an idle tick took a decision")
+			}
+			timed, err := leader.Submit(ctx, contract.SubmitRequest{Spec: spec("timer")})
+			must(t, err)
+			until := time.Now().Add(20 * time.Millisecond)
+			_, err = leader.Pause(ctx, timed.ID, contract.PauseJobRequest{Reason: "timer", Until: &until})
+			must(t, err)
+			time.Sleep(time.Until(until) + 5*time.Millisecond)
+			if due, err := leader.timersDue(ctx, term); err != nil || !due {
+				t.Fatalf("due pause timer not seen: %v", err)
+			}
+			must(t, leader.Tick(ctx))
+			if j, err := leader.Job(ctx, timed.ID); err != nil || j.State == contract.StatePaused {
+				t.Fatalf("due pause timer did not fire: %s %v", j.State, err)
+			}
+		}
 		file, found, err := leader.IndexedFile(ref(1).SHA256)
 		must(t, err)
 		if !found || file != ref(1) {

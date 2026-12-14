@@ -51,6 +51,14 @@ type roundFence struct {
 	Round           uint64 `json:"round"`
 }
 
+// A worker freezes one body per round and retries it byte for byte, so
+// the round names the request. Its body decodes differently in each
+// release; the fence does not.
+func (r roundFence) semantic() [32]byte {
+	data, _ := json.Marshal([]any{r.Machine, r.Session, r.Ledger, r.Round})
+	return sha256.Sum256(append([]byte("checkin/"), data...))
+}
+
 func workerSelector(op command.Op, body []byte) ([]byte, *roundFence, error) {
 	if op == command.Complete {
 		var result struct {
@@ -106,6 +114,7 @@ func workerPrior(v *paged.View, key paged.Key, id []byte, next *roundFence) (dec
 		return decisionReceipt{}, paged.ErrCorrupt
 	}
 	if old.Session == next.Session && old.Round == next.Round {
+		receipt.Semantic = old.semantic()
 		return receipt, nil
 	}
 	contact := machineContact{session: old.Session, ledger: old.Ledger, round: old.Round}

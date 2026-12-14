@@ -24,6 +24,7 @@ REQUIREMENT = ('anchor apple generic and certificate leaf[field.1.2.840.113635.1
                f'exists and identifier "{IDENTIFIER}"')
 TARGETS = [('linux', 'amd64', '0'), ('linux', 'arm64', '0'), ('darwin', 'arm64', '1')]
 POLL = 0.5  # seconds between status reads: the receipt's time resolution
+CI_POLL, CI_TIMEOUT = 15, 1800  # seconds; CI usually finishes before the Mac tests
 WAITING = ('silent', 'unknown')  # machines not checking in now are not waited for
 
 
@@ -109,44 +110,68 @@ def clean_commit() -> str:
     return run('git', 'rev-parse', 'HEAD').strip()
 
 
-def check_windows(commit, packages, out):
-    # The commands lane runs the Windows-only tests using an installed runner.
-    if packages != ['./v7/cmd']:
-        raise ValueError(f'no Windows check for {packages}')
+def running_release(ledger: Path):
+    """The queue release the newest receipt in the ledger saw. Reading the
+    ledger, not the queue, lets a deploy qualify while the queue is down."""
+    for receipt in sorted(ledger.glob('*/receipt.json'), reverse=True):
+        if version := json.loads(receipt.read_text())['queue']['version']:
+            return version
+    return 'unknown'  # selects every package
+
+
+def check_ci(commit, jobs, out, deadline):
+    """Require each job to pass in main-quick on the main push of this exact commit."""
     gh = ['gh', 'run', '--repo', '1kuna/mycelium']
-    runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', '--event', 'push', '--branch', 'main',
-                          '--commit', commit, '--limit', '1', '--json', 'databaseId'))
-    if not runs:
-        raise ValueError(f'no main-quick run for {commit}')
-    evidence = json.loads(run(*gh, 'view', str(runs[0]['databaseId']), '--json', 'headSha,conclusion,jobs'))
-    if evidence['headSha'] != commit or evidence.get('conclusion') != 'success' or not any(
-            job['name'] == 'windows-commands' and job['conclusion'] == 'success' for job in evidence['jobs']):
-        raise ValueError(f'no passing windows-commands check for {commit}')
-    print(f'windows: ./v7/cmd passed in main-quick run {runs[0]["databaseId"]}', file=out)
+    while True:
+        runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', '--event', 'push', '--branch', 'main',
+                              '--commit', commit, '--limit', '1', '--json', 'databaseId'))
+        if runs:
+            evidence = json.loads(run(*gh, 'view', str(runs[0]['databaseId']), '--json', 'headSha,jobs'))
+            if evidence['headSha'] != commit:
+                raise ValueError(f'main-quick run {runs[0]["databaseId"]} is not for {commit}')
+            states = {job['name']: (job['status'], job['conclusion']) for job in evidence['jobs']}
+            if all(states.get(job, ('', ''))[0] == 'completed' for job in jobs):
+                failed = [job for job in jobs if states[job][1] != 'success']
+                if failed:
+                    raise ValueError(f'no passing {", ".join(failed)} check for {commit}')
+                print(f'ci: {", ".join(jobs)} passed in main-quick run {runs[0]["databaseId"]}', file=out, flush=True)
+                return
+        if time.monotonic() > deadline:
+            raise ValueError(f'main-quick {", ".join(jobs)} for {commit} did not finish in time')
+        time.sleep(CI_POLL)
+
+
+def selection(previous):
+    return json.loads(run(sys.executable, 'scripts/gate-related.py', '--release', previous))
+
+
+def covered(packages):
+    return sorted(set(packages['darwin'] + packages['windows']).union(packages['linux']))
 
 
 def check_release(previous: str, commit: str, log: Path) -> list[str]:
-    packages = json.loads(run(sys.executable, 'scripts/gate-related.py', '--release', previous))
-    print(f'checking release (log: {log})', file=sys.stderr, flush=True)
-    with log.open('w') as out, tempfile.TemporaryDirectory() as tmp:
-        def gate(target, *args):
-            print(f'{target}: {" ".join(packages[target])}', file=out, flush=True)
-            result = subprocess.run(['bash', 'scripts/gate.sh', *args], stdout=out, stderr=subprocess.STDOUT,
-                                    env=dict(os.environ, MYCE_GATE='native' if target == 'darwin' else 'linux'))
-            if result.returncode:
-                raise ValueError(f'release checks failed (exit {result.returncode}), see {log}')
-
+    """Darwin tests run here; Linux and Windows evidence comes from CI.
+    Nothing here talks to the queue being replaced."""
+    packages = selection(previous)
+    print(f'checking release against {previous} (log: {log})', file=sys.stderr, flush=True)
+    with log.open('w') as out:
         for package in packages['no_tests']:
             print(f'{package}: no test files on any platform', file=out, flush=True)
-        gate('darwin', 'release', *packages['darwin'])
-        if packages['linux']:
-            selection = Path(tmp) / 'release.tsv'
-            selection.write_text(''.join(f'@release-linux\t{package}\t{",".join(files)}\n'
-                                         for package, files in packages['linux'].items()))
-            gate('linux', 'quick', '--selection', str(selection))
+        print('darwin: ' + ' '.join(packages['darwin']), file=out, flush=True)
+        result = subprocess.run(['bash', 'scripts/gate.sh', 'release', *packages['darwin']], stdout=out,
+                                stderr=subprocess.STDOUT)
+        if result.returncode:
+            raise ValueError(f'release checks failed (exit {result.returncode}), see {log}')
+        # CI runs every package's Linux-only tests, which covers any selection.
+        jobs = ['linux-release'] if packages['linux'] else []
         if packages['windows']:
-            check_windows(commit, packages['windows'], out)
-    return sorted(set(packages['darwin'] + packages['windows']).union(packages['linux']))
+            # The commands lane runs the Windows-only tests using an installed runner.
+            if packages['windows'] != ['./v7/cmd']:
+                raise ValueError(f'no Windows check for {packages["windows"]}')
+            jobs.append('windows-commands')
+        if jobs:
+            check_ci(commit, jobs, out, time.monotonic() + CI_TIMEOUT)
+    return covered(packages)
 
 
 def fresh_workers(snapshot):
@@ -214,22 +239,20 @@ def deploy(cfg, timeout):
         cli = str(out / 'myce-darwin-arm64')
         sign(out / 'myce-darwin-arm64', version)
         t = mark('sign', t)
-        initial = status(cli, auth)
-        if initial is None:
-            raise ValueError('queue status unreadable before tests')
-        previous = initial['queue_release']
+        previous = running_release(ledger.parent)
         log = ledger / 'tests.log'
         packages = check_release(previous, commit, log)
         t = mark('tests', t)
         if clean_commit() != commit:
             raise ValueError('checkout changed during release checks')
-        if (status(cli, auth) or {}).get('queue_release') != previous:
-            raise ValueError('queue release changed or unreadable during release checks')
         publish(cfg, out, version)
         t = mark('publish', t)
         before = status(cli, auth)
-        if before is None or before.get('queue_release') != previous:
-            raise ValueError('queue release changed or unreadable before approval')
+        if before is None:
+            raise ValueError('queue status unreadable before approval')
+        running = before.get('queue_release')
+        if running != previous and not set(covered(selection(running))) <= set(packages):
+            raise ValueError(f'queue runs {running}; the tests covered only changes since {previous}')
         if before.get('hyphas') and not before.get('machines'):
             raise ValueError('queue omitted machine freshness before approval')
         expected = fresh_workers(before)

@@ -63,6 +63,7 @@ type fakeAPI struct {
 	saves             []contract.CheckpointPublication
 	forgot            bool                         // the queue forgot this machine: it refuses check-ins until one carries the inventory
 	jobs              map[string]contract.JobState // job states the queue reports; others are running
+	ephemeral         map[string]bool              // jobs whose status shows worker_data ephemeral
 }
 
 func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -188,7 +189,11 @@ func (f *fakeAPI) Job(_ context.Context, id, _ string) (contract.Job, error) {
 	if !ok {
 		state = contract.StateRunning
 	}
-	return contract.Job{ID: id, State: state}, nil
+	j := contract.Job{ID: id, State: state}
+	if f.ephemeral[id] {
+		j.Spec.WorkerData = contract.WorkerDataEphemeral
+	}
+	return j, nil
 }
 
 func (f *fakeAPI) push(r ...contract.CheckinReply) {
