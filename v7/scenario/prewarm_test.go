@@ -227,13 +227,16 @@ func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
 			m.checkin()
 			production, _ := gpuLock("needs more disk")
 			production.Class = "production"
+			// Its scratch needs more room than 48 GiB free leaves above the
+			// floor. An isolated build has no fixed size ceiling, so its own
+			// staging estimate is small.
+			production.Disk = &contract.DiskNeeds{MinScratchBytes: 32 * gib}
 			if isolated {
 				production.WorkerData = contract.WorkerDataEphemeral
 				production.Environment.LockFile = "requirements.txt"
 				production.Environment.Files = map[string][]byte{"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n")}
 			} else {
 				production.Environment.Files["uv.lock"] = []byte("version = 1\n# production\n")
-				production.Disk = &contract.DiskNeeds{MinScratchBytes: 32 * gib}
 			}
 			f.submit(production)
 			f.step()
