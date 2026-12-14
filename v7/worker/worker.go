@@ -95,6 +95,12 @@ const localNetworkHint = "worker: macOS is blocking this worker's local network 
 // protocol's "about 1 s while anything changes".
 const firstPeriod = time.Second
 
+// maxCheckinWait bounds a check-in that keeps timing out: the longest the
+// queue waits for an idle machine before calling it silent. A slow check-in
+// that lands widens the queue's allowance to twice the gap; one cancelled
+// every period never lands, and the machine falls silent while the queue is up.
+const maxCheckinWait = contract.SilentPeriods * contract.IdlePeriod
+
 // Run is the worker role. It returns when ctx ends, normally leaving running
 // attempts alive for the next worker process to adopt (MY-55), and with nil
 // once the machine has left the fleet (myce leave) and holds nothing: the
@@ -116,6 +122,7 @@ type worker struct {
 	rounds            workerRounds
 	checkinTimes      []time.Duration // owned by the check-in loop
 	checkinFailures   int
+	checkinWait       time.Duration // owned by the check-in loop; grows while check-ins time out
 	demand            demandState
 	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
@@ -686,15 +693,24 @@ func (w *worker) cycle(ctx context.Context) {
 		log.Printf("worker: prepare check-in: %v", err)
 		return
 	}
-	// Leave room to retry before the queue can declare this worker lost.
-	// Queue-wide progress can continue while this heartbeat is stuck.
-	heartbeat, cancel := context.WithTimeout(ctx, w.currentPeriod())
+	// The first try leaves room to retry on a fresh connection before the
+	// queue can declare this worker lost. After a timeout the next try waits
+	// longer, so a queue slower than the period still hears from it.
+	wait := max(w.currentPeriod(), w.checkinWait)
+	heartbeat, cancel := context.WithTimeout(ctx, wait)
 	if seal := w.rounds.seal; seal != nil {
 		c.TerminalGeneration = seal.Generation
 	}
 	started := w.clock.Now()
 	reply, err := w.cfg.API.Checkin(heartbeat, c)
+	timedOut := heartbeat.Err() != nil && ctx.Err() == nil
 	cancel()
+	switch {
+	case err == nil:
+		w.checkinWait = 0
+	case timedOut:
+		w.checkinWait = min(2*wait, maxCheckinWait)
+	}
 	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
 	if err != nil {
 		w.checkinFailures++

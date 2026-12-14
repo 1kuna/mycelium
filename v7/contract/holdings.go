@@ -109,3 +109,7 @@ func HoldingsVersion(files []FileRef) string {
 // IdlePeriod is the check-in period of a machine where nothing changes. A
 // machine reports its holdings at the same pace.
 const IdlePeriod = 5 * time.Second
+
+// SilentPeriods is how many check-in periods the queue waits before it
+// calls a machine silent.
+const SilentPeriods = 3
