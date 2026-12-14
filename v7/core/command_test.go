@@ -3712,8 +3712,16 @@ variants:
 	c.PreviousSession, c.Session, c.Round = old, "next", 1
 	pending := c
 	pending.Attempts, pending.Staged = nil, nil
-	pending.Incomplete, pending.LedgerComplete, pending.Sample.MemoryStale = true, false, true
+	pending.Incomplete, pending.LedgerComplete = true, false
 	checkinCommand(t, replica, pending, 3)
+	must(t, replica.data.Read(t.Context(), func(v *paged.View) error {
+		var sample placementSample
+		err := readJSON(v, workerKey(workerSample, c.Machine), &sample)
+		if err == nil && sample.Report.LedgerComplete {
+			t.Fatal("a successor session inherited its predecessor's verified ledger")
+		}
+		return err
+	}))
 	held := replica.data.Current()
 	if err := upload(old, 3, []byte("b"), 1); !errors.Is(err, contract.ErrStale) || replica.data.Current() != held {
 		t.Fatalf("retired session appended before complete rebind: %v", err)
@@ -4170,7 +4178,7 @@ func TestCommandWorkerEvidence(t *testing.T) {
 		t.Fatalf("accepted an unpublished version: %v", err)
 	}
 	c.Evidence = nil
-	c.Incomplete, c.Sample.MemoryStale, c.LedgerComplete = true, true, false
+	c.Incomplete, c.LedgerComplete = true, false
 	incomplete := checkinCommand(t, r, c, 2)
 	if len(incomplete.ReleaseAcks)+len(incomplete.Directives)+len(incomplete.Offers) != 0 {
 		t.Fatal("incomplete report changed custody")
@@ -4192,13 +4200,16 @@ func TestCommandWorkerEvidence(t *testing.T) {
 		if err := readJSON(v, workerKey(workerSample, c.Machine), &sample); err != nil {
 			return err
 		}
-		if sample.Report.Round != c.Round || !sample.Report.Sample.MemoryStale || !sample.Report.Incomplete {
-			t.Fatal("the upload refreshed placement")
+		// Placement keeps the session's last verified ledger with this
+		// round's own sample until the new evidence binds.
+		if sample.Report.Round != c.Round || sample.Report.Sample.MemoryStale || !sample.Report.Incomplete ||
+			!sample.Report.LedgerComplete || len(sample.Report.Attempts) != 1 {
+			t.Fatalf("the upload refreshed placement or the round lost the verified ledger: %+v", sample.Report)
 		}
 		return nil
 	}))
 	c.Round++
-	c.Incomplete, c.Sample.MemoryStale, c.LedgerComplete = false, false, true
+	c.Incomplete, c.LedgerComplete = false, true
 	c.Evidence = &version
 	fresh := checkinCommand(t, r, c, 2)
 	if !slices.Equal(fresh.ReleaseAcks, []contract.AttemptRef{start.Ref}) {

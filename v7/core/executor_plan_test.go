@@ -425,6 +425,36 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 				if got := replayPlan(t, r, 2); got.Openings[head.ID] == nil {
 					t.Fatal("remote custody check lost protected opening")
 				}
+				// While the holder's changed evidence is in flight, its
+				// rounds omit the attempt list. The machine stays placeable
+				// and the head keeps its opening, and nothing is released by
+				// omission (12-14: every flip rebuilt the openings).
+				for range 3 {
+					pending := c
+					pending.Round = round + 1
+					round++
+					pending.DetachEvidence()
+					pending.Incomplete, pending.LedgerComplete = true, false
+					pending.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
+					if reply := checkinCommand(t, r, pending, 2); len(reply.ReleaseAcks)+len(reply.Directives)+len(reply.Stale) != 0 {
+						t.Fatalf("incomplete round changed custody: %+v", reply)
+					}
+					again := replayPlan(t, r, 2)
+					kept := again.Openings[head.ID]
+					if kept == nil || kept.Generation != o.Generation || !kept.Since.Equal(o.Since) || len(again.Stops) != 0 {
+						t.Fatalf("incomplete round rebuilt the opening: %+v", again.Openings)
+					}
+					if why := again.Reasons[head.ID]; why.Code == contract.ReasonCustodyUnconfirmed || why.Code == contract.ReasonMemoryReading {
+						t.Fatalf("incomplete round withheld the machine: %+v", why)
+					}
+				}
+				must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+					var grant store.PagedAttempt
+					if _, err := pagedRow(v, store.Attempts, store.AttemptID(ref), &grant); err != nil || !grant.Live() {
+						t.Fatalf("incomplete rounds retired the holder: %+v %v", grant, err)
+					}
+					return nil
+				}))
 				return
 			}
 			if len(got.Stops) != 1 || got.Stops[0].Ref != ref || got.Stops[0].For != head.ID {
