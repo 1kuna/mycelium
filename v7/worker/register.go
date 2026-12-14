@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"os"
+	"slices"
 
 	"mycelium/v7/contract"
 )
@@ -19,7 +20,8 @@ func RegisterOff(ctx context.Context, api interface {
 	if err != nil {
 		return err
 	}
-	if len(inv.Sandbox) == 0 {
+	// A Windows worker's sandbox lives in its WSL lane, not on the host.
+	if !slices.ContainsFunc(inv.ExecutionLanes(), func(l contract.ExecutionLane) bool { return len(l.Sandbox) > 0 }) {
 		return errors.New("the worker needs a working kernel sandbox before joining")
 	}
 	path := sessionPath(n.StateRoot)
