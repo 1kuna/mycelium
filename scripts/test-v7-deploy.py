@@ -87,37 +87,74 @@ esac
             if linux == "skip":
                 self.assertIn("Linux-only files host_linux_test.go", proof.stderr)
 
-    def test_linux_packages_require_a_successful_linux_gate(self):
-        selection = {"darwin": [], "linux": {"./v7/wsl": ["server_linux_test.go"]},
+    def test_release_qualifies_on_test_results_with_the_queue_down(self):
+        selection = {"darwin": ["./v7/plan"], "linux": {"./v7/wsl": ["server_linux_test.go"]},
                      "windows": [], "no_tests": ["./v7/localfs"]}
-        calls = []
+        for linux in ("success", "failure"):
+            with self.subTest(linux=linux), tempfile.TemporaryDirectory() as tmp:
+                ledger = Path(tmp)
+                (ledger / "v7.0.2-gbbb").mkdir()
+                (ledger / "v7.0.2-gbbb" / "receipt.json").write_text('{"queue": {"version": null}}')
+                (ledger / "v7.0.1-gaaa").mkdir()
+                (ledger / "v7.0.1-gaaa" / "receipt.json").write_text('{"queue": {"version": "v7.0.1-gaaa"}}')
+                evidence = {"headSha": "commit", "jobs": [{"name": "linux-release", "status": "completed",
+                                                           "conclusion": linux}]}
+                tool = Mock(side_effect=[json.dumps(selection), '[{"databaseId": 7}]', json.dumps(evidence)])
+                mac = Mock()
+                mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
+                gate = Mock(return_value=Mock(returncode=0))
+                down = Mock(side_effect=AssertionError("queue contacted before publishing"))
+                fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, clean_commit=Mock(return_value="commit"),
+                                      status=down, run=tool,
+                                      publish=Mock(side_effect=RuntimeError("published")))
+                with fake, patch.object(deploy.subprocess, "run", gate), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaisesRegex(RuntimeError if linux == "success" else ValueError,
+                                                "published" if linux == "success" else "no passing linux-release"):
+                        deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
+                self.assertEqual(tool.call_args_list[0].args[-1], "v7.0.1-gaaa")  # the newest release the queue ran
+                self.assertEqual(gate.call_args.args[0], ["bash", "scripts/gate.sh", "release", "./v7/plan"])
+                log = next(ledger.glob("v7.0.2*-gcommit/tests.log")).read_text()
+                self.assertIn("./v7/localfs: no test files", log)
 
-        def gate(argv, **kwargs):
-            calls.append((argv[2], kwargs["env"]["MYCE_GATE"]))
-            if argv[2] == "quick":
-                self.assertEqual(Path(argv[-1]).read_text(), "@release-linux\t./v7/wsl\tserver_linux_test.go\n")
-                return Mock(returncode=125)
-            return Mock(returncode=0)
+    def test_approval_requires_tests_to_cover_the_running_release(self):
+        tested = {"darwin": ["./v7/plan"], "linux": {}, "windows": [], "no_tests": []}
+        wider = dict(tested, darwin=["./v7/plan", "./v7/core"])
+        for running, extra, approved in (("old", [], True), ("newer", [json.dumps(tested)], True),
+                                         ("older", [json.dumps(wider)], False)):
+            with self.subTest(running=running), tempfile.TemporaryDirectory() as tmp:
+                mac = Mock()
+                mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
+                tool = Mock(side_effect=[json.dumps(tested), *extra, RuntimeError("approved")])
+                fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, publish=DEFAULT,
+                                      clean_commit=Mock(return_value="commit"), run=tool,
+                                      running_release=Mock(return_value="old"),
+                                      status=Mock(return_value={"queue_release": running}))
+                with fake, patch.object(deploy.subprocess, "run", Mock(return_value=Mock(returncode=0))), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    if approved:
+                        with self.assertRaisesRegex(RuntimeError, "approved"):
+                            deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "covered only changes since old"):
+                            deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(deploy, "run", return_value=json.dumps(selection)), \
-                patch.object(deploy.subprocess, "run", side_effect=gate):
-            log = Path(tmp) / "tests.log"
-            with self.assertRaisesRegex(ValueError, "exit 125"):
-                deploy.check_release("old", "commit", log)
-            self.assertIn("./v7/localfs: no test files", log.read_text())
-            self.assertEqual(calls, [("release", "native"), ("quick", "linux")])
-
-    def test_windows_evidence_requires_matching_commit_successful_workflow_and_job(self):
-        for head, workflow, result in (("other", "success", "success"), ("commit", "cancelled", "success"),
-                                      ("commit", "success", "skipped"), ("commit", "success", "success")):
-            evidence = {"headSha": head, "conclusion": workflow,
-                        "jobs": [{"name": "windows-commands", "conclusion": result}]}
+    def test_ci_evidence_requires_matching_commit_and_passing_jobs(self):
+        jobs = ["linux-release", "windows-commands"]
+        for head, result in (("other", "success"), ("commit", "skipped"), ("commit", "success")):
+            evidence = {"headSha": head, "jobs": [{"name": name, "status": "completed", "conclusion": result}
+                                                  for name in jobs]}
             with patch.object(deploy, "run", side_effect=['[{"databaseId": 7}]', json.dumps(evidence)]):
-                if head == "commit" and workflow == result == "success":
-                    deploy.check_windows("commit", ["./v7/cmd"], io.StringIO())
+                if head == "commit" and result == "success":
+                    deploy.check_ci("commit", jobs, io.StringIO(), 0)
                 else:
-                    with self.assertRaisesRegex(ValueError, "no passing"):
-                        deploy.check_windows("commit", ["./v7/cmd"], io.StringIO())
+                    with self.assertRaisesRegex(ValueError, "not for|no passing"):
+                        deploy.check_ci("commit", jobs, io.StringIO(), 0)
+        running = {"headSha": "commit", "jobs": [{"name": "linux-release", "status": "in_progress", "conclusion": ""}]}
+        done = {"headSha": "commit", "jobs": [{"name": "linux-release", "status": "completed", "conclusion": "success"}]}
+        replies = ["[]", '[{"databaseId": 7}]', json.dumps(running), '[{"databaseId": 7}]', json.dumps(done)]
+        with patch.object(deploy, "run", side_effect=replies), patch.object(deploy.time, "sleep") as sleep:
+            deploy.check_ci("commit", ["linux-release"], io.StringIO(), float("inf"))
+        self.assertEqual(sleep.call_count, 2)
 
     def test_convergence_requires_one_complete_snapshot(self):
         def snapshot(*machines):
