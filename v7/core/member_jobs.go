@@ -80,7 +80,15 @@ func (q queueView) pinnedJob(id string) (*store.Job, error) {
 
 func (q queueView) pinnedRetained(cutoff int64, visit func(*store.Job) error) error {
 	return q.finished.retained(q.pin, cutoff, func(_ int64, id string) error {
-		j, err := q.finished.expanded(q.pin, id, func() (*store.Job, error) { return q.pinnedJob(id) })
+		// Views read names, projects, classes and checkpoints, never a
+		// finished job's input manifest.
+		j, err := q.finished.expanded(q.pin, id, func() (*store.Job, error) {
+			j, err := loadWorkerJob(q.pin, id)
+			if err != nil {
+				return nil, err
+			}
+			return &j.Job, nil
+		})
 		if err != nil || !j.State.Terminal() || j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
 			return err
 		}

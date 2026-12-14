@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"math"
@@ -200,7 +201,7 @@ func PagedGet(v *paged.View, table, id string, dst io.Writer) (bool, error) {
 func PagedData(v *paged.View, table, id string) (paged.Key, error) {
 	row, err := findRow(v, table, "id", id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return paged.Key{}, paged.ErrMissing
+		return paged.Key{}, fmt.Errorf("%w: %s %s", paged.ErrMissing, table, id)
 	}
 	return columnKey(table, row, 2), err
 }

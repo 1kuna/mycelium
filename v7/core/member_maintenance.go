@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -225,11 +226,11 @@ func (m *Member) Tick(ctx context.Context) error {
 			})
 		})
 		if err != nil && !errors.Is(err, command.ErrConflict) {
-			return err
+			return fmt.Errorf("machine %s event %d: %w", id, due.Op, err)
 		}
 	}
 	if err := m.orderEvent(ctx, term, command.Event{Op: command.Tick}, nil); err != nil {
-		return err
+		return fmt.Errorf("tick decision: %w", err)
 	}
 	// Reconstruct historical recipes on a pinned reader before taking
 	// the returned writer. Planning reads the tail at its actual base.
@@ -240,5 +241,8 @@ func (m *Member) Tick(ctx context.Context) error {
 			return err
 		}
 	}
-	return m.orderEvent(ctx, term, command.Event{Op: command.Plan}, nil)
+	if err := m.orderEvent(ctx, term, command.Event{Op: command.Plan}, nil); err != nil {
+		return fmt.Errorf("plan decision: %w", err)
+	}
+	return nil
 }
