@@ -111,18 +111,33 @@ func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock, budget *N
 // status (Alerts); it never ends the loop. While a pass is blocked on the
 // NAS, job changes wait in the queue's event log and are mirrored by the
 // next pass: no second NAS write is started while one hangs.
+//
+// A busy queue refuses reads it serves moments later, so a refused view is
+// retried like a failed pass instead of ending the queue.
 func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
 	v, err := q.View(ctx)
-	if err != nil {
-		return err
+	for err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		log.Printf("queue: checkpoint mirror: %v", err)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-m.clock.After(mirrorRetry):
+		}
+		v, err = q.View(ctx)
 	}
 	events, err := q.Events(ctx, v.Seq)
 	if err != nil {
 		return err
 	}
+	fresh := true
 	for {
 		var retry <-chan time.Time
-		if err := m.Pass(ctx, v); err != nil && ctx.Err() == nil {
+		if !fresh {
+			retry = m.clock.After(mirrorRetry)
+		} else if err := m.Pass(ctx, v); err != nil && ctx.Err() == nil {
 			log.Printf("queue: checkpoint mirror: %v", err)
 			retry = m.clock.After(mirrorRetry)
 		}
@@ -152,11 +167,14 @@ func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
 				drained = true
 			}
 		}
-		if v, err = q.View(ctx); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
+		next, err := q.View(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if fresh = err == nil; fresh {
+			v = next
+		} else {
+			log.Printf("queue: checkpoint mirror: %v", err)
 		}
 	}
 }
