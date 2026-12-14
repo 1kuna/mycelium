@@ -424,6 +424,12 @@ esac
 	if err := os.WriteFile(filepath.Join(dir, markerFile), stale, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The published tree carries its read-only ACL on macOS, and files
+	// created beneath it inherit entries chmod refuses to extend.
+	leftover := filepath.Join(dir, ".myce-exit.json")
+	if err := os.WriteFile(leftover, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
 		t.Fatal("an environment without Pixi's activation was offered as ready")
 	}
@@ -443,6 +449,9 @@ esac
 	if err != nil || strings.TrimSpace(string(out)) != "tool "+filepath.Join(act.Dir, ".pixi", "envs", "default", "lib", "tool") ||
 		act.Env["TOOL_NOLOGO"] != "1" || !slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
 		t.Fatalf("job did not get Pixi's activation: %v %q %+v", err, out, act.Env)
+	}
+	if exists(leftover) {
+		t.Fatal("a stale published environment was rebuilt in place")
 	}
 }
 
