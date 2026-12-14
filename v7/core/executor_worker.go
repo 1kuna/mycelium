@@ -373,7 +373,6 @@ type custodyStep struct {
 	ref            contract.AttemptRef
 	output         bytes.Buffer
 	sizes          map[string]uint64
-	inputBytes     map[string]int // packed input by row kind, named when it overflows
 	advertisements map[contract.AttemptRef]*launchBasis
 	retained       map[contract.AttemptRef]store.PagedAttempt
 }
@@ -495,33 +494,13 @@ func (s *custodyStep) addInput(row custodyInputRow) error {
 	}
 	if s.tx == nil {
 		buf := &s.req.custodyBase.packed
-		if s.inputBytes == nil {
-			s.inputBytes = map[string]int{}
-		}
-		s.inputBytes[row.kind()] += data.Len()
 		if data.Len()+buf.Len() > paged.StepPages*paged.PageSize {
-			return fmt.Errorf("%w: custody input exceeds one step (%v)", paged.ErrBusy, s.inputBytes)
+			return fmt.Errorf("%w: custody input exceeds one step", paged.ErrBusy)
 		}
 		buf.Write(data.Bytes())
 		return nil
 	}
 	return s.appendInput(data.Bytes())
-}
-
-func (r custodyInputRow) kind() string {
-	switch {
-	case r.Slot != nil:
-		return "slot"
-	case r.Peer != nil:
-		return "peer"
-	case r.Retained != nil:
-		return "retained"
-	case r.Preparation != nil:
-		return "preparation"
-	case r.ReadOnlyPeer:
-		return "peer grant"
-	}
-	return "grant"
 }
 
 func (s *custodyStep) appendInput(part []byte) error {
