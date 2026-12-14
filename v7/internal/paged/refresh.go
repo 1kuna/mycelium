@@ -95,7 +95,7 @@ func (s *Store) refreshSeed(ctx context.Context, base Root, pin string, sequence
 		return err
 	}
 	if !s.writer.TryLock() {
-		return ErrBusy
+		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)
@@ -142,7 +142,7 @@ func (s *Store) refreshSeed(ctx context.Context, base Root, pin string, sequence
 	c.Seal.Root.Sequence = sequence
 	c.Remaining = s.limits.SnapshotBytes - int64(len(magic)+binary.Size(base)+sha256.Size) - payload
 	if payload < 0 || c.Remaining < 0 {
-		return ErrBusy
+		return busy("snapshot space exhausted")
 	}
 	if err := c.hashIndex(ctx, newStep(tx, &s.pages)); err != nil {
 		return err
@@ -151,7 +151,7 @@ func (s *Store) refreshSeed(ctx context.Context, base Root, pin string, sequence
 		return ErrCorrupt
 	}
 	if c.Seal.Root.Bytes > s.limits.PinnedBytes {
-		return ErrBusy
+		return busy("root exceeds pinned limit")
 	}
 	raw, _ := binary.Append(nil, binary.BigEndian, c.Seal.Root)
 	res, err := tx.Exec("UPDATE active SET gen=?,root=? WHERE singleton=1 AND gen=?", c.Generation, raw, c.BaseID)

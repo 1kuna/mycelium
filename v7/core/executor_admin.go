@@ -42,7 +42,7 @@ func (a *adminInput) Write(p []byte) (int, error) {
 	budget := 32*paged.PageSize + int(fields)
 	n := min(len(p), budget-len(a.raw))
 	if n < len(p) && (a.in.Op == command.SetSetting || len(bytes.Trim(p[n:], " \t\r\n")) != 0) {
-		return 0, paged.ErrBusy
+		return 0, fmt.Errorf("%w: command input exceeds its budget", paged.ErrBusy)
 	}
 	a.raw = append(a.raw, p[:n]...)
 	return len(p), nil

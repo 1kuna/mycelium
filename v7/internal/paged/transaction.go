@@ -104,7 +104,7 @@ func (s *stepTx) charge(size int64, writing bool) error {
 		return nil
 	}
 	if size < 0 || size > s.pages*PageSize {
-		return ErrBusy
+		return busy("step pages exhausted")
 	}
 	pages := (size + PageSize - 1) / PageSize
 	s.pages -= pages
@@ -136,7 +136,7 @@ func (s *stepTx) QueryRowContext(ctx context.Context, query string, args ...any)
 func (s *stepTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	s.operations--
 	if s.operations < 0 {
-		return nil, ErrBusy
+		return nil, busy("step operations exhausted")
 	}
 	return s.Tx.ExecContext(ctx, query, args...)
 }
@@ -285,7 +285,7 @@ func (v View) ReadStep(fn func(*View) error) error {
 		return err
 	}
 	if v.step.operations < 0 {
-		return ErrBusy
+		return busy("read step operations exhausted")
 	}
 	return nil
 }
@@ -311,7 +311,7 @@ func (s *Store) AdvanceIndexed(ctx context.Context, b Binding, expected uint64, 
 
 func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error), indexed bool, limit int) (Seal, bool, error) {
 	if !s.writer.TryLock() {
-		return Seal{}, false, ErrBusy
+		return Seal{}, false, busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	stop := ctx
@@ -321,7 +321,7 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 		p = apply
 	}
 	if !s.reserve(p, poolSize, false) {
-		return Seal{}, false, ErrBusy
+		return Seal{}, false, busy("step pool full")
 	}
 	defer s.release(p, poolSize)
 	if b.Base != s.Current() || b.Base.Index == math.MaxUint64 || b.Next.Index != b.Base.Index+1 ||
@@ -530,7 +530,7 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 				}
 			}
 			if r.Size > c.Remaining {
-				return ErrBusy
+				return busy("snapshot space exhausted")
 			}
 			c.Remaining -= r.Size
 		}
@@ -551,7 +551,7 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 // an ordered decision, never the result of a partial step.
 func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
 	if !s.writer.TryLock() {
-		return ErrBusy
+		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)
@@ -672,7 +672,7 @@ func (b *Batch) Compose(c *Cursor, key Key, parts ...Part) (bool, error) {
 		if p.source != nil {
 			n := min(p.source.Size()-a.Offset, min(8, available/2)*PageSize)
 			if n <= 0 {
-				return false, ErrBusy
+				return false, busy("step pages exhausted")
 			}
 			if err := b.View().ReserveInput(n); err != nil {
 				return false, err

@@ -131,7 +131,7 @@ func (s *submissionInput) readFiles(ctx context.Context, d *json.Decoder, source
 			return err
 		}
 		if len(name.(string))+len(raw) > 2*paged.PageSize {
-			return paged.ErrBusy
+			return fmt.Errorf("%w: manifest entry exceeds its budget", paged.ErrBusy)
 		}
 		if _, err := insert.ExecContext(ctx, group, []byte(name.(string)), raw); err != nil {
 			return err
@@ -213,7 +213,7 @@ func (s *submissionInput) readShared(ctx context.Context, d *json.Decoder, sourc
 			}
 			compact.Write(raw)
 			if compact.Len() > 32*paged.PageSize {
-				return nil, paged.ErrBusy
+				return nil, fmt.Errorf("%w: compact manifest exceeds its budget", paged.ErrBusy)
 			}
 		}
 		if _, err := d.Token(); err != nil {
@@ -508,7 +508,7 @@ func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body
 			return nil, err
 		}
 		if compact.Len()+len(raw)+len(key) > 32*paged.PageSize {
-			return nil, paged.ErrBusy
+			return nil, fmt.Errorf("%w: compact manifest exceeds its budget", paged.ErrBusy)
 		}
 		if compact.Len() > 1 {
 			compact.WriteByte(',')

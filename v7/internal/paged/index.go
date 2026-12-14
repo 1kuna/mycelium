@@ -333,7 +333,7 @@ func (c *checkpoint) verifyEdits(ctx context.Context, work *stepTx) error {
 				return err
 			}
 			if payload < 0 || payload > c.Remaining {
-				return ErrBusy
+				return busy("index snapshot space exhausted")
 			}
 			c.Remaining -= payload
 			c.Phase = measureRoot
@@ -389,7 +389,7 @@ func (c *checkpoint) hashIndex(ctx context.Context, work *stepTx) error {
 	root.Digest, root.Count, root.Bytes = p.Hash, p.Count, p.Bytes
 	size := int64(binary.Size(snapshotRecord{}))
 	if root.Count < 0 || root.Count > c.Remaining/size {
-		return ErrBusy
+		return busy("index snapshot space exhausted")
 	}
 	c.Remaining -= root.Count * size
 	c.Phase = sealed

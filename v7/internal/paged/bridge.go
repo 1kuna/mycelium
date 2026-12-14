@@ -108,7 +108,7 @@ func (v *View) Last(space Space, owner uint64) (Record, error) {
 // actual projection file and directory again at the pin retirement point.
 func (s *Store) Freeze(ctx context.Context, fn func(*View, func() error) error) error {
 	if !s.writer.TryLock() {
-		return ErrBusy
+		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)
