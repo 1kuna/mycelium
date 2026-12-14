@@ -186,8 +186,11 @@ marked released before a worker restart. The receipt records the view
 failure and lists any newly built image that remains cached. An image
 already cached before the fallback does not appear as a retained launch artifact.
 
-In `myce status JOB_ID --json`, check `worker_data_deletions[ATTEMPT]` for
-`verified: true` and the `removed` scopes. `environment_view` records the clone
+In `myce status JOB_ID --json`, `spec.worker_data` shows the setting and
+`worker_data_deletions[ATTEMPT]` the receipt: check `verified: true` and the
+`removed` scopes. An attempt that ended without a result (lost contact, moved,
+refused) is deleted with a receipt too. Until a receipt arrives,
+`worker_data_pending[ATTEMPT]` names the host that still holds or owes it. `environment_view` records the clone
 method and preparation time. `retained` lists shared cache scopes and
 `retained_artifacts` lists verified image and wheel identities when present.
 The worker unlinks the files. Queue and NAS copies follow their normal retention.

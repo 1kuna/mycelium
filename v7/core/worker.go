@@ -310,7 +310,10 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		for _, id := range slices.Sorted(maps.Keys(reported)) {
 			r := reported[id]
 			a := w.attemptOr(id)
-			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase != contract.PhaseReleased && a == nil) {
+			// A deletion receipt settles a released attempt. One the queue
+			// still holds live (ended without a result: abandoned) is
+			// released first; the worker repeats the receipt until acked.
+			if r.PrivateData && a == nil && (r.Phase != contract.PhaseReleased || r.Deletion != nil) {
 				if w.custody != nil {
 					w.custody.Deletions = append(w.custody.Deletions, r)
 				} else {
@@ -657,7 +660,15 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		q.releaseAttempt(w, w.attempt(id), r.Cause)
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
 	case contract.PhaseExited:
-		return nil, false // the result arrives through Complete
+		if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt {
+			return nil, false // the result arrives through Complete
+		}
+		// The job ended before its attempt (a failed job still stops it):
+		// Complete refuses the result, so release the attempt without it.
+		wa := w.attempt(id)
+		q.releaseAttempt(w, wa, nil)
+		d := releaseDirective(wa)
+		return &d, false
 	}
 	return stopDirective(a), false
 }
@@ -1169,7 +1180,8 @@ func acknowledgeDeletion(a *store.Attempt, ok bool, machine string, r contract.A
 		}
 		return nil
 	}
-	if !a.ResultTransferred {
+	if !a.ResultTransferred && a.Outcome == contract.OutcomeAccepted {
+		// An accepted outcome whose result never arrived is not settled.
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
