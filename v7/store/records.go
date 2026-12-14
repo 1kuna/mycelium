@@ -237,6 +237,17 @@ type Preparation struct {
 	Deadline      time.Time   `json:"deadline"`                // fixed when the queue issues the receipt
 	ProgressUntil time.Time   `json:"progress_until,omitzero"` // end of the latest installer progress
 	Fault         *BuildFault `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
+	Ended         bool        `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
+}
+
+// End stops the build's progress now. The receipt stays until the next plan
+// pass, which ends the start windows paused on it with credit up to here.
+func (p Preparation) End(now time.Time) *Preparation {
+	if now.Before(p.ProgressUntil) {
+		p.ProgressUntil = now
+	}
+	p.Ended = true
+	return &p
 }
 
 // BuildFault is a failed build's cause and, for an installer failure, the
