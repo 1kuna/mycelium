@@ -471,11 +471,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err != nil {
 		var failure *contract.CauseError
 		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
-			if free, _, statErr := localfs.Usage(volume); statErr == nil && free < staging/8 {
-				// A full staging volume only gives a lower bound. Grow
-				// geometrically so each corrective build covers more ground.
-				return marker{}, c.recordDiskOverage(r.Key, staging, 4*staging, err)
-			}
+			// The installer writes only to its bounded volume, so running out
+			// of space means the volume was too small, even when the installer
+			// removed its partial files before exiting. A full volume gives only
+			// a lower bound: grow geometrically so each correction covers more.
+			return marker{}, c.recordDiskOverage(r.Key, staging, 4*staging, err)
 		}
 		return marker{}, err
 	}

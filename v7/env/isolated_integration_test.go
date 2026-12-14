@@ -431,9 +431,11 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 		}
 		_, err = io.CopyN(f, zeroes{}, 1100<<20)
 		if err = errors.Join(err, f.Close()); errors.Is(err, syscall.ENOSPC) {
+			// uv removes its partial extraction before exiting, so the
+			// volume looks nearly empty afterwards.
 			runner.fail = true
 			fmt.Fprintln(spec.Logs, "No space left on device")
-			return nil
+			return os.Remove(f.Name())
 		}
 		if err != nil {
 			return err
