@@ -114,7 +114,8 @@ another machine or waits as `cant_run_anywhere` naming the failed check. Fix
 the extension or the machine, then run `myce extension check` to decide it
 again (a new digest or a driver change also does). The check's data is the
 baseline `input` bundled in the extension folder (`MYCE_CHECK_INPUT`). It sees
-the job's models (`MYCE_MODEL_*`) but never the job's inputs. Put generated files in
+the job's models (`MYCE_MODEL_*`) but never the inputs of the job it runs
+before. A check job's own declared inputs stay visible. Put generated files in
 `MYCE_EXTENSION_CACHE`. For a check that needs a whole host, add `--reserve`.
 Only Ctrl-C cancels a waiting check. If the wait fails for any other reason
 (the queue is unreachable, the connection drops or the client is stopped), the

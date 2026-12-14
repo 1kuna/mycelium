@@ -499,13 +499,16 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	attemptEnv := func(act contract.Activation) map[string]string {
 		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
 	}
-	// The check's data is its extension's fixture (MYCE_CHECK_INPUT). It
-	// keeps the job's models but never sees the job's inputs, so a verdict
-	// reused on this machine cannot depend on one job's data.
-	models := maps.Clone(st.Env)
-	maps.DeleteFunc(models, func(k, _ string) bool { return !strings.HasPrefix(k, contract.EnvModelPrefix) })
+	// A check that runs before an ordinary job's command keeps that job's
+	// models but never sees its inputs: the verdict is reused for later jobs
+	// on this machine. A check job's own inputs are its declared check data.
+	checkInputs := st.Env
+	if !l.CheckOnly {
+		checkInputs = maps.Clone(st.Env)
+		maps.DeleteFunc(checkInputs, func(k, _ string) bool { return !strings.HasPrefix(k, contract.EnvModelPrefix) })
+	}
 	checkEnv := func(act contract.Activation) map[string]string {
-		return procenv.Attempt(w.environ, l, a.dirs, act, models, devices, w.cfg.Node.Host)
+		return procenv.Attempt(w.environ, l, a.dirs, act, checkInputs, devices, w.cfg.Node.Host)
 	}
 	var act contract.Activation
 	var err error

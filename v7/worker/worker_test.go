@@ -1201,6 +1201,23 @@ func TestQualificationCheckNeverSeesJobInputs(t *testing.T) {
 	}
 }
 
+// A check job's declared inputs are its check data.
+func TestCheckJobSeesItsOwnInputs(t *testing.T) {
+	h := newHarness(t)
+	capture := checkEnvCapture{env: make(chan map[string]string, 1)}
+	h.w.cfg.Envs = capture
+	h.w.cfg.Stager = fakeStager{env: map[string]string{"MYCE_INPUT_FIXTURE": "/job/fixture"}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Extension = &contract.Extension{Name: "x", Version: "1"}
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Check, l.CheckOnly = true, true
+	})}})
+	h.cycle()
+	if check := <-capture.env; check["MYCE_INPUT_FIXTURE"] != "/job/fixture" {
+		t.Fatalf("check job environment = %v", check)
+	}
+}
+
 func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 	for _, cancelled := range []bool{true, false} {
 		t.Run(fmt.Sprintf("cancelled=%t", cancelled), func(t *testing.T) {

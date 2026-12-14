@@ -322,8 +322,8 @@ The check reads the baseline's `input` from the extension folder as
 `MYCE_CHECK_INPUT` and writes `MYCE_CHECK_OUTPUT`. When a job's first attempt
 on a machine runs the check, the check gets that job's models
 (`MYCE_MODEL_*`) and environment but not its inputs (`MYCE_INPUT_*`). Its
-verdict is reused for later jobs. Keep fixture data in the extension folder,
-never derived from customer work.
+verdict is reused for later jobs. A check job submitted with
+`extension_check` keeps its own declared inputs as check data.
 `myce portability --extension NAME@VERSION` lists uncovered targets.
 
 Jobs then name the extension, not a command:
