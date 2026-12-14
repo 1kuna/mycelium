@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"sort"
 )
@@ -106,7 +107,7 @@ func (d directory) load(key []byte, next bool) (leaf, error) {
 				step := d.db.(*stepTx)
 				step.operations--
 				if step.operations < 0 {
-					return leaf{}, ErrBusy
+					return leaf{}, fmt.Errorf("%w: step operations exhausted", ErrBusy)
 				}
 				return page.leaf, nil
 			}

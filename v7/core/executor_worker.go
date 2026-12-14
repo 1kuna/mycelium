@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -494,7 +495,7 @@ func (s *custodyStep) addInput(row custodyInputRow) error {
 	if s.tx == nil {
 		buf := &s.req.custodyBase.packed
 		if data.Len()+buf.Len() > paged.StepPages*paged.PageSize {
-			return paged.ErrBusy
+			return fmt.Errorf("%w: custody input exceeds one step", paged.ErrBusy)
 		}
 		buf.Write(data.Bytes())
 		return nil
