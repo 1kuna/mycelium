@@ -284,6 +284,9 @@ func (b *Batch) indexEdit(k Key, attr, object int64) error {
 	if _, err := b.sql().ExecContext(b.ctx, "UPDATE indexed SET payload=payload+? WHERE gen=?", delta, b.id); err != nil {
 		return err
 	}
+	if b.seed != nil {
+		return nil
+	}
 	_, err = b.sql().ExecContext(b.ctx, "INSERT OR IGNORE INTO changed_keys VALUES(?,?)", b.id, k.bytes())
 	return err
 }

@@ -324,6 +324,7 @@ func (s *Store) Current() Root {
 // A batch has one owner. An error, including a failed write that the
 // caller ignores, poisons the entire private generation.
 type Batch struct {
+	origin    Key
 	seed      *sql.Tx
 	remaining int64
 	step      *stepTx
@@ -636,6 +637,9 @@ func (b *Batch) bind(k Key, attr, id int64) error {
 	} else {
 		_, err = b.sql().ExecContext(b.ctx, `INSERT INTO facts VALUES(?,?,?,?)
         ON CONFLICT(gen,k) DO UPDATE SET attr=excluded.attr,object=excluded.object`, b.id, k.bytes(), attr, id)
+	}
+	if err == nil && b.origin.Space != 0 && k.Space != Column && k.Space != Lookup {
+		_, err = b.seed.Exec("INSERT OR IGNORE INTO seed_keys VALUES(?,?)", b.origin.bytes(), k.bytes())
 	}
 	if err == nil && b.step != nil {
 		err = b.step.effect(b, k, false)

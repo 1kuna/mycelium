@@ -29,7 +29,7 @@ func (sum rowChecksum) withPin(pin string) rowChecksum {
 
 const sourceSchema = `SELECT type,name,tbl_name,sql FROM sqlite_schema
 		WHERE tbl_name NOT IN ('migration_seeds','migration_cleanup','migration_budget','migration_parts',
-			'migration_members','migration_seals','seed_pin')
+			'migration_members','migration_seals','seed_pin','seed_delta')
 		AND name<>'forget_seed'
 		ORDER BY type,name`
 

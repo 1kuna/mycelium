@@ -85,7 +85,7 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 		if err := checkSeed(t.tx); err != nil {
 			return err
 		}
-		_, want, err := verifySeed(ctx, t.tx)
+		pin, want, err := verifySeed(ctx, t.tx)
 		if err != nil {
 			return err
 		}
@@ -99,34 +99,14 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 		}
 		next := paged.Position{Index: base.Index + 1, Term: 1, Sequence: seq}
 		return dst.Replace(ctx, base, next, func(b *paged.Batch) error {
-			got, err := scanSource(ctx, t.tx, func(table string, row int64, col int, class string, bits uint64, size int64, data io.Reader) error {
-				if err := putColumn(b, table, row, col, class, bits, size, data); err != nil {
-					return err
-				}
-				if table == Receivers && col == 1 && size > ReceiverInlineLimit {
-					var id bytes.Buffer
-					if err := b.View().Copy(columnKey(table, row, col), &id); err != nil {
-						return err
-					}
-					return indexReceiver(b, row, id.String())
-				}
-				if table == SubmissionDeliveries && col == 2 {
-					return indexSubmission(b, row)
-				}
-				if (table == Machines || table == "receipts") && col == 2 {
-					return indexSessions(b, table, row)
-				}
-				if table == Extensions && col == 2 {
-					return indexExtension(b, columnKey(table, row, col))
-				}
-				if (table == Jobs || table == Attempts) && col == 2 {
-					return indexControl(ctx, t.tx, b, columnKey(table, row, col), table)
-				}
-				return nil
-			})
+			if err := b.BeginSeed(pin); err != nil {
+				return err
+			}
+			got, err := scanSource(ctx, t.tx, projectColumns(ctx, t, b))
 			if err != nil {
 				return err
 			}
+			b.SeedSource(protectionSource)
 			if err := seedProtection(t, b); err != nil {
 				return err
 			}
@@ -140,6 +120,37 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 			return nil
 		})
 	})
+}
+
+var protectionSource = paged.Key{Space: paged.Configuration}
+
+func projectColumns(ctx context.Context, t *Tx, b *paged.Batch) visitColumn {
+	return func(table string, row int64, col int, class string, bits uint64, size int64, data io.Reader) error {
+		b.SeedSource(columnKey(table, row, 0))
+		if err := putColumn(b, table, row, col, class, bits, size, data); err != nil {
+			return err
+		}
+		if table == Receivers && col == 1 && size > ReceiverInlineLimit {
+			var id bytes.Buffer
+			if err := b.View().Copy(columnKey(table, row, col), &id); err != nil {
+				return err
+			}
+			return indexReceiver(b, row, id.String())
+		}
+		if table == SubmissionDeliveries && col == 2 {
+			return indexSubmission(b, row)
+		}
+		if (table == Machines || table == "receipts") && col == 2 {
+			return indexSessions(b, table, row)
+		}
+		if table == Extensions && col == 2 {
+			return indexExtension(b, columnKey(table, row, col))
+		}
+		if (table == Jobs || table == Attempts) && col == 2 {
+			return indexControl(ctx, t.tx, b, columnKey(table, row, col), table)
+		}
+		return nil
+	}
 }
 
 // CatchUp consumes every intervening journal sequence. A gap is fatal,
@@ -158,7 +169,7 @@ func (j *Journal) CatchUp(ctx context.Context, seed *DB, dst *paged.Store) error
 			return err
 		}
 	}
-	if err := seed.ConvertSeed(ctx, dst); err != nil {
+	if err := seed.refreshProjection(ctx, dst, pin); err != nil {
 		return err
 	}
 	return j.AdvanceSeed(pin, dst.Current().Sequence)
@@ -373,4 +384,108 @@ func indexSessions(b *paged.Batch, table string, row int64) error {
 		}
 	}
 	return nil
+}
+
+// The seed transaction supplies the exact final images. A row written
+// repeatedly while the initial conversion ran only needs one replacement.
+// Keep the SQL watermark until the paged publication is durable.
+func (seed *DB) refreshProjection(ctx context.Context, dst *paged.Store, pin string) error {
+	base := dst.Current()
+	if base.Index == 0 {
+		return seed.ConvertSeed(ctx, dst)
+	}
+	err := seed.Read(func(t *Tx) error {
+		if err := checkSeed(t.tx); err != nil {
+			return err
+		}
+		seq, err := t.Sequence()
+		if err != nil {
+			return err
+		}
+		if seq == base.Sequence {
+			return dst.CheckSeed(ctx, base, pin)
+		}
+		// An older projection cannot resume once a different copy has
+		// discarded its required suffix.
+		var floor uint64
+		if err := t.tx.QueryRowContext(ctx, "SELECT seq FROM seed_delta WHERE tbl='' AND n=0").Scan(&floor); err != nil {
+			return err
+		}
+		if floor > base.Sequence {
+			return paged.ErrBase
+		}
+		return dst.RefreshSeed(ctx, base, pin, seq, func(b *paged.Batch) error {
+			rows, err := t.tx.QueryContext(ctx, "SELECT tbl,n FROM seed_delta WHERE seq>? ORDER BY tbl,n", base.Sequence)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			writer := &PagedTx{b: b}
+			visit := projectColumns(ctx, t, b)
+			var sum rowChecksum
+			var meta, protect bool
+			for rows.Next() {
+				var table string
+				var n int64
+				if err := rows.Scan(&table, &n); err != nil {
+					return err
+				}
+				if !slices.Contains(sourceTables, table) || table == "sqlite_schema" {
+					return ErrManifest
+				}
+				meta = meta || table == "meta"
+				protect = protect || table == Extensions || table == Attempts || table == Jobs
+				key := columnKey(table, n, 0)
+				if err := b.ResetSource(key); err != nil {
+					return err
+				}
+				r, err := b.View().Seek(key)
+				if err != nil && err != io.EOF {
+					return err
+				}
+				if r.Key == key {
+					if err := writer.dropRow(table, n); err != nil {
+						return err
+					}
+				}
+				if err := sum.scan(ctx, t.tx, nil, visit, table, "SELECT rowid,* FROM "+table+" WHERE rowid=?", n); err != nil {
+					return err
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if !meta {
+				return ErrManifest
+			}
+			if protect {
+				if err := b.ResetSource(protectionSource); err != nil {
+					return err
+				}
+				return seedProtection(t, b)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	applied := dst.Current().Sequence
+	if applied == base.Sequence {
+		return nil
+	}
+	seed.wmu.Lock()
+	defer seed.wmu.Unlock()
+	tx, err := seed.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE seed_delta SET seq=max(seq,?) WHERE tbl='' AND n=0", applied); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM seed_delta WHERE tbl<>'' AND seq<=?", applied); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
