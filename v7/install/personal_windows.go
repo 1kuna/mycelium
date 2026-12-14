@@ -37,7 +37,7 @@ func WindowsConfig() (string, error) {
 
 func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("choose join, off, status or move")
+		return errors.New("choose join, discover, off, status or move")
 	}
 	f := flag.NewFlagSet(WindowsPersonalCommand, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
@@ -61,7 +61,7 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 		return err
 	}
 	defer lock.Close()
-	if args[0] != "off" && args[0] != "status" {
+	if args[0] != "off" && args[0] != "status" && args[0] != "discover" {
 		if err := localfs.TryLock(lock); err != nil {
 			return errors.New("the worker or storage setup is active")
 		}
@@ -80,6 +80,8 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 			return err
 		}
 		return writeFile(marker, []byte("joined\n"), 0o600)
+	case "discover":
+		return discoverFleet(ctx, out)
 	case "off":
 		c, err := client.FromInstalled(config)
 		if err != nil {
@@ -102,7 +104,7 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 		}
 		return moveWindows(ctx, config, n, *data, windowsDistroMove{wsl.Terminate, wsl.Location, wsl.Move})
 	default:
-		return errors.New("choose join, off, status or move")
+		return errors.New("choose join, discover, off, status or move")
 	}
 }
 
@@ -175,25 +177,31 @@ func joinWindows(ctx context.Context, config string, n contract.NodeConfig, data
 		return err
 	}
 	step(Step{ID: "linux", State: StepDone})
-	return runStep(step, "register", "Registering this PC with the fleet, Off", func() error {
-		return registerWindowsOff(ctx, config, n)
-	})
+	return registerWindowsOff(ctx, config, n, step)
 }
 
-func registerWindowsOff(ctx context.Context, config string, n contract.NodeConfig) error {
+func registerWindowsOff(ctx context.Context, config string, n contract.NodeConfig, step func(Step)) error {
 	c, err := client.FromInstalled(config)
 	if err != nil {
 		return err
 	}
 	// Register with the WSL lane the worker runs jobs in. The bridge only
 	// starts when the guest has Linux confinement.
-	ready, cancel := context.WithTimeout(ctx, 45*time.Second)
-	guest, err := wsl.Open(ready, ctx, n.WSLDistro, n.StateRoot)
-	cancel()
-	if err != nil {
+	var guest *wsl.Client
+	if err := runStep(step, "sandbox", "Starting the WSL2 runtime and checking its job sandbox", func() error {
+		ready, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		guest, err = wsl.Open(ready, ctx, n.WSLDistro, n.StateRoot)
+		if err != nil {
+			return wsl.WithBridgeLog(ctx, n.WSLDistro, err)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	err = worker.RegisterOff(ctx, c, wsl.Probe{Prober: probe.Local(n), Guest: guest}, n, Version)
+	err = runStep(step, "register", "Registering this PC with the fleet, Off", func() error {
+		return worker.RegisterOff(ctx, c, wsl.Probe{Prober: probe.Local(n), Guest: guest}, n, Version)
+	})
 	return errors.Join(err, guest.Close(), wsl.Terminate(ctx, n.WSLDistro))
 }
 

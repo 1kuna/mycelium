@@ -11,6 +11,7 @@ on:
       - 'apps/windows-tray/**'
       - 'scripts/build-personal-windows.ps1'
       - 'scripts/test-personal-windows.ps1'
+      - 'scripts/test-msi-ui.ps1'
       - go.mod
       - go.sum
 
@@ -123,7 +124,9 @@ jobs:
       - name: Test Windows Job Object custody and default subprocess streams
         if: matrix.check == 'runtime'
         shell: pwsh
-        run: go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
+        run: |
+          go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
+          go test -v -count=1 -timeout=2m ./v7/install -run '^TestWindowsDiscovery$'
       - name: Exercise commands, Off and cross-volume recovery on an isolated NTFS volume
         if: matrix.check == 'commands' || matrix.check == 'storage'
         env:
@@ -177,6 +180,15 @@ jobs:
           $version = "windows-personal-$(git rev-parse --short=9 HEAD)"
           ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.1 -Output $msi
           ./scripts/test-personal-windows.ps1 -Msi $msi -PreviousMsi $previous -PreviousVersion $previousVersion -Version $version
+          ./scripts/test-msi-ui.ps1 -Msi $msi -Screenshots "$env:RUNNER_TEMP/msi-ui"
+      - name: Keep the installer and app screenshots
+        if: always() && matrix.check == 'msi'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: msi-ui-screenshots
+          path: ${{ runner.temp }}/msi-ui
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Retain the tested installer for a Windows release
         if: matrix.check == 'msi' && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

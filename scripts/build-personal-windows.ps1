@@ -41,7 +41,7 @@ try {
     Sign-Artifact $worker
     $object = Join-Path $stage 'Mycelium.wixobj'
     & (Join-Path $wix 'candle.exe') -nologo -ext WixUIExtension -ext WixUtilExtension `
-        "-dStage=$payload" "-dProductVersion=$InstallerVersion" "-dAssets=$(Join-Path $project 'Assets')" `
+        "-dStage=$payload" "-dProductVersion=$InstallerVersion" `
         -out $object (Join-Path $project 'Installer.wxs')
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outputPath) | Out-Null
     & (Join-Path $wix 'light.exe') -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us `

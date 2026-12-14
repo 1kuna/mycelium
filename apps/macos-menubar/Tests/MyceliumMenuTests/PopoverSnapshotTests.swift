@@ -68,3 +68,30 @@ struct PopoverSnapshotTests {
         #expect(off.size == NSSize(width: 16, height: 16))
     }
 }
+
+@MainActor
+@Suite("Join steps snapshot")
+struct JoinStepsSnapshotTests {
+    @Test(arguments: [false, true])
+    func joining(dark: Bool) throws {
+        var p = JoinProgress.mac
+        let now = Date.now
+        p.apply(StepEvent(step: "find", state: "done", detail: "https://queue.example:7332"), at: now.addingTimeInterval(-5))
+        p.apply(StepEvent(step: "verify", state: "done"), at: now.addingTimeInterval(-4))
+        p.apply(StepEvent(step: "install", state: "failed", detail: "the worker data folder is not empty"), at: now)
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let view = NSHostingView(rootView: JoinStepsView(progress: p).padding(16).frame(width: PopoverView.width)
+            .background(Color(nsColor: .windowBackgroundColor)))
+        view.appearance = appearance
+        view.frame = NSRect(origin: .zero, size: view.fittingSize)
+        view.layoutSubtreeIfNeeded()
+        let rep = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: rep)
+        if let folder = ProcessInfo.processInfo.environment["MYCE_SCREENSHOTS"] {
+            try #require(rep.representation(using: .png, properties: [:]))
+                .write(to: URL(filePath: folder).appending(path: "join-steps-\(dark ? "dark" : "light").png"))
+        }
+        #expect(rep.size.height > 100) // Four rows and a failure message.
+        #expect(PopoverSnapshotTests.greenPixels(rep) > 20) // Two finished steps.
+    }
+}

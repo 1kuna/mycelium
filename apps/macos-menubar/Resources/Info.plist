@@ -28,7 +28,11 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Mycelium connects to your fleet queue to join and lend this Mac's compute.</string>
+	<string>Mycelium finds your fleet on this network and connects to it to lend this Mac's compute.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_mycelium._tcp</string>
+	</array>
 	<key>NSHumanReadableCopyright</key>
 	<string>Mycelium</string>
 </dict>

@@ -10,8 +10,9 @@ import (
 // state and what it is doing now. Apps read one JSON object per stdout line.
 //
 // Steps, in order: find (the fleet on the network or at the code's
-// address), verify (the join code), linux (Windows: the dedicated WSL2
-// distro), install (the worker), register (with the fleet, Off). Qualification
+// address), verify (the join code), then on Windows linux (the dedicated
+// WSL2 distro) and sandbox (its runtime and job sandbox), on a Mac install
+// (the worker), and last register (with the fleet, Off). Qualification
 // checks follow as their own command.
 type Step struct {
 	ID     string    `json:"step"`

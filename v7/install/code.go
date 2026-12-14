@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -290,4 +291,21 @@ func claimCode(ctx context.Context, code, origin, host string, report func(Step)
 		return "", "", "", errors.Join(failures...)
 	}
 	return "", "", "", errors.New("no fleet on this network recognises this code: it may be mistyped, used or expired")
+}
+
+// discoverFleet prints "found" when a queue answers on the local network
+// within a few seconds, else "none", so an app can ask only for the code.
+func discoverFleet(ctx context.Context, out io.Writer) error {
+	browse, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	found, err := discover(browse)
+	if err != nil {
+		return err
+	}
+	for range found {
+		_, err = fmt.Fprintln(out, "found")
+		return err
+	}
+	_, err = fmt.Fprintln(out, "none")
+	return err
 }

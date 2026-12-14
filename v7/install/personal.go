@@ -44,6 +44,8 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return errors.New("the worker installation is unreadable")
 	}
 	switch args[0] {
+	case "discover":
+		return discoverFleet(ctx, stdout)
 	case "move":
 		if _, err := os.Stat(marker); err != nil {
 			return errors.New("join the fleet first")
