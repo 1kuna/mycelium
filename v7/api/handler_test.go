@@ -205,9 +205,9 @@ func TestAuthentication(t *testing.T) {
 		method, path, _ := strings.Cut(route, " ")
 		for _, auth := range []string{"", "Bearer wrong", "Basic " + basic("myce", "wrong")} {
 			w := serve(h, call{method: method, path: path, body: "{}", header: map[string]string{"Authorization": auth}})
-			if route == contract.RouteRedeem {
+			if route == contract.RouteRedeem || route == contract.RouteClaim {
 				if w.Code != http.StatusTeapot {
-					t.Errorf("redeem did not reach the join handler: %d", w.Code)
+					t.Errorf("%s did not reach the join handler: %d", route, w.Code)
 				}
 				continue
 			}
@@ -252,7 +252,7 @@ func allRoutes() []string {
 		contract.RouteEvidence, contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RouteCheckpoint, contract.RouteLogBatch, contract.RouteSleep, contract.RouteLeave, contract.RouteHostOff,
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RoutePolicySet, contract.RouteParityList, contract.RouteParityAdd,
-		contract.RouteParityDel, contract.RouteInvite, contract.RouteRedeem, contract.RouteRelease, contract.RouteReleaseSet, contract.RouteArtifact,
+		contract.RouteParityDel, contract.RouteInvite, contract.RouteRedeem, contract.RouteClaim, contract.RouteRelease, contract.RouteReleaseSet, contract.RouteArtifact,
 	} {
 		r = strings.NewReplacer("{id}", "example-job-id", "{hash}", sha, "{digest}", sha, "{project}", "p", "{name}", "n").Replace(r)
 		out = append(out, r)
