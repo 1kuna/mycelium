@@ -45,8 +45,8 @@ func TestCommandProducers(t *testing.T) {
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RouteParityList,
 		contract.RouteInputClaim, contract.RouteRelease, contract.RouteArtifact,
 		"GET /api/files/project-wheels/{scope}/{hash}",
-		// Store-local cache: a lost environment image pointer is a miss.
-		"PUT /api/files/environment-images/{id}", "GET /api/files/environment-images/{id}",
+		// Store-local cache records: a lost environment image record is a miss.
+		contract.RouteEnvironmentImagePut, contract.RouteEnvironmentImage,
 		"/api/files/", "/api/invites", "/api/invites/", "/api/fleet/", "/api/dev/",
 		// The content location index is soft state in memory beside the
 		// store; reports and reads never reach the queue's commands.
