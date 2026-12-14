@@ -54,7 +54,7 @@ func TestStopDuringEnvironmentViewPreparation(t *testing.T) {
 			w.cfg.Node.CacheRoot = t.TempDir()
 			root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
 			runner := stoppingViewRunner{isolatedImageFallbackRunner{h.runner}, make(chan struct{})}
-			w.cfg.Envs = env.NewWithProjectWheels(root, nil, runner, nil)
+			w.cfg.Envs = env.NewWithProjectWheels(root, nil, runner, nil, nil)
 			key := strings.Repeat("a", 64)
 			image := filepath.Join(env.PublicImageRoot(root), key)
 			writeCopyTestFile(t, filepath.Join(image, ".myce-env.json"),
@@ -186,7 +186,7 @@ exec %[4]q "$@"
 			w.cfg.Envs = forcedImageCopyEnvs{env.NewWithProjectWheels(root, w.cfg.Sweeper, runner,
 				func(context.Context, string, contract.FileRef, string) error {
 					return errors.New("the reused fixture should not download wheels")
-				})}
+				}, nil)}
 			w.setWheelViewsProven(true)
 
 			spec := contract.Spec{Name: "copy-mount", Project: "fixture", Extension: "copy-mount@1"}
@@ -337,7 +337,7 @@ func TestUnusableCopyDirectoryWithdrawsWheelViews(t *testing.T) {
 	w := h.w
 	w.cfg.Node.CacheRoot = t.TempDir()
 	root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
-	w.cfg.Envs = forcedImageCopyEnvs{env.NewWithProjectWheels(root, nil, isolatedImageFallbackRunner{h.runner}, nil)}
+	w.cfg.Envs = forcedImageCopyEnvs{env.NewWithProjectWheels(root, nil, isolatedImageFallbackRunner{h.runner}, nil, nil)}
 	key := strings.Repeat("a", 64)
 	image := filepath.Join(env.PublicImageRoot(root), key)
 	if err := os.MkdirAll(image, 0700); err != nil {

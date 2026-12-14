@@ -600,6 +600,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := ctx.Err(); err != nil {
 		return marker{}, err
 	}
+	if err := c.shareFiles(ctx, publish, r.Key, logs); err != nil {
+		return marker{}, err
+	}
 	if err := c.publishEnvironment(ctx, publish, func() error { return os.Rename(publish, dst) }); err != nil {
 		return marker{}, err
 	}

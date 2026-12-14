@@ -31,6 +31,8 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc(uploadsPath, s.serveUploads)
 	mux.HandleFunc("PUT "+projectWheelsPath+"{scope}/{hash}", s.serveProjectWheel)
 	mux.HandleFunc("GET "+projectWheelsPath+"{scope}/{hash}", s.serveProjectWheel)
+	mux.HandleFunc(contract.RouteEnvironmentImagePut, s.serveEnvironmentImage)
+	mux.HandleFunc(contract.RouteEnvironmentImage, s.serveEnvironmentImage)
 	mux.HandleFunc("GET "+blobsPath+"{hash}", s.serveBlob)
 	mux.HandleFunc("GET /api/files/checkpoint/resume/{hash}", s.serveBlob)
 	mux.HandleFunc("POST /api/files/preflight", s.servePreflight)

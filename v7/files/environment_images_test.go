@@ -1,0 +1,57 @@
+package files
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"mycelium/v7/contract"
+)
+
+// A record names only an archive the store holds, and reads as missing
+// once that archive is gone, so a fetcher never trusts a stale image. A
+// want never replaces a published image.
+func TestEnvironmentImageRecordFollowsItsArchive(t *testing.T) {
+	q := newQueueSide(t)
+	share := q.t.(*transfer)
+	id := strings.Repeat("a", 64)
+	archive := filepath.Join(t.TempDir(), "image.tar.gz")
+	writeFile(t, archive, []byte("archive bytes"))
+	image := contract.EnvironmentImage{Archive: refOf([]byte("archive bytes")), Tree: strings.Repeat("b", 64), Marker: json.RawMessage(`{"key":"k"}`)}
+
+	if err := share.PutEnvironmentImage(t.Context(), id, image); err == nil {
+		t.Fatal("named an archive the store does not hold")
+	}
+	if _, found, err := share.GetEnvironmentImage(t.Context(), id); err != nil || found {
+		t.Fatalf("unpublished image = %v, %v", found, err)
+	}
+	if err := share.PutEnvironmentImage(t.Context(), id, contract.EnvironmentImage{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := share.GetEnvironmentImage(t.Context(), id); err != nil || !found || got.Published() {
+		t.Fatalf("want = %+v, %v, %v", got, found, err)
+	}
+	if _, err := putPath(t.Context(), q.t, archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := share.PutEnvironmentImage(t.Context(), id, image); err != nil {
+		t.Fatal(err)
+	}
+	if err := share.PutEnvironmentImage(t.Context(), id, contract.EnvironmentImage{}); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := share.GetEnvironmentImage(t.Context(), id)
+	if err != nil || !found || got.Archive != image.Archive || got.Tree != image.Tree || string(got.Marker) != string(image.Marker) {
+		t.Fatalf("published image = %+v, %v, %v", got, found, err)
+	}
+	if err := q.store.Remove(t.Context(), image.Archive); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := share.GetEnvironmentImage(t.Context(), id); err != nil || found {
+		t.Fatalf("image with an expired archive = %v, %v", found, err)
+	}
+	if exists, _ := exists(q.store.environmentImagePath(id)); exists {
+		t.Fatal("stale pointer kept")
+	}
+}

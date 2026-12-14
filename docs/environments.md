@@ -190,6 +190,27 @@ retired `--environment-cache-bytes` is accepted and ignored for one release. Pla
 model) is already ready, and estimates build time from measured builds. Idle
 workers build environments for waiting jobs ahead of time.
 
+A verified image (a wheel image or an isolated build, with its own Python)
+is built once per OS, architecture and platform. A worker that needs one
+it doesn't have asks the queue's file store for it. If no machine of its
+kind has published it, the worker records that it wants it and builds it
+itself. A worker that holds the image publishes it the next time it uses
+it, so an image moves only after another machine asks for it. The
+published archive is a tar of the image with its own path replaced by a
+placeholder, and the SHA-256 of that tar identifies the build. A fetching
+worker unpacks the archive, rewrites the paths for its own cache and
+checks the wheel records. It installs the image only if the result packs
+back to the same digest. A missing, expired or mismatched publication is
+a cache miss, and the worker builds. Images that refer to paths outside
+themselves, such as a system Python, aren't published. Fetched images
+count against the disk floor and are evicted like built ones.
+
+Images in one cache store identical files once. Before a worker publishes
+an image, it hard-links each file whose path, mode and bytes match a file
+in an already published image. Published images are never written in
+place, so no image can change another's files. Evicting an image keeps
+every file that another image still links to.
+
 A worker-side build failure can retry on another eligible worker. Status and
 history report the build finding, including failures before the first attempt.
 `myce status JOB --json` puts the finding in `execution_cause.detail_code`.

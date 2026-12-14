@@ -37,6 +37,9 @@ const (
 	RouteHoldings     = "POST /api/files/holdings"      // Holdings -> HoldingsReply; GET -> HoldingsSummary
 	RouteHolders      = "GET /api/files/holders/{hash}" // -> FileHolders: machines serving the file to peers
 
+	RouteEnvironmentImage    = "GET /api/files/environment-images/{id}" // -> EnvironmentImage: a published image or a want
+	RouteEnvironmentImagePut = "PUT /api/files/environment-images/{id}" // EnvironmentImage; the zero record asks for one
+
 	RouteQueueReplicas = "POST /api/jobs/replicas/queue" // place interactive copies as room opens
 
 	// Worker (v7 protocol; WorkerProtocolHeader required).
