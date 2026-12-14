@@ -137,15 +137,6 @@ func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
 	if p.Prewarm[m.ID] == nil || len(p.Starts) != 1 {
 		t.Fatalf("default should allow prewarm and one start: %+v", p)
 	}
-	m.SetupPermits = contract.SetupSuspended
-	delivery := NewDelivery(t0, contract.Policy{}, m, jobs)
-	if why, _ := delivery.Check(p.Starts[0]); why == "" || delivery.AdmitPreparation([]string{cold.ID}, "image", 0) {
-		t.Fatal("lost controls allowed delivery")
-	}
-	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
-	if len(p.Starts)+len(p.Prewarm) != 0 {
-		t.Fatal("lost controls allowed planning")
-	}
 	m.SetupPermits = 0
 	m.Sample.Pools[0].FreeBytes = gb
 	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))

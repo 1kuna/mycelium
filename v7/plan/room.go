@@ -320,10 +320,6 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 	case mv.CustodyIncomplete:
 		r = p.reason(contract.ReasonCustodyUnconfirmed, mv.ID, nil, "the worker cannot verify its launch ledger")
 		r.Clears, r.Next = "the worker verifies its custody ledger", "restore access to the worker's existing custody ledger"
-	case mv.SetupPermits == contract.SetupSuspended:
-		by := p.soon(m)
-		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "worker I/O controls unavailable")
-		r.Next = "restore the qualified worker storage layout and limits"
 	case mv.Sample.DiskStale:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a fresh disk reading")

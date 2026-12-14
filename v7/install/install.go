@@ -765,6 +765,14 @@ func (s Setup) UnitText() string {
 			// worker process to adopt (MY-55).
 			extra = "Delegate=memory cpu\nDelegateSubgroup=worker\nKillMode=process\nTimeoutStopSec=45s\n"
 		}
+		if s.Role == "queue" {
+			// Weight, not a bandwidth cap, puts the queue's commits ahead of
+			// workers sharing its disk. A cap parks the worker's dirty data in
+			// throttled writeback, and on ext4 every journal commit, the
+			// queue's fsyncs included, waits for it. Weights take effect where
+			// the device has a proportional I/O controller (BFQ or io.cost).
+			extra = "IOWeight=1000\n"
+		}
 		if s.Node.Path != "" {
 			extra += "Environment=" + strings.ReplaceAll(strconv.Quote("PATH="+s.Node.Path), "%", "%%") + "\n"
 		}

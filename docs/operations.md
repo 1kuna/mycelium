@@ -467,93 +467,37 @@ permit. Drain before reducing the limit and restart the worker to apply it.
 
 ### Share a queue host's disk with a worker
 
-On Linux with the unified cgroup hierarchy, put a measured I/O budget on
-the whole worker service. The installed unit is `myce-worker.service`.
-The worker process, attempt cgroups, and
-foreground and prewarm environment builders all share it. Keep the queue
-service in its own cgroup. The queue's background NAS copies use the
-[file-store copy budget](#configure-a-v7-queue-cold-tier).
+Give the queue priority by I/O weight, never by a bandwidth cap on the
+worker. The installed queue unit sets `IOWeight=1000`; the worker keeps the
+default 100. A cap such as `IOWriteBandwidthMax` holds the worker's dirty
+data in throttled writeback. On ext4 every journal commit waits for that
+data, so each queue fsync waited about a second on Dec 14, every check-in
+timed out and the fleet fell silent. Weighting never holds data back while
+the disk has room.
 
-At worker startup, each finite read or write bandwidth limit in the
-service's `io.max` is divided by the setup permit count plus one.
-The worker leaf (including input staging) and each environment builder
-get that ceiling. Running commands can use the entire service budget
-when setup is idle. Check `worker/io.max` and `attempt-env-*/io.max`
-under the service cgroup. Changes to the parent take effect immediately.
-Before staging, builds and launch, the worker checks its cgroup membership,
-service and staging bandwidth, and the identity of its state, cache and
-environment directories. A failed setup check suspends new work. The
-worker then checks for recovery at check-in. Restore the original controls
-to resume. For a new layout or budget, repeat the loaded trial and
-restart the drained worker to pick up the qualified values. Uncapped services need no I/O controller.
+Weights take effect only where the device has a proportional controller:
+BFQ as the device's scheduler, or `io.cost` enabled for it. A device on the
+`none` scheduler with `io.cost` off ignores them. The user manager must also
+delegate the `io` controller, which `cgroup.subtree_control` under the user
+service shows. Changing the scheduler or `io.cost` is a root change for the
+whole host. Make it on purpose, and keep it across reboots with a udev rule
+or a boot unit.
 
-With new grants held, identify the block device that services SQLite and
-any competing hot store, attempt workspace or cache. Confirm the kernel
-accounts for the traffic at that device's major and minor numbers in
-`io.stat`, especially for LVM or other stacked storage. Measure available
-read and write headroom with representative concurrent traffic on an
-isolated host. Reserve room for SQLite syncs and accepted queue traffic
-before allocating bandwidth to the worker and the NAS copy loop. The
-usable budget depends on the device, filesystem writeback and I/O mix.
-
-Before the queue-host trial, rehearse on another Linux host with both
-streams active and the scratch API unavailable. Put a stop marker on
-host-local tmpfs. Make the scratch writer check it between bounded
-writes and link the scratch queue's `file-store.pause` to the same marker.
-Initially leave the marker absent. From a host-local watchdog create it
-at the first SQLite sync over 100 ms or first missed fleet check-in.
-Require both streams to stop issuing bulk I/O within one second of the
-marker in the rehearsal. Record the time to each stream's final I/O or
-pass return. An already-submitted syscall can finish after the bound
-or remain blocked. Treat a missed abort bound as a failed trial and keep
-grants held.
-
-For an approved trial, keep production grants held and wait for existing
-attempts, environment builds, and their staged writes on the queue host
-to finish naturally. Keep the existing host I/O settings. With the
-scratch writer and the trial demotion idle, record a passive baseline of
-at least ten minutes and 300 production SQLite syncs under ordinary
-fleet check-ins. Every production SQLite sync must be at or below 100 ms
-and every expected fleet worker must check in on time before adding any
-trial I/O.
-
-Use a private scratch queue with one worker and only the approved
-attempt submitted. Verify that admission fence before arming its
-one-shot writer. Put the scratch worker in a dedicated user unit and the
-scratch queue and demoter outside that unit. Both must use the shared
-device being tested. Set `worker_unit` to the unit that actually runs the
-scratch worker, `writer_pid` to its parked writer's PID, `device` to the
-measured block device path, `devno` to its major:minor, and `read_bps`
-and `write_bps` to positive byte rates:
+Remove a bandwidth cap left on a worker unit, then lift any rate the worker
+wrote into its own leaf:
 
 ```sh
-systemctl --user set-property --runtime "$worker_unit" \
-  "IOReadBandwidthMax=$device $read_bps" \
-  "IOWriteBandwidthMax=$device $write_bps"
-bash deploy/check-queue-host-io.sh "$worker_unit" "$writer_pid" "$devno" "$read_bps" "$write_bps"
+systemctl --user set-property myce-worker.service IOReadBandwidthMax= IOWriteBandwidthMax=
+# For each device row in the leaf's io.max:
+echo "$devno rbps=max wbps=max" > "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value myce-worker.service)/worker/io.max"
 ```
 
-Readback checks the actual writer PID's cgroup v2 membership and the
-limits and counters of its capped parent. With the scratch worker
-otherwise idle, save the counters, let the parked writer perform one
-small synced write to its trial workspace and park again, then repeat
-readback. Require `wbytes` to rise on `devno` before arming sustained
-writes. Check build I/O on that device if the recipe builds an
-environment. Co-located workers need the controller or independently
-protected storage before serving work on a shared queue disk.
-
-Record the prior bandwidth settings before a trial. Restore them through
-the same user manager if the trial fails. If neither limit was previously
-set, pass `IOReadBandwidthMax=` and `IOWriteBandwidthMax=` to clear the
-trial rates. Recheck `io.max`. Persist a validated configuration with
-`set-property` without `--runtime`. Leave the worker's existing attempt
-cgroups and running processes in place throughout.
-
-Require at least ten minutes of concurrent attempt writes and cold-tier
-copying in the trial, with at least 300 production SQLite sync samples,
-a maximum sync of 100 ms, zero missed fleet check-ins, and measured
-progress from both streams. Apply and check the approved budget on the
-installed worker unit before reopening production grants.
+To accept a layout, measure under representative concurrent load: at least
+ten minutes and 300 production SQLite syncs, with every sync at or below
+100 ms and zero missed fleet check-ins. For a quick probe of the same path,
+time 20 synced 4 KiB writes on the queue's volume
+(`dd if=/dev/zero of=FILE bs=4k count=20 oflag=dsync`). Healthy is
+milliseconds in total.
 
 ### Qualify a fleet storage layout
 
@@ -669,7 +613,7 @@ copies. One budget covers cold-tier preparation, checkpoint mirroring and
 legacy upload recovery together. The queue reads it at startup. An omitted
 or zero value leaves copying unpaced. The limit is on application bytes
 issued in small chunks. Use the
-[shared disk measurements](#share-a-queue-hosts-disk-with-a-worker)
+[shared disk gates](#share-a-queue-hosts-disk-with-a-worker)
 to choose it.
 
 Stage a candidate separately and validate it with the release binary
@@ -1199,10 +1143,9 @@ No manual spool or database edits are needed.
   `myce status JOB_ID --history` shows retained detail.
 - **Fleet service behind its target:** inspect the worker's service log and
   check convergence in the [deploy receipt](#deploy-a-v7-hotfix).
-- **Queue check-ins slow under disk load:** keep the queue database on its own
-  local disk. To cap detached job writes, set
-  `IOWriteBandwidthMax` on the worker's jobs slice with
-  `systemctl --user set-property --runtime`.
+- **Queue check-ins slow under disk load:** time synced writes on the queue's
+  volume and look for gigabytes in `Writeback` in `/proc/meminfo`. Remove any
+  worker bandwidth cap and rely on [I/O weight](#share-a-queue-hosts-disk-with-a-worker).
 - **Shared host under owner pressure:** expected; see
   [shared interactive hosts](#shared-interactive-hosts).
 - **File store full:** a worker on its volume frees the room; see [disk](#disk).

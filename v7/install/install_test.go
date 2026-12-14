@@ -94,6 +94,17 @@ func TestInstallIntoRoot(t *testing.T) {
 	if !strings.Contains(linux, "KillMode=process\n") || !strings.Contains(linux, "DelegateSubgroup=worker\n") {
 		t.Fatalf("linux worker unit %s", linux)
 	}
+	// On Dec 14 a worker write cap parked gigabytes in throttled writeback,
+	// and every queue commit waited for it. The queue wins by weight instead.
+	queue := Setup{Layout: Layout{OS: "linux", Role: "queue"}}.UnitText()
+	if !strings.Contains(queue, "IOWeight=1000\n") || strings.Contains(linux, "IOWeight") {
+		t.Fatalf("queue unit %s\nworker unit %s", queue, linux)
+	}
+	for _, unit := range []string{linux, queue} {
+		if strings.Contains(unit, "BandwidthMax") {
+			t.Fatalf("unit caps I/O bandwidth: %s", unit)
+		}
+	}
 	if strings.Contains(out.String()+errOut.String(), fleetToken) {
 		t.Fatal("install printed the token")
 	}
