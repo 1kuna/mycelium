@@ -221,7 +221,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
 		ID: m.rec.ID, Version: m.rec.Version, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
-		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
+		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance, Reported: m.lastSeen,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
 		SetupPermits:      m.setupPermits,
@@ -297,7 +297,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.Inputs = q.inputKeys(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.Logs = s.Logs != "none"
-	v.EnvironmentHeadroomUntil, v.RetryReasons = j.EnvironmentHeadroomUntil, j.RetryReasons
+	v.RetryAfterReport, v.RetryReasons = j.RetryAfterReport, j.RetryReasons
 	v.PlannedStops, v.LastPlannedStop, v.YieldTo = j.PlannedStops, j.LastPlannedStop, j.YieldTo
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"

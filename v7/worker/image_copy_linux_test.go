@@ -293,8 +293,8 @@ variants:
 					job.State, job.ExecutionCause, job.Starts, job.Losses, job.InfrastructureRetries, ready, settledReason)
 			}
 
-			// Even if the worker recovers view capability immediately, the
-			// refused job keeps its retry delay on this machine.
+			// Once the worker recovers view capability, its next report ends
+			// the wait; the refusal never fails the job or spends a loss.
 			w.mu.Lock()
 			w.inventory.WheelImageViewFailure, w.sentInv = "", false
 			w.mu.Unlock()
@@ -303,9 +303,8 @@ variants:
 				t.Fatal(err)
 			}
 			job, err = q.Job(h.ctx, id)
-			if err != nil || job.Hold == nil || job.Hold.Kind != contract.ReasonRetrying ||
-				job.ExecutionCause == nil || job.Hold.Detail != job.ExecutionCause.Reason || job.Hold.Scope != w.cfg.Node.Host {
-				t.Fatalf("mount refusal did not hold this route: %+v, %v", job.Hold, err)
+			if err != nil || job.State.Terminal() || job.Losses != 0 || job.InfrastructureRetries != 0 {
+				t.Fatalf("mount refusal after recovery: %s %s, losses %d, %v", job.State, job.DiagnosticCode, job.Losses, err)
 			}
 		})
 	}

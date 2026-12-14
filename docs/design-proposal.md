@@ -432,9 +432,8 @@ per-machine waiting list needs cleaning up.
 **Sudden loss** (unplugged, asleep without notice, network drop). The
 [custody deadline](v7/custody-model.md) lets saving jobs resume from their
 last accepted save and other jobs start over on a reachable machine.
-Experiments and deadline jobs fail after three counted infrastructure losses.
-Production requeues at most twice, then fails with
-`infrastructure_retries_exhausted`. Planned stops spend neither budget.
+Infrastructure losses are counted but never fail a job: a lost machine is
+not the job's own failure.
 See [retries and start windows](scheduling.md).
 
 **Power and network loss are normal.**

@@ -665,6 +665,7 @@ type MachineView struct {
 	Fresh            bool              // an accepted report from this queue session is still on time
 	Silent           bool              // past the check-in deadline or declared lost
 	Allowance        time.Duration     // measured check-in allowance: bounds waits on this machine's next report
+	Reported         time.Time         // queue arrival of its latest accepted check-in
 	Off              string            // non-empty: operator maintenance reason (whole host)
 	DevicesOff       map[string]string // device ID -> reason
 	Lending          bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
@@ -760,8 +761,8 @@ type JobView struct {
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 
-	RetryReasons             map[string]string    `json:"-"` // public diagnosis for each worker retry delay
-	EnvironmentHeadroomUntil map[string]time.Time `json:"-"` // waits after preparation refused for headroom, by machine
+	RetryReasons     map[string]string    `json:"-"` // public diagnosis for each worker retry wait
+	RetryAfterReport map[string]time.Time `json:"-"` // by machine: wait for a report after this refusal
 }
 
 type SetupDisk struct {

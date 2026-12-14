@@ -248,8 +248,8 @@ An operator withdrawal pauses the window for up to one hour.
 A host or card that returns sooner gives the release a fresh window, and
 one that returns later does not. `start_by` and
 `give_up_at` always apply, paused or not. A job that can't start in time fails visibly rather
-than waiting silently. Infrastructure interruptions requeue production at most
-twice; its own command failures and out-of-memory exits don't retry.
+than waiting silently. Infrastructure interruptions always requeue and never fail the job; its own
+command failures and out-of-memory exits don't retry.
 
 After an accelerator driver fault is recorded against an attempt, the job
 can retry on accelerators on other eligible hosts. The recorded host stays

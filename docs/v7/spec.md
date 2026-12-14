@@ -160,10 +160,9 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   window only when its attempt ends without one or its machine reports no
   start in a check-in sampled after the cutoff, never by when a report
   arrives. `memory_limit_gb` hard cap.
-- **Retries.** Planned stops spend nothing. Sudden loss counts: experiments
-  and deadline jobs fail after three counted infrastructure losses;
-  production requeues at most twice, then fails with
-  `infrastructure_retries_exhausted`. A command's own failure doesn't retry.
+- **Retries.** Planned stops spend nothing. Sudden loss, launcher and
+  queue faults are counted but never fail a job: only the job's own failures
+  do. A command's own failure doesn't retry.
   A failed route stays a route: its lower success makes it costlier (§2.4).
 - **Preflight and failures** ([MY-75](../DECISIONS.md#my-75)). Submission
   validates the job spec, extension and version, environment lock and its
@@ -860,14 +859,14 @@ launch without a separate round trip.
 3. The worker reports N's phase on every check-in. A launch it can't make
    (local room gone, staging failed, build failed) is reported `refused` with
    a typed cause. A job fault ends the job and sends one completion. An
-   environment build failure without evidence of a job fault counts against
-   the infrastructure retry budget and prefers another eligible machine.
-   An unavailable launcher, launcher failure or supervisor failure
-   uses that same budget, even before the command starts. The affected
-   worker waits one minute before retrying that job. A busy launcher and
-   disk or memory shortages use the same wait without spending a retry,
-   starting with the first custody write. Other eligible workers can take
-   the job immediately.
+   environment build failure without evidence of a job fault prefers another
+   eligible machine; the job fails only once every machine that can run it
+   has failed the build twice in a row. An unavailable launcher, launcher
+   failure or supervisor failure is the machine's fault and never fails the
+   job. After one of those, or a busy launcher or a disk or memory shortage,
+   the affected worker is offered that job again after its next report,
+   whose sample shows whether room came back. Other eligible workers can
+   take the job immediately.
    A launch fault reported on exit follows the same rules. A host OOM kill
    also raises the next RAM reservation using the kernel peak. A kill at the
    job's own memory cap ends the job with `memory_killed` and the measured

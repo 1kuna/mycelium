@@ -14,27 +14,12 @@ import (
 	"mycelium/v7/store"
 )
 
-// Retry budgets (§2.2): production requeues at most twice after counted
-// infrastructure losses; everything else fails at the third.
-const (
-	productionRetries = 2
-	otherLosses       = 3
-)
-
-func lossExhausted(j *store.Job) bool {
-	if j.Spec.Class == "production" {
-		return j.InfraRetries >= productionRetries
-	}
-	return j.Losses+1 >= otherLosses
-}
-
-func recordLoss(j *store.Job) bool {
-	exhausted := lossExhausted(j)
+// countLoss records an infrastructure loss for the job's history. A loss
+// never ends a job: a lost machine, a launcher fault or a queue fault is not
+// the job's own failure, and the job retries on whatever machine can run it.
+func countLoss(j *store.Job) {
 	j.Losses++
-	if j.Spec.Class == "production" && !exhausted {
-		j.InfraRetries++
-	}
-	return exhausted
+	j.InfraRetries++
 }
 
 const usageHalfLife = 24 * time.Hour
@@ -145,7 +130,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	if expired {
 		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {
-			recordLoss(j)
+			countLoss(j)
 		}
 		return
 	}
@@ -218,12 +203,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
 	case outcome == contract.OutcomeHostFault && (launchRetry || a.StartedAt != nil):
 		j.Cause = cause
-		if recordLoss(j) {
-			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
-			return
-		}
+		countLoss(j)
 		if launchRetry {
-			recordRefusal(j, a.Machine)
 			deferWorker(j, a.Machine, cause, w.now)
 		}
 		q.requeue(w, j, "lost: "+causeText(cause))
@@ -249,16 +230,18 @@ func buildReservationGrew(cause *contract.Cause) bool {
 		cause.DetailCode == contract.BuildDiagnosticDiskLimit && cause.Class == contract.BuildReservationGrew
 }
 
+// retryEnvironmentBuild requeues a build that failed without a recipe fault.
+// The job fails only once every machine that can run it has failed the
+// build twice in a row (refused).
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, cause *contract.Cause) {
 	j.Cause = cause
-	recordRefusal(j, machine)
+	countLoss(j)
+	if q.refused(w, j, machine, cause); j.State.Terminal() {
+		return
+	}
 	finding := cmp.Or(cause.Reason, causeText(cause))
 	if cause.DetailCode != "" {
 		finding = cause.DetailCode + ": " + finding
-	}
-	if recordLoss(j) {
-		q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "environment build retries exhausted. "+finding)
-		return
 	}
 	q.requeue(w, j, "environment build failed on "+machine+": "+finding)
 }
@@ -272,18 +255,19 @@ func recordRefusal(j *store.Job, machine string) {
 	j.Refused = refused
 }
 
-// Keep the deadline and public cause for each worker independently. The
+// deferWorker skips machine for this job until the machine reports again
+// after now: that report's sample shows whether room or its launcher came
+// back. Keep the time and public cause for each worker independently. The
 // job's most recent cause may belong to a different worker by the next pass.
 func deferWorker(j *store.Job, machine string, cause *contract.Cause, now time.Time) {
-	wait := map[string]time.Time{machine: now.Add(contract.EnvironmentRetryDelay)}
-	reasons := map[string]string{machine: cmp.Or(cause.Reason, causeText(cause))}
-	for id, until := range j.EnvironmentHeadroomUntil {
-		if id != machine && until.After(now) {
-			wait[id] = until
-			reasons[id] = j.RetryReasons[id]
-		}
+	refused, reasons := maps.Clone(j.RetryAfterReport), maps.Clone(j.RetryReasons)
+	if refused == nil {
+		refused, reasons = map[string]time.Time{}, map[string]string{}
+	} else if reasons == nil {
+		reasons = map[string]string{}
 	}
-	j.EnvironmentHeadroomUntil, j.RetryReasons = wait, reasons
+	refused[machine], reasons[machine] = now, cmp.Or(cause.Reason, causeText(cause))
+	j.RetryAfterReport, j.RetryReasons = refused, reasons
 }
 
 // fenceMemoryStop requires RAM observed after the stopped tree exited.

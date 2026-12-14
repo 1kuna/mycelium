@@ -43,14 +43,14 @@ func checkFullCustodyDisk(t *testing.T, l *live) {
 	if _, err := l.node.Queue.SetHostOff(l.ctx, contract.HostOff{Machine: machine}); err != nil {
 		t.Fatal(err)
 	}
-	l.eventually("first custody write settles", 20*time.Second, func() bool {
+	// A full disk is the machine's shortage, not the job's: it spends no
+	// loss, and the worker is offered the job again after its next report.
+	l.eventually("the refused launch retries", 20*time.Second, func() bool {
 		j = l.job(j.ID)
-		return j.State.Terminal() || j.Attempt > 1 || j.Hold != nil && j.Hold.Kind == contract.ReasonRetrying && j.Hold.Scope == machine && j.ExecutionCause != nil
+		return j.State.Terminal() || j.Attempt > 1
 	})
-	if j.State != contract.StateQueued || j.Attempt != 1 || j.Starts != 0 || j.Losses != 0 || j.InfrastructureRetries != 0 ||
-		j.ExecutionCause == nil || j.ExecutionCause.Operation != "start" || j.ExecutionCause.Code != contract.CauseDiskHeadroom ||
-		j.Hold == nil || j.Hold.Kind != contract.ReasonRetrying || j.Hold.By == nil || j.Hold.Detail != j.ExecutionCause.Reason {
-		t.Fatalf("first write: %s, attempts %d, starts %d, losses %d, cause %+v, hold %+v", j.State, j.Attempt, j.Starts, j.Losses, j.ExecutionCause, j.Hold)
+	if j.State == contract.StateFailed || j.State == contract.StateCancelled || j.Attempt < 2 || j.Losses != 0 || j.InfrastructureRetries != 0 {
+		t.Fatalf("first write: %s %s, attempts %d, losses %d, cause %+v", j.State, j.DiagnosticCode, j.Attempt, j.Losses, j.ExecutionCause)
 	}
 	if _, err := os.Lstat(tmp); !os.IsNotExist(err) {
 		t.Fatalf("failed custody write left %s: %v", tmp, err)

@@ -969,7 +969,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 		}
 		if got.State != contract.StateQueued || got.InfrastructureRetries != 0 || got.Losses != 0 ||
 			got.ExecutionCause == nil || *got.ExecutionCause != refusal.Cause || got.Hold == nil ||
-			got.Hold.Scope != "m1" || got.Hold.By == nil || !got.Hold.By.Equal(clock.Now().Add(contract.EnvironmentRetryDelay)) {
+			got.Hold.Scope != "m1" || got.Hold.By == nil {
 			t.Fatalf("layout refusal did not settle as a machine wait: state=%s retries=%d losses=%d cause=%+v hold=%+v",
 				got.State, got.InfrastructureRetries, got.Losses, got.ExecutionCause, got.Hold)
 		}

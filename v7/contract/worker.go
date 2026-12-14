@@ -448,9 +448,6 @@ func OtherPreparation(reports map[string]EnvironmentPreparation, key string) str
 // EnvironmentBuildLimit bounds a background preparation, including downloads.
 const EnvironmentBuildLimit = 2 * time.Hour
 
-// EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
-const EnvironmentRetryDelay = time.Minute
-
 // IsolatedStagingBytes sizes the bounded build volume. Leave at least
 // 512 MiB for Python, uv and filesystem overhead, and align the backing file
 // for both APFS and ext4. A measured build takes precedence over a lock
