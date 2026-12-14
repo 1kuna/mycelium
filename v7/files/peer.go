@@ -28,12 +28,12 @@ import (
 // every holdings report carries it. A transfer owns one; the stager and
 // peer server over it count into the same one.
 type meter struct {
-	queue, peer, nas, hub, served, reused, hits, misses atomic.Int64
+	queue, peer, nas, hub, served, reused, saved, hits, misses atomic.Int64
 }
 
 func (m *meter) now() contract.Moved {
 	return contract.Moved{Queue: m.queue.Load(), Peer: m.peer.Load(), NAS: m.nas.Load(), Hub: m.hub.Load(),
-		Served: m.served.Load(), Reused: m.reused.Load(), CacheHits: m.hits.Load(), CacheMisses: m.misses.Load()}
+		Served: m.served.Load(), Reused: m.reused.Load(), Saved: m.saved.Load(), CacheHits: m.hits.Load(), CacheMisses: m.misses.Load()}
 }
 
 // meterOf is t's meter, or a fresh one for a transfer that keeps none.
@@ -125,7 +125,12 @@ func (p *Peers) serveBlob(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
-	http.ServeContent(counted{w, &p.moved.served}, r, "", time.Time{}, f)
+	info, err := f.Stat()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
+		return
+	}
+	serveFile(w, r, f, info.Size(), &p.moved.served)
 }
 
 // sessionCertificate makes a self-signed certificate for this process. Its

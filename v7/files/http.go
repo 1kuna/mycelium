@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"mycelium/v7/contract"
 )
 
@@ -62,6 +64,8 @@ func writeFailure(w http.ResponseWriter, err error) {
 			w.Header().Set("Retry-After", strconv.Itoa(int(api.RetryAfter/time.Second)))
 		}
 		writeError(w, api.Status, api.Code, api.Message)
+	case errors.Is(err, errOverlong):
+		writeError(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
 	case errors.Is(err, ErrIntegrity):
 		writeError(w, http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size")
 	case errors.Is(err, errUploadConflict):
@@ -121,7 +125,7 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
-	http.ServeContent(counted{w, &s.index.served}, r, "", time.Time{}, f)
+	serveFile(w, r, f, info.Size(), &s.index.served)
 }
 
 // counted adds the body bytes written through it to n.
@@ -301,6 +305,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	w.Header().Set("Location", uploadsPath+ref.SHA256)
+	w.Header().Set(acceptHeader, encodingZstd) // a PATCH may send its bytes compressed
 	if ok, err := s.presentLocal(ref.SHA256, ref.SizeBytes); err != nil || ok {
 		if err != nil {
 			writeFailure(w, err)
@@ -361,15 +366,37 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		writeError(w, http.StatusConflict, "file_upload_offset_mismatch", "upload offset does not match accepted progress")
 		return
 	}
-	if r.ContentLength > st.Size-st.Offset {
-		writeError(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
+	wire := countReader{r.Body, &s.index.received}
+	body := io.Reader(wire)
+	switch r.Header.Get(encodingHeader) {
+	case "":
+		if r.ContentLength > st.Size-st.Offset {
+			writeError(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
+			return
+		}
+	case encodingZstd:
+		dec, err := zstd.NewReader(wire, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			writeFailure(w, err)
+			return
+		}
+		defer dec.Close()
+		body = &bounded{r: dec, left: st.Size - st.Offset}
+	default:
+		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
 	if st.Offset < st.Size {
-		before := st.Offset
-		st, err = s.appendUpload(st, r.Body)
-		s.index.received.Add(st.Offset - before)
+		st, err = s.appendUpload(st, body)
 		if err != nil {
+			writeFailure(w, err)
+			return
+		}
+	}
+	if body != io.Reader(wire) {
+		// The frame ends after the declared bytes: read its trailer, and
+		// refuse anything past it.
+		if _, err := io.Copy(io.Discard, body); err != nil {
 			writeFailure(w, err)
 			return
 		}
