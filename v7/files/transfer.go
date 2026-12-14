@@ -1,6 +1,7 @@
 package files
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -40,8 +42,9 @@ type transfer struct {
 	syncPart  func(*os.File) error
 
 	moved       meter
-	peers       sync.Map // pin → *http.Client trusting only that certificate
-	unreachable sync.Map // peer URL → when a connection to it last failed
+	chunks      *chunkIndex // the worker's file cache, set by Share; nil fetches whole files
+	peers       sync.Map    // pin → *http.Client trusting only that certificate
+	unreachable sync.Map    // peer URL → when a connection to it last failed
 }
 
 // source is one place a download reads from: the queue, or a peer that
@@ -230,7 +233,7 @@ func apiError(res *http.Response) error {
 // cut, and returns the identity the queue verified. It reads f only through
 // ReadAt, never by its name.
 func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error) {
-	ref, err := hashReader(f)
+	ref, rec, err := identify(f)
 	if err != nil {
 		return ref, err
 	}
@@ -239,6 +242,7 @@ func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error
 	for {
 		offset, err := t.send(ctx, p, f, ref)
 		if err == nil {
+			t.giveRecipe(ctx, ref, rec)
 			return ref, nil
 		}
 		if ctx.Err() != nil {
@@ -364,6 +368,10 @@ type sources struct {
 	holders  []contract.FileHolder
 	excluded map[string]bool // peer URLs this download stopped using
 	used     map[string]bool // peer URLs that wrote part of the file
+
+	recipe recipe // the file's chunks, when the cache already holds some
+	asked  bool   // the recipe was asked for
+	whole  bool   // chunk reuse failed the digest: fetch every byte
 }
 
 func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRef, dest string, peers bool) error {
@@ -386,7 +394,12 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if err != nil {
 			return fail("input_staging", "io_error", "", err)
 		}
-		got, err := t.fetch(ctx, p, src, endpoint, ref, f)
+		var got bool
+		if rec := t.reusable(ctx, src, endpoint, ref, &from); rec != nil {
+			got, err = t.fetchChunks(ctx, p, src, endpoint, ref, f, rec)
+		} else {
+			got, err = t.fetch(ctx, p, src, endpoint, ref, f)
+		}
 		if got && src.peer != nil {
 			from.used[src.peer.URL] = true
 		}
@@ -402,11 +415,18 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 			local = true
 		}
 		if err == nil {
-			err = verifyPart(part, ref)
+			var rec recipe
+			rec, err = t.verify(part, ref)
 			if err == nil {
-				return os.Rename(part, dest)
+				if err := os.Rename(part, dest); err != nil {
+					return err
+				}
+				if rec != nil {
+					_ = t.chunks.save(ref.SHA256, rec) // a later download only reuses less
+				}
+				return nil
 			}
-			local = true
+			local, from.whole = true, true
 			// Bytes that fail the digest never come from these peers again.
 			for url := range from.used {
 				from.excluded[url] = true
@@ -573,11 +593,7 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 		return false, fail("input_staging", "io_error", "", err)
 	}
 	n, err := io.Copy(downloadWriter{t, f}, io.LimitReader(res.Body, ref.SizeBytes-offset))
-	if src.peer != nil {
-		t.moved.peer.Add(n)
-	} else {
-		t.moved.queue.Add(n)
-	}
+	t.count(src, n)
 	return n > 0, err
 }
 
@@ -605,6 +621,182 @@ func verifyPart(path string, ref contract.FileRef) error {
 		return ErrIntegrity
 	}
 	return nil
+}
+
+// verify checks the downloaded file and, for a transfer with a chunk cache,
+// cuts it into its recipe in the same read.
+func (t *transfer) verify(path string, ref contract.FileRef) (recipe, error) {
+	if t.chunks == nil || !chunked(ref.SizeBytes) {
+		return nil, verifyPart(path, ref)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var rec recipe
+	h := sha256.New()
+	c := newChunker(func(ch chunk) error { rec = append(rec, ch); return nil })
+	n, err := io.Copy(io.MultiWriter(h, c), f)
+	if err == nil {
+		err = c.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n != ref.SizeBytes || hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
+		return nil, ErrIntegrity
+	}
+	return rec, nil
+}
+
+// identify hashes f and, when it is large enough to share chunks, cuts it
+// in the same read.
+func identify(f io.ReaderAt) (contract.FileRef, recipe, error) {
+	h := sha256.New()
+	var rec recipe
+	c := newChunker(func(ch chunk) error { rec = append(rec, ch); return nil })
+	n, err := io.Copy(io.MultiWriter(h, c), io.NewSectionReader(f, 0, math.MaxInt64))
+	if err == nil {
+		err = c.Close()
+	}
+	if err != nil {
+		return contract.FileRef{}, nil, err
+	}
+	if !chunked(n) {
+		rec = nil
+	}
+	return contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, rec, nil
+}
+
+// giveRecipe hands the queue the recipe of bytes it now stores, so it never
+// reads a blob to cut one. A queue that refuses it only serves no recipe.
+func (t *transfer) giveRecipe(ctx context.Context, ref contract.FileRef, rec recipe) {
+	if rec == nil {
+		return
+	}
+	raw := make([]byte, 0, len(rec)*recipeRecord)
+	for _, ch := range rec {
+		raw = ch.append(raw)
+	}
+	res, done, err := t.do(ctx, &pace{}, http.MethodPut, recipePath+ref.SHA256, bytes.NewReader(raw), int64(len(raw)), nil)
+	if err == nil {
+		done()
+	}
+	_ = res
+}
+
+// reusable is the file's recipe when the cache holds some of its chunks.
+// It is asked for once per download, from the first source; any holder
+// cuts the same bytes the same way.
+func (t *transfer) reusable(ctx context.Context, src source, endpoint string, ref contract.FileRef, from *sources) recipe {
+	if t.chunks == nil || from.whole || endpoint != blobsPath+ref.SHA256 || !chunked(ref.SizeBytes) {
+		return nil
+	}
+	if !from.asked {
+		from.asked = true
+		if rec := t.askRecipe(ctx, src, ref); rec != nil && t.chunks.has(rec) {
+			from.recipe = rec
+		}
+	}
+	return from.recipe
+}
+
+func (t *transfer) askRecipe(ctx context.Context, src source, ref contract.FileRef) recipe {
+	res, done, err := t.doAt(ctx, src, &pace{}, http.MethodGet, recipePath+ref.SHA256, nil, 0, nil)
+	if err != nil {
+		return nil
+	}
+	defer done()
+	limit := (ref.SizeBytes/minChunk + 1) * recipeRecord
+	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if res.StatusCode != http.StatusOK || err != nil || int64(len(raw)) > limit {
+		return nil
+	}
+	rec, ok := parseRecipe(raw, ref.SizeBytes)
+	if !ok {
+		return nil
+	}
+	return rec
+}
+
+// fetchChunks writes the file from its first missing chunk on: chunks the
+// cache holds are copied once they verify, and each run of missing chunks
+// is one range request. The part file always ends on a chunk boundary, so
+// a cut-off download resumes there from any source.
+func (t *transfer) fetchChunks(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef, f *os.File, rec recipe) (bool, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return false, fail("input_staging", "io_error", "", err)
+	}
+	k, start := 0, int64(0)
+	for k < len(rec) && start+int64(rec[k].size) <= info.Size() {
+		start += int64(rec[k].size)
+		k++
+	}
+	if err := f.Truncate(start); err != nil {
+		return false, fail("input_staging", "io_error", "", err)
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return false, fail("input_staging", "io_error", "", err)
+	}
+	if src.peer != nil {
+		p = &pace{}
+	}
+	got := false
+	w := downloadWriter{t, f}
+	for k < len(rec) {
+		if b, ok := t.chunks.read(rec[k]); ok {
+			if _, err := w.Write(b); err != nil {
+				return got, err
+			}
+			t.moved.reused.Add(int64(len(b)))
+			got, start, k = true, start+int64(len(b)), k+1
+			continue
+		}
+		end, j := start, k
+		for j < len(rec) && (j == k || !t.chunks.held(rec[j])) {
+			end += int64(rec[j].size)
+			j++
+		}
+		n, err := t.fetchRange(ctx, p, src, endpoint, ref, w, start, end)
+		got = got || n > 0
+		if err != nil {
+			return got, err
+		}
+		start, k = end, j
+	}
+	return got, nil
+}
+
+// fetchRange copies bytes [start, end) of the file to w.
+func (t *transfer) fetchRange(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef, w io.Writer, start, end int64) (int64, error) {
+	res, done, err := t.doAt(ctx, src, p, http.MethodGet, endpoint, nil, 0, map[string]string{
+		"Range": "bytes=" + strconv.FormatInt(start, 10) + "-" + strconv.FormatInt(end-1, 10)})
+	if err != nil {
+		return 0, err
+	}
+	defer done()
+	if res.StatusCode != http.StatusPartialContent {
+		return 0, apiError(res)
+	}
+	if etag := res.Header.Get("ETag"); etag != "" && etag != `"`+ref.SHA256+`"` {
+		return 0, ErrIntegrity
+	}
+	n, err := io.Copy(w, io.LimitReader(res.Body, end-start))
+	t.count(src, n)
+	if err == nil && n != end-start {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (t *transfer) count(src source, n int64) {
+	if src.peer != nil {
+		t.moved.peer.Add(n)
+	} else {
+		t.moved.queue.Add(n)
+	}
 }
 
 // sha256Hex is the digest of data.

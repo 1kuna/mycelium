@@ -123,6 +123,18 @@ that fetcher used to reach the queue. Personal machines, interactive
 machines and workers installed with `--storage-role no-retained-data` serve
 no peers but still report what they move.
 
+A large file moves as content-defined chunks of about 1 MiB when the
+downloading machine's cache already holds some of them, such as an earlier
+checkpoint generation or a sibling model variant. The machine asks the
+source for the file's chunk list, copies each chunk it holds after checking
+that chunk's digest, and fetches only the runs it lacks. The whole-file
+digest still decides. Each edited region costs about four chunks beyond
+its changed bytes. A checkpoint of 1 GiB that changed 5% in five places
+moves about 5%. An uploader cuts the list in the same read that hashes
+the file and gives it to the queue, which never reads a stored file to cut
+one. Workers cut the files they receive while verifying them. A list is
+kept as long as its file.
+
 `myce file holdings` prints the index and, since the queue started, the
 bytes each path moved (queue, peer, NAS, model hub), bytes served to peers,
 the queue store's bytes in and out, and cache hits and misses.

@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -33,6 +36,8 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc("GET "+projectWheelsPath+"{scope}/{hash}", s.serveProjectWheel)
 	mux.HandleFunc("GET "+blobsPath+"{hash}", s.serveBlob)
 	mux.HandleFunc("GET /api/files/checkpoint/resume/{hash}", s.serveBlob)
+	mux.HandleFunc(contract.RouteRecipe, s.serveRecipe)
+	mux.HandleFunc(contract.RouteRecipePut, s.serveRecipe)
 	mux.HandleFunc("POST /api/files/preflight", s.servePreflight)
 	mux.HandleFunc("POST /api/files/input-claims", serveClaim)
 	mux.HandleFunc(contract.RouteHoldings, s.serveHoldings)
@@ -377,5 +382,53 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		w.Header().Set(verifiedHead, sha)
 	}
 	w.Header().Set("Upload-Offset", strconv.FormatInt(st.Offset, 10))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// serveRecipe keeps and serves the recipes uploaders give for stored
+// files. The queue never cuts one itself: that would read the whole blob
+// on the disk every transfer already leans on. A recipe is checked against
+// the file's size here and chunk by chunk by whoever uses it; it lives as
+// long as its blob.
+func (s *Store) serveRecipe(w http.ResponseWriter, r *http.Request) {
+	sha := r.PathValue("hash")
+	if !validSHA(sha) {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
+		return
+	}
+	f, info, gone, err := s.find(sha, -1)
+	if f != nil {
+		defer f.Close()
+	}
+	switch {
+	case err != nil:
+		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
+		return
+	case gone:
+		writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
+		return
+	case f == nil:
+		writeError(w, http.StatusNotFound, "file_unknown", "no stored file has this digest")
+		return
+	}
+	if r.Method == http.MethodGet {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "private, immutable")
+		http.ServeFile(w, r, s.recipePath(sha))
+		return
+	}
+	limit := (info.Size()/minChunk + 1) * recipeRecord
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if _, ok := parseRecipe(raw, info.Size()); err != nil || !ok || !chunked(info.Size()) {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid recipe")
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(s.recipePath(sha)), 0o700); err == nil {
+		err = writeAtomic(s.recipePath(sha), raw)
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file write failed")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
