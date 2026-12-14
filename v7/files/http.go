@@ -94,6 +94,15 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	if f != nil {
 		defer f.Close()
 	}
+	if f == nil && !gone {
+		// Neither the store nor its cold tier has the bytes. A file the
+		// store handed to machines that keep it is read from them, whatever
+		// the cold tier answered for it.
+		if present, _ := s.index.elsewhere(sha, -1); present {
+			s.relayBlob(w, r, sha)
+			return
+		}
+	}
 	if f != nil && r.Method == http.MethodHead && s.reused != nil {
 		var ok bool
 		ok, err = s.reused(r.Context(), contract.FileRef{SHA256: sha, SizeBytes: info.Size()})

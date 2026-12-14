@@ -458,14 +458,22 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 	hand()
 	f.want(ref.SHA256, "a", "b")
 
-	if ok, err := f.q.store.Stat(context.Background(), ref); !ok || err != nil {
-		t.Fatalf("the queue no longer vouches for the file: %v %v", ok, err)
+	through := func() {
+		t.Helper()
+		if ok, err := f.q.store.Stat(context.Background(), ref); !ok || err != nil {
+			t.Fatalf("the queue no longer vouches for the file: %v %v", ok, err)
+		}
+		dest := filepath.Join(t.TempDir(), "got")
+		if err := f.q.t.(*transfer).get(context.Background(), blobsPath+ref.SHA256, ref, dest, false); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
+			t.Fatal("wrong bytes through the queue")
+		}
 	}
-	dest := filepath.Join(t.TempDir(), "got")
-	if err := f.q.t.(*transfer).get(context.Background(), blobsPath+ref.SHA256, ref, dest, false); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
-		t.Fatal("wrong bytes through the queue")
-	}
+	through()
+	// A cold tier that never had the file does not stand in the way.
+	index := coldInventory{ref}
+	f.q.store.WithColdTier(t.TempDir(), "", 100, &index, contract.NewFakeClock(time.Now()), nil)
+	through()
 }
