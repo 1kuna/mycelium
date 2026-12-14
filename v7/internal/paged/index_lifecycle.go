@@ -2,7 +2,7 @@ package paged
 
 import (
 	"context"
-	"crypto/sha256"
+
 	"database/sql"
 	"encoding/binary"
 	"errors"
@@ -42,9 +42,13 @@ func (s *Store) PrepareIndex(ctx context.Context) error {
 		return err
 	}
 	defer s.db.Exec("DROP TABLE IF EXISTS temp.build_keys")
+	empty, _ := binary.Append(nil, binary.BigEndian, pageRef{Hash: new(frontier).sum()})
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO directory VALUES(?,0,?),(?,1,?)", gen, empty, gen, empty); err != nil {
+		return err
+	}
 	var after Key
 	var count, total, payload int64
-	h := sha256.New()
+	var h frontier
 	for {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -72,9 +76,9 @@ func (s *Store) PrepareIndex(ctx context.Context) error {
 				tx.Rollback()
 				return err
 			}
-			start := len(data)
+
 			data, _ = binary.Append(data, binary.BigEndian, r)
-			h.Write(data[start:])
+			h.record(r)
 			data = binary.BigEndian.AppendUint64(data, uint64(id))
 			after = r.Key
 			count++
@@ -93,7 +97,7 @@ func (s *Store) PrepareIndex(ctx context.Context) error {
 			break
 		}
 	}
-	if count != s.head.Count || total != s.head.Bytes || [32]byte(h.Sum(nil)) != s.head.Digest {
+	if count != s.head.Count || total != s.head.Bytes || h.sum() != s.head.Digest {
 		return ErrCorrupt
 	}
 	cursor := []byte{}
@@ -140,7 +144,7 @@ func (s *Store) PrepareIndex(ctx context.Context) error {
 var maxKey = Key{Space: ^Space(0), Owner: ^uint64(0), Seq: ^uint64(0), Ordinal: ^uint64(0)}
 
 func (s *Store) removeIndex(ctx context.Context, gen int64) error {
-	if err := s.removeChildren(ctx, gen, "DELETE FROM directory WHERE (gen,kind,lo) IN (SELECT gen,kind,lo FROM directory WHERE gen=? LIMIT 128)"); err != nil {
+	if err := s.removeChildren(ctx, gen, "DELETE FROM directory WHERE gen=?"); err != nil {
 		return err
 	}
 	return s.remove(ctx, gen, "DELETE FROM changed_keys WHERE (gen,k) IN (SELECT gen,k FROM changed_keys WHERE gen=? LIMIT 128)", "DELETE FROM indexed WHERE gen=?")
@@ -154,47 +158,72 @@ func (s *Store) markIndex(ctx context.Context) error {
  CREATE TEMP TABLE index_marks(object INTEGER PRIMARY KEY)`); err != nil {
 		return err
 	}
-	var after int64
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE IF EXISTS temp.live_pages;
+ CREATE TEMP TABLE live_pages(id INTEGER PRIMARY KEY)`); err != nil {
+		return err
+	}
+	defer s.db.Exec("DROP TABLE IF EXISTS temp.live_pages")
+	gen := int64(-1 << 63)
+	var kind int
 	for {
-		tx, err := s.db.BeginTx(ctx, nil)
+		var raw []byte
+		err := s.db.QueryRowContext(ctx, "SELECT gen,kind,ref FROM directory WHERE (gen,kind)>(?,?) ORDER BY gen,kind LIMIT 1", gen, kind).Scan(&gen, &kind, &raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
 		if err != nil {
 			return err
 		}
-		var data, digest []byte
-		var live, records bool
-		err = tx.QueryRow(`SELECT id,data,digest,EXISTS(SELECT 1 FROM directory WHERE page=index_pages.id),
-   EXISTS(SELECT 1 FROM directory WHERE page=index_pages.id AND kind=0)
-   FROM index_pages WHERE id>? ORDER BY id LIMIT 1`, after).Scan(&after, &data, &digest, &live, &records)
-		if err != nil {
-			tx.Rollback()
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return err
+		var ref pageRef
+		if _, err := binary.Decode(raw, binary.BigEndian, &ref); err != nil {
+			return ErrCorrupt
 		}
-		if !live {
-			_, err = tx.Exec("DELETE FROM index_pages WHERE id=?", after)
-		} else if records {
-			if len(digest) != 32 || [32]byte(digest) != sha256.Sum256(data) || len(data)%primary.width() != 0 {
-				tx.Rollback()
-				return ErrCorrupt
-			}
-			for len(data) > 0 {
-				id := int64(binary.BigEndian.Uint64(data[recordWidth:]))
-				if _, err = tx.Exec("INSERT OR IGNORE INTO index_marks VALUES(?)", id); err != nil {
-					break
-				}
-				data = data[primary.width():]
-			}
-		}
-		if err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
+		if err := (directory{ctx, s.db, gen, ordering(kind)}).mark(ref); err != nil {
 			return err
 		}
 	}
+	_, err := s.db.ExecContext(ctx, "DELETE FROM index_pages WHERE id NOT IN (SELECT id FROM live_pages)")
+	return err
+}
+
+func (d directory) mark(ref pageRef) error {
+	if ref.ID == 0 {
+		return nil
+	}
+	res, err := d.db.ExecContext(d.ctx, "INSERT OR IGNORE INTO live_pages VALUES(?)", ref.ID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	data, err := d.page(ref)
+	if err != nil {
+		return err
+	}
+	if ref.Branch {
+		refs, err := children(data)
+		if err != nil {
+			return err
+		}
+		for _, r := range refs {
+			if err := d.mark(r); err != nil {
+				return err
+			}
+		}
+	} else if d.kind == primary {
+		if len(data)%primary.width() != 0 {
+			return ErrCorrupt
+		}
+		for len(data) > 0 {
+			id := int64(binary.BigEndian.Uint64(data[recordWidth:]))
+			if _, err := d.db.ExecContext(d.ctx, "INSERT OR IGNORE INTO index_marks VALUES(?)", id); err != nil {
+				return err
+			}
+			data = data[primary.width():]
+		}
+	}
+	return nil
 }
 
 // Materialize one logical batch for historical executors and metadata

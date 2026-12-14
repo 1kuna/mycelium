@@ -187,6 +187,16 @@ func (j *Journal) ReplayNext(ctx context.Context, seed *DB) error {
 		}
 		return e.apply(tx)
 	}
+	// Record the implicit counters as well as explicit journal effects.
+	// Keep this suffix in the seed transaction across a crash between SQL
+	// replay and projection publication.
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS seed_delta(tbl TEXT,n INTEGER,seq INTEGER,PRIMARY KEY(tbl,n)) WITHOUT ROWID;
+ INSERT OR IGNORE INTO touched SELECT 'sqlite_sequence',rowid FROM sqlite_sequence`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT OR IGNORE INTO seed_delta VALUES('',0,?)", seed.seq); err != nil {
+		return err
+	}
 	var b writeBatch
 	if err := sum.fold(ctx, tx, nil, "sqlite_sequence", "SELECT rowid,* FROM sqlite_sequence"); err != nil {
 		return err
@@ -208,7 +218,7 @@ func (j *Journal) ReplayNext(ctx context.Context, seed *DB) error {
 			return err
 		}
 	}
-	rows, err := tx.Query("SELECT tbl,n FROM touched")
+	rows, err := tx.Query("SELECT tbl,n FROM touched WHERE tbl!='sqlite_sequence'")
 	if err != nil {
 		return err
 	}
@@ -226,6 +236,17 @@ func (j *Journal) ReplayNext(ctx context.Context, seed *DB) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	if !b.JournalOnly {
+		if _, err := tx.Exec("INSERT OR IGNORE INTO touched SELECT 'receipts',rowid FROM receipts WHERE id=?", b.Receipt.ID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec("INSERT OR IGNORE INTO touched SELECT 'sqlite_sequence',rowid FROM sqlite_sequence"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT OR REPLACE INTO seed_delta SELECT tbl,n,? FROM touched", b.Receipt.Seq); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DROP TABLE touched"); err != nil {
 		return err
 	}
@@ -239,5 +260,6 @@ func (j *Journal) ReplayNext(ctx context.Context, seed *DB) error {
 		return err
 	}
 	seed.seq = b.Receipt.Seq
+	seed.wakeReaders()
 	return nil
 }

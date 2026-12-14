@@ -396,3 +396,125 @@ func TestBridgeStandaloneCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOnlineSeedReplay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	d := batchDB(t, filepath.Join(t.TempDir(), "queue.db"), time.Unix(100, 0))
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(value string) uint64 {
+		seq, err := d.Write(func(tx *Tx) error {
+			if value == "" {
+				return tx.Delete(Settings, "value")
+			}
+			return tx.Put(Settings, "value", value)
+		})
+		check(err)
+		return seq
+	}
+	write("snapshot")
+	j := startJournal(t, d)
+	_, path := backupSeed(t, j)
+	seed, err := OpenSeed(path)
+	check(err)
+	dir := t.TempDir()
+	p := projection(t, dir, bridgeLimits)
+	copying := make(chan struct{})
+	resume := make(chan struct{})
+	p.SeedCheckpoint = func() {
+		p.SeedCheckpoint = nil
+		close(copying)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+		}
+	}
+	done := make(chan error, 1)
+	ready := make(chan paged.Root, 3)
+	go func() {
+		done <- j.FollowSeed(ctx, seed, p, func(root paged.Root) error {
+			select {
+			case ready <- root:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-copying:
+	case err := <-done:
+		t.Fatalf("conversion stopped: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	write("updated")
+	write("")
+	last := write("caught up")
+	check(seed.waitAfter(ctx, last-1))
+	close(resume)
+	for {
+		select {
+		case root := <-ready:
+			if root.Index != 1 {
+				t.Fatal("catch-up spent a consensus index")
+			}
+			if root.Sequence < last {
+				continue
+			}
+		case err := <-done:
+			t.Fatalf("replay stopped: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		break
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	checkProjection(t, p, d)
+	remoteDir := t.TempDir()
+	check(paged.CopySeed(t.Context(), dir, filepath.Join(remoteDir, "projection.db")))
+	remote := projection(t, remoteDir, bridgeLimits)
+	check(remote.VerifySeedCopy(t.Context()))
+	base := remote.Current()
+	if base != p.Current() {
+		t.Fatal("copy missed publication")
+	}
+	// Simulate a process exit between durable SQL replay and publication.
+	write("")
+	check(j.ReplayNext(t.Context(), seed))
+	check(seed.Close())
+	check(p.Close())
+	seed, err = OpenSeed(path)
+	check(err)
+	defer seed.Close()
+	p = projection(t, dir, bridgeLimits)
+	check(j.CatchUp(t.Context(), seed, p))
+	checkProjection(t, p, d)
+	write("next")
+	check(j.CatchUp(t.Context(), seed, p))
+	var patch bytes.Buffer
+	check(paged.SendSeed(t.Context(), dir, base, &patch))
+	bad := bytes.Clone(patch.Bytes())
+	bad[len(bad)-1] ^= 1
+	if err := remote.ReceiveSeed(t.Context(), bytes.NewReader(bad)); err == nil || remote.Current() != base {
+		t.Fatal("damaged transfer published")
+	}
+	check(remote.ReceiveSeed(t.Context(), &patch))
+	if remote.Current() != p.Current() {
+		t.Fatal("destination missed changes")
+	}
+	checkProjection(t, remote, d)
+	rebuilt := projection(t, t.TempDir(), bridgeLimits)
+	check(seed.ConvertSeed(t.Context(), rebuilt))
+	if rebuilt.Current() != p.Current() {
+		t.Fatal("incremental projection differs from full conversion")
+	}
+}

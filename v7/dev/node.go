@@ -237,11 +237,25 @@ const sweepEvery = time.Hour
 func (n *QueueNode) Run(ctx context.Context) error {
 	m, ok := n.Queue.(*core.Member)
 	if !ok {
-		return n.run(ctx, n.health())
+		ctx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := n.followQueue(ctx, nil); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("queue: online enrollment stopped: %v", err)
+			}
+		}()
+		err := n.run(ctx, n.health())
+		cancel()
+		<-done
+		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	failed := make(chan error, 1)
+	if n.routes == nil {
+		return n.run(ctx, m)
+	}
 	go func() { failed <- n.routes.serve(ctx); cancel() }()
 	for {
 		term, err := m.Leadership(m.LeaderTerm())

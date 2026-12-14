@@ -36,13 +36,14 @@ const (
 
 // Checkin is POST /api/workers/checkin, sent every Period and on any change.
 type Checkin struct {
-	Demand       *DemandProof      `json:"demand,omitempty"`
-	BuildTimes   []BuildTime       `json:"build_times,omitempty"`
-	Progress     []AttemptProgress `json:"progress,omitempty"`
-	Evidence     *WorkerVersion    `json:"evidence,omitempty"`
-	Incomplete   bool              `json:"incomplete,omitempty"`
-	ControlBytes int               `json:"control_bytes,omitempty"`
-	Staged       []LaunchVersion   `json:"staged,omitempty"`
+	TerminalGeneration string            `json:"-"`
+	Demand             *DemandProof      `json:"demand,omitempty"`
+	BuildTimes         []BuildTime       `json:"build_times,omitempty"`
+	Progress           []AttemptProgress `json:"progress,omitempty"`
+	Evidence           *WorkerVersion    `json:"evidence,omitempty"`
+	Incomplete         bool              `json:"incomplete,omitempty"`
+	ControlBytes       int               `json:"control_bytes,omitempty"`
+	Staged             []LaunchVersion   `json:"staged,omitempty"`
 	// Frozen holds the original round across a worker upgrade. Transport adds
 	// the retry flag without interpreting any of the inventory fields again.
 	Frozen          json.RawMessage `json:"-"`
@@ -327,6 +328,7 @@ func (c QueueCluster) Valid() bool {
 	return err == nil && len(id) == 16 && len(c.SealKey) == ed25519.PublicKeySize
 }
 
+const TerminalGenerationHeader = "X-Myce-Generation"
 const CodeClusterRequired = "cluster_required"
 
 type TerminalSeal struct {

@@ -324,13 +324,15 @@ func (s *Store) Current() Root {
 // A batch has one owner. An error, including a failed write that the
 // caller ignores, poisons the entire private generation.
 type Batch struct {
-	seed      *sql.Tx
-	remaining int64
-	step      *stepTx
-	store     *Store
-	ctx       context.Context
-	id        int64
-	err       error
+	seedSequence uint64
+	origin       Key
+	seed         *sql.Tx
+	remaining    int64
+	step         *stepTx
+	store        *Store
+	ctx          context.Context
+	id           int64
+	err          error
 }
 
 func (b *Batch) fail(err error) error {
@@ -466,7 +468,7 @@ func (b *Batch) clone(from int64) error {
 }
 
 func (s *Store) measure(ctx context.Context, g *generation) error {
-	h := sha256.New()
+	var h frontier
 	left := s.limits.SnapshotBytes - int64(len(magic)+binary.Size(g.Root)+sha256.Size)
 	if left < 0 {
 		return ErrBusy
@@ -502,10 +504,10 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 		}
 		g.Bytes += row.Size
 		g.Count++
-		binary.Write(h, binary.BigEndian, row)
+		h.record(row)
 		key = row.Key
 	}
-	g.Digest = [32]byte(h.Sum(nil))
+	g.Digest = h.sum()
 	return nil
 }
 
@@ -636,6 +638,9 @@ func (b *Batch) bind(k Key, attr, id int64) error {
 	} else {
 		_, err = b.sql().ExecContext(b.ctx, `INSERT INTO facts VALUES(?,?,?,?)
         ON CONFLICT(gen,k) DO UPDATE SET attr=excluded.attr,object=excluded.object`, b.id, k.bytes(), attr, id)
+	}
+	if err == nil && b.origin.Space != 0 && k.Space != Column && k.Space != Lookup {
+		_, err = b.seed.Exec("INSERT OR IGNORE INTO seed_keys VALUES(?,?)", b.origin.bytes(), k.bytes())
 	}
 	if err == nil && b.step != nil {
 		err = b.step.effect(b, k, false)

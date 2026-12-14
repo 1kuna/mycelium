@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"math"
 	"sort"
 )
 
@@ -19,15 +18,10 @@ import (
 // an object without walking earlier generations or all of its aliases.
 const indexSchema = `
 CREATE TABLE IF NOT EXISTS index_pages(
- id INTEGER PRIMARY KEY, data BLOB NOT NULL CHECK(length(data) BETWEEN 1 AND 65536), digest BLOB NOT NULL);
+ id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, data BLOB NOT NULL CHECK(length(data) BETWEEN 1 AND 65536), digest BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS directory(
- gen INTEGER NOT NULL, kind INTEGER NOT NULL, lo BLOB NOT NULL, page INTEGER NOT NULL,
- PRIMARY KEY(gen,kind,lo)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS directory_page ON directory(page);
-CREATE TRIGGER IF NOT EXISTS release_leaf AFTER DELETE ON directory
- WHEN NOT EXISTS(SELECT 1 FROM directory WHERE page=old.page)
- BEGIN DELETE FROM index_pages WHERE id=old.page; END;
-
+ gen INTEGER NOT NULL, kind INTEGER NOT NULL, ref BLOB NOT NULL,
+ PRIMARY KEY(gen,kind)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS indexed(
  gen INTEGER PRIMARY KEY, payload INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS changed_keys(
@@ -40,7 +34,6 @@ const (
 	keyWidth     = 26
 	recordWidth  = keyWidth + 8 + 8 + sha256.Size
 	leafCapacity = 128
-	minLeaf      = leafCapacity / 3
 )
 
 type ordering uint8
@@ -119,32 +112,11 @@ func (d directory) load(key []byte, next bool) (leaf, error) {
 			}
 		}
 	}
-	const selectPage = "SELECT lo,data,digest FROM directory JOIN index_pages ON page=id WHERE gen=? AND kind=? AND "
-	query := selectPage + "lo<=? ORDER BY lo DESC LIMIT 1"
-	if next {
-		query = selectPage + "lo>? ORDER BY lo LIMIT 1"
-	}
-	var p leaf
-	var digest []byte
-	err := d.db.QueryRowContext(d.ctx, query, d.gen, d.kind, key).Scan(&p.lo, &p.data, &digest)
-	if errors.Is(err, sql.ErrNoRows) {
-		return leaf{}, io.EOF
-	}
-	if err != nil {
-		return leaf{}, err
-	}
-	if !p.valid(d.kind, digest) {
-		return leaf{}, ErrCorrupt
-	}
-	if cache != nil {
+	p, err := d.find(key, next)
+	if err == nil && cache != nil {
 		cache.remember(d, p)
 	}
-	return p, nil
-}
-
-func (p leaf) valid(kind ordering, digest []byte) bool {
-	return len(p.data) > 0 && len(p.data)%kind.width() == 0 && len(p.data) <= leafCapacity*kind.width() &&
-		bytes.Equal(p.lo, p.data[:kind.prefix()]) && len(digest) == sha256.Size && sha256.Sum256(p.data) == [32]byte(digest)
+	return p, err
 }
 
 func (d directory) offset(data, key []byte, strict bool) int {
@@ -261,90 +233,6 @@ func (d directory) first(id int64) (Key, error) {
 	return k, err
 }
 
-func (d directory) save(data []byte) error {
-	digest := sha256.Sum256(data)
-	var page int64
-	if err := d.db.QueryRowContext(d.ctx, "INSERT INTO index_pages(data,digest) VALUES(?,?) RETURNING id", data, digest[:]).Scan(&page); err != nil {
-		return err
-	}
-	lo := data[:d.kind.prefix()]
-	if cache := d.cache(); cache != nil {
-		cache.remember(d, leaf{lo, data})
-	}
-	_, err := d.db.ExecContext(d.ctx, "INSERT INTO directory VALUES(?,?,?,?)", d.gen, d.kind, lo, page)
-	return err
-}
-
-func (d directory) drop(lo []byte) error {
-	if cache := d.cache(); cache != nil {
-		for i := range cache.pages {
-			page := &cache.pages[i]
-			if page.gen == d.gen && page.kind == d.kind && bytes.Equal(page.lo, lo) {
-				page.leaf = leaf{}
-			}
-		}
-	}
-	_, err := d.db.ExecContext(d.ctx, "DELETE FROM directory WHERE gen=? AND kind=? AND lo=?", d.gen, d.kind, lo)
-	return err
-}
-
-// Keep every non-final leaf at least a third full. This puts a bound on
-// directory and hashing work in terms of logical rows, independent of
-// insertion order, deletion history and physical object numbering.
-func (d directory) replace(row []byte, remove bool) error {
-	width := d.kind.width()
-	key := row[:d.kind.prefix()]
-	p, err := d.load(key, false)
-	if err == io.EOF {
-		p, err = d.load([]byte{}, true)
-	}
-	if err != nil && err != io.EOF {
-		return err
-	}
-	if len(p.data) > 0 {
-		if err := d.drop(p.lo); err != nil {
-			return err
-		}
-	}
-	pos := d.offset(p.data, key, false)
-	exists := pos < len(p.data) && bytes.Equal(p.data[pos:pos+len(key)], key)
-	if remove && !exists {
-		return ErrCorrupt
-	}
-	data := make([]byte, 0, len(p.data)+width)
-	data = append(data, p.data[:pos]...)
-	if !remove {
-		data = append(data, row...)
-	}
-	if exists {
-		pos += width
-	}
-	data = append(data, p.data[pos:]...)
-	if len(data) < minLeaf*width && remove {
-		next, err := d.load(p.lo, true)
-		if err != nil && err != io.EOF {
-			return err
-		}
-		if err == nil {
-			if err := d.drop(next.lo); err != nil {
-				return err
-			}
-			data = append(data, next.data...)
-		}
-	}
-	if len(data) == 0 {
-		return nil
-	}
-	if len(data) > leafCapacity*width {
-		split := len(data) / width / 2 * width
-		if err := d.save(data[:split]); err != nil {
-			return err
-		}
-		data = data[split:]
-	}
-	return d.save(data)
-}
-
 func (b *Batch) indexEdit(k Key, attr, object int64) error {
 	d := directory{b.ctx, b.sql(), b.id, primary}
 	owners := directory{b.ctx, b.sql(), b.id, reverse}
@@ -358,7 +246,7 @@ func (b *Batch) indexEdit(k Key, attr, object int64) error {
 			// bind still records the logical effect. Both indexes are current.
 			return nil
 		}
-		if err := owners.replace(reverseKey(previous, k), true); err != nil {
+		if err := owners.edit(reverseKey(previous, k), true); err != nil {
 			return err
 		}
 		if _, err := owners.first(previous); err == io.EOF {
@@ -382,7 +270,7 @@ func (b *Batch) indexEdit(k Key, attr, object int64) error {
 		} else if err != nil {
 			return err
 		}
-		if err := owners.replace(reverseKey(object, k), false); err != nil {
+		if err := owners.edit(reverseKey(object, k), false); err != nil {
 			return err
 		}
 		row = binary.BigEndian.AppendUint64(row, uint64(attr))
@@ -390,53 +278,37 @@ func (b *Batch) indexEdit(k Key, attr, object int64) error {
 		row = append(row, digest...)
 		row = binary.BigEndian.AppendUint64(row, uint64(object))
 	}
-	if err := d.replace(row, object == 0); err != nil {
+	if err := d.edit(row, object == 0); err != nil {
 		return err
 	}
 	if _, err := b.sql().ExecContext(b.ctx, "UPDATE indexed SET payload=payload+? WHERE gen=?", delta, b.id); err != nil {
+		return err
+	}
+	if b.seed != nil {
+		_, err := b.seed.Exec("INSERT OR REPLACE INTO seed_edits VALUES(?,?)", k.bytes(), b.seedSequence)
 		return err
 	}
 	_, err = b.sql().ExecContext(b.ctx, "INSERT OR IGNORE INTO changed_keys VALUES(?,?)", b.id, k.bytes())
 	return err
 }
 
-// Logical batch sizes are independent of physical leaf boundaries.
-// Even the least dense index fits 2*(2048/minLeaf+1) directory entries.
-// Sealing reads at most 50 primary pages per 2048 canonical records.
 const (
-	indexBatch    = 2048
 	verifyChanges = sealed + 1
 	newGeneration = "INSERT INTO generations(id) SELECT max(0,coalesce(max(id),0))+1 FROM generations RETURNING id"
 )
 
 func (c *checkpoint) cloneDirectory(tx *sql.Tx) error {
-	if c.Seal.Steps == 0 {
-		var payload int64
-		if err := tx.QueryRow("SELECT payload FROM indexed WHERE gen=?", c.BaseID).Scan(&payload); err != nil {
-			return err
-		}
-		if _, err := tx.Exec("INSERT INTO indexed VALUES(?,?)", c.Generation, payload); err != nil {
-			return err
-		}
-	}
-	var kind int
-	lo := []byte{}
-	err := tx.QueryRow("SELECT kind,lo FROM directory WHERE gen=? ORDER BY kind DESC,lo DESC LIMIT 1", c.Generation).Scan(&kind, &lo)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if _, err := tx.Exec("INSERT INTO indexed SELECT ?,payload FROM indexed WHERE gen=?", c.Generation, c.BaseID); err != nil {
 		return err
 	}
-	result, err := tx.Exec(`INSERT INTO directory SELECT ?,kind,lo,page FROM directory
- WHERE gen=? AND (kind,lo)>(?,?) ORDER BY kind,lo LIMIT 128`, c.Generation, c.BaseID, kind, lo)
+	result, err := tx.Exec("INSERT INTO directory SELECT ?,kind,ref FROM directory WHERE gen=?", c.Generation, c.BaseID)
 	if err != nil {
 		return err
 	}
-	if c.Seal.Steps >= uint64(c.Binding.Base.Count)/indexBatch {
-		n, err := result.RowsAffected()
-		if err != nil || n == 128 {
-			return errors.Join(err, ErrCorrupt)
-		}
-		c.Phase = execute
+	if n, err := result.RowsAffected(); err != nil || n != 2 {
+		return ErrCorrupt
 	}
+	c.Phase = execute
 	return nil
 }
 
@@ -508,64 +380,17 @@ func (c *checkpoint) verifyEdits(ctx context.Context, work *stepTx) error {
 }
 
 func (c *checkpoint) hashIndex(ctx context.Context, work *stepTx) error {
-	h, err := c.Hash.resume()
+	p, err := (directory{ctx, work, c.Generation, primary}).root()
 	if err != nil {
 		return err
 	}
 	root := &c.Seal.Root
-	after := c.After.bytes()
-	rows, err := work.QueryContext(ctx, `SELECT lo,data,digest FROM directory JOIN index_pages ON page=id
-  WHERE gen=? AND kind=0 AND lo>=coalesce(
-   (SELECT lo FROM directory WHERE gen=? AND kind=0 AND lo<=? ORDER BY lo DESC LIMIT 1),x'')
-  ORDER BY lo LIMIT 52`, c.Generation, c.Generation, after)
-	if err != nil {
-		return err
+	root.Digest, root.Count, root.Bytes = p.Hash, p.Count, p.Bytes
+	size := int64(binary.Size(snapshotRecord{}))
+	if root.Count < 0 || root.Count > c.Remaining/size {
+		return ErrBusy
 	}
-	defer rows.Close()
-	left := indexBatch
-	for rows.Next() {
-		var p leaf
-		var digest []byte
-		if err := rows.Scan(&p.lo, &p.data, &digest); err != nil {
-			return err
-		}
-		if !p.valid(primary, digest) {
-			return ErrCorrupt
-		}
-		if err := work.charge(int64(len(p.data)), false); err != nil {
-			return err
-		}
-		data := p.data
-		if bytes.Compare(p.lo, after) <= 0 {
-			data = data[(directory{kind: primary}).offset(data, after, true):]
-		}
-		n := min(left, len(data)/primary.width())
-		if n == 0 {
-			continue
-		}
-		if _, err := binary.Decode(data[(n-1)*primary.width():], binary.BigEndian, &c.After); err != nil {
-			return err
-		}
-		for range n {
-			size := int64(binary.BigEndian.Uint64(data[keyWidth+8:]))
-			if size < 0 || size > math.MaxInt64-root.Bytes {
-				return ErrCorrupt
-			}
-			root.Bytes += size
-			root.Count++
-			h.Write(data[:recordWidth])
-			data = data[primary.width():]
-		}
-		left -= n
-		c.Remaining -= int64(n * binary.Size(snapshotRecord{}))
-		if left == 0 {
-			return c.Hash.save(h)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	root.Digest = [32]byte(h.Sum(nil))
+	c.Remaining -= root.Count * size
 	c.Phase = sealed
 	return nil
 }

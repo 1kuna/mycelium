@@ -172,12 +172,25 @@ func (v *View) Verify() error {
 // BindWriter records the externally verified terminal root once. The
 // binding is local and never travels to another member in a snapshot.
 func (s *Store) BindWriter(ctx context.Context, expected Root) error {
+	return s.bindWriter(ctx, expected, true)
+}
+
+// RetireWriter transfers the original application in place after a quorum
+// signed its exact applied root. Unlike an export there was no copy to
+// verify. The role marker prevents this projection from voting again.
+func (s *Store) RetireWriter(ctx context.Context, expected Root) error {
+	return s.bindWriter(ctx, expected, false)
+}
+
+func (s *Store) bindWriter(ctx context.Context, expected Root, verifyCopy bool) error {
 	return s.Freeze(ctx, func(v *View, check func() error) error {
 		if expected != v.Root() || expected.Index == 0 {
 			return ErrBase
 		}
-		if err := v.Verify(); err != nil {
-			return err
+		if verifyCopy {
+			if err := v.Verify(); err != nil {
+				return err
+			}
 		}
 		if err := check(); err != nil {
 			return err

@@ -686,6 +686,9 @@ func (w *worker) cycle(ctx context.Context) {
 	// Leave room to retry before the queue can declare this worker lost.
 	// Queue-wide progress can continue while this heartbeat is stuck.
 	heartbeat, cancel := context.WithTimeout(ctx, w.currentPeriod())
+	if seal := w.rounds.seal; seal != nil {
+		c.TerminalGeneration = seal.Generation
+	}
 	reply, err := w.cfg.API.Checkin(heartbeat, c)
 	cancel()
 	if err != nil {
@@ -1520,7 +1523,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		case contract.ActRelease:
 			if a != nil {
 				a.discard = a.phase == contract.PhaseRefused || d.ResultAbandoned
-				if d.ResultAccepted && a.rec.PrivateData && a.phase == contract.PhaseExited {
+				if d.ResultAccepted && a.rec.PrivateData && a.dirs.Root != "" && (a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused) {
 					a.settled = true
 				}
 				w.releaseLocked(a)

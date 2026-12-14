@@ -799,6 +799,46 @@ for a proof whose `observed_at` follows activation. This read works outside
 fleet upgrades. A pending, late, failed, unmanaged or missing row leaves
 activation unverified. See [queue runtime status](status.md#queue-runtime).
 
+### Enroll three queue members
+
+Use a private `staging` directory beside the serving database and a private
+`member` directory beside each stopped destination database. Each holds
+`enrollment.json` with numeric `Member`, ordered three-element `Voters`,
+a fresh 16-byte `Cluster` array and that voter's `Config` (see
+[memberConfig](../v7/dev/member.go)). Only the owner sets `Source` to the
+absolute standalone database path. Put the nonempty private `inventory`
+and the Ed25519 seed for `SealKey` in `return.key` on the owner. Install
+each member's own `member.crt`, `member.key` and the other two public pins
+as `peer-ID.der` on its host.
+
+Start standalone normally. The queue serves while it backs up the
+database and follows the journal. After `staging/cursor.json` appears,
+run `myce queue enroll copy STAGING` and transfer the resulting closed
+`transfer.db` to each destination as `projection/projection.db`.
+Connect `myce queue enroll send STAGING` to `myce queue enroll receive DIR`
+over an authenticated duplex pipe. The first receive verifies the copy.
+Repeat to send changes while the queue serves.
+
+For cutover put just the cluster array in `staging/cutover.json` and
+stop standalone gracefully. The queue has five seconds to catch up and
+seal. If `sealed.json` is absent, remove the cutover request and resume
+standalone. Otherwise send the final changes to each destination before
+renaming the owner's `staging` directory to `member`. Run
+`myce queue enroll local DIR` there. For each remote voter connect
+`myce queue enroll issue=ID DIR` on the owner to
+`myce queue enroll accept DIR` on its destination over the authenticated
+pipe. Each machine creates its own log in place. Start services once all
+three member files are durable. The first issuance fences standalone.
+Interrupted issuance can spend a vote even if the destination never
+starts. Keep the source fenced and follow recovery below.
+
+To return to a single writer run `python3 scripts/v7-queue-return.py CONFIG`.
+The private JSON file contains a `members` array, file owner first. Give each
+entry the absolute member `dir` and argument arrays `myce`, `stop`, `start`
+for that machine. The owner resumes from its applied projection after a
+second member has signed the same committed generation. Preserve the
+retirement records and the original projection through subsequent restarts.
+
 ### Recover interrupted replicated bootstrap
 
 Seed publication, replica binding, log bootstrap and replicated startup

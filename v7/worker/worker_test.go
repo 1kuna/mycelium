@@ -518,6 +518,30 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 	if h.runner.count() != 0 {
 		t.Fatal("a refused attempt ran")
 	}
+
+	// A refused ephemeral attempt deletes what it staged and says so.
+	h = newHarness(t)
+	h.w.cfg.Stager = fakeStager{err: errors.New("disk full")}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	name, _ := attemptName(ref1)
+	root := attemptDirs(h.root, name).Root
+	if _, err := os.Stat(root); err != nil {
+		t.Fatalf("staging made no tree: %v", err)
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAccepted: true}}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.cycle()
+	if r, ok := h.report(ref1); !ok || r.Deletion == nil || !r.Deletion.Verified {
+		t.Fatalf("refused ephemeral attempt sent no deletion receipt: %+v", r)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("refused ephemeral tree remains: %v", err)
+	}
 }
 
 // A device another live attempt holds is shared by the planner's rule

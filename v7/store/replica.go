@@ -140,7 +140,7 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([3
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DROP TABLE seed_pin"); err != nil {
+	if _, err := tx.Exec("DROP TABLE IF EXISTS seed_delta; DROP TABLE seed_pin"); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`CREATE TABLE raft_applied(

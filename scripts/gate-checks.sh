@@ -63,7 +63,7 @@ if [[ $mode == release ]]; then
   packages=()
   for package in "$@"; do
     if [[ $package == ./v7/core ]]; then
-      release_tests -tags=demand_release -parallel=1 -timeout=45m -run '^Test(Demand|Remaining)ReleaseEnvelope$' "$package" | python3 scripts/gate-test-output.py "$package"
+      release_tests -tags=demand_release -parallel=1 -timeout=45m -run '^Test(Demand|Remaining|Fanout)ReleaseEnvelope$' "$package" | python3 scripts/gate-test-output.py "$package"
       suites=(TestCommandJobFanout TestCommandJobHistory TestCommandDifferential)
       for suite in "${suites[@]}"; do
         release_tests -run "^$suite$" "$package" | python3 scripts/gate-test-output.py "$package"

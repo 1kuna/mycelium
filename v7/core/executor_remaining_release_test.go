@@ -85,3 +85,5 @@ func compareSweepEnvelope(t *testing.T) {
 	applyEvent(t, r, command.Event{Op: command.FinishFileSweep, Phase: 1, Revision: base.Sequence, Ordinal: 2000}, testChoices(r))
 	compareSwept(t, e, r, 2000, 1)
 }
+
+func TestFanoutReleaseEnvelope(t *testing.T) { compareJobFanout(t, 4096, 256, 32<<20) }

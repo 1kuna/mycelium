@@ -147,7 +147,7 @@ func (v *View) snapshot(dst io.Writer) error {
 	}
 	var cursor Key
 	var count, total int64
-	logical := sha256.New()
+	var logical frontier
 	for {
 		r, obj, err := v.store.next(v.ctx, v.gen.id, cursor)
 		if errors.Is(err, io.EOF) {
@@ -172,7 +172,7 @@ func (v *View) snapshot(dst io.Writer) error {
 				return err
 			}
 		}
-		binary.Write(logical, binary.BigEndian, r)
+		logical.record(r)
 		if r.Size > v.gen.Bytes-total {
 			return ErrCorrupt
 		}
@@ -180,7 +180,7 @@ func (v *View) snapshot(dst io.Writer) error {
 		count++
 		cursor = r.Key
 	}
-	if count != v.gen.Count || total != v.gen.Bytes || [32]byte(logical.Sum(nil)) != v.gen.Digest {
+	if count != v.gen.Count || total != v.gen.Bytes || logical.sum() != v.gen.Digest {
 		return ErrCorrupt
 	}
 	return write(dst, h.Sum(nil))
@@ -265,7 +265,7 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 	return s.stageBeforePublish(ctx, base, root.Position, &root, false, func(b *Batch) error {
 		var previous Key
 		left := root.Bytes
-		logical := sha256.New()
+		var logical frontier
 		for n := int64(0); n < root.Count; n++ {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -289,11 +289,11 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 					return err
 				}
 			}
-			binary.Write(logical, binary.BigEndian, row.Record)
+			logical.record(row.Record)
 			left -= row.Size
 			previous = row.Key
 		}
-		if left != 0 || root.Digest != [32]byte(logical.Sum(nil)) {
+		if left != 0 || root.Digest != logical.sum() {
 			return ErrCorrupt
 		}
 		return trailer(src, [32]byte(h.Sum(nil)))
