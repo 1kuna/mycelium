@@ -63,7 +63,7 @@ type FileHolders struct {
 	Holders []FileHolder `json:"holders"`
 }
 
-// Moved counts payload bytes by the path they took, and cache hits and
+// Moved counts payload bytes on the wire by the path they took, and cache hits and
 // misses for whole files. Peer is bytes this machine fetched from peers;
 // Served is bytes it sent to them.
 type Moved struct {
@@ -72,14 +72,15 @@ type Moved struct {
 	NAS         int64 `json:"nas_bytes"`
 	Hub         int64 `json:"hub_bytes"`
 	Served      int64 `json:"served_bytes"`
-	Reused      int64 `json:"reused_bytes"` // bytes taken from chunks the cache already held instead of the wire
+	Reused      int64 `json:"reused_bytes"`            // bytes taken from chunks the cache already held instead of the wire
+	Saved       int64 `json:"compression_saved_bytes"` // original bytes compression kept off the wire, both directions
 	CacheHits   int64 `json:"cache_hits"`
 	CacheMisses int64 `json:"cache_misses"`
 }
 
 // Add sums two counts.
 func (m Moved) Add(o Moved) Moved {
-	return Moved{m.Queue + o.Queue, m.Peer + o.Peer, m.NAS + o.NAS, m.Hub + o.Hub, m.Served + o.Served, m.Reused + o.Reused,
+	return Moved{m.Queue + o.Queue, m.Peer + o.Peer, m.NAS + o.NAS, m.Hub + o.Hub, m.Served + o.Served, m.Reused + o.Reused, m.Saved + o.Saved,
 		m.CacheHits + o.CacheHits, m.CacheMisses + o.CacheMisses}
 }
 
