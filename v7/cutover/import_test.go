@@ -55,8 +55,10 @@ func planStarts(t *testing.T, q *core.Queue, machine string, clock *contract.Fak
 	t.Helper()
 	ctx := t.Context()
 	const gib = 1 << 30
+	// startFirst grants every ready job at once, so the worker offers a
+	// setup permit for each; the fleet default would hold some back.
 	checkin := contract.Checkin{
-		Machine: machine, Session: "s",
+		Machine: machine, Session: "s", SetupPermits: 8,
 		Inventory: &contract.Inventory{
 			Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}},
 			Fingerprint: "hw1",
