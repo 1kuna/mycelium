@@ -1,0 +1,702 @@
+package files
+
+import (
+	"cmp"
+	"context"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// CopyHolder is one machine as it stands for one file the queue references.
+type CopyHolder struct {
+	Machine   string
+	Hosts     []string // every host this machine needs to be reachable, itself included
+	Present   bool     // checking in, lending and allowed to retain data
+	Kept      bool     // reported kept by the machine's current session
+	Cached    bool     // holds the bytes in its evictable cache
+	Keeping   bool     // asked to keep, not yet confirmed
+	Releasing bool     // asked to drop: counts for nothing
+	Storage   bool     // the operator marked this machine as storage
+	WantsOut  bool     // a write on it was refused room that kept files occupy
+	Fixed     bool     // the queue's own store: only retention removes its files
+	Room      uint64   // bytes it can still keep inside its reservation
+}
+
+// CopyDecision asks at most one machine to keep the file and any number to
+// drop it. Sources are the present machines the keeper may fetch from; it
+// is empty when the keeper already has the bytes.
+type CopyDecision struct {
+	Keep    string
+	Sources []string
+	Drop    []string
+	Wants   bool // a copy is wanted and no machine can take it
+}
+
+func (h CopyHolder) counts() bool { return h.Present && h.Kept && !h.Releasing }
+
+func independent(a, b CopyHolder) bool {
+	return !slices.ContainsFunc(a.Hosts, func(host string) bool { return slices.Contains(b.Hosts, host) })
+}
+
+// safe reports two counted copies that no single host takes away.
+func safe(hs []CopyHolder) bool {
+	for i, a := range hs {
+		for _, b := range hs[i+1:] {
+			if a.counts() && b.counts() && independent(a, b) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func without(hs []CopyHolder, machine string) []CopyHolder {
+	return slices.DeleteFunc(slices.Clone(hs), func(h CopyHolder) bool { return h.Machine == machine })
+}
+
+// better orders keepers: storage machines, then machines that already have
+// the bytes, then the most room. Drops take the same order reversed.
+func better(a, b CopyHolder) int {
+	return cmp.Or(
+		-cmp.Compare(rank(a.Storage), rank(b.Storage)),
+		-cmp.Compare(rank(a.Cached), rank(b.Cached)),
+		-cmp.Compare(a.Room, b.Room),
+		cmp.Compare(a.Machine, b.Machine))
+}
+
+func rank(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// PlaceCopies decides one file. A condemned file is dropped everywhere.
+// Otherwise a copy is added while the file is not safe or a holder wants
+// out, and a holder is dropped only when two independent copies remain
+// without it.
+func PlaceCopies(size uint64, condemned bool, hs []CopyHolder) CopyDecision {
+	var d CopyDecision
+	if condemned {
+		for _, h := range hs {
+			if h.Present && h.Kept {
+				d.Drop = append(d.Drop, h.Machine)
+			}
+		}
+		return d
+	}
+	hs = slices.Clone(hs)
+	slices.SortFunc(hs, better)
+
+	// Drop holders that want out, then the worst, while the rest stay
+	// safe. Any subset of these drops leaves the file safe.
+	leaving := slices.Clone(hs)
+	slices.Reverse(leaving)
+	slices.SortStableFunc(leaving, func(a, b CopyHolder) int { return cmp.Compare(rank(b.WantsOut), rank(a.WantsOut)) })
+	remaining := hs
+	for _, h := range leaving {
+		if h.counts() && !h.Fixed && safe(without(remaining, h.Machine)) {
+			remaining = without(remaining, h.Machine)
+			d.Drop = append(d.Drop, h.Machine)
+		}
+	}
+	if len(d.Drop) > 0 || slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Present && h.Keeping }) {
+		return d
+	}
+
+	for _, target := range hs {
+		if !target.Present || target.Kept || target.Room < size {
+			continue
+		}
+		added := target
+		added.Kept, added.Releasing = true, false
+		with := append(without(hs, target.Machine), added)
+		if !helps(hs, with, target) {
+			continue
+		}
+		if !target.Cached {
+			for _, h := range hs {
+				if h.Present && (h.Kept && !h.Releasing || h.Cached) {
+					d.Sources = append(d.Sources, h.Machine)
+				}
+			}
+			if len(d.Sources) == 0 {
+				return CopyDecision{}
+			}
+		}
+		d.Keep = target.Machine
+		return d
+	}
+	d.Wants = !safe(hs) || slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.counts() && !h.Fixed && h.WantsOut })
+	return d
+}
+
+// helps reports whether keeping on target makes an unsafe file safe, adds
+// a first independent copy, lets a holder that wants out leave, or moves a
+// copy from an unmarked machine to a storage machine.
+func helps(before, with []CopyHolder, target CopyHolder) bool {
+	if !safe(before) {
+		return safe(with) || !slices.ContainsFunc(before, func(h CopyHolder) bool { return h.counts() && !independent(h, target) })
+	}
+	for _, h := range before {
+		if h.counts() && !h.Fixed && (h.WantsOut || target.Storage && !h.Storage) && safe(without(with, h.Machine)) {
+			return true
+		}
+	}
+	return false
+}
+
+// storeName is the queue's own store among a file's holders. No machine
+// reports under an empty name.
+const storeName = ""
+
+// copies is the queue's side of the two-copy rule, inside the location
+// index and under its lock. Every file the store holds or a machine keeps
+// should be kept by two machines that share no host. Like the index it is
+// soft state: what machines report after a restart rebuilds it, and nothing
+// here is a promise a machine has to remember.
+type copies struct {
+	host      string              // the queue's own machine; "" while the store keeps no copies
+	own       map[string]int64    // the store's own files
+	listing   map[string]struct{} // files removed while own was first listed; nil once it is complete
+	condemned map[string]struct{} // digests retention removed and nothing stored again
+	dirty     map[string]struct{} // digests whose holders changed
+	fresh     map[string]uint64   // files the store just took, by the report count then
+	reports   uint64              // listings applied so far
+	waiting   map[string]bool     // digests no free machine could take; true when under two copies
+	feeding   string              // the digest a machine is fetching from the store alone
+	rescan    bool                // a machine came free: look at waiting again
+	wake      chan struct{}
+	lent      chan struct{} // closed when the first machine reports room to keep files
+}
+
+// keeper is one machine's side: what it keeps and what it was asked.
+type keeper struct {
+	kept      map[string]struct{}
+	keptBytes int64
+	storage   bool
+	room      int64
+	short     int64
+	present   bool                        // serving and current at the last look
+	keeping   map[string]contract.FileRef // asked to keep, not yet reported kept
+	fetching  string                      // the one of them it has to fetch
+	failed    map[string]struct{}         // keeps it could not finish; forgotten when a machine arrives or its room grows
+	releasing map[string]struct{}         // asked to drop in its last reply
+	review    map[string]struct{}         // kept files to decide again at its next report
+	listed    uint64                      // copies.reports at its last listing
+	leaving   map[string]struct{}         // kept files to move off so its refused writes fit
+}
+
+func newCopies() copies {
+	return copies{own: map[string]int64{}, listing: map[string]struct{}{}, condemned: map[string]struct{}{},
+		dirty: map[string]struct{}{}, fresh: map[string]uint64{}, waiting: map[string]bool{}, wake: make(chan struct{}, 1), lent: make(chan struct{})}
+}
+
+func (x *index) active() bool { return x.host != "" && x.listing == nil }
+
+func (x *index) touch(sha string) {
+	if x.host != "" {
+		x.dirty[sha] = struct{}{}
+	}
+}
+
+func (x *index) nudge() {
+	select {
+	case x.wake <- struct{}{}:
+	default:
+	}
+}
+
+// stored and removed follow the store's own files as they land and go. A
+// file that just landed is decided once every present machine has listed
+// its files since: its producer put the bytes in its cache before the
+// upload, and a decision that has not heard so would fetch them back.
+func (x *index) stored(ref contract.FileRef) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if _, held := x.own[ref.SHA256]; held {
+		return
+	}
+	x.own[ref.SHA256] = ref.SizeBytes
+	delete(x.condemned, ref.SHA256)
+	if x.host != "" {
+		x.fresh[ref.SHA256] = x.reports
+	}
+}
+
+func (x *index) removed(sha string, condemned bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	delete(x.own, sha)
+	if x.listing != nil {
+		x.listing[sha] = struct{}{}
+	}
+	if condemned {
+		x.condemned[sha] = struct{}{}
+	}
+	x.touch(sha)
+	x.nudge()
+}
+
+// listed completes own with what the store held when it opened.
+func (x *index) listed(files map[string]int64, condemned []string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for sha, size := range files {
+		if _, gone := x.listing[sha]; !gone {
+			x.own[sha] = size
+		}
+	}
+	for _, sha := range condemned {
+		if _, back := x.own[sha]; !back {
+			x.condemned[sha] = struct{}{}
+		}
+	}
+	x.listing = nil
+	for sha := range x.own {
+		x.touch(sha)
+	}
+	for _, h := range x.machines {
+		for sha := range h.kept {
+			x.touch(sha)
+		}
+	}
+	x.nudge()
+}
+
+// keeps applies which of a machine's files it reports as kept.
+func (x *index) keeps(machine string, h *holding, kept []string) {
+	now := make(map[string]struct{}, len(kept))
+	h.keptBytes = 0
+	for _, sha := range kept {
+		size, held := h.files[sha]
+		if !held {
+			continue
+		}
+		now[sha] = struct{}{}
+		h.keptBytes += size
+		if _, was := h.kept[sha]; !was {
+			x.touch(sha)
+		}
+		if _, asked := h.keeping[sha]; asked {
+			delete(h.keeping, sha)
+			x.fetched(h, sha)
+		}
+	}
+	for sha := range h.kept {
+		if _, still := now[sha]; !still {
+			x.touch(sha)
+		}
+	}
+	h.kept = now
+}
+
+func (x *index) fetched(h *holding, sha string) {
+	if h.fetching == sha {
+		h.fetching = ""
+		if x.feeding == sha {
+			x.feeding = ""
+		}
+		x.rescan = true
+	}
+}
+
+// look notices machines that arrived or went: their files' copies changed.
+func (x *index) look(now time.Time) {
+	for _, h := range x.machines {
+		present := h.host != "" && h.current(now)
+		if present == h.present {
+			continue
+		}
+		h.present = present
+		for sha := range h.files {
+			x.touch(sha)
+		}
+		for sha := range h.keeping {
+			x.touch(sha)
+			x.fetched(h, sha)
+		}
+		h.keeping, h.releasing = nil, nil
+		if present {
+			x.rescan = true
+			for _, other := range x.machines {
+				other.failed = nil
+			}
+		}
+		if present && h.storage {
+			// Files on unmarked machines may now move here.
+			for sha := range x.own {
+				x.touch(sha)
+			}
+			for _, other := range x.machines {
+				for sha := range other.kept {
+					x.touch(sha)
+				}
+			}
+		}
+	}
+	for sha, since := range x.fresh {
+		heard := true
+		for _, h := range x.machines {
+			heard = heard && (!h.present || h.listed > since)
+		}
+		if heard {
+			delete(x.fresh, sha)
+			x.touch(sha)
+		}
+	}
+}
+
+// instruct answers one machine's report: the files to keep, and the kept
+// files it may drop. A drop is decided here, against who is present now,
+// and never repeated from an earlier answer: a machine that still reports
+// a file after being told to drop it is asked again only if that is still
+// right.
+func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep []contract.FileRef, drop []string) {
+	if r.Room > 0 {
+		select {
+		case <-x.lent:
+		default:
+			close(x.lent)
+		}
+	}
+	if !x.active() {
+		return nil, nil
+	}
+	x.reports++
+	h.listed, h.storage = x.reports, r.Storage
+	if r.Room > h.room {
+		h.failed, x.rescan = nil, true
+	}
+	h.room = r.Room
+	if r.Short != h.short {
+		h.short = r.Short
+		x.relieve(h)
+	}
+	for _, sha := range r.Failed {
+		if _, asked := h.keeping[sha]; asked {
+			delete(h.keeping, sha)
+			h.failed = set(h.failed, sha)
+			x.fetched(h, sha)
+			x.touch(sha)
+		}
+	}
+	x.look(x.now())
+	for sha := range h.releasing {
+		h.review = set(h.review, sha)
+	}
+	h.releasing = nil
+	for sha := range h.review {
+		if _, kept := h.kept[sha]; kept && x.decide(sha, machine) {
+			h.releasing = set(h.releasing, sha)
+			drop = append(drop, sha)
+		}
+	}
+	h.review = nil
+	for _, ref := range h.keeping {
+		keep = append(keep, ref)
+	}
+	slices.Sort(drop)
+	slices.SortFunc(keep, func(a, b contract.FileRef) int { return cmp.Compare(a.SHA256, b.SHA256) })
+	x.nudge()
+	return keep, drop
+}
+
+func set(m map[string]struct{}, sha string) map[string]struct{} {
+	if m == nil {
+		m = map[string]struct{}{}
+	}
+	m[sha] = struct{}{}
+	return m
+}
+
+// relieve picks the kept files that make room for the write a machine
+// refused, in a stable order.
+func (x *index) relieve(h *holding) {
+	for sha := range h.leaving {
+		x.touch(sha)
+	}
+	h.leaving = nil
+	var freed int64
+	for _, sha := range slices.Sorted(maps.Keys(h.kept)) {
+		if freed >= h.short {
+			break
+		}
+		h.leaving = set(h.leaving, sha)
+		freed += h.files[sha]
+		x.touch(sha)
+	}
+}
+
+// file is a digest's size, and whether the two-copy rule covers it: the
+// store holds it, or some machine keeps or is asked to keep it. A file
+// that is only in caches came from elsewhere and is not the queue's.
+func (x *index) file(sha string) (size int64, covered bool) {
+	size, covered = x.own[sha]
+	for machine := range x.holders[sha] {
+		h := x.machines[machine]
+		size = h.files[sha]
+		if _, kept := h.kept[sha]; kept {
+			covered = true
+		}
+	}
+	if _, condemned := x.condemned[sha]; condemned {
+		covered = true
+	}
+	return size, covered
+}
+
+// holdersOf lists the store and every machine that holds or is fetching
+// sha. With candidates it adds each present machine with room for it;
+// free leaves out the candidates that are busy with another fetch.
+func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyHolder {
+	var hs []CopyHolder
+	if _, ok := x.own[sha]; ok {
+		hs = append(hs, CopyHolder{Machine: storeName, Hosts: []string{x.host}, Present: true, Kept: true, Fixed: true})
+	}
+	for name, h := range x.machines {
+		_, held := h.files[sha]
+		_, keeping := h.keeping[sha]
+		room := h.room
+		for _, ref := range h.keeping {
+			room -= ref.SizeBytes
+		}
+		if _, failed := h.failed[sha]; failed {
+			room = 0
+		}
+		if !held && !keeping && (!candidates || !h.present || room < size || free && h.fetching != "") {
+			continue
+		}
+		c := CopyHolder{Machine: name, Hosts: []string{name}, Present: h.present, Cached: held, Keeping: keeping,
+			Storage: h.storage, Room: uint64(max(room, 0))}
+		if _, kept := h.kept[sha]; kept {
+			c.Kept, c.Cached = true, false
+		}
+		_, c.Releasing = h.releasing[sha]
+		_, c.WantsOut = h.leaving[sha]
+		hs = append(hs, c)
+	}
+	return hs
+}
+
+// decide places one file's copies and reports whether reporter, the
+// machine being answered now, may drop it. Other machines named for a
+// drop decide it again at their own report. A keep that needs a transfer
+// goes to a machine that is not already fetching; with none free the file
+// waits. One machine at a time fetches a file only the store holds, so
+// repair never multiplies the reads on the queue's disk.
+func (x *index) decide(sha, reporter string) (drop bool) {
+	size, covered := x.file(sha)
+	if !covered {
+		delete(x.waiting, sha)
+		return false
+	}
+	_, condemned := x.condemned[sha]
+	all := x.holdersOf(sha, size, true, false)
+	d := PlaceCopies(uint64(size), condemned, all)
+	for _, machine := range d.Drop {
+		if machine == reporter {
+			drop = true
+		} else if h := x.machines[machine]; h != nil {
+			h.review = set(h.review, sha)
+		}
+	}
+	if d.Keep == "" {
+		if delete(x.waiting, sha); d.Wants {
+			x.waiting[sha] = !safe(all)
+		}
+		return drop
+	}
+	ref := contract.FileRef{SHA256: sha, SizeBytes: size}
+	target := x.machines[d.Keep]
+	if _, cached := target.files[sha]; cached {
+		target.keeping = keepRef(target.keeping, ref)
+		delete(x.waiting, sha)
+		return drop
+	}
+	fromStore := !slices.ContainsFunc(d.Sources, func(machine string) bool { return machine != storeName })
+	if fromStore && x.feeding != "" {
+		x.waiting[sha] = !safe(all)
+		return drop
+	}
+	if target.fetching != "" {
+		d = PlaceCopies(uint64(size), false, x.holdersOf(sha, size, true, true))
+		if d.Keep == "" {
+			x.waiting[sha] = !safe(all)
+			return drop
+		}
+		target = x.machines[d.Keep]
+	}
+	target.keeping, target.fetching = keepRef(target.keeping, ref), sha
+	if fromStore {
+		x.feeding = sha
+	}
+	delete(x.waiting, sha)
+	return drop
+}
+
+func keepRef(m map[string]contract.FileRef, ref contract.FileRef) map[string]contract.FileRef {
+	if m == nil {
+		m = map[string]contract.FileRef{}
+	}
+	m[ref.SHA256] = ref
+	return m
+}
+
+// settleBatch decides up to n changed files, then, when a machine came
+// free, the waiting ones: files under two copies before files that only
+// want to move. It reports whether changed files remain.
+func (x *index) settleBatch(n int) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !x.active() {
+		return false
+	}
+	x.look(x.now())
+	for sha := range x.dirty {
+		if n--; n < 0 {
+			return true
+		}
+		delete(x.dirty, sha)
+		x.decide(sha, storeName)
+	}
+	if !x.rescan {
+		return false
+	}
+	x.rescan = false
+	for _, under := range []bool{true, false} {
+		for _, sha := range slices.Sorted(maps.Keys(x.waiting)) {
+			if !x.idle() {
+				return false
+			}
+			if x.waiting[sha] == under {
+				x.decide(sha, storeName)
+			}
+		}
+	}
+	return false
+}
+
+// idle reports a present machine that is not fetching.
+func (x *index) idle() bool {
+	for _, h := range x.machines {
+		if h.present && h.fetching == "" && h.room > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// settle decides every changed file. The lock is released between batches
+// so reports and fetchers never wait behind a long pass.
+func (x *index) settle() {
+	for x.settleBatch(1024) {
+	}
+}
+
+func (x *index) run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-x.wake:
+			x.settle()
+		}
+	}
+}
+
+// protection counts the covered files by whether they are safe.
+func (x *index) protection(now time.Time) contract.Copies {
+	var out contract.Copies
+	if !x.active() {
+		return out
+	}
+	seen := map[string]struct{}{}
+	count := func(sha string) {
+		if _, done := seen[sha]; done {
+			return
+		}
+		seen[sha] = struct{}{}
+		size, _ := x.file(sha)
+		if safe(x.holdersOf(sha, size, false, false)) {
+			out.Safe++
+			out.SafeBytes += size
+		} else {
+			out.Under++
+			out.UnderBytes += size
+		}
+	}
+	for sha := range x.own {
+		count(sha)
+	}
+	others, room := 0, false
+	for name, h := range x.machines {
+		for sha := range h.kept {
+			if _, condemned := x.condemned[sha]; !condemned {
+				count(sha)
+			}
+		}
+		out.Copying += len(h.keeping)
+		if h.host != "" && h.current(now) && name != x.host {
+			others++
+			room = room || h.room > 0
+		}
+	}
+	switch {
+	case out.Under == 0 || out.Copying > 0:
+	case others == 0:
+		out.Waiting = "no other machine is serving files: files stay at one copy until one joins"
+	case !room:
+		out.Waiting = "no other machine has room in a storage reservation: set storage_gb on one"
+	default:
+		out.Waiting = "no machine independent of the current holder has room for the remaining files"
+	}
+	return out
+}
+
+// KeepCopies starts the two-copy rule for this store, the kept files of the
+// queue's own machine host: it lists what the store holds, then answers
+// each machine's holdings report with the files to keep and drop until ctx
+// ends. The store is listed when the first machine offers room, so a fleet
+// that lends none pays nothing, and nothing is decided before the listing
+// is complete.
+func (s *Store) KeepCopies(ctx context.Context, host string) {
+	s.index.mu.Lock()
+	s.index.host = host
+	s.index.mu.Unlock()
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.index.lent:
+		}
+		files, condemned := s.list()
+		s.index.listed(files, condemned)
+		s.index.run(ctx)
+	}()
+}
+
+// list reads the store's file names and sizes once, outside every lock.
+func (s *Store) list() (map[string]int64, []string) {
+	files := map[string]int64{}
+	var condemned []string
+	shards, _ := os.ReadDir(filepath.Join(s.root, "blobs"))
+	for _, shard := range shards {
+		entries, _ := os.ReadDir(filepath.Join(s.root, "blobs", shard.Name()))
+		for _, e := range entries {
+			name := e.Name()
+			if sha, gone := strings.CutSuffix(name, ".expired"); gone && validSHA(sha) {
+				condemned = append(condemned, sha)
+			} else if info, err := e.Info(); err == nil && validSHA(name) && info.Mode().IsRegular() {
+				files[name] = info.Size()
+			}
+		}
+	}
+	return files, condemned
+}

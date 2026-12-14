@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -28,6 +29,7 @@ type sweeper struct {
 	needed    map[string]string // current keys protected by the queue
 	spaceMu   sync.Mutex        // serialize the free-space sample and reservation
 	lent      uint64            // the reservation; 0: none given, MY-58's headroom rule applies
+	refused   atomic.Uint64     // the write the reservation last had no room for
 	stored    uint64            // entries' bytes at the last count, plus cache writes released since
 	counted   bool              // stored counts every registered owner
 	nextWrite uint64
@@ -195,10 +197,26 @@ func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskR
 		mode = sweepAhead
 	}
 	dev, err := s.sweep(ctx, volume, mode, reservation)
+	if mode == sweepWrite {
+		var refused uint64
+		if errors.Is(err, ErrNoRoom) {
+			refused = reservation.receipt.Peak
+		}
+		s.refused.Store(refused)
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &heldDiskReservation{sweep: s, device: dev, reservation: reservation}, nil
+}
+
+// Refused is the size of the last write that needed room now and found
+// none in the reservation, or 0 once such a write fits again.
+func Refused(sweep contract.Sweeper) uint64 {
+	if s, ok := sweep.(*sweeper); ok {
+		return s.refused.Load()
+	}
+	return 0
 }
 
 type heldDiskReservation struct {

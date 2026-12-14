@@ -1197,6 +1197,12 @@ func (w *worker) putIn(a *attempt, dir, rel string) (contract.FileRef, error) {
 	}
 	defer f.Close()
 	var ref contract.FileRef
+	if cache, ok := w.cfg.Stager.(interface {
+		Adopt(context.Context, *os.File)
+	}); ok && !a.rec.PrivateData && !a.launch.NoRetainedData {
+		// The producer's cache is the cheapest place for a second copy.
+		cache.Adopt(a.ctx, f)
+	}
 	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
 	return ref, err
 }

@@ -57,7 +57,8 @@ type Peers struct {
 }
 
 // ServePeers listens on every interface, on a port the system picks, and
-// serves GET and HEAD /api/files/blobs/SHA256 from cacheRoot/files.
+// serves GET and HEAD /api/files/blobs/SHA256 from cacheRoot/files and the
+// kept files beside it.
 func ServePeers(cacheRoot, token string, moved *meter) (*Peers, error) {
 	cert, pin, err := sessionCertificate()
 	if err != nil {
@@ -100,6 +101,9 @@ func (p *Peers) serveBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	f, err := os.Open(filepath.Join(p.cache, contract.FileKey(contract.FileRef{SHA256: sha})))
 	if err != nil {
+		f, err = os.Open(keptPath(p.cache, sha))
+	}
+	if err != nil {
 		writeError(w, http.StatusNotFound, "file_unknown", "no stored file has this digest")
 		return
 	}
@@ -132,16 +136,26 @@ func sessionCertificate() (tls.Certificate, string, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, contract.Fingerprint(der), nil
 }
 
-// ReportHoldings tells the queue at base what cacheRoot/files holds and the
-// bytes this process moved, every period the queue names, until ctx ends.
-// peers nil reports a machine that serves no one. A failed report waits for
-// the next period; reports never hold up anything else.
-func ReportHoldings(ctx context.Context, base, token string, hc *http.Client, machine, cacheRoot string, peers *Peers, moved *meter) {
+// Sharing is how one machine takes part in the content location index.
+type Sharing struct {
+	Machine   string
+	CacheRoot string  // the stager's cache; files/ and kept/ are reported
+	Serve     bool    // serve them to other machines
+	Storage   bool    // the operator marked this machine as storage
+	Keeper    *Keeper // nil keeps no files for the queue
+}
+
+// ReportHoldings tells the queue at base what the cache holds and keeps and
+// the bytes this process moved, every period the queue names, until ctx
+// ends, and carries out the keeps and drops the queue answers with. peers
+// nil reports a machine that serves no one. A failed report waits for the
+// next period; reports never hold up anything else.
+func ReportHoldings(ctx context.Context, base, token string, hc *http.Client, share Sharing, peers *Peers, moved *meter) {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	r := reporter{base: strings.TrimRight(base, "/"), token: token, hc: hc, dir: filepath.Join(cacheRoot, "files"),
-		moved: moved, report: contract.Holdings{Machine: machine, Session: randomName()}}
+	r := reporter{base: strings.TrimRight(base, "/"), token: token, hc: hc, dir: filepath.Join(share.CacheRoot, "files"),
+		moved: moved, keeper: share.Keeper, report: contract.Holdings{Machine: share.Machine, Session: randomName(), Storage: share.Storage}}
 	if peers != nil {
 		r.report.Peer = peers.Endpoint()
 	}
@@ -166,19 +180,25 @@ type reporter struct {
 	hc          *http.Client
 	dir         string
 	moved       *meter
+	keeper      *Keeper
 	report      contract.Holdings
 	files       []contract.FileRef
-	modified    time.Time
+	kept        []string
+	modified    [2]time.Time // files/ and kept/
 }
 
 func (r *reporter) once(ctx context.Context) (time.Duration, error) {
 	if err := r.scan(); err != nil {
 		return contract.IdlePeriod, err
 	}
-	r.report.Files, r.report.Moved = nil, r.moved.now()
+	r.report.Files, r.report.Kept, r.report.Moved = nil, nil, r.moved.now()
+	if r.keeper != nil && r.report.Peer != nil {
+		r.report.Room, r.report.Short = r.keeper.room()
+		r.report.Failed = r.keeper.takeFailed()
+	}
 	reply, err := r.post(ctx)
 	if err == nil && !reply.Known {
-		r.report.Files = r.files
+		r.report.Files, r.report.Kept, r.report.Failed = r.files, r.kept, nil
 		if r.report.Files == nil {
 			r.report.Files = []contract.FileRef{}
 		}
@@ -187,35 +207,57 @@ func (r *reporter) once(ctx context.Context) (time.Duration, error) {
 	if err != nil {
 		return contract.IdlePeriod, err
 	}
+	if r.keeper != nil {
+		r.keeper.apply(ctx, reply)
+	}
 	return reply.Period, nil
 }
 
-// scan lists the cache's whole files again only when the folder changed:
-// entries appear by rename and leave by removal, both of which change it.
+// scan lists the cache's whole files and the kept files again only when a
+// folder changed: entries appear by rename or link and leave by removal,
+// all of which change it. A kept file is reported whether or not the cache
+// still has an entry for it.
 func (r *reporter) scan() error {
-	info, err := os.Stat(r.dir)
-	if err != nil {
-		return err
+	dirs := [2]string{r.dir, filepath.Join(filepath.Dir(r.dir), "kept")}
+	var modified [2]time.Time
+	for i, dir := range dirs {
+		info, err := os.Stat(dir)
+		if err != nil && (i == 0 || !missing(err)) {
+			return err
+		}
+		if err == nil {
+			modified[i] = info.ModTime()
+		}
 	}
-	if r.report.Version != "" && info.ModTime().Equal(r.modified) {
+	if r.report.Version != "" && modified == r.modified {
 		return nil
 	}
-	entries, err := os.ReadDir(r.dir)
-	if err != nil {
-		return err
-	}
-	files := make([]contract.FileRef, 0, len(entries))
-	for _, e := range entries {
-		if !e.Type().IsRegular() || !validSHA(e.Name()) {
-			continue
+	sizes := map[string]int64{}
+	var kept []string
+	for i, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil && (i == 0 || !missing(err)) {
+			return err
 		}
-		fi, err := e.Info()
-		if err != nil {
-			continue // removed since the listing
+		for _, e := range entries {
+			if !e.Type().IsRegular() || !validSHA(e.Name()) {
+				continue
+			}
+			fi, err := e.Info()
+			if err != nil {
+				continue // removed since the listing
+			}
+			sizes[e.Name()] = fi.Size()
+			if i == 1 {
+				kept = append(kept, e.Name())
+			}
 		}
-		files = append(files, contract.FileRef{SHA256: e.Name(), SizeBytes: fi.Size()})
 	}
-	r.files, r.modified, r.report.Version = files, info.ModTime(), contract.HoldingsVersion(files)
+	files := make([]contract.FileRef, 0, len(sizes))
+	for sha, size := range sizes {
+		files = append(files, contract.FileRef{SHA256: sha, SizeBytes: size})
+	}
+	r.files, r.kept, r.modified, r.report.Version = files, kept, modified, contract.HoldingsVersion(files, kept)
 	return nil
 }
 
@@ -244,18 +286,19 @@ func (r *reporter) post(ctx context.Context) (contract.HoldingsReply, error) {
 	return reply, json.NewDecoder(res.Body).Decode(&reply)
 }
 
-// Share reports this machine's cache at cacheRoot to the queue until ctx
-// ends and, when serve is set, serves it to other machines. A machine that
-// cannot listen still reports what it holds and moves.
-func (t *transfer) Share(ctx context.Context, machine, cacheRoot string, serve bool) {
+// Share reports this machine's cache to the queue until ctx ends and, when
+// share.Serve is set, serves it to other machines. A machine that cannot
+// listen still reports what it holds and moves; it keeps nothing for the
+// queue, since no other machine could read it.
+func (t *transfer) Share(ctx context.Context, share Sharing) {
 	var peers *Peers
-	if serve {
+	if share.Serve {
 		var err error
-		if peers, err = ServePeers(cacheRoot, t.token, &t.moved); err != nil {
+		if peers, err = ServePeers(share.CacheRoot, t.token, &t.moved); err != nil {
 			log.Printf("files: not serving peers: %v", err)
 		} else {
 			context.AfterFunc(ctx, func() { peers.Close() })
 		}
 	}
-	go ReportHoldings(ctx, t.base, t.token, t.hc, machine, cacheRoot, peers, &t.moved)
+	go ReportHoldings(ctx, t.base, t.token, t.hc, share, peers, &t.moved)
 }

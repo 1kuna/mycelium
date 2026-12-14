@@ -38,6 +38,7 @@ import (
 // and nothing has to remember to release it.
 type Stager struct {
 	private bool
+	keeps   bool // this machine keeps files for the queue (Keep)
 	root    string
 	nas     string
 	t       contract.Transfer
@@ -812,6 +813,9 @@ func (s *Stager) Entries() []contract.CacheEntry {
 			info, err := item.Info()
 			if err != nil {
 				continue
+			}
+			if _, err := os.Lstat(keptPath(s.root, item.Name())); kind == "files" && err == nil {
+				continue // the kept name counts these bytes
 			}
 			bytes := uint64(info.Size())
 			if item.IsDir() {
