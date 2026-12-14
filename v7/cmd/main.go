@@ -152,10 +152,11 @@ func executable() (string, error) {
 // the approved release first: it returns errUpgraded, before serving or
 // after an approval, once that release's binary is in place.
 func queueRole(args []string) error {
-	var hook, memberDir string
+	var hook, memberDir, debug string
 	var allow []string
 	n, token, pin, err := node(args, "queue", func(f *flag.FlagSet) {
 		f.StringVar(&memberDir, "member-dir", "", "private directory of an enrolled non-storage voter")
+		f.StringVar(&debug, "debug-listen", "", "loopback address that serves unauthenticated pprof (default: off)")
 		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start; default: the installed health_hook)")
 		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the installed notify_allow)", func(v string) error {
 			allow = append(allow, v)
@@ -182,6 +183,14 @@ func queueRole(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if debug != "" {
+		srv, l, err := queueDebug(debug)
+		if err != nil {
+			return err
+		}
+		defer srv.Close()
+		go srv.Serve(l)
+	}
 	root := filepath.Dir(n.DB)
 	fileStore, err := dev.ReadFileStoreConfig(n.DB)
 	if err != nil {
