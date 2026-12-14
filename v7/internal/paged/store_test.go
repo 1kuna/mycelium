@@ -322,6 +322,44 @@ func TestPagedDropsReaderBehindWrites(t *testing.T) {
 	checkValue(t, s, key, strings.Repeat("z", length))
 }
 
+// Only what a published generation added can sit beside a pinned one.
+// Writes that never published, and a copy the store already had, must not
+// push a reader out.
+func TestPagedUnpublishedWritesKeepReaders(t *testing.T) {
+	s := open(t, t.TempDir())
+	ctx := t.Context()
+	const length = 4 * PageSize
+	key := Key{Space: Fact, Owner: 1}
+	update(t, s, func(b *Batch) error { return b.Put(key, 0, length, pattern('x')) })
+	s.limits.PinnedBytes = 5 * length
+	failed := errors.New("abandoned")
+	err := s.Read(ctx, func(v *View) error {
+		for range 3 {
+			base := s.Current()
+			err := s.Update(ctx, base, Position{base.Index + 1, 1, base.Sequence + 1}, func(b *Batch) error {
+				if err := b.Put(Key{Space: Fact, Owner: 2}, 0, length, pattern('y')); err != nil {
+					return err
+				}
+				return failed
+			})
+			if !errors.Is(err, failed) {
+				return fmt.Errorf("abandoned update: %w", err)
+			}
+		}
+		for i := range 3 {
+			update(t, s, func(b *Batch) error { return b.Put(Key{Space: Fact, Owner: 3 + uint64(i)}, 0, length, pattern('x')) })
+		}
+		if stats := s.Stats(); stats.PinnedBytes != length {
+			return fmt.Errorf("pin accounting: %+v", stats)
+		}
+		return v.Copy(key, io.Discard)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkReleased(t, s)
+}
+
 func TestPagedSubscription(t *testing.T) {
 	s := open(t, t.TempDir())
 	first := Key{Space: Event, Seq: 1}

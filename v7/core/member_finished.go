@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
@@ -143,12 +144,24 @@ func (f *finishedJobs) advanceBuilt(v *paged.View) error {
 // prime builds the index before the member serves. Built in the
 // background, readers that held pins while waiting for it starved the
 // build, and every completion fell back to walking all jobs.
-func (e *executor) prime(ctx context.Context) error {
-	if err := e.data.Read(ctx, e.finished.refresh); err != nil {
-		return err
+// A build the store turned away or dropped starts again on the current
+// head: without the index every completion walks all jobs.
+func (e *executor) prime(ctx context.Context, clock contract.Clock) error {
+	for {
+		err := e.data.Read(ctx, e.finished.refresh)
+		if err == nil {
+			log.Printf("queue: finished-job index built")
+			return nil
+		}
+		if !errors.Is(err, paged.ErrBusy) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-clock.After(time.Second):
+		}
 	}
-	log.Printf("queue: finished-job index built")
-	return nil
 }
 
 // upTo runs fn with the index at or behind index, or reports false. Plan

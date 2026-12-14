@@ -18,7 +18,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"mycelium/v7/internal/quietsql"
@@ -158,10 +157,14 @@ type Store struct {
 	// bytes written before it was published.
 	order    uint64
 	headMark int64
-	written  atomic.Int64 // value page bytes written since open
-	pages    pageCache
-	stats    Stats
-	closed   bool
+	// written counts the value bytes that published generations added
+	// since open. staged holds the same count for private generations
+	// begun by this process, until one of them is published.
+	written int64
+	staged  map[int64]int64
+	pages   pageCache
+	stats   Stats
+	closed  bool
 	// Only used to select intern candidates. Equality always checks bytes.
 	bucket func([32]byte) [32]byte
 }
@@ -229,7 +232,7 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	db := quietsql.Open(dsn.String())
 	db.SetMaxOpenConns(1)
 	s := &Store{
-		db: db, lock: lock, limits: limits, pins: make(map[int64]*pin),
+		db: db, lock: lock, limits: limits, pins: make(map[int64]*pin), staged: make(map[int64]int64),
 		changed: make(chan struct{}),
 		bucket:  func(d [32]byte) [32]byte { return d },
 	}
@@ -337,6 +340,7 @@ type Batch struct {
 	remaining    int64
 	step         *stepTx
 	store        *Store
+	wrote        int64 // value bytes this batch added
 	ctx          context.Context
 	id           int64
 	err          error
@@ -429,15 +433,20 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 	if changed != 1 {
 		return ErrBase
 	}
-	s.publish(g)
+	s.publish(g, b.wrote)
 	return nil
 }
 
-func (s *Store) publish(g generation) {
+// publish takes the value bytes the new head added to its base. Bytes of
+// steps that never committed, or of generations that lost, are not on the
+// way to any reader and are not counted.
+func (s *Store) publish(g generation, added int64) {
 	s.mu.Lock()
 	s.head = g
 	s.order++
-	s.headMark = s.written.Load()
+	s.written += added
+	s.headMark = s.written
+	clear(s.staged)
 	// The new head must stay readable beside whatever is still pinned.
 	for p := s.oldest(); p != nil && p.Bytes > s.limits.PinnedBytes-(s.headMark-p.mark); p = s.oldest() {
 		delete(s.pins, p.id)
@@ -588,7 +597,7 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 		if _, err := db.ExecContext(b.ctx, "INSERT INTO pages VALUES(?,?,?)", id, offset/PageSize, part); err != nil {
 			return 0, err
 		}
-		b.store.written.Add(int64(len(part)))
+		b.wrote += int64(len(part))
 		offset += int64(len(part))
 	}
 	sum := [32]byte(h.Sum(nil))
@@ -613,6 +622,7 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 			return 0, err
 		}
 		if match {
+			b.wrote -= size // the copy just written is not kept
 			return candidate, nil
 		}
 	}

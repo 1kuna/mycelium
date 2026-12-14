@@ -122,7 +122,7 @@ func (s *Store) held() int64 {
 	if p == nil {
 		return 0
 	}
-	return p.Bytes + s.written.Load() - p.mark
+	return p.Bytes + s.written - p.mark
 }
 
 func (s *Store) account() {

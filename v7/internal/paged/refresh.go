@@ -167,6 +167,6 @@ func (s *Store) refreshSeed(ctx context.Context, base Root, pin string, sequence
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.publish(generation{id: c.Generation, Root: c.Seal.Root})
+	s.publish(generation{id: c.Generation, Root: c.Seal.Root}, batch.wrote)
 	return nil
 }

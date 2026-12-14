@@ -357,8 +357,9 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 		cache = s.workIndex.pages
 		s.workIndex.pages = nil // failed steps discard all speculative replacements
 	}
+	fresh := c.Seal.Steps == 0
 	var done bool
-	var pages int64
+	var pages, wrote int64
 	radix := radixBatch{gen: c.Generation}
 	for i := 0; i < limit; i++ {
 		if err := stop.Err(); err != nil {
@@ -392,6 +393,7 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 			if err == nil {
 				err = batch.err
 			}
+			wrote += batch.wrote
 			if done {
 				if c.Cursor.Build.Object != 0 {
 					return Seal{}, false, ErrCorrupt
@@ -452,6 +454,11 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 	if indexed && !done {
 		s.workIndex.command, s.workIndex.gen, s.workIndex.steps, s.workIndex.pages = b.Command, c.Generation, c.Seal.Steps, cache
 	}
+	s.mu.Lock()
+	if _, known := s.staged[c.Generation]; known || fresh {
+		s.staged[c.Generation] += wrote
+	}
+	s.mu.Unlock()
 	return c.Seal, done, nil
 }
 
@@ -587,7 +594,15 @@ func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.publish(generation{id: c.Generation, Root: want.Root})
+	// Steps taken before this process opened were not counted. Such a
+	// generation added at most its whole root.
+	s.mu.Lock()
+	added, known := s.staged[c.Generation]
+	s.mu.Unlock()
+	if !known {
+		added = want.Root.Bytes
+	}
+	s.publish(generation{id: c.Generation, Root: want.Root}, added)
 	return nil
 }
 
@@ -722,12 +737,12 @@ func (b *Batch) Compose(c *Cursor, key Key, parts ...Part) (bool, error) {
 	}
 	page := a.Size / PageSize
 	a.Size += int64(buf.Len() - start)
+	// The object grew by this much, however its last page was rewritten.
+	b.wrote += int64(buf.Len() - start)
 	for n := page; buf.Len() != 0; n++ {
-		data := buf.Next(PageSize)
-		if _, err := b.sql().ExecContext(b.ctx, "INSERT OR REPLACE INTO pages VALUES(?,?,?)", a.Object, n, data); err != nil {
+		if _, err := b.sql().ExecContext(b.ctx, "INSERT OR REPLACE INTO pages VALUES(?,?,?)", a.Object, n, buf.Next(PageSize)); err != nil {
 			return false, err
 		}
-		b.store.written.Add(int64(len(data)))
 	}
 	if int(a.Part) < len(parts) {
 		return false, a.Hash.save(h)
