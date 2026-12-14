@@ -125,6 +125,17 @@ func (f *finishedJobs) refresh(v *paged.View) error {
 	return nil
 }
 
+// advanceBuilt advances a built index; a decision never waits for the
+// first build.
+func (f *finishedJobs) advanceBuilt(v *paged.View) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.st == nil {
+		return nil
+	}
+	return f.st.advance(v)
+}
+
 // prime builds the index on a bulk reader before the first decision needs it.
 func (e *executor) prime(ctx context.Context) {
 	go func() {

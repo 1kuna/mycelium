@@ -24,6 +24,7 @@ type executor struct {
 	planning     sync.Mutex
 	observations atomic.Pointer[observationPrefix]
 	finished     finishedJobs
+	extensions   extensionRows
 	alerts       func(contract.View) []contract.Alert
 	install      orderedInstaller
 }
@@ -101,12 +102,12 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	}
 	// Advance the finished-job index from the committed base; the job walk
 	// below reads it instead of every finished row. Members build it in the
-	// background at open, so a decision normally reads only the latest rows.
+	// background at open; until then the walk reads every row.
 	if err := e.data.ReadControl(ctx, func(v *paged.View) error {
 		if v.Root() != base {
 			return nil
 		}
-		return e.finished.refresh(v)
+		return e.finished.advanceBuilt(v)
 	}); err != nil {
 		return nil, nil, err
 	}
