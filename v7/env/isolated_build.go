@@ -1,6 +1,7 @@
 package env
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -125,12 +126,10 @@ func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string)
 	// Three times the archive bytes allows for download, unpack and build
 	// files. The base covers managed Python, uv and filesystem overhead.
 	const base = 512 << 20
-	const expansion = 3
-	const maxArchives = contract.EnvironmentBuildStagingBytes / expansion
 	var archives uint64
 	add := func(a uvImageArtifact) {
 		if a.Size > 0 {
-			archives = min(maxArchives, archives+min(maxArchives, uint64(a.Size)))
+			archives = contract.AddBytes(archives, uint64(a.Size))
 		}
 	}
 	for _, p := range lock.Package {
@@ -142,7 +141,7 @@ func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string)
 		}
 	}
 	if archives > 0 {
-		r.StagingEstimate = min(contract.EnvironmentBuildStagingBytes, base+expansion*archives)
+		r.StagingEstimate = contract.AddBytes(base, contract.AddBytes(archives, contract.AddBytes(archives, archives)))
 	}
 }
 
@@ -361,7 +360,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	measured := c.measuredBytes(r.Key)
-	staging := min(c.stagingBytes, r.IsolatedStagingBytes(measured))
+	staging := cmp.Or(c.fixedStaging, r.IsolatedStagingBytes(measured))
 	publish := filepath.Join(stage, "publish")
 	backing := filepath.Join(stage, buildVolumeBacking)
 	var hold contract.DiskReservation
@@ -500,11 +499,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	dst := c.envDir(r.Key)
 	copySize := func(relocated map[string][]byte) (uint64, error) {
-		size, err := isolatedPublishBytes(ctx, image, c.stagingBytes, relocated)
-		if errors.Is(err, errIsolatedImageBudget) {
-			err = buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
-		}
-		return size, err
+		return isolatedPublishBytes(ctx, image, relocated)
 	}
 	copyBytes, err := copySize(nil)
 	if err != nil {
@@ -615,10 +610,8 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 
 func (c *Cache) recordDiskOverage(key string, staging, need uint64, err error) error {
 	failure := buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
-	if need = min(need, c.stagingBytes); need > staging {
-		if c.recordBytes(key, need) == nil {
-			failure.Cause.Class = contract.BuildReservationGrew
-		}
+	if need > staging && c.recordBytes(key, need) == nil {
+		failure.Cause.Class = contract.BuildReservationGrew
 	}
 	return failure
 }
@@ -684,12 +677,13 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 	return reading, isolatedInstallerFailure(req.Recipe.Key, err, output, lock)
 }
 
-var errIsolatedImageBudget = errors.New("environment image exceeds its staging disk budget")
+var errIsolatedImageBudget = errors.New("environment image exceeds its staging volume")
 
-// Bound the trusted copy as well. A sparse file can have a logical size
-// much greater than the backing volume. Allow for destination allocation
-// and metadata, and keep the copy within the same staging budget.
-func isolatedPublishBytes(ctx context.Context, image string, budget uint64, relocated map[string][]byte) (uint64, error) {
+// Measure the trusted copy as it will be written. A sparse file can have a
+// logical size much greater than the backing volume, and the copy writes
+// every byte, so disk admission charges the logical size with allocation
+// and metadata overhead.
+func isolatedPublishBytes(ctx context.Context, image string, relocated map[string][]byte) (uint64, error) {
 	const block = 16 << 10
 	bytes := uint64(block) // ready marker
 	err := filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
@@ -713,11 +707,8 @@ func isolatedPublishBytes(ctx context.Context, image string, budget uint64, relo
 				size = int64(len(contents))
 			}
 		}
-		n := (uint64(size) + block - 1) / block * block
-		if bytes+n+block > budget {
-			return errIsolatedImageBudget
-		}
-		bytes += n + block
+		n := contract.AddBytes(uint64(size), block-1) / block * block
+		bytes = contract.AddBytes(bytes, contract.AddBytes(n, block))
 		return nil
 	})
 	return bytes, err

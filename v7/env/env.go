@@ -61,7 +61,7 @@ type Cache struct {
 	cloneTree       func(context.Context, string, string) string
 	publish         func(context.Context, string, func() error) error
 	stagingRevision atomic.Uint64
-	stagingBytes    uint64 // capacity of a cold isolated build volume
+	fixedStaging    uint64 // tests: build volume size instead of the recipe's
 
 	packages     sync.RWMutex // shared prepares exclude retirement of auxiliary package trees
 	mu           sync.Mutex
@@ -244,7 +244,7 @@ func (c *Cache) publishEnvironment(ctx context.Context, dir string, publish func
 }
 
 func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
-	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, cloneTree: clonePublicTree, stagingBytes: contract.EnvironmentBuildStagingBytes,
+	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, cloneTree: clonePublicTree,
 		inUse: map[string]int{}, keyLock: map[string]chan struct{}{}}
 	if sweep != nil {
 		sweep.Register(c)

@@ -24,7 +24,7 @@ func TestIsolatedBuildRejectsLinksOutsideWheelCache(t *testing.T) {
 		return os.Link(filepath.Join(venv, "bin", "python"), filepath.Join(spec.Workdir, "alias"))
 	}}
 	c := newCacheAt(t.TempDir(), nil, runner, nil)
-	c.stagingBytes = 96 << 20
+	c.fixedStaging = 96 << 20
 	r := sourceLockFixture(t, "registry")
 	r.Key = isolatedImageKey(r, "fixture")
 	_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r}, io.Discard)
