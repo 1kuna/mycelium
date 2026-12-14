@@ -466,7 +466,7 @@ func (b *Batch) clone(from int64) error {
 }
 
 func (s *Store) measure(ctx context.Context, g *generation) error {
-	h := sha256.New()
+	var h frontier
 	left := s.limits.SnapshotBytes - int64(len(magic)+binary.Size(g.Root)+sha256.Size)
 	if left < 0 {
 		return ErrBusy
@@ -502,10 +502,10 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 		}
 		g.Bytes += row.Size
 		g.Count++
-		binary.Write(h, binary.BigEndian, row)
+		h.record(row)
 		key = row.Key
 	}
-	g.Digest = [32]byte(h.Sum(nil))
+	g.Digest = h.sum()
 	return nil
 }
 

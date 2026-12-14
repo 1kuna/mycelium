@@ -187,7 +187,7 @@ type checkpoint struct {
 	Cursor             Cursor
 	After              Key
 	Remaining          int64
-	Hash               digestState
+	Hash               frontier
 	Seal               Seal
 }
 
@@ -336,9 +336,9 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 	work := newStep(tx)
 	if indexed {
 		// A packed edit can replace the primary leaf and both ownership
-		// leaves, including splits. Budget 32 statements per logical page
-		// for those walks and writes, including cache hits.
-		work.operations = 32 * StepPages
+		// leaves, including splits. Each walk has at most two nodes per
+		// key byte. Allow three walks plus path copies per logical page.
+		work.operations = 1024 * StepPages
 		if s.workIndex.command != b.Command || s.workIndex.gen != c.Generation || s.workIndex.steps != c.Seal.Steps {
 			s.workIndex.pages = new(leafCache)
 		}
@@ -445,15 +445,11 @@ func (c *checkpoint) clone(ctx context.Context, tx *sql.Tx) error {
 // Match Store.measure's canonical order and snapshot accounting. Rehash
 // each newly written value once from its durable pages before sealing.
 func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
-	h, err := c.Hash.resume()
-	if err != nil {
-		return err
-	}
 	root := &c.Seal.Root
 	for range batchSize {
 		r, id, err := nextRecord(ctx, work, c.Generation, c.After)
 		if err == io.EOF {
-			root.Digest = [32]byte(h.Sum(nil))
+			root.Digest = c.Hash.sum()
 			c.Phase = sealed
 			return nil
 		}
@@ -500,10 +496,10 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 		}
 		root.Bytes += r.Size
 		root.Count++
-		binary.Write(h, binary.BigEndian, r)
+		c.Hash.record(r)
 		c.After = r.Key
 	}
-	return c.Hash.save(h)
+	return nil
 }
 
 // Publish compares the independent commitment with the durable seal and
