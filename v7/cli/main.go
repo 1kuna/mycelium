@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"mycelium/v7/author"
@@ -115,7 +116,8 @@ func (e *exitError) ExitCode() int { return e.code }
 
 // redact hides every credential this process could know.
 func redact(s string) string {
-	for _, t := range []string{os.Getenv(contract.EnvToken), tokenInUse} {
+	used, _ := tokenInUse.Load().(string)
+	for _, t := range []string{os.Getenv(contract.EnvToken), used} {
 		if t != "" {
 			s = strings.ReplaceAll(s, t, "[redacted]")
 		}
@@ -123,7 +125,8 @@ func redact(s string) string {
 	return s
 }
 
-var tokenInUse string
+// Main can run concurrently in one process (scenario tests do).
+var tokenInUse atomic.Value
 
 // authority is where a queue command connects and with what credential.
 type authority struct {
@@ -146,7 +149,9 @@ func (a *authority) client() (*client.Client, error) {
 	token := cmpOr(a.token, os.Getenv(contract.EnvToken))
 	c, err := client.Resolve(a.config, client.Config{Queue: a.queue, Token: token, JoiningFile: a.joining, RetryOutput: a.err})
 	if err == nil {
-		tokenInUse = cmpOr(token, tokenInUse)
+		if token != "" {
+			tokenInUse.Store(token)
+		}
 	}
 	return c, err
 }
