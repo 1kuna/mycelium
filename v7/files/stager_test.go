@@ -71,7 +71,7 @@ func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 	archive := tarGz(t, map[string]string{"data/a.txt": string(payload)})
 	writeFile(t, filepath.Join(nas, "corpus.tar.gz"), archive)
 	ref := refOf(archive)
-	sweep := NewSweeper().(*sweeper)
+	sweep := NewSweeper(0).(*sweeper)
 	sampledAfterDownload := false
 	sweep.disk = func(string) (uint64, uint64, error) {
 		free := uint64(40*gib + 12*mib)
@@ -147,7 +147,7 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 		"listed":  {NAS: "trees/v1", ManifestFile: "trees/v1.manifest.json", SHA256: refOf(manifest).SHA256, SizeBytes: int64(len(manifest)), UnpackedBytes: 6},
 		"one_raw": {NAS: "trees/v1/two.bin", SHA256: refOf([]byte("two")).SHA256, SizeBytes: 3},
 	}}
-	sweep := NewSweeper()
+	sweep := NewSweeper(0)
 	s := NewStager(t.TempDir(), nas, nil, sweep)
 	work := t.TempDir()
 	got, err := s.Stage(ctx, launch, work)
@@ -423,7 +423,7 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			}))
 			defer server.Close()
 			root := t.TempDir()
-			sweep := NewSweeper().(*sweeper)
+			sweep := NewSweeper(0).(*sweeper)
 			sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 3*mib, 1000 * gib, nil }
 			stager := NewStager(root, "", nil, sweep, WithHub(server.URL, "", server.Client()))
 			stager.hub.idle = 250 * time.Millisecond
@@ -576,7 +576,7 @@ func TestCrashDuringExtraction(t *testing.T) {
 		}
 		return names
 	}
-	sw := NewSweeper().(*sweeper)
+	sw := NewSweeper(0).(*sweeper)
 	sw.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
 	ctx := t.Context()
 	if child {

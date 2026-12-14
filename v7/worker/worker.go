@@ -63,6 +63,7 @@ type Config struct {
 	Transfer        contract.Transfer
 	Sweeper         contract.Sweeper
 	DiskTrim        <-chan os.Signal                                              // local operator request to reclaim all idle cache
+	Storage         func() (float64, error)                                       // the installed storage reservation in GB, reread each disk pass
 	Collect         func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
@@ -160,7 +161,7 @@ type worker struct {
 	sample            contract.Sample
 	diskReady         []string
 	diskCached        []string
-	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
+	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	retiredCaches     []contract.RetiredCache
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
@@ -323,9 +324,9 @@ func (w *worker) repairDarwinAccounts() {
 	w.repairAccounts = slices.Clone(withheld)
 }
 
-// Floor crossings and new demand wake the same sweep used by staging.
-// The startup and hourly passes prune abandoned data and restore cache
-// headroom. A local operator can request an immediate trim of all idle cache.
+// A full reservation and new demand wake the same sweep used by staging.
+// The startup and hourly passes prune abandoned data and bring the store
+// back inside its reservation. A local operator can request an immediate trim of all idle cache.
 func (w *worker) maintainDisk(ctx context.Context) {
 	if !w.awaitBound(ctx) {
 		return
@@ -365,6 +366,9 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			trim, all = true, true
 		case <-w.diskWake:
 		}
+		if w.lend() {
+			trim = true
+		}
 		w.mu.Lock()
 		disk, need := w.sample.Disk, w.diskNeed
 		idlePackages := w.noRetainedData && len(w.attempts) == 0 && w.preparation == nil && len(w.buildCleanup) == 0
@@ -374,7 +378,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		w.mu.Unlock()
 		sweep := func(path string, bytes uint64) {
 			if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, path, bytes); err != nil && ctx.Err() == nil {
-				log.Printf("worker: disk floor: %v", err)
+				log.Printf("worker: storage reservation: %v", err)
 			}
 		}
 		for _, vol := range disk {
@@ -382,7 +386,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 				sweep(vol.Roots[0], need[vol.ID])
 			}
 		}
-		// The sampler may be late or miss one root. Restore the floor at
+		// The sampler may be late or miss one root. Restore room at
 		// either root even when its volume is absent from the last sample.
 		for _, root := range []string{w.cfg.Node.StateRoot, w.cfg.Node.CacheRoot} {
 			if root != "" && !slices.ContainsFunc(disk, func(vol contract.DiskVolume) bool {
@@ -908,9 +912,30 @@ func (w *worker) cycle(ctx context.Context) {
 
 // requestDisk runs after the queue has supplied current cache custody. A
 // stable shortage does not rescan the caches on every check-in.
+// lend applies a changed storage reservation from the installed config
+// and reports whether it changed.
+func (w *worker) lend() bool {
+	lender, ok := w.cfg.Sweeper.(interface{ Lend(uint64) })
+	if w.cfg.Storage == nil || !ok {
+		return false
+	}
+	gb, err := w.cfg.Storage()
+	if err != nil {
+		log.Printf("worker: storage reservation unreadable, keeping %g GB: %v", w.cfg.Node.StorageGB, err)
+		return false
+	}
+	if gb == w.cfg.Node.StorageGB {
+		return false
+	}
+	log.Printf("worker: storage reservation %g GB -> %g GB", w.cfg.Node.StorageGB, gb)
+	w.cfg.Node.StorageGB = gb
+	lender.Lend(files.LentBytes(gb))
+	return true
+}
+
 func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint64) {
 	for _, vol := range volumes {
-		if vol.FreeBytes < vol.FloorBytes {
+		if vol.RoomBytes == 0 {
 			if need == nil {
 				need = map[string]uint64{}
 			}

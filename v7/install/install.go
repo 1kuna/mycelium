@@ -186,6 +186,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
 		f.StringVar(&n.StorageRole, "storage-role", "", "no-retained-data keeps job files only through attempt settlement and excludes bases and fleet caches")
 		f.Float64Var(&n.SliceGB, "slice-gb", 0, "interactive host: the RAM slice it lends")
+		f.Float64Var(&n.StorageGB, "storage-gb", 0, storageUsage)
 		f.IntVar(&n.SetupPermits, "setup-permits", 0, "maximum concurrent staging, installs and background builds (default 2)")
 		f.Float64Var(&n.SliceCores, "slice-cores", 0, "interactive host: the CPU cores it lends")
 		f.StringVar(&n.Slice, "cgroup-slice", "", "Linux: the worker's delegated cgroup v2 slice")
@@ -315,6 +316,7 @@ type previous struct {
 	Role          string   `json:"role"` // v7: node|services|interactive; r6.77: the install role
 	StorageRole   string   `json:"storage_role"`
 	SliceGB       float64  `json:"slice_gb"`
+	StorageGB     float64  `json:"storage_gb"` // v7
 	SetupPermits  int      `json:"setup_permits"`
 	SliceCores    float64  `json:"slice_cores"`
 	Slice         string   `json:"slice"` // v7: the delegated cgroup; r6.77: a systemd Slice=, not carried
@@ -325,11 +327,18 @@ type previous struct {
 	legacy bool
 }
 
-// An invite can change fleets. Carry the owner's storage policy independently
-// of settings such as the native roots granted to the previous fleet.
-func (p previous) carryStorageRole(n *contract.NodeConfig, explicit bool) {
-	if !p.legacy && !explicit && p.StorageRole != "" {
+// An invite can change fleets. Carry the owner's storage policy and the
+// storage it lends independently of settings such as the native roots
+// granted to the previous fleet.
+func (p previous) carryStorage(n *contract.NodeConfig, set func(string) bool) {
+	if p.legacy {
+		return
+	}
+	if !set("storage-role") && p.StorageRole != "" {
 		n.StorageRole = p.StorageRole
+	}
+	if !set("storage-gb") && p.StorageGB != 0 {
+		n.StorageGB = p.StorageGB
 	}
 }
 
@@ -364,7 +373,7 @@ func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
 		keepGB("reserve-host-memory-gb", &n.ReserveGB, max(p.ReserveGB, p.ReserveHostGB))
 		keepList("native-read-root", &n.ReadRoots, p.ReadRoots)
 		keepList("native-exec-root", &n.ExecRoots, append(p.ExecRoots, p.ExecuteRoots...))
-		p.carryStorageRole(n, set("storage-role"))
+		p.carryStorage(n, set)
 		if !p.legacy {
 			keep("role", &n.Role, p.Role)
 			keepGB("slice-gb", &n.SliceGB, p.SliceGB)
@@ -406,6 +415,8 @@ func queueHost(ctx context.Context, queue, token, pin, host string) (queuedHost,
 	st.Role = cmpOr(st.Role, "node")
 	return queuedHost(st), nil
 }
+
+const storageUsage = "disk the worker lends Mycelium, in GB; its caches, environments, inputs, models and attempt folders all live inside (default: the room above the disk floor)"
 
 type queuedHost contract.HostState
 

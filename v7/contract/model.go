@@ -325,15 +325,20 @@ type DiskVolume struct {
 	Roots          []string       `json:"roots,omitempty"`
 	TotalBytes     uint64         `json:"total_bytes"`
 	FreeBytes      uint64         `json:"free_bytes"`
-	FloorBytes     uint64         `json:"floor_bytes"` // about 40 GiB (MY-58), smaller on small volumes
+	// RoomBytes is what Mycelium may still write on this volume without
+	// evicting: inside the worker's storage reservation and physically
+	// free. LentBytes is the most it may ever hold here (#3372).
+	RoomBytes uint64 `json:"room_bytes"`
+	LentBytes uint64 `json:"lent_bytes"`
 }
 
 func (s Sample) HasVolumeLedger() bool {
 	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.StateRoot || v.CacheRoot })
 }
 
-func (s Sample) AtDiskFloor() bool {
-	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.FreeBytes <= v.FloorBytes })
+// DiskFull reports a volume with no room left in the storage reservation.
+func (s Sample) DiskFull() bool {
+	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.RoomBytes == 0 })
 }
 
 // OwnerPresence drives lending and freeze (MY-65, MY-72).
@@ -883,7 +888,7 @@ type Plan struct {
 	Capacity   []CapacityAction
 	Ranked     []string                     // job IDs in rank order (status and tests read it)
 	VolumeNeed map[string]map[string]uint64 `json:",omitempty"` // worker -> volume -> headroom needed
-	DiskNeed   map[string]uint64            // worker -> scratch bytes wanted above the floor
+	DiskNeed   map[string]uint64            // worker -> scratch room wanted in the storage reservation
 	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 
 	PrewarmJobs   map[string][]string               // worker -> jobs selected for the recipe in Prewarm, in rank order

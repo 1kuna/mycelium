@@ -375,7 +375,7 @@ type CheckinReply struct {
 	Release       *ReleaseTarget    `json:"release,omitempty"`
 	Stale         []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: stop and clean
 	Needed        map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
-	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
+	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> room wanted in the storage reservation
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
 	// Release the reported builder or retry only for this exact preparation.

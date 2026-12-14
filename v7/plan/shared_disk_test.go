@@ -16,7 +16,7 @@ func TestSharedRecipeScratch(t *testing.T) {
 		for i, room := range free {
 			m := node(fmt.Sprintf("m%d", i), 8, 32, card{"cuda:0", "cuda", 16})
 			m.Prewarm = true
-			m.Sample.Disk[0].FreeBytes = m.Sample.Disk[0].FloorBytes + uint64(room)*gb
+			m.Sample.Disk[0].RoomBytes = uint64(room) * gb
 			if i == 0 {
 				m.Environments = map[string]contract.EnvironmentPreparation{"shared": {State: contract.EnvironmentBuilding}}
 			}
@@ -69,8 +69,8 @@ func TestSharedRecipeScratch(t *testing.T) {
 func volumeWorker(id string, state, cache uint64) contract.MachineView {
 	m := node(id, 8, 32)
 	m.Sample.Disk = []contract.DiskVolume{
-		{ID: "state", StateRoot: true, FreeBytes: 40*gb + state, FloorBytes: 40 * gb, TotalBytes: 100 * gb},
-		{ID: "cache", CacheRoot: true, FreeBytes: 40*gb + cache, FloorBytes: 40 * gb, TotalBytes: 100 * gb},
+		{ID: "state", StateRoot: true, FreeBytes: 40*gb + state, RoomBytes: state, LentBytes: 60 * gb, TotalBytes: 100 * gb},
+		{ID: "cache", CacheRoot: true, FreeBytes: 40*gb + cache, RoomBytes: cache, TotalBytes: 100 * gb, LentBytes: 60 * gb},
 	}
 	return m
 }
@@ -90,7 +90,7 @@ func TestVolumeAdmission(t *testing.T) {
 		if len(p.VolumeNeed) != 2 || p.VolumeNeed["a"]["cache"] != 11*gb || p.VolumeNeed["b"]["cache"] != 11*gb || len(p.VolumeNeed["b"]) != 1 {
 			t.Fatalf("volume requests: %v", p.VolumeNeed)
 		}
-		b.Sample.Disk[1].FreeBytes += 6 * gb
+		b.Sample.Disk[1].RoomBytes += 6 * gb
 		p = planChecked(t, snapshot([]contract.MachineView{a, b, off}, j))
 		if st := startOf(p, j.ID); st == nil || st.Machine != "b" || len(p.VolumeNeed) > 0 {
 			t.Fatalf("start %v, requests %v", st, p.VolumeNeed)
@@ -147,7 +147,7 @@ func TestVolumeAdmission(t *testing.T) {
 		if len(p.Starts) != 1 {
 			t.Fatalf("charged downloaded bytes: %v", p.VolumeNeed)
 		}
-		m.Sample.Disk[1].FreeBytes--
+		m.Sample.Disk[1].RoomBytes--
 		d := NewDelivery(t0, s.Policy, m, s.Jobs)
 		if _, short := d.Check(p.Starts[0]); !short {
 			t.Fatal("delivery spent pending extraction")
@@ -162,7 +162,7 @@ func TestVolumeAdmission(t *testing.T) {
 		if len(planChecked(t, s).Starts) != 1 {
 			t.Fatal("exact fit refused")
 		}
-		m.Sample.Disk[0].FreeBytes--
+		m.Sample.Disk[0].RoomBytes--
 		if len(planChecked(t, s).Starts) != 0 {
 			t.Fatal("spent the same volume twice")
 		}
@@ -198,7 +198,7 @@ func TestVolumeAdmissionTransitions(t *testing.T) {
 		}
 		for k := range m.Sample.Disk {
 			vol := &m.Sample.Disk[k]
-			vol.FreeBytes = vol.FloorBytes + uint64(1+rng.IntN(14))*gb
+			vol.RoomBytes = uint64(1+rng.IntN(14)) * gb
 			if vol.CacheRoot && i&16 != 0 {
 				vol.Writes = []contract.PendingWrite{{ID: 1, Content: "tree", Peak: 5 * gb, Remaining: uint64(rng.IntN(6)) * gb}}
 			} else if vol.CacheRoot && i&32 != 0 {

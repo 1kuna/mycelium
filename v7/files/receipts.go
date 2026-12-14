@@ -53,6 +53,7 @@ func SampleWrites(sweep contract.Sweeper, volumes []contract.DiskVolume) []contr
 				continue
 			}
 			v.FreeBytes, v.TotalBytes = free, total
+			v.RoomBytes, v.LentBytes, _ = s.roomLocked(dev, free, total)
 			v.WritesUnpaired = false
 			for hold := range s.reserved[dev] {
 				v.Writes = append(v.Writes, hold.receipt)

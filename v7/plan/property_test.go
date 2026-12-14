@@ -149,7 +149,7 @@ func randomSnapshot(r *rand.Rand, machines, jobs int) contract.Snapshot {
 		case 3:
 			m.Role, m.Sample.Pools[0].Pressure = "interactive", r.IntN(2) == 0
 		case 4:
-			m.Sample.Disk[0].FreeBytes = 50 * gb
+			m.Sample.Disk[0].RoomBytes = 10 * gb
 		case 5, 6:
 			m.Sample.Pools[0].ReserveBytes = 4 * gb
 			m.Sample.Pools[0].OwnersPeakBytes = 6 * gb

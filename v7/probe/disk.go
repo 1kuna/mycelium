@@ -39,11 +39,7 @@ func Volume(root string) (contract.DiskVolume, error) {
 	if err != nil {
 		return contract.DiskVolume{}, err
 	}
+	// The worker's sweep replaces room and lent with its reservation.
 	return contract.DiskVolume{ID: id, Roots: []string{root},
-		TotalBytes: total, FreeBytes: free, FloorBytes: Floor(total)}, nil
-}
-
-// Floor is the worker and checkpoint reserve (MY-58).
-func Floor(total uint64) uint64 {
-	return localfs.DiskFloor(total)
+		TotalBytes: total, FreeBytes: free, RoomBytes: free, LentBytes: total}, nil
 }

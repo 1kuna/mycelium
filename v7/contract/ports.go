@@ -300,8 +300,8 @@ type Staged struct {
 	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
 }
 
-// Sweeper frees idle rebuildable entries on a volume until demand fits
-// above the disk floor (MY-58).
+// Sweeper evicts entries nobody is using until demand fits in the
+// worker's storage reservation (#3372).
 type Sweeper interface {
 	Register(e Evictable)
 	Need(ctx context.Context, path string, bytes uint64) (DiskReservation, error) // volume-wide hold
@@ -310,7 +310,7 @@ type Sweeper interface {
 	SetNeeded(needed map[string]string)                    // CheckinReply.Needed: protected cache keys
 }
 
-// DiskReservation holds the pending writes against the floor until release.
+// DiskReservation holds the pending writes against the storage reservation until release.
 type DiskReservation interface {
 	// Allocate converts part of a private target's hold into physical space.
 	// The callback runs with admissions paused and returns true only if

@@ -58,7 +58,7 @@ func grantRoute(m *machine, j *job, st *contract.Start) *route {
 // at the point its builder would be delivered.
 func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	m := d.m.v
-	if m.Sample.DiskStale || m.Sample.AtDiskFloor() {
+	if m.Sample.DiskStale || m.Sample.DiskFull() {
 		return false
 	}
 	for _, variant := range j.Variants {
@@ -127,7 +127,7 @@ func (d *Delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 	return true
 }
 
-const diskDeficit = "disk above the floor: the sweep frees rebuildable entries"
+const diskDeficit = "room in the storage reservation: the sweep evicts cache nobody is using"
 
 // restoreOpenings rechecks the selected route, using the stored demand
 // rather than learning a different peak between grant and first offer.

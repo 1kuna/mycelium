@@ -2169,7 +2169,7 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 			req := contract.Checkin{Machine: "mac", Session: "session", Inventory: &inv, Prewarm: true,
 				PrewarmReceipts: true, BuildStaging: map[string]uint64{},
 				Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}},
-					Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 256 * gib, FreeBytes: 48 * gib, FloorBytes: 40 * gib}}}}
+					Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 256 * gib, FreeBytes: 48 * gib, RoomBytes: 8 * gib, LentBytes: 216 * gib}}}}
 			check := func() contract.CheckinReply {
 				t.Helper()
 				req.Sample.At = e.clock.Now()
@@ -2204,12 +2204,12 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 				t.Fatalf("large reservation should wait for disk: %+v", reply)
 			}
 			got := e.job(j.ID)
-			want := fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)", 10*gib, 8*gib)
+			want := fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes of room in the storage reservation)", 10*gib, 8*gib)
 			if got.Losses != 0 || got.EnvironmentPreparation == nil || got.EnvironmentPreparation.Detail != want {
 				t.Fatalf("expected byte counts and no infrastructure loss, got %+v", got)
 			}
 			e.clock.Advance(time.Minute)
-			req.Sample.Disk[0].FreeBytes = 50 * gib
+			req.Sample.Disk[0].RoomBytes = 10 * gib
 			check()
 			e.tick()
 			if r := check(); r.PrepareID == "" || r.PrepareKey != "isolated" {
@@ -2885,7 +2885,7 @@ func TestHostProfilePreparation(t *testing.T) {
 	// when this worker still advertises the previous ready image.
 	req.Ready = []string{"isolated"}
 	req.Cached = []string{"old"}
-	req.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 64 << 30, FreeBytes: 44 << 30, FloorBytes: 40 << 30}}
+	req.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 64 << 30, FreeBytes: 44 << 30, RoomBytes: 4 << 30, LentBytes: 24 << 30}}
 	req.BuildStaging = map[string]uint64{"isolated": 2 << 30}
 	check()
 	s := spec("x")
@@ -2903,11 +2903,11 @@ func TestHostProfilePreparation(t *testing.T) {
 	}
 	req.Sample.Pools[0].FreeBytes = 30 << 30
 	e.tick()
-	req.Sample.Disk[0].FreeBytes--
+	req.Sample.Disk[0].RoomBytes--
 	if r := check(); find(r, contract.ActStart) != nil {
 		t.Fatal("cold build no longer fit at delivery")
 	}
-	req.Sample.Disk[0].FreeBytes++
+	req.Sample.Disk[0].RoomBytes++
 	check()
 	e.tick()
 	r := check()
@@ -2931,7 +2931,7 @@ func TestHostProfilePreparation(t *testing.T) {
 	if r := check(); find(r, contract.ActStart) != nil || r.DiskNeed["root"] != 6<<30 {
 		t.Fatalf("expected a wait for the larger reservation: %+v", r)
 	}
-	req.Sample.Disk[0].FreeBytes = 46 << 30
+	req.Sample.Disk[0].RoomBytes = 6 << 30
 	check()
 	e.tick()
 	if d = find(check(), contract.ActStart); d == nil || d.Launch.Variant.MinScratch != 6<<30 {
@@ -3815,7 +3815,7 @@ func TestVolumeAdmissionSessionReplacement(t *testing.T) {
 		t.Helper()
 		c := contract.Checkin{Machine: "m", Session: session, PreviousSession: previous, Inventory: &inv, SupportsSharedHost: true,
 			Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), DiskStale: stale, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
-				Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 100 << 30, FloorBytes: 40 << 30, FreeBytes: 46 << 30,
+				Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 100 << 30, RoomBytes: 6 << 30, LentBytes: 60 << 30, FreeBytes: 46 << 30,
 					Writes: []contract.PendingWrite{{ID: 1, Peak: 4 << 30, Remaining: pending}}}}}}
 		reply, err := e.q.Checkin(e.ctx, c)
 		if err != nil {
@@ -3857,8 +3857,8 @@ func TestVolumeAdmissionReclaim(t *testing.T) {
 		c := contract.Checkin{Machine: id, Session: "s", Inventory: &inv, SupportsSharedHost: true,
 			Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
 				Disk: []contract.DiskVolume{
-					{ID: "state", StateRoot: true, TotalBytes: 100 << 30, FloorBytes: 40 << 30, FreeBytes: (40 << 30) + free, Writes: []contract.PendingWrite{{ID: 1, Peak: 3 << 30, Remaining: 2 << 30}}},
-					{ID: "cache", CacheRoot: true, TotalBytes: 100 << 30, FloorBytes: 40 << 30, FreeBytes: 41 << 30},
+					{ID: "state", StateRoot: true, TotalBytes: 100 << 30, RoomBytes: free, LentBytes: 60 << 30, FreeBytes: (40 << 30) + free, Writes: []contract.PendingWrite{{ID: 1, Peak: 3 << 30, Remaining: 2 << 30}}},
+					{ID: "cache", CacheRoot: true, TotalBytes: 100 << 30, LentBytes: 60 << 30, FreeBytes: 41 << 30, RoomBytes: 1 << 30},
 				}}}
 		reply, err := e.q.Checkin(e.ctx, c)
 		if err != nil {
@@ -3885,7 +3885,7 @@ func TestVolumeAdmissionReclaim(t *testing.T) {
 func TestVolumeAdmissionRejectsOldReceipts(t *testing.T) {
 	e := newEnv(t)
 	now := e.clock.Now()
-	v := contract.DiskVolume{ID: "both", StateRoot: true, CacheRoot: true, FreeBytes: 50 << 30, FloorBytes: 40 << 30, TotalBytes: 100 << 30,
+	v := contract.DiskVolume{ID: "both", StateRoot: true, CacheRoot: true, FreeBytes: 50 << 30, RoomBytes: 10 << 30, LentBytes: 60 << 30, TotalBytes: 100 << 30,
 		Writes: []contract.PendingWrite{{ID: 1, Peak: 5, Remaining: 5}}}
 	c := contract.Checkin{Machine: "m", Session: "s", Inventory: &inventory, Sample: contract.Sample{At: now, DiskAt: now, Disk: []contract.DiskVolume{v}}}
 	if _, err := e.q.Checkin(e.ctx, c); err != nil {

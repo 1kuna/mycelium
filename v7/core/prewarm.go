@@ -58,7 +58,7 @@ func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin
 	until := p.ProgressUntil
 	if report.State == contract.EnvironmentBuilding && report.PrepareID == p.ID &&
 		report.BuildElapsed != nil && *report.BuildElapsed >= 0 && w.now.Before(p.Deadline) &&
-		!c.Sample.MemoryStale && !c.Sample.AtDiskFloor() && !m.Leaving && m.Off == "" && !slices.Contains(c.Ready, p.Key) {
+		!c.Sample.MemoryStale && !c.Sample.DiskFull() && !m.Leaving && m.Off == "" && !slices.Contains(c.Ready, p.Key) {
 		until = w.now.Add(3 * max(period, busyPeriod))
 		if until.After(p.Deadline) {
 			until = p.Deadline
@@ -198,7 +198,7 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 		reply.PrepareKey = r.Key
 		return r.Key, nil
 	}
-	if c.Sample.DiskStale || c.Sample.AtDiskFloor() {
+	if c.Sample.DiskStale || c.Sample.DiskFull() {
 		return "", nil
 	}
 	if active := contract.OtherPreparation(c.Environments, r.Key); active != "" {

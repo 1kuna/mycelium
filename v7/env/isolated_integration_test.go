@@ -137,7 +137,7 @@ esac
 	fixturePinnedUV(t, script)
 
 	run := runtime.New(runtime.Config{StateRoot: state, BuildDataRoot: filepath.Dir(root), PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
-	sweep := files.NewSweeper()
+	sweep := files.NewSweeper(0)
 	c := NewWithProjectWheels(root, sweep, run, nil).(*Cache)
 	c.public.stagingBytes = 96 << 20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
@@ -479,7 +479,7 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	root := t.TempDir()
-	sweep := files.NewSweeper()
+	sweep := files.NewSweeper(0)
 	c := newCacheAt(root, sweep, &stepRunner{}, contract.SystemClock{})
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")

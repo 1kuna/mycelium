@@ -64,7 +64,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
-	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.AtDiskFloor() {
+	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.DiskFull() {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
@@ -198,7 +198,7 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 // checkPreparation yields only the builder when resources get tight.
 // The caller holds w.mu.
 func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
-	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s) == 0 || s.AtDiskFloor()) {
+	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s) == 0 || s.DiskFull()) {
 		p.cancel(errPreparationPressure)
 	}
 }

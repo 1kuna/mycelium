@@ -439,6 +439,7 @@ type WorkerConfig struct {
 	Installed      bool
 	Bound          func()
 	DiskTrim       <-chan os.Signal
+	Storage        func() (float64, error) // the installed storage_gb, reread on each disk pass
 	Upgrade        func(ctx context.Context, t contract.ReleaseTarget) error
 	Restart        func() error
 
@@ -470,7 +471,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)
 	}
-	sweeper := files.NewSweeper()
+	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))
 	var getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	if transfer, ok := cfg.Transfer.(interface {
 		GetProjectWheel(context.Context, string, contract.FileRef, string) error
@@ -501,7 +502,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Storage: cfg.Storage,
 	}
 	if cfg.Installed {
 		profile, err := worker.PinnedCluster(n.StateRoot)

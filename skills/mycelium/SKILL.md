@@ -40,7 +40,7 @@ Changes for `no-retained-data` workers
 - Interactive workers and hosts with a shared profile use this role automatically. On Linux and macOS, operators can select it on a stopped worker with `myce install worker --storage-role no-retained-data`. Windows personal workers use the app's On/Off switch.
 - These workers lend compute, skip prewarming and stay out of storage bases and fleet caches. Each grant stages its inputs and builds its own environments, including public packages.
 - The worker waits for process exit and queue acceptance or abandonment before removing the attempt tree. Pending results survive disconnects. Interrupted deletion resumes on restart.
-- Declare disk needs for inputs, scratch, checkpoints and outputs. Placement includes the cold build and staged copies above the disk floor and routes oversized jobs to other eligible hosts.
+- Declare disk needs for inputs, scratch, checkpoints and outputs. Placement fits the cold build and staged copies into each worker's storage reservation and routes oversized jobs to other eligible hosts.
 
 Submit independent `pieces` together and chain dependent stages with `after`. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
 

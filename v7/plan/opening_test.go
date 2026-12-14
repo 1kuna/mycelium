@@ -132,11 +132,11 @@ func TestPreparedOpeningDiskAndPeer(t *testing.T) {
 	}
 	s.Jobs[1].Opening = original
 	disk := &s.Machines[0].Sample.Disk[0]
-	disk.FreeBytes = disk.FloorBytes + 4*gb
+	disk.RoomBytes = 4 * gb
 	if planChecked(t, s).Openings[head.ID] != original {
 		t.Fatal("lost viable opening")
 	}
-	disk.FreeBytes--
+	disk.RoomBytes--
 	p := planChecked(t, s)
 	if p.Openings[head.ID] != nil || startOf(p, "refill") == nil || p.DiskNeed["a"] < 4*gb {
 		t.Fatalf("disk deficit did not release compute: %+v", p)
@@ -174,9 +174,9 @@ func TestPreparedOpeningDelivery(t *testing.T) {
 	check(true)
 	m.Sample.FreeCPUs = 1
 	check(false)
-	m.Sample.Disk[0].FreeBytes = m.Sample.Disk[0].FloorBytes + 4*gb - 1
+	m.Sample.Disk[0].RoomBytes = 4*gb - 1
 	check(true)
-	m.Sample.Disk[0].FreeBytes++
+	m.Sample.Disk[0].RoomBytes++
 	check(false)
 	s.Jobs[2].State = contract.StatePaused
 	check(true)
@@ -214,7 +214,7 @@ func TestOpeningResourceTransitions(t *testing.T) {
 	for _, change := range []string{"cores", "ram", "card", "setup", "scratch", "project", "group"} {
 		t.Run(change, func(t *testing.T) {
 			m := node("m", 4, 11, card{"cuda:0", "cuda", 9})
-			m.Sample.Disk[0].FreeBytes = m.Sample.Disk[0].FloorBytes + 5*gb
+			m.Sample.Disk[0].RoomBytes = 5 * gb
 			a, b := cpuJob("a", 1, 1), cpuJob("b", 1, 1)
 			a.Project, b.Project = "other", "other"
 			run(&m, &a, t0)
@@ -253,7 +253,7 @@ func TestOpeningResourceTransitions(t *testing.T) {
 			case "setup":
 				current.SetupPermits = 1
 			case "scratch":
-				current.Sample.Disk[0].FreeBytes -= gb
+				current.Sample.Disk[0].RoomBytes -= gb
 			case "project":
 				s.Policy.Limits["p"] = 1
 			case "group":
@@ -337,7 +337,7 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 		local := node("local", 6, 12, card{"cuda:0", "cuda", 8})
 		local.Prewarm = true
 		local.SetupPermits = 1 + rng.IntN(3)
-		local.Sample.Disk[0].FreeBytes = local.Sample.Disk[0].FloorBytes + uint64(4+rng.IntN(5))*gb
+		local.Sample.Disk[0].RoomBytes = uint64(4+rng.IntN(5)) * gb
 		x, y := cpuJob("x", 3, 1), cpuJob("y", 3, 1)
 		x.Project, y.Project = "holders", "holders"
 		run(&remote, &x, t0)
@@ -390,7 +390,7 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 			blocked++
 		}
 		if built && pl.Openings[second.ID] != nil && (second.Variants[0].CPUCores+1 > 6 ||
-			local.Sample.Disk[0].FreeBytes-local.Sample.Disk[0].FloorBytes < 6*gb) {
+			local.Sample.Disk[0].RoomBytes < 6*gb) {
 			t.Fatalf("case %d promised the same cores or staging twice", i)
 		}
 		st := contract.Start{Job: probe.ID, Machine: local.ID, Cores: 1, Devices: []string{"cuda:0"},

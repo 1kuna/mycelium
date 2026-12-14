@@ -17,7 +17,7 @@ import (
 
 func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
 	volume := t.TempDir()
-	s := NewSweeper()
+	s := NewSweeper(0)
 	s.(*sweeper).disk = func(string) (uint64, uint64, error) { return 46 * gib, 1000 * gib, nil }
 	var wg sync.WaitGroup
 	admitted := make(chan contract.DiskReservation, 2)
@@ -49,7 +49,7 @@ func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
 
 func TestReservationDoesNotSpendSpaceFreedByPendingWrite(t *testing.T) {
 	volume := t.TempDir()
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	free := uint64(40*gib + 12*mib)
 	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
 	path := filepath.Join(volume, "publication")
@@ -77,7 +77,7 @@ func TestReservationDoesNotSpendSpaceFreedByPendingWrite(t *testing.T) {
 
 func TestReservationReleasesOnlyCompletedPreallocation(t *testing.T) {
 	volume := t.TempDir()
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	free := uint64(40*gib + 20*mib)
 	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
 	backing := filepath.Join(volume, "backing")
@@ -126,7 +126,7 @@ func TestSampleWritesSeparatesPrivateCopies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	s.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
 	volumes := []contract.DiskVolume{{ID: id, Roots: []string{root}}}
 	for i := 1; i <= 2; i++ {
@@ -147,7 +147,7 @@ func TestSampleWritesSeparatesPrivateCopies(t *testing.T) {
 func TestAllocationAndAdmissionShareOneHandoff(t *testing.T) {
 	volume := t.TempDir()
 	path := filepath.Join(volume, "backing")
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	free := uint64(40*gib + 12*mib)
 	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
 	hold, err := s.Reserve(t.Context(), contract.DiskWrite{Path: path, Bytes: 8 * mib})
@@ -176,7 +176,7 @@ func TestAllocationAndAdmissionShareOneHandoff(t *testing.T) {
 
 func TestInputDownloadHoldsBytesThroughFailure(t *testing.T) {
 	volume := t.TempDir()
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	s.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib, 1000 * gib, nil }
 	stager := NewStager(volume, "", nil, s)
 	ref := contract.FileRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 8 * mib}
@@ -206,7 +206,7 @@ func TestConcurrentBuildLeavesTooLittleForTinyInputAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	const buildBytes = 8 * mib
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	s.disk = func(string) (uint64, uint64, error) {
 		return 40*gib + buildBytes + block, 1000 * gib, nil
 	}
@@ -246,7 +246,7 @@ func TestConcurrentBuildLeavesTooLittleForTinyInputAndRestore(t *testing.T) {
 
 func TestStartupReservationNeverEvictsOrSpendsAnotherHold(t *testing.T) {
 	volume := t.TempDir()
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	var freed uint64
 	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{{Key: "idle", Volume: volume, Bytes: 8 * mib}}}
 	s.Register(cache)
@@ -275,7 +275,7 @@ func TestStartupReservationNeverEvictsOrSpendsAnotherHold(t *testing.T) {
 }
 
 func TestReservationRejectsOverlappingTargets(t *testing.T) {
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	s.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
 	dir := filepath.Join(t.TempDir(), "publish")
 	release, err := s.Reserve(t.Context(), contract.DiskWrite{Path: dir, Bytes: mib})
@@ -297,7 +297,7 @@ func TestReservationFollowsFilesystemCaseSensitivity(t *testing.T) {
 	if probeErr != nil && !errors.Is(probeErr, os.ErrNotExist) {
 		t.Fatal(probeErr)
 	}
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	s.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
 	first, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(root, "publish"), Bytes: mib})
 	if err != nil {
@@ -350,14 +350,14 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 		{Key: "idle-old", Volume: vol, Bytes: gb, LastUsed: at(3)},
 		{Key: "live", Volume: vol, Bytes: 100 * gb, InUse: true},
 	}}
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	s.Register(cache)
 	s.SetNeeded(map[string]string{"prod": "production", "exp": "experiment"})
-	total := uint64(1000) * gb // floor 40 GiB
+	total := uint64(1000) * gb // no reservation given: the room above the 40 GiB floor
 	s.disk = func(string) (uint64, uint64, error) { return 40*gb + freed, total, nil }
 
 	if err := CheckHeadroom(context.Background(), s, vol+"/not-yet", 0); err != nil || len(cache.removed) != 0 {
-		t.Fatalf("the floor holds: removed %v, %v", cache.removed, err)
+		t.Fatalf("an empty demand evicted: removed %v, %v", cache.removed, err)
 	}
 	if err := CheckHeadroom(context.Background(), s, vol, 4*gb); err != nil {
 		t.Fatal(err)
@@ -368,63 +368,142 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	}
 	err := CheckHeadroom(context.Background(), s, vol, 10*gb)
 	if !errors.Is(err, ErrNoRoom) || causeCode(t, err).Class != "storage_full" || causeCode(t, err).Code != contract.CauseDiskHeadroom {
-		t.Fatalf("beyond every rebuildable entry: %v", err)
+		t.Fatalf("beyond every entry nobody is using: %v", err)
 	}
 	stager := NewStager(t.TempDir(), "", nil, s)
 	_, err = stager.reserve(t.Context(), vol, 10*gb)
 	if got := causeCode(t, err); got.Operation != "input_staging" || got.Class != "storage_full" || got.Code != contract.CauseDiskHeadroom {
 		t.Fatalf("staging lost the sweep's disk refusal: %+v", got)
 	}
-	if len(cache.entries) != 3 {
-		t.Fatalf("lost a production, queued or running entry: %v", cache.entries)
+	if len(cache.entries) != 1 || cache.entries[0].Key != "live" {
+		t.Fatalf("a write that needs the room takes waiting work's entries, never a running one's: %v", cache.entries)
 	}
 }
 
-func TestSweepUnderFloorKeepsQueuedAndProductionEntries(t *testing.T) {
+func TestWriteTakesWaitingWorksEntriesOnlyAfterIdleOnes(t *testing.T) {
 	vol := t.TempDir()
 	var freed uint64
 	gb := uint64(gib)
 	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
 		{Key: "queued-input", Volume: vol, Bytes: 8 * gb},
 		{Key: "running-input", Volume: vol, Bytes: 8 * gb, InUse: true},
-		{Key: "production-environment", Volume: vol, Bytes: 8 * gb},
 		{Key: "idle-input", Volume: vol, Bytes: 3 * gb},
 		{Key: "idle-environment", Volume: vol, Bytes: 2 * gb},
 	}}
-	s := NewSweeper().(*sweeper)
+	s := NewSweeper(0).(*sweeper)
 	s.Register(cache)
-	s.SetNeeded(map[string]string{"queued-input": "experiment", "production-environment": "production"})
+	s.SetNeeded(map[string]string{"queued-input": "experiment"})
 	s.disk = func(string) (uint64, uint64, error) { return 36*gb + freed, 1000 * gb, nil }
 	if err := CheckHeadroom(context.Background(), s, vol, gb); err != nil || freed != 5*gb {
 		t.Fatalf("could not stage after reclaiming idle entries: %v, removed %v", err, cache.removed)
 	}
-	if err := CheckHeadroom(context.Background(), s, vol, 2*gb); !errors.Is(err, ErrNoRoom) || freed != 5*gb {
-		t.Fatalf("reclaimed held entries: %v, removed %v", err, cache.removed)
+	if err := CheckHeadroom(context.Background(), s, vol, 2*gb); err != nil || freed != 13*gb {
+		t.Fatalf("the write waited on an entry only queued work reads: %v, removed %v", err, cache.removed)
+	}
+	if err := CheckHeadroom(context.Background(), s, vol, 10*gb); !errors.Is(err, ErrNoRoom) || len(cache.entries) != 1 {
+		t.Fatalf("evicted a running attempt's input: %v, removed %v", err, cache.removed)
 	}
 }
 
-func TestCacheTrimRestoresHeadroomAndOperatorCanReclaimTheRest(t *testing.T) {
+func TestTrimKeepsTheStoreInsideItsReservation(t *testing.T) {
 	vol := t.TempDir()
 	gb := uint64(gib)
 	var freed uint64
 	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
 		{Key: "queued", Volume: vol, Bytes: 50 * gb},
-		{Key: "production", Volume: vol, Bytes: 50 * gb},
 		{Key: "running", Volume: vol, Bytes: 50 * gb, InUse: true},
 		{Key: "idle-input", Volume: vol, Bytes: 20 * gb},
 		{Key: "idle-environment", Volume: vol, Bytes: 30 * gb, LastUsed: time.Unix(1, 0)},
 	}}
-	s := NewSweeper().(*sweeper)
+	// The owner lowered the reservation to 130 GiB below the 150 the store holds.
+	s := NewSweeper(130 * gb).(*sweeper)
 	s.Register(cache)
-	s.SetNeeded(map[string]string{"queued": "experiment", "production": "production"})
-	s.disk = func(string) (uint64, uint64, error) { return 135*gb + freed, 915 * gb, nil }
+	s.SetNeeded(map[string]string{"queued": "experiment"})
+	s.disk = func(string) (uint64, uint64, error) { return 500 * gb, 1000 * gb, nil }
 	if err := s.Trim(context.Background(), vol, false); err != nil || freed != 20*gb {
-		t.Fatalf("headroom trim removed %v: %v", cache.removed, err)
+		t.Fatalf("trim removed %v: %v", cache.removed, err)
+	}
+	if err := s.Trim(context.Background(), vol, false); err != nil || freed != 20*gb {
+		t.Fatalf("trim inside the reservation removed %v: %v", cache.removed, err)
 	}
 	if err := s.Trim(context.Background(), vol, true); err != nil || freed != 50*gb {
 		t.Fatalf("operator trim removed %v: %v", cache.removed, err)
 	}
-	if len(cache.entries) != 3 {
-		t.Fatalf("lost a held entry: %v", cache.entries)
+	if len(cache.entries) != 2 {
+		t.Fatalf("a background trim took waiting work's or a running attempt's entry: %v", cache.entries)
+	}
+}
+
+func TestTrimWithoutAReservationRestoresHeadroom(t *testing.T) {
+	vol := t.TempDir()
+	gb := uint64(gib)
+	var freed uint64
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
+		{Key: "queued", Volume: vol, Bytes: 50 * gb},
+		{Key: "running", Volume: vol, Bytes: 50 * gb, InUse: true},
+		{Key: "idle-input", Volume: vol, Bytes: 20 * gb},
+		{Key: "idle-environment", Volume: vol, Bytes: 30 * gb, LastUsed: time.Unix(1, 0)},
+	}}
+	s := NewSweeper(0).(*sweeper)
+	s.Register(cache)
+	s.SetNeeded(map[string]string{"queued": "experiment"})
+	s.disk = func(string) (uint64, uint64, error) { return 135*gb + freed, 915 * gb, nil }
+	if err := s.Trim(context.Background(), vol, false); err != nil || freed != 20*gb {
+		t.Fatalf("headroom trim removed %v: %v", cache.removed, err)
+	}
+}
+
+// The acceptance for #3372: once the reservation is full, new work gets
+// room by evicting cache, and the store never outgrows the reservation
+// however much disk is free.
+func TestFullReservationAdmitsNewWorkByEvictingCache(t *testing.T) {
+	vol := t.TempDir()
+	gb := uint64(gib)
+	var freed uint64
+	at := func(h int) time.Time { return time.Unix(0, 0).Add(time.Duration(h) * time.Hour) }
+	cache := &shelf{freed: &freed}
+	for i := range 10 {
+		cache.entries = append(cache.entries, contract.CacheEntry{Key: "input-" + strconv.Itoa(i), Volume: vol, Bytes: 10 * gb, LastUsed: at(i), InUse: i == 9})
+	}
+	s := NewSweeper(100 * gb).(*sweeper)
+	s.Register(cache)
+	free := func() uint64 { return 2000*gb + freed } // the disk is nowhere near full
+	s.disk = func(string) (uint64, uint64, error) { return free(), 4000 * gb, nil }
+	stored := func() (n uint64) {
+		for _, e := range cache.entries {
+			n += e.Bytes
+		}
+		return n
+	}
+	hold, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(vol, "attempt"), Bytes: 25 * gb})
+	if err != nil {
+		t.Fatalf("new work found no room in a full reservation: %v", err)
+	}
+	if want := []string{"input-0", "input-1", "input-2"}; !reflect.DeepEqual(cache.removed, want) {
+		t.Fatalf("evicted %v, want the three least recently used %v", cache.removed, want)
+	}
+	if stored()+25*gb > 100*gb {
+		t.Fatalf("store %d GiB plus the 25 GiB write outgrew the 100 GiB reservation", stored()/gb)
+	}
+	id, err := localfs.Volume(vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := SampleWrites(s, []contract.DiskVolume{{ID: id, Roots: []string{vol}}})[0]
+	if sample.LentBytes != 100*gb || sample.RoomBytes != 30*gb || len(sample.Writes) != 1 || sample.Writes[0].Remaining != 25*gb {
+		t.Fatalf("the queue sees room %d GiB lent %d GiB writes %+v, want 30 GiB before the 25 GiB pending write inside 100",
+			sample.RoomBytes/gb, sample.LentBytes/gb, sample.Writes)
+	}
+	if _, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(vol, "too-big"), Bytes: 70 * gb}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("a write larger than everything evictable was admitted: %v", err)
+	}
+	if len(cache.entries) != 1 || cache.entries[0].Key != "input-9" {
+		t.Fatalf("lost the running attempt's input: %v", cache.entries)
+	}
+	hold.Release()
+	// Physical space still bounds a generous reservation.
+	s.disk = func(string) (uint64, uint64, error) { return 5 * gb, 4000 * gb, nil }
+	if _, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(vol, "full-disk"), Bytes: 6 * gb}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("admitted a write the disk cannot hold: %v", err)
 	}
 }

@@ -93,7 +93,7 @@ func qualifyWindows(ctx context.Context, n contract.NodeConfig) (err error) {
 		return errors.New("The WSL2 virtual disk is unavailable.")
 	}
 	disk, err := probe.Volume(n.StateRoot)
-	if err != nil || disk.FreeBytes <= disk.FloorBytes {
+	if err != nil || disk.FreeBytes <= localfs.DiskFloor(disk.TotalBytes) {
 		return errors.New("The selected drive is unavailable or below Mycelium’s free-space floor.")
 	}
 	root, err := os.MkdirTemp(n.StateRoot, ".qualification-")
