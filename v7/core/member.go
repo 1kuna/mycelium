@@ -31,7 +31,13 @@ type Member struct {
 	contact *Queue
 	sweep   sync.Mutex
 	demand  demandReader
+	planned time.Time // last ordered plan; ticks plan at most every memberPlanEvery
 }
+
+// A member plan rebuilds the live image inside the ordered writer. Ticks
+// still run every second for timers and losses; placement waits at most
+// this long, so check-ins keep the writer between plans.
+const memberPlanEvery = 5 * time.Second
 
 func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store, scratch string, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, error) {
 	if data == nil || alerts == nil || install == nil {

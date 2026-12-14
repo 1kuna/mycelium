@@ -242,8 +242,18 @@ func (m *Member) Tick(ctx context.Context) error {
 			return err
 		}
 	}
+	now := m.clock.Now()
+	m.mu.Lock()
+	due := m.planned.IsZero() || now.Sub(m.planned) >= memberPlanEvery
+	m.mu.Unlock()
+	if !due {
+		return nil
+	}
 	if err := m.orderEvent(ctx, term, command.Event{Op: command.Plan}, nil); err != nil {
 		return fmt.Errorf("plan decision: %w", err)
 	}
+	m.mu.Lock()
+	m.planned = now
+	m.mu.Unlock()
 	return nil
 }

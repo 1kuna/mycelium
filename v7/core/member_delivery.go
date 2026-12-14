@@ -43,8 +43,8 @@ type deliveryLane struct {
 type deliveryScan struct {
 	finished *finishedJobs // live and retained jobs, for supersession
 	lanes    map[string]*deliveryLane
-	oldest *contract.SubmissionDelivery
-	failed int
+	oldest   *contract.SubmissionDelivery
+	failed   int
 }
 
 func (s *deliveryScan) nextRetry() time.Time {
