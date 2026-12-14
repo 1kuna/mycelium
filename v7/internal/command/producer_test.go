@@ -30,9 +30,9 @@ var clientRoutes = map[string]Op{
 // route to an existing method or a new store hook must also get a producer.
 // Keep the registration syntax deliberately narrow and fail on new forms.
 func TestCommandProducers(t *testing.T) {
-	expected := map[string]bool{}
+	expected := map[string]int{}
 	for pattern := range clientRoutes {
-		expected[pattern] = true
+		expected[pattern]++
 	}
 	for _, pattern := range []string{
 		contract.RouteInvite, contract.RouteRedeem, contract.RouteReleaseSet,
@@ -46,8 +46,13 @@ func TestCommandProducers(t *testing.T) {
 		contract.RouteInputClaim, contract.RouteRelease, contract.RouteArtifact,
 		"GET /api/files/project-wheels/{scope}/{hash}",
 		"/api/files/", "/api/invites", "/api/invites/", "/api/fleet/", "/api/dev/",
+		// The content location index is soft state in memory beside the
+		// store; reports and reads never reach the queue's commands.
+		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders,
+		// A worker's peer server serves its own cache, outside the queue.
+		contract.RouteBlob,
 	} {
-		expected[pattern] = true
+		expected[pattern]++
 	}
 	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal}
 	// Count each call once, including branches that reach the same hook
@@ -154,10 +159,12 @@ func TestCommandProducers(t *testing.T) {
 				return true
 			}
 			pattern := routeLiteral(t, pkg, names, call.Args[0])
-			if !expected[pattern] {
+			if expected[pattern] == 0 {
 				t.Errorf("%s: unclassified HTTP origin %q", set.Position(call.Pos()), pattern)
 			}
-			delete(expected, pattern)
+			if expected[pattern]--; expected[pattern] <= 0 {
+				delete(expected, pattern)
+			}
 			return true
 		})
 	}

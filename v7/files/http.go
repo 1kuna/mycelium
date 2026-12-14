@@ -35,9 +35,9 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc("GET /api/files/checkpoint/resume/{hash}", s.serveBlob)
 	mux.HandleFunc("POST /api/files/preflight", s.servePreflight)
 	mux.HandleFunc("POST /api/files/input-claims", serveClaim)
-	mux.HandleFunc("POST "+holdingsPath, s.serveHoldings)
+	mux.HandleFunc(contract.RouteHoldings, s.serveHoldings)
 	mux.HandleFunc("GET "+holdingsPath, s.serveHoldings)
-	mux.HandleFunc("GET "+holdersPath+"{hash}", s.serveHolders)
+	mux.HandleFunc(contract.RouteHolders, s.serveHolders)
 	return mux
 }
 
