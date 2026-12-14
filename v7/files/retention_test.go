@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -208,6 +209,72 @@ func TestMirrorFailureIsShownAndRetriedWithoutAJobChange(t *testing.T) {
 		clock.Advance(mirrorRetry)
 		_, err := os.Stat(mirrored)
 		return err == nil && len(m.Alerts(clock.Now())) == 0
+	})
+	cancel()
+	if err := <-ran; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// refusingQueue refuses its first reads, as a busy queue does when its read
+// slots are full.
+type refusingQueue struct {
+	viewQueue
+	events  chan contract.Event
+	refuses atomic.Int32
+}
+
+func (q *refusingQueue) View(ctx context.Context) (contract.View, error) {
+	if q.refuses.Add(-1) >= 0 {
+		return contract.View{}, errors.New("paged: admission limit reached: read slots full")
+	}
+	return q.viewQueue.View(ctx)
+}
+
+func (q *refusingQueue) Events(context.Context, uint64) (<-chan contract.Event, error) {
+	return q.events, nil
+}
+
+// On Dec 14 a refused read ended the mirror, which took the queue down.
+// Reads are refused most right after a restart, so the queue crash-looped.
+func TestMirrorOutlastsRefusedReads(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	side := newQueueSide(t)
+	ref := refOf([]byte("state"))
+	if err := side.store.Put(ctx, bytesReader("state"), ref); err != nil {
+		t.Fatal(err)
+	}
+	nas := t.TempDir()
+	clock := contract.NewFakeClock(time.Now())
+	m := NewMirror(side.store, nas, clock, nil)
+	job := contract.Job{ID: "job-1", State: contract.StateRunning,
+		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": ref}}}
+	q := &refusingQueue{viewQueue: viewQueue{v: contract.View{Jobs: []contract.Job{job}}}, events: make(chan contract.Event, 1)}
+	q.refuses.Store(2)
+	ran := make(chan error, 1)
+	go func() { ran <- m.Run(ctx, q) }()
+	mirrored := filepath.Join(nas, "checkpoints", "job-1", "checkpoint.json")
+	eventually(t, "a pass after the refused start", func() bool {
+		select {
+		case err := <-ran:
+			t.Fatalf("mirror ended on a refused read: %v", err)
+		default:
+		}
+		clock.Advance(mirrorRetry)
+		_, err := os.Stat(mirrored)
+		return err == nil
+	})
+	q.refuses.Store(1)
+	q.events <- contract.Event{Kind: "job"}
+	eventually(t, "the refused refresh retried", func() bool {
+		select {
+		case err := <-ran:
+			t.Fatalf("mirror ended on a refused read: %v", err)
+		default:
+		}
+		clock.Advance(mirrorRetry)
+		return q.refuses.Load() == -1
 	})
 	cancel()
 	if err := <-ran; err != nil {
