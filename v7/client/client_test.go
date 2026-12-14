@@ -364,14 +364,14 @@ func TestErrorEnvelopeAndRetryAfter(t *testing.T) {
 }
 
 // fakeStore is a minimal tus and blob server.
-func fakeStore(t *testing.T, breakAt int) (*Client, map[string][]byte) {
+func fakeStore(t *testing.T, breakAt, missingStatus int) (*Client, map[string][]byte) {
 	blobs, partial := map[string][]byte{}, map[string][]byte{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{}`)) })
 	blob := func(w http.ResponseWriter, r *http.Request) {
 		b, ok := blobs[r.PathValue("h")]
 		if !ok {
-			w.WriteHeader(404)
+			w.WriteHeader(missingStatus)
 			return
 		}
 		w.Header().Set("ETag", `"`+r.PathValue("h")+`"`)
@@ -420,7 +420,15 @@ func fakeStore(t *testing.T, breakAt int) (*Client, map[string][]byte) {
 }
 
 func TestPutThenGetResumesAndVerifies(t *testing.T) {
-	c, blobs := fakeStore(t, 3)
+	for _, status := range []int{http.StatusNotFound, http.StatusGone} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			testPutThenGet(t, status)
+		})
+	}
+}
+
+func testPutThenGet(t *testing.T, missingStatus int) {
+	c, blobs := fakeStore(t, 3, missingStatus)
 	dir := t.TempDir()
 	src := filepath.Join(dir, "in.txt")
 	os.WriteFile(src, []byte("verified bytes"), 0o600)
