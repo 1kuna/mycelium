@@ -24,11 +24,11 @@ const (
 // allowance is the measured check-in allowance: three periods, or twice the
 // longest recent gap between check-ins, whichever is longer.
 func (m *machine) allowance() time.Duration {
-	a := 3 * m.period
+	a := contract.SilentPeriods * m.period
 	for _, g := range m.gaps {
 		a = max(a, 2*g)
 	}
-	return max(a, 3*busyPeriod)
+	return max(a, contract.SilentPeriods*busyPeriod)
 }
 
 type machineContact struct {
@@ -310,7 +310,10 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		for _, id := range slices.Sorted(maps.Keys(reported)) {
 			r := reported[id]
 			a := w.attemptOr(id)
-			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase != contract.PhaseReleased && a == nil) {
+			// A deletion receipt settles a released attempt. One the queue
+			// still holds live (ended without a result: abandoned) is
+			// released first; the worker repeats the receipt until acked.
+			if r.PrivateData && a == nil && (r.Phase != contract.PhaseReleased || r.Deletion != nil) {
 				if w.custody != nil {
 					w.custody.Deletions = append(w.custody.Deletions, r)
 				} else {
@@ -350,12 +353,12 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			q.recordBuildProgress(w, rec, c, m.period)
 		}
 		var recipe string
-		var jobs []string
+		var demand *contract.PrewarmDemand
 		if !q.settlePreparation(w, rec, c) {
-			recipe, jobs = q.selectedPreparation(w, rec, c, custodyIncomplete, reply)
+			recipe, demand = q.selectedPreparation(w, rec, c, custodyIncomplete, reply)
 		}
 		if m != nil {
-			if err := q.admitStarts(w, rec, envMachine.Inventory, c, recipe, jobs, reply); err != nil {
+			if err := q.admitStarts(w, rec, envMachine.Inventory, c, recipe, demand, reply); err != nil {
 				return err
 			}
 		}
@@ -372,6 +375,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 }
 
 func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
+	reply.Prefetch = q.plan.Prefetch[c.Machine]
 	m := q.machines[c.Machine]
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
@@ -428,7 +432,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 				want, wanted = max(want, contract.AddBytes(pending, demand)), true
 			}
 		}
-		if wanted && (vol.FreeBytes < vol.FloorBytes || vol.FreeBytes-vol.FloorBytes < want) {
+		if wanted && vol.RoomBytes < want {
 			if reply.DiskNeed == nil {
 				reply.DiskNeed = map[string]uint64{}
 			}
@@ -530,9 +534,15 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		rec = w.machine(c.Machine)
 		switch {
 		case c.Session != rec.Session:
-			q.endBuildWaits(w, rec)
 			rec.RAMFloor = 0
-			rec.Leaving, rec.Previous, rec.Preparation = false, nil, nil
+			rec.Leaving, rec.Previous = false, nil
+			// The new session has no build. Keep the receipt with its
+			// progress ended, so a paused start window keeps its credit.
+			if p := rec.Preparation; p != nil && w.now.Before(p.ProgressUntil) {
+				ended := *p
+				ended.ProgressUntil = w.now
+				rec.Preparation = &ended
+			}
 			if m.succeeds(c.PreviousSession) {
 				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)
 			}
@@ -650,7 +660,15 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		q.releaseAttempt(w, w.attempt(id), r.Cause)
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
 	case contract.PhaseExited:
-		return nil, false // the result arrives through Complete
+		if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt {
+			return nil, false // the result arrives through Complete
+		}
+		// The job ended before its attempt (a failed job still stops it):
+		// Complete refuses the result, so release the attempt without it.
+		wa := w.attempt(id)
+		q.releaseAttempt(w, wa, nil)
+		d := releaseDirective(wa)
+		return &d, false
 	}
 	return stopDirective(a), false
 }
@@ -750,7 +768,7 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.DiskStale != b.DiskStale || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || a.AtDiskFloor() != b.AtDiskFloor() || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.DiskStale != b.DiskStale || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || a.DiskFull() != b.DiskFull() || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
@@ -765,9 +783,9 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	for i, x := range a.Disk {
 		y := b.Disk[i]
 		fits := func(v contract.DiskVolume) bool {
-			return v.FreeBytes >= v.FloorBytes && v.FreeBytes-v.FloorBytes >= scratch
+			return v.RoomBytes >= scratch
 		}
-		if !slices.Equal(x.Writes, y.Writes) || x.WritesUnpaired != y.WritesUnpaired || x.StateRoot != y.StateRoot || x.CacheRoot != y.CacheRoot || x.ID != y.ID || x.FloorBytes != y.FloorBytes || x.TotalBytes != y.TotalBytes ||
+		if !slices.Equal(x.Writes, y.Writes) || x.WritesUnpaired != y.WritesUnpaired || x.StateRoot != y.StateRoot || x.CacheRoot != y.CacheRoot || x.ID != y.ID || x.LentBytes != y.LentBytes || x.TotalBytes != y.TotalBytes ||
 			x.FreeBytes>>30 != y.FreeBytes>>30 || scratch > 0 && x.FreeBytes != y.FreeBytes || fits(x) != fits(y) {
 			return true
 		}
@@ -898,7 +916,7 @@ func deliveryStart(a *store.Attempt) contract.Start {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, recipe string, jobs []string, reply *contract.CheckinReply) error {
+func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, recipe string, demand *contract.PrewarmDemand, reply *contract.CheckinReply) error {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -910,7 +928,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		return true
 	})
 	sample := c.Sample
-	if len(starts) == 0 && len(jobs) == 0 {
+	if len(starts) == 0 && demand == nil {
 		return nil
 	}
 	var builderHeads []string
@@ -934,16 +952,9 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	// Deliver the builder at its original rank, using the same ledger as
 	// starts on both sides of it. A failed probe leaves no reservation.
 	offerBuilder := func() {
-		if sample.HasVolumeLedger() {
-			jobs = slices.DeleteFunc(jobs, func(id string) bool {
-				j := w.jobOr(id)
-				view := q.capacityJob(j, w.jobOr(j.Parent))
-				setDisk(&view, j)
-				return !delivery.CanStage(view, recipe)
-			})
-		}
-		if len(jobs) > 0 && delivery.AdmitPreparation(builderHeads, recipe, builderDisk) {
-			q.offerPreparation(w, rec, c, jobs, reply)
+		if demand != nil && (!sample.HasVolumeLedger() || demand.Stage != nil && delivery.CanStage(*demand.Stage, recipe)) &&
+			delivery.AdmitPreparation(builderHeads, recipe, builderDisk) {
+			q.offerPreparation(w, rec, c, demand, reply)
 		}
 		recipe = ""
 	}
@@ -1014,7 +1025,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		}
 		reply.Directives = append(reply.Directives, d)
 	}
-	if recipe != "" && len(jobs) > 0 {
+	if recipe != "" && demand != nil {
 		offerBuilder()
 	}
 	return nil
@@ -1169,7 +1180,8 @@ func acknowledgeDeletion(a *store.Attempt, ok bool, machine string, r contract.A
 		}
 		return nil
 	}
-	if !a.ResultTransferred {
+	if !a.ResultTransferred && a.Outcome == contract.OutcomeAccepted {
+		// An accepted outcome whose result never arrived is not settled.
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}

@@ -167,7 +167,7 @@ archive = {url = %q, hashes = {sha256 = %q}}
 		}
 		return nil
 	}}
-	sweep := files.NewSweeper()
+	sweep := files.NewSweeper(0)
 	cache := newCacheWithClock(t.TempDir(), sweep, runner, contract.SystemClock{})
 	if _, err := cache.public.preparePublic(t.Context(), req); !errors.Is(err, contract.ErrPublicEnvironment) {
 		t.Fatalf("public build did not fall back: %v", err)

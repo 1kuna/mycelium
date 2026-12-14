@@ -212,7 +212,8 @@ func TestReplay(t *testing.T) {
 			}
 		}
 		for _, v := range cm.DiskVolumes {
-			m.base.Disk = append(m.base.Disk, contract.DiskVolume{ID: v.ID, Roots: v.Roots, TotalBytes: v.TotalBytes, FreeBytes: v.FreeBytes, FloorBytes: v.FloorBytes})
+			m.base.Disk = append(m.base.Disk, contract.DiskVolume{ID: v.ID, Roots: v.Roots, TotalBytes: v.TotalBytes, FreeBytes: v.FreeBytes,
+				RoomBytes: v.FreeBytes - min(v.FreeBytes, v.FloorBytes), LentBytes: v.TotalBytes - min(v.TotalBytes, v.FloorBytes)})
 		}
 		machines = append(machines, m)
 	}

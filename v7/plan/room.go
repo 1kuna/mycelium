@@ -12,8 +12,8 @@ import (
 
 // machine is one hypha's room during a pass (memory v2): per pool its slack
 // S (free less every running attempt's hold, never above the ceiling less
-// every commitment), CPU room by measured cores (MY-61), disk headroom
-// above the floor (MY-58), its cards, the attempts holding it, and the
+// every commitment), CPU room by measured cores (MY-61), room in its
+// storage reservation (#3372), its cards, the attempts holding it, and the
 // fences heads keep on it.
 type machine struct {
 	volumes   diskRoom
@@ -22,8 +22,8 @@ type machine struct {
 	pools     map[string]*pool
 	cpu       float64
 	jobSlots  int
-	disk      int64 // smallest headroom above the floor over its volumes
-	diskCeil  int64 // smallest total above the floor
+	disk      int64 // smallest room in the storage reservation over its volumes
+	diskCeil  int64 // smallest reservation over its volumes
 	devices   []*device
 	holders   []*holder // known ends first, earliest first; unknown ends last
 	borrower  holder    // scratch room charged while checking a fence
@@ -182,8 +182,8 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	}
 	slices.SortFunc(m.devices, func(a, b *device) int { return compareStrings(a.d.ID, b.d.ID) })
 	for _, vol := range mv.Sample.Disk {
-		m.disk = min(m.disk, int64(vol.FreeBytes)-int64(vol.FloorBytes))
-		m.diskCeil = min(m.diskCeil, int64(vol.TotalBytes)-int64(vol.FloorBytes))
+		m.disk = min(m.disk, int64(vol.RoomBytes))
+		m.diskCeil = min(m.diskCeil, int64(vol.LentBytes))
 	}
 	for _, h := range m.holders {
 		a := h.a
@@ -320,10 +320,6 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 	case mv.CustodyIncomplete:
 		r = p.reason(contract.ReasonCustodyUnconfirmed, mv.ID, nil, "the worker cannot verify its launch ledger")
 		r.Clears, r.Next = "the worker verifies its custody ledger", "restore access to the worker's existing custody ledger"
-	case mv.SetupPermits == contract.SetupSuspended:
-		by := p.soon(m)
-		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "worker I/O controls unavailable")
-		r.Next = "restore the qualified worker storage layout and limits"
 	case mv.Sample.DiskStale:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a fresh disk reading")

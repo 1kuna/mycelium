@@ -60,6 +60,16 @@ func TestStatusShowsPrewarmErrorBeforeFirstAttempt(t *testing.T) {
 	}
 }
 
+func TestStatusShowsPrivateInstallReason(t *testing.T) {
+	f, url := newFake(t)
+	const reason = "installing the environment for this attempt only: environment images require exact Python pins with SHA-256 hashes or full Git commits"
+	f.add(contract.Job{ID: "demo", State: contract.StateRunning, Attempt: 1, EnvironmentView: &contract.EnvironmentView{Reason: reason}})
+	out, diagnostic, code := runCLI(t, url, "", "status", "demo")
+	if code != 0 || !strings.Contains(out, "Environment: "+reason) {
+		t.Fatalf("status exit %d: %s %s", code, out, diagnostic)
+	}
+}
+
 func TestFailedJobGuidance(t *testing.T) {
 	f, url := newFake(t)
 	f.add(contract.Job{ID: "downstream", State: contract.StateFailed, Reason: "producer failed", DiagnosticCode: "upstream_failed"})

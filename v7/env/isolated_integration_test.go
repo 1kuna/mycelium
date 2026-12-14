@@ -45,7 +45,7 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 		EnvironmentCache: root, EnvironmentEntryParents: EnvironmentEntryParents(root),
 	})
 	c := NewWithProjectWheels(root, nil, run, nil).(*Cache)
-	c.project.stagingBytes = 768 << 20
+	c.project.fixedStaging = 768 << 20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Fatal(reason)
 	}
@@ -137,9 +137,9 @@ esac
 	fixturePinnedUV(t, script)
 
 	run := runtime.New(runtime.Config{StateRoot: state, BuildDataRoot: filepath.Dir(root), PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
-	sweep := files.NewSweeper()
+	sweep := files.NewSweeper(0)
 	c := NewWithProjectWheels(root, sweep, run, nil).(*Cache)
-	c.public.stagingBytes = 96 << 20
+	c.public.fixedStaging = 96 << 20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Skip(reason)
 	}
@@ -279,7 +279,7 @@ func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	c := newCacheAt(t.TempDir(), nil, &stepRunner{}, nil)
-	c.stagingBytes = 96 << 20
+	c.fixedStaging = 96 << 20
 	r := sourceLockFixture(t, "registry")
 	r.Key = isolatedImageKey(r, "fixture")
 	ctx, cancel := context.WithCancel(t.Context())
@@ -319,7 +319,7 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 				return os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
 			}}
 			c := newCacheAt(t.TempDir(), nil, runner, nil)
-			c.stagingBytes = 96 << 20
+			c.fixedStaging = 96 << 20
 			r := sourceLockFixture(t, "registry")
 			r.Key = isolatedImageKey(r, "fixture")
 			ctx, cancel := context.WithCancel(t.Context())
@@ -431,9 +431,11 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 		}
 		_, err = io.CopyN(f, zeroes{}, 1100<<20)
 		if err = errors.Join(err, f.Close()); errors.Is(err, syscall.ENOSPC) {
+			// uv removes its partial extraction before exiting, so the
+			// volume looks nearly empty afterwards.
 			runner.fail = true
 			fmt.Fprintln(spec.Logs, "No space left on device")
-			return nil
+			return os.Remove(f.Name())
 		}
 		if err != nil {
 			return err
@@ -446,7 +448,6 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 		return os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
 	}
 	c := newCacheAt(t.TempDir(), nil, runner, contract.SystemClock{})
-	c.stagingBytes = 2 << 30
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")
 	r = r.SelectImage()
@@ -463,8 +464,8 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 		t.Fatalf("build needed another corrective retry after reserving %d staging bytes: %v", got, err)
 	}
 	c.Release(act.Key)
-	if got != c.stagingBytes {
-		t.Fatalf("first overflow reserved %d staging bytes, want %d", got, c.stagingBytes)
+	if want := 4 * r.IsolatedStagingBytes(0); got != want {
+		t.Fatalf("first overflow reserved %d staging bytes, want %d", got, want)
 	}
 }
 
@@ -479,7 +480,7 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	root := t.TempDir()
-	sweep := files.NewSweeper()
+	sweep := files.NewSweeper(0)
 	c := newCacheAt(root, sweep, &stepRunner{}, contract.SystemClock{})
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")

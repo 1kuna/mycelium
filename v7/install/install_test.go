@@ -94,6 +94,17 @@ func TestInstallIntoRoot(t *testing.T) {
 	if !strings.Contains(linux, "KillMode=process\n") || !strings.Contains(linux, "DelegateSubgroup=worker\n") {
 		t.Fatalf("linux worker unit %s", linux)
 	}
+	// On Dec 14 a worker write cap parked gigabytes in throttled writeback,
+	// and every queue commit waited for it. The queue wins by weight instead.
+	queue := Setup{Layout: Layout{OS: "linux", Role: "queue"}}.UnitText()
+	if !strings.Contains(queue, "IOWeight=1000\n") || strings.Contains(linux, "IOWeight") {
+		t.Fatalf("queue unit %s\nworker unit %s", queue, linux)
+	}
+	for _, unit := range []string{linux, queue} {
+		if strings.Contains(unit, "BandwidthMax") {
+			t.Fatalf("unit caps I/O bandwidth: %s", unit)
+		}
+	}
 	if strings.Contains(out.String()+errOut.String(), fleetToken) {
 		t.Fatal("install printed the token")
 	}
@@ -280,14 +291,14 @@ func TestInviteRedeemJoin(t *testing.T) {
 		t.Fatal("redeemed against an unpinned identity")
 	}
 	var out, errOut bytes.Buffer
-	if code := Main([]string{"join", "--queue", srv.URL, "--pin", pin, "--ticket", inv.Ticket, "--root", root}, &out, &errOut); code != 0 {
+	if code := Main([]string{"join", "--queue", srv.URL, "--pin", pin, "--ticket", inv.Ticket, "--root", root, "--storage-gb", "500"}, &out, &errOut); code != 0 {
 		t.Fatalf("join exit %d: %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "is in the fleet") || strings.Contains(out.String()+errOut.String(), fleetToken) {
 		t.Fatalf("join output %q %q", out.String(), errOut.String())
 	}
 	cfg, err := client.ReadInstalled(l.Config())
-	if token, got, err := client.Authority(cfg); err != nil || got != pin || token != fleetToken || cfg.Queue != srv.URL || cfg.JoiningFile != l.JoiningFile() {
+	if token, got, err := client.Authority(cfg); err != nil || got != pin || token != fleetToken || cfg.Queue != srv.URL || cfg.JoiningFile != l.JoiningFile() || cfg.StorageGB != 500 {
 		t.Fatalf("%+v %v", cfg, err)
 	}
 	if _, _, err := redeem(context.Background(), srv.URL, pin, inv.Ticket, "machine"); err == nil {
@@ -314,12 +325,18 @@ func TestInviteRedeemJoin(t *testing.T) {
 		t.Fatal(errOut.String())
 	}
 	again, err := client.ReadInstalled(l.Config())
-	if err != nil || again.Host != cfg.Host || again.StorageRole != contract.NoRetainedData {
-		t.Fatalf("reinvite kept identity=%t, storage role=%q: %v", again.Host == cfg.Host, again.StorageRole, err)
+	if err != nil || again.Host != cfg.Host || again.StorageRole != contract.NoRetainedData || again.StorageGB != 500 {
+		t.Fatalf("reinvite kept identity=%t, storage role=%q, storage %g GB: %v", again.Host == cfg.Host, again.StorageRole, again.StorageGB, err)
 	}
 	setRole("")
-	if cleared, err := client.ReadInstalled(l.Config()); err != nil || cleared.StorageRole != "" {
-		t.Fatalf("explicit clear left storage role %q: %v", cleared.StorageRole, err)
+	if cleared, err := client.ReadInstalled(l.Config()); err != nil || cleared.StorageRole != "" || cleared.StorageGB != 500 {
+		t.Fatalf("explicit clear left storage role %q, storage %g GB: %v", cleared.StorageRole, cleared.StorageGB, err)
+	}
+	if Main([]string{"install", "worker", "--root", root, "--storage-gb", "200"}, &out, &errOut) != 0 {
+		t.Fatal(errOut.String())
+	}
+	if changed, err := client.ReadInstalled(l.Config()); err != nil || changed.StorageGB != 200 {
+		t.Fatalf("storage reservation not changed: %g GB: %v", changed.StorageGB, err)
 	}
 }
 

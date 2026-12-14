@@ -311,6 +311,7 @@ func (s *Store) expireLocal(ref contract.FileRef) error {
 	if err := writeAtomic(s.gonePath(ref.SHA256), nil); err != nil {
 		return err
 	}
+	s.index.removed(ref.SHA256, true)
 	return s.local.removeStored(ref.SHA256)
 }
 
@@ -320,6 +321,7 @@ func (s *Store) removeStored(sha string) error {
 	}
 	s.unsynced.Delete(s.blobPath(sha))
 	os.Remove(s.recipePath(sha)) // a recipe lives only as long as its blob
+	s.index.removed(sha, false)
 	return nil
 }
 
@@ -348,7 +350,11 @@ func (s *Store) placeLocked(ref contract.FileRef, path string) error {
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	return s.local.install(ref, path)
+	if err := s.local.install(ref, path); err != nil {
+		return err
+	}
+	s.index.stored(ref)
+	return nil
 }
 
 func (s *Store) install(ref contract.FileRef, path string) error {

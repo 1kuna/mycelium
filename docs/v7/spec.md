@@ -223,6 +223,9 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   that can run setup or checks stay private. The per-attempt
   `worker_data_deletions` receipt reports `removed` and, when it used the
   shared cache, `retained`. Retained caches remain subject to disk reclamation.
+  An attempt that ends without an accepted result is deleted the same way
+  once the queue releases it; until its receipt arrives the reply lists it in
+  `worker_data_pending` (attempt to host). Job replies show `spec.worker_data`.
 - **Checkpoints.** Every attempt gets `MYCE_CHECKPOINT_DIR`. A `resumable`
   job writes whole monotonic generations; the worker publishes the newest,
   the queue accepts it for the current attempt only, and the next attempt
@@ -231,6 +234,9 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
 - A worker can join without a NAS mount. Where configured, the worker's
   NAS root mirrors accepted checkpoints and serves shared inputs. In shared
   mode every accepted portable generation needs verified shared backing.
+- Every file in the queue's store is also kept by a worker that lends
+  storage, on a different host, and copied again from the survivor when a
+  holder goes away ([two kept copies](../files.md#two-kept-copies-with-or-without-a-nas)).
 
 ### 2.4 Placement: never stuck, one estimate, one objective
 
@@ -372,10 +378,16 @@ maintenance:
 - **Maintenance**: `myce host off|on HOST [DEVICE]`, `--stop`, and
   `myce host status --wait` (succeeds only when fresh reports show no known
   work or cleanup left). Survives restart.
-- **Disk**: every machine keeps about 40 GiB free; that floor is the only disk
-  number (MY-58). One sweep per machine frees rebuildable entries nobody is
-  using: first unneeded, then retained failure files, then entries queued
-  work needs, production's last.
+- **Disk**: each worker lends one storage reservation, set at join and
+  changeable later (#3372). Everything the worker stores lives inside it,
+  and no machine goes below about 40 GiB free (MY-58). Without a
+  reservation the hourly pass keeps MY-58's headroom instead. Only entries
+  a live attempt holds and reserved writes are pinned. One sweep per machine
+  evicts on demand: unneeded entries, then retained failure files, then
+  entries only queued work reads, each lowest learned value first (reuse
+  decayed per attempt times seconds to produce again, per byte; #3373).
+  A waiting job's cached inputs prefetch onto the machine the plan expects
+  it on, at idle I/O priority, evicting only entries nobody reads (#3378).
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
   background priority only when ordinary hosts can't take the work. Its
   RAM follows the same memory stop rule as other hosts.
@@ -1116,9 +1128,10 @@ verified by digest and cached by content identity), output collection
 (files, folders, globs; refusing symlinks, empty folders and unmatched
 globs), the worker-side checkpoint publisher (watch `generation.json`, write
 `.myce-sending.json`, upload, publish, write `.myce-accepted.json`, never
-delete anything newer than accepted), and the one disk sweep (`Sweeper`; the
-floor is `max(40 GiB, total/100)` on macOS and
-`max(min(40 GiB, total/4), total/100, 256 MiB)` elsewhere).
+delete anything newer than accepted), and the one disk sweep (`Sweeper`)
+inside the worker's storage reservation. The worker's writes and the queue
+store keep the floor `max(40 GiB, total/100)` on macOS and
+`max(min(40 GiB, total/4), total/100, 256 MiB)` elsewhere.
 
 **Interface.**
 
@@ -1129,7 +1142,7 @@ func OpenStore(root string, floor uint64) (contract.Blobs, error)
 func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention time.Duration, clock contract.Clock) error // one pass
 func NewTransfer(base, token string, hc *http.Client) contract.Transfer
 func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper) contract.Stager
-func NewSweeper(clock contract.Clock) contract.Sweeper
+func NewSweeper(lent uint64) contract.Sweeper // 0: no reservation, MY-58 headroom
 func Collect(dir string, outputs map[string]string) (map[string]string, error) // name -> local path, contract checked
 
 // Publisher runs beside one resumable attempt.

@@ -176,7 +176,16 @@ func registerWindowsOff(ctx context.Context, config string, n contract.NodeConfi
 	if err != nil {
 		return err
 	}
-	return worker.RegisterOff(ctx, c, probe.Local(n), n, Version)
+	// Register with the WSL lane the worker runs jobs in. The bridge only
+	// starts when the guest has Linux confinement.
+	ready, cancel := context.WithTimeout(ctx, 45*time.Second)
+	guest, err := wsl.Open(ready, ctx, n.WSLDistro, n.StateRoot)
+	cancel()
+	if err != nil {
+		return err
+	}
+	err = worker.RegisterOff(ctx, c, wsl.Probe{Prober: probe.Local(n), Guest: guest}, n, Version)
+	return errors.Join(err, guest.Close(), wsl.Terminate(ctx, n.WSLDistro))
 }
 
 func windowsDataPath(app, want string) (string, error) {

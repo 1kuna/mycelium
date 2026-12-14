@@ -527,6 +527,7 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 		MemoryAttempts:      []contract.AttemptMemory{{Attempt: 2, Machine: "m1", Session: "s1", MemoryPeak: &contract.MemoryPeak{HostGB: 1, DeviceGB: 2}}},
 		KeptFiles:           map[int]contract.FileManifest{1: {"kept/log": ref}},
 		WorkerDataDeletions: map[int]contract.DeletionReceipt{2: {Machine: "m1", At: at, Verified: true, Removed: []string{"attempt_tree", "custody_payload"}}},
+		WorkerDataPending:   map[int]string{1: "m0"},
 		SpecProjection:      &contract.SpecProjection{Projected: true, Omitted: []string{"run"}},
 		CompletionTarget:    "receiver",
 		Spec: contract.Spec{Name: "n", Project: "p", Priority: "experiment", Class: "experiment", SubmissionKey: key, Resumable: true,

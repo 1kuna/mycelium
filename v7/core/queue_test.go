@@ -2023,6 +2023,7 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: detail, Reason: reason},
 		}
 		check(host)
+		e.tick() // the plan pass settles the report on the jobs waiting on that build
 		if got := e.job(j.ID); got.Losses != losses {
 			t.Fatalf("build on %s did not consume exactly one loss: %+v", host, got)
 		}
@@ -2031,7 +2032,13 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	if r := check(first); r.PrepareID != request {
 		t.Fatalf("resending the request changed its receipt: %+v", r)
 	}
-	e.reopen() // the request must survive a queue restart before the result
+	// The receipt survives a queue restart. A standalone queue keeps no plan,
+	// so the result counts against the jobs that the next plan finds waiting on the build.
+	e.reopen()
+	for _, host := range hosts {
+		check(host)
+	}
+	e.tick()
 	fail(first, request, 1)
 	sibling := spec("later")
 	sibling.AllowedMachines = []string{first}
@@ -2162,7 +2169,7 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 			req := contract.Checkin{Machine: "mac", Session: "session", Inventory: &inv, Prewarm: true,
 				PrewarmReceipts: true, BuildStaging: map[string]uint64{},
 				Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}},
-					Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 256 * gib, FreeBytes: 48 * gib, FloorBytes: 40 * gib}}}}
+					Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 256 * gib, FreeBytes: 48 * gib, RoomBytes: 8 * gib, LentBytes: 216 * gib}}}}
 			check := func() contract.CheckinReply {
 				t.Helper()
 				req.Sample.At = e.clock.Now()
@@ -2197,12 +2204,12 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 				t.Fatalf("large reservation should wait for disk: %+v", reply)
 			}
 			got := e.job(j.ID)
-			want := fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)", 10*gib, 8*gib)
+			want := fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes of room in the storage reservation)", 10*gib, 8*gib)
 			if got.Losses != 0 || got.EnvironmentPreparation == nil || got.EnvironmentPreparation.Detail != want {
 				t.Fatalf("expected byte counts and no infrastructure loss, got %+v", got)
 			}
 			e.clock.Advance(time.Minute)
-			req.Sample.Disk[0].FreeBytes = 50 * gib
+			req.Sample.Disk[0].RoomBytes = 10 * gib
 			check()
 			e.tick()
 			if r := check(); r.PrepareID == "" || r.PrepareKey != "isolated" {
@@ -2878,7 +2885,7 @@ func TestHostProfilePreparation(t *testing.T) {
 	// when this worker still advertises the previous ready image.
 	req.Ready = []string{"isolated"}
 	req.Cached = []string{"old"}
-	req.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 64 << 30, FreeBytes: 44 << 30, FloorBytes: 40 << 30}}
+	req.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 64 << 30, FreeBytes: 44 << 30, RoomBytes: 4 << 30, LentBytes: 24 << 30}}
 	req.BuildStaging = map[string]uint64{"isolated": 2 << 30}
 	check()
 	s := spec("x")
@@ -2896,11 +2903,11 @@ func TestHostProfilePreparation(t *testing.T) {
 	}
 	req.Sample.Pools[0].FreeBytes = 30 << 30
 	e.tick()
-	req.Sample.Disk[0].FreeBytes--
+	req.Sample.Disk[0].RoomBytes--
 	if r := check(); find(r, contract.ActStart) != nil {
 		t.Fatal("cold build no longer fit at delivery")
 	}
-	req.Sample.Disk[0].FreeBytes++
+	req.Sample.Disk[0].RoomBytes++
 	check()
 	e.tick()
 	r := check()
@@ -2924,7 +2931,7 @@ func TestHostProfilePreparation(t *testing.T) {
 	if r := check(); find(r, contract.ActStart) != nil || r.DiskNeed["root"] != 6<<30 {
 		t.Fatalf("expected a wait for the larger reservation: %+v", r)
 	}
-	req.Sample.Disk[0].FreeBytes = 46 << 30
+	req.Sample.Disk[0].RoomBytes = 6 << 30
 	check()
 	e.tick()
 	if d = find(check(), contract.ActStart); d == nil || d.Launch.Variant.MinScratch != 6<<30 {
@@ -3808,7 +3815,7 @@ func TestVolumeAdmissionSessionReplacement(t *testing.T) {
 		t.Helper()
 		c := contract.Checkin{Machine: "m", Session: session, PreviousSession: previous, Inventory: &inv, SupportsSharedHost: true,
 			Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), DiskStale: stale, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
-				Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 100 << 30, FloorBytes: 40 << 30, FreeBytes: 46 << 30,
+				Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 100 << 30, RoomBytes: 6 << 30, LentBytes: 60 << 30, FreeBytes: 46 << 30,
 					Writes: []contract.PendingWrite{{ID: 1, Peak: 4 << 30, Remaining: pending}}}}}}
 		reply, err := e.q.Checkin(e.ctx, c)
 		if err != nil {
@@ -3850,8 +3857,8 @@ func TestVolumeAdmissionReclaim(t *testing.T) {
 		c := contract.Checkin{Machine: id, Session: "s", Inventory: &inv, SupportsSharedHost: true,
 			Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
 				Disk: []contract.DiskVolume{
-					{ID: "state", StateRoot: true, TotalBytes: 100 << 30, FloorBytes: 40 << 30, FreeBytes: (40 << 30) + free, Writes: []contract.PendingWrite{{ID: 1, Peak: 3 << 30, Remaining: 2 << 30}}},
-					{ID: "cache", CacheRoot: true, TotalBytes: 100 << 30, FloorBytes: 40 << 30, FreeBytes: 41 << 30},
+					{ID: "state", StateRoot: true, TotalBytes: 100 << 30, RoomBytes: free, LentBytes: 60 << 30, FreeBytes: (40 << 30) + free, Writes: []contract.PendingWrite{{ID: 1, Peak: 3 << 30, Remaining: 2 << 30}}},
+					{ID: "cache", CacheRoot: true, TotalBytes: 100 << 30, LentBytes: 60 << 30, FreeBytes: 41 << 30, RoomBytes: 1 << 30},
 				}}}
 		reply, err := e.q.Checkin(e.ctx, c)
 		if err != nil {
@@ -3878,7 +3885,7 @@ func TestVolumeAdmissionReclaim(t *testing.T) {
 func TestVolumeAdmissionRejectsOldReceipts(t *testing.T) {
 	e := newEnv(t)
 	now := e.clock.Now()
-	v := contract.DiskVolume{ID: "both", StateRoot: true, CacheRoot: true, FreeBytes: 50 << 30, FloorBytes: 40 << 30, TotalBytes: 100 << 30,
+	v := contract.DiskVolume{ID: "both", StateRoot: true, CacheRoot: true, FreeBytes: 50 << 30, RoomBytes: 10 << 30, LentBytes: 60 << 30, TotalBytes: 100 << 30,
 		Writes: []contract.PendingWrite{{ID: 1, Peak: 5, Remaining: 5}}}
 	c := contract.Checkin{Machine: "m", Session: "s", Inventory: &inventory, Sample: contract.Sample{At: now, DiskAt: now, Disk: []contract.DiskVolume{v}}}
 	if _, err := e.q.Checkin(e.ctx, c); err != nil {
@@ -3972,5 +3979,106 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	}
 	if later, err := e.q.View(t.Context()); err != nil || len(later.Jobs) != 0 {
 		t.Fatalf("next view retained expired job: %+v %v", later, err)
+	}
+}
+
+// An ephemeral fan-out piece that waits on another job keeps worker_data
+// through submission, freezing and launch, and an attempt the queue
+// abandons ends with the host's deletion receipt, shown as pending until
+// the receipt arrives.
+func TestEphemeralDependentPieceAbandonedAttemptReceipt(t *testing.T) {
+	e := newEnv(t)
+	upstream := spec("split")
+	upstream.Outputs = map[string]string{"out.txt": "out.txt"}
+	uj := e.submit(upstream)
+	parent := spec("name")
+	parent.Advanced = &contract.Advanced{WorkerData: contract.WorkerDataEphemeral}
+	parent.After = &contract.PieceDependency{Job: uj.ID, Outputs: map[string]string{"in.txt": "out.txt"}}
+	parent.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}}}
+	pj := e.submit(parent)
+	child := pj.FanOut.Children[0]
+	if got := e.stored(child).Spec.WorkerData; got != contract.WorkerDataEphemeral {
+		t.Fatalf("frozen piece worker_data = %q", got)
+	}
+	if got := e.job(child).Spec.WorkerData; got != contract.WorkerDataEphemeral {
+		t.Fatalf("status hides worker_data: %q", got)
+	}
+	e.blobs.add(ref(7))
+	up := e.start("m1", "s")
+	must(t, e.complete("m1", "s", up, true, "", contract.FileManifest{"out.txt": ref(7)}))
+	e.checkin("m1", "s")
+	e.tick()
+	d := find(e.checkin("m1", "s"), contract.ActStart)
+	if d == nil || d.Ref.Job != child || d.Launch.WorkerData != contract.WorkerDataEphemeral || d.Launch.Inputs["in.txt"] != ref(7) {
+		t.Fatalf("piece launch lost worker_data or its dependency: %+v", d)
+	}
+	e.checkin("m1", "s", running(d.Ref))
+	e.clock.Advance(machineLossGrace + time.Second) // the host stops checking in
+	e.tick()
+	e.clock.Advance(machineLossGrace + time.Second) // and the expiry settles
+	e.tick()
+	r := contract.AttemptReport{Ref: d.Ref, PrivateData: true, Phase: contract.PhaseExited}
+	release := find(e.checkin("m1", "s", r), contract.ActRelease)
+	if release == nil || !release.ResultAbandoned {
+		t.Fatalf("abandoned attempt not released for discard: %+v", release)
+	}
+	if got := e.job(child).WorkerDataPending; got[d.Ref.Attempt] != "m1" {
+		t.Fatalf("pending deletion not shown: %v", got)
+	}
+	r.Phase, r.Deletion = contract.PhaseReleased, &contract.DeletionReceipt{Machine: "m1", Verified: true, At: t0,
+		Removed: []string{"attempt_tree", "custody_payload"}}
+	e.checkin("m1", "s", r) // releases the ended attempt
+	if reply := e.checkin("m1", "s", r); !slices.Contains(reply.DeletionAcks, d.Ref) {
+		t.Fatalf("abandoned attempt's receipt not acknowledged: %+v", reply)
+	}
+	got := e.job(child)
+	if rc, ok := got.WorkerDataDeletions[d.Ref.Attempt]; !ok || !rc.Verified || len(got.WorkerDataPending) != 0 {
+		t.Fatalf("receipt %v pending %v", got.WorkerDataDeletions, got.WorkerDataPending)
+	}
+}
+
+// An ephemeral production attempt still staging when its start window
+// closes is stopped with the job; its cancelled result settles the release
+// and the host's deletion receipt is recorded, never left pending.
+func TestEphemeralStartDeadlineAttemptEndsWithReceipt(t *testing.T) {
+	e := newEnv(t)
+	s := spec("x")
+	s.Class, s.StartWindow = "production", "30s"
+	s.Advanced = &contract.Advanced{WorkerData: contract.WorkerDataEphemeral}
+	j := e.submit(s)
+	e.checkin("m1", "s1")
+	e.tick()
+	st := find(e.checkin("m1", "s1"), contract.ActStart)
+	if st == nil {
+		t.Fatal("machine was not offered the job")
+	}
+	staging := contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseStaging, PrivateData: true}
+	e.clock.Advance(31 * time.Second) // the command never starts
+	e.checkin("m1", "s1", staging)
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+		t.Fatalf("after the start window: %s %q", got.State, got.DiagnosticCode)
+	}
+	if find(e.checkin("m1", "s1", staging), contract.ActStop) == nil {
+		t.Fatal("the failed job's attempt was not stopped")
+	}
+	// The failed job has left the live set: its result is refused.
+	err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: st.Ref, Machine: "m1", Session: "s1", Outcome: contract.OutcomeCancelled,
+		Cause: &contract.Cause{Operation: "stop", Class: "cancelled", Code: "cancel"}, Released: true})
+	if !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("result for the failed job: %v", err)
+	}
+	exited := contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseExited, PrivateData: true}
+	if d := find(e.checkin("m1", "s1", exited), contract.ActRelease); d == nil || !d.ResultAbandoned {
+		t.Fatalf("stopped attempt of a failed job not released: %+v", d)
+	}
+	done := contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseReleased, PrivateData: true,
+		Deletion: &contract.DeletionReceipt{Machine: "m1", Verified: true, At: t0, Removed: []string{"attempt_tree", "custody_payload"}}}
+	e.checkin("m1", "s1", done)
+	if reply := e.checkin("m1", "s1", done); !slices.Contains(reply.DeletionAcks, st.Ref) {
+		t.Fatalf("receipt not acknowledged: %+v", reply)
+	}
+	if got := e.job(j.ID); got.WorkerDataDeletions[st.Ref.Attempt].Machine != "m1" || len(got.WorkerDataPending) != 0 {
+		t.Fatalf("receipt %v pending %v", got.WorkerDataDeletions, got.WorkerDataPending)
 	}
 }

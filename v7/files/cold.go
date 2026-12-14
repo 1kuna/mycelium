@@ -461,6 +461,7 @@ func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, origin
 	if err := os.Remove(f.Name()); err != nil {
 		return false, err
 	}
+	s.index.removed(ref.SHA256, false)
 	return true, localfs.SyncParent(f.Name())
 }
 

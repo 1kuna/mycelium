@@ -302,7 +302,10 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
 	if req.Extension != nil || req.Check || req.Recipe.LockFile == "" {
-		return w.cfg.Envs.Prepare(a.launchCtx, req)
+		if req.PrivateRoot == "" {
+			return w.cfg.Envs.Prepare(a.launchCtx, req)
+		}
+		return w.preparePrivately(a, req, privateInstallReason(a.launch.Variant))
 	}
 	if a.rec.PrivateData && !req.ForceImageCopy {
 		view := req
@@ -337,12 +340,31 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		if reason == "" {
 			return contract.Activation{}, err
 		}
-		act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
-		act.ViewReason = reason
-		return act, err
+		return w.preparePrivately(a, req, reason)
 	}
 	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
 	act.ViewReason = "the worker data policy uses an ordinary environment"
+	return act, err
+}
+
+// preparePrivately runs the ordinary installer for a reason status reports.
+// An attempt-owned install names it while it runs, not only afterwards.
+func (w *worker) preparePrivately(a *attempt, req contract.EnvRequest, reason string) (contract.Activation, error) {
+	if reason == "" {
+		return w.cfg.Envs.Prepare(a.launchCtx, req)
+	}
+	if req.PrivateRoot != "" {
+		w.lockRecord(a)
+		a.rec.EnvironmentView = &contract.EnvironmentView{Reason: reason}
+		err := w.writeRecordLocked(a, a.rec)
+		w.mu.Unlock()
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		w.poke()
+	}
+	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
+	act.ViewReason = reason
 	return act, err
 }
 
@@ -386,7 +408,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Lock()
 	admitted := w.attempts[a.ref] == a && a.phase == contract.PhaseStaging && w.setupFreeLocked() >= 0
 	w.mu.Unlock()
-	if !admitted || w.setupBlocked() {
+	if !admitted {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}, nil)
 	}
 	devices, cause := w.devicesFor(a)
@@ -471,14 +493,22 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
 	}
-	if w.setupBlocked() {
-		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}, nil), nil
-	}
 	l := &a.launch
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
 	attemptEnv := func(act contract.Activation) map[string]string {
 		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
+	}
+	// A check that runs before an ordinary job's command keeps that job's
+	// models but never sees its inputs: the verdict is reused for later jobs
+	// on this machine. A check job's own inputs are its declared check data.
+	checkInputs := st.Env
+	if !l.CheckOnly {
+		checkInputs = maps.Clone(st.Env)
+		maps.DeleteFunc(checkInputs, func(k, _ string) bool { return !strings.HasPrefix(k, contract.EnvModelPrefix) })
+	}
+	checkEnv := func(act contract.Activation) map[string]string {
+		return procenv.Attempt(w.environ, l, a.dirs, act, checkInputs, devices, w.cfg.Node.Host)
 	}
 	var act contract.Activation
 	var err error
@@ -489,7 +519,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
-			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
+			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: checkEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != ""}
@@ -1200,6 +1230,12 @@ func (w *worker) putIn(a *attempt, dir, rel string) (contract.FileRef, error) {
 	}
 	defer f.Close()
 	var ref contract.FileRef
+	if cache, ok := w.cfg.Stager.(interface {
+		Adopt(context.Context, *os.File)
+	}); ok && !a.rec.PrivateData && !a.launch.NoRetainedData {
+		// The producer's cache is the cheapest place for a second copy.
+		cache.Adopt(a.ctx, f)
+	}
 	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
 	return ref, err
 }
@@ -1355,6 +1391,18 @@ func keepFiles(res *contract.AttemptResult) bool {
 	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown
 }
 
+func privateInstallReason(v contract.Variant) string {
+	if r := env.PrivateInstallReason(v.Environment); r != "" {
+		return r
+	}
+	for i := range v.SidecarEnvironments {
+		if r := env.PrivateInstallReason(&v.SidecarEnvironments[i]); r != "" {
+			return r
+		}
+	}
+	return ""
+}
+
 func privateEnvironmentRoot(d contract.AttemptDirs) string {
 	return filepath.Join(d.Scratch, "environment")
 }
@@ -1405,7 +1453,10 @@ func (w *worker) end(a *attempt) {
 	if private && noProcess && !w.settlePrivateInstall(a) {
 		return
 	}
-	if private && accepted {
+	// The queue accepted the result, or released the attempt knowing it
+	// holds none (abandoned or refused): delete with a receipt either way,
+	// so every ephemeral attempt the queue lets go ends with proof.
+	if private && (accepted || a.discard) {
 		w.finishDeletion(a)
 		return
 	}

@@ -39,7 +39,6 @@ func (w *worker) setupFreeLocked() int {
 }
 
 func (w *worker) applyPreparation(reply contract.CheckinReply) {
-	blocked := reply.Recipe != nil && w.setupBlocked()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for key, id := range reply.ReleasePreparations {
@@ -56,7 +55,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	r := reply.Recipe
-	if blocked || w.noRetainedData || r == nil || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
+	if w.noRetainedData || r == nil || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
 		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
@@ -65,7 +64,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
-	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.AtDiskFloor() {
+	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.DiskFull() {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
@@ -199,7 +198,7 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 // checkPreparation yields only the builder when resources get tight.
 // The caller holds w.mu.
 func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
-	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s) == 0 || s.AtDiskFloor()) {
+	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s) == 0 || s.DiskFull()) {
 		p.cancel(errPreparationPressure)
 	}
 }

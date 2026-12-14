@@ -383,12 +383,12 @@ func (m *machine) sample() contract.Sample {
 	ram := uint64(m.k.ramGB * float64(gib))
 	s := contract.Sample{At: m.f.clock.Now(), FreeCPUs: max(0, float64(m.k.cpus)-cores), Attempts: readings,
 		Owner: contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true},
-		Disk:  []contract.DiskVolume{{ID: "root", Roots: []string{"/"}, TotalBytes: 1 << 42, FreeBytes: 1 << 41, FloorBytes: 40 * gib}}}
+		Disk:  []contract.DiskVolume{{ID: "root", Roots: []string{"/"}, TotalBytes: 1 << 42, FreeBytes: 1 << 41, RoomBytes: 1<<41 - 40*gib, LentBytes: 1<<42 - 40*gib}}}
 	if m.owner != nil {
 		s.Owner = *m.owner
 	}
 	if m.diskFree > 0 {
-		s.Disk[0].FreeBytes = m.diskFree
+		s.Disk[0].FreeBytes, s.Disk[0].RoomBytes = m.diskFree, m.diskFree-min(m.diskFree, 40*gib)
 	}
 	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used),
 		ReserveBytes: m.reserve, Pressure: m.ramPressure})

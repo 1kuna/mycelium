@@ -12,7 +12,7 @@ You make each job able to run on every machine it truthfully can: a variant for 
 From the project root, `myce run --entry NAME --notify TARGET` submits an existing entry. Use the project's [registered receiver](t3-binding.md). For a new project, [set up the CLI or Python client](setup-project.md) and [create an entry](#2-submit).
 
 - Include every backend that gives acceptable results, even if slower. One command can use `needs: {platform: [cuda, xpu, metal, cpu]}` and read `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, `cpu`). Use `variants` when commands, environments or checks differ.
-- Lock dependencies for Linux x86_64 and aarch64 and macOS arm64. Windows PCs take a `target: {os: windows, arch: amd64, platform: cpu}` variant and, through WSL2, Linux amd64 CPU or CUDA work.
+- Lock dependencies for Linux x86_64 and aarch64 and macOS arm64, with SHA-256 hashes (`uv.lock`, or `uv pip compile --generate-hashes`). An [ephemeral](references/execution.md#ephemeral-worker-data) job with an unhashed lock installs its whole environment in every attempt, which can exhaust a production start window. Windows PCs take a `target: {os: windows, arch: amd64, platform: cpu}` variant and, through WSL2, Linux amd64 CPU or CUDA work.
 - Run each variant on real hardware at least once. Narrow a test with `myce run --entry NAME --platform metal`. Record the reason for each excluded target.
 - For production, list explicit targets only for machine kinds whose output parity you've accepted. Compare output on a new kind, then run `myce parity add --project PROJECT --work extension:NAME --kind OS/ARCH/PLATFORM --evidence JOB_ID`.
 - Remove unnecessary machine lists and target restrictions. Use `advanced.pin` only for architecture or data residency, with the reason. [Locks, variants, pins and smoke tests](references/portability.md)
@@ -40,7 +40,7 @@ Changes for `no-retained-data` workers
 - Interactive workers and hosts with a shared profile use this role automatically. On Linux and macOS, operators can select it on a stopped worker with `myce install worker --storage-role no-retained-data`. Windows personal workers use the app's On/Off switch.
 - These workers lend compute, skip prewarming and stay out of storage bases and fleet caches. Each grant stages its inputs and builds its own environments, including public packages.
 - The worker waits for process exit and queue acceptance or abandonment before removing the attempt tree. Pending results survive disconnects. Interrupted deletion resumes on restart.
-- Declare disk needs for inputs, scratch, checkpoints and outputs. Placement includes the cold build and staged copies above the disk floor and routes oversized jobs to other eligible hosts.
+- Declare disk needs for inputs, scratch, checkpoints and outputs. Placement fits the cold build and staged copies into each worker's storage reservation and routes oversized jobs to other eligible hosts.
 
 Submit independent `pieces` together and chain dependent stages with `after`. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
 

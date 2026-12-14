@@ -65,6 +65,8 @@ jobs:
           go-version-file: go.mod
       - name: Verify command replay, planning and clock use
         run: go test -count=1 ./v7/core -run '^Test(CommandExecutorReplay|CommandPlanning|ClockLint)$'
+      - name: Check retention release envelopes
+        run: go test -count=1 -tags demand_release ./v7/core -run '^TestRemainingReleaseEnvelope$'
       - name: Check offline smoke under the hosted runner's default namespace policy
         run: &offline-smoke go test -v -race -count=1 ./v7/author ./v7/cli -run '^Test(CLIGolden|.*Smoke.*)$'
       - name: Exercise real bounded build volumes outside restricted jobs

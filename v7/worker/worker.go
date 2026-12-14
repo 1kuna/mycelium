@@ -29,7 +29,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -64,6 +63,7 @@ type Config struct {
 	Transfer        contract.Transfer
 	Sweeper         contract.Sweeper
 	DiskTrim        <-chan os.Signal                                              // local operator request to reclaim all idle cache
+	Storage         func() (float64, error)                                       // the installed storage reservation in GB, reread each disk pass
 	Collect         func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
@@ -95,6 +95,12 @@ const localNetworkHint = "worker: macOS is blocking this worker's local network 
 // protocol's "about 1 s while anything changes".
 const firstPeriod = time.Second
 
+// maxCheckinWait bounds a check-in that keeps timing out: the longest the
+// queue waits for an idle machine before calling it silent. A slow check-in
+// that lands widens the queue's allowance to twice the gap; one cancelled
+// every period never lands, and the machine falls silent while the queue is up.
+const maxCheckinWait = contract.SilentPeriods * contract.IdlePeriod
+
 // Run is the worker role. It returns when ctx ends, normally leaving running
 // attempts alive for the next worker process to adopt (MY-55), and with nil
 // once the machine has left the fleet (myce leave) and holds nothing: the
@@ -116,6 +122,7 @@ type worker struct {
 	rounds            workerRounds
 	checkinTimes      []time.Duration // owned by the check-in loop
 	checkinFailures   int
+	checkinWait       time.Duration // owned by the check-in loop; grows while check-ins time out
 	demand            demandState
 	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
@@ -154,7 +161,9 @@ type worker struct {
 	sample            contract.Sample
 	diskReady         []string
 	diskCached        []string
-	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
+	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
+	prefetchJob       string            // the waiting job whose inputs this worker last began staging
+	prefetchStop      context.CancelFunc
 	retiredCaches     []contract.RetiredCache
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
@@ -178,11 +187,10 @@ type worker struct {
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
-	setupSuspended atomic.Bool // a setup probe failed; check for recovery at check-in
-	preparation    *preparation
-	buildCleanup   []*env.BuildCleanupPending
-	prepLog        *contract.PreparationLog // serial builder's last failure until a successful check-in
-	prepFailures   map[string]contract.EnvironmentPreparation
+	preparation  *preparation
+	buildCleanup []*env.BuildCleanupPending
+	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
+	prepFailures map[string]contract.EnvironmentPreparation
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -318,9 +326,9 @@ func (w *worker) repairDarwinAccounts() {
 	w.repairAccounts = slices.Clone(withheld)
 }
 
-// Floor crossings and new demand wake the same sweep used by staging.
-// The startup and hourly passes prune abandoned data and restore cache
-// headroom. A local operator can request an immediate trim of all idle cache.
+// A full reservation and new demand wake the same sweep used by staging.
+// The startup and hourly passes prune abandoned data and bring the store
+// back inside its reservation. A local operator can request an immediate trim of all idle cache.
 func (w *worker) maintainDisk(ctx context.Context) {
 	if !w.awaitBound(ctx) {
 		return
@@ -360,6 +368,9 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			trim, all = true, true
 		case <-w.diskWake:
 		}
+		if w.lend() {
+			trim = true
+		}
 		w.mu.Lock()
 		disk, need := w.sample.Disk, w.diskNeed
 		idlePackages := w.noRetainedData && len(w.attempts) == 0 && w.preparation == nil && len(w.buildCleanup) == 0
@@ -369,7 +380,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		w.mu.Unlock()
 		sweep := func(path string, bytes uint64) {
 			if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, path, bytes); err != nil && ctx.Err() == nil {
-				log.Printf("worker: disk floor: %v", err)
+				log.Printf("worker: storage reservation: %v", err)
 			}
 		}
 		for _, vol := range disk {
@@ -377,7 +388,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 				sweep(vol.Roots[0], need[vol.ID])
 			}
 		}
-		// The sampler may be late or miss one root. Restore the floor at
+		// The sampler may be late or miss one root. Restore room at
 		// either root even when its volume is absent from the last sample.
 		for _, root := range []string{w.cfg.Node.StateRoot, w.cfg.Node.CacheRoot} {
 			if root != "" && !slices.ContainsFunc(disk, func(vol contract.DiskVolume) bool {
@@ -686,15 +697,24 @@ func (w *worker) cycle(ctx context.Context) {
 		log.Printf("worker: prepare check-in: %v", err)
 		return
 	}
-	// Leave room to retry before the queue can declare this worker lost.
-	// Queue-wide progress can continue while this heartbeat is stuck.
-	heartbeat, cancel := context.WithTimeout(ctx, w.currentPeriod())
+	// The first try leaves room to retry on a fresh connection before the
+	// queue can declare this worker lost. After a timeout the next try waits
+	// longer, so a queue slower than the period still hears from it.
+	wait := max(w.currentPeriod(), w.checkinWait)
+	heartbeat, cancel := context.WithTimeout(ctx, wait)
 	if seal := w.rounds.seal; seal != nil {
 		c.TerminalGeneration = seal.Generation
 	}
 	started := w.clock.Now()
 	reply, err := w.cfg.API.Checkin(heartbeat, c)
+	timedOut := heartbeat.Err() != nil && ctx.Err() == nil
 	cancel()
+	switch {
+	case err == nil:
+		w.checkinWait = 0
+	case timedOut:
+		w.checkinWait = min(2*wait, maxCheckinWait)
+	}
 	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
 	if err != nil {
 		w.checkinFailures++
@@ -856,6 +876,9 @@ func (w *worker) cycle(ctx context.Context) {
 		w.requestDisk(c.Sample.Disk, reply.DiskNeed)
 		w.answerTools(reply.Tools)
 	}
+	if !private {
+		w.prefetch(ctx, reply.Prefetch)
+	}
 	ready := c.LedgerComplete
 	if w.cfg.Cluster != "" && (c.Retry || c.Sample.MemoryStale || w.clock.Now().After(w.rounds.freshUntil)) {
 		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -894,9 +917,79 @@ func (w *worker) cycle(ctx context.Context) {
 
 // requestDisk runs after the queue has supplied current cache custody. A
 // stable shortage does not rescan the caches on every check-in.
+// prefetch stages the inputs of the waiting job the queue expects here
+// next, so it starts with nothing to fetch (#3378). One runs at a time; a
+// different job replaces it, and a job that leaves the plan finishes its
+// fetch, since it may be starting here.
+func (w *worker) prefetch(ctx context.Context, job string) {
+	stager, ok := w.cfg.Stager.(interface {
+		Prefetch(context.Context, contract.Launch) error
+	})
+	jobs, known := w.cfg.API.(interface {
+		Job(ctx context.Context, id, view string) (contract.Job, error)
+	})
+	if !ok || !known || job == "" {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if job == w.prefetchJob {
+		return
+	}
+	if w.prefetchStop != nil {
+		w.prefetchStop()
+	}
+	run, stop := context.WithCancel(ctx)
+	w.prefetchJob, w.prefetchStop = job, stop
+	go func() {
+		defer stop()
+		j, err := jobs.Job(run, job, "")
+		if err == nil {
+			err = stager.Prefetch(run, prefetchInputs(j.Spec))
+		}
+		if err != nil && run.Err() == nil {
+			log.Printf("worker: prefetch %s: %v", job, err)
+		}
+	}()
+}
+
+// prefetchInputs names a spec's cached inputs as a launch would.
+func prefetchInputs(s contract.Spec) contract.Launch {
+	l := contract.Launch{SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, WorkerData: s.WorkerData, Inputs: contract.FileManifest{}}
+	for name, ref := range s.Files {
+		if name == contract.SourceBundle {
+			l.Source = &ref
+			continue
+		}
+		l.Inputs[name] = ref
+	}
+	return l
+}
+
+// lend applies a changed storage reservation from the installed config
+// and reports whether it changed.
+func (w *worker) lend() bool {
+	lender, ok := w.cfg.Sweeper.(interface{ Lend(uint64) })
+	if w.cfg.Storage == nil || !ok {
+		return false
+	}
+	gb, err := w.cfg.Storage()
+	if err != nil {
+		log.Printf("worker: storage reservation unreadable, keeping %g GB: %v", w.cfg.Node.StorageGB, err)
+		return false
+	}
+	if gb == w.cfg.Node.StorageGB {
+		return false
+	}
+	log.Printf("worker: storage reservation %g GB -> %g GB", w.cfg.Node.StorageGB, gb)
+	w.cfg.Node.StorageGB = gb
+	lender.Lend(files.LentBytes(gb))
+	return true
+}
+
 func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint64) {
 	for _, vol := range volumes {
-		if vol.FreeBytes < vol.FloorBytes {
+		if vol.RoomBytes == 0 {
 			if need == nil {
 				need = map[string]uint64{}
 			}
@@ -1266,20 +1359,8 @@ func (w *worker) wheelImagesReadyLocked() bool {
 	return true
 }
 
-func (w *worker) setupBlocked() bool {
-	guard, ok := w.cfg.Runner.(interface{ SetupBlocked() bool })
-	blocked := ok && guard.SetupBlocked()
-	w.setupSuspended.Store(blocked)
-	return blocked
-}
-
 func (w *worker) checkin() contract.Checkin {
 	permits := w.cfg.Node.SetupPermits
-	// Staging and builds check their own controls before doing any work.
-	// Only a suspended worker needs to probe them again to reopen.
-	if w.setupSuspended.Load() && w.setupBlocked() {
-		permits = contract.SetupSuspended
-	}
 	w.mu.Lock()
 	inv, retain, pairedDisk := w.inventory, !w.noRetainedData, w.sample.HasVolumeLedger()
 	w.mu.Unlock()

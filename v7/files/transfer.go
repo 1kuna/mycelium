@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"os"
@@ -598,7 +597,7 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return false, fail("input_staging", "io_error", "", err)
 	}
-	n, err := t.receive(src, res, downloadWriter{t, f}, ref.SizeBytes-offset)
+	n, err := t.receive(src, res, downloadWriter{t, f, newDrain(f, offset)}, ref.SizeBytes-offset)
 	return n > 0, err
 }
 
@@ -648,10 +647,14 @@ func (t *transfer) receive(src source, res *http.Response, w io.Writer, limit in
 type downloadWriter struct {
 	t *transfer
 	f *os.File
+	d *drain
 }
 
 func (w downloadWriter) Write(b []byte) (int, error) {
 	n, err := w.t.writePart(w.f, b)
+	if err == nil {
+		err = w.d.advance(n)
+	}
 	if err != nil {
 		return n, fail("input_staging", "io_error", "", err)
 	}
@@ -694,25 +697,6 @@ func (t *transfer) verify(path string, ref contract.FileRef) (recipe, error) {
 		return nil, ErrIntegrity
 	}
 	return rec, nil
-}
-
-// identify hashes f and, when it is large enough to share chunks, cuts it
-// in the same read.
-func identify(f io.ReaderAt) (contract.FileRef, recipe, error) {
-	h := sha256.New()
-	var rec recipe
-	c := newChunker(func(ch chunk) error { rec = append(rec, ch); return nil })
-	n, err := io.Copy(io.MultiWriter(h, c), io.NewSectionReader(f, 0, math.MaxInt64))
-	if err == nil {
-		err = c.Close()
-	}
-	if err != nil {
-		return contract.FileRef{}, nil, err
-	}
-	if !chunked(n) {
-		rec = nil
-	}
-	return contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, rec, nil
 }
 
 // reusable is the file's recipe when the cache holds some of its chunks.
@@ -773,7 +757,7 @@ func (t *transfer) fetchChunks(ctx context.Context, p *pace, src source, endpoin
 		p = &pace{}
 	}
 	got := false
-	w := downloadWriter{t, f}
+	w := downloadWriter{t, f, newDrain(f, start)}
 	for k < len(rec) {
 		if b, ok := t.chunks.read(rec[k]); ok {
 			if _, err := w.Write(b); err != nil {

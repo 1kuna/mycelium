@@ -300,8 +300,8 @@ type Staged struct {
 	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
 }
 
-// Sweeper frees idle rebuildable entries on a volume until demand fits
-// above the disk floor (MY-58).
+// Sweeper evicts entries nobody is using until demand fits in the
+// worker's storage reservation (#3372).
 type Sweeper interface {
 	Register(e Evictable)
 	Need(ctx context.Context, path string, bytes uint64) (DiskReservation, error) // volume-wide hold
@@ -310,7 +310,7 @@ type Sweeper interface {
 	SetNeeded(needed map[string]string)                    // CheckinReply.Needed: protected cache keys
 }
 
-// DiskReservation holds the pending writes against the floor until release.
+// DiskReservation holds the pending writes against the storage reservation until release.
 type DiskReservation interface {
 	// Allocate converts part of a private target's hold into physical space.
 	// The callback runs with admissions paused and returns true only if
@@ -341,7 +341,8 @@ type CacheEntry struct {
 	Bytes         uint64
 	InUse         bool // a live attempt holds it: never removed
 	LastUsed      time.Time
-	Failure       bool // retained failure files
+	Recreate      time.Duration // measured time to produce it again (a build), when the owner knows
+	Failure       bool          // retained failure files
 }
 
 // RegisteredImageProtection identifies an extension recipe independently of
@@ -566,8 +567,9 @@ type EnvRequest struct {
 	Args                    []string // an extension's job arguments
 	Logs                    io.Writer
 	// JobEnv is the launching attempt's environment around an activation,
-	// the same one its command gets (procenv.Attempt). The check runs in it
-	// with the MYCE_CHECK_* variables on top, as r6.77 ran it (#2909).
+	// as its command gets it (procenv.Attempt). Only a check job keeps its
+	// MYCE_INPUT_* data. The check runs in it with the MYCE_CHECK_*
+	// variables on top, as r6.77 ran it (#2909).
 	JobEnv func(Activation) map[string]string
 }
 

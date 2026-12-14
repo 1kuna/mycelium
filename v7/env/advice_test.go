@@ -184,7 +184,7 @@ func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 		m.Inventory.ProjectNPM, m.Lending, m.Role = true, true, "node"
 		m.Sample = contract.Sample{At: view.At, FreeCPUs: float64(m.Inventory.LogicalCPUs),
 			Pools: []contract.Pool{{Name: "ram", FreeBytes: m.Inventory.RAMBytes, CapacityBytes: m.Inventory.RAMBytes}},
-			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 << 30, FreeBytes: 500 << 30, FloorBytes: 40 << 30}}}
+			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 << 30, FreeBytes: 500 << 30, RoomBytes: 460 << 30, LentBytes: 960 << 30}}}
 	}
 	p := planner.New().Plan(s)
 	for _, err := range planner.Check(s, p) {

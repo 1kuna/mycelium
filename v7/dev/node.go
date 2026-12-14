@@ -69,6 +69,8 @@ type QueueNode struct {
 	mirror   mirror // nil without a NAS root
 	pressure <-chan struct{}
 	cold     *files.ColdTier
+	store    *files.Store
+	host     string // this machine, as its worker reports its holdings
 }
 
 // mirror is the checkpoint mirror as the node drives it (*files.Mirror).
@@ -181,7 +183,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	n.Queue, n.Blobs = q, blobs
+	n.Queue, n.Blobs, n.store, n.host = q, blobs, blobs, host
 	if n.routes != nil && n.routes.remoteStore() {
 		n.Blobs = remoteBlobs{Blobs: blobs, routes: n.routes}
 	}
@@ -310,6 +312,9 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	})
 	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
 	go n.pruneRecords(ctx)
+	if n.routes == nil || !n.routes.remoteStore() {
+		n.store.KeepCopies(ctx, n.host)
+	}
 	if n.cold != nil {
 		pause := filepath.Join(filepath.Dir(n.cfg.DB), "file-store.pause")
 		go n.cold.Run(ctx, func() bool {
@@ -439,6 +444,7 @@ type WorkerConfig struct {
 	Installed      bool
 	Bound          func()
 	DiskTrim       <-chan os.Signal
+	Storage        func() (float64, error) // the installed storage_gb, reread on each disk pass
 	Upgrade        func(ctx context.Context, t contract.ReleaseTarget) error
 	Restart        func() error
 
@@ -470,7 +476,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)
 	}
-	sweeper := files.NewSweeper()
+	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))
+	if err := files.Learn(sweeper, filepath.Join(n.StateRoot, "cache-value.json")); err != nil {
+		log.Printf("worker: cache value history unreadable, learning afresh: %v", err)
+	}
 	var getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	if transfer, ok := cfg.Transfer.(interface {
 		GetProjectWheel(context.Context, string, contract.FileRef, string) error
@@ -481,11 +490,17 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	stager := files.NewStager(inputs, n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
 	if sharer, ok := cfg.Transfer.(interface {
-		Share(context.Context, string, string, bool)
+		Share(context.Context, files.Sharing)
 	}); ok {
-		// Machines that keep data serve it to peers; personal machines
-		// and those that keep none only report what they move.
-		sharer.Share(ctx, n.Host, inputs, n.StorageRole == "" && n.Role != "interactive" && !n.Personal)
+		// Machines that keep data serve it to peers and keep files for the
+		// queue inside what they lend; personal machines and those that
+		// keep none only report what they move.
+		share := files.Sharing{Machine: n.Host, CacheRoot: inputs, Storage: n.StorageRole == contract.StorageMachine,
+			Serve: n.StorageRole != contract.NoRetainedData && n.Role != "interactive" && !n.Personal}
+		if share.Serve {
+			share.Keeper = stager.Keep(files.LentBytes(n.StorageGB))
+		}
+		sharer.Share(ctx, share)
 	}
 	cache := env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel)
 	if native.Disposable {
@@ -501,7 +516,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Storage: cfg.Storage,
 	}
 	if cfg.Installed {
 		profile, err := worker.PinnedCluster(n.StateRoot)

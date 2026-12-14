@@ -67,7 +67,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	case r.m.volumes.space != nil && p.preparationDiskBlocked(r):
 		state.Detail = "waiting for disk headroom on the state or cache volume"
 	case p.preparationDiskBlocked(r):
-		state.Detail = fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)",
+		state.Detail = fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes of room in the storage reservation)",
 			r.preparationDisk(), max(0, r.m.disk))
 	}
 	p.out.Environments[j.v.ID] = state
@@ -78,9 +78,23 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 		p.admit(builder(r.m, r.missing.Key, r.preparationDisk()), true)
 		if p.out.Prewarm[m.ID].Key == r.missing.Key {
 			p.out.PrewarmJobs[m.ID] = append(p.out.PrewarmJobs[m.ID], j.v.ID)
+			p.out.PrewarmDemand[m.ID] = addDemand(p.out.PrewarmDemand[m.ID], j.v, r.v.MinScratch)
 		}
 	}
 	return r
+}
+
+// Jobs join in rank order, so the first is the lead. The lead keeps only
+// the fields a check-in needs to recheck its setup on the worker's volumes.
+func addDemand(d contract.PrewarmDemand, j *contract.JobView, scratch uint64) contract.PrewarmDemand {
+	if d.Lead == "" {
+		d.Lead = j.ID
+		d.Stage = &contract.JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral}
+	}
+	d.Production = d.Production || j.Class == "production"
+	d.Logs = d.Logs || j.Logs
+	d.Scratch = max(d.Scratch, scratch)
+	return d
 }
 
 func (p *pass) canChoosePreparation(r *route) bool {
@@ -113,7 +127,7 @@ func (p *pass) canPrepare(r *route) bool {
 func (p *pass) preparationDiskBlocked(r *route) bool {
 	m := r.m
 	if m.volumes.space != nil {
-		return !r.diskFits() || m.v.Sample.AtDiskFloor()
+		return !r.diskFits() || m.v.Sample.DiskFull()
 	}
 	room, blocked := m.disk, r.diskBlocked
 	// The ledger has already debited a selected recipe. Share
@@ -122,7 +136,7 @@ func (p *pass) preparationDiskBlocked(r *route) bool {
 		room += m.preparationDisk
 		blocked = room < r.scratch
 	}
-	return blocked || m.v.Sample.AtDiskFloor() ||
+	return blocked || m.v.Sample.DiskFull() ||
 		m.v.Environments[r.missing.Key].State != contract.EnvironmentBuilding && room < clampBytes(r.preparationDisk())
 }
 

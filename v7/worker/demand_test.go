@@ -105,7 +105,7 @@ func TestDemandChurn(t *testing.T) {
 		}
 		shelf.entries = append(shelf.entries, entry)
 	}
-	sweep := files.NewSweeper()
+	sweep := files.NewSweeper(0)
 	sweep.Register(shelf)
 	w := &worker{clock: contract.SystemClock{}, ctx: t.Context(), cfg: Config{Node: contract.NodeConfig{StateRoot: dir}}}
 	defer w.closeDemand()

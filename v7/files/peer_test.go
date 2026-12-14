@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -93,7 +92,7 @@ func TestGetResumesFromTheQueueWhenAPeerGoesAway(t *testing.T) {
 	cut.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	cut.StartTLS()
 	t.Cleanup(cut.Close)
-	q.store.index.report(contract.Holdings{Machine: "flaky", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{ref}),
+	q.store.index.report(contract.Holdings{Machine: "flaky", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{ref}, nil),
 		Files: []contract.FileRef{ref}, Peer: &contract.PeerEndpoint{Port: portOf(t, cut.URL), Pin: pin}}, "127.0.0.1")
 	before := q.store.index.served.Load()
 
@@ -147,7 +146,7 @@ func TestHoldingsIndex(t *testing.T) {
 	x.now = func() time.Time { return now }
 	a, b := refOf([]byte("a")), refOf([]byte("b"))
 	report := func(session string, files ...contract.FileRef) contract.Holdings {
-		return contract.Holdings{Machine: "m", Session: session, Version: contract.HoldingsVersion(files),
+		return contract.Holdings{Machine: "m", Session: session, Version: contract.HoldingsVersion(files, nil),
 			Peer: &contract.PeerEndpoint{Port: 9, Pin: a.SHA256}}
 	}
 	r := report("s1", a, b)
@@ -240,7 +239,7 @@ func TestGetDropsAPeerWithWrongBytes(t *testing.T) {
 	liar.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	liar.StartTLS()
 	t.Cleanup(liar.Close)
-	q.store.index.report(contract.Holdings{Machine: "liar", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{ref}),
+	q.store.index.report(contract.Holdings{Machine: "liar", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{ref}, nil),
 		Files: []contract.FileRef{ref}, Peer: &contract.PeerEndpoint{Port: portOf(t, liar.URL), Pin: pin}}, "127.0.0.1")
 	dest := filepath.Join(t.TempDir(), "got")
 	if err := q.t.Get(context.Background(), ref, dest); err != nil {
@@ -256,7 +255,7 @@ func TestGetDropsAPeerWithWrongBytes(t *testing.T) {
 func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
 	x := newIndex()
 	a := refOf([]byte("a"))
-	r := contract.Holdings{Machine: "queue-host", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{a}),
+	r := contract.Holdings{Machine: "queue-host", Session: "s", Version: contract.HoldingsVersion([]contract.FileRef{a}, nil),
 		Files: []contract.FileRef{a}, Peer: &contract.PeerEndpoint{Port: 9, Pin: a.SHA256}}
 	x.report(r, "127.0.0.1")
 	r.Machine = "other"
@@ -275,49 +274,5 @@ func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
 	req.Header.Set("X-Forwarded-Host", "queue.example:443")
 	if h := requestHost(req); h != "queue.example" {
 		t.Fatalf("forwarded requestHost %q", h)
-	}
-}
-
-// A file a worker uploaded and kept is reported and served to peers; a file
-// whose bytes no longer match is not kept.
-func TestKeptUploadIsServedToPeers(t *testing.T) {
-	q := newQueueSide(t)
-	cache := t.TempDir()
-	holder := NewTransfer(q.srv.URL, "secret-token", q.srv.Client()).(*transfer)
-	holder.chunks = newChunkIndex(cache)
-	data := noise(11, 6<<20)
-	path := filepath.Join(cache, "tmp-archive")
-	writeFile(t, path, data)
-	ref, err := putPath(context.Background(), holder, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := holder.Keep(path, ref); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatal("kept file left in place")
-	}
-	p, err := ServePeers(cache, "secret-token", &holder.moved)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { p.Close() })
-	r := reporter{base: q.srv.URL, token: "secret-token", hc: q.srv.Client(), dir: filepath.Join(cache, "files"), moved: &holder.moved,
-		report: contract.Holdings{Machine: "builder", Session: "s", Peer: p.Endpoint()}}
-	if _, err := r.once(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	before := q.store.index.served.Load()
-	dest := filepath.Join(t.TempDir(), "got")
-	if err := q.t.Get(context.Background(), ref, dest); err != nil {
-		t.Fatal(err)
-	}
-	if q.store.index.served.Load() != before || holder.moved.served.Load() != ref.SizeBytes {
-		t.Fatal("the kept file was not served by its holder")
-	}
-	writeFile(t, path, []byte("changed after upload"))
-	if err := holder.Keep(path, ref); !errors.Is(err, ErrIntegrity) {
-		t.Fatalf("changed file kept: %v", err)
 	}
 }
