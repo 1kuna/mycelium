@@ -23,6 +23,7 @@ type executor struct {
 	scratch      string
 	planning     sync.Mutex
 	observations atomic.Pointer[observationPrefix]
+	finished     finishedJobs
 	alerts       func(contract.View) []contract.Alert
 	install      orderedInstaller
 }
@@ -96,6 +97,17 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		return nil, nil, command.ErrFormat
 	}
 	if err := e.data.PrepareIndex(ctx); err != nil {
+		return nil, nil, err
+	}
+	// Advance the finished-job index from the committed base; the job walk
+	// below reads it instead of every finished row. Members build it in the
+	// background at open, so a decision normally reads only the latest rows.
+	if err := e.data.ReadControl(ctx, func(v *paged.View) error {
+		if v.Root() != base {
+			return nil
+		}
+		return e.finished.refresh(v)
+	}); err != nil {
 		return nil, nil, err
 	}
 	data := &adminInput{in: in}
@@ -188,6 +200,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if err != nil {
 		return nil, nil, err
 	}
+	a.finished, a.base = &e.finished, base.Index
 	keep := false
 	defer func() {
 		if !keep {

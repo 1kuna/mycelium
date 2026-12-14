@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -303,8 +304,10 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 			}
 		}()
 	}
-	loop(&deliverErr, func() error { return api.Deliver(ctx, delivery, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock) })
-	loop(&sweepErr, func() error { return n.sweep(ctx) })
+	loop(&deliverErr, func() error {
+		return wrapLoop("delivery", api.Deliver(ctx, delivery, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
+	})
+	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
 	if n.cold != nil {
 		pause := filepath.Join(filepath.Dir(n.cfg.DB), "file-store.pause")
 		go n.cold.Run(ctx, func() bool {
@@ -315,7 +318,7 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	if n.mirror != nil {
 		go func() {
 			if err := n.mirror.Run(ctx, n.Queue); err != nil {
-				failed <- err
+				failed <- wrapLoop("checkpoint mirror", err)
 			}
 		}()
 	}
@@ -331,7 +334,7 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 			}
 		case <-clock.After(tickEvery):
 			if err := n.Queue.Tick(ctx); err != nil && ctx.Err() == nil {
-				return err
+				return wrapLoop("tick", err)
 			}
 		}
 	}
@@ -339,7 +342,13 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 
 // sweep runs the retention sweep outside the queue lock.
 func (n *QueueNode) sweep(ctx context.Context) error {
-	for next := n.cfg.Clock.After(0); ; {
+	// A member scans the file inventory in an ordered decision. Give
+	// returning workers the first round before regular retention starts.
+	first := time.Duration(0)
+	if _, member := n.Queue.(*core.Member); member {
+		first = sweepEvery
+	}
+	for next := n.cfg.Clock.After(first); ; {
 		select {
 		case <-ctx.Done():
 			return nil
@@ -486,4 +495,12 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		wc.FetchDemand, wc.ConfirmDemand = t.FetchDemand, t.ConfirmDemand
 	}
 	return worker.Run(ctx, wc)
+}
+
+// wrapLoop names the queue loop that ended the process.
+func wrapLoop(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", name, err)
 }

@@ -26,7 +26,7 @@ func (m *Member) projection(v *paged.View) (queueView, error) {
 		return queueView{}, err
 	}
 	q.cfg.Portability = environment.JobPortability
-	return queueView{Queue: q, pin: v}, nil
+	return queueView{Queue: q, pin: v, finished: &m.exec.finished}, nil
 }
 
 func resolveJob(v *paged.View, id string) (string, error) {
@@ -79,20 +79,20 @@ func (q queueView) pinnedJob(id string) (*store.Job, error) {
 }
 
 func (q queueView) pinnedRetained(cutoff int64, visit func(*store.Job) error) error {
-	return store.LookupRows(q.pin, store.Jobs, "live", int64(0), func(row int64) error {
-		var id bytes.Buffer
-		if err := store.CopyColumn(q.pin, store.Jobs, row, "id", &id); err != nil {
+	return q.finished.retained(q.pin, cutoff, func(_ int64, id string) error {
+		// Views read names, projects, classes and checkpoints, never a
+		// finished job's input manifest.
+		j, err := q.finished.expanded(q.pin, id, func() (*store.Job, error) {
+			j, err := loadWorkerJob(q.pin, id)
+			if err != nil {
+				return nil, err
+			}
+			return &j.Job, nil
+		})
+		if err != nil || !j.State.Terminal() || j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
 			return err
 		}
-		j, err := loadControl(q.pin, id.String())
-		if err != nil || j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
-			return err
-		}
-		full, err := q.pinnedJob(j.ID)
-		if err != nil {
-			return err
-		}
-		return visit(full)
+		return visit(j)
 	})
 }
 
@@ -120,6 +120,9 @@ func (q queueView) jobAttempts(id string, visit func(*store.Attempt) error) erro
 func (m *Member) jobAt(v *paged.View, id string) (contract.Job, error) {
 	q, err := m.projection(v)
 	if err != nil {
+		return contract.Job{}, err
+	}
+	if err := m.exec.readObservations(v, q.Queue); err != nil {
 		return contract.Job{}, err
 	}
 	j, err := q.find(id)

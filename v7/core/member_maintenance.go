@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -168,7 +169,8 @@ func (m *Member) Tick(ctx context.Context) error {
 				return err
 			}
 			id := host.rec.ID
-			machines[id], rows[id] = host, uint64(n)
+			// A loss event names the machine by its key, as decisions decode it.
+			machines[id], rows[id] = host, store.AfterRow(store.Machines, n).Seq
 			var receipt decisionReceipt
 			key := checkinPrefix + id
 			err := readWorkerJSON(pin, workerKey(workerReceipt, key), &receipt)
@@ -225,11 +227,33 @@ func (m *Member) Tick(ctx context.Context) error {
 			})
 		})
 		if err != nil && !errors.Is(err, command.ErrConflict) {
-			return err
+			return fmt.Errorf("machine %s event %d: %w", id, due.Op, err)
 		}
 	}
 	if err := m.orderEvent(ctx, term, command.Event{Op: command.Tick}, nil); err != nil {
-		return err
+		return fmt.Errorf("tick decision: %w", err)
 	}
-	return m.orderEvent(ctx, term, command.Event{Op: command.Plan}, nil)
+	// Reconstruct historical recipes on a pinned reader before taking
+	// the returned writer. Planning reads the tail at its actual base.
+	if m.seal != nil && m.exec.observations.Load() == nil {
+		if err := m.bulkRead(ctx, func(v *paged.View) error {
+			return m.exec.readObservations(v, &Queue{})
+		}); err != nil {
+			return err
+		}
+	}
+	now := m.clock.Now()
+	m.mu.Lock()
+	due := m.planned.IsZero() || now.Sub(m.planned) >= memberPlanEvery
+	m.mu.Unlock()
+	if !due {
+		return nil
+	}
+	if err := m.orderEvent(ctx, term, command.Event{Op: command.Plan}, nil); err != nil {
+		return fmt.Errorf("plan decision: %w", err)
+	}
+	m.mu.Lock()
+	m.planned = now
+	m.mu.Unlock()
+	return nil
 }

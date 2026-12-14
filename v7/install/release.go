@@ -271,7 +271,9 @@ func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, er
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return false, err
 	}
-	if r.Manifest.Version != s.Running {
+	// An offline repair of the approved release must survive restart
+	// until the next signed release supersedes it.
+	if r.Manifest.Version != s.Running && !strings.HasPrefix(s.Running, r.Manifest.Version+"+hotfix.") {
 		next, err := s.stage(ctx, r)
 		if err != nil {
 			return false, err

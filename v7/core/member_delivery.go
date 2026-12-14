@@ -41,9 +41,10 @@ type deliveryLane struct {
 }
 
 type deliveryScan struct {
-	lanes  map[string]*deliveryLane
-	oldest *contract.SubmissionDelivery
-	failed int
+	finished *finishedJobs // live and retained jobs, for supersession
+	lanes    map[string]*deliveryLane
+	oldest   *contract.SubmissionDelivery
+	failed   int
 }
 
 func (s *deliveryScan) nextRetry() time.Time {
@@ -145,15 +146,7 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 				if countOnly {
 					window = retention
 				}
-				if err := planRows(v, store.Jobs, func(v *paged.View, row int64) error {
-					id, err := deliveryColumn(v, store.Jobs, row, "id")
-					if err != nil {
-						return err
-					}
-					j, err := loadWorkerJob(v, id)
-					if err != nil {
-						return err
-					}
+				if err := s.finished.recent(v, now.Add(-window).UnixNano(), func(j *store.Job) error {
 					if j.Spec.Supersedes != "" && (!j.State.Terminal() || j.FinishedAt != nil && !j.FinishedAt.Before(now.Add(-window))) {
 						superseded[j.Spec.Supersedes] = true
 					}
@@ -205,7 +198,7 @@ func (m *Member) SubmissionHeads(ctx context.Context, now time.Time) (heads []co
 }
 
 func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []contract.CompletionDelivery, next time.Time, err error) {
-	var scan deliveryScan
+	scan := deliveryScan{finished: &m.exec.finished}
 	err = m.bulkRead(ctx, func(v *paged.View) error {
 		q := queueView{Queue: queueImage(m.config), pin: v}
 		q.clock = m.clock
@@ -227,7 +220,7 @@ func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []co
 	return heads, scan.nextRetry(), err
 }
 func (m *Member) failed(ctx context.Context, table string, now time.Time) (int, error) {
-	var scan deliveryScan
+	scan := deliveryScan{finished: &m.exec.finished}
 	err := m.bulkRead(ctx, func(v *paged.View) error {
 		return scan.scan(v, table, now, queueImage(m.config).resultRetention(), true)
 	})

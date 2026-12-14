@@ -1,0 +1,355 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log"
+	"maps"
+	"slices"
+	"sync"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/store"
+)
+
+// finishedJobs indexes terminal jobs so health, status and the job walk
+// visit only live jobs and the retained window instead of every job ever
+// recorded. A job never leaves a terminal state and paged decisions never
+// delete job rows, so an update reads only rows created since the last one
+// and rows that left the live index. The first build runs without the
+// mutex, so readers never wait on another reader's build.
+type finishedJobs struct {
+	build sync.Mutex // one first build; later builders reuse it
+	mu    sync.Mutex
+	st    *finishedState
+	// Retained jobs as views read them, valid through viewSeq. Every job
+	// change appends an event, which drops that job's entry.
+	views   map[string]*store.Job
+	viewSeq uint64
+}
+
+// expanded returns the retained job id as of v, loading it only when an
+// event changed it since it was cached.
+func (f *finishedJobs) expanded(v *paged.View, id string, load func() (*store.Job, error)) (*store.Job, error) {
+	if err := f.syncViews(v); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	j, ok := f.views[id]
+	f.mu.Unlock()
+	if ok {
+		return j, nil
+	}
+	j, err := load()
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	if v.Root().Sequence == f.viewSeq {
+		f.views[id] = j
+	}
+	f.mu.Unlock()
+	return j, nil
+}
+
+// syncViews drops cached jobs named by events after viewSeq through v.
+func (f *finishedJobs) syncViews(v *paged.View) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	through := v.Root().Sequence
+	if f.views == nil {
+		f.views, f.viewSeq = map[string]*store.Job{}, through
+		return nil
+	}
+	if through <= f.viewSeq {
+		return nil
+	}
+	r, err := v.Seek(paged.Key{Space: paged.Event, Seq: f.viewSeq + 1})
+	for ; err == nil && r.Space == paged.Event && r.Seq <= through; r, err = v.Next(r.Key) {
+		var e contract.Event
+		if err := readJSON(v, r.Key, &e); err != nil {
+			return err
+		}
+		delete(f.views, e.Job)
+	}
+	if err != nil && err != io.EOF {
+		return err
+	}
+	f.viewSeq = through
+	return nil
+}
+
+type finishedState struct {
+	index    uint64
+	seq      uint64 // events through seq are applied
+	after    paged.Key
+	live     map[int64]bool
+	done     map[int64]finishedJob
+	families map[string]familyState // finished pieces by parent
+}
+
+type finishedJob struct {
+	id       string
+	finished int64
+}
+
+// refresh advances the index to the committed view v, building it first
+// if needed. A view older than the index leaves it unchanged.
+func (f *finishedJobs) refresh(v *paged.View) error {
+	f.mu.Lock()
+	if f.st != nil {
+		defer f.mu.Unlock()
+		return f.st.advance(v)
+	}
+	f.mu.Unlock()
+	f.build.Lock()
+	defer f.build.Unlock()
+	f.mu.Lock()
+	if f.st != nil {
+		defer f.mu.Unlock()
+		return f.st.advance(v)
+	}
+	f.mu.Unlock()
+	st := &finishedState{live: map[int64]bool{}, done: map[int64]finishedJob{}, families: map[string]familyState{}}
+	if err := st.advance(v); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.st == nil || f.st.index < st.index {
+		f.st = st
+	}
+	return nil
+}
+
+// prime builds the index on a bulk reader before the first decision needs it.
+func (e *executor) prime(ctx context.Context) {
+	go func() {
+		if err := e.data.Read(ctx, e.finished.refresh); err != nil && ctx.Err() == nil {
+			log.Printf("queue: finished-job index not primed: %v", err)
+		}
+	}()
+}
+
+// at runs fn with the index exactly at a committed base, or reports false.
+func (f *finishedJobs) at(index uint64, fn func(*finishedState) error) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.st == nil || f.st.index != index {
+		return false, nil
+	}
+	return true, fn(f.st)
+}
+
+func (st *finishedState) advance(v *paged.View) error {
+	if st.index != 0 && v.Root().Index <= st.index {
+		return nil
+	}
+	if st.index != 0 {
+		return st.advanceEvents(v)
+	}
+	live := map[int64]bool{}
+	if err := store.LookupRows(v, store.Jobs, "live", int64(1), func(row int64) error {
+		live[row] = true
+		return nil
+	}); err != nil {
+		return err
+	}
+	visit := func(pin *paged.View, row int64) error {
+		if live[row] {
+			return nil
+		}
+		if _, seen := st.done[row]; seen {
+			return nil
+		}
+		var id bytes.Buffer
+		if err := store.CopyColumn(pin, store.Jobs, row, "id", &id); err != nil {
+			return err
+		}
+		j, err := loadControl(pin, id.String())
+		if err != nil || !j.State.Terminal() {
+			return err
+		}
+		at := int64(-1 << 63)
+		if j.FinishedAt != nil {
+			at = j.FinishedAt.UnixNano()
+		}
+		st.done[row] = finishedJob{id: j.ID, finished: at}
+		if j.Parent != "" {
+			s := st.families[j.Parent]
+			s.Ran = s.Ran || j.Attempt != 0
+			if j.State != contract.StateSucceeded {
+				s.Failed++
+			}
+			st.families[j.Parent] = s
+		}
+		return nil
+	}
+	for row := range st.live {
+		if err := visit(v, row); err != nil {
+			return err
+		}
+	}
+	after := st.after
+	if err := planRowsAfter(v, store.Jobs, after, func(pin *paged.View, row int64) error {
+		after = store.AfterRow(store.Jobs, row)
+		return visit(pin, row)
+	}); err != nil {
+		return err
+	}
+	st.live, st.after, st.index, st.seq = live, after, v.Root().Index, v.Root().Sequence
+	return nil
+}
+
+// advanceEvents applies the jobs named by events since the last update and
+// rows created since. A job missing an event stays in live, where the job
+// walk reads it from the decision's own view.
+func (st *finishedState) advanceEvents(v *paged.View) error {
+	through := v.Root().Sequence
+	classify := func(row int64, id string) error {
+		if _, seen := st.done[row]; seen {
+			delete(st.live, row)
+			return nil
+		}
+		j, err := loadControl(v, id)
+		if err != nil {
+			return err
+		}
+		if !j.State.Terminal() {
+			st.live[row] = true
+			return nil
+		}
+		delete(st.live, row)
+		at := int64(-1 << 63)
+		if j.FinishedAt != nil {
+			at = j.FinishedAt.UnixNano()
+		}
+		st.done[row] = finishedJob{id: j.ID, finished: at}
+		if j.Parent != "" {
+			s := st.families[j.Parent]
+			s.Ran = s.Ran || j.Attempt != 0
+			if j.State != contract.StateSucceeded {
+				s.Failed++
+			}
+			st.families[j.Parent] = s
+		}
+		return nil
+	}
+	ids := map[string]bool{}
+	r, err := v.Seek(paged.Key{Space: paged.Event, Seq: st.seq + 1})
+	for ; err == nil && r.Space == paged.Event && r.Seq <= through; r, err = v.Next(r.Key) {
+		var e contract.Event
+		if err := readJSON(v, r.Key, &e); err != nil {
+			return err
+		}
+		if e.Job != "" {
+			ids[e.Job] = true
+		}
+	}
+	if err != nil && err != io.EOF {
+		return err
+	}
+	for _, id := range slices.Sorted(maps.Keys(ids)) {
+		k, err := store.PagedData(v, store.Jobs, id)
+		if errors.Is(err, paged.ErrMissing) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := classify(store.RowNumber(k), id); err != nil {
+			return err
+		}
+	}
+	after := st.after
+	for {
+		row, more, err := store.NextRow(v, store.Jobs, after)
+		if err != nil {
+			return err
+		}
+		if !more {
+			break
+		}
+		after = store.AfterRow(store.Jobs, row)
+		var id bytes.Buffer
+		if err := store.CopyColumn(v, store.Jobs, row, "id", &id); err != nil {
+			return err
+		}
+		if err := classify(row, id.String()); err != nil {
+			return err
+		}
+	}
+	st.after, st.index, st.seq = after, v.Root().Index, through
+	return nil
+}
+
+// retained visits terminal jobs that finished at or after cutoff, as of v
+// or a newer view, in row order.
+func (f *finishedJobs) retained(v *paged.View, cutoff int64, visit func(row int64, id string) error) error {
+	if err := f.refresh(v); err != nil {
+		return err
+	}
+	kept := map[int64]string{}
+	f.mu.Lock()
+	for row, j := range f.st.done {
+		if j.finished >= cutoff {
+			kept[row] = j.id
+		}
+	}
+	f.mu.Unlock()
+	for _, row := range slices.Sorted(maps.Keys(kept)) {
+		if err := visit(row, kept[row]); err != nil && !errors.Is(err, paged.ErrMissing) {
+			return err
+		}
+	}
+	return nil
+}
+
+// recent visits jobs live at v and finished jobs that ended at or after
+// cutoff, both as workers read them (without input manifests).
+func (f *finishedJobs) recent(v *paged.View, cutoff int64, visit func(*store.Job) error) error {
+	if err := f.refresh(v); err != nil {
+		return err
+	}
+	load := func(id string) func() (*store.Job, error) {
+		return func() (*store.Job, error) {
+			j, err := loadWorkerJob(v, id)
+			if err != nil {
+				return nil, err
+			}
+			return &j.Job, nil
+		}
+	}
+	var live []int64
+	f.mu.Lock()
+	for row := range f.st.live {
+		live = append(live, row)
+	}
+	f.mu.Unlock()
+	slices.Sort(live)
+	for _, row := range live {
+		var id bytes.Buffer
+		if err := store.CopyColumn(v, store.Jobs, row, "id", &id); err != nil {
+			return err
+		}
+		j, err := load(id.String())()
+		if err != nil {
+			return err
+		}
+		if !j.State.Terminal() {
+			if err := visit(j); err != nil {
+				return err
+			}
+		}
+	}
+	return f.retained(v, cutoff, func(_ int64, id string) error {
+		j, err := f.expanded(v, id, load(id))
+		if err != nil {
+			return err
+		}
+		return visit(j)
+	})
+}

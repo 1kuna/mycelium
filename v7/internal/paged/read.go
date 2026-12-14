@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"strings"
@@ -448,7 +449,7 @@ func (v *View) lookup(k Key) (Record, int64, error) {
 func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) error {
 	r, id, err := v.lookup(k)
 	if errors.Is(err, io.EOF) {
-		return ErrMissing
+		return fmt.Errorf("%w: space %d owner %d seq %d ordinal %d", ErrMissing, k.Space, k.Owner, k.Seq, k.Ordinal)
 	}
 	if err != nil {
 		return err
