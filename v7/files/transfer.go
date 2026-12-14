@@ -1,7 +1,6 @@
 package files
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -233,7 +232,7 @@ func apiError(res *http.Response) error {
 // cut, and returns the identity the queue verified. It reads f only through
 // ReadAt, never by its name.
 func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error) {
-	ref, rec, err := identify(f)
+	ref, err := hashReader(f)
 	if err != nil {
 		return ref, err
 	}
@@ -242,7 +241,6 @@ func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error
 	for {
 		offset, err := t.send(ctx, p, f, ref)
 		if err == nil {
-			t.giveRecipe(ctx, ref, rec)
 			return ref, nil
 		}
 		if ctx.Err() != nil {
@@ -667,23 +665,6 @@ func identify(f io.ReaderAt) (contract.FileRef, recipe, error) {
 		rec = nil
 	}
 	return contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, rec, nil
-}
-
-// giveRecipe hands the queue the recipe of bytes it now stores, so it never
-// reads a blob to cut one. A queue that refuses it only serves no recipe.
-func (t *transfer) giveRecipe(ctx context.Context, ref contract.FileRef, rec recipe) {
-	if rec == nil {
-		return
-	}
-	raw := make([]byte, 0, len(rec)*recipeRecord)
-	for _, ch := range rec {
-		raw = ch.append(raw)
-	}
-	res, done, err := t.do(ctx, &pace{}, http.MethodPut, recipePath+ref.SHA256, bytes.NewReader(raw), int64(len(raw)), nil)
-	if err == nil {
-		done()
-	}
-	_ = res
 }
 
 // reusable is the file's recipe when the cache holds some of its chunks.

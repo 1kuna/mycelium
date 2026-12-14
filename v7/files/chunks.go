@@ -2,7 +2,10 @@ package files
 
 import (
 	"crypto/sha256"
+	"encoding"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"hash"
 	"io"
 	"net/http"
@@ -103,6 +106,31 @@ func (c *chunker) cut() error {
 	return c.emit(ch)
 }
 
+// state is the chunker's position, to resume cutting in a later request
+// exactly where this one stopped.
+func (c *chunker) state() ([]byte, error) {
+	sum, err := c.h.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	b := binary.BigEndian.AppendUint64(nil, c.fp)
+	b = binary.BigEndian.AppendUint64(b, uint64(c.n))
+	return append(b, sum...), nil
+}
+
+// resumeChunker continues from a saved state; nil starts afresh.
+func resumeChunker(state []byte, emit func(chunk) error) (*chunker, error) {
+	c := newChunker(emit)
+	if state == nil {
+		return c, nil
+	}
+	if len(state) < 16 {
+		return nil, errors.New("invalid chunker state")
+	}
+	c.fp, c.n = binary.BigEndian.Uint64(state), int64(binary.BigEndian.Uint64(state[8:]))
+	return c, c.h.(encoding.BinaryUnmarshaler).UnmarshalBinary(state[16:])
+}
+
 // Close emits the last chunk.
 func (c *chunker) Close() error {
 	if c.n == 0 {
@@ -140,11 +168,13 @@ func parseRecipe(raw []byte, size int64) (recipe, bool) {
 // another file and still need fewer than all their bytes.
 func chunked(size int64) bool { return size > maxChunk }
 
-// serveRecipe answers with the recipe of the open file f, from cache when
-// it was cut before, else cutting it now and streaming each record as it is
-// found, so the reply keeps moving while a large file is read. The cache is
-// written only once the whole file was cut.
-func serveRecipe(w http.ResponseWriter, f *os.File, cache string) {
+// serveRecipe answers with the recipe of the open file f, whose digest is
+// sha: from cache when it was cut before, else cutting it now and streaming
+// each record as it is found, so the reply keeps moving while a large file
+// is read. Only the party that verifies the whole digest cuts a recipe, in
+// that same read: a file that no longer matches ends the reply short, which
+// no fetcher accepts, and nothing is cached.
+func serveRecipe(w http.ResponseWriter, f *os.File, sha, cache string) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "private, immutable")
 	if cached, err := os.Open(cache); err == nil {
@@ -175,7 +205,9 @@ func serveRecipe(w http.ResponseWriter, f *os.File, cache string) {
 		}
 		return flush.Flush()
 	})
-	if _, err := io.Copy(c, f); err != nil || c.Close() != nil || tmp.Close() != nil {
+	whole := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(whole, c), f); err != nil || c.Close() != nil || tmp.Close() != nil ||
+		hex.EncodeToString(whole.Sum(nil)) != sha {
 		panic(http.ErrAbortHandler) // a cut-short recipe must not look whole
 	}
 	_ = os.Rename(tmp.Name(), cache)

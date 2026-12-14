@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -232,8 +233,8 @@ func TestHoldersServeTheSameRecipe(t *testing.T) {
 	}
 }
 
-// The queue serves only recipes uploaders gave it: a blob stored without
-// one is never read to cut it.
+// The queue cuts a recipe only while it verifies an upload: a blob stored
+// any other way is never read again to cut one.
 func TestQueueNeverCutsARecipe(t *testing.T) {
 	q := newQueueSide(t)
 	data := noise(8, 8<<20)
@@ -246,5 +247,61 @@ func TestQueueNeverCutsARecipe(t *testing.T) {
 	}
 	if _, err := os.Stat(q.store.recipePath(ref.SHA256)); !os.IsNotExist(err) {
 		t.Fatal("the queue cut a recipe")
+	}
+}
+
+// The queue cuts an upload's recipe while it verifies the bytes, across a
+// cut connection and resume, exactly as one read of the file would.
+func TestUploadRecipeSurvivesResume(t *testing.T) {
+	q := newQueueSide(t)
+	data := noise(12, 20<<20)
+	ref := refOf(data)
+	cutter := &cutTransport{base: q.srv.Client().Transport}
+	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: cutter})
+	path := filepath.Join(t.TempDir(), "up")
+	writeFile(t, path, data)
+	if _, err := putPath(context.Background(), tr, path); err != nil {
+		t.Fatal(err)
+	}
+	if len(cutter.offsets) < 2 || cutter.offsets[1] == 0 {
+		t.Fatalf("upload did not resume mid-file: %v", cutter.offsets)
+	}
+	raw, err := os.ReadFile(q.store.recipePath(ref.SHA256))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := parseRecipe(raw, ref.SizeBytes)
+	want := cut(data)
+	if !ok || len(got) != len(want) {
+		t.Fatalf("recipe: ok %v, %d chunks, want %d", ok, len(got), len(want))
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("chunk %d differs after resume", i)
+		}
+	}
+}
+
+// A peer whose cached file no longer matches its name serves no recipe.
+func TestPeerRecipeNeedsTheWholeDigest(t *testing.T) {
+	q := newQueueSide(t)
+	data := noise(13, 9<<20)
+	ref := refOf(data)
+	cache := t.TempDir()
+	bad := bytes.Clone(data)
+	bad[len(bad)-1] ^= 1
+	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), bad)
+	p, err := ServePeers(cache, "secret-token", &meter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	tr := q.t.(*transfer)
+	peer := source{base: "https://127.0.0.1:" + strconv.Itoa(p.Endpoint().Port), hc: tr.pinned(p.Endpoint().Pin), peer: &contract.FileHolder{}}
+	if tr.askRecipe(context.Background(), peer, ref) != nil {
+		t.Fatal("a recipe was served for bytes that do not match")
+	}
+	if _, err := os.Stat(filepath.Join(cache, "recipes", ref.SHA256)); !os.IsNotExist(err) {
+		t.Fatal("an unverified recipe was kept")
 	}
 }

@@ -114,7 +114,7 @@ func (p *Peers) serveRecipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	serveRecipe(w, f, filepath.Join(p.cache, "recipes", sha))
+	serveRecipe(w, f, sha, filepath.Join(p.cache, "recipes", sha))
 }
 
 func (p *Peers) serveBlob(w http.ResponseWriter, r *http.Request) {

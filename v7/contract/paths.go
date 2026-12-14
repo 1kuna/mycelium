@@ -36,8 +36,7 @@ const (
 	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
 	RouteHoldings     = "POST /api/files/holdings"      // Holdings -> HoldingsReply; GET -> HoldingsSummary
 	RouteHolders      = "GET /api/files/holders/{hash}" // -> FileHolders: machines serving the file to peers
-	RouteRecipe       = "GET /api/files/recipes/{hash}" // a file's content-defined chunks: 32-byte SHA-256 + 4-byte size each
-	RouteRecipePut    = "PUT /api/files/recipes/{hash}" // the uploader's recipe for a stored file; the queue never cuts one
+	RouteRecipe       = "GET /api/files/recipes/{hash}" // a file's content-defined chunks (32-byte SHA-256 + 4-byte size each), cut only while its whole digest is verified
 
 	RouteQueueReplicas = "POST /api/jobs/replicas/queue" // place interactive copies as room opens
 

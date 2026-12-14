@@ -130,9 +130,10 @@ source for the file's chunk list, copies each chunk it holds after checking
 that chunk's digest, and fetches only the runs it lacks. The whole-file
 digest still decides. Each edited region costs about four chunks beyond
 its changed bytes. A checkpoint of 1 GiB that changed 5% in five places
-moves about 5%. An uploader cuts the list in the same read that hashes
-the file and gives it to the queue, which never reads a stored file to cut
-one. Workers cut the files they receive while verifying them. A list is
+moves about 5%. A list is cut only by whoever verifies the file's whole
+digest, in that same read: the queue while it receives an upload, a worker
+while it verifies a file it fetched. A list is never taken from a sender,
+and the queue never reads a stored file again to cut one. A list is
 kept as long as its file.
 
 `myce file holdings` prints the index and, since the queue started, the
