@@ -168,3 +168,39 @@ struct WordsTests {
         #expect(Words.elapsed(3 * 3600 + 5 * 60) == "3 h 05 min")
     }
 }
+
+@Suite("Join progress")
+struct JoinProgressTests {
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+    @Test func stepsFollowMyceLines() throws {
+        var p = JoinProgress.mac
+        for line in [
+            #"{"step":"find","state":"running","detail":"Looking for a Mycelium fleet on this network"}"#,
+            #"{"step":"find","state":"done","detail":"https://queue.example:7332"}"#,
+            #"{"step":"verify","state":"running"}"#,
+            "not a step",
+        ] {
+            if let e = StepEvent.parse(line) { p.apply(e, at: t0) }
+        }
+        p.apply(try #require(StepEvent.parse(#"{"step":"verify","state":"done"}"#)), at: t0.addingTimeInterval(2))
+        p.apply(StepEvent(step: "install", state: "running", detail: "Installing", done: 25, total: 100), at: t0.addingTimeInterval(2))
+        #expect(p.steps.map(\.state) == [.done, .done, .running, .waiting])
+        #expect(p.steps[0].detail == "https://queue.example:7332")
+        #expect(p.steps[1].elapsed(at: t0.addingTimeInterval(9)) == 2)
+        #expect(p.steps[2].fraction == 0.25)
+        #expect(p.claimed && !p.failed)
+    }
+
+    @Test func anUnattributedErrorFailsTheRunningStep() {
+        var p = JoinProgress.mac
+        p.apply(StepEvent(step: "find", state: "running"), at: t0)
+        p.fail("no Mycelium fleet answered on this network", at: t0)
+        #expect(p.steps[0].state == .failed)
+        #expect(p.steps[0].detail.contains("no Mycelium fleet"))
+        #expect(p.failed && !p.claimed)
+        // A step the CLI already failed keeps its own message.
+        p.fail("exit 1", at: t0)
+        #expect(p.steps[0].detail.contains("no Mycelium fleet"))
+    }
+}

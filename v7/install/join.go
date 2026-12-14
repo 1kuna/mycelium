@@ -3,6 +3,7 @@ package install
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -21,7 +22,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -113,6 +113,9 @@ func newIdentity(path string) ([]byte, error) {
 type InviteRecord struct {
 	Expires time.Time `json:"expires"`
 	Used    bool      `json:"used"`
+	// Key is a join code's HMAC key (code.go), kept until the code expires
+	// because the queue must prove the code back; tickets keep only a digest.
+	Key string `json:"key,omitempty"`
 }
 
 func NewInvite(seconds int, now time.Time) (InviteRecord, bool) {
@@ -137,23 +140,25 @@ func InviteKey(ticket string) string {
 
 // Invitation is the reply of POST /api/invites.
 type Invitation struct {
-	Ticket      string   `json:"ticket"`
+	Ticket      string   `json:"ticket,omitempty"`
+	Code        string   `json:"code,omitempty"`
 	Fingerprint string   `json:"fingerprint"`
 	Release     *Release `json:"release,omitempty"`
 }
 
-// Handlers serves /api/invites and /api/invites/redeem (join) and
-// /api/fleet/* (fleet). Package api authenticates every route but redeem;
-// redeem hands out the fleet token only for an unused, unexpired ticket,
-// over the pinned TLS identity whose pin is pin (or plain HTTP from this
-// machine itself). self, when set, makes approval install the release on
+// Handlers serves /api/invites, /api/invites/redeem and /api/invites/claim
+// (join) and /api/fleet/* (fleet). Package api authenticates every route but
+// redeem and claim; they hand out the fleet token only for an unused,
+// unexpired ticket or join code, over the TLS identity whose pin is pin
+// (redeem also over plain HTTP from this machine itself). self, when set, makes approval install the release on
 // the queue first (see Self).
 func Handlers(q contract.Queue, pin, token string, self *Self) (join, fleet http.Handler) {
 	var mu sync.Mutex // one redeem at a time: a ticket is used exactly once
 	jm := http.NewServeMux()
 	jm.HandleFunc("POST /api/invites", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			ExpiresSeconds int `json:"expires_seconds"`
+			ExpiresSeconds int  `json:"expires_seconds"`
+			Code           bool `json:"code,omitempty"`
 		}
 		if !decode(w, r, &req) {
 			return
@@ -167,13 +172,22 @@ func Handlers(q contract.Queue, pin, token string, self *Self) (join, fleet http
 			apiError(w, 400, contract.CodeRequestInvalid, "expires must be positive and at most one hour")
 			return
 		}
-		ticket := rand.Text()
+		inv := Invitation{Fingerprint: pin}
+		key := ""
+		if req.Code {
+			inv.Code = newJoinCode()
+			k := codeKey(inv.Code)
+			record.Key = hex.EncodeToString(k)
+			key = codeInviteKey(codeLookup(k))
+		} else {
+			inv.Ticket = rand.Text()
+			key = InviteKey(inv.Ticket)
+		}
 		value, _ := json.Marshal(record)
-		if err := q.SetSetting(r.Context(), InviteKey(ticket), value); err != nil {
+		if err := q.SetSetting(r.Context(), key, value); err != nil {
 			apiError(w, 500, "request_failed", "invite not stored")
 			return
 		}
-		inv := Invitation{Ticket: ticket, Fingerprint: pin}
 		if raw, err := q.Setting(r.Context(), contract.SettingRelease); err == nil && len(raw) > 0 {
 			inv.Release = new(Release)
 			json.Unmarshal(raw, inv.Release)
@@ -212,6 +226,50 @@ func Handlers(q contract.Queue, pin, token string, self *Self) (join, fleet http
 		}
 		reply(w, map[string]string{"token": token})
 	})
+	jm.HandleFunc(contract.RouteClaim, func(w http.ResponseWriter, r *http.Request) {
+		var req claimRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		if r.TLS == nil || pin == "" {
+			// The proofs bind the TLS identity; without it there is none.
+			apiError(w, 403, "invite_needs_tls", "claim join codes over the queue's HTTPS joining endpoint")
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		key := codeInviteKey(req.Lookup)
+		raw, err := q.Setting(r.Context(), key)
+		if err != nil {
+			apiError(w, 500, "request_failed", "invite lookup failed")
+			return
+		}
+		var inv InviteRecord
+		k, kerr := []byte(nil), error(nil)
+		if len(raw) > 0 && json.Unmarshal(raw, &inv) == nil {
+			k, kerr = hex.DecodeString(inv.Key)
+		}
+		if len(raw) == 0 || len(k) == 0 || kerr != nil {
+			apiError(w, 403, "invite_unknown", "this queue holds no invite for that code")
+			return
+		}
+		if !inv.Consume(time.Now()) {
+			apiError(w, 403, "invite_invalid", "this join code is used or expired; run myce invite --app for a new one")
+			return
+		}
+		// A known code with a wrong proof came through a relay or from a
+		// guess: it is burnt either way.
+		used, _ := json.Marshal(inv)
+		if err := q.SetSetting(r.Context(), key, used); err != nil {
+			apiError(w, 500, "request_failed", "invite not consumed")
+			return
+		}
+		if !hmac.Equal([]byte(req.Proof), []byte(clientProof(k, pin, req.Nonce, req.Host))) {
+			apiError(w, 403, "invite_invalid", "this join code was not proven over this connection and is now void; run myce invite --app for a new one")
+			return
+		}
+		reply(w, claimReply{Token: token, Proof: serverProof(k, pin, req.Nonce, token)})
+	})
 	return jm, fleetHandler(q, self)
 }
 
@@ -242,8 +300,8 @@ func inviteCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	f := flag.NewFlagSet("invite", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	ttl := f.Duration("expires", 15*time.Minute, "how long the line stays valid, at most one hour")
-	app := f.Bool("app", false, "print a code to paste into the Mycelium app")
-	origin := f.String("queue", "", "HTTPS joining address the new machine can reach (default: this machine's queue address)")
+	app := f.Bool("app", false, "print a short join code for the Mycelium app")
+	origin := f.String("queue", "", "HTTPS joining address the new machine can reach (default: this machine's queue address; with --app, only when the app cannot find the fleet on its local network)")
 	a := &authority{queue: os.Getenv(contract.EnvQueue), joining: os.Getenv(contract.EnvJoin)}
 	f.StringVar(&a.config, "config", "", "installed config (default: installed worker, then queue)")
 	f.StringVar(&a.token, "token", "", "fleet token (prefer installed config or MYCE_TOKEN)")
@@ -257,16 +315,35 @@ func inviteCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return err
 	}
+	if *app {
+		if *origin != "" {
+			if _, err := codeOrigin(*origin); err != nil {
+				return err
+			}
+		}
+		var inv Invitation
+		req := map[string]any{"expires_seconds": int(ttl.Seconds()), "code": true}
+		if err := c.Call(ctx, http.MethodPost, "/api/invites", req, &inv); err != nil {
+			return err
+		}
+		if inv.Code == "" {
+			return errors.New("the queue cannot issue join codes yet; upgrade it first")
+		}
+		line := formatCode(inv.Code)
+		if *origin != "" {
+			o, _ := codeOrigin(*origin)
+			line = codeTag(inv.Code, o)
+		}
+		_, err := fmt.Fprintf(stdout, "%s\n", line)
+		fmt.Fprintf(stderr, "Enter this code in the Mycelium app within %d minutes. It works once.\n", int(ttl.Minutes()))
+		return err
+	}
 	join := cmpOr(*origin, c.Queue())
-	if u, _ := url.Parse(join); u == nil || u.Scheme != "https" || !*app && isLoopback(u.Hostname()) {
+	if u, _ := url.Parse(join); u == nil || u.Scheme != "https" || isLoopback(u.Hostname()) {
 		return errors.New("a new machine joins over the queue's pinned HTTPS endpoint; pass --queue with an https address it can reach")
 	}
 	var inv Invitation
 	if err := c.Call(ctx, http.MethodPost, "/api/invites", map[string]int{"expires_seconds": int(ttl.Seconds())}, &inv); err != nil {
-		return err
-	}
-	if *app {
-		_, err := fmt.Fprintln(stdout, appInvite(join, inv.Fingerprint, inv.Ticket))
 		return err
 	}
 	if inv.Release == nil {
@@ -445,29 +522,6 @@ func Advertise(port int, fingerprint string) (stop func(), err error) {
 		return nil, err
 	}
 	return s.Shutdown, nil
-}
-
-// Discover streams https addresses of queues announcing themselves until
-// ctx ends. It grants no trust: callers check the pinned identity.
-func Discover(ctx context.Context) (<-chan string, error) {
-	r, err := zeroconf.NewResolver(nil)
-	if err != nil {
-		return nil, err
-	}
-	entries, out := make(chan *zeroconf.ServiceEntry), make(chan string)
-	go func() {
-		defer close(out)
-		for e := range entries {
-			for _, ip := range append(e.AddrIPv4, e.AddrIPv6...) {
-				select {
-				case out <- "https://" + net.JoinHostPort(ip.String(), strconv.Itoa(e.Port)):
-				case <-ctx.Done():
-					return
-				}
-			}
-		}
-	}()
-	return out, r.Browse(ctx, mdnsService, "local.", entries)
 }
 
 func writeFile(path string, data []byte, mode os.FileMode) error {

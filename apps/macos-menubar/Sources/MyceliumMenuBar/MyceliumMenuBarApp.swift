@@ -7,7 +7,7 @@ import SwiftUI
 struct MyceliumMenuBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = MenuModel()
-    @State private var invite = ""
+    @State private var code = ""
     @State private var dataParent = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     private let folder = "Mycelium Worker Data"
 
@@ -33,31 +33,50 @@ struct MyceliumMenuBarApp: App {
     private var enrollment: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Join Mycelium").font(.headline)
-            Text("Run myce invite --app on a fleet machine. Paste the code here and allow Local Network access when macOS asks.")
+            Text(nearby)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            SecureField("Invite code", text: $invite)
-            Button("Choose storage folder…") { chooseFolder { dataParent = $0 } }
-            Text(dataParent.appending(path: folder).path)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-            if let error = model.error {
+            if model.joining?.claimed != true {
+                TextField("Join code (XXXX-XXXX-XXXX)", text: $code)
+                    .font(.system(size: 15, design: .monospaced))
+                    .disabled(model.settingsBusy)
+                Button("Choose storage folder…") { chooseFolder { dataParent = $0 } }
+                    .disabled(model.settingsBusy)
+                Text(dataParent.appending(path: folder).path)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            if let joining = model.joining {
+                JoinStepsView(progress: joining)
+                    .padding(.vertical, 4)
+            } else if let error = model.error {
                 Text(error).font(.caption).foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Button(model.settingsBusy ? "Joining…" : "Join") {
-                let code = invite
-                invite = ""
+            Button(model.settingsBusy ? "Joining…" : model.joining?.failed == true ? "Try again" : "Join") {
+                let typed = code
                 let path = dataParent.appending(path: folder).path
-                Task { await model.join(code: code, data: path) }
+                Task {
+                    await model.join(code: typed, data: path)
+                    if model.joining == nil { code = "" }
+                }
             }
             .keyboardShortcut(.defaultAction)
-            .disabled(invite.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.settingsBusy)
+            .disabled(model.settingsBusy || model.joining?.claimed != true && code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(16)
         .frame(width: PopoverView.width)
+        .task { await model.lookForFleet() }
+    }
+
+    private var nearby: String {
+        switch model.fleetNearby {
+        case true?: "A Mycelium fleet is on this network. Enter the code from myce invite --app."
+        case false?: "No fleet answered on this network. Ask for a code with an address (myce invite --app --queue HOST)."
+        case nil: "Enter the code from myce invite --app. Allow Local Network access when macOS asks."
+        }
     }
 
     private func changeStorage() {

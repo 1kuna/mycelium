@@ -53,6 +53,18 @@ systemctl start mycelium-bridge.service`, "mycelium-mount", root, Mount)
 	return c, nil
 }
 
+// WithBridgeLog adds the guest's own account of why the runtime bridge did
+// not start (its last journal lines) to err.
+func WithBridgeLog(ctx context.Context, distro string, err error) error {
+	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	out, logErr := GuestCommand(logCtx, distro, "journalctl", "--unit", "mycelium-bridge.service", "--lines", "12", "--no-pager", "--output", "cat").Output()
+	if text := strings.TrimSpace(string(out)); logErr == nil && text != "" {
+		return fmt.Errorf("%w\nThe WSL2 runtime reported:\n%s", err, text)
+	}
+	return err
+}
+
 type Client struct {
 	root, distro string
 	lifetime     context.Context

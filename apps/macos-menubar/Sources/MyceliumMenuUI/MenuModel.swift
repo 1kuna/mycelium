@@ -16,6 +16,10 @@ public final class MenuModel {
     public private(set) var statusPage: URL?
     public private(set) var error: String?
     public private(set) var settingsBusy = false
+    /// Steps of the join in progress or the last one that failed.
+    public private(set) var joining: JoinProgress?
+    /// Whether a fleet answers on this network; nil until known.
+    public private(set) var fleetNearby: Bool?
     public var location: String { service.location }
     private var pending: LendMode?
     private let service = WorkerService()
@@ -68,9 +72,30 @@ public final class MenuModel {
     public func join(code: String, data: String) async {
         guard phase == .notSetUp, !settingsBusy else { return }
         settingsBusy = true
-        error = await service.join(code: code, data: data)
+        error = nil
+        if joining?.claimed != true { joining = .mac }
+        let (events, sink) = AsyncStream.makeStream(of: StepEvent.self)
+        let service = self.service
+        let run = Task.detached { () -> String? in
+            let failure = await service.join(code: code, data: data) { sink.yield($0) }
+            sink.finish()
+            return failure
+        }
+        for await event in events { joining?.apply(event) }
+        let failure = await run.value
+        if let failure {
+            joining?.fail(failure)
+            error = failure
+        } else {
+            joining = nil
+        }
         settingsBusy = false
         await refresh()
+    }
+
+    public func lookForFleet() async {
+        guard phase == .notSetUp, fleetNearby == nil else { return }
+        fleetNearby = await service.fleetNearby()
     }
 
     public func move(to data: String) async {

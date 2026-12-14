@@ -58,10 +58,20 @@ public struct WorkerService: Sendable {
         return try? MyceJSON.decoder().decode(FleetStatus.self, from: output.stdout)
     }
 
-    public func join(code: String, data: String) async -> String? {
-        let result = await installer.run(["personal", "join", "--root", root, "--data", data],
-                                         stdin: Data(code.utf8), timeout: .seconds(120))
+    /// Joins with a short code, reporting each step; nil on success.
+    public func join(code: String, data: String, step: @escaping @Sendable (StepEvent) -> Void) async -> String? {
+        let result = await installer.stream(["personal", "join", "--root", root, "--data", data],
+                                            stdin: Data((code + "\n").utf8)) { line in
+            if let e = StepEvent.parse(line) { step(e) }
+        }
         return result.status == 0 ? nil : result.message
+    }
+
+    /// Whether a fleet answers on the local network.
+    public func fleetNearby() async -> Bool? {
+        let result = await installer.run(["personal", "discover", "--root", root], timeout: .seconds(15))
+        guard result.status == 0 else { return nil }
+        return String(decoding: result.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "found"
     }
 
     public func move(to data: String) async -> String? {

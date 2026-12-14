@@ -40,10 +40,12 @@ try {
     Sign-Artifact (Join-Path $payload 'Mycelium.exe')
     Sign-Artifact $worker
     $object = Join-Path $stage 'Mycelium.wixobj'
-    & (Join-Path $wix 'candle.exe') -nologo "-dStage=$payload" "-dProductVersion=$InstallerVersion" `
+    & (Join-Path $wix 'candle.exe') -nologo -ext WixUIExtension -ext WixUtilExtension `
+        "-dStage=$payload" "-dProductVersion=$InstallerVersion" `
         -out $object (Join-Path $project 'Installer.wxs')
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outputPath) | Out-Null
-    & (Join-Path $wix 'light.exe') -nologo -out $outputPath $object
+    & (Join-Path $wix 'light.exe') -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us `
+        -out $outputPath $object
     Sign-Artifact $outputPath
     Get-FileHash -Algorithm SHA256 $outputPath
 }

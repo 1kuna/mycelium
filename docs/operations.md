@@ -92,7 +92,7 @@ Install takes only what it can't measure:
 | `--environment-config` | Where you keep the environment catalog the queue and workers share. |
 | `--device SEL` (worker) | The card this worker owns, when it shouldn't use them all. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
-| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. The downloadable app enrolls Off with `myce invite --app`. |
+| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. The downloadable app enrolls Off with a short code from `myce invite --app`. |
 | `--memory-gb GB` (worker) | Memory of a card that can't report it. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 | `--config PATH` | An existing installation outside the default place. |
@@ -197,24 +197,34 @@ machine reinstalls the worker once it and its jobs have exited. It keeps its
 saved identity when the custody ledger survives. For upgrades, use
 [release approval](#rolling-fleet-upgrades).
 
-**Personal Mac app.** Use `myce invite --app` to print a code for the signed
-[menu-bar installer](../apps/macos-menubar/README.md). Pass
-`--queue HTTPS_JOINING_ORIGIN` when the current queue address is unreachable
-from the new machine. The app joins Off and keeps the worker Off at login.
-Use `myce status --json` to see the personal machine's state.
+**Personal Mac app.** Run `myce invite --app` on a fleet machine. It prints a
+12-character join code such as `K7QM-4XHT-9RWD`. The code works once and
+expires after 15 minutes (`--expires` allows up to 1h). Open the
+[menu-bar app](../apps/macos-menubar/README.md) on the new Mac. It looks for
+the fleet on the local network, then asks only for the code. Off the fleet's
+network, pass `--queue HOST[:PORT]`; the code then ends in `@HOST:PORT`. The
+app shows each join step as it runs. It joins Off and keeps the worker Off at
+login. Use `myce status --json` to see the personal machine's state.
 
 **Personal Windows app.** Install the x64 MSI from [GitHub Releases](https://github.com/1kuna/mycelium/releases)
 on Windows 11 with WSL2 and the GPU driver already available. The installer
 upgrades earlier Windows MSI releases and removes the retired r6 Host Bridge
-for the installing user. Open Mycelium from Start, paste a fresh code from
-`myce invite --app`. The **Storage drive** list shows each fixed NTFS drive's
-capacity and available space. Mycelium suggests the drive with the most free
-space. Keep it or select another drive, then click **Join fleet**. Mycelium puts
-the worker data and its dedicated WSL2 disk on the chosen drive. It joins
-**Off** and runs qualification checks. Click
-**Turn On** to lend compute. Generate the code when the Windows user is ready
-to paste it and deliver it privately. Use `--queue HTTPS_JOINING_ORIGIN` if the
-Windows machine needs a different reachable HTTPS joining address.
+for the installing user. It ends on a finish page with **Launch Mycelium**.
+Enter a fresh code from `myce invite --app`. The **Storage drive** list shows
+each fixed NTFS drive's capacity and available space. Mycelium suggests the
+drive with the most free space. Keep it or select another drive, then click
+**Join fleet**. The window lists each step with its elapsed time: finding the
+fleet, verifying the code, setting up the dedicated WSL2 distro (with download
+progress), starting its runtime and job sandbox, registering, and the
+qualification checks. A failed step shows its error. Once the code is
+verified, **Join fleet** resumes from the failed step without a new code. The
+PC joins **Off**. Click **Turn On** to lend compute.
+
+The code never carries the fleet token, pin or ticket. The app proves the code
+to the queue over the TLS connection it reaches, and the queue proves it back
+before the app trusts that identity. A relay or lookalike queue can't
+complete the exchange, and a failed proof voids the code. Discovery only finds
+addresses; it grants nothing.
 
 **Option B: without a signed release.** Copy a `myce` binary for the new
 machine and the fleet credential file (`~/.config/myce/fleet.env`, mode

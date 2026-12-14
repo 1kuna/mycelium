@@ -67,6 +67,7 @@ const (
 	RouteParityDel  = "POST /api/parity/remove"
 	RouteInvite     = "POST /api/invites"
 	RouteRedeem     = "POST /api/invites/redeem" // unauthenticated; pinned TLS joining
+	RouteClaim      = "POST /api/invites/claim"  // unauthenticated; join-code proofs over TLS
 	RouteRelease    = "GET /api/fleet/release"
 	RouteReleaseSet = "POST /api/fleet/release"
 	RouteArtifact   = "GET /api/fleet/artifact"

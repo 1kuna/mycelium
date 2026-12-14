@@ -123,7 +123,9 @@ jobs:
       - name: Test Windows Job Object custody and default subprocess streams
         if: matrix.check == 'runtime'
         shell: pwsh
-        run: go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
+        run: |
+          go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
+          go test -v -count=1 -timeout=2m ./v7/install -run '^TestWindowsDiscovery$'
       - name: Exercise commands, Off and cross-volume recovery on an isolated NTFS volume
         if: matrix.check == 'commands' || matrix.check == 'storage'
         env:
