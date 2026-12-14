@@ -94,36 +94,79 @@ func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error
 	return s.pinned(ctx, fn)
 }
 
+// pin is one generation that readers still hold. Generations share their
+// unchanged pages, so the disk every pin and the head need together is at
+// most the oldest pinned generation plus what was written after it.
+type pin struct {
+	generation
+	order   uint64 // publication order
+	mark    int64  // bytes written when this generation was published
+	readers int
+	ctx     context.Context
+	drop    context.CancelCauseFunc
+}
+
+func (s *Store) oldest() *pin {
+	var first *pin
+	for _, p := range s.pins {
+		if first == nil || p.order < first.order {
+			first = p
+		}
+	}
+	return first
+}
+
+// Caller holds s.mu.
+func (s *Store) held() int64 {
+	p := s.oldest()
+	if p == nil {
+		return 0
+	}
+	return p.Bytes + s.written.Load() - p.mark
+}
+
+func (s *Store) account() {
+	s.stats.PinnedBytes = s.held()
+	s.stats.PeakPinnedBytes = max(s.stats.PeakPinnedBytes, s.stats.PinnedBytes)
+}
+
+// A reader of the head holds nothing the head does not, so admission never
+// depends on other readers. A reader left on an old generation is the one
+// holding disk: publish drops it once that no longer fits.
 func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	s.mu.Lock()
 	g := s.head
 	changed := s.changed
-	if s.pins[g.id] == 0 {
-		if g.Bytes > s.limits.PinnedBytes-s.stats.PinnedBytes {
-			s.mu.Unlock()
-			return busy("pinned bytes full")
-		}
-		s.stats.PinnedBytes += g.Bytes
-		s.stats.PeakPinnedBytes = max(s.stats.PeakPinnedBytes, s.stats.PinnedBytes)
+	p := s.pins[g.id]
+	if p == nil {
+		p = &pin{generation: g, order: s.order, mark: s.headMark}
+		p.ctx, p.drop = context.WithCancelCause(context.Background())
+		s.pins[g.id] = p
 	}
-	s.pins[g.id]++
+	p.readers++
 	s.stats.Readers++
 	s.stats.PeakReaders = max(s.stats.Readers, s.stats.PeakReaders)
+	s.account()
 	s.mu.Unlock()
 	// Expiry drops the root even if a downstream consumer is still
 	// blocked. Every page fetch uses the cancelled context. Its buffer
 	// reservation remains charged until the consumer actually returns.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stopDrop := context.AfterFunc(p.ctx, func() { cancel(context.Cause(p.ctx)) })
+	defer stopDrop()
 	unpin := sync.OnceFunc(func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.stats.Readers--
-		s.pins[g.id]--
-		if s.pins[g.id] == 0 {
-			delete(s.pins, g.id)
-			s.stats.PinnedBytes -= g.Bytes
+		p.readers--
+		if p.readers == 0 {
+			if s.pins[g.id] == p {
+				delete(s.pins, g.id)
+			}
+			p.drop(nil)
 		}
+		s.account()
 	})
 	stop := context.AfterFunc(ctx, unpin)
 	defer stop()
@@ -135,7 +178,12 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	if g.id < 0 {
 		v.cache = new(leafCache)
 	}
-	if err := fn(v); err != nil {
+	err := fn(v)
+	// A dropped reader fails on whichever page fetch comes next.
+	if cause := context.Cause(ctx); errors.Is(cause, ErrBusy) {
+		return cause
+	}
+	if err != nil {
 		return err
 	}
 	return ctx.Err()
