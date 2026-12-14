@@ -24,6 +24,7 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 	"mycelium/v7/plan"
+	"mycelium/v7/probe"
 )
 
 var ref1 = contract.AttemptRef{Job: "job-1", Attempt: 1}
@@ -4027,5 +4028,42 @@ func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
 	case l := <-stager.fetched:
 		t.Fatalf("prefetched the same job again: %+v", l)
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+type laneProber struct {
+	contract.Prober
+	lanes []contract.ExecutionLane
+}
+
+func (p laneProber) Inventory(ctx context.Context) (contract.Inventory, error) {
+	inv, err := p.Prober.Inventory(ctx)
+	inv.Sandbox, inv.Lanes = nil, p.lanes
+	return inv, err
+}
+
+type registerAPI struct{ checkins []contract.Checkin }
+
+func (a *registerAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	a.checkins = append(a.checkins, c)
+	return contract.CheckinReply{}, nil
+}
+func (a *registerAPI) Leave(context.Context, string, bool) (bool, error) { return true, nil }
+
+// The Windows app's host has no sandbox; its WSL lane does (Dec 14 join failure).
+func TestRegisterOffAcceptsASandboxedLane(t *testing.T) {
+	n := contract.NodeConfig{Host: "windows-test", StateRoot: t.TempDir()}
+	windows := contract.ExecutionLane{Kind: contract.MachineKind{OS: "windows"}, PlainCommands: true}
+	linux := contract.ExecutionLane{Kind: contract.MachineKind{OS: "linux"}, Sandbox: []string{"bwrap"}, PlainCommands: true}
+	api := &registerAPI{}
+	if err := RegisterOff(t.Context(), api, laneProber{probe.Fake(4, 8, nil), []contract.ExecutionLane{linux, windows}}, n, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.checkins) != 1 || len(api.checkins[0].Inventory.Lanes) != 2 {
+		t.Fatalf("registration did not carry both lanes: %+v", api.checkins)
+	}
+	err := RegisterOff(t.Context(), &registerAPI{}, laneProber{probe.Fake(4, 8, nil), []contract.ExecutionLane{windows}}, n, "test")
+	if err == nil || !strings.Contains(err.Error(), "kernel sandbox") {
+		t.Fatalf("an unsandboxed worker joined: %v", err)
 	}
 }
