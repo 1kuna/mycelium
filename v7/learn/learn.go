@@ -107,13 +107,12 @@ type PoolPeaks struct {
 // record retention) without changing any estimate. Build starts from a
 // State and folds the observations still retained after it.
 type State struct {
-	Routes   map[string]*route             `json:"routes,omitempty"`
-	Windows  map[string]*window            `json:"windows,omitempty"`
-	Siblings map[string]*window            `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
-	Firsts   map[string][]uint64           `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
-	Seen     map[string]bool               `json:"seen,omitempty"`     // works already in Firsts
-	Rate     map[string]*ratio             `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
-	Staged   map[contract.WorkKey]*moments `json:"staged,omitempty"`
+	Routes   map[string]*route   `json:"routes,omitempty"`
+	Windows  map[string]*window  `json:"windows,omitempty"`
+	Siblings map[string]*window  `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
+	Firsts   map[string][]uint64 `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
+	Seen     map[string]bool     `json:"seen,omitempty"`     // works already in Firsts
+	Rate     map[string]*ratio   `json:"rate,omitempty"`     // machine -> fetched bytes over staging seconds
 	// Readers outside the estimator: the portability report's clean peaks
 	// and each machine's interruption count (host faults and planned ends).
 	CleanPeaks    map[contract.WorkKey]PoolPeaks `json:"clean_peaks,omitempty"`
@@ -139,9 +138,6 @@ func (s *State) init() {
 	}
 	if s.Rate == nil {
 		s.Rate = map[string]*ratio{}
-	}
-	if s.Staged == nil {
-		s.Staged = map[contract.WorkKey]*moments{}
 	}
 	if s.CleanPeaks == nil {
 		s.CleanPeaks = map[contract.WorkKey]PoolPeaks{}
@@ -185,11 +181,6 @@ func (s *State) Clone() *State {
 		for k, r := range s.Rate {
 			r := *r
 			out.Rate[k] = &r
-		}
-		out.Staged = make(map[contract.WorkKey]*moments, len(s.Staged))
-		for k, m := range s.Staged {
-			m := *m
-			out.Staged[k] = &m
 		}
 		out.CleanPeaks = maps.Clone(s.CleanPeaks)
 		out.Interruptions = maps.Clone(s.Interruptions)
@@ -343,12 +334,6 @@ func (s *State) fold(o *contract.Observation) {
 		}
 		r.Bytes, r.Secs = r.Bytes*decay+float64(o.StagedBytes), r.Secs*decay+o.Staging.Seconds()
 	}
-	st := s.Staged[o.Work]
-	if st == nil {
-		st = &moments{}
-		s.Staged[o.Work] = st
-	}
-	st.add(float64(o.StagedBytes))
 	if o.MemoryWork == "" {
 		return // the execution recipe was not recorded and cannot be recovered
 	}
@@ -400,7 +385,7 @@ func (w *window) current() uint64 {
 // Estimate answers the one estimate for a route. Each term takes the exact
 // machine's evidence when it has any, then the same work and variant on the
 // same platform, then the no-history value the design's table gives.
-func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v contract.Variant, m contract.MachineView) contract.Estimate {
+func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v contract.Variant, m contract.MachineView, fetch uint64) contract.Estimate {
 	kind := m.Inventory.KindFor(v.Target)
 	vk := contract.VariantKeyOn(v, kind)
 	layout := kind.MemoryLayout
@@ -429,7 +414,7 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
 		out.SaveTime = secs(r.Save.mean())
 	}
-	out.Setup = e.setup(work, v, m, exact, plat)
+	out.Setup = e.setup(v, m, fetch, exact, plat)
 	fam := family(vk, layout)
 	host, device := v.DeclaredMemory(layout)
 	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes), host, true)
@@ -445,16 +430,20 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 
 func secs(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 
-// setup is zero for a prepared route apart from staging (the work's usual
-// staged bytes over the machine's measured staging rate). An unprepared
-// route costs its measured setup on this machine since its fingerprint,
-// else its mean on the other machines of the platform, else it is unknown.
-// A fingerprint change resets the machine's own term: its evidence is keyed
-// by fingerprint and never returns through the platform.
-func (e *estimator) setup(work contract.WorkKey, v contract.Variant, m contract.MachineView, exact, plat *route) time.Duration {
+// setup is staging, the bytes the route must fetch over the machine's
+// measured fetch rate, plus the build when the route is unprepared: its
+// measured setup on this machine since its fingerprint, else its mean on the
+// other machines of the platform. Either part without evidence makes it
+// unknown. A fingerprint change resets the machine's own term: its evidence
+// is keyed by fingerprint and never returns through the platform.
+func (e *estimator) setup(v contract.Variant, m contract.MachineView, fetch uint64, exact, plat *route) time.Duration {
 	var staging time.Duration
-	if st, r := e.Staged[work], e.Rate[m.ID]; st.known() && st.mean() > 0 && r != nil && r.Bytes > 0 {
-		staging = secs(st.mean() / (r.Bytes / r.Secs))
+	if fetch > 0 {
+		r := e.Rate[m.ID]
+		if r == nil || r.Bytes <= 0 || r.Secs <= 0 {
+			return contract.Unknown
+		}
+		staging = secs(float64(fetch) / (r.Bytes / r.Secs))
 	}
 	if contract.Prepared(v, m.Ready) {
 		return staging

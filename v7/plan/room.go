@@ -17,6 +17,7 @@ import (
 // fences heads keep on it.
 type machine struct {
 	volumes   diskRoom
+	held      map[string]bool // its input cache keys (MachineView.Held)
 	live      map[contract.AttemptRef]*holder
 	v         *contract.MachineView
 	pools     map[string]*pool
@@ -36,6 +37,7 @@ type machine struct {
 	startHeld bool
 	atReserve bool
 	released  bool // sample still includes RAM from a released attempt
+	due       bool // withheld only until that reading: room is due at its next report
 
 	setupFree       int
 	preparationHeld bool
@@ -163,6 +165,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := accountMemory(mv)
 	m.volumes = newDiskRoom(mv)
+	m.held = mv.Held()
 	m.setupFree = contract.SetupLimit(mv.SetupPermits)
 	m.preparationHeld = mv.PreparationHeld || mv.BuildRAM > 0 || contract.OtherPreparation(mv.Environments, "") != ""
 	if m.preparationHeld {
@@ -331,6 +334,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a RAM reading after a memory stop")
 		r.Clears, r.Next = "a new RAM reading arrives", "wait for the next memory reading"
 	case m.released:
+		m.due = true
 		by := p.soon(m)
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a memory reading after release")
 		r.Clears, r.Next = "a new memory reading arrives", "wait for the next memory reading"

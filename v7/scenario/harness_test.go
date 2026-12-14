@@ -347,6 +347,8 @@ type held struct {
 	began     *time.Time    // when its command began, as a worker stamps it; nil if refused
 	foot      uint64        // RAM footprint the double reports
 	run       time.Duration // run time its result reports; 0 = a minute
+	staged    uint64        // bytes its result reports fetching
+	staging   time.Duration // time its result reports staging them
 }
 
 func (f *fleet) join(k kind, id string) *machine {
@@ -546,6 +548,7 @@ func (m *machine) exit(job string, exitCode int, outputs map[string]string) erro
 		m.f.t.Fatalf("%s holds no attempt of %s", m.id, job)
 	}
 	res := contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &exitCode, Released: true, Run: cmp.Or(a.run, time.Minute), StartedAt: a.began,
+		Setup: a.staging, Staging: a.staging, StagedBytes: a.staged,
 		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: a.foot, Clean: true}}}
 	switch {
 	case a.stop != nil && exitCode != 0:

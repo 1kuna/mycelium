@@ -443,14 +443,21 @@ func coreReason(j *store.Job) *contract.Reason {
 	return nil
 }
 
-// fillEstimates asks the estimator about every route.
+// fillEstimates asks the estimator about every route, each priced with the
+// bytes it would fetch to its machine.
 func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
+	held := make([]map[string]bool, len(s.Machines))
+	for mi := range s.Machines {
+		held[mi] = s.Machines[mi].Held()
+	}
 	for i := range s.Jobs {
 		j := &s.Jobs[i]
 		j.Estimates = map[contract.RouteKey]contract.Estimate{}
-		for vi, v := range j.Variants {
-			for _, m := range s.Machines {
-				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(j.ID, j.Work, j.MemoryWork, v, m)
+		for mi := range s.Machines {
+			m := &s.Machines[mi]
+			fetch := j.Fetch(m, held[mi])
+			for vi, v := range j.Variants {
+				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(j.ID, j.Work, j.MemoryWork, v, *m, fetch)
 			}
 		}
 	}
