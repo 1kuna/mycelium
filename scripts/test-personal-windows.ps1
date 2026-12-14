@@ -34,38 +34,37 @@ function Assert-Install([string] $Version) {
     }
 }
 
-# The finish page, read from the built MSI's tables: a "Launch Mycelium"
-# box ticked by default, and Finish running the launch action for the
-# installed app only while it is ticked.
-function Msi-Rows([string] $Sql) {
-    $installer = New-Object -ComObject WindowsInstaller.Installer
-    $db = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @((Resolve-Path -LiteralPath $Msi).ProviderPath, 0))
-    $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($Sql))
-    $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
-    $rows = @()
-    while ($record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)) {
-        $count = $record.GetType().InvokeMember('FieldCount', 'GetProperty', $null, $record, $null)
-        $rows += ,@(1..$count | ForEach-Object { $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @($_)) })
-    }
-    $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null) | Out-Null
-    return ,$rows
-}
+# The finish page, read from the built MSI (decompiled by WiX's dark): a
+# "Launch Mycelium" box ticked by default, and Finish running the launch
+# action for the installed app only while it is ticked.
+$wix = Join-Path ${env:ProgramFiles(x86)} 'WiX Toolset v3.14\bin'
+if ($env:WIX) { $wix = Join-Path $env:WIX 'bin' }
+$source = Join-Path $env:RUNNER_TEMP 'mycelium-msi.wxs'
+& (Join-Path $wix 'dark.exe') -nologo (Resolve-Path -LiteralPath $Msi).ProviderPath -o $source | Out-Null
+$ns = @{ w = 'http://schemas.microsoft.com/wix/2006/wi' }
+function Msi-Nodes([string] $XPath) { @(Select-Xml -LiteralPath $source -XPath $XPath -Namespace $ns | ForEach-Object Node) }
 function Msi-Property([string] $Name) {
-    $rows = Msi-Rows "SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = '$Name'"
-    if ($rows.Count -ne 1) { throw "The MSI has no $Name property" }
-    return $rows[0][0]
+    $p = Msi-Nodes "//w:Property[@Id='$Name']"
+    if ($p.Count -ne 1) { throw "The MSI has no $Name property" }
+    return $p[0].Value
 }
+try {
 if ((Msi-Property 'WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT') -ne 'Launch Mycelium') { throw 'The finish page does not offer Launch Mycelium' }
 if ((Msi-Property 'WIXUI_EXITDIALOGOPTIONALCHECKBOX') -ne '1') { throw 'Launch Mycelium is not ticked by default' }
-$box = Msi-Rows "SELECT ``Type``, ``Property`` FROM ``Control`` WHERE ``Dialog_`` = 'ExitDialog' AND ``Property`` = 'WIXUI_EXITDIALOGOPTIONALCHECKBOX'"
-if ($box.Count -ne 1 -or $box[0][0] -ne 'CheckBox') { throw 'The finish page has no Launch Mycelium checkbox' }
-$finish = Msi-Rows "SELECT ``Condition`` FROM ``ControlEvent`` WHERE ``Dialog_`` = 'ExitDialog' AND ``Control_`` = 'Finish' AND ``Event`` = 'DoAction' AND ``Argument`` = 'LaunchMycelium'"
-if ($finish.Count -ne 1 -or $finish[0][0] -notmatch 'WIXUI_EXITDIALOGOPTIONALCHECKBOX\s*=\s*1') { throw 'Finish does not launch Mycelium when the box is ticked' }
-$action = Msi-Rows "SELECT ``Source``, ``Target`` FROM ``CustomAction`` WHERE ``Action`` = 'LaunchMycelium'"
-if ($action.Count -ne 1 -or $action[0][1] -ne 'WixShellExec') { throw 'The launch action is not a shell launch' }
+if ((Msi-Nodes "//w:Dialog[@Id='ExitDialog']/w:Control[@Type='CheckBox' and @Property='WIXUI_EXITDIALOGOPTIONALCHECKBOX']").Count -ne 1) {
+    throw 'The finish page has no Launch Mycelium checkbox'
+}
+$launch = Msi-Nodes "//w:Dialog[@Id='ExitDialog']/w:Control[@Id='Finish']/w:Publish[@Event='DoAction' and @Value='LaunchMycelium']"
+if ($launch.Count -ne 1 -or $launch[0].InnerText -notmatch 'WIXUI_EXITDIALOGOPTIONALCHECKBOX\s*=\s*1') {
+    throw 'Finish does not launch Mycelium when the box is ticked'
+}
+if ((Msi-Nodes "//w:CustomAction[@Id='LaunchMycelium' and @DllEntry='WixShellExec']").Count -ne 1) { throw 'The launch action is not a shell launch' }
 if ((Msi-Property 'WixShellExecTarget') -ne '[#Tray]') { throw 'The launch action does not target the installed app' }
-$tray = Msi-Rows "SELECT ``FileName`` FROM ``File`` WHERE ``File`` = 'Tray'"
-if ($tray.Count -ne 1 -or $tray[0][0] -notmatch 'Mycelium\.exe$') { throw 'The launch target is not Mycelium.exe' }
+if ((Msi-Nodes "//w:File[@Id='Tray' and @Name='Mycelium.exe']").Count -ne 1) { throw 'The launch target is not Mycelium.exe' }
+} catch {
+    Msi-Nodes "//w:Dialog[@Id='ExitDialog'] | //w:CustomAction[@Id='LaunchMycelium'] | //w:File[@Id='Tray']" | ForEach-Object OuterXml | Write-Host
+    throw
+}
 
 Install-Msi '/i' $PreviousMsi 'install'
 Assert-Install $PreviousVersion
