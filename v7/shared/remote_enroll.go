@@ -36,7 +36,7 @@ func (e Enrollment) ProvisionRemote(ctx context.Context, j *store.Journal, membe
 		return store.ReplicaID{}, ErrInvalidBootstrap
 	}
 	offer := stagedMember{Seed: e.Data.Current(), Voters: e.Voters}
-	return j.ProvisionProjection(ctx, e.Paths, member, m, e.Data, func(_ *os.Root, id store.ReplicaID, bind func() error) error {
+	return j.IssueSeed(ctx, member, m, e.Data, nil, func(_ *os.Root, id store.ReplicaID, bind func() error) error {
 		offer.Identity = id
 		enc := json.NewEncoder(out)
 		dec := json.NewDecoder(io.LimitReader(in, 4096))
@@ -82,6 +82,9 @@ func (e Enrollment) AcceptRemote(ctx context.Context, member uint64, key ed25519
 	if len(key) != ed25519.PublicKeySize || !id.Valid() || id.Member != member || id.Cluster != m.Cluster || id.SealedSeq != offer.Seed.Sequence || offer.Voters != e.Voters {
 		return store.ReplicaID{}, ErrInvalidBootstrap
 	}
+	if err := e.Data.VerifySeedCopy(ctx); err != nil {
+		return store.ReplicaID{}, err
+	}
 	root, err := memberfs.OpenLog(e.Paths.Log)
 	if err != nil {
 		return store.ReplicaID{}, err
@@ -90,9 +93,6 @@ func (e Enrollment) AcceptRemote(ctx context.Context, member uint64, key ed25519
 	err = e.Data.Freeze(ctx, func(v *paged.View, check func() error) error {
 		if v.Root() != offer.Seed {
 			return ErrInvalidBootstrap
-		}
-		if err := v.Verify(); err != nil {
-			return err
 		}
 		return publishLog(e.Paths, conf)(root, id, func() error {
 			var nonce [32]byte
@@ -114,4 +114,25 @@ func (e Enrollment) AcceptRemote(ctx context.Context, member uint64, key ed25519
 		return store.ReplicaID{}, err
 	}
 	return id, enc.Encode(id)
+}
+
+func (e Enrollment) Finish(ctx context.Context, j *store.Journal, seed *store.DB, inventory io.Reader) error {
+	m, _, err := e.manifest(0, inventory)
+	if err != nil {
+		return err
+	}
+	return j.FinishSeed(ctx, seed, e.Data, m)
+}
+
+func (e Enrollment) ProvisionOwner(ctx context.Context, j *store.Journal, member uint64, inventory io.Reader) (store.ReplicaID, error) {
+	m, conf, err := e.manifest(member, inventory)
+	if err != nil {
+		return store.ReplicaID{}, err
+	}
+	root, err := memberfs.OpenLog(e.Paths.Log)
+	if err != nil {
+		return store.ReplicaID{}, err
+	}
+	defer root.Close()
+	return j.IssueSeed(ctx, member, m, e.Data, root, publishLog(e.Paths, conf))
 }

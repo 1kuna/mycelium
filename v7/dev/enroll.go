@@ -9,6 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
@@ -28,12 +31,20 @@ type enrollmentPlan struct {
 	Config  memberConfig
 }
 
-// EnrollQueue uses one pinned seed per voter. Stage in a private directory
-// and copy only the closed projection to the remote machine. The two ends
-// of issue/accept communicate over the operator's authenticated pipes.
+// EnrollQueue transfers one online seed to all voters. The operator
+// connects each pair of commands over authenticated private pipes.
 func EnrollQueue(ctx context.Context, dir, phase string, in io.Reader, out io.Writer) error {
+	var target uint64
+	if name, id, ok := strings.Cut(phase, "="); ok && name == "issue" {
+		var err error
+		target, err = strconv.ParseUint(id, 10, 64)
+		if err != nil || target == 0 {
+			return shared.ErrInvalidBootstrap
+		}
+		phase = name
+	}
 	switch phase {
-	case "prepare", "seal", "local", "issue", "accept", "copy", "send", "receive":
+	case "local", "issue", "accept", "copy", "send", "receive":
 	default:
 		return shared.ErrInvalidBootstrap
 	}
@@ -53,10 +64,7 @@ func EnrollQueue(ctx context.Context, dir, phase string, in io.Reader, out io.Wr
 			return err
 		}
 		return paged.SendSeed(ctx, projection, base, out)
-	case "prepare":
-		if err := os.Mkdir(projection, 0700); err != nil {
-			return err
-		}
+
 	}
 	e.Data, err = paged.Open(projection, plan.Cluster, c.Limits)
 	if err != nil {
@@ -102,45 +110,23 @@ func EnrollQueue(ctx context.Context, dir, phase string, in io.Reader, out io.Wr
 		return err
 	}
 	defer journal.Close()
-	if phase == "prepare" {
-		if _, err := journal.BackupSeed(ctx, e.Paths); err != nil {
-			return err
-		}
-		seed, err := store.OpenSeed(e.Paths.Queue)
-		if err != nil {
-			return err
-		}
-		defer seed.Close()
-		if err := seed.ConvertSeed(ctx, e.Data); err != nil {
-			return err
-		}
-		if err := e.Data.PrepareIndex(ctx); err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(e.Data.Current())
-	}
 	inventory, err := os.Open(filepath.Join(dir, "inventory"))
 	if err != nil {
 		return err
 	}
 	defer inventory.Close()
 	switch phase {
-	case "seal":
-		if c.StoreMember != plan.Member {
-			return shared.ErrInvalidBootstrap
-		}
-		return e.Seal(ctx, journal, inventory)
 	case "local":
 		if c.StoreMember != plan.Member {
 			return shared.ErrInvalidBootstrap
 		}
-		c.Identity, err = e.Provision(ctx, journal, plan.Member, inventory)
+		c.Identity, err = e.ProvisionOwner(ctx, journal, plan.Member, inventory)
 		if err != nil {
 			return err
 		}
 		return saveDecision(filepath.Join(dir, "member.json"), c)
 	case "issue":
-		if c.StoreMember == plan.Member {
+		if c.StoreMember != plan.Member || target == c.StoreMember || !slices.Contains(plan.Voters[:], target) {
 			return shared.ErrInvalidBootstrap
 		}
 		seed, err := os.ReadFile(filepath.Join(filepath.Dir(plan.Source), "member", "return.key"))
@@ -154,7 +140,7 @@ func EnrollQueue(ctx context.Context, dir, phase string, in io.Reader, out io.Wr
 		if !signer.Public().(ed25519.PublicKey).Equal(c.SealKey) {
 			return shared.ErrInvalidBootstrap
 		}
-		_, err = e.ProvisionRemote(ctx, journal, plan.Member, inventory, signer, in, out)
+		_, err = e.ProvisionRemote(ctx, journal, target, inventory, signer, in, out)
 		return err
 	default:
 		return shared.ErrInvalidBootstrap
@@ -181,7 +167,7 @@ func readEnrollment(dir string) (enrollmentPlan, error) {
 
 // The private staging directory sits beside member. It never selects
 // authority on restart. Only an installed member does that.
-func (n *QueueNode) followQueue(ctx context.Context) error {
+func (n *QueueNode) followQueue(ctx context.Context, published func() error) error {
 	dir := filepath.Join(filepath.Dir(n.cfg.DB), "staging")
 	plan, err := readEnrollment(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -224,7 +210,9 @@ func (n *QueueNode) followQueue(ctx context.Context) error {
 		return err
 	}
 	defer data.Close()
-	return j.FollowSeed(ctx, seed, data, func(root paged.Root) error {
+	ready := false
+	err = j.FollowSeed(ctx, seed, data, func(root paged.Root) error {
+		ready = true
 		// Replace a status file atomically so an operator can compare this
 		// cursor with the serving queue before starting the transfer.
 		raw, err := json.Marshal(root)
@@ -235,6 +223,45 @@ func (n *QueueNode) followQueue(ctx context.Context) error {
 		if err := os.WriteFile(temp, raw, 0600); err != nil {
 			return err
 		}
-		return os.Rename(temp, filepath.Join(dir, "cursor.json"))
+		if err := os.Rename(temp, filepath.Join(dir, "cursor.json")); err != nil {
+			return err
+		}
+		if published != nil {
+			return published()
+		}
+		return nil
 	})
+
+	if !ready || ctx.Err() == nil || !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return finishEnrollment(ctx, dir, plan, j, seed, data)
+}
+
+// Only an explicitly armed shutdown finishes the tail. If the copy is
+// behind, leave the journal and standalone source available for retry.
+func finishEnrollment(ctx context.Context, dir string, plan enrollmentPlan, j *store.Journal, seed *store.DB, data *paged.Store) error {
+	var cluster [16]byte
+	raw, err := os.ReadFile(filepath.Join(dir, "cutover.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if json.Unmarshal(raw, &cluster) != nil || cluster != plan.Cluster {
+		return shared.ErrInvalidBootstrap
+	}
+	inventory, err := os.Open(filepath.Join(dir, "inventory"))
+	if err != nil {
+		return err
+	}
+	defer inventory.Close()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	e := shared.Enrollment{Voters: plan.Voters, Data: data}
+	if err := e.Finish(ctx, j, seed, inventory); err != nil {
+		return err
+	}
+	return saveDecision(filepath.Join(dir, "sealed.json"), data.Current())
 }

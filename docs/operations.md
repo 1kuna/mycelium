@@ -801,40 +801,36 @@ activation unverified. See [queue runtime status](status.md#queue-runtime).
 
 ### Enroll three queue members
 
-Use an absolute private member directory beside each queue database. Its
-presence selects replication on restart. Keep the source service stopped
-through issuance. Prepare one directory on the source per voter, using
-the actual member directory for the file owner. Each holds the same
-nonempty `inventory` and an `enrollment.json` with the absolute `Source`
-database, numeric `Member`, ordered three-element `Voters`, fresh 16-byte
-`Cluster` array and that voter's `Config` (see [memberConfig](../v7/dev/member.go)).
-Keep the Ed25519 seed for `SealKey` in the owner's private `return.key`.
-Install each member's own `member.crt`, `member.key` and the other two
-public pins as `peer-ID.der` on its host.
+Use a private `staging` directory beside the serving database and a private
+`member` directory beside each stopped destination database. Each holds
+`enrollment.json` with numeric `Member`, ordered three-element `Voters`,
+a fresh 16-byte `Cluster` array and that voter's `Config` (see
+[memberConfig](../v7/dev/member.go)). Only the owner sets `Source` to the
+absolute standalone database path. Put the nonempty private `inventory`
+and the Ed25519 seed for `SealKey` in `return.key` on the owner. Install
+each member's own `member.crt`, `member.key` and the other two public pins
+as `peer-ID.der` on its host.
 
-For online staging place the owner's plan in a private `staging` directory
-beside the source database before normal startup. The standalone queue
-serves while it backs up the database and follows the journal.
-`staging/cursor.json` shows the latest published root. After it appears,
+Start standalone normally. The queue serves while it backs up the
+database and follows the journal. After `staging/cursor.json` appears,
 run `myce queue enroll copy STAGING` and transfer the resulting closed
-`transfer.db` to each stopped destination as `projection/projection.db`.
-Give each destination its own plan, with `Source` omitted. Connect
-`myce queue enroll send STAGING` to `myce queue enroll receive DIR`
-over an authenticated duplex pipe. The first receive verifies the copy
-and subsequent transfers send only changed keys. Repeat while the queue
-serves. Staging alone leaves the source in charge.
+`transfer.db` to each destination as `projection/projection.db`.
+Connect `myce queue enroll send STAGING` to `myce queue enroll receive DIR`
+over an authenticated duplex pipe. The first receive verifies the copy.
+Repeat to send changes while the queue serves.
 
-For offline enrollment use separate source directories as follows.
-Run `myce queue enroll prepare DIR` for each source directory. Check the
-three printed roots match. Run `myce queue enroll seal DIR` then
-`myce queue enroll local DIR` on the owner. For each remote voter copy
-its closed `projection` directory and plan to the destination, omitting
-`Source` there. Connect standard input and output of `myce queue enroll
-issue DIR` on the source to `myce queue enroll accept DIR` on its
-destination over an authenticated duplex channel. Each machine creates
-its own log in place. Start the services once all three member files are
-durable. An interrupted issuance can spend an identity even if the
-destination never starts. Keep the source fenced and follow recovery below.
+For cutover put just the cluster array in `staging/cutover.json` and
+stop standalone gracefully. The queue has five seconds to catch up and
+seal. If `sealed.json` is absent, remove the cutover request and resume
+standalone. Otherwise send the final changes to each destination before
+renaming the owner's `staging` directory to `member`. Run
+`myce queue enroll local DIR` there. For each remote voter connect
+`myce queue enroll issue=ID DIR` on the owner to
+`myce queue enroll accept DIR` on its destination over the authenticated
+pipe. Each machine creates its own log in place. Start services once all
+three member files are durable. The first issuance fences standalone.
+Interrupted issuance can spend a vote even if the destination never
+starts. Keep the source fenced and follow recovery below.
 
 To return to a single writer run `python3 scripts/v7-queue-return.py CONFIG`.
 The private JSON file contains a `members` array, file owner first. Give each
