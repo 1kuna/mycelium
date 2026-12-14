@@ -24,11 +24,11 @@ const (
 // allowance is the measured check-in allowance: three periods, or twice the
 // longest recent gap between check-ins, whichever is longer.
 func (m *machine) allowance() time.Duration {
-	a := 3 * m.period
+	a := contract.SilentPeriods * m.period
 	for _, g := range m.gaps {
 		a = max(a, 2*g)
 	}
-	return max(a, 3*busyPeriod)
+	return max(a, contract.SilentPeriods*busyPeriod)
 }
 
 type machineContact struct {

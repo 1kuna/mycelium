@@ -139,6 +139,51 @@ func TestStalledCheckinLeavesTimeForAnotherHeartbeat(t *testing.T) {
 	})
 }
 
+// slowQueue answers each check-in after its delay, as a queue does when
+// its commits wait on a stalled disk.
+type slowQueue struct {
+	contract.WorkerAPI
+	delay time.Duration
+}
+
+func (api *slowQueue) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	select {
+	case <-time.After(api.delay):
+		return api.WorkerAPI.Checkin(ctx, c)
+	case <-ctx.Done():
+		return contract.CheckinReply{}, ctx.Err()
+	}
+}
+
+// On Dec 14 queue commits took about 1.5 s while every busy worker gave its
+// check-in 1 s, so each one was cancelled and every machine fell silent.
+func TestCheckinsLandWhenTheQueueIsSlowerThanThePeriod(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.api.push(contract.CheckinReply{Period: time.Second})
+		h.w.cycle(h.ctx)
+		h.w.cfg.API = &slowQueue{WorkerAPI: h.api, delay: 1500 * time.Millisecond}
+		for range 3 {
+			h.w.cycle(h.ctx)
+		}
+		if got := len(h.api.checkins); got < 2 {
+			t.Fatalf("no check-in landed against a queue slower than the period")
+		}
+		h.w.cfg.API = &slowQueue{WorkerAPI: h.api, delay: time.Hour}
+		before := len(h.api.checkins)
+		started := time.Now()
+		for range 10 {
+			h.w.cycle(h.ctx)
+		}
+		if waited := time.Since(started); waited > 10*maxCheckinWait {
+			t.Fatalf("unanswered check-ins waited %v, want each bounded by %v", waited, maxCheckinWait)
+		}
+		if len(h.api.checkins) != before {
+			t.Fatalf("a check-in landed against a queue that never answers")
+		}
+	})
+}
+
 // A lost reply re-delivers start; duplicates are ignored; the attempt runs
 // once, and its accepted result carries its outputs.
 func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
