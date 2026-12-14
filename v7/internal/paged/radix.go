@@ -28,6 +28,9 @@ func digit(key []byte, at int) byte {
 }
 
 func (d directory) root() (pageRef, error) {
+	if b := d.batch(); b != nil && b.roots[d.kind] != nil {
+		return *b.roots[d.kind], nil
+	}
 	var raw []byte
 	var p pageRef
 	err := d.db.QueryRowContext(d.ctx, "SELECT ref FROM directory WHERE gen=? AND kind=?", d.gen, d.kind).Scan(&raw)
@@ -71,11 +74,12 @@ func (d directory) find(key []byte, next bool) (leaf, error) {
 		if depth > 2*prefix {
 			return leaf{}, ErrCorrupt
 		}
-		data, err := d.page(p)
+		node, err := d.readPage(p)
 		if err != nil {
 			return leaf{}, err
 		}
 		if !p.Branch {
+			data := node.data
 			l := leaf{p.Low[:prefix], data}
 			if len(data)%d.kind.width() != 0 || len(data) < d.kind.width() || !bytes.Equal(data[:prefix], l.lo) {
 				return leaf{}, ErrCorrupt
@@ -86,10 +90,7 @@ func (d directory) find(key []byte, next bool) (leaf, error) {
 			}
 			return l, nil
 		}
-		refs, err := children(data)
-		if err != nil {
-			return leaf{}, err
-		}
+		refs := node.children
 		// For a successor, descend to the first subtree containing a
 		// greater key. A seek past a leaf always supplies its last key.
 		i := sort.Search(len(refs), func(i int) bool {
@@ -120,10 +121,6 @@ func (d directory) edit(data []byte, remove bool) error {
 	if err != nil {
 		return err
 	}
-	raw, err := binary.Append(nil, binary.BigEndian, ref)
-	if err != nil {
-		return err
-	}
 	if cache := d.cache(); cache != nil {
 		for i := range cache.pages {
 			entry := &cache.pages[i]
@@ -132,13 +129,28 @@ func (d directory) edit(data []byte, remove bool) error {
 			}
 		}
 	}
-	_, err = d.db.ExecContext(d.ctx, "UPDATE directory SET ref=? WHERE gen=? AND kind=?", raw, d.gen, d.kind)
-	return err
+	if b := d.batch(); b != nil {
+		b.roots[d.kind] = &ref
+		if b.bytes >= 8<<20 {
+			return d.db.(*stepTx).flushRadix(d.ctx)
+		}
+		return nil
+	}
+	return d.setRoot(ref)
 }
 
 // Only pages created by this private generation can be discarded here.
 // Older pages may still be reachable from another root or a read pin.
 func (d directory) discard(p pageRef) error {
+	if b := d.batch(); b != nil {
+		if page, ok := b.pages[p.ID]; ok {
+			b.bytes -= page.size()
+			delete(b.pages, p.ID)
+		}
+		if p.ID < 0 {
+			return nil
+		}
+	}
 	if p.ID == 0 {
 		return nil
 	}
@@ -152,15 +164,16 @@ func (d directory) rewrite(p pageRef, edits []byte, remove bool) (pageRef, error
 		return p, nil
 	}
 	var refs []pageRef
-	var data []byte
+	var node radixPage
 	if p.ID != 0 {
 		var err error
-		data, err = d.page(p)
+		node, err = d.readPage(p)
 		if err != nil {
 			return pageRef{}, err
 		}
 	}
 	if !p.Branch {
+		data := node.data
 		if len(data)%width != 0 {
 			return pageRef{}, ErrCorrupt
 		}
@@ -182,7 +195,7 @@ func (d directory) rewrite(p pageRef, edits []byte, remove bool) (pageRef, error
 			return pageRef{}, nil
 		}
 		if len(data) <= leafCapacity*width {
-			return d.writePage(data, nil)
+			return d.stagePage(data, nil)
 		}
 		edits = data
 	} else {
@@ -198,10 +211,7 @@ func (d directory) rewrite(p pageRef, edits []byte, remove bool) (pageRef, error
 			}
 			refs = []pageRef{p}
 		} else {
-			refs, err := children(data)
-			if err != nil {
-				return pageRef{}, err
-			}
+			refs := node.children
 			if err := d.discard(p); err != nil {
 				return pageRef{}, err
 			}
@@ -253,7 +263,7 @@ func (d directory) partition(refs []pageRef, edits []byte, remove bool, depth in
 	if len(out) == 1 {
 		return out[0], nil
 	}
-	return d.writePage(nil, out)
+	return d.stagePage(nil, out)
 }
 
 func (d directory) writePage(data []byte, refs []pageRef) (pageRef, error) {

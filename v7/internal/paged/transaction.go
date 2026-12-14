@@ -63,6 +63,9 @@ type statements interface {
 }
 
 func (b *Batch) sql() statements {
+	if b.seedIndex != nil {
+		return b.seedIndex
+	}
 	if b.seed != nil {
 		return b.seed
 	}
@@ -85,6 +88,7 @@ func (v *View) sql() statements {
 const StepPages = 64
 
 type stepTx struct {
+	radix *radixBatch
 	cache *leafCache
 	*sql.Tx
 	pages, reads, writes, operations int64
@@ -355,6 +359,9 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 			err = c.clone(ctx, tx)
 		}
 	case execute:
+		if indexed {
+			work.radix = &radixBatch{gen: c.Generation}
+		}
 		batch := &Batch{store: s, ctx: ctx, id: c.Generation, step: work}
 		before := c.Cursor
 		var done bool
@@ -373,6 +380,9 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 			}
 		} else if err == nil && before == c.Cursor {
 			err = ErrCorrupt
+		}
+		if err == nil {
+			err = work.flushRadix(ctx)
 		}
 		c.Seal.Effects = work.effects
 	case verifyChanges:
