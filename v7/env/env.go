@@ -758,12 +758,14 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		act.ViewReason = viewReason
 		return act, nil
 	}
-	if r.LockedNPM() && exists(dir) {
+	// A stale published build is replaced from scratch, so wait like an
+	// eviction until no attempt can still be running from it.
+	if exists(filepath.Join(dir, markerFile)) || r.LockedNPM() && exists(dir) {
 		c.mu.Lock()
 		held := c.recovered > 0 || c.inUse[r.Key] > 1
 		c.mu.Unlock()
 		if held {
-			return contract.Activation{}, environmentNotReady("an adopted attempt may still be using the legacy npm cache")
+			return contract.Activation{}, environmentNotReady("an attempt may still be using the earlier build of this environment")
 		}
 	}
 	need := c.measuredBytes(r.Key)
@@ -943,7 +945,10 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			}
 		}()
 	}
-	if custom || uv || npm {
+	// A stale published tree carries the published ACL on macOS. Files a
+	// rebuild creates beneath it inherit entries in an order chmod refuses
+	// to extend, so a rebuild starts clean like an unpublished uv install.
+	if custom || uv || npm || exists(filepath.Join(dir, markerFile)) {
 		if err := os.RemoveAll(dir); err != nil {
 			return marker{}, err
 		}
