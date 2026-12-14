@@ -325,14 +325,14 @@ func TestADropNeedsTwoCurrentLists(t *testing.T) {
 	for _, machine := range []string{"a", "b", "c"} {
 		report(machine, true)
 	}
-	x.settle()
-	report("c", false) // c's files changed; its list is on the way
-	if reply := report("a", true); len(reply.Drop) != 0 {
-		t.Fatalf("a was told to drop %v while c's list was unknown", reply.Drop)
+	x.settle() // c, the last in the order, is the surplus copy
+	report("a", false) // a's files changed; its list is on the way
+	if reply := report("c", true); len(reply.Drop) != 0 {
+		t.Fatalf("c was told to drop %v while a's list was unknown", reply.Drop)
 	}
-	report("c", true)
+	report("a", true)
 	x.settle()
-	if reply := report("a", true); !slices.Equal(reply.Drop, kept) {
-		t.Fatalf("a was told to drop %v with two current copies elsewhere, want %v", reply.Drop, kept)
+	if reply := report("c", true); !slices.Equal(reply.Drop, kept) {
+		t.Fatalf("c was told to drop %v with two current copies elsewhere, want %v", reply.Drop, kept)
 	}
 }
