@@ -223,6 +223,9 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   that can run setup or checks stay private. The per-attempt
   `worker_data_deletions` receipt reports `removed` and, when it used the
   shared cache, `retained`. Retained caches remain subject to disk reclamation.
+  An attempt that ends without an accepted result is deleted the same way
+  once the queue releases it; until its receipt arrives the reply lists it in
+  `worker_data_pending` (attempt to host). Job replies show `spec.worker_data`.
 - **Checkpoints.** Every attempt gets `MYCE_CHECKPOINT_DIR`. A `resumable`
   job writes whole monotonic generations; the worker publishes the newest,
   the queue accepts it for the current attempt only, and the next attempt

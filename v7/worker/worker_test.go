@@ -3087,7 +3087,11 @@ func TestNoRetainedDataQueueAbandonsGrant(t *testing.T) {
 			h.until(h.phase(ref1, phase), false)
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: !refused}}})
 			h.cycle()
-			h.until(h.gone(ref1), false)
+			h.until(h.phase(ref1, contract.PhaseReleased), false)
+			h.cycle()
+			if r, ok := h.report(ref1); !ok || r.Deletion == nil || !r.Deletion.Verified {
+				t.Fatalf("abandoned grant sent no deletion receipt: %+v", r)
+			}
 			if _, err := os.Stat(attemptDirs(h.root, "job-1-1").Root); !os.IsNotExist(err) {
 				t.Fatalf("abandoned grant: %v", err)
 			}
@@ -3113,6 +3117,30 @@ func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	h.restart()
 	if b, err := os.ReadFile(output); err != nil || string(b) != "local result" {
 		t.Fatalf("preserved result after stale settlement and restart: %q, %v", b, err)
+	}
+}
+
+// A data-retaining host deletes an ephemeral attempt the queue abandoned
+// (lost contact, moved) and reports a verified receipt, as it does after an
+// accepted result: no ephemeral attempt ends without proof.
+func TestAbandonedEphemeralAttemptSendsReceipt(t *testing.T) {
+	h := newHarness(t)
+	h.api.custodyProofs = true
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	root := h.runner.spec(0).Dirs.Root
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: true}}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.cycle()
+	if r, ok := h.report(ref1); !ok || r.Deletion == nil || !r.Deletion.Verified {
+		t.Fatalf("abandoned ephemeral attempt sent no deletion receipt: %+v", r)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("abandoned ephemeral tree remains: %v", err)
 	}
 }
 

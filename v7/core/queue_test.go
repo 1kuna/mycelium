@@ -3981,3 +3981,58 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 		t.Fatalf("next view retained expired job: %+v %v", later, err)
 	}
 }
+
+// An ephemeral fan-out piece that waits on another job keeps worker_data
+// through submission, freezing and launch, and an attempt the queue
+// abandons ends with the host's deletion receipt, shown as pending until
+// the receipt arrives.
+func TestEphemeralDependentPieceAbandonedAttemptReceipt(t *testing.T) {
+	e := newEnv(t)
+	upstream := spec("split")
+	upstream.Outputs = map[string]string{"out.txt": "out.txt"}
+	uj := e.submit(upstream)
+	parent := spec("name")
+	parent.Advanced = &contract.Advanced{WorkerData: contract.WorkerDataEphemeral}
+	parent.After = &contract.PieceDependency{Job: uj.ID, Outputs: map[string]string{"in.txt": "out.txt"}}
+	parent.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}}}
+	pj := e.submit(parent)
+	child := pj.FanOut.Children[0]
+	if got := e.stored(child).Spec.WorkerData; got != contract.WorkerDataEphemeral {
+		t.Fatalf("frozen piece worker_data = %q", got)
+	}
+	if got := e.job(child).Spec.WorkerData; got != contract.WorkerDataEphemeral {
+		t.Fatalf("status hides worker_data: %q", got)
+	}
+	e.blobs.add(ref(7))
+	up := e.start("m1", "s")
+	must(t, e.complete("m1", "s", up, true, "", contract.FileManifest{"out.txt": ref(7)}))
+	e.checkin("m1", "s")
+	e.tick()
+	d := find(e.checkin("m1", "s"), contract.ActStart)
+	if d == nil || d.Ref.Job != child || d.Launch.WorkerData != contract.WorkerDataEphemeral || d.Launch.Inputs["in.txt"] != ref(7) {
+		t.Fatalf("piece launch lost worker_data or its dependency: %+v", d)
+	}
+	e.checkin("m1", "s", running(d.Ref))
+	e.clock.Advance(machineLossGrace + time.Second) // the host stops checking in
+	e.tick()
+	e.clock.Advance(machineLossGrace + time.Second) // and the expiry settles
+	e.tick()
+	r := contract.AttemptReport{Ref: d.Ref, PrivateData: true, Phase: contract.PhaseExited}
+	release := find(e.checkin("m1", "s", r), contract.ActRelease)
+	if release == nil || !release.ResultAbandoned {
+		t.Fatalf("abandoned attempt not released for discard: %+v", release)
+	}
+	if got := e.job(child).WorkerDataPending; got[d.Ref.Attempt] != "m1" {
+		t.Fatalf("pending deletion not shown: %v", got)
+	}
+	r.Phase, r.Deletion = contract.PhaseReleased, &contract.DeletionReceipt{Machine: "m1", Verified: true, At: t0,
+		Removed: []string{"attempt_tree", "custody_payload"}}
+	e.checkin("m1", "s", r) // releases the ended attempt
+	if reply := e.checkin("m1", "s", r); !slices.Contains(reply.DeletionAcks, d.Ref) {
+		t.Fatalf("abandoned attempt's receipt not acknowledged: %+v", reply)
+	}
+	got := e.job(child)
+	if rc, ok := got.WorkerDataDeletions[d.Ref.Attempt]; !ok || !rc.Verified || len(got.WorkerDataPending) != 0 {
+		t.Fatalf("receipt %v pending %v", got.WorkerDataDeletions, got.WorkerDataPending)
+	}
+}

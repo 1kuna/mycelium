@@ -310,7 +310,10 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		for _, id := range slices.Sorted(maps.Keys(reported)) {
 			r := reported[id]
 			a := w.attemptOr(id)
-			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase != contract.PhaseReleased && a == nil) {
+			// A deletion receipt settles a released attempt. One the queue
+			// still holds live (ended without a result: abandoned) is
+			// released first; the worker repeats the receipt until acked.
+			if r.PrivateData && a == nil && (r.Phase != contract.PhaseReleased || r.Deletion != nil) {
 				if w.custody != nil {
 					w.custody.Deletions = append(w.custody.Deletions, r)
 				} else {
@@ -1169,7 +1172,8 @@ func acknowledgeDeletion(a *store.Attempt, ok bool, machine string, r contract.A
 		}
 		return nil
 	}
-	if !a.ResultTransferred {
+	if !a.ResultTransferred && a.Outcome == contract.OutcomeAccepted {
+		// An accepted outcome whose result never arrived is not settled.
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}

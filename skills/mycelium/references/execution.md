@@ -76,6 +76,9 @@ lacks. Plain `myce status` shows it on its `Environment:` line.
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.
+`spec.worker_data` shows the setting. Every ended attempt gets a receipt,
+including ones lost or moved before a result; until then
+`worker_data_pending["ATTEMPT"]` names the host. Fail closed on pending.
 `environment_view.method` identifies how a view was created. Job status
 shows `environment_view.reason` when preparation used a different path. On repeat
 attempts on the same worker, check for a view and the same

@@ -1447,7 +1447,10 @@ func (w *worker) end(a *attempt) {
 	if private && noProcess && !w.settlePrivateInstall(a) {
 		return
 	}
-	if private && accepted {
+	// The queue accepted the result, or released the attempt knowing it
+	// holds none (abandoned or refused): delete with a receipt either way,
+	// so every ephemeral attempt the queue lets go ends with proof.
+	if private && (accepted || a.discard) {
 		w.finishDeletion(a)
 		return
 	}

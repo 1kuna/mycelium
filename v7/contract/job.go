@@ -112,7 +112,8 @@ type Job struct {
 	PriorityPolicy      *PriorityPolicyRef      `json:"priority_policy,omitempty"`
 	MemoryAttempts      []AttemptMemory         `json:"memory_attempts,omitempty"`
 	WorkerDataDeletions map[int]DeletionReceipt `json:"worker_data_deletions,omitempty"`
-	KeptFiles           map[int]FileManifest    `json:"kept_files,omitempty"` // failed attempt -> its keep_on_failure files (myce result --attempt N)
+	WorkerDataPending   map[int]string          `json:"worker_data_pending,omitempty"` // ended ephemeral attempt -> host that still owes its deletion receipt
+	KeptFiles           map[int]FileManifest    `json:"kept_files,omitempty"`          // failed attempt -> its keep_on_failure files (myce result --attempt N)
 
 	SpecProjection *SpecProjection `json:"spec_projection,omitempty"` // set by Public
 
