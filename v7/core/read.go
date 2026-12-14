@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/learn"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -97,11 +98,15 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 	lastGranted := max(j.Attempt, j.LastGranted)
 	var view contract.View
 	var observations []contract.Observation
+	var learnedPeaks learn.PoolPeaks
 	var work contract.WorkKey
 	var variants []contract.Variant
 	var ext *contract.Extension
 	if q.cfg.Portability != nil {
 		observations, work = q.obs, q.work(j)
+		if q.learned != nil {
+			learnedPeaks = q.learned.CleanPeaks[work]
+		}
 		view = contract.View{At: q.clock.Now(), Plan: q.plan, Policy: q.policy}
 		for _, m := range q.machines {
 			view.Machines = append(view.Machines, q.machineView(m, view.At, nil))
@@ -113,6 +118,10 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
 	}
 	if report := out.Portability; report != nil {
+		if work != "" {
+			report.HostPeak = max(report.HostPeak, learnedPeaks.RAM)
+			report.DevicePeak = max(report.DevicePeak, learnedPeaks.Card)
+		}
 		for _, o := range observations {
 			if o.Work != work || work == "" {
 				continue

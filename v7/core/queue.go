@@ -24,6 +24,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/learn"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -37,7 +38,7 @@ type Config struct {
 	Blobs        contract.Blobs                               // Stat outside the lock only
 	CheckInputs  func(context.Context, contract.Spec) []error // outside the lock only
 	Planner      contract.Planner
-	Learn        func(obs []contract.Observation, now time.Time) contract.Estimator
+	Learn        func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants     contract.VariantCompiler
 	Portability  contract.JobPortabilityFunc
 	Register     func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
@@ -75,7 +76,8 @@ type Queue struct {
 	policy       contract.Policy
 	policyDoc    store.PolicyDoc
 	usage        map[string]store.Use
-	obs          []contract.Observation
+	obs          []contract.Observation // retained observations, oldest first
+	learned      *learn.State           // observations folded when their records expired
 	estimator    contract.Estimator
 	estAt        int // len(obs) the estimator was built from
 	plan         contract.Plan
@@ -418,6 +420,9 @@ func (q *Queue) load(tx *store.Tx) error {
 		q.usage[id] = u
 		return err
 	}); err != nil {
+		return err
+	}
+	if _, err := tx.Get(store.Settings, learnedSetting, &q.learned); err != nil {
 		return err
 	}
 	if err := q.loadObservations(tx); err != nil {

@@ -449,6 +449,18 @@ func (t *Tx) Prune(before time.Time, limit int) (int64, error) {
 	return t.remove("changes", "seq IN (SELECT seq FROM changes WHERE at < ? ORDER BY at,seq LIMIT ?)", before.UnixNano(), limit)
 }
 
+// Expire removes rows past retention. Expiry is not an edit of the
+// record, so it appends no change.
+func (t *Tx) Expire(table, where string, args ...any) (int64, error) {
+	if !t.write {
+		return 0, errReadOnly
+	}
+	if _, ok := keyed[table]; !ok && appended[table] == nil {
+		return 0, fmt.Errorf("store: expire %s", table)
+	}
+	return t.remove(table, where, args...)
+}
+
 // Tx is one transaction. Reads see the transaction's own writes.
 type Tx struct {
 	tx      *sql.Tx

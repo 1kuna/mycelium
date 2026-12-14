@@ -666,8 +666,8 @@ func TestImportedObservationWithoutRecipe(t *testing.T) {
 	var est contract.Estimator
 	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
 		LegacyFingerprint: author.LegacyFingerprint, FileRetention: core.DefaultFileRetention,
-		Learn: func(o []contract.Observation, now time.Time) contract.Estimator {
-			est = learn.Build(o, now)
+		Learn: func(prior *learn.State, o []contract.Observation, now time.Time) contract.Estimator {
+			est = learn.Build(prior, o, now)
 			return est
 		}})
 	if err != nil {

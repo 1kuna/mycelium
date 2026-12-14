@@ -244,8 +244,25 @@ func (t *PagedTx) remove(table string, row int64, id any) error {
 
 // PruneRow removes history without appending a change about that history.
 func (t *PagedTx) PruneRow(table string, row int64) error {
-	if table != "changes" && table != CapacityMisses && table != Logs && table != Observations {
+	switch table {
+	case "changes", CapacityMisses, Logs, Ledger, Observations, Jobs, Attempts:
+		return t.dropRow(table, row)
+	}
+	return t.fail(paged.ErrBase)
+}
+
+// Expire removes a keyed row past retention. Expiry is not an edit of the
+// record, so it appends no change.
+func (t *PagedTx) Expire(table, id string) error {
+	if _, ok := keyed[table]; !ok {
 		return t.fail(paged.ErrBase)
+	}
+	row, err := findRow(t.b.View(), table, "id", id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return t.fail(err)
 	}
 	return t.dropRow(table, row)
 }

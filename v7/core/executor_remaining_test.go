@@ -338,7 +338,9 @@ func comparePrunePass(t *testing.T, first, want int64) {
 	n, err := e.q.db.Prune(before.Add(time.Second), 1000)
 	must(t, err)
 	got := applyEvent(t, r, command.Event{Op: command.Prune, Cutoff: before.Add(time.Second).UnixNano()}, testChoices(r))
-	if string(got.Result) != fmt.Sprint(n) || n != want {
+	var pruned pruneResult
+	must(t, json.Unmarshal(got.Result, &pruned))
+	if pruned.Removed != uint64(n) || n != want {
 		t.Fatalf("pruned %s want %d", got.Result, n)
 	}
 }
@@ -504,7 +506,7 @@ func TestCommandRemainingRoutes(t *testing.T) {
 			_, err = hex.Decode(digest[:], []byte(ref(15).SHA256))
 			must(t, err)
 			applyEvent(t, r, command.Event{Op: command.RestoreUpload, Digest: digest, Attempt: 15, Ordinal: 2}, choices())
-			for phase := uint64(0); phase <= 3; phase++ {
+			for phase := uint64(0); phase < prunePhases; phase++ {
 				applyEvent(t, r, command.Event{Op: command.Prune, Phase: phase, Cutoff: t0.Add(time.Hour).UnixNano()}, choices())
 			}
 		})

@@ -147,9 +147,9 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 			want.Cutoff = in.Event.Cutoff
 		}
 		if in.Op == command.Prune {
-			want.Phase = in.Event.Phase
+			want.Phase, want.Ordinal = in.Event.Phase, in.Event.Ordinal
 		}
-		if in.Event != want || want.Phase > 3 {
+		if in.Event != want || want.Phase >= prunePhases {
 			return nil, command.ErrFormat
 		}
 		method, canonical = "maintenance", in.Event
@@ -627,7 +627,7 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.IssueEpoch, command.RetireEpoch, command.PruneReceipts:
 		return a.epoch(t, c, f)
 	case command.Prune:
-		return a.prune(t, c)
+		return a.prune(v, t, c, f)
 	case command.CondemnFiles:
 		return a.condemn(t, c, f)
 	case command.FinishFileSweep:

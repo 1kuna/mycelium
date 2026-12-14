@@ -791,6 +791,17 @@ worker             -> stage -> prepare -> run -> upload -> complete -> release
   maintenance), policy, parity, extensions, receivers, settings, logs, health
   events, and the change log. Waiting history, reasons, the idle ledger,
   status and estimates are computed.
+- **Retention.** A finished job's records (job, attempts, logs, ledger,
+  observations, submission binding) are deleted 7 days after it finishes,
+  once every attempt's release is confirmed and its deletion receipt is
+  7 days old, unless a live job names it (parent, superseded job, piece
+  dependency). Pieces go after their parent. Observations are folded into
+  the learned state (`learn.State`: decayed route moments, memory windows,
+  first peaks, staging rates, clean peaks per work, interruptions per
+  machine) before they go, so estimates do not change. The change log, its
+  events and event receipts keep 24 hours; capacity misses 24 hours;
+  completion deliveries 72 hours. Expiry runs as bounded decisions (at most
+  64 records each), oldest first, and records no change.
 - **Startup** restores the applied index and membership together, replays
   committed changes and loads current jobs, attempts, machines and fences.
   Page history from SQLite. Only a leader through its current-term barrier

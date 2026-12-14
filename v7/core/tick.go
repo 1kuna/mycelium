@@ -23,9 +23,6 @@ func (q *Queue) Tick(ctx context.Context) error {
 		return err
 	}
 	logLosses(lost)
-	if err := q.prune(); err != nil {
-		return err
-	}
 	return q.planPass()
 }
 
@@ -206,11 +203,11 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 	return m == nil || m.sample.At.After(cutoff)
 }
 
-// prune drops expired change-log entries, job logs and completion records.
-// It touches no in-memory queue state, so it runs without q.mu, and every
-// statement reads only the rows it deletes through an index, in short
-// transactions: after downtime the backlog is large, and every check-in's
-// commit waits for the writer.
+// prune removes records past retention (retention.go). It touches no
+// in-memory queue state except under q.mu, and every statement reads only
+// the rows it deletes through an index, in short transactions: after
+// downtime the backlog is large, and every check-in's commit waits for the
+// writer.
 func (q *Queue) prune() error {
 	return q.pruneWith(q.maintenance())
 }
@@ -247,98 +244,6 @@ type pruningStore interface {
 	Prune(time.Time, int) (int64, error)
 }
 
-func (q *Queue) pruneWith(db pruningStore) error {
-	if _, err := db.Write(func(tx *store.Tx) error {
-		return tx.ExpireCompletions(q.clock.Now().Add(-contract.WebhookRetention), pruneBatch)
-	}); err != nil {
-		return err
-	}
-	if q.cfg.FileRetention <= 0 {
-		return nil
-	}
-	cutoff := q.clock.Now().Add(-q.cfg.FileRetention)
-	for {
-		n, err := db.Prune(cutoff, pruneBatch)
-		if err != nil {
-			return err
-		}
-		if n < pruneBatch {
-			break
-		}
-	}
-	if err := q.pruneCapacity(db); err != nil {
-		return err
-	}
-	return pruneLogs(db, cutoff.UnixNano())
-}
-
-// logCursor is the last finished job, in finish order, whose logs are gone.
-type logCursor struct {
-	Finished int64  `json:"finished"`
-	Job      string `json:"job"`
-}
-
-// logCursorSetting holds the log-pruning cursor, so a pass reads only jobs
-// that finished since the last one and a restart doesn't walk them again.
-const logCursorSetting = "core.logs.pruned"
-
-// pruneLogs removes the logs of jobs that finished before cutoff (Unix
-// nanoseconds). A job's logs are written while it runs, so they go with it
-// once its finish passes retention. Jobs are walked in finish order from
-// the durable cursor; each write deletes at most pruneBatch rows found
-// through the job index, and moves the cursor past the jobs it emptied.
-func pruneLogs(db pruningStore, cutoff int64) error {
-	var cur logCursor
-	if err := db.Read(func(tx *store.Tx) error {
-		_, err := tx.Get(store.Settings, logCursorSetting, &cur)
-		return err
-	}); err != nil {
-		return err
-	}
-	for {
-		var next []logCursor
-		if err := db.Read(func(tx *store.Tx) error {
-			return tx.FinishedJobs(cur.Finished, cur.Job, cutoff, pruneJobs, func(id string, at int64) error {
-				next = append(next, logCursor{Finished: at, Job: id})
-				return nil
-			})
-		}); err != nil {
-			return err
-		}
-		if len(next) == 0 {
-			return nil
-		}
-		for len(next) > 0 {
-			var emptied int
-			_, err := db.Write(func(tx *store.Tx) error {
-				emptied = 0
-				for left := int64(pruneBatch); emptied < len(next) && left > 0; {
-					n, err := tx.Exec(store.Logs, "n IN (SELECT n FROM logs WHERE job = ? ORDER BY n LIMIT ?)", next[emptied].Job, left)
-					if err != nil {
-						return err
-					}
-					if left -= n; left > 0 {
-						emptied++ // fewer than asked: the job has none left
-					}
-				}
-				if emptied == 0 {
-					return nil
-				}
-				return tx.Put(store.Settings, logCursorSetting, next[emptied-1])
-			})
-			if err != nil {
-				return err
-			}
-			if emptied > 0 {
-				cur, next = next[emptied-1], next[emptied:]
-			}
-		}
-	}
-}
-
-// pruneBatch is the target row count per transaction. Event pruning
-// finishes the last sequence. pruneJobs bounds the finished job lookup.
-const (
-	pruneBatch = 1000
-	pruneJobs  = 100
-)
+// pruneBatch is the target row count per standalone transaction. Event
+// pruning finishes the last sequence.
+const pruneBatch = 1000
