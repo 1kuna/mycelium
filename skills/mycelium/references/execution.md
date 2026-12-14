@@ -105,3 +105,7 @@ another machine or waits as `cant_run_anywhere` naming the failed check. Fix
 the extension or the machine, then run `myce extension check` to decide it
 again (a new digest or a driver change also does). Put generated files in
 `MYCE_EXTENSION_CACHE`. For a check that needs a whole host, add `--reserve`.
+Only Ctrl-C cancels a waiting check. If the wait fails for any other reason
+(the queue is unreachable, the connection drops or the client is stopped), the
+check job keeps its queue place and the command exits non-zero with the job ID;
+re-attach with `myce wait JOB_ID`.

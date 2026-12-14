@@ -29,6 +29,7 @@ type fakeAPI struct {
 	finish          func(j *contract.Job)
 	interruptUpload bool
 	resolveEligible bool
+	waitFailure     int // a wait reply status other than 200
 	cancel          contract.Cancellation
 	status          contract.CompactStatus
 	health          contract.HealthReport
@@ -92,6 +93,8 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.jobs[id] = &contract.Job{ID: id, State: contract.StateQueued, Spec: spec, Revision: 1}
 		}
 		send(w, f.jobs[id])
+	case route == "POST /api/wait" && f.waitFailure != 0:
+		refuse(w, f.waitFailure, "request_failed")
 	case route == "POST /api/wait":
 		var req contract.WaitRequest
 		json.Unmarshal(body, &req)
