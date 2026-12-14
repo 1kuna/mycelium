@@ -21,6 +21,9 @@ func (m *Member) projection(v *paged.View) (queueView, error) {
 	if err != nil {
 		return queueView{}, err
 	}
+	// Samples carry the term of the decision that wrote them; a view reads
+	// them at its own committed term, or every machine looks silent.
+	f.Term = v.Root().Term
 	q, _, _, err := m.exec.planImage(v, f)
 	if err != nil {
 		return queueView{}, err
@@ -233,7 +236,7 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 		if err := readPlanMachines(v, q.machines, v.Root().Term); err != nil {
 			return err
 		}
-		return readExtensions(v, q)
+		return m.exec.extensions.read(v, q)
 	})
 	if err != nil || q == nil {
 		return seq, err
@@ -257,24 +260,6 @@ func (m *Member) Submit(ctx context.Context, r contract.SubmitRequest) (contract
 	return m.jobRequest(ctx, req, r)
 }
 
-func readExtensions(v *paged.View, q *Queue) error {
-	order := map[string]uint64{}
-	return planRows(v, store.Extensions, func(v *paged.View, n int64) error {
-		var row store.RegisteredExtension
-		if err := readJSON(v, store.Column(store.Extensions, n, "data"), &row); err != nil {
-			return err
-		}
-		x := row.Extension
-		environment.RestoreExtensionFiles(&x)
-		q.exts[x.Digest] = x
-		if row.RegistrationOrder >= order[x.Name] {
-			order[x.Name] = row.RegistrationOrder
-			q.latestExt[x.Name] = x.Digest
-		}
-		return nil
-	})
-}
-
 func (m *Member) AddExtension(ctx context.Context, x contract.Extension) (contract.ExtensionRegistration, error) {
 	var out contract.ExtensionRegistration
 	err := m.request(ctx, command.Request{Op: command.AddExtension}, x, 0, false, receiptValue(&out))
@@ -284,7 +269,7 @@ func (m *Member) AddExtension(ctx context.Context, x contract.Extension) (contra
 func (m *Member) Extension(ctx context.Context, id string) (out contract.Extension, err error) {
 	err = m.bulkRead(ctx, func(v *paged.View) error {
 		q := queueImage(m.config)
-		if err := readExtensions(v, q); err != nil {
+		if err := m.exec.extensions.read(v, q); err != nil {
 			return err
 		}
 		var err error
@@ -297,7 +282,7 @@ func (m *Member) Extension(ctx context.Context, id string) (out contract.Extensi
 func (m *Member) Extensions(ctx context.Context) (out []contract.Extension, err error) {
 	err = m.bulkRead(ctx, func(v *paged.View) error {
 		q := queueImage(m.config)
-		if err := readExtensions(v, q); err != nil {
+		if err := m.exec.extensions.read(v, q); err != nil {
 			return err
 		}
 		var err error

@@ -16,7 +16,7 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 		if err != nil {
 			return err
 		}
-		if err := readExtensions(v, q.Queue); err != nil {
+		if err := m.exec.extensions.read(v, q.Queue); err != nil {
 			return err
 		}
 		q.mu.Lock()
