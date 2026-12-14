@@ -28,6 +28,7 @@ type Holdings struct {
 	Room    int64    `json:"room,omitempty"`    // bytes it can still keep inside its reservation
 	Short   int64    `json:"short,omitempty"`   // bytes a write was refused that kept files occupy
 	Failed  []string `json:"failed,omitempty"`  // digests it could not keep since the last report
+	Sound   []string `json:"sound,omitempty"`   // digests it checked again and found whole
 }
 
 // PeerEndpoint is where a machine serves its cache: a TLS port with a
@@ -48,6 +49,15 @@ type HoldingsReply struct {
 	Period time.Duration `json:"period"`
 	Keep   []FileRef     `json:"keep,omitempty"`
 	Drop   []string      `json:"drop,omitempty"`
+	Check  []FileRef     `json:"check,omitempty"` // files a fetcher could not verify from this machine: hash them again
+}
+
+// FileSuspects is POST /api/files/holders/SHA256: the machines a download
+// read from before its bytes failed the digest. None of them counts as a
+// copy, or is offered to fetchers, until it has hashed its file again: a
+// whole file is reported Sound, a damaged one is removed.
+type FileSuspects struct {
+	Machines []string `json:"machines"`
 }
 
 // FileHolder is one machine serving a file: GET /api/files/holders/SHA256.

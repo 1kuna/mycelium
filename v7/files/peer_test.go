@@ -248,6 +248,10 @@ func TestGetDropsAPeerWithWrongBytes(t *testing.T) {
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
 		t.Fatal("wrong bytes")
 	}
+	// The queue heard, and offers the liar to no one else.
+	if holders := q.store.Holders(ref.SHA256); len(holders) != 0 {
+		t.Fatalf("the queue still offers %v after its bytes failed the digest", holders)
+	}
 }
 
 // The queue's own machine reports over loopback; each fetcher reaches it at

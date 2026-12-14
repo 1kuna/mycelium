@@ -1,6 +1,7 @@
 package files
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -407,10 +408,18 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 				return os.Rename(part, dest)
 			}
 			local = true
-			// Bytes that fail the digest never come from these peers again.
+			// Bytes that fail the digest never come from these peers again,
+			// and the queue stops counting them as copies until they check.
+			var suspects contract.FileSuspects
+			for _, h := range from.holders {
+				if from.used[h.URL] && !from.excluded[h.URL] {
+					suspects.Machines = append(suspects.Machines, h.Machine)
+				}
+			}
 			for url := range from.used {
 				from.excluded[url] = true
 			}
+			t.suspect(ctx, ref, suspects)
 		}
 		if local {
 			// A later Sync can succeed on the failed inode while a digest
@@ -443,6 +452,21 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if err := p.wait(ctx, err); err != nil {
 			return err
 		}
+	}
+}
+
+// suspect tells the queue which holders a failed download read from. The
+// download goes on without them whether or not the queue hears.
+func (t *transfer) suspect(ctx context.Context, ref contract.FileRef, suspects contract.FileSuspects) {
+	body, err := json.Marshal(suspects)
+	if err != nil || len(suspects.Machines) == 0 {
+		return
+	}
+	res, done, err := t.do(ctx, &pace{}, http.MethodPost, holdersPath+ref.SHA256, bytes.NewReader(body), int64(len(body)),
+		map[string]string{"Content-Type": "application/json"})
+	if err == nil {
+		io.Copy(io.Discard, res.Body)
+		done()
 	}
 }
 

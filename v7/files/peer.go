@@ -194,11 +194,13 @@ func (r *reporter) once(ctx context.Context) (time.Duration, error) {
 	r.report.Files, r.report.Kept, r.report.Moved = nil, nil, r.moved.now()
 	if r.keeper != nil && r.report.Peer != nil {
 		r.report.Room, r.report.Short = r.keeper.room()
-		r.report.Failed = r.keeper.takeFailed()
+	}
+	if r.keeper != nil {
+		r.report.Failed, r.report.Sound = r.keeper.takeFailed()
 	}
 	reply, err := r.post(ctx)
 	if err == nil && !reply.Known {
-		r.report.Files, r.report.Kept, r.report.Failed = r.files, r.kept, nil
+		r.report.Files, r.report.Kept, r.report.Failed, r.report.Sound = r.files, r.kept, nil, nil
 		if r.report.Files == nil {
 			r.report.Files = []contract.FileRef{}
 		}

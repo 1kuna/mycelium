@@ -31,13 +31,15 @@ type Keeper struct {
 	mu       sync.Mutex
 	fetching map[string]struct{}
 	failed   []string
-	changed  atomic.Bool // a kept name appeared or went since the reporter last listed them
+	sound    []string            // files hashed again and found whole, for the next report
+	checking map[string]struct{} // files being hashed again
+	changed  atomic.Bool         // a kept name appeared or went since the reporter last listed them
 }
 
 // Keep lets the queue ask this machine to keep files inside the lent
 // bytes of its reservation. With nothing lent it keeps none.
 func (s *Stager) Keep(lent uint64) *Keeper {
-	k := &Keeper{s: s, lent: lent, fetching: map[string]struct{}{}}
+	k := &Keeper{s: s, lent: lent, fetching: map[string]struct{}{}, checking: map[string]struct{}{}}
 	s.keeps = lent > 0
 	if err := os.MkdirAll(filepath.Join(s.root, "kept"), 0o755); err != nil {
 		log.Printf("files: no kept files: %v", err)
@@ -90,6 +92,15 @@ func (k *Keeper) apply(ctx context.Context, reply contract.HoldingsReply) {
 			k.drop(sha)
 		}
 	}
+	for _, ref := range reply.Check {
+		k.mu.Lock()
+		_, busy := k.checking[ref.SHA256]
+		k.checking[ref.SHA256] = struct{}{}
+		k.mu.Unlock()
+		if validRef(ref) && !busy {
+			go k.check(ref)
+		}
+	}
 	for _, ref := range reply.Keep {
 		if !validRef(ref) {
 			continue
@@ -126,13 +137,39 @@ func (k *Keeper) fail(sha string, err error) {
 	k.mu.Unlock()
 }
 
-// takeFailed is the keeps that failed since it was last asked.
-func (k *Keeper) takeFailed() []string {
+// takeFailed is the keeps that failed, and the files found whole, since
+// it was last asked.
+func (k *Keeper) takeFailed() (failed, sound []string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	failed := k.failed
-	k.failed = nil
-	return failed
+	failed, sound = k.failed, k.sound
+	k.failed, k.sound = nil, nil
+	return failed, sound
+}
+
+// check hashes a file a fetcher could not verify from this machine. Bytes
+// that are not the file they are named for are no copy of it: both names
+// go. A whole file is reported sound.
+func (k *Keeper) check(ref contract.FileRef) {
+	whole := true
+	for _, path := range []string{keptPath(k.s.root, ref.SHA256), filepath.Join(k.s.root, contract.FileKey(ref))} {
+		got, err := hashFile(path)
+		if missing(err) {
+			continue
+		}
+		if err != nil || got != ref {
+			whole = false
+			log.Printf("files: %s does not match its digest; removing it", path)
+			_ = os.Remove(path)
+		}
+	}
+	k.mu.Lock()
+	delete(k.checking, ref.SHA256)
+	if whole {
+		k.sound = append(k.sound, ref.SHA256)
+	}
+	k.mu.Unlock()
+	k.changed.Store(true)
 }
 
 // link keeps a file the cache already holds, without copying it.

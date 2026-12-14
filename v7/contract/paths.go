@@ -36,6 +36,7 @@ const (
 	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
 	RouteHoldings     = "POST /api/files/holdings"      // Holdings -> HoldingsReply; GET -> HoldingsSummary
 	RouteHolders      = "GET /api/files/holders/{hash}" // -> FileHolders: machines serving the file to peers
+	RouteSuspects     = "POST /api/files/holders/{hash}" // FileSuspects: holders whose bytes failed the digest
 
 	RouteQueueReplicas = "POST /api/jobs/replicas/queue" // place interactive copies as room opens
 

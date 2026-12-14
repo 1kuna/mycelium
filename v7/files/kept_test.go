@@ -99,7 +99,7 @@ func (f *fleet) settle(floor map[string]int) {
 			}
 			for busy := true; busy; time.Sleep(time.Millisecond) {
 				w.keeper.mu.Lock()
-				busy = len(w.keeper.fetching) > 0
+				busy = len(w.keeper.fetching)+len(w.keeper.checking) > 0
 				w.keeper.mu.Unlock()
 			}
 			x.settle()
@@ -112,7 +112,7 @@ func (f *fleet) settle(floor map[string]int) {
 		x.mu.RLock()
 		quiet := len(x.dirty) == 0 && len(x.fresh) == 0
 		for _, h := range x.machines {
-			quiet = quiet && len(h.keeping) == 0 && len(h.releasing) == 0 && len(h.review) == 0
+			quiet = quiet && len(h.keeping) == 0 && len(h.releasing) == 0 && len(h.review) == 0 && len(h.suspect) == 0
 		}
 		x.mu.RUnlock()
 		if quiet {
@@ -325,7 +325,7 @@ func TestADropNeedsTwoCurrentLists(t *testing.T) {
 	for _, machine := range []string{"a", "b", "c"} {
 		report(machine, true)
 	}
-	x.settle() // c, the last in the order, is the surplus copy
+	x.settle()         // c, the last in the order, is the surplus copy
 	report("a", false) // a's files changed; its list is on the way
 	if reply := report("c", true); len(reply.Drop) != 0 {
 		t.Fatalf("c was told to drop %v while a's list was unknown", reply.Drop)
@@ -335,4 +335,48 @@ func TestADropNeedsTwoCurrentLists(t *testing.T) {
 	if reply := report("c", true); !slices.Equal(reply.Drop, kept) {
 		t.Fatalf("c was told to drop %v with two current copies elsewhere, want %v", reply.Drop, kept)
 	}
+}
+
+// A kept file that went bad on disk stops counting as soon as a fetcher
+// cannot verify it: the holder hashes it, removes it, and another machine
+// takes the copy from the one that is whole.
+func TestADamagedCopyStopsCounting(t *testing.T) {
+	f := newFleet(t)
+	a := f.join("a", lent, false)
+	f.join("b", lent, false)
+	f.settle(nil)
+	data := pattern(1 << 20)
+	ref := f.publish("a", data)
+	f.settle(nil)
+	if err := f.q.store.removeStored(ref.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	f.settle(nil)
+	f.want(ref.SHA256, "a", "b")
+	f.join("c", lent, false)
+
+	bad := keptPath(a.cache, ref.SHA256)
+	if err := os.Chmod(bad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, pattern(1<<20-1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.q.t.(*transfer).suspect(context.Background(), ref, contract.FileSuspects{Machines: []string{"a", "b"}})
+	if holders := f.q.store.Holders(ref.SHA256); len(holders) != 0 {
+		t.Fatalf("suspects are still offered: %v", holders)
+	}
+	f.settle(nil)
+	// b was whole and counts again; a's bytes went, and a second whole copy
+	// was fetched from b.
+	got := f.keepers(ref.SHA256)
+	if len(got) != 2 || !slices.Contains(got, "b") {
+		t.Fatalf("kept on %v, want b and one more", got)
+	}
+	for _, machine := range got {
+		if kept, _ := os.ReadFile(keptPath(f.workers[machine].cache, ref.SHA256)); !bytes.Equal(kept, data) {
+			t.Fatalf("%s keeps damaged bytes", machine)
+		}
+	}
+	f.read(ref, data)
 }

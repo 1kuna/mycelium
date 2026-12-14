@@ -38,6 +38,7 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc(contract.RouteHoldings, s.serveHoldings)
 	mux.HandleFunc("GET "+holdingsPath, s.serveHoldings)
 	mux.HandleFunc(contract.RouteHolders, s.serveHolders)
+	mux.HandleFunc(contract.RouteSuspects, s.serveSuspects)
 	return mux
 }
 

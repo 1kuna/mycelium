@@ -191,6 +191,7 @@ type keeper struct {
 	review    map[string]struct{}         // kept files to decide again at its next report
 	listed    uint64                      // copies.reports at its last listing
 	unlisted  bool                        // it reported a version whose list has not arrived
+	suspect   map[string]struct{}         // files a fetcher could not verify from it; they count for nothing
 	leaving   map[string]struct{}         // kept files to move off so its refused writes fit
 }
 
@@ -269,6 +270,30 @@ func (x *index) listed(files map[string]int64, condemned []string) {
 		}
 	}
 	x.nudge()
+}
+
+// suspect records that a download could not verify sha from machines.
+func (x *index) suspect(sha string, machines []string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for _, machine := range machines {
+		if h := x.machines[machine]; h != nil {
+			if _, held := h.files[sha]; held {
+				h.suspect = set(h.suspect, sha)
+				x.touch(sha)
+			}
+		}
+	}
+	x.nudge()
+}
+
+// checks lists the files a machine should hash again.
+func (h *holding) checks() []contract.FileRef {
+	var out []contract.FileRef
+	for _, sha := range slices.Sorted(maps.Keys(h.suspect)) {
+		out = append(out, contract.FileRef{SHA256: sha, SizeBytes: h.files[sha]})
+	}
+	return out
 }
 
 // keeps applies which of a machine's files it reports as kept.
@@ -491,6 +516,9 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 		}
 		if _, failed := h.failed[sha]; failed {
 			room = 0
+		}
+		if _, suspect := h.suspect[sha]; suspect {
+			continue // unverified bytes are no copy, and no place to put one
 		}
 		if !held && !keeping && (!candidates || !h.present || room < size || free && h.fetching != "") {
 			continue
