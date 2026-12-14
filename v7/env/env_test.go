@@ -324,6 +324,10 @@ func TestNPMBuildUsesPixiTools(t *testing.T) {
 	tools := map[string]string{
 		"pixi": `#!/bin/sh
 set -eu
+if [ "$1" = shell-hook ]; then
+  printf '{"environment_variables":{"CONDA_PREFIX":"%s","PATH":"%s:%s"}}\n' "$PWD/.pixi/envs/default" "$PWD/.pixi/envs/default/bin" "$PATH"
+  exit 0
+fi
 /bin/mkdir -p .pixi/envs/default/bin
 /bin/cp "$0" .pixi/envs/default/bin/npm
 /bin/cp "$0" .pixi/envs/default/bin/node
@@ -370,11 +374,85 @@ esac
 	}
 	prefix := filepath.Join(act.Dir, ".pixi", "envs", "default")
 	steps := runner.started()
-	if steps[1].Command[0] != filepath.Join(prefix, "bin", "npm") ||
+	if !slices.ContainsFunc(steps, func(s contract.ProcessSpec) bool { return s.Command[0] == filepath.Join(prefix, "bin", "npm") }) ||
 		!slices.Contains(filepath.SplitList(act.Env["PATH"]), filepath.Join(prefix, "bin")) ||
 		act.Env["CONDA_PREFIX"] != prefix {
 		t.Fatalf("build and job did not use the same Node layer: %+v", act.Env)
 	}
+}
+
+// A Pixi package may install its tool outside bin/ and put it on PATH with
+// an activation script (conda-forge's dotnet-sdk does). Jobs get the
+// activation Pixi reports, and an environment built before that was
+// recorded is rebuilt rather than reused.
+func TestPixiEnvironmentUsesPixiActivation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses shell executables")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/bin")
+	pixi := `#!/bin/sh
+set -eu
+prefix="$(pwd -P)/.pixi/envs/default"
+case "$1" in
+install)
+  /bin/mkdir -p "$prefix/bin" "$prefix/lib/tool"
+  printf '#!/bin/sh\necho "tool $TOOL_HOME"\n' > "$prefix/lib/tool/tool"
+  /bin/chmod +x "$prefix/lib/tool/tool" ;;
+shell-hook)
+  echo "WARN activation notice" >&2
+  printf '{"environment_variables":{"CONDA_PREFIX":"%s","TOOL_HOME":"%s","TOOL_NOLOGO":"1","PATH":"%s:%s:%s"},"activation_scripts":[]}\n' \
+    "$prefix" "$prefix/lib/tool" "$prefix/lib/tool" "$prefix/bin" "$PATH" ;;
+*) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "pixi"), []byte(pixi), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c, _, _ := newCache(t)
+	recipe := contract.EnvironmentRecipe{Backend: "pixi", LockFile: "env/pixi.lock", Files: map[string][]byte{
+		"pixi.toml": []byte("[workspace]"),
+		"pixi.lock": []byte("version: 7\nenvironments: {default: {}}\npackages: []"),
+	}}
+	recipe.Key = RecipeKey(recipe)
+	dir := c.envDir(recipe.Key)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale, _ := json.Marshal(marker{Key: recipe.Key, Backend: "pixi",
+		Activation: map[string]string{"PATH": ".pixi/envs/default/bin", "CONDA_PREFIX": ".pixi/envs/default"}})
+	if err := os.WriteFile(filepath.Join(dir, markerFile), stale, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
+		t.Fatal("an environment without Pixi's activation was offered as ready")
+	}
+	act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, err := lookPath("tool", act.Env["PATH"])
+	if err != nil {
+		t.Fatalf("job PATH does not reach the activated tool: %v (%s)", err, act.Env["PATH"])
+	}
+	cmd := exec.Command(tool)
+	for k, v := range act.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	out, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(out)) != "tool "+filepath.Join(act.Dir, ".pixi", "envs", "default", "lib", "tool") ||
+		act.Env["TOOL_NOLOGO"] != "1" || !slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
+		t.Fatalf("job did not get Pixi's activation: %v %q %+v", err, out, act.Env)
+	}
+}
+
+func lookPath(name, path string) (string, error) {
+	for _, d := range filepath.SplitList(path) {
+		if p := filepath.Join(d, name); exists(p) {
+			return p, nil
+		}
+	}
+	return "", exec.ErrNotFound
 }
 
 func TestInvalidNPMRecipeReportsAllFindingsBeforeBuild(t *testing.T) {
@@ -421,7 +499,8 @@ func TestPixiBuild(t *testing.T) {
 	need(t, "pixi")
 	src := t.TempDir()
 	platform := map[string]string{"darwin/arm64": "osx-arm64", "darwin/amd64": "osx-64", "linux/amd64": "linux-64", "linux/arm64": "linux-aarch64"}[runtime.GOOS+"/"+runtime.GOARCH]
-	os.WriteFile(filepath.Join(src, "pixi.toml"), []byte("[workspace]\nname = \"fixture\"\nchannels = [\"conda-forge\"]\nplatforms = [\""+platform+"\"]\n"), 0644)
+	os.WriteFile(filepath.Join(src, "pixi.toml"), []byte("[workspace]\nname = \"fixture\"\nchannels = [\"conda-forge\"]\nplatforms = [\""+platform+"\"]\n"+
+		"[activation.env]\nFIXTURE_HOME = \"$CONDA_PREFIX/share/fixture\"\n"), 0644)
 	run(t, src, "pixi", "lock")
 	files := map[string][]byte{}
 	for _, n := range []string{"pixi.lock", "pixi.toml"} {
@@ -430,7 +509,8 @@ func TestPixiBuild(t *testing.T) {
 	c, _, _ := newCache(t)
 	logs := &bytes.Buffer{}
 	act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "pixi", LockFile: "pixi.lock", Files: files}, Logs: logs})
-	if err != nil || act.Env["CONDA_PREFIX"] != filepath.Join(act.Dir, ".pixi", "envs", "default") {
+	prefix := filepath.Join(act.Dir, ".pixi", "envs", "default")
+	if err != nil || act.Env["CONDA_PREFIX"] != prefix || act.Env["FIXTURE_HOME"] != filepath.Join(prefix, "share", "fixture") {
 		t.Fatal(err, act.Env, logs)
 	}
 }

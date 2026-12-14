@@ -87,12 +87,18 @@ const stepFile = ".myce-build-step.json"
 
 const npmBuildVersion = 1
 
+// pixiBuildVersion 1 records the activation Pixi reports. Earlier Pixi
+// builds put only bin/ on PATH, which hid tools packages install elsewhere.
+const pixiBuildVersion = 1
+
 // marker is written last into a built environment: the build is complete.
 type marker struct {
 	NPMBuildVersion     int               `json:"npm_build_version,omitempty"`
+	PixiBuildVersion    int               `json:"pixi_build_version,omitempty"`
 	Key                 string            `json:"key"`
 	Backend             string            `json:"backend"`
-	Activation          map[string]string `json:"activation"` // values relative to the environment dir
+	Activation          map[string]string `json:"activation"`          // values relative to the environment dir
+	Variables           map[string]string `json:"variables,omitempty"` // exact values; {root} is the environment dir
 	Bytes               uint64            `json:"bytes"`
 	Build               time.Duration     `json:"build"`
 	PeakBytes           uint64            `json:"peak_bytes"`
@@ -657,7 +663,7 @@ func (c *Cache) release(key string) {
 }
 
 func activation(dir string, m marker) contract.Activation {
-	env := absoluteActivation(dir, m.Activation)
+	env := m.env(dir)
 	if bin := env["PATH"]; bin != "" {
 		env["PATH"] = joinPath(bin, os.Getenv("PATH"))
 	}
@@ -669,7 +675,19 @@ func (m marker) matches(r contract.EnvironmentRecipe) bool {
 }
 
 func (m marker) currentBuild() bool {
-	return !strings.HasPrefix(m.Key, npmCachePrefix) || m.NPMBuildVersion == npmBuildVersion
+	// Before pixi_build_version, a Pixi layer showed as CONDA_PREFIX in Activation.
+	pixi := m.Backend == "pixi" || m.Activation["CONDA_PREFIX"] != "" || m.PixiBuildVersion != 0
+	return (!strings.HasPrefix(m.Key, npmCachePrefix) || m.NPMBuildVersion == npmBuildVersion) &&
+		(!pixi || m.PixiBuildVersion == pixiBuildVersion)
+}
+
+// env is the marker's activation for the environment at dir.
+func (m marker) env(dir string) map[string]string {
+	env := absoluteActivation(dir, m.Activation)
+	for k, v := range m.Variables {
+		env[k] = strings.ReplaceAll(v, rootPlaceholder, dir)
+	}
+	return env
 }
 
 func environmentNotReady(reason string) error {
@@ -949,7 +967,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		argv := step.argv
 		tool := argv[0]
 		stepEnv := maps.Clone(env)
-		activation := absoluteActivation(dir, m.Activation)
+		activation := m.env(dir)
 		maps.Copy(stepEnv, activation)
 		stepEnv["PATH"] = joinPath(activation["PATH"], env["PATH"])
 		if !filepath.IsAbs(argv[0]) && !strings.ContainsAny(argv[0], "/\\") {
@@ -980,7 +998,19 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
-		activate(m.Activation, step.activate)
+		layer := step.activate
+		if step.pixi != "" {
+			var vars map[string]string
+			if layer, vars, err = c.pixiActivation(ctx, argv[0], step.pixi, dir, stepEnv, req); err != nil {
+				return marker{}, err
+			}
+			if m.Variables == nil {
+				m.Variables = map[string]string{}
+			}
+			maps.Copy(m.Variables, vars)
+			m.PixiBuildVersion = pixiBuildVersion
+		}
+		activate(m.Activation, layer)
 	}
 	if npm {
 		m.NPMBuildVersion = npmBuildVersion

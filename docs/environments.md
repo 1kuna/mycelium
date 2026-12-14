@@ -205,7 +205,9 @@ environments in the same order when its disk is tight.
 
 Binding sets `MYCE_ENVIRONMENT_DIR` (`ROOT`). uv and binary recipes set
 `VIRTUAL_ENV=ROOT/venv` and prepend `ROOT/venv/bin` and `ROOT/bin` to `PATH`;
-Pixi applies its saved activation (`PATH`, `CONDA_PREFIX`). Then `PREFIX/lib`,
+Pixi applies the activation `pixi shell-hook` reported after install: its
+`PATH` entries, `CONDA_PREFIX`, `[activation.env]` and what package activation
+scripts set, such as a toolchain outside `bin/`. Then `PREFIX/lib`,
 `PREFIX/lib64`, `ROOT/lib` and `ROOT/lib64` are prepended to
 `LD_LIBRARY_PATH` on Linux or `DYLD_LIBRARY_PATH` on macOS (`PREFIX` is
 `ROOT/venv` or Pixi's `CONDA_PREFIX`). macOS strips `DYLD_*` when a protected

@@ -1,6 +1,7 @@
 package env
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log"
@@ -13,11 +14,14 @@ import (
 // Keep only a bounded tail for the worker and job logs.
 const installerOutputLimit = 4096
 
-type installerOutput struct{ tail []byte }
+type installerOutput struct {
+	tail  []byte
+	limit int // bytes kept; installerOutputLimit when zero
+}
 
 func (o *installerOutput) Write(p []byte) (int, error) {
 	n := len(p)
-	if drop := len(o.tail) + n - installerOutputLimit; drop > 0 {
+	if drop := len(o.tail) + n - cmp.Or(o.limit, installerOutputLimit); drop > 0 {
 		if drop < len(o.tail) {
 			o.tail = o.tail[:copy(o.tail, o.tail[drop:])]
 		} else {
