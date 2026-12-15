@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"log"
 	"os"
 
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -106,5 +107,13 @@ func (m *preparedMember) applyCommitted(ctx context.Context, entry pb.Entry) err
 	if err := checkSeal(b, f, seal); err != nil {
 		return err
 	}
-	return m.data.Publish(ctx, b, seal)
+	if err := m.data.Publish(ctx, b, seal); err != nil {
+		return err
+	}
+	// Each applied command leaves a generation behind. Free a bounded
+	// piece of what is no longer reachable before the next one.
+	if err := m.data.Reclaim(ctx); err != nil && !errors.Is(err, paged.ErrBusy) {
+		log.Printf("queue: reclaim: %v", err)
+	}
+	return nil
 }
