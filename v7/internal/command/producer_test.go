@@ -53,7 +53,7 @@ func TestCommandProducers(t *testing.T) {
 		"/api/files/", "/api/invites", "/api/invites/", "/api/fleet/", "/api/dev/",
 		// The content location index is soft state in memory beside the
 		// store; reports and reads never reach the queue's commands.
-		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders,
+		contract.RouteHoldings, "GET /api/files/holdings", contract.RouteHolders, contract.RouteSuspects,
 		// A worker's peer server serves its own cache, outside the queue.
 		contract.RouteBlob,
 	} {
@@ -63,7 +63,7 @@ func TestCommandProducers(t *testing.T) {
 	// Count each call once, including branches that reach the same hook
 	// through a shared helper. A new caller or an extra call fails closed.
 	sites := map[string]bool{
-		"serveBlob.reused": true, "Put.stored": true, "place.stored": true,
+		"serveBlob.reused": true, "relayBlob.reused": true, "Put.stored": true, "place.stored": true,
 		"Put.place": true, "finishUpload.place": true,
 		"create.finishUpload": true, "patch.finishUpload": true,
 		"create.createUpload": true, "serveProjectWheel.putProjectWheel": true,
