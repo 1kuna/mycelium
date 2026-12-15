@@ -737,7 +737,8 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		var jobs []string
 		for i := range n {
 			s := spec(fmt.Sprintf("waiting-%d", i))
-			s.Extension, s.Class = "shared@1", "production"
+			// A start window is what pauses a waiting job on its build.
+			s.Extension, s.Class, s.StartWindow = "shared@1", "production", "150s"
 			// 8 rows fit one step; the 16 a second offer used to load do not.
 			s.Args = []string{strings.Repeat("x", 384<<10)}
 			jobs = append(jobs, e.submit(s).ID)
