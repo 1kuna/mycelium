@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -80,8 +81,8 @@ func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides)
 	return sub, err
 }
 
-// LockEntry keeps preparation and submission under the same checkout lock.
-// The caller releases it after recording the accepted job or abandoning the attempt.
+// LockEntry serializes local staging, then pins just this frozen input
+// until the uploader releases it. Concurrent retries share the same bytes.
 func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) {
 	p, root, err := readEntry(adapterPath, entry, o.Platform)
 	if err != nil {
@@ -103,12 +104,35 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
+	defer unlock()
 	sub, err := pl.stageEntry(ctx, receipts, key)
 	if err != nil {
-		unlock()
 		return contract.Submission{}, nil, err
 	}
-	return sub, unlock, nil
+	dir := filepath.Dir(sub.Receipt)
+	pin, err := os.OpenFile(filepath.Join(dir, "upload.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	if err := localfs.TrySharedLock(pin); err != nil {
+		pin.Close()
+		return contract.Submission{}, nil, err
+	}
+	release := sync.OnceFunc(func() {
+		// A crash releases the shared lock too. Cleanup can then reclaim
+		// the frozen bytes from an accepted submission.
+		pin.Close()
+		unlock, err := lockCheckout(context.Background(), filepath.Join(receipts, "submit.lock"), nil, "", key)
+		if err != nil {
+			return
+		}
+		defer unlock()
+		var r receipt
+		if readJSON(sub.Receipt, &r) == nil && r.JobID != "" {
+			_ = removeStagedFiles(dir, r.Uploads)
+		}
+	})
+	return sub, release, nil
 }
 
 func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (contract.Submission, error) {
@@ -141,7 +165,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (contract.
 	// then it is a record of the job, not a submission. An accepted key is
 	// frozen again from the checkout: a queue that knows the key answers it
 	// before checking files, and one that does not gets the bytes it needs.
-	if r.Key == "" || r.JobID != "" {
+	if r.Key == "" || r.JobID != "" && !uploading(dir) {
 		if key, err = pl.identify(ctx, key); err != nil {
 			return contract.Submission{}, err
 		}
@@ -150,7 +174,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (contract.
 			return contract.Submission{}, err
 		}
 	}
-	if r.Key == "" || r.JobID != "" {
+	if r.Key == "" || r.JobID != "" && !uploading(dir) {
 		if r, err = pl.prepare(ctx, receipts, dir, key); err != nil {
 			return contract.Submission{}, err
 		}
@@ -257,10 +281,6 @@ func (pl *plan) prepare(ctx context.Context, receipts, dir, key string) (receipt
 	return r, nil
 }
 
-// lockWait bounds a wait behind another local preparation, so a hung holder
-// ends in submission_busy rather than an endless wait.
-const lockWait = 30 * time.Minute
-
 func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, key string) (func(), error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -275,11 +295,8 @@ func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, k
 	case key != "":
 		holder += " (key " + key + ")"
 	}
-	bound := time.Now().Add(lockWait)
-	if d, ok := ctx.Deadline(); ok && d.Before(bound) {
-		bound = d
-	}
-	if deadline != nil && deadline.Before(bound) {
+	bound, _ := ctx.Deadline()
+	if deadline != nil && (bound.IsZero() || deadline.Before(bound)) {
 		bound = *deadline
 	}
 	busy := func() error {
@@ -303,7 +320,10 @@ func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, k
 			f.Close()
 			return nil, err
 		}
-		remaining := time.Until(bound)
+		remaining := 50 * time.Millisecond
+		if !bound.IsZero() {
+			remaining = time.Until(bound)
+		}
 		if remaining <= 0 {
 			f.Close()
 			return nil, busy()

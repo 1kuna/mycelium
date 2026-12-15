@@ -24,8 +24,8 @@ type Candidate struct {
 	Result    json.RawMessage
 }
 
-// DecisionTiming is local evidence only. Sync and cleanup are included
-// in the enclosing phases. Agreement runs from local confirmation until
+// DecisionTiming is local evidence only. Cleanup is concurrent work that
+// finished during the call. Agreement runs from local confirmation until
 // application starts, including quorum and log persistence.
 type DecisionTiming struct {
 	Wait, Prepare, Agreement, Apply, Sync, Cleanup time.Duration

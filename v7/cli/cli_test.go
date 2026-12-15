@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/internal/smoketest"
 )
 
@@ -196,6 +197,60 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	var out, errOut bytes.Buffer
 	code := Main(args, strings.NewReader(stdin), &out, &errOut)
 	return out.String(), errOut.String(), code
+}
+
+// An upload session belongs to a digest. Another submitter can finish
+// that session while the first sender's PATCH is still in transit.
+func TestConcurrentReceipts(t *testing.T) {
+	t.Chdir(project(t))
+	queue, _ := newFake(t)
+	store, err := files.OpenStore(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := store.Handler()
+	var held atomic.Bool
+	entered, resume := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/files/") {
+			queue.ServeHTTP(w, r)
+			return
+		}
+		if r.Method == http.MethodPatch && held.CompareAndSwap(false, true) {
+			close(entered)
+			<-resume
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv(contract.EnvQueue, srv.URL)
+	t.Setenv(contract.EnvToken, token)
+	t.Setenv("MYCE_NOTIFY", "")
+	run := func(key string) string {
+		var out, stderr bytes.Buffer
+		code := Main([]string{"run", "--entry", "report", "--key", key}, strings.NewReader(""), &out, &stderr)
+		var r receipt
+		if code != 0 || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
+			t.Errorf("key %s exit %d: %s %s", key, code, out.String(), stderr.String())
+		}
+		return r.JobID
+	}
+	first := make(chan string, 1)
+	go func() { first <- run("same") }()
+	select {
+	case <-entered:
+	case id := <-first:
+		t.Fatalf("first sender ended before PATCH: %s", id)
+	}
+	retry := run("same")
+	other := run("other")
+	close(resume)
+	original := <-first
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	if original != retry || retry == other || len(queue.jobs) != 2 {
+		t.Fatalf("receipts %q %q %q, jobs %d", original, retry, other, len(queue.jobs))
+	}
 }
 
 func TestJobPriorityCLI(t *testing.T) {

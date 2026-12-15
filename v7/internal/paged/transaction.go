@@ -88,10 +88,11 @@ func (v *View) sql() statements {
 const StepPages = 64
 
 type stepTx struct {
-	radix    *radixBatch
-	cache    *leafCache
-	shared   *pageCache
-	readOnly bool // reads only committed pages, so it may fill shared
+	frozenPages int64 // pages below the active collector boundary are immutable
+	radix       *radixBatch
+	cache       *leafCache
+	shared      *pageCache
+	readOnly    bool // reads only committed pages, so it may fill shared
 	*sql.Tx
 	pages, reads, writes, operations int64
 	effects                          [32]byte
@@ -370,6 +371,7 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 			return Seal{}, false, err
 		}
 		work := newStep(tx, &s.pages)
+		work.frozenPages = s.reclaim.pageLimit
 		if indexed {
 			// A packed edit can replace the primary leaf and both ownership
 			// leaves, including splits. Each walk has at most two nodes per

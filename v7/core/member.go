@@ -35,9 +35,7 @@ type Member struct {
 	planned time.Time // last ordered plan; ticks plan at most every memberPlanEvery
 }
 
-// A member plan rebuilds the live image inside the ordered writer. Ticks
-// still run every second for timers and losses; placement waits at most
-// this long, so check-ins keep the writer between plans.
+// Coalesce placement work independently of timer and loss checks.
 const memberPlanEvery = 5 * time.Second
 
 func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store, scratch string, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, error) {
@@ -147,7 +145,7 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if report, checkin := body.(contract.Checkin); checkin || req.Op == command.Complete || req.Op == command.Submit || req.Op == command.SubmitNotify {
 		stats := m.exec.data.Stats()
 		d := candidate.Timing
-		log.Printf("queue decision op=%d term=%d index=%d round=%d retry=%t duplicate=%t failed=%t elapsed=%s wait=%s prepare=%s agreement=%s apply=%s sync=%s cleanup=%s live_bytes=%d pinned_bytes=%d readers=%d", req.Op, term, root.Index, report.Round, report.Retry, candidate.Duplicate, err != nil, m.clock.Now().Sub(start), d.Wait, d.Prepare, d.Agreement, d.Apply, d.Sync, d.Cleanup, root.Bytes, stats.PinnedBytes, stats.Readers)
+		log.Printf("queue decision op=%d term=%d index=%d round=%d retry=%t duplicate=%t failed=%t elapsed=%s wait=%s prepare=%s agreement=%s apply=%s sync=%s concurrent_cleanup=%s live_bytes=%d pinned_bytes=%d readers=%d", req.Op, term, root.Index, report.Round, report.Retry, candidate.Duplicate, err != nil, m.clock.Now().Sub(start), d.Wait, d.Prepare, d.Agreement, d.Apply, d.Sync, d.Cleanup, root.Bytes, stats.PinnedBytes, stats.Readers)
 	}
 	if err != nil || project == nil {
 		return err

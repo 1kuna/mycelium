@@ -38,7 +38,7 @@ func (s *Store) Logs(barrier Barrier) http.Handler {
 		}
 		// Take admission before requesting a barrier, but pin only after
 		// confirmation so a slow quorum cannot pin a stale generation.
-		if !s.reserve(response, streamBytes, true) {
+		if err := s.admit(r.Context(), true); err != nil {
 			unavailable(w)
 			return
 		}
@@ -108,7 +108,7 @@ func deadline(ctx context.Context, w http.ResponseWriter) error {
 func (s *Store) ForwardLogs(peer string, client *http.Client) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(contract.RouteJobLogs, func(w http.ResponseWriter, r *http.Request) {
-		if !s.reserve(response, streamBytes, true) {
+		if err := s.admit(r.Context(), true); err != nil {
 			unavailable(w)
 			return
 		}

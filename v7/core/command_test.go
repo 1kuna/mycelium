@@ -3189,8 +3189,19 @@ func TestCommandSlowCheckinKeepsSample(t *testing.T) {
 // Replay a delayed decision and a lost acknowledgement under steady
 // admission. Report wall costs independently of the injected queue delay.
 func TestCommandDecisionReplay(t *testing.T) {
+	t.Run("isolated", func(t *testing.T) { decisionReplay(t, false) })
+	t.Run("serving", func(t *testing.T) { decisionReplay(t, true) })
+}
+
+func decisionReplay(t *testing.T, serving bool) {
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
+	if serving {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); e.data.RunCollection(ctx) }()
+		defer func() { cancel(); <-done }()
+	}
 	clock := contract.NewFakeClock(t0.Add(time.Second))
 	var checkins, submits, syncs, cleanup []time.Duration
 	for i := range 100 {
@@ -3216,6 +3227,9 @@ func TestCommandDecisionReplay(t *testing.T) {
 		after := e.data.Stats()
 		syncs = append(syncs, after.Sync-before.Sync)
 		cleanup = append(cleanup, after.Cleanup-before.Cleanup)
+		if !serving && after.Reclaims != before.Reclaims {
+			t.Fatal("check-in performed collection")
+		}
 		if i == 49 {
 			c.Retry = true
 			retry, committed, err := workerCommand(t, e, command.Checkin, c, 2)
@@ -3226,11 +3240,56 @@ func TestCommandDecisionReplay(t *testing.T) {
 		}
 		clock.Advance(time.Second)
 	}
+	if serving && e.data.Stats().Reclaims == 0 {
+		t.Fatal("serving collector made no progress")
+	}
 	for name, samples := range map[string][]time.Duration{"submit": submits, "checkin": checkins, "sync": syncs, "cleanup": cleanup} {
 		slices.Sort(samples)
 		t.Logf("%s n=%d p50=%s p99=%s max=%s", name, len(samples), samples[49], samples[98], samples[99])
 	}
 	checkPools(t, e)
+}
+
+// Model a check-in arriving exactly when a stale plan gets its fair
+// turn. Its response includes the full recompute and publication. Keep the
+// same 100 alternating submits and check-ins as the isolated replay.
+func TestContendedPlanReplay(t *testing.T) {
+	e := testExecutor(t, t.TempDir())
+	commandBase(t, e)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); e.data.RunCollection(ctx) }()
+	defer func() { cancel(); <-done }()
+	in, err := (command.Event{Op: command.Plan}).Input()
+	must(t, err)
+	var reports, redos, waits []time.Duration
+	for group := range 4 {
+		prepared, err := e.propose(ctx, in, workerChoices(e, 2), 2)
+		must(t, err)
+		for i := range 25 {
+			n := group*25 + i
+			s := spec("work")
+			s.SubmissionKey = fmt.Sprint("job-", n)
+			jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+			c := workerRound(uint64(n + 1))
+			c.Attempts = []contract.AttemptReport{{Ref: contract.AttemptRef{Job: "released", Attempt: 1}, Phase: contract.PhaseReleased}}
+			arrival := time.Now()
+			if i == 24 {
+				x, _, err := e.begin(prepared, in, bytes.NewReader(nil), workerChoices(e, 2), false)
+				must(t, err)
+				redos = append(redos, time.Since(arrival))
+				f, err := x.finishPrivate(ctx)
+				must(t, err)
+				must(t, x.publish(ctx, in, f))
+				waits = append(waits, time.Since(arrival))
+			}
+			_, _, err := workerCommand(t, e, command.Checkin, c, 2)
+			must(t, err)
+			reports = append(reports, time.Since(arrival))
+		}
+	}
+	slices.Sort(reports)
+	t.Logf("recompute=%v queued=%v checkin n=%d p50=%s p99=%s max=%s", redos, waits, len(reports), reports[49], reports[98], reports[99])
 }
 
 func TestCommandRoundSnapshot(t *testing.T) {
@@ -3445,7 +3504,7 @@ variants:
 				local, err := e.q.Job(t.Context(), j.ID)
 				must(t, err)
 				must(t, r.data.Read(t.Context(), func(v *paged.View) error {
-					q, _, _, err := r.planImage(v, workerChoices(r, 2), false)
+					q, _, _, err := r.planImage(v, workerChoices(r, 2))
 					if err != nil {
 						return err
 					}

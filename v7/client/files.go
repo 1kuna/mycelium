@@ -104,6 +104,17 @@ func (c *Client) Put(ctx context.Context, f *os.File) (contract.FileRef, error) 
 		patch := request{method: http.MethodPatch, path: endpoint, body: buf[:n], header: tus(http.Header{
 			"Upload-Offset": {strconv.FormatInt(offset, 10)}, "Content-Type": {"application/offset+octet-stream"}})}
 		err = c.do(ctx, patch, nil)
+		if errors.As(err, &api) {
+			switch api.Code {
+			case "file_upload_not_found":
+				// Another sender may have placed this digest since our HEAD.
+				// Require the same verified identity as a successful final PATCH.
+				published = true
+				continue
+			case "file_upload_offset_mismatch":
+				continue // another sender advanced the shared session; reread its offset
+			}
+		}
 		if err != nil && (errors.As(err, &api) || ctx.Err() != nil) {
 			return ref, err
 		}

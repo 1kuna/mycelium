@@ -218,6 +218,49 @@ func TestEntryCollectsNPMRecipeFindings(t *testing.T) {
 	}
 }
 
+// Simulate a stalled sender by retaining its pin across a second key
+// and a retry that finishes first.
+func TestStalledUpload(t *testing.T) {
+	t.Chdir(project(t, "synth", true))
+	stage := func(key string) (contract.Submission, func()) {
+		sub, release, err := LockEntry(t.Context(), "", "", contract.Overrides{Key: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(release)
+		return sub, release
+	}
+	first, finish := stage("one")
+	other, release := stage("two")
+	retry, done := stage("one")
+	if retry.Source != first.Source || other.Source == first.Source {
+		t.Fatal("wrong frozen inputs")
+	}
+	record := func(sub contract.Submission, id string) {
+		if err := RecordJob(sub.Receipt, contract.Job{ID: id, State: contract.StateQueued}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(other, "second")
+	release()
+	record(retry, "first")
+	done()
+	if err := CleanupReceipts(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first.Source); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordJob(first.Receipt, contract.Job{ID: "different"}); err == nil {
+		t.Fatal("replaced accepted job")
+	}
+	record(first, "first")
+	finish()
+	if _, err := os.Stat(first.Source); !os.IsNotExist(err) {
+		t.Fatal("last uploader left staged bytes")
+	}
+}
+
 // An explicit key reused with different intent is refused locally (65);
 // RecordJob keeps the job and drops the staged uploads; a repeat stages them again.
 func TestReceipts(t *testing.T) {

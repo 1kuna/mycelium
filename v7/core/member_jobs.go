@@ -24,7 +24,7 @@ func (m *Member) projection(v *paged.View) (queueView, error) {
 	// Samples carry the term of the decision that wrote them; a view reads
 	// them at its own committed term, or every machine looks silent.
 	f.Term = v.Root().Term
-	q, _, _, err := m.exec.planImage(v, f, false)
+	q, _, _, err := m.exec.planImage(v, f)
 	if err != nil {
 		return queueView{}, err
 	}

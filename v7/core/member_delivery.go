@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strconv"
 	"strings"
@@ -12,20 +13,64 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
 
 func (m *Member) orderEvent(ctx context.Context, term uint64, event command.Event, fence func() error) error {
+	_, err := m.decideEvent(ctx, term, event, fence)
+	return err
+}
+
+// A proposal is private to one caller. Followers and recovery reconstruct
+// the same edits from the ordered input. Any change to the base, including
+// a check-in changing capacity, invalidates the entire proposal.
+type proposalKey struct{}
+type proposal struct {
+	base  paged.Root
+	event command.Event
+	value any
+	plan  *planExecution
+}
+
+func (e *executor) propose(ctx context.Context, in command.Input, f command.Facts, term uint64) (context.Context, error) {
+	base := e.data.Current()
+	f.Term, f.Sequence = term, base.Sequence
+	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Index = base.Index, base.Term, base.Digest, base.Index+1
+	a := &adminCommand{op: in.Op, event: in.Event}
+	var err error
+	switch in.Op {
+	case command.Plan, command.Tick, command.HealthPass:
+		err = e.preparePlan(ctx, base, a, f)
+	case command.Prune:
+		err = a.preparePrune(ctx, e, base)
+	default:
+		return ctx, nil
+	}
+	if errors.Is(err, paged.ErrBase) && e.data.Current() != base {
+		return ctx, nil
+	}
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, proposalKey{}, proposal{base, in.Event, a.value, a.planning}), nil
+}
+
+func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error) (shared.Candidate, error) {
 	in, err := event.Input()
 	if err != nil {
-		return err
+		return shared.Candidate{}, err
 	}
 	f, err := m.choices(term, 0)
 	if err != nil {
-		return err
+		return shared.Candidate{}, err
 	}
-	_, _, err = m.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
-	return err
+	prepared, err := m.exec.propose(ctx, in, f, term)
+	if err != nil {
+		return shared.Candidate{}, err
+	}
+	c, _, err := m.Decide(prepared, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
+	return c, err
 }
 
 type deliveryCandidate struct {

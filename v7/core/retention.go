@@ -338,15 +338,7 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 }
 
 func (m *Member) orderResult(ctx context.Context, term uint64, event command.Event, out any) error {
-	in, err := event.Input()
-	if err != nil {
-		return err
-	}
-	f, err := m.choices(term, 0)
-	if err != nil {
-		return err
-	}
-	c, _, err := m.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil)
+	c, err := m.decideEvent(ctx, term, event, nil)
 	if err != nil {
 		return err
 	}

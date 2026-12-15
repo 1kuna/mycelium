@@ -40,7 +40,9 @@ func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 	in, err := (command.Event{Op: command.Plan}).Input()
 	must(t, err)
 	f := workerChoices(r, term)
-	x, _, err := r.begin(t.Context(), in, bytes.NewReader(nil), f, false)
+	ctx, err := r.propose(t.Context(), in, f, term)
+	must(t, err)
+	x, _, err := r.begin(ctx, in, bytes.NewReader(nil), f, false)
 	must(t, err)
 	committed := finishCommand(t, x)
 	checkDecision(t, in, nil, committed)
@@ -70,6 +72,69 @@ func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 		return err
 	}))
 	return h.Plan
+}
+
+func TestPlanReplacement(t *testing.T) {
+	r, _, _ := migrateCommands(t, newEnv(t))
+	submit := func(key string) string {
+		spec := spec(key)
+		spec.SubmissionKey = key
+		got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, spec, workerChoices(r, 2))
+		var id string
+		must(t, json.Unmarshal(got.Result, &id))
+		return id
+	}
+	old := submit("old")
+	jobCommandAt(t, r, command.Request{Op: command.Cancel, First: old}, nil, workerChoices(r, 2))
+	must(t, r.data.Read(t.Context(), r.finished.refresh))
+	event := command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(time.Hour).UnixNano()}
+	for {
+		got := applyEvent(t, r, event, workerChoices(r, 2))
+		var out pruneResult
+		must(t, json.Unmarshal(got.Result, &out))
+		if out.Next == 0 {
+			break
+		}
+		event.Ordinal = out.Next
+	}
+	id := submit("new")
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		key, err := store.PagedData(v, store.Jobs, id)
+		if err != nil || store.RowNumber(key) != 1 {
+			t.Fatalf("replacement did not reuse row: %v %v", key, err)
+		}
+		q, _, _, err := r.planImage(v, workerChoices(r, 2))
+		if err == nil && q.jobs[id] == nil {
+			t.Fatal("replacement missing from plan")
+		}
+		return err
+	}))
+	replayPlan(t, r, 2)
+}
+
+func TestPlanProposalSuperseded(t *testing.T) {
+	r, _, _ := migrateCommands(t, newEnv(t))
+	in, err := (command.Event{Op: command.Plan}).Input()
+	must(t, err)
+	ctx, err := r.propose(t.Context(), in, workerChoices(r, 2), 2)
+	must(t, err)
+	checkinCommand(t, r, workerRound(1), 2)
+	before := r.data.Current()
+	other := planCopy(t, r)
+	x, _, err := r.begin(ctx, in, bytes.NewReader(nil), workerChoices(r, 2), false)
+	must(t, err)
+	if x.request.planning == ctx.Value(proposalKey{}).(proposal).plan || r.data.Current() != before {
+		t.Fatal("used stale proposal or published early")
+	}
+	f := finishCommand(t, x)
+	must(t, x.publish(t.Context(), in, f))
+	replay, _, err := other.begin(t.Context(), in, bytes.NewReader(nil), f, true)
+	must(t, err)
+	finishCommand(t, replay)
+	must(t, replay.publish(t.Context(), in, f))
+	if other.data.Current() != r.data.Current() {
+		t.Fatal("superseded plan diverged from replay")
+	}
 }
 
 func TestPlanObservationsPinnedPrefix(t *testing.T) {

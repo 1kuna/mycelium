@@ -187,8 +187,7 @@ type receipt struct {
 	Uploads         map[string]string        `json:"uploads"`
 }
 
-// runEntry uploads an entry's local files, submits it once per checkout at a
-// time, records the receipt, and prints it or follows the job.
+// runEntry uploads an entry's local files, submits with the frozen key, records the receipt, and prints it or follows the job.
 func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, target string, waiting bool, out string) error {
 	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
 	if err != nil {

@@ -164,18 +164,6 @@ func (e *executor) prime(ctx context.Context, clock contract.Clock) error {
 	}
 }
 
-// upTo runs fn with the index at or behind index, or reports false. Plan
-// images use it: a decision's begin advances the index to its base, and a
-// view reads it at most a decision behind.
-func (f *finishedJobs) upTo(index uint64, fn func(*finishedState) error) (bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.st == nil || f.st.index > index {
-		return false, nil
-	}
-	return true, fn(f.st)
-}
-
 // at runs fn with the index exactly at a committed base, or reports false.
 func (f *finishedJobs) at(index uint64, fn func(*finishedState) error) (bool, error) {
 	f.mu.Lock()
