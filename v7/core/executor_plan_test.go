@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -576,7 +577,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			active := register(1)
 			s := spec()
 			s.Extension = "shared@2"
-			s.Class = "production"
+			s.Class, s.JobPriority = "production", "urgent"
 			e.submit(s)
 			if class == "" {
 				small := spec("small")
@@ -585,7 +586,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 				e.submit(small)
 			} else {
 				s.Extension = "shared@1"
-				s.Class = class
+				s.Class, s.JobPriority = class, "normal"
 				e.submit(s)
 			}
 			r, j, _ := migrateCommands(t, e)
@@ -681,6 +682,9 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			local, remote = check()
 			if local.Recipe == nil || remote.Recipe == nil || local.Recipe.Key != target || remote.Recipe.Key != target || remote.PrepareID == "" || local.PrepareID == "" {
 				t.Fatal("missing replacement build")
+			}
+			if want := contract.DiskWeight("production", "urgent"); local.PrepareDiskWeight != want || remote.PrepareDiskWeight != want {
+				t.Fatalf("production build weight: local %d, replicated %d, want %d", local.PrepareDiskWeight, remote.PrepareDiskWeight, want)
 			}
 		})
 	}
@@ -793,7 +797,7 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		}
 		check()
 		p := replayPlan(t, r, 2)
-		if d := p.PrewarmDemand[c.Machine]; p.Prewarm[c.Machine] == nil || p.Prewarm[c.Machine].Key != key || d.Lead == "" || !d.Production {
+		if d := p.PrewarmDemand[c.Machine]; p.Prewarm[c.Machine] == nil || p.Prewarm[c.Machine].Key != key || d.Lead == "" || !slices.Contains(p.Ranked, d.Lead) {
 			t.Fatalf("plan selected no build for the waiting jobs: %+v", p.PrewarmDemand)
 		}
 		offer := check()
@@ -1016,4 +1020,65 @@ func TestCommandCheckinAsksQueuedTools(t *testing.T) {
 	if reply := checkinCommand(t, r, c, 2); !slices.Contains(reply.Tools, "python3") {
 		t.Fatalf("check-in asked about %v, want python3", reply.Tools)
 	}
+}
+
+// Exercise the paged demand reducer independently of placement.
+func planVersion(v *paged.View, clock int64) (contract.DemandVersion, error) {
+	version, err := demandVersion(v, v.Root().Cluster, clock)
+	if err != nil {
+		return version, err
+	}
+	// The worker version coalesces equivalent expiry windows. The private
+	// planner cursor belongs to exactly one generation and decision time.
+	version.Root = contract.VersionOf([]byte(fmt.Sprintf("%x/%d/%s", v.Root().Digest, clock, version.Root))).Digest
+	return version, nil
+}
+
+// Keep the reducer's checkpoint across an interrupted preparation. Its
+// identity also distinguishes clocks inside the same expiry interval.
+func (e *executor) planDemand(v *paged.View, clock int64) (map[string]string, error) {
+	version, err := planVersion(v, clock)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(e.scratch, "plan-demand.db")
+	db, err := openDemand(path)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	b := demandBuild{db: db, view: v, clock: clock, liveOnly: true}
+	_, err = b.run(version)
+	if errors.Is(err, contract.ErrStale) {
+		// Reclaim the previous incomplete run before starting a new base.
+		if _, err = db.ExecContext(v.Context(), "BEGIN; DELETE FROM progress; DELETE FROM claims; DELETE FROM ranges; DELETE FROM pieces; DELETE FROM shadows; DELETE FROM recipes; COMMIT"); err != nil {
+			return nil, err
+		}
+		_, err = b.run(version)
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(v.Context(), "SELECT key,live FROM claims WHERE live IS NOT NULL ORDER BY key")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var key string
+		var rank int
+		if err := rows.Scan(&key, &rank); err != nil {
+			return nil, err
+		}
+		if rank < 0 || rank >= len(demandClasses) {
+			return nil, paged.ErrCorrupt
+		}
+		out[key] = demandClasses[rank]
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Keep the sealed checkpoint for retries of this exact command.
+	return out, nil
 }

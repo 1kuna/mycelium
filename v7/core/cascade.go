@@ -27,6 +27,7 @@ const (
 	settlePieces
 	settleCancellation
 	markUpstream
+	priorityChild
 )
 
 type jobTask struct {
@@ -166,6 +167,10 @@ func (w *txn) visit(t jobTask) {
 		if !j.State.Terminal() {
 			p := w.view(j.Parent)
 			q.inherit(w, w.job(t.ID), p)
+		}
+	case priorityChild:
+		if !j.State.Terminal() {
+			w.setPriority(w.job(t.ID), w.view(j.Parent).Priority)
 		}
 	case pauseChild:
 		q.pausePiece(w, w.view(j.Parent), t.ID)

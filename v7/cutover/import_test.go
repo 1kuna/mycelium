@@ -209,7 +209,7 @@ func TestImportKeepsEverything(t *testing.T) {
 	if hs, err := q.HostState(ctx, "gpu-box"); err != nil || hs.Off != "v7 cutover" || hs.DevicesOff["cuda:0"] != "fan" {
 		t.Fatalf("machine %+v %v", hs, err)
 	}
-	if p, doc, _ := q.Policy(ctx); p.Revision != 4 || p.Weights["proj"] != 2 || len(doc) == 0 {
+	if p, doc, _ := q.Policy(ctx); p.Revision != 4 || len(doc) == 0 {
 		t.Fatalf("policy %+v", p)
 	}
 	if par, _ := q.Parity(ctx); len(par) != 1 || par[0].Evidence != "run 42" {

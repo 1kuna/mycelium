@@ -845,7 +845,7 @@ func (j *PagedJob) Restore(source Job) {
 // even when a future version adds another dictionary to the spec.
 func ControlSpec(spec contract.Spec) contract.Spec {
 	out := contract.Spec{Project: spec.Project, SubmissionKey: spec.SubmissionKey,
-		Class: spec.Class, StartBy: spec.StartBy, Resumable: spec.Resumable}
+		Class: spec.Class, JobPriority: spec.JobPriority, Preemptible: spec.Preemptible, StartBy: spec.StartBy, Resumable: spec.Resumable}
 	// Only a SHA-256 identity can name a registration. Preserve arbitrary
 	// historical text on the immutable row, outside the control page.
 	if len(spec.ExtensionDigest) <= sha256.Size*2 {
@@ -1374,12 +1374,12 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				return err
 			case "attempts.stop":
 				return project("stop", &a.Stop)
-			case "jobs.id", "jobs.state", "jobs.revision", "jobs.queued", "jobs.waiting_since", "jobs.front", "jobs.notify",
+			case "jobs.id", "jobs.state", "jobs.revision", "jobs.queued", "jobs.waiting_since", "jobs.front", "jobs.priority", "jobs.notify",
 				"jobs.attempt", "jobs.last_granted", "jobs.starts", "jobs.losses", "jobs.infrastructure_retries", "jobs.preemption_count",
 				"jobs.planned_stops", "jobs.last_planned_stop", "jobs.pause_revision", "jobs.start_by", "jobs.paused_at", "jobs.start_wait",
 				"jobs.last_ram_retry", "jobs.finished_at", "jobs.cancelled_at", "jobs.cancel_acked_at", "jobs.exit_code",
 				"jobs.parent", "jobs.piece", "jobs.children", "jobs.pieces_ran",
-				"spec.extension_digest", "spec.project", "spec.submission_key", "spec.class", "spec.resumable", "spec.start_by", "spec.start_window",
+				"spec.extension_digest", "spec.project", "spec.submission_key", "spec.class", "spec.resumable", "spec.preemptible", "spec.job_priority", "spec.start_by", "spec.start_window",
 				"piece.key", "after.job", "after.piece", "pause.until", "pause.parent", "dependency.state", "dependency.job", "dependency.piece", "dependency.execution",
 				"checkpoint.attempt", "checkpoint.save_seconds",
 				"attempts.ref", "attempts.unsent",

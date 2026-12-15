@@ -507,6 +507,8 @@ func (s *jobStep) project() error {
 	if s.Phase == jobProducerProject {
 		input := s.req.value.(*submissionInput)
 		id, project, next = input.spec.After.Job, input.spec.Project, jobSpec
+	} else if r, ok := s.req.value.(contract.PriorityRequest); ok {
+		project = r.Project
 	} else {
 		project = s.req.value.(contract.PauseJobRequest).Project
 	}

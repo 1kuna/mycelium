@@ -70,7 +70,9 @@ func TestProductionRoutesAroundOverdueXPUMemoryStop(t *testing.T) {
 	m := f.machine("xpu-a")
 	m.reserve = 4 * gib
 	hung := f.submit(xpuJob("memory-victim", "experiment", "xpu:0"))
-	other := f.submit(xpuJob("other-card", "deadline", "xpu:1"))
+	otherSpec := xpuJob("other-card", "experiment", "xpu:1")
+	otherSpec.JobPriority = "urgent"
+	other := f.submit(otherSpec)
 	f.until("both cards are occupied", func() bool { return m.runs(hung.ID) && m.runs(other.ID) })
 	m.ownerRAM = 61*gib - m.attempt(hung.ID).foot - m.attempt(other.ID).foot
 	f.until("RAM reserve orders a stop", func() bool { return m.stopped(hung.ID) != nil })
@@ -117,7 +119,9 @@ func TestProductionRoutesAroundOverdueXPULocalMemoryStop(t *testing.T) {
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	original := f.submit(xpuJob("local-memory-victim", "experiment", "xpu:0"))
-	other := f.submit(xpuJob("other-card", "deadline", "xpu:1"))
+	otherSpec := xpuJob("other-card", "experiment", "xpu:1")
+	otherSpec.JobPriority = "urgent"
+	other := f.submit(otherSpec)
 	f.until("both cards are occupied", func() bool { return m.runs(original.ID) && m.runs(other.ID) })
 	f.step() // report the starts
 	f.step() // return to the idle check-in period before observing the stop
@@ -247,7 +251,9 @@ func TestProductionReplacementStop(t *testing.T) {
 			f := newFleet(t, three)
 			m := f.machine("xpu-a")
 			m.reserve = 4 * gib
-			third := f.submit(xpuJob("third", "deadline", "xpu:2"))
+			thirdSpec := xpuJob("third", "experiment", "xpu:2")
+			thirdSpec.JobPriority = "urgent"
+			third := f.submit(thirdSpec)
 			replacement := f.submit(xpuJob("replacement", "experiment", "xpu:1"))
 			f.until("alternate cards are occupied", func() bool { return m.runs(replacement.ID) && m.runs(third.ID) })
 			original := f.submit(xpuJob("original", "experiment", "xpu:0"))
@@ -517,7 +523,8 @@ func TestSchedulingModel(t *testing.T) {
 		f.until("blocker runs", m.runsAny(blocker.ID))
 
 		// Big head needs 110 GiB -> fences the host until t0 + 2h.
-		headSpec := sized(class(gpu("big-head", 106), "deadline"), 4)
+		headSpec := sized(gpu("big-head", 106), 4)
+		headSpec.JobPriority = "urgent"
 		head := f.submit(headSpec)
 		f.until("head fences the host", func() bool { return f.reason(head.ID) == contract.ReasonWaitingForRoom })
 

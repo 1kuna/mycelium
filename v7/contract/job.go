@@ -375,6 +375,11 @@ type PauseJobRequest struct {
 	IfAttempt      *int       `json:"if_attempt,omitempty"`
 }
 
+type PriorityRequest struct {
+	Project  string `json:"project"`
+	Priority string `json:"priority"`
+}
+
 type ResumeJobRequest struct {
 	IfRevision uint64 `json:"if_revision"`
 }
@@ -401,6 +406,7 @@ type WaitReply struct {
 }
 
 type WaitState struct {
+	Priority      string      `json:"priority,omitempty"`
 	Next          string      `json:"next,omitempty"`
 	Hold          *Hold       `json:"hold,omitempty"`
 	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
@@ -517,6 +523,7 @@ type FleetNumbers struct {
 }
 
 type CompactJob struct {
+	Priority      string      `json:"priority,omitempty"`
 	Hold          *Hold       `json:"hold,omitempty"`
 	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
 	ID            string      `json:"id"`

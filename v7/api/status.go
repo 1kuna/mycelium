@@ -54,8 +54,9 @@ func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatu
 			}
 		}
 	}
-	sortJobs(out.Jobs)
-	sortJobs(out.Paused)
+	order := jobOrder(v)
+	sortJobs(out.Jobs, order)
+	sortJobs(out.Paused, order)
 	slices.SortFunc(out.Replicas, func(a, b contract.ReplicaDevice) int {
 		return cmp.Or(cmp.Compare(a.Parent, b.Parent), cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Device, b.Device))
 	})
@@ -114,12 +115,28 @@ func countKey(s contract.JobState) string {
 	return string(s)
 }
 
-func sortJobs(js []contract.CompactJob) {
+// Keep the planner's fair-share and dependency tie breakers. A job may
+// have arrived or changed priority since the most recent plan.
+func jobOrder(v contract.View) func(string, string) int {
+	positions := map[string]int{}
+	tiers := map[string]int{}
+	for i, id := range v.Plan.Ranked {
+		positions[id] = i + 1
+	}
+	for _, j := range v.Jobs {
+		tiers[j.ID] = contract.JobTier(class(j.Spec), j.Spec.JobPriority)
+	}
+	return func(a, b string) int {
+		return cmp.Or(cmp.Compare(tiers[a], tiers[b]), cmp.Compare(cmp.Or(positions[a], len(positions)+1), cmp.Or(positions[b], len(positions)+1)), strings.Compare(a, b))
+	}
+}
+
+func sortJobs(js []contract.CompactJob, order func(string, string) int) {
 	slices.SortStableFunc(js, func(a, b contract.CompactJob) int {
 		if c := cmp.Compare(rankState(a.State), rankState(b.State)); c != 0 {
 			return c
 		}
-		return strings.Compare(a.ID, b.ID)
+		return order(a.ID, b.ID)
 	})
 }
 
@@ -130,7 +147,7 @@ func rankState(s contract.JobState) int {
 func compactJob(j contract.Job) contract.CompactJob {
 	c := contract.CompactJob{
 		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
-		Class: class(j.Spec), State: j.State, Attempt: j.Attempt, Machine: j.Machine,
+		Class: class(j.Spec), Priority: j.Spec.JobPriority, State: j.State, Attempt: j.Attempt, Machine: j.Machine,
 		VariantAdvice: j.VariantAdvice, Hold: j.Hold, PieceHolds: j.PieceHolds,
 	}
 	switch {
@@ -639,7 +656,11 @@ func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.Compact
 		picked = append(picked, j)
 	}
 	page.Total = len(picked)
+	order := jobOrder(v)
 	slices.SortStableFunc(picked, func(a, b contract.Job) int {
+		if o.jobs == "active" {
+			return cmp.Or(cmp.Compare(rankState(a.State), rankState(b.State)), order(a.ID, b.ID))
+		}
 		return cmp.Or(b.Queued.Compare(a.Queued), strings.Compare(a.ID, b.ID))
 	})
 	if o.before != "" {

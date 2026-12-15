@@ -143,7 +143,7 @@ func pricePort(s contract.Snapshot, base contract.Plan, key entryKey, target con
 		if change[j.ID] == 0 {
 			continue
 		}
-		tier := s.Policy.Tier(j.Project, j.Class)
+		tier := contract.JobTier(j.Class, j.Priority)
 		d := tiers[tier]
 		if change[j.ID] > 0 {
 			d.added++

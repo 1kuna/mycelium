@@ -42,6 +42,10 @@ Changes for `no-retained-data` workers
 - The worker waits for process exit and queue acceptance or abandonment before removing the attempt tree. Pending results survive disconnects. Interrupted deletion resumes on restart.
 - Declare disk needs for inputs, scratch, checkpoints and outputs. Placement fits the cold build and staged copies into each worker's storage reservation and routes oversized jobs to other eligible hosts.
 
+Set priority on your own job across all projects within its class group. Use `myce run --priority urgent --entry NAME --notify TARGET` when you need the result now. The default is `normal`. Use `--priority low` for spare capacity. Low ordinary work yields as soon as higher-priority work needs its room. Test restores and declare `resumable`, or pass `--preemptible` if starting over is safe.
+
+Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent` (or `normal` or `low`). Use the parent ID for pieces. The next plan uses the new level with the same ID and submission key. Check `myce status JOB_ID`. Leave other projects' jobs alone.
+
 Submit independent `pieces` together and chain dependent stages with `after`. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
 
 For [local coding with Codex](https://github.com/1kuna/mycelium/blob/main/docs/services.md#run-codex-on-the-shared-model) on macOS or Linux, install Codex CLI and the Python client's `agent` extra. From the authorized project run `python -m mycelium.agent --origin "$HTTPS_ORIGIN" --cert "$GATEWAY_CERT_FILE" --key "$CALLER_KEY_FILE"`. Keep the caller file private outside the project. Codex resolves trust, sandboxing, networking and approvals as in a native session. Attach an authorized Codex server with `--mcp NAME`.

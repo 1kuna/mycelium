@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"path/filepath"
+
 	"slices"
 	"time"
 
@@ -133,10 +133,6 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 			h.Observations = seen
 		}
 		q.estimator = learn.Build(q.learned, q.obs, time.Unix(0, h.LearnedAt).UTC())
-		q.liveDemand, err = e.planDemand(v, f.Clock)
-		if err != nil {
-			return err
-		}
 		if a.op == command.Replicas {
 			if err := p.admit(v, q, a.value.(*submissionInput), f); err != nil {
 				return err
@@ -176,70 +172,6 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		}
 		return nil
 	})
-}
-
-func planVersion(v *paged.View, clock int64) (contract.DemandVersion, error) {
-	version, err := demandVersion(v, v.Root().Cluster, clock)
-	if err != nil {
-		return version, err
-	}
-	// The worker version coalesces equivalent expiry windows. The private
-	// planner cursor belongs to exactly one generation and decision time.
-	version.Root = contract.VersionOf([]byte(fmt.Sprintf("%x/%d/%s", v.Root().Digest, clock, version.Root))).Digest
-	return version, nil
-}
-
-// Keep the reducer's checkpoint across an interrupted preparation. Its
-// identity also distinguishes clocks inside the same expiry interval.
-func (e *executor) planDemand(v *paged.View, clock int64) (map[string]string, error) {
-	if !e.planning.TryLock() {
-		return nil, fmt.Errorf("%w: plan demand busy", paged.ErrBusy)
-	}
-	defer e.planning.Unlock()
-	version, err := planVersion(v, clock)
-	if err != nil {
-		return nil, err
-	}
-	path := filepath.Join(e.scratch, "plan-demand.db")
-	db, err := openDemand(path)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	b := demandBuild{db: db, view: v, clock: clock, liveOnly: true}
-	_, err = b.run(version)
-	if errors.Is(err, contract.ErrStale) {
-		// Reclaim the previous incomplete run before starting a new base.
-		if _, err = db.ExecContext(v.Context(), "BEGIN; DELETE FROM progress; DELETE FROM claims; DELETE FROM ranges; DELETE FROM pieces; DELETE FROM shadows; DELETE FROM recipes; COMMIT"); err != nil {
-			return nil, err
-		}
-		_, err = b.run(version)
-	}
-	if err != nil {
-		return nil, err
-	}
-	rows, err := db.QueryContext(v.Context(), "SELECT key,live FROM claims WHERE live IS NOT NULL ORDER BY key")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]string{}
-	for rows.Next() {
-		var key string
-		var rank int
-		if err := rows.Scan(&key, &rank); err != nil {
-			return nil, err
-		}
-		if rank < 0 || rank >= len(demandClasses) {
-			return nil, paged.ErrCorrupt
-		}
-		out[key] = demandClasses[rank]
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	// Keep the sealed checkpoint for retries of this exact command.
-	return out, nil
 }
 
 func planRows(v *paged.View, table string, fn func(*paged.View, int64) error) error {

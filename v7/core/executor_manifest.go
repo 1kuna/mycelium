@@ -438,7 +438,7 @@ func (s *submissionInput) identities(ctx context.Context, r contract.SubmitReque
 		}
 		s.legacy = hex.EncodeToString(sum[:])
 	}
-	folded.SubmissionKey, folded.AuthoringOrigin = "", ""
+	folded.SubmissionKey, folded.AuthoringOrigin, folded.JobPriority = "", "", ""
 	raw, err := json.Marshal(folded)
 	if err != nil {
 		return [32]byte{}, err

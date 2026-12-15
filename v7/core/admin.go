@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"path"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -22,10 +22,8 @@ import (
 // policyDoc is the r6.77 owner policy document (MY-01, MY-29, MY-68).
 type policyDoc struct {
 	Version int `yaml:"version"`
-	Tiers   []struct {
-		Name      string   `yaml:"name"`
-		Selectors []string `yaml:"selectors"`
-	} `yaml:"tiers"`
+	// Legacy documents include class selectors and project weights.
+	Tiers    yaml.Node `yaml:"tiers"`
 	Projects map[string]struct {
 		DefaultCallPriority      string   `yaml:"default_call_priority,omitempty"`
 		AllowedMachines          []string `yaml:"allowed_machines,omitempty"`
@@ -40,15 +38,6 @@ type policyDoc struct {
 
 // DefaultPolicy is the policy before an owner sets one.
 const DefaultPolicy = `version: 1
-tiers:
-  - name: production
-    selectors: ["*/production"]
-  - name: interactive
-    selectors: ["*/interactive"]
-  - name: deadline
-    selectors: ["*/deadline"]
-  - name: experiment
-    selectors: ["*/*"]
 projects: {}
 `
 
@@ -67,31 +56,11 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 	if dec.Decode(&extra) != io.EOF {
 		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "policy is one YAML document")
 	}
-	if d.Version != 1 || len(d.Tiers) == 0 {
-		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "policy requires version 1 and ordered tiers")
+	if d.Version != 1 {
+		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "policy requires version 1")
 	}
-	p := contract.Policy{Weights: map[string]float64{}, Allow: map[string][]string{}, Limits: map[string]int{}}
-	for _, t := range d.Tiers {
-		if strings.TrimSpace(t.Name) == "" || slices.ContainsFunc(p.Tiers, func(x contract.Tier) bool { return x.Name == t.Name }) || len(t.Selectors) == 0 {
-			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "tiers require unique names and selectors")
-		}
-		for _, s := range t.Selectors {
-			project, class, ok := strings.Cut(s, "/")
-			_, e1 := path.Match(project, "")
-			_, e2 := path.Match(class, "")
-			if !ok || project == "" || class == "" || strings.Contains(class, "/") || e1 != nil || e2 != nil {
-				return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", fmt.Sprintf("selector %q requires project/class", s))
-			}
-		}
-		p.Tiers = append(p.Tiers, contract.Tier{Name: t.Name, Selectors: t.Selectors})
-	}
-	if !slices.Contains(p.Tiers[len(p.Tiers)-1].Selectors, "*/*") {
-		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "the final tier requires the catch-all */*")
-	}
+	p := contract.Policy{Allow: map[string][]string{}, Limits: map[string]int{}}
 	for name, pp := range d.Projects {
-		if pp.Weight > 0 {
-			p.Weights[name] = pp.Weight
-		}
 		if len(pp.AllowedMachines) > 0 {
 			p.Allow[name] = pp.AllowedMachines
 		}

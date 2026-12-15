@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"log"
-	"sync"
 	"sync/atomic"
 
 	"mycelium/v7/contract"
@@ -20,9 +19,9 @@ import (
 
 // An executor has no queue, Raft owner, clock, random source or I/O hooks.
 type executor struct {
-	data         *paged.Store
-	scratch      string
-	planning     sync.Mutex
+	data    *paged.Store
+	scratch string
+
 	observations atomic.Pointer[observationPrefix]
 	finished     finishedJobs
 	extensions   extensionRows

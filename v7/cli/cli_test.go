@@ -198,6 +198,20 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	return out.String(), errOut.String(), code
 }
 
+func TestJobPriorityCLI(t *testing.T) {
+	f, url := newFake(t)
+	out, err, code := runCLI(t, url, "", "run", "--project", "p", "--priority", "low", "--preemptible", "--detach", "--", "echo", "ready")
+	id := strings.TrimSpace(out)
+	if code != 0 || f.jobs[id] == nil || f.jobs[id].Spec.JobPriority != "low" || !f.jobs[id].Spec.Preemptible {
+		t.Fatalf("submit %d: %s %s", code, out, err)
+	}
+	_, err, code = runCLI(t, url, "", "priority", id, "--project", "p", "--priority", "urgent")
+	var r contract.PriorityRequest
+	if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs/"+id+"/priority"]), &r) != nil || r.Project != "p" || r.Priority != "urgent" {
+		t.Fatalf("update %d: %s %+v", code, err, r)
+	}
+}
+
 func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	deadline := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	for _, reason := range []contract.Reason{
@@ -451,9 +465,9 @@ cp uv.lock pyproject.toml "$UV_CACHE_DIR"
 }
 
 func TestEntryRunWritesReceipt(t *testing.T) {
-	_, url := newFake(t)
+	f, url := newFake(t)
 	t.Chdir(project(t))
-	if _, stderr, code := runCLI(t, url, "", "run", "--entry", "report"); code != 0 {
+	if _, stderr, code := runCLI(t, url, "", "run", "--entry", "report", "--priority", "urgent"); code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
 	path := onlyReceipt(t)
@@ -467,7 +481,7 @@ func TestEntryRunWritesReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal(data, &got); err != nil || got.JobID != jobID || got.Status != contract.StateQueued ||
-		len(got.Spec.Files[SourceBundle].SHA256) != 64 {
+		f.jobs[jobID].Spec.JobPriority != "urgent" || len(got.Spec.Files[SourceBundle].SHA256) != 64 {
 		t.Fatalf("receipt %s: %v", data, err)
 	}
 }
