@@ -139,7 +139,7 @@ func (s *Store) reclaimPiece(ctx context.Context) (err error) {
 	}()
 	r := &s.reclaim
 	if r.phase == markReachable {
-		// Only published roots existed at the boundary. They are immutable
+		// All roots captured at the boundary are immutable
 		// through this traversal. New intern hits use the separate reused set.
 		err = r.mark(ctx, s.cold)
 		if err != nil {
@@ -208,15 +208,25 @@ func (s *Store) dropGenerations(ctx context.Context, tx *sql.Tx) error {
 		var id int64
 		err := tx.QueryRow(query, keep...).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
-			// An unpublished radix tree can still discard its own pages.
-			// Start marking after publication has resolved all private work.
-			if working {
-				var pending bool
-				if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM private_work)").Scan(&pending); err != nil || pending {
+			// Capture private roots too. Subsequent steps path-copy their
+			// frozen pages, and unfinished objects need an explicit mark
+			// until the step that links them into the directory.
+			if err := s.reclaim.begin(tx); err != nil || !working {
+				return err
+			}
+			rows, err := tx.Query("SELECT building FROM private_work WHERE building>0")
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
 					return err
 				}
+				s.reclaim.objects.set(id)
 			}
-			return s.reclaim.begin(tx)
+			return rows.Err()
 		}
 		if err != nil {
 			return err
@@ -243,7 +253,7 @@ func (s *Store) dropGenerations(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// begin fixes the boundary and immutable published roots.
+// begin fixes the boundary and immutable directory roots.
 func (r *reclaim) begin(tx *sql.Tx) error {
 	*r = reclaim{phase: markReachable}
 	if err := tx.QueryRow("INSERT INTO index_pages(owner,data,digest) VALUES(0,x'00',x'') RETURNING id").Scan(&r.pageLimit); err != nil {

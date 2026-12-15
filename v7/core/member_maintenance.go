@@ -156,7 +156,7 @@ func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 	f.Term = term
 	var due bool
 	err = m.bulkRead(ctx, func(v *paged.View) error {
-		q, p, _, err := m.exec.planImage(v, f, true)
+		q, p, _, err := m.exec.planImage(v, f)
 		if err != nil {
 			return err
 		}

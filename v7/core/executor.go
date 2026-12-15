@@ -247,10 +247,11 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		}
 	}
 	prepared, ok := ctx.Value(proposalKey{}).(proposal)
-	if ok && !replay {
-		if prepared.base != base || prepared.event != in.Event {
-			return nil, nil, errProposalChanged
-		}
+	// A foreground decision can supersede speculative work. Recompute
+	// against the admitted root in this fair turn, as followers do. Rejoining
+	// the queue would let a continuous check-in stream starve maintenance.
+	useProposal := ok && !replay && prepared.base == base && prepared.event == in.Event
+	if useProposal {
 		a.planning, a.value = prepared.plan, prepared.value
 	} else if a.op == command.Prune {
 		if err := a.preparePrune(ctx, e, base); err != nil {
@@ -263,8 +264,8 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	}
-	if (!ok || replay) && (in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass) {
-		if err := e.preparePlan(ctx, base, a, f, false); err != nil {
+	if !useProposal && (in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass) {
+		if err := e.preparePlan(ctx, base, a, f); err != nil {
 			return nil, nil, err
 		}
 	}

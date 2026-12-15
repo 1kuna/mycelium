@@ -137,3 +137,58 @@ func TestReclaimKeepsServingStoreBounded(t *testing.T) {
 		t.Errorf("synchronous = %d after decisions, want FULL (2)", mode)
 	}
 }
+
+// Run collection only while a private command exists. Its first edit
+// is on the collector's traversal stack when the second replaces it.
+func TestReclaimBetweenPrivateSteps(t *testing.T) {
+	ctx := t.Context()
+	s := open(t, t.TempDir())
+	key := Key{Space: Fact, Owner: 1}
+	update(t, s, func(b *Batch) error { return put(b, key, "seed") })
+	if err := s.PrepareIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for n := range 120 {
+		value := fmt.Sprint(n)
+		next := uint64(n + 2)
+		binding := Binding{Base: s.Current(), Next: Position{next, 1, next}, Command: sha256.Sum256([]byte(value))}
+		edits := 0
+		for {
+			seal, done, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+				edits++
+				c.Ordinal++
+				if edits == 1 {
+					return false, put(b, key, "temporary-"+value)
+				}
+				return true, put(b, key, value)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if edits == 1 {
+				if err := s.reclaimPiece(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if s.reclaim.phase != markReachable {
+					t.Fatal("collection waited for an idle gap")
+				}
+			}
+			if done {
+				if err := s.collectCycle(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Publish(ctx, binding, seal); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		checkValue(t, s, key, value)
+	}
+	if objects := scalar(t, s, "SELECT count(*) FROM objects"); objects > 5 {
+		t.Fatalf("kept %d objects", objects)
+	}
+	if err := s.Read(ctx, func(v *View) error { return v.Verify() }); err != nil {
+		t.Fatal(err)
+	}
+}

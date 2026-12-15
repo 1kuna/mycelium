@@ -25,8 +25,6 @@ func (m *Member) orderEvent(ctx context.Context, term uint64, event command.Even
 // A proposal is private to one caller. Followers and recovery reconstruct
 // the same edits from the ordered input. Any change to the base, including
 // a check-in changing capacity, invalidates the entire proposal.
-var errProposalChanged = errors.New("maintenance proposal superseded")
-
 type proposalKey struct{}
 type proposal struct {
 	base  paged.Root
@@ -43,14 +41,14 @@ func (e *executor) propose(ctx context.Context, in command.Input, f command.Fact
 	var err error
 	switch in.Op {
 	case command.Plan, command.Tick, command.HealthPass:
-		err = e.preparePlan(ctx, base, a, f, true)
+		err = e.preparePlan(ctx, base, a, f)
 	case command.Prune:
 		err = a.preparePrune(ctx, e, base)
 	default:
 		return ctx, nil
 	}
 	if errors.Is(err, paged.ErrBase) && e.data.Current() != base {
-		return ctx, errProposalChanged
+		return ctx, nil
 	}
 	if err != nil {
 		return ctx, err
@@ -63,23 +61,16 @@ func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Eve
 	if err != nil {
 		return shared.Candidate{}, err
 	}
-	for {
-		f, err := m.choices(term, 0)
-		if err != nil {
-			return shared.Candidate{}, err
-		}
-		prepared, err := m.exec.propose(ctx, in, f, term)
-		var c shared.Candidate
-		if err == nil {
-			c, _, err = m.Decide(prepared, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
-		}
-		if !errors.Is(err, errProposalChanged) {
-			return c, err
-		}
-		if ctx.Err() != nil {
-			return shared.Candidate{}, ctx.Err()
-		}
+	f, err := m.choices(term, 0)
+	if err != nil {
+		return shared.Candidate{}, err
 	}
+	prepared, err := m.exec.propose(ctx, in, f, term)
+	if err != nil {
+		return shared.Candidate{}, err
+	}
+	c, _, err := m.Decide(prepared, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
+	return c, err
 }
 
 type deliveryCandidate struct {

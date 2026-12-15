@@ -154,6 +154,11 @@ func (d directory) discard(p pageRef) error {
 	if p.ID == 0 {
 		return nil
 	}
+	// The collector may have captured this private directory between
+	// checkpoints. Leave its old path intact until that sweep finishes.
+	if work, ok := d.db.(*stepTx); ok && p.ID < work.frozenPages {
+		return nil
+	}
 	res, err := d.db.ExecContext(d.ctx, "DELETE FROM index_pages WHERE id=? AND owner=?", p.ID, d.gen)
 	if err != nil {
 		return err
