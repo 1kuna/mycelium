@@ -284,15 +284,16 @@ const (
 	pruneEvents       = iota // change log, its events and event receipts
 	pruneMisses              // capacity misses past contract.CapacityWindow
 	pruneCompletions         // completion deliveries past contract.WebhookRetention
-	pruneJobs                // finished jobs and everything they own
+	pruneJobs                // previous-release log replay only
 	pruneObservations        // observations, folded into learnedSetting
 
-	prunePhases = pruneObservations + 1
+	pruneDetached // atomically detach whole families, then drain their records
+	prunePhases
 )
 
 // pruneOrder folds observations before their jobs go, so recipe recovery
 // still finds the job.
-var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneCompletions, pruneObservations, pruneJobs}
+var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneCompletions, pruneObservations, pruneDetached}
 
 // pruneResult is a Prune decision's reply. For phases that walk their
 // table, Next is the row to resume from; the pass ends when it is zero.
@@ -304,15 +305,29 @@ type pruneResult struct {
 // PruneRecords runs one retention pass as ordered decisions.
 func (m *Member) PruneRecords(ctx context.Context) error {
 	term := m.LeaderTerm()
+	// A job must not age into eligibility after the fold has passed its
+	// observations. Keep one cutoff through the whole pass.
+	now := m.clock.Now()
 	for _, phase := range pruneOrder {
+		if phase == pruneDetached && !m.DetachedExpiryReady() {
+			var activated bool
+			err := m.read(ctx, func(v *paged.View) error {
+				var err error
+				activated, err = detachedExpiryActive(v)
+				return err
+			})
+			if err != nil || !activated {
+				return err
+			}
+		}
 		var next uint64
 		for {
 			event := command.Event{Op: command.Prune, Phase: phase, Ordinal: next}
 			switch phase {
 			case pruneEvents:
-				event.Cutoff = m.clock.Now().Add(-HistoryRetention).UnixNano()
-			case pruneJobs, pruneObservations:
-				event.Cutoff = m.clock.Now().Add(-RecordRetention).UnixNano()
+				event.Cutoff = now.Add(-HistoryRetention).UnixNano()
+			case pruneDetached, pruneObservations:
+				event.Cutoff = now.Add(-RecordRetention).UnixNano()
 			}
 			var r pruneResult
 			start := m.clock.Now()
@@ -320,7 +335,7 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 				return err
 			}
 			took := m.clock.Now().Sub(start)
-			if phase == pruneJobs || phase == pruneObservations {
+			if phase == pruneDetached || phase == pruneObservations {
 				if next = r.Next; next == 0 {
 					break
 				}
@@ -370,11 +385,14 @@ type jobNames map[string]bool
 // examined. Reading a job and its attempts can take more than a step's
 // page budget, so steps only delete.
 type jobExpiry struct {
-	jobs []expiringJob
-	next uint64
+	activate bool
+	family   []detachedJob
+	jobs     []expiringJob
+	next     uint64
 }
 
 type expiringJob struct {
+	detached *detachedJob
 	row      int64
 	migrated bool   // the row came from the seed and owns its source records
 	binding  string // submission binding to release, if it still names the job
@@ -407,6 +425,9 @@ func scanRows(v *paged.View, table string, start uint64, visit func(int64) (bool
 // preparePrune reads from the base what a phase decides on, outside its
 // steps. Each read is bounded by pruneDecision rows and the live jobs.
 func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged.Root) error {
+	if a.event.Phase == pruneDetached {
+		return a.prepareDetach(ctx, e, base)
+	}
 	if a.event.Phase != pruneObservations && a.event.Phase != pruneJobs {
 		return nil
 	}
@@ -428,7 +449,7 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 			a.value = x
 			var err error
 			x.next, err = scanRows(v, store.Jobs, a.event.Ordinal, func(n int64) (bool, error) {
-				j, ok, err := expirableRow(v, n, cutoff, names)
+				j, ok, err := eligibleRow(v, n, cutoff, names, "", false)
 				if err != nil || !ok {
 					return false, err
 				}
@@ -530,6 +551,8 @@ func (a *adminCommand) prune(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return pruneCompletionRows(v, t, c, time.Unix(0, f.Clock).Add(-contract.WebhookRetention), finish)
 	case pruneObservations:
 		return a.pruneObservations(t, c, &r, finish)
+	case pruneDetached:
+		return a.detach(v, t, c, &r, finish)
 	case pruneJobs:
 		return a.pruneJobs(v, t, c, &r, finish)
 	}
@@ -713,10 +736,15 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 	job := x.jobs[p.Job]
 	if c.Ordinal >= pruneDecision {
 		r.Next = uint64(job.row)
+		if job.detached != nil {
+			r.Next = x.next
+		}
 		return finish()
 	}
 	var id bytes.Buffer
-	if err := store.CopyColumn(v, store.Jobs, job.row, "id", &id); err != nil {
+	if job.detached != nil {
+		id.WriteString(job.detached.ID)
+	} else if err := store.CopyColumn(v, store.Jobs, job.row, "id", &id); err != nil {
 		return false, err
 	}
 	switch c.Phase {
@@ -732,7 +760,7 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		}
 		c.Ordinal++
 		if table == store.Attempts {
-			return false, expireAttemptStep(v, t, first)
+			return false, expireAttemptStep(v, t, first, job.detached != nil)
 		}
 		return false, t.PruneRow(table, first)
 	case expireBinding:
@@ -744,7 +772,14 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		return false, t.Expire(store.Submissions, job.binding)
 	case expireOwned:
 		owned := ownedRanges(job.row, job.migrated)
+		if job.detached != nil {
+			owned = job.detached.Ranges
+		}
+		start := p.Owned
 		for ; p.Owned < uint64(len(owned)); p.Owned++ {
+			if job.detached != nil && p.Owned-start == pruneDecision {
+				return false, c.SaveProgram(p)
+			}
 			k := owned[p.Owned]
 			found, err := v.Seek(k)
 			if err != nil && err != io.EOF {
@@ -767,12 +802,15 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		if err := c.SaveProgram(expireProgram{Job: p.Job + 1}); err != nil {
 			return false, err
 		}
+		if job.detached != nil {
+			return false, t.Batch().Delete(store.DetachedJob(job.row))
+		}
 		return false, t.PruneRow(store.Jobs, job.row)
 	}
 	return false, paged.ErrCorrupt
 }
 
-func expirableRow(v *paged.View, row int64, cutoff time.Time, names func() (jobNames, error)) (*pagedJob, bool, error) {
+func eligibleRow(v *paged.View, row int64, cutoff time.Time, names func() (jobNames, error), family string, detached bool) (*pagedJob, bool, error) {
 	var id bytes.Buffer
 	if err := store.CopyColumn(v, store.Jobs, row, "id", &id); err != nil {
 		return nil, false, err
@@ -782,7 +820,7 @@ func expirableRow(v *paged.View, row int64, cutoff time.Time, names func() (jobN
 		return nil, false, err
 	}
 	parent := false
-	if j.Parent != "" {
+	if j.Parent != "" && j.Parent != family {
 		if _, err := store.PagedData(v, store.Jobs, j.Parent); err == nil {
 			parent = true
 		} else if !errors.Is(err, paged.ErrMissing) {
@@ -801,6 +839,12 @@ func expirableRow(v *paged.View, row int64, cutoff time.Time, names func() (jobN
 		a, err := attemptRow(v, n)
 		if err != nil {
 			return err
+		}
+		if detached && a.KeptRef != 0 && a.Deletion == nil {
+			a.Deletion, err = store.SeedAttemptDeletion(v, n)
+			if err != nil {
+				return err
+			}
 		}
 		if !expiredAttempt(&a.Attempt, cutoff) {
 			released = false
@@ -835,7 +879,7 @@ func attemptRow(v *paged.View, row int64) (store.PagedAttempt, error) {
 // expireAttemptStep removes one record of an attempt row: first its log
 // cursor, then, one key per step, the records a migrated attempt alone owns
 // (keyed by its source row), then the row.
-func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64) error {
+func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64, detached bool) error {
 	owner := store.Column(store.Attempts, row, "data").Seq
 	var id bytes.Buffer
 	if err := store.CopyColumn(v, store.Attempts, row, "id", &id); err != nil {
@@ -850,7 +894,26 @@ func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64) error {
 		return t.Batch().Delete(cursor)
 	}
 	// The control index (slot 0) goes after the source slots it restores from.
-	found, err = v.Seek(paged.Key{Space: paged.Attempt, Owner: owner, Seq: 1})
+	start := paged.Key{Space: paged.Attempt, Owner: owner, Seq: 1}
+	if detached {
+		// Migrated kept files use slot zero with positive ordinals.
+		start.Seq, start.Ordinal = 0, 1
+		a, err := attemptRow(v, row)
+		if err != nil {
+			return err
+		}
+		if a.KeptFiles != 0 && a.KeptFiles != owner {
+			k := paged.Key{Space: paged.Attempt, Owner: a.KeptFiles}
+			f, err := v.Seek(k)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if err == nil && f.Space == k.Space && f.Owner == k.Owner {
+				return t.Batch().Delete(f.Key)
+			}
+		}
+	}
+	found, err = v.Seek(start)
 	if err != nil && err != io.EOF {
 		return err
 	}

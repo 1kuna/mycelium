@@ -111,18 +111,27 @@ func (s *Store) RunCollection(ctx context.Context) {
 			return
 		case <-s.dirty:
 		}
-		if err := s.collectCycle(ctx); err != nil && ctx.Err() == nil {
+		if err := s.CollectCycle(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("queue: reclaim: %v", err)
 		}
 	}
 }
 
-func (s *Store) collectCycle(ctx context.Context) error {
+// CollectCycle runs one pass for the single collection owner. A newer
+// publication may have requested another while this one ran.
+func (s *Store) CollectCycle(ctx context.Context) error {
 	for ctx.Err() == nil {
 		if err := s.reclaimPiece(ctx); err != nil {
 			return err
 		}
 		if s.reclaim.phase == dropGenerations {
+			var allocated, reusable int64
+			if err := s.cold.QueryRowContext(ctx, "SELECT page_count*page_size,freelist_count*page_size FROM pragma_page_count,pragma_page_size,pragma_freelist_count").Scan(&allocated, &reusable); err != nil {
+				return err
+			}
+			s.mu.Lock()
+			s.stats.AllocatedBytes, s.stats.ReusableBytes = allocated, reusable
+			s.mu.Unlock()
 			return nil
 		}
 	}

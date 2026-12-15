@@ -40,10 +40,23 @@ type MemberConfig struct {
 // Member owns the Raft log and the peer connections. Its caller owns
 // the projection and must keep it open until Close returns.
 type Member struct {
-	driver *asyncDriver
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error
+	network *peerNetwork
+	driver  *asyncDriver
+	cancel  context.CancelFunc
+	done    chan struct{}
+	err     error
+}
+
+// DetachedExpiryReady requires positive evidence from both other voters
+// before the first new command is proposed.
+func (m *Member) DetachedExpiryReady() bool {
+	for _, route := range m.network.routes {
+		w := route.writer.Load()
+		if w == nil || w.sockets.control.ConnectionState().NegotiatedProtocol != peerProtocol(controlPeer) {
+			return false
+		}
+	}
+	return true
 }
 
 func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram) (*Member, error) {
@@ -130,7 +143,7 @@ func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram
 		}
 	})
 	started = true
-	m := &Member{driver: d, cancel: cancel, done: make(chan struct{})}
+	m := &Member{network: network, driver: d, cancel: cancel, done: make(chan struct{})}
 	go func() {
 		defer close(m.done)
 		err := d.run(ctx)

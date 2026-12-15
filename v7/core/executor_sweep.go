@@ -33,6 +33,7 @@ const (
 	sweepFence
 	fileVersion
 	reuseRevision
+	detachedExpiryVersion
 )
 
 func maintenanceKey(owner, n uint64) paged.Key {

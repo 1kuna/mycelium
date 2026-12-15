@@ -17,6 +17,7 @@ import (
 // The terminal owner publishes through the same executor and projection as
 // a quorum. Its exclusive writer binding replaces agreement after retirement.
 type memberOwner interface {
+	DetachedExpiryReady() bool
 	LeaderTerm() uint64
 	Leader() uint64
 	Leadership(uint64) (context.Context, error)
@@ -37,6 +38,8 @@ type terminalOwner struct {
 	ready     chan struct{}
 	id, term  uint64
 }
+
+func (*terminalOwner) DetachedExpiryReady() bool { return true }
 
 func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
 	if seal.Root != root.Digest || seal.Term != root.Term || seal.Index != root.Index || seal.Sequence != root.Sequence || hex.EncodeToString(root.Cluster[:]) != profile.Cluster || id == 0 || !seal.Valid(profile.SealKey, profile.Cluster, 1) || config.Clock == nil || alerts == nil || install == nil {

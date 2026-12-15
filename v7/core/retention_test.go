@@ -1,8 +1,10 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -17,8 +19,7 @@ import (
 // bounded decisions: the finished job with its attempt, logs and
 // observation goes; the recent and live jobs and the learning stay.
 // A removal cut short by a decision's budget resumes in the next one, and
-// a cancel succeeds between any two decisions, including while a fan-out's
-// pieces outlive their expired parent.
+// a cancel succeeds between any two decisions.
 func TestCommandRecordRetention(t *testing.T) {
 	e := newEnv(t)
 	// Imported observations are not in time order: a young row leads.
@@ -66,7 +67,7 @@ func TestCommandRecordRetention(t *testing.T) {
 	r, _, _ := migrateCommands(t, e)
 	cutoff := e.clock.Now().Add(-RecordRetention).UnixNano()
 	decisions := 0
-	// Pieces go in the pass after the one that removes their parent.
+	// A second pass must not fold an observation twice.
 	for range 2 {
 		for _, phase := range pruneOrder {
 			var next uint64
@@ -78,13 +79,13 @@ func TestCommandRecordRetention(t *testing.T) {
 				if res.Removed > pruneDecision {
 					t.Fatalf("phase %d removed %d in one decision", phase, res.Removed)
 				}
-				if phase == pruneJobs && len(spare) > 0 {
+				if phase == pruneDetached && len(spare) > 0 {
 					f := testChoices(r)
 					f.Clock = e.clock.Now().UnixNano()
 					jobCommandAt(t, r, command.Request{Op: command.Cancel, First: spare[0]}, nil, f)
 					spare = spare[1:]
 				}
-				if phase == pruneJobs || phase == pruneObservations {
+				if phase == pruneDetached || phase == pruneObservations {
 					if next = res.Next; next == 0 {
 						break
 					}
@@ -127,4 +128,359 @@ func TestCommandRecordRetention(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+// Restore every committed intermediate state into a new owner. The first
+// pass uses the previous release's command to leave a partial deletion.
+func TestDetachedRecovery(t *testing.T) {
+	e := newEnv(t)
+	s := spec("accepted")
+	s.Outputs = map[string]string{"out": "out"}
+	s.SubmissionKey = "key"
+	old := e.submit(s)
+	ran := e.start("m", "s")
+	e.blobs.add(ref(7))
+	code := 0
+	result := contract.AttemptResult{Ref: ran, Machine: "m", Session: "s", Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute, Outputs: contract.FileManifest{"out": ref(7)}}
+	must(t, e.q.Complete(e.ctx, result))
+	e.checkin("m", "s")
+	e.checkin("m", "s")
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		// Three migrated attempts each need two source deletions and a
+		// row removal. The old eight-edit budget cuts the third mid-removal.
+		var a store.Attempt
+		if _, err := tx.Get(store.Attempts, store.AttemptID(ran), &a); err != nil {
+			return err
+		}
+		for range 2 {
+			a.Ref.Attempt++
+			if err := tx.PutAttempt(&a); err != nil {
+				return err
+			}
+		}
+		for range 3 * pruneDecision {
+			if _, err := tx.Append(store.Logs, store.LogRow{Job: old.ID, At: t0, Text: "line"}, old.ID, t0.UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	split := spec("split")
+	split.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	// Keep background planning from granting a piece between submission
+	// and cancellation. The accepted attempt is the only old observation.
+	split.Needs.Tools = []string{"absent"}
+	expired := e.submit(split)
+	_, err = e.q.Cancel(e.ctx, expired.ID)
+	must(t, err)
+	e.clock.Advance(RecordRetention + time.Hour)
+	keep := spec("keep")
+	keep.Outputs = s.Outputs
+	recent := e.submit(keep)
+	active := e.start("m", "s")
+	e.blobs.add(ref(9))
+	retry := result
+	retry.Ref = active
+	retry.Outputs = contract.FileManifest{"out": ref(9)}
+	family := e.submit(split)
+	r, _, _ := migrateCommands(t, e)
+	term := uint64(2)
+	choices := func() command.Facts {
+		f := workerChoices(r, term)
+		f.Clock = e.clock.Now().UnixNano()
+		return f
+	}
+	_, _, err = workerCommandAt(t, r, command.Complete, retry, choices())
+	must(t, err)
+	cutoff := e.clock.Now().Add(-RecordRetention).UnixNano()
+	prune := func(phase, next uint64) pruneResult {
+		receipt := applyEvent(t, r, command.Event{Op: command.Prune, Phase: phase, Cutoff: cutoff, Ordinal: next}, choices())
+		var out pruneResult
+		must(t, json.Unmarshal(receipt.Result, &out))
+		return out
+	}
+	prune(pruneObservations, 0)
+	if prune(pruneJobs, 0).Next == 0 {
+		t.Fatal("expected interrupted previous-release deletion")
+	}
+	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
+		row, err := firstRow(v, store.Attempts, "job", old.ID)
+		if err != nil || row == 0 {
+			t.Fatalf("missing interrupted attempt: %v", err)
+		}
+		a, err := attemptRow(v, row)
+		if err != nil {
+			return err
+		}
+		if err := restoreAttempt(v, &a, 1); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expected partially reclaimed source: %v", err)
+		}
+		return nil
+	}))
+	var next uint64
+	interruptions := 0
+	for {
+		out := prune(pruneDetached, next)
+		prior := r
+		r = planCopy(t, prior)
+		must(t, prior.data.Close())
+		term++
+		interruptions++
+		before := r.data.Current()
+		_, changed, err := workerCommandAt(t, r, command.Complete, result, choices())
+		if !errors.Is(err, contract.ErrStale) || changed != nil {
+			t.Fatalf("expired attempt accepted: %v", err)
+		}
+		_, changed, err = workerCommandAt(t, r, command.Complete, retry, choices())
+		must(t, err)
+		if changed != nil || r.data.Current() != before {
+			t.Fatal("completion retry committed twice")
+		}
+		jobCommandAt(t, r, command.Request{Op: command.Cancel, First: family.ID}, nil, choices())
+		must(t, r.data.Read(e.ctx, func(v *paged.View) error {
+			if active, err := detachedExpiryActive(v); err != nil || !active {
+				t.Fatalf("lost activation: %v", err)
+			}
+			if err := v.Verify(); err != nil {
+				return err
+			}
+			if _, err := loadControl(v, old.ID); !errors.Is(err, paged.ErrMissing) {
+				t.Fatalf("expired job visible: %v", err)
+			}
+			if _, ok, err := readCustodyAttempt(v, ran); err != nil || ok {
+				t.Fatalf("expired attempt visible: %v", err)
+			}
+			kept, err := loadJob(v, recent.ID)
+			if err != nil {
+				return err
+			}
+			if kept.Outputs["out"] != ref(9) {
+				t.Fatal("lost accepted digest")
+			}
+			a, ok, err := readCustodyAttempt(v, active)
+			if err != nil || !ok || !a.Released {
+				t.Fatalf("lost release: %v", err)
+			}
+			var learned learn.State
+			if _, err := pagedRow(v, store.Settings, learnedSetting, &learned); err != nil || learned.Folded != 1 {
+				t.Fatalf("folded %d: %v", learned.Folded, err)
+			}
+			_, err = loadJob(v, expired.ID)
+			if err != nil && !errors.Is(err, paged.ErrMissing) {
+				return err
+			}
+			detached := err != nil
+			for _, child := range expired.FanOut.Children {
+				_, err := loadJob(v, child)
+				if errors.Is(err, paged.ErrMissing) != detached || !detached && err != nil {
+					t.Fatalf("partial family: %v", err)
+				}
+			}
+			for _, id := range append([]string{family.ID}, family.FanOut.Children...) {
+				j, err := loadJob(v, id)
+				if err != nil || !j.State.Terminal() {
+					t.Fatalf("incomplete cancel %s: %v", id, err)
+				}
+			}
+			return nil
+		}))
+		if out.Next == 0 {
+			break
+		}
+		// Simulate losing the reply and the caller's scan position once.
+		next = out.Next
+		if interruptions == 1 {
+			next = 0
+		}
+	}
+	if interruptions < 4 {
+		t.Fatalf("only %d boundaries", interruptions)
+	}
+	t.Logf("restored %d successive expiry decisions", interruptions)
+}
+
+// Original seed controls omit deletion receipts. A young receipt on a
+// piece protects both the piece and the shared family dictionaries.
+func TestDetachedPieceReceipt(t *testing.T) {
+	e := newEnv(t)
+	split := spec("family")
+	split.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	family := e.submit(split)
+	_, err := e.q.Cancel(e.ctx, family.ID)
+	must(t, err)
+	e.clock.Advance(RecordRetention + time.Hour)
+	receipt := e.clock.Now()
+	_, err = e.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutAttempt(&store.Attempt{
+			Ref:     contract.AttemptRef{Job: family.FanOut.Children[0], Attempt: 1},
+			EndedAt: &t0, Released: true, Deletion: &contract.DeletionReceipt{At: receipt, Verified: true},
+		})
+	})
+	must(t, err)
+	r, _, _ := migrateCommands(t, e)
+	for _, expired := range []bool{false, true} {
+		event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: e.clock.Now().Add(-RecordRetention).UnixNano()}
+		if expired {
+			replayInterruptedDetach(t, r, event)
+		} else {
+			applyEvent(t, r, event, testChoices(r))
+		}
+		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			for _, id := range append([]string{family.ID}, family.FanOut.Children...) {
+				_, err := loadJob(v, id)
+				if expired && !errors.Is(err, paged.ErrMissing) || !expired && err != nil {
+					t.Fatalf("expired=%t id=%s err=%v", expired, id, err)
+				}
+			}
+			return nil
+		}))
+		e.clock.Advance(RecordRetention + time.Hour)
+	}
+}
+
+// Restart a follower between every private edit of the family. Its
+// visible root must jump directly from the original to the leader's.
+func replayInterruptedDetach(t *testing.T, r *executor, event command.Event) {
+	t.Helper()
+	ctx := t.Context()
+	other := planCopy(t, r)
+	base := other.data.Current()
+	in, err := event.Input()
+	must(t, err)
+	x, _, err := r.begin(ctx, in, bytes.NewReader(nil), testChoices(r), false)
+	must(t, err)
+	f := finishCommand(t, x)
+	must(t, x.publish(ctx, in, f))
+	for step := uint64(1); step <= f.Steps; step++ {
+		replay, _, err := other.begin(ctx, in, bytes.NewReader(nil), f, true)
+		must(t, err)
+		_, done, err := replay.step(ctx)
+		must(t, err)
+		if other.data.Current() != base || done != (step == f.Steps) {
+			t.Fatalf("unexpected publication or progress at step %d of %d", step, f.Steps)
+		}
+		if done {
+			must(t, replay.publish(ctx, in, f))
+			if other.data.Current() != r.data.Current() {
+				t.Fatal("different family on follower")
+			}
+			return
+		}
+		replay.request.close()
+		dir := other.scratch
+		must(t, other.data.Close())
+		other = testExecutor(t, dir)
+	}
+	t.Fatal("empty detach")
+}
+
+// A new submit may reuse a key immediately, even when the detached job
+// occupied the highest row and its dictionaries have not drained yet.
+func TestDetachedRebind(t *testing.T) {
+	r, _, _ := migrateCommands(t, newEnv(t))
+	s := spec("again")
+	s.SubmissionKey = "rebind"
+	now := t0
+	choices := func() command.Facts {
+		f := workerChoices(r, 2)
+		f.Clock = now.UnixNano()
+		return f
+	}
+	submit := func() string {
+		got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, choices())
+		var id string
+		must(t, json.Unmarshal(got.Result, &id))
+		return id
+	}
+	old := submit()
+	jobCommandAt(t, r, command.Request{Op: command.Cancel, First: old}, nil, choices())
+	now = now.Add(RecordRetention + time.Hour)
+	event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: now.Add(-RecordRetention).UnixNano()}
+	var current string
+	for {
+		got := applyEvent(t, r, event, choices())
+		var out pruneResult
+		must(t, json.Unmarshal(got.Result, &out))
+		if current == "" {
+			current = submit()
+			if current == old {
+				t.Fatal("old submission still bound")
+			}
+			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+				key, err := store.PagedData(v, store.Jobs, current)
+				if err != nil {
+					return err
+				}
+				cursor, err := v.Seek(store.DetachedJob(0))
+				if err != nil || cursor.Key != store.DetachedJob(1) || store.RowNumber(key) <= 1 {
+					t.Fatalf("row reused before cleanup: %v %v %v", key, cursor.Key, err)
+				}
+				return nil
+			}))
+		}
+		if out.Next == 0 {
+			break
+		}
+		event.Ordinal = out.Next
+	}
+	if submit() != current {
+		t.Fatal("cleanup erased new binding")
+	}
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		_, err := loadJob(v, current)
+		return err
+	}))
+}
+
+// Keep the input and the retained window constant while the cumulative
+// number of admissions grows. Verify both logical records and SQLite reuse.
+func TestDetachedSpace(t *testing.T) {
+	r, _, _ := migrateCommands(t, newEnv(t))
+	now := t0
+	choices := func() command.Facts {
+		f := workerChoices(r, 2)
+		f.Clock = now.UnixNano()
+		return f
+	}
+	var warm paged.Stats
+	var count int64
+	for cycle := range 10 {
+		now = now.Add(RecordRetention + time.Hour)
+		for i := range 2 {
+			s := spec("cancel")
+			s.SubmissionKey = fmt.Sprintf("key-%d-%d", cycle, i)
+			s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+			got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, choices())
+			var id string
+			must(t, json.Unmarshal(got.Result, &id))
+			jobCommandAt(t, r, command.Request{Op: command.Cancel, First: id}, nil, choices())
+		}
+		for _, phase := range []uint64{pruneEvents, pruneCompletions, pruneObservations, pruneDetached} {
+			event := command.Event{Op: command.Prune, Phase: phase, Cutoff: now.Add(-RecordRetention).UnixNano()}
+			for {
+				got := applyEvent(t, r, event, choices())
+				var out pruneResult
+				must(t, json.Unmarshal(got.Result, &out))
+				if phase == pruneDetached || phase == pruneObservations {
+					event.Ordinal = out.Next
+					if out.Next == 0 {
+						break
+					}
+				} else if out.Removed == 0 {
+					break
+				}
+			}
+		}
+		must(t, r.data.CollectCycle(t.Context()))
+		stats := r.data.Stats()
+		root := r.data.Current()
+		t.Logf("cycle=%d facts=%d allocated=%d reusable=%d", cycle, root.Count, stats.AllocatedBytes, stats.ReusableBytes)
+		if cycle == 4 {
+			warm, count = stats, root.Count
+		}
+		if cycle > 4 && (root.Count > count+pruneDecision || stats.ReusableBytes == 0 || stats.AllocatedBytes-warm.AllocatedBytes > warm.ReusableBytes/10 || stats.ReusableBytes < warm.ReusableBytes*9/10) {
+			t.Fatalf("projection did not stabilize within 10%% of warm reusable space")
+		}
+	}
 }

@@ -722,6 +722,13 @@ func (s *custodyStep) scanFleet() error {
 // Use its indexed control and the same file-free source as the live walk.
 func readCustodyAttempt(v *paged.View, ref contract.AttemptRef) (store.PagedAttempt, bool, error) {
 	var a store.PagedAttempt
+	// A detached attempt may still own storage, but no longer has
+	// custody. Never restore its partially reclaimed source slots.
+	if _, err := store.PagedData(v, store.Jobs, ref.Job); errors.Is(err, paged.ErrMissing) {
+		return a, false, nil
+	} else if err != nil {
+		return a, false, err
+	}
 	data, err := store.PagedData(v, store.Attempts, store.AttemptID(ref))
 	if errors.Is(err, paged.ErrMissing) {
 		return a, false, nil
