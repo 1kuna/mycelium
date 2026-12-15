@@ -151,6 +151,11 @@ func (r Receiver) MatchesSubmission(class string) bool {
 	return r.Event == EventSubmitted && (r.Class == "" || r.Class == class)
 }
 
+// DiskPriority says whether a class's attempts keep the full disk weight.
+// Every other class yields the disk to them and to the services sharing the
+// host, and still uses it fully while they are idle (MY-78).
+func DiskPriority(class string) bool { return class == "production" || class == "interactive" }
+
 // JobClasses returns the classes accepted on a job spec or subscription.
 func JobClasses() []string {
 	return []string{"production", "interactive", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
@@ -392,6 +397,7 @@ type ProcessSpec struct {
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
+	DiskPriority    bool     // keeps the full disk weight; other work yields the disk (DiskPriority)
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
@@ -536,6 +542,7 @@ type Environments interface {
 
 type EnvRequest struct {
 	SharedHost              bool                   // also lower the priority of staging and view helpers
+	DiskPriority            bool                   // the build serves work that keeps the full disk weight
 	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views
 	SidecarRecipes          []EnvironmentRecipe    // keys selected by placement for the named sidecar environments
 	Isolation               string                 // confinement used for the optional environment view

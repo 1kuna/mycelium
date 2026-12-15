@@ -325,6 +325,22 @@ func (s *Store) Close() error {
 	return errors.Join(s.db.Close(), s.lock.Close())
 }
 
+// synchronous sets whether the next commits sync the WAL. A step's
+// checkpoint and a collection piece only let work resume, so they commit
+// without a sync. The WAL keeps every commit in order, and the next synced
+// commit (Publish, Confirm) makes them durable together with it. A power loss
+// before then returns the store to an earlier committed state, never past a
+// published or confirmed decision. A process crash loses nothing. Each
+// decision then waits for one disk sync instead of one per commit.
+func (s *Store) synchronous(full bool) error {
+	mode := "NORMAL"
+	if full {
+		mode = "FULL"
+	}
+	_, err := s.db.Exec("PRAGMA synchronous=" + mode)
+	return err
+}
+
 func (s *Store) Current() Root {
 	s.mu.Lock()
 	defer s.mu.Unlock()

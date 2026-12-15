@@ -77,6 +77,10 @@ func (s *Store) Reclaim(ctx context.Context) (err error) {
 	}
 	defer s.writer.Unlock()
 	ctx = uninterrupted(ctx)
+	if err := s.synchronous(false); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.synchronous(true)) }()
 	s.mu.Lock()
 	s.stats.Reclaims++
 	s.mu.Unlock()

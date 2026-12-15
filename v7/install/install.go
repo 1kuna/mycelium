@@ -790,7 +790,7 @@ func (s Setup) UnitText() string {
 			// attempt in a cgroup beside it. Stopping or restarting the worker
 			// signals only the worker; attempts keep running for the next
 			// worker process to adopt (MY-55).
-			extra = "Delegate=memory cpu\nDelegateSubgroup=worker\nKillMode=process\nTimeoutStopSec=45s\n"
+			extra = "Delegate=memory cpu io\nDelegateSubgroup=worker\nKillMode=process\nTimeoutStopSec=45s\n"
 		}
 		if s.Role == "queue" {
 			// Weight, not a bandwidth cap, puts the queue's commits ahead of

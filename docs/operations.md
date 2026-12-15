@@ -479,23 +479,39 @@ its limit at check-in. Outstanding grants, staging, foreground installs
 and prewarm share the limit. Once the command starts it frees its setup
 permit. Drain before reducing the limit and restart the worker to apply it.
 
-### Share a queue host's disk with a worker
+### Share a host's disk with more important work
 
-Give the queue priority by I/O weight, never by a bandwidth cap on the
-worker. The installed queue unit sets `IOWeight=1000`; the worker keeps the
-default 100. A cap such as `IOWriteBandwidthMax` holds the worker's dirty
-data in throttled writeback. On ext4 every journal commit waits for that
-data, so each queue fsync waited about a second on Dec 14, every check-in
-timed out and the fleet fell silent. Weighting never holds data back while
-the disk has room.
+Lower-ranked work yields the disk by I/O weight, never by a bandwidth cap.
+On Linux each attempt and environment build below the production and
+interactive classes runs with `io.weight` 1; production and interactive
+work keeps the default 100, and the installed queue unit sets
+`IOWeight=1000`. A weight divides the disk only while others want it, so
+yielding work still uses all of it when nothing more important does.
 
-Weights take effect only where the device has a proportional controller:
-BFQ as the device's scheduler, or `io.cost` enabled for it. A device on the
-`none` scheduler with `io.cost` off ignores them. The user manager must also
-delegate the `io` controller, which `cgroup.subtree_control` under the user
-service shows. Changing the scheduler or `io.cost` is a root change for the
-whole host. Make it on purpose, and keep it across reboots with a udev rule
-or a boot unit.
+A cap such as `IOWriteBandwidthMax` holds the worker's dirty data in
+throttled writeback. On ext4 every journal commit waits for that data, so
+each queue fsync waited about a second on Dec 14, every check-in timed out
+and the fleet fell silent.
+
+Weights take effect only where the device has a proportional controller.
+Use `io.cost` with latency targets; the default `io.cost` settings (no
+latency target) and BFQ both made synced writes slower under a saturating
+job on Dec 15. The worker unit delegates `io` (`Delegate=memory cpu io`);
+a worker installed earlier gets it on reinstall. Without the controller,
+attempts run unweighted. Enabling `io.cost` is a root change for the whole
+host, made on purpose and kept across reboots with a udev rule. For an
+NVMe disk:
+
+```sh
+# /etc/udev/rules.d/60-iocost.rules
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="nvme[0-9]*n[0-9]*", \
+  RUN+="/bin/sh -c 'echo $major:$minor enable=1 ctrl=user rpct=90 rlat=5000 wpct=90 wlat=10000 min=5 max=100 > /sys/fs/cgroup/io.cost.qos'"
+```
+
+Apply it with `udevadm control --reload && udevadm trigger --action=change
+--subsystem-match=block`, and check `/sys/fs/cgroup/io.cost.qos`. Undo
+with `echo "MAJ:MIN enable=0" > /sys/fs/cgroup/io.cost.qos` and remove the
+rule.
 
 Remove a bandwidth cap left on a worker unit, then lift any rate the worker
 wrote into its own leaf:

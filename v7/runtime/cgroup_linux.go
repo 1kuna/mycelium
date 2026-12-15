@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -62,8 +63,12 @@ func setupSlice(slice string) (string, error) {
 			return "", fmt.Errorf("runtime: move worker into its leaf: %w", err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte("+cpu +memory"), 0); err != nil {
-		return "", fmt.Errorf("runtime: enable cpu and memory controllers in %s: %w", slice, err)
+	controllers := "+cpu +memory"
+	if available, err := os.ReadFile(filepath.Join(slice, "cgroup.controllers")); err == nil && slices.Contains(strings.Fields(string(available)), "io") {
+		controllers += " +io" // the service manager delegates io only where asked (Delegate=)
+	}
+	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte(controllers), 0); err != nil {
+		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
 	}
 	return slice, nil
 }
@@ -94,6 +99,10 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		weight = 1
 	}
 	if err := g.configure(weight, p.MemoryLimit); err != nil {
+		g.close()
+		return nil, err
+	}
+	if err := g.yieldDisk(p.Background || !p.DiskPriority); err != nil {
 		g.close()
 		return nil, err
 	}
@@ -134,6 +143,21 @@ func (g *cgroupGroup) configure(weight int, limit uint64) error {
 		return err
 	}
 	return g.write("memory.swap.max", "0")
+}
+
+// yieldDisk gives work below the disk priority classes the lowest I/O
+// weight. A weight only divides the disk while others want it, so the work
+// still uses all of it when nothing more important does (MY-78). It takes
+// effect where the device has a proportional controller (io.cost or BFQ);
+// without the io controller there is no weight to set.
+func (g *cgroupGroup) yieldDisk(yield bool) error {
+	if !yield {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(g.attemptPath(), "io.weight")); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return os.WriteFile(filepath.Join(g.attemptPath(), "io.weight"), []byte("default 1"), 0)
 }
 
 func attemptCgroup(ref contract.AttemptRef) string {
