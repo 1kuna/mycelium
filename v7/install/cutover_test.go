@@ -340,7 +340,7 @@ func TestUnitsKeepAttemptsAndHonourLeave(t *testing.T) {
 	linux := Setup{Layout: Layout{Home: "/home/u", OS: "linux", Role: "worker"},
 		Node: contract.NodeConfig{Path: "/home/u/.local/bin:/usr/bin", UnitEnv: "/home/u/gpu.env"}}
 	unit := linux.UnitText()
-	for _, want := range []string{"KillMode=process", "DelegateSubgroup=worker", "Delegate=memory cpu", "Restart=on-failure",
+	for _, want := range []string{"KillMode=process", "DelegateSubgroup=worker", "Delegate=memory cpu io", "Restart=on-failure",
 		`Environment="PATH=/home/u/.local/bin:/usr/bin"`, "EnvironmentFile=/home/u/gpu.env"} {
 		if !strings.Contains(unit, want) {
 			t.Errorf("linux unit lacks %s:\n%s", want, unit)

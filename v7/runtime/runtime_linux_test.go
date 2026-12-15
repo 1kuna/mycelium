@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -313,6 +314,18 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 	sibling := start(t, r, spec(t, "sleep 30"))
 	if c := sibling.Custody(); !strings.HasPrefix(c.Group, "cgroup:") {
 		t.Fatalf("custody group %q", c.Group)
+	}
+	// Work below the disk priority classes yields the disk; production keeps its share.
+	important := spec(t, "sleep 30")
+	important.DiskPriority = true
+	for p, want := range map[contract.Process]string{sibling: "default 1", start(t, r, important): "default 100"} {
+		weight, err := os.ReadFile(filepath.Join(strings.TrimPrefix(p.Custody().Group, "cgroup:"), "io.weight"))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // the slice has no io controller
+		}
+		if first, _, _ := strings.Cut(string(weight), "\n"); err != nil || first != want {
+			t.Fatalf("io.weight %q, %v; want %q", weight, err, want)
+		}
 	}
 	hog := spec(t, `perl -e '$x = "a" x (256*1024*1024); sleep 30'`)
 	hog.MemoryLimit = 64 << 20
