@@ -1379,7 +1379,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				"jobs.planned_stops", "jobs.last_planned_stop", "jobs.pause_revision", "jobs.start_by", "jobs.paused_at", "jobs.start_wait",
 				"jobs.last_ram_retry", "jobs.finished_at", "jobs.cancelled_at", "jobs.cancel_acked_at", "jobs.exit_code",
 				"jobs.parent", "jobs.piece", "jobs.children", "jobs.pieces_ran",
-				"spec.extension_digest", "spec.project", "spec.submission_key", "spec.class", "spec.resumable", "spec.start_by", "spec.start_window",
+				"spec.extension_digest", "spec.project", "spec.submission_key", "spec.class", "spec.resumable", "spec.preemptible", "spec.job_priority", "spec.start_by", "spec.start_window",
 				"piece.key", "after.job", "after.piece", "pause.until", "pause.parent", "dependency.state", "dependency.job", "dependency.piece", "dependency.execution",
 				"checkpoint.attempt", "checkpoint.save_seconds",
 				"attempts.ref", "attempts.unsent",

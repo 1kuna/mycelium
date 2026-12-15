@@ -340,7 +340,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 // waitState is the single projection for batch waits, detailed jobs and
 // fleet views. The scalar batch reason remains the code for older clients.
 func (q *Queue) waitState(j *store.Job) contract.WaitState {
-	s := contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision, Reason: j.Reason}
+	s := contract.WaitState{ID: j.ID, Priority: cmp.Or(j.Priority, "normal"), State: j.State, Revision: j.Revision, Reason: j.Reason}
 	if j.State.Terminal() {
 		ended := q.record(j)
 		s.Hold, s.PieceHolds, s.Next = ended.Hold, ended.PieceHolds, ended.Next

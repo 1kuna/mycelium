@@ -690,6 +690,38 @@ func (f *fleet) learn(m *machine, s contract.Spec, run time.Duration) {
 	}
 }
 
+func TestRunningJobPriorityChange(t *testing.T) {
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	spec := sized(command("borrower"), 60)
+	spec.Project, spec.SubmissionKey, spec.Preemptible = "a", "stable", true
+	borrower := f.submit(spec)
+	f.until("borrower starts", m.runsAny(borrower.ID))
+	next := sized(command("next"), 60)
+	next.Project = "b"
+	waiter := f.submit(next)
+	f.step()
+	if m.stopped(borrower.ID) != nil {
+		t.Fatal("fair share displaced an equal job")
+	}
+	path := "/api/jobs/" + borrower.ID + "/priority"
+	req := contract.PriorityRequest{Project: spec.Project, Priority: "low"}
+	if err := f.c.Call(f.ctx, http.MethodPost, path, req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.submit(spec); got.ID != borrower.ID || got.Spec.JobPriority != "low" {
+		t.Fatalf("key replay returned %s at %s", got.ID, got.Spec.JobPriority)
+	}
+	f.until("normal work reclaims low work", func() bool { return m.stopped(borrower.ID) != nil })
+	if m.runs(waiter.ID) {
+		t.Fatal("reused room before release")
+	}
+	if err := m.exit(borrower.ID, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("waiter starts after release", m.runsAny(waiter.ID))
+}
+
 func TestRankPaths(t *testing.T) {
 	t.Parallel()
 	t.Run("urgent work reclaims low work immediately", func(t *testing.T) {
