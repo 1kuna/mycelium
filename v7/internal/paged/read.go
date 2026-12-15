@@ -30,6 +30,7 @@ type Stats struct {
 	Current, Peak                [pools]int64
 	Readers, PeakReaders         int
 	PinnedBytes, PeakPinnedBytes int64
+	Reclaims                     int64 // pieces of collection run
 }
 
 func (s *Store) Stats() Stats {

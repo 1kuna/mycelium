@@ -1,0 +1,99 @@
+package paged
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"testing"
+)
+
+// A serving store publishes a generation per decision. Nothing removed the
+// superseded ones, so the projection grew until it hit its page limit and
+// every write failed.
+func TestReclaimKeepsServingStoreBounded(t *testing.T) {
+	ctx := t.Context()
+	s := open(t, t.TempDir())
+	const keys = 1500
+	key := func(i int) Key { return Key{Space: Fact, Owner: uint64(i % keys), Seq: 1} }
+	update(t, s, func(b *Batch) error {
+		for i := range keys {
+			if err := put(b, key(i), fmt.Sprintf("seed %d", i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err := s.PrepareIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	decide := func(n int) {
+		position := uint64(n + 2)
+		value := fmt.Sprintf("value %d", n)
+		binding := Binding{Base: s.Current(), Next: Position{position, 1, position}, Command: sha256.Sum256([]byte(value))}
+		for {
+			seal, done, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, _ *Cursor) (bool, error) {
+				return true, put(b, key(n), value)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !done {
+				continue
+			}
+			if err := s.Publish(ctx, binding, seal); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Reclaim(ctx); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	const decisions = 600
+	for n := range 50 {
+		decide(n)
+	}
+	settled := [3]int64{scalar(t, s, "SELECT count(*) FROM generations"), scalar(t, s, "SELECT count(*) FROM index_pages"), scalar(t, s, "SELECT count(*) FROM objects")}
+	// A reader keeps the generation it began on through every later cycle.
+	err := s.Read(ctx, func(v *View) error {
+		for n := 50; n < decisions; n++ {
+			decide(n)
+		}
+		var old bytes.Buffer
+		if err := v.Copy(key(49), &old); err != nil {
+			return err
+		}
+		if old.String() != "value 49" {
+			return fmt.Errorf("pinned view read %q", old.String())
+		}
+		return v.Verify()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Twelve times the decisions must not leave twelve times the rows.
+	grown := [3]int64{scalar(t, s, "SELECT count(*) FROM generations"), scalar(t, s, "SELECT count(*) FROM index_pages"), scalar(t, s, "SELECT count(*) FROM objects")}
+	t.Logf("generations, index pages, objects: %v after 50 decisions, %v after %d", settled, grown, decisions)
+	if grown[0] > decisions/10 {
+		t.Errorf("kept %d generations", grown[0])
+	}
+	for i, name := range []string{"index pages", "objects"} {
+		if grown[i+1] > 2*settled[i+1] {
+			t.Errorf("%s grew from %d to %d", name, settled[i+1], grown[i+1])
+		}
+	}
+	for n := decisions - keys; n < decisions; n++ {
+		want := fmt.Sprintf("seed %d", (n+keys)%keys)
+		if n >= 0 {
+			want = fmt.Sprintf("value %d", n)
+		}
+		checkValue(t, s, key(n+keys), want)
+	}
+	if err := s.Read(ctx, func(v *View) error { return v.Verify() }); err != nil {
+		t.Fatal(err)
+	}
+	if n := scalar(t, s, "SELECT count(*) FROM pages WHERE object NOT IN (SELECT id FROM objects)"); n != 0 {
+		t.Errorf("%d value pages outlived their value", n)
+	}
+	checkReleased(t, s)
+}
