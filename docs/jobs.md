@@ -113,7 +113,7 @@ advanced:
 | `allow_cpu_fallback` | `false` | GPU work may run on CPU when no GPU fits; it gets `MYCE_DEVICE=cpu` |
 | `exclusive` | None | `device` keeps each attempt's whole card; otherwise measured single-card work may share. `exclusive_device: true` still means `device` for one release |
 | `memory_limit_gb` | None | Hard host RAM cap |
-| `start_window` / `start_by` | Production: 150 s | Production must start within this (at most 1 h), or by an absolute time |
+| `start_window` / `start_by` | None | Production must start within this window, or by an absolute time |
 | `give_up_at` | None | Expire if still queued at this time |
 | `require_target` | `false` | Refuse submission unless a qualified target could ever fit it |
 | `pin` | None | `{host \| device \| target: X, reason: "architecture: …"}`: the one hard placement pin |
@@ -239,8 +239,8 @@ remain terminal.
 
 ## Production start deadline
 
-Production must start within `start_window` (default 150 s, at most 1 h) or
-by `start_by`. Waiting for a parent (`after:`), a pause, or an active
+Production that sets `start_window` or `start_by` must start within it.
+Without either, production has no start deadline. Waiting for a parent (`after:`), a pause, or an active
 shared GPU environment build before the grant doesn't use the relative
 window. The window also pauses while waiting for busy capacity or for a
 host or card an operator turned off, including a withdrawn offer's release.

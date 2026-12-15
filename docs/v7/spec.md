@@ -150,8 +150,8 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   the moment its producer piece is accepted, fails `upstream_failed` when the
   producer fails, and is cancelled when it is cancelled.
 - **Limits a job can set:** `wall_time` per attempt, `give_up_at` (expire if
-  still queued), `start_window`/`start_by` for production (default 150 s, at
-  most 1 h; paused and `after:` waits don't count, nor, for a relative
+  still queued), `start_window`/`start_by` for production (none unless the
+  caller sets one; paused and `after:` waits don't count, nor, for a relative
   window, waits for room or for the release of work stopped for it; an
   absolute `start_by` always binds). A window is judged by when the command
   itself began (after its sidecars were ready), as the worker stamps it,

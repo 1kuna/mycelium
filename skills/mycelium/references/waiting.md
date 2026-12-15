@@ -116,8 +116,9 @@ the worker's check-in interval. Within a tier, jobs order by readiness,
 deadline and age, and projects share by recent use and policy weight. Order
 your own work with `after:` and the right class.
 
-Production must start within its start window (`start_window`, default 150 s,
-at most 1 h, or an absolute `start_by`). Waiting for busy capacity or a
+Production with a `start_window` or an absolute `start_by` must start within
+it; production without either has no start deadline and waits for room like
+any job. Waiting for busy capacity or a
 host or card an operator turned off pauses the relative window. A required
 background build pauses it while the worker is running its installer and
 reporting progress, up to two hours from the queue's preparation offer.

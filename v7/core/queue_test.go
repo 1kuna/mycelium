@@ -731,7 +731,7 @@ func TestGiveUpAtAndStartByFailVisibly(t *testing.T) {
 	s.Advanced = &contract.Advanced{GiveUpAt: tptr(t0.Add(time.Minute))}
 	g := e.submit(s)
 	p := spec("y")
-	p.Class = "production"
+	p.Class, p.StartWindow = "production", "150s"
 	prod := e.submit(p)
 	e.clock.Advance(3 * time.Minute)
 	e.tick()
@@ -740,6 +740,25 @@ func TestGiveUpAtAndStartByFailVisibly(t *testing.T) {
 	}
 	if got := e.job(prod.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
 		t.Fatalf("start window: %s %s", got.State, got.DiagnosticCode)
+	}
+}
+
+// Production with no start_window or start_by has no deadline: it waits for
+// room like any job, and a long window the caller chose is accepted.
+func TestProductionStartWindowIsTheCallers(t *testing.T) {
+	e := newEnv(t)
+	p := spec("serve")
+	p.Class = "production"
+	open := e.submit(p)
+	long := spec("long")
+	long.Class, long.StartWindow = "production", "3h"
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: long}); err != nil {
+		t.Fatalf("a 3h start_window was refused: %v", err)
+	}
+	e.clock.Advance(2 * time.Hour)
+	e.tick()
+	if got := e.job(open.ID); got.State != contract.StateQueued {
+		t.Fatalf("production without a window: %s %s", got.State, got.DiagnosticCode)
 	}
 }
 
@@ -3330,7 +3349,7 @@ func TestProductionWindowPausesWhileItsPreemptionSaves(t *testing.T) {
 	e.submit(exp)
 	r := e.start("m1", "s1")
 	p := spec("serve")
-	p.Class = "production"
+	p.Class, p.StartWindow = "production", "150s"
 	prod := e.submit(p)
 	e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopPreempt, Save: true, Grace: 15 * time.Minute, For: prod.ID})
 	e.tick()
@@ -3494,8 +3513,9 @@ func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			e := newEnv(t)
 			p := spec("serve")
-			p.Class = "production"
-			cutoff := e.clock.Now().Add(defaultStartWindow)
+			const window = 150 * time.Second
+			p.Class, p.StartWindow = "production", window.String()
+			cutoff := e.clock.Now().Add(window)
 			if c.absolute {
 				p.StartBy = &cutoff
 			}
@@ -3511,7 +3531,7 @@ func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
 			}
 			staging := contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseStaging}
 			e.checkin("m1", "s1", staging)
-			e.clock.Advance(defaultStartWindow - 2*time.Second)
+			e.clock.Advance(window - 2*time.Second)
 			built := e.clock.Now() // the in-flight check-in: no start yet
 			e.clock.Advance(time.Second)
 			e.reopen()
