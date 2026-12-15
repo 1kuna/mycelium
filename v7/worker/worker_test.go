@@ -874,6 +874,19 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	}
 	deadDirs := attemptDirs(h.root, "job-2-3")
 	h.runner.adopt[ref1] = live
+	h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+	h.w.cfg.ActivateService = func(context.Context) error { t.Fatal("busy service restarted"); return nil }
+	h.api.drop = 1
+	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+	h.cycle()
+	if h.w.upgraded {
+		t.Fatal("upgrade without a received release")
+	}
+	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+	h.cycle()
+	if !h.w.upgraded {
+		t.Fatal("busy binary did not hand off")
+	}
 	h.restart()
 	h.clock.Advance(75 * time.Second) // contact expired, a peer grant can still be withdrawn
 	live.mu.Lock()
@@ -931,6 +944,11 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); res.Session != h.w.session || !res.Success {
 		t.Fatalf("result after adoption: %+v", res)
+	}
+	h.api.mu.Lock()
+	defer h.api.mu.Unlock()
+	if len(h.api.results) != 1 {
+		t.Fatalf("accepted %d results", len(h.api.results))
 	}
 }
 
@@ -1264,6 +1282,31 @@ func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
 			t.Fatalf("setup exited=%t: worker proof %t, %v", empty, got, err)
 		}
 	}
+}
+
+func TestServiceWaitsForVerifiedIdleRound(t *testing.T) {
+	h := newHarness(t)
+	h.w.inventory.WorkerService = "pending"
+	calls := 0
+	h.w.cfg.ActivateService = func(context.Context) error {
+		calls++
+		return nil
+	}
+	h.cycle()
+	if calls != 1 || !h.w.serviceRestart || h.api.last().Inventory.WorkerService != "pending" {
+		t.Fatal("idle activation did not follow pending report")
+	}
+}
+
+func TestServiceWaitsForStartInSameRound(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.ActivateService = func(context.Context) error {
+		t.Fatal("service restarted in a check-in that granted an attempt")
+		return nil
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
 }
 
 func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
@@ -2220,17 +2263,20 @@ func TestLeavingWorkerExitsOnceEmpty(t *testing.T) {
 	}
 }
 
-// An upgrade that met a stalled queue is fetched again at the next check-in
-// (seen live: a machine stayed on the old release); a refused artifact is
-// not fetched again.
-func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
+// A failed transfer or local install can succeed when the next check-in
+// repeats the target. A refused manifest waits for a changed target.
+func TestUpgradeRetriesUntilManifestRefused(t *testing.T) {
 	target := &contract.ReleaseTarget{Version: "v2"}
 	for _, c := range []struct {
 		first     error
 		wantCalls int
 	}{
 		{&contract.APIError{Code: contract.CodeQueueStalled}, 2},
-		{errors.New("artifact digest differs"), 1},
+		{&contract.APIError{Status: 502}, 2},
+		{io.ErrUnexpectedEOF, 2},
+		{errors.New("approved version changed during upgrade"), 2},
+		{&os.PathError{Op: "rename", Err: syscall.ENOSPC}, 2},
+		{fmt.Errorf("%w: artifact digest differs", ErrReleaseRefused), 1},
 	} {
 		calls := 0
 		w := &worker{cfg: Config{Version: "v1", Upgrade: func(context.Context, contract.ReleaseTarget) error {
@@ -2243,6 +2289,14 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 		w.upgrade(context.Background(), target)
 		if calls != c.wantCalls || w.upgraded != (c.wantCalls == 2) {
 			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
+		}
+		if c.wantCalls == 1 {
+			corrected := *target
+			corrected.SHA256 = "corrected"
+			w.upgrade(context.Background(), &corrected)
+			if calls != 2 || !w.upgraded {
+				t.Errorf("corrected target after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
+			}
 		}
 	}
 }

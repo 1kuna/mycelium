@@ -55,6 +55,9 @@ func (t ExecutionTarget) On(k MachineKind) ExecutionTarget {
 
 // Inventory changes rarely: on boot, driver change or device fault.
 type Inventory struct {
+	BinarySHA256  string `json:"binary_sha256,omitempty"`
+	WorkerService string `json:"worker_service,omitempty"`
+
 	Kind        MachineKind     `json:"kind"`
 	Lanes       []ExecutionLane `json:"lanes,omitempty"`
 	LogicalCPUs int             `json:"logical_cpus"`

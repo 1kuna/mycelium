@@ -7,13 +7,17 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"mycelium/v7/install"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -66,7 +70,11 @@ func TestInstalledQueueMembers(t *testing.T) {
 	var bases [3]string
 	var nodes [3]*QueueNode
 	var clients [3]*client.Client
-	var done []chan error
+	var done [3]chan error
+	var shutdown [3]context.CancelFunc
+	restarts := make(chan int, 3)
+	const release = "v7.2.0"
+	var versions [3]string
 	for i, cert := range certs {
 		base := owner
 		if i != 0 {
@@ -137,7 +145,16 @@ func TestInstalledQueueMembers(t *testing.T) {
 			sendErr := EnrollQueue(ctx, issuer, "send", src, src)
 			src.Close()
 			check(errors.Join(sendErr, <-received))
-			local, remote := net.Pipe()
+			// JSON can finish exactly at a decoder buffer boundary. A
+			// synchronous pipe then deadlocks sending the trailing newline
+			// against the peer's nonce. Use buffered loopback like the voters.
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			check(err)
+			local, err := net.Dial("tcp", listener.Addr().String())
+			check(err)
+			remote, err := listener.Accept()
+			check(err)
+			check(listener.Close())
 			result := make(chan error, 1)
 			go func() {
 				defer remote.Close()
@@ -161,7 +178,8 @@ func TestInstalledQueueMembers(t *testing.T) {
 
 		}
 	}
-	for i, base := range bases {
+	start := func(i int) {
+		base := bases[i]
 		node, err := NewQueue(QueueConfig{DB: filepath.Join(base, "queue.db"), Clock: clock, API: api.Options{Token: "test"}})
 		check(err)
 		if node.RemoteMember() != (i != 0) {
@@ -176,22 +194,38 @@ func TestInstalledQueueMembers(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		server := httptest.NewServer(node.Handler)
+		exe := filepath.Join(base, "myce")
+		self := &install.Self{Running: versions[i], Exe: exe, Restart: func() { restarts <- i }}
+		node.ConfigureRelease(self)
+		opts := node.cfg.API
+		_, opts.Fleet = install.Handlers(node.Queue, "", "test", self)
+		server := httptest.NewServer(node.HandlerWith(opts))
 		t.Cleanup(server.Close)
 		clients[i], err = client.New(client.Config{Queue: server.URL, Token: "test"})
 		check(err)
 		result := make(chan error, 1)
-		done = append(done, result)
-		go func() { result <- node.Run(ctx) }()
+		done[i] = result
+		scope, stop := context.WithCancel(ctx)
+		shutdown[i] = stop
+		go func() { result <- node.Run(scope) }()
+	}
+	for i := range bases {
+		versions[i] = "v7.1.0"
+		check(os.WriteFile(filepath.Join(bases[i], "myce"), []byte("old"), 0755))
+		start(i)
 	}
 	stopServices := func() {
 		cancel()
-		for _, result := range done {
+		for i, result := range done {
+			done[i] = nil
+			if result == nil {
+				continue
+			}
 			if err := <-result; err != nil && !errors.Is(err, context.Canceled) {
 				t.Error(err)
 			}
 		}
-		done = nil
+
 	}
 	defer stopServices()
 	select {
@@ -223,6 +257,86 @@ func TestInstalledQueueMembers(t *testing.T) {
 		}
 	}
 
+	// Approve through the public endpoint. Replace and reopen each actual
+	// voter on the same storage and sockets, with the leader last.
+	artifact := []byte("signed queue binary")
+	publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(artifact) }))
+	defer publisher.Close()
+	manifest := install.Manifest{Version: release, WorkerProtocol: contract.WorkerProtocol}
+	for _, target := range install.Targets {
+		manifest.Artifacts = append(manifest.Artifacts, install.Artifact{OS: target.OS, Arch: target.Arch,
+			File: "myce-" + target.OS + "-" + target.Arch, Size: int64(len(artifact)), SHA256: fmt.Sprintf("%x", sha256.Sum256(artifact))})
+	}
+	raw, err := json.Marshal(manifest)
+	check(err)
+	signed, err := json.Marshal(install.Signed{Manifest: raw, Signature: ed25519.Sign(signer, raw)})
+	check(err)
+	approval := install.Approval{Origin: publisher.URL, Key: pub, Signed: signed, Provision: true,
+		CACert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw}))}
+	leader := int(nodes[0].routes.member.Leader()) - 1
+	approved := make(chan error, 1)
+	go func(c *client.Client) { approved <- c.Call(ctx, "POST", "/api/fleet/release", approval, nil) }(clients[leader])
+	for position := 0; position < 3; position++ {
+		select {
+		case i := <-restarts:
+			if (position == 2) != (i == leader) || versions[i] == release {
+				t.Fatal("out of order voter restart", position, i)
+			}
+			if position == 2 && approved != nil {
+				check(<-approved)
+			}
+			installed, err := os.ReadFile(filepath.Join(bases[i], "myce"))
+			check(err)
+			if !bytes.Equal(installed, artifact) {
+				t.Fatal("wrong voter artifact")
+			}
+			shutdown[i]()
+			err = <-done[i]
+			done[i] = nil
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			check(nodes[i].Close())
+			nodes[i].data = nil
+			versions[i] = release
+			start(i)
+		case err := <-approved:
+			check(err)
+			approved = nil
+			position--
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	select {
+	case <-nodes[0].routes.member.FirstLeader():
+	case <-nodes[1].routes.member.FirstLeader():
+	case <-nodes[2].routes.member.FirstLeader():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	confirmed := false
+	for _, node := range nodes {
+		if node.routes.member.LeaderTerm() != 0 {
+			restart, err := node.routes.release.Converge(ctx, node.Queue)
+			check(err)
+			if restart {
+				t.Fatal("extra restart")
+			}
+			confirmed = true
+			value, err := node.Queue.Setting(ctx, contract.SettingRelease)
+			check(err)
+			var held install.Release
+			check(json.Unmarshal(value, &held))
+			if len(held.Targets) != len(install.Targets) {
+				t.Fatal("worker targets missing")
+			}
+			break
+		}
+	}
+	if !confirmed {
+		t.Fatal("no elected leader")
+	}
 	stopServices()
 	var at uint64
 	for _, node := range nodes {

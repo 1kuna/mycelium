@@ -116,6 +116,6 @@ Fetch within 72 hours with `myce result JOB_ID --out DIR`. The queue forgets a f
 
 [Pause, resume or cancel](references/control.md) · [Ephemeral data, progress and checks](references/execution.md)
 
-Keep the fleet credential private. Before reinstalling a worker, run `myce leave` and wait for its job trees to exit. Use release approval for upgrades while jobs run. [Join, leave and upgrade](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#install-and-upgrade)
+Keep the fleet credential private. Use `python3 scripts/v7-deploy.py DEPLOY_CONFIG` from the signing Mac for busy fleet upgrades. Retry from the same commit and ledger. Check fresh binary and service reports separately in `myce status --sections machines`. Pending managed service changes wait for idle custody. [Join, leave and upgrade](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#install-and-upgrade)
 
 On Windows, install the x64 MSI with WSL2 available and leave **Launch Mycelium** ticked on the finish page. Enter the 12-character code from `myce invite --app` (single use, 15 minutes). The app finds the fleet on the local network; off that network, use `myce invite --app --queue HOST` for a code ending in `@HOST:PORT`. Keep the suggested **Storage drive** or select another, then click **Join fleet** and watch each step. Enrollment starts **Off**. Click **Turn On** to take work. [Personal worker setup](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#4-add-each-other-machine)
