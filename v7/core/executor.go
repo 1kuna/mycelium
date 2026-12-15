@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"sync"
 	"sync/atomic"
 
@@ -420,8 +421,17 @@ func (x *execution) publish(ctx context.Context, input command.Input, committed 
 	if err := x.owner.data.Publish(ctx, x.binding, x.seal); err != nil {
 		return err
 	}
+	x.owner.reclaim(ctx)
 	if x.receipt.Result != nil {
 		return nil
 	}
 	return x.owner.data.Read(ctx, func(v *paged.View) error { return readJSON(v, x.key, &x.receipt) })
+}
+
+// Each decision leaves a generation behind. Free a bounded piece of what
+// is no longer reachable while this decision still holds the writer's turn.
+func (e *executor) reclaim(ctx context.Context) {
+	if err := e.data.Reclaim(ctx); err != nil && !errors.Is(err, paged.ErrBusy) {
+		log.Printf("queue: reclaim: %v", err)
+	}
 }
