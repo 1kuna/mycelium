@@ -315,10 +315,13 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 	if c := sibling.Custody(); !strings.HasPrefix(c.Group, "cgroup:") {
 		t.Fatalf("custody group %q", c.Group)
 	}
-	// Work below the disk priority classes yields the disk; production keeps its share.
-	important := spec(t, "sleep 30")
-	important.DiskPriority = true
-	for p, want := range map[contract.Process]string{sibling: "default 1", start(t, r, important): "default 100"} {
+	urgent := spec(t, "sleep 30")
+	urgent.DiskWeight = contract.DiskWeight("test", "urgent")
+	prod := spec(t, "sleep 30")
+	prod.DiskWeight, prod.Background = contract.DiskWeight("production", "low"), true
+	for p, want := range map[contract.Process]string{
+		sibling: "default 1", start(t, r, urgent): "default 3", start(t, r, prod): "default 100",
+	} {
 		weight, err := os.ReadFile(filepath.Join(strings.TrimPrefix(p.Custody().Group, "cgroup:"), "io.weight"))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // the slice has no io controller

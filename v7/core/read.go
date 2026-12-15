@@ -2,13 +2,14 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
-	"path"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -309,7 +310,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		c := q.cancellation(j)
 		out.Cancellation = &c
 	}
-	out.PriorityPolicy = q.tier(j.Spec)
+
 	if e := q.extensionFor(j.Spec); e != nil && j.Attempt > 0 {
 		out.Extension = &contract.ExtensionSelection{Name: e.Name, Version: e.Version, Digest: e.Digest}
 	}
@@ -339,7 +340,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 // waitState is the single projection for batch waits, detailed jobs and
 // fleet views. The scalar batch reason remains the code for older clients.
 func (q *Queue) waitState(j *store.Job) contract.WaitState {
-	s := contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision, Reason: j.Reason}
+	s := contract.WaitState{ID: j.ID, Priority: cmp.Or(j.Priority, "normal"), State: j.State, Revision: j.Revision, Reason: j.Reason}
 	if j.State.Terminal() {
 		ended := q.record(j)
 		s.Hold, s.PieceHolds, s.Next = ended.Hold, ended.PieceHolds, ended.Next
@@ -537,22 +538,6 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	return r
 }
 
-// tier names the policy tier a spec falls in.
-func (q *Queue) tier(s contract.Spec) *contract.PriorityPolicyRef {
-	for i, t := range q.policy.Tiers {
-		for _, sel := range t.Selectors {
-			if ok, _ := path.Match(sel, s.Project+"/"+s.Class); ok {
-				name := t.Name
-				if s.Class == "interactive" && !strings.HasSuffix(sel, "/interactive") {
-					name = "interactive"
-				}
-				return &contract.PriorityPolicyRef{Tier: name, Index: i, Selector: sel, Revision: q.policy.Revision}
-			}
-		}
-	}
-	return &contract.PriorityPolicyRef{Revision: q.policy.Revision}
-}
-
 // IdleRelease offers a voluntary drain, never an advance on freed capacity.
 func (q *Queue) IdleRelease(engines []contract.IdleEngine) contract.IdleRelease {
 	q.mu.Lock()
@@ -718,6 +703,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
 		CompletionTarget: j.Notify, Hold: j.LastHold, PieceHolds: j.PieceHolds,
 	}
+	out.Spec.JobPriority = cmp.Or(j.Priority, "normal")
 	if j.State.Terminal() {
 		out.FilesExpired = q.expired(j)
 	}

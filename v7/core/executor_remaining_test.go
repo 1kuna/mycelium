@@ -535,13 +535,13 @@ func TestCommandRemainingRoutes(t *testing.T) {
 // records are owned by Raft, and cannot be executed as queue mutations.
 func TestCommandWriterInventory(t *testing.T) {
 	for op := command.Op(1); op <= command.RestoreUpload; op++ {
-		if op > command.ProjectWheel && op < command.Tick {
+		if op > command.Reprioritize && op < command.Tick {
 			continue
 		}
 		switch op {
 		case command.TermBarrier, command.Activate, command.ChangeVersion, command.ChangeMembership, command.Seal:
 			continue
-		case command.Submit, command.SubmitNotify, command.Replicas, command.QueueReplicas, command.Cancel, command.CancelKey, command.Pause, command.Resume, command.AddExtension, command.SetReceiver, command.SetPolicy, command.SetParity, command.RemoveParity, command.SetSetting, command.Checkin, command.Complete, command.PublishCheckpoint, command.AppendLogs, command.WorkerInventory, command.Plan, command.LoseMachine, command.RecordCompletionDelivery, command.RecordSubmissionDelivery, command.ResolveOpened:
+		case command.Submit, command.SubmitNotify, command.Replicas, command.QueueReplicas, command.Cancel, command.CancelKey, command.Pause, command.Resume, command.Reprioritize, command.AddExtension, command.SetReceiver, command.SetPolicy, command.SetParity, command.RemoveParity, command.SetSetting, command.Checkin, command.Complete, command.PublishCheckpoint, command.AppendLogs, command.WorkerInventory, command.Plan, command.LoseMachine, command.RecordCompletionDelivery, command.RecordSubmissionDelivery, command.ResolveOpened:
 			if remainingWriter(op) {
 				t.Fatalf("historical route %d cannot require a new executor", op)
 			}

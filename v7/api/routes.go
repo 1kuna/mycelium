@@ -21,6 +21,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteJob, s.job)
 	m.HandleFunc(contract.RouteJobLedger, s.ledger)
 	m.HandleFunc(contract.RouteJobLogs, s.logs)
+	m.HandleFunc(contract.RoutePriority, s.priority)
 	m.HandleFunc(contract.RoutePause, s.pause)
 	m.HandleFunc(contract.RouteResume, s.resume)
 	m.HandleFunc(contract.RouteCancel, s.cancel)
@@ -227,6 +228,16 @@ func (s *server) logs(w http.ResponseWriter, r *http.Request) {
 		logs = []contract.Log{}
 	}
 	reply(w, logs)
+}
+
+func (s *server) priority(w http.ResponseWriter, r *http.Request) {
+	var body contract.PriorityRequest
+	if !decode(w, r, &body) {
+		return
+	}
+	id := r.PathValue("id")
+	j, err := s.q.Reprioritize(r.Context(), id, body)
+	s.answerJob(w, j, err, id)
 }
 
 func (s *server) pause(w http.ResponseWriter, r *http.Request) {

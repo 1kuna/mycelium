@@ -23,6 +23,7 @@ type Job struct {
 	Revision     uint64            `json:"revision"`
 	Queued       time.Time         `json:"queued"`
 	WaitingSince time.Time         `json:"waiting_since"`
+	Priority     string            `json:"priority,omitempty"`
 	Front        int               `json:"front,omitempty"`
 	Fingerprint  string            `json:"fingerprint,omitempty"`
 	Notify       string            `json:"notify,omitempty"` // completion target (--notify)
@@ -219,7 +220,7 @@ type Submission struct {
 // without its key and authoring origin. An identical repeat under the same
 // key returns the bound job; a different fingerprint is a conflict.
 func Fingerprint(s contract.Spec) string {
-	s.SubmissionKey, s.AuthoringOrigin = "", ""
+	s.SubmissionKey, s.AuthoringOrigin, s.JobPriority = "", "", ""
 	data, _ := json.Marshal(s)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])

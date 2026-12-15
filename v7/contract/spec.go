@@ -20,6 +20,7 @@ const WorkerDataEphemeral = "ephemeral"
 type Spec struct {
 	Name          string `json:"name" yaml:"name"`
 	Project       string `json:"project" yaml:"project"`
+	JobPriority   string `json:"job_priority,omitempty" yaml:"job_priority,omitempty"`
 	Priority      string `json:"priority" yaml:"priority"`
 	Class         string `json:"class,omitempty" yaml:"class,omitempty"`
 	SubmissionKey string `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
@@ -92,7 +93,7 @@ type Spec struct {
 // required keys, work and directory, with directory always "" (its value
 // is private, as r6.77's projection left it).
 func (s Spec) public() Spec {
-	p := Spec{Name: s.Name, Project: s.Project, Priority: s.Priority, Class: s.Class, SubmissionKey: s.SubmissionKey,
+	p := Spec{Name: s.Name, Project: s.Project, Priority: s.Priority, JobPriority: s.JobPriority, Class: s.Class, SubmissionKey: s.SubmissionKey,
 		Needs: s.Needs, Logs: s.Logs, Deadline: s.Deadline, Resumable: s.Resumable, Preemptible: s.Preemptible,
 		StartBy: s.StartBy, StartWindow: s.StartWindow, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines,
 		Workload: s.Workload, AuthoringOrigin: s.AuthoringOrigin, WorkerData: s.WorkerData}

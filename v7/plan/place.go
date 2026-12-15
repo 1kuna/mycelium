@@ -461,7 +461,7 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 			o.causes = append(o.causes, causes[slices.Index(cands, h)])
 			o.cost += p.moveCost(h.job.v, h.a.Machine)
 		}
-		if !preemptsLower(j.v.Class) && slices.ContainsFunc(o.victims, func(h *holder) bool { return !h.backfill }) && !p.worthMoving(j, wait, o.cost) {
+		if slices.Contains(o.causes, contract.StopYield) && !p.worthMoving(j, wait, o.cost) {
 			continue
 		}
 		if best == nil || o.cost < best.cost || o.cost == best.cost && p.tie(o.r, best.r) < 0 {
@@ -545,9 +545,7 @@ func overdueRoute(r *route) bool {
 	return ok
 }
 
-// worthMoving: a move must cost less than waiting. Production never waits
-// for lower tiers (MY-56); everything else moves running work only after it
-// has waited at least the move's cost and when no route opens sooner.
+// Equal-priority route swaps must save more waiting than the move costs.
 func (p *pass) worthMoving(j *job, wait []*route, cost time.Duration) bool {
 	if p.now.Sub(j.v.Queued) < cost {
 		return false
@@ -598,58 +596,38 @@ func (p *pass) yieldFence(waiter *job) *fence {
 	return nil
 }
 
-// preemptsLower reports classes whose tier immediately makes room over lower
-// tiers without waiting for worthMoving (MY-56 production, MY-76 interactive).
-func preemptsLower(class string) bool {
-	return class == "production" || class == "interactive"
-}
-
-// Interactive work can restart a batch only with its permission. Legacy
-// engine sets require a checkpoint even when the batch permits a restart.
+// Low work explicitly lends its space to any higher priority. Legacy
+// engine sets require a checkpoint for other batches.
 func permitsRestart(waiter, batch *contract.JobView) bool {
-	return batch.Preemptible && (!waiter.Replica || waiter.ReplicaDrain > 0)
+	return batch.Preemptible && (batch.Priority == "low" || !waiter.Replica || waiter.ReplicaDrain > 0)
 }
 
-// cause says whether a running attempt may be stopped for j, and why.
-// Production yields only to production, and interactive yields only to higher
-// rank. Preemptive tiers and reclaimable backfill can make room immediately.
-// The repeat-stop guard gives displaced jobs time to recoup their move cost
-// against same-tier moves; a higher tier never waits behind it (MY-78).
+// A strict tier advantage reclaims room immediately from non-production
+// attempts. Equal-tier jobs can only swap routes for a scarce machine.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
-	if h.stopping || h.a == nil || h.job == nil || p.now.Before(j.v.ReplacementUntil) {
+	if h.stopping || h.a == nil || h.a.Class == "production" || h.job == nil ||
+		p.now.Before(j.v.ReplacementUntil) || j.rank.tier > h.tier {
 		return "", false
 	}
-	if j.v.Class == "interactive" && !h.a.Resumable && !permitsRestart(j.v, h.job.v) {
+	if j.rank.tier == h.tier {
+		if onlyOne && h.a.Class != "interactive" &&
+			(h.a.Resumable && !h.a.LastSave.IsZero() || permitsRestart(j.v, h.job.v)) && p.elsewhere(h) {
+			return contract.StopYield, true
+		}
 		return "", false
 	}
-	hr, jr := h.job.rank, j.rank
-	if h.a.Class == "production" && j.v.Class != "production" || hr.tier <= jr.tier && p.guarded(h) {
-		return "", false
-	}
-	if h.a.Class == "interactive" && jr.compare(hr) >= 0 {
-		return "", false
-	}
-	switch {
-	case preemptsLower(j.v.Class) && h.a.Class != j.v.Class && hr.tier > jr.tier:
+	if j.v.Class == "production" {
 		return contract.StopPreempt, true
-	case h.backfill && jr.compare(hr) < 0:
-		return contract.StopRank, true
-	case h.a.Resumable && below(hr, jr):
-		return contract.StopRank, true
-	case onlyOne && hr.tier >= jr.tier && (h.a.Resumable && !h.a.LastSave.IsZero() || h.job.v.Preemptible) && p.elsewhere(h):
-		return contract.StopYield, true
 	}
-	return "", false
+	if !h.a.Resumable && !permitsRestart(j.v, h.job.v) {
+		return "", false
+	}
+	if j.v.Class == "interactive" && h.a.Class != "interactive" {
+		return contract.StopPreempt, true
+	}
+	return contract.StopRank, true
 }
 
-// guarded is the one guard: after two planned stops a job runs at least its
-// measured move cost before another same-tier stop.
-func (p *pass) guarded(h *holder) bool {
-	return h.job.v.PlannedStops >= 2 && p.now.Sub(h.a.StartedAt) < p.moveCost(h.job.v, h.a.Machine)
-}
-
-// Backfill, displacement and the repeat-stop guard all use the same cost:
-// the save on this machine plus the cheapest known setup elsewhere.
 func (p *pass) moveCost(j *contract.JobView, machine string) time.Duration {
 	save := p.saveTime(j, machine)
 	if save == contract.Unknown {

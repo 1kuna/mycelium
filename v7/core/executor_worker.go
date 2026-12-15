@@ -207,7 +207,7 @@ type custodyBase struct {
 	openingMachines map[string]*machine
 	limits          map[string]int
 	plan            contract.Plan
-	live            map[string]string
+	buildTiers      map[string]int
 	heads           []string // queued openings the plan ranked, and this worker's build lead
 	machine         string
 	previous        *store.Machine
@@ -930,7 +930,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 func (s *custodyStep) decide() error {
 	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
-	q.plan, q.liveDemand = s.req.custodyBase.plan, s.req.custodyBase.live
+	q.plan, q.buildTiers = s.req.custodyBase.plan, s.req.custodyBase.buildTiers
 	jobs := map[string]pagedJob{}
 	grants := map[string]store.PagedAttempt{}
 	if err := s.image(q, jobs, grants); err != nil {
@@ -1920,7 +1920,7 @@ func readPolicy(v *paged.View, q *Queue) error {
 
 // Only recipes can occupy the serial builder. Walk the live sources of
 // the demand reducer, skipping manifests and all registration claims.
-func nextRecipeSource(v *paged.View, after paged.Key, claim func(string, string)) (paged.Key, error) {
+func nextRecipeSource(v *paged.View, after paged.Key, claim func(string, int)) (paged.Key, error) {
 	r, err := v.Next(after)
 	if err != nil {
 		return after, err
@@ -1943,7 +1943,7 @@ func nextRecipeSource(v *paged.View, after paged.Key, claim func(string, string)
 	if err != nil {
 		return after, err
 	}
-	liveRecipes(j, ext, src.Class, claim)
+	liveRecipes(j, ext, src.Class, func(key, class string) { claim(key, contract.JobTier(class, j.Priority)) })
 	return r.Key, nil
 }
 
@@ -1984,14 +1984,14 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 		if active == "" {
 			return nil
 		}
-		b.live = map[string]string{}
+		b.buildTiers = map[string]int{}
 		after := paged.Key{Space: paged.Demand}
-		for b.live[active] != "production" {
+		for {
 			err = v.ReadStep(func(step *paged.View) error {
 				var err error
-				after, err = nextRecipeSource(step, after, func(key, class string) {
-					if key == active && class == "production" {
-						b.live[key] = class
+				after, err = nextRecipeSource(step, after, func(key string, tier int) {
+					if key == active || key == r.Key {
+						recordRecipeTier(b.buildTiers, key, tier)
 					}
 				})
 				return err
@@ -2003,7 +2003,6 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 				return err
 			}
 		}
-		return nil
 	})
 }
 
@@ -2018,7 +2017,7 @@ func (a *adminCommand) releaseBuilders(v *paged.View, t *store.PagedTx, c *paged
 	}
 	before := len(reply.ReleasePreparations)
 	if before != 0 {
-		next, err := nextRecipeSource(v, c.After, func(key, class string) { delete(reply.ReleasePreparations, key) })
+		next, err := nextRecipeSource(v, c.After, func(key string, _ int) { delete(reply.ReleasePreparations, key) })
 		if err == nil {
 			c.After = next
 			if len(reply.ReleasePreparations) == before {

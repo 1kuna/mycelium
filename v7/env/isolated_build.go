@@ -668,7 +668,7 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 		Dirs:    contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
 		Workdir: work, Command: argv, Env: environ, ReadRoots: []string{uv},
 		IsolatedBuild: true, Network: true, OOMScoreAdj: req.OOMScoreAdj,
-		Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output, DiskPriority: req.DiskPriority,
+		Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output, DiskWeight: req.DiskWeight,
 	}
 	if req.PrepareStep != nil {
 		defer req.PrepareStep(&spec)()

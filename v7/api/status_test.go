@@ -102,6 +102,23 @@ func statusFixture() contract.View {
 	return v
 }
 
+func TestJobPriorityVisibleOrder(t *testing.T) {
+	v := contract.View{At: t0, Plan: contract.Plan{Ranked: []string{"z", "y", "a"}}}
+	for _, id := range []string{"a", "y", "z"} {
+		level := "urgent"
+		if id == "a" {
+			level = "low"
+		}
+		v.Jobs = append(v.Jobs, contract.Job{ID: id, State: contract.StateQueued, Spec: contract.Spec{Class: "test", JobPriority: level}, Hold: &contract.Hold{Kind: contract.ReasonWaitingForRoom}})
+	}
+	status, health := Status(v, nil), healthOf(v, "")
+	for i, id := range v.Plan.Ranked {
+		if status.Jobs[i].ID != id || health.Waiting[i].ID != id || health.Waiting[i].Priority != status.Jobs[i].Priority {
+			t.Fatalf("rank %d: %+v %+v", i, status.Jobs, health.Waiting)
+		}
+	}
+}
+
 func TestStatusDocument(t *testing.T) {
 	s := Status(statusFixture(), &contract.CompactLocal{Queue: "http://127.0.0.1:7331"})
 	if s.Counts["running"] != 1 || s.Counts["waiting"] != 3 || s.Counts["paused"] != 1 || s.Counts["available"] != 1 {

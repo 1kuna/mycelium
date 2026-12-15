@@ -42,7 +42,7 @@ import (
 func TestCommandAuthority(t *testing.T) {
 	writes := map[string]command.Op{
 		"Submit": command.Submit, "Cancel": command.Cancel, "CancelKey": command.CancelKey,
-		"Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
+		"Reprioritize": command.Reprioritize, "Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
 		"SetReceiver": command.SetReceiver, "Leave": command.Leave, "SetHostOff": command.SetHostOff,
 		"SetPolicy": command.SetPolicy, "SetParity": command.SetParity, "SetSetting": command.SetSetting,
 		"Checkin": command.Checkin, "Complete": command.Complete, "PublishCheckpoint": command.PublishCheckpoint,
@@ -639,7 +639,20 @@ func runAdminHistory(t *testing.T, dir string, replaying bool) {
 	}
 	request(command.Request{Op: command.AddExtension}, contract.Extension{Files: files})
 	rev := uint64(0)
-	request(command.Request{Op: command.SetPolicy}, contract.PolicyUpdate{ExpectedRevision: &rev, YAML: strings.Replace(DefaultPolicy, "projects: {}", "projects: {z: {weight: 1.25}, a: {weight: 2}}", 1)})
+	// Freeze the original request bytes independently of new queue defaults.
+	const historicalPolicy = `version: 1
+tiers:
+  - name: production
+    selectors: ["*/production"]
+  - name: interactive
+    selectors: ["*/interactive"]
+  - name: deadline
+    selectors: ["*/deadline"]
+  - name: experiment
+    selectors: ["*/*"]
+projects: {z: {weight: 1.25}, a: {weight: 2}}
+`
+	request(command.Request{Op: command.SetPolicy}, contract.PolicyUpdate{ExpectedRevision: &rev, YAML: historicalPolicy})
 	p := contract.ParityApproval{Project: "sample", Work: "extension:demo", Kind: "cpu", Evidence: "fixture"}
 	request(command.Request{Op: command.SetParity}, p)
 	request(command.Request{Op: command.RemoveParity}, p)
@@ -1095,10 +1108,12 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			}
 			compare(e)
 			q.jobs = w.jobs
-			for _, op := range []command.Op{command.Pause, command.Resume, command.Cancel} {
+			for _, op := range []command.Op{command.Reprioritize, command.Pause, command.Resume, command.Cancel} {
 				req := command.Request{Op: op, First: id[:7]}
 				var body any
 				switch op {
+				case command.Reprioritize:
+					body = contract.PriorityRequest{Project: s.Project, Priority: "urgent"}
 				case command.Pause:
 					body = contract.PauseJobRequest{Reason: "hold"}
 				case command.Resume:
@@ -1108,6 +1123,9 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 				w, err = q.stage(func(tx *txn) error {
 					j := tx.job(id)
 					switch op {
+					case command.Reprioritize:
+						tx.setPriority(j, "urgent")
+						tx.walkPieces(j, priorityChild)
 					case command.Pause:
 						q.pause(tx, j, contract.JobPause{Reason: "hold"})
 					case command.Resume:
@@ -1382,8 +1400,11 @@ func TestCommandJobHistory(t *testing.T) {
 				parent = submit(consumer)
 			}
 			short := id[:8]
+			priority := contract.PriorityRequest{Project: s.Project, Priority: "urgent"}
+			_, err := source.q.Reprioritize(ctx, short, priority)
+			apply(command.Request{Op: command.Reprioritize, First: short}, priority, err)
 			pause := contract.PauseJobRequest{Reason: "maintenance"}
-			_, err := source.q.Pause(ctx, short, pause)
+			_, err = source.q.Pause(ctx, short, pause)
 			apply(command.Request{Op: command.Pause, First: short}, pause, err)
 			resume := contract.ResumeJobRequest{IfRevision: 1}
 			_, err = source.q.Resume(ctx, short, resume)

@@ -94,7 +94,7 @@ func TestCommandHTTPRoutes(t *testing.T) {
 	for _, args := range [][]string{
 		{"run", "--detach", "--", "true"}, {"run", "--notify", "hook", "--", "true"},
 		{"cancel", "job"}, {"cancel", "--project", "p", "--key", "key"},
-		{"pause", "job", "--reason", "<>&\x00"}, {"resume", "job"},
+		{"pause", "job", "--reason", "<>&\x00"}, {"resume", "job"}, {"priority", "job", "--project", "p", "--priority", "urgent"},
 		{"notify", "set", "hook", "--project", "p"}, {"host", "off", "worker", "--reason", "service"},
 		{"policy", "set", "policy.yaml", "--if-revision", "2"},
 		{"parity", "add", "--project", "p", "--work", "extension:demo", "--kind", "cpu", "--evidence", "job"},

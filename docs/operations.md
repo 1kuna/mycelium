@@ -231,8 +231,8 @@ machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
 `0600`) to it by private means such as `scp`. Build the binary on that machine,
 or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
 myce ./v7/cmd`; build a Mac binary on a Mac). Then run `./myce install worker
---dry-run` and `./myce install worker` there. To reinstall from a new binary,
-leave and wait for the worker and its jobs to exit first.
+--dry-run` and `./myce install worker` there. For later releases use
+[rolling fleet upgrades](#rolling-fleet-upgrades).
 
 ### 5. Verify
 
@@ -333,23 +333,29 @@ Running attempts keep running. The command performs these steps in order.
    platform. Missing results, an all-skipped package, a failed check or a
    change of checkout stops publication. Before approval the queue must
    run a release whose changes the tests covered.
-4. Publishes over one SSH round trip. The artifacts go into a private folder on
-   the publisher, the publisher signs the manifest with its own key (the key
-   never leaves it), and the folder moves into place under the version.
-5. Approves the release. The queue fetches its own artifact from the publisher,
-   checks it against the signed manifest, replaces its binary and re-executes in
-   place. If it can't fetch the artifact, or the bytes don't match, the approval
-   is refused and nothing changes. Only once the queue runs the release does it
-   name it in check-in replies. Each worker then upgrades at its next check-in,
-   1 to 5 s later, and re-executes in place, adopting its running attempts.
-6. Reads `myce status` every 0.5 s until one snapshot shows the queue and every
-   machine that was checking in at approval running the release with a fresh
-   check-in. The receipt
-   lists each machine's final version and the time in seconds from the start
-   to its first observation on the new version. The receipt is
-   kept with the test log in `~/.local/state/mycelium/deploys/VERSION/`.
-   It exits 1 when part of the fleet hasn't converged after `--timeout`
-   seconds (default 300). The receipt names those machines and their state.
+4. Publishes the qualified binaries under the recorded version. The
+   publisher signs the manifest with its own key and moves the release into
+   place atomically. The driver checks the returned artifact hashes against
+   the original build. Keep the private deploy ledger across retries.
+5. Approves one signed target on a standalone queue. The driver stops before
+   approval on a replicated queue until the mixed-version voter upgrade path
+   is available. The restarted queue enables worker downloads. Workers verify
+   the signature, version and artifact digest, re-execute and adopt running
+   attempts. An interrupted transfer resumes from the bytes already received.
+6. Reads `myce status --sections machines` every 0.5 s. A fresh report must
+   match the version and platform SHA-256 in one snapshot. The receipt in
+   `~/.local/state/mycelium/deploys/VERSION/receipt.json` records each
+   machine's binary and service separately. Offline machines retain their
+   last observation. They make the receipt partial (exit 1) without delaying
+   online workers. `--timeout` (default 300 seconds) bounds observation after
+   approval. The target stays active. Pending service work can outlast
+   binary convergence.
+
+Run the same command from the same clean commit with the same ledger after
+a lost reply, a partial receipt or a returning worker. It reuses the version
+and published bytes. If approval stops because the queue is down, restore
+queue authority first. A signature or digest refusal requires investigating
+the publisher and fixing forward. Keep the running service in charge.
 
 `DEPLOY_CONFIG` is a private JSON file. Never commit it:
 
@@ -479,14 +485,22 @@ its limit at check-in. Outstanding grants, staging, foreground installs
 and prewarm share the limit. Once the command starts it frees its setup
 permit. Drain before reducing the limit and restart the worker to apply it.
 
+<a id="share-a-queue-hosts-disk-with-a-worker"></a>
+
 ### Share a host's disk with more important work
 
-Lower-ranked work yields the disk by I/O weight, never by a bandwidth cap.
-On Linux each attempt and environment build below the production and
-interactive classes runs with `io.weight` 1; production and interactive
-work keeps the default 100, and the installed queue unit sets
-`IOWeight=1000`. A weight divides the disk only while others want it, so
-yielding work still uses all of it when nothing more important does.
+Linux sets an I/O weight when an attempt or environment build starts. A
+build uses the priority of the job that requested it. The installed queue
+unit sets `IOWeight=1000`.
+
+| Work | Urgent | Normal | Low |
+| --- | ---: | ---: | ---: |
+| Production | 120 | 110 | 100 |
+| Interactive | 60 | 40 | 20 |
+| Ordinary | 3 | 2 | 1 |
+
+A weight divides the disk only while others want it, so yielding work
+can still use the full bandwidth when the disk is idle.
 
 A cap such as `IOWriteBandwidthMax` holds the worker's dirty data in
 throttled writeback. On ext4 every journal commit waits for that data, so
@@ -497,7 +511,7 @@ Weights take effect only where the device has a proportional controller.
 Use `io.cost` with latency targets; the default `io.cost` settings (no
 latency target) and BFQ both made synced writes slower under a saturating
 job on Dec 15. The worker unit delegates `io` (`Delegate=memory cpu io`);
-a worker installed earlier gets it on reinstall. Without the controller,
+earlier managed units pick up this change [when idle](#rolling-fleet-upgrades). Without the controller,
 attempts run unweighted. Enabling `io.cost` is a root change for the whole
 host, made on purpose and kept across reboots with a udev rule. For an
 NVMe disk:
@@ -924,8 +938,22 @@ When custody cannot transfer, the worker upgrades after its obligations clear.
 If an urgent repair requires stopping work, use the existing authorized host
 maintenance controls.
 
-`myce status` shows the fleet target, running versions and any reason a service
-has yet to converge. Verify the installed consumer skill if the release changed it.
+Read `machines[].inventory.binary_sha256` and `worker_service` in
+`myce status --sections machines`. Check `fresh` and `silent` before treating
+a report as current. Older workers have unknown service status until they
+report from the new binary.
+
+A pending `Delegate=memory cpu -> Delegate=memory cpu io` change on a
+generated Linux unit waits for a verified idle check-in. The worker holds
+custody through the decision, writes only its unit, reloads systemd and
+queues its own restart. A new service invocation confirms activation.
+If continuous demand leaves no opening, check production coverage on
+other machines and record existing maintenance. On an enabled host use
+`myce host off --wait HOST` to let current work finish. Wait for a fresh
+report showing `current` and run `myce host on HOST` only for a drain you
+created. For a local override, compare the unit with the
+[generated configuration](../v7/install/install.go) and reconcile it during
+authorized maintenance. Verify the installed consumer skill if it changed.
 
 ### Verify the installed consumer skill
 

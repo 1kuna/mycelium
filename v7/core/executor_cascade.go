@@ -230,7 +230,9 @@ func (s *jobStep) index() error {
 			return apiErr(409, contract.CodeJobAmbiguous, "job ID prefix is ambiguous; use a longer ID")
 		}
 		s.Phase = jobAttempts
-		if r, ok := s.req.value.(contract.PauseJobRequest); ok && r.Project != "" {
+		if s.req.op == command.Reprioritize {
+			s.Phase = jobPauseProject
+		} else if r, ok := s.req.value.(contract.PauseJobRequest); ok && r.Project != "" {
 			s.Phase = jobPauseProject
 		}
 		return s.push(jobTask{ID: s.Selected, Op: controlRoot})
@@ -252,7 +254,7 @@ func (s *jobStep) indexRow(row int64) error {
 			s.SelectedRow = row
 		}
 	}
-	if s.req.op == command.Pause || s.req.op == command.Resume {
+	if s.req.op == command.Pause || s.req.op == command.Resume || s.req.op == command.Reprioritize {
 		return nil
 	}
 	j, err := loadControl(s.v, id.String())
@@ -626,7 +628,7 @@ func (s *jobStep) controlReply() error {
 	case command.Submit, command.SubmitNotify, command.QueueReplicas:
 		s.Phase = jobManifest
 		return nil
-	case command.Pause, command.Resume:
+	case command.Pause, command.Resume, command.Reprioritize:
 		return s.reply(s.Selected)
 	}
 	j, err := loadControl(s.v, s.Selected)
@@ -848,6 +850,21 @@ func (s *jobStep) transition(task jobTask) error {
 				j.Spec.Project = request.Project
 			}
 			_, err = d.pauseJob(j.ID, request)
+		case command.Reprioritize:
+			request := s.req.value.(contract.PriorityRequest)
+			if row.ProjectRef != 0 && s.ProjectMatched {
+				j.Spec.Project = request.Project
+			}
+			// Earlier control projections omitted restart permission. Read
+			// the immutable declaration only for an explicit low request.
+			if request.Priority == "low" && !j.Spec.Resumable && !j.Spec.Preemptible && row.SpecRef != 0 {
+				source, loadErr := loadWorkerJob(s.v, j.ID)
+				if loadErr != nil {
+					return loadErr
+				}
+				j.Spec.Preemptible = source.Spec.Preemptible
+			}
+			_, err = d.reprioritize(j.ID, request)
 		case command.Resume:
 			_, err = d.resumeJob(j.ID, s.req.value.(contract.ResumeJobRequest))
 		case command.Cancel, command.CancelKey:

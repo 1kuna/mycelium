@@ -592,6 +592,35 @@ func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	}
 }
 
+func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
+	e := newEnv(t)
+	s := fanOutSpec()
+	s.SubmissionKey = "priority"
+	s.JobPriority = "low"
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != "job_priority_invalid" {
+		t.Fatalf("unsafe low: %v", err)
+	}
+	s.Preemptible = true
+	j := e.submit(s)
+	req := contract.PriorityRequest{Project: "other", Priority: "urgent"}
+	if _, err := e.q.Reprioritize(e.ctx, j.ID, req); code(err) != "job_project_mismatch" {
+		t.Fatalf("wrong owner: %v", err)
+	}
+	req.Project = s.Project
+	if _, err := e.q.Reprioritize(e.ctx, j.ID, req); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	if got := e.submit(s); got.ID != j.ID || got.Spec.JobPriority != "urgent" {
+		t.Fatalf("replay: %s %s", got.ID, got.Spec.JobPriority)
+	}
+	for _, id := range j.FanOut.Children {
+		if got := e.job(id); got.Spec.JobPriority != "urgent" {
+			t.Fatalf("piece %s: %s", id, got.Spec.JobPriority)
+		}
+	}
+}
+
 func TestPauseResumeRevision(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("echo"))
@@ -691,7 +720,7 @@ func TestPlannedStopsChargeNothing(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 	if e.stored(j.ID).PlannedStops != 4 {
-		t.Fatal("planned stops not counted for the two-stop guard")
+		t.Fatal("planned stops not counted")
 	}
 }
 
@@ -2026,6 +2055,9 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 				if r.PrepareKey != "locked-recipe" || reports[host].State == contract.EnvironmentFailed || !r.PrepareLogs {
 					t.Fatalf("unexpected preparation on %s: %+v", host, r)
 				}
+				if want := contract.DiskWeight("production", "normal"); r.PrepareDiskWeight != want {
+					t.Fatalf("preparing production on %s at disk weight %d, want %d", host, r.PrepareDiskWeight, want)
+				}
 				return host, r.PrepareID
 			}
 		}
@@ -2709,7 +2741,7 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 		t.Fatalf("stale revision: %v", err)
 	}
 	p, err := e.q.SetPolicy(e.ctx, doc, 0)
-	if err != nil || p.Revision != 1 || p.Weights["p"] != 2 || p.Limits["p"] != 3 {
+	if err != nil || p.Revision != 1 || p.Limits["p"] != 3 {
 		t.Fatalf("%+v %v", p, err)
 	}
 	if _, err := e.q.SetPolicy(e.ctx, []byte("version: 1\ntiers: []\nbogus: 1\n"), 1); err == nil {
@@ -3165,7 +3197,7 @@ func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 		})
 	}
 	slices.SortStableFunc(s.Jobs, func(a, b contract.JobView) int {
-		return cmp.Compare(s.Policy.Tier(a.Project, a.Class), s.Policy.Tier(b.Project, b.Class))
+		return cmp.Compare(contract.JobTier(a.Class, a.Priority), contract.JobTier(b.Class, b.Priority))
 	})
 	if p.device != "" {
 		// This fixture needs one specific device. Let the first-fit

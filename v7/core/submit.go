@@ -512,6 +512,7 @@ func (q *Queue) createJobs(w *txn, jobs []*store.Job) *store.Job {
 }
 
 func (q *Queue) initialize(w *txn, j *store.Job) {
+	j.Priority = j.Spec.JobPriority
 	j.State, j.Queued, j.WaitingSince = contract.StateQueued, w.now, w.now
 	if j.Spec.After != nil {
 		j.Dependency = &contract.DependencyState{State: "blocked"}
@@ -671,7 +672,11 @@ func undeclaredOutput(source string) error {
 func prepare(s contract.Spec) (contract.Spec, error) {
 	s.FoldDiagnostics()
 	classErr := normalizeClass(&s)
-	return s, contract.ValidationErrors(classErr, validate(s))
+	var priorityErr error
+	if s.JobPriority != "" {
+		priorityErr = validatePriority(s, s.JobPriority)
+	}
+	return s, contract.ValidationErrors(classErr, priorityErr, validate(s))
 }
 
 func normalizeClass(s *contract.Spec) error {

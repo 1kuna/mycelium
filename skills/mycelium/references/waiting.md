@@ -98,12 +98,16 @@ what happened in words.
 | `ci`, `test` | Builds and test suites. |
 | `batch`, `rollout`, `eval` | Bulk work for dedicated machines. |
 
-Free capacity is used first, and any work that can run concurrently does. A
-higher tier moves lower-tier work only when that work can save
-(`resumable`) or restart (`preemptible`); the move spends no retry.
-Production and interactive can order lower-tier work to stop as soon as
-needed. Only production or higher-ranked work can preempt an interactive
-job. Competing batch work waits or uses another route.
+Production comes first, then interactive services, then all other classes.
+Within each group, `urgent` precedes `normal` and `low` across projects.
+Use `myce priority JOB_ID --project PROJECT --priority LEVEL` for a live job.
+Its pieces inherit the change. Submission retries recover the original job.
+
+Free capacity is used first. Low work must support tested saves (`resumable`)
+or permit restarting from scratch (`--preemptible`). It yields immediately
+when needed and requeues without spending a retry. Production can also
+interrupt ordinary work that loses progress. Running production keeps its
+room regardless of a waiting job's priority. Disjoint work keeps running.
 
 The highest-ranked waiting job fences the room it needs. Lower work
 backfills that room only when it finishes first (a learned duration or
@@ -112,9 +116,9 @@ it starts. Other room stays open to anyone.
 
 On SIGTERM, an interactive job gets its full stop grace to finish its current
 request and exit. A job that does not save gets one control window based on
-the worker's check-in interval. Within a tier, jobs order by readiness,
-deadline and age, and projects share by recent use and policy weight. Order
-your own work with `after:` and the right class.
+the worker's check-in interval. At equal priority, projects share by recent use.
+Ready downstream stages within a project precede new roots, then earlier
+deadlines and older submissions win. Fair share alone never interrupts work.
 
 Production with a `start_window` or an absolute `start_by` must start within
 it; production without either has no start deadline and waits for room like

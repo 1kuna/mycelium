@@ -219,6 +219,7 @@ func queueRole(args []string) error {
 	}
 	var upgraded atomic.Bool
 	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded.Store(true); stop() }}
+	q.ConfigureRelease(self)
 	q.Converge = func(scope context.Context) {
 		if restart, err := self.Converge(scope, q.Queue); restart && err == nil {
 			self.Restart()
@@ -326,13 +327,17 @@ func workerRole(args []string) error {
 		return err
 	}
 	upgrade := func(ctx context.Context, t contract.ReleaseTarget) error {
-		got, err := install.Upgrade(ctx, c, version, exe)
-		if err == nil && got == version {
-			return errors.New("the approved release is the one running")
-		}
+		_, err := install.Upgrade(ctx, c, t, exe)
 		return err
 	}
-	return runPlatformWorker(ctx, dev.WorkerConfig{Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
+	binary, err := client.Identify(exe)
+	if err != nil {
+		return err
+	}
+	service, activate := install.WorkerService(n, configPath, exe)
+	return runPlatformWorker(ctx, dev.WorkerConfig{
+		BinarySHA256: binary.SHA256, WorkerService: service, ActivateService: activate,
+		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
 		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Restart: reexec,
 		Storage: func() (float64, error) {
 			n, err := client.ReadInstalled(configPath)

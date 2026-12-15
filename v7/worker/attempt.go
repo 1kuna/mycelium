@@ -523,7 +523,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
-			DiskPriority:   contract.DiskPriority(l.Class)}
+			DiskWeight:     contract.DiskWeight(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			if npm != nil {
@@ -606,7 +606,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		SidecarOverlays: act.SidecarOverlays,
 		ImageCopies:     act.ImageCopies,
 		Background:      w.sharedHost(a),
-		DiskPriority:    contract.DiskPriority(l.Class),
+		DiskWeight:      contract.DiskWeight(l.Class, l.Priority),
 		Logs:            a.spool,
 
 		PlainPayload: l.Extension == nil,

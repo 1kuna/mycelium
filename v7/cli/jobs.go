@@ -494,6 +494,28 @@ func pause(ctx context.Context, s stdio, args []string) error {
 	return printRaw(s.out, raw)
 }
 
+func priority(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "priority")
+	var r contract.PriorityRequest
+	f.StringVar(&r.Project, "project", "", "owning project")
+	f.StringVar(&r.Priority, "priority", "", "urgent, normal or low")
+	if err := positionals(f, args, 1, "usage: myce priority JOB_ID --project PROJECT --priority urgent|normal|low"); err != nil {
+		return err
+	}
+	if r.Project == "" || !contract.ValidPriority(r.Priority) {
+		return fail(exitUsage, "specify --project and --priority urgent|normal|low")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	var raw []byte
+	if err := c.Call(ctx, http.MethodPost, client.JobPath(f.Arg(0), "/priority"), r, &raw); err != nil {
+		return err
+	}
+	return printRaw(s.out, raw)
+}
+
 func resume(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "resume")
 	if err := positionals(f, args, 1, "usage: myce resume JOB_ID"); err != nil {

@@ -3,13 +3,16 @@ package install
 import (
 	"bytes"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -24,6 +27,15 @@ func TestCommandInstallRoutes(t *testing.T) {
 		contract.RouteRedeem:     command.Redeem,
 		contract.RouteReleaseSet: command.SetRelease,
 	}
+	var replicated atomic.Bool
+	replicated.Store(true)
+	mux.HandleFunc(contract.RoutePing, func(w http.ResponseWriter, _ *http.Request) {
+		ping := map[string]any{"version": 1}
+		if replicated.Load() {
+			ping["cluster"] = contract.QueueCluster{Cluster: "0123456789abcdef0123456789abcdef", SealKey: make([]byte, 32)}
+		}
+		json.NewEncoder(w).Encode(ping)
+	})
 	for route, want := range pending {
 		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
 			var original, spool bytes.Buffer
@@ -70,7 +82,17 @@ func TestCommandInstallRoutes(t *testing.T) {
 	if err := os.WriteFile(public, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"--release-manifest", release, "--release-key", public, "--release-url", "https://releases.example/v7.0.0"}
+	args := []string{"--release-manifest", release, "--release-key", public, "--release-url", "https://releases.example/v7.0.0", "--standalone-only"}
+	if err := approveCmd(ctx, args, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "mixed-version voter upgrade path") {
+		t.Fatalf("replicated queue approval: %v", err)
+	}
+	mu.Lock()
+	_, waiting := pending[contract.RouteReleaseSet]
+	mu.Unlock()
+	if !waiting {
+		t.Fatal("approval was sent to a replicated queue")
+	}
+	replicated.Store(false)
 	if err := approveCmd(ctx, args, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}

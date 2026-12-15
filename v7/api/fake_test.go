@@ -149,6 +149,10 @@ func (f *fakeQueue) CancelKey(ctx context.Context, project, key string) (contrac
 	return contract.Cancellation{Project: project, SubmissionKey: &key, State: "absent", WillNotRun: true, Release: &release, AcknowledgedAt: &at}, nil
 }
 
+func (f *fakeQueue) Reprioritize(ctx context.Context, id string, r contract.PriorityRequest) (contract.Job, error) {
+	return f.find(id)
+}
+
 func (f *fakeQueue) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {
 	if err := f.enter("Pause"); err != nil {
 		return contract.Job{}, err

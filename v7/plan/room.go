@@ -196,7 +196,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 			h.stopOverdue = !p.now.Before(h.releaseBy)
 			m.overdueStops = m.overdueStops || h.stopOverdue && !a.UnconfirmedCustody
 		}
-		h.tier = p.s.Policy.Tier("", a.Class)
+		h.tier = contract.JobTier(a.Class, "")
 		if h.job != nil {
 			h.tier = h.job.rank.tier
 		}
@@ -884,10 +884,10 @@ func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
 		return false
 	}
 	jv := r.j.v
-	if preemptsLower(jv.Class) || jv.PlannedStops >= 2 {
+	if r.j.rank.tier <= f.head.rank.tier || jv.Class == "production" || jv.Class == "interactive" {
 		return false
 	}
-	// Match cause: only legacy sets require a checkpoint for every move.
+	// A movable borrower must also be eligible for reclaim.
 	if !jv.Resumable && !permitsRestart(f.head.v, jv) {
 		return false
 	}

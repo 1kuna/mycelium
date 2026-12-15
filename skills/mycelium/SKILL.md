@@ -42,6 +42,10 @@ Changes for `no-retained-data` workers
 - The worker waits for process exit and queue acceptance or abandonment before removing the attempt tree. Pending results survive disconnects. Interrupted deletion resumes on restart.
 - Declare disk needs for inputs, scratch, checkpoints and outputs. Placement fits the cold build and staged copies into each worker's storage reservation and routes oversized jobs to other eligible hosts.
 
+Set priority on your own job across all projects within its class group. Use `myce run --priority urgent --entry NAME --notify TARGET` when you need the result now. The default is `normal`. Use `--priority low` for spare capacity. Low ordinary work yields as soon as higher-priority work needs its room. Test restores and declare `resumable`, or pass `--preemptible` if starting over is safe.
+
+Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent` (or `normal` or `low`). Use the parent ID for pieces. The next plan uses the new level with the same ID and submission key. Check `myce status JOB_ID`. Leave other projects' jobs alone.
+
 Submit independent `pieces` together and chain dependent stages with `after`. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
 
 For [local coding with Codex](https://github.com/1kuna/mycelium/blob/main/docs/services.md#run-codex-on-the-shared-model) on macOS or Linux, install Codex CLI and the Python client's `agent` extra. From the authorized project run `python -m mycelium.agent --origin "$HTTPS_ORIGIN" --cert "$GATEWAY_CERT_FILE" --key "$CALLER_KEY_FILE"`. Keep the caller file private outside the project. Codex resolves trust, sandboxing, networking and approvals as in a native session. Attach an authorized Codex server with `--mcp NAME`.
@@ -116,6 +120,6 @@ Fetch within 72 hours with `myce result JOB_ID --out DIR`. The queue forgets a f
 
 [Pause, resume or cancel](references/control.md) · [Ephemeral data, progress and checks](references/execution.md)
 
-Keep the fleet credential private. Before reinstalling a worker, run `myce leave` and wait for its job trees to exit. Use release approval for upgrades while jobs run. [Join, leave and upgrade](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#install-and-upgrade)
+Keep the fleet credential private. Use `python3 scripts/v7-deploy.py DEPLOY_CONFIG` from the signing Mac for busy fleet upgrades. Retry from the same commit and ledger. Check fresh binary and service reports separately in `myce status --sections machines`. Pending managed service changes wait for idle custody. [Join, leave and upgrade](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#install-and-upgrade)
 
 On Windows, install the x64 MSI with WSL2 available and leave **Launch Mycelium** ticked on the finish page. Enter the 12-character code from `myce invite --app` (single use, 15 minutes). The app finds the fleet on the local network; off that network, use `myce invite --app --queue HOST` for a code ending in `@HOST:PORT`. Keep the suggested **Storage drive** or select another, then click **Join fleet** and watch each step. Enrollment starts **Off**. Click **Turn On** to take work. [Personal worker setup](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#4-add-each-other-machine)

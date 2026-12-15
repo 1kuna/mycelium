@@ -155,6 +155,53 @@ func (q *Queue) ran(j *store.Job) bool {
 	return false
 }
 
+func validatePriority(s contract.Spec, level string) error {
+	if !contract.ValidPriority(level) {
+		return fieldErr("job_priority_invalid", "job_priority", "use urgent, normal or low")
+	}
+	if level == "low" && !s.Resumable && !s.Preemptible {
+		return fieldErr("job_priority_invalid", "job_priority", "low work must yield immediately: declare tested resumable saves or allow restart from scratch with --preemptible at submission")
+	}
+	return nil
+}
+
+func (q *Queue) Reprioritize(ctx context.Context, id string, r contract.PriorityRequest) (contract.Job, error) {
+	q.mu.Lock()
+	return q.local().readJob(q.local().reprioritize(id, r))
+}
+
+func (q decision) reprioritize(id string, r contract.PriorityRequest) (*store.Job, error) {
+	j, err := q.find(id)
+	if err != nil {
+		return nil, err
+	}
+	if r.Project == "" || r.Project != j.Spec.Project {
+		return nil, apiErr(403, "job_project_mismatch", "specify the owning project")
+	}
+	if j.State.Terminal() || j.CancelledAt != nil || j.Parent != "" {
+		return nil, apiErr(409, "job_priority_conflict", "change priority on a live job or its live fan-out parent")
+	}
+	if err := validatePriority(j.Spec, r.Priority); err != nil {
+		return nil, err
+	}
+	if j.Priority == r.Priority {
+		return j, nil
+	}
+	err = q.change(func(w *txn) error {
+		j = w.edit(j)
+		w.setPriority(j, r.Priority)
+		w.walkPieces(j, priorityChild)
+		return nil
+	})
+	return j, err
+}
+
+func (w *txn) setPriority(j *store.Job, level string) {
+	j.Priority = level
+	j.Opening = nil
+	w.note(j.ID, "priority changed to "+level)
+}
+
 // Pause pauses a queued job, or with Yield stops a running one through the
 // save path and pauses it once its attempt ends.
 func (q *Queue) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {

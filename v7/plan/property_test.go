@@ -184,8 +184,7 @@ func randomSnapshot(r *rand.Rand, machines, jobs int) contract.Snapshot {
 		j.Ready = r.IntN(10) > 0
 		j.Resumable = r.IntN(3) == 0
 		j.Preemptible = r.IntN(6) == 0
-		j.PlannedStops = r.IntN(3)
-		j.Stage, j.Front = r.IntN(2), r.IntN(2)
+		j.Stage = r.IntN(2)
 		switch r.IntN(20) {
 		case 0:
 			j.State = contract.StatePaused
@@ -231,8 +230,13 @@ func randomSnapshot(r *rand.Rand, machines, jobs int) contract.Snapshot {
 	for _, p := range []string{"p0", "p1", "p2"} {
 		s.Usage[p] = float64(r.IntN(3) * 3600)
 	}
-	if r.IntN(3) == 0 {
-		s.Policy.Weights = map[string]float64{"p0": 2}
+	for i := range s.Jobs {
+		j := &s.Jobs[i]
+		if r.IntN(3) == 0 {
+			j.Priority = "urgent"
+		} else if j.Resumable || j.Preemptible {
+			j.Priority = "low"
+		}
 	}
 	if r.IntN(4) == 0 {
 		s.Policy.Limits = map[string]int{"p1": r.IntN(3)}
