@@ -485,6 +485,8 @@ its limit at check-in. Outstanding grants, staging, foreground installs
 and prewarm share the limit. Once the command starts it frees its setup
 permit. Drain before reducing the limit and restart the worker to apply it.
 
+<a id="share-a-queue-hosts-disk-with-a-worker"></a>
+
 ### Share a host's disk with more important work
 
 Lower-ranked work yields the disk by I/O weight, never by a bandwidth cap.
