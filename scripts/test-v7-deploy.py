@@ -17,7 +17,68 @@ deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 
 
+def fake_publish(cfg, out, version, ledger, target):
+    artifacts = [dict(file=name, sha256=digest) for name, digest in target['artifacts'].items()]
+    (out / 'release.json').write_text(json.dumps(dict(manifest=dict(version=version, artifacts=artifacts))))
+
+
 class ReleaseTests(unittest.TestCase):
+    def test_resume_after_lost_approval_and_offline_return(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(ledger=tmp, publisher_url="https://example.test")
+            mac = Mock()
+            mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
+            versions = []
+            def build(out, version, targets=deploy.TARGETS):
+                versions.append(version)
+                (out / "myce-linux-amd64").write_bytes(b"worker")
+
+            def status(*_):
+                inv = dict(kind=dict(os="linux", arch="amd64"),
+                           binary_sha256=deploy.hashlib.sha256(b"worker").hexdigest(),
+                           worker_service="pending: Delegate=memory cpu -> Delegate=memory cpu io")
+                rows = [dict(id=name, fresh=name=="busy" or len(versions)==3,
+                             inventory=inv, release=dict(version=versions[0])) for name in ("busy","away")]
+                return dict(queue_release=versions[0], machines=rows)
+
+            lost = subprocess.CalledProcessError(1, ["approve"])
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", build=build, sign=DEFAULT,
+                                check_release=Mock(return_value=[]), publish=fake_publish,
+                                selection=Mock(return_value=dict(darwin=[],linux={},windows=[])),
+                                status=status, run=Mock(side_effect=[lost, "ok", "ok"])), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "approval unconfirmed"):
+                    deploy.deploy(cfg, 1)
+                self.assertEqual(deploy.deploy(cfg, 1), 1)
+                receipt = Path(tmp) / versions[0] / "receipt.json"
+                partial = json.loads(receipt.read_text())
+                self.assertTrue(partial["online_converged"])
+                self.assertEqual([m["binary"] for m in partial["machines"]], ["current", "offline"])
+                self.assertTrue(all(m["service"].startswith("pending") for m in partial["machines"]))
+                self.assertEqual(deploy.deploy(cfg, 1), 0)
+                self.assertEqual(len(set(versions)), 1)
+                self.assertTrue(json.loads(receipt.read_text())["all_converged"])
+
+
+    def test_publisher_reuses_original_bytes_after_lost_reply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "build"
+            out.mkdir()
+            cfg = dict(publisher_sh="sh -c", publisher_dir=str(root), signing_key="unused",
+                       public_key=str(root / "public.pem"))
+            (root / "public.pem").write_text("public")
+            for osname, arch, _ in deploy.TARGETS:
+                binary = out / f"myce-{osname}-{arch}"
+                binary.write_text('#!/bin/sh\necho signed > "$4/release.json"\n')
+                binary.chmod(0o755)
+            deploy.publish(cfg, out, "v7.0.1", root, {})
+            (out / "myce-linux-amd64").write_text("different")
+            deploy.publish(cfg, out, "v7.0.1", root, {})
+            self.assertEqual((out / "release.json").read_text(), "signed\n")
+            self.assertNotEqual((root / "v7.0.1/myce-linux-amd64").read_text(), "different")
+            self.assertFalse(list(root.glob(".v7.0.1.*")))
+
     def test_failed_checks_stop_before_publication(self):
         for failure in ("vet", "test", "no-tests", "skipped"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
@@ -125,7 +186,7 @@ esac
                 mac = Mock()
                 mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
                 tool = Mock(side_effect=[json.dumps(tested), *extra, RuntimeError("approved")])
-                fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, publish=DEFAULT,
+                fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, publish=fake_publish,
                                       clean_commit=Mock(return_value="commit"), run=tool,
                                       running_release=Mock(return_value="old"),
                                       status=Mock(return_value={"queue_release": running}))
@@ -160,7 +221,8 @@ esac
         def snapshot(*machines):
             return {"queue_release": "new",
                     "hyphas": [{"id": name, "state": "idle", "version": "new"} for name in machines],
-                    "machines": [{"id": name, "fresh": True, "silent": False} for name in machines]}
+                    "machines": [{"id": name, "fresh": True, "silent": False, "inventory": {
+                        "kind": {"os": "linux", "arch": "amd64"}, "binary_sha256": "verified"}} for name in machines]}
 
         # One worker's ID is also the name of the queue field in the receipt.
         stale = snapshot("queue", "first")
@@ -169,9 +231,12 @@ esac
         off = snapshot("queue", "first")
         off["hyphas"][0]["state"] = "off"
         off["machines"][0].update(fresh=False, silent=True)
-        reads = [snapshot("first"), snapshot("queue"), None, stale, off, snapshot("queue", "first")]
+        wrong = snapshot("queue", "first")
+        wrong["machines"][0]["inventory"]["binary_sha256"] = "wrong"
+        reads = [snapshot("first"), snapshot("queue"), None, stale, off, wrong, snapshot("queue", "first")]
         with patch.object(deploy, "status", side_effect=reads) as status, patch.object(deploy.time, "sleep"):
-            receipt = deploy.convergence("cli", [], "new", {"queue", "first"}, 0, float("inf"))
+            receipt = deploy.convergence("cli", [], "new", {"queue", "first"}, 0, float("inf"),
+                                         roster={}, artifacts={"myce-linux-amd64": "verified"})
         self.assertEqual(status.call_count, len(reads))
         self.assertTrue(receipt["all_converged"])
         self.assertEqual([m["version"] for m in receipt["machines"]], ["new", "new"])

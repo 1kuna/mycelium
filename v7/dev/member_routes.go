@@ -18,6 +18,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
+	"mycelium/v7/install"
 	"mycelium/v7/shared"
 )
 
@@ -29,6 +30,7 @@ type memberRoutes struct {
 	identity        *tls.Config
 	peers           map[uint64]*memberPeer
 	handlerInternal http.Handler
+	release         *install.Self
 }
 
 type memberPeer struct {
@@ -85,6 +87,10 @@ func (r *memberRoutes) serve(ctx context.Context) error {
 // queue operations. Upload offsets and blob names belong to one store.
 func (r *memberRoutes) handler(n *QueueNode, h http.Handler) http.Handler {
 	internal := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/internal/release" && req.Method == "POST" && r.release != nil {
+			n.releaseRPC(w, req)
+			return
+		}
 		if req.Header.Get("X-Queue-Internal") == "file" && req.Method == "POST" && req.URL.Path == "/internal/file" {
 			n.fileRPC(w, req)
 			return

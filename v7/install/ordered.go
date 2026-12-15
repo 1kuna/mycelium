@@ -89,6 +89,9 @@ func OrderedSetting(op command.Op, body []byte, f command.Facts, read func(strin
 		if err != nil {
 			return
 		}
+		if found && next.sameTarget(old) {
+			return
+		}
 		// A staged local upgrade withholds targets until the running binary
 		// has confirmed that release against the same base.
 		if f.Generation != 0 {

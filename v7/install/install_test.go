@@ -31,8 +31,9 @@ const fleetToken = "fleet-secret-token-abc"
 // settings is a Queue fake holding only settings.
 type settings struct {
 	contract.Queue
-	mu sync.Mutex
-	m  map[string][]byte
+	mu     sync.Mutex
+	m      map[string][]byte
+	writes int
 }
 
 func (s *settings) Setting(_ context.Context, k string) ([]byte, error) {
@@ -45,6 +46,7 @@ func (s *settings) SetSetting(_ context.Context, k string, v []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.m[k] = v
+	s.writes++
 	return nil
 }
 
@@ -362,15 +364,22 @@ func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "myce")
 	os.WriteFile(exe, []byte("old"), 0o755)
 
+	valid := signed
+	signed = bytes.Replace(signed, []byte(m.Version), []byte("v7.9.9"), 1)
+	target := contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}
+	if _, err := Upgrade(context.Background(), c, target, exe); err == nil || !strings.Contains(err.Error(), "signature") {
+		t.Fatalf("tampered manifest: %v", err)
+	}
+	signed = valid
 	serve = []byte("#!/bin/sh\necho bad\n")
-	if _, err := Upgrade(context.Background(), c, "v7.0.0", exe); err == nil {
+	if _, err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err == nil {
 		t.Fatal("an unverified artifact was installed")
 	}
 	if b, _ := os.ReadFile(exe); string(b) != "old" {
 		t.Fatal("a failed upgrade touched the binary")
 	}
 	serve = binary
-	if v, err := Upgrade(context.Background(), c, "v7.0.0", exe); err != nil || v != "v7.1.0" {
+	if v, err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err != nil || v != "v7.1.0" {
 		t.Fatalf("%s %v", v, err)
 	}
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
@@ -456,6 +465,9 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
 		t.Fatalf("queue binary %q", b)
 	}
+	if rec := post(); rec.Code != 200 || len(restarted) != 0 {
+		t.Fatalf("lost approval reply caused a second restart: %+v", rec)
+	}
 	if len(targets()) != 0 {
 		t.Fatal("workers were sent the release before the queue ran it")
 	}
@@ -467,6 +479,15 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 	}
 	if got := targets()[runtimeTarget()]; got.Version != "v7.1.0" || got.SHA256 != digest(binary) {
 		t.Fatalf("targets %+v", targets())
+	}
+	if rec := post(); rec.Code != 200 || len(restarted) != 0 || len(targets()) == 0 {
+		t.Fatalf("approval retry lost running targets: %+v", rec)
+	}
+	q.mu.Lock()
+	writes := q.writes
+	q.mu.Unlock()
+	if writes != 2 {
+		t.Fatalf("expected one approval and one activation, got %d writes", writes)
 	}
 	// An older queue binary put back by hand converges to the approval.
 	self.Running = "v7.0.0"

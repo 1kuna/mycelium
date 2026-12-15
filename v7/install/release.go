@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -21,6 +22,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/semver"
 
@@ -134,9 +136,11 @@ type Approval struct {
 // restart, and a publisher the queue can't fetch from refuses the approval
 // before anything is stored.
 type Self struct {
-	Running string // this binary's release
-	Exe     string // its installed path, replaced in place
-	Restart func() // the approved binary is at Exe: restart into it
+	mu        sync.Mutex
+	Followers func(context.Context, string) error
+	Running   string // this binary's release
+	Exe       string // its installed path, replaced in place
+	Restart   func() // the approved binary is at Exe: restart into it
 }
 
 func fleetHandler(q contract.Queue, self *Self) http.Handler {
@@ -160,11 +164,20 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 			reply(w, r)
 		}
 	})
+	// Serialize the read, staged file and approval, independently of queue work.
+	var approving sync.Mutex
+	lock := &approving
+	if self != nil {
+		lock = &self.mu
+	}
+	var restarting bool
 	m.HandleFunc("POST /api/fleet/release", func(w http.ResponseWriter, req *http.Request) {
 		var a Approval
 		if !decode(w, req, &a) {
 			return
 		}
+		lock.Lock()
+		defer lock.Unlock()
 		old, ok, err := current(req.Context())
 		if err != nil {
 			apiError(w, 500, "request_failed", "release unreadable")
@@ -175,8 +188,13 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 			apiError(w, 409, "release_refused", err.Error())
 			return
 		}
+		same := ok && r.sameTarget(old)
 		next := ""
-		if self != nil && r.Manifest.Version != self.Running {
+		if restarting && !same {
+			apiError(w, 409, "release_refused", "queue restart in progress")
+			return
+		}
+		if !restarting && self != nil && r.Manifest.Version != self.Running {
 			if next, err = self.stage(req.Context(), r); err != nil {
 				apiError(w, 502, "release_refused", "the queue cannot install this release: "+err.Error())
 				return
@@ -184,10 +202,24 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 			defer os.Remove(next) // already renamed unless something failed
 			r.Targets = nil       // workers are sent it once the queue runs it
 		}
-		value, _ := json.Marshal(r)
-		if err := q.SetSetting(req.Context(), contract.SettingRelease, value); err != nil {
-			apiError(w, 500, "request_failed", "release not stored")
-			return
+		if !same {
+			value, _ := json.Marshal(r)
+			if err := q.SetSetting(req.Context(), contract.SettingRelease, value); err != nil {
+				apiError(w, 500, "request_failed", "release not stored")
+				return
+			}
+		}
+		if self != nil && !restarting && len(r.Targets) == 0 && self.Followers != nil {
+			if err := self.Followers(req.Context(), r.Manifest.Version); err != nil {
+				apiError(w, 503, "release_pending", "approved; queue voters pending: "+err.Error())
+				return
+			}
+		}
+		if same && !restarting && self != nil && self.Running == r.Manifest.Version && len(r.Targets) == 0 {
+			if err := enableWorkers(req.Context(), q, r); err != nil {
+				apiError(w, 503, "release_pending", "approved; worker targets pending")
+				return
+			}
 		}
 		if next != "" {
 			if err := os.Rename(next, self.Exe); err != nil {
@@ -203,6 +235,7 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 		w.Write(body)
 		if next != "" {
 			http.NewResponseController(w).Flush()
+			restarting = true
 			self.Restart()
 		}
 	})
@@ -230,6 +263,11 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 	return m
 }
 
+func (r Release) sameTarget(other Release) bool {
+	return bytes.Equal(r.Signed, other.Signed) && bytes.Equal(r.Key, other.Key) &&
+		r.Origin == other.Origin && r.CACert == other.CACert
+}
+
 // Approve checks an approval against the release already held.
 func Approve(a Approval, old Release, held bool) (Release, error) {
 	if held && !a.Provision && string(a.Key) != string(old.Key) {
@@ -242,10 +280,13 @@ func Approve(a Approval, old Release, held bool) (Release, error) {
 	if u, err := url.Parse(a.Origin); err != nil || u.Scheme != "https" || u.Host == "" {
 		return Release{}, errors.New("release origin must be an https directory")
 	}
+	r := Release{Signed: a.Signed, Key: a.Key, Manifest: m, Origin: strings.TrimRight(a.Origin, "/"), CACert: a.CACert}
+	if held && r.sameTarget(old) {
+		return old, nil
+	}
 	if held && semver.Compare(m.Version, old.Manifest.Version) <= 0 && !a.AllowDowngrade {
 		return Release{}, fmt.Errorf("release %s is not newer than approved %s; pass --allow-downgrade", m.Version, old.Manifest.Version)
 	}
-	r := Release{Signed: a.Signed, Key: a.Key, Manifest: m, Origin: strings.TrimRight(a.Origin, "/"), CACert: a.CACert}
 	r.EnableTargets()
 	return r, nil
 }
@@ -263,6 +304,8 @@ func (r *Release) EnableTargets() {
 // the one running, it puts the approved binary at Exe and returns true:
 // restart into it. When it is the one running, workers are sent it.
 func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	raw, err := q.Setting(ctx, contract.SettingRelease)
 	if err != nil || len(raw) == 0 {
 		return false, err
@@ -270,6 +313,16 @@ func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, er
 	var r Release
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return false, err
+	}
+	verified, err := Verify(r.Signed, r.Key)
+	if err != nil {
+		return false, err
+	}
+	r.Manifest = verified
+	if s.Followers != nil && len(r.Targets) == 0 {
+		if err := s.Followers(ctx, r.Manifest.Version); err != nil {
+			return false, err
+		}
 	}
 	// An offline repair of the approved release must survive restart
 	// until the next signed release supersedes it.
@@ -284,9 +337,43 @@ func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, er
 	if len(r.Targets) > 0 {
 		return false, nil
 	}
+	return false, enableWorkers(ctx, q, r)
+}
+
+func enableWorkers(ctx context.Context, q contract.Queue, r Release) error {
 	r.EnableTargets()
 	value, _ := json.Marshal(r)
-	return false, q.SetSetting(ctx, contract.SettingRelease, value)
+	return q.SetSetting(ctx, contract.SettingRelease, value)
+}
+
+// InstallFollower only consumes the voter's locally committed approval.
+// Recheck leadership after the download before replacing its executable.
+func (s *Self) InstallFollower(ctx context.Context, raw []byte, version string, current func() bool) error {
+	if !s.mu.TryLock() {
+		return errors.New("queue update in progress")
+	}
+	defer s.mu.Unlock()
+	var r Release
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return err
+	}
+	manifest, err := Verify(r.Signed, r.Key)
+	if err != nil {
+		return err
+	}
+	if manifest.Version != version || len(r.Targets) != 0 {
+		return errors.New("approval changed")
+	}
+	r.Manifest = manifest
+	next, err := s.stage(ctx, r)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(next)
+	if !current() {
+		return errors.New("queue leader changed")
+	}
+	return os.Rename(next, s.Exe)
 }
 
 // stage fetches this machine's artifact of r from the publisher to Exe.next
@@ -545,13 +632,12 @@ func Sign(m Manifest, keyFile string) ([]byte, error) {
 	return json.Marshal(Signed{Manifest: raw, Signature: ed25519.Sign(key, raw)})
 }
 
-// Upgrade replaces the binary at exe with the approved release for this
-// machine when it differs from running. It reads the signed release from
+// Upgrade replaces the binary at exe only with the target from this
+// machine's check-in. It reads the signed release from
 // the queue, verifies it with the publisher key, fetches the artifact
 // through the queue, verifies size and SHA-256, and renames it over exe
-// (same path). The worker then exits; its service manager restarts it and
-// the new worker adopts the running attempts (MY-55).
-func Upgrade(ctx context.Context, c *client.Client, running, exe string) (version string, err error) {
+// (same path). The worker re-executes and adopts running attempts (MY-55).
+func Upgrade(ctx context.Context, c *client.Client, target contract.ReleaseTarget, exe string) (version string, err error) {
 	var r Release
 	if err := c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &r); err != nil {
 		return "", err
@@ -560,13 +646,17 @@ func Upgrade(ctx context.Context, c *client.Client, running, exe string) (versio
 	if err != nil {
 		return "", err
 	}
-	if m.Version == running {
-		return running, nil
+	if m.Version != target.Version {
+		return "", errors.New("approved version changed during upgrade")
 	}
 	a, ok := m.Artifact(runtime.GOOS, runtime.GOARCH)
 	if !ok {
 		return "", fmt.Errorf("release %s has no %s/%s artifact", m.Version, runtime.GOOS, runtime.GOARCH)
 	}
+	if target.SHA256 != a.SHA256 {
+		return "", errors.New("approved artifact differs from check-in")
+	}
+	r.Manifest = m
 	next := exe + ".next"
 	defer os.Remove(next)
 	if err := c.GetPath(ctx, r.Target(a.OS, a.Arch).URL, contract.FileRef{SHA256: a.SHA256, SizeBytes: a.Size}, next); err != nil {

@@ -874,6 +874,19 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	}
 	deadDirs := attemptDirs(h.root, "job-2-3")
 	h.runner.adopt[ref1] = live
+	h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+	h.w.cfg.ActivateService = func(context.Context) error { t.Fatal("busy service restarted"); return nil }
+	h.api.drop = 1
+	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+	h.cycle()
+	if h.w.upgraded {
+		t.Fatal("upgrade without a received release")
+	}
+	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+	h.cycle()
+	if !h.w.upgraded {
+		t.Fatal("busy binary did not hand off")
+	}
 	h.restart()
 	h.clock.Advance(75 * time.Second) // contact expired, a peer grant can still be withdrawn
 	live.mu.Lock()
@@ -931,6 +944,11 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); res.Session != h.w.session || !res.Success {
 		t.Fatalf("result after adoption: %+v", res)
+	}
+	h.api.mu.Lock()
+	defer h.api.mu.Unlock()
+	if len(h.api.results) != 1 {
+		t.Fatalf("accepted %d results", len(h.api.results))
 	}
 }
 
@@ -1263,6 +1281,20 @@ func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
 		if got, err := AttemptTreesExited(state, runner); err != nil || got != empty {
 			t.Fatalf("setup exited=%t: worker proof %t, %v", empty, got, err)
 		}
+	}
+}
+
+func TestServiceWaitsForVerifiedIdleRound(t *testing.T) {
+	h := newHarness(t)
+	h.w.inventory.WorkerService = "pending"
+	calls := 0
+	h.w.cfg.ActivateService = func(context.Context) error {
+		calls++
+		return nil
+	}
+	h.cycle()
+	if calls != 1 || !h.w.serviceRestart || h.api.last().Inventory.WorkerService != "pending" {
+		t.Fatal("idle activation did not follow pending report")
 	}
 }
 
@@ -2230,6 +2262,8 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 		wantCalls int
 	}{
 		{&contract.APIError{Code: contract.CodeQueueStalled}, 2},
+		{&contract.APIError{Status: 502}, 2},
+		{io.ErrUnexpectedEOF, 2},
 		{errors.New("artifact digest differs"), 1},
 	} {
 		calls := 0

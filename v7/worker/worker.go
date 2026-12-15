@@ -71,6 +71,11 @@ type Config struct {
 	Clock   contract.Clock
 	Version string
 	Bound   func() // optional notification after the queue accepts the session
+
+	BinarySHA256    string
+	WorkerService   string
+	ActivateService func(context.Context) error
+
 	// Upgrade replaces this binary with the release a check-in names. When it
 	// returns nil, Run calls Restart, or returns ErrUpgraded if Restart is nil.
 	// nil: no upgrades.
@@ -174,6 +179,7 @@ type worker struct {
 	saved             bool   // this session is on disk for the next worker process
 	tried             string // release version last tried, so a failing upgrade isn't retried every check-in
 	upgraded          bool
+	serviceRestart    bool
 	// startMu is held across Runner.Start; reexec, set under it once the
 	// binary is replaced, keeps any further start from beginning.
 	startMu     sync.Mutex
@@ -253,6 +259,9 @@ func (w *worker) run(ctx context.Context) error {
 	signals := w.cfg.Prober.Signals()
 	for {
 		w.cycle(ctx)
+		if w.serviceRestart {
+			return nil
+		}
 		if w.upgraded {
 			if w.cfg.Restart != nil {
 				w.stopPreparation()
@@ -510,6 +519,7 @@ func (w *worker) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("worker: inventory: %w", err)
 	}
+	inv.BinarySHA256, inv.WorkerService = w.cfg.BinarySHA256, w.cfg.WorkerService
 	inv.ProjectNPM = true
 	inv.WheelImages = false
 	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
@@ -896,7 +906,19 @@ func (w *worker) cycle(ctx context.Context) {
 	w.upgrade(ctx, reply.Release)
 	w.mu.Lock()
 	w.left = reply.Leaving && len(w.attempts) == 0
+	idle := len(w.attempts) == 0 && w.preparation == nil && len(w.buildCleanup) == 0
 	w.mu.Unlock()
+
+	// Only this loop accepts launches. Check after applying this reply and
+	// hold the custody lock until the manager has queued our restart.
+	if activate := w.cfg.ActivateService; activate != nil && idle && ready && !reply.Leaving &&
+		!w.upgraded && !c.Retry && len(w.legacyReleases) == 0 && w.ledgerComplete() {
+		if err := activate(ctx); err != nil {
+			log.Printf("worker: pending service change: %v", err)
+		} else {
+			w.serviceRestart = true
+		}
+	}
 }
 
 // requestDisk runs after the queue has supplied current cache custody. A
@@ -1071,7 +1093,8 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		// check-in that names the release; a refused artifact is not.
 		var api *contract.APIError
 		var nerr net.Error
-		if errors.As(err, &api) && api.Code == contract.CodeQueueStalled || errors.As(err, &nerr) {
+		unavailable := errors.As(err, &api) && (api.Code == contract.CodeQueueStalled || api.Status >= 500)
+		if unavailable || errors.As(err, &nerr) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 			w.tried = ""
 		}
 		return
@@ -1651,6 +1674,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	}
 	w.mu.Lock()
 	// This is a probe refresh; discovered tool names remain valid.
+	inv.BinarySHA256, inv.WorkerService = w.inventory.BinarySHA256, w.inventory.WorkerService
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
