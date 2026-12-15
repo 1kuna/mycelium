@@ -46,6 +46,7 @@ myce spec check --resolve --entry NAME
 |---|---|---|
 | `name` | Required | Display name, not a key |
 | `project` | Required | Project label |
+| `job_priority` | `normal` | `urgent`, `normal` or `low` across projects within a class band. [Change a live job](scheduling.md#job-priority-and-owner-policy). |
 | `class` | `experiment` | `production`, `interactive`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval`. The legacy `priority` field takes `production`, `deadline` or `experiment`. |
 | `deadline` | Required for `deadline` | RFC3339; orders work, not a timeout |
 | `submission_key` | None | 1–128 of `[A-Za-z0-9._:-]`; the same spec under the same key is the same job |
@@ -119,7 +120,7 @@ advanced:
 | `pin` | None | `{host \| device \| target: X, reason: "architecture: …"}`: the one hard placement pin |
 | `requirement_reasons` | None | Why a resource minimum or required backend exists |
 | `resume_compatibility` | Same target | Targets whose checkpoints resume on each other |
-| `preemptible` | `false` | A non-resumable experiment that may restart from scratch to free a scarce host |
+| `preemptible` | `false` | Allow restarting from scratch to free room for higher-priority work or a scarce route |
 | `isolation` | Credential protection for plain commands | `ci`, `sandboxed`, or `unsandboxed` with a reason ([native isolation](native-isolation.md)) |
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
 | `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |

@@ -7,26 +7,21 @@ import (
 	"mycelium/v7/contract"
 )
 
-// rankKey is the hard rank order (spec §2.4 item 1, MY-68, MY-70): tier,
-// then project weight, then fair share (the project furthest below its share
-// of recent use: least decayed use first among equal weights), then within
-// the project later stages of started pipelines, explicit front, deadline,
-// age, and the ID.
+// Only the class band and job priority can interrupt another job.
+// Fair share and the remaining tie breakers order admissions.
 type rankKey struct {
 	tier     int
-	weight   float64
 	usage    float64
 	project  string
 	stage    int
-	front    int
 	deadline *time.Time
 	queued   time.Time
 	id       string
 }
 
 func (a rankKey) compare(b rankKey) int {
-	return cmp.Or(cmp.Compare(a.tier, b.tier), cmp.Compare(b.weight, a.weight), cmp.Compare(a.usage, b.usage),
-		compareStrings(a.project, b.project), cmp.Compare(b.stage, a.stage), cmp.Compare(b.front, a.front),
+	return cmp.Or(cmp.Compare(a.tier, b.tier), cmp.Compare(a.usage, b.usage),
+		compareStrings(a.project, b.project), cmp.Compare(b.stage, a.stage),
 		compareDeadlines(a.deadline, b.deadline), a.queued.Compare(b.queued), compareStrings(a.id, b.id))
 }
 
@@ -44,21 +39,8 @@ func compareDeadlines(a, b *time.Time) int {
 }
 
 func (p *pass) rankOf(jv *contract.JobView) rankKey {
-	return rankKey{tier: p.s.Policy.Tier(jv.Project, jv.Class), weight: p.weight(jv.Project), usage: p.s.Usage[jv.Project],
-		project: jv.Project, stage: jv.Stage, front: jv.Front, deadline: jv.Deadline, queued: jv.Queued, id: jv.ID}
-}
-
-func (p *pass) weight(project string) float64 {
-	if w := p.s.Policy.Weights[project]; w > 0 {
-		return w
-	}
-	return 1
-}
-
-// below is MY-70's "lower-ranked" for moves: a lower tier, or the same tier
-// and a lower project weight. Fair share and age never move running work.
-func below(a, b rankKey) bool {
-	return a.tier > b.tier || a.tier == b.tier && a.weight < b.weight
+	return rankKey{tier: contract.JobTier(jv.Class, jv.Priority), usage: p.s.Usage[jv.Project],
+		project: jv.Project, stage: jv.Stage, deadline: jv.Deadline, queued: jv.Queued, id: jv.ID}
 }
 
 // reasonText holds each code's clearing condition and the owner's next

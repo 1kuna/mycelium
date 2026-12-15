@@ -62,6 +62,14 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 		if f := p.jobs[st.For]; f != nil && h.a.Class == "production" && f.v.Class != "production" {
 			fail("production attempt %v stopped for non-production %s", st.Ref, st.For)
 		}
+		if f := p.jobs[st.For]; f != nil {
+			if f.rank.tier > h.tier || f.rank.tier == h.tier && st.Cause != contract.StopYield {
+				fail("attempt %v interrupted without priority or a route swap for %s", st.Ref, st.For)
+			}
+			if h.a.Class == "interactive" && h.job != nil && st.Grace < p.grace(h.a, h.job.v) {
+				fail("interactive attempt %v lost its stop grace", st.Ref)
+			}
+		}
 		if st.For == "" {
 			h.stopping = true
 		} else {

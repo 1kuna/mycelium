@@ -47,12 +47,22 @@ func checkNotify(target string) error {
 	return nil
 }
 
+// Apply scheduling choices after deriving the entry key.
+func applyPriority(spec *contract.Spec, o contract.Overrides) {
+	if o.JobPriority != "normal" {
+		spec.JobPriority = o.JobPriority
+	}
+	spec.Preemptible = spec.Preemptible || o.Preemptible
+}
+
 func run(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "run")
 	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
 	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
 	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
 	project := f.String("project", "default", "project")
+	priority := f.String("priority", "normal", "urgent, normal or low (low requires resumable saves or --preemptible)")
+	preemptible := f.Bool("preemptible", false, "allow restart from scratch when higher-priority work needs room")
 	class := f.String("class", "", "job class (default: experiment)")
 	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline class)")
 	name := f.String("name", "", "job name (default: command basename)")
@@ -94,7 +104,10 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if err := checkNotify(*target); err != nil {
 		return err
 	}
-	o := contract.Overrides{Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
+	if !contract.ValidPriority(*priority) {
+		return fail(exitUsage, "--priority must be urgent, normal or low")
+	}
+	o := contract.Overrides{JobPriority: *priority, Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
 		Supersedes: explicit(f, "supersedes", supersedes), Key: *key}
 	if *adapter != "" || *entry != "" || f.NArg() == 0 {
 		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
@@ -127,6 +140,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
+	applyPriority(&spec, o)
 	for _, out := range outputs {
 		if !cleanName(out) {
 			return fail(exitUsage, "--output must be a clean relative path")
@@ -181,6 +195,7 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 		return err
 	}
 	defer unlock()
+	applyPriority(&sub.Spec, o)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -199,6 +214,7 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 	if err != nil {
 		return err
 	}
+	sub.Spec.JobPriority = job.Spec.JobPriority
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {

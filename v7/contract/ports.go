@@ -26,6 +26,7 @@ type Queue interface {
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
 	CancelKey(ctx context.Context, project, key string) (Cancellation, error)
+	Reprioritize(ctx context.Context, id string, r PriorityRequest) (Job, error)
 	Pause(ctx context.Context, id string, r PauseJobRequest) (Job, error)
 	Resume(ctx context.Context, id string, r ResumeJobRequest) (Job, error)
 	Logs(ctx context.Context, id string, after int64) ([]Log, error)
@@ -151,10 +152,10 @@ func (r Receiver) MatchesSubmission(class string) bool {
 	return r.Event == EventSubmitted && (r.Class == "" || r.Class == class)
 }
 
-// DiskPriority says whether a class's attempts keep the full disk weight.
-// Every other class yields the disk to them and to the services sharing the
-// host, and still uses it fully while they are idle (MY-78).
-func DiskPriority(class string) bool { return class == "production" || class == "interactive" }
+// DiskPriority maps the job order onto the two supported I/O weights.
+func DiskPriority(class, priority string) bool {
+	return JobTier(class, priority) <= JobTier("experiment", "urgent")
+}
 
 // JobClasses returns the classes accepted on a job spec or subscription.
 func JobClasses() []string {
@@ -632,13 +633,15 @@ type Submission struct {
 }
 
 type Overrides struct {
-	Platform   *string
-	Class      *string
-	Deadline   *string
-	Supersedes *string
-	Key        string
-	Args       []string
-	Inputs     map[string]string
+	Platform    *string
+	JobPriority string
+	Preemptible bool
+	Class       *string
+	Deadline    *string
+	Supersedes  *string
+	Key         string
+	Args        []string
+	Inputs      map[string]string
 }
 
 // WorkerTransfer carries versioned data outside the check-in round.

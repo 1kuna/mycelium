@@ -616,6 +616,7 @@ type Launch struct {
 	Ref              AttemptRef               `json:"ref"`
 	Project          string                   `json:"project"`
 	Class            string                   `json:"class"`
+	Priority         string                   `json:"job_priority,omitempty"`
 	Command          []string                 `json:"command"`
 	Args             []string                 `json:"args,omitempty"` // an extension's job arguments, appended to its resolved main command
 	Workdir          string                   `json:"workdir,omitempty"`

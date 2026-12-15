@@ -345,16 +345,16 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 		first := cpuJob("first", 5, 8)
 		second := cardJob("second", "cuda", 1, 4+rng.IntN(3), 8, 7)
 		first.PinHost, second.PinHost = remote.ID, local.ID
-		first.Front, second.Front = 3, 2
+		first.Stage, second.Stage = 3, 2
 		first.Group, second.Group = "batch", "batch"
 		first.GroupLimit = 1 + rng.IntN(2)
 		second.GroupLimit = first.GroupLimit
 		second.Variants[0].MinScratch = 4 * gb
 		cold := cardJob("cold", "cuda", 1, 1, 1, 1)
-		cold.PinHost, cold.Front = local.ID, 1
+		cold.PinHost, cold.Stage = local.ID, 1
 		early := i%2 == 0
 		if early {
-			cold.Front = 4
+			cold.Stage = 4
 		}
 		cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
 		cold.Variants[0].MinScratch = 2 * gb

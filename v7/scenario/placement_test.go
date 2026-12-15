@@ -568,17 +568,12 @@ func TestFiles(t *testing.T) {
 // Rank (spec §2.4 item 1, MY-68, MY-70): rank is a hard order.
 func TestRankOrder(t *testing.T) {
 	t.Parallel()
-	t.Run("project weight orders heads of one tier", func(t *testing.T) {
+	t.Run("urgent test overtakes low work across projects", func(t *testing.T) {
 		f := newFleet(t)
-		doc := "version: 1\ntiers:\n  - {name: production, selectors: [\"*/production\"]}\n  - {name: rest, selectors: [\"*/*\"]}\nprojects:\n  heavy: {weight: 3}\n  light: {weight: 1}\n"
-		zero := uint64(0)
-		if err := f.c.Call(f.ctx, http.MethodPut, "/api/policy", contract.PolicyUpdate{ExpectedRevision: &zero, YAML: doc}, nil); err != nil {
-			t.Fatal(err)
-		}
 		light := sized(command("light"), 60)
-		light.Project = "light"
+		light.Project, light.JobPriority, light.Preemptible = "light", "low", true
 		heavy := sized(command("heavy"), 60)
-		heavy.Project = "heavy"
+		heavy.Project, heavy.Class, heavy.JobPriority = "heavy", "test", "urgent"
 		l, h := f.submit(light), f.submit(heavy)
 		m := f.join(cpuBox, "late")
 		f.until("one starts", func() bool { return len(m.running()) > 0 })
@@ -591,7 +586,9 @@ func TestRankOrder(t *testing.T) {
 		m := f.machine("cpu-a")
 		holder := f.submit(sized(command("holder"), 40))
 		f.until("holder runs", m.runsAny(holder.ID))
-		head := f.submit(sized(class(command("head"), "deadline"), 60))
+		headSpec := sized(command("head"), 60)
+		headSpec.JobPriority = "urgent"
+		head := f.submit(headSpec)
 		low := f.submit(sized(command("low"), 10))
 		for range 5 {
 			f.step()
@@ -693,30 +690,14 @@ func (f *fleet) learn(m *machine, s contract.Spec, run time.Duration) {
 	}
 }
 
-func setPolicy(f *fleet, doc string) {
-	f.t.Helper()
-	var cur contract.PolicyDocument
-	if err := f.c.Call(f.ctx, http.MethodGet, "/api/policy", nil, &cur); err != nil {
-		f.t.Fatal(err)
-	}
-	if err := f.c.Call(f.ctx, http.MethodPut, "/api/policy", contract.PolicyUpdate{ExpectedRevision: &cur.Revision, YAML: doc}, nil); err != nil {
-		f.t.Fatal(err)
-	}
-}
-
-const weighted = "version: 1\ntiers:\n  - {name: production, selectors: [\"*/production\"]}\n  - {name: rest, selectors: [\"*/*\"]}\nprojects:\n  heavy: {weight: 3}\n  light: {weight: 1}\n"
-
-// Rank paths (memory v2 R3, MY-70): lower-ranked work passes a fenced head
-// use the measured move cost to decide when a same-tier higher-ranked job
-// can move resumable lower-ranked work.
 func TestRankPaths(t *testing.T) {
 	t.Parallel()
-	t.Run("same-tier higher-ranked work moves a resumable lower-ranked job after the move's cost", func(t *testing.T) {
+	t.Run("urgent work reclaims low work immediately", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
-		setPolicy(f, weighted)
+
 		m := f.machine("cpu-a")
 		light := sized(resumable(command("light")), 60)
-		light.Project = "light"
+		light.Project, light.JobPriority = "light", "low"
 		lj := f.submit(light)
 		f.until("light runs", m.runsAny(lj.ID))
 		m.checkin()
@@ -724,21 +705,26 @@ func TestRankPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		heavy := sized(command("heavy"), 60)
-		heavy.Project = "heavy"
+		heavy.Project, heavy.JobPriority = "heavy", "urgent"
 		hj := f.submit(heavy)
-		f.wait(5 * time.Minute)
-		if m.stopped(lj.ID) != nil {
-			t.Fatal("moved before waiting cost more than the move")
-		}
-		f.wait(11 * time.Minute)
+		f.until("immediate reclaim", func() bool { return m.stopped(lj.ID) != nil })
 		d := m.stopped(lj.ID)
 		if d == nil || d.Cause != contract.StopRank || !d.Save {
 			t.Fatalf("stop %+v", d)
 		}
-		m.exit(lj.ID, 143, nil)
+		if err := m.exit(lj.ID, 143, nil); err != nil {
+			t.Fatal(err)
+		}
 		f.until("heavy starts", m.runsAny(hj.ID))
 		if got := f.job(lj.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 0 {
 			t.Fatalf("moved job %s retries %d", got.State, got.InfrastructureRetries)
+		}
+		if err := m.exit(hj.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.until("low job resumes", m.runsAny(lj.ID))
+		if save := m.attempt(lj.ID).launch.Resume; save == nil || save.Generation != 1 {
+			t.Fatalf("lost save: %+v", save)
 		}
 	})
 }

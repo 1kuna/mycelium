@@ -205,7 +205,8 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 		return "", nil
 	}
 	if active := contract.OtherPreparation(c.Environments, r.Key); active != "" {
-		if demand.Production && q.neededKeys(false)[active] != "production" {
+		tiers := q.recipeTiers()
+		if tier, ok := tiers[r.Key]; ok && demand.Replaces == active && contract.CanReplaceBuild(tier, tiers, active) {
 			return r.Key, &demand
 		}
 		return "", nil

@@ -181,6 +181,10 @@ func (m *Member) jobRequest(ctx context.Context, req command.Request, body any) 
 	return out, err
 }
 
+func (m *Member) Reprioritize(ctx context.Context, id string, r contract.PriorityRequest) (contract.Job, error) {
+	return m.jobRequest(ctx, command.Request{Op: command.Reprioritize, First: id}, r)
+}
+
 func (m *Member) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {
 	return m.jobRequest(ctx, command.Request{Op: command.Pause, First: id}, r)
 }

@@ -94,7 +94,7 @@ func (q *Queue) refreshEstimator() {
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
-	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys(false)}
+	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, BuildTiers: q.recipeTiers()}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
@@ -250,7 +250,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
-	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, State: j.State,
+	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID]}
 	s := j.Spec
 	v.Allowed, v.Excluded = q.allowedMachines(s), s.ExcludedMachines
@@ -292,13 +292,13 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.Queued = j.Queued
 	v.Deadline = s.Deadline
 	v.StartBy = q.startBy(j, q.clock.Now())
-	v.GiveUpAt, v.Front = s.GiveUpAt, j.Front
+	v.GiveUpAt = s.GiveUpAt
 	v.Work, v.MemoryWork = q.work(j), memoryWork(j)
 	v.Inputs = q.inputKeys(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.Logs = s.Logs != "none"
 	v.EnvironmentHeadroomUntil, v.RetryReasons = j.EnvironmentHeadroomUntil, j.RetryReasons
-	v.PlannedStops, v.LastPlannedStop, v.YieldTo = j.PlannedStops, j.LastPlannedStop, j.YieldTo
+	v.YieldTo = j.YieldTo
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
 	if s.WallTime != "" {
@@ -589,11 +589,16 @@ func needsInputs(state contract.JobState) bool {
 	return store.NeedsInputs(state)
 }
 
-// The first three classes have distinct priorities. Break ties among
-// the remaining labels deterministically on both read paths.
+// Cache entries carry a class for retention. Resolve equal bands by
+// label so both readers choose the same representative.
 var demandClasses = func() []string {
 	classes := contract.JobClasses()
-	slices.Sort(classes[3:])
+	slices.SortFunc(classes, func(a, b string) int {
+		if d := contract.JobTier(a, "") - contract.JobTier(b, ""); d != 0 {
+			return d
+		}
+		return compare(a, b)
+	})
 	return classes
 }()
 
@@ -606,9 +611,6 @@ func demandRank(class string) int {
 
 // neededKeys ranks live cache demand and optionally protects registrations.
 func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
-	if !protectRegistered && q.liveDemand != nil {
-		return q.liveDemand
-	}
 	return q.collectDemand(protectRegistered, nil)
 }
 
@@ -650,6 +652,29 @@ func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]str
 		registrationDemand(q.exts[digest], need)
 	}
 	return out
+}
+
+func (q *Queue) recipeTiers() map[string]int {
+	if q.buildTiers != nil {
+		return q.buildTiers
+	}
+	tiers := map[string]int{}
+	for _, j := range q.jobs {
+		if !needsInputs(j.State) {
+			continue
+		}
+		tier := contract.JobTier(j.Spec.Class, j.Priority)
+		variantDemand(q.variants[j.ID], j.Spec.Class, func(key, _ string) {
+			recordRecipeTier(tiers, key, tier)
+		})
+	}
+	return tiers
+}
+
+func recordRecipeTier(tiers map[string]int, key string, tier int) {
+	if prior, ok := tiers[key]; key != "" && (!ok || tier < prior) {
+		tiers[key] = tier
+	}
 }
 
 func variantDemand(variants []contract.Variant, class string, need func(string, string)) {

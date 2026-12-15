@@ -62,7 +62,7 @@ func (m *midPass) during(s contract.Snapshot) {
 // MY-30/MY-70: a pass commits only decisions made on the state it commits
 // on. Each case changes an input while a pass plans: a production submit, a
 // tool a waiting production job needs, a project limit opening, a policy
-// edit reversing tiers, a device taken off and a beneficiary cancelled. No
+// priority edit, a device taken off and a beneficiary cancelled. No
 // start or stop the pass would make commits after that change landed.
 func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 	// The start cases arm before submitting their lower-ranked job, the one
@@ -145,22 +145,21 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 			m.arm(queuedIdle, startedOn(e, "m2"), func() error { return e.complete("m1", "s1", r, true, "", nil) })
 			e.submit(x)
 		}},
-		{"policy reverses tiers", func(e *env, _ *rankPlanner, m *midPass) {
-			first := []byte("version: 1\ntiers:\n  - name: a\n    selectors: [\"a/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\n")
-			second := []byte("version: 1\ntiers:\n  - name: v\n    selectors: [\"v/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\n")
-			pol, err := e.q.SetPolicy(e.ctx, first, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
+		{"owner changes priority", func(e *env, _ *rankPlanner, m *midPass) {
 			v := spec("v")
 			v.Project = "v"
+			v.Preemptible = true
+			v.JobPriority = "low"
 			id := e.submit(v).ID
 			r := e.start("m1", "s1")
 			b := spec("b")
 			b.Project, b.AllowedMachines = "a", []string{"m1"}
 			ben := e.submit(b)
 			e.tick()
-			m.arm(pending(e), stopping(e, &id), func() error { _, err := e.q.SetPolicy(e.ctx, second, pol.Revision); return err })
+			m.arm(pending(e), stopping(e, &id), func() error {
+				_, err := e.q.Reprioritize(e.ctx, id, contract.PriorityRequest{Project: "v", Priority: "urgent"})
+				return err
+			})
 			e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopRank, Save: true, For: ben.ID})
 		}},
 		{"device taken off", func(e *env, rp *rankPlanner, m *midPass) {

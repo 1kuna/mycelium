@@ -3,7 +3,7 @@ package contract
 import (
 	"encoding/json"
 	"math"
-	"path"
+
 	"slices"
 	"time"
 )
@@ -646,12 +646,12 @@ type Snapshot struct {
 	// the space its set can reclaim before considering the next copy.
 	AdmitReplicas string `json:",omitempty"` // proposed fan-out parent
 
-	Now      time.Time
-	Machines []MachineView
-	Jobs     []JobView // queued, running, stopping and paused jobs
-	Policy   Policy
-	Usage    map[string]float64 // project -> decayed slot-seconds (24 h half-life)
-	Needed   map[string]string  `json:",omitempty"` // referenced cache key -> highest work class
+	Now        time.Time
+	Machines   []MachineView
+	Jobs       []JobView // queued, running, stopping and paused jobs
+	Policy     Policy
+	Usage      map[string]float64 // project -> decayed slot-seconds (24 h half-life)
+	BuildTiers map[string]int     `json:",omitempty"` // recipe -> best live job tier
 }
 
 type MachineView struct {
@@ -714,45 +714,43 @@ type JobView struct {
 	Entry     string `json:",omitempty"`
 	PortField string `json:",omitempty"`
 
-	Opening         *Opening       `json:",omitempty"`
-	Refused         map[string]int // recent launch refusals by machine for this job
-	ID              string
-	Project         string
-	Class           string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
-	State           JobState
-	Ready           bool   // dependencies accepted; false => ReasonUpstream
-	Upstream        string // the producer job while not Ready
-	Queued          time.Time
-	Deadline        *time.Time
-	StartBy         *time.Time
-	GiveUpAt        *time.Time
-	Stage           int // pipeline depth: later stages of a started pipeline go first (within project)
-	Front           int // explicit ordering inside the project, 0 = none
-	Work            WorkKey
-	MemoryWork      WorkKey
-	Variants        []Variant
-	Inputs          []string      // input cache keys (InputKeys): the warm-cache tie
-	Group           string        // fan-out parent: its pieces share GroupLimit
-	GroupLimit      int           // the parent's max_concurrency, 0 = none
-	ReplicaDrain    time.Duration `json:",omitempty"`
-	Replica         bool          // replica placement may displace only resumable work
-	Allowed         []string      // project and job allow-lists, intersected; nil = any
-	Excluded        []string
-	PinHost         string
-	PinDevice       string
-	Resumable       bool
-	Preemptible     bool
-	WallTime        time.Duration     // declared execution upper bound; 0 = unbounded
-	ResumeTargets   []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
-	PlannedStops    int
-	LastPlannedStop time.Time
-	YieldTo         string `json:"-"` // job this attempt yielded to, until the next grant
-	Running         *RunningAttempt
-	Estimates       map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator
-	Reason          *Reason               // set by core for paused / needs_you; planner keeps it
-	Extension       string                // the extension as submitted (name@version), named when its check fails
-	Recheck         bool                  // `myce extension check`: runs the check even where it failed
-	Logs            bool                  `json:",omitempty"` // keeps its logs, including a failed build's tail
+	Opening       *Opening       `json:",omitempty"`
+	Refused       map[string]int // recent launch refusals by machine for this job
+	ID            string
+	Project       string
+	Class         string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
+	State         JobState
+	Ready         bool   // dependencies accepted; false => ReasonUpstream
+	Upstream      string // the producer job while not Ready
+	Queued        time.Time
+	Deadline      *time.Time
+	StartBy       *time.Time
+	GiveUpAt      *time.Time
+	Stage         int // pipeline depth: later stages of a started pipeline go first (within project)
+	Priority      string
+	Work          WorkKey
+	MemoryWork    WorkKey
+	Variants      []Variant
+	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
+	Group         string        // fan-out parent: its pieces share GroupLimit
+	GroupLimit    int           // the parent's max_concurrency, 0 = none
+	ReplicaDrain  time.Duration `json:",omitempty"`
+	Replica       bool          // replica placement may displace only resumable work
+	Allowed       []string      // project and job allow-lists, intersected; nil = any
+	Excluded      []string
+	PinHost       string
+	PinDevice     string
+	Resumable     bool
+	Preemptible   bool
+	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
+	ResumeTargets []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
+	YieldTo       string            `json:"-"` // job this attempt yielded to, until the next grant
+	Running       *RunningAttempt
+	Estimates     map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator
+	Reason        *Reason               // set by core for paused / needs_you; planner keeps it
+	Extension     string                // the extension as submitted (name@version), named when its check fails
+	Recheck       bool                  // `myce extension check`: runs the check even where it failed
+	Logs          bool                  `json:",omitempty"` // keeps its logs, including a failed build's tail
 
 	SetupDisk   *SetupDisk `json:",omitempty"` // split of PrivateDisk.InputBytes on workers reporting volume roles
 	PrivateDisk DiskNeeds  // input manifests and job disk declarations before selecting a host
@@ -822,52 +820,45 @@ type RouteKey struct {
 	Machine string
 }
 
-// Policy is the queue's owner policy (MY-01, MY-29, MY-68): tiers, project
-// weights, allow-lists and limits. Its YAML form is the r6.77 policy document.
+// Policy restricts eligibility and concurrency independently of job order.
 type Policy struct {
 	Revision uint64
-	Tiers    []Tier             // ordered within the production, interactive and batch bands
-	Weights  map[string]float64 // project -> weight, default 1
 	Allow    map[string][]string
-	Limits   map[string]int // project -> max running attempts
+	Limits   map[string]int
 }
 
-// Tier is one named rank tier: "project/class" shell-pattern selectors.
-type Tier struct {
-	Name      string
-	Selectors []string
-}
-
-// Tier keeps production first and interactive second. Policy selectors
-// order projects and classes within those bands.
-func (p Policy) Tier(project, class string) int {
-	index := p.tierIndex(project, class)
-	band := max(2, len(p.Tiers)+1)
+// JobTier is the interruptible part of rank. Smaller values run first.
+// An omitted level (including every existing job) means normal.
+func JobTier(class, priority string) int {
+	band := 6
 	switch class {
 	case "production":
-		return index
+		band = 0
 	case "interactive":
-		return band + index
+		band = 3
+	}
+	switch priority {
+	case "urgent":
+		return band
+	case "low":
+		return band + 2
 	default:
-		return 2*band + index
+		return band + 1
 	}
 }
 
-func (p Policy) tierIndex(project, class string) int {
-	if len(p.Tiers) == 0 {
-		if class == "deadline" {
-			return 0
-		}
-		return 1
+// A builder without live demand is released independently. Until that
+// happens it can yield directly to urgent or serving work.
+func CanReplaceBuild(tier int, builds map[string]int, active string) bool {
+	prior, ok := builds[active]
+	if !ok {
+		prior = JobTier("experiment", "normal")
 	}
-	for i, tier := range p.Tiers {
-		for _, selector := range tier.Selectors {
-			if matched, _ := path.Match(selector, project+"/"+class); matched {
-				return i
-			}
-		}
-	}
-	return len(p.Tiers)
+	return tier < prior
+}
+
+func ValidPriority(level string) bool {
+	return level == "urgent" || level == "normal" || level == "low"
 }
 
 // SharesDevice applies the same exclusivity rule at grant and launch.
@@ -906,11 +897,11 @@ type Plan struct {
 // A check-in reads this instead of the jobs, so its cost does not grow
 // with the number of waiting jobs.
 type PrewarmDemand struct {
-	Lead       string   // highest-ranked waiting job; openings ranked ahead of it constrain the builder
-	Production bool     `json:",omitempty"` // a production job waits; it can make another build yield
-	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
-	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
-	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
+	Lead     string   // highest-ranked waiting job; openings ranked ahead of it constrain the builder
+	Replaces string   `json:",omitempty"` // exact lower-priority recipe observed by this plan
+	Logs     bool     `json:",omitempty"` // a waiting job keeps logs
+	Scratch  uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
+	Stage    *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
 // MemorySource names the evidence or rule that set a grant's pool charge.

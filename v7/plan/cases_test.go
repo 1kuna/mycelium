@@ -543,24 +543,85 @@ func TestOpeningRejectsForecastOnlyBackfill(t *testing.T) {
 	}
 }
 
-// The one guard keeps a twice-moved job running for its move cost against
-// moves that priority does not demand (scarce-host yield). Higher-ranked work
-// never waits behind it (MY-78): a production job of a higher policy tier
-// moves a resumable lower-tier production job the moment it starts.
-func TestTwoStopGuard(t *testing.T) {
-	policy := contract.Policy{Revision: 110, Tiers: []contract.Tier{
-		{Name: "first", Selectors: []string{"first/production"}},
-		{Name: "rest", Selectors: []string{"*/production"}},
-	}}
+func TestPriorityAcrossProjectsAndDevices(t *testing.T) {
+	m := node("node", 12, 64, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
+	m.Allowance = 12 * time.Second
+	low := cardJob("low", "cuda", 1, 4, 4, 16)
+	low.Project, low.Priority, low.Preemptible = "a", "low", true
+	run(&m, &low, t0, "cuda:0")
+	side := cardJob("side", "cuda", 1, 4, 4, 16)
+	side.Priority, side.Resumable = "low", true
+	run(&m, &side, t0, "cuda:1")
+	test := cardJob("test", "cuda", 1, 4, 4, 16)
+	test.Class, test.Priority, test.Project, test.PinDevice, test.Queued = "test", "urgent", "z", "cuda:0", t0
+	s := snapshot([]contract.MachineView{m}, low, side, test)
+	s.Usage = map[string]float64{"z": 1000000}
+	p := planChecked(t, s)
+	if len(p.Starts) != 0 || len(p.Stops) != 1 || p.Stops[0].Ref.Job != low.ID || p.Stops[0].Save {
+		t.Fatalf("expected just the conflicting restart: %+v", p)
+	}
+	s.Jobs[0].Priority = "urgent"
+	if p := planChecked(t, s); len(p.Stops) != 0 {
+		t.Fatalf("fairness interrupted an equal: %+v", p.Stops)
+	}
+	s.Jobs[0].Class = "interactive"
+	s.Jobs[0].Priority = "low"
+	s.Jobs[0].ReplicaDrain = time.Minute
+	s.Machines[0].Running[0].Class = "interactive"
+	if p := planChecked(t, s); len(p.Stops) != 0 {
+		t.Fatalf("ordinary work interrupted interactive: %+v", p.Stops)
+	}
+	s.Jobs[2].Class = "production"
+	if p := planChecked(t, s); len(p.Stops) != 1 || p.Stops[0].Grace != time.Minute+m.Allowance {
+		t.Fatalf("lost interactive grace: %+v", p.Stops)
+	}
+}
+
+// Enumerate every two-job assignment independently of route scoring.
+// Each device holds exactly one job. A portable head must leave the sole
+// compatible device for the second job, in either machine order.
+func TestRankPreservingSwaps(t *testing.T) {
+	a := node("a", 4, 32, card{"cuda:0", "cuda", 16})
+	b := node("b", 4, 32, card{"xpu:0", "xpu", 16})
+	for first := 1; first <= 3; first++ {
+		for second := 1; second <= 3; second++ {
+			jobs := []contract.JobView{cpuJob("urgent", 4, 1), cpuJob("low", 4, 1)}
+			jobs[0].Priority = "urgent"
+			jobs[1].Priority, jobs[1].Preemptible = "low", true
+			for i, mask := range []int{first, second} {
+				jobs[i].Variants = nil
+				for device, platform := range []string{"cuda", "xpu"} {
+					if mask&(1<<device) != 0 {
+						jobs[i].Variants = append(jobs[i].Variants, cardJob("v", platform, 1, 4, 1, 16).Variants[0])
+					}
+				}
+			}
+			want := 1
+			for x := 0; x < 2; x++ {
+				if first&(1<<x) != 0 && second&(1<<(1-x)) != 0 {
+					want = 2
+				}
+			}
+			for _, machines := range [][]contract.MachineView{{a, b}, {b, a}} {
+				p := planChecked(t, snapshot(machines, jobs...))
+				if len(p.Starts) != want || p.Starts[0].Job != "urgent" {
+					t.Fatalf("variants %d/%d: starts %+v, want %d", first, second, p.Starts, want)
+				}
+			}
+		}
+	}
+}
+
+func TestImmediatePriorityReclaim(t *testing.T) {
 	for _, ran := range []time.Duration{time.Second, time.Hour} {
 		m := node("gpu", 8, 96, card{"cuda:0", "cuda", 96})
 		lower := cardJob("lower", "cuda", 1, 2, 64, 8)
-		lower.Project, lower.Class, lower.Resumable, lower.Preemptible, lower.PlannedStops = "other", "production", true, true, 2
+		lower.Project, lower.Class, lower.Resumable, lower.Preemptible = "other", "production", true, true
 		run(&m, &lower, t0.Add(-ran), "cuda:0")
 		higher := cardJob("higher", "cuda", 1, 2, 64, 8)
 		higher.Project, higher.Class, higher.Queued = "first", "production", t0
 		s := snapshot([]contract.MachineView{m}, lower, higher)
-		s.Policy = policy
+		s.Jobs[1].Priority = "urgent"
 		p := planChecked(t, s)
 		if len(p.Stops) != 1 || p.Stops[0].Ref.Job != "lower" || p.Stops[0].For != "higher" ||
 			p.Stops[0].Cause != contract.StopRank || !p.Stops[0].Save {
@@ -568,23 +629,6 @@ func TestTwoStopGuard(t *testing.T) {
 		}
 	}
 
-	for _, c := range []struct {
-		ran  time.Duration
-		stop bool
-	}{{time.Minute, false}, {time.Hour, true}} {
-		gpu, cpu := node("gpu", 8, 64, card{"cuda:0", "cuda", 24}), node("cpu", 8, 64)
-		portable := cpuJob("portable", 8, 8)
-		portable.Resumable, portable.PlannedStops = true, 2
-		run(&gpu, &portable, t0.Add(-c.ran))
-		gpu.Running[0].LastSave = t0.Add(-time.Minute)
-		other := cpuJob("other", 8, 8)
-		run(&cpu, &other, t0.Add(-time.Hour))
-		j := cardJob("j", "cuda", 1, 4, 8, 8)
-		p := planChecked(t, snapshot([]contract.MachineView{gpu, cpu}, portable, other, j))
-		if got := len(p.Stops) == 1 && p.Stops[0].Cause == contract.StopYield; got != c.stop {
-			t.Fatalf("ran %v: stops %+v, want yield %v", c.ran, p.Stops, c.stop)
-		}
-	}
 }
 
 // Scarce-host yield: portable saving work leaves the one machine that can
@@ -611,7 +655,7 @@ func TestScarceHostYield(t *testing.T) {
 	// back on the same machine would order another yield next pass.
 	requeued := portable
 	requeued.State, requeued.Running = contract.StateQueued, nil
-	requeued.PlannedStops, requeued.LastPlannedStop, requeued.YieldTo = 1, t0, p.Stops[0].For
+	requeued.YieldTo = p.Stops[0].For
 	free := node("gpu", 8, 64, card{"cuda:0", "cuda", 24})
 	p = planChecked(t, snapshot([]contract.MachineView{free, cpu}, requeued, other, j))
 	if work := startOf(p, j.ID); work == nil || work.Machine != free.ID || startOf(p, portable.ID) != nil {
@@ -699,7 +743,7 @@ func TestScarceHostYieldLeavesSpareCardUsable(t *testing.T) {
 	// occupied card, but the waiter needs that card once the other exits.
 	a = node(a.ID, 16, 64, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
 	older.State, older.Running = contract.StateQueued, nil
-	older.PlannedStops, older.LastPlannedStop, older.YieldTo = 1, t0, waiter.ID
+	older.YieldTo = waiter.ID
 	run(&a, &other, t0.Add(-time.Hour), "cuda:0")
 	other.State, other.Running.Stopping, other.Running.ReleaseBy = contract.StateStopping, true, t0.Add(time.Minute)
 	a.Running[0] = *other.Running
@@ -776,7 +820,7 @@ func TestProductionMakesRoom(t *testing.T) {
 func TestRankOrderAndIdleLedger(t *testing.T) {
 	m := node("a", 4, 32)
 	low, high := cpuJob("low", 4, 4), cpuJob("high", 4, 4)
-	high.Class = "deadline"
+	high.Priority = "urgent"
 	low.Queued = t0.Add(-48 * time.Hour)
 	p := planChecked(t, snapshot([]contract.MachineView{m}, low, high))
 	if p.Ranked[0] != "high" || startOf(p, "high") == nil || startOf(p, "low") != nil {
@@ -1248,7 +1292,7 @@ func TestMakingRoomStopsTheFewestOnOneCard(t *testing.T) {
 func TestMakingRoomKeepsTierOrderAcrossCards(t *testing.T) {
 	m := node("a", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
 	a0, b0, d1 := cardJob("a0", "cuda", 1, 2, 8, 8), cardJob("b0", "cuda", 1, 2, 8, 8), cardJob("d1", "cuda", 1, 2, 8, 16)
-	d1.Class = "deadline"
+	d1.Priority = "urgent"
 	for _, j := range []*contract.JobView{&a0, &b0, &d1} {
 		known(j, "a", 0, time.Hour, time.Minute, 1)
 	}

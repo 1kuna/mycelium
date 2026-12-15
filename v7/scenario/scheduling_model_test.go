@@ -247,7 +247,9 @@ func TestProductionReplacementStop(t *testing.T) {
 			f := newFleet(t, three)
 			m := f.machine("xpu-a")
 			m.reserve = 4 * gib
-			third := f.submit(xpuJob("third", "deadline", "xpu:2"))
+			thirdSpec := xpuJob("third", "experiment", "xpu:2")
+			thirdSpec.JobPriority = "urgent"
+			third := f.submit(thirdSpec)
 			replacement := f.submit(xpuJob("replacement", "experiment", "xpu:1"))
 			f.until("alternate cards are occupied", func() bool { return m.runs(replacement.ID) && m.runs(third.ID) })
 			original := f.submit(xpuJob("original", "experiment", "xpu:0"))
@@ -517,7 +519,8 @@ func TestSchedulingModel(t *testing.T) {
 		f.until("blocker runs", m.runsAny(blocker.ID))
 
 		// Big head needs 110 GiB -> fences the host until t0 + 2h.
-		headSpec := sized(class(gpu("big-head", 106), "deadline"), 4)
+		headSpec := sized(gpu("big-head", 106), 4)
+		headSpec.JobPriority = "urgent"
 		head := f.submit(headSpec)
 		f.until("head fences the host", func() bool { return f.reason(head.ID) == contract.ReasonWaitingForRoom })
 

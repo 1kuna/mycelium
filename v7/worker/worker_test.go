@@ -3791,8 +3791,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 				host.Inventory.StorageRole = contract.NoRetainedData
 			}
 			host.BuildStaging = w.checkin().BuildStaging
-			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j},
-				Needed: map[string]string{"image": "production", "plain": "production"}})
+			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
 			if len(p.Starts) != 0 || len(p.Prewarm) != 0 || p.DiskNeed[m.ID] != 8*gb {
 				t.Errorf("cluster=%q private=%t staging=%v prewarm=%v starts=%v disk=%v", cluster, private, host.BuildStaging, p.PrewarmJobs, len(p.Starts), p.DiskNeed)
 			}
@@ -3888,7 +3887,7 @@ variants:
 				Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, FirstRunDevice: gb, CPUCores: 1, FirstRunHost: gb, Environment: &contract.EnvironmentRecipe{Key: "new-build"}}}}
 
 			m.Environments = w.checkin().Environments
-			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}, Needed: map[string]string{"new-build": "experiment"}})
+			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}})
 			if prep.ctx.Err() == nil || len(p.PrewarmJobs[m.ID]) != 1 {
 				t.Fatalf("unexpected outcome %+v", p)
 			}

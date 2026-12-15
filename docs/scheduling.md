@@ -7,9 +7,9 @@ what users can rely on.
 ## Declare requirements, let Mycelium place
 
 State the work, the platforms it supports, its environment and any hard
-minimum, never a host. Among eligible machines the queue follows owner tiers,
-then project weight, then fair sharing, then readiness (environment and model
-already present), deadline and age, and picks the least valuable fit (MY-18).
+minimum, never a host. The queue ranks jobs by class band, job priority and recent
+fair share. Within a project, ready downstream stages precede new roots,
+then deadlines, age and stable ID break ties.
 A job runs on any machine type its platform, lock and tools allow; `myce portability` and
 `myce spec check --resolve` show where ([portability](../skills/mycelium/references/portability.md)).
 
@@ -33,37 +33,32 @@ cores. Status shows each job's charge, limit and basis
 ([status](status.md)); [memory v2](design-memory-v2.md) is the design being
 built.
 
-## Owner priority policy
+## Job priority and owner policy
 
-The queue keeps one live policy. Tiers run highest first; a job matches the
-first selector (`project/class`, globs allowed) in the first matching tier, and
-the last tier must include `*/*`:
+Production runs first, interactive services second, then ordinary jobs.
+Within each band `myce run --priority urgent|normal|low` applies across all
+projects. Existing and unmarked work is normal. Low work must be resumable
+or explicitly permit restarting from scratch with `--preemptible`.
+
+Change a live job and its pieces with
+`myce priority JOB_ID --project PROJECT --priority urgent`.
+The API accepts `job_priority` on submission and
+`POST /api/jobs/{id}/priority` with `{"project":"example","priority":"urgent"}`.
+Use the parent ID. A retry with the submission key returns the existing
+job at its current level. The next plan considers the change.
+
+Project policy controls eligibility and concurrency. Older documents can
+still contain tiers and weights. Move intended preferences to individual jobs.
 
 ```yaml
 version: 1
-tiers:
-  - name: urgent
-    selectors: ["transcribe/production"]
-  - name: shared
-    selectors: ["sim/*", "transcribe/experiment"]
-  - name: other
-    selectors: ["*/*"]
 projects:
-  transcribe: {weight: 1}
-  sim: {weight: 1, max_concurrent: 2}
-hosts:
-  example-host: {production_hold: true, production_hold_scope: device}
+  example: {max_concurrent: 2}
 ```
 
-Change it with `myce policy get` / `myce policy set --if-revision N`
-([runbook](operations.md#project-policy)). Supplying `projects` or `hosts`
-replaces that map; omitting it keeps it. `--project-config` and `--host-config`
-only seed a queue that has no stored policy.
-
-A **production hold** on a host (device scope only; no machine is reserved,
-MY-50) lets production take back just the cards, memory and cores it needs
-from lower-tier work there, waiting for those attempts' exact release.
-Lower tiers keep using the rest of the host.
+Change policy with `myce policy get` and `myce policy set --if-revision N`.
+Production reclaims just the cards, memory and cores it needs and waits for
+exact release. Other work keeps using the rest of the host.
 
 ### Production approval by kind of machine
 
@@ -84,19 +79,10 @@ outputs with your reference and succeeded only when they matched.
 
 ## Sharing GPUs and fairness
 
-Within a tier, a project with a higher weight starts first; lower-weight work
-starts only in room no waiting higher-weight job can use (MY-70). Projects of
-equal weight share: each worker serves the eligible project furthest below its
-share of recent use. A project alone can use the whole compatible pool. When a
-higher-weight project's job has waited at least one production start window
-(150 s), and at least the victim's measured save and setup time, lower-weight
-resumable work of the same tier on the host it needs saves and moves, spending
-no retry; the higher-weight job takes the room and the moved job runs again on
-any eligible host. Only same-tier resumable work moves (never XPU work, whose
-stops can't be bounded), and only as much as the room needs. Lower-weight work
-that can't save finishes first. A moved job isn't moved this way again for as
-long as the attempt it lost had run, at least 30 minutes and at most 2 hours,
-counted from its next offer (MY-68, MY-70). On a unified-memory GPU, a work
+At equal priority, projects with less recent use go first. Fair share
+alone never interrupts work. Higher-priority jobs reclaim the room they
+need immediately from saving or restartable lower work. A planned move
+spends no retry. On a unified-memory GPU, a work
 family runs one attempt at a time once measured overlap lowers its throughput;
 measured single-card work on discrete cards can share a card ([GPU work](../skills/mycelium/references/gpu.md)).
 New production offers on unified CUDA reserve at least the observed peak of

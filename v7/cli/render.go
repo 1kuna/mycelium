@@ -68,6 +68,9 @@ func statusLine(j contract.Job) string {
 		c != nil && c.Operation == "environment" && c.DetailCode != "" && !strings.Contains(reason, c.DetailCode) {
 		environment = clauses(". ", environment, fmt.Sprintf("Environment failure (%s): %s", c.DetailCode, oneLine(c.Reason)))
 	}
+	if j.Spec.JobPriority != "" {
+		head = clauses(" · ", head, "priority "+j.Spec.JobPriority)
+	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
 	for _, group := range j.PieceHolds {
 		detail := oneLine(group.Hold.Summary())

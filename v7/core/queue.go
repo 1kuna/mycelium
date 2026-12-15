@@ -57,7 +57,7 @@ const DefaultFileRetention = 72 * time.Hour
 
 // Queue is the queue authority.
 type Queue struct {
-	liveDemand map[string]string // pinned live column on a private command image
+	buildTiers map[string]int // current competing recipes on a private check-in image
 	cfg        Config
 	db         *store.DB
 	clock      contract.Clock
