@@ -479,14 +479,22 @@ its limit at check-in. Outstanding grants, staging, foreground installs
 and prewarm share the limit. Once the command starts it frees its setup
 permit. Drain before reducing the limit and restart the worker to apply it.
 
+<a id="share-a-queue-hosts-disk-with-a-worker"></a>
+
 ### Share a host's disk with more important work
 
-Lower-ranked work yields the disk by I/O weight, never by a bandwidth cap.
-On Linux each attempt and environment build below the production and
-interactive classes runs with `io.weight` 1; production and interactive
-work keeps the default 100, and the installed queue unit sets
-`IOWeight=1000`. A weight divides the disk only while others want it, so
-yielding work still uses all of it when nothing more important does.
+Linux sets an I/O weight when an attempt or environment build starts. A
+build uses the priority of the job that requested it. The installed queue
+unit sets `IOWeight=1000`.
+
+| Work | Urgent | Normal | Low |
+| --- | ---: | ---: | ---: |
+| Production | 120 | 110 | 100 |
+| Interactive | 60 | 40 | 20 |
+| Ordinary | 3 | 2 | 1 |
+
+A weight divides the disk only while others want it, so yielding work
+can still use the full bandwidth when the disk is idle.
 
 A cap such as `IOWriteBandwidthMax` holds the worker's dirty data in
 throttled writeback. On ext4 every journal commit waits for that data, so

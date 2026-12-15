@@ -2055,6 +2055,9 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 				if r.PrepareKey != "locked-recipe" || reports[host].State == contract.EnvironmentFailed || !r.PrepareLogs {
 					t.Fatalf("unexpected preparation on %s: %+v", host, r)
 				}
+				if want := contract.DiskWeight("production", "normal"); r.PrepareDiskWeight != want {
+					t.Fatalf("preparing production on %s at disk weight %d, want %d", host, r.PrepareDiskWeight, want)
+				}
 				return host, r.PrepareID
 			}
 		}

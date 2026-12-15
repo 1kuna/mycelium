@@ -42,7 +42,7 @@ Changes for `no-retained-data` workers
 - The worker waits for process exit and queue acceptance or abandonment before removing the attempt tree. Pending results survive disconnects. Interrupted deletion resumes on restart.
 - Declare disk needs for inputs, scratch, checkpoints and outputs. Placement fits the cold build and staged copies into each worker's storage reservation and routes oversized jobs to other eligible hosts.
 
-Set priority on your own job across all projects. Use `myce run --priority urgent --entry NAME --notify TARGET` when you need the result now. The default is `normal`. Use `--priority low` for spare capacity. Low jobs yield as soon as higher-priority work needs their room. Test restores and declare `resumable`, or pass `--preemptible` if starting over is safe.
+Set priority on your own job across all projects within its class group. Use `myce run --priority urgent --entry NAME --notify TARGET` when you need the result now. The default is `normal`. Use `--priority low` for spare capacity. Low ordinary work yields as soon as higher-priority work needs its room. Test restores and declare `resumable`, or pass `--preemptible` if starting over is safe.
 
 Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent` (or `normal` or `low`). Use the parent ID for pieces. The next plan uses the new level with the same ID and submission key. Check `myce status JOB_ID`. Leave other projects' jobs alone.
 

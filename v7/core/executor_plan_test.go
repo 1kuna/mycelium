@@ -577,7 +577,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			active := register(1)
 			s := spec()
 			s.Extension = "shared@2"
-			s.Class = "production"
+			s.Class, s.JobPriority = "production", "urgent"
 			e.submit(s)
 			if class == "" {
 				small := spec("small")
@@ -586,7 +586,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 				e.submit(small)
 			} else {
 				s.Extension = "shared@1"
-				s.Class = class
+				s.Class, s.JobPriority = class, "normal"
 				e.submit(s)
 			}
 			r, j, _ := migrateCommands(t, e)
@@ -682,6 +682,9 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			local, remote = check()
 			if local.Recipe == nil || remote.Recipe == nil || local.Recipe.Key != target || remote.Recipe.Key != target || remote.PrepareID == "" || local.PrepareID == "" {
 				t.Fatal("missing replacement build")
+			}
+			if want := contract.DiskWeight("production", "urgent"); local.PrepareDiskWeight != want || remote.PrepareDiskWeight != want {
+				t.Fatalf("production build weight: local %d, replicated %d, want %d", local.PrepareDiskWeight, remote.PrepareDiskWeight, want)
 			}
 		})
 	}

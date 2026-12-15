@@ -102,7 +102,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		g.close()
 		return nil, err
 	}
-	if err := g.yieldDisk(p.Background || !p.DiskPriority); err != nil {
+	if err := g.setDiskWeight(max(1, p.DiskWeight)); err != nil {
 		g.close()
 		return nil, err
 	}
@@ -145,19 +145,14 @@ func (g *cgroupGroup) configure(weight int, limit uint64) error {
 	return g.write("memory.swap.max", "0")
 }
 
-// yieldDisk gives work below the disk priority classes the lowest I/O
-// weight. A weight only divides the disk while others want it, so the work
-// still uses all of it when nothing more important does (MY-78). It takes
-// effect where the device has a proportional controller (io.cost or BFQ);
-// without the io controller there is no weight to set.
-func (g *cgroupGroup) yieldDisk(yield bool) error {
-	if !yield {
+// Set the share on the attempt's outer group, a sibling of other attempts.
+// The file is absent where the I/O controller is unavailable.
+func (g *cgroupGroup) setDiskWeight(weight int) error {
+	path := filepath.Join(g.attemptPath(), "io.weight")
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	if _, err := os.Stat(filepath.Join(g.attemptPath(), "io.weight")); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	return os.WriteFile(filepath.Join(g.attemptPath(), "io.weight"), []byte("default 1"), 0)
+	return os.WriteFile(path, []byte("default "+strconv.Itoa(weight)), 0)
 }
 
 func attemptCgroup(ref contract.AttemptRef) string {

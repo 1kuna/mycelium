@@ -91,6 +91,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 func addDemand(d contract.PrewarmDemand, j *contract.JobView, scratch uint64) contract.PrewarmDemand {
 	if d.Lead == "" {
 		d.Lead = j.ID
+		d.DiskWeight = contract.DiskWeight(j.Class, j.Priority)
 		d.Stage = &contract.JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral}
 	}
 

@@ -11,6 +11,24 @@ import (
 	"mycelium/v7/plan"
 )
 
+func TestPriorityStopCannotCommitForProduction(t *testing.T) {
+	e := newEnv(t)
+	prod := spec("prod")
+	prod.Class, prod.Resumable, prod.CheckpointPolicy = "production", true, "local_files"
+	job := e.submit(prod)
+	ref := e.start("m1", "s1")
+	prod.Project, prod.JobPriority = "other", "urgent"
+	urgent := e.submit(prod)
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopRank, Save: true, For: urgent.ID})
+	e.tick()
+	if d := find(e.checkin("m1", "s1", running(ref)), contract.ActStop); d != nil {
+		t.Fatalf("sent a rank stop for production: %+v", d)
+	}
+	if got := e.job(job.ID); got.State != contract.StateRunning {
+		t.Fatalf("production state %s, want running", got.State)
+	}
+}
+
 // midPass lands a change the first time a pass plans with ready true, as a
 // concurrent request would: at once when the queue lock is free (as it was
 // while passes planned off the lock), else as soon as the pass lets go.

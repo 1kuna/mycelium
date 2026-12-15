@@ -23,7 +23,7 @@ import (
 //     preparable route with fewer host refusals, so
 //     no lower-ranked start takes room a higher-ranked job can use (MY-70);
 //   - a job with no history starts on the tie order's first route;
-//   - production is never stopped for non-production;
+//   - production is never stopped to make room for another job;
 //   - the fences are the heads' rooms and the idle slots are listed and
 //     classified.
 func Check(s contract.Snapshot, pl contract.Plan) []error {
@@ -59,8 +59,8 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 			fail("stop of %v names no running attempt", st.Ref)
 			continue
 		}
-		if f := p.jobs[st.For]; f != nil && h.a.Class == "production" && f.v.Class != "production" {
-			fail("production attempt %v stopped for non-production %s", st.Ref, st.For)
+		if st.For != "" && h.a.Class == "production" {
+			fail("production attempt %v stopped for %s", st.Ref, st.For)
 		}
 		if f := p.jobs[st.For]; f != nil {
 			if f.rank.tier > h.tier || f.rank.tier == h.tier && st.Cause != contract.StopYield {

@@ -226,6 +226,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, d
 		reply.PrepareKey = r.Key
 		return
 	}
+	reply.PrepareDiskWeight = demand.DiskWeight
 	p := m.Preparation
 	// Queue-first upgrades still offer unchanged recipes to older workers.
 	// Their failure reports do not identify a request or distinguish resource

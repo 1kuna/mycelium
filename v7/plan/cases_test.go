@@ -612,7 +612,7 @@ func TestRankPreservingSwaps(t *testing.T) {
 	}
 }
 
-func TestImmediatePriorityReclaim(t *testing.T) {
+func TestPriorityNeverReclaimsProduction(t *testing.T) {
 	for _, ran := range []time.Duration{time.Second, time.Hour} {
 		m := node("gpu", 8, 96, card{"cuda:0", "cuda", 96})
 		lower := cardJob("lower", "cuda", 1, 2, 64, 8)
@@ -623,12 +623,27 @@ func TestImmediatePriorityReclaim(t *testing.T) {
 		s := snapshot([]contract.MachineView{m}, lower, higher)
 		s.Jobs[1].Priority = "urgent"
 		p := planChecked(t, s)
-		if len(p.Stops) != 1 || p.Stops[0].Ref.Job != "lower" || p.Stops[0].For != "higher" ||
-			p.Stops[0].Cause != contract.StopRank || !p.Stops[0].Save {
-			t.Fatalf("lower ran %v: stops %+v, reason %+v", ran, p.Stops, p.Reasons["higher"])
+		if len(p.Stops) != 0 || len(p.Starts) != 0 || p.Reasons[higher.ID].Code != contract.ReasonWaitingForRoom {
+			t.Fatalf("lower ran %v: stops %+v, starts %+v, reason %+v", ran, p.Stops, p.Starts, p.Reasons[higher.ID])
 		}
 	}
+}
 
+func TestProductionAdmissionPrecedesUrgentLowerClasses(t *testing.T) {
+	m := node("gpu", 8, 96, card{"cuda:0", "cuda", 96})
+	prod := cardJob("prod", "cuda", 1, 2, 64, 8)
+	prod.Project, prod.Class, prod.Priority = "p", "production", "low"
+	for _, class := range []string{"interactive", "test"} {
+		urgent := cardJob("urgent", "cuda", 1, 2, 64, 8)
+		urgent.Project, urgent.Class, urgent.Priority = "other", class, "urgent"
+		urgent.Queued = t0.Add(-time.Hour)
+		s := snapshot([]contract.MachineView{m}, urgent, prod)
+		s.Usage = map[string]float64{"p": 1000000}
+		p := planChecked(t, s)
+		if len(p.Starts) != 1 || p.Starts[0].Job != prod.ID || len(p.Stops) != 0 {
+			t.Fatalf("urgent %s took production room: starts %+v, stops %+v", class, p.Starts, p.Stops)
+		}
+	}
 }
 
 // Scarce-host yield: portable saving work leaves the one machine that can

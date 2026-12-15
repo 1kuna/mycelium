@@ -152,9 +152,11 @@ func (r Receiver) MatchesSubmission(class string) bool {
 	return r.Event == EventSubmitted && (r.Class == "" || r.Class == class)
 }
 
-// DiskPriority maps the job order onto the two supported I/O weights.
-func DiskPriority(class, priority string) bool {
-	return JobTier(class, priority) <= JobTier("experiment", "urgent")
+// DiskWeight uses JobTier order. Preserve the default disk share of 100
+// or more for production and leave the queue's weight of 1000 above jobs.
+func DiskWeight(class, priority string) int {
+	weights := [...]int{120, 110, 100, 60, 40, 20, 3, 2, 1}
+	return weights[JobTier(class, priority)]
 }
 
 // JobClasses returns the classes accepted on a job spec or subscription.
@@ -398,7 +400,7 @@ type ProcessSpec struct {
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
-	DiskPriority    bool     // keeps the full disk weight; other work yields the disk (DiskPriority)
+	DiskWeight      int      // Linux I/O share; zero uses the minimum weight
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
@@ -543,7 +545,7 @@ type Environments interface {
 
 type EnvRequest struct {
 	SharedHost              bool                   // also lower the priority of staging and view helpers
-	DiskPriority            bool                   // the build serves work that keeps the full disk weight
+	DiskWeight              int                    // Linux I/O share of the work this build serves
 	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views
 	SidecarRecipes          []EnvironmentRecipe    // keys selected by placement for the named sidecar environments
 	Isolation               string                 // confinement used for the optional environment view

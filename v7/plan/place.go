@@ -602,20 +602,21 @@ func permitsRestart(waiter, batch *contract.JobView) bool {
 	return batch.Preemptible && (batch.Priority == "low" || !waiter.Replica || waiter.ReplicaDrain > 0)
 }
 
-// A strict tier advantage reclaims room immediately. Equal-tier jobs can
-// only swap routes for a scarce machine, never displace on fair share.
+// A strict tier advantage reclaims room immediately from non-production
+// attempts. Equal-tier jobs can only swap routes for a scarce machine.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
-	if h.stopping || h.a == nil || h.job == nil || p.now.Before(j.v.ReplacementUntil) || j.rank.tier > h.tier {
+	if h.stopping || h.a == nil || h.a.Class == "production" || h.job == nil ||
+		p.now.Before(j.v.ReplacementUntil) || j.rank.tier > h.tier {
 		return "", false
 	}
 	if j.rank.tier == h.tier {
-		if onlyOne && h.a.Class != "interactive" && h.a.Class != "production" &&
+		if onlyOne && h.a.Class != "interactive" &&
 			(h.a.Resumable && !h.a.LastSave.IsZero() || permitsRestart(j.v, h.job.v)) && p.elsewhere(h) {
 			return contract.StopYield, true
 		}
 		return "", false
 	}
-	if j.v.Class == "production" && h.a.Class != "production" {
+	if j.v.Class == "production" {
 		return contract.StopPreempt, true
 	}
 	if !h.a.Resumable && !permitsRestart(j.v, h.job.v) {

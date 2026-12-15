@@ -13,14 +13,15 @@ import (
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 
 type preparation struct {
-	key     string
-	id      string
-	logs    bool
-	started time.Time
-	running bool // inside the installer after disk admission and key acquisition
-	ctx     context.Context
-	cancel  context.CancelCauseFunc
-	done    chan struct{}
+	key        string
+	id         string
+	logs       bool
+	diskWeight int
+	started    time.Time
+	running    bool // inside the installer after disk admission and key acquisition
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	done       chan struct{}
 }
 
 // Count custody, including pre-start records recovered before the first
@@ -68,7 +69,8 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
-	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, diskWeight: reply.PrepareDiskWeight,
+		started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
 	deadline := w.clock.After(contract.EnvironmentBuildLimit)
@@ -87,7 +89,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	defer p.cancel(context.Canceled)
 	isolated := recipe.IsolatedImage()
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
-		BuildBudget: contract.EnvironmentBuildLimit,
+		BuildBudget: contract.EnvironmentBuildLimit, DiskWeight: p.diskWeight,
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
 			p.running = running

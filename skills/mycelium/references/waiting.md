@@ -106,7 +106,8 @@ Its pieces inherit the change. Submission retries recover the original job.
 Free capacity is used first. Low work must support tested saves (`resumable`)
 or permit restarting from scratch (`--preemptible`). It yields immediately
 when needed and requeues without spending a retry. Production can also
-interrupt ordinary work that loses progress. Disjoint work keeps running.
+interrupt ordinary work that loses progress. Running production keeps its
+room regardless of a waiting job's priority. Disjoint work keeps running.
 
 The highest-ranked waiting job fences the room it needs. Lower work
 backfills that room only when it finishes first (a learned duration or

@@ -480,6 +480,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 	j := q.jobs[sp.Ref.Job]
 	wa := w.attempt(store.AttemptID(sp.Ref))
+	if wa == nil || wa.Class == "production" && priorityStop(sp.Cause) {
+		return
+	}
 	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
 		For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
 	if wa.Unsent {

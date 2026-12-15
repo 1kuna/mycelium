@@ -391,10 +391,11 @@ type CheckinReply struct {
 
 	// Release the reported builder or retry only for this exact preparation.
 	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
-	PrepareKey          string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
-	PrepareID           string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
-	PrepareLogs         bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
-	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
+	PrepareKey          string             `json:"prepare_key,omitempty"`         // this worker's next ranked environment build
+	PrepareID           string             `json:"prepare_id,omitempty"`          // durable request which the worker echoes
+	PrepareLogs         bool               `json:"prepare_logs,omitempty"`        // a job on this receipt accepts logs
+	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Linux I/O share
+	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`              // omitted when the worker already holds PrepareKey
 }
 
 // WorkerDetails can be fetched ahead of the next check-in. A start,

@@ -81,7 +81,8 @@ outputs with your reference and succeeded only when they matched.
 
 At equal priority, projects with less recent use go first. Fair share
 alone never interrupts work. Higher-priority jobs reclaim the room they
-need immediately from saving or restartable lower work. A planned move
+need immediately from saving or restartable lower work. Running production
+keeps its room regardless of the priority of a waiting job. A planned move
 spends no retry. On a unified-memory GPU, a work
 family runs one attempt at a time once measured overlap lowers its throughput;
 measured single-card work on discrete cards can share a card ([GPU work](../skills/mycelium/references/gpu.md)).

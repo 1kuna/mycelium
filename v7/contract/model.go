@@ -847,14 +847,14 @@ func JobTier(class, priority string) int {
 	}
 }
 
-// A builder without live demand is released independently. Until that
-// happens it can yield directly to urgent or serving work.
+// A builder without live demand is released independently. A build with
+// production demand keeps its slot until it finishes.
 func CanReplaceBuild(tier int, builds map[string]int, active string) bool {
 	prior, ok := builds[active]
 	if !ok {
 		prior = JobTier("experiment", "normal")
 	}
-	return tier < prior
+	return prior > JobTier("production", "low") && tier < prior
 }
 
 func ValidPriority(level string) bool {
@@ -897,11 +897,12 @@ type Plan struct {
 // A check-in reads this instead of the jobs, so its cost does not grow
 // with the number of waiting jobs.
 type PrewarmDemand struct {
-	Lead     string   // highest-ranked waiting job; openings ranked ahead of it constrain the builder
-	Replaces string   `json:",omitempty"` // exact lower-priority recipe observed by this plan
-	Logs     bool     `json:",omitempty"` // a waiting job keeps logs
-	Scratch  uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
-	Stage    *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
+	Lead       string   // highest-ranked waiting job; openings ranked ahead of it constrain the builder
+	Replaces   string   `json:",omitempty"` // exact lower-priority recipe observed by this plan
+	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
+	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
+	DiskWeight int      `json:",omitempty"` // the lead job's Linux I/O share
+	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
 // MemorySource names the evidence or rule that set a grant's pool charge.
