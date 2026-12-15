@@ -162,7 +162,6 @@ type Store struct {
 	// begun by this process, until one of them is published.
 	written int64
 	staged  map[int64]int64
-	reclaim reclaim // guarded by writer
 	pages   pageCache
 	stats   Stats
 	closed  bool
@@ -623,7 +622,6 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 			return 0, err
 		}
 		if match {
-			b.store.keepObject(candidate)
 			b.wrote -= size // the copy just written is not kept
 			return candidate, nil
 		}
