@@ -598,7 +598,7 @@ func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
 	if _, err := tx.Exec("DELETE FROM private_work WHERE base=?", c.BaseID); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.durableCommit(tx); err != nil {
 		return err
 	}
 	// Steps taken before this process opened were not counted. Such a

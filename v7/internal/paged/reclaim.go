@@ -83,6 +83,12 @@ func (s *Store) Reclaim(ctx context.Context) (err error) {
 	defer func() { err = errors.Join(err, s.synchronous(true)) }()
 	s.mu.Lock()
 	s.stats.Reclaims++
+	start := time.Now()
+	defer func() {
+		s.mu.Lock()
+		s.stats.Cleanup += time.Since(start)
+		s.mu.Unlock()
+	}()
 	s.mu.Unlock()
 	// A piece that fails leaves marks that match nothing durable.
 	defer func() {
