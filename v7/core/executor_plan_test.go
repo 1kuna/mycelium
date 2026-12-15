@@ -686,6 +686,38 @@ func TestCommandPrewarmPriority(t *testing.T) {
 	}
 }
 
+// Ranked openings are read in separate steps. Their combined specs can
+// exceed a step even for a worker reporting no attempts.
+func TestCommandCheckinLargeRankedInput(t *testing.T) {
+	e := newEnv(t)
+	c := workerRound(1)
+	var plan contract.Plan
+	for i := range 12 {
+		s := spec(fmt.Sprintf("opening-%d", i))
+		s.Args = []string{strings.Repeat("x", 384<<10)}
+		plan.Ranked = append(plan.Ranked, e.submit(s).ID)
+	}
+	r, _, _ := migrateCommands(t, e)
+	base := r.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, r.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		return putJSON(b, workerKey(workerPlan, c.Machine), planHistory{Term: 2, Plan: plan})
+	}))
+	checkinCommand(t, r, c, 2)
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		var sample placementSample
+		if err := readJSON(v, workerKey(workerSample, c.Machine), &sample); err != nil {
+			return err
+		}
+		if sample.Report.Sample.MemoryStale || !slices.Equal(sample.Report.Sample.Pools, c.Sample.Pools) {
+			t.Fatal("check-in lost the worker's current memory reading")
+		}
+		return nil
+	}))
+}
+
 // A check-in reads the plan's summary of the jobs waiting on its worker's
 // build, never the jobs. Loading each waiting job once refused every
 // check-in once their rows filled one step. A failed build then reaches
