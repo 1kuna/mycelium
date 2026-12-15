@@ -61,8 +61,12 @@ func (h *planHistory) remember(plan contract.Plan) {
 // The empty trigger and an immediate submission use the same immutable
 // input. Only the former replaces the last published scheduling pass.
 type planExecution struct {
-	live                               *livePass // expanded live jobs shared across images
-	finished                           *finishedJobs
+	live     *livePass // expanded live jobs shared across images
+	finished *finishedJobs
+	// pastIndex also reads rows created after the index. Only an off-lock
+	// read sets it: its view can be a decision ahead of the index, while a
+	// decision plans exactly the rows its base indexed.
+	pastIndex                          bool
 	write                              *txn
 	jobs, attempts, machines, projects []string
 	rows                               map[string]*pagedJob
@@ -104,7 +108,7 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		if v.Root() != base {
 			return paged.ErrBase
 		}
-		q, p, h, err := e.planImage(v, f)
+		q, p, h, err := e.planImage(v, f, false)
 		if err != nil {
 			return err
 		}
@@ -391,27 +395,40 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 	var after paged.Key
 	manifests := planManifests{}
 	// The finished-job index tracks live rows from the event log. At a
-	// decision's base it names exactly the rows the live lookup would walk;
-	// a view may read it one decision behind.
+	// decision's base it names exactly the rows the live lookup would walk.
+	// An off-lock view may be a decision ahead: rows that finished since
+	// stay in live and are skipped below, and with pastIndex it reads the
+	// rows created since, which lie past the index's last row.
 	var rows []int64
 	indexed := false
 	if p.finished != nil {
 		indexed, _ = p.finished.upTo(v.Root().Index, func(st *finishedState) error {
-			rows = slices.Sorted(maps.Keys(st.live))
+			rows, after = slices.Sorted(maps.Keys(st.live)), st.after
 			return nil
 		})
 	}
 	for {
 		var data paged.Key
 		if indexed {
-			if len(rows) == 0 {
+			row := int64(0)
+			if len(rows) != 0 {
+				row, rows = rows[0], rows[1:]
+			} else if !p.pastIndex {
 				break
+			} else {
+				next, more, err := store.NextRow(v, store.Jobs, after)
+				if err != nil {
+					return err
+				}
+				if !more {
+					break
+				}
+				row, after = next, store.AfterRow(store.Jobs, next)
 			}
 			var err error
-			if data, err = store.LiveJobData(v, rows[0]); err != nil {
+			if data, err = store.LiveJobData(v, row); err != nil {
 				return err
 			}
-			rows = rows[1:]
 		} else {
 			next, key, err := store.NextLiveJob(v, after)
 			if err == io.EOF {
@@ -725,10 +742,10 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	return true, nil
 }
 
-func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
+func (e *executor) planImage(v *paged.View, f command.Facts, pastIndex bool) (*Queue, *planExecution, planHistory, error) {
 	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
-	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
+	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, pastIndex: pastIndex, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
 
 	h, err := readPlan(v, f.Term)
 	if err != nil {

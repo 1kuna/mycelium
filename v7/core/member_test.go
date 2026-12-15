@@ -302,6 +302,33 @@ func TestMemberFailover(t *testing.T) {
 			if j, err := leader.Job(ctx, timed.ID); err != nil || j.State == contract.StatePaused {
 				t.Fatalf("due pause timer did not fire: %s %v", j.State, err)
 			}
+			// The latest decision submitted this job. The finished-job index
+			// still trails it, and the check must see the job anyway.
+			late := spec("give-up")
+			deadline := time.Now().Add(20 * time.Millisecond)
+			late.Advanced = &contract.Advanced{GiveUpAt: &deadline}
+			doomed, err := leader.Submit(ctx, contract.SubmitRequest{Spec: late})
+			must(t, err)
+			time.Sleep(time.Until(deadline) + 5*time.Millisecond)
+			indexAt := func() uint64 {
+				leader.exec.finished.mu.Lock()
+				defer leader.exec.finished.mu.Unlock()
+				return leader.exec.finished.st.index
+			}
+			trailing := indexAt()
+			if due, err := leader.timersDue(ctx, term); err != nil || !due {
+				t.Fatalf("give-up time on the newest job not seen: %v", err)
+			}
+			// Only decisions advance the shared index: a reader that took
+			// its lock across page reads could wait on a decision holding
+			// the store's one connection while that decision waits on it.
+			if got := indexAt(); got != trailing {
+				t.Fatalf("tick check moved the shared index from %d to %d", trailing, got)
+			}
+			must(t, leader.Tick(ctx))
+			if j, err := leader.Job(ctx, doomed.ID); err != nil || !j.State.Terminal() {
+				t.Fatalf("give-up time did not fire: %s %v", j.State, err)
+			}
 		}
 		file, found, err := leader.IndexedFile(ref(1).SHA256)
 		must(t, err)
