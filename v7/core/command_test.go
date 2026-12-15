@@ -639,7 +639,20 @@ func runAdminHistory(t *testing.T, dir string, replaying bool) {
 	}
 	request(command.Request{Op: command.AddExtension}, contract.Extension{Files: files})
 	rev := uint64(0)
-	request(command.Request{Op: command.SetPolicy}, contract.PolicyUpdate{ExpectedRevision: &rev, YAML: strings.Replace(DefaultPolicy, "projects: {}", "projects: {z: {weight: 1.25}, a: {weight: 2}}", 1)})
+	// Freeze the original request bytes independently of new queue defaults.
+	const historicalPolicy = `version: 1
+tiers:
+  - name: production
+    selectors: ["*/production"]
+  - name: interactive
+    selectors: ["*/interactive"]
+  - name: deadline
+    selectors: ["*/deadline"]
+  - name: experiment
+    selectors: ["*/*"]
+projects: {z: {weight: 1.25}, a: {weight: 2}}
+`
+	request(command.Request{Op: command.SetPolicy}, contract.PolicyUpdate{ExpectedRevision: &rev, YAML: historicalPolicy})
 	p := contract.ParityApproval{Project: "sample", Work: "extension:demo", Kind: "cpu", Evidence: "fixture"}
 	request(command.Request{Op: command.SetParity}, p)
 	request(command.Request{Op: command.RemoveParity}, p)

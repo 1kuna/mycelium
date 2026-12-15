@@ -70,7 +70,9 @@ func TestProductionRoutesAroundOverdueXPUMemoryStop(t *testing.T) {
 	m := f.machine("xpu-a")
 	m.reserve = 4 * gib
 	hung := f.submit(xpuJob("memory-victim", "experiment", "xpu:0"))
-	other := f.submit(xpuJob("other-card", "deadline", "xpu:1"))
+	otherSpec := xpuJob("other-card", "experiment", "xpu:1")
+	otherSpec.JobPriority = "urgent"
+	other := f.submit(otherSpec)
 	f.until("both cards are occupied", func() bool { return m.runs(hung.ID) && m.runs(other.ID) })
 	m.ownerRAM = 61*gib - m.attempt(hung.ID).foot - m.attempt(other.ID).foot
 	f.until("RAM reserve orders a stop", func() bool { return m.stopped(hung.ID) != nil })
@@ -117,7 +119,9 @@ func TestProductionRoutesAroundOverdueXPULocalMemoryStop(t *testing.T) {
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	original := f.submit(xpuJob("local-memory-victim", "experiment", "xpu:0"))
-	other := f.submit(xpuJob("other-card", "deadline", "xpu:1"))
+	otherSpec := xpuJob("other-card", "experiment", "xpu:1")
+	otherSpec.JobPriority = "urgent"
+	other := f.submit(otherSpec)
 	f.until("both cards are occupied", func() bool { return m.runs(original.ID) && m.runs(other.ID) })
 	f.step() // report the starts
 	f.step() // return to the idle check-in period before observing the stop
