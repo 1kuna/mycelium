@@ -494,14 +494,25 @@ func writeJSON(p string, v any) error {
 }
 
 // RecordJob persists queue acceptance before reclaiming the frozen files.
-// The caller holds the checkout lock across preparation, upload and recording.
+// A late acknowledgement cannot replace another job for this frozen key.
 func RecordJob(receiptPath string, job contract.Job) error {
 	if job.ID == "" {
 		return errors.New("submission acknowledgement is missing a job ID")
 	}
+	unlock, err := lockCheckout(context.Background(), filepath.Join(filepath.Dir(filepath.Dir(receiptPath)), "submit.lock"), nil, "", "")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	var r receipt
 	if err := readJSON(receiptPath, &r); err != nil {
 		return err
+	}
+	if r.JobID != "" {
+		if r.JobID != job.ID {
+			return errors.New("submission_key_conflict: queue acknowledged different jobs for the same key")
+		}
+		return nil
 	}
 	r.JobID, r.Status, r.FilesExpired = job.ID, string(job.State), job.FilesExpired
 	r.SubmitUnconfirmed, r.RefusalCode, r.RefusalReason = "", "", ""
@@ -511,7 +522,26 @@ func RecordJob(receiptPath string, job contract.Job) error {
 	return removeStagedFiles(filepath.Dir(receiptPath), r.Uploads)
 }
 
+// The checkout lock prevents a new uploader joining while we check.
+func uploading(dir string) bool {
+	f, err := os.OpenFile(filepath.Join(dir, "upload.lock"), os.O_RDWR, 0)
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	err = localfs.TryLock(f)
+	f.Close()
+	if err != nil {
+		return true
+	}
+	// The checkout lock excludes new pins until this inode is gone.
+	os.Remove(f.Name())
+	return false
+}
+
 func removeStagedFiles(dir string, uploads map[string]string) error {
+	if uploading(dir) {
+		return nil
+	}
 	var result error
 	remove := func(file string) {
 		path := filepath.Join(dir, file)

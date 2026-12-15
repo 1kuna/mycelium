@@ -3195,6 +3195,9 @@ func TestCommandDecisionReplay(t *testing.T) {
 		after := e.data.Stats()
 		syncs = append(syncs, after.Sync-before.Sync)
 		cleanup = append(cleanup, after.Cleanup-before.Cleanup)
+		if after.Reclaims != before.Reclaims {
+			t.Fatal("check-in performed collection")
+		}
 		if i == 49 {
 			c.Retry = true
 			retry, committed, err := workerCommand(t, e, command.Checkin, c, 2)

@@ -43,22 +43,57 @@ func TestReclaimKeepsServingStoreBounded(t *testing.T) {
 			if err := s.Publish(ctx, binding, seal); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Reclaim(ctx); err != nil {
-				t.Fatal(err)
-			}
 			return
 		}
 	}
 	const decisions = 600
+	drain := func() {
+		for {
+			select {
+			case <-s.dirty:
+				if err := s.collectCycle(ctx); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				return
+			}
+		}
+	}
 	for n := range 50 {
 		decide(n)
 	}
+	drain()
 	settled := [3]int64{scalar(t, s, "SELECT count(*) FROM generations"), scalar(t, s, "SELECT count(*) FROM index_pages"), scalar(t, s, "SELECT count(*) FROM objects")}
 	// A reader keeps the generation it began on through every later cycle.
 	err := s.Read(ctx, func(v *View) error {
-		for n := 50; n < decisions; n++ {
+		// Hold the only cold reader while fresh publications run. The
+		// writer must have a separate connection through publication.
+		if err := s.reclaimPiece(ctx); err != nil {
+			return err
+		}
+		if s.reclaim.phase != markReachable {
+			return fmt.Errorf("missing mark boundary")
+		}
+		cold, err := s.cold.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer cold.Close()
+		finished := make(chan error, 1)
+		go func() { finished <- s.collectCycle(ctx) }()
+		for n := 50; n < 100; n++ {
 			decide(n)
 		}
+		if err := cold.Close(); err != nil {
+			return err
+		}
+		for n := 100; n < decisions; n++ {
+			decide(n)
+		}
+		if err := <-finished; err != nil {
+			return err
+		}
+		drain()
 		var old bytes.Buffer
 		if err := v.Copy(key(49), &old); err != nil {
 			return err
@@ -71,6 +106,7 @@ func TestReclaimKeepsServingStoreBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	drain()
 	// Twelve times the decisions must not leave twelve times the rows.
 	grown := [3]int64{scalar(t, s, "SELECT count(*) FROM generations"), scalar(t, s, "SELECT count(*) FROM index_pages"), scalar(t, s, "SELECT count(*) FROM objects")}
 	t.Logf("generations, index pages, objects: %v after 50 decisions, %v after %d", settled, grown, decisions)

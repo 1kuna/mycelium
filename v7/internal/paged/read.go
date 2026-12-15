@@ -210,6 +210,9 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 		if p.readers == 0 {
 			if s.pins[g.id] == p {
 				delete(s.pins, g.id)
+				if g.id != s.head.id {
+					s.scheduleCollection()
+				}
 			}
 			p.drop(nil)
 		}
@@ -238,7 +241,7 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 
 // Subscribe streams a local event index, advancing only after a complete
 // delivery. Return false from deliver to stop at that cursor. A subscriber
-// waiting for publication keeps its admission slot but releases its pin.
+// waiting for publication holds neither a slot nor a pin.
 func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.Context, *View, Record) (bool, error)) (Key, error) {
 	if after.Space != Event {
 		return after, ErrBase

@@ -5,23 +5,28 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"log"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // A serving store produces a generation with every decision. Reclaim frees
 // what the superseded ones leave behind, a bounded piece per call, so the
-// writer never waits for a whole sweep. The caller runs it after each
-// publication: the work done tracks the garbage made.
+// writer never waits for a whole sweep. The owner coalesces wakeups
+// from publications and releases of old pins.
 //
 // One cycle drops superseded generations, marks every page and object
 // still reachable from a remaining root, then deletes the unmarked rows
 // that existed when marking began. Pages and objects are immutable and a
 // generation only ever reaches rows its base reached or rows written
 // later, so nothing unmarked below that boundary can become live again.
-// The state lives in memory; a restart begins a new cycle.
+// Interning additionally marks any reused object. The state lives in
+// memory; a restart begins a new cycle.
 type reclaim struct {
 	phase          reclaimPhase
+	reused         bitset // interning during marking, touched only by the writer
 	pages, objects bitset // reachable rows
 	// Rows at or above these were written after marking began. Each is a
 	// placeholder row that stops SQLite reusing a smaller number meanwhile.
@@ -65,31 +70,92 @@ func (b bitset) has(n int64) bool {
 // One call does about as much work as one decision step.
 const reclaimWork = 512
 
-// Every piece runs inside a decision's turn, so check-ins wait for it.
-// Marking only reads, and on a busy disk 512 uncached pages took seconds,
-// so it stops after this long and resumes from its in-memory list.
-const reclaimMarkTime = 50 * time.Millisecond
+// The foreground slot preserves the single-writer contract. A competing
+// command is still refused, but a collector can never cause that refusal.
+// Both lanes relinquish the physical writer at each transaction boundary.
+type writerGate struct {
+	foreground sync.Mutex
+	waiting    atomic.Bool
+	turn       sync.Mutex
+}
 
-// Reclaim does one bounded piece of collection in one transaction.
-func (s *Store) Reclaim(ctx context.Context) (err error) {
-	if !s.writer.TryLock() {
-		return busy("writer busy")
+func (w *writerGate) TryLock() bool {
+	if !w.foreground.TryLock() {
+		return false
 	}
-	defer s.writer.Unlock()
+	w.waiting.Store(true)
+	w.turn.Lock()
+	w.waiting.Store(false)
+	return true
+}
+
+func (w *writerGate) Unlock() {
+	w.turn.Unlock()
+	w.foreground.Unlock()
+}
+
+func (s *Store) scheduleCollection() {
+	select {
+	case s.dirty <- struct{}{}:
+	default:
+	}
+}
+
+// RunCollection belongs to the serving owner. Finish the sweep even if
+// writes stop, and repeat if a newer head or released pin needs a pass.
+func (s *Store) RunCollection(ctx context.Context) {
+	s.scheduleCollection()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.dirty:
+		}
+		if err := s.collectCycle(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("queue: reclaim: %v", err)
+		}
+	}
+}
+
+func (s *Store) collectCycle(ctx context.Context) error {
+	for ctx.Err() == nil {
+		if err := s.reclaimPiece(ctx); err != nil {
+			return err
+		}
+		if s.reclaim.phase == dropGenerations {
+			return nil
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *Store) reclaimPiece(ctx context.Context) (err error) {
+	start := time.Now()
+	defer func() {
+		s.mu.Lock()
+		s.stats.Reclaims++
+		s.stats.Cleanup += time.Since(start)
+		s.mu.Unlock()
+	}()
+	r := &s.reclaim
+	if r.phase == markReachable {
+		// Only published roots existed at the boundary. They are immutable
+		// through this traversal. New intern hits use the separate reused set.
+		err = r.mark(ctx, s.cold)
+		if err != nil {
+			s.writer.turn.Lock()
+			*r = reclaim{}
+			s.writer.turn.Unlock()
+		}
+		return err
+	}
+	s.writer.turn.Lock()
+	defer s.writer.turn.Unlock()
 	ctx = uninterrupted(ctx)
 	if err := s.synchronous(false); err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, s.synchronous(true)) }()
-	s.mu.Lock()
-	s.stats.Reclaims++
-	start := time.Now()
-	defer func() {
-		s.mu.Lock()
-		s.stats.Cleanup += time.Since(start)
-		s.mu.Unlock()
-	}()
-	s.mu.Unlock()
 	// A piece that fails leaves marks that match nothing durable.
 	defer func() {
 		if err != nil {
@@ -105,16 +171,13 @@ func (s *Store) Reclaim(ctx context.Context) (err error) {
 	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='indexed')").Scan(&indexed); err != nil || !indexed {
 		return err
 	}
-	r := &s.reclaim
 	switch r.phase {
 	case dropGenerations:
 		err = s.dropGenerations(ctx, tx)
-	case markReachable:
-		err = r.mark(ctx, tx)
 	case sweepPages:
 		err = s.sweepPages(tx)
 	case sweepObjects:
-		err = r.sweepObjects(tx)
+		err = s.sweepObjects(tx)
 	}
 	if err != nil {
 		return err
@@ -139,9 +202,20 @@ func (s *Store) dropGenerations(ctx context.Context, tx *sql.Tx) error {
 	}
 	query += " LIMIT 1"
 	for work := int64(reclaimWork); work > 0; {
+		if work < reclaimWork && s.writer.waiting.Load() {
+			break
+		}
 		var id int64
 		err := tx.QueryRow(query, keep...).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
+			// An unpublished radix tree can still discard its own pages.
+			// Start marking after publication has resolved all private work.
+			if working {
+				var pending bool
+				if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM private_work)").Scan(&pending); err != nil || pending {
+					return err
+				}
+			}
 			return s.reclaim.begin(tx)
 		}
 		if err != nil {
@@ -156,6 +230,7 @@ func (s *Store) dropGenerations(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 		if work -= n + 1; n > 0 && work <= 0 {
+			s.scheduleCollection()
 			return nil // the rest of this generation's keys wait for the next piece
 		}
 		for _, query := range []string{"DELETE FROM directory WHERE gen=?", "DELETE FROM indexed WHERE gen=?", "DELETE FROM generations WHERE id=?"} {
@@ -164,12 +239,11 @@ func (s *Store) dropGenerations(ctx context.Context, tx *sql.Tx) error {
 			}
 		}
 	}
+	s.scheduleCollection()
 	return nil
 }
 
-// begin fixes the boundary and the roots. A root read here stays valid: a
-// published directory never changes, and a private one only loses old
-// pages or gains new ones.
+// begin fixes the boundary and immutable published roots.
 func (r *reclaim) begin(tx *sql.Tx) error {
 	*r = reclaim{phase: markReachable}
 	if err := tx.QueryRow("INSERT INTO index_pages(owner,data,digest) VALUES(0,x'00',x'') RETURNING id").Scan(&r.pageLimit); err != nil {
@@ -204,12 +278,9 @@ func (r *reclaim) reach(ref pageRef, kind ordering) {
 	}
 }
 
-func (r *reclaim) mark(ctx context.Context, tx *sql.Tx) error {
-	start := time.Now()
+func (r *reclaim) mark(ctx context.Context, tx *sql.DB) error {
 	for range reclaimWork {
-		if time.Since(start) >= reclaimMarkTime {
-			return nil
-		}
+
 		if len(r.todo) == 0 {
 			r.phase, r.after = sweepPages, 0
 			return nil
@@ -264,7 +335,10 @@ func (s *Store) sweepPages(tx *sql.Tx) error {
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
+	for i, id := range ids {
+		if i > 0 && s.writer.waiting.Load() {
+			return nil
+		}
 		r.after = id
 		if r.pages.has(id) {
 			continue
@@ -280,7 +354,8 @@ func (s *Store) sweepPages(tx *sql.Tx) error {
 	return nil
 }
 
-func (r *reclaim) sweepObjects(tx *sql.Tx) error {
+func (s *Store) sweepObjects(tx *sql.Tx) error {
+	r := &s.reclaim
 	ids, err := r.rows(tx, "objects", r.objectLimit)
 	if err != nil {
 		return err
@@ -296,11 +371,14 @@ func (r *reclaim) sweepObjects(tx *sql.Tx) error {
 		named += " OR EXISTS(SELECT 1 FROM private_work WHERE building=?1)"
 	}
 	work := int64(reclaimWork)
-	for _, id := range ids {
+	for i, id := range ids {
+		if i > 0 && s.writer.waiting.Load() {
+			return nil
+		}
 		if work <= 0 {
 			return nil // never delete a value's row without its pages
 		}
-		if r.objects.has(id) {
+		if r.objects.has(id) || r.reused.has(id) {
 			r.after = id
 			continue
 		}
@@ -348,7 +426,7 @@ func (r *reclaim) sweepObjects(tx *sql.Tx) error {
 // keepObject records a value that a later write found by its content
 // rather than through the generation it builds on.
 func (s *Store) keepObject(id int64) {
-	if s.reclaim.phase != dropGenerations {
-		s.reclaim.objects.set(id)
+	if id < s.reclaim.objectLimit {
+		s.reclaim.reused.set(id)
 	}
 }

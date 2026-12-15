@@ -29,12 +29,13 @@ type memberOwner interface {
 }
 
 type terminalOwner struct {
-	mu       sync.Mutex
-	exec     *executor
-	ctx      context.Context
-	stop     context.CancelFunc
-	ready    chan struct{}
-	id, term uint64
+	mu        sync.Mutex
+	collector sync.WaitGroup
+	exec      *executor
+	ctx       context.Context
+	stop      context.CancelFunc
+	ready     chan struct{}
+	id, term  uint64
 }
 
 func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
@@ -67,6 +68,7 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 		stop()
 		return nil, nil, errors.Join(err, data.Close())
 	}
+	owner.collector.Go(func() { data.RunCollection(ctx) })
 	return m, data, nil
 }
 
@@ -86,7 +88,13 @@ func (o *terminalOwner) Leadership(term uint64) (context.Context, error) {
 func (o *terminalOwner) LeadershipChanged() <-chan struct{} { return o.ctx.Done() }
 func (o *terminalOwner) FirstLeader() <-chan struct{}       { return o.ready }
 func (o *terminalOwner) Done() <-chan struct{}              { return o.ctx.Done() }
-func (o *terminalOwner) Close() error                       { o.stop(); o.mu.Lock(); o.mu.Unlock(); return nil }
+func (o *terminalOwner) Close() error {
+	o.stop()
+	o.collector.Wait()
+	o.mu.Lock()
+	o.mu.Unlock()
+	return nil
+}
 func (o *terminalOwner) Barrier(ctx context.Context, term uint64) (paged.Root, error) {
 	if err := ctx.Err(); err != nil {
 		return paged.Root{}, err

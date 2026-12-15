@@ -169,7 +169,7 @@ func TestAsyncPublication(t *testing.T) {
 	g.until(func() bool { return len(c.done) > 0 && g.b.applied.Index == 3 })
 	reply := <-c.done
 	d := reply.candidate.Timing
-	if d.Wait <= 0 || d.Prepare <= 0 || d.Agreement <= 0 || d.Apply <= 0 || d.Sync <= 0 || d.Cleanup <= 0 {
+	if d.Wait <= 0 || d.Prepare <= 0 || d.Agreement <= 0 || d.Apply <= 0 || d.Sync <= 0 || d.Cleanup != 0 {
 		t.Fatalf("missing decision phase: %+v", d)
 	}
 	if reply.err != nil || reply.root.Index != 3 || reply.root != g.left.data.Current() || reply.root != g.right.data.Current() || reply.root.Sequence != 1 {

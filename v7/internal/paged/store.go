@@ -141,7 +141,9 @@ type Store struct {
 	lock           *os.File
 	dir, file      os.FileInfo
 	limits         Limits
-	writer         sync.Mutex
+	writer         writerGate
+	cold           *sql.DB
+	dirty          chan struct{}
 	workIndex      struct {
 		command [32]byte
 		gen     int64
@@ -162,7 +164,7 @@ type Store struct {
 	// begun by this process, until one of them is published.
 	written int64
 	staged  map[int64]int64
-	reclaim reclaim // guarded by writer
+	reclaim reclaim // only collection advances the traversal
 	pages   pageCache
 	stats   Stats
 	closed  bool
@@ -236,13 +238,18 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	db.SetMaxOpenConns(1)
 	s := &Store{
 		db: db, lock: lock, limits: limits, pins: make(map[int64]*pin), staged: make(map[int64]int64),
-		changed: make(chan struct{}),
-		bucket:  func(d [32]byte) [32]byte { return d },
+		changed: make(chan struct{}), dirty: make(chan struct{}, 1),
+		bucket: func(d [32]byte) [32]byte { return d },
 	}
 	if err := s.load(cluster, pages); err != nil {
 		s.Close()
 		return nil, err
 	}
+	// Immutable pages can fault in without holding the sole writer's
+	// connection or a WAL snapshot across statements.
+	dsn.RawQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-8192)"
+	s.cold = quietsql.Open(dsn.String())
+	s.cold.SetMaxOpenConns(1)
 	s.dir, err = os.Stat(abs)
 	if err == nil {
 		s.file, err = os.Lstat(filepath.Join(abs, "projection.db"))
@@ -325,7 +332,11 @@ func (s *Store) Close() error {
 	s.closed = true
 	s.wake()
 	s.mu.Unlock()
-	return errors.Join(s.db.Close(), s.lock.Close())
+	var err error
+	if s.cold != nil {
+		err = s.cold.Close()
+	}
+	return errors.Join(err, s.db.Close(), s.lock.Close())
 }
 
 // synchronous sets whether the next commits sync the WAL. A step's
@@ -473,6 +484,7 @@ func (s *Store) publish(g generation, added int64) {
 		p.drop(busy("pinned bytes full"))
 	}
 	s.account()
+	s.scheduleCollection()
 	close(s.changed)
 	s.changed = make(chan struct{})
 	s.mu.Unlock()

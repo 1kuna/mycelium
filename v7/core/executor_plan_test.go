@@ -39,7 +39,9 @@ func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 	in, err := (command.Event{Op: command.Plan}).Input()
 	must(t, err)
 	f := workerChoices(r, term)
-	x, _, err := r.begin(t.Context(), in, bytes.NewReader(nil), f, false)
+	ctx, err := r.propose(t.Context(), in, f, term)
+	must(t, err)
+	x, _, err := r.begin(ctx, in, bytes.NewReader(nil), f, false)
 	must(t, err)
 	committed := finishCommand(t, x)
 	checkDecision(t, in, nil, committed)
@@ -69,6 +71,21 @@ func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 		return err
 	}))
 	return h.Plan
+}
+
+func TestPlanProposalSuperseded(t *testing.T) {
+	r, _, _ := migrateCommands(t, newEnv(t))
+	in, err := (command.Event{Op: command.Plan}).Input()
+	must(t, err)
+	ctx, err := r.propose(t.Context(), in, workerChoices(r, 2), 2)
+	must(t, err)
+	checkinCommand(t, r, workerRound(1), 2)
+	before := r.data.Current()
+	_, _, err = r.begin(ctx, in, bytes.NewReader(nil), workerChoices(r, 2), false)
+	if err != errProposalChanged || r.data.Current() != before {
+		t.Fatalf("stale plan: %v", err)
+	}
+	replayPlan(t, r, 2)
 }
 
 func TestPlanObservationsPinnedPrefix(t *testing.T) {

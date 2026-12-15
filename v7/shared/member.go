@@ -115,6 +115,7 @@ func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram
 		return nil, err
 	}
 	network.start(d)
+	d.workers.Go(func() { program.Data.RunCollection(network.ctx) })
 	d.workers.Go(func() {
 		for {
 			select {

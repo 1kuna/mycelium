@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+
 	"sync"
 	"sync/atomic"
 
@@ -246,7 +246,13 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	}
-	if a.op == command.Prune {
+	prepared, ok := ctx.Value(proposalKey{}).(proposal)
+	if ok && !replay {
+		if prepared.base != base || prepared.event != in.Event {
+			return nil, nil, errProposalChanged
+		}
+		a.planning, a.value = prepared.plan, prepared.value
+	} else if a.op == command.Prune {
 		if err := a.preparePrune(ctx, e, base); err != nil {
 			return nil, nil, err
 		}
@@ -257,8 +263,8 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	}
-	if in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass {
-		if err := e.preparePlan(ctx, base, a, f); err != nil {
+	if (!ok || replay) && (in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass) {
+		if err := e.preparePlan(ctx, base, a, f, false); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -421,17 +427,9 @@ func (x *execution) publish(ctx context.Context, input command.Input, committed 
 	if err := x.owner.data.Publish(ctx, x.binding, x.seal); err != nil {
 		return err
 	}
-	x.owner.reclaim(ctx)
+
 	if x.receipt.Result != nil {
 		return nil
 	}
 	return x.owner.data.Read(ctx, func(v *paged.View) error { return readJSON(v, x.key, &x.receipt) })
-}
-
-// Each decision leaves a generation behind. Free a bounded piece of what
-// is no longer reachable while this decision still holds the writer's turn.
-func (e *executor) reclaim(ctx context.Context) {
-	if err := e.data.Reclaim(ctx); err != nil && !errors.Is(err, paged.ErrBusy) {
-		log.Printf("queue: reclaim: %v", err)
-	}
 }

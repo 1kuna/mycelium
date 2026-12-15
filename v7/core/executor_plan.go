@@ -103,12 +103,12 @@ func readPlan(v *paged.View, term uint64) (planHistory, error) {
 
 // Every logical read revisits the same pinned generation. Idle worker
 // downloads cannot consume the control reservation or change this view.
-func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCommand, f command.Facts) error {
+func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCommand, f command.Facts, pastIndex bool) error {
 	return e.data.ReadControl(ctx, func(v *paged.View) error {
 		if v.Root() != base {
 			return paged.ErrBase
 		}
-		q, p, h, err := e.planImage(v, f, false)
+		q, p, h, err := e.planImage(v, f, pastIndex)
 		if err != nil {
 			return err
 		}
