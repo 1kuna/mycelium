@@ -6,7 +6,18 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"time"
 )
+
+func (s *Store) durableCommit(tx *sql.Tx) error {
+	start := time.Now()
+	err := tx.Commit()
+	elapsed := time.Since(start)
+	s.mu.Lock()
+	s.stats.Sync += elapsed
+	s.mu.Unlock()
+	return err
+}
 
 // Confirm binds a successful private execution to its position before
 // replying to the proposer. The active base still owns the generation.
@@ -45,7 +56,7 @@ func (s *Store) Confirm(ctx context.Context, b Binding, want Seal) error {
 		if len(existing) != len(b.Command) || [32]byte(existing) != b.Command {
 			return ErrBase
 		}
-		return tx.Commit()
+		return s.durableCommit(tx)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -60,7 +71,7 @@ func (s *Store) Confirm(ctx context.Context, b Binding, want Seal) error {
 	if _, err := tx.Exec("INSERT INTO confirmations VALUES(?,?,?,?)", c.BaseID, b.Next.Term, b.Command[:], want.Root.Bytes); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.durableCommit(tx)
 }
 
 // RecoverConfirmed checks the bytes of a retained result against the

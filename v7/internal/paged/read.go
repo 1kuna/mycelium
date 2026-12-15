@@ -13,6 +13,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 )
 
 type pool uint8
@@ -26,6 +27,9 @@ const (
 )
 
 type Stats struct {
+	// Cumulative wall time. Sync measures FULL SQLite commits on the
+	// confirmation and publication paths, including filesystem waits.
+	Sync, Cleanup                time.Duration
 	StepReads, StepWrites        int64 // read/write split at maximum combined step work
 	Current, Peak                [pools]int64
 	Readers, PeakReaders         int

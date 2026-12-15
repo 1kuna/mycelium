@@ -77,6 +77,7 @@ func (l *diskLane) push(job diskRequest) error {
 }
 
 type asyncStorage struct {
+	appliedAt             time.Time
 	owner                 *commandOwner
 	index                 *raftIndex
 	disk                  *logStore
@@ -214,6 +215,7 @@ func (s *asyncStorage) submitDurable() error {
 				return err
 			}
 		}
+		s.appliedAt = time.Now()
 		if err := s.applyLane.push(job); err != nil {
 			return err
 		}

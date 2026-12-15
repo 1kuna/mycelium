@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"io"
+	"time"
 
 	pb "go.etcd.io/raft/v3/raftpb"
 
@@ -15,11 +16,19 @@ import (
 // Only the command executor can create a candidate. Receipt refers to
 // the private generation until this exact entry is committed and applied.
 type Candidate struct {
+	Timing    DecisionTiming
 	Facts     command.Facts
 	Seal      paged.Seal
 	Receipt   paged.Key
 	Duplicate bool
 	Result    json.RawMessage
+}
+
+// DecisionTiming is local evidence only. Sync and cleanup are included
+// in the enclosing phases. Agreement runs from local confirmation until
+// application starts, including quorum and log persistence.
+type DecisionTiming struct {
+	Wait, Prepare, Agreement, Apply, Sync, Cleanup time.Duration
 }
 
 type CommandProgram struct {

@@ -156,6 +156,7 @@ func (g *asyncPair) callAt(ctx context.Context, term uint64) *decisionCall {
 func TestAsyncPublication(t *testing.T) {
 	g := newAsyncPair(t)
 	c := g.call(g.ctx)
+	c.queued = time.Now()
 	g.check(g.a.admit(c))
 	g.until(func() bool { return len(g.ack) > 0 })
 	if g.a.applied.Index != 2 || g.b.applied.Index != 2 || len(c.done) != 0 || g.a.owner.log.last != 2 {
@@ -167,6 +168,10 @@ func TestAsyncPublication(t *testing.T) {
 	}
 	g.until(func() bool { return len(c.done) > 0 && g.b.applied.Index == 3 })
 	reply := <-c.done
+	d := reply.candidate.Timing
+	if d.Wait <= 0 || d.Prepare <= 0 || d.Agreement <= 0 || d.Apply <= 0 || d.Sync <= 0 || d.Cleanup <= 0 {
+		t.Fatalf("missing decision phase: %+v", d)
+	}
 	if reply.err != nil || reply.root.Index != 3 || reply.root != g.left.data.Current() || reply.root != g.right.data.Current() || reply.root.Sequence != 1 {
 		t.Fatal(reply)
 	}

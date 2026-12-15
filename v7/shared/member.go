@@ -168,7 +168,7 @@ func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src 
 	if src == nil {
 		return Candidate{}, paged.Root{}, command.ErrFormat
 	}
-	reply := m.submit(&decisionCall{ctx: ctx, term: term, input: in, src: src, choices: f, fence: fence}, background)
+	reply := m.submit(&decisionCall{queued: time.Now(), ctx: ctx, term: term, input: in, src: src, choices: f, fence: fence}, background)
 	return reply.candidate, reply.root, reply.err
 }
 
