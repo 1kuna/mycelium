@@ -260,7 +260,9 @@ built whole. What package `plan` must do:
    resume there. That is the whole list.
 3. **One estimate per (work, variant, machine)** from package `learn`:
    duration (decayed mean and spread), success (accepted ÷ attributed ends),
-   setup (measured build, check and staging), memory expected peaks (exact
+   setup (measured build and check, plus the bytes the route must fetch:
+   its inputs, models, environment and parent outputs that the machine's
+   cache lacks, over the machine's measured fetch rate), memory expected peaks (exact
    recipe -> sibling command+environment -> declared -> RAM family median ->
    single-pool reach; see [v7 scheduling model](scheduling-model.md)),
    measured cores, measured save time. Fallbacks for a missing key: same work
@@ -272,7 +274,7 @@ built whole. What package `plan` must do:
    Routes whose `T` differ by less than their combined spread tie, and the tie
    order breaks the tie: starts now, fewer jobs whose only opening is there,
    least scarce machine (MY-18), CPU work off card machines, fewer cards (one
-   card before sharded), warm cache, existing environment, smaller machine,
+   card before sharded), fewer bytes to fetch, existing environment, smaller machine,
    pack occupied machines/cards tightly before empty ones, then ID. With no
    history every spread is unbounded, so the objective starts as the tie order
    and departs only on clear evidence.
@@ -1007,7 +1009,7 @@ forecast only). `plan` is a pure function: no I/O, no clock reads (time is
 `Snapshot.Now`), deterministic for a given snapshot. `learn` folds
 observations into estimates: decayed mean and spread of accepted run time,
 success over attributed ends, setup from measured build and check seconds and
-staged bytes over the machine's measured staging rate, memory v2 E per pool
+the route's bytes to fetch over the machine's measured fetch rate, memory v2 E per pool
 (window of the last 20 clean runs per work and platform family; R5 doubling
 after a stop over E or a kernel kill), measured cores and save time. A
 fingerprint change resets that machine's setup term.

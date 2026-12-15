@@ -32,9 +32,16 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
    The device width, per-card charge and host charge are known before the
    grant. [GPU placement ruling](../DECISIONS.md#gpu-placement-2026-12-09)
 5. Among routes in rank order, minimize expected completion time using wait,
-   setup and duration divided by success rate. A tie prefers an immediate
+   setup and duration divided by success rate. Setup includes the bytes the
+   route must fetch: every sized input, model, shared input and parent
+   output the machine's cache lacks, over that machine's measured fetch rate.
+   A holder of a large input therefore wins whenever it frees up sooner than
+   the transfer elsewhere would take. A machine with no measured rate cannot
+   price a fetch. Room that a release just returned is due at the machine's
+   next memory reading. That reading's time is a known wait to weigh, but no
+   start uses the room before it. A tie prefers an immediate
    start, fewer conflicts with jobs that have one opening, a less scarce
-   machine, CPU work off GPU hosts, fewer cards, cached inputs, a prepared
+   machine, CPU work off GPU hosts, fewer cards, fewer bytes to fetch, a prepared
    environment and a smaller host. Pack occupied hosts and cards by tightest
    fit before opening equivalent empty ones. [Placement objective](spec.md#24-placement-never-stuck-one-estimate-one-objective)
 

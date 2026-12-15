@@ -798,7 +798,7 @@ func (p *pass) tie(a, b *route) int {
 // tieKey is today's order (spec §2.4 item 4), after starting now beats
 // waiting: avoid fenced room, fewer jobs losing their last fit, least
 // scarce machine (MY-18), CPU work off card machines, fewer cards (pack
-// onto one card before sharding), a warm input cache, an existing
+// onto one card before sharding), fewer bytes to fetch, an existing
 // environment, the smaller machine, pack occupied/tighter-fit machines
 // before empty ones, then the machine ID and the variant order.
 func (p *pass) tieKey(a, b *route) (int, string) {
@@ -822,8 +822,11 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 	if c := cmp.Compare(max(1, a.width), max(1, b.width)); c != 0 {
 		return c, "fewer cards"
 	}
+	if c := cmp.Compare(a.j.v.Fetch(a.m.v, a.m.held), b.j.v.Fetch(b.m.v, b.m.held)); c != 0 {
+		return c, "fewer bytes to fetch"
+	}
 	if c := cmp.Compare(cold(a), cold(b)); c != 0 {
-		return c, "warm cache"
+		return c, "fewer inputs to fetch"
 	}
 	if c := compareBool(a.prepare, b.prepare); c != 0 {
 		return c, "existing environment"
@@ -855,11 +858,12 @@ func (r *route) fitSlack() int64 {
 	return s
 }
 
-// cold counts the job's input cache keys the route's machine lacks.
+// cold counts the job's input cache keys the route's machine lacks, which
+// separates routes only by inputs of unknown size.
 func cold(r *route) int {
 	n := 0
 	for _, k := range r.j.v.Inputs {
-		if !slices.Contains(r.m.v.Cached, k) {
+		if !r.m.held[k] {
 			n++
 		}
 	}

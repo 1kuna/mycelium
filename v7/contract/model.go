@@ -592,7 +592,7 @@ func VariantKeyOn(v Variant, k MachineKind) string {
 type Estimate struct {
 	Duration     time.Duration `json:"duration"`  // decayed mean of accepted run time; Unknown with no history
 	Spread       time.Duration `json:"spread"`    // decayed spread; Unknown with no history
-	Setup        time.Duration `json:"setup"`     // 0 when prepared; Unknown when unprepared with no history
+	Setup        time.Duration `json:"setup"`     // fetch over the machine's measured rate, plus build when unprepared; Unknown without that evidence
 	Success      float64       `json:"success"`   // accepted / attributed ends; 1 with no history
 	Samples      float64       `json:"samples"`   // effective sample count
 	PeakHost     uint64        `json:"peak_host"` // memory v2 E for RAM (first-run floor with no history)
@@ -614,9 +614,10 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 }
 
 // Estimator answers estimates. Package learn builds it from Observations.
-// The job's own attempts outrank its work's.
+// The job's own attempts outrank its work's. fetch is the bytes the route
+// must bring to the machine (JobView.Fetch): its staging cost.
 type Estimator interface {
-	Estimate(job string, work, memoryWork WorkKey, variant Variant, machine MachineView) Estimate
+	Estimate(job string, work, memoryWork WorkKey, variant Variant, machine MachineView, fetch uint64) Estimate
 }
 
 // ---- Planner input and output -------------------------------------------
@@ -731,7 +732,7 @@ type JobView struct {
 	Work            WorkKey
 	MemoryWork      WorkKey
 	Variants        []Variant
-	Inputs          []string      // input cache keys (InputKeys): the warm-cache tie
+	Inputs          []string      // input cache keys (InputKeys); sized ones are also in SetupDisk
 	Group           string        // fan-out parent: its pieces share GroupLimit
 	GroupLimit      int           // the parent's max_concurrency, 0 = none
 	ReplicaDrain    time.Duration `json:",omitempty"`
@@ -768,6 +769,33 @@ type SetupDisk struct {
 	UnkeyedCache uint64
 	Copies       uint64
 	Cache        map[string]uint64
+}
+
+// Fetch is the bytes j's attempt would bring to m: each sized cache entry
+// held (m's cache keys) lacks, plus the inputs no cache key names. An
+// ephemeral job, or a machine that keeps no data, fetches them all. Inputs
+// with no known size count nothing here; Inputs still names them.
+func (j *JobView) Fetch(m *MachineView, held map[string]bool) uint64 {
+	if j.SetupDisk == nil {
+		return j.PrivateDisk.InputBytes
+	}
+	every := j.Ephemeral || !m.Inventory.RetainsData(0)
+	n := j.SetupDisk.UnkeyedCache
+	for key, size := range j.SetupDisk.Cache {
+		if every || !held[key] {
+			n = AddBytes(n, size)
+		}
+	}
+	return n
+}
+
+// Held is m's cache keys as a set, for Fetch.
+func (m *MachineView) Held() map[string]bool {
+	held := make(map[string]bool, len(m.Cached))
+	for _, key := range m.Cached {
+		held[key] = true
+	}
+	return held
 }
 
 // AddBytes caps independent file estimates at the representable maximum.
