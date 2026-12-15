@@ -318,8 +318,8 @@ func (a *adminCommand) bindRows(v *paged.View, f command.Facts) error {
 	return nil
 }
 
-// Control records for the engaged jobs share a packed, bounded working
-// set. Both scans can cross any number of unrelated live attempts. The
+// Control records for the engaged jobs are bound one read step at a
+// time. Both scans can cross any number of unrelated live attempts. The
 // second includes displaced grants whose settlement belongs to this offer.
 const (
 	custodyExtensions = iota + 1
@@ -494,17 +494,14 @@ func writeCustodyPages(b *paged.Batch, index uint64, count *uint64, data []byte)
 }
 
 func (s *custodyStep) addInput(row custodyInputRow) error {
+	if s.tx == nil {
+		// bindRows already meters each read against the pinned root.
+		// These rows never go through the decision step's page budget.
+		return json.NewEncoder(&s.req.custodyBase.packed).Encode(row)
+	}
 	var data bytes.Buffer
 	if err := json.NewEncoder(&data).Encode(row); err != nil {
 		return err
-	}
-	if s.tx == nil {
-		buf := &s.req.custodyBase.packed
-		if data.Len()+buf.Len() > paged.StepPages*paged.PageSize {
-			return fmt.Errorf("%w: custody input exceeds one step", paged.ErrBusy)
-		}
-		buf.Write(data.Bytes())
-		return nil
 	}
 	return s.appendInput(data.Bytes())
 }
@@ -855,16 +852,15 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 	}
 	s.retained = map[contract.AttemptRef]store.PagedAttempt{}
 	var data bytes.Buffer
-	// The packed rows were read and metered at bind and are held in
-	// memory. Only the paged inputs below are read in this step.
-	data.Write(s.req.custodyBase.packed.Bytes())
 	for n := uint64(1); n <= s.Inputs; n++ {
 		if err := s.v.Copy(custodyPage(custodyInput, n), &data); err != nil {
 			return err
 		}
 	}
 	s.advertisements = make(map[contract.AttemptRef]*launchBasis)
-	decoder := json.NewDecoder(&data)
+	// Staging and decision each need a fresh reader over the bound rows.
+	bound := bytes.NewReader(s.req.custodyBase.packed.Bytes())
+	decoder := json.NewDecoder(io.MultiReader(bound, &data))
 	for decoder.More() {
 		var row custodyInputRow
 		if err := decoder.Decode(&row); err != nil {
