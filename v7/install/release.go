@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -28,6 +29,7 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/worker"
 )
 
 // Targets are the release builds, with whether each needs cgo (native Mac
@@ -246,21 +248,71 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 			apiError(w, 404, contract.CodeArtifactUnknown, "no approved artifact for that target")
 			return
 		}
-		resp, err := publisher(r.CACert).Get(r.Origin + "/" + a.File)
-		if err != nil {
-			apiError(w, 502, "request_failed", "publisher unreachable")
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			apiError(w, 502, "request_failed", fmt.Sprintf("publisher answered HTTP %d", resp.StatusCode))
-			return
-		}
-		w.Header().Set("Content-Length", fmt.Sprint(a.Size))
-		w.Header().Set("ETag", `"`+a.SHA256+`"`)
-		io.CopyN(w, resp.Body, a.Size) // the worker verifies size and digest
+		serveArtifact(w, req, r, a)
 	})
 	return m
+}
+
+func serveArtifact(w http.ResponseWriter, req *http.Request, r Release, a Artifact) {
+	etag := `"` + a.SHA256 + `"`
+	var offset int64
+	partial := false
+	if match := req.Header.Get("If-Range"); match == "" || match == etag {
+		// GetPath in both releases resumes with a single open-ended range.
+		if start, ok := strings.CutPrefix(req.Header.Get("Range"), "bytes="); ok {
+			if start, ok := strings.CutSuffix(start, "-"); ok {
+				if n, err := strconv.ParseUint(start, 10, 63); err == nil {
+					offset, partial = int64(n), true
+				}
+			}
+		}
+	}
+	if offset >= a.Size {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", a.Size))
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+
+	get, err := http.NewRequestWithContext(req.Context(), http.MethodGet, r.Origin+"/"+a.File, nil)
+	if err != nil {
+		apiError(w, 502, "request_failed", "invalid artifact publisher URL")
+		return
+	}
+	get.Header.Set("Accept-Encoding", "identity")
+	contentRange := fmt.Sprintf("bytes %d-%d/%d", offset, a.Size-1, a.Size)
+	if partial {
+		get.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
+	resp, err := publisher(r.CACert).Do(get)
+	if err != nil {
+		apiError(w, 502, "request_failed", "publisher unreachable")
+		return
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		// Some publishers only serve whole files. Skip the prefix without
+		// buffering it or claiming a partial response before it arrives.
+		if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil {
+			apiError(w, 502, "request_failed", "publisher artifact was cut short before the requested range")
+			return
+		}
+	case partial && resp.StatusCode == http.StatusPartialContent:
+		if resp.Header.Get("Content-Range") != contentRange {
+			apiError(w, 502, "request_failed", "publisher returned an invalid artifact range")
+			return
+		}
+	default:
+		apiError(w, 502, "request_failed", fmt.Sprintf("publisher answered HTTP %d", resp.StatusCode))
+		return
+	}
+	w.Header().Set("Content-Length", fmt.Sprint(a.Size-offset))
+	w.Header().Set("ETag", etag)
+	if partial {
+		w.Header().Set("Content-Range", contentRange)
+		w.WriteHeader(http.StatusPartialContent)
+	}
+	io.CopyN(w, resp.Body, a.Size-offset) // the worker verifies size and digest
 }
 
 func (r Release) sameTarget(other Release) bool {
@@ -441,8 +493,8 @@ func publisher(ca string) *http.Client {
 	return &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-const releaseUsage = `usage: myce release approve VERSION [--allow-downgrade] [--verify-only]
-       myce release approve --release-manifest FILE --release-key PUBLIC_PEM --release-url HTTPS_DIRECTORY [--release-ca PEM] [--allow-downgrade] [--verify-only]
+const releaseUsage = `usage: myce release approve VERSION [--allow-downgrade] [--verify-only] [--standalone-only]
+       myce release approve --release-manifest FILE --release-key PUBLIC_PEM --release-url HTTPS_DIRECTORY [--release-ca PEM] [--allow-downgrade] [--verify-only] [--standalone-only]
        myce release manifest --dir DIR --version VERSION --signing-key PRIVATE_PEM [--commit COMMIT] [--assembly-receipt FILE --assembly-sha256 SHA256]
        myce release build-targets`
 
@@ -469,6 +521,7 @@ func approveCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	origin := f.String("release-url", "", "publisher HTTPS directory, for provisioning or rotation")
 	caFile := f.String("release-ca", "", "publisher CA PEM (default ordinary HTTPS trust)")
 	verifyOnly := f.Bool("verify-only", false, "verify the signed release without approving it")
+	standaloneOnly := f.Bool("standalone-only", false, "refuse approval on a replicated queue")
 	force := f.Bool("allow-downgrade", false, "replace an equal or newer approval")
 	a := authorityFlags(f)
 	if err := parseMixed(f, args); err != nil {
@@ -523,6 +576,15 @@ func approveCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	if *verifyOnly {
 		return json.NewEncoder(stdout).Encode(map[string]string{"verified_version": m.Version, "origin": ap.Origin})
+	}
+	if *standaloneOnly {
+		cluster, err := c.QueueCluster(ctx)
+		if err != nil {
+			return fmt.Errorf("cannot confirm standalone queue before approval: %w", err)
+		}
+		if cluster.Cluster != "" || len(cluster.SealKey) != 0 {
+			return errors.New("replicated queue approval stopped: the first rollout requires a mixed-version voter upgrade path")
+		}
 	}
 	var raw []byte
 	if err := c.Call(ctx, http.MethodPost, "/api/fleet/release", ap, &raw); err != nil {
@@ -644,14 +706,14 @@ func Upgrade(ctx context.Context, c *client.Client, target contract.ReleaseTarge
 	}
 	m, err := Verify(r.Signed, r.Key)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", worker.ErrReleaseRefused, err)
 	}
 	if m.Version != target.Version {
 		return "", errors.New("approved version changed during upgrade")
 	}
 	a, ok := m.Artifact(runtime.GOOS, runtime.GOARCH)
 	if !ok {
-		return "", fmt.Errorf("release %s has no %s/%s artifact", m.Version, runtime.GOOS, runtime.GOARCH)
+		return "", fmt.Errorf("%w: release %s has no %s/%s artifact", worker.ErrReleaseRefused, m.Version, runtime.GOOS, runtime.GOARCH)
 	}
 	if target.SHA256 != a.SHA256 {
 		return "", errors.New("approved artifact differs from check-in")

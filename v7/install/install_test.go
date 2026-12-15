@@ -17,8 +17,10 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -384,6 +386,82 @@ func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
 		t.Fatalf("binary %q", b)
+	}
+}
+
+func TestUpgradeResumesInterruptedArtifact(t *testing.T) {
+	for _, mode := range []string{"publisher supports range", "publisher serves whole files"} {
+		t.Run(mode, func(t *testing.T) {
+			pub, keyFile := publisherKeys(t)
+			binary := []byte("#!/bin/sh\necho v7.1.0\n")
+			m := manifest("v7.1.0")
+			for i := range m.Artifacts {
+				m.Artifacts[i].SHA256, m.Artifacts[i].Size = digest(binary), int64(len(binary))
+			}
+			signed, err := Sign(m, keyFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch requests.Add(1) {
+				case 1:
+					if r.Header.Get("Range") != "" {
+						t.Error("initial request had a range")
+					}
+					// Close the response early with its original content length.
+					w.Header().Set("Content-Length", strconv.Itoa(len(binary)))
+					w.Write(binary[:7])
+					return
+				case 2:
+					if got := r.Header.Get("Range"); got != "bytes=7-" {
+						t.Errorf("publisher resume range = %q, want bytes=7-", got)
+					}
+				default:
+					t.Error("unexpected additional download")
+				}
+				if mode == "publisher supports range" {
+					http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(binary))
+				} else {
+					w.Write(binary)
+				}
+			}))
+			defer publisher.Close()
+			r, err := Approve(Approval{Signed: signed, Key: pub, Origin: publisher.URL,
+				CACert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw}))}, Release{}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := &settings{m: map[string][]byte{contract.SettingRelease: raw}}
+			mux := http.NewServeMux()
+			mux.Handle("/api/fleet/", fleetHandler(q, nil))
+			mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "{}") })
+			queue := httptest.NewServer(mux)
+			defer queue.Close()
+			c, err := client.New(client.Config{Queue: queue.URL, Token: fleetToken})
+			if err != nil {
+				t.Fatal(err)
+			}
+			exe := filepath.Join(t.TempDir(), "myce")
+			if err := os.WriteFile(exe, []byte("old"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if version, err := Upgrade(ctx, c, *r.Target(goruntime.GOOS, goruntime.GOARCH), exe); err != nil || version != m.Version {
+				t.Fatalf("upgrade = %q, %v", version, err)
+			}
+			if got, err := os.ReadFile(exe); err != nil || !bytes.Equal(got, binary) {
+				t.Fatalf("installed binary = %q, %v", got, err)
+			}
+			if got := requests.Load(); got != 2 {
+				t.Fatalf("publisher requests = %d, want initial transfer and resume", got)
+			}
+		})
 	}
 }
 

@@ -1298,6 +1298,17 @@ func TestServiceWaitsForVerifiedIdleRound(t *testing.T) {
 	}
 }
 
+func TestServiceWaitsForStartInSameRound(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.ActivateService = func(context.Context) error {
+		t.Fatal("service restarted in a check-in that granted an attempt")
+		return nil
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+}
+
 func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 	h := newHarness(t)
 	h.stop()
@@ -2252,10 +2263,9 @@ func TestLeavingWorkerExitsOnceEmpty(t *testing.T) {
 	}
 }
 
-// An upgrade that met a stalled queue is fetched again at the next check-in
-// (seen live: a machine stayed on the old release); a refused artifact is
-// not fetched again.
-func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
+// A failed transfer or local install can succeed when the next check-in
+// repeats the target. A refused manifest waits for a changed target.
+func TestUpgradeRetriesUntilManifestRefused(t *testing.T) {
 	target := &contract.ReleaseTarget{Version: "v2"}
 	for _, c := range []struct {
 		first     error
@@ -2264,7 +2274,9 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 		{&contract.APIError{Code: contract.CodeQueueStalled}, 2},
 		{&contract.APIError{Status: 502}, 2},
 		{io.ErrUnexpectedEOF, 2},
-		{errors.New("artifact digest differs"), 1},
+		{errors.New("approved version changed during upgrade"), 2},
+		{&os.PathError{Op: "rename", Err: syscall.ENOSPC}, 2},
+		{fmt.Errorf("%w: artifact digest differs", ErrReleaseRefused), 1},
 	} {
 		calls := 0
 		w := &worker{cfg: Config{Version: "v1", Upgrade: func(context.Context, contract.ReleaseTarget) error {
@@ -2277,6 +2289,14 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 		w.upgrade(context.Background(), target)
 		if calls != c.wantCalls || w.upgraded != (c.wantCalls == 2) {
 			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
+		}
+		if c.wantCalls == 1 {
+			corrected := *target
+			corrected.SHA256 = "corrected"
+			w.upgrade(context.Background(), &corrected)
+			if calls != 2 || !w.upgraded {
+				t.Errorf("corrected target after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
+			}
 		}
 	}
 }

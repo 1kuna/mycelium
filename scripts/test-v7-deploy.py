@@ -42,10 +42,11 @@ class ReleaseTests(unittest.TestCase):
                 return dict(queue_release=versions[0], machines=rows)
 
             lost = subprocess.CalledProcessError(1, ["approve"])
+            approve = Mock(side_effect=[lost, "ok", "ok"])
             with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", build=build, sign=DEFAULT,
                                 check_release=Mock(return_value=[]), publish=fake_publish,
                                 selection=Mock(return_value=dict(darwin=[],linux={},windows=[])),
-                                status=status, run=Mock(side_effect=[lost, "ok", "ok"])), \
+                                status=status, run=approve), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, "approval unconfirmed"):
                     deploy.deploy(cfg, 1)
@@ -58,6 +59,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(deploy.deploy(cfg, 1), 0)
                 self.assertEqual(len(set(versions)), 1)
                 self.assertTrue(json.loads(receipt.read_text())["all_converged"])
+                self.assertTrue(all("--standalone-only" in call.args for call in approve.call_args_list))
 
 
     def test_publisher_reuses_original_bytes_after_lost_reply(self):

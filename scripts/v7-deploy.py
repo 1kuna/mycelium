@@ -342,7 +342,7 @@ def deploy_locked(cfg, timeout, root):
             roster[name] = dict(version=row.get('version'), state=row.get('state'),
                                 inventory={k: inv[k] for k in ('binary_sha256', 'worker_service') if k in inv})
         save(intent, target)
-        approve = [cli, 'release', 'approve', '--release-manifest', str(out / 'release.json'),
+        approve = [cli, 'release', 'approve', '--standalone-only', '--release-manifest', str(out / 'release.json'),
                    '--release-key', str(out / 'public.pem'), '--release-url',
                    cfg['publisher_url'].rstrip('/') + '/' + version, *auth]
         if cfg.get('ca'):

@@ -337,11 +337,11 @@ Running attempts keep running. The command performs these steps in order.
    publisher signs the manifest with its own key and moves the release into
    place atomically. The driver checks the returned artifact hashes against
    the original build. Keep the private deploy ledger across retries.
-5. Approves one signed target. On a replicated queue the leader checks that
-   both followers applied the approval, updates one at a time and waits for
-   each to rejoin before restarting itself. The elected leader enables worker
-   downloads. Workers verify the signature, version and artifact digest,
-   re-execute and adopt running attempts.
+5. Approves one signed target on a standalone queue. The driver stops before
+   approval on a replicated queue until the mixed-version voter upgrade path
+   is available. The restarted queue enables worker downloads. Workers verify
+   the signature, version and artifact digest, re-execute and adopt running
+   attempts. An interrupted transfer resumes from the bytes already received.
 6. Reads `myce status --sections machines` every 0.5 s. A fresh report must
    match the version and platform SHA-256 in one snapshot. The receipt in
    `~/.local/state/mycelium/deploys/VERSION/receipt.json` records each

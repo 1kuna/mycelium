@@ -21,7 +21,6 @@ import (
 	"io"
 	"log"
 	"maps"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,6 +87,10 @@ type Config struct {
 
 // ErrUpgraded: the binary was replaced; restart into it.
 var ErrUpgraded = errors.New("worker: upgraded; restart to adopt running work")
+
+// ErrReleaseRefused marks an incompatible or unverifiable manifest.
+// Retry other failures when the next check-in confirms the desired release.
+var ErrReleaseRefused = errors.New("release refused")
 
 // localNetworkHint explains "no route to host" from a Mac worker that SSH
 // can reach: macOS Local Network privacy blocks the launch agent. An
@@ -177,7 +180,7 @@ type worker struct {
 	custodyProofs     bool   // learned from a successful queue check-in
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
 	saved             bool   // this session is on disk for the next worker process
-	tried             string // release version last tried, so a failing upgrade isn't retried every check-in
+	refusedRelease    contract.ReleaseTarget
 	upgraded          bool
 	serviceRestart    bool
 	// startMu is held across Runner.Start; reexec, set under it once the
@@ -1080,22 +1083,21 @@ func (w *worker) rebindRecordsLocked() bool {
 	return ok
 }
 
-// upgrade applies a release the queue names once per version. Running work
+// upgrade applies a release the queue names. Running work
 // keeps running: the restarted worker adopts it.
 func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
-	if t == nil || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || t.Version == w.tried {
+	if t == nil {
+		w.refusedRelease = contract.ReleaseTarget{}
 		return
 	}
-	w.tried = t.Version
+	if w.upgraded || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || *t == w.refusedRelease {
+		return
+	}
+	w.refusedRelease = contract.ReleaseTarget{}
 	if err := w.cfg.Upgrade(ctx, *t); err != nil {
 		log.Printf("worker: upgrade to %s: %v", t.Version, err)
-		// A stalled queue or a dropped connection is retried at the next
-		// check-in that names the release; a refused artifact is not.
-		var api *contract.APIError
-		var nerr net.Error
-		unavailable := errors.As(err, &api) && (api.Code == contract.CodeQueueStalled || api.Status >= 500)
-		if unavailable || errors.As(err, &nerr) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-			w.tried = ""
+		if errors.Is(err, ErrReleaseRefused) {
+			w.refusedRelease = *t
 		}
 		return
 	}
