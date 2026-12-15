@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"time"
 )
 
 // A serving store produces a generation with every decision. Reclaim frees
@@ -63,6 +64,11 @@ func (b bitset) has(n int64) bool {
 
 // One call does about as much work as one decision step.
 const reclaimWork = 512
+
+// Every piece runs inside a decision's turn, so check-ins wait for it.
+// Marking only reads, and on a busy disk 512 uncached pages took seconds,
+// so it stops after this long and resumes from its in-memory list.
+const reclaimMarkTime = 50 * time.Millisecond
 
 // Reclaim does one bounded piece of collection in one transaction.
 func (s *Store) Reclaim(ctx context.Context) (err error) {
@@ -189,7 +195,11 @@ func (r *reclaim) reach(ref pageRef, kind ordering) {
 }
 
 func (r *reclaim) mark(ctx context.Context, tx *sql.Tx) error {
+	start := time.Now()
 	for range reclaimWork {
+		if time.Since(start) >= reclaimMarkTime {
+			return nil
+		}
 		if len(r.todo) == 0 {
 			r.phase, r.after = sweepPages, 0
 			return nil
