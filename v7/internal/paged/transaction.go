@@ -309,11 +309,15 @@ func (s *Store) AdvanceIndexed(ctx context.Context, b Binding, expected uint64, 
 	return s.step(ctx, b, expected, run, true, 32)
 }
 
-func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error), indexed bool, limit int) (Seal, bool, error) {
+func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error), indexed bool, limit int) (_ Seal, _ bool, err error) {
 	if !s.writer.TryLock() {
 		return Seal{}, false, busy("writer busy")
 	}
 	defer s.writer.Unlock()
+	if err := s.synchronous(false); err != nil {
+		return Seal{}, false, err
+	}
+	defer func() { err = errors.Join(err, s.synchronous(true)) }()
 	stop := ctx
 	ctx = uninterrupted(ctx)
 	p := preparation
@@ -564,6 +568,9 @@ func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
 	ctx = uninterrupted(ctx)
 	if b.Base != s.Current() {
 		return ErrBase
+	}
+	if err := s.synchronous(true); err != nil {
+		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

@@ -96,4 +96,8 @@ func TestReclaimKeepsServingStoreBounded(t *testing.T) {
 		t.Errorf("%d value pages outlived their value", n)
 	}
 	checkReleased(t, s)
+	// Steps and pieces commit unsynced; every other commit must still sync.
+	if mode := scalar(t, s, "PRAGMA synchronous"); mode != 2 {
+		t.Errorf("synchronous = %d after decisions, want FULL (2)", mode)
+	}
 }
