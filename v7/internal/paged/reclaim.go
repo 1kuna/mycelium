@@ -1,0 +1,331 @@
+package paged
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"strings"
+)
+
+// A serving store produces a generation with every decision. Reclaim frees
+// what the superseded ones leave behind, a bounded piece per call, so the
+// writer never waits for a whole sweep. The caller runs it after each
+// publication: the work done tracks the garbage made.
+//
+// One cycle drops superseded generations, marks every page and object
+// still reachable from a remaining root, then deletes the unmarked rows
+// that existed when marking began. Pages and objects are immutable and a
+// generation only ever reaches rows its base reached or rows written
+// later, so nothing unmarked below that boundary can become live again.
+// The state lives in memory; a restart begins a new cycle.
+type reclaim struct {
+	phase          reclaimPhase
+	pages, objects bitset // reachable rows
+	// Rows at or above these were written after marking began. Each is a
+	// placeholder row that stops SQLite reusing a smaller number meanwhile.
+	pageLimit, objectLimit int64
+	todo                   []reclaimRef
+	after                  int64
+}
+
+type reclaimPhase uint8
+
+const (
+	dropGenerations reclaimPhase = iota
+	markReachable
+	sweepPages
+	sweepObjects
+)
+
+type reclaimRef struct {
+	ref  pageRef
+	kind ordering
+}
+
+type bitset []uint64
+
+func (b *bitset) set(n int64) bool {
+	word := int(n >> 6)
+	if word >= len(*b) {
+		*b = append(*b, make([]uint64, word+1-len(*b))...)
+	}
+	bit := uint64(1) << (n & 63)
+	seen := (*b)[word]&bit != 0
+	(*b)[word] |= bit
+	return seen
+}
+
+func (b bitset) has(n int64) bool {
+	word := int(n >> 6)
+	return word < len(b) && b[word]&(1<<(n&63)) != 0
+}
+
+// One call does about as much work as one decision step.
+const reclaimWork = 512
+
+// Reclaim does one bounded piece of collection in one transaction.
+func (s *Store) Reclaim(ctx context.Context) (err error) {
+	if !s.writer.TryLock() {
+		return busy("writer busy")
+	}
+	defer s.writer.Unlock()
+	ctx = uninterrupted(ctx)
+	s.mu.Lock()
+	s.stats.Reclaims++
+	s.mu.Unlock()
+	// A piece that fails leaves marks that match nothing durable.
+	defer func() {
+		if err != nil {
+			s.reclaim = reclaim{}
+		}
+	}()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var indexed bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='indexed')").Scan(&indexed); err != nil || !indexed {
+		return err
+	}
+	r := &s.reclaim
+	switch r.phase {
+	case dropGenerations:
+		err = s.dropGenerations(ctx, tx)
+	case markReachable:
+		err = r.mark(ctx, tx)
+	case sweepPages:
+		err = s.sweepPages(tx)
+	case sweepObjects:
+		err = r.sweepObjects(tx)
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) dropGenerations(ctx context.Context, tx *sql.Tx) error {
+	s.mu.Lock()
+	keep := []any{s.head.id}
+	for id := range s.pins {
+		keep = append(keep, id)
+	}
+	s.mu.Unlock()
+	query := "SELECT id FROM generations WHERE id<0 AND id NOT IN (?" + strings.Repeat(",?", len(keep)-1) + ")"
+	var working bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='private_work')").Scan(&working); err != nil {
+		return err
+	}
+	if working {
+		query += " AND id NOT IN (SELECT gen FROM private_work UNION SELECT base FROM private_work)"
+	}
+	query += " LIMIT 1"
+	for work := int64(reclaimWork); work > 0; {
+		var id int64
+		err := tx.QueryRow(query, keep...).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return s.reclaim.begin(tx)
+		}
+		if err != nil {
+			return err
+		}
+		res, err := tx.Exec("DELETE FROM changed_keys WHERE (gen,k) IN (SELECT gen,k FROM changed_keys WHERE gen=? LIMIT ?)", id, work)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if work -= n + 1; n > 0 && work <= 0 {
+			return nil // the rest of this generation's keys wait for the next piece
+		}
+		for _, query := range []string{"DELETE FROM directory WHERE gen=?", "DELETE FROM indexed WHERE gen=?", "DELETE FROM generations WHERE id=?"} {
+			if _, err := tx.Exec(query, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// begin fixes the boundary and the roots. A root read here stays valid: a
+// published directory never changes, and a private one only loses old
+// pages or gains new ones.
+func (r *reclaim) begin(tx *sql.Tx) error {
+	*r = reclaim{phase: markReachable}
+	if err := tx.QueryRow("INSERT INTO index_pages(owner,data,digest) VALUES(0,x'00',x'') RETURNING id").Scan(&r.pageLimit); err != nil {
+		return err
+	}
+	if err := tx.QueryRow("INSERT INTO objects(size) VALUES(0) RETURNING id").Scan(&r.objectLimit); err != nil {
+		return err
+	}
+	rows, err := tx.Query("SELECT kind,ref FROM directory")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind int
+		var raw []byte
+		if err := rows.Scan(&kind, &raw); err != nil {
+			return err
+		}
+		var ref pageRef
+		if _, err := binary.Decode(raw, binary.BigEndian, &ref); err != nil {
+			return ErrCorrupt
+		}
+		r.reach(ref, ordering(kind))
+	}
+	return rows.Err()
+}
+
+func (r *reclaim) reach(ref pageRef, kind ordering) {
+	if ref.ID > 0 && !r.pages.set(ref.ID) {
+		r.todo = append(r.todo, reclaimRef{ref, kind})
+	}
+}
+
+func (r *reclaim) mark(ctx context.Context, tx *sql.Tx) error {
+	for range reclaimWork {
+		if len(r.todo) == 0 {
+			r.phase, r.after = sweepPages, 0
+			return nil
+		}
+		next := r.todo[len(r.todo)-1]
+		r.todo = r.todo[:len(r.todo)-1]
+		data, err := (directory{ctx, tx, 0, next.kind}).page(next.ref)
+		if err != nil {
+			return err
+		}
+		if next.ref.Branch {
+			refs, err := children(data)
+			if err != nil {
+				return err
+			}
+			for _, ref := range refs {
+				r.reach(ref, next.kind)
+			}
+		} else if next.kind == primary {
+			if len(data)%primary.width() != 0 {
+				return ErrCorrupt
+			}
+			for ; len(data) > 0; data = data[primary.width():] {
+				r.objects.set(int64(binary.BigEndian.Uint64(data[recordWidth:])))
+			}
+		}
+	}
+	return nil
+}
+
+// rows returns the next identifiers below the boundary in one table.
+func (r *reclaim) rows(tx *sql.Tx, table string, limit int64) ([]int64, error) {
+	rows, err := tx.Query("SELECT id FROM "+table+" WHERE id>? AND id<? ORDER BY id LIMIT ?", r.after, limit, reclaimWork)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Store) sweepPages(tx *sql.Tx) error {
+	r := &s.reclaim
+	ids, err := r.rows(tx, "index_pages", r.pageLimit)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		r.after = id
+		if r.pages.has(id) {
+			continue
+		}
+		if _, err := tx.Exec("DELETE FROM index_pages WHERE id=?", id); err != nil {
+			return err
+		}
+		s.pages.drop(id)
+	}
+	if len(ids) == 0 {
+		r.phase, r.after = sweepObjects, 0
+	}
+	return nil
+}
+
+func (r *reclaim) sweepObjects(tx *sql.Tx) error {
+	ids, err := r.rows(tx, "objects", r.objectLimit)
+	if err != nil {
+		return err
+	}
+	// A legacy generation names its values in facts, and a private one
+	// may still be writing a value that no key names yet.
+	named := "SELECT EXISTS(SELECT 1 FROM facts WHERE object=?1)"
+	var working bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='private_work')").Scan(&working); err != nil {
+		return err
+	}
+	if working {
+		named += " OR EXISTS(SELECT 1 FROM private_work WHERE building=?1)"
+	}
+	work := int64(reclaimWork)
+	for _, id := range ids {
+		if r.objects.has(id) {
+			r.after = id
+			continue
+		}
+		var live bool
+		if err := tx.QueryRow(named, id).Scan(&live); err != nil {
+			return err
+		}
+		if live {
+			r.after = id
+			continue
+		}
+		// Never offer a partly deleted value to a later comparison.
+		if _, err := tx.Exec("UPDATE objects SET bucket=NULL WHERE id=?", id); err != nil {
+			return err
+		}
+		res, err := tx.Exec("DELETE FROM pages WHERE rowid IN (SELECT rowid FROM pages WHERE object=? LIMIT ?)", id, work)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if work -= n + 1; n > 0 && work <= 0 {
+			return nil // a large value takes more than one piece
+		}
+		if _, err := tx.Exec("DELETE FROM objects WHERE id=?", id); err != nil {
+			return err
+		}
+		r.after = id
+	}
+	if len(ids) == 0 {
+		// Smaller numbers may be reused from here on.
+		if _, err := tx.Exec("DELETE FROM index_pages WHERE id=? AND owner=0", r.pageLimit); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM objects WHERE id=?", r.objectLimit); err != nil {
+			return err
+		}
+		*r = reclaim{}
+	}
+	return nil
+}
+
+// keepObject records a value that a later write found by its content
+// rather than through the generation it builds on.
+func (s *Store) keepObject(id int64) {
+	if s.reclaim.phase != dropGenerations {
+		s.reclaim.objects.set(id)
+	}
+}

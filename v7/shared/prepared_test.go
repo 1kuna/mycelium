@@ -548,6 +548,10 @@ func TestCheckpointInterruption(t *testing.T) {
 	if err := a.applyCommitted(ctx, entry); err != nil {
 		t.Fatal(err)
 	}
+	// Every applied command frees a piece of what earlier ones left.
+	if n := a.data.Stats().Reclaims; n != 1 {
+		t.Fatalf("applied command ran %d pieces of collection", n)
+	}
 	// The file reached disk, but compaction did not commit.
 	if _, err := a.data.SaveAt(ctx, a.root); err != nil {
 		t.Fatal(err)
