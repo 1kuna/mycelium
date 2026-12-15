@@ -3165,6 +3165,53 @@ func TestCommandSlowCheckinKeepsSample(t *testing.T) {
 	}
 }
 
+// Replay a delayed decision and a lost acknowledgement under steady
+// admission. Report wall costs independently of the injected queue delay.
+func TestCommandDecisionReplay(t *testing.T) {
+	e := testExecutor(t, t.TempDir())
+	commandBase(t, e)
+	clock := contract.NewFakeClock(t0.Add(time.Second))
+	var checkins, submits, syncs, cleanup []time.Duration
+	for i := range 100 {
+		s := spec("work")
+		s.SubmissionKey = fmt.Sprint("job-", i)
+		start := time.Now()
+		jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+		submits = append(submits, time.Since(start))
+		c := workerRound(uint64(i + 1))
+		c.Sample.At = clock.Now()
+		c.Attempts = []contract.AttemptReport{{Ref: contract.AttemptRef{Job: "released", Attempt: 1}, Phase: contract.PhaseReleased}}
+		f := workerChoices(e, 2)
+		f.Arrival = clock.Now().UnixNano()
+		if i == 49 {
+			clock.Advance(18 * time.Second)
+		}
+		f.Clock = clock.Now().UnixNano()
+		before := e.data.Stats()
+		start = time.Now()
+		receipt, root, err := workerCommandAt(t, e, command.Checkin, c, f)
+		must(t, err)
+		checkins = append(checkins, time.Since(start))
+		after := e.data.Stats()
+		syncs = append(syncs, after.Sync-before.Sync)
+		cleanup = append(cleanup, after.Cleanup-before.Cleanup)
+		if i == 49 {
+			c.Retry = true
+			retry, committed, err := workerCommand(t, e, command.Checkin, c, 2)
+			must(t, err)
+			if committed != nil || root == nil || *root != e.data.Current() || !reflect.DeepEqual(retry.Round, receipt.Round) {
+				t.Fatal("lost reply changed round or published another decision")
+			}
+		}
+		clock.Advance(time.Second)
+	}
+	for name, samples := range map[string][]time.Duration{"submit": submits, "checkin": checkins, "sync": syncs, "cleanup": cleanup} {
+		slices.Sort(samples)
+		t.Logf("%s n=%d p50=%s p99=%s max=%s", name, len(samples), samples[49], samples[98], samples[99])
+	}
+	checkPools(t, e)
+}
+
 func TestCommandRoundSnapshot(t *testing.T) {
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
