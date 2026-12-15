@@ -822,6 +822,10 @@ func expirableRow(v *paged.View, row int64, cutoff time.Time, names func() (jobN
 	return j, released, err
 }
 
+// attemptRow reads an attempt's control record, which holds everything
+// expiry decides on. It does not restore a migrated attempt from its source
+// slots: expireAttemptStep removes those first, and a removal that a
+// decision's budget cut short is read again when the next one resumes it.
 func attemptRow(v *paged.View, row int64) (store.PagedAttempt, error) {
 	var a store.PagedAttempt
 	data := store.Column(store.Attempts, row, "data")
@@ -833,13 +837,7 @@ func attemptRow(v *paged.View, row int64) (store.PagedAttempt, error) {
 	if found.Key == index {
 		data = index
 	}
-	if err := readWorkerJSON(v, data, &a); err != nil {
-		return a, err
-	}
-	if a.KeptRef != 0 {
-		err = restoreAttempt(v, &a, 3)
-	}
-	return a, err
+	return a, readWorkerJSON(v, data, &a)
 }
 
 // expireAttemptStep removes one record of an attempt row: first its log

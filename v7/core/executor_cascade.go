@@ -135,6 +135,11 @@ func (s *jobStep) countPiece(j *store.Job, before jobVersion) error {
 		return nil
 	}
 	f, key, err := s.family(j.Parent)
+	if errors.Is(err, paged.ErrMissing) && j.State.Terminal() {
+		// Retention removes a finished parent before its pieces, so
+		// there is no family left to count this piece in.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
