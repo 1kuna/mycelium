@@ -277,6 +277,9 @@ func (r *reclaim) sweepObjects(tx *sql.Tx) error {
 	}
 	work := int64(reclaimWork)
 	for _, id := range ids {
+		if work <= 0 {
+			return nil // never delete a value's row without its pages
+		}
 		if r.objects.has(id) {
 			r.after = id
 			continue

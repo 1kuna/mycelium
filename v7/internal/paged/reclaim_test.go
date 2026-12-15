@@ -92,5 +92,8 @@ func TestReclaimKeepsServingStoreBounded(t *testing.T) {
 	if err := s.Read(ctx, func(v *View) error { return v.Verify() }); err != nil {
 		t.Fatal(err)
 	}
+	if n := scalar(t, s, "SELECT count(*) FROM pages WHERE object NOT IN (SELECT id FROM objects)"); n != 0 {
+		t.Errorf("%d value pages outlived their value", n)
+	}
 	checkReleased(t, s)
 }
