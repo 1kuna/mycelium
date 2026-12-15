@@ -50,6 +50,8 @@ func currentDemand(v *paged.View) (contract.DemandVersion, int64, error) {
 
 // The scratch database is private to one consumer. No SQL transaction
 // here holds the replica writer or a WAL reader on its database.
+// Its cursor only saves rework, so commits skip fsync: the planner runs
+// one step per source inside the decision's turn.
 const demandSchema = `
 PRAGMA cache_size=-2048; PRAGMA max_page_count=32768;
 CREATE TABLE IF NOT EXISTS progress(id INTEGER PRIMARY KEY, state BLOB, checksum TEXT);
@@ -82,7 +84,7 @@ type demandBuild struct {
 
 func openDemand(path string) (*sql.DB, error) {
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	dsn := u.String() + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_pragma=cache_size(-2048)&_pragma=wal_autocheckpoint(128)&_pragma=max_page_count(32768)"
+	dsn := u.String() + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=cache_size(-2048)&_pragma=wal_autocheckpoint(128)&_pragma=max_page_count(32768)"
 	if path == "" {
 		dsn = ""
 	}
