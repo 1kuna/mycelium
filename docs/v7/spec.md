@@ -294,7 +294,8 @@ built whole. What package `plan` must do:
    work leaves a machine that is the only one able to run waiting work. A
    move costs the measured save plus setup at the destination. One guard
    replaces every r6.77 back-off: after two planned stops, a job runs at
-   least its measured move cost before another priority stop. Production
+   least its measured move cost before another stop by work of its own
+   tier; a higher tier never waits behind it (MY-78). Production
    never yields to non-production. Only production or higher-ranked work can
    preempt interactive work. Lower-ranked jobs wait or use another route.
 8. **Every waiting job has one reason** (`contract.Reason`) with owner,

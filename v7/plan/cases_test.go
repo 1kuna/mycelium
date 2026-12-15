@@ -543,22 +543,46 @@ func TestOpeningRejectsForecastOnlyBackfill(t *testing.T) {
 	}
 }
 
-// The one guard: after two planned stops a job runs at least its move cost
-// before another priority stop.
+// The one guard keeps a twice-moved job running for its move cost against
+// moves that priority does not demand (scarce-host yield). Higher-ranked work
+// never waits behind it (MY-78): a production job of a higher policy tier
+// moves a resumable lower-tier production job the moment it starts.
 func TestTwoStopGuard(t *testing.T) {
+	policy := contract.Policy{Revision: 110, Tiers: []contract.Tier{
+		{Name: "first", Selectors: []string{"first/production"}},
+		{Name: "rest", Selectors: []string{"*/production"}},
+	}}
+	for _, ran := range []time.Duration{time.Second, time.Hour} {
+		m := node("gpu", 8, 96, card{"cuda:0", "cuda", 96})
+		lower := cardJob("lower", "cuda", 1, 2, 64, 8)
+		lower.Project, lower.Class, lower.Resumable, lower.Preemptible, lower.PlannedStops = "other", "production", true, true, 2
+		run(&m, &lower, t0.Add(-ran), "cuda:0")
+		higher := cardJob("higher", "cuda", 1, 2, 64, 8)
+		higher.Project, higher.Class, higher.Queued = "first", "production", t0
+		s := snapshot([]contract.MachineView{m}, lower, higher)
+		s.Policy = policy
+		p := planChecked(t, s)
+		if len(p.Stops) != 1 || p.Stops[0].Ref.Job != "lower" || p.Stops[0].For != "higher" ||
+			p.Stops[0].Cause != contract.StopRank || !p.Stops[0].Save {
+			t.Fatalf("lower ran %v: stops %+v, reason %+v", ran, p.Stops, p.Reasons["higher"])
+		}
+	}
+
 	for _, c := range []struct {
 		ran  time.Duration
 		stop bool
 	}{{time.Minute, false}, {time.Hour, true}} {
-		m := node("a", 8, 64)
-		victim := cpuJob("victim", 8, 8)
-		victim.Resumable, victim.PlannedStops = true, 2
-		run(&m, &victim, t0.Add(-c.ran))
-		prod := cpuJob("prod", 8, 8)
-		prod.Class = "production"
-		p := planChecked(t, snapshot([]contract.MachineView{m}, victim, prod))
-		if got := len(p.Stops) == 1 && p.Stops[0].For == "prod" && p.Stops[0].Cause == contract.StopPreempt; got != c.stop {
-			t.Fatalf("ran %v: stops %+v, want stop %v", c.ran, p.Stops, c.stop)
+		gpu, cpu := node("gpu", 8, 64, card{"cuda:0", "cuda", 24}), node("cpu", 8, 64)
+		portable := cpuJob("portable", 8, 8)
+		portable.Resumable, portable.PlannedStops = true, 2
+		run(&gpu, &portable, t0.Add(-c.ran))
+		gpu.Running[0].LastSave = t0.Add(-time.Minute)
+		other := cpuJob("other", 8, 8)
+		run(&cpu, &other, t0.Add(-time.Hour))
+		j := cardJob("j", "cuda", 1, 4, 8, 8)
+		p := planChecked(t, snapshot([]contract.MachineView{gpu, cpu}, portable, other, j))
+		if got := len(p.Stops) == 1 && p.Stops[0].Cause == contract.StopYield; got != c.stop {
+			t.Fatalf("ran %v: stops %+v, want yield %v", c.ran, p.Stops, c.stop)
 		}
 	}
 }

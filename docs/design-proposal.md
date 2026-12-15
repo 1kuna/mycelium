@@ -255,7 +255,7 @@ queue's hold and admission code in r6.77.
 | Production preemption back-off | `production_admission.go` | Deleted: folds into the one guard below |
 | Stay off a host while a production stage there is pending; "waiting for production to finish starting" | `productionGapReason`, `production_admission` hold | Subsumed: the pending stage is a head and its claim fences the room |
 | A mover stays off the machine it left | `Yield` in `fit` | Subsumed: the demand's claim keeps that room |
-| Rank-reclaim guard (fixed 30 minutes to 2 hours), two-stop run window, production repeated-stop protection | `fences.go`, [Moving work](#moving-work) | Merged into one guard: after two planned stops, a job runs for at least its measured move cost before another priority stop |
+| Rank-reclaim guard (fixed 30 minutes to 2 hours), two-stop run window, production repeated-stop protection | `fences.go`, [Moving work](#moving-work) | Merged into one guard: after two planned stops, a job runs for at least its measured move cost before another same-tier stop; a higher tier never waits (MY-78) |
 | Transient build retry timer | `waiting_for_builder` | Deleted: the build route's success. A deterministic failure stays "needs you" |
 | One build per worker | `build_turn` | Deleted: a build charges the cores, memory and disk it's measured to use |
 | Device setup waits for all accelerator work on the worker | `build` | Deleted: setup holds only its card, unless its recipe asks for the host (#2832) |

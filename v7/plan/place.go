@@ -613,7 +613,8 @@ func permitsRestart(waiter, batch *contract.JobView) bool {
 // cause says whether a running attempt may be stopped for j, and why.
 // Production yields only to production, and interactive yields only to higher
 // rank. Preemptive tiers and reclaimable backfill can make room immediately.
-// The repeat-stop guard gives displaced jobs time to recoup their move cost.
+// The repeat-stop guard gives displaced jobs time to recoup their move cost
+// against same-tier moves; a higher tier never waits behind it (MY-78).
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
 	if h.stopping || h.a == nil || h.job == nil || p.now.Before(j.v.ReplacementUntil) {
 		return "", false
@@ -621,10 +622,10 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 	if j.v.Class == "interactive" && !h.a.Resumable && !permitsRestart(j.v, h.job.v) {
 		return "", false
 	}
-	if h.a.Class == "production" && j.v.Class != "production" || p.guarded(h) {
+	hr, jr := h.job.rank, j.rank
+	if h.a.Class == "production" && j.v.Class != "production" || hr.tier <= jr.tier && p.guarded(h) {
 		return "", false
 	}
-	hr, jr := h.job.rank, j.rank
 	if h.a.Class == "interactive" && jr.compare(hr) >= 0 {
 		return "", false
 	}
@@ -642,7 +643,7 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 }
 
 // guarded is the one guard: after two planned stops a job runs at least its
-// measured move cost before another priority stop.
+// measured move cost before another same-tier stop.
 func (p *pass) guarded(h *holder) bool {
 	return h.job.v.PlannedStops >= 2 && p.now.Sub(h.a.StartedAt) < p.moveCost(h.job.v, h.a.Machine)
 }
