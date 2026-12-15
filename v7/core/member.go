@@ -57,7 +57,7 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	// A voter may not read its projection until it joins; it builds the
 	// index in the background and walks every row until then.
 	go func() {
-		if err := e.prime(ctx); err != nil && ctx.Err() == nil {
+		if err := e.prime(ctx, cfg.Clock); err != nil && ctx.Err() == nil {
 			log.Printf("queue: finished-job index not built: %v", err)
 		}
 	}()
