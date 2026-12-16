@@ -167,7 +167,6 @@ type worker struct {
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	prefetchJob       string            // the waiting job whose inputs this worker last began staging
 	prefetchStop      context.CancelFunc
-	retiredCaches     []contract.RetiredCache
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
 	memoryAt          time.Time // when the last memory reading finished on this clock
@@ -351,9 +350,6 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			return
 		case <-next:
 			w.repairDarwinAccounts()
-			if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("worker: retired r6.77 caches: %v", err)
-			}
 			if err := w.cfg.Stager.PruneStaging(); err != nil && ctx.Err() == nil {
 				log.Printf("worker: abandoned staging: %v", err)
 			}
@@ -1477,7 +1473,6 @@ func (w *worker) checkin() contract.Checkin {
 			c.Sample.DarwinRepair = w.darwinRepair
 		}
 	}
-	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	// A memory-only update never renews the disk reading. That reading is
 	// stale once a full sample failed to replace it, or one in flight has
 	// missed its period, as the memory rule below judges a missed reading.
