@@ -205,9 +205,14 @@ func (s *Store) openStored(sha string, size int64) (*os.File, os.FileInfo, bool,
 	return f, info, gone, err
 }
 
-func (s *Store) Stat(_ context.Context, ref contract.FileRef) (bool, error) {
+func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 	if !validRef(ref) {
 		return false, ErrIntegrity
+	}
+	if s.expired != nil {
+		if gone, err := s.expired(ctx, ref.SHA256); gone || err != nil {
+			return false, err
+		}
 	}
 	f, _, gone, err := s.find(ref.SHA256, ref.SizeBytes)
 	if f != nil {
@@ -233,49 +238,80 @@ func (s *Store) LocalExpiryMarker(sha string) (bool, error) {
 	return exists(s.gonePath(sha))
 }
 
-// RestoreLegacyReplacement removes a stale hot marker if the replacement's
-// bytes still exist. Startup calls this before serving or starting demotion.
-func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileRef) (bool, error) {
+// RestoreLegacyReplacement probes a replacement hidden by a legacy
+// marker. Cold I/O runs without the publication lock. The final hot
+// check and ordered settlement serialize with same-digest uploads.
+func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileRef, current func() (bool, error), settle func(bool) error) error {
 	if !validRef(ref) {
-		return false, ErrIntegrity
+		return ErrIntegrity
 	}
-	release, err := s.lockPublication(ctx, ref.SHA256)
+	sha := ref.SHA256
+	if s.cold != nil {
+		if _, busy := s.cold.mutations.LoadOrStore(sha, struct{}{}); busy {
+			return unavailable()
+		}
+		defer s.cold.mutations.Delete(sha)
+	}
+	f, err := os.Open(s.blobPath(sha))
+	hot, err := replacementBlob(f, err, ref)
+	if err != nil {
+		return err
+	}
+	var cold bool
+	probedCold := !hot && s.cold != nil
+	if probedCold {
+		cold, err = s.cold.restoreReplacement(ref)
+		if err != nil {
+			return err
+		}
+	}
+	release, err := s.lockPublication(ctx, sha)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if ok, err := current(); err != nil || !ok {
+		return err
+	}
+	lock := s.placement(sha)
+	lock.Lock()
+	f, err = os.Open(s.blobPath(sha))
+	hot, err = replacementBlob(f, err, ref)
+	present := hot || cold
+	if err == nil && present {
+		marker := s.gonePath(sha)
+		err = unlink(marker)
+		if err == nil {
+			err = localfs.SyncParent(marker)
+		}
+	}
+	lock.Unlock()
+	if err != nil {
+		return err
+	}
+	if !present {
+		if peer, _ := s.index.elsewhere(sha, ref.SizeBytes); peer || s.cold != nil && !probedCold {
+			return unavailable()
+		}
+	}
+	return settle(present)
+}
+
+// A marker is never evidence of absence. Validate the opened inode and
+// distinguish a verified missing name from an unexpected file or I/O error.
+func replacementBlob(f *os.File, err error, ref contract.FileRef) (bool, error) {
+	if missing(err) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	defer release()
-	f, err := os.Open(s.blobPath(ref.SHA256))
-	if err != nil && !missing(err) {
-		return false, err
+	info, err := f.Stat()
+	if err == nil && (!info.Mode().IsRegular() || info.Size() != ref.SizeBytes) {
+		err = ErrIntegrity
 	}
-	if f != nil {
-		f, _, _, err = checkedBlob(f, ref.SizeBytes)
-		if err != nil {
-			return false, err
-		}
-	}
-	if f == nil && s.cold != nil {
-		root, err := s.cold.open()
-		if err != nil {
-			return false, err
-		}
-		defer root.Close()
-		f, _, _, err = openColdBlob(root, ref.SHA256, ref.SizeBytes, s.cold.restoring.Load())
-		if err != nil {
-			return false, err
-		}
-	}
-	if f == nil {
-		return false, nil
-	}
-	if err := f.Close(); err != nil {
-		return false, err
-	}
-	marker := s.gonePath(ref.SHA256)
-	if err := unlink(marker); err != nil {
-		return false, err
-	}
-	return true, localfs.SyncParent(marker)
+	err = errors.Join(err, f.Close())
+	return err == nil, err
 }
 
 func (s *Store) Expired(ctx context.Context, ref contract.FileRef) (bool, error) {

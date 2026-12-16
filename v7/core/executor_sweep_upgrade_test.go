@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,7 +62,13 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 		return nil
 	}))
 	root := t.TempDir()
-	blobs, err := files.OpenStore(root, 0)
+	var m *Member
+	blobs, err := files.OpenStore(root, 0, files.OnExpired(func(ctx context.Context, sha string) (bool, error) {
+		if m == nil {
+			return false, nil
+		}
+		return m.FileExpired(ctx, sha)
+	}))
 	must(t, err)
 	// An old unlink can install its local marker before the NAS operation
 	// or the acknowledgement. The second marker has no acknowledgement. The
@@ -83,12 +91,15 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	dir := e.scratch
 	must(t, e.data.Close())
 	e = testExecutor(t, dir)
-	m := readMember(t, env, e)
+	m = readMember(t, env, e)
+	m.seal = &contract.TerminalSeal{}
 	m.config.Blobs = blobs
+	cold := filepath.Join(t.TempDir(), "not-mounted")
+	blobs.WithColdTier(cold, "", 0, m, env.clock, nil)
 	// Startup conversion is one root publication, and another startup is a no-op.
 	index := e.data.Current().Index
-	must(t, m.upgradeFileSweep(ctx))
-	must(t, m.upgradeFileSweep(ctx))
+	must(t, m.UpgradeLegacyFileSweep(ctx))
+	must(t, m.UpgradeLegacyFileSweep(ctx))
 	if got := e.data.Current().Index; got != index+1 {
 		t.Fatalf("startup published %d roots", got-index)
 	}
@@ -102,26 +113,80 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 		}
 		return nil
 	}))
-	var reclaimed []SweepTarget
-	must(t, m.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
-		reclaimed = append(reclaimed, target)
-		return nil
-	}))
-	if len(reclaimed) != 3 || reclaimed[0].Ref != ref(1) || reclaimed[1].Ref != ref(2) || reclaimed[2].Ref != lost || reclaimed[2].Generation == 0 {
-		t.Fatalf("wrong reclamation obligations: %+v", reclaimed)
-	}
-	for _, target := range reclaimed {
-		if target.Ordinal == 0 {
-			t.Fatalf("unbound reclamation obligation: %+v", target)
+	// The replacement with no hot copy would open the missing NAS if
+	// startup attempted reconciliation. Its index must remain intact.
+	checkServing := func() {
+		t.Helper()
+		_, indexed, err := m.IndexedFile(lost.SHA256)
+		must(t, err)
+		if !indexed {
+			t.Fatal("quarantined replacement was removed from the index")
 		}
+		response := httptest.NewRecorder()
+		blobs.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/files/blobs/"+lost.SHA256, nil))
+		if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), contract.CodeFileStoreUnavailable) {
+			t.Fatalf("quarantined replacement: %d %s", response.Code, response.Body.String())
+		}
+		must(t, m.SetSetting(ctx, "available", []byte("true")))
 	}
+	checkServing()
+	if err := m.ReconcileLegacyReplacements(ctx); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing NAS should leave a visible error: %v", err)
+	}
+	checkServing()
 	got, err := blobs.Open(ctx, replacement)
 	must(t, err)
 	data, err := io.ReadAll(got)
 	must(t, err)
 	must(t, got.Close())
 	if string(data) != bytes {
-		t.Fatalf("replacement read %q", data)
+		t.Fatalf("hot replacement read %q", data)
+	}
+
+	// Restart before repair to exercise the persisted pending record.
+	must(t, e.data.Close())
+	e = testExecutor(t, dir)
+	m = readMember(t, env, e)
+	m.seal = &contract.TerminalSeal{}
+	blobs.WithColdTier(cold, "", 0, m, env.clock, nil)
+	stalled := stalledLegacyRestore{Store: blobs, entered: make(chan struct{}), release: make(chan struct{})}
+	m.config.Blobs = stalled
+	// The configured replacement probe is blocked from the moment this
+	// startup begins. Only the later maintenance pass should enter it.
+	startupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	must(t, m.UpgradeLegacyFileSweep(startupCtx))
+	select {
+	case <-stalled.entered:
+		t.Fatal("startup entered the replacement probe")
+	default:
+	}
+	checkServing()
+	done := make(chan error, 1)
+	go func() { done <- m.ReconcileLegacyReplacements(ctx) }()
+	select {
+	case <-stalled.entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	checkServing()
+	must(t, os.Mkdir(cold, 0o700))
+	close(stalled.release)
+	must(t, <-done)
+	m.config.Blobs = blobs
+
+	var reclaimed []SweepTarget
+	must(t, m.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
+		reclaimed = append(reclaimed, target)
+		return nil
+	}))
+	if len(reclaimed) != 2 || reclaimed[0].Ref != ref(1) || reclaimed[1].Ref != ref(2) {
+		t.Fatalf("wrong reclamation obligations: %+v", reclaimed)
+	}
+	for _, target := range reclaimed {
+		if target.Ordinal == 0 {
+			t.Fatalf("unbound reclamation obligation: %+v", target)
+		}
 	}
 	for n, ref := range refs {
 		digest := ref.SHA256
@@ -132,6 +197,21 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 		if expired != (n < 2 || n == 4) || indexed == expired {
 			t.Fatalf("file %d expired=%t indexed=%t", n, expired, indexed)
 		}
+	}
+}
+
+type stalledLegacyRestore struct {
+	*files.Store
+	entered, release chan struct{}
+}
+
+func (s stalledLegacyRestore) RestoreLegacyReplacement(ctx context.Context, ref contract.FileRef, current func() (bool, error), settle func(bool) error) error {
+	close(s.entered)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.release:
+		return s.Store.RestoreLegacyReplacement(ctx, ref, current, settle)
 	}
 }
 

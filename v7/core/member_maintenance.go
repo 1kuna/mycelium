@@ -66,7 +66,10 @@ func (m *Member) FileExpired(ctx context.Context, sha string) (bool, error) {
 	err := m.read(ctx, func(v *paged.View) error {
 		generation, err := currentGeneration(v, sha)
 		expired = generation == removedGeneration
-		return err
+		if err != nil || expired {
+			return err
+		}
+		return requireReconciledFile(v, sha)
 	})
 	return expired, err
 }

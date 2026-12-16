@@ -1056,9 +1056,67 @@ func TestRestoreLegacyReplacementFromCold(t *testing.T) {
 	if err := s.expireLocal(ref); err != nil {
 		t.Fatal(err)
 	}
-	restored, err := s.RestoreLegacyReplacement(t.Context(), ref)
+	cold.restoring.Store(true)
+	writeFile(t, path+".expired", nil)
+	var restored bool
+	err := s.RestoreLegacyReplacement(t.Context(), ref, func() (bool, error) { return true, nil }, func(present bool) error {
+		restored = present
+		return nil
+	})
 	if err != nil || !restored {
 		t.Fatalf("restored cold replacement = %t, %v", restored, err)
+	}
+	readBlob(t, s, ref, contents)
+}
+
+func TestLegacyReplacementProbeDoesNotBlockUpload(t *testing.T) {
+	s, cold, index, _ := coldFixture(t)
+	const contents = "replacement uploaded while share is blocked"
+	ref := putHot(t, s, index, contents)
+	if err := s.expireLocal(ref); err != nil {
+		t.Fatal(err)
+	}
+	open := cold.open
+	entered, release := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cold.open = func() (*os.Root, error) {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return open()
+		}
+	}
+	published := false // published under the same-digest publication lock
+	s.stored = func(contract.FileRef) error {
+		published = true
+		return nil
+	}
+	settled := false
+	done := make(chan error, 1)
+	go func() {
+		done <- s.RestoreLegacyReplacement(ctx, ref, func() (bool, error) {
+			return !published, nil
+		}, func(bool) error {
+			settled = true
+			return nil
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconciliation did not enter the cold probe")
+	}
+	uploadCtx, cancelUpload := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelUpload()
+	if err := s.Put(uploadCtx, strings.NewReader(contents), ref); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil || settled {
+		t.Fatalf("superseded probe settled = %t, %v", settled, err)
 	}
 	readBlob(t, s, ref, contents)
 }

@@ -124,6 +124,17 @@ func (c *ColdTier) restoreExpiry(ctx context.Context, cold *os.Root) error {
 		if !expired || !validSHA(sha) || filepath.ToSlash(blobPath("", sha))+".expired" != path {
 			return nil
 		}
+		if _, busy := c.mutations.LoadOrStore(sha, struct{}{}); busy {
+			return unavailable()
+		}
+		defer c.mutations.Delete(sha)
+		// A replacement repair could already have removed this entry
+		// after WalkDir read the directory.
+		if _, err := cold.Lstat(path); missing(err) {
+			return nil
+		} else if err != nil {
+			return err
+		}
 		s := c.hot
 		lock := s.placement(sha)
 		lock.Lock()

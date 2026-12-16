@@ -388,3 +388,31 @@ func TestMemberResumeIgnoresUnrelatedExpiry(t *testing.T) {
 		t.Fatal("fixture did not expire the unrelated upload")
 	}
 }
+
+func TestMemberResumesWith32000Inputs(t *testing.T) {
+	env := newEnv(t)
+	spec := spec("checkpoint")
+	spec.Files = make(contract.FileManifest, 32_000)
+	for i := 1; i <= 32_000; i++ {
+		file := ref(i)
+		spec.Files[fmt.Sprintf("input-%05d", i)] = file
+		env.blobs.add(file)
+	}
+	marker := ref(32_001)
+	env.blobs.add(marker)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "recoverable", Spec: spec, State: contract.StateFailed,
+			Diagnostic: "infrastructure_retries_exhausted", FinishedAt: tptr(t0), Queued: t0, Revision: 1,
+			Checkpoint: &store.Checkpoint{Generation: 1, Marker: marker}})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	m := readMember(t, env, e)
+	ctx := t.Context()
+	must(t, m.SetSetting(ctx, "large-resume-test", []byte("true")))
+	job, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
+	must(t, err)
+	if job.State != contract.StateQueued {
+		t.Fatalf("resume with %d inputs returned %s", len(spec.Files), job.State)
+	}
+}

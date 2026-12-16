@@ -34,6 +34,8 @@ const (
 	retentionEvidence
 	fileRenewals
 	fileRenewalJobs
+	legacyReplacement
+	fileExpiryRevision
 )
 
 func maintenanceKey(owner, n uint64) paged.Key {
@@ -123,6 +125,10 @@ func (p fileExpiryBatch) apply(t *store.PagedTx, c *paged.Cursor, f command.Fact
 	item := p.Items[c.Ordinal]
 	c.Ordinal++
 	sha := item.File.SHA256
+	pending, err := pendingLegacyReplacement(t.Batch().View(), sha)
+	if pending || err != nil {
+		return false, err
+	}
 	var current store.File
 	found, err := pagedRow(t.Batch().View(), store.Files, sha, &current)
 	if err != nil || !found {
@@ -152,7 +158,10 @@ func expireFile(t *store.PagedTx, item sweepItem, revision, ordinal uint64) erro
 	if err := putJSON(b, target.key(), item); err != nil {
 		return err
 	}
-	return putJSON(b, fileKey(fileCleanup, sha), target)
+	if err := putJSON(b, fileKey(fileCleanup, sha), target); err != nil {
+		return err
+	}
+	return putJSON(b, maintenanceKey(fileExpiryRevision, 0), revision)
 }
 
 func (item sweepItem) target(revision, ordinal uint64) SweepTarget {
@@ -209,7 +218,7 @@ func requireUnexpiredFile(v *paged.View, sha string) error {
 	if generation == removedGeneration {
 		return reupload("file")
 	}
-	return nil
+	return requireReconciledFile(v, sha)
 }
 
 func readFileCustody(v *paged.View) (map[string]bool, error) {

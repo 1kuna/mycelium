@@ -26,12 +26,12 @@ type legacySweepMarker struct {
 
 type legacySweepUpgrade struct {
 	Sweep legacySweep
-	// Indexed generations whose old marker still represents absent bytes.
+	// Local markers, bound to the indexed generations at cutover.
 	Marked []legacySweepMarker
 }
 
-// UpgradeLegacyFileSweep runs before the node starts serving, after the
-// blob store can see both its hot and cold copies.
+// UpgradeLegacyFileSweep converts the old sweep before serving, using only
+// local markers. Replacement verification is durable background work.
 func (m *Member) UpgradeLegacyFileSweep(ctx context.Context) error {
 	if m.seal == nil {
 		return nil
@@ -39,9 +39,8 @@ func (m *Member) UpgradeLegacyFileSweep(ctx context.Context) error {
 	return m.upgradeFileSweep(ctx)
 }
 
-// The returned writer is exclusive and has not started serving. A stale
-// marker is cleared durably only when its replacement still has a copy.
-// The remaining marker settlements and old fence removals publish together.
+// The returned writer is exclusive and has not started serving. Pending
+// replacements and old fence removal publish in the same decision.
 func (m *Member) upgradeFileSweep(ctx context.Context) error {
 	var upgrade legacySweepUpgrade
 	err := m.exec.data.Read(ctx, func(v *paged.View) error {
@@ -57,7 +56,6 @@ func (m *Member) upgradeFileSweep(ctx context.Context) error {
 		}
 		markers, ok := m.config.Blobs.(interface {
 			LocalExpiryMarker(string) (bool, error)
-			RestoreLegacyReplacement(context.Context, contract.FileRef) (bool, error)
 		})
 		if !ok {
 			return errors.New("cannot reconcile an unfinished file sweep without its local expiry markers")
@@ -81,16 +79,9 @@ func (m *Member) upgradeFileSweep(ctx context.Context) error {
 			if !marked {
 				continue
 			}
-			if generation != item.Generation {
-				restored, err := markers.RestoreLegacyReplacement(ctx, item.File.FileRef)
-				if err != nil {
-					return err
-				}
-				if restored {
-					continue
-				}
-			}
-			upgrade.Marked = append(upgrade.Marked, legacySweepMarker{n, generation})
+			upgrade.Marked = append(upgrade.Marked, legacySweepMarker{
+				Ordinal: n, Generation: generation,
+			})
 		}
 		return nil
 	})
@@ -152,14 +143,18 @@ func (u legacySweepUpgrade) apply(t *store.PagedTx, c *paged.Cursor, f command.F
 			// Untouched files go back through normal custody and age checks.
 			return false, nil
 		}
-		item.Generation = u.Marked[c.After.Ordinal].Generation
+		mark := u.Marked[c.After.Ordinal]
 		c.After.Ordinal++
 		generation, err := currentGeneration(b.View(), sha)
 		if err != nil {
 			return false, err
 		}
-		if generation != item.Generation {
+		if generation != mark.Generation {
 			return false, command.ErrConflict
+		}
+		if item.Generation != generation {
+			item.Generation = generation
+			return false, putJSON(b, fileKey(legacyReplacement, sha), item)
 		}
 		return false, expireFile(t, item, f.Sequence+1, c.Ordinal)
 	}
@@ -168,4 +163,106 @@ func (u legacySweepUpgrade) apply(t *store.PagedTx, c *paged.Cursor, f command.F
 		return false, b.Delete(maintenanceKey(legacySweepSuccess, c.Ordinal-u.Sweep.Total))
 	}
 	return true, b.Delete(header)
+}
+
+type legacyReplacementResult struct {
+	SHA        string
+	Generation uint64
+	Present    bool
+}
+
+func pendingLegacyReplacement(v *paged.View, sha string) (bool, error) {
+	key := fileKey(legacyReplacement, sha)
+	row, err := v.Seek(key)
+	if errors.Is(err, io.EOF) {
+		return false, nil
+	}
+	return row.Key == key, err
+}
+
+func requireReconciledFile(v *paged.View, sha string) error {
+	pending, err := pendingLegacyReplacement(v, sha)
+	if pending && err == nil {
+		return apiErr(503, contract.CodeFileStoreUnavailable, "file availability is pending legacy expiry reconciliation")
+	}
+	return err
+}
+
+func (r legacyReplacementResult) apply(t *store.PagedTx, f command.Facts) (bool, error) {
+	b := t.Batch()
+	key := fileKey(legacyReplacement, r.SHA)
+	var item sweepItem
+	err := readJSON(b.View(), key, &item)
+	if errors.Is(err, paged.ErrMissing) || err == nil && item.Generation != r.Generation {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if r.Present {
+		return true, b.Delete(key)
+	}
+	// Both copies are already absent. Record logical expiry without
+	// creating a physical deletion that could race a fresh upload.
+	if err := replaceGeneration(b, r.SHA, removedGeneration); err != nil {
+		return false, err
+	}
+	if err := t.Delete(store.Files, r.SHA); err != nil {
+		return false, err
+	}
+	return true, putJSON(b, maintenanceKey(fileExpiryRevision, 0), f.Sequence+1)
+}
+
+// ReconcileLegacyReplacements visits pending items without pinning a queue
+// snapshot across a volume probe. A failed item remains pending for retry.
+func (m *Member) ReconcileLegacyReplacements(ctx context.Context) error {
+	after := maintenanceKey(legacyReplacement, 0)
+	var first error
+	for ctx.Err() == nil {
+		var item sweepItem
+		err := m.read(ctx, func(v *paged.View) error {
+			row, err := v.Next(after)
+			if err != nil {
+				return err
+			}
+			if row.Space != after.Space || row.Owner != after.Owner {
+				return io.EOF
+			}
+			after = row.Key
+			return readJSON(v, after, &item)
+		})
+		if errors.Is(err, io.EOF) {
+			return first
+		}
+		if err != nil {
+			return err
+		}
+		blobs, ok := m.config.Blobs.(interface {
+			RestoreLegacyReplacement(context.Context, contract.FileRef, func() (bool, error), func(bool) error) error
+		})
+		if !ok {
+			return errors.New("cannot reconcile legacy expiry without its blob store")
+		}
+		sha := item.File.SHA256
+		err = blobs.RestoreLegacyReplacement(ctx, item.File.FileRef, func() (bool, error) {
+			var current bool
+			err := m.read(ctx, func(v *paged.View) error {
+				var pending sweepItem
+				err := readJSON(v, fileKey(legacyReplacement, sha), &pending)
+				if errors.Is(err, paged.ErrMissing) {
+					return nil
+				}
+				current = pending.Generation == item.Generation
+				return err
+			})
+			return current, err
+		}, func(present bool) error {
+			result := legacyReplacementResult{SHA: sha, Generation: item.Generation, Present: present}
+			return m.request(ctx, command.Request{Op: command.SettleLegacyReplacement}, result, 0, true, nil)
+		})
+		if err != nil && first == nil {
+			first = err
+		}
+	}
+	return ctx.Err()
 }

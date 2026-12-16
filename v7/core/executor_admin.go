@@ -167,6 +167,12 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 			return nil, command.ErrFormat
 		}
 		method, canonical, a.value = "upgrade-file-sweep", upgrade, upgrade
+	case command.SettleLegacyReplacement:
+		var result legacyReplacementResult
+		if err := decode(&result); err != nil || in.Epoch != 0 || !contract.ValidSHA(result.SHA) || result.Generation == removedGeneration {
+			return nil, command.ErrFormat
+		}
+		method, canonical, a.value = "settle-legacy-replacement", result, result
 	case command.CondemnFiles:
 		var batch fileExpiryBatch
 		if err := decode(&batch); err != nil || in.Epoch != 0 || !batch.valid() {
@@ -388,13 +394,8 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		if err := decode(&r); err != nil {
 			return nil, err
 		}
-		if r.JobDigest == [32]byte{} && len(r.Files) != 0 {
+		if r.JobDigest == [32]byte{} && r.ExpiryRevision != 0 {
 			return nil, command.ErrFormat
-		}
-		for i, sha := range r.Files {
-			if !contract.ValidSHA(sha) || i > 0 && r.Files[i-1] >= sha {
-				return nil, command.ErrFormat
-			}
 		}
 		a.key, a.value = first, r
 		method, canonical = "resume", struct {
@@ -675,6 +676,8 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.value.(retentionImport).apply(v, t, c, f)
 	case command.UpgradeFileSweep:
 		return a.value.(legacySweepUpgrade).apply(t, c, f)
+	case command.SettleLegacyReplacement:
+		return a.value.(legacyReplacementResult).apply(t, f)
 	case command.CondemnFiles:
 		return a.value.(fileExpiryBatch).apply(t, c, f)
 	case command.RenewFileRetention:

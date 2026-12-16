@@ -136,7 +136,10 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeBlobExpiry(w http.ResponseWriter, gone bool, err error) {
-	if err != nil {
+	var storage *contract.APIError
+	if errors.As(err, &storage) && storage.Code == contract.CodeFileStoreUnavailable {
+		writeError(w, http.StatusServiceUnavailable, storage.Code, storage.Message)
+	} else if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
 	} else if gone {
 		writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")

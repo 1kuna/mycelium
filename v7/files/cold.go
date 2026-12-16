@@ -159,6 +159,29 @@ func openColdBlob(root *os.Root, sha string, size int64, checkExpiry bool) (*os.
 	return f, info, false, nil
 }
 
+// restoreReplacement checks the bytes behind an old cold marker. The
+// caller owns the digest's cold mutation slot through settlement.
+func (c *ColdTier) restoreReplacement(ref contract.FileRef) (bool, error) {
+	root, err := c.open()
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	path := blobPath("", ref.SHA256)
+	f, err := root.Open(path)
+	present, err := replacementBlob(f, err, ref)
+	if err != nil || !present {
+		return present, err
+	}
+	if err := root.Remove(path + ".expired"); err != nil && !missing(err) {
+		return false, err
+	}
+	if err := syncDirectory(root, filepath.Dir(path)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Run drives the tier independently of queue state, expiry, and uploads.
 func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 	if c.restoring.Load() {

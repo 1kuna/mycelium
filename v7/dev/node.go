@@ -301,10 +301,9 @@ func (n *QueueNode) Run(ctx context.Context) error {
 func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// Shutdown joins delivery and the sweep, never the mirror: a NAS write
-	// can block in the kernel for as long as the mount hangs. Each loop's
-	// result has its own place, so no completion that races cancellation
-	// can be taken for another's.
+	// Shutdown joins delivery and logical retention. Physical cleanup,
+	// legacy repair and the mirror can block in the kernel on a hung mount.
+	// Joined results have separate slots so cancellation cannot mix them up.
 	failed := make(chan error, 3) // a loop that ended early; never blocks a sender
 	var joined sync.WaitGroup
 	var deliverErr, sweepErr error
@@ -324,6 +323,9 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx, reclaim)) })
 	if member, ok := delivery.(*core.Member); ok {
 		go n.reclaimFiles(ctx, member, reclaim)
+		if n.routes == nil {
+			go n.reconcileLegacyReplacements(ctx, member)
+		}
 		joined.Add(1)
 		go func() {
 			defer joined.Done()
@@ -408,6 +410,19 @@ func (n *QueueNode) reclaimFiles(ctx context.Context, member *core.Member, wake 
 		case <-ctx.Done():
 			return
 		case <-wake:
+		}
+	}
+}
+
+func (n *QueueNode) reconcileLegacyReplacements(ctx context.Context, member *core.Member) {
+	for ctx.Err() == nil {
+		if err := member.ReconcileLegacyReplacements(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("queue: legacy file reconciliation deferred: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.cfg.Clock.After(sweepEvery):
 		}
 	}
 }
