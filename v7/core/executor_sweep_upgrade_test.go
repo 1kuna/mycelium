@@ -2,9 +2,13 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,9 +23,13 @@ import (
 func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	env := newEnv(t)
 	ctx := t.Context()
-	refs := []int{1, 2, 3, 4}
-	for _, n := range refs {
-		must(t, env.q.FileStored(ctx, ref(n)))
+	bytes := "replacement contents"
+	replacement := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(bytes))), SizeBytes: int64(len(bytes))}
+	lostBytes := "replacement unlinked by the old sweep"
+	lost := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(lostBytes))), SizeBytes: int64(len(lostBytes))}
+	refs := []contract.FileRef{ref(1), ref(2), ref(3), replacement, lost}
+	for _, file := range refs {
+		must(t, env.q.FileStored(ctx, file))
 	}
 	e, _, _ := migrateCommands(t, env)
 	must(t, e.data.PrepareIndex(ctx))
@@ -40,8 +48,8 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 		if err := putJSON(b, maintenanceKey(legacySweepSuccess, 1), uint64(1)); err != nil {
 			return err
 		}
-		for i, n := range refs {
-			file := store.File{FileRef: ref(n), Seen: t0}
+		for i, ref := range refs {
+			file := store.File{FileRef: ref, Seen: t0}
 			if err := putJSON(b, maintenanceKey(sweepItems, uint64(i+1)), sweepItem{File: file}); err != nil {
 				return err
 			}
@@ -51,14 +59,27 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 		}
 		return nil
 	}))
-	blobs, err := files.OpenStore(t.TempDir(), 0)
+	root := t.TempDir()
+	blobs, err := files.OpenStore(root, 0)
 	must(t, err)
 	// An old unlink can install its local marker before the NAS operation
 	// or the acknowledgement. The second marker has no acknowledgement. The
 	// fourth file has been re-uploaded, leaving an item at ordinal zero.
 	must(t, blobs.RemoveGuarded(ctx, ref(1), func() (bool, error) { return true, nil }))
 	must(t, blobs.RemoveGuarded(ctx, ref(2), func() (bool, error) { return true, nil }))
-	jobCommandAt(t, e, command.Request{Op: command.FileStored}, ref(4), workerChoices(e, 2))
+	must(t, blobs.Put(ctx, strings.NewReader(bytes), replacement))
+	jobCommandAt(t, e, command.Request{Op: command.FileStored}, replacement, workerChoices(e, 2))
+	must(t, blobs.Put(ctx, strings.NewReader(lostBytes), lost))
+	jobCommandAt(t, e, command.Request{Op: command.FileStored}, lost, workerChoices(e, 2))
+	// The old unlink had already passed its fence check when the upload
+	// committed. Crash after the marker for the first replacement, and
+	// after unlinking the bytes for the second.
+	marker := filepath.Join(root, "blobs", replacement.SHA256[:2], replacement.SHA256+".expired")
+	must(t, os.WriteFile(marker, nil, 0o600))
+	must(t, blobs.RemoveGuarded(ctx, lost, func() (bool, error) { return true, nil }))
+	if present, err := blobs.Stat(ctx, replacement); err != nil || present {
+		t.Fatalf("legacy marker did not hide the replacement: %t, %v", present, err)
+	}
 	dir := e.scratch
 	must(t, e.data.Close())
 	e = testExecutor(t, dir)
@@ -73,8 +94,8 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	}
 	must(t, e.data.Read(ctx, func(v *paged.View) error {
 		for _, key := range []paged.Key{maintenanceKey(legacySweepHeader, 0), maintenanceKey(legacySweepSuccess, 1),
-			maintenanceKey(sweepItems, 1), maintenanceKey(sweepItems, 2), maintenanceKey(sweepItems, 3), maintenanceKey(sweepItems, 4),
-			fileKey(fileCleanup, ref(3).SHA256), fileKey(fileCleanup, ref(4).SHA256)} {
+			maintenanceKey(sweepItems, 1), maintenanceKey(sweepItems, 2), maintenanceKey(sweepItems, 3), maintenanceKey(sweepItems, 4), maintenanceKey(sweepItems, 5),
+			fileKey(fileCleanup, ref(3).SHA256), fileKey(fileCleanup, replacement.SHA256)} {
 			if err := readJSON(v, key, new(any)); !errors.Is(err, paged.ErrMissing) {
 				return fmt.Errorf("legacy sweep row %+v survived: %v", key, err)
 			}
@@ -86,21 +107,29 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 		reclaimed = append(reclaimed, target)
 		return nil
 	}))
-	if len(reclaimed) != 2 || reclaimed[0].Ref != ref(1) || reclaimed[1].Ref != ref(2) {
+	if len(reclaimed) != 3 || reclaimed[0].Ref != ref(1) || reclaimed[1].Ref != ref(2) || reclaimed[2].Ref != lost || reclaimed[2].Generation == 0 {
 		t.Fatalf("wrong reclamation obligations: %+v", reclaimed)
 	}
 	for _, target := range reclaimed {
-		if target.Ordinal == 0 || target.Generation != 0 {
+		if target.Ordinal == 0 {
 			t.Fatalf("unbound reclamation obligation: %+v", target)
 		}
 	}
-	for _, n := range refs {
-		digest := ref(n).SHA256
+	got, err := blobs.Open(ctx, replacement)
+	must(t, err)
+	data, err := io.ReadAll(got)
+	must(t, err)
+	must(t, got.Close())
+	if string(data) != bytes {
+		t.Fatalf("replacement read %q", data)
+	}
+	for n, ref := range refs {
+		digest := ref.SHA256
 		expired, err := m.FileExpired(ctx, digest)
 		must(t, err)
 		_, indexed, err := m.IndexedFile(digest)
 		must(t, err)
-		if expired != (n <= 2) || indexed == expired {
+		if expired != (n < 2 || n == 4) || indexed == expired {
 			t.Fatalf("file %d expired=%t indexed=%t", n, expired, indexed)
 		}
 	}

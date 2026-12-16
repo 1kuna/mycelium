@@ -293,20 +293,29 @@ type expiryOnStat struct {
 }
 
 func (b expiryOnStat) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
-	if err := b.expire(); err != nil {
-		return false, err
+	present, err := b.Blobs.Stat(ctx, ref)
+	if err != nil || !present {
+		return present, err
 	}
-	// The read proved the bytes existed before logical expiry committed.
-	return true, nil
+	return true, b.expire()
 }
 
-func TestMemberResumeExpiryRaceReturnsGone(t *testing.T) {
+func resumeExpiryFixture(t *testing.T, recentMarker bool) (*Member, contract.FileRef, contract.FileRef) {
+	t.Helper()
 	env := newEnv(t)
 	ctx := t.Context()
-	marker := ref(1)
+	input, marker := ref(1), ref(2)
+	env.blobs.add(input, marker)
+	must(t, env.q.FileStored(ctx, input))
+	must(t, env.q.FileStored(ctx, ref(3)))
+	if recentMarker {
+		env.clock.Advance(2 * time.Hour)
+	}
 	must(t, env.q.FileStored(ctx, marker))
+	spec := spec("checkpoint")
+	spec.Files = contract.FileManifest{"input.csv": input}
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
-		return tx.PutJob(&store.Job{ID: "recoverable", Spec: spec("checkpoint"), State: contract.StateFailed,
+		return tx.PutJob(&store.Job{ID: "recoverable", Spec: spec, State: contract.StateFailed,
 			Diagnostic: "infrastructure_retries_exhausted", FinishedAt: tptr(t0), Queued: t0, Revision: 1,
 			Checkpoint: &store.Checkpoint{Generation: 1, Marker: marker}})
 	})
@@ -314,11 +323,35 @@ func TestMemberResumeExpiryRaceReturnsGone(t *testing.T) {
 	e, _, _ := migrateCommands(t, env)
 	m := readMember(t, env, e)
 	must(t, m.SetSetting(ctx, "resume-expiry-test", []byte("true")))
-	env.clock.Advance(DefaultFileRetention + time.Hour)
+	env.clock.Advance(t0.Add(DefaultFileRetention + time.Hour).Sub(env.clock.Now()))
+	return m, input, marker
+}
+
+func TestMemberResumeChecksExpiredUploadedInput(t *testing.T) {
+	m, input, marker := resumeExpiryFixture(t, true)
+	ctx := t.Context()
+	must(t, m.ExpireFiles(ctx, m.clock.Now().Add(-DefaultFileRetention)))
+	for _, file := range []contract.FileRef{input, marker} {
+		expired, err := m.FileExpired(ctx, file.SHA256)
+		must(t, err)
+		if expired != (file == input) {
+			t.Fatalf("fixture expiry for %s = %t", file.SHA256, expired)
+		}
+	}
+	_, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
+	var apiErr *contract.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != 410 || apiErr.Code != contract.CodeResultExpired {
+		t.Fatalf("resume with an expired uploaded input returned %v, want 410", err)
+	}
+}
+
+func TestMemberResumeExpiryRaceReturnsGone(t *testing.T) {
+	m, _, marker := resumeExpiryFixture(t, false)
+	ctx := t.Context()
 	m.config.Blobs = expiryOnStat{Blobs: m.config.Blobs, expire: func() error {
-		return m.ExpireFiles(ctx, env.clock.Now().Add(-DefaultFileRetention))
+		return m.ExpireFiles(ctx, m.clock.Now().Add(-DefaultFileRetention))
 	}}
-	_, err = m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
+	_, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
 	var apiErr *contract.APIError
 	if !errors.As(err, &apiErr) || apiErr.Status != 410 || apiErr.Code != contract.CodeResultExpired {
 		t.Fatalf("resume after a concurrent expiry returned %v, want 410", err)
@@ -327,5 +360,31 @@ func TestMemberResumeExpiryRaceReturnsGone(t *testing.T) {
 	must(t, err)
 	if !expired {
 		t.Fatal("fixture did not expire the checkpoint between verification and admission")
+	}
+}
+
+func TestMemberResumeIgnoresUnrelatedExpiry(t *testing.T) {
+	m, input, marker := resumeExpiryFixture(t, false)
+	ctx := t.Context()
+	// Renew the two job references. Leave a separate upload at its old age
+	// and expire it between the successful Stat and writer admission.
+	other := ref(3)
+	now := m.clock.Now()
+	for _, file := range []contract.FileRef{input, marker} {
+		must(t, m.FileStored(ctx, file))
+	}
+	blobs := m.config.Blobs
+	m.config.Blobs = expiryOnStat{Blobs: blobs, expire: func() error {
+		return m.ExpireFiles(ctx, now.Add(-DefaultFileRetention))
+	}}
+	job, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
+	must(t, err)
+	if job.State != contract.StateQueued {
+		t.Fatalf("resume after unrelated expiry returned %s", job.State)
+	}
+	expired, err := m.FileExpired(ctx, other.SHA256)
+	must(t, err)
+	if !expired {
+		t.Fatal("fixture did not expire the unrelated upload")
 	}
 }

@@ -1041,3 +1041,24 @@ func TestOrderedExpiryRemainsGoneDuringColdReclaim(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestRestoreLegacyReplacementFromCold(t *testing.T) {
+	s, cold, index, _ := coldFixture(t)
+	const contents = "replacement in cold storage"
+	ref := putHot(t, s, index, contents)
+	// The replacement survived on the cold tier. The old unlink had
+	// already marked and deleted the hot file when the NAS call failed.
+	path := blobPath(cold.path, ref.SHA256)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, []byte(contents))
+	if err := s.expireLocal(ref); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := s.RestoreLegacyReplacement(t.Context(), ref)
+	if err != nil || !restored {
+		t.Fatalf("restored cold replacement = %t, %v", restored, err)
+	}
+	readBlob(t, s, ref, contents)
+}

@@ -34,7 +34,6 @@ const (
 	retentionEvidence
 	fileRenewals
 	fileRenewalJobs
-	sweepRevision
 )
 
 func maintenanceKey(owner, n uint64) paged.Key {
@@ -119,10 +118,7 @@ func (p fileExpiryBatch) check(base *paged.View) error {
 
 func (p fileExpiryBatch) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
 	if c.Ordinal == uint64(len(p.Items)) {
-		if c.After == (paged.Key{}) {
-			return true, nil
-		}
-		return true, putJSON(t.Batch(), maintenanceKey(sweepRevision, 0), f.Sequence+1)
+		return true, nil
 	}
 	item := p.Items[c.Ordinal]
 	c.Ordinal++
@@ -140,7 +136,6 @@ func (p fileExpiryBatch) apply(t *store.PagedTx, c *paged.Cursor, f command.Fact
 	if err != nil || generation != item.Generation {
 		return false, err
 	}
-	c.After = maintenanceKey(sweepRevision, 0)
 	return false, expireFile(t, item, f.Sequence+1, c.Ordinal)
 }
 

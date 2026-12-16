@@ -202,6 +202,11 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			}
 		}
 	}
+	if member, ok := q.(*core.Member); ok {
+		if err := member.UpgradeLegacyFileSweep(ctx); err != nil {
+			return nil, errors.Join(err, n.Close())
+		}
+	}
 	if cfg.NASRoot != "" {
 		n.mirror = files.NewMirror(blobs, cfg.NASRoot, cfg.Clock, budget)
 	}

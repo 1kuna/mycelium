@@ -2018,6 +2018,24 @@ func TestCommandDifferential(t *testing.T) {
 					in, wire = captureAdmin(t, tc.req, tc.body)
 					tc.req.RetryID = checkinPrefix + tc.body.(contract.Checkin).Machine
 				} else {
+					if tc.req.Op == command.Resume {
+						request := tc.body.(contract.ResumeJobRequest)
+						must(t, engine.data.Read(ctx, func(v *paged.View) error {
+							id, err := resolveJob(v, tc.req.First)
+							if err != nil {
+								return err
+							}
+							input, _, err := readResumeInput(v, id, request)
+							if input.JobDigest != [32]byte{} {
+								tc.req.First, tc.body = id, input
+								tc.canonical = struct {
+									ID      string
+									Request contract.ResumeJobRequest
+								}{id, request}
+							}
+							return err
+						}))
+					}
 					tc.req.Epoch = 1
 					if tc.req.RetryID == "" {
 						tc.req.RetryID = fmt.Sprintf("request-%d", i)

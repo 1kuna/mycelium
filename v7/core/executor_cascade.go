@@ -835,17 +835,11 @@ func (s *jobStep) transition(task jobTask) error {
 			}
 			_, err = d.reprioritize(j.ID, request)
 		case command.Resume:
-			if recoverableCheckpoint(j) {
-				var expiry uint64
-				err := readJSON(s.v, maintenanceKey(sweepRevision, 0), &expiry)
-				if err != nil && !errors.Is(err, paged.ErrMissing) {
-					return err
-				}
-				if expiry > s.f.Generation {
-					return apiErr(410, contract.CodeResultExpired, "files required to resume this job have expired")
-				}
+			resume := s.req.value.(resumeInput)
+			if recoverableCheckpoint(j) && j.PauseRevision == resume.IfRevision && resume.JobDigest == [32]byte{} {
+				return apiErr(409, "job_pause_revision_conflict", "resume requires current file verification")
 			}
-			_, err = d.resumeJob(j.ID, s.req.value.(contract.ResumeJobRequest))
+			_, err = d.resumeJob(j.ID, resume.ResumeJobRequest)
 		case command.Cancel, command.CancelKey:
 			_, err = d.cancelJob(j)
 		default:

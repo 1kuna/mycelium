@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
@@ -19,15 +20,28 @@ type legacySweep struct {
 	Revision, Total, Pending uint64
 }
 
-type legacySweepUpgrade struct {
-	Sweep legacySweep
-	// Indexed generations with a local tombstone from the old sweep.
-	Marked []uint64
+type legacySweepMarker struct {
+	Ordinal, Generation uint64
 }
 
-// The returned writer is exclusive and has not started serving. Only local
-// marker metadata is inspected here. The conversion and removal of every
-// legacy fence publish together, even if startup is interrupted.
+type legacySweepUpgrade struct {
+	Sweep legacySweep
+	// Indexed generations whose old marker still represents absent bytes.
+	Marked []legacySweepMarker
+}
+
+// UpgradeLegacyFileSweep runs before the node starts serving, after the
+// blob store can see both its hot and cold copies.
+func (m *Member) UpgradeLegacyFileSweep(ctx context.Context) error {
+	if m.seal == nil {
+		return nil
+	}
+	return m.upgradeFileSweep(ctx)
+}
+
+// The returned writer is exclusive and has not started serving. A stale
+// marker is cleared durably only when its replacement still has a copy.
+// The remaining marker settlements and old fence removals publish together.
 func (m *Member) upgradeFileSweep(ctx context.Context) error {
 	var upgrade legacySweepUpgrade
 	err := m.exec.data.Read(ctx, func(v *paged.View) error {
@@ -41,7 +55,10 @@ func (m *Member) upgradeFileSweep(ctx context.Context) error {
 		if upgrade.Sweep.Revision == 0 || upgrade.Sweep.Total == 0 {
 			return paged.ErrCorrupt
 		}
-		markers, ok := m.config.Blobs.(interface{ LocalExpiryMarker(string) (bool, error) })
+		markers, ok := m.config.Blobs.(interface {
+			LocalExpiryMarker(string) (bool, error)
+			RestoreLegacyReplacement(context.Context, contract.FileRef) (bool, error)
+		})
 		if !ok {
 			return errors.New("cannot reconcile an unfinished file sweep without its local expiry markers")
 		}
@@ -54,16 +71,26 @@ func (m *Member) upgradeFileSweep(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if generation != item.Generation {
+			if generation == removedGeneration {
 				continue
 			}
 			marked, err := markers.LocalExpiryMarker(item.File.SHA256)
 			if err != nil {
 				return err
 			}
-			if marked {
-				upgrade.Marked = append(upgrade.Marked, n)
+			if !marked {
+				continue
 			}
+			if generation != item.Generation {
+				restored, err := markers.RestoreLegacyReplacement(ctx, item.File.FileRef)
+				if err != nil {
+					return err
+				}
+				if restored {
+					continue
+				}
+			}
+			upgrade.Marked = append(upgrade.Marked, legacySweepMarker{n, generation})
 		}
 		return nil
 	})
@@ -78,11 +105,11 @@ func (u legacySweepUpgrade) valid() bool {
 		return false
 	}
 	var prev uint64
-	for _, n := range u.Marked {
-		if n <= prev || n > u.Sweep.Total {
+	for _, mark := range u.Marked {
+		if mark.Ordinal <= prev || mark.Ordinal > u.Sweep.Total || mark.Generation == removedGeneration {
 			return false
 		}
-		prev = n
+		prev = mark.Ordinal
 	}
 	return true
 }
@@ -121,19 +148,20 @@ func (u legacySweepUpgrade) apply(t *store.PagedTx, c *paged.Cursor, f command.F
 		if err := b.Delete(oldKey); err != nil {
 			return false, err
 		}
-		if c.After.Ordinal == uint64(len(u.Marked)) || u.Marked[c.After.Ordinal] != c.Ordinal {
+		if c.After.Ordinal == uint64(len(u.Marked)) || u.Marked[c.After.Ordinal].Ordinal != c.Ordinal {
 			// Untouched files go back through normal custody and age checks.
 			return false, nil
 		}
+		item.Generation = u.Marked[c.After.Ordinal].Generation
 		c.After.Ordinal++
 		generation, err := currentGeneration(b.View(), sha)
-		if err != nil || generation != item.Generation {
+		if err != nil {
 			return false, err
 		}
-		if err := expireFile(t, item, f.Sequence+1, c.Ordinal); err != nil {
-			return false, err
+		if generation != item.Generation {
+			return false, command.ErrConflict
 		}
-		return false, putJSON(b, maintenanceKey(sweepRevision, 0), f.Sequence+1)
+		return false, expireFile(t, item, f.Sequence+1, c.Ordinal)
 	}
 	if c.Ordinal-u.Sweep.Total < u.Sweep.Pending {
 		c.Ordinal++

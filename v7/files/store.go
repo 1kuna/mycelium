@@ -233,6 +233,51 @@ func (s *Store) LocalExpiryMarker(sha string) (bool, error) {
 	return exists(s.gonePath(sha))
 }
 
+// RestoreLegacyReplacement removes a stale hot marker if the replacement's
+// bytes still exist. Startup calls this before serving or starting demotion.
+func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileRef) (bool, error) {
+	if !validRef(ref) {
+		return false, ErrIntegrity
+	}
+	release, err := s.lockPublication(ctx, ref.SHA256)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	f, err := os.Open(s.blobPath(ref.SHA256))
+	if err != nil && !missing(err) {
+		return false, err
+	}
+	if f != nil {
+		f, _, _, err = checkedBlob(f, ref.SizeBytes)
+		if err != nil {
+			return false, err
+		}
+	}
+	if f == nil && s.cold != nil {
+		root, err := s.cold.open()
+		if err != nil {
+			return false, err
+		}
+		defer root.Close()
+		f, _, _, err = openColdBlob(root, ref.SHA256, ref.SizeBytes, s.cold.restoring.Load())
+		if err != nil {
+			return false, err
+		}
+	}
+	if f == nil {
+		return false, nil
+	}
+	if err := f.Close(); err != nil {
+		return false, err
+	}
+	marker := s.gonePath(ref.SHA256)
+	if err := unlink(marker); err != nil {
+		return false, err
+	}
+	return true, localfs.SyncParent(marker)
+}
+
 func (s *Store) Expired(ctx context.Context, ref contract.FileRef) (bool, error) {
 	if !validSHA(ref.SHA256) {
 		return false, ErrIntegrity

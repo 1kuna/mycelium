@@ -384,15 +384,23 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 			Request contract.PriorityRequest
 		}{first, r}
 	case command.Resume:
-		var r contract.ResumeJobRequest
+		var r resumeInput
 		if err := decode(&r); err != nil {
 			return nil, err
+		}
+		if r.JobDigest == [32]byte{} && len(r.Files) != 0 {
+			return nil, command.ErrFormat
+		}
+		for i, sha := range r.Files {
+			if !contract.ValidSHA(sha) || i > 0 && r.Files[i-1] >= sha {
+				return nil, command.ErrFormat
+			}
 		}
 		a.key, a.value = first, r
 		method, canonical = "resume", struct {
 			ID      string
 			Request contract.ResumeJobRequest
-		}{first, r}
+		}{first, r.ResumeJobRequest}
 	case command.ResolveOpened:
 		method, canonical = "resolve", in.Event
 	case command.ImportJobHistory:

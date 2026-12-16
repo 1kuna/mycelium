@@ -91,7 +91,11 @@ func TestDetachedReopen(t *testing.T) {
 	if got := receiptTime(); !got.Equal(t0) {
 		t.Fatalf("initial completion finish %v, want %v", got, t0)
 	}
-	jobCommandAt(t, e, command.Request{Op: command.Resume, First: "reopen"}, contract.ResumeJobRequest{}, workerChoices(e, 2))
+	env.blobs.add(ref(1), ref(2))
+	member := readMember(t, env, e)
+	must(t, member.SetSetting(t.Context(), "reopen-test", []byte("true")))
+	_, err = member.Resume(t.Context(), "reopen", contract.ResumeJobRequest{})
+	must(t, err)
 	if got := receiptTime(); !got.IsZero() {
 		t.Fatalf("reopening left a terminal completion in the control image: %v", got)
 	}

@@ -114,6 +114,13 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if term == 0 {
 		return shared.ErrUnavailable
 	}
+	if req.Op == command.Resume {
+		id, input, err := m.verifyResume(ctx, req.First, body.(contract.ResumeJobRequest))
+		if err != nil {
+			return err
+		}
+		req.First, body = id, input
+	}
 	if submit, ok := body.(contract.SubmitRequest); ok {
 		raw, err := json.Marshal(submit.Spec)
 		if err != nil {
@@ -128,13 +135,6 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 		req.Body, req.Length = bytes.NewReader(raw), int64(len(raw))
 	}
 	var generation uint64
-	if req.Op == command.Resume {
-		var err error
-		req.First, generation, err = m.verifyResume(ctx, req.First, body.(contract.ResumeJobRequest))
-		if err != nil {
-			return err
-		}
-	}
 	var buf bytes.Buffer
 	in, err := command.Capture(&buf, req)
 	if err != nil {
