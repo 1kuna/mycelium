@@ -72,16 +72,14 @@ func columnOf(key paged.Key, table string) bool {
 }
 
 func controlChange(key paged.Key) bool {
+	if retentionChange(key) {
+		return true
+	}
 	switch key.Space {
 	case paged.Column:
-		return columnOf(key, store.Jobs) || columnOf(key, store.Attempts) ||
-			columnOf(key, store.CompletionDeliveries) || columnOf(key, store.Machines) ||
-			columnOf(key, store.Usage) || columnOf(key, store.Policies) ||
-			columnOf(key, store.Settings) || columnOf(key, store.Observations)
-	case paged.JobSpec:
-		return key.Seq == 1 && key.Ordinal == 0
-	case paged.Attempt:
-		return key.Seq == 0 && key.Ordinal == 0
+		return columnOf(key, store.Machines) || columnOf(key, store.Usage) ||
+			columnOf(key, store.Policies) || columnOf(key, store.Settings) ||
+			columnOf(key, store.Observations)
 	case paged.Worker:
 		return key.Owner == workerSample || key.Owner == workerStaging
 	default:

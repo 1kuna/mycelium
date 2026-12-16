@@ -65,7 +65,7 @@ func TestRetentionAuditClosedWAL(t *testing.T) {
 func TestDetachedReopen(t *testing.T) {
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
-		j := &store.Job{ID: "reopen", State: contract.StateFailed, Diagnostic: "infrastructure_retries_exhausted", Checkpoint: &store.Checkpoint{Generation: 1, Marker: ref(1), Files: contract.FileManifest{"state": ref(2)}}, FinishedAt: tptr(t0), Spec: spec("run"), Revision: 1, Queued: t0, WaitingSince: t0}
+		j := &store.Job{ID: "reopen", Notify: "done", State: contract.StateFailed, Diagnostic: "infrastructure_retries_exhausted", Checkpoint: &store.Checkpoint{Generation: 1, Marker: ref(1), Files: contract.FileManifest{"state": ref(2)}}, FinishedAt: tptr(t0), Spec: spec("run"), Revision: 1, Queued: t0, WaitingSince: t0}
 		if err := tx.PutJob(j); err != nil {
 			return err
 		}
@@ -73,7 +73,24 @@ func TestDetachedReopen(t *testing.T) {
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
+	must(t, e.ensureRetention(t.Context()))
+	receiptTime := func() time.Time {
+		receipts := e.retention.image.Load().completion["reopen"]
+		if len(receipts) != 1 {
+			t.Fatalf("reopened job has %d receipt rows", len(receipts))
+		}
+		for _, receipt := range receipts {
+			return receipt.finished
+		}
+		return time.Time{}
+	}
+	if got := receiptTime(); !got.Equal(t0) {
+		t.Fatalf("initial completion finish %v, want %v", got, t0)
+	}
 	jobCommandAt(t, e, command.Request{Op: command.Resume, First: "reopen"}, contract.ResumeJobRequest{}, workerChoices(e, 2))
+	if got := receiptTime(); !got.IsZero() {
+		t.Fatalf("reopening left a terminal completion in the control image: %v", got)
+	}
 	drainExpired(t, e)
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		j, err := loadJob(v, "reopen")
@@ -396,6 +413,7 @@ func TestDetachedCompletionReceipts(t *testing.T) {
 		})
 		return err
 	})
+	must(t, e.ensureRetention(t.Context()))
 	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		for _, id := range []string{"old", "retained", "reopened"} {

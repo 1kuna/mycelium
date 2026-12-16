@@ -259,7 +259,7 @@ func (p *retentionControl) family(v *paged.View, row int64, cutoff time.Time) ([
 		}
 		// Only roots have submission and completion bindings. An imported
 		// piece with its own binding needs separate custody evidence.
-		if p.completion[id].id != "" || p.jobs[n].job.Spec.SubmissionKey != "" {
+		if len(p.completion[id]) != 0 || p.jobs[n].job.Spec.SubmissionKey != "" {
 			return nil, uncertainExpiry{fmt.Sprintf("piece %q has an independent receipt or submission binding", id)}
 		}
 		seen[n] = true

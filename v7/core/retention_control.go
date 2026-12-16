@@ -27,7 +27,7 @@ type retentionControl struct {
 	attempts   map[int64]retentionAttempt
 	byJob      map[string]map[int64]retentionAttempt
 	deliveries map[int64]retentionDelivery
-	completion map[string]retentionDelivery
+	completion map[string]map[int64]retentionDelivery
 }
 
 type retentionJob struct {
@@ -57,7 +57,7 @@ func newRetentionControl() *retentionControl {
 	return &retentionControl{
 		jobs: make(map[int64]retentionJob), byID: make(map[string]int64), children: make(map[string]int), named: make(map[string]int),
 		attempts: make(map[int64]retentionAttempt), byJob: make(map[string]map[int64]retentionAttempt),
-		deliveries: make(map[int64]retentionDelivery), completion: make(map[string]retentionDelivery),
+		deliveries: make(map[int64]retentionDelivery), completion: make(map[string]map[int64]retentionDelivery),
 	}
 }
 
@@ -225,12 +225,27 @@ func (p *retentionControl) setAttempt(row int64, fact retentionAttempt) {
 }
 
 func (p *retentionControl) setDelivery(row int64, fact retentionDelivery) {
-	delete(p.completion, p.deliveries[row].id)
+	if old := p.deliveries[row]; old.id != "" {
+		delete(p.completion[old.id], row)
+		if len(p.completion[old.id]) == 0 {
+			delete(p.completion, old.id)
+		}
+	}
 	if fact.id == "" {
 		delete(p.deliveries, row)
 		return
 	}
-	p.deliveries[row], p.completion[fact.id] = fact, fact
+	p.deliveries[row] = fact
+	if p.completion[fact.id] == nil {
+		p.completion[fact.id] = make(map[int64]retentionDelivery)
+	}
+	p.completion[fact.id][row] = fact
+}
+
+func completionChange(key paged.Key) bool {
+	finished := store.Column(store.CompletionDeliveries, 0, "finished")
+	return columnOf(key, store.CompletionDeliveries) ||
+		key.Space == finished.Space && key.Owner == finished.Owner && key.Ordinal == finished.Ordinal
 }
 
 // Limit each bulk pin so normal writes can reclaim older generations
@@ -286,7 +301,7 @@ func (p *retentionControl) loadRow(v *paged.View, table string, row int64) error
 func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), error) {
 	jobs := map[int64]bool{}
 	attempts := map[int64]bool{}
-	var deliveries []int64
+	deliveries := map[int64]bool{}
 	var detached []int64
 	for _, key := range keys {
 		switch {
@@ -300,8 +315,8 @@ func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), err
 		case key.Space == paged.Attempt && key.Seq == 0 && key.Ordinal == 0:
 			key.Seq = key.Owner
 			attempts[store.RowNumber(key)] = true
-		case columnOf(key, store.CompletionDeliveries):
-			deliveries = append(deliveries, store.RowNumber(key))
+		case completionChange(key):
+			deliveries[store.RowNumber(key)] = true
 		case key == store.DetachingFamily:
 			rows, err := store.ReadDetachingRows(v)
 			if err != nil {
@@ -344,7 +359,7 @@ func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), err
 		}
 		apply = append(apply, func() { p.setAttempt(row, fact) })
 	}
-	for _, row := range deliveries {
+	for row := range deliveries {
 		fact, err := readRetentionDelivery(v, row)
 		if err != nil {
 			return nil, err
@@ -373,7 +388,11 @@ func (p *retentionControl) eligible(v *paged.View, row int64, parent string, cut
 	if j.Parent != parent {
 		return false, uncertainExpiry{"family membership disagrees"}
 	}
-	if receipt, ok := p.completion[j.ID]; ok {
+	deliveries := p.completion[j.ID]
+	if len(deliveries) > 1 {
+		return false, uncertainExpiry{"duplicate completion receipt"}
+	}
+	for _, receipt := range deliveries {
 		if receipt.err != nil {
 			return false, receipt.err
 		}
@@ -426,7 +445,7 @@ type retentionImage struct {
 }
 
 func retentionChange(key paged.Key) bool {
-	return columnOf(key, store.Jobs) || columnOf(key, store.Attempts) || columnOf(key, store.CompletionDeliveries) ||
+	return columnOf(key, store.Jobs) || columnOf(key, store.Attempts) || completionChange(key) ||
 		key.Space == paged.JobSpec && key.Seq == 1 && key.Ordinal == 0 ||
 		key.Space == paged.Attempt && key.Seq == 0 && key.Ordinal == 0 ||
 		key == store.DetachingFamily
