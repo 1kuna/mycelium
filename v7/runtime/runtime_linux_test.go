@@ -361,12 +361,8 @@ func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
 	if err := setQueueDiskWeight(slice, filepath.Base(queue)); err != nil {
 		t.Fatal(err)
 	}
-	if err := setWorkerDiskWeight(slice, worker); err != nil {
-		t.Fatal(err)
-	}
-	if err := setWorkerDiskWeight(slice, install); err != nil {
-		t.Fatal(err)
-	}
+	setWorkerDiskWeight(slice, worker)
+	setWorkerDiskWeight(slice, install)
 	if err := (&cgroupGroup{path: leaf}).setDiskWeight(contract.DiskWeight("production", "urgent")); err != nil {
 		t.Fatal(err)
 	}

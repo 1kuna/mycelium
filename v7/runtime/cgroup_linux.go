@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
@@ -75,17 +76,16 @@ func setupSlice(slice string) (string, error) {
 	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte(controllers), 0); err != nil {
 		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
 	}
-	if err := setWorkerDiskWeight(slice, self); err != nil {
-		return "", err
-	}
+	setWorkerDiskWeight(slice, self)
 	return slice, nil
 }
 
-func setWorkerDiskWeight(slice, self string) error {
-	if self != filepath.Join(slice, workerLeaf) {
-		return nil
+func setWorkerDiskWeight(slice, self string) {
+	if self == filepath.Join(slice, workerLeaf) {
+		if err := setDiskWeight(self, contract.ControlDiskWeight); err != nil {
+			log.Printf("worker: set control I/O weight: %v", err)
+		}
 	}
-	return setDiskWeight(self, contract.ControlDiskWeight)
 }
 
 // PreferQueueIO applies the installed queue's weight even when its unit
@@ -212,37 +212,47 @@ func setDiskWeight(group string, weight int) error {
 // stays there after it daemonizes. Helpers of the same weight share a group
 // for the lifetime of the delegated worker unit.
 func (r *Runner) RunBuildVolumeCommand(cmd *exec.Cmd, weight int) error {
-	if err := r.init(); err != nil {
+	fd, err := r.configureBuildIO(cmd, weight)
+	if err != nil {
 		return err
+	}
+	if fd != nil {
+		defer fd.Close()
+	}
+	return cmd.Run()
+}
+
+func (r *Runner) configureBuildIO(cmd *exec.Cmd, weight int) (*os.File, error) {
+	if err := r.init(); err != nil {
+		return nil, err
 	}
 	slice := r.host.(linuxHost).slice
 	if slice == "" {
-		return cmd.Run()
+		return nil, nil
 	}
 	if _, err := os.Stat(filepath.Join(slice, workerLeaf, "io.weight")); errors.Is(err, fs.ErrNotExist) {
-		return cmd.Run()
+		return nil, nil
 	} else if err != nil {
-		return err
+		return nil, err
 	}
 	weight = max(1, weight)
 	group := filepath.Join(slice, "env-volume-io-"+strconv.Itoa(weight))
 	if err := os.MkdirAll(group, 0755); err != nil {
-		return err
+		return nil, err
 	}
 	if err := setDiskWeight(group, weight); err != nil {
-		return err
+		return nil, err
 	}
 	fd, err := os.Open(group)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer fd.Close()
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.UseCgroupFD = true
 	cmd.SysProcAttr.CgroupFD = int(fd.Fd())
-	return cmd.Run()
+	return fd, nil
 }
 
 // SetDiskWeight also covers adopted trees created before io was delegated.

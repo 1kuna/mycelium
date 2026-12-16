@@ -572,7 +572,9 @@ and the fleet fell silent.
 The weights above use cgroup v2 `io.weight`. On Linux, `io.cost` enforces
 that interface per device. Check both the service cgroups' `io.weight` and
 the device row in `/sys/fs/cgroup/io.cost.qos`. A weight can be present
-even when the device's controller is disabled.
+even when the device's controller is disabled. Installed Linux workers log
+the io.cost status of their state and cache devices at startup, including
+missing profiles, disabled controllers and automatic models.
 
 Enabling `io.cost` is a host-level root operation. Measure the device's
 read and write throughput and latency on representative work, then choose

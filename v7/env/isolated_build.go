@@ -576,15 +576,13 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	// Convert only file payloads to physical space. The remaining hold
 	// covers filesystem metadata, including recursive publication ACLs.
-	var allocatePublication func(*os.File, int64) (bool, error)
+	var allocatePublication func(int64, func() (bool, error)) (bool, error)
 	if hold != nil {
-		allocatePublication = func(file *os.File, size int64) (bool, error) {
-			return hold.Allocate(publish, uint64(size), func() (bool, error) {
-				return localfs.Preallocate(file, size)
-			})
+		allocatePublication = func(size int64, allocate func() (bool, error)) (bool, error) {
+			return hold.Allocate(publish, uint64(size), allocate)
 		}
 	}
-	if err := localfs.CopyDiskTree(ctx, publish, os.DirFS(image), relocated, allocatePublication); err != nil {
+	if err := c.copyBuildPublication(ctx, req.DiskWeight, publish, image, relocated, allocatePublication); err != nil {
 		return marker{}, err
 	}
 	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
@@ -605,6 +603,21 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// Keep learned headroom for transient installer files on future rebuilds.
 	c.recordBytes(r.Key, max(measured, copyBytes, used+used/8))
 	return m, nil
+}
+
+func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, source string, replacements map[string][]byte, reserve func(int64, func() (bool, error)) (bool, error)) error {
+	if r, ok := c.run.(interface {
+		CopyBuildPublication(context.Context, int, string, string, map[string][]byte, func(int64, func() (bool, error)) (bool, error)) error
+	}); ok {
+		return r.CopyBuildPublication(ctx, weight, dest, source, replacements, reserve)
+	}
+	var allocate func(*os.File, int64) (bool, error)
+	if reserve != nil {
+		allocate = func(f *os.File, size int64) (bool, error) {
+			return reserve(size, func() (bool, error) { return localfs.Preallocate(f, size) })
+		}
+	}
+	return localfs.CopyDiskTree(ctx, dest, os.DirFS(source), replacements, allocate)
 }
 
 func (c *Cache) recordDiskOverage(key string, staging, need uint64, err error) error {
