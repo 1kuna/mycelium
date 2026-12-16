@@ -570,7 +570,7 @@ func (d *demandReader) confirm(ctx context.Context, req contract.DemandRequest) 
 	if err != nil {
 		return answer, err
 	}
-	err = d.data.ReadControl(ctx, func(v *paged.View) error {
+	err = d.data.Read(ctx, func(v *paged.View) error {
 		if v.Root().Index < index || v.Root().Term != term || binding.Term != term {
 			return contract.ErrStale
 		}

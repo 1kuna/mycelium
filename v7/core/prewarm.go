@@ -42,7 +42,7 @@ func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin
 	report := c.Environments[p.Key]
 	until := p.ProgressUntil
 	if report.State == contract.EnvironmentBuilding && report.PrepareID == p.ID &&
-		report.BuildElapsed != nil && *report.BuildElapsed >= 0 &&
+		!report.RegistryWait && report.BuildElapsed != nil && *report.BuildElapsed >= 0 &&
 		!c.Sample.MemoryStale && !c.Sample.DiskFull() && !m.Leaving && m.Off == "" && !slices.Contains(c.Ready, p.Key) {
 		until = w.now.Add(allowance)
 	} else if w.now.Before(until) {

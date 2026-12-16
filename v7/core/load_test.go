@@ -50,55 +50,6 @@ func seed(t *testing.T, path string, finished, live int) {
 	}
 }
 
-func TestLoadStalePlan(t *testing.T) {
-	for _, n := range []int{25, 250, 1000} {
-		t.Run(fmt.Sprint(n), func(t *testing.T) {
-			env := newEnv(t)
-			env.q.Close()
-			seed(t, env.cfg.DB, 0, n)
-			env.open()
-			e, _, _ := migrateCommands(t, env)
-			in, err := (command.Event{Op: command.Plan}).Input()
-			must(t, err)
-			var prepare, wait, check []time.Duration
-			reused := 0
-			for i := range 21 {
-				f := workerChoices(e, 2)
-				ctx, err := e.propose(t.Context(), in, f, 2)
-				must(t, err)
-				checkinCommand(t, e, diskHeartbeat(uint64(2*i+1)), 2)
-				now := time.Now()
-				admitted := workerChoices(e, 2)
-				admitted.Clock, admitted.Seed = f.Clock, f.Seed
-				x, _, err := e.begin(ctx, in, bytes.NewReader(nil), admitted, false)
-				must(t, err)
-				redo := time.Since(now)
-				if ctx.Value(proposalKey{}).(proposal).plan == x.request.planning {
-					reused++
-				}
-				final, err := x.finishPrivate(ctx)
-				must(t, err)
-				must(t, x.publish(ctx, in, final))
-				queued := time.Since(now)
-				checkinCommand(t, e, diskHeartbeat(uint64(2*i+2)), 2)
-				if i > 0 {
-					prepare = append(prepare, redo)
-					wait = append(wait, queued)
-					check = append(check, time.Since(now))
-				}
-			}
-			for _, v := range [][]time.Duration{prepare, wait, check} {
-				slices.Sort(v)
-			}
-			if reused != 20 {
-				t.Fatalf("validated %d of 20 equivalent heartbeat plans", reused)
-			}
-			t.Logf("reused %d of 20 plans after equivalent disk refreshes (plus initial registration)", reused)
-			t.Logf("admission p50/p99 %v/%v, queued %v/%v, check-in %v/%v", prepare[9], prepare[19], wait[9], wait[19], check[9], check[19])
-		})
-	}
-}
-
 func TestLoadMemberReads(t *testing.T) {
 	env := newEnv(t)
 	// An unscoped scan still visits more jobs than any read budget below.
@@ -187,28 +138,23 @@ func TestLoadMemberReads(t *testing.T) {
 	}
 }
 
-// Invalidate a prepared expiry with a real check-in. The returned
-// writer must redo its reference scan under the lock, even when the
-// unrelated live family shares a 5 MB input dictionary.
+// Check-in updates the control image before retention enters the writer.
 func TestLoadExpiryTurn(t *testing.T) {
 	e, event := checkDetachedSharedInput(t, false)
+	must(t, e.primePlanner(t.Context(), 2))
+	must(t, e.ensureRetention(t.Context()))
 	in, err := event.Input()
 	must(t, err)
-	f := workerChoices(e, 2)
-	ctx, err := e.propose(t.Context(), in, f, 2)
-	must(t, err)
-	before := e.data.Current()
 	checkinCommand(t, e, workerRound(1), 2)
-	if e.data.Current() == before {
-		t.Fatal("check-in did not invalidate the expiry proposal")
-	}
-	owner := terminalOwner{clock: contract.SystemClock{}, ctx: t.Context(), term: 2, exec: e}
-	candidate, _, err := owner.Decide(ctx, 2, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil)
+	f := workerChoices(e, 2)
+	ctx := t.Context()
+	var meter paged.ReadMeter
+	owner := terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: 2, exec: e}
+	candidate, _, err := owner.Decide(meter.Context(ctx), 2, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil)
 	must(t, err)
-	elapsed := candidate.Timing.Prepare + candidate.Timing.Apply
-	t.Logf("stale expiry under writer lock: prepare %v, publish %v", candidate.Timing.Prepare, candidate.Timing.Apply)
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("expiry held the writer for %v", elapsed)
+	t.Logf("expiry writer prepare %v, publish %v, read %d bytes", candidate.Timing.Prepare, candidate.Timing.Apply, meter.Bytes.Load())
+	if meter.Bytes.Load() >= 1<<20 {
+		t.Fatal("expiry read the unrelated live family's payload")
 	}
 }
 

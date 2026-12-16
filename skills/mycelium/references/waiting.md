@@ -134,8 +134,8 @@ any job. Waiting for busy capacity or a
 host or card an operator turned off pauses the relative window. A required
 background build pauses it while the worker is running its installer and
 reporting progress on its preparation receipt.
-Waiting for a build slot, disk headroom, an installer lock or a retry
-consumes the window. `start_by` and `give_up_at` never pause.
+Waiting for a build slot, disk headroom, an installer lock, registry recovery
+or a retry consumes the window. `start_by` and `give_up_at` never pause.
 When a worker withdraws verified wheel-image support after a launch refusal,
 protected image grants wait for the worker to prove that capability again.
 After an attempt reports a disk allocation refusal, that worker waits for a

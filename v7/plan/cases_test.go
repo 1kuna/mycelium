@@ -1885,6 +1885,30 @@ func TestPortAdviceReranksSharedSlots(t *testing.T) {
 	}
 }
 
+func TestRegistryWaitKeepsReceiptAndAllowsReadyPeer(t *testing.T) {
+	m := node("first", 16, 128, card{"cuda:0", "cuda", 24})
+	m.Prewarm = true
+	m.Environments = map[string]contract.EnvironmentPreparation{
+		"recipe": {State: contract.EnvironmentBuilding, PrepareID: "waiting", RegistryWait: true,
+			Detail: "waiting for the package registry to recover"},
+	}
+	j := cardJob("j", "cuda", 1, 4, 16, 20)
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if p.Prewarm[m.ID] == nil || p.Environments[j.ID].PrepareID != "waiting" ||
+		!strings.Contains(p.Reasons[j.ID].Detail, "package registry") {
+		t.Fatalf("registry wait dropped its live receipt or detail: %+v", p)
+	}
+
+	peer := node("healthy", 16, 128, card{"cuda:0", "cuda", 24})
+	peer.Prewarm = true
+	peer.Ready = []string{"recipe"}
+	p = planChecked(t, snapshot([]contract.MachineView{m, peer}, j))
+	if start := startOf(p, j.ID); p.Prewarm[m.ID] != nil || start == nil || start.Machine != peer.ID {
+		t.Fatalf("the registry wait blocked a ready peer: %+v", p)
+	}
+}
+
 func TestOpaquePreparationFailureWaitsForWorkerRepair(t *testing.T) {
 	m := node("broken", 16, 128, card{"cuda:0", "cuda", 24})
 	m.Prewarm = true

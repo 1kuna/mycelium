@@ -304,6 +304,12 @@ func LookupRows(v *paged.View, table, name string, value any, visit func(int64) 
 			if err != nil {
 				return err
 			}
+			if equal && table == Jobs {
+				equal, err = VisibleJobRow(v, int64(r.Ordinal^signBit))
+				if err != nil {
+					return err
+				}
+			}
 			if equal {
 				if err := visit(int64(r.Ordinal ^ signBit)); err != nil {
 					return err

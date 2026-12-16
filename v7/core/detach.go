@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -150,6 +151,27 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 		}
 		x := &jobExpiry{}
 		a.value = x
+		hidden, err := store.ReadDetachingRows(v)
+		if err != nil {
+			return err
+		}
+		if len(hidden.Jobs) != 0 {
+			x.retire, x.next = hidden, max(1, a.event.Ordinal)
+			for _, row := range hidden.Jobs[hidden.Next:min(hidden.Next+pruneDecision, len(hidden.Jobs))] {
+				key, err := store.LiveJobData(v, row)
+				if err != nil {
+					return err
+				}
+				j := new(pagedJob)
+				if err := readJSON(v, key, j); err != nil {
+					return err
+				}
+				d := detachedJob{ID: j.ID, row: row, Ranges: payloadRanges(j, 0)}
+				d.addRowRanges()
+				x.rows = append(x.rows, d)
+			}
+			return nil
+		}
 		key := store.DetachedJob(0)
 		first, err := v.Seek(key)
 		if err != nil && err != io.EOF {
@@ -164,34 +186,100 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 			x.next = max(1, a.event.Ordinal)
 			return nil
 		}
-		var named jobNames
-		names := func() (jobNames, error) {
-			if named != nil {
-				return named, nil
-			}
-			var err error
-			named, err = liveReferences(v)
-			return named, err
-		}
 		cutoff := time.Unix(0, a.event.Cutoff)
-		x.next, err = scanRows(v, store.Jobs, a.event.Ordinal, func(n int64) (bool, error) {
-			family, err := detachingFamily(v, n, cutoff, names, func(j *pagedJob, row int64, attempts map[int]bool) error {
-				return expiryHistory(v, j, row, attempts)
-			})
-			var uncertain uncertainExpiry
-			if errors.As(err, &uncertain) || errors.Is(err, paged.ErrMissing) || errors.Is(err, paged.ErrCorrupt) {
-				id, idErr := deliveryColumn(v, store.Jobs, n, "id")
-				if idErr != nil || id == "" {
-					id = fmt.Sprintf("jobs/%d", n)
+		image := a.retention
+		if image == nil {
+			// Replay and isolated storage tools can open a root without
+			// the serving image. Reconstruct the same facts at that root.
+			image = newRetentionControl()
+			for _, table := range retentionTables {
+				if err := planRows(v, table, func(v *paged.View, row int64) error {
+					return image.loadRow(v, table, row)
+				}); err != nil {
+					return err
 				}
-				log.Printf("queue retention: retained family id=%q reason=%q", id, err)
-				return false, nil
 			}
-			x.family = family
-			return len(family) != 0, err
-		})
-		return err
+		}
+		return x.selectFamily(v, image, a.event.Ordinal, cutoff)
 	})
+}
+
+func (x *jobExpiry) selectFamily(v *paged.View, p *retentionControl, start uint64, cutoff time.Time) error {
+	var err error
+	x.next, err = scanRows(v, store.Jobs, start, func(row int64) (bool, error) {
+		fact, ok := p.jobs[row]
+		if !ok {
+			return false, nil
+		}
+		root := fact.job
+		if root.Parent != "" {
+			if p.byID[root.Parent] == 0 && pastJobRetention(&root.Job, cutoff) {
+				return false, retainUncertain(root.ID, uncertainExpiry{fmt.Sprintf("missing parent %q", root.Parent)})
+			}
+			return false, nil
+		}
+		family, err := p.family(v, row, cutoff)
+		if err != nil {
+			return false, retainUncertain(root.ID, err)
+		}
+		if len(family) == 0 {
+			return false, nil
+		}
+		d, err := detachRecord(v, root, row)
+		if err != nil {
+			return false, retainUncertain(root.ID, err)
+		}
+		x.root, x.family = d, family
+		return true, nil
+	})
+	return err
+}
+
+func (p *retentionControl) family(v *paged.View, row int64, cutoff time.Time) ([]int64, error) {
+	ok, err := p.eligible(v, row, "", cutoff)
+	if err != nil || !ok {
+		return nil, err
+	}
+	root := p.jobs[row].job
+	if p.children[root.ID] != len(root.Children) {
+		return nil, uncertainExpiry{"parent and piece inventories disagree"}
+	}
+	rows := []int64{row}
+	seen := map[int64]bool{row: true}
+	for _, id := range root.Children {
+		n, ok := p.byID[id]
+		if !ok || seen[n] {
+			return nil, uncertainExpiry{fmt.Sprintf("missing or duplicate piece %q", id)}
+		}
+		if ok, err := p.eligible(v, n, root.ID, cutoff); err != nil || !ok {
+			if err != nil {
+				err = fmt.Errorf("piece %q: %w", id, err)
+			}
+			return nil, err
+		}
+		// Only roots have submission and completion bindings. An imported
+		// piece with its own binding needs separate custody evidence.
+		if p.completion[id].id != "" || p.jobs[n].job.Spec.SubmissionKey != "" {
+			return nil, uncertainExpiry{fmt.Sprintf("piece %q has an independent receipt or submission binding", id)}
+		}
+		seen[n] = true
+		rows = append(rows, n)
+	}
+	slices.Sort(rows)
+	return rows, nil
+}
+
+func retainUncertain(id string, err error) error {
+	var uncertain uncertainExpiry
+	var syntax *json.SyntaxError
+	var shape *json.UnmarshalTypeError
+	var date *time.ParseError
+	if errors.As(err, &uncertain) || errors.As(err, &syntax) || errors.As(err, &shape) ||
+		errors.As(err, &date) || errors.Is(err, paged.ErrMissing) || errors.Is(err, paged.ErrCorrupt) {
+		log.Printf("queue retention: retained family id=%q reason=%q", id, err)
+		return nil
+	}
+	return err
 }
 
 func detachingFamily(v *paged.View, row int64, cutoff time.Time, names func() (jobNames, error), proof func(*pagedJob, int64, map[int]bool) error) ([]detachedJob, error) {
@@ -237,13 +325,48 @@ func (a *adminCommand) detach(v *paged.View, t *store.PagedTx, c *paged.Cursor, 
 		r.Next = x.next
 		return cleanupDetached(v, t, c, r, x.cleanup, finish)
 	}
-	if c.Ordinal == uint64(len(x.family)) {
-		r.Next = x.next
+	r.Next = x.next
+	if len(x.retire.Jobs) != 0 {
+		if c.Ordinal < uint64(len(x.rows)) {
+			d := x.rows[c.Ordinal]
+			c.Ordinal++
+			return false, retireRow(t, d)
+		}
+		if c.Phase == 1 {
+			c.Phase++
+			next := x.retire
+			next.Next += len(x.rows)
+			if next.Next == len(next.Jobs) {
+				return false, t.Batch().Delete(store.DetachingFamily)
+			}
+			return false, putJSON(t.Batch(), store.DetachingFamily, next)
+		}
 		return finish()
 	}
-	d := x.family[c.Ordinal]
-	c.Ordinal++
-	return false, retireRow(t, d)
+	if len(x.family) != 0 && c.Phase == 1 {
+		c.Phase++
+		r.Next = max(1, x.next)
+		if err := retireBindings(t, x.root); err != nil {
+			return false, err
+		}
+		return false, putJSON(t.Batch(), store.DetachingFamily, store.DetachingRows{Jobs: x.family})
+	}
+	if len(x.family) != 0 {
+		r.Next = max(1, x.next)
+	}
+	return finish()
+}
+
+func retireBindings(t *store.PagedTx, d detachedJob) error {
+	if d.binding != 0 {
+		if err := t.PruneRow(store.Submissions, d.binding); err != nil {
+			return err
+		}
+	}
+	if d.completion != 0 {
+		return t.Delete(store.CompletionDeliveries, d.ID)
+	}
+	return nil
 }
 
 func retireRow(t *store.PagedTx, d detachedJob) error {
@@ -256,16 +379,6 @@ func retireRow(t *store.PagedTx, d detachedJob) error {
 			if err := t.Batch().Delete(key); err != nil {
 				return err
 			}
-		}
-	}
-	if d.binding != 0 {
-		if err := t.PruneRow(store.Submissions, d.binding); err != nil {
-			return err
-		}
-	}
-	if d.completion != 0 {
-		if err := t.Delete(store.CompletionDeliveries, d.ID); err != nil {
-			return err
 		}
 	}
 	if err := putJSON(t.Batch(), store.DetachedJob(d.row), d); err != nil {

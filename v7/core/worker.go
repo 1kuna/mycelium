@@ -46,7 +46,12 @@ func (q *Queue) bindContact(m *store.Machine) {
 	defer q.contactMu.Unlock()
 	c := q.contacts[m.ID]
 	if c.session != m.Session {
-		c.arrived = time.Time{}
+		arrival := c.seen[m.Session]
+		c.arrived = arrival.contact
+		clear(c.seen)
+		if arrival.round != 0 {
+			c.seen[m.Session] = arrival
+		}
 	}
 	c.session, c.previous, c.ledger = m.Session, m.Previous, m.Ledger
 	q.contacts[m.ID] = c
@@ -1500,28 +1505,51 @@ func (b machineContact) admits(c contract.Checkin) bool {
 }
 
 type roundArrival struct {
-	round uint64
-	at    time.Time
+	round   uint64
+	at      time.Time
+	contact time.Time
+	sent    map[string]uint64
 }
 
-// The writer can be stalled on another proposal. A prospective round
-// protects custody from its first arrival only, including on timeout.
+// The first arrival timestamps the frozen report. Fresh HTTP deliveries of
+// that report also prove contact even when the writer cannot acknowledge it.
 func (q *Queue) noteRound(c contract.Checkin) time.Time {
 	q.contactMu.Lock()
 	defer q.contactMu.Unlock()
 	now := q.clock.Now()
 	b, ok := q.contacts[c.Machine]
-	if !ok || !b.admits(c) {
+	if !ok {
 		return now
 	}
-	if seen := b.seen[c.Session]; c.Round <= seen.round {
+	prospective := b.admits(c)
+	latest := c.Retry && c.Session == b.session && c.Round == b.round && c.Ledger == b.ledger
+	if !prospective && !latest {
+		return now
+	}
+	seen := b.seen[c.Session]
+	if c.Round < seen.round {
 		return seen.at
+	}
+	first := prospective && c.Round > seen.round
+	if c.Round > seen.round {
+		seen = roundArrival{round: c.Round, at: now}
+	}
+	delivery := c.Retry && c.DeliverySession != "" && c.DeliveryNumber > seen.sent[c.DeliverySession]
+	if !first && !delivery {
+		return seen.at
+	}
+	if delivery {
+		if seen.sent == nil {
+			seen.sent = make(map[string]uint64)
+		}
+		seen.sent[c.DeliverySession] = c.DeliveryNumber
 	}
 	if b.seen == nil {
 		b.seen = make(map[string]roundArrival)
 	}
-	b.seen[c.Session] = roundArrival{c.Round, now}
+	seen.contact = now
+	b.seen[c.Session] = seen
 	b.arrived = now
 	q.contacts[c.Machine] = b
-	return now
+	return seen.at
 }

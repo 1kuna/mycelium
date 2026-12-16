@@ -564,17 +564,33 @@ func NextRow(v *paged.View, table string, after paged.Key) (int64, bool, error) 
 	if after == (paged.Key{}) {
 		after = first
 	}
-	r, err := v.Seek(after)
-	if err == io.EOF || err == nil && (r.Space != first.Space || r.Owner != first.Owner) {
-		return 0, false, nil
+	for r, err := v.Seek(after); ; r, err = v.Next(r.Key) {
+		if err == io.EOF || err == nil && (r.Space != first.Space || r.Owner != first.Owner) {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		if r.Ordinal != 0 {
+			return 0, false, paged.ErrCorrupt
+		}
+		row := int64(r.Seq ^ signBit)
+		if table != Jobs {
+			return row, true, nil
+		}
+		hidden, err := ReadDetachingRows(v)
+		if err != nil {
+			return 0, false, err
+		}
+		n, detached := slices.BinarySearch(hidden.Jobs, row)
+		if !detached {
+			return row, true, nil
+		}
+		for n+1 < len(hidden.Jobs) && hidden.Jobs[n+1] == hidden.Jobs[n]+1 {
+			n++
+		}
+		r.Key = AfterRow(table, hidden.Jobs[n])
 	}
-	if err != nil {
-		return 0, false, err
-	}
-	if r.Ordinal != 0 {
-		return 0, false, paged.ErrCorrupt
-	}
-	return int64(r.Seq ^ signBit), true, nil
 }
 
 func AfterRow(table string, row int64) paged.Key {
@@ -1526,10 +1542,12 @@ func OutputKey(owner uint64, name string) paged.Key {
 // PagedAttempt keeps the retained dictionary immutable across stop orders.
 type PagedAttempt struct {
 	Attempt
-	MachineRow  int64  `json:"machine_row,omitempty"`
-	KeptFiles   uint64 `json:"kept_files,omitempty"`
-	KeptRef     uint64 `json:"kept_ref,omitempty"`
-	DeviceCount int    `json:"device_count,omitempty"`
+	MachineRow  int64            `json:"machine_row,omitempty"`
+	KeptFiles   uint64           `json:"kept_files,omitempty"`
+	KeptRef     uint64           `json:"kept_ref,omitempty"`
+	DeviceCount int              `json:"device_count,omitempty"`
+	WorkRecipe  contract.WorkKey `json:"work_recipe,omitempty"`
+	MemoryWork  contract.WorkKey `json:"memory_work,omitempty"`
 }
 
 // Walk only the indexed live bit. Seed controls are superseded by the
@@ -1589,7 +1607,14 @@ func nextLive(v *paged.View, after paged.Key, table string, projection paged.Key
 	if !equal || r.Attribute != int64(slices.Index(storageClasses, "integer")) {
 		return r.Key, paged.Key{}, nil
 	}
-	key := columnKey(table, int64(r.Ordinal^signBit), 2)
+	row := int64(r.Ordinal ^ signBit)
+	if table == Jobs {
+		visible, err := VisibleJobRow(v, row)
+		if err != nil || !visible {
+			return r.Key, paged.Key{}, err
+		}
+	}
+	key := columnKey(table, row, 2)
 	projection.Owner = r.Ordinal
 	index, err := v.Seek(projection)
 	if err != nil && err != io.EOF {

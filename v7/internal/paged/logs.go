@@ -61,7 +61,7 @@ func (s *Store) Logs(barrier Barrier) http.Handler {
 			return
 		}
 		started := false
-		err = s.pinned(ctx, func(v *View) error {
+		err = s.pinned(ctx, s.readers, func(v *View) error {
 			if v.gen.Index < index {
 				return ErrBase
 			}

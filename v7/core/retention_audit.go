@@ -126,6 +126,17 @@ func (f *readerAudit) readRecords(v *paged.View, now time.Time) error {
 		return err
 	}
 	detached := make(map[string]bool)
+	fence, err := store.ReadDetachingRows(v)
+	if err != nil {
+		return err
+	}
+	for _, row := range fence.Jobs[fence.Next:] {
+		id, err := deliveryColumn(v, store.Jobs, row, "id")
+		if err != nil {
+			return err
+		}
+		detached[id] = true
+	}
 	cursor := store.DetachedJob(0)
 	for rec, err := v.Seek(cursor); ; rec, err = v.Next(rec.Key) {
 		if err == io.EOF || err == nil && (rec.Space != cursor.Space || rec.Owner != cursor.Owner) {

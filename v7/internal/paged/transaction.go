@@ -284,10 +284,10 @@ func (s *Store) recordStep(work *stepTx) {
 
 // InputStep materializes a bounded input of a command against its exact
 // base. Like the command spool, these inputs are reconstructed on restart.
-// A read-only step shares the writer's page and statement limits and never
-// carries a database cursor across an admission boundary.
+// A read-only step uses a control connection and the writer's page and
+// statement limits.
 func (s *Store) InputStep(ctx context.Context, base Root, fn func(*View) error) error {
-	return s.pinned(ctx, func(v *View) error {
+	return s.ReadDecision(ctx, func(v *View) error {
 		if v.Root() != base {
 			return ErrBase
 		}
@@ -298,7 +298,11 @@ func (s *Store) InputStep(ctx context.Context, base Root, fn func(*View) error) 
 // ReadStep applies the executor's read budget to one reduction step.
 // Copy the handle so the enclosing pin survives the read transaction
 // and concurrent publications cannot change its generation.
-func (v View) ReadStep(fn func(*View) error) error {
+func (pin *View) ReadStep(fn func(*View) error) error {
+	if pin.memo == nil {
+		pin.memo = make(map[Key]any)
+	}
+	v := *pin
 	if v.step != nil || v.seed != nil {
 		return ErrBase
 	}
@@ -592,6 +596,13 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 // switches the entire generation in one transaction. The caller supplies
 // an ordered decision, never the result of a partial step.
 func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
+	return s.PublishWithChanges(ctx, b, want, nil, nil)
+}
+
+// PublishWithChanges lets the owner prepare an in-memory projection from
+// the sealed generation before making it current. Install the prepared
+// projection only after PublishWithChanges succeeds.
+func (s *Store) PublishWithChanges(ctx context.Context, b Binding, want Seal, match func(Key) bool, prepare func(*View, []Key) error) error {
 	if !s.writer.TryLock() {
 		return busy("writer busy")
 	}
@@ -614,6 +625,36 @@ func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
 	}
 	if c.Phase != sealed || c.Seal != want || c.BaseID != s.head.id {
 		return ErrCorrupt
+	}
+	if prepare != nil {
+		rows, err := tx.QueryContext(ctx, "SELECT k FROM changed_keys WHERE gen=? ORDER BY k", c.Generation)
+		if err != nil {
+			return err
+		}
+		var keys []Key
+		for rows.Next() {
+			var raw sql.RawBytes
+			var key Key
+			if err := rows.Scan(&raw); err != nil {
+				rows.Close()
+				return err
+			}
+			if _, err := binary.Decode(raw, binary.BigEndian, &key); err != nil {
+				rows.Close()
+				return err
+			}
+			if match == nil || match(key) {
+				keys = append(keys, key)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		meter, _ := ctx.Value(readMeterKey{}).(*ReadMeter)
+		view := &View{store: s, reader: s.decisionReads, cache: new(leafCache), meter: meter, ctx: ctx, gen: generation{id: c.Generation, Root: want.Root}}
+		if err := prepare(view, keys); err != nil {
+			return err
+		}
 	}
 	raw, _ := binary.Append(nil, binary.BigEndian, want.Root)
 	base, _ := binary.Append(nil, binary.BigEndian, b.Base)

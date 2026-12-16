@@ -3,15 +3,13 @@ package core
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
-	"math"
-	"reflect"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -27,7 +25,6 @@ var planKey = paged.Key{Space: paged.Configuration, Owner: 3}
 
 type planHistory struct {
 	Term         uint64
-	LearnedAt    int64
 	Observations int
 	Plan         contract.Plan
 	Spells       []contract.CapacityMiss
@@ -62,7 +59,6 @@ func (h *planHistory) remember(plan contract.Plan) {
 // The empty trigger and an immediate submission use the same immutable
 // input. Only the former replaces the last published scheduling pass.
 type planExecution struct {
-	validation                         *placementInputs
 	live                               *livePass // expanded live jobs shared across images
 	finished                           *finishedJobs
 	write                              *txn
@@ -70,6 +66,7 @@ type planExecution struct {
 	rows                               map[string]*pagedJob
 	grants                             map[string]store.PagedAttempt
 	history                            string
+	historyState                       planHistory
 	workers                            []string
 	plan                               contract.Plan
 	refusal                            error
@@ -99,169 +96,79 @@ func readPlan(v *paged.View, term uint64) (planHistory, error) {
 	return h, nil
 }
 
-// Every logical read revisits the same pinned generation. Idle worker
-// downloads cannot consume the control reservation or change this view.
-func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCommand, f command.Facts, speculative bool) error {
-	return e.data.ReadControl(ctx, func(v *paged.View) error {
-		if v.Root() != base {
-			return paged.ErrBase
-		}
-		q, p, h, err := e.planImage(v, f)
+// Every logical read revisits the same pinned generation.
+func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) error {
+	q, p, h, err := e.planImage(v, f)
+	if err != nil {
+		return err
+	}
+	a.planning = p
+	if a.op == command.Tick {
+		return a.prepareTick(q, f)
+	}
+	if a.op == command.HealthPass {
+		return a.prepareHealth(v, q, e.alerts, f)
+	}
+	if a.op == command.CondemnFiles {
+		return a.holdFiles(v, q, p)
+	}
+	if a.control == nil {
+		observations, err := e.readObservations(v, q, true)
 		if err != nil {
 			return err
 		}
-		a.planning = p
-		if a.op == command.Tick {
-			return a.prepareTick(q, f)
-		}
-		if a.op == command.HealthPass {
-			return a.prepareHealth(v, q, e.alerts, f)
-		}
-		if a.op == command.CondemnFiles {
-			return a.holdFiles(v, q, p)
-		}
-		if err := e.readObservations(v, q); err != nil {
-			return err
-		}
-		if speculative && a.op == command.Plan {
-			p.validation, err = placementAt(v, q, f)
-			if err != nil {
-				return err
-			}
-		}
+		h.Observations = int(q.learned.Folded) + len(q.obs)
+		q.estimator = observations.estimate(q)
 		if err := materializeStaging(v, q, q.variants); err != nil {
 			return err
 		}
-		if seen := int(q.learned.Folded) + len(q.obs); h.LearnedAt == 0 || h.Observations != seen {
-			h.LearnedAt = f.Clock
-			h.Observations = seen
+	} else {
+		h.Observations = int(a.control.learned.Folded) + len(a.control.obs)
+		if a.op == command.Plan {
+			q.buildTiers = a.control.tiers
 		}
-		q.estimator = learn.Build(q.learned, q.obs, time.Unix(0, h.LearnedAt).UTC())
-		if a.op == command.Replicas {
-			if err := p.admit(v, q, a.value.(*submissionInput), f); err != nil {
-				return err
-			}
-		} else {
-			d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
-				p.write, err = q.stage(func(w *txn) error { w.custody = &custodyEffects{seed: f.Seed}; return fn(w) })
-				return err
-			}}
-			publish, err := d.stagePlan()
-			if err != nil {
-				return err
-			}
-			publish()
-			h.remember(q.plan)
-			h.Spells = nil
-			p.workers = slices.Sorted(maps.Keys(q.machines))
-			p.plan = q.plan
-			for _, slot := range orderedSlots(q.capacitySpells) {
-				h.Spells = append(h.Spells, slot.spell(q.capacitySpells[slot], q.plan.At))
-			}
+		if err := applyStaging(q, a.control.keys, a.control.stagingSize); err != nil {
+			return err
 		}
-		data, err := json.Marshal(h)
+	}
+	if a.op == command.Replicas {
+		if err := p.admit(v, q, a.value.(*submissionInput), f, a.control); err != nil {
+			return err
+		}
+	} else {
+		d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
+			p.write, err = q.stage(func(w *txn) error { w.custody = &custodyEffects{seed: f.Seed}; return fn(w) })
+			return err
+		}}
+		publish, err := d.stagePlan()
 		if err != nil {
 			return err
 		}
-		p.history = string(data)
-		if w := p.write; w != nil {
-			// Custody edits can bind the exact sample sequence and timestamp.
-			if len(w.attempts) > 0 || len(w.machines) > 0 {
-				p.validation = nil
-			}
-			for _, id := range slices.Sorted(maps.Keys(w.jobs)) {
-				if p.rows[id] != nil {
-					p.jobs = append(p.jobs, id)
-				}
-			}
-			p.attempts = slices.Sorted(maps.Keys(w.attempts))
-			p.machines = slices.Sorted(maps.Keys(w.machines))
-			p.projects = slices.Sorted(maps.Keys(w.usage))
-		}
-		return nil
-	})
-}
-
-// Receipt churn and heartbeat clocks change the root even when the
-// placement decision is identical. Compare all source columns, migrated
-// controls, referenced payloads and prior plan, then the current worker
-// views at the decision clock. Only a pass without custody edits qualifies.
-type placementInputs struct {
-	seed          [32]byte
-	term          uint64
-	clock, opened int64
-	history, rows [32]byte
-	tables        [][32]byte
-	workers       map[string]placementWorker
-}
-
-type placementWorker struct {
-	view    contract.MachineView
-	staging *contract.WorkerVersion
-}
-
-func placementAt(v *paged.View, q *Queue, f command.Facts) (*placementInputs, error) {
-	for _, j := range q.jobs {
-		if j.ReplacementRelease != nil {
-			return nil, nil
+		publish()
+		h.remember(q.plan)
+		h.Spells = nil
+		p.workers = slices.Sorted(maps.Keys(q.machines))
+		p.plan = q.plan
+		for _, slot := range orderedSlots(q.capacitySpells) {
+			h.Spells = append(h.Spells, slot.spell(q.capacitySpells[slot], q.plan.At))
 		}
 	}
-	inputs := &placementInputs{seed: f.Seed, term: f.Term, clock: f.Clock, opened: f.OpenedAt}
-	var err error
-	inputs.history, _, err = v.RangeDigest(planKey, planKey)
+	data, err := json.Marshal(h)
 	if err != nil {
-		return nil, err
-	}
-	var indexed bool
-	for _, table := range []string{store.Jobs, store.Attempts, store.Machines, store.Usage, store.Policies, store.Settings, store.Observations, store.Extensions} {
-		first := store.Column(table, math.MinInt64, "data")
-		first.Ordinal = 0
-		digest, ok, err := v.RangeDigest(first, store.AfterRow(table, math.MaxInt64))
-		if !ok || err != nil {
-			return nil, err
-		}
-		inputs.tables = append(inputs.tables, digest)
-	}
-	inputs.rows, indexed, err = v.RangeDigest(paged.Key{Space: paged.JobSpec}, paged.Key{Space: paged.Target, Owner: math.MaxUint64, Seq: math.MaxUint64, Ordinal: math.MaxUint64})
-	if !indexed || err != nil {
-		return nil, err
-	}
-	inputs.workers = map[string]placementWorker{}
-	for id, m := range q.machines {
-		view := q.machineView(m, q.clock.Now(), nil)
-		// materializeStaging expands this map after capture. Its referenced
-		// pages are content-addressed by the worker's staging root.
-		view.BuildStaging = maps.Clone(view.BuildStaging)
-		// Sample identity fences grants and replacement releases. Neither is
-		// present here. Freshness, allowance and RAM admission are already
-		// evaluated against the original sample by machineView.
-		view.Sample.At = time.Time{}
-		view.Sample.DiskAt = time.Time{}
-		view.Sample.Sequence = 0
-		inputs.workers[id] = placementWorker{view, m.stagingRoot}
-	}
-	return inputs, nil
-}
-
-func (p *placementInputs) matches(ctx context.Context, e *executor, base paged.Root, f command.Facts) (bool, error) {
-	if p.seed != f.Seed || p.term != f.Term || p.clock != f.Clock || p.opened != f.OpenedAt {
-		return false, nil
-	}
-	var same bool
-	err := e.data.ReadControl(ctx, func(v *paged.View) error {
-		if v.Root() != base {
-			return paged.ErrBase
-		}
-		q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC())})
-		q.openedAt = time.Unix(0, f.OpenedAt).UTC()
-		if err := readPlanMachines(v, q.machines, f.Term); err != nil {
-			return err
-		}
-		current, err := placementAt(v, q, f)
-		same = reflect.DeepEqual(p, current)
 		return err
-	})
-	return same, err
+	}
+	p.history, p.historyState = string(data), h
+	if w := p.write; w != nil {
+		for _, id := range slices.Sorted(maps.Keys(w.jobs)) {
+			if p.rows[id] != nil {
+				p.jobs = append(p.jobs, id)
+			}
+		}
+		p.attempts = slices.Sorted(maps.Keys(w.attempts))
+		p.machines = slices.Sorted(maps.Keys(w.machines))
+		p.projects = slices.Sorted(maps.Keys(w.usage))
+	}
+	return nil
 }
 
 func planRows(v *paged.View, table string, fn func(*paged.View, int64) error) error {
@@ -269,14 +176,31 @@ func planRows(v *paged.View, table string, fn func(*paged.View, int64) error) er
 }
 
 func planRowsAfter(v *paged.View, table string, after paged.Key, fn func(*paged.View, int64) error) error {
+	var fenced bool
+	if table == store.Jobs {
+		rows, err := store.ReadDetachingRows(v)
+		if err != nil {
+			return err
+		}
+		fenced = len(rows.Jobs) != 0
+	}
+
 	for {
 		var row int64
 		var more bool
-		err := v.ReadStep(func(step *paged.View) error {
+		next := func(step *paged.View) error {
 			var err error
 			row, more, err = store.NextRow(step, table, after)
 			return err
-		})
+		}
+		var err error
+		if fenced {
+			// A sparse fence can skip dozens of disjoint ranges. Each
+			// seek releases its connection before the next one.
+			err = next(v)
+		} else {
+			err = v.ReadStep(next)
+		}
 		if err != nil || !more {
 			return err
 		}
@@ -336,50 +260,135 @@ func (p *planExecution) readGrants(v *paged.View, q *Queue) error {
 	return nil
 }
 
-// Legacy custody reconciliation and record retention remove observations.
-// Once that migration is committed, every later committed view of this
-// member with the same folded count shares the prefix, even after snapshot
-// installation. Older pins scan independently.
+// After custody migration, only appends and retention folds change the
+// observation rows. Keep decoded recipes in row order. Publishing a fold
+// updates the prefix before the next writer can use it.
 type observationPrefix struct {
-	index  uint64
-	folded int64
-	after  paged.Key
-	rows   []contract.Observation
+	index         uint64
+	folded        int64
+	after         paged.Key
+	rows          []contract.Observation
+	numbers       []int64
+	learned       *learn.State
+	learnedDigest [32]byte
+	estimator     atomic.Pointer[contract.Estimator]
 }
 
-func (e *executor) readObservations(v *paged.View, q *Queue) error {
+func (p *observationPrefix) estimate(q *Queue) contract.Estimator {
+	if p == nil {
+		return learn.BuildCommitted(q.learned, q.obs)
+	}
+	if prior := p.estimator.Load(); prior != nil {
+		return *prior
+	}
+	value := learn.BuildCommitted(q.learned, q.obs)
+	p.estimator.CompareAndSwap(nil, &value)
+	return value
+}
+
+func (e *executor) readObservations(v *paged.View, q *Queue, loadHistorical bool) (*observationPrefix, error) {
 	var cacheable bool
 	if _, err := pagedRow(v, store.Settings, custodyModelVersion, &cacheable); err != nil {
-		return err
-	}
-	q.learned = new(learn.State)
-	if _, err := pagedRow(v, store.Settings, learnedSetting, q.learned); err != nil {
-		return err
+		return nil, err
 	}
 	prior := e.observations.Load()
-	var after paged.Key
-	if cacheable && prior != nil && prior.index <= v.Root().Index && prior.folded == q.learned.Folded {
-		q.obs, after = prior.rows, prior.after
+	key, err := store.PagedData(v, store.Settings, learnedSetting)
+	if err != nil && !errors.Is(err, paged.ErrMissing) {
+		return nil, err
 	}
-	err := planRowsAfter(v, store.Observations, after, func(pin *paged.View, n int64) error {
-		o, err := readObservation(v, pin, n)
+	var digest [32]byte
+	if err == nil {
+		digest, err = store.DataDigest(v, key)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if prior != nil && prior.learned != nil && prior.learnedDigest == digest {
+		q.learned = prior.learned
+	} else {
+		q.learned = new(learn.State)
+		if key != (paged.Key{}) {
+			if err := readJSON(v, key, q.learned); err != nil {
+				return nil, err
+			}
+		}
+	}
+	var after paged.Key
+	var numbers []int64
+	valid := cacheable && prior != nil && prior.index <= v.Root().Index && prior.folded == q.learned.Folded
+	if valid {
+		q.obs, after, numbers = prior.rows, prior.after, prior.numbers
+	}
+	err = planRowsAfter(v, store.Observations, after, func(pin *paged.View, n int64) error {
+		o, err := readObservationRow(v, pin, n, loadHistorical)
 		if err != nil {
 			return err
 		}
 		q.obs = append(q.obs, o)
+		numbers = append(numbers, n)
 		after = store.AfterRow(store.Observations, n)
 		return nil
 	})
-	if err == nil && cacheable && (prior == nil || v.Root().Index >= prior.index && after != prior.after) {
-		e.observations.CompareAndSwap(prior, &observationPrefix{v.Root().Index, q.learned.Folded, after, slices.Clip(q.obs)})
+	if err != nil || !cacheable {
+		return nil, err
 	}
-	return err
+	if valid && after == prior.after && q.learned == prior.learned {
+		return prior, nil
+	}
+	next := &observationPrefix{
+		index: v.Root().Index, folded: q.learned.Folded, after: after,
+		rows: slices.Clip(q.obs), numbers: slices.Clip(numbers),
+		learned: q.learned, learnedDigest: digest,
+	}
+	if prior == nil || v.Root().Index >= prior.index {
+		e.observations.CompareAndSwap(prior, next)
+	}
+	return next, nil
+}
+
+// Advance even when some deleted rows were beyond the cached prefix. The
+// next read resumes from the last retained cached row, so a subsequently
+// reused tail ordinal is read anew.
+func (e *executor) foldObservationPrefix(binding paged.Binding, removed []int64) {
+	if len(removed) == 0 {
+		return
+	}
+	for {
+		prior := e.observations.Load()
+		if prior == nil || prior.index > binding.Base.Index {
+			return
+		}
+		next := &observationPrefix{
+			index: binding.Next.Index, folded: prior.folded + int64(len(removed)),
+			rows:    make([]contract.Observation, 0, len(prior.rows)),
+			numbers: make([]int64, 0, len(prior.numbers)),
+		}
+		i := 0
+		for j, n := range prior.numbers {
+			for i < len(removed) && removed[i] < n {
+				i++
+			}
+			if i == len(removed) || n != removed[i] {
+				next.rows = append(next.rows, prior.rows[j])
+				next.numbers = append(next.numbers, n)
+				next.after = store.AfterRow(store.Observations, n)
+			}
+		}
+		next.rows, next.numbers = slices.Clip(next.rows), slices.Clip(next.numbers)
+		if e.observations.CompareAndSwap(prior, next) {
+			return
+		}
+	}
 }
 
 // readObservation decodes observation row n. Custody intentionally omitted
 // immutable file dictionaries; recover their recipe identities from v,
 // including jobs completed since the seed.
 func readObservation(v, pin *paged.View, n int64) (contract.Observation, error) {
+	return readObservationRow(v, pin, n, true)
+}
+
+func readObservationRow(v, pin *paged.View, n int64, loadHistorical bool) (contract.Observation, error) {
 	var raw bytes.Buffer
 	if err := pin.ReadStep(func(step *paged.View) error { return step.Copy(store.Column(store.Observations, n, "data"), &raw) }); err != nil {
 		return contract.Observation{}, err
@@ -388,7 +397,11 @@ func readObservation(v, pin *paged.View, n int64) (contract.Observation, error) 
 	if err := json.Unmarshal(raw.Bytes(), &o); err != nil {
 		return contract.Observation{}, err
 	}
-	if o.GrantRef != 0 || o.Job != "" && (!isWorkRecipe(o.Work) || o.MemoryWork == "" && len(o.Peaks) > 0) {
+	legacyRecipe := o.Job != "" && (!isWorkRecipe(o.Work) || o.MemoryWork == "" && len(o.Peaks) > 0)
+	if legacyRecipe && !loadHistorical {
+		return contract.Observation{}, fmt.Errorf("observation %d has no committed recipe: %w", n, paged.ErrCorrupt)
+	}
+	if o.GrantRef != 0 || legacyRecipe {
 		data, err := loadObservation(v, raw.Bytes())
 		if err != nil && !errors.Is(err, paged.ErrMissing) {
 			return contract.Observation{}, err
@@ -468,7 +481,9 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 		if err != nil {
 			return err
 		}
-		cached, hit := p.live.get(data, digest)
+		number := liveJobRow(data)
+		cached := p.live.get(number)
+		hit := cached != nil && cached.digest == digest
 		var j *pagedJob
 		if hit {
 			if indexed && cached.job.State.Terminal() {
@@ -481,24 +496,40 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 			if err := readJSON(v, data, &row); err != nil {
 				return err
 			}
-			if j, err = expandJob(v, &row, true); err != nil {
-				return err
-			}
-			if indexed && j.State.Terminal() {
+			if indexed && row.State.Terminal() {
 				// A row the index still holds live finished without an event.
 				continue
 			}
-			if j.SpecRef != 0 {
+			if j, err = expandJob(v, &row, true); err != nil {
+				return err
+			}
+			// A custody edit can change a family control row without
+			// changing the manifest or compiled placement inputs.
+			if row.SpecRef != 0 && cached != nil && cached.job.ID == row.ID && cached.job.SpecRef == row.SpecRef &&
+				cached.job.ManifestOwner() == row.ManifestOwner() && cached.job.PieceNumber == row.PieceNumber {
+				j.Spec = cached.job.Spec
+				j.MemoryRecipe, j.WorkRecipe = cached.job.MemoryRecipe, cached.job.WorkRecipe
+				hit = true
+			} else if j.SpecRef != 0 {
 				files, err := manifests.files(v, j)
 				if err != nil {
 					return err
 				}
 				j.Spec.Files = files
 			}
-			c := *j
-			cached = &liveJob{digest: digest, job: &c}
+			if hit {
+				c := *j
+				cached = &liveJob{digest: digest, job: &c, variants: cached.variants, refusal: cached.refusal}
+			} else {
+				j.MemoryRecipe = memoryRecipe(j.Spec)
+				if j.Parent == "" {
+					j.WorkRecipe = siblingRecipe(j.Spec)
+				}
+				c := *j
+				cached = &liveJob{digest: digest, job: &c}
+			}
 		}
-		p.live.keep(data, cached)
+		p.live.keep(number, cached)
 		if err := p.include(v, q, j, cached, hit); err != nil {
 			return err
 		}
@@ -597,7 +628,7 @@ func planFiles(v *paged.View, owner, piece uint64, visit func(store.ManifestFile
 	}
 }
 
-func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f command.Facts) error {
+func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f command.Facts, control *plannerState) error {
 	spec := input.spec
 	if err := validateReplicas(spec, input.preflight); err != nil {
 		p.refusal = err
@@ -644,7 +675,12 @@ func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f
 		p.refusal = err
 		return nil
 	}
-	if err := materializeStaging(v, q, map[string][]contract.Variant{"": variants}); err != nil {
+	replicaVariants := map[string][]contract.Variant{"": variants}
+	if control == nil {
+		if err := materializeStaging(v, q, replicaVariants); err != nil {
+			return err
+		}
+	} else if err := applyStaging(q, stagingKeys(replicaVariants), control.stagingSize); err != nil {
 		return err
 	}
 	id := func(n int) string { return derivedID(f.Seed, "job", uint64(n)) }
@@ -733,8 +769,13 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	n -= len(p.jobs)
 	if n < len(p.attempts) {
 		id := p.attempts[n]
-		a := p.grants[id]
+		a, existing := p.grants[id]
 		a.Attempt = *w.attempts[id]
+		if !existing {
+			j := w.jobOr(a.Ref.Job)
+			a.WorkRecipe = workRecipe(j, w.jobOr(j.Parent))
+			a.MemoryWork = memoryWork(j)
+		}
 		return false, putRestoredAttempt(t, &a)
 	}
 	n -= len(p.attempts)
@@ -771,22 +812,44 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	return true, nil
 }
 
-func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
+func newPlanQueue(f command.Facts) *Queue {
 	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
-	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
+	return q
+}
 
-	h, err := readPlan(v, f.Term)
-	if err != nil {
-		return nil, nil, h, err
-	}
+func loadPlanHistory(q *Queue, h planHistory) {
 	q.plan = h.Plan
 	q.capacitySpells = map[projectSlot]time.Time{}
 	for _, spell := range h.Spells {
 		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since
 	}
+}
+
+func controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecution, planHistory) {
+	q := newPlanQueue(f)
+	p, h := state.image(q), state.history
+	loadPlanHistory(q, h)
+	return q, p, h
+}
+
+func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
+	if control := e.control.Load(); control != nil {
+		if control.index != v.Root().Index {
+			return nil, nil, planHistory{}, paged.ErrBase
+		}
+		q, p, h := controlPlanImage(control, f)
+		return q, p, h, nil
+	}
+	q := newPlanQueue(f)
+	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
+	h, err := readPlan(v, f.Term)
+	if err != nil {
+		return nil, nil, h, err
+	}
 	if err := p.image(v, q, f); err != nil {
 		return nil, nil, h, err
 	}
+	loadPlanHistory(q, h)
 	return q, p, h, nil
 }

@@ -40,9 +40,7 @@ func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 	in, err := (command.Event{Op: command.Plan}).Input()
 	must(t, err)
 	f := workerChoices(r, term)
-	ctx, err := r.propose(t.Context(), in, f, term)
-	must(t, err)
-	x, _, err := r.begin(ctx, in, bytes.NewReader(nil), f, false)
+	x, _, err := r.begin(t.Context(), in, bytes.NewReader(nil), f, false)
 	must(t, err)
 	committed := finishCommand(t, x)
 	checkDecision(t, in, nil, committed)
@@ -112,31 +110,6 @@ func TestPlanReplacement(t *testing.T) {
 	replayPlan(t, r, 2)
 }
 
-func TestPlanProposalSuperseded(t *testing.T) {
-	r, _, _ := migrateCommands(t, newEnv(t))
-	in, err := (command.Event{Op: command.Plan}).Input()
-	must(t, err)
-	ctx, err := r.propose(t.Context(), in, workerChoices(r, 2), 2)
-	must(t, err)
-	checkinCommand(t, r, workerRound(1), 2)
-	before := r.data.Current()
-	other := planCopy(t, r)
-	x, _, err := r.begin(ctx, in, bytes.NewReader(nil), workerChoices(r, 2), false)
-	must(t, err)
-	if x.request.planning == ctx.Value(proposalKey{}).(proposal).plan || r.data.Current() != before {
-		t.Fatal("used stale proposal or published early")
-	}
-	f := finishCommand(t, x)
-	must(t, x.publish(t.Context(), in, f))
-	replay, _, err := other.begin(t.Context(), in, bytes.NewReader(nil), f, true)
-	must(t, err)
-	finishCommand(t, replay)
-	must(t, replay.publish(t.Context(), in, f))
-	if other.data.Current() != r.data.Current() {
-		t.Fatal("superseded plan diverged from replay")
-	}
-}
-
 func diskHeartbeat(round uint64) contract.Checkin {
 	c := workerRound(round)
 	c.Sample.DiskAt = t0.Add(time.Duration(round) * time.Millisecond)
@@ -146,9 +119,8 @@ func diskHeartbeat(round uint64) contract.Checkin {
 	return c
 }
 
-// The proposal clock and seed are chosen before admission. A heartbeat
-// can advance the root while leaving the actual placement input identical.
-// Replay on a cold follower must agree for both hits and invalidations.
+// The order uses the admitted root even if only a heartbeat changed.
+// Replay on a cold follower must agree with the refreshed decision.
 func TestPlanHeartbeat(t *testing.T) {
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
@@ -161,8 +133,6 @@ func TestPlanHeartbeat(t *testing.T) {
 	for i := range 5 {
 		checkinCommand(t, e, diskHeartbeat(uint64(2*i+1)), 2)
 		f := workerChoices(e, 2)
-		ctx, err := e.propose(t.Context(), in, f, 2)
-		must(t, err)
 		c := diskHeartbeat(uint64(2*i + 2))
 		c.Sample.Sequence = c.Round
 		c.Sample.At = time.Unix(0, f.Clock).UTC()
@@ -176,11 +146,8 @@ func TestPlanHeartbeat(t *testing.T) {
 		other := planCopy(t, e)
 		admitted := workerChoices(e, 2)
 		admitted.Clock, admitted.Seed = f.Clock, f.Seed
-		x, _, err := e.begin(ctx, in, bytes.NewReader(nil), admitted, false)
+		x, _, err := e.begin(t.Context(), in, bytes.NewReader(nil), admitted, false)
 		must(t, err)
-		if reused := x.request.planning == ctx.Value(proposalKey{}).(proposal).plan; i == 2 && !reused || i >= 3 && reused {
-			t.Fatalf("round %d reused=%t", i, reused)
-		}
 		committed := finishCommand(t, x)
 		must(t, x.publish(t.Context(), in, committed))
 		replay, _, err := other.begin(t.Context(), in, bytes.NewReader(nil), committed, true)
@@ -188,7 +155,7 @@ func TestPlanHeartbeat(t *testing.T) {
 		finishCommand(t, replay)
 		must(t, replay.publish(t.Context(), in, committed))
 		if other.data.Current() != e.data.Current() {
-			t.Fatal("heartbeat proposal diverged from replay")
+			t.Fatal("heartbeat plan diverged from replay")
 		}
 	}
 }
@@ -214,7 +181,8 @@ func TestPlanObservationsPinnedPrefix(t *testing.T) {
 	}
 	read := func(v *paged.View, want ...string) {
 		q := new(Queue)
-		must(t, e.readObservations(v, q))
+		_, err := e.readObservations(v, q, true)
+		must(t, err)
 		var got []string
 		for _, o := range q.obs {
 			got = append(got, o.Machine)
@@ -952,6 +920,18 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 			got := job(id)
 			if got.StartBuildWait == nil || got.StartBuildWait.Receipt != offer.PrepareID {
 				t.Fatalf("plan did not pause %s on its build: %+v", id, got.Job)
+			}
+		}
+		wait := c.Environments[key]
+		wait.RegistryWait = true
+		c.Environments[key] = wait
+		if again := check(); again.PrepareKey != key {
+			t.Fatalf("registry wait dropped the preparation: %+v", again)
+		}
+		replayPlan(t, r, 2)
+		for _, id := range jobs {
+			if got := job(id); got.StartBuildWait != nil || got.Losses != 0 {
+				t.Fatalf("registry wait paused or charged %s: %+v", id, got.Job)
 			}
 		}
 		retry := time.Unix(0, workerChoices(r, 2).Clock).Add(time.Minute)

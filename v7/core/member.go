@@ -134,13 +134,13 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if err != nil {
 		return err
 	}
+	start := m.clock.Now()
 	facts, err := m.choices(term, arrival)
 	if err != nil {
 		return err
 	}
 	facts.Generation = generation
 	src := io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len()))
-	start := m.clock.Now()
 	candidate, root, err := m.Decide(ctx, term, in, src, facts, background, nil)
 	if report, checkin := body.(contract.Checkin); checkin || req.Op == command.Complete || req.Op == command.Submit || req.Op == command.SubmitNotify {
 		stats := m.exec.data.Stats()
@@ -150,7 +150,11 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if err != nil || project == nil {
 		return err
 	}
-	return m.exec.data.ReadControl(ctx, func(v *paged.View) error {
+	read := m.exec.data.ReadControl
+	if req.Op == command.Checkin || req.Op == command.Complete {
+		read = m.exec.data.ReadWorker
+	}
+	return read(ctx, func(v *paged.View) error {
 		if m.LeaderTerm() != term || v.Root() != root {
 			return shared.ErrUnavailable
 		}
@@ -383,7 +387,11 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 	// Settlement can renew earlier checkpoint files even when this result
 	// adds no outputs. Fence those renewals against the same read position.
 	var seq uint64
-	if err := m.read(ctx, func(v *paged.View) error {
+	read := m.exec.data.ReadControl
+	if op == command.Complete {
+		read = m.exec.data.ReadWorker
+	}
+	if err := m.readFrom(ctx, read, func(v *paged.View) error {
 		seq = v.Root().Sequence
 		// The executor still checks the semantic digest and attempt fence.
 		// An acknowledged retry can arrive after its files have expired.

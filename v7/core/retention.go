@@ -385,7 +385,7 @@ func (r *pruneResult) emptyScan(value any) bool {
 			return true
 		}
 	case *jobExpiry:
-		if x.cleanup == nil && len(x.family) == 0 {
+		if x.cleanup == nil && len(x.family) == 0 && len(x.retire.Jobs) == 0 {
 			r.Next = x.next
 			return true
 		}
@@ -411,7 +411,10 @@ type jobNames map[string]bool
 // examined. Reading a job and its attempts can take more than a step's
 // page budget, so steps only delete.
 type jobExpiry struct {
-	family  []detachedJob
+	family  []int64
+	retire  store.DetachingRows
+	rows    []detachedJob
+	root    detachedJob
 	cleanup *detachedJob
 	next    uint64
 }
@@ -441,7 +444,7 @@ func scanRows(v *paged.View, table string, start uint64, visit func(int64) (bool
 }
 
 // preparePrune reads from the base what a phase decides on, outside its
-// steps. Each read is bounded by pruneDecision rows and the live jobs.
+// steps. Expiry uses the control image and reads only its selected rows.
 func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged.Root) error {
 	if a.event.Phase == pruneDetached {
 		return a.prepareDetach(ctx, e, base)
@@ -449,7 +452,7 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 	if a.event.Phase != pruneObservations {
 		return nil
 	}
-	return e.data.ReadControl(ctx, func(v *paged.View) error {
+	return e.data.ReadDecision(ctx, func(v *paged.View) error {
 		if v.Root() != base {
 			return paged.ErrBase
 		}
@@ -619,15 +622,22 @@ const (
 )
 
 func completionAge(v *paged.View, row int64, now time.Time) (completionRetention, error) {
-	finished, err := deliveryColumn(v, store.CompletionDeliveries, row, "finished")
-	if err != nil || finished == "" {
+	at, err := completionFinished(v, row)
+	if err != nil || at.IsZero() {
 		return completionReopened, err
 	}
-	at, err := time.Parse(time.RFC3339Nano, finished+"Z")
-	if err != nil || at.After(now.Add(-contract.WebhookRetention)) {
-		return completionRetained, err
+	if at.After(now.Add(-contract.WebhookRetention)) {
+		return completionRetained, nil
 	}
 	return completionExpired, nil
+}
+
+func completionFinished(v *paged.View, row int64) (time.Time, error) {
+	finished, err := deliveryColumn(v, store.CompletionDeliveries, row, "finished")
+	if err != nil || finished == "" {
+		return time.Time{}, err
+	}
+	return time.Parse(time.RFC3339Nano, finished+"Z")
 }
 
 // pruneObservations removes the prepared rows, then stores the state they

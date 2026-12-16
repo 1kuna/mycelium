@@ -193,7 +193,7 @@ func checkDetachedSharedInput(t *testing.T, imported bool) (*executor, command.E
 	must(t, a.preparePrune(t.Context(), r, r.data.Current()))
 	t.Logf("128 pieces, %d shared entries, expiry preparation %s", entries, time.Since(start))
 	family := a.value.(*jobExpiry).family
-	if len(family) != 1 || family[0].ID != expired.ID {
+	if len(family) != 1 || a.value.(*jobExpiry).root.ID != expired.ID {
 		t.Fatal("lost live supersession reference or failed to detach unrelated job")
 	}
 	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
@@ -459,6 +459,119 @@ func TestDetachedRecovery(t *testing.T) {
 		return nil
 	}))
 	t.Logf("restored %d successive expiry decisions", interruptions)
+}
+
+func TestDetachedFamilyBatches(t *testing.T) {
+	env := newEnv(t)
+	s := spec("large-family")
+	s.SubmissionKey = "family-key"
+	s.FanOut = &contract.FanOut{}
+	for i := range 256 {
+		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprint(i)})
+	}
+	family := env.submit(s)
+	ids := append([]string{family.ID}, family.FanOut.Children...)
+	_, err := env.q.Cancel(env.ctx, family.ID)
+	must(t, err)
+	env.clock.Advance(RecordRetention + time.Hour)
+	e, _, _ := migrateCommands(t, env)
+	must(t, e.ensureRetention(t.Context()))
+	event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: env.clock.Now().Add(-RecordRetention).UnixNano()}
+	prune := func() {
+		t.Helper()
+		receipt := applyEvent(t, e, event, workerChoices(e, 2))
+		var result pruneResult
+		must(t, json.Unmarshal(receipt.Result, &result))
+		event.Ordinal = result.Next
+	}
+	var rows []int64
+	countPhysical := func(v *paged.View) int {
+		t.Helper()
+		var count int
+		for _, row := range rows {
+			key := store.Column(store.Jobs, row, "id")
+			rec, err := v.Seek(key)
+			if err != io.EOF {
+				must(t, err)
+				if rec.Key == key {
+					count++
+				}
+			}
+		}
+		return count
+	}
+	must(t, e.data.Read(t.Context(), func(old *paged.View) error {
+		for _, id := range ids {
+			key, err := store.PagedData(old, store.Jobs, id)
+			must(t, err)
+			rows = append(rows, store.RowNumber(key))
+		}
+		prune()
+		image := e.retention.image.Load()
+		for _, id := range ids {
+			if image.byID[id] != 0 || len(image.byJob[id]) != 0 {
+				t.Fatalf("retention image still owns %s", id)
+			}
+		}
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			if got := countPhysical(v); got != len(ids) {
+				t.Fatalf("logical detachment retired %d physical rows", len(ids)-got)
+			}
+			for _, id := range ids {
+				if _, err := loadControl(v, id); !errors.Is(err, paged.ErrMissing) {
+					t.Fatalf("logical detachment left %s visible: %v", id, err)
+				}
+			}
+			if _, err := store.PagedData(v, store.Submissions, store.SubmissionID(s.Project, s.SubmissionKey)); !errors.Is(err, paged.ErrMissing) {
+				t.Fatalf("logical detachment left submission binding visible: %v", err)
+			}
+			return nil
+		}))
+		// The prior reader retains the entire family and its original keys.
+		for _, id := range ids {
+			if _, err := loadControl(old, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	m := readMember(t, env, e)
+	for _, id := range []string{ids[0], ids[len(ids)-1]} {
+		if _, err := m.Job(t.Context(), id); err == nil {
+			t.Fatalf("Job returned detached member %s", id)
+		}
+		if _, err := m.Logs(t.Context(), id, 0); err == nil {
+			t.Fatalf("Logs returned detached member %s", id)
+		}
+		if _, err := m.Ledger(t.Context(), id, 0, 0, 10); err == nil {
+			t.Fatalf("Ledger returned detached member %s", id)
+		}
+	}
+	remaining := len(ids)
+	for turn := 0; remaining != 0; turn++ {
+		if turn < 2 {
+			e = planCopy(t, e)
+			must(t, e.ensureRetention(t.Context()))
+			event.Ordinal = 0 // Restart can lose the caller's scan cursor.
+		}
+		if event.Ordinal == 0 && turn >= 2 {
+			t.Fatal("retirement lost its continuation")
+		}
+		prune()
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			count := countPhysical(v)
+			if retired := remaining - count; retired < 1 || retired > pruneDecision {
+				t.Fatalf("retired %d physical rows in one decision", retired)
+			}
+			remaining = count
+			for _, id := range []string{ids[0], ids[len(ids)-1]} {
+				if _, err := loadControl(v, id); !errors.Is(err, paged.ErrMissing) {
+					t.Fatalf("partial retirement made %s visible: %v", id, err)
+				}
+			}
+			return nil
+		}))
+	}
 }
 
 // Original seed controls omit deletion receipts. A young receipt on a
@@ -755,6 +868,7 @@ func TestPruneReadOnlyBatches(t *testing.T) {
 		}
 	}
 	e, _, _ := migrateCommands(t, env)
+	must(t, e.ensureRetention(t.Context()))
 	m := readMember(t, env, e)
 	m.cluster = "test"
 	var meter paged.ReadMeter
@@ -778,9 +892,9 @@ func TestPruneReadOnlyBatches(t *testing.T) {
 		}
 	}}
 	must(t, m.PruneRecords(meter.Context(t.Context())))
-	// Only the 12 terminal timestamps have contents. Live timestamps
-	// are null. Any ID or job payload would exceed this read budget.
-	if copied := meter.Bytes.Load() - startBytes; copied != 3*pruneDecision/2*8 {
+	// The control image owns finish timestamps, so the empty scan
+	// needs no job value reads after the check-in.
+	if copied := meter.Bytes.Load() - startBytes; copied != 0 {
 		t.Fatalf("copied %d logical bytes during read-only scans", copied)
 	}
 	if yields < len(pruneOrder)+2 || before == 0 || e.data.Current().Index != before {

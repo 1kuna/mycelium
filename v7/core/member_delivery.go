@@ -23,40 +23,6 @@ func (m *Member) orderEvent(ctx context.Context, term uint64, event command.Even
 	return m.decideEvent(ctx, term, event, fence, nil)
 }
 
-// A proposal is private to one caller. Followers and recovery reconstruct
-// the same edits from the ordered input. A later generation must prove
-// placement inputs unchanged before it can reuse a pass without custody changes.
-type proposalKey struct{}
-type proposal struct {
-	base  paged.Root
-	event command.Event
-	value any
-	plan  *planExecution
-}
-
-func (e *executor) propose(ctx context.Context, in command.Input, f command.Facts, term uint64) (context.Context, error) {
-	base := e.data.Current()
-	f.Term, f.Sequence = term, base.Sequence
-	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Index = base.Index, base.Term, base.Digest, base.Index+1
-	a := &adminCommand{op: in.Op, event: in.Event}
-	var err error
-	switch in.Op {
-	case command.Plan, command.Tick, command.HealthPass:
-		err = e.preparePlan(ctx, base, a, f, true)
-	case command.Prune:
-		err = a.preparePrune(ctx, e, base)
-	default:
-		return ctx, nil
-	}
-	if errors.Is(err, paged.ErrBase) && e.data.Current() != base {
-		return ctx, nil
-	}
-	if err != nil {
-		return ctx, err
-	}
-	return context.WithValue(ctx, proposalKey{}, proposal{base, in.Event, a.value, a.planning}), nil
-}
-
 func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error, result *pruneResult) error {
 	in, err := event.Input()
 	if err != nil {
@@ -66,22 +32,7 @@ func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Eve
 	if err != nil {
 		return err
 	}
-	prepared, err := m.exec.propose(ctx, in, f, term)
-	if err != nil {
-		return err
-	}
-	if result != nil {
-		// An empty scan advances only this caller's cursor. A concurrent
-		// change can make a row eligible for the next pass, just as it can
-		// after the cursor advances past a committed removal.
-		if _, err := m.Leadership(term); err != nil {
-			return err
-		}
-		if p, ok := prepared.Value(proposalKey{}).(proposal); ok && p.event == event && result.emptyScan(p.value) {
-			return nil
-		}
-	}
-	c, _, err := m.Decide(prepared, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
+	c, _, err := m.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
 	if err != nil || result == nil {
 		return err
 	}

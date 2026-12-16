@@ -182,6 +182,7 @@ func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error
 	if c.Machine != m.rec.ID || c.Session != m.rec.Session || c.Ledger != m.rec.Ledger {
 		return paged.ErrCorrupt
 	}
+	m.round = c.Round
 	if row.Term != term {
 		return nil
 	}
@@ -252,7 +253,7 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 				return err
 			}
 		}
-		if err := b.bindPreparation(ctx, data, root, f.Term); err != nil {
+		if err := b.bindPreparation(ctx, data, root, f.Term, a.control); err != nil {
 			return err
 		}
 	case contract.AttemptResult:
@@ -286,7 +287,7 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 	if err != nil {
 		return err
 	}
-	return data.ReadControl(ctx, func(v *paged.View) error {
+	return data.ReadDecision(ctx, func(v *paged.View) error {
 		if v.Root() != root {
 			return paged.ErrBase
 		}
@@ -942,7 +943,7 @@ func (s *custodyStep) scanExtension() error {
 	keys := s.req.custodyBase.extensions
 	if s.Preparation >= uint64(len(keys)) {
 		s.c.Phase = custodyDecide
-		if s.req.custodyBase.stagingRoot != nil {
+		if s.req.custodyBase.stagingRoot != nil && s.req.control == nil {
 			s.c.Phase = custodyStagingKeys
 		}
 		return nil
@@ -972,7 +973,9 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 		}
 		q.machines[m.rec.ID] = m
 	}
-	if err := readPolicy(s.v, q); err != nil {
+	if state := s.req.control; state != nil {
+		q.policy, q.policyDoc = state.policy, state.doc
+	} else if err := readPolicy(s.v, q); err != nil {
 		return err
 	}
 	// The reply names the approved release, so workers can upgrade.
@@ -1051,7 +1054,18 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 		if _, loaded := q.exts[digest]; digest != "" && !loaded {
 			return paged.ErrCorrupt
 		}
-		q.compile(id, j.Spec)
+		if state := s.req.control; state != nil {
+			entry := state.byID[id]
+			if entry == nil {
+				return paged.ErrCorrupt
+			}
+			q.variants[id] = entry.variants
+			if entry.refusal != nil {
+				q.specRefusals[id] = entry.refusal
+			}
+		} else {
+			q.compile(id, j.Spec)
+		}
 	}
 	return nil
 }
@@ -1064,6 +1078,24 @@ func (s *custodyStep) decide() error {
 	grants := map[string]store.PagedAttempt{}
 	if err := s.image(q, jobs, grants); err != nil {
 		return err
+	}
+	if control := s.req.control; control != nil && s.req.custodyBase.stagingRoot != nil {
+		keys := map[string]bool{}
+		for id := range q.variants {
+			for _, key := range control.byID[id].staging {
+				keys[key] = true
+			}
+		}
+		s.sizes = make(map[string]uint64, len(keys))
+		for key := range keys {
+			size, err := control.stagingSize(*s.req.custodyBase.stagingRoot, key)
+			if err != nil {
+				return err
+			}
+			if size > 0 {
+				s.sizes[key] = size
+			}
+		}
 	}
 	for id, m := range s.req.custodyBase.openingMachines {
 		if id != s.machine {
@@ -1330,10 +1362,13 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 			return err
 		}
 	}
-	for _, o := range w.obs {
-		// The custody view lacks external files. Mark the recipe for
-		// reconstruction from the immutable manifest before learning.
-		if jobs[o.Job].SpecRef != 0 {
+	for i, o := range w.obs {
+		// New grants bind both recipes while placement has the immutable
+		// job inputs. The custody projection only needs those identities.
+		if !s.req.observationRecipes(&o, grants[store.AttemptID(w.observed[i])], w.observed[i]) && jobs[o.Job].SpecRef != 0 {
+			if s.req.importedRecipes != nil {
+				return fmt.Errorf("attempt %v has no prepared observation recipes: %w", w.observed[i], paged.ErrCorrupt)
+			}
 			o.Work = ""
 		}
 		if err := s.enqueueEdit(custodyEdit{Observation: &o}); err != nil {
@@ -1356,6 +1391,25 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 		}
 	}
 	return nil
+}
+
+type observationRecipes struct {
+	work, memory contract.WorkKey
+}
+
+func (a *adminCommand) observationRecipes(o *contract.Observation, grant store.PagedAttempt, ref contract.AttemptRef) bool {
+	recipes := observationRecipes{grant.WorkRecipe, grant.MemoryWork}
+	if recipes.work == "" {
+		recipes = a.importedRecipes[ref]
+	}
+	if recipes.work == "" {
+		return false
+	}
+	o.Work = recipes.work
+	if len(o.Peaks) > 0 {
+		o.MemoryWork = recipes.memory
+	}
+	return true
 }
 
 // Settling a displaced peer's memory stop can advance its fence. Reuse
@@ -2083,7 +2137,7 @@ func readPolicy(v *paged.View, q *Queue) error {
 
 // Only recipes can occupy the serial builder. Walk the live sources of
 // the demand reducer, skipping manifests and all registration claims.
-func nextRecipeSource(v *paged.View, after paged.Key, claim func(string, int)) (paged.Key, error) {
+func nextRecipeSource(v *paged.View, after paged.Key, state *plannerState, claim func(string, int)) (paged.Key, error) {
 	r, err := v.Next(after)
 	if err != nil {
 		return after, err
@@ -2094,6 +2148,16 @@ func nextRecipeSource(v *paged.View, after paged.Key, claim func(string, int)) (
 	var src store.DemandSource
 	if err := readJSON(v, r.Key, &src); err != nil {
 		return after, err
+	}
+	if state != nil {
+		entry := state.byID[src.ID]
+		if entry == nil {
+			return after, paged.ErrCorrupt
+		}
+		for _, key := range entry.staging {
+			claim(key, contract.JobTier(src.Class, entry.job.Priority))
+		}
+		return r.Key, nil
 	}
 	var ext *contract.Extension
 	if src.Digest != "" {
@@ -2110,16 +2174,20 @@ func nextRecipeSource(v *paged.View, after paged.Key, claim func(string, int)) (
 	return r.Key, nil
 }
 
-func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, root paged.Root, term uint64) error {
-	return data.ReadControl(ctx, func(v *paged.View) error {
+func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, root paged.Root, term uint64, state *plannerState) error {
+	return data.ReadDecision(ctx, func(v *paged.View) error {
 		if v.Root() != root {
 			return paged.ErrBase
 		}
-		var q Queue
-		if err := readPolicy(v, &q); err != nil {
-			return err
+		if state != nil {
+			b.limits = state.policy.Limits
+		} else {
+			var q Queue
+			if err := readPolicy(v, &q); err != nil {
+				return err
+			}
+			b.limits = q.policy.Limits
 		}
-		b.limits = q.policy.Limits
 		var h planHistory
 		err := readWorkerJSON(v, workerKey(workerPlan, b.machine), &h)
 		if errors.Is(err, paged.ErrMissing) || err == nil && h.Term != term {
@@ -2135,7 +2203,12 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 		// write authority over unrelated attempts.
 		if len(b.plan.Ranked) > 0 {
 			b.openingMachines = map[string]*machine{}
-			if err := readPlanMachines(v, b.openingMachines, term); err != nil {
+			if state != nil {
+				for _, host := range state.hosts {
+					clone := *host
+					b.openingMachines[clone.rec.ID] = &clone
+				}
+			} else if err := readPlanMachines(v, b.openingMachines, term); err != nil {
 				return err
 			}
 		}
@@ -2147,12 +2220,16 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 		if active == "" {
 			return nil
 		}
+		if state != nil {
+			b.buildTiers = state.tiers
+			return nil
+		}
 		b.buildTiers = map[string]int{}
 		after := paged.Key{Space: paged.Demand}
 		for {
 			err = v.ReadStep(func(step *paged.View) error {
 				var err error
-				after, err = nextRecipeSource(step, after, func(key string, tier int) {
+				after, err = nextRecipeSource(step, after, nil, func(key string, tier int) {
 					if key == active || key == r.Key {
 						recordRecipeTier(b.buildTiers, key, tier)
 					}
@@ -2180,7 +2257,7 @@ func (a *adminCommand) releaseBuilders(v *paged.View, t *store.PagedTx, c *paged
 	}
 	before := len(reply.ReleasePreparations)
 	if before != 0 {
-		next, err := nextRecipeSource(v, c.After, func(key string, _ int) { delete(reply.ReleasePreparations, key) })
+		next, err := nextRecipeSource(v, c.After, a.control, func(key string, _ int) { delete(reply.ReleasePreparations, key) })
 		if err == nil {
 			c.After = next
 			if len(reply.ReleasePreparations) == before {

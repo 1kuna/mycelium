@@ -707,6 +707,10 @@ func (w *worker) cycle(ctx context.Context) {
 	if seal := w.rounds.seal; seal != nil {
 		c.TerminalGeneration = seal.Generation
 	}
+	if c.Round != 0 {
+		w.rounds.delivery++
+		c.DeliverySession, c.DeliveryNumber = w.session, w.rounds.delivery
+	}
 	started := w.clock.Now()
 	reply, err := w.cfg.API.Checkin(ctx, c)
 	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
@@ -1463,7 +1467,11 @@ func (w *worker) checkin() contract.Checkin {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
-		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil {
+		report.RegistryWait = prep.registryWait
+		if report.RegistryWait {
+			report.Detail = "waiting for the package registry to recover. Last completed step: started the installer"
+		}
+		if elapsed := w.clock.Now().Sub(prep.started); prep.running && !report.RegistryWait && prep.ctx.Err() == nil {
 			report.BuildElapsed = &elapsed
 		}
 		c.Environments[prep.key] = report

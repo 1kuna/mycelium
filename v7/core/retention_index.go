@@ -101,6 +101,19 @@ func expiryHistory(v *paged.View, j *pagedJob, row int64, attempts map[int]bool)
 		}
 		return uncertainExpiry{"missing verified conversion attempt and ledger baseline"}
 	}
+	high := max(j.Attempt, j.LastGranted)
+	if high != len(attempts) {
+		return uncertainExpiry{fmt.Sprintf("missing grant identities: found %d, expected %d", len(attempts), high)}
+	}
+	for number := range attempts {
+		if number < 1 || number > high {
+			return uncertainExpiry{fmt.Sprintf("unexpected grant identity %d", number)}
+		}
+	}
+	return nativeCreationHistory(v, j, row)
+}
+
+func nativeCreationHistory(v *paged.View, j *pagedJob, row int64) error {
 	if j.SpecRef == 0 {
 		origin := store.JobLinksKey(row)
 		marker, err := v.Seek(origin)
@@ -111,15 +124,10 @@ func expiryHistory(v *paged.View, j *pagedJob, row int64, attempts map[int]bool)
 			return uncertainExpiry{"missing native creation or verified conversion evidence"}
 		}
 	}
-	high := max(j.Attempt, j.LastGranted)
-	if high != len(attempts) {
-		return uncertainExpiry{fmt.Sprintf("missing grant identities: found %d, expected %d", len(attempts), high)}
-	}
-	for number := range attempts {
-		if number < 1 || number > high {
-			return uncertainExpiry{fmt.Sprintf("unexpected grant identity %d", number)}
-		}
-	}
+	return creationHistory(v, j)
+}
+
+func creationHistory(v *paged.View, j *pagedJob) error {
 	first, err := firstRow(v, store.Ledger, "job", j.ID)
 	if err != nil {
 		return err

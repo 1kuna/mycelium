@@ -24,6 +24,9 @@ const (
 	preparation
 	apply
 	response
+	decisionRead
+	tickRead
+	workerRead
 	pools
 )
 
@@ -49,13 +52,17 @@ func (s *Store) Stats() Stats {
 // never refused for load: it waits until a slot frees, its context ends or
 // the store closes.
 func (s *Store) admit(ctx context.Context, bulk bool) error {
+	return s.admitRead(ctx, response, bulk)
+}
+
+func (s *Store) admitRead(ctx context.Context, lane pool, bulk bool) error {
 	for {
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			return busy("store closed")
 		}
-		if s.take(response, streamBytes, bulk) {
+		if s.take(lane, streamBytes, bulk) {
 			s.mu.Unlock()
 			return nil
 		}
@@ -85,6 +92,9 @@ func (s *Store) take(p pool, n int64, bulk bool) bool {
 	limit := int64(poolSize)
 	if p == response && bulk {
 		limit -= controlReserve
+	}
+	if p == decisionRead || p == tickRead || p == workerRead {
+		limit = streamBytes
 	}
 	if n > limit-s.stats.Current[p] {
 		return false
@@ -121,6 +131,7 @@ func (m *ReadMeter) Context(ctx context.Context) context.Context {
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
+	memo    map[Key]any
 	reader  *sql.DB
 	meter   *ReadMeter
 	cache   *leafCache
@@ -132,26 +143,61 @@ type View struct {
 	changed <-chan struct{}
 }
 
+// Memo reuses decoded facts within an immutable pin, including its read steps.
+func (v *View) Memo(key Key, read func() (any, error)) (any, error) {
+	if v.seed != nil || v.step != nil && !v.step.readOnly {
+		return read()
+	}
+	if value, ok := v.memo[key]; ok {
+		return value, nil
+	}
+	value, err := read()
+	if err == nil {
+		if v.memo == nil {
+			v.memo = make(map[Key]any)
+		}
+		v.memo[key] = value
+	}
+	return value, err
+}
+
 func (v *View) Root() Root { return v.gen.Root }
 
 func (s *Store) Read(ctx context.Context, fn func(*View) error) error {
-	return s.read(ctx, true, fn)
+	return s.read(ctx, response, s.readers, true, fn)
 }
 
-// ReadControl keeps short decision reads admissible while bulk slots are full.
+// ReadControl reserves buffer space and connections for short control reads.
 func (s *Store) ReadControl(ctx context.Context, fn func(*View) error) error {
-	return s.read(ctx, false, fn)
+	return s.read(ctx, response, s.controlReads, false, fn)
+}
+
+// Writer input, tick preparation and worker replies each have a reserved
+// slot and connection independent of request projections.
+func (s *Store) ReadDecision(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, decisionRead, s.decisionReads, false, fn)
+}
+
+func (s *Store) ReadTick(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, tickRead, s.tickReads, false, fn)
+}
+
+func (s *Store) ReadWorker(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, workerRead, s.workerReads, false, fn)
 }
 func (v *View) Context() context.Context { return v.ctx }
 
-func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error {
-	if err := s.admit(ctx, bulk); err != nil {
+func (s *Store) read(ctx context.Context, lane pool, readers *sql.DB, bulk bool, fn func(*View) error) error {
+	if err := s.admitRead(ctx, lane, bulk); err != nil {
 		return err
 	}
-	defer s.release(response, streamBytes)
-	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
-	defer cancel()
-	return s.pinned(ctx, fn)
+	defer s.release(lane, streamBytes)
+	if lane == response {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.limits.Lifetime)
+		defer cancel()
+	}
+	return s.pinned(ctx, readers, fn)
 }
 
 // pin is one generation that readers still hold. Generations share their
@@ -193,7 +239,7 @@ func (s *Store) account() {
 // A reader of the head holds nothing the head does not, so admission never
 // depends on other readers. A reader left on an old generation is the one
 // holding disk: publish drops it once that no longer fits.
-func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
+func (s *Store) pinned(ctx context.Context, readers *sql.DB, fn func(*View) error) error {
 	s.mu.Lock()
 	g := s.head
 	changed := s.changed
@@ -240,7 +286,7 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	meter, _ := ctx.Value(readMeterKey{}).(*ReadMeter)
 	// Every pin refers to a committed generation, including subscriptions
 	// and command inputs that enter here without going through Read.
-	v := &View{store: s, reader: s.readers, ctx: ctx, gen: g, changed: changed, meter: meter}
+	v := &View{store: s, reader: readers, ctx: ctx, gen: g, changed: changed, meter: meter}
 	if g.id < 0 {
 		v.cache = new(leafCache)
 	}
@@ -271,7 +317,7 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 		if err := s.admit(ctx, true); err != nil {
 			return after, err
 		}
-		err := s.pinned(ctx, func(v *View) error {
+		err := s.pinned(ctx, s.readers, func(v *View) error {
 			for {
 				row, err := v.Next(after)
 				if err == io.EOF || err == nil && (row.Space != Event || row.Owner != after.Owner) {
