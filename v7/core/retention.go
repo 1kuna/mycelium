@@ -284,10 +284,11 @@ const (
 	pruneEvents       = iota // change log, its events and event receipts
 	pruneMisses              // capacity misses past contract.CapacityWindow
 	pruneCompletions         // completion deliveries past contract.WebhookRetention
-	pruneJobs                // finished jobs and everything they own
+	pruneLegacyJobs          // replay the original ownership set
 	pruneObservations        // observations, folded into learnedSetting
 
-	prunePhases = pruneObservations + 1
+	pruneJobs // finished jobs and their own records only
+	prunePhases
 )
 
 // pruneOrder folds observations before their jobs go, so recipe recovery
@@ -407,7 +408,7 @@ func scanRows(v *paged.View, table string, start uint64, visit func(int64) (bool
 // preparePrune reads from the base what a phase decides on, outside its
 // steps. Each read is bounded by pruneDecision rows and the live jobs.
 func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged.Root) error {
-	if a.event.Phase != pruneObservations && a.event.Phase != pruneJobs {
+	if a.event.Phase != pruneObservations && a.event.Phase != pruneJobs && a.event.Phase != pruneLegacyJobs {
 		return nil
 	}
 	return e.data.ReadControl(ctx, func(v *paged.View) error {
@@ -423,7 +424,7 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 			return named, visitLiveJobs(v, func(j *pagedJob) error { namedByLive(&j.Job, named); return nil })
 		}
 		cutoff := time.Unix(0, a.event.Cutoff)
-		if a.event.Phase == pruneJobs {
+		if a.event.Phase == pruneJobs || a.event.Phase == pruneLegacyJobs {
 			x := &jobExpiry{}
 			a.value = x
 			var err error
@@ -530,7 +531,7 @@ func (a *adminCommand) prune(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return pruneCompletionRows(v, t, c, time.Unix(0, f.Clock).Add(-contract.WebhookRetention), finish)
 	case pruneObservations:
 		return a.pruneObservations(t, c, &r, finish)
-	case pruneJobs:
+	case pruneJobs, pruneLegacyJobs:
 		return a.pruneJobs(v, t, c, &r, finish)
 	}
 	return false, command.ErrFormat
@@ -743,7 +744,7 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		c.Ordinal++
 		return false, t.Expire(store.Submissions, job.binding)
 	case expireOwned:
-		owned := ownedRanges(job.row, job.migrated)
+		owned := ownedRanges(job.row, job.migrated, a.event.Phase == pruneLegacyJobs)
 		for ; p.Owned < uint64(len(owned)); p.Owned++ {
 			k := owned[p.Owned]
 			found, err := v.Seek(k)
@@ -871,9 +872,15 @@ func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64) error {
 // ownedRanges are the key ranges only this job row owns: those keyed by the
 // row itself, and a migrated job's records keyed by its source row. Specs,
 // manifests and outputs of a native submission are shared by its pieces.
-func ownedRanges(row int64, migrated bool) []paged.Key {
+func ownedRanges(row int64, migrated, legacy bool) []paged.Key {
 	owner := store.Column(store.Jobs, row, "data").Seq
-	spaces := []paged.Space{paged.Piece, paged.History, paged.Fragment, paged.Delivery}
+	spaces := []paged.Space{paged.Piece, paged.History}
+	// Submission deliveries have an independent row allocator. Only
+	// DeleteDelivery owns their keys. An already ordered legacy decision
+	// must reproduce its original edits and checksum during recovery.
+	if legacy {
+		spaces = append(spaces, paged.Fragment, paged.Delivery)
+	}
 	if migrated {
 		spaces = append(spaces, paged.Manifest, paged.Output, paged.Checkpoint, paged.Dependency, paged.Shadow, paged.SharedInput, paged.JobSpec)
 	}
