@@ -95,11 +95,22 @@ jobs:
       - name: Check offline smoke with user namespaces enabled
         run: *offline-smoke
 
-  pr-suites:
+  release-package:
+    name: release-package-${{ matrix.name }}
     if: github.repository == '1kuna/mycelium' && github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            packages: ./v7/core
+            skip: ^TestCommand
+          - name: core-commands
+            packages: ./v7/core
+            run: ^TestCommand
+          - name: integration
+            packages: ./v7/dev ./v7/scenario ./v7/store
     runs-on: ubuntu-24.04
-    outputs:
-      matrix: ${{ steps.suites.outputs.matrix }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -108,57 +119,32 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-          cache: false
-      - run: python3 scripts/test-gate-related.py
-      - id: suites
-        name: Select affected whole-package suites
+      - if: matrix.name == 'core'
+        run: python3 scripts/test-gate-related.py
+      - name: Run affected packages in this shard
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          SUITES: >-
-            [
-              {"name":"core","package":"core","skip":"^TestCommand"},
-              {"name":"core-commands","package":"core","run":"^TestCommand","skip":"^TestCommandDifferential$"},
-              {"name":"core-differential","package":"core","run":"^TestCommandDifferential$"},
-              {"name":"dev","package":"dev"},
-              {"name":"scenario","package":"scenario"},
-              {"name":"store","package":"store"}
-            ]
+          CANDIDATES: ${{ matrix.packages }}
+          RUN_TESTS: ${{ matrix.run }}
+          SKIP_TESTS: ${{ matrix.skip }}
         run: |
           affected=null
           if [[ "$(git rev-parse -q --verify HEAD^2)" == "$PR_HEAD" ]]; then
             affected=$(python3 scripts/gate-related.py --pr HEAD^1)
           fi
-          matrix=$(jq -c --argjson affected "$affected" '
-            [.[] | select(("v7/" + .package) as $name |
-              $affected == null or ($affected | index($name) != null))]
-          ' <<< "$SUITES")
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-
-  release-package:
-    name: release-package-${{ matrix.name }}
-    needs: pr-suites
-    if: needs.pr-suites.outputs.matrix != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.pr-suites.outputs.matrix) }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
-        with:
-          go-version-file: go.mod
-      - name: Run the release package suite
-        env:
-          PACKAGE: ./v7/${{ matrix.package }}
-          RUN_TESTS: ${{ matrix.run }}
-          SKIP_TESTS: ${{ matrix.skip }}
-        run: |
+          read -ra candidates <<< "$CANDIDATES"
+          selected=$(jq -nr --argjson affected "$affected" '
+            $ARGS.positional[] | select(. as $path |
+              $affected == null or ($affected | index($path | ltrimstr("./")) != null))
+          ' --args "${candidates[@]}")
+          if [[ -z "$selected" ]]; then
+            echo "No affected packages in this shard"
+            exit 0
+          fi
+          mapfile -t packages <<< "$selected"
           set -o pipefail
-          go test -json -count=1 -run "$RUN_TESTS" -skip "$SKIP_TESTS" "$PACKAGE" |
-            python3 scripts/gate-test-output.py "$PACKAGE"
+          go test -json -count=1 -run "$RUN_TESTS" -skip "$SKIP_TESTS" "${packages[@]}" |
+            python3 scripts/gate-test-output.py "${packages[@]}"
 
   # Release evidence: every package's Linux-only tests. v7-deploy reads
   # this job for the commit it ships instead of testing through the queue.
