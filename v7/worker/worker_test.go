@@ -860,7 +860,7 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h := newHarness(t)
 	h.api.custodyProofs = true
 	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 3}
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1), start(ref2)}})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Class, l.Priority = "production", "urgent" }), start(ref2)}})
 	h.cycle()
 	h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() && h.phase(ref2, contract.PhaseRunning)() }, false)
 	old := h.w.session
@@ -871,7 +871,6 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	deadDirs := attemptDirs(h.root, "job-2-3")
 	h.runner.adopt[ref1] = live
 	h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
-	h.w.cfg.ActivateService = func(context.Context) error { t.Fatal("busy service restarted"); return nil }
 	h.api.drop = 1
 	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
 	h.cycle()
@@ -884,6 +883,9 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 		t.Fatal("busy binary did not hand off")
 	}
 	h.restart()
+	if got := h.ev.all(); !slices.Contains(got, "disk weight 120") {
+		t.Fatalf("adopted attempt did not regain its launch's disk weight: %v", got)
+	}
 	h.clock.Advance(75 * time.Second) // contact expired, a peer grant can still be withdrawn
 	live.mu.Lock()
 	live.verified = true
@@ -1278,31 +1280,6 @@ func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
 			t.Fatalf("setup exited=%t: worker proof %t, %v", empty, got, err)
 		}
 	}
-}
-
-func TestServiceWaitsForVerifiedIdleRound(t *testing.T) {
-	h := newHarness(t)
-	h.w.inventory.WorkerService = "pending"
-	calls := 0
-	h.w.cfg.ActivateService = func(context.Context) error {
-		calls++
-		return nil
-	}
-	h.cycle()
-	if calls != 1 || !h.w.serviceRestart || h.api.last().Inventory.WorkerService != "pending" {
-		t.Fatal("idle activation did not follow pending report")
-	}
-}
-
-func TestServiceWaitsForStartInSameRound(t *testing.T) {
-	h := newHarness(t)
-	h.w.cfg.ActivateService = func(context.Context) error {
-		t.Fatal("service restarted in a check-in that granted an attempt")
-		return nil
-	}
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
 }
 
 func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {

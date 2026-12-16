@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,6 +79,78 @@ func TestWindowsLaunchStatus(t *testing.T) {
 			t.Fatalf("empty status changed the command exit: %+v", cause)
 		}
 	})
+}
+
+func TestWindowsLaunchWaitsForConnection(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	process, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(os.Getpid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(process)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sent := make(chan error, 1)
+	go func() {
+		// Connect after the retired ten-second bootstrap deadline.
+		select {
+		case <-time.After(11 * time.Second):
+		case <-ctx.Done():
+			sent <- ctx.Err()
+			return
+		}
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+		if err != nil {
+			cancel()
+			sent <- err
+			return
+		}
+		defer conn.Close()
+		var launch windowsLaunch
+		err = json.NewDecoder(conn).Decode(&launch)
+		if err == nil && launch.Dir != "fixture" {
+			err = fmt.Errorf("unexpected launch request: %+v", launch)
+		}
+		sent <- err
+	}()
+	conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{Dir: "fixture"})
+	if err != nil {
+		t.Fatalf("send to delayed launcher: %v", err)
+	}
+	defer conn.Close()
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWindowsLaunchReportsEarlyExit(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	launcher := exec.Command("cmd.exe", "/d", "/c", "exit /b 23")
+	if err := launcher.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer launcher.Wait()
+	process, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(launcher.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(process)
+	conn, err := sendWindowsLaunch(t.Context(), process, listener, windowsLaunch{})
+	if conn != nil {
+		conn.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "Windows launcher exited with code 23 before opening its pipe") {
+		t.Fatalf("missing launcher exit evidence: %v", err)
+	}
 }
 
 func TestWindowsAttempt(t *testing.T) {

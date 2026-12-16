@@ -4,96 +4,146 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"mycelium/v7/contract"
 )
 
-// WorkerService compares the installed file with the installer's rendering.
-// A local override is never replaced. Keep paths and environment values off
-// the wire. Only a known generated change gets an automatic activation.
-func WorkerService(n contract.NodeConfig, config, exe string) (string, func(context.Context) error) {
+// WorkerService reconciles the supported live change before the runner adopts
+// attempts or starts new ones. Local unit overrides stay in operator custody.
+func WorkerService(ctx context.Context, n contract.NodeConfig, config, exe string) string {
 	l, err := localLayout("", "worker")
 	if err != nil || config != l.Config() || exe != l.Binary() {
-		return "unmanaged", nil
+		return "unmanaged"
 	}
 	s := Setup{Layout: l, Node: n}
-	return s.workerService(os.Getenv("INVOCATION_ID"))
+	status, err := s.workerService(ctx, installProbe, os.Getenv("INVOCATION_ID"))
+	if err != nil {
+		log.Printf("worker: %s: %v", status, err)
+	}
+	return status
 }
 
 const delegateChange = "pending: Delegate=memory cpu -> Delegate=memory cpu io"
 
-func (s Setup) workerService(invocation string) (string, func(context.Context) error) {
-	got, err := os.ReadFile(s.Unit())
-	if err != nil {
-		return "unknown: unit unreadable", nil
-	}
+func (s Setup) workerService(ctx context.Context, probe workerProbe, invocation string) (string, error) {
 	want := s.UnitText()
-	marker := filepath.Join(s.base(), "pending-delegate")
-	prior, err := os.ReadFile(marker)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "unknown: activation record unreadable", nil
-	}
-	if string(got) == want && len(prior) == 0 {
-		return "current", nil
-	}
 	old := strings.Replace(want, "Delegate=memory cpu io\n", "Delegate=memory cpu\n", 1)
-	if s.OS != "linux" || (string(got) != old && string(got) != want) {
+	read := func() (string, error) {
+		got, err := os.ReadFile(s.Unit())
+		return string(got), err
+	}
+	got, err := read()
+	if err != nil {
+		return "unknown: unit unreadable", err
+	}
+	if got != want && (s.OS != "linux" || got != old) {
 		return "pending: local unit differs from generated unit", nil
 	}
+	if s.OS != "linux" {
+		return "current", nil
+	}
 	if invocation == "" {
-		return delegateChange, nil
+		return "unmanaged", nil
 	}
-	if string(got) == want && string(prior) != invocation && s.activeUnit(context.Background(), true) == nil {
-		if os.Remove(marker) == nil {
-			return "current", nil
-		}
+	unlock, err := s.lockWorkerInstall()
+	if err != nil {
+		return delegateChange, err
 	}
-	return delegateChange, func(ctx context.Context) error {
-		unlock, err := s.lockWorkerInstall()
+	defer unlock()
+	if current, err := read(); err != nil || current != got {
+		return delegateChange, errors.New("worker unit changed during update")
+	}
+	unit := filepath.Base(s.Unit())
+	show := func() (map[string]string, error) {
+		out, err := probe.output(ctx, "systemctl", "--user", "show",
+			"--property=MainPID,FragmentPath,ControlGroup,NeedDaemonReload,DelegateControllers", unit)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer unlock()
-		if err := s.activeUnit(ctx, false); err != nil {
-			return err
+		props := make(map[string]string)
+		for _, line := range strings.Split(string(out), "\n") {
+			if key, value, ok := strings.Cut(line, "="); ok {
+				props[key] = value
+			}
 		}
-		current, err := os.ReadFile(s.Unit())
-		if err != nil {
-			return err
+		group := props["ControlGroup"]
+		if props["MainPID"] != fmt.Sprint(os.Getpid()) || props["FragmentPath"] != s.Unit() ||
+			!filepath.IsAbs(group) || filepath.Clean(group) != group || filepath.Base(group) != unit {
+			return nil, errors.New("service manager does not own this worker and unit")
 		}
-		if string(current) != old && string(current) != want {
-			return errors.New("worker unit changed during update")
-		}
-		// Re-exec keeps INVOCATION_ID. A new systemd invocation after
-		// daemon-reload is the receipt, even if restart lost its reply.
-		if err := writeFile(marker, []byte(invocation), 0600); err != nil {
-			return err
-		}
+		return props, nil
+	}
+	before, err := show()
+	if err != nil {
+		return delegateChange, err
+	}
+	group := filepath.Join(probe.cgroups, before["ControlGroup"])
+	if s.Node.Slice != group {
+		return "pending: worker uses another cgroup", nil
+	}
+	ctl := func(file string) bool {
+		data, err := os.ReadFile(filepath.Join(group, file))
+		return err == nil && slices.Contains(strings.Fields(string(data)), "io")
+	}
+	configured := func(props map[string]string) bool {
+		return props["NeedDaemonReload"] == "no" && slices.Contains(strings.Fields(props["DelegateControllers"]), "io")
+	}
+	if got == old {
 		if err := writeFile(s.Unit(), []byte(want), 0644); err != nil {
-			return err
+			return delegateChange, err
 		}
-		if err := Service(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
-			return err
-		}
-		return Service(ctx, "systemctl", "--user", "restart", "--no-block", filepath.Base(s.Unit()))
 	}
+	if got == old || !configured(before) {
+		if err := Service(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
+			return delegateChange, err
+		}
+		after, err := show()
+		if err != nil {
+			return delegateChange, err
+		}
+		if after["ControlGroup"] != before["ControlGroup"] || !configured(after) {
+			return delegateChange, errors.New("systemd did not load the worker's io delegation")
+		}
+	}
+	if !ctl("cgroup.controllers") {
+		// Delegate is only settable on transient units. Requesting accounting
+		// on this active unit makes systemd realize the controller in its
+		// ancestors after reading the new Delegate setting.
+		if err := Service(ctx, "systemctl", "--user", "set-property", "--runtime", unit, "IOAccounting=yes"); err != nil {
+			return delegateChange, err
+		}
+	}
+	if !ctl("cgroup.controllers") {
+		return delegateChange + " (io unavailable in the worker cgroup)", nil
+	}
+	// The service manager leaves a live delegated subtree to its owner.
+	// Enabling io here exposes it to the existing children without moving them.
+	if !ctl("cgroup.subtree_control") {
+		if err := os.WriteFile(filepath.Join(group, "cgroup.subtree_control"), []byte("+io"), 0); err != nil {
+			return delegateChange, err
+		}
+	}
+	// Older workers recorded the invocation they intended to restart.
+	if err := os.Remove(filepath.Join(s.base(), "pending-delegate")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "current", err
+	}
+	return "current", nil
 }
 
-func (s Setup) activeUnit(ctx context.Context, confirming bool) error {
-	out, err := exec.CommandContext(ctx, "systemctl", "--user", "show", "--property=MainPID,FragmentPath,NeedDaemonReload", filepath.Base(s.Unit())).Output()
-	if err != nil {
-		return err
-	}
-	props := "\n" + string(out)
-	if confirming && !strings.Contains(props, "\nNeedDaemonReload=no\n") {
-		return errors.New("unit reload pending")
-	}
-	if !strings.Contains(props, fmt.Sprintf("\nMainPID=%d\n", os.Getpid())) || !strings.Contains(props, "\nFragmentPath="+s.Unit()+"\n") {
-		return errors.New("service manager does not own this worker and unit")
-	}
-	return nil
+var installProbe = workerProbe{
+	output: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, name, args...).Output()
+	},
+	cgroups: "/sys/fs/cgroup",
+}
+
+type workerProbe struct {
+	output  func(context.Context, string, ...string) ([]byte, error)
+	cgroups string
 }

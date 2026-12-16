@@ -26,6 +26,7 @@ Push-Location (Join-Path $PSScriptRoot '..')
 try {
     New-Item -ItemType Directory -Path (Join-Path $stage 'payload') | Out-Null
     $payload = Join-Path $stage 'payload'
+    Write-Host 'Publishing the Windows tray app'
     dotnet publish (Join-Path $project 'Mycelium.Windows.csproj') -c Release -r win-x64 --self-contained `
         -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none `
         --artifacts-path (Join-Path $stage 'obj') -o $payload
@@ -34,12 +35,15 @@ try {
     $env:CGO_ENABLED = '0'
     $env:GOWORK = 'off'
     $worker = Join-Path $payload 'myce.exe'
+    Write-Host 'Building the Windows worker payload'
     go build -trimpath -ldflags "-X main.version=$Version" -o $worker ./v7/cmd
     $env:GOOS = 'linux'
+    Write-Host 'Building the Linux worker payload'
     go build -trimpath -ldflags "-X main.version=$Version" -o (Join-Path $payload 'myce-linux-amd64') ./v7/cmd
     Sign-Artifact (Join-Path $payload 'Mycelium.exe')
     Sign-Artifact $worker
     $object = Join-Path $stage 'Mycelium.wixobj'
+    Write-Host 'Linking the Windows MSI'
     & (Join-Path $wix 'candle.exe') -nologo -ext WixUIExtension -ext WixUtilExtension `
         "-dStage=$payload" "-dProductVersion=$InstallerVersion" `
         -out $object (Join-Path $project 'Installer.wxs')

@@ -645,6 +645,11 @@ func (w *worker) recover(ctx context.Context) error {
 			custody := proc.Custody()
 			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
 			log.Printf("worker: %v: adopted attempt custody (leader %d)", a.ref, custody.Leader)
+			if weighted, ok := proc.(interface{ SetDiskWeight(int) error }); ok {
+				if err := weighted.SetDiskWeight(contract.DiskWeight(rec.Launch.Class, rec.Launch.Priority)); err != nil {
+					log.Printf("worker: %v: disk weight after adopt: %v", rec.Ref, err)
+				}
+			}
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
 			// A tree frozen for an owner who has since left would stay stopped:
 			// thaw it, and the next sample freezes it again if they are here.

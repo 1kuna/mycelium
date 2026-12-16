@@ -170,7 +170,7 @@ func TestPreparationFailureCheckin(t *testing.T) {
 			report := c.Environments[p.key]
 			if tc.pressure {
 				if report.Detail != "waiting for host or disk headroom to retry the build" || report.Cause != nil ||
-					report.RetryAt == nil || report.PrepareID != p.id || !w.isolatesBuilds || w.inventory.IsolatedEnvironmentBuilds != "ready" {
+					report.RetryAt != nil || report.PrepareID != p.id || !w.isolatesBuilds || w.inventory.IsolatedEnvironmentBuilds != "ready" {
 					t.Fatalf("canceled detach should wait without withdrawing isolation: report %+v, inventory %+v", report, c.Inventory)
 				}
 				return
@@ -221,7 +221,7 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 			p := &preparation{key: "image", id: "request", cancel: cancel, done: make(chan struct{})}
 			w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, ImageKey: p.key}, 1)
 			report := w.checkin().Environments[p.key]
-			if report.State != contract.EnvironmentFailed || report.PrepareID != p.id || report.RetryAt == nil {
+			if report.State != contract.EnvironmentFailed || report.PrepareID != p.id {
 				t.Fatalf("preparation did not settle its receipt: %+v", report)
 			}
 			if tc.diagnostic == "" {
@@ -639,5 +639,53 @@ func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	}
 	if report := h.w.checkin().Environments[recipe.Key]; report.Cause != nil {
 		t.Fatalf("yield must not spend a retry: %+v", report)
+	}
+}
+
+func TestPreparationResumesWhenPressureClears(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	recipe := &contract.EnvironmentRecipe{Key: "experiment"}
+	reply := contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"}
+	entered := make(chan struct{}, 1)
+	w.cfg.Envs = stalledEnvs{entered: entered}
+	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 2,
+		Pools: []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}}
+	w.memoryAt = h.clock.Now()
+	w.applyPreparation(reply)
+	defer w.stopPreparation()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("build never entered")
+	}
+	w.mu.Lock()
+	prep := w.preparation
+	w.sample.Pools[0].FreeBytes = 0
+	w.checkPreparation(w.sample, true)
+	w.mu.Unlock()
+	select {
+	case <-prep.done:
+	case <-time.After(time.Second):
+		t.Fatal("build did not yield under measured RAM pressure")
+	}
+	report := w.checkin().Environments[recipe.Key]
+	if report.PrepareID != prep.id || report.RetryAt != nil || report.Cause != nil {
+		t.Fatalf("pressure did not settle the preparation without a timer: %+v", report)
+	}
+
+	reply.PrepareID = "next"
+	w.applyPreparation(reply)
+	if w.preparation != nil {
+		t.Fatal("started a build while RAM was still exhausted")
+	}
+	h.clock.Advance(time.Second)
+	w.sample.At, w.memoryAt = h.clock.Now(), h.clock.Now()
+	w.sample.Pools[0].FreeBytes = 4 << 30
+	w.applyPreparation(reply)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("build did not resume when RAM pressure cleared")
 	}
 }

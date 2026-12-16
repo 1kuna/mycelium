@@ -872,6 +872,10 @@ launch without a separate round trip.
    also raises the next RAM reservation using the kernel peak. A kill at the
    job's own memory cap ends the job with `memory_killed` and the measured
    peak, even while a sidecar is still starting.
+   A refusal to create attempt directories, record custody, or launch the
+   prepared attempt holds that route until the worker reports a new session,
+   release, or inventory fingerprint. The hold names the failed operation and
+   last completed step. Other routes can take the same job.
    Other host refusals before launch inform the success estimate without
    spending that budget. For background builds, a preparation receipt binds
    the failure to the waiting jobs and lets the queue count it once across

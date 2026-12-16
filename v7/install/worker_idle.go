@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -40,18 +39,6 @@ func (s Setup) lockWorkerInstall() (func(), error) {
 		return nil, err
 	}
 	return func() { f.Close() }, nil
-}
-
-var installProbe = workerProbe{
-	output: func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, name, args...).Output()
-	},
-	cgroups: "/sys/fs/cgroup",
-}
-
-type workerProbe struct {
-	output  func(context.Context, string, ...string) ([]byte, error)
-	cgroups string
 }
 
 func (s Setup) checkWorkerIdle(ctx context.Context) error {

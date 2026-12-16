@@ -5,11 +5,9 @@ package install
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -108,50 +106,5 @@ func TestInstallWorkerChecksMacAgentAndDetachedProcesses(t *testing.T) {
 				t.Fatalf("macOS idle check returned %v, want busy %t", err, tc.busy)
 			}
 		})
-	}
-}
-
-func TestWorkerServiceActivatesOnlyManagedChange(t *testing.T) {
-	s := Setup{Layout: Layout{Home: t.TempDir(), OS: "linux", Role: "worker"}}
-	old := strings.Replace(s.UnitText(), "Delegate=memory cpu io", "Delegate=memory cpu", 1)
-	check := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	check(writeFile(s.Unit(), []byte(old), 0644))
-	calls := filepath.Join(s.Home, "calls")
-	shim := fmt.Sprintf(`#!/bin/sh
-if [ "$2" = show ]; then
-    echo MainPID=%d
-    echo FragmentPath="%s"
-    echo NeedDaemonReload=no
-    exit
-fi
-echo "$*" >> "%s"
-`, os.Getpid(), s.Unit(), calls)
-	check(writeFile(filepath.Join(s.Home, "systemctl"), []byte(shim), 0755))
-	t.Setenv("PATH", s.Home)
-	status, activate := s.workerService("first")
-	if status != delegateChange || activate == nil {
-		t.Fatal(status)
-	}
-	if got, _ := os.ReadFile(s.Unit()); string(got) != old {
-		t.Fatal("inspection changed the unit")
-	}
-	check(activate(t.Context()))
-	if got, _ := os.ReadFile(calls); string(got) != "--user daemon-reload\n--user restart --no-block myce-worker.service\n" {
-		t.Fatalf("service commands %q", got)
-	}
-	if status, _ := s.workerService("first"); status != delegateChange {
-		t.Fatal("file mistaken for active unit")
-	}
-	if status, apply := s.workerService("second"); status != "current" || apply != nil {
-		t.Fatal(status)
-	}
-	check(writeFile(s.Unit(), []byte(old+"# operator change\n"), 0644))
-	if status, apply := s.workerService("second"); apply != nil || !strings.HasPrefix(status, "pending: local") {
-		t.Fatal(status)
 	}
 }
