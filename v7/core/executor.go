@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"sync"
 	"sync/atomic"
 
 	"mycelium/v7/contract"
@@ -22,7 +21,6 @@ type executor struct {
 	data    *paged.Store
 	scratch string
 
-	seedLinks    sync.Map // immutable seed spec digest -> superseded job ID
 	observations atomic.Pointer[observationPrefix]
 	finished     finishedJobs
 	extensions   extensionRows

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"io"
+	"slices"
 	"time"
 
 	"mycelium/v7/internal/paged"
@@ -19,49 +20,78 @@ type detachedJob struct {
 	binding string // used only in the detaching transaction
 }
 
-func (d *detachedJob) own(owner uint64, spaces ...paged.Space) {
-	if owner == 0 {
-		return
+// Each immutable payload belongs to a row or to the decision that
+// created it. Record the entire prefix, including companion indexes,
+// when publishing its owner. Seed rows and older publications use the
+// same registry when converted to a detached record.
+type payloadGroup struct {
+	owner  uint64
+	spaces []paged.Space
+}
+
+func jobPayloads(j *pagedJob) []payloadGroup {
+	groups := []payloadGroup{
+		{j.PauseRef, []paged.Space{paged.Pause}},
+		{j.OutputRef, []paged.Space{paged.Output, paged.Name}},
+		{j.CheckpointRef, []paged.Space{paged.Checkpoint, paged.LaunchFiles}},
 	}
-	for _, space := range spaces {
-		d.Ranges = append(d.Ranges, paged.Key{Space: space, Owner: owner})
+	if j.Parent == "" {
+		groups = append(groups,
+			payloadGroup{j.SpecRef, []paged.Space{paged.JobSpec, paged.Manifest, paged.SharedInput, paged.Shadow, paged.Mapping, paged.Source, paged.Declaration, paged.LaunchFiles}},
+			payloadGroup{j.DependencyRef, []paged.Space{paged.Dependency, paged.LaunchFiles}},
+			payloadGroup{j.FamilyRef, []paged.Space{paged.Family}},
+			payloadGroup{j.ProjectRef, []paged.Space{paged.Target}},
+			payloadGroup{j.TargetRef, []paged.Space{paged.Target}})
 	}
+	return groups
+}
+
+func payloadRanges(j *pagedJob, sequence uint64) []paged.Key {
+	var keys []paged.Key
+	for _, group := range jobPayloads(j) {
+		if group.owner == 0 || group.owner >= 1<<63 || sequence != 0 && sequence != group.owner {
+			continue
+		}
+		for _, space := range group.spaces {
+			key := paged.Key{Space: space, Owner: group.owner}
+			if !slices.Contains(keys, key) {
+				keys = append(keys, key)
+			}
+		}
+	}
+	return keys
+}
+
+// Keep the old owners too, so overwriting a checkpoint or resuming a
+// pause cannot orphan its bytes. Each publication writes at most one
+// small record per affected job, independently of dictionary size.
+func (s *jobStep) recordPayloads(j *pagedJob) error {
+	seq := s.f.Sequence + 1
+	ranges := payloadRanges(j, seq)
+	if len(ranges) == 0 {
+		return nil
+	}
+	active, err := detachedExpiryActive(s.v)
+	if err != nil || !active {
+		return err
+	}
+	key, err := store.PagedData(s.v, store.Jobs, j.ID)
+	if err != nil {
+		return err
+	}
+	prefix := maintenanceKey(jobAssets, uint64(store.RowNumber(key)))
+	prefix.Ordinal = seq
+	return putJSON(s.tx.Batch(), prefix, ranges)
 }
 
 func detachRecord(v *paged.View, j *pagedJob, row int64) (detachedJob, error) {
-	d := detachedJob{ID: j.ID, row: row, Ranges: ownedRanges(row, false)}
+	d := detachedJob{ID: j.ID, row: row, Ranges: payloadRanges(j, 0)}
 	owner := store.Column(store.Jobs, row, "data").Seq
-	// Imported dictionaries use the source row even if an older expiry
-	// pass already erased the spec. Native dictionaries use the sequence.
-	d.own(owner, paged.JobSpec, paged.Manifest, paged.Output, paged.Name,
-		paged.Checkpoint, paged.Dependency, paged.Shadow, paged.SharedInput,
-		paged.Mapping, paged.Source, paged.Declaration, paged.Pause, paged.Target,
-		paged.LaunchFiles)
-	if j.Parent == "" {
-		if j.SpecRef < 1<<63 {
-			d.own(j.SpecRef, paged.JobSpec, paged.Manifest, paged.SharedInput,
-				paged.Shadow, paged.Mapping, paged.Source, paged.Declaration, paged.LaunchFiles)
-		}
-		if j.DependencyRef < 1<<63 {
-			d.own(j.DependencyRef, paged.Dependency, paged.LaunchFiles)
-		}
-		d.own(j.FamilyRef, paged.Family)
-		// Both project encodings and the receiver use the same target owner.
-		if j.ProjectRef < 1<<63 {
-			d.own(j.ProjectRef, paged.Target)
-		}
-		if j.TargetRef != j.ProjectRef && j.TargetRef < 1<<63 {
-			d.own(j.TargetRef, paged.Target)
-		}
-	}
-	if j.PauseRef < 1<<63 {
-		d.own(j.PauseRef, paged.Pause)
-	}
-	if j.OutputRef < 1<<63 {
-		d.own(j.OutputRef, paged.Output, paged.Name)
-	}
-	if j.CheckpointRef < 1<<63 {
-		d.own(j.CheckpointRef, paged.Checkpoint, paged.LaunchFiles)
+	// Row-based keys remain reserved by the cursor, including a seed
+	// already missing its immutable spec. Delivery rows have a separate
+	// allocator and lifetime, even if their row number happens to match.
+	for _, space := range []paged.Space{paged.Piece, paged.History, paged.JobSpec, paged.Manifest, paged.Output, paged.Name, paged.Checkpoint, paged.Dependency, paged.Shadow, paged.SharedInput, paged.Mapping, paged.Source, paged.Declaration, paged.Pause, paged.Target, paged.LaunchFiles} {
+		d.Ranges = append(d.Ranges, paged.Key{Space: space, Owner: owner})
 	}
 	if j.Spec.SubmissionKey != "" {
 		project := j.Spec.Project
@@ -83,37 +113,6 @@ func detachRecord(v *paged.View, j *pagedJob, row int64) (detachedJob, error) {
 	return d, nil
 }
 
-// Old seeds omitted supersession from the control row, and the source
-// may still embed a large archive. Decode once outside admission. A
-// snapshot with different contents cannot hit the same digest.
-func (e *executor) supersededJob(v *paged.View, owner uint64) (string, error) {
-	type header struct {
-		Supersedes string `json:"supersedes"`
-	}
-	key := paged.Key{Space: paged.JobSpec, Owner: owner}
-	var spec header
-	if owner >= 1<<63 {
-		key.Seq = 2
-		digest, err := store.DataDigest(v, key)
-		if err != nil {
-			return "", err
-		}
-		if id, ok := e.seedLinks.Load(digest); ok {
-			return id.(string), nil
-		}
-		var source struct {
-			Spec header `json:"spec"`
-		}
-		if err := readJSON(v, key, &source); err != nil {
-			return "", err
-		}
-		e.seedLinks.Store(digest, source.Spec.Supersedes)
-		return source.Spec.Supersedes, nil
-	}
-	err := readWorkerJSON(v, key, &spec)
-	return spec.Supersedes, err
-}
-
 func detachedExpiryActive(v *paged.View) (bool, error) {
 	key := maintenanceKey(detachedExpiryVersion, 0)
 	found, err := v.Seek(key)
@@ -128,11 +127,14 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 		if v.Root() != base {
 			return paged.ErrBase
 		}
-		active, err := detachedExpiryActive(v)
-		if err != nil {
+		var cursor paged.Key
+		if err := readJSON(v, maintenanceKey(detachedExpiryVersion, 0), &cursor); err != nil {
 			return err
 		}
-		x := &jobExpiry{activate: !active}
+		if cursor != (paged.Key{}) {
+			return paged.ErrBase
+		}
+		x := &jobExpiry{}
 		a.value = x
 		key := store.DetachedJob(0)
 		first, err := v.Seek(key)
@@ -153,23 +155,8 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 			if named != nil {
 				return named, nil
 			}
-			named = jobNames{}
-			// Parent and dependency IDs are in the control row. Only
-			// Supersedes lives exclusively in an external spec. Read its header
-			// once per owner without following any file dictionary.
-			seen := map[uint64]bool{}
-			err := visitLiveJobs(v, func(j *pagedJob) error {
-				namedByLive(&j.Job, named)
-				if j.SpecRef == 0 || seen[j.SpecRef] {
-					return nil
-				}
-				seen[j.SpecRef] = true
-				id, err := e.supersededJob(v, j.SpecRef)
-				if id != "" {
-					named[id] = true
-				}
-				return err
-			})
+			var err error
+			named, err = liveReferences(v)
 			return named, err
 		}
 		cutoff := time.Unix(0, a.event.Cutoff)
@@ -217,12 +204,6 @@ func (a *adminCommand) detach(v *paged.View, t *store.PagedTx, c *paged.Cursor, 
 		return a.pruneJobs(v, t, c, r, finish)
 	}
 	if c.Ordinal == uint64(len(x.family)) {
-		// The activation and its first effects share one log position.
-		if x.activate {
-			if err := putJSON(t.Batch(), maintenanceKey(detachedExpiryVersion, 0), true); err != nil {
-				return false, err
-			}
-		}
 		r.Next = x.next
 		return finish()
 	}
@@ -234,6 +215,16 @@ func (a *adminCommand) detach(v *paged.View, t *store.PagedTx, c *paged.Cursor, 
 	}
 	if err := putJSON(t.Batch(), store.DetachedJob(d.row), d); err != nil {
 		return false, err
+	}
+	ref := maintenanceKey(jobReferences, uint64(d.row))
+	found, err := v.Seek(ref)
+	if err != nil && err != io.EOF {
+		return false, err
+	}
+	if found.Key == ref {
+		if err := t.Batch().Delete(ref); err != nil {
+			return false, err
+		}
 	}
 	c.Ordinal++
 	return false, t.PruneRow(store.Jobs, d.row)

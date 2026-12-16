@@ -287,13 +287,14 @@ const (
 	pruneJobs                // previous-release log replay only
 	pruneObservations        // observations, folded into learnedSetting
 
-	pruneDetached // atomically detach whole families, then drain their records
+	pruneReferences // build the live reference index once
+	pruneDetached   // atomically detach whole families, then drain their records
 	prunePhases
 )
 
 // pruneOrder folds observations before their jobs go, so recipe recovery
 // still finds the job.
-var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneCompletions, pruneObservations, pruneDetached}
+var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneCompletions, pruneObservations, pruneReferences, pruneDetached}
 
 // pruneResult is a Prune decision's reply. For phases that walk their
 // table, Next is the row to resume from; the pass ends when it is zero.
@@ -309,7 +310,7 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 	// observations. Keep one cutoff through the whole pass.
 	now := m.clock.Now()
 	for _, phase := range pruneOrder {
-		if phase == pruneDetached && !m.DetachedExpiryReady() {
+		if phase == pruneReferences && !m.DetachedExpiryReady() {
 			var activated bool
 			err := m.read(ctx, func(v *paged.View) error {
 				var err error
@@ -335,7 +336,7 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 				return err
 			}
 			took := m.clock.Now().Sub(start)
-			if phase == pruneDetached || phase == pruneObservations {
+			if phase == pruneDetached || phase == pruneObservations || phase == pruneReferences {
 				if next = r.Next; next == 0 {
 					break
 				}
@@ -385,10 +386,9 @@ type jobNames map[string]bool
 // examined. Reading a job and its attempts can take more than a step's
 // page budget, so steps only delete.
 type jobExpiry struct {
-	activate bool
-	family   []detachedJob
-	jobs     []expiringJob
-	next     uint64
+	family []detachedJob
+	jobs   []expiringJob
+	next   uint64
 }
 
 type expiringJob struct {
@@ -425,6 +425,9 @@ func scanRows(v *paged.View, table string, start uint64, visit func(int64) (bool
 // preparePrune reads from the base what a phase decides on, outside its
 // steps. Each read is bounded by pruneDecision rows and the live jobs.
 func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged.Root) error {
+	if a.event.Phase == pruneReferences {
+		return a.prepareReferences(ctx, e, base)
+	}
 	if a.event.Phase == pruneDetached {
 		return a.prepareDetach(ctx, e, base)
 	}
@@ -551,6 +554,8 @@ func (a *adminCommand) prune(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return pruneCompletionRows(v, t, c, time.Unix(0, f.Clock).Add(-contract.WebhookRetention), finish)
 	case pruneObservations:
 		return a.pruneObservations(t, c, &r, finish)
+	case pruneReferences:
+		return a.indexReferences(t, c, &r, finish)
 	case pruneDetached:
 		return a.detach(v, t, c, &r, finish)
 	case pruneJobs:
@@ -775,8 +780,21 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		return false, t.Expire(store.Submissions, job.binding)
 	case expireOwned:
 		owned := ownedRanges(job.row, job.migrated)
+		var asset paged.Key
 		if job.detached != nil {
 			owned = job.detached.Ranges
+			prefix := maintenanceKey(jobAssets, uint64(job.row))
+			first, err := v.Seek(prefix)
+			if err != nil && err != io.EOF {
+				return false, err
+			}
+			if first.Space == prefix.Space && first.Owner == prefix.Owner && first.Seq == prefix.Seq {
+				asset = first.Key
+				owned = nil
+				if err := readJSON(v, asset, &owned); err != nil {
+					return false, err
+				}
+			}
 		}
 		start := p.Owned
 		for ; p.Owned < uint64(len(owned)); p.Owned++ {
@@ -795,6 +813,14 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 				}
 				return false, t.Batch().Delete(found.Key)
 			}
+		}
+		if asset != (paged.Key{}) {
+			c.Ordinal++
+			p.Owned = 0
+			if err := c.SaveProgram(p); err != nil {
+				return false, err
+			}
+			return false, t.Batch().Delete(asset)
 		}
 		c.Phase = expireRow
 		return false, c.SaveProgram(p)
@@ -834,7 +860,11 @@ func eligibleRow(v *paged.View, row int64, cutoff time.Time, names func() (jobNa
 		return j, false, nil
 	}
 	named, err := names()
-	if err != nil || named[j.ID] {
+	target := j.ID
+	if detached {
+		target = linkDigest(target)
+	}
+	if err != nil || named[target] {
 		return j, false, err
 	}
 	released := true

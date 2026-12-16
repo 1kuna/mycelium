@@ -148,18 +148,7 @@ func (f *finishedJobs) advanceBuilt(v *paged.View) error {
 // head: without the index every completion walks all jobs.
 func (e *executor) prime(ctx context.Context, clock contract.Clock) error {
 	for {
-		err := e.data.Read(ctx, func(v *paged.View) error {
-			if err := e.finished.refresh(v); err != nil {
-				return err
-			}
-			return visitLiveJobs(v, func(j *pagedJob) error {
-				if j.SpecRef < 1<<63 {
-					return nil
-				}
-				_, err := e.supersededJob(v, j.SpecRef)
-				return err
-			})
-		})
+		err := e.data.Read(ctx, e.finished.refresh)
 		if err == nil {
 			log.Printf("queue: finished-job index built")
 			return nil

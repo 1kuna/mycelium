@@ -87,7 +87,7 @@ func TestCommandRecordRetention(t *testing.T) {
 					jobCommandAt(t, r, command.Request{Op: command.Cancel, First: spare[0]}, nil, f)
 					spare = spare[1:]
 				}
-				if phase == pruneDetached || phase == pruneObservations {
+				if phase == pruneDetached || phase == pruneObservations || phase == pruneReferences {
 					if next = res.Next; next == 0 {
 						break
 					}
@@ -132,6 +132,18 @@ func TestCommandRecordRetention(t *testing.T) {
 	}))
 }
 
+func indexJobLinks(t *testing.T, r *executor) {
+	t.Helper()
+	for {
+		got := applyEvent(t, r, command.Event{Op: command.Prune, Phase: pruneReferences}, workerChoices(r, 2))
+		var result pruneResult
+		must(t, json.Unmarshal(got.Result, &result))
+		if result.Next == 0 {
+			return
+		}
+	}
+}
+
 // A live family may have a large shared dictionary. Only its control
 // references and the immutable Supersedes field matter to expiry.
 func TestDetachedSharedInput(t *testing.T) {
@@ -168,13 +180,13 @@ func checkDetachedSharedInput(t *testing.T, imported bool) {
 		live = e.submit(s).ID
 	}
 	r, _, _ := migrateCommands(t, e)
+	startPrime := time.Now()
+	indexJobLinks(t, r)
+	t.Logf("initial index %s", time.Since(startPrime))
 	if !imported {
 		got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2))
 		must(t, json.Unmarshal(got.Result, &live))
 	}
-	startPrime := time.Now()
-	must(t, r.prime(t.Context(), e.clock))
-	t.Logf("initial index %s", time.Since(startPrime))
 	a := adminCommand{event: command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: e.clock.Now().Add(-RecordRetention).UnixNano()}}
 	start := time.Now()
 	must(t, a.preparePrune(t.Context(), r, r.data.Current()))
@@ -191,32 +203,96 @@ func checkDetachedSharedInput(t *testing.T, imported bool) {
 		if len(j.Children) != 128 || j.SpecRef == 0 {
 			t.Fatal("missing external family spec")
 		}
-		if imported {
-			// A seed source is larger than a single page. On a warm
-			// index even a one-page control read can resolve each link.
-			for _, child := range j.Children {
-				piece, err := loadControl(v, child)
-				if err != nil {
-					return err
-				}
-				if err := v.ReadStep(func(step *paged.View) error {
-					id, err := r.supersededJob(step, piece.SpecRef)
-					if err == nil && id != protected.ID {
-						t.Fatal("missing piece link")
-					}
-					return err
-				}); err != nil {
-					return err
-				}
+		for _, id := range append(j.Children, live) {
+			key, err := store.PagedData(v, store.Jobs, id)
+			if err != nil {
+				return err
+			}
+			links, err := readLinks(v, store.RowNumber(key))
+			if err != nil {
+				return err
+			}
+			if string(links[2][:]) != linkDigest(protected.ID) {
+				t.Fatal("lost supersession link")
 			}
 		}
-		return v.ReadStep(func(step *paged.View) error {
-			id, err := r.supersededJob(step, j.SpecRef)
-			if err == nil && id != protected.ID {
-				t.Fatal("wrong superseded job")
+		return nil
+	}))
+}
+
+// The executor may replace or clear a pointer before the job expires.
+// Exercise every immutable payload namespace, then clear the current
+// pointers. Only the publication index can still find these allocations.
+func TestDetachedOwners(t *testing.T) {
+	r, _, _ := migrateCommands(t, newEnv(t))
+	indexJobLinks(t, r)
+	got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, spec("ledger"), workerChoices(r, 2))
+	var id string
+	must(t, json.Unmarshal(got.Result, &id))
+	jobCommandAt(t, r, command.Request{Op: command.Cancel, First: id}, nil, workerChoices(r, 2))
+	base := r.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	var keys []paged.Key
+	var independent paged.Key
+	must(t, r.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		_, err := store.EditPaged(b, next.Sequence, t0.UnixNano(), &paged.Cursor{}, func(tx *store.PagedTx) (bool, error) {
+			data, err := store.PagedData(b.View(), store.Jobs, id)
+			if err != nil {
+				return false, err
 			}
-			return err
+			independent = store.DeliveryPrefix(store.RowNumber(data))
+			if err := putJSON(b, independent, "unrelated"); err != nil {
+				return false, err
+			}
+			seq := next.Sequence
+			j := pagedJob{Job: store.Job{ID: id}, SpecRef: seq, OutputRef: seq, CheckpointRef: seq, DependencyRef: seq, PauseRef: seq, FamilyRef: seq, TargetRef: seq, ProjectRef: seq}
+			step := jobStep{v: b.View(), tx: tx, f: command.Facts{Sequence: seq - 1}}
+			if err := step.recordPayloads(&j); err != nil {
+				return false, err
+			}
+			for space := paged.Configuration; space <= paged.Maintenance; space++ {
+				owner := seq
+				switch space {
+				case paged.History, paged.Piece:
+					owner = data.Seq
+				case paged.Configuration, paged.Fact, paged.Receipt, paged.Fence, paged.Event, paged.Log, paged.Counter, paged.Column, paged.Lookup, paged.Delivery, paged.Receiver, paged.Fragment, paged.Work, paged.RetiredSession, paged.Extension, paged.Demand, paged.DemandMember, paged.Expiry, paged.Maintenance:
+					continue
+				case paged.Attempt, paged.Worker:
+					continue // exercised by the staged worker cycles
+				}
+				key := paged.Key{Space: space, Owner: owner, Seq: 9, Ordinal: 7}
+				keys = append(keys, key)
+				if err := putJSON(b, key, "owned"); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
 		})
+		return err
+	}))
+	event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(time.Hour).UnixNano()}
+	for {
+		got := applyEvent(t, r, event, workerChoices(r, 2))
+		var out pruneResult
+		must(t, json.Unmarshal(got.Result, &out))
+		event.Ordinal = out.Next
+		if out.Next == 0 {
+			break
+		}
+	}
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		for _, key := range keys {
+			if err := v.Copy(key, io.Discard); !errors.Is(err, paged.ErrMissing) {
+				t.Fatalf("owned payload survived: %v %v", key, err)
+			}
+		}
+		var payload string
+		if err := readJSON(v, independent, &payload); err != nil || payload != "unrelated" {
+			t.Fatalf("delivery damaged: %q %v", payload, err)
+		}
+		return v.Verify()
 	}))
 }
 
@@ -308,6 +384,7 @@ func TestDetachedRecovery(t *testing.T) {
 		}
 		return nil
 	}))
+	indexJobLinks(t, r)
 	var next uint64
 	interruptions := 0
 	for {
@@ -409,12 +486,13 @@ func TestDetachedPieceReceipt(t *testing.T) {
 	})
 	must(t, err)
 	r, _, _ := migrateCommands(t, e)
+	indexJobLinks(t, r)
 	for _, expired := range []bool{false, true} {
 		event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: e.clock.Now().Add(-RecordRetention).UnixNano()}
 		if expired {
 			replayInterruptedDetach(t, r, event)
 		} else {
-			applyEvent(t, r, event, testChoices(r))
+			applyEvent(t, r, event, workerChoices(r, 2))
 		}
 		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 			for _, id := range append([]string{family.ID}, family.FanOut.Children...) {
@@ -438,7 +516,7 @@ func replayInterruptedDetach(t *testing.T, r *executor, event command.Event) {
 	base := other.data.Current()
 	in, err := event.Input()
 	must(t, err)
-	x, _, err := r.begin(ctx, in, bytes.NewReader(nil), testChoices(r), false)
+	x, _, err := r.begin(ctx, in, bytes.NewReader(nil), workerChoices(r, 2), false)
 	must(t, err)
 	f := finishCommand(t, x)
 	must(t, x.publish(ctx, in, f))
@@ -483,6 +561,7 @@ func TestDetachedRebind(t *testing.T) {
 		must(t, json.Unmarshal(got.Result, &id))
 		return id
 	}
+	indexJobLinks(t, r)
 	old := submit()
 	jobCommandAt(t, r, command.Request{Op: command.Cancel, First: old}, nil, choices())
 	now = now.Add(RecordRetention + time.Hour)
@@ -553,6 +632,7 @@ func TestDetachedSpace(t *testing.T) {
 		}))
 		return reply
 	}
+	indexJobLinks(t, r)
 	var warm paged.Stats
 	var count int64
 	for cycle := range 10 {
