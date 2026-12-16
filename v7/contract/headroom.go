@@ -19,6 +19,13 @@ func (c *Cause) ReservationSuperseded() bool {
 	return c != nil && c.Code == CauseMemoryHeadroom && c.DetailCode == ErrLaunchRAM.Cause.DetailCode
 }
 
+// BuildDiskReservationGrew reports that the worker recorded a larger disk
+// requirement after the installer exhausted its build volume.
+func (c *Cause) BuildDiskReservationGrew() bool {
+	return c != nil && c.Code == CauseEnvironmentBuildFailed &&
+		c.DetailCode == BuildDiagnosticDiskLimit && c.Class == BuildReservationGrew
+}
+
 // HeadroomCode classifies an allocation refusal without inspecting private
 // error text. The same error can cross the runner, file and installer ports.
 func HeadroomCode(err error) string {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+
 	"slices"
 	"time"
 
@@ -12,8 +13,6 @@ import (
 )
 
 // activeBuildWait joins the selected job to its own recipe's live receipt.
-// The first receipt for a key fixes the job's cutoff for that key, including
-// when the job joins a build already offered to other jobs.
 func (q *Queue) activeBuildWait(w *txn, p contract.Plan, j *store.Job) *store.BuildWait {
 	state := p.Environments[j.ID]
 	m := q.machines[state.Machine]
@@ -25,29 +24,15 @@ func (q *Queue) activeBuildWait(w *txn, p contract.Plan, j *store.Job) *store.Bu
 	if receipt == nil || receipt.Key != r.Key || receipt.Fault != nil || receipt.Ended {
 		return nil
 	}
-	if !w.now.Before(rememberBuildPause(w, j, receipt)) || state.State != contract.EnvironmentBuilding ||
+	if state.State != contract.EnvironmentBuilding ||
 		receipt.ID != state.PrepareID || !w.now.Before(receipt.ProgressUntil) {
 		return nil
 	}
 	return &store.BuildWait{Machine: m.rec.ID, Receipt: receipt.ID}
 }
 
-func rememberBuildPause(w *txn, j *store.Job, p *store.Preparation) time.Time {
-	if deadline, ok := j.BuildPauseDeadlines[p.Key]; ok {
-		return deadline
-	}
-	j = w.job(j.ID)
-	deadlines := maps.Clone(j.BuildPauseDeadlines)
-	if deadlines == nil {
-		deadlines = make(map[string]time.Time)
-	}
-	deadlines[p.Key] = p.Deadline
-	j.BuildPauseDeadlines = deadlines
-	return p.Deadline
-}
-
-// recordBuildProgress extends one durable freshness bound, capped by the
-// queue's deadline. A report without progress ends it now, so a paused
+// recordBuildProgress extends the durable freshness bound. A report
+// without progress ends it now, so a paused
 // start window ends at the plan pass with credit up to this instant.
 func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin, allowance time.Duration) {
 	p := m.Preparation
@@ -57,12 +42,9 @@ func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin
 	report := c.Environments[p.Key]
 	until := p.ProgressUntil
 	if report.State == contract.EnvironmentBuilding && report.PrepareID == p.ID &&
-		report.BuildElapsed != nil && *report.BuildElapsed >= 0 && w.now.Before(p.Deadline) &&
+		report.BuildElapsed != nil && *report.BuildElapsed >= 0 &&
 		!c.Sample.MemoryStale && !c.Sample.DiskFull() && !m.Leaving && m.Off == "" && !slices.Contains(c.Ready, p.Key) {
 		until = w.now.Add(allowance)
-		if until.After(p.Deadline) {
-			until = p.Deadline
-		}
 	} else if w.now.Before(until) {
 		until = w.now
 	}
@@ -159,7 +141,7 @@ func (q *Queue) settleBuilds(w *txn) {
 				if j.Spec.Logs != "none" {
 					w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
 				}
-				if !buildReservationGrew(failure) {
+				if !failure.BuildDiskReservationGrew() {
 					q.retryEnvironmentBuild(w, w.job(jid), id, failure)
 				}
 			case failure.Code == contract.CauseIsolatedBuildUnavailable:
@@ -235,14 +217,14 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, d
 		reply.PrepareKey, reply.Recipe = r.Key, r
 		return
 	}
-	if p == nil || p.Key != r.Key || !w.now.Before(p.Deadline) {
+	if p == nil || p.Key != r.Key {
 		var id string
 		if w.custody != nil {
 			id = derivedID(w.custody.seed, "preparation", 0)
 		} else {
 			id = newID()
 		}
-		p = &store.Preparation{ID: id, Key: r.Key, Deadline: w.now.Add(contract.EnvironmentBuildLimit)}
+		p = &store.Preparation{ID: id, Key: r.Key}
 		if c.Sample.HasVolumeLedger() {
 			p.DiskBytes = r.BuildDisk(c.BuildStaging)
 		}

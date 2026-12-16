@@ -123,6 +123,7 @@ type worker struct {
 	ledger            string
 	rounds            workerRounds
 	checkinTimes      []time.Duration // owned by the check-in loop
+	lastCheckin       time.Time       // last confirmed response, owned by the check-in loop
 	checkinFailures   int
 	demand            demandState
 	launches          launchCache
@@ -151,6 +152,7 @@ type worker struct {
 
 	mu                sync.Mutex
 	attempts          map[contract.AttemptRef]*attempt
+	reclaiming        map[contract.AttemptRef]bool // prevents a delayed offer from opening a tree being removed
 	inventory         contract.Inventory
 	noRetainedData    bool // installed role or queue profile from the latest bound reply
 	sentInv           bool
@@ -225,6 +227,7 @@ func newWorker(cfg Config) (*worker, error) {
 		bound:       make(chan struct{}),
 		launchReady: make(chan struct{}),
 		attempts:    map[contract.AttemptRef]*attempt{},
+		reclaiming:  map[contract.AttemptRef]bool{},
 		period:      firstPeriod,
 	}
 	if cfg.Cluster != "" {
@@ -372,8 +375,10 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			w.mu.Unlock()
 			trim = true
 		case <-w.cfg.DiskTrim:
+			w.reclaimPreserved(ctx)
 			trim, all = true, true
 		case <-w.diskWake:
+			trim = true
 		}
 		if w.lend() {
 			trim = true
@@ -502,6 +507,7 @@ func (w *worker) start(ctx context.Context) error {
 	if w.cfg.Node.CacheRoot != "" {
 		w.cfg.Sweeper.Register(w.releasedImageCopies())
 	}
+	w.cfg.Sweeper.Register(preservedAttempts{w.cfg.Node.StateRoot})
 	dir := custodyDir(w.cfg.Node.StateRoot)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -705,8 +711,8 @@ func (w *worker) cycle(ctx context.Context) {
 		log.Printf("worker: prepare check-in: %v", err)
 		return
 	}
-	// A slow queue still answers: wait for the reply. The client abandons
-	// the request only when the queue stops making progress.
+	// Each call is one exchange. The worker owns pacing and any durable
+	// round retry so a failed exchange is reported before the next one.
 	if seal := w.rounds.seal; seal != nil {
 		c.TerminalGeneration = seal.Generation
 	}
@@ -743,7 +749,11 @@ func (w *worker) cycle(ctx context.Context) {
 			w.mu.Unlock()
 		}
 		if ctx.Err() == nil {
-			log.Printf("worker: check-in: %v", err)
+			last := "none"
+			if !w.lastCheckin.IsZero() {
+				last = w.lastCheckin.UTC().Format(time.RFC3339)
+			}
+			log.Printf("worker: check-in round=%d retry=%t elapsed=%s last_confirmed=%s: %v", c.Round, c.Retry, w.clock.Now().Sub(started), last, err)
 			if !w.blockedSaid && runtime.GOOS == "darwin" && errors.Is(err, syscall.EHOSTUNREACH) {
 				w.blockedSaid = true
 				log.Print(localNetworkHint)
@@ -768,6 +778,7 @@ func (w *worker) cycle(ctx context.Context) {
 			log.Printf("worker: confirm check-in: %v", err)
 			return
 		}
+		w.lastCheckin = w.clock.Now()
 		if c.Session != w.session {
 			w.poke()
 			return
@@ -784,6 +795,8 @@ func (w *worker) cycle(ctx context.Context) {
 				return
 			}
 		}
+	} else {
+		w.lastCheckin = w.clock.Now()
 	}
 	w.blockedSaid = false
 	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
@@ -1452,7 +1465,7 @@ func (w *worker) checkin() contract.Checkin {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
-		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil && elapsed < contract.EnvironmentBuildLimit {
+		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil {
 			report.BuildElapsed = &elapsed
 		}
 		c.Environments[prep.key] = report
@@ -1615,7 +1628,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		a := w.attempts[d.Ref]
 		switch d.Action {
 		case contract.ActStart:
-			if a == nil && d.Launch != nil && d.Launch.Ref == d.Ref {
+			if a == nil && !w.reclaiming[d.Ref] && d.Launch != nil && d.Launch.Ref == d.Ref {
 				if d.Permit != nil && d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy) {
 					continue
 				}

@@ -2292,10 +2292,9 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 				if reply.PrepareID == "" || reply.PrepareKey != "isolated" {
 					t.Fatalf("small recipe did not get a build receipt with 8 GiB above the floor: %+v", reply)
 				}
-				retry := e.clock.Now().Add(time.Minute)
 				req.BuildStaging = map[string]uint64{"isolated": 5 * gib}
 				req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {
-					State: contract.EnvironmentFailed, PrepareID: reply.PrepareID, RetryAt: &retry,
+					State: contract.EnvironmentFailed, PrepareID: reply.PrepareID,
 					Cause: &contract.Cause{Operation: "environment", Class: contract.BuildReservationGrew,
 						Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticDiskLimit},
 				}}
@@ -2311,7 +2310,6 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 			if got.Losses != 0 || got.EnvironmentPreparation == nil || got.EnvironmentPreparation.Detail != want {
 				t.Fatalf("expected byte counts and no infrastructure loss, got %+v", got)
 			}
-			e.clock.Advance(time.Minute)
 			req.Sample.Disk[0].RoomBytes = 10 * gib
 			check()
 			e.tick()

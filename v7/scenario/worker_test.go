@@ -437,6 +437,52 @@ time.sleep(20)`, l.marker},
 }
 
 // An ephemeral job's transferred result survives the deletion of its worker data.
+func TestScenarioQualificationRefusalDeliversStderr(t *testing.T) {
+	t.Parallel()
+	const stderr = "fixture qualification: expected device output is missing"
+	l := newLive(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/workers/log-batch" {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if bytes.Contains(body, []byte(stderr)) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_, _ = io.WriteString(w, `{"code":"request_stale","error":"attempt or input custody is stale"}`)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	x := fixtureExtension()
+	x.Files["check.sh"] = []byte("printf '%s\\n' '" + stderr + "' >&2\nexit 1\n")
+	if registered, err := l.node.Queue.AddExtension(l.ctx, x); err != nil || !registered.OK {
+		t.Fatalf("register: %+v %v", registered, err)
+	}
+	j := l.submit(contract.Spec{Name: "qualification log", Project: "fixture", Extension: "fixture@1", AllowedMachines: []string{"fake-1"}})
+	l.eventually("the failed qualification reaches the queue", 20*time.Second, func() bool {
+		return l.job(j.ID).ExecutionCause != nil
+	})
+	logs, err := l.c.Logs(l.ctx, j.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, row := range logs {
+		if strings.Contains(row.Text, stderr) && row.Attempt == 1 {
+			seen++
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("owner saw %d copies of the first qualification stderr, logs: %+v", seen, logs)
+	}
+}
+
 func TestScenarioEphemeralWorkerData(t *testing.T) {
 	t.Parallel()
 	t.Run("job", func(t *testing.T) { t.Parallel(); testPrivateResult(t, false) })

@@ -73,14 +73,6 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
-	deadline := w.clock.After(contract.EnvironmentBuildLimit)
-	go func() {
-		select {
-		case <-deadline:
-			cancel(context.DeadlineExceeded)
-		case <-ctx.Done():
-		}
-	}()
 	go w.buildEnvironment(ctx, p, *r, ram)
 }
 
@@ -89,7 +81,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	defer p.cancel(context.Canceled)
 	isolated := recipe.IsolatedImage()
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
-		BuildBudget: contract.EnvironmentBuildLimit, DiskWeight: p.diskWeight,
+		DiskWeight: p.diskWeight,
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
 			p.running = running
@@ -119,9 +111,6 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		retry := w.clock.Now().Add(contract.EnvironmentRetryDelay)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
-		case !buildFailed && headroom == nil && errors.Is(cancellation, context.DeadlineExceeded):
-			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
-				DetailCode: contract.BuildDiagnosticTimeout, Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticTimeout)}
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
 		case !buildFailed && (pressureStoppedBuild || headroom != nil):
@@ -133,6 +122,12 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			w.withdrawIsolatedBuildsLocked(failure.Reason)
 		default:
 			report.Cause = environmentFailure(failure, err)
+		}
+		if report.Cause.BuildDiskReservationGrew() {
+			// The larger reservation, published with the next evidence,
+			// determines whether another build fits.
+			report.RetryAt = nil
+			w.requestSample()
 		}
 		if report.Cause != nil {
 			report.Detail = report.Cause.Reason

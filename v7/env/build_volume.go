@@ -202,7 +202,7 @@ func (c *Cache) testBuildVolume(ctx context.Context, stage string, installer iso
 	// Redirect inside the sandbox so the version check also proves the
 	// sandbox can write to the mounted build directory.
 	argv := []string{"/bin/sh", "-c", `exec "$1" --version > .probe`, "probe", uv}
-	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, argv, buildEnv(work, work, 0), req, installerLock{}); err != nil {
+	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, argv, buildEnv(work, work), req, installerLock{}); err != nil {
 		return fmt.Errorf("isolated build probe: %w", err)
 	}
 	data, err := os.ReadFile(filepath.Join(work, ".probe"))

@@ -215,16 +215,12 @@ func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
 
 type failedInstaller struct {
 	contract.Runner
-	lockTimeout *string
-	output      string
-	err         error
-	proc        contract.Process
+	output string
+	err    error
+	proc   contract.Process
 }
 
 func (f failedInstaller) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
-	if f.lockTimeout != nil {
-		*f.lockTimeout = spec.Env["UV_LOCK_TIMEOUT"]
-	}
 	_, _ = io.WriteString(spec.Logs, f.output)
 	return f.proc, f.err
 }
@@ -2106,20 +2102,53 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 		!strings.Contains(string(receipt), "exit or result custody unconfirmed") {
 		t.Fatalf("preservation receipt: %s, %v", receipt, err)
 	}
-	// The folder stays while the job is live and goes once it has ended.
-	h.w.reclaimPreserved(h.ctx)
-	if _, err := os.Stat(out); err != nil {
-		t.Fatalf("reclaimed the folder of a live job: %v", err)
-	}
+	// The queue has moved on. Another attempt's release cannot authorize
+	// this tree's deletion, even though the job has been superseded.
+	status := contract.Job{ID: ref1.Job, State: contract.StateQueued, Attempt: 2,
+		ReleasedAttempts: map[int]string{2: h.w.cfg.Node.Host}}
 	h.api.mu.Lock()
-	h.api.jobs = map[string]contract.JobState{ref1.Job: contract.StateCancelled}
+	h.api.jobs = map[string]contract.Job{ref1.Job: status}
+	h.api.mu.Unlock()
+	for range 2 {
+		h.w.reclaimPreserved(h.ctx)
+		if _, err := os.Stat(out); err != nil {
+			t.Fatalf("reclaimed before exact release: %v", err)
+		}
+		note, err := os.ReadFile(filepath.Join(h.root, "preserved", filepath.Base(spec.Dirs.Root)+".json"))
+		if err != nil || !strings.Contains(string(note), `"escalated":true`) {
+			t.Fatalf("unconfirmed custody was not escalated: %s, %v", note, err)
+		}
+	}
+	entries := preservedAttempts{h.root}.Entries()
+	if len(entries) != 1 || !entries[0].InUse || entries[0].Bytes < 3 {
+		t.Fatalf("retained files were not charged as pinned storage: %+v", entries)
+	}
+	sweep := files.NewSweeper(3)
+	sweep.Register(preservedAttempts{h.root})
+	if err := files.CheckHeadroom(h.ctx, sweep, h.root, 3); !errors.Is(err, files.ErrNoRoom) {
+		t.Fatalf("retained bytes did not constrain admission: %v", err)
+	}
+	status.ReleasedAttempts = map[int]string{1: h.w.cfg.Node.Host}
+	h.api.mu.Lock()
+	h.api.jobs[ref1.Job], h.api.offline = status, true
 	h.api.mu.Unlock()
 	h.w.reclaimPreserved(h.ctx)
+	if _, err := os.Stat(out); err != nil {
+		t.Fatalf("interrupted confirmation deleted the tree: %v", err)
+	}
+	h.api.setOffline(false)
+	h.w.reclaimPreserved(h.ctx)
 	if _, err := os.Stat(spec.Dirs.Root); !os.IsNotExist(err) {
-		t.Fatalf("kept the folder of an ended job: %v", err)
+		t.Fatalf("kept the folder after exact release: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(h.root, "preserved", filepath.Base(spec.Dirs.Root)+".json")); !os.IsNotExist(err) {
 		t.Fatalf("kept the preservation receipt: %v", err)
+	}
+	if entries := (preservedAttempts{h.root}).Entries(); len(entries) != 0 {
+		t.Fatalf("preserved disk remains charged: %+v", entries)
+	}
+	if err := files.CheckHeadroom(h.ctx, sweep, h.root, 3); err != nil {
+		t.Fatalf("reclamation did not return the budget: %v", err)
 	}
 }
 
@@ -4147,8 +4176,10 @@ func TestReclaimedPreservedEphemeralAttemptSendsReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.api.mu.Lock()
-	h.api.jobs = map[string]contract.JobState{ref1.Job: contract.StateFailed}
-	h.api.ephemeral = map[string]bool{ref1.Job: true}
+	h.api.jobs = map[string]contract.Job{ref1.Job: {
+		ID: ref1.Job, Attempt: 2, State: contract.StateQueued,
+		Spec: contract.Spec{WorkerData: contract.WorkerDataEphemeral}, ReleasedAttempts: map[int]string{1: h.w.cfg.Node.Host},
+	}}
 	h.api.mu.Unlock()
 	h.w.reclaimPreserved(h.ctx)
 	if _, err := os.Stat(dirs.Root); !os.IsNotExist(err) {

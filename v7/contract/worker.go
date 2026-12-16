@@ -253,6 +253,7 @@ type AttemptReport struct {
 	Started         bool               `json:"started"`              // the command itself began; the queue reads StartedAt
 	StartedAt       *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
 	Cause           *Cause             `json:"cause,omitempty"`
+	RefusalLog      []byte             `json:"refusal_log,omitempty"`  // job output committed with a pre-start refusal
 	Checkpoint      *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
 	PrivateData     bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
 	Deletion        *DeletionReceipt   `json:"deletion,omitempty"`
@@ -299,10 +300,12 @@ type EnvironmentView struct {
 }
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
-// custody record. The queue keys it by attempt number in the job reply.
+// custody record, or that the queue's grant and ledger records show nothing held.
+// For the latter, At is the recorded end of the grant.
 type DeletionReceipt struct {
 	Machine              string           `json:"machine"`
 	At                   time.Time        `json:"at"`
+	NothingHeld          bool             `json:"nothing_held,omitempty"`
 	Removed              []string         `json:"removed"`
 	Retained             []string         `json:"retained,omitempty"`              // verified package caches outside the attempt's custody
 	RetainedArtifacts    []string         `json:"retained_artifacts,omitempty"`    // cache identities, without worker paths
@@ -417,6 +420,9 @@ func (r CheckinReply) FitsControl() bool {
 
 // PreparationLog travels separately because EnvironmentPreparation also
 // appears in shared status and can outlive the receipt that produced it.
+// PreparationLogTailLimit bounds the diagnostic output retained from a setup command.
+const PreparationLogTailLimit = 4096
+
 type PreparationLog struct {
 	PrepareID string `json:"prepare_id"`
 	Tail      string `json:"tail"`
@@ -445,9 +451,6 @@ func OtherPreparation(reports map[string]EnvironmentPreparation, key string) str
 	}
 	return first
 }
-
-// EnvironmentBuildLimit bounds a background preparation, including downloads.
-const EnvironmentBuildLimit = 2 * time.Hour
 
 // EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
 const EnvironmentRetryDelay = time.Minute

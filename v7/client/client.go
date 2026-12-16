@@ -486,6 +486,11 @@ func (e *StalledError) api(r request) error {
 	if e.Unanswered {
 		cause = "the queue did not answer progress checks"
 	}
+	if r.method+" "+r.path == contract.RouteCheckin {
+		return &contract.APIError{Code: contract.CodeQueueStalled, Message: fmt.Sprintf(
+			"check-in has no reply after %s (measured reply allowance %s); the request may still complete",
+			e.Waited.Round(time.Millisecond), e.Window.Round(time.Millisecond))}
+	}
 	return &contract.APIError{Code: contract.CodeQueueStalled, Message: fmt.Sprintf(
 		"%s %s waited %s; %s for %s; the request may still complete. Check the queue with `myce status`; reads and keyed submissions are safe to repeat",
 		r.method, r.path, e.Waited.Round(time.Millisecond), cause, e.Window.Round(time.Millisecond))}
@@ -494,11 +499,12 @@ func (e *StalledError) api(r request) error {
 // watch is the stall rule. It returns nil when ctx ends and a StalledError
 // once the queue's committed counters stayed still, with callers waiting,
 // for four of its own measured request periods (never under four transport
-// recovery periods). An unanswered ping is no progress. A long-poll is
-// watched only after the queue's own hold would have ended.
+// recovery periods). A check-in instead uses the measured reply allowance
+// from the start of the exchange. A long-poll is watched only after its hold.
 func (c *Client) watch(ctx context.Context, r request) error {
 	started := time.Now()
 	progressAt, window, wait := started, 4*c.period, c.period+r.hold
+	checkin := r.method+" "+r.path == contract.RouteCheckin
 	var last *contract.QueueProgress
 	for {
 		select {
@@ -521,7 +527,10 @@ func (c *Client) watch(ctx context.Context, r request) error {
 			rtt := now.Sub(sent)
 			p := ping.Progress
 			window = max(4*c.period, 4*(time.Duration(p.P99MS*float64(time.Millisecond))+rtt))
-			if last == nil || p.Releases != last.Releases || p.Waiting == 0 {
+			// Global activity cannot attest to this worker's check-in.
+			// Use measured latency, then hand control back to the worker
+			// so it can log and reconcile or retry its durable round.
+			if !checkin && (last == nil || p.Releases != last.Releases || p.Waiting == 0) {
 				progressAt = now
 			}
 			last = &p

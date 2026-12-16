@@ -61,9 +61,8 @@ type fakeAPI struct {
 	busy              int           // the next n results are refused: retention is removing a named file
 	pendingCheckpoint bool          // the exact attempt's expired custody is awaiting proof
 	saves             []contract.CheckpointPublication
-	forgot            bool                         // the queue forgot this machine: it refuses check-ins until one carries the inventory
-	jobs              map[string]contract.JobState // job states the queue reports; others are running
-	ephemeral         map[string]bool              // jobs whose status shows worker_data ephemeral
+	forgot            bool                    // the queue forgot this machine: it refuses check-ins until one carries the inventory
+	jobs              map[string]contract.Job // job status the queue reports; others are running
 }
 
 func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -185,13 +184,12 @@ func (f *fakeAPI) Sleep(context.Context, contract.SleepNotice) error { return ni
 func (f *fakeAPI) Job(_ context.Context, id, _ string) (contract.Job, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	state, ok := f.jobs[id]
-	if !ok {
-		state = contract.StateRunning
+	if f.offline {
+		return contract.Job{}, errOffline
 	}
-	j := contract.Job{ID: id, State: state}
-	if f.ephemeral[id] {
-		j.Spec.WorkerData = contract.WorkerDataEphemeral
+	j, ok := f.jobs[id]
+	if !ok {
+		j = contract.Job{ID: id, State: contract.StateRunning}
 	}
 	return j, nil
 }
@@ -484,7 +482,11 @@ type stalledEnvs struct {
 	entered chan struct{}
 }
 
-func (e stalledEnvs) Prepare(ctx context.Context, _ contract.EnvRequest) (contract.Activation, error) {
+func (e stalledEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.BuildRunning != nil {
+		req.BuildRunning(true)
+		defer req.BuildRunning(false)
+	}
 	e.entered <- struct{}{}
 	<-ctx.Done()
 	return contract.Activation{}, ctx.Err()

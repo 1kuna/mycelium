@@ -128,10 +128,10 @@ func compareDemand(t *testing.T, e *env, r *executor, round uint64) contract.Che
 var demandLimits = paged.Limits{DiskBytes: 4 << 30, SnapshotBytes: 1 << 30, PinnedBytes: 1 << 30, Lifetime: time.Minute}
 
 func TestDemandEnvelope(t *testing.T) {
-	testDemandEnvelope(t, [][3]int{{1, 0, 1}, {128, 512, 1}, {0, 16, 7}})
+	testDemandEnvelope(t, [][3]int{{1, 0, 1}, {128, 512, 1}, {0, 16, 7}}, true)
 }
 
-func testDemandEnvelope(t *testing.T, sizes [][3]int) {
+func testDemandEnvelope(t *testing.T, sizes [][3]int, compareEachRound bool) {
 	for _, migrated := range []bool{true, false} {
 		for _, size := range sizes {
 			pieces, files, submissions := size[0], size[1], size[2]
@@ -149,7 +149,9 @@ func testDemandEnvelope(t *testing.T, sizes [][3]int) {
 					if !migrated {
 						_, _, err := workerCommand(t, r, command.Submit, s, 2)
 						must(t, err)
-						compareDemand(t, e, r, uint64(i+1))
+						if compareEachRound || i+1 == submissions {
+							compareDemand(t, e, r, uint64(i+1))
+						}
 						must(t, r.data.Collect(t.Context()))
 					}
 				}

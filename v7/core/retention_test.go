@@ -395,13 +395,13 @@ func TestLegacyDeliveryChange(t *testing.T) {
 	}
 }
 
-func TestWaitBuildCap(t *testing.T) {
+func TestWaitBuildProgress(t *testing.T) {
 	env := newEnv(t)
 	s := spec("build")
 	s.Class = "production"
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		for _, id := range []string{"build", "old"} {
-			j := &store.Job{ID: id, State: contract.StateQueued, Spec: s, StartWait: tptr(t0), StartBy: tptr(t0.Add(time.Hour)), StartBuildWait: &store.BuildWait{Machine: "builder", Receipt: id}, BuildPauseDeadlines: map[string]time.Time{"recipe": t0.Add(10 * time.Minute)}, Queued: t0, WaitingSince: t0, Revision: 1}
+			j := &store.Job{ID: id, State: contract.StateQueued, Spec: s, StartWait: tptr(t0), StartBy: tptr(t0.Add(time.Hour)), StartBuildWait: &store.BuildWait{Machine: "builder", Receipt: id}, Queued: t0, WaitingSince: t0, Revision: 1}
 			if err := tx.PutJob(j); err != nil {
 				return err
 			}
@@ -425,7 +425,7 @@ func TestWaitBuildCap(t *testing.T) {
 		for _, job := range reply.Jobs {
 			want := t0.Add(time.Hour)
 			if job.ID == "build" {
-				want = want.Add(10 * time.Minute)
+				want = want.Add(15 * time.Minute)
 			}
 			if job.Spec.StartBy == nil || !job.Spec.StartBy.Equal(want) {
 				t.Errorf("%s %s start_by=%v want %v", mode, job.ID, job.Spec.StartBy, want)
