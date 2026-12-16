@@ -7,6 +7,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/main-quick.yml
+      - 'docs/schemas/**'
+      - 'skills/**'
       - 'v7/**'
       - 'apps/windows-tray/**'
       - 'scripts/build-personal-windows.ps1'
@@ -92,6 +94,49 @@ jobs:
           go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(SetupBandwidth|SetupSuspension|StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
       - name: Check offline smoke with user namespaces enabled
         run: *offline-smoke
+
+  # The macOS gate runs whole packages. Exercise the queue and its consumer
+  # routes on separate PR runners so a filter can't omit a contract failure.
+  release-package:
+    name: release-package-${{ matrix.name }}
+    if: github.repository == '1kuna/mycelium' && github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Run the differential suite beside the rest of core. Its generated
+          # job schema cases take about half the time, so give them a runner.
+          - name: core
+            package: core
+            skip: ^TestCommandDifferential$
+          - name: core-differential
+            package: core
+            run: ^TestCommandDifferential$
+            skip: &job-schema-cases ^TestCommandDifferential$/^schema-Job-
+          - name: core-differential-job-schema
+            package: core
+            run: *job-schema-cases
+          - name: dev
+            package: dev
+          - name: scenario
+            package: scenario
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Run the release package suite
+        env:
+          PACKAGE: ./v7/${{ matrix.package }}
+          RUN_TESTS: ${{ matrix.run }}
+          SKIP_TESTS: ${{ matrix.skip }}
+        run: |
+          set -o pipefail
+          go test -json -count=1 -run "$RUN_TESTS" -skip "$SKIP_TESTS" "$PACKAGE" |
+            python3 scripts/gate-test-output.py "$PACKAGE"
 
   # Release evidence: every package's Linux-only tests. v7-deploy reads
   # this job for the commit it ships instead of testing through the queue.
