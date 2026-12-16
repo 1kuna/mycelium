@@ -31,19 +31,21 @@ import (
 // Options configures the handler. Join, Fleet and Dev are mounted only when
 // set; Resolve and Portability likewise.
 type Options struct {
-	Cluster        *contract.QueueCluster
-	WorkerTransfer contract.WorkerTransfer
-	Token          string
-	Fingerprint    string // pinned joining identity, echoed by /api/ping
-	Resolve        contract.AdviceFunc
-	Portability    contract.AdviceFunc
-	Join           http.Handler // /api/invites, /api/invites/redeem (package install)
-	Fleet          http.Handler // /api/fleet/* (package install)
-	Dev            http.Handler // /api/dev/* in myce dev only
-	Local          *contract.CompactLocal
-	Release        string   // queue release, shown as queue_release in status
-	NotifyAllow    []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
-	QueueBackup    func() contract.QueueBackupHealth
+	Cluster           *contract.QueueCluster
+	WorkerTransfer    contract.WorkerTransfer
+	Token             string
+	Fingerprint       string // pinned joining identity, echoed by /api/ping
+	Resolve           contract.AdviceFunc
+	Portability       contract.AdviceFunc
+	Join              http.Handler // /api/invites, /api/invites/redeem (package install)
+	Fleet             http.Handler // /api/fleet/* (package install)
+	Dev               http.Handler // /api/dev/* in myce dev only
+	Local             *contract.CompactLocal
+	Release           string   // queue release, shown as queue_release in status
+	NotifyAllow       []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
+	QueueBackup       func() contract.QueueBackupHealth
+	QueueWALBytes     func() (int64, error)
+	QueueWALLagFrames func() *int64
 }
 
 // maxBody bounds one request body the handler decodes whole in memory. It

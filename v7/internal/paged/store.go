@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/internal/quietsql"
@@ -141,6 +142,7 @@ type Store struct {
 	// ObserveBind records successful key writes in ownership tests.
 	ObserveBind   func(Key)
 	db            *sql.DB
+	writerURL     url.URL
 	lock          *os.File
 	dir, file     os.FileInfo
 	limits        Limits
@@ -152,6 +154,8 @@ type Store struct {
 	tickReads     *sql.DB
 	workerReads   *sql.DB
 	dirty         chan struct{}
+	stopWAL       func() error
+	walLag        atomic.Int64
 	workIndex     struct {
 		command [32]byte
 		gen     int64
@@ -231,15 +235,12 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact 
 	if filepath.VolumeName(abs) != "" {
 		path = "/" + path
 	}
-	// The writer has its own connection.
-	// Long scans resume by index, so checkpoints can recycle the WAL.
-	// Allow a normal worker round to reuse the same WAL across its durable
-	// steps. Leave half the disk reserve for the transaction crossing the
-	// checkpoint threshold, including its frame headers.
+	// Offline seed builds pace themselves with auto-checkpoints to bound
+	// their scratch space. StartServing moves backfill off the writer.
 	pages := (limits.DiskBytes - walReserve - 2*limits.SnapshotBytes) / 4096
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"+
-		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(1024)"+
-		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", pages)}
+		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&"+offlineAutoCheckpoint+
+		"&"+offlineJournalLimit+"&_pragma=max_page_count(%d)", pages)}
 	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
 	if err == nil {
 		if compact {
@@ -257,7 +258,7 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact 
 	db := quietsql.Open(dsn.String())
 	db.SetMaxOpenConns(1)
 	s := &Store{
-		db: db, lock: lock, limits: limits, pins: make(map[int64]*pin), staged: make(map[int64]int64),
+		db: db, writerURL: dsn, lock: lock, limits: limits, pins: make(map[int64]*pin), staged: make(map[int64]int64),
 		changed: make(chan struct{}), dirty: make(chan struct{}, 1),
 		bucket: func(d [32]byte) [32]byte { return d },
 	}
@@ -381,8 +382,11 @@ func (s *Store) close(keepLock bool) error {
 	s.wake()
 	s.mu.Unlock()
 	var err error
+	if s.stopWAL != nil {
+		err = s.stopWAL()
+	}
 	if s.cold != nil {
-		err = s.cold.Close()
+		err = errors.Join(err, s.cold.Close())
 	}
 	for _, reads := range []*sql.DB{s.readers, s.controlReads, s.decisionReads, s.tickReads, s.workerReads} {
 		if reads != nil {

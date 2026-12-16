@@ -203,7 +203,7 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 		}
 		return nil
 	}
-	must(t, holdResponsePools(ctx, m, false, hold))
+	must(t, holdResponsePools(ctx, m, hold))
 	if len(timing.plans) != turns {
 		t.Fatalf("ran %d of %d plan turns", len(timing.plans), turns)
 	}
@@ -390,8 +390,8 @@ func TestMemberTickRechecksContactAtAdmission(t *testing.T) {
 }
 
 func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
-	// The snapshots contend with the check-in regardless of job history.
 	m := latencyMember(t, 0, 0)
+	must(t, m.exec.data.StartServing(t.Context()))
 	t.Run("external WAL snapshot", func(t *testing.T) {
 		dsn := url.URL{Scheme: "file", Path: filepath.Join(m.exec.scratch, "projection.db"), RawQuery: "mode=ro"}
 		db, err := sql.Open("sqlite", dsn.String())
@@ -408,8 +408,9 @@ func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
 			t.Fatal("the reader lost its original snapshot")
 		}
 	})
-	t.Run("all bulk read connections pinned", func(t *testing.T) {
-		const readers = 4 // occupy every connection in the bulk pool
+	t.Run("paused bulk generation pins", func(t *testing.T) {
+		const readers = 4
+		base := m.exec.data.Current()
 		entered, done, release := make(chan struct{}, readers), make(chan error, readers), make(chan struct{})
 		for range readers {
 			go func() {
@@ -420,7 +421,11 @@ func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
 						}
 						entered <- struct{}{}
 						<-release
-						return nil
+						if step.Root() != base {
+							return paged.ErrBase
+						}
+						_, err := step.Next(paged.Key{})
+						return err
 					})
 				})
 			}()
@@ -516,7 +521,7 @@ func completionWithResponsePoolsHeld(t *testing.T, inputs int) uint64 {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	must(t, holdResponsePools(ctx, m, true, func() error {
+	must(t, holdResponsePools(ctx, m, func() error {
 		report := diskHeartbeat(2)
 		report.Sample.At, report.Sample.DiskAt = t0, t0
 		report.Sample.Disk[0].LentBytes = 60 << 30
@@ -603,9 +608,8 @@ func completionWithResponsePoolsHeld(t *testing.T, inputs int) uint64 {
 
 }
 
-func holdResponsePools(ctx context.Context, m *Member, connections bool, action func() error) error {
-	// Consume every bulk and reply admission. The custody regression
-	// also keeps SQLite transactions open on every public connection.
+func holdResponsePools(ctx context.Context, m *Member, action func() error) error {
+	// Consume every bulk and reply admission.
 	var hold func(int) error
 	hold = func(remaining int) error {
 		if remaining > 0 {
@@ -613,17 +617,7 @@ func holdResponsePools(ctx context.Context, m *Member, connections bool, action 
 			if remaining <= 4 {
 				read = m.exec.data.ReadControl
 			}
-			return read(ctx, func(v *paged.View) error {
-				if !connections || remaining > 8 {
-					return hold(remaining - 1)
-				}
-				return v.ReadStep(func(step *paged.View) error {
-					if _, err := step.Next(paged.Key{}); err != nil {
-						return err
-					}
-					return hold(remaining - 1)
-				})
-			})
+			return read(ctx, func(*paged.View) error { return hold(remaining - 1) })
 		}
 
 		return action()

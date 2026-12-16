@@ -99,7 +99,7 @@ type stepTx struct {
 	radix       *radixBatch
 	cache       *leafCache
 	shared      *pageCache
-	readOnly    bool // reads only committed pages, so it may fill shared
+	reader      *sql.DB // statement-scoped reads of a pinned generation
 	*sql.Tx
 	pages, reads, writes, operations int64
 	effects                          [32]byte
@@ -160,10 +160,16 @@ func (s *stepTx) QueryRowContext(ctx context.Context, query string, args ...any)
 		cancel()
 		ctx = cancelled
 	}
+	if s.reader != nil {
+		return s.reader.QueryRowContext(ctx, query, args...)
+	}
 	return s.Tx.QueryRowContext(ctx, query, args...)
 }
 
 func (s *stepTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if s.reader != nil {
+		return nil, ErrBase
+	}
 	s.operations--
 	if s.operations < 0 {
 		return nil, busy("step operations exhausted")
@@ -296,8 +302,8 @@ func (s *Store) InputStep(ctx context.Context, base Root, fn func(*View) error) 
 }
 
 // ReadStep applies the executor's read budget to one reduction step.
-// Copy the handle so the enclosing pin survives the read transaction
-// and concurrent publications cannot change its generation.
+// The enclosing pin keeps the generation immutable. Each query releases
+// its SQLite snapshot after Scan, even if the consumer stops mid-step.
 func (pin *View) ReadStep(fn func(*View) error) error {
 	if pin.memo == nil {
 		pin.memo = make(map[Key]any)
@@ -306,13 +312,11 @@ func (pin *View) ReadStep(fn func(*View) error) error {
 	if v.step != nil || v.seed != nil {
 		return ErrBase
 	}
-	tx, err := v.readPool().BeginTx(v.ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
+	if err := v.ctx.Err(); err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	v.step = newStep(tx, &v.store.pages)
-	v.step.readOnly = true
+	v.step = newStep(nil, &v.store.pages)
+	v.step.reader = v.readPool()
 	v.step.cache = v.cache
 	defer v.store.recordStep(v.step)
 	if err := fn(&v); err != nil {
@@ -321,7 +325,7 @@ func (pin *View) ReadStep(fn func(*View) error) error {
 	if v.step.operations < 0 {
 		return busy("read step operations exhausted")
 	}
-	return nil
+	return v.ctx.Err()
 }
 
 // Step persists exactly one continuation with all its edits. A nonzero

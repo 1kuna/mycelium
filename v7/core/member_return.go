@@ -132,6 +132,9 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 	if err := m.exec.primePlanner(ctx, seal.Term); err != nil {
 		return nil, nil, errors.Join(err, m.Close(), data.Close())
 	}
+	if err := data.StartServing(ctx); err != nil {
+		return nil, nil, errors.Join(err, m.Close(), data.Close())
+	}
 	owner.collector.Go(func() { data.RunCollection(owner.ctx) })
 	return m, data, nil
 }

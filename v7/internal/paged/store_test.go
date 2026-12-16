@@ -526,24 +526,23 @@ func TestPagedAdmission(t *testing.T) {
 	checkReleased(t, s)
 }
 
-func TestCancelledInputTransaction(t *testing.T) {
+func TestCancelledInputStep(t *testing.T) {
 	s := open(t, t.TempDir())
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	err := s.InputStep(ctx, s.Current(), func(v *View) error {
 		v.readPool().SetMaxOpenConns(1)
 		cancel()
-		// Getting the only connection back proves database/sql has already
-		// rolled the step back before its next statement.
+		// A read step does not hold a connection between statements.
 		conn, err := v.readPool().Conn(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer conn.Close()
 		var n int
-		err = v.step.Tx.QueryRow("SELECT 1").Scan(&n)
-		if !errors.Is(err, sql.ErrTxDone) {
-			t.Fatalf("rollback: %v", err)
+		err = v.sql().QueryRowContext(v.Context(), "SELECT 1").Scan(&n)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("query after cancellation: %v", err)
 		}
 		return err
 	})
@@ -998,6 +997,28 @@ func TestPagedBulkReaderPool(t *testing.T) {
 		return v.ReadStep(read)
 	}); err != nil {
 		t.Fatal(err)
+	}
+
+	// Reserve every public connection while the control lanes read.
+	for _, pool := range []*sql.DB{s.readers, s.controlReads} {
+		held := 0
+		if pool == s.readers {
+			held = 1
+		}
+		for i := held; i < pool.Stats().MaxOpenConnections; i++ {
+			conn, err := pool.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+		}
+	}
+	ready, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	for _, readLane := range []func(context.Context, func(*View) error) error{s.ReadDecision, s.ReadTick, s.ReadWorker} {
+		if err := readLane(ready, func(v *View) error { return v.ReadStep(read) }); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 func TestReadBackupExcludesWriter(t *testing.T) {

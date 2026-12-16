@@ -57,6 +57,7 @@ func compareSweepEnvelope(t *testing.T) {
 		t.Fatalf("standalone fenced %d files in %d commits, want %d", fenced, len(commits), fileCount/2)
 	}
 	m := readMember(t, e, r)
+	must(t, r.data.StartServing(t.Context()))
 	must(t, m.SetSetting(t.Context(), "sweep-test", []byte("true")))
 	beforeExpiry := r.data.Current().Index
 	// Exercise the serving writer and collector together under the

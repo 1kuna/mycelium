@@ -107,6 +107,13 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		}
 		fmt.Fprintln(&text, ".")
 	}
+	if size := report.QueueWALBytes; size != nil {
+		fmt.Fprintf(&text, "Queue WAL %.1f MiB", float64(*size)/(1<<20))
+		if lag := report.QueueWALLagFrames; lag != nil {
+			fmt.Fprintf(&text, ", %d frames pending backfill", *lag)
+		}
+		fmt.Fprintln(&text, ".")
+	}
 	if w := report.OldestReady; w != nil {
 		fmt.Fprintf(&text, "Oldest ready job %s has waited %s.\n", w.ID, report.Now.Sub(w.Since).Round(time.Second))
 	}

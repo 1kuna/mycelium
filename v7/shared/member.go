@@ -115,6 +115,9 @@ func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram
 		return prepare(ctx, in, src, f)
 	}
 	conf := Config{ReplicaID: cfg.ReplicaID, Clock: cfg.Clock, Transport: network, LocalTimeout: cfg.LocalTimeout, CommitTimeout: cfg.CommitTimeout}
+	if err := program.Data.StartServing(ctx); err != nil {
+		return nil, err
+	}
 	d, err := newAsyncDriver(ctx, conf, disk, program, window, network.send, network.prepare, network.reply)
 	if err != nil {
 		return nil, err
