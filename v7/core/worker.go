@@ -1534,7 +1534,7 @@ func (q *Queue) noteRound(c contract.Checkin) time.Time {
 	if c.Round > seen.round {
 		seen = roundArrival{round: c.Round, at: now}
 	}
-	delivery := c.DeliverySession != "" && c.DeliveryNumber > seen.sent[c.DeliverySession]
+	delivery := c.Retry && c.DeliverySession != "" && c.DeliveryNumber > seen.sent[c.DeliverySession]
 	if !first && !delivery {
 		return seen.at
 	}

@@ -4743,14 +4743,14 @@ func TestCommandContactDuringLoss(t *testing.T) {
 		return x, in, finishCommand(t, x)
 	}
 	_, _, _ = prepare()
-	c.DeliverySession, c.DeliveryNumber = c.Session, 1
 	arrived := e.q.noteRound(c)
 	if err := selectLoss(); !errors.Is(err, command.ErrConflict) {
 		t.Fatalf("first contact missed proposal admission: %v", err)
 	}
 	e.clock.Advance(machineLossGrace / 2)
-	c.Retry, c.DeliveryNumber = true, 2
-	if !e.q.noteRound(c).Equal(arrived) {
+	retry := c
+	retry.Retry, retry.DeliverySession, retry.DeliveryNumber = true, c.Session, 1
+	if !e.q.noteRound(retry).Equal(arrived) {
 		t.Fatal("fresh delivery changed the frozen report's arrival")
 	}
 	e.clock.Advance(machineLossGrace / 2)
@@ -4758,7 +4758,7 @@ func TestCommandContactDuringLoss(t *testing.T) {
 		t.Fatalf("still receiving the worker's pending round: %v", err)
 	}
 	e.clock.Advance(machineLossGrace/2 - time.Millisecond)
-	if !e.q.noteRound(c).Equal(arrived) || !errors.Is(selectLoss(), command.ErrConflict) {
+	if !e.q.noteRound(retry).Equal(arrived) || !errors.Is(selectLoss(), command.ErrConflict) {
 		t.Fatal("duplicate advanced or lost original contact")
 	}
 	e.clock.Advance(time.Millisecond)
