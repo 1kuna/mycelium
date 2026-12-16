@@ -653,6 +653,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// point either finds the tree to adopt or knows no job process ran.
 	spec.Record = func(c contract.Custody) error {
 		now := w.clock.Now()
+		if l.StartBy != nil && now.After(*l.StartBy) {
+			return &contract.CauseError{Cause: *startDeadlineExceeded}
+		}
+		if err := a.launchCtx.Err(); err != nil {
+			return err
+		}
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
@@ -670,9 +676,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
 		// A production command never begins after its start window closed;
 		// the queue fails the job on the refusal.
-		return w.refuse(a, &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}, nil), nil
+		return w.refuse(a, startDeadlineExceeded, nil), nil
 	}
-	// The tree must outlive this worker process (MY-55): it never ends with a context.
+	// The context governs startup. After the go-ahead, the supervised
+	// tree can outlive the worker process (MY-55).
 	// An upgrade's re-exec waits for a start in flight: one between its
 	// custody record and the go-ahead would leave a supervisor that ran nothing.
 	w.startMu.Lock()
@@ -684,7 +691,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if w.sharedHost(a) || w.cfg.Cluster != "" {
 		untrack = w.trackSupervisor(a, &spec)
 	}
-	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
+	proc, err := w.cfg.Runner.Start(a.launchCtx, spec)
 	w.startMu.Unlock()
 	if err != nil {
 		if untrack != nil {
@@ -786,6 +793,8 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 	}
 	w.requestSample()
 }
+
+var startDeadlineExceeded = &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}
 
 // refuse ends a launch the worker can't make. The queue settles it using
 // the reported cause. A stop or let-go

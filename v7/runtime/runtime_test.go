@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -807,6 +808,46 @@ func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); err == nil {
 		t.Fatal("the job ran without a reserved exit record")
 	}
+}
+
+func TestSlowEnvironmentAttachmentPreservesReadinessAndExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exits, supervisor := net.Pipe()
+		defer exits.Close()
+		go func() {
+			defer supervisor.Close()
+			time.Sleep(11 * time.Second)
+			_, _ = io.WriteString(supervisor, attachmentReady+"exit record\n")
+		}()
+		stream, err := waitForEnvironmentAttachment(t.Context(), exits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		exit, err := io.ReadAll(stream)
+		if err != nil || string(exit) != "exit record\n" {
+			t.Fatalf("lost exit after readiness: %q, %v", exit, err)
+		}
+	})
+}
+
+func TestEnvironmentAttachmentHonorsLaunchCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exits, supervisor := net.Pipe()
+		defer exits.Close()
+		defer supervisor.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		go func() {
+			_, err := waitForEnvironmentAttachment(ctx, exits)
+			result <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("attachment did not return the launch cancellation: %v", err)
+		}
+	})
 }
 
 func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
