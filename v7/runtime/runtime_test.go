@@ -817,8 +817,10 @@ func TestSlowEnvironmentAttachmentPreservesReadinessAndExit(t *testing.T) {
 		defer exits.Close()
 		go func() {
 			defer supervisor.Close()
-			time.Sleep(11 * time.Second)
-			_, _ = io.WriteString(supervisor, attachmentReady+"exit record\n")
+			time.Sleep(overlaySetupTimeout - time.Second)
+			_, _ = io.WriteString(supervisor, attachmentReady)
+			time.Sleep(overlaySetupTimeout + time.Second)
+			_, _ = io.WriteString(supervisor, "exit record\n")
 		}()
 		stream, err := waitForEnvironmentAttachment(t.Context(), exits)
 		if err != nil {
@@ -828,6 +830,19 @@ func TestSlowEnvironmentAttachmentPreservesReadinessAndExit(t *testing.T) {
 		exit, err := io.ReadAll(stream)
 		if err != nil || string(exit) != "exit record\n" {
 			t.Fatalf("lost exit after readiness: %q, %v", exit, err)
+		}
+	})
+}
+
+func TestStalledEnvironmentAttachmentRefusesRoute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exits, supervisor := net.Pipe()
+		defer exits.Close()
+		defer supervisor.Close()
+		_, err := waitForEnvironmentAttachment(t.Context(), exits)
+		var refusal *contract.CauseError
+		if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &refusal) || refusal.Cause.Code != "launch_unavailable" {
+			t.Fatalf("stalled attachment did not refuse the worker route: %v", err)
 		}
 	})
 }

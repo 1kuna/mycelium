@@ -273,6 +273,32 @@ func TestSharedPreparationDoesNotSpendRetryOnFailedHost(t *testing.T) {
 	}
 }
 
+func TestPreparationRoutesAroundRAMRefusalBeforeYieldingBuilder(t *testing.T) {
+	a := node("a", 16, 128, card{"cuda:0", "cuda", 24})
+	b := node("b", 16, 128, card{"cuda:0", "cuda", 24})
+	a.Prewarm, b.Prewarm = true, true
+	a.BuildRAM = gb
+	a.Sample.At = t0.Add(time.Second)
+	a.Environments = map[string]contract.EnvironmentPreparation{
+		"other": {State: contract.EnvironmentBuilding},
+	}
+	j := cardJob("queued", "cuda", 1, 4, 16, 20)
+	j.Class = "production"
+	j.Refused = map[string]int{b.ID: 1}
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "wanted"}
+	s := snapshot([]contract.MachineView{a, b}, j)
+	s.Now = a.Sample.At
+	s.BuildTiers = map[string]int{"other": contract.JobTier("experiment", "normal")}
+	if p := planChecked(t, s); p.Prewarm[a.ID] == nil {
+		t.Fatalf("expected the preferred route to be able to yield its builder: %+v", p.Prewarm)
+	}
+	a.Environments["wanted"] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed,
+		RetryRAM: &contract.BuildRAMWait{At: t0, Room: a.Sample.RAMRetry("").Usable}}
+	if p := planChecked(t, s); p.Prewarm[a.ID] != nil || p.Prewarm[b.ID] == nil {
+		t.Fatalf("expected the healthy cold peer to prepare: %+v", p.Prewarm)
+	}
+}
+
 func TestPreparationRetryUsesNewCacheVolumeRoom(t *testing.T) {
 	const gib = 1 << 30
 	m := node("a", 16, 128, card{"cuda:0", "cuda", 24})

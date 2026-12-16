@@ -41,6 +41,8 @@ import (
 	"mycelium/v7/procenv"
 )
 
+const overlaySetupTimeout = 10 * time.Second
+
 // Config is the runner's installed configuration.
 type Config struct {
 	StateRoot string // the worker's state root (custody records are the worker's own)
@@ -357,14 +359,29 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 	io.ReadCloser
 	SetReadDeadline(time.Time) error
 }) (io.ReadCloser, error) {
-	stop := context.AfterFunc(ctx, func() { _ = pipe.SetReadDeadline(time.Now()) })
+	if err := pipe.SetReadDeadline(time.Now().Add(overlaySetupTimeout)); err != nil {
+		return nil, err
+	}
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = pipe.SetReadDeadline(time.Now())
+		close(cancelled)
+	})
 	reader := bufio.NewReader(pipe)
 	line, err := reader.ReadSlice('\n')
-	stop()
+	if !stop() {
+		<-cancelled
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: "launch_unavailable",
+				Reason: "the supervisor did not finish attaching the environment",
+			}, Err: err}
+		}
 		return nil, fmt.Errorf("runtime: wait for environment attachment: %w", err)
 	}
 	if string(line) != attachmentReady {
@@ -386,6 +403,9 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 		}
 		detail := fmt.Errorf("runtime: environment launch setup: %s", rec.Cause)
 		return nil, &contract.CauseError{Cause: *cause, Err: errors.Join(detail, contract.Exit{Cause: cause}.ResourceError())}
+	}
+	if err := pipe.SetReadDeadline(time.Time{}); err != nil {
+		return nil, err
 	}
 	return struct {
 		io.Reader

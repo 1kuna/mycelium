@@ -148,6 +148,11 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 			}
 			if answer.Commit {
 				committed = true
+				if answer.StartBy != nil && !time.Now().Before(*answer.StartBy) {
+					return &contract.CauseError{Cause: contract.Cause{
+						Operation: "start", Class: "job", Code: "start_deadline_exceeded",
+					}}
+				}
 				return nil
 			}
 		case <-timer.C:

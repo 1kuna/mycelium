@@ -447,7 +447,9 @@ type ProcessSpec struct {
 }
 
 // ReleaseSupervisor makes custody durable before giving the supervisor
-// permission to run a job. A refused handoff leaves it to the caller to stop.
+// permission to run a job. Pass nil when the transport sends authorization
+// separately after the custody write. A refused handoff leaves it to the
+// caller to stop the supervisor.
 func (s ProcessSpec) ReleaseSupervisor(c Custody, release func() error) error {
 	handoff := func() error {
 		if s.Record != nil {
@@ -455,7 +457,10 @@ func (s ProcessSpec) ReleaseSupervisor(c Custody, release func() error) error {
 				return err
 			}
 		}
-		return release()
+		if release != nil {
+			return release()
+		}
+		return nil
 	}
 	if s.AuthorizeStart != nil {
 		return s.AuthorizeStart(handoff)
