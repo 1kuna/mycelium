@@ -14,6 +14,9 @@ import (
 	"mycelium/v7/store"
 )
 
+// Only a moved root should retry a prepared expiry turn.
+var errExpiryBaseMoved = fmt.Errorf("expiry preparation root moved: %w", paged.ErrBase)
+
 // Each detached job owns one durable cursor. The first remaining key of
 // each range is its offset. Losing a reply, leader or in-memory scan never
 // requires loading a value already removed by an earlier decision.
@@ -145,12 +148,12 @@ func submissionRow(v *paged.View, j *pagedJob) (int64, error) {
 }
 
 func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base paged.Root) error {
-	return e.data.ReadControl(ctx, func(v *paged.View) error {
+	x := &jobExpiry{}
+	a.value = x
+	return e.data.Read(ctx, func(v *paged.View) error {
 		if v.Root() != base {
-			return paged.ErrBase
+			return errExpiryBaseMoved
 		}
-		x := &jobExpiry{}
-		a.value = x
 		hidden, err := store.ReadDetachingRows(v)
 		if err != nil {
 			return err
@@ -187,47 +190,43 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 			return nil
 		}
 		cutoff := time.Unix(0, a.event.Cutoff)
-		image := a.retention
-		if image == nil {
-			// Replay and isolated storage tools can open a root without
-			// the serving image. Reconstruct the same facts at that root.
-			image = newRetentionControl()
-			for _, table := range retentionTables {
-				if err := planRows(v, table, func(v *paged.View, row int64) error {
-					return image.loadRow(v, table, row)
-				}); err != nil {
-					return err
-				}
+		if e.retention.image.Load() != nil {
+			return x.selectFamily(v, a.event.Ordinal, func(row int64) (*pagedJob, []int64, error) {
+				return e.retention.familyAt(base, row, cutoff)
+			})
+		}
+		// Replay and isolated storage tools reconstruct the same facts
+		// when they open a root without a serving image.
+		image := newRetentionControl()
+		for _, table := range retentionTables {
+			if err := planRows(v, table, func(v *paged.View, row int64) error {
+				return image.loadRow(v, table, row)
+			}); err != nil {
+				return err
 			}
 		}
-		return x.selectFamily(v, image, a.event.Ordinal, cutoff)
+		return x.selectFamily(v, a.event.Ordinal, func(row int64) (*pagedJob, []int64, error) {
+			return image.candidate(row, cutoff)
+		})
 	})
 }
 
-func (x *jobExpiry) selectFamily(v *paged.View, p *retentionControl, start uint64, cutoff time.Time) error {
+func (x *jobExpiry) selectFamily(v *paged.View, start uint64, candidate func(int64) (*pagedJob, []int64, error)) error {
 	var err error
 	x.next, err = scanRows(v, store.Jobs, start, func(row int64) (bool, error) {
-		fact, ok := p.jobs[row]
-		if !ok {
-			return false, nil
-		}
-		root := fact.job
-		if root.Parent != "" {
-			if p.byID[root.Parent] == 0 && pastJobRetention(&root.Job, cutoff) {
-				return false, retainUncertain(root.ID, uncertainExpiry{fmt.Sprintf("missing parent %q", root.Parent)})
-			}
-			return false, nil
-		}
-		family, err := p.family(v, row, cutoff)
+		root, family, err := candidate(row)
 		if err != nil {
-			return false, retainUncertain(root.ID, err)
+			if root == nil {
+				return false, err
+			}
+			return false, x.retainUncertain(root.ID, err)
 		}
 		if len(family) == 0 {
 			return false, nil
 		}
 		d, err := detachRecord(v, root, row)
 		if err != nil {
-			return false, retainUncertain(root.ID, err)
+			return false, x.retainUncertain(root.ID, err)
 		}
 		x.root, x.family = d, family
 		return true, nil
@@ -235,8 +234,24 @@ func (x *jobExpiry) selectFamily(v *paged.View, p *retentionControl, start uint6
 	return err
 }
 
-func (p *retentionControl) family(v *paged.View, row int64, cutoff time.Time) ([]int64, error) {
-	ok, err := p.eligible(v, row, "", cutoff)
+func (p *retentionControl) candidate(row int64, cutoff time.Time) (*pagedJob, []int64, error) {
+	fact, ok := p.jobs[row]
+	if !ok {
+		return nil, nil, nil
+	}
+	root := fact.job
+	if root.Parent != "" {
+		if p.byID[root.Parent] == 0 && pastJobRetention(&root.Job, cutoff) {
+			return root, nil, uncertainExpiry{fmt.Sprintf("missing parent %q", root.Parent)}
+		}
+		return root, nil, nil
+	}
+	rows, err := p.family(row, cutoff)
+	return root, rows, err
+}
+
+func (p *retentionControl) family(row int64, cutoff time.Time) ([]int64, error) {
+	ok, err := p.eligible(row, "", cutoff)
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -251,7 +266,7 @@ func (p *retentionControl) family(v *paged.View, row int64, cutoff time.Time) ([
 		if !ok || seen[n] {
 			return nil, uncertainExpiry{fmt.Sprintf("missing or duplicate piece %q", id)}
 		}
-		if ok, err := p.eligible(v, n, root.ID, cutoff); err != nil || !ok {
+		if ok, err := p.eligible(n, root.ID, cutoff); err != nil || !ok {
 			if err != nil {
 				err = fmt.Errorf("piece %q: %w", id, err)
 			}
@@ -269,14 +284,25 @@ func (p *retentionControl) family(v *paged.View, row int64, cutoff time.Time) ([
 	return rows, nil
 }
 
-func retainUncertain(id string, err error) error {
+type retainedFamily struct {
+	id     string
+	reason error
+}
+
+func (x *jobExpiry) logFindings() {
+	for _, f := range x.findings {
+		log.Printf("queue retention: retained family id=%q reason=%q", f.id, f.reason)
+	}
+}
+
+func (x *jobExpiry) retainUncertain(id string, err error) error {
 	var uncertain uncertainExpiry
 	var syntax *json.SyntaxError
 	var shape *json.UnmarshalTypeError
 	var date *time.ParseError
 	if errors.As(err, &uncertain) || errors.As(err, &syntax) || errors.As(err, &shape) ||
 		errors.As(err, &date) || errors.Is(err, paged.ErrMissing) || errors.Is(err, paged.ErrCorrupt) {
-		log.Printf("queue retention: retained family id=%q reason=%q", id, err)
+		x.findings = append(x.findings, retainedFamily{id, err})
 		return nil
 	}
 	return err

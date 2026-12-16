@@ -121,8 +121,7 @@ func readRetentionJob(v *paged.View, row int64) (retentionJob, error) {
 	if fact.imported {
 		fact.history = expiryHistory(v, j, row, nil)
 	} else {
-		// Capture the native creation prefix and the origin marker.
-		fact.history = nativeCreationHistory(v, j, row)
+		fact.history = creationHistory(v, j)
 	}
 	return fact, nil
 }
@@ -317,6 +316,16 @@ func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), err
 			attempts[store.RowNumber(key)] = true
 		case completionChange(key):
 			deliveries[store.RowNumber(key)] = true
+		case historyEvidenceChange(key):
+			var witness retentionWitness
+			err := readJSON(v, key, &witness)
+			if errors.Is(err, paged.ErrMissing) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			jobs[witness.Row] = true
 		case key == store.DetachingFamily:
 			rows, err := store.ReadDetachingRows(v)
 			if err != nil {
@@ -373,7 +382,7 @@ func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), err
 	}, nil
 }
 
-func (p *retentionControl) eligible(v *paged.View, row int64, parent string, cutoff time.Time) (bool, error) {
+func (p *retentionControl) eligible(row int64, parent string, cutoff time.Time) (bool, error) {
 	fact, ok := p.jobs[row]
 	if !ok {
 		return false, uncertainExpiry{"missing family member"}
@@ -414,12 +423,7 @@ func (p *retentionControl) eligible(v *paged.View, row int64, parent string, cut
 		grants[a.number] = true
 	}
 	if fact.imported {
-		if fact.history != nil {
-			// The verified one-time import can add a witness independently
-			// of the row's control state.
-			return true, expiryHistory(v, j, row, nil)
-		}
-		return true, nil
+		return true, fact.history
 	}
 	high := max(j.Attempt, j.LastGranted)
 	if len(grants) != high {
@@ -439,6 +443,7 @@ func (p *retentionControl) eligible(v *paged.View, row int64, parent string, cut
 type retentionImage struct {
 	image       atomic.Pointer[retentionControl]
 	mu          sync.Mutex
+	root        paged.Root
 	pending     map[paged.Key]bool
 	publication chan struct{}
 	building    chan struct{}
@@ -448,7 +453,19 @@ func retentionChange(key paged.Key) bool {
 	return columnOf(key, store.Jobs) || columnOf(key, store.Attempts) || completionChange(key) ||
 		key.Space == paged.JobSpec && key.Seq == 1 && key.Ordinal == 0 ||
 		key.Space == paged.Attempt && key.Seq == 0 && key.Ordinal == 0 ||
-		key == store.DetachingFamily
+		key == store.DetachingFamily || historyEvidenceChange(key)
+}
+
+// Copy the selection verdict for one family. The caller reads its pinned
+// rows and bindings without holding this mutex.
+func (s *retentionImage) familyAt(root paged.Root, row int64, cutoff time.Time) (*pagedJob, []int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.image.Load()
+	if s.root != root || p == nil {
+		return nil, nil, errExpiryBaseMoved
+	}
+	return p.candidate(row, cutoff)
 }
 
 func (s *retentionImage) beginPublication() (*retentionControl, bool) {
@@ -458,9 +475,15 @@ func (s *retentionImage) beginPublication() (*retentionControl, bool) {
 	return s.image.Load(), s.pending != nil
 }
 
-func (s *retentionImage) endPublication(changed []paged.Key, published bool) {
+func (s *retentionImage) endPublication(changed []paged.Key, root paged.Root, update func(), published bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if published {
+		if update != nil {
+			update()
+		}
+		s.root = root
+	}
 	close(s.publication)
 	s.publication = nil
 	if published && s.pending != nil {
@@ -520,6 +543,7 @@ func (e *executor) ensureRetention(ctx context.Context) error {
 			}
 		}
 		if len(s.pending) == 0 {
+			s.root = e.data.Current()
 			s.image.Store(p)
 			s.pending = nil
 			s.mu.Unlock()

@@ -120,6 +120,10 @@ type retentionWitness struct {
 
 func historyEvidenceKey(id string) paged.Key { return fileKey(retentionEvidence, id) }
 
+func historyEvidenceChange(key paged.Key) bool {
+	return key.Space == paged.Maintenance && key.Owner == retentionEvidence && key != maintenanceKey(retentionEvidence, 0)
+}
+
 func (b retentionImport) valid() bool {
 	if b.Proof.Pin == "" || b.Proof.Root == [32]byte{} || b.Offset <= 0 || len(b.Rows) > pruneDecision {
 		return false

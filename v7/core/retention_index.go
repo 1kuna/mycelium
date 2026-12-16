@@ -75,6 +75,8 @@ func (u uncertainExpiry) Error() string { return u.reason }
 // touching the oldest ledger entry. For a native job, a surviving creation
 // entry plus every granted identity rules out those missing prefixes. An
 // imported counter alone gives no evidence about the seed's attempt set.
+// The conversion sets SpecRef to the source row's key. Pre-upgrade native
+// inline jobs have no spec reference and may lack a compact links record.
 func expiryHistory(v *paged.View, j *pagedJob, row int64, attempts map[int]bool) error {
 	seedOwner := store.Column(store.Jobs, row, "data").Seq
 	if j.SpecRef == seedOwner {
@@ -108,20 +110,6 @@ func expiryHistory(v *paged.View, j *pagedJob, row int64, attempts map[int]bool)
 	for number := range attempts {
 		if number < 1 || number > high {
 			return uncertainExpiry{fmt.Sprintf("unexpected grant identity %d", number)}
-		}
-	}
-	return nativeCreationHistory(v, j, row)
-}
-
-func nativeCreationHistory(v *paged.View, j *pagedJob, row int64) error {
-	if j.SpecRef == 0 {
-		origin := store.JobLinksKey(row)
-		marker, err := v.Seek(origin)
-		if err != nil && err != io.EOF {
-			return err
-		}
-		if marker.Key != origin {
-			return uncertainExpiry{"missing native creation or verified conversion evidence"}
 		}
 	}
 	return creationHistory(v, j)

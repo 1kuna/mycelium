@@ -353,7 +353,9 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 			}
 			var r pruneResult
 			start := m.clock.Now()
-			if err := m.decideEvent(ctx, term, event, nil, &r); err != nil {
+			err := m.decideEvent(ctx, term, event, nil, &r)
+			stale := errors.Is(err, errExpiryBaseMoved)
+			if err != nil && !stale {
 				return err
 			}
 			took := m.clock.Now().Sub(start)
@@ -364,6 +366,9 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-m.clock.After(3 * took):
+			}
+			if stale {
+				continue
 			}
 			if phase == pruneDetached || phase == pruneObservations {
 				if next = r.Next; next == 0 {
@@ -411,12 +416,13 @@ type jobNames map[string]bool
 // examined. Reading a job and its attempts can take more than a step's
 // page budget, so steps only delete.
 type jobExpiry struct {
-	family  []int64
-	retire  store.DetachingRows
-	rows    []detachedJob
-	root    detachedJob
-	cleanup *detachedJob
-	next    uint64
+	findings []retainedFamily
+	family   []int64
+	retire   store.DetachingRows
+	rows     []detachedJob
+	root     detachedJob
+	cleanup  *detachedJob
+	next     uint64
 }
 
 // scanRows visits up to pruneDecision rows of table from row start (0 is the

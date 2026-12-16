@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
 
@@ -186,7 +189,8 @@ func TestCancelledSubmissionLinks(t *testing.T) {
 	}))
 }
 
-func TestDetachedLongBinding(t *testing.T) {
+func longBindingFixture(t *testing.T) (*env, *executor) {
+	t.Helper()
 	env := newEnv(t)
 	s := spec("large")
 	s.Project = strings.Repeat("a", 2<<20)
@@ -205,6 +209,11 @@ func TestDetachedLongBinding(t *testing.T) {
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
+	return env, e
+}
+
+func TestDetachedLongBinding(t *testing.T) {
+	_, e := longBindingFixture(t)
 	drainExpired(t, e)
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		for _, table := range []string{store.Jobs, store.Submissions} {
@@ -213,6 +222,165 @@ func TestDetachedLongBinding(t *testing.T) {
 			}
 		}
 		return nil
+	}))
+}
+
+// Pause at the point where the paged reader has pinned its input root.
+type expiryPinContext struct {
+	context.Context
+	meter *paged.ReadMeter
+	onPin func()
+}
+
+func (c expiryPinContext) Value(key any) any {
+	v := c.Context.Value(key)
+	if meter, ok := v.(*paged.ReadMeter); ok && meter == c.meter {
+		c.onPin()
+	}
+	return v
+}
+
+func TestDetachedLongBindingLeavesWriterFree(t *testing.T) {
+	env, e := longBindingFixture(t)
+	must(t, e.ensureRetention(t.Context()))
+	m := readMember(t, env, e)
+	m.cluster = "test"
+	in, err := (command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(time.Hour).UnixNano()}).Input()
+	must(t, err)
+	decide := func(ctx context.Context) (shared.Candidate, error) {
+		f, err := m.choices(2, 0)
+		if err != nil {
+			return shared.Candidate{}, err
+		}
+		c, _, err := m.Decide(ctx, 2, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil)
+		return c, err
+	}
+	var meter paged.ReadMeter
+	pinned, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := decide(expiryPinContext{Context: meter.Context(ctx), meter: &meter, onPin: sync.OnceFunc(func() {
+			close(pinned)
+			<-resume
+		})})
+		finished <- err
+	}()
+	select {
+	case <-pinned:
+	case err := <-finished:
+		t.Fatalf("expiry finished before pinning: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	checkin := make(chan error, 1)
+	checkinStart := time.Now()
+	go func() {
+		c := workerRound(1)
+		c.Sample.At = env.clock.Now()
+		_, err := m.Checkin(ctx, c)
+		checkin <- err
+	}()
+	select {
+	case err := <-checkin:
+		must(t, err)
+		t.Logf("check-in while the expiry pin was paused: %v", time.Since(checkinStart))
+	case <-ctx.Done():
+		t.Fatal("check-in waited for expiry preparation")
+	}
+	unblock()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, paged.ErrBase) {
+			t.Fatalf("expiry used a stale base: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	must(t, e.data.Read(ctx, func(v *paged.View) error {
+		_, err := loadControl(v, "large")
+		return err
+	}))
+	var retryMeter paged.ReadMeter
+	start := time.Now()
+	c, err := decide(retryMeter.Context(ctx))
+	must(t, err)
+	t.Logf("long binding read %d bytes, total %v, writer wait %v, prepare and execute %v, publish %v",
+		retryMeter.Bytes.Load(), time.Since(start), c.Timing.Wait, c.Timing.Prepare, c.Timing.Apply)
+	if retryMeter.Bytes.Load() < 2<<20 {
+		t.Fatal("expiry did not read the large binding")
+	}
+	must(t, e.data.Read(ctx, func(v *paged.View) error {
+		if _, err := loadControl(v, "large"); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("fresh expiry did not detach the long binding: %v", err)
+		}
+		return nil
+	}))
+}
+
+func TestDetachedPreUpgradeInlineJob(t *testing.T) {
+	env := newEnv(t)
+	e, _, _ := migrateCommands(t, env)
+	s := spec("inline")
+	s.SubmissionKey = "inline"
+	got, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+	var id string
+	must(t, json.Unmarshal(got.Result, &id))
+	c := workerRound(1)
+	c.ControlBytes, c.SetupPermits = contract.ControlBytes, 1
+	c.Sample.At = time.Unix(0, workerChoices(e, 2).Clock)
+	checkinCommand(t, e, c, 2)
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	c.Round++
+	c.Sample.Sequence++
+	c.Sample.At = time.Unix(0, workerChoices(e, 2).Clock)
+	c.Staged = checkinCommand(t, e, c, 2).Offers
+	if len(c.Staged) != 1 {
+		t.Fatalf("inline job offers: %v", c.Staged)
+	}
+	c.Round++
+	c.Sample.Sequence++
+	c.Sample.At = time.Unix(0, workerChoices(e, 2).Clock)
+	launch := find(checkinCommand(t, e, c, 2), contract.ActStart)
+	if launch == nil || launch.Ref.Job != id {
+		t.Fatal("inline job did not start")
+	}
+	code := 0
+	_, _, err := workerCommand(t, e, command.Complete, contract.AttemptResult{
+		Ref: launch.Ref, Machine: c.Machine, Session: c.Session, Success: true,
+		ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute,
+	}, 2)
+	must(t, err)
+	editRetentionFixture(t, e, func(b *paged.Batch) error {
+		key, err := store.PagedData(b.View(), store.Jobs, id)
+		if err != nil {
+			return err
+		}
+		job, err := loadControl(b.View(), id)
+		if err != nil {
+			return err
+		}
+		if job.SpecRef != 0 || job.Attempt != 1 {
+			t.Fatalf("fixture is not an inline job with a completed grant: spec=%d attempt=%d", job.SpecRef, job.Attempt)
+		}
+		// Older inline publications did not persist compact live references.
+		return b.Delete(store.JobLinksKey(store.RowNumber(key)))
+	})
+	must(t, e.ensureRetention(t.Context()))
+	drainExpired(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		for table, key := range map[string]string{
+			store.Jobs: id, store.Submissions: store.SubmissionID(s.Project, s.SubmissionKey),
+			store.Attempts: store.AttemptID(launch.Ref),
+		} {
+			if _, err := store.PagedData(v, table, key); !errors.Is(err, paged.ErrMissing) {
+				t.Fatalf("pre-upgrade inline job left %s behind: %v", table, err)
+			}
+		}
+		return v.Verify()
 	}))
 }
 
@@ -531,6 +699,7 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 			t.Fatalf("missing %q: %s", fragment, &report)
 		}
 	}
+	must(t, e.ensureRetention(ctx))
 	must(t, m.importRetentionProof(ctx))
 	imported := e.data.Current()
 	must(t, m.importRetentionProof(ctx))
