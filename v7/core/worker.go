@@ -664,7 +664,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			tail := r.RefusalLog[max(0, len(r.RefusalLog)-contract.PreparationLogTailLimit):]
 			w.log(store.LogRow{Job: a.Ref.Job, Attempt: a.Ref.Attempt, At: w.now, Raw: tail})
 		}
-		q.endAttempt(w, wa, outcome, r.Cause, nil, r.RefusedDisk)
+		q.endAttempt(w, wa, outcome, r.Cause, nil, &r)
 		q.afterRelease(w, a.Ref.Job)
 		d := releaseDirective(refusedPrivate(wa, r))
 		return &d, false
