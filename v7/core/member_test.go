@@ -73,7 +73,9 @@ func TestMemberFailover(t *testing.T) {
 		must(t, err)
 		seed, err := store.OpenSeed(paths.Queue)
 		must(t, err)
-		data, err := paged.Open(t.TempDir(), [16]byte{1}, paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: memberTestReadLifetime})
+		dataDir, cluster := t.TempDir(), [16]byte{1}
+		limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}
+		data, err := paged.Open(dataDir, cluster, limits)
 		must(t, err)
 		t.Cleanup(func() { data.Close() })
 		must(t, seed.ConvertSeed(ctx, data))
@@ -84,6 +86,13 @@ func TestMemberFailover(t *testing.T) {
 		}
 		identity, err := enrollment.Provision(ctx, journal, id, strings.NewReader(inventory))
 		must(t, err)
+		// Enrollment reads a full snapshot. Exercise the short read
+		// lifetime only while the member serves the small test queue.
+		must(t, data.Close())
+		limits.Lifetime = memberTestReadLifetime
+		reopened, err := paged.Open(dataDir, cluster, limits)
+		must(t, err)
+		data = reopened
 		cfg := shared.MemberConfig{
 			ReplicaID: identity, Seed: data.Current(), Log: paths.Log, Identity: cert,
 			Clock: contract.SystemClock{}, Tick: 50 * time.Millisecond,
