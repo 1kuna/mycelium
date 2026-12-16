@@ -38,6 +38,7 @@ type Confirm struct {
 	ID      string
 	Commit  bool
 	Refused *contract.Cause `json:"refused,omitempty"`
+	StartBy *time.Time      `json:"start_by,omitempty"`
 }
 
 // Send only the public launch finding across the bridge. net/rpc reduces
@@ -70,20 +71,25 @@ func startGuest(ctx context.Context, call guestCall, req Begin, local contract.P
 	if local.Observe != nil {
 		local.Observe(newProcess(ctx, call, contract.SystemClock{}, req.ID, c))
 	}
-	// Finish the guest decision even if the attempt context is cancelled
-	// while the supervisor is suspended.
-	confirm := context.WithoutCancel(ctx)
-	err := local.ReleaseSupervisor(c, func() error {
-		decision := Confirm{ID: req.ID, Commit: true}
-		if err := call(confirm, "Confirm", decision, new(bool)); err != nil && transportError(err) {
-			// The bridge keeps the result under the original ID.
-			_ = call(confirm, "Confirm", decision, new(bool))
-		}
-		return nil
-	})
+	// Commit custody locally before sending the guest decision. A slow
+	// bridge must not hold the worker's launch lock.
+	err := local.ReleaseSupervisor(c, nil)
+	if err == nil {
+		err = context.Cause(ctx)
+	}
 	if err != nil {
-		_ = call(confirm, "Confirm", Confirm{ID: req.ID, Refused: launchCause(err)}, new(bool))
+		// The suspended supervisor still needs a refusal when the local
+		// launch was cancelled. This uses no launch lock.
+		_ = call(context.WithoutCancel(ctx), "Confirm", Confirm{ID: req.ID, Refused: launchCause(err)}, new(bool))
 		return contract.Custody{}, err
+	}
+	decision := Confirm{ID: req.ID, Commit: true}
+	if deadline, ok := ctx.Deadline(); ok {
+		decision.StartBy = &deadline
+	}
+	if err := call(ctx, "Confirm", decision, new(bool)); err != nil && transportError(err) && ctx.Err() == nil {
+		// The bridge keeps the result under the original ID.
+		_ = call(ctx, "Confirm", decision, new(bool))
 	}
 	// Custody is durable. A lost reply must not discard a running command.
 	return c, nil
