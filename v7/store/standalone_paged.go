@@ -815,7 +815,7 @@ func (j *PagedJob) Restore(source Job) {
 			j.Opening = source.Opening
 		}
 		j.Refused, j.EnvironmentHeadroomUntil, j.RetryReasons = source.Refused, source.EnvironmentHeadroomUntil, source.RetryReasons
-		j.BuildPauseDeadlines, j.ReplacementRelease = source.BuildPauseDeadlines, source.ReplacementRelease
+		j.ReplacementRelease = source.ReplacementRelease
 		j.LastHold, j.PieceHolds, j.Outputs = source.LastHold, source.PieceHolds, source.Outputs
 		j.Checkpoint, j.Cause = source.Checkpoint, source.Cause
 	}
@@ -951,9 +951,8 @@ func readArchive(d *json.Decoder) (contract.FileRef, error) {
 // Only fields named by the transition schema enter control memory. In
 // particular a new field on Job, Attempt, Spec or a nested value cannot
 // silently become part of a command read. The source owns everything else.
-// Read only the active receipt and its matching recipe deadline during
-// conversion. The projection never needs the inventory or the owner list.
-func seedProgress(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key, j *PagedJob) error {
+// Read only the active receipt during conversion. The projection never needs the inventory or the owner list.
+func seedProgress(ctx context.Context, tx *sql.Tx, j *PagedJob) error {
 	var row, size int64
 	wait := j.StartBuildWait
 	err := tx.QueryRowContext(ctx, "SELECT rowid,octet_length(data) FROM machines WHERE id=?", wait.Machine).Scan(&row, &size)
@@ -974,8 +973,6 @@ func seedProgress(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				switch name {
 				case "id":
 					return d.Decode(&prep.ID)
-				case "key":
-					return d.Decode(&prep.Key)
 				case "progress_until":
 					return d.Decode(&prep.ProgressUntil)
 				}
@@ -986,26 +983,8 @@ func seedProgress(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 	if err != nil || prep.ID == "" || prep.ID != wait.Receipt {
 		return err
 	}
-	d := json.NewDecoder(b.View().Reader(key))
-	err = readEntries(d, func(field string, _ uint64) error {
-		if field != "build_pause_deadlines" {
-			return skipJSON(d)
-		}
-		return readEntries(d, func(recipe string, _ uint64) error {
-			if recipe != prep.Key {
-				return skipJSON(d)
-			}
-			var until time.Time
-			if err := d.Decode(&until); err != nil {
-				return err
-			}
-			j.BuildPauseDeadlines = map[string]time.Time{recipe: until}
-			return nil
-		})
-	})
 	j.BuildUntil = j.BuildProgress(&prep)
-	j.BuildPauseDeadlines = nil
-	return err
+	return nil
 }
 
 // Consume an indexed dictionary from the same forward-only seed stream,
@@ -1433,7 +1412,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 		}
 		owner.Seq = 1
 		if j.StartBuildWait != nil {
-			if err := seedProgress(ctx, tx, b, key, &j); err != nil {
+			if err := seedProgress(ctx, tx, &j); err != nil {
 				return err
 			}
 			j.StartBuildWait = &BuildWait{}
