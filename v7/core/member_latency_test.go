@@ -21,7 +21,8 @@ import (
 	"mycelium/v7/store"
 )
 
-const latencyRetainedJobs = 2000
+// Both work budgets sit below the cost of walking this retained history.
+const latencyRetainedJobs = 256
 
 func latencyMember(t *testing.T, finished, wideRetainedJobs int, setup ...func(*env)) *Member {
 	t.Helper()
@@ -244,10 +245,10 @@ func TestMemberDueTimerAfterPlanUsesFinishedIndex(t *testing.T) {
 		t.Fatalf("timer left job in %s with diagnostic %q", job.State, job.DiagnosticCode)
 	}
 	// The full row walk spends at least one logical step per retained job.
-	if timing.timerSteps == 0 || timing.timerSteps >= 2000 {
-		t.Fatalf("timer used %d steps with 2,000 retained jobs", timing.timerSteps)
+	if timing.timerSteps == 0 || timing.timerSteps >= latencyRetainedJobs {
+		t.Fatalf("timer used %d steps with %d retained jobs", timing.timerSteps, latencyRetainedJobs)
 	}
-	t.Logf("due timer used %d steps with 2,000 retained jobs", timing.timerSteps)
+	t.Logf("due timer used %d steps with %d retained jobs", timing.timerSteps, latencyRetainedJobs)
 }
 
 func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
