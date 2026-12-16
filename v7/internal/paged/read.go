@@ -312,10 +312,6 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 	}
 }
 
-func (s *Store) next(ctx context.Context, gen int64, after Key) (Record, int64, error) {
-	return nextRecord(ctx, s.db, gen, after)
-}
-
 func nextRecord(ctx context.Context, db statements, gen int64, after Key) (Record, int64, error) {
 	if gen < 0 {
 		return (directory{ctx, db, gen, primary}).record(after, true, false)

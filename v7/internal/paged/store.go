@@ -456,7 +456,7 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 		return err
 	}
 	g := generation{id: b.id, Root: Root{Cluster: base.Cluster, Version: Format, Position: next}}
-	if err := s.measure(ctx, &g); err != nil {
+	if err := s.measure(ctx, s.db, &g); err != nil {
 		return err
 	}
 	if snapshot != nil && *snapshot != g.Root {
@@ -547,7 +547,7 @@ func (b *Batch) clone(from int64) error {
 	}
 }
 
-func (s *Store) measure(ctx context.Context, g *generation) error {
+func (s *Store) measure(ctx context.Context, db statements, g *generation) error {
 	var h frontier
 	left := s.limits.SnapshotBytes - int64(len(magic)+binary.Size(g.Root)+sha256.Size)
 	if left < 0 {
@@ -556,7 +556,7 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 	recordSize := int64(binary.Size(snapshotRecord{}))
 	var key Key
 	for {
-		row, object, err := s.next(ctx, g.id, key)
+		row, object, err := nextRecord(ctx, db, g.id, key)
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -568,7 +568,7 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 		}
 		// Count every reference, but only the first occurrence carries
 		// inline bytes. A published root must always fit a snapshot.
-		source, err := s.first(ctx, g.id, object)
+		source, err := firstKey(ctx, db, g.id, object)
 		if err != nil {
 			return err
 		}
