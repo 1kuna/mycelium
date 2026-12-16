@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -1024,4 +1025,46 @@ func TestIsolatedBuildProbeUsesItsCallerContext(t *testing.T) {
 	if sweep.ctx != ctx || got == nil || got.Code != contract.CauseDiskHeadroom {
 		t.Fatalf("probe should use the caller's context and report the actual disk refusal: %+v", got)
 	}
+}
+
+func TestBackgroundPreparationWaitsForCacheKeyRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
+		recipe := contract.EnvironmentRecipe{Key: "shared"}
+		dir := cache.envDir(recipe.Key)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, markerFile), []byte(`{"key":"shared"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		unlock := sync.OnceFunc(cache.lockKey(recipe.Key))
+		defer unlock()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		prepared := make(chan error, 1)
+		go func() {
+			req := contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1, BuildRunning: func(running bool) {
+				if running {
+					t.Error("reported installer progress while waiting for the cache")
+				}
+			}}
+			act, err := cache.acquire(ctx, recipe, req, io.Discard)
+			if err == nil {
+				cache.Release(act.Key)
+			}
+			prepared <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-prepared:
+			t.Fatalf("preparation returned before the cache lock was released: %v", err)
+		default:
+		}
+		unlock()
+		if err := <-prepared; err != nil {
+			t.Fatalf("preparation did not continue after the cache lock was released: %v", err)
+		}
+	})
 }

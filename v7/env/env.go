@@ -731,14 +731,9 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 		return contract.Activation{}, environmentNotReady("environment cache is no longer ready")
 	}
-	var unlock func()
-	if req.BackgroundRAM > 0 {
-		var ok bool
-		if unlock, ok = c.tryLockKey(r.Key); !ok {
-			return contract.Activation{}, environmentNotReady("environment cache key is busy")
-		}
-	} else {
-		unlock = c.lockKey(r.Key)
+	unlock, err := c.lockKeyContext(ctx, r.Key)
+	if err != nil {
+		return contract.Activation{}, err
 	}
 	defer unlock()
 	if err := c.checkCachedWheels(ctx, r.Key, logs); err != nil {
