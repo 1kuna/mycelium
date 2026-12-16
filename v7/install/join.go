@@ -417,8 +417,12 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop(), StorageGB: *storage}
-	readPrevious(l.Config()).carryStorage(&n, func(name string) bool { return isSet(f, name) })
-	s, err := Plan(l, n)
+	prev, err := readPrevious(l.Config())
+	if err != nil {
+		return err
+	}
+	prev.carryStorage(&n, func(name string) bool { return isSet(f, name) })
+	s, err := plan(l, n, prev)
 	if err != nil {
 		return err
 	}
