@@ -98,7 +98,7 @@ Test a restore before declaring `resumable`. A resume stays on the target that w
 
 ## 6. Wait
 
-With `--notify TARGET`, hand back the IDs and let completion wake the project once all pieces settle. Deduplicate by `delivery_id`. If `give_up_at` expires, the saved holds describe the previous wait. Follow the completion’s top-level `next` for recovery. Once all blockers clear, resubmit with a new key, a fresh time window and `--supersedes JOB_ID`. For interactive work use `myce wait JOB_ID`, which exits 1 on failure or cancellation. A failed or lost wait never cancels the job; only Ctrl-C during `myce extension check` cancels its check job.
+With `--notify TARGET`, hand back the IDs and let completion wake the project once all pieces settle. Deduplicate by `delivery_id`. If `give_up_at` expires, the saved holds describe the previous wait. Follow the completion’s top-level `next` for recovery. Once all blockers clear, resubmit with a new key, a fresh time window and `--supersedes JOB_ID`. For interactive work use `myce wait JOB_ID`, which exits 1 on failure or cancellation. A failed or lost wait never cancels the job; only Ctrl-C during `myce extension check` cancels its check job. Repeat an unconfirmed extension check with the same digest, host, platform, device, timeout and reservation choice to recover its queued or retained job.
 
 ## 7. Read why a job waits or stopped
 

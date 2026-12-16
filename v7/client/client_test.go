@@ -366,6 +366,7 @@ func TestErrorEnvelopeAndRetryAfter(t *testing.T) {
 // fakeStore is a minimal tus and blob server.
 func fakeStore(t *testing.T, breakAt, missingStatus int) (*Client, map[string][]byte) {
 	blobs, partial := map[string][]byte{}, map[string][]byte{}
+	lengths := map[string]int64{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{}`)) })
 	blob := func(w http.ResponseWriter, r *http.Request) {
@@ -398,13 +399,22 @@ func fakeStore(t *testing.T, breakAt, missingStatus int) (*Client, map[string][]
 	}
 	mux.HandleFunc("GET /api/files/blobs/{h}", blob)
 	mux.HandleFunc("HEAD /api/files/blobs/{h}", blob)
-	mux.HandleFunc("POST /api/files/uploads/", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(201) })
+	mux.HandleFunc("POST /api/files/uploads/", func(w http.ResponseWriter, r *http.Request) {
+		ref, ok := contract.DeclaredUpload(r.Header.Get("Upload-Metadata"), r.Header.Get("Upload-Length"))
+		if !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		lengths[ref.SHA256] = ref.SizeBytes
+		w.WriteHeader(http.StatusCreated)
+	})
 	mux.HandleFunc("HEAD /api/files/uploads/{h}", func(w http.ResponseWriter, r *http.Request) {
 		if _, done := blobs[r.PathValue("h")]; done {
 			w.WriteHeader(404)
 			return
 		}
 		w.Header().Set("Upload-Offset", strconv.Itoa(len(partial[r.PathValue("h")])))
+		w.Header().Set("Upload-Length", strconv.FormatInt(lengths[r.PathValue("h")], 10))
 	})
 	mux.HandleFunc("PATCH /api/files/uploads/{h}", func(w http.ResponseWriter, r *http.Request) {
 		h := r.PathValue("h")
@@ -413,6 +423,7 @@ func fakeStore(t *testing.T, breakAt, missingStatus int) (*Client, map[string][]
 		partial[h] = append(partial[h], buf...)
 		if sum := sha256.Sum256(partial[h]); hex.EncodeToString(sum[:]) == h {
 			blobs[h] = partial[h]
+			w.Header().Set("X-Myce-Verified-Upload", h)
 		}
 		w.WriteHeader(204)
 	})
