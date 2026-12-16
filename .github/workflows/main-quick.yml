@@ -104,14 +104,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The differential suite took most of the core job's wall time.
-          # Run it beside the remaining core tests so both still run in full.
+          # Run the differential suite beside the rest of core. Its generated
+          # job schema cases take about half the time, so give them a runner.
           - name: core
             package: core
             skip: ^TestCommandDifferential$
           - name: core-differential
             package: core
             run: ^TestCommandDifferential$
+            skip: &job-schema-cases ^TestCommandDifferential$/^schema-Job-
+          - name: core-differential-job-schema
+            package: core
+            run: *job-schema-cases
           - name: dev
             package: dev
           - name: scenario
