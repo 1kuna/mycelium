@@ -72,6 +72,9 @@ if [[ $mode == release ]]; then
       done
       names=$(IFS='|'; echo "${suites[*]}")
       release_tests -skip "^($names)$" "$package" | python3 scripts/gate-test-output.py "$package"
+    elif [[ $package == ./v7/plan ]]; then
+      # TestPassSpeed compares wall time against a fixed budget.
+      release_tests -p=1 "$package" | python3 scripts/gate-test-output.py "$package"
     else
       packages+=("$package")
     fi
