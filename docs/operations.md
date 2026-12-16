@@ -951,7 +951,8 @@ cat "/sys/fs/cgroup$group/cgroup.controllers"
 
 If `io` is absent, enable accounting on that manager from the system
 scope, then re-execute the user manager so it discovers the controller.
-The worker and its attempts keep their PIDs and cgroups.
+Running services on that manager, including a colocated queue and worker,
+and their attempts keep their PIDs and cgroups.
 
 ```sh
 sudo systemctl set-property "$manager" IOAccounting=yes

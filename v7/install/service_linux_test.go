@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -35,12 +36,14 @@ func TestWorkerServiceLiveDelegation(t *testing.T) {
 	}
 	must(err)
 	s := Setup{Layout: l}
+	const queueUnit = "myce-test-queue.service"
+	queuePath := filepath.Join(filepath.Dir(l.Unit()), queueUnit)
 	ctl := func(args ...string) {
 		t.Helper()
 		must(Service(t.Context(), "systemctl", append([]string{"--user"}, args...)...))
 	}
 	if mode == "1" {
-		for _, path := range []string{l.Unit(), l.base()} {
+		for _, path := range []string{l.Unit(), l.base(), queuePath} {
 			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("requires an empty installation, %s: %v", path, err)
 			}
@@ -48,8 +51,9 @@ func TestWorkerServiceLiveDelegation(t *testing.T) {
 		exe, err := os.Executable()
 		must(err)
 		t.Cleanup(func() {
-			Service(context.Background(), "systemctl", "--user", "stop", filepath.Base(l.Unit()))
+			Service(context.Background(), "systemctl", "--user", "stop", filepath.Base(l.Unit()), queueUnit)
 			os.Remove(l.Unit())
+			os.Remove(queuePath)
 			os.RemoveAll(l.base())
 			Service(context.Background(), "systemctl", "--user", "daemon-reload")
 		})
@@ -59,7 +63,9 @@ func TestWorkerServiceLiveDelegation(t *testing.T) {
 			exe, log), 0755))
 		old := strings.Replace(s.UnitText(), "Delegate=memory cpu io", "Delegate=memory cpu", 1)
 		must(writeFile(l.Unit(), []byte(old), 0644))
+		must(writeFile(queuePath, []byte("[Service]\nExecStart=/bin/sleep infinity\n"), 0644))
 		ctl("daemon-reload")
+		ctl("start", queueUnit)
 		err = Service(t.Context(), "systemctl", "--user", "start", "--wait", filepath.Base(l.Unit()))
 		result, readErr := os.ReadFile(log)
 		must(readErr)
@@ -107,8 +113,20 @@ func TestWorkerServiceLiveDelegation(t *testing.T) {
 	if _, err := os.Stat(weightFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("legacy tree already has io.weight: %v", err)
 	}
-	before, err := exec.Command("systemctl", "--user", "show", "--property=MainPID,InvocationID", filepath.Base(l.Unit())).Output()
-	must(err)
+	services := func() string {
+		t.Helper()
+		ctl("is-active", queueUnit)
+		ctl("is-active", filepath.Base(l.Unit()))
+		data, err := exec.Command("systemctl", "--user", "show", "--property=MainPID,InvocationID", queueUnit, filepath.Base(l.Unit())).Output()
+		must(err)
+		return string(data)
+	}
+	before := services()
+	ctl("daemon-reexec")
+	if after := services(); before != after {
+		t.Fatalf("user manager re-exec changed queue or worker identity\nbefore: %s\nafter: %s", before, after)
+	}
+	t.Logf("queue and worker kept their PIDs and invocation IDs across daemon-reexec:\n%s", before)
 	if status := WorkerService(t.Context(), s.Node, l.Config(), l.Binary()); status != "current" {
 		t.Fatal(status)
 	}
@@ -124,9 +142,86 @@ func TestWorkerServiceLiveDelegation(t *testing.T) {
 	if first, _, _ := strings.Cut(string(data), "\n"); first != "default 120" {
 		t.Fatalf("io.weight = %q", data)
 	}
-	after, err := exec.Command("systemctl", "--user", "show", "--property=MainPID,InvocationID", filepath.Base(l.Unit())).Output()
-	must(err)
-	if !weighted.LiveTree() || adopted.Custody() != c || string(after) != string(before) {
+	if !weighted.LiveTree() || adopted.Custody() != c || services() != before {
 		t.Fatal("migration changed worker invocation or attempt identity")
+	}
+}
+
+func TestWorkerServiceActivatesOnlyManagedChange(t *testing.T) {
+	s := Setup{Layout: Layout{Home: t.TempDir(), OS: "linux", Role: "worker"}}
+	old := strings.Replace(s.UnitText(), "Delegate=memory cpu io", "Delegate=memory cpu", 1)
+	root := t.TempDir()
+	group := "/user.slice/app.slice/myce-worker.service"
+	s.Node.Slice = filepath.Join(root, group)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(writeFile(s.Unit(), []byte(old), 0644))
+	control := filepath.Join(s.Node.Slice, "cgroup.subtree_control")
+	controllers := filepath.Join(s.Node.Slice, "cgroup.controllers")
+	check(writeFile(control, []byte("cpu memory"), 0644))
+	check(writeFile(controllers, []byte("cpu memory"), 0644))
+	var commands []string
+	var configured, parentReady bool
+	probe := workerProbe{cgroups: root, output: func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name != "systemctl" || args[1] != "show" {
+			t.Fatalf("unexpected probe %s %v", name, args)
+		}
+		delegated := "cpu memory"
+		if configured {
+			delegated += " io"
+		}
+		return fmt.Appendf(nil, "MainPID=%d\nFragmentPath=%s\nControlGroup=%s\nNeedDaemonReload=no\nDelegateControllers=%s\n",
+			os.Getpid(), s.Unit(), group, delegated), nil
+	}}
+	restore := Service
+	t.Cleanup(func() { Service = restore })
+	Service = func(_ context.Context, name string, args ...string) error {
+		command := name + " " + strings.Join(args, " ")
+		commands = append(commands, command)
+		switch command {
+		case "systemctl --user daemon-reload":
+			configured = true
+		case "systemctl --user set-property --runtime myce-worker.service IOAccounting=yes":
+			if parentReady {
+				check(os.WriteFile(controllers, []byte("cpu memory io"), 0644))
+			}
+		default:
+			t.Fatalf("unexpected service command %q", command)
+		}
+		return nil
+	}
+	if status, err := s.workerService(t.Context(), probe, "invocation"); err != nil || !strings.HasPrefix(status, delegateChange) {
+		t.Fatalf("without parent io: %q, %v", status, err)
+	}
+	if got, _ := os.ReadFile(s.Unit()); string(got) != s.UnitText() {
+		t.Fatal("delegation was not made persistent")
+	}
+	if got, _ := os.ReadFile(control); string(got) != "cpu memory" {
+		t.Fatal("attempted to enable a controller that was unavailable")
+	}
+	parentReady = true
+	if status, err := s.workerService(t.Context(), probe, "invocation"); err != nil || status != "current" {
+		t.Fatalf("same invocation after retry: %q, %v", status, err)
+	}
+	if got, _ := os.ReadFile(control); string(got) != "+io" {
+		t.Fatalf("expected additive subtree control write, got %q", got)
+	}
+	if !slices.Equal(commands, []string{
+		"systemctl --user daemon-reload",
+		"systemctl --user set-property --runtime myce-worker.service IOAccounting=yes",
+		"systemctl --user set-property --runtime myce-worker.service IOAccounting=yes",
+	}) {
+		t.Fatalf("service commands %v", commands)
+	}
+	check(writeFile(s.Unit(), []byte(old+"# operator change\n"), 0644))
+	if status, err := s.workerService(t.Context(), probe, "invocation"); err != nil || !strings.HasPrefix(status, "pending: local") {
+		t.Fatalf("local override: %q, %v", status, err)
+	}
+	if len(commands) != 3 {
+		t.Fatalf("local override activated: %v", commands)
 	}
 }

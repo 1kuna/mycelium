@@ -5,11 +5,9 @@ package install
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -108,84 +106,5 @@ func TestInstallWorkerChecksMacAgentAndDetachedProcesses(t *testing.T) {
 				t.Fatalf("macOS idle check returned %v, want busy %t", err, tc.busy)
 			}
 		})
-	}
-}
-
-func TestWorkerServiceActivatesOnlyManagedChange(t *testing.T) {
-	s := Setup{Layout: Layout{Home: t.TempDir(), OS: "linux", Role: "worker"}}
-	old := strings.Replace(s.UnitText(), "Delegate=memory cpu io", "Delegate=memory cpu", 1)
-	root := t.TempDir()
-	group := "/user.slice/app.slice/myce-worker.service"
-	s.Node.Slice = filepath.Join(root, group)
-	check := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	check(writeFile(s.Unit(), []byte(old), 0644))
-	control := filepath.Join(s.Node.Slice, "cgroup.subtree_control")
-	controllers := filepath.Join(s.Node.Slice, "cgroup.controllers")
-	check(writeFile(control, []byte("cpu memory"), 0644))
-	check(writeFile(controllers, []byte("cpu memory"), 0644))
-	var commands []string
-	var configured, parentReady bool
-	probe := workerProbe{cgroups: root, output: func(_ context.Context, name string, args ...string) ([]byte, error) {
-		if name != "systemctl" || args[1] != "show" {
-			t.Fatalf("unexpected probe %s %v", name, args)
-		}
-		delegated := "cpu memory"
-		if configured {
-			delegated += " io"
-		}
-		return fmt.Appendf(nil, "MainPID=%d\nFragmentPath=%s\nControlGroup=%s\nNeedDaemonReload=no\nDelegateControllers=%s\n",
-			os.Getpid(), s.Unit(), group, delegated), nil
-	}}
-	restore := Service
-	t.Cleanup(func() { Service = restore })
-	Service = func(_ context.Context, name string, args ...string) error {
-		command := name + " " + strings.Join(args, " ")
-		commands = append(commands, command)
-		switch command {
-		case "systemctl --user daemon-reload":
-			configured = true
-		case "systemctl --user set-property --runtime myce-worker.service IOAccounting=yes":
-			if parentReady {
-				check(os.WriteFile(controllers, []byte("cpu memory io"), 0644))
-			}
-		default:
-			t.Fatalf("unexpected service command %q", command)
-		}
-		return nil
-	}
-	if status, err := s.workerService(t.Context(), probe, "invocation"); err != nil || !strings.HasPrefix(status, delegateChange) {
-		t.Fatalf("without parent io: %q, %v", status, err)
-	}
-	if got, _ := os.ReadFile(s.Unit()); string(got) != s.UnitText() {
-		t.Fatal("delegation was not made persistent")
-	}
-	if got, _ := os.ReadFile(control); string(got) != "cpu memory" {
-		t.Fatal("attempted to enable a controller that was unavailable")
-	}
-	parentReady = true
-	if status, err := s.workerService(t.Context(), probe, "invocation"); err != nil || status != "current" {
-		t.Fatalf("same invocation after retry: %q, %v", status, err)
-	}
-	if got, _ := os.ReadFile(control); string(got) != "+io" {
-		t.Fatalf("expected additive subtree control write, got %q", got)
-	}
-	if !slices.Equal(commands, []string{
-		"systemctl --user daemon-reload",
-		"systemctl --user set-property --runtime myce-worker.service IOAccounting=yes",
-		"systemctl --user set-property --runtime myce-worker.service IOAccounting=yes",
-	}) {
-		t.Fatalf("service commands %v", commands)
-	}
-	check(writeFile(s.Unit(), []byte(old+"# operator change\n"), 0644))
-	if status, err := s.workerService(t.Context(), probe, "invocation"); err != nil || !strings.HasPrefix(status, "pending: local") {
-		t.Fatalf("local override: %q, %v", status, err)
-	}
-	if len(commands) != 3 {
-		t.Fatalf("local override activated: %v", commands)
 	}
 }
