@@ -967,7 +967,7 @@ func (q queueView) jobRows(table, id string, after, through int64, limit int, vi
 	return err
 }
 
-func waitForJobs(ctx context.Context, clock contract.Clock, subscribe func(context.Context, uint64) (<-chan contract.Event, error), seq uint64, r contract.WaitRequest, reply contract.WaitReply) ([]string, error) {
+func waitForJobs(ctx context.Context, clock contract.Clock, subscribe func(context.Context, uint64) (contract.EventStream, error), seq uint64, r contract.WaitRequest, reply contract.WaitReply) ([]string, error) {
 	ids := make([]string, len(reply.Jobs))
 	want := map[string]bool{}
 	for i, job := range reply.Jobs {
@@ -983,8 +983,11 @@ func waitForJobs(ctx context.Context, clock contract.Clock, subscribe func(conte
 	timer := clock.After(time.Duration(r.Seconds) * time.Second)
 	for done := false; !done; {
 		select {
-		case e, ok := <-events:
+		case e, ok := <-events.Events:
 			if !ok {
+				if err := events.Err(); err != nil {
+					return nil, err
+				}
 				done = true // the queue closed: answer now
 			} else if e.Kind == "job" && want[e.Job] && e.Revision > r.After[e.Job] {
 				done = true

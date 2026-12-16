@@ -90,7 +90,7 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 			update = true
 		case <-timer.until(clock, next):
 			timer, update = deliveryTimer{}, true
-		case e, open := <-events:
+		case e, open := <-events.Events:
 			// Absorb a burst without starving finished POSTs or timers.
 			for n := 0; open; n++ {
 				seq = max(seq, e.Seq)
@@ -99,13 +99,21 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 					break
 				}
 				select {
-				case e, open = <-events:
+				case e, open = <-events.Events:
 					continue
 				default:
 				}
 				break
 			}
 			if !open && ctx.Err() == nil {
+				if err := events.Err(); err != nil {
+					log.Printf("api: webhook event stream: %v", err)
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-clock.After(retryBase):
+					}
+				}
 				if events, err = q.Events(ctx, seq); err != nil {
 					return err
 				}

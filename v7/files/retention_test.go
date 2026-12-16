@@ -174,8 +174,8 @@ type viewQueue struct {
 }
 
 func (q viewQueue) View(context.Context) (contract.View, error) { return q.v, nil }
-func (q viewQueue) Events(context.Context, uint64) (<-chan contract.Event, error) {
-	return make(chan contract.Event), nil
+func (q viewQueue) Events(context.Context, uint64) (contract.EventStream, error) {
+	return contract.EventStream{Events: make(chan contract.Event)}, nil
 }
 
 // A failing NAS shows in status and is retried on the mirror's own timer,
@@ -231,8 +231,8 @@ func (q *refusingQueue) View(ctx context.Context) (contract.View, error) {
 	return q.viewQueue.View(ctx)
 }
 
-func (q *refusingQueue) Events(context.Context, uint64) (<-chan contract.Event, error) {
-	return q.events, nil
+func (q *refusingQueue) Events(context.Context, uint64) (contract.EventStream, error) {
+	return contract.EventStream{Events: q.events}, nil
 }
 
 // On Dec 14 a refused read ended the mirror, which took the queue down.
@@ -293,26 +293,54 @@ func eventually(t *testing.T, what string, cond func() bool) {
 
 type endedMirrorQueue struct {
 	viewQueue
-	cause error
+	subscribed atomic.Bool
 }
 
-func (q endedMirrorQueue) Events(context.Context, uint64) (<-chan contract.Event, error) {
-	events := make(chan contract.Event)
-	close(events)
-	return events, nil
-}
-
-func (q endedMirrorQueue) EventStreamError() error { return q.cause }
-
-func TestMirrorReportsLostSubscription(t *testing.T) {
-	q := endedMirrorQueue{cause: errors.New("serving term ended")}
-	m := NewMirror(nil, t.TempDir(), contract.NewFakeClock(time.Now()), nil)
-	if err := m.Run(t.Context(), q); !errors.Is(err, q.cause) {
-		t.Fatalf("mirror silently lost its subscription: %v", err)
+func (q *endedMirrorQueue) View(ctx context.Context) (contract.View, error) {
+	if !q.subscribed.Load() {
+		return contract.View{}, nil
 	}
+	return q.viewQueue.View(ctx)
+}
+
+func (q *endedMirrorQueue) Events(context.Context, uint64) (contract.EventStream, error) {
+	events := make(chan contract.Event)
+	if q.subscribed.Swap(true) {
+		return contract.EventStream{Events: events}, nil
+	}
+	ended := make(chan error, 1)
+	ended <- errors.New("event index read failed")
+	close(ended)
+	close(events)
+	return contract.EventStream{Events: events, Errors: ended}, nil
+}
+
+func TestMirrorRecoversFromFailedSubscription(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	side := newQueueSide(t)
+	ref := refOf([]byte("state"))
+	if err := side.store.Put(ctx, bytesReader("state"), ref); err != nil {
+		t.Fatal(err)
+	}
+	job := contract.Job{ID: "job-1", State: contract.StateRunning,
+		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": ref}}}
+	q := &endedMirrorQueue{viewQueue: viewQueue{v: contract.View{Seq: 1, Jobs: []contract.Job{job}}}}
+	clock, nas := contract.NewFakeClock(time.Now()), t.TempDir()
+	m := NewMirror(side.store, nas, clock, nil)
+	done := make(chan error, 1)
+	go func() { done <- m.Run(ctx, q) }()
+	eventually(t, "the event failure in status", func() bool {
+		alerts := m.Alerts(clock.Now())
+		return len(alerts) == 1 && alerts[0].Code == "checkpoint_mirror_failing"
+	})
+	eventually(t, "the checkpoint from the new view", func() bool {
+		clock.Advance(mirrorRetry)
+		_, err := os.Stat(filepath.Join(nas, "checkpoints", job.ID, "checkpoint.json"))
+		return err == nil && len(m.Alerts(clock.Now())) == 0
+	})
 	cancel()
-	if err := m.Run(ctx, q); err != nil {
-		t.Fatalf("cancelled mirror reported term loss: %v", err)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

@@ -76,9 +76,10 @@ type Queue interface {
 	// history. Standalone starts after the cursor. A term-bound subscription
 	// replays the cursor commit inclusively on reconnect: use (Seq, Index)
 	// to deduplicate a partially delivered commit. The channel closes on
-	// cancellation, queue shutdown or the end of the serving term.
+	// cancellation, queue shutdown or the end of the serving term. Read
+	// the terminal error after the event channel closes.
 	EventSequence() uint64
-	Events(ctx context.Context, after uint64) (<-chan Event, error)
+	Events(ctx context.Context, after uint64) (EventStream, error)
 
 	// Tick runs the clocked decisions (loss, give_up_at, start windows,
 	// retention marking) and a plan pass. The driver calls it; tests call it
@@ -111,6 +112,19 @@ type Event struct {
 	State    JobState  `json:"state,omitempty"`
 	Revision uint64    `json:"revision,omitempty"`
 	Machine  string    `json:"machine,omitempty"`
+}
+
+type EventStream struct {
+	Events <-chan Event
+	Errors <-chan error // closed before Events, optionally with one terminal error
+}
+
+// Err reports why the stream ended. Call once after Events closes.
+func (s EventStream) Err() error {
+	if s.Errors == nil {
+		return nil
+	}
+	return <-s.Errors
 }
 
 type Receiver struct {
