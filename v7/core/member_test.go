@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"maps"
 	"mycelium/v7/client"
 	"net"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,6 +17,7 @@ import (
 
 	"mycelium/v7/api"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/install"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/membertest"
@@ -117,6 +120,13 @@ func TestMemberFailover(t *testing.T) {
 	var evidence contract.WorkerVersion
 	var previous uint64
 	var submitted string
+	blobs, err := files.OpenStore(t.TempDir(), 0)
+	must(t, err)
+	const state = "accepted checkpoint bytes"
+	stateRef := contract.FileRef{SHA256: contract.VersionOf([]byte(state)).Digest, SizeBytes: int64(len(state))}
+	must(t, blobs.Put(ctx, strings.NewReader(state), stateRef))
+	e.blobs.add(stateRef)
+	checkpoint := contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state": stateRef}}
 	request := contract.SubmitRequest{Spec: spec("admit")}
 	request.Spec.SubmissionKey = "retry"
 	request.NotifyTarget = "done"
@@ -161,7 +171,7 @@ func TestMemberFailover(t *testing.T) {
 			must(t, leader.FileStored(ctx, ref(1)))
 			ack, err := leader.PublishCheckpoint(ctx, contract.CheckpointPublication{
 				Ref: grant, Machine: completion.Machine, Session: completion.Session, Marker: ref(2),
-				Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"state": ref(1)}},
+				Checkpoint: checkpoint,
 			})
 			must(t, err)
 			if !ack.Accepted || ack.Generation != 1 {
@@ -174,6 +184,9 @@ func TestMemberFailover(t *testing.T) {
 		must(t, err)
 		if done.ID != grant.Job || done.State != contract.StateSucceeded || done.Progress != 1 {
 			t.Fatalf("completed job %s state %s progress %d", done.ID, done.State, done.Progress)
+		}
+		if round == 1 {
+			testMemberCheckpointMirror(t, ctx, leader, blobs, done.ID, checkpoint)
 		}
 		page, err := leader.Ledger(ctx, grant.Job, 0, -1, 1)
 		must(t, err)
@@ -342,6 +355,61 @@ func TestMemberFailover(t *testing.T) {
 		}))
 		previous = term
 		must(t, leader.Close())
+	}
+}
+
+func testMemberCheckpointMirror(t *testing.T, ctx context.Context, leader *Member, blobs contract.Blobs, id string, cp contract.FileCheckpoint) {
+	t.Helper()
+	for _, name := range []string{"missing", "empty marker"} {
+		t.Run("checkpoint mirror "+name, func(t *testing.T) {
+			nas := t.TempDir()
+			dir := filepath.Join(nas, "checkpoints", id)
+			marker := filepath.Join(dir, "checkpoint.json")
+			if name == "empty marker" {
+				must(t, os.MkdirAll(dir, 0700))
+				data, err := json.Marshal(contract.FileCheckpoint{Generation: cp.Generation})
+				must(t, err)
+				must(t, os.WriteFile(marker, data, 0600))
+			}
+			mirror := files.NewMirror(blobs, nas, contract.SystemClock{}, nil)
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			done := make(chan error, 1)
+			go func() { done <- mirror.Run(ctx, leader) }()
+			defer func() {
+				cancel()
+				must(t, <-done)
+			}()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					t.Fatal("accepted checkpoint was not mirrored")
+				case <-ticker.C:
+					if alerts := mirror.Alerts(time.Now()); len(alerts) != 0 {
+						t.Fatalf("mirror failed: %+v", alerts)
+					}
+					data, err := os.ReadFile(marker)
+					if os.IsNotExist(err) {
+						continue
+					}
+					must(t, err)
+					var got contract.FileCheckpoint
+					must(t, json.Unmarshal(data, &got))
+					if got.Generation != cp.Generation || !maps.Equal(got.Files, cp.Files) {
+						continue
+					}
+					for name, ref := range cp.Files {
+						data, err := os.ReadFile(filepath.Join(dir, name))
+						must(t, err)
+						if contract.VersionOf(data).Digest != ref.SHA256 {
+							t.Fatalf("mirrored bytes for %s do not match", name)
+						}
+					}
+					return
+				}
+			}
+		})
 	}
 }
 

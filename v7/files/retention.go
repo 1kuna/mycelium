@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -101,6 +102,11 @@ const mirrorStuckAfter = time.Minute
 // and each retry costs one walk of the accepted checkpoints.
 const mirrorRetry = time.Minute
 
+// checkpointReader expands a compact queue view's checkpoint on demand.
+type checkpointReader interface {
+	CheckpointForMirror(context.Context, string, int64) (*contract.FileCheckpoint, error)
+}
+
 // NewMirror mirrors into nasRoot.
 func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock, budget *NASCopyBudget) *Mirror {
 	return &Mirror{b: b, root: nasRoot, clock: clock, budget: budget, done: map[string]int64{}}
@@ -115,6 +121,7 @@ func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock, budget *N
 // A busy queue refuses reads it serves moments later, so a refused view is
 // retried like a failed pass instead of ending the queue.
 func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
+	reader, _ := q.(checkpointReader)
 	v, err := q.View(ctx)
 	for err != nil {
 		if ctx.Err() != nil {
@@ -137,7 +144,7 @@ func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
 		var retry <-chan time.Time
 		if !fresh {
 			retry = m.clock.After(mirrorRetry)
-		} else if err := m.Pass(ctx, v); err != nil && ctx.Err() == nil {
+		} else if err := m.passView(ctx, v, reader); err != nil && ctx.Err() == nil {
 			log.Printf("queue: checkpoint mirror: %v", err)
 			retry = m.clock.After(mirrorRetry)
 		}
@@ -207,12 +214,16 @@ func (m *Mirror) moved() {
 // folder of a job whose retained files expired. It reads the store and
 // writes the NAS, so it runs beside the queue, never under its lock.
 func (m *Mirror) Pass(ctx context.Context, v contract.View) error {
+	return m.passView(ctx, v, nil)
+}
+
+func (m *Mirror) passView(ctx context.Context, v contract.View, reader checkpointReader) error {
 	m.pass.Lock()
 	defer m.pass.Unlock()
 	m.mu.Lock()
 	m.running, m.progress = true, m.clock.Now()
 	m.mu.Unlock()
-	err := m.passLocked(ctx, v)
+	err := m.passLocked(ctx, v, reader)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.running = false
@@ -225,7 +236,7 @@ func (m *Mirror) Pass(ctx context.Context, v contract.View) error {
 	return err
 }
 
-func (m *Mirror) passLocked(ctx context.Context, v contract.View) error {
+func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpointReader) error {
 	var errs []error
 	for _, j := range v.Jobs {
 		if ctx.Err() != nil {
@@ -242,10 +253,22 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View) error {
 			delete(m.done, j.ID)
 			continue
 		}
-		if j.ResumeFiles == nil {
+		cp := j.ResumeFiles
+		if cp == nil || cp.Generation <= m.done[j.ID] {
 			continue
 		}
-		if err := m.mirror(ctx, dir, j.ID, *j.ResumeFiles); err != nil {
+		if reader != nil && cp.Files == nil {
+			var err error
+			cp, err = reader.CheckpointForMirror(ctx, j.ID, cp.Generation)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if cp == nil {
+				continue
+			}
+		}
+		if err := m.mirror(ctx, dir, j.ID, *cp); err != nil {
 			errs = append(errs, err)
 		}
 		m.moved()
@@ -254,16 +277,16 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View) error {
 }
 
 func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCheckpoint) error {
-	known, ok := m.done[job]
-	if !ok {
+	marker := filepath.Join(dir, "checkpoint.json")
+	var matching bool
+	if m.done[job] == 0 {
 		var prior contract.FileCheckpoint
-		if data, err := os.ReadFile(filepath.Join(dir, "checkpoint.json")); err == nil && json.Unmarshal(data, &prior) == nil {
-			known = prior.Generation
+		if data, err := os.ReadFile(marker); err == nil && json.Unmarshal(data, &prior) == nil {
+			if cp.Generation < prior.Generation {
+				return nil
+			}
+			matching = cp.Generation == prior.Generation && maps.Equal(prior.Files, cp.Files)
 		}
-		m.done[job] = known
-	}
-	if cp.Generation <= known {
-		return nil
 	}
 	for name, ref := range cp.Files {
 		if !cleanName(name) {
@@ -282,10 +305,16 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 		if err != nil {
 			return err
 		}
+		matching = false
 	}
-	data, _ := json.Marshal(cp)
-	if err := writeAtomic(filepath.Join(dir, "checkpoint.json"), data); err != nil {
-		return err
+	if !matching {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		data, _ := json.Marshal(cp)
+		if err := writeAtomic(marker, data); err != nil {
+			return err
+		}
 	}
 	m.done[job] = cp.Generation
 	keep := contract.CheckpointGenerationDir + strconv.FormatInt(cp.Generation, 10)
