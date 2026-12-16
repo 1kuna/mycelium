@@ -54,6 +54,9 @@ func detachRecord(v *paged.View, j *pagedJob, row int64) (detachedJob, error) {
 			d.own(j.TargetRef, paged.Target)
 		}
 	}
+	if j.PauseRef < 1<<63 {
+		d.own(j.PauseRef, paged.Pause)
+	}
 	if j.OutputRef < 1<<63 {
 		d.own(j.OutputRef, paged.Output, paged.Name)
 	}
@@ -80,7 +83,10 @@ func detachRecord(v *paged.View, j *pagedJob, row int64) (detachedJob, error) {
 	return d, nil
 }
 
-func supersededJob(v *paged.View, owner uint64) (string, error) {
+// Old seeds omitted supersession from the control row, and the source
+// may still embed a large archive. Decode once outside admission. A
+// snapshot with different contents cannot hit the same digest.
+func (e *executor) supersededJob(v *paged.View, owner uint64) (string, error) {
 	type header struct {
 		Supersedes string `json:"supersedes"`
 	}
@@ -88,11 +94,21 @@ func supersededJob(v *paged.View, owner uint64) (string, error) {
 	var spec header
 	if owner >= 1<<63 {
 		key.Seq = 2
+		digest, err := store.DataDigest(v, key)
+		if err != nil {
+			return "", err
+		}
+		if id, ok := e.seedLinks.Load(digest); ok {
+			return id.(string), nil
+		}
 		var source struct {
 			Spec header `json:"spec"`
 		}
-		err := readWorkerJSON(v, key, &source)
-		return source.Spec.Supersedes, err
+		if err := readJSON(v, key, &source); err != nil {
+			return "", err
+		}
+		e.seedLinks.Store(digest, source.Spec.Supersedes)
+		return source.Spec.Supersedes, nil
 	}
 	err := readWorkerJSON(v, key, &spec)
 	return spec.Supersedes, err
@@ -148,7 +164,7 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 					return nil
 				}
 				seen[j.SpecRef] = true
-				id, err := supersededJob(v, j.SpecRef)
+				id, err := e.supersededJob(v, j.SpecRef)
 				if id != "" {
 					named[id] = true
 				}

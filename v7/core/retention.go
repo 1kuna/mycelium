@@ -762,6 +762,9 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		if table == store.Attempts {
 			return false, expireAttemptStep(v, t, first, job.detached != nil)
 		}
+		if table == store.Ledger && job.detached != nil {
+			return false, expireLedgerStep(v, t, first)
+		}
 		return false, t.PruneRow(table, first)
 	case expireBinding:
 		c.Phase++
@@ -874,6 +877,38 @@ func attemptRow(v *paged.View, row int64) (store.PagedAttempt, error) {
 		data = index
 	}
 	return a, readWorkerJSON(v, data, &a)
+}
+
+// Resume clears the job's pause pointer. Its ledger still owns the
+// streamed reason until detachment. Several pieces may share one reason.
+func expireLedgerStep(v *paged.View, t *store.PagedTx, row int64) error {
+	key := store.Column(store.Ledger, row, "data")
+	record, err := v.Seek(key)
+	if err != nil {
+		return err
+	}
+	if record.Key != key {
+		return paged.ErrMissing
+	}
+	// Native ledger entries are bounded by encodeControl. Larger
+	// imported entries predate external reasons.
+	if record.Size <= paged.PageSize {
+		var entry store.PagedLedger
+		if err := readJSON(v, key, &entry); err != nil {
+			return err
+		}
+		if entry.PauseRef != 0 && entry.PauseRef < 1<<63 {
+			pause := paged.Key{Space: paged.Pause, Owner: entry.PauseRef}
+			found, err := v.Seek(pause)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if found.Key == pause {
+				return t.Batch().Delete(pause)
+			}
+		}
+	}
+	return t.PruneRow(store.Ledger, row)
 }
 
 // expireAttemptStep removes one record of an attempt row: first its log

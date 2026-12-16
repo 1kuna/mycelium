@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -134,6 +135,11 @@ func TestCommandRecordRetention(t *testing.T) {
 // A live family may have a large shared dictionary. Only its control
 // references and the immutable Supersedes field matter to expiry.
 func TestDetachedSharedInput(t *testing.T) {
+	t.Run("native", func(t *testing.T) { checkDetachedSharedInput(t, false) })
+	t.Run("imported", func(t *testing.T) { checkDetachedSharedInput(t, true) })
+}
+
+func checkDetachedSharedInput(t *testing.T, imported bool) {
 	e := newEnv(t)
 	protected := e.submit(spec("protected"))
 	expired := e.submit(spec("expired"))
@@ -142,7 +148,6 @@ func TestDetachedSharedInput(t *testing.T) {
 		must(t, err)
 	}
 	e.clock.Advance(RecordRetention + time.Hour)
-	r, _, _ := migrateCommands(t, e)
 	s := spec("live")
 	s.Supersedes = protected.ID
 	s.FanOut = &contract.FanOut{}
@@ -150,17 +155,30 @@ func TestDetachedSharedInput(t *testing.T) {
 		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece-%d", i)})
 	}
 	files := contract.FileManifest{}
-	for i := range 600 {
+	entries := 600
+	if imported {
+		entries = 60
+	}
+	for i := range entries {
 		files[fmt.Sprintf("%04d/%s", i, strings.Repeat("x", 8192))] = ref(i + 1)
 	}
 	s.SharedInputs = map[string]contract.SharedInput{"data": {NAS: "archive", Manifest: files}}
-	got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2))
 	var live string
-	must(t, json.Unmarshal(got.Result, &live))
+	if imported {
+		live = e.submit(s).ID
+	}
+	r, _, _ := migrateCommands(t, e)
+	if !imported {
+		got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2))
+		must(t, json.Unmarshal(got.Result, &live))
+	}
+	startPrime := time.Now()
+	must(t, r.prime(t.Context(), e.clock))
+	t.Logf("initial index %s", time.Since(startPrime))
 	a := adminCommand{event: command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: e.clock.Now().Add(-RecordRetention).UnixNano()}}
 	start := time.Now()
 	must(t, a.preparePrune(t.Context(), r, r.data.Current()))
-	t.Logf("128 pieces, 5 MB shared dictionary, expiry preparation %s", time.Since(start))
+	t.Logf("128 pieces, %d shared entries, expiry preparation %s", entries, time.Since(start))
 	family := a.value.(*jobExpiry).family
 	if len(family) != 1 || family[0].ID != expired.ID {
 		t.Fatal("lost live supersession reference or failed to detach unrelated job")
@@ -173,8 +191,27 @@ func TestDetachedSharedInput(t *testing.T) {
 		if len(j.Children) != 128 || j.SpecRef == 0 {
 			t.Fatal("missing external family spec")
 		}
+		if imported {
+			// A seed source is larger than a single page. On a warm
+			// index even a one-page control read can resolve each link.
+			for _, child := range j.Children {
+				piece, err := loadControl(v, child)
+				if err != nil {
+					return err
+				}
+				if err := v.ReadStep(func(step *paged.View) error {
+					id, err := r.supersededJob(step, piece.SpecRef)
+					if err == nil && id != protected.ID {
+						t.Fatal("missing piece link")
+					}
+					return err
+				}); err != nil {
+					return err
+				}
+			}
+		}
 		return v.ReadStep(func(step *paged.View) error {
-			id, err := supersededJob(step, j.SpecRef)
+			id, err := r.supersededJob(step, j.SpecRef)
 			if err == nil && id != protected.ID {
 				t.Fatal("wrong superseded job")
 			}
@@ -527,6 +564,10 @@ func TestDetachedSpace(t *testing.T) {
 			got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, choices())
 			var id string
 			must(t, json.Unmarshal(got.Result, &id))
+			jobCommandAt(t, r, command.Request{Op: command.Pause, First: id}, contract.PauseJobRequest{Reason: strings.Repeat("maintenance", 8192)}, choices())
+			if i == 0 {
+				jobCommandAt(t, r, command.Request{Op: command.Resume, First: id}, contract.ResumeJobRequest{IfRevision: 1}, choices())
+			}
 			jobCommandAt(t, r, command.Request{Op: command.Cancel, First: id}, nil, choices())
 		}
 		report.Staged = nil
@@ -571,6 +612,19 @@ func TestDetachedSpace(t *testing.T) {
 				if err != nil || (receipt.Sequence != 0) != (ref == start.Ref) {
 					t.Fatalf("completion receipt %v: %d, %v", ref, receipt.Sequence, err)
 				}
+			}
+			var pauses int
+			for record, err := v.Seek(paged.Key{Space: paged.Pause}); ; record, err = v.Next(record.Key) {
+				if err == io.EOF || err == nil && record.Space != paged.Pause {
+					break
+				}
+				if err != nil {
+					return err
+				}
+				pauses++
+			}
+			if pauses != 2 {
+				t.Fatalf("kept %d streamed pause payloads, want the two current families", pauses)
 			}
 			var record launchRecord
 			if err := readJSON(v, workerKey(workerLaunch, store.AttemptID(start.Ref)), &record); err != nil {
