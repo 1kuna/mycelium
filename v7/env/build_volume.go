@@ -182,11 +182,9 @@ func (c *Cache) testBuildVolume(ctx context.Context, stage string, installer iso
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Once mounting starts, let the bounded mount operation finish before
-	// cleanup inspects it. Killing an attaching helper can race the mount.
-	mountCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-	volume, err := mountBuildVolume(mountCtx, stage, probeBytes, hold)
-	cancel()
+	// Once mounting starts, wait for the helper's actual result before
+	// cleanup inspects the mount. Killing an attaching helper can race it.
+	volume, err := mountBuildVolume(context.WithoutCancel(ctx), stage, probeBytes, hold)
 	if err != nil {
 		return err
 	}

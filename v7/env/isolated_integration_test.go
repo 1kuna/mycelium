@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -263,6 +264,35 @@ func TestIsolatedBuildProbePreservesInstallerReservationRefusal(t *testing.T) {
 	}
 	if _, err := c.project.isolatedUV(t.Context(), true); err != nil {
 		t.Fatalf("installer after pressure cleared: %v", err)
+	}
+}
+
+type slowProbeBacking struct{ fakeDiskReservation }
+
+func (slowProbeBacking) Allocate(_ string, _ uint64, allocate func() (bool, error)) (bool, error) {
+	time.Sleep(9 * time.Second)
+	return allocate()
+}
+
+func TestIsolatedBuildProbeWaitsForSlowMount(t *testing.T) {
+	requireBuildVolume(t)
+	root := t.TempDir()
+	uv := []byte("#!/bin/sh\necho 'uv fixture'\n")
+	path := filepath.Join(root, "uv")
+	if err := os.WriteFile(path, uv, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(uv)
+	installer := isolatedUVSource{path, fmt.Sprintf("%x", sum)}
+	stage := filepath.Join(root, "stage")
+	synctest.Test(t, func(t *testing.T) {
+		c := Cache{run: runtime.New(runtime.Config{})}
+		if err := c.testBuildVolume(t.Context(), stage, installer, slowProbeBacking{}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe stage remains after completion: %v", err)
 	}
 }
 
