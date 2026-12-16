@@ -219,6 +219,7 @@ func (idx *deliveryIndex) waitJob(v *paged.View, id string) (*pagedJob, error) {
 	}
 	if !j.WorkerUpdated && j.SpecRef >= 1<<63 {
 		j.LastHold, j.PieceHolds = report.LastHold, report.PieceHolds
+		j.Checkpoint = report.Checkpoint
 		if j.StartBuildWait != nil {
 			j.StartBuildWait, j.BuildPauseDeadlines = report.StartBuildWait, report.BuildPauseDeadlines
 		}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -764,6 +765,16 @@ func TestLegacyJobReads(t *testing.T) {
 		if job.ResumeFiles == nil || job.ResumeFiles.Generation != 3 || job.ResumeFiles.Files["saved"] != ref(1) || len(job.Spec.Run.Command) == 0 {
 			t.Fatalf("job lost checkpoint or command: %+v", job)
 		}
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			j, err := e.deliveries.waitJob(v, "failed")
+			if err != nil {
+				return err
+			}
+			if j.Checkpoint == nil || j.Checkpoint.Generation != 3 {
+				t.Fatalf("completion checkpoint: %+v", j.Checkpoint)
+			}
+			return nil
+		}))
 		heads, _, err := m.CompletionHeads(t.Context(), t0)
 		must(t, err)
 		if len(heads) != 1 || heads[0].ReceiverName != "finish" || heads[0].Payload.JobID != "failed" || heads[0].Payload.Reason != "stopped" || !strings.Contains(heads[0].Payload.Next, "retained checkpoint") {
@@ -830,6 +841,62 @@ func TestPartialDelivery(t *testing.T) {
 	}
 	_, err = m.View(t.Context())
 	must(t, err)
+}
+
+type waitSubscription struct {
+	memberOwner
+	beforeSubscribe func()
+}
+
+func (o waitSubscription) Leadership(term uint64) (context.Context, error) {
+	o.beforeSubscribe()
+	return o.memberOwner.Leadership(term)
+}
+
+func TestWaitWithBusyWriter(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "queued", State: contract.StateQueued, Spec: spec("work"), Queued: t0, WaitingSince: t0, Revision: 3})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	checkinCommand(t, e, workerRound(1), 2)
+	m := readMember(t, env, e)
+	// Commit revision four between the initial read and event replay.
+	// Keep the next private transaction open through the wake-up and reread.
+	m.memberOwner = waitSubscription{m.memberOwner, func() {
+		jobCommandAt(t, e, command.Request{Op: command.Cancel, First: "queued"}, nil, workerChoices(e, 2))
+		base := e.data.Current()
+		binding := paged.Binding{Base: base, Next: paged.Position{Index: base.Index + 1, Term: base.Term, Sequence: base.Sequence + 1}, Command: [32]byte{1}}
+		entered, release := make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := e.data.AdvanceIndexed(t.Context(), binding, 0, func(*paged.Batch, *paged.Cursor) (bool, error) {
+				close(entered)
+				<-release
+				return false, context.Canceled
+			})
+			done <- err
+		}()
+		select {
+		case <-entered:
+			t.Cleanup(func() {
+				close(release)
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Errorf("writer: %v", err)
+				}
+			})
+		case err := <-done:
+			t.Fatalf("writer exited early: %v", err)
+		}
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	reply, err := m.Wait(ctx, contract.WaitRequest{IDs: []string{"queued"}, After: map[string]uint64{"queued": 3}, Seconds: 30})
+	must(t, err)
+	if len(reply.Jobs) != 1 || reply.Jobs[0].Revision != 4 || reply.Jobs[0].State != contract.StateCancelled {
+		t.Fatal(reply)
+	}
 }
 
 func TestWaitPieces(t *testing.T) {

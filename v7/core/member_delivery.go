@@ -196,6 +196,7 @@ func pendingCompletion(v *paged.View, row int64) (int64, bool, error) {
 // The immutable worker copy omits file dictionaries. Cache only report
 // fields by digest and decode a fresh copy for pointers escaping to callers.
 type deliveryReport struct {
+	Checkpoint          *store.Checkpoint  `json:"checkpoint,omitempty"`
 	Pause               *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision       uint64             `json:"pause_revision,omitempty"`
 	Reason              string
