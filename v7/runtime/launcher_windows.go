@@ -11,15 +11,24 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/winaccount"
 )
 
 const childMarker = "_windows-attempt"
+const windowsBootstrapTimeout = 10 * time.Second
+
+func windowsBootstrapContext(ctx context.Context, reason string) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(ctx, windowsBootstrapTimeout, &contract.CauseError{Cause: contract.Cause{
+		Operation: "launch", Class: "host", Code: launchUnavailable, Reason: reason,
+	}})
+}
 
 var createWithLogon = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateProcessWithLogonW")
 var waitNamedPipe = kernel.NewProc("WaitNamedPipeW")
@@ -146,7 +155,9 @@ func waitWindowsLauncher(ctx context.Context, process windows.Handle, listener n
 }
 
 func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net.Listener, launch windowsLaunch, record func() error) (net.Conn, error) {
-	conn, err := waitWindowsLauncher(ctx, process, listener)
+	connect, cancel := windowsBootstrapContext(ctx, "the Windows launcher did not open its pipe")
+	conn, err := waitWindowsLauncher(connect, process, listener)
+	cancel()
 	if err != nil {
 		return nil, err
 	}
@@ -172,10 +183,12 @@ func writeWindowsLaunch(ctx context.Context, conn net.Conn, launch windowsLaunch
 			return err
 		}
 	}
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	write, cancel := windowsBootstrapContext(ctx, "the Windows launcher did not read the launch request")
+	defer cancel()
+	stop := context.AfterFunc(write, func() { conn.Close() })
 	err := json.NewEncoder(conn).Encode(launch)
 	if !stop() {
-		return errors.Join(err, context.Cause(ctx))
+		return errors.Join(err, context.Cause(write))
 	}
 	return err
 }
