@@ -387,6 +387,47 @@ func TestPagedSubscription(t *testing.T) {
 	checkReleased(t, s)
 }
 
+func TestPagedSubscriptionResumesWithinCommit(t *testing.T) {
+	cfg := limits
+	cfg.Lifetime = 100 * time.Millisecond
+	s, err := Open(t.TempDir(), cluster, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	first := Key{Space: Event, Seq: 1, Ordinal: 0}
+	second := Key{Space: Event, Seq: 1, Ordinal: 1}
+	update(t, s, func(b *Batch) error {
+		if err := put(b, first, "first"); err != nil {
+			return err
+		}
+		return put(b, second, "second")
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var firstCount, secondCount int
+	cursor, err := s.Subscribe(ctx, Key{Space: Event}, func(readCtx context.Context, _ *View, row Record) (bool, error) {
+		switch row.Key {
+		case first:
+			firstCount++
+			return true, nil
+		case second:
+			secondCount++
+			if secondCount == 1 {
+				<-readCtx.Done()
+				return false, readCtx.Err()
+			}
+			return false, nil
+		default:
+			return false, ErrCorrupt
+		}
+	})
+	if err != nil || cursor != second || firstCount != 1 || secondCount != 2 {
+		t.Fatalf("cursor %+v, first %d, second %d, error %v", cursor, firstCount, secondCount, err)
+	}
+	checkReleased(t, s)
+}
+
 func checkReleased(t *testing.T, s *Store) {
 	t.Helper()
 	stats := s.Stats()

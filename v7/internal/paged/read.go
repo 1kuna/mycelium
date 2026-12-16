@@ -313,19 +313,23 @@ func (s *Store) pinned(ctx context.Context, readers *sql.DB, fn func(*View) erro
 
 // Subscribe streams a local event index, advancing only after a complete
 // delivery. Return false from deliver to stop at that cursor. A subscriber
-// waiting for publication holds neither a slot nor a pin.
+// waiting for publication holds neither a slot nor a pin. When a read
+// expires, resume after the last delivered record with a fresh pin.
 func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.Context, *View, Record) (bool, error)) (Key, error) {
 	if after.Space != Event {
 		return after, ErrBase
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
-	defer cancel()
 	for {
+		if err := ctx.Err(); err != nil {
+			return after, err
+		}
 		var changed <-chan struct{}
 		if err := s.admit(ctx, true); err != nil {
 			return after, err
 		}
-		err := s.pinned(ctx, s.readers, func(v *View) error {
+		readCtx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
+		var stopped bool
+		err := s.pinned(readCtx, s.readers, func(v *View) error {
 			for {
 				row, err := v.Next(after)
 				if err == io.EOF || err == nil && (row.Space != Event || row.Owner != after.Owner) {
@@ -335,17 +339,26 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 				if err != nil {
 					return err
 				}
-				more, err := deliver(ctx, v, row)
+				more, err := deliver(v.Context(), v, row)
 				if err != nil {
 					return err
 				}
 				after = row.Key
 				if !more {
+					stopped = true
 					return nil
 				}
 			}
 		})
+		expired := readCtx.Err() == context.DeadlineExceeded
+		cancel()
 		s.release(response, streamBytes)
+		if expired && errors.Is(err, context.DeadlineExceeded) {
+			if stopped {
+				return after, nil
+			}
+			continue
+		}
 		if err != nil || changed == nil {
 			return after, err
 		}

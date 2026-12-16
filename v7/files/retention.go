@@ -122,18 +122,34 @@ func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock, budget *N
 // retried like a failed pass instead of ending the queue.
 func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
 	reader, _ := q.(checkpointReader)
-	v, err := q.View(ctx)
-	for err != nil {
+	for ctx.Err() == nil {
+		err := m.watch(ctx, q, reader)
 		if ctx.Err() != nil {
 			return nil
 		}
 		log.Printf("queue: checkpoint mirror: %v", err)
+		m.mu.Lock()
+		if m.failing.IsZero() {
+			m.failing = m.clock.Now()
+		}
+		m.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-m.clock.After(mirrorRetry):
 		}
-		v, err = q.View(ctx)
+	}
+	return nil
+}
+
+// A fresh view supplies both the work to reconcile and the event cursor
+// after an interrupted subscription. Subscribe before starting any NAS I/O.
+func (m *Mirror) watch(ctx context.Context, q contract.Queue, reader checkpointReader) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	v, err := q.View(ctx)
+	if err != nil {
+		return err
 	}
 	events, err := q.Events(ctx, v.Seq)
 	if err != nil {
@@ -154,21 +170,22 @@ func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
 				return nil
 			case <-retry:
 				changed = true
-			case e, ok := <-events:
+			case e, ok := <-events.Events:
 				if !ok {
-					// A term-bound queue can stop serving while the
-					// mirror is still needed. Surface that to its owner.
-					if source, ok := q.(interface{ EventStreamError() error }); ok && ctx.Err() == nil {
-						return source.EventStreamError()
+					if ctx.Err() != nil {
+						return nil
 					}
-					return nil
+					if err := events.Err(); err != nil {
+						return err
+					}
+					return errors.New("checkpoint event stream ended")
 				}
 				changed = e.Kind == "job"
 			}
 		}
 		for drained := false; !drained; { // one pass for a burst of changes
 			select {
-			case _, ok := <-events:
+			case _, ok := <-events.Events:
 				drained = !ok
 			default:
 				drained = true
@@ -199,7 +216,7 @@ func (m *Mirror) Alerts(now time.Time) []contract.Alert {
 	}
 	if !m.failing.IsZero() {
 		out = append(out, contract.Alert{Code: "checkpoint_mirror_failing", Owner: contract.OwnerOperator, Since: m.failing,
-			Text: "NAS checkpoint mirror writes fail; the queue's own copy serves every resume, and the mirror retries every minute"})
+			Text: "Checkpoint mirroring is failing; the queue's own copy serves every resume, and the mirror retries every minute"})
 	}
 	return out
 }
@@ -288,26 +305,42 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 			matching = cp.Generation == prior.Generation && maps.Equal(prior.Files, cp.Files)
 		}
 	}
-	for name, ref := range cp.Files {
-		if !cleanName(name) {
-			return ErrIntegrity
+	if matching {
+		for name, ref := range cp.Files {
+			if !cleanName(name) {
+				return ErrIntegrity
+			}
+			if info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(name))); err != nil || info.Size() != ref.SizeBytes {
+				matching = false
+				break
+			}
 		}
-		dest := filepath.Join(dir, filepath.FromSlash(name))
-		if info, err := os.Stat(dest); err == nil && info.Size() == ref.SizeBytes {
-			continue // names are per generation, so equal names hold equal bytes
-		}
-		r, err := m.b.Open(ctx, ref)
-		if err != nil {
-			return err
-		}
-		err = copyVerified(progressReader{m.budget.reader(ctx, r), m.moved}, dest, ref)
-		r.Close()
-		if err != nil {
-			return err
-		}
-		matching = false
 	}
 	if !matching {
+		for name, ref := range cp.Files {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !cleanName(name) {
+				return ErrIntegrity
+			}
+			dest := filepath.Join(dir, filepath.FromSlash(name))
+			// A partial copy or an invalid marker does not establish
+			// that an existing file of the right size has the right bytes.
+			if found, err := hashFile(dest); err == nil && found == ref {
+				m.moved()
+				continue
+			}
+			r, err := m.b.Open(ctx, ref)
+			if err != nil {
+				return err
+			}
+			err = copyVerified(progressReader{m.budget.reader(ctx, r), m.moved}, dest, ref)
+			r.Close()
+			if err != nil {
+				return err
+			}
+		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}

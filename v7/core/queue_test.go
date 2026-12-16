@@ -2911,7 +2911,7 @@ func TestEventsReplayFromSequence(t *testing.T) {
 	defer cancel()
 	ch, _ := e.q.Events(ctx, 0)
 	select {
-	case ev := <-ch:
+	case ev := <-ch.Events:
 		if ev.Kind != "job" || ev.Job != j.ID || ev.Seq == 0 {
 			t.Fatalf("%+v", ev)
 		}
@@ -2938,7 +2938,7 @@ func TestSlowEventReaderCatchesUpWithoutGaps(t *testing.T) {
 	next := func() contract.Event {
 		t.Helper()
 		select {
-		case ev, ok := <-ch:
+		case ev, ok := <-ch.Events:
 			if !ok {
 				t.Fatal("stream closed after falling behind")
 			}

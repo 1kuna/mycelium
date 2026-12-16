@@ -949,19 +949,21 @@ func (q *Queue) EventSequence() uint64 { return q.db.Seq() }
 // A reader that falls behind continues from the change log, so a slow
 // reader never loses its stream. The channel closes when ctx ends or the
 // queue closes.
-func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event, error) {
+func (q *Queue) Events(ctx context.Context, after uint64) (contract.EventStream, error) {
 	s := &subscriber{live: make(chan store.Commit, 1024), behind: make(chan struct{}, 1)}
 	q.evmu.Lock()
 	if q.subs == nil {
 		q.evmu.Unlock()
-		return nil, apiErr(503, "status_unavailable", "the queue is stopping, retry the subscription")
+		return contract.EventStream{}, apiErr(503, "status_unavailable", "the queue is stopping, retry the subscription")
 	}
 	upTo := q.lastSeq
 	q.subs[s] = true
 	q.evmu.Unlock()
 	out := make(chan contract.Event, 64)
+	ended := make(chan error, 1)
 	go func() {
 		defer close(out)
+		defer close(ended)
 		defer func() {
 			q.evmu.Lock()
 			delete(q.subs, s)
@@ -982,6 +984,9 @@ func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event
 			// What live didn't carry, up to upTo, is in the change log.
 			if after < upTo {
 				if err := q.db.VisitChanges(ctx, after, upTo, send); err != nil {
+					if ctx.Err() == nil {
+						ended <- err
+					}
 					return
 				}
 				after = upTo
@@ -1016,7 +1021,7 @@ func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event
 			}
 		}
 	}()
-	return out, nil
+	return contract.EventStream{Events: out, Errors: ended}, nil
 }
 
 // events maps one commit to the public event stream.

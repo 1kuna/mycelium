@@ -94,7 +94,7 @@ func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
 	}
 	select {
 	case <-started:
-	case <-events:
+	case <-events.Events:
 		t.Fatal("journal writer delivered materialized changes")
 	case <-ctx.Done():
 		t.Fatal("no post-commit read")
@@ -106,7 +106,7 @@ func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
 	unblock()
 	for i := range siblings {
 		select {
-		case ev, ok := <-events:
+		case ev, ok := <-events.Events:
 			if !ok || ev.Seq != after+1 || ev.Job != fmt.Sprintf("child-%03d", i) {
 				t.Fatalf("event %d: %+v", i, ev)
 			}

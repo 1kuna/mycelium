@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"sync"
 	"time"
@@ -144,12 +145,12 @@ func (h *hub) next() (<-chan struct{}, error) {
 	return h.ch, nil
 }
 
-func (h *hub) relay(ctx context.Context, events <-chan contract.Event, gen int) {
+func (h *hub) relay(ctx context.Context, events contract.EventStream, gen int) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case e, ok := <-events:
+		case e, ok := <-events.Events:
 			h.mu.Lock()
 			if gen != h.gen {
 				h.mu.Unlock()
@@ -161,6 +162,9 @@ func (h *hub) relay(ctx context.Context, events <-chan contract.Event, gen int) 
 				close(h.ch)
 				h.running = false
 				h.mu.Unlock()
+				if err := events.Err(); err != nil && ctx.Err() == nil {
+					log.Printf("api: wait event stream: %v", err)
+				}
 				return
 			}
 			if e.Kind == "job" {

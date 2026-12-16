@@ -292,16 +292,16 @@ func (f *fakeQueue) FinishFileSweep(context.Context, []contract.FileRef) error {
 	return f.enter("FinishFileSweep")
 }
 
-func (f *fakeQueue) Events(ctx context.Context, after uint64) (<-chan contract.Event, error) {
+func (f *fakeQueue) Events(ctx context.Context, after uint64) (contract.EventStream, error) {
 	if err := f.enter("Events"); err != nil {
-		return nil, err
+		return contract.EventStream{}, err
 	}
 	ch := make(chan contract.Event, 64)
 	f.mu.Lock()
 	f.subs = append(f.subs, ch)
 	f.after = append(f.after, after)
 	f.mu.Unlock()
-	return ch, nil
+	return contract.EventStream{Events: ch}, nil
 }
 
 func (f *fakeQueue) Tick(ctx context.Context) error { return f.enter("Tick") }

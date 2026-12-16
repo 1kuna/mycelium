@@ -79,14 +79,14 @@ func (m *Member) EventSequence() uint64 {
 	return root.Sequence
 }
 
-func (m *Member) Events(ctx context.Context, after uint64) (<-chan contract.Event, error) {
+func (m *Member) Events(ctx context.Context, after uint64) (contract.EventStream, error) {
 	term := m.LeaderTerm()
 	if _, err := m.Barrier(ctx, term); err != nil {
-		return nil, err
+		return contract.EventStream{}, err
 	}
 	leadership, err := m.Leadership(term)
 	if err != nil {
-		return nil, err
+		return contract.EventStream{}, err
 	}
 	cursor := paged.Key{Space: paged.Event}
 	// Replay the whole cursor commit after an interrupted delivery.
@@ -94,15 +94,17 @@ func (m *Member) Events(ctx context.Context, after uint64) (<-chan contract.Even
 		cursor.Seq, cursor.Ordinal = after-1, math.MaxUint64
 	}
 	out := make(chan contract.Event)
-	ctx, cancel := context.WithCancel(ctx)
+	ended := make(chan error, 1)
+	streamCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(leadership, cancel)
 	go func() {
 		defer close(out)
+		defer close(ended)
 		defer cancel()
 		defer stop()
 		var seq uint64
 		index := 0
-		m.exec.data.Subscribe(ctx, cursor, func(ctx context.Context, v *paged.View, row paged.Record) (bool, error) {
+		_, err := m.exec.data.Subscribe(streamCtx, cursor, func(ctx context.Context, v *paged.View, row paged.Record) (bool, error) {
 			if v.Root().Term != term || m.LeaderTerm() != term {
 				return false, shared.ErrUnavailable
 			}
@@ -114,16 +116,22 @@ func (m *Member) Events(ctx context.Context, after uint64) (<-chan contract.Even
 				seq, index = row.Seq, 0
 			}
 			e.Index = index
-			index++
 			select {
 			case out <- e:
+				index++
 				return true, nil
 			case <-ctx.Done():
 				return false, ctx.Err()
 			}
 		})
+		if ctx.Err() == nil {
+			if leadership.Err() != nil {
+				err = shared.ErrUnavailable
+			}
+			ended <- err
+		}
 	}()
-	return out, nil
+	return contract.EventStream{Events: out, Errors: ended}, nil
 }
 
 // Only wait readers share this cache. A new published plan is decoded
