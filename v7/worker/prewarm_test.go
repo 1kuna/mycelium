@@ -240,6 +240,24 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 	}
 }
 
+func TestPreparationCallerDeadlineDoesNotReportBuildFailure(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	parent, end := context.WithDeadline(t.Context(), time.Time{})
+	defer end()
+	ctx, cancel := context.WithCancelCause(parent)
+	w.cfg.Envs = failedPreparation{err: ctx.Err()}
+	p := &preparation{key: "image", id: "request", ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	w.preparation = p
+	w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key}, 1)
+	if c := w.checkin(); len(c.Environments) != 0 || c.PreparationLog != nil {
+		t.Fatalf("caller deadline reported a build verdict: %+v, log %+v", c.Environments, c.PreparationLog)
+	}
+	if h.freeSetups() != 2 {
+		t.Fatal("interrupted preparation retained its permit")
+	}
+}
+
 func TestPreparationWithMeasuredDiskGrowthHasNoRetryDelay(t *testing.T) {
 	h := newHarness(t)
 	cause := contract.Cause{Operation: "environment", Class: contract.BuildReservationGrew,
