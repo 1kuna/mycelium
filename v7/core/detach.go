@@ -84,13 +84,15 @@ func (s *jobStep) recordPayloads(j *pagedJob) error {
 	return putJSON(s.tx.Batch(), prefix, ranges)
 }
 
+var jobSpaces = []paged.Space{paged.Family, paged.Piece, paged.History, paged.JobSpec, paged.Manifest, paged.Output, paged.Name, paged.Checkpoint, paged.Dependency, paged.Shadow, paged.SharedInput, paged.Mapping, paged.Source, paged.Declaration, paged.Pause, paged.Target, paged.LaunchFiles}
+
 func detachRecord(v *paged.View, j *pagedJob, row int64) (detachedJob, error) {
 	d := detachedJob{ID: j.ID, row: row, Ranges: payloadRanges(j, 0)}
 	owner := store.Column(store.Jobs, row, "data").Seq
 	// Row-based keys remain reserved by the cursor, including a seed
 	// already missing its immutable spec. Delivery rows have a separate
 	// allocator and lifetime, even if their row number happens to match.
-	for _, space := range []paged.Space{paged.Piece, paged.History, paged.JobSpec, paged.Manifest, paged.Output, paged.Name, paged.Checkpoint, paged.Dependency, paged.Shadow, paged.SharedInput, paged.Mapping, paged.Source, paged.Declaration, paged.Pause, paged.Target, paged.LaunchFiles} {
+	for _, space := range jobSpaces {
 		d.Ranges = append(d.Ranges, paged.Key{Space: space, Owner: owner})
 	}
 	if j.Spec.SubmissionKey != "" {
@@ -207,16 +209,16 @@ func (a *adminCommand) detach(v *paged.View, t *store.PagedTx, c *paged.Cursor, 
 	}
 	d := x.family[c.Ordinal]
 	c.Ordinal++
-	if err := t.Batch().Delete(waitKey(d.row)); err != nil {
-		return false, err
-	}
-	if err := t.Batch().Delete(maintenanceKey(jobReferences, uint64(d.row))); err != nil {
-		return false, err
-	}
 	return false, retireRow(t, d)
 }
 
 func retireRow(t *store.PagedTx, d detachedJob) error {
+	if err := t.Batch().Delete(store.JobWaitKey(d.row)); err != nil {
+		return err
+	}
+	if err := t.Batch().Delete(store.JobLinksKey(d.row)); err != nil {
+		return err
+	}
 	if d.binding != "" {
 		if err := t.Expire(store.Submissions, d.binding); err != nil {
 			return err

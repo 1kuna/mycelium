@@ -3,7 +3,6 @@ package shared
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -58,43 +57,6 @@ func lanePair(t *testing.T, a, b peerIdentity, boot [16]byte) (*peerSockets, *pe
 		t.Cleanup(in.s.close)
 	}
 	return out, in.s, errors.Join(err, in.err)
-}
-
-func TestExpiryNegotiation(t *testing.T) {
-	a, b := peerIdentities(t)
-	route := new(peerRoute)
-	m := Member{network: &peerNetwork{routes: map[uint64]*peerRoute{2: route}}}
-	if m.DetachedExpiryReady() {
-		t.Fatal("disconnected peer counted as upgraded")
-	}
-	for _, legacy := range []bool{true, false} {
-		client, err := a.tlsConfig(controlPeer, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		server, err := b.tlsConfig(controlPeer, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if legacy {
-			server.NextProtos = []string{"myce-raft/1/1"}
-		}
-		left, right := net.Pipe()
-		t.Cleanup(func() { left.Close(); right.Close() })
-		conn := tls.Client(left, client)
-		done := make(chan error, 1)
-		go func() { done <- tls.Server(right, server).HandshakeContext(t.Context()) }()
-		if err := conn.HandshakeContext(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
-		route.writer.Store(&peerWriter{sockets: &peerSockets{control: conn}})
-		if m.DetachedExpiryReady() == legacy {
-			t.Fatalf("incorrect rollout readiness for legacy=%t", legacy)
-		}
-	}
 }
 
 func TestPeerTLSBinding(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -75,7 +76,6 @@ func measureActivation(t *testing.T, e *executor) {
 	t.Logf("live=%d finished=%d", live, finished)
 	t.Logf("activation=%v rows_per_second=%.1f", elapsed, float64(live+finished)/elapsed.Seconds())
 	root := e.data.Current()
-	m.activated = false
 	must(t, m.activate(ctx, owner.term))
 	if root != e.data.Current() {
 		t.Fatal("second activation wrote a decision")
@@ -216,4 +216,130 @@ func TestActivationCheckpoints(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+func TestActivationCancelled(t *testing.T) {
+	e, _, _ := migrateCommands(t, newEnv(t))
+	indexJobLinks(t, e)
+	s := spec("never")
+	s.SubmissionKey = "cancel"
+	jobCommandAt(t, e, command.Request{Op: command.CancelKey}, map[string]string{"project": s.Project, "submission_key": s.SubmissionKey}, workerChoices(e, 2))
+	receipt, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+	var id string
+	must(t, json.Unmarshal(receipt.Result, &id))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		j, err := loadControl(v, id)
+		if err != nil {
+			return err
+		}
+		if j.State != contract.StateCancelled {
+			t.Fatalf("state: %v", j.State)
+		}
+		key, err := store.PagedData(v, store.Jobs, id)
+		if err != nil {
+			return err
+		}
+		row := store.RowNumber(key)
+		if _, err := readLinks(v, row); err != nil {
+			return err
+		}
+		return readJSON(v, store.JobWaitKey(row), new(store.JobWaitFields))
+	}))
+}
+
+// A completed native attempt has both an advertisement and a receipt.
+// The old command dropped the attempt before reaching the logs. Branch
+// from every committed boundary, including the final removed job.
+func TestActivationBoundaries(t *testing.T) {
+	e, _, _ := migrateCommands(t, newEnv(t))
+	c := workerRound(1)
+	c.ControlBytes = contract.ControlBytes
+	c.SetupPermits = 1
+	checkinCommand(t, e, c, 2)
+	jobCommandAt(t, e, command.Request{Op: command.Submit}, spec("run"), workerChoices(e, 2))
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	c.Round++
+	c.Staged = checkinCommand(t, e, c, 2).Offers
+	c.Round++
+	start := find(checkinCommand(t, e, c, 2), contract.ActStart)
+	if start == nil {
+		t.Fatal("no staged start")
+	}
+	ref := start.Ref
+	for i := range 2 * pruneDecision {
+		span := &contract.LogSpan{Stream: "combined", Offset: int64(i), Count: 1, Data: []byte("x")}
+		_, _, err := workerCommand(t, e, command.AppendLogs, contract.LogBatch{Machine: c.Machine, Session: c.Session, Chunks: []contract.LogChunk{{Ref: ref, Span: span}}}, 2)
+		must(t, err)
+	}
+	code := 0
+	_, _, err := workerCommand(t, e, command.Complete, contract.AttemptResult{Ref: ref, Machine: c.Machine, Session: c.Session, Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute}, 2)
+	must(t, err)
+	cutoff := t0.Add(time.Hour).UnixNano()
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneObservations, Cutoff: cutoff}, workerChoices(e, 2))
+	c.Round++
+	c.Staged = nil
+	c.Attempts = []contract.AttemptReport{{Ref: ref, Phase: contract.PhaseReleased}}
+	id := store.AttemptID(ref)
+	keys := []paged.Key{workerKey(workerLaunch, id), workerKey(workerReceipt, completePrefix+id), workerKey(workerLog, id+"/combined")}
+	var next uint64
+	for boundary := 0; ; boundary++ {
+		copy := planCopy(t, e)
+		if boundary == 1 {
+			must(t, copy.data.Read(t.Context(), func(v *paged.View) error {
+				if _, err := loadControl(v, ref.Job); err != nil {
+					return err
+				}
+				if _, err := store.PagedData(v, store.Attempts, id); !errors.Is(err, paged.ErrMissing) {
+					t.Fatalf("expected missing attempt: %v", err)
+				}
+				for _, k := range keys[:2] {
+					if err := v.Copy(k, io.Discard); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+		}
+		indexJobLinks(t, copy)
+		checkinCommand(t, copy, c, 2)
+		drainExpired(t, copy)
+		must(t, copy.data.Read(t.Context(), func(v *paged.View) error {
+			for _, key := range keys {
+				if err := v.Copy(key, io.Discard); !errors.Is(err, paged.ErrMissing) {
+					t.Fatalf("boundary %d stranded %v: %v", boundary, key, err)
+				}
+			}
+			for _, table := range []string{store.Jobs, store.Attempts, store.Logs, store.Ledger} {
+				if _, more, err := store.NextRow(v, table, paged.Key{}); more || err != nil {
+					t.Fatalf("boundary %d retained %s: %v", boundary, table, err)
+				}
+			}
+			r, err := v.Seek(store.JobLinksKey(1))
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if r.Space == paged.Maintenance && r.Owner == store.JobReferences {
+				t.Fatalf("boundary %d stranded job facts %v", boundary, r.Key)
+			}
+			for _, space := range slices.Concat(jobSpaces, []paged.Space{paged.Attempt}) {
+				rec, err := v.Seek(paged.Key{Space: space})
+				if err != nil && err != io.EOF {
+					return err
+				}
+				if rec.Space == space {
+					t.Fatalf("boundary %d stranded %v", boundary, rec.Key)
+				}
+			}
+			return v.Verify()
+		}))
+		must(t, copy.data.Close())
+		if boundary > 0 && next == 0 {
+			t.Logf("verified %d old prune boundaries", boundary)
+			break
+		}
+		receipt := applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: cutoff, Ordinal: next}, workerChoices(e, 2))
+		var out pruneResult
+		must(t, json.Unmarshal(receipt.Result, &out))
+		next = out.Next
+	}
 }

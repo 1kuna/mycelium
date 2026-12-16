@@ -305,6 +305,15 @@ type pruneResult struct {
 
 // PruneRecords runs one retention pass as ordered decisions.
 func (m *Member) PruneRecords(ctx context.Context) error {
+	if err := m.read(ctx, func(v *paged.View) error {
+		active, err := detachedExpiryActive(v)
+		if err == nil && !active {
+			return errSingleWriter
+		}
+		return err
+	}); err != nil {
+		return err
+	}
 	term := m.LeaderTerm()
 	// A job must not age into eligibility after the fold has passed its
 	// observations. Keep one cutoff through the whole pass.

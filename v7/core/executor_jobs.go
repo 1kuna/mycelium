@@ -654,6 +654,26 @@ func (s *jobStep) bind() error {
 }
 
 func (s *jobStep) insert(j pagedJob, note string) error {
+	if err := s.insertRow(j, note); err != nil {
+		return err
+	}
+	enabled, err := hasJobFacts(s.v)
+	if err != nil || !enabled {
+		return err
+	}
+	key, err := store.PagedData(s.v, store.Jobs, j.ID)
+	if err != nil {
+		return err
+	}
+	spec := s.req.value.(*submissionInput).spec
+	if j.State.Terminal() {
+		spec = j.Spec
+	}
+	fields := store.JobWaitFields{NoLogs: spec.Logs == "none", Deadline: spec.Deadline, ExpectedMinutes: spec.ExpectedMinutes}
+	return store.PutJobFacts(s.tx.Batch(), store.RowNumber(key), store.References((*store.PagedJob)(&j), spec.Supersedes), fields)
+}
+
+func (s *jobStep) insertRow(j pagedJob, note string) error {
 	if _, err := store.PagedData(s.v, store.Jobs, j.ID); !errors.Is(err, paged.ErrMissing) {
 		if err != nil {
 			return err
@@ -701,21 +721,6 @@ func (s *jobStep) create() error {
 	}
 	if err := s.insert(j, note); err != nil {
 		return err
-	}
-	if active, err := detachedExpiryActive(s.v); err != nil {
-		return err
-	} else if active {
-		key, err := store.PagedData(s.v, store.Jobs, j.ID)
-		if err != nil {
-			return err
-		}
-		row := store.RowNumber(key)
-		if err := putJSON(s.tx.Batch(), waitKey(row), waitFields{NoLogs: input.spec.Logs == "none", Deadline: input.spec.Deadline, ExpectedMinutes: input.spec.ExpectedMinutes}); err != nil {
-			return err
-		}
-		if err := putLinks(s.tx.Batch(), row, references(&j, input.spec.Supersedes)); err != nil {
-			return err
-		}
 	}
 	s.Child++
 	if spec.FanOut == nil || s.Child > uint64(len(spec.FanOut.Pieces)) {

@@ -34,7 +34,7 @@ const (
 	fileVersion
 	reuseRevision
 	detachedExpiryVersion
-	jobReferences
+	_ // store.JobReferences
 	jobAssets
 )
 

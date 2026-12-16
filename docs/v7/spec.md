@@ -587,12 +587,11 @@ status codes and error codes. Specifics a writer can miss:
   false when it could share them, absent when no attempt was granted.
 - `POST /api/wait`: up to 256 IDs; long-polls up to `seconds` and returns as
   soon as any job's revision passes its `after` value.
-- Cancel replies follow `docs/schemas/cancel-ack-v1.schema.json`; ledger pages
-  follow `docs/schemas/job-ledger-v1.schema.json`; the job reply keeps the
-  fields of `contract.Job` (those consumers read: the Python client, the CLI,
-  the skill and `docs/schemas/examples/job-*.json`). The rest of the 147 KB
-  `job-v1.schema.json` is r6.77 diagnostics and goes. Regenerate the schemas
-  from v7 types at integration.
+- Full job replies follow [job-v2](../schemas/job-v2.schema.json). MY-78
+  replaces the project-level `priority_policy` with the job's effective
+  scheduling priority in `spec.job_priority`. Cancel and ledger replies use
+  [cancel-ack-v1](../schemas/cancel-ack-v1.schema.json) and
+  [job-ledger-v1](../schemas/job-ledger-v1.schema.json).
 - Files: `/api/files/uploads/` is tus 1.0 (POST create with `Upload-Length`
   and the digest in metadata, HEAD for the offset, PATCH to append; finishing
   verifies size and SHA-256). `GET|HEAD /api/files/blobs/{sha256}` returns

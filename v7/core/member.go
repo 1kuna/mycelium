@@ -22,20 +22,17 @@ import (
 // leadership term through admission, publication and reply projection.
 type Member struct {
 	memberOwner
-	seal         *contract.TerminalSeal
-	exec         *executor
-	config       Config
-	clock        contract.Clock
-	cluster      string
-	mu           sync.Mutex
-	opened       readiness
-	contact      *Queue
-	sweep        sync.Mutex
-	activationMu sync.Mutex
-	activating   chan struct{}
-	activated    bool
-	demand       demandReader
-	planned      time.Time // last ordered plan; ticks plan at most every memberPlanEvery
+	seal    *contract.TerminalSeal
+	exec    *executor
+	config  Config
+	clock   contract.Clock
+	cluster string
+	mu      sync.Mutex
+	opened  readiness
+	contact *Queue
+	sweep   sync.Mutex
+	demand  demandReader
+	planned time.Time // last ordered plan; ticks plan at most every memberPlanEvery
 }
 
 // Coalesce placement work independently of timer and loss checks.
@@ -65,39 +62,14 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	return m, nil
 }
 
-// Before exposing a new-format projection, the exclusive owner commits
-// one migration. All requests use this gate, including the first request
-// of a new leader. Followers replay the same private steps. After a crash
-// the marker is either present with every row or absent with none.
-func (m *Member) activate(ctx context.Context, term uint64) error {
-	for {
-		m.activationMu.Lock()
-		if m.activated {
-			m.activationMu.Unlock()
-			return nil
-		}
-		if done := m.activating; done != nil {
-			m.activationMu.Unlock()
-			select {
-			case <-done:
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		m.activating = make(chan struct{})
-		m.activationMu.Unlock()
-		err := m.ensureActivation(ctx, term)
-		m.activationMu.Lock()
-		m.activated = err == nil
-		close(m.activating)
-		m.activating = nil
-		m.activationMu.Unlock()
-		return err
-	}
-}
+var errSingleWriter = errors.New("queue: record expiry activation requires a single writer")
 
-func (m *Member) ensureActivation(ctx context.Context, term uint64) error {
+// Only the returned owner can run a migration before opening for service.
+// A replicated decision is subject to the agreement deadline.
+func (m *Member) activate(ctx context.Context, term uint64) error {
+	if _, ok := m.memberOwner.(*terminalOwner); !ok {
+		return errSingleWriter
+	}
 	root, err := m.memberOwner.Barrier(ctx, term)
 	if err != nil {
 		return err
@@ -114,9 +86,6 @@ func (m *Member) ensureActivation(ctx context.Context, term uint64) error {
 		return err
 	}
 	if !active {
-		if err := m.WaitExpiryReaders(ctx, term); err != nil {
-			return err
-		}
 		f, err := m.choices(term, 0)
 		if err != nil {
 			return err
@@ -132,20 +101,6 @@ func (m *Member) ensureActivation(ctx context.Context, term uint64) error {
 		log.Printf("queue: activated job index in %s", m.clock.Now().Sub(start))
 	}
 	return nil
-}
-
-func (m *Member) Barrier(ctx context.Context, term uint64) (paged.Root, error) {
-	if err := m.activate(ctx, term); err != nil {
-		return paged.Root{}, err
-	}
-	return m.memberOwner.Barrier(ctx, term)
-}
-
-func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
-	if err := m.activate(ctx, term); err != nil {
-		return shared.Candidate{}, paged.Root{}, err
-	}
-	return m.memberOwner.Decide(ctx, term, in, src, f, background, fence)
 }
 
 func (m *Member) read(ctx context.Context, fn func(*paged.View) error) error {
