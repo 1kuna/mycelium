@@ -205,11 +205,20 @@ func waitJob(v *paged.View, id string) (*pagedJob, error) {
 	if err != nil {
 		return nil, err
 	}
-	var w waitFields
-	if err := readJSON(v, waitKey(row), &w); err != nil {
+	var fields store.JobWaitFields
+	indexed, err := hasJobFacts(v)
+	if err != nil {
 		return nil, err
 	}
-	w.restore(j)
+	if indexed {
+		err = readJSON(v, store.JobWaitKey(row), &fields)
+	} else {
+		_, fields, err = originalFacts(v, j)
+	}
+	if err != nil {
+		return nil, err
+	}
+	restoreWait(fields, j)
 	return j, restoreReport(v, j)
 }
 

@@ -191,9 +191,16 @@ func pendingCompletion(v *paged.View, row int64) (int64, bool, error) {
 }
 
 func replacementJob(v *paged.View, row int64) (replacement, bool, error) {
-	links, err := readLinks(v, row)
-	if err != nil || links[2] == sha256.Sum256(nil) {
+	indexed, err := hasJobFacts(v)
+	if err != nil {
 		return replacement{}, false, err
+	}
+	var links store.JobLinks
+	if indexed {
+		links, err = readLinks(v, row)
+		if err != nil || links[2] == sha256.Sum256(nil) {
+			return replacement{}, false, err
+		}
 	}
 	key, err := store.LiveJobData(v, row)
 	if err != nil {
@@ -202,6 +209,17 @@ func replacementJob(v *paged.View, row int64) (replacement, bool, error) {
 	var j pagedJob
 	if err := readJSON(v, key, &j); err != nil {
 		return replacement{}, false, err
+	}
+	if !indexed {
+		// An older voter can still have a terminal row left behind
+		// after its seed was removed. It can no longer replace a job.
+		links, _, err = originalFacts(v, &j)
+		if errors.Is(err, paged.ErrMissing) && j.State.Terminal() {
+			return replacement{}, false, nil
+		}
+		if err != nil || links[2] == sha256.Sum256(nil) {
+			return replacement{}, false, err
+		}
 	}
 	if j.State.Terminal() && j.FinishedAt == nil {
 		return replacement{}, false, nil

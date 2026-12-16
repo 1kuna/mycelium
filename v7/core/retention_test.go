@@ -745,6 +745,58 @@ func readMember(t *testing.T, env *env, e *executor) *Member {
 	return &Member{opened: readiness{2, workerChoices(e, 2).OpenedAt}, memberOwner: owner, clock: env.clock, config: env.cfg, exec: e}
 }
 
+// Legacy replicated projections keep serving until the exclusive owner
+// activates. Compare the same pinned job before and after removing the
+// new seed facts, including the receiver and failure advice.
+func TestLegacyJobReads(t *testing.T) {
+	env := newEnv(t)
+	s := spec("done")
+	s.Logs = "none"
+	s.ExpectedMinutes = 17
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "failed", Spec: s, Attempt: 1, Notify: "finish", State: contract.StateFailed, Queued: t0, FinishedAt: tptr(t0), Revision: 3, Reason: "stopped"})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	read := func() {
+		m := readMember(t, env, e)
+		reply, err := m.Wait(t.Context(), contract.WaitRequest{IDs: []string{"failed"}})
+		must(t, err)
+		if len(reply.Jobs) != 1 || reply.Jobs[0].Reason != "stopped" || reply.Jobs[0].Spec.ExpectedMinutes != 17 {
+			t.Fatalf("reply: %+v", reply)
+		}
+		heads, _, err := m.CompletionHeads(t.Context(), t0)
+		must(t, err)
+		if len(heads) != 1 || heads[0].Job.CompletionTarget != "finish" || heads[0].Job.Spec.Logs != "none" {
+			t.Fatalf("delivery: %+v", heads)
+		}
+		if err := m.PruneRecords(t.Context()); err != errSingleWriter {
+			t.Fatalf("unactivated expiry: %v", err)
+		}
+	}
+	read()
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		k, err := store.PagedData(b.View(), store.Jobs, "failed")
+		if err != nil {
+			return err
+		}
+		row := store.RowNumber(k)
+		for _, key := range []paged.Key{store.JobLinksKey(0), store.JobLinksKey(row), store.JobWaitKey(row)} {
+			if err := b.Delete(key); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	e = planCopy(t, e)
+	read()
+}
+
 func TestPartialDelivery(t *testing.T) {
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
