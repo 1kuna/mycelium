@@ -58,6 +58,10 @@ func (t *transfer) queue() source { return source{base: t.base, hc: t.hc} }
 // NewTransfer returns the client- and worker-side transfer over a queue's
 // file routes, authenticating with token. hc nil uses http.DefaultClient.
 func NewTransfer(base, token string, hc *http.Client) contract.Transfer {
+	return newTransfer(base, token, hc)
+}
+
+func newTransfer(base, token string, hc *http.Client) *transfer {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
@@ -227,11 +231,22 @@ func apiError(res *http.Response) error {
 
 // ---- Put ------------------------------------------------------------------
 
+// Upload is the foreground form of Put. It returns a capacity refusal so
+// the caller can report the space the queue needs. Worker transfers can
+// keep waiting for space while they hold completed work.
+func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File) (contract.FileRef, error) {
+	return newTransfer(base, token, hc).put(ctx, f, false)
+}
+
 // Put uploads the open file f, from offset 0, unless the queue already
 // stores its bytes, resuming from the queue's accepted offset after any
 // cut, and returns the identity the queue verified. It reads f only through
 // ReadAt, never by its name.
 func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error) {
+	return t.put(ctx, f, true)
+}
+
+func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (contract.FileRef, error) {
 	ref, err := hashReader(f)
 	if err != nil {
 		return ref, err
@@ -247,6 +262,10 @@ func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error
 			return ref, ctx.Err()
 		}
 		if !retryable(err) {
+			return ref, err
+		}
+		var api *contract.APIError
+		if !waitForCapacity && errors.As(err, &api) && api.Status == http.StatusInsufficientStorage {
 			return ref, err
 		}
 		if offset > accepted {
