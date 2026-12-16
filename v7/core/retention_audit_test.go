@@ -758,3 +758,96 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRetentionReportLeavesMigratedFamilyPauseWriterFree(t *testing.T) {
+	ctx := t.Context()
+	env := newEnv(t)
+	s := fanOutSpec()
+	s.FanOut.Pieces = nil
+	for i := range 256 {
+		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece-%03d", i)})
+	}
+	parent := env.submit(s)
+	// Convert an actual standalone shared-input manifest. The pieces below
+	// share the same immutable delivery value, without duplicating its bytes.
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		j, err := tx.Job(parent.ID)
+		if err != nil {
+			return err
+		}
+		input := contract.SharedInput{SHA256: ref(1).SHA256, SizeBytes: 1, Manifest: contract.FileManifest{}}
+		padding := strings.Repeat("segment/", 256)
+		for i := range 1024 {
+			input.Manifest[fmt.Sprintf("%s%04d", padding, i)] = ref(i + 1)
+		}
+		j.Spec.SharedInputs = map[string]contract.SharedInput{"archive": input}
+		return tx.PutJob(j)
+	})
+	must(t, err)
+	limits := paged.Limits{DiskBytes: 2 << 30, SnapshotBytes: 128 << 20, PinnedBytes: 1 << 30, Lifetime: time.Minute}
+	e, _, _ := migrateInto(t, env, executorWithLimits(t, t.TempDir(), limits))
+	var manifestBytes int64
+	editRetentionFixture(t, e, func(b *paged.Batch) error {
+		key, err := store.PagedData(b.View(), store.Jobs, parent.ID)
+		if err != nil {
+			return err
+		}
+		source := paged.Key{Space: paged.JobSpec, Owner: key.Seq, Seq: 2}
+		record, err := b.View().Seek(source)
+		if err != nil || record.Key != source {
+			return errors.Join(err, paged.ErrMissing)
+		}
+		manifestBytes = record.Size
+		if err := b.Delete(store.JobLinksKey(store.RowNumber(key))); err != nil {
+			return err
+		}
+		for _, id := range parent.FanOut.Children {
+			key, err := store.PagedData(b.View(), store.Jobs, id)
+			if err != nil {
+				return err
+			}
+			dest := paged.Key{Space: paged.JobSpec, Owner: key.Seq, Seq: 2}
+			if err := b.Link(dest, 0, source); err != nil {
+				return err
+			}
+			if err := b.Delete(store.JobLinksKey(store.RowNumber(key))); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if manifestBytes < 2<<20 || len(parent.FanOut.Children) != 256 {
+		t.Fatalf("fixture has %d pieces and %d shared bytes", len(parent.FanOut.Children), manifestBytes)
+	}
+	jobCommandAt(t, e, command.Request{Op: command.SetSetting, First: "serving"}, true, workerChoices(e, 2))
+	must(t, e.primePlanner(ctx, 2))
+	m := readMember(t, env, e)
+	must(t, m.PruneRecords(ctx))
+
+	in, raw := captureAdmin(t, command.Request{Op: command.Pause, First: parent.ID}, contract.PauseJobRequest{Reason: "hold"})
+	f, err := m.choices(2, 0)
+	must(t, err)
+	meter := paged.ReadMeter{Space: paged.JobSpec}
+	candidate, _, err := m.Decide(meter.Context(ctx), 2, in, io.NewSectionReader(bytes.NewReader(raw), 0, int64(len(raw))), f, false, nil)
+	must(t, err)
+	hold := candidate.Timing.Prepare + candidate.Timing.Apply
+	t.Logf("migrated family pause: writer hold=%s (publication=%s), read=%d B, job-spec pages=%d, manifest=%d B", hold, candidate.Timing.Apply, meter.Bytes.Load(), meter.SpacePages.Load(), manifestBytes)
+	if candidate.Timing.Apply >= time.Second || meter.Bytes.Load() >= manifestBytes {
+		t.Fatalf("pause publication held the writer for %s and read %d bytes with a %d-byte manifest", candidate.Timing.Apply, meter.Bytes.Load(), manifestBytes)
+	}
+	if e.retention.image.Load() != nil {
+		t.Fatal("report installed its private image for publication refresh")
+	}
+	must(t, e.data.Read(ctx, func(v *paged.View) error {
+		for _, id := range append([]string{parent.ID}, parent.FanOut.Children...) {
+			j, err := loadControl(v, id)
+			if err != nil {
+				return err
+			}
+			if j.State != contract.StatePaused {
+				return fmt.Errorf("job %q is %s after the family pause", id, j.State)
+			}
+		}
+		return nil
+	}))
+}

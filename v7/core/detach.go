@@ -197,13 +197,9 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 		}
 		// Replay and isolated storage tools reconstruct the same facts
 		// when they open a root without a serving image.
-		image := newRetentionControl()
-		for _, table := range retentionTables {
-			if err := planRows(v, table, func(v *paged.View, row int64) error {
-				return image.loadRow(v, table, row)
-			}); err != nil {
-				return err
-			}
+		image, err := retentionControlAt(v)
+		if err != nil {
+			return err
 		}
 		return x.selectFamily(v, a.event.Ordinal, func(row int64) (*pagedJob, []int64, error) {
 			return image.candidate(row, cutoff, nil)

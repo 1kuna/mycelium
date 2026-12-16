@@ -61,7 +61,7 @@ func newRetentionControl() *retentionControl {
 	}
 }
 
-func readRetentionJob(v *paged.View, row int64) (retentionJob, error) {
+func readRetentionJob(v *paged.View, row int64, reports *deliveryIndex) (retentionJob, error) {
 	visible, err := store.VisibleJobRow(v, row)
 	if err != nil || !visible {
 		return retentionJob{}, err
@@ -106,7 +106,10 @@ func readRetentionJob(v *paged.View, row int64) (retentionJob, error) {
 	if fact.live {
 		fact.links, err = readLinks(v, row)
 		if errors.Is(err, paged.ErrMissing) && fact.invalid == nil {
-			report, err := new(deliveryIndex).report(v, j)
+			if reports == nil {
+				reports = new(deliveryIndex)
+			}
+			report, err := reports.report(v, j)
 			if err != nil {
 				return fact, err
 			}
@@ -251,6 +254,20 @@ func completionChange(key paged.Key) bool {
 // while the initial image is being populated.
 var retentionTables = [...]string{store.Jobs, store.Attempts, store.CompletionDeliveries}
 
+// retentionControlAt builds an unshared image whose facts all come from v.
+func retentionControlAt(v *paged.View) (*retentionControl, error) {
+	p := newRetentionControl()
+	var reports deliveryIndex
+	for _, table := range retentionTables {
+		if err := planRows(v, table, func(v *paged.View, row int64) error {
+			return p.loadRow(v, table, row, &reports)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
 func (e *executor) loadRetentionControl(ctx context.Context) (*retentionControl, error) {
 	const rowsPerPin = 128
 	p := newRetentionControl()
@@ -265,7 +282,7 @@ func (e *executor) loadRetentionControl(ctx context.Context) (*retentionControl,
 						return err
 					}
 					after = store.AfterRow(table, row)
-					if err := p.loadRow(v, table, row); err != nil {
+					if err := p.loadRow(v, table, row, nil); err != nil {
 						return err
 					}
 				}
@@ -278,10 +295,10 @@ func (e *executor) loadRetentionControl(ctx context.Context) (*retentionControl,
 	return p, nil
 }
 
-func (p *retentionControl) loadRow(v *paged.View, table string, row int64) error {
+func (p *retentionControl) loadRow(v *paged.View, table string, row int64, reports *deliveryIndex) error {
 	switch table {
 	case store.Jobs:
-		fact, err := readRetentionJob(v, row)
+		fact, err := readRetentionJob(v, row, reports)
 		p.setJob(row, fact)
 		return err
 	case store.Attempts:
@@ -342,7 +359,7 @@ func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), err
 		delete(jobs, row)
 	}
 	for row := range jobs {
-		fact, err := readRetentionJob(v, row)
+		fact, err := readRetentionJob(v, row, nil)
 		if err != nil {
 			return nil, err
 		}
