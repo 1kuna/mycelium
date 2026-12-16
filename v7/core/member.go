@@ -91,7 +91,7 @@ func (m *Member) activate(ctx context.Context, term uint64) error {
 	}); err != nil || active {
 		return err
 	}
-	return m.orderEvent(ctx, term, command.Event{Op: command.Prune, Phase: pruneReferences}, nil)
+	return m.orderEvent(ctx, term, command.Event{Op: command.Prune, Phase: pruneReferences, Cutoff: m.clock.Now().UnixNano()}, nil)
 }
 
 func (m *Member) read(ctx context.Context, fn func(*paged.View) error) error {

@@ -79,6 +79,9 @@ func (v *View) sql() statements {
 	if v.step != nil {
 		return v.step
 	}
+	if v.snapshotTx != nil {
+		return readDB{v.snapshotTx, &v.store.pages}
+	}
 	return readDB{v.readPool(), &v.store.pages}
 }
 
@@ -277,11 +280,15 @@ func (v View) ReadStep(fn func(*View) error) error {
 	if v.step != nil || v.seed != nil {
 		return ErrBase
 	}
-	tx, err := v.readPool().BeginTx(v.ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return err
+	tx := v.snapshotTx
+	if tx == nil {
+		var err error
+		tx, err = v.readPool().BeginTx(v.ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
 	}
-	defer tx.Rollback()
 	v.step = newStep(tx, &v.store.pages)
 	v.step.readOnly = true
 	v.step.cache = v.cache

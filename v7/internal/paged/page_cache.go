@@ -1,7 +1,6 @@
 package paged
 
 import (
-	"database/sql"
 	"fmt"
 	"sync"
 )
@@ -79,7 +78,7 @@ func (c *pageCache) clear() {
 
 // readDB is the store's connection as pinned views use it.
 type readDB struct {
-	*sql.DB
+	statements
 	pages *pageCache
 }
 

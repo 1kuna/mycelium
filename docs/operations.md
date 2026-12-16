@@ -376,7 +376,10 @@ inventory and reference checks as activation. It prints `preflight`, job
 and attempt counts, and rows per second. The service pause also includes
 stopping the service, publishing the index, approving the release and
 starting the new service. Only the exclusive writer publishes the index.
-Any `legacy_partial=N` above zero lists every affected job ID.
+Any `legacy_partial=N` above zero lists every affected ID and failing reader.
+Budget minutes for the offline scan on a busy disk. The upgrade runs at
+the normal service priority. The read-only rehearsal measures its own
+storage and excludes publication and service transitions.
 Leave the previous service running for another retention pass and repeat
 on a fresh copy. Investigate persistent IDs before proceeding.
 

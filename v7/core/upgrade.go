@@ -54,7 +54,7 @@ func RehearseUpgrade(ctx context.Context, dir string, out io.Writer) error {
 		clock := contract.SystemClock{}
 		start := clock.Now()
 		var x activation
-		err := x.scan(v)
+		err := x.scan(v, start)
 		elapsed := clock.Now().Sub(start)
 		fmt.Fprintf(out, "preflight=%v live=%d finished=%d attempts=%d rows_per_second=%.0f\n", elapsed, x.live, x.finished, x.attempts, float64(x.live+x.finished+x.attempts)/elapsed.Seconds())
 		if err == nil {

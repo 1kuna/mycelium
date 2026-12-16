@@ -456,30 +456,38 @@ func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []co
 		}
 		for _, lane := range scan.lanes {
 			if d := lane.head; d != nil {
-				j, err := m.exec.deliveries.waitJob(v, d.id)
+				head, err := m.exec.deliveries.completion(v, q, d, retention)
 				if err != nil {
 					return err
 				}
-				if j.ProjectRef != 0 {
-					if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &j.Spec.Project); err != nil {
-						return err
-					}
-				}
-				j.Notify = strings.TrimPrefix(d.target, j.Spec.Project+"/")
-				// The webhook carries result references for the selected head.
-				// Only that payload needs its output list.
-				if j.OutputRef != 0 {
-					j.Outputs, err = readFileRange(v, paged.Key{Space: paged.Output, Owner: j.OutputRef})
-					if err != nil {
-						return err
-					}
-				}
-				heads = append(heads, q.record(&j.Job).Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))))
+				heads = append(heads, head)
 			}
 		}
 		return nil
 	})
 	return heads, scan.nextRetry(), err
+}
+
+func (idx *deliveryIndex) completion(v *paged.View, q queueView, d *deliveryCandidate, retention time.Duration) (contract.CompletionDelivery, error) {
+	j, err := idx.waitJob(v, d.id)
+	if err != nil {
+		return contract.CompletionDelivery{}, err
+	}
+	if j.ProjectRef != 0 {
+		if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &j.Spec.Project); err != nil {
+			return contract.CompletionDelivery{}, err
+		}
+	}
+	j.Notify = strings.TrimPrefix(d.target, j.Spec.Project+"/")
+	// The webhook carries result references for the selected head.
+	// Only that payload needs its output list.
+	if j.OutputRef != 0 {
+		j.Outputs, err = readFileRange(v, paged.Key{Space: paged.Output, Owner: j.OutputRef})
+		if err != nil {
+			return contract.CompletionDelivery{}, err
+		}
+	}
+	return q.record(&j.Job).Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))), nil
 }
 func (m *Member) failed(ctx context.Context, table string, now time.Time) (int, error) {
 	scan := deliveryScan{index: &m.exec.deliveries}

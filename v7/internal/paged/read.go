@@ -121,15 +121,16 @@ func (m *ReadMeter) Context(ctx context.Context) context.Context {
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
-	reader  *sql.DB
-	meter   *ReadMeter
-	cache   *leafCache
-	seed    *Batch
-	step    *stepTx
-	store   *Store
-	ctx     context.Context
-	gen     generation
-	changed <-chan struct{}
+	snapshotTx *sql.Tx
+	reader     *sql.DB
+	meter      *ReadMeter
+	cache      *leafCache
+	seed       *Batch
+	step       *stepTx
+	store      *Store
+	ctx        context.Context
+	gen        generation
+	changed    <-chan struct{}
 }
 
 func (v *View) Root() Root { return v.gen.Root }
@@ -162,7 +163,19 @@ func (s *Store) ReadActivation(ctx context.Context, fn func(*View) error) error 
 		return err
 	}
 	defer s.release(response, streamBytes)
-	return s.pinned(ctx, fn)
+	return s.pinned(ctx, func(v *View) error { return v.readSnapshot(fn) })
+}
+
+// The exclusive upgrade reads the whole projection at a single SQL snapshot.
+// Logical read steps still get their own meters and share this transaction.
+func (v View) readSnapshot(fn func(*View) error) error {
+	tx, err := v.readPool().BeginTx(v.ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	v.snapshotTx = tx
+	return fn(&v)
 }
 
 // pin is one generation that readers still hold. Generations share their

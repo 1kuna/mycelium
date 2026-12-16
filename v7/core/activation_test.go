@@ -633,3 +633,82 @@ func TestDetachedLongBinding(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestActivationLedgerGrant(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		j := &store.Job{ID: "finished", Spec: spec("run"), State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Revision: 2, Attempt: 1}
+		if err := tx.PutJob(j); err != nil {
+			return err
+		}
+		if err := tx.PutAttempt(&store.Attempt{Ref: contract.AttemptRef{Job: j.ID, Attempt: 1}, EndedAt: tptr(t0), Released: true}); err != nil {
+			return err
+		}
+		return tx.Ledger(j.ID, contract.LedgerEntry{At: t0, Attempt: 1, Kind: "granted"})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		key, err := store.PagedData(b.View(), store.Attempts, "finished/1")
+		if err != nil {
+			return err
+		}
+		// The surviving attempt has already been rewritten inline. Its
+		// previous grant still belongs to the ledger until that expires.
+		if err := b.Delete(paged.Key{Space: paged.Attempt, Owner: key.Seq}); err != nil {
+			return err
+		}
+		if err := putJSON(b, store.Column(store.Ledger, 1, "data"), store.PagedLedger{GrantRef: key.Seq}); err != nil {
+			return err
+		}
+		return b.Delete(paged.Key{Space: paged.Attempt, Owner: key.Seq, Seq: 1})
+	}))
+	refusePartial(t, e, "finished")
+	dir := t.TempDir()
+	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(dir, "projection.db")))
+	err = RehearseUpgrade(t.Context(), dir, t.Output())
+	if !LegacyPartial(err) || !strings.Contains(err.Error(), "finished=Ledger") {
+		t.Fatalf("missing ledger diagnostic: %v", err)
+	}
+}
+
+func TestActivationReaderFailures(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.PutSubmission(&store.Submission{Job: "gone", Project: "p", Key: "unused"}); err != nil {
+			return err
+		}
+		for _, id := range []string{"producer", "consumer", "attempt", "observed"} {
+			j := store.Job{ID: id, Spec: spec("task"), State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Revision: 1}
+			if id == "consumer" {
+				j.Spec.After = &contract.PieceDependency{Job: "producer", Piece: "missing"}
+			}
+			if id == "attempt" {
+				j.Attempt = 1
+				if err := tx.PutAttempt(&store.Attempt{Ref: contract.AttemptRef{Job: id, Attempt: 2}, EndedAt: tptr(t0), Released: true}); err != nil {
+					return err
+				}
+			}
+			if err := tx.PutJob(&j); err != nil {
+				return err
+			}
+		}
+		return tx.Observe(contract.Observation{Job: "observed", At: t0})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		return putJSON(b, store.Column(store.Observations, 1, "data"), pagedObservation{Observation: contract.Observation{Job: "observed", At: t0}, GrantRef: 123, Inventory: true})
+	}))
+	refusePartial(t, e, "gone", "attempt", "consumer", "observed")
+}

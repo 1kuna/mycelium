@@ -63,7 +63,7 @@ func ReadBackup(ctx context.Context, dir string, fn func(*View) error) error {
 	if g.id < 0 {
 		v.cache = new(leafCache)
 	}
-	return fn(v)
+	return v.readSnapshot(fn)
 }
 
 // CopySeed makes a closed, self-contained image. Transport it before

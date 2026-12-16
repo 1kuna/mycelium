@@ -1152,6 +1152,15 @@ func TestPruneSubmissionOwnership(t *testing.T) {
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
+	// Replay the original decision on a copy. The payload still exists,
+	// but recording its outcome requires the deleted delivery control.
+	broken := planCopy(t, e)
+	legacyProjection(t, broken)
+	prune := command.Event{Op: command.Prune, Phase: pruneLegacyJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}
+	applyEvent(t, broken, prune, workerChoices(broken, 2))
+	refusePartial(t, broken, fresh.Payload.ID)
+	prune.Phase = pruneJobs
+	applyEvent(t, e, prune, workerChoices(e, 2))
 	m := readMember(t, env, e)
 	must(t, m.PruneRecords(t.Context()))
 	heads, _, _, err := m.SubmissionHeads(t.Context(), t0)

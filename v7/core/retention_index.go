@@ -10,7 +10,9 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
@@ -75,7 +77,7 @@ type activation struct {
 // Validate the complete candidate index before writing its first key.
 // A reference may point forward in row order. The empty link is the
 // representation of an absent optional reference.
-func (x *activation) checkReferences(attempts map[string]int, partial jobNames) {
+func (x *activation) checkReferences(attempts map[contract.AttemptRef]bool, partial activationFailures) {
 	empty := sha256.Sum256(nil)
 	jobs := make(map[[sha256.Size]byte]bool, len(x.rows))
 	parents := map[string][sha256.Size]byte{}
@@ -84,7 +86,7 @@ func (x *activation) checkReferences(attempts map[string]int, partial jobNames) 
 		jobs[digest] = true
 		for _, child := range job.children {
 			if _, exists := parents[child]; exists {
-				partial[job.id] = true
+				partial.add(job.id, "Children")
 			}
 			parents[child] = digest
 		}
@@ -92,22 +94,23 @@ func (x *activation) checkReferences(attempts map[string]int, partial jobNames) 
 	for _, job := range x.rows {
 		for _, target := range job.links {
 			if target != empty && !jobs[target] {
-				partial[job.id] = true
+				partial.add(job.id, "Reference")
 			}
 		}
 		for _, child := range job.children {
 			if !jobs[sha256.Sum256([]byte(child))] {
-				partial[job.id] = true
+				partial.add(job.id, "Children")
 			}
 		}
 		parent, listed := parents[job.id]
 		if listed && parent != job.links[0] || !listed && job.links[0] != empty {
-			partial[job.id] = true
+			partial.add(job.id, "Parent")
 		}
 	}
-	for id := range attempts {
+	for ref := range attempts {
+		id := ref.Job
 		if !jobs[sha256.Sum256([]byte(id))] {
-			partial[id] = true
+			partial.add(id, "AttemptOwner")
 		}
 	}
 }
@@ -122,31 +125,34 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 		if active, err := hasJobFacts(v); err != nil || active {
 			return err
 		}
-		return x.scan(v)
+		return x.scan(v, time.Unix(0, a.event.Cutoff).UTC())
 	})
 }
 
-func (x *activation) scan(v *paged.View) error {
-	partial := map[string]bool{}
-	counts := map[string]int{}
+func (x *activation) scan(v *paged.View, now time.Time) error {
+	partial := activationFailures{}
+	attempts := map[contract.AttemptRef]bool{}
 	err := planRows(v, store.Attempts, func(v *paged.View, row int64) error {
 		a, err := attemptRow(v, row)
 		if err != nil {
 			return err
 		}
-		counts[a.Ref.Job]++
+		if attempts[a.Ref] || a.Ref.Attempt <= 0 {
+			partial.add(a.Ref.Job, "AttemptIDs")
+		}
+		attempts[a.Ref] = true
 		x.attempts++
+		// The imported control can still refer to the full grant even
+		// when the job reader uses the original inline attempt column.
 		if a.KeptRef != 0 {
-			for _, slot := range []uint64{1, 3} {
-				key := paged.Key{Space: paged.Attempt, Owner: a.KeptRef, Seq: slot}
-				found, err := v.Seek(key)
-				if err != nil && err != io.EOF {
-					return err
-				}
-				if found.Key != key {
-					partial[a.Ref.Job] = true
-				}
+			full := a
+			if err := restoreAttempt(v, &full, 1); err != nil || full.Ref != a.Ref {
+				partial.add(a.Ref.Job, "Attempt")
 			}
+		}
+		current, found, err := readCustodyAttempt(v, a.Ref)
+		if err != nil || !found || current.Ref != a.Ref {
+			partial.add(a.Ref.Job, "CustodyAttempt")
 		}
 		return nil
 	})
@@ -173,11 +179,14 @@ func (x *activation) scan(v *paged.View) error {
 				return err
 			}
 			if binding == 0 {
-				partial[j.ID] = true
+				partial.add(j.ID, "Binding")
 			}
 		}
-		if max(j.Attempt, j.LastGranted) > counts[j.ID] {
-			partial[j.ID] = true
+		for number := 1; number <= max(j.Attempt, j.LastGranted); number++ {
+			if !attempts[contract.AttemptRef{Job: j.ID, Attempt: number}] {
+				partial.add(j.ID, "AttemptIDs")
+				break
+			}
 		}
 		// Deleting slot 1 exposes the original column. A native inline
 		// job has no seed slots or embedded file dictionaries.
@@ -188,16 +197,22 @@ func (x *activation) scan(v *paged.View) error {
 				return err
 			}
 			if found.Key == worker || len(j.Outputs) > 0 || len(j.Spec.Files) > 0 || len(j.Spec.SharedInputs) > 0 {
-				partial[j.ID] = true
-				return nil
+				partial.add(j.ID, "Seed")
+			}
+		}
+		if a := j.Spec.After; a != nil && a.Piece != "" {
+			producer, err := loadControl(v, a.Job)
+			if err != nil || !slices.ContainsFunc(producer.Children, func(id string) bool {
+				child, err := loadControl(v, id)
+				return err == nil && child.Piece == a.Piece
+			}) {
+				partial.add(j.ID, "DependencyPiece")
 			}
 		}
 		links, err := originalLinks(v, &j)
 		if errors.Is(err, paged.ErrMissing) {
-			partial[j.ID] = true
-			return nil
-		}
-		if err != nil {
+			partial.add(j.ID, "Inventory")
+		} else if err != nil {
 			return err
 		}
 		x.rows = append(x.rows, activationRow{id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links})
@@ -206,16 +221,11 @@ func (x *activation) scan(v *paged.View) error {
 	if err != nil {
 		return err
 	}
-	x.checkReferences(counts, partial)
-	if len(partial) > 0 {
-		ids := make(partialRecords, 0, len(partial))
-		for id := range partial {
-			ids = append(ids, id)
-		}
-		slices.Sort(ids)
-		return ids
+	x.checkReferences(attempts, partial)
+	if err := x.readRecords(v, partial, now); err != nil {
+		return err
 	}
-	return nil
+	return partial.err()
 }
 
 // Old prune erased these ranges from their lowest key up. The immutable
