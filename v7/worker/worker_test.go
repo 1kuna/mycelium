@@ -215,16 +215,12 @@ func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
 
 type failedInstaller struct {
 	contract.Runner
-	lockTimeout *string
-	output      string
-	err         error
-	proc        contract.Process
+	output string
+	err    error
+	proc   contract.Process
 }
 
 func (f failedInstaller) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
-	if f.lockTimeout != nil {
-		*f.lockTimeout = spec.Env["UV_LOCK_TIMEOUT"]
-	}
 	_, _ = io.WriteString(spec.Logs, f.output)
 	return f.proc, f.err
 }

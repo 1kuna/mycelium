@@ -1856,6 +1856,7 @@ func must(t *testing.T, err error) {
 func TestCommandDifferential(t *testing.T) {
 	const overStep = 65 * paged.PageSize
 	big := strings.Repeat("x", overStep)
+	pageText := big[:paged.PageSize+1]
 	type trial struct {
 		generate    func() trial
 		reject      bool
@@ -1995,7 +1996,13 @@ func TestCommandDifferential(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				result := finishCommand(t, x)
+				result, err := x.finishPrivate(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if engine.data.Current() != base {
+					t.Fatal("private steps became visible")
+				}
 				checkDecision(t, in, wire, result)
 				if err := x.publish(ctx, in, result); err != nil {
 					t.Fatal(err)
@@ -2185,9 +2192,9 @@ func TestCommandDifferential(t *testing.T) {
 	for i := range keys {
 		keys[i] = fmt.Sprintf("%04d-%s", i, big[:paged.PageSize])
 	}
-	files := func() contract.FileManifest {
+	files := func(names []string) contract.FileManifest {
 		out := contract.FileManifest{}
-		for i, k := range keys {
+		for i, k := range names {
 			out[k] = ref(i + 1)
 		}
 		return out
@@ -2602,7 +2609,6 @@ func TestCommandDifferential(t *testing.T) {
 			j := e.stored(e.submit(s).ID)
 			j.StartWait = tptr(e.clock.Now())
 			j.StartBuildWait = &store.BuildWait{Machine: "builder", Receipt: "build"}
-			j.BuildPauseDeadlines = map[string]time.Time{"recipe": e.clock.Now().Add(10 * time.Minute)}
 			p := &store.Preparation{ID: "build", Key: "recipe", ProgressUntil: e.clock.Now().Add(15 * time.Minute)}
 			if !fresh {
 				p.ID = "replacement"
@@ -2717,16 +2723,18 @@ func TestCommandDifferential(t *testing.T) {
 	}
 	for _, op := range []command.Op{command.Submit, command.SubmitNotify, command.QueueReplicas} {
 		run(fmt.Sprintf("submission-%d", op), func(t *testing.T, e *env) trial {
-			for _, name := range []string{"z", "a" + big, "a" + big + "z"} {
-				must(t, e.q.SetReceiver(e.ctx, "p", name, contract.Receiver{Event: contract.EventSubmitted, URL: "https://example.invalid/" + big}))
+			// Keep the common prefix beyond the inline key and retain
+			// externalized receiver data.
+			for _, name := range []string{"z", "a" + pageText, "a" + pageText + "z"} {
+				must(t, e.q.SetReceiver(e.ctx, "p", name, contract.Receiver{Event: contract.EventSubmitted, URL: "https://example.invalid/" + pageText}))
 			}
 			s := spec("compile")
 			s.SubmissionKey = "key"
-			s.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "archive", Manifest: files()}}
+			s.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "archive", Manifest: files(keys[:2])}}
 			r := contract.SubmitRequest{Spec: s}
 			if op == command.SubmitNotify {
 				r.NotifyTarget = "completed"
-				must(t, e.q.SetReceiver(e.ctx, "p", r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
+				must(t, e.q.SetReceiver(e.ctx, "p", r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/hook"}))
 			}
 			if op == command.QueueReplicas {
 				r.QueueReplicas = true
@@ -2741,19 +2749,24 @@ func TestCommandDifferential(t *testing.T) {
 			s := spec("control")
 			s.SubmissionKey = "control"
 			if op == command.CancelKey {
-				s.Project = big[:paged.PageSize+1]
+				s.Project = pageText
 			}
 			j := e.stored(e.submit(s).ID)
-			j.Spec.Files, j.Outputs = files(), files()
+			// Keep each file source in every operation, with a whole
+			// step's worth in one input manifest for cancellation.
+			j.Spec.Files, j.Outputs = files(keys[:2]), files(keys[:2])
+			if op == command.Cancel {
+				j.Spec.Files = files(keys)
+			}
 			j.Outputs["unique-output"] = ref(101)
-			j.Checkpoint = &store.Checkpoint{Marker: ref(80), Files: files(), Machine: big}
-			j.Dependency = &contract.DependencyState{Job: "producer", Piece: "piece", State: "ready", Files: files()}
-			j.Spec.SharedInputs = map[string]contract.SharedInput{big: {Manifest: files(), SHA256: ref(81).SHA256}}
-			j.Reason, j.NeedsYou = big, big
-			j.LastHold = &contract.Hold{Reason: big}
+			j.Checkpoint = &store.Checkpoint{Marker: ref(80), Files: files(keys[:2]), Machine: pageText}
+			j.Dependency = &contract.DependencyState{Job: "producer", Piece: "piece", State: "ready", Files: files(keys[:2])}
+			j.Spec.SharedInputs = map[string]contract.SharedInput{pageText: {Manifest: files(keys[:2]), SHA256: ref(81).SHA256}}
+			j.Reason, j.NeedsYou = pageText, pageText
+			j.LastHold = &contract.Hold{Reason: pageText}
 			if op == command.Resume {
 				j.State = contract.StatePaused
-				j.Pause = &contract.JobPause{Reason: big}
+				j.Pause = &contract.JobPause{Reason: pageText}
 				j.PauseRevision = 1
 			}
 			seedJob(t, e, j)
@@ -2773,11 +2786,11 @@ func TestCommandDifferential(t *testing.T) {
 			producer := e.stored(e.submit(spec("produce")).ID)
 			consumer := e.stored(e.submit(spec("consume")).ID)
 			producer.State, producer.FinishedAt = contract.StateSucceeded, tptr(e.clock.Now())
-			producer.Spec.Outputs = map[string]string{big: "output"}
+			producer.Spec.Outputs = map[string]string{pageText: "output"}
 			if !missing {
-				producer.Outputs = contract.FileManifest{big: ref(2)}
+				producer.Outputs = contract.FileManifest{pageText: ref(2)}
 			}
-			consumer.Spec.After = &contract.PieceDependency{Job: producer.ID, Outputs: map[string]string{big + "dest": big}}
+			consumer.Spec.After = &contract.PieceDependency{Job: producer.ID, Outputs: map[string]string{pageText + "dest": pageText}}
 			consumer.Dependency = &contract.DependencyState{State: "blocked"}
 			seedJob(t, e, producer)
 			seedJob(t, e, consumer)
@@ -2836,8 +2849,8 @@ func TestCommandDifferential(t *testing.T) {
 	for _, op := range []command.Op{command.RecordCompletionDelivery, command.RecordSubmissionDelivery} {
 		for _, success := range []bool{false, true} {
 			run(fmt.Sprintf("delivery-%d-success-%t", op, success), func(t *testing.T, e *env) trial {
-				name := "hook" + big
-				r := contract.Receiver{URL: "https://example.invalid/" + big}
+				name := "hook" + pageText
+				r := contract.Receiver{URL: "https://example.invalid/" + pageText}
 				submission := op == command.RecordSubmissionDelivery
 				if submission {
 					r.Event = contract.EventSubmitted
@@ -2845,7 +2858,7 @@ func TestCommandDifferential(t *testing.T) {
 				must(t, e.q.SetReceiver(e.ctx, "p", name, r))
 				r, err := e.q.Receiver(e.ctx, "p", name)
 				must(t, err)
-				old := contract.WebhookOutcome{Failures: 2, Receiver: r.Digest(), Error: big}
+				old := contract.WebhookOutcome{Failures: 2, Receiver: r.Digest(), Error: pageText}
 				j := store.Job{ID: "job", Spec: spec("run"), Queued: e.clock.Now(), FinishedAt: tptr(e.clock.Now()), Notify: name, State: contract.StateSucceeded}
 				id, finished := j.ID, strings.TrimSuffix(j.FinishedAt.UTC().Format(time.RFC3339Nano), "Z")
 				var value any = old
@@ -2891,13 +2904,15 @@ func TestCommandDifferential(t *testing.T) {
 			} else {
 				a.ExpiredAt = tptr(e.clock.Now())
 				j := e.stored(id)
-				j.Spec.Project = big
+				j.Spec.Project = pageText
 				j.WorkRecipe = ""
 				seedJob(t, e, j)
 			}
-			a.Machine, a.Session, a.VariantKey = "disconnected", big, big
-			a.Devices = keys
-			a.Kept = files()
+			a.Machine, a.Session, a.VariantKey = "disconnected", pageText, pageText
+			a.Devices, a.Kept = keys[:2], files(keys[:2])
+			if !unsent {
+				a.Kept = files(keys)
+			}
 			must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
 			e.q.mu.Lock()
 			e.q.attempts[key] = &a
@@ -2908,6 +2923,7 @@ func TestCommandDifferential(t *testing.T) {
 	// Drive the complete command sequence against every generated seed.
 	// A fresh request identity forces the keyed retry through the executor.
 	// Each command reads the preceding one's published projection.
+	// Small command inputs let the seeded schema field drive the test.
 	sequence := func(t *testing.T, e *env, id string, running bool) trial {
 		j := e.stored(id)
 		producer := e.stored(e.submit(spec("producer")).ID)
@@ -2930,7 +2946,7 @@ func TestCommandDifferential(t *testing.T) {
 
 		s := spec("bound")
 		s.SubmissionKey = "bound"
-		s.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "archive", Manifest: files()}}
+		s.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "archive", Manifest: contract.FileManifest{"input": ref(1)}}}
 		s.After = &contract.PieceDependency{Job: consumer.ID, Outputs: map[string]string{"result": "out"}}
 		if consumer.Spec.Project != s.Project {
 			// A migrated project can exceed today's structured input
@@ -2967,7 +2983,7 @@ func TestCommandDifferential(t *testing.T) {
 			}
 			return nil, e.q.RecordSubmissionDelivery(e.ctx, heads[0].Payload.ID, contract.WebhookOutcome{Delivered: true})
 		}}
-		pause := contract.PauseJobRequest{Reason: big}
+		pause := contract.PauseJobRequest{Reason: "pause"}
 		target := id
 		if running {
 			// The live attempt participates in the yield and the stop
@@ -2980,11 +2996,10 @@ func TestCommandDifferential(t *testing.T) {
 			resumeTrial(e, target, contract.ResumeJobRequest{IfRevision: 1}), cancelTrial(e, id))
 		return resolve
 	}
-	// Walk the durable schema rather than enumerating examples. For each
-	// independent text, map and slice, generate a value exceeding the step
-	// budget. Batch the mutations so every seed fits the snapshot limit.
-	// The identity/enum fields and relational objects use their protocol
-	// maxima and coherent edges in the command matrix above.
+	// Walk the durable schema with values that spill across pages. The
+	// command matrix above separately exercises fields and collections
+	// exceeding the entire step budget.
+	pageKeys := []string{"a" + pageText, "b" + pageText}
 	type mutation struct {
 		path string
 		fill func(reflect.Value)
@@ -3029,9 +3044,9 @@ func TestCommandDifferential(t *testing.T) {
 			case reflect.String:
 				add(func(v reflect.Value) {
 					if path == "Job.Spec.StartWindow" {
-						v.SetString(strings.Repeat("0", overStep) + "1s")
+						v.SetString(strings.Repeat("0", len(pageText)) + "1s")
 					} else {
-						v.SetString(big)
+						v.SetString(pageText)
 					}
 				})
 			case reflect.Map:
@@ -3039,7 +3054,7 @@ func TestCommandDifferential(t *testing.T) {
 					if v.IsNil() {
 						v.Set(reflect.MakeMap(typ))
 					}
-					for i, key := range keys {
+					for i, key := range pageKeys {
 						value := reflect.Zero(typ.Elem())
 						if typ.Elem() == reflect.TypeFor[contract.FileRef]() {
 							value = reflect.ValueOf(ref(i + 1))
@@ -3066,15 +3081,15 @@ func TestCommandDifferential(t *testing.T) {
 				case reflect.Uint8:
 					add(func(v reflect.Value) {
 						if typ == reflect.TypeFor[json.RawMessage]() {
-							v.SetBytes([]byte("\"" + big + "\""))
+							v.SetBytes([]byte("\"" + pageText + "\""))
 						} else {
-							v.SetBytes([]byte(big))
+							v.SetBytes([]byte(pageText))
 						}
 					})
 				case reflect.String:
 					add(func(v reflect.Value) {
-						list := reflect.MakeSlice(typ, len(keys), len(keys))
-						for i, key := range keys {
+						list := reflect.MakeSlice(typ, len(pageKeys), len(pageKeys))
+						for i, key := range pageKeys {
 							list.Index(i).SetString(key)
 						}
 						v.Set(list)

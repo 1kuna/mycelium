@@ -12,7 +12,7 @@ import (
 )
 
 // Keep only a bounded tail for the worker and job logs.
-const installerOutputLimit = 4096
+const installerOutputLimit = contract.PreparationLogTailLimit
 
 type installerOutput struct {
 	tail  []byte

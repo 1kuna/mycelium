@@ -252,14 +252,10 @@ func TestPreparationInstallerEvidence(t *testing.T) {
 			h := newHarness(t)
 			proc := newProc(ref1, contract.AttemptDirs{}, h.ev)
 			proc.exit(contract.Exit{Code: 1})
-			var timeout string
-			h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: proc, output: tc.output, lockTimeout: &timeout})
+			h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: proc, output: tc.output})
 			ctx, cancel := context.WithCancelCause(t.Context())
 			p := &preparation{key: "fixture", id: "request", logs: tc.logs, cancel: cancel, done: make(chan struct{})}
 			h.w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, Build: []string{"/fixture-installer"}}, 1)
-			if timeout != fmt.Sprint(int(contract.EnvironmentBuildLimit/time.Second)) {
-				t.Fatalf("prewarm lock timeout = %q", timeout)
-			}
 			checkin := h.w.checkin()
 			report := checkin.Environments[p.key]
 			want := contract.BuildDiagnosticReason(tc.code) + " (exit 1)"
@@ -546,49 +542,46 @@ func TestSetupBurstSharesPrewarmPermit(t *testing.T) {
 	}
 }
 
-func TestPreparationTimeoutAndYield(t *testing.T) {
-	for _, name := range []string{"timeout", "yield"} {
-		t.Run(name, func(t *testing.T) {
-			h := newHarness(t)
-			entered := make(chan struct{}, 1)
-			h.w.cfg.Envs = stalledEnvs{entered: entered}
-			h.w.sample.FreeCPUs = 2
-			h.w.sample.Pools = []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}
-			h.w.memoryAt = h.clock.Now()
-			recipe := &contract.EnvironmentRecipe{Key: "experiment"}
-			needed := map[string]string{recipe.Key: "experiment", "production": "production"}
-			h.w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request", Needed: needed})
-			select {
-			case <-entered:
-			case <-time.After(time.Second):
-				t.Fatal("build never entered")
-			}
-			h.w.mu.Lock()
-			done := h.w.preparation.done
-			h.w.mu.Unlock()
-			if name == "timeout" {
-				h.clock.Advance(2 * time.Hour)
-			} else {
-				h.w.applyPreparation(contract.CheckinReply{PrepareKey: "production", Needed: needed})
-			}
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				h.w.stopPreparation()
-				t.Fatal("build kept the slot")
-			}
-			if h.freeSetups() != 2 {
-				t.Fatal("preparation kept its permit")
-			}
-			report := h.w.prepFailures[recipe.Key]
-			if name == "timeout" {
-				if report.State != contract.EnvironmentFailed || report.PrepareID != "request" ||
-					report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed {
-					t.Fatalf("timeout must debit the matching build receipt: %+v", report)
-				}
-			} else if report.Cause != nil {
-				t.Fatalf("yield must not spend a retry: %+v", report)
-			}
-		})
+func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
+	h := newHarness(t)
+	entered := make(chan struct{}, 1)
+	h.w.cfg.Envs = stalledEnvs{entered: entered}
+	h.w.sample.FreeCPUs = 2
+	h.w.sample.Pools = []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}
+	h.w.memoryAt = h.clock.Now()
+	recipe := &contract.EnvironmentRecipe{Key: "experiment"}
+	h.w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"})
+	t.Cleanup(h.w.stopPreparation)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("build never entered")
+	}
+	h.w.mu.Lock()
+	done := h.w.preparation.done
+	h.w.mu.Unlock()
+	h.clock.Advance(2*time.Hour + time.Second)
+	report := h.w.checkin().Environments[recipe.Key]
+	if report.State != contract.EnvironmentBuilding || report.PrepareID != "request" ||
+		report.BuildElapsed == nil || *report.BuildElapsed <= 2*time.Hour || h.freeSetups() != 1 {
+		t.Fatalf("slow build lost its receipt or permit: %+v", report)
+	}
+	h.w.mu.Lock()
+	canceled := h.w.preparation == nil || h.w.preparation.ctx.Err() != nil
+	h.w.mu.Unlock()
+	if canceled {
+		t.Fatal("slow build was canceled")
+	}
+	h.w.applyPreparation(contract.CheckinReply{PrepareKey: "production"})
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("build kept the slot after a yield")
+	}
+	if h.freeSetups() != 2 {
+		t.Fatal("preparation kept its permit")
+	}
+	if report := h.w.checkin().Environments[recipe.Key]; report.Cause != nil {
+		t.Fatalf("yield must not spend a retry: %+v", report)
 	}
 }
