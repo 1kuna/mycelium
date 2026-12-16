@@ -41,17 +41,21 @@ func (f *fleet) call(method, path string, body any) (int, []byte) {
 }
 
 // like checks a v7 reply against r6.77's published example of the same
-// situation: it satisfies every pinned schema of its kind, every field the
-// example gives a value carries one too (nested objects included), and the
+// situation: it validates against its published schemas and preserves the
+// example's fields, except for the retired project priority policy. The
 // fields that say what happened (state, release, code, ...) are equal.
 func like(t *testing.T, kind pinned.Kind, example string, body []byte) map[string]any {
 	t.Helper()
 	if err := pinned.Check(kind, body); err != nil {
-		t.Errorf("%s: fails the pinned %s schemas:\n%v\nreply: %s", example, kind, err, body)
+		t.Errorf("%s: fails the %s schemas:\n%v\nreply: %s", example, kind, err, body)
 	}
 	want, err := pinned.Example(example)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if kind == pinned.Job {
+		// MY-78 replaces the project policy with spec.job_priority in job-v2.
+		delete(want, "priority_policy")
 	}
 	var got map[string]any
 	if err := json.Unmarshal(body, &got); err != nil {
@@ -98,8 +102,8 @@ func present(want, got map[string]any, at string, missing *[]string) {
 }
 
 // Every r6.77 published example reply (docs/schemas/examples), reproduced on
-// v7 through the consumer routes. Each answers in r6.77's shape and with
-// r6.77's content. Examples with no v7 situation are listed in skipped.
+// v7 through the consumer routes. Examples with no v7 situation are listed
+// in skipped.
 func TestR677ExampleReplies(t *testing.T) {
 	t.Parallel()
 	seen := map[string]bool{}
