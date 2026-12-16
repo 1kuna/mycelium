@@ -59,13 +59,13 @@ release_linux_tests() {
 }
 if [[ $mode == release ]]; then
   go vet ./...
-  # Keep the non-race latency checks free of competing package suites.
+  # Keep the core envelopes and planner latency checks away from other packages.
   # Give each command acceptance suite its own Go package timeout.
   # Require a passing test in each invocation, including the remaining core tests.
   packages=()
   for package in "$@"; do
     if [[ $package == ./v7/core ]]; then
-      release_tests -p=1 -tags=demand_release -parallel=1 -timeout=45m -run '^Test(Demand|Remaining|Fanout)ReleaseEnvelope$' "$package" | python3 scripts/gate-test-output.py "$package"
+      release_tests -p=1 -tags=demand_release -parallel=2 -timeout=45m -run '^Test(Demand|Remaining|Fanout)ReleaseEnvelope$' "$package" | python3 scripts/gate-test-output.py "$package"
       suites=(TestCommandJobFanout TestCommandJobHistory TestCommandDifferential)
       for suite in "${suites[@]}"; do
         release_tests -run "^$suite$" "$package" | python3 scripts/gate-test-output.py "$package"
