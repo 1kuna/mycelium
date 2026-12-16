@@ -61,7 +61,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
 	}
-	if failed := w.prepFailures[r.Key]; failed.RetryAt != nil && w.clock.Now().Before(*failed.RetryAt) {
+	if w.prepFailures[r.Key].WaitingToRetry(w.clock.Now(), w.sample) {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
@@ -113,6 +113,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		switch {
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
+		case !buildFailed && headroom != nil && headroom.Code == contract.CauseDiskHeadroom:
+			reading := w.sample.BuildDiskReading()
+			report.RetryAt, report.RetryDisk = nil, &reading
+			report.Detail = "waiting for more space on the environment cache volume"
+			w.requestSample()
 		case !buildFailed && (pressureStoppedBuild || headroom != nil):
 			report.Detail = "waiting for host or disk headroom to retry the build"
 		case failure.Code == contract.CauseEnvironmentNotReady:

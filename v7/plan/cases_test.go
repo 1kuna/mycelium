@@ -273,6 +273,33 @@ func TestSharedPreparationDoesNotSpendRetryOnFailedHost(t *testing.T) {
 	}
 }
 
+func TestPreparationRetryUsesNewCacheVolumeRoom(t *testing.T) {
+	const gib = 1 << 30
+	m := node("a", 16, 128, card{"cuda:0", "cuda", 24})
+	m.Prewarm = true
+	m.Sample.DiskAt = t0
+	m.Sample.Disk = []contract.DiskVolume{{
+		ID: "cache", CacheRoot: true, StateRoot: true, RoomBytes: 8 * gib, LentBytes: 20 * gib,
+	}}
+	failedOn := m.Sample.BuildDiskReading()
+	m.Environments = map[string]contract.EnvironmentPreparation{"shared": {
+		State: contract.EnvironmentFailed, RetryDisk: &failedOn, Detail: "waiting for more space on the environment cache volume",
+	}}
+	j := cardJob("queued", "cuda", 1, 4, 16, 20)
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "shared"}
+	s := snapshot([]contract.MachineView{m}, j)
+	s.Now = t0.Add(time.Hour)
+	if p := planChecked(t, s); p.Prewarm[m.ID] != nil || p.Environments[j.ID].Detail != m.Environments["shared"].Detail {
+		t.Fatalf("unchanged evidence should keep the build waiting: %+v", p)
+	}
+	s.Now = t0.Add(time.Second)
+	s.Machines[0].Sample.DiskAt = s.Now
+	s.Machines[0].Sample.Disk[0].RoomBytes += gib
+	if p := planChecked(t, s); p.Prewarm[m.ID] == nil {
+		t.Fatalf("fresh cache room should allow a build immediately: %+v", p)
+	}
+}
+
 func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 	warm := node("warm", 16, 128, card{"cuda:0", "cuda", 24})
 	cold := node("cold", 16, 128, card{"cuda:0", "cuda", 24})

@@ -108,7 +108,7 @@ func (p *pass) canChoosePreparation(r *route) bool {
 func (p *pass) canPrepare(r *route) bool {
 	m := r.m
 	state := m.v.Environments[r.missing.Key]
-	if state.RetryAt != nil && p.now.Before(*state.RetryAt) {
+	if state.WaitingToRetry(p.now, m.v.Sample) {
 		return false
 	}
 	if !m.v.Prewarm || m.block != nil || p.preparationDiskBlocked(r) {

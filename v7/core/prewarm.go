@@ -176,7 +176,7 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 		return "", nil
 	}
 	state := c.Environments[r.Key]
-	if state.RetryAt != nil && w.now.Before(*state.RetryAt) {
+	if state.WaitingToRetry(w.now, c.Sample) {
 		return "", nil
 	}
 	if state.State == contract.EnvironmentBuilding {
