@@ -37,6 +37,8 @@ func processStartError(err error) error {
 	case processCapacityError(err):
 		cause.Code = contract.CauseProcessCapacity
 		cause.Reason = "waiting for the operating system to make room for a new process"
+	case descriptorCapacityError(err):
+		return supervisorDescriptorError(err)
 	case supervisorAccessError(err):
 		cause.Code = contract.CauseSupervisorAccess
 		cause.Reason = "restore the worker's supervisor executable and its execution permissions"
@@ -44,6 +46,16 @@ func processStartError(err error) error {
 		return launchError(err, launchUnavailable)
 	}
 	return &contract.CauseError{Cause: cause, Err: err}
+}
+
+func supervisorDescriptorError(err error) error {
+	if !descriptorCapacityError(err) {
+		return err
+	}
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "launch", Class: "host", Code: contract.CauseDescriptorCapacity,
+		Reason: "waiting for the operating system to make room for supervisor file handles",
+	}, Err: err}
 }
 
 func launchResource(err error) string {
