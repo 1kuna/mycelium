@@ -489,6 +489,17 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 	}
 }
 
+func TestStatusPrintsWorkerBinaryAndService(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"hyphas":[{"id":"worker-a","version":"v7.0.1","worker_service":"pending: Delegate=memory cpu -> Delegate=memory cpu io"}]}`)
+	}))
+	defer srv.Close()
+	out, stderr, code := runCLI(t, srv.URL, "", "status")
+	if code != 0 || !strings.Contains(out, "worker-a reported binary v7.0.1 · worker service pending: Delegate=memory cpu -> Delegate=memory cpu io") {
+		t.Fatalf("plain status exit %d: stdout %q, stderr %q", code, out, stderr)
+	}
+}
+
 func TestStatusPrintsWheelImageWithdrawal(t *testing.T) {
 	const reason = "the worker could not create a copy-on-write environment view"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
