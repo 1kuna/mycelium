@@ -155,6 +155,9 @@ infrastructure loss.
 - `extension` (`name`, `version`, `digest`): the registered extension it runs,
   from its first grant. It stays after the job succeeds, fails or is cancelled;
   cite this `digest` as the exact extension a finished job ran.
+An installer that exhausts its background RAM allocation can retry when a
+fresh reading supports a larger allocation.
+
 - `environment_preparation`: the worker preparing the next missing recipe
   and its state. A route needs its main and sidecar images ready before it
   can receive a grant. If a worker loses build isolation, the job can use

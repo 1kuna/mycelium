@@ -188,6 +188,8 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 	p.out.Reasons[j.v.ID] = reason
 }
 
-func (m *machine) builderRoom() bool {
-	return !m.v.Sample.MemoryStale && !m.startHeld && !m.released && m.pools["ram"] != nil && m.pools["ram"].slack > 0
+func (m *machine) builderRoom(key string) bool {
+	ram := m.pools["ram"]
+	return !m.v.Sample.MemoryStale && !m.startHeld && !m.released && ram != nil && ram.slack > 0 &&
+		!m.v.Environments[key].WaitingForBuildRAM(m.v.Sample, uint64(ram.slack))
 }

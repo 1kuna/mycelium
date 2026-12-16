@@ -439,6 +439,7 @@ type EnvironmentPreparation struct {
 	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // live build only, measured on the worker's clock
 	PrepareID      string         `json:"prepare_id,omitempty"`      // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`           // absent for resource waits
+	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
 }
 
 // BuildDiskWait records the cache-volume reading at an allocation refusal.
@@ -476,6 +477,17 @@ func OtherPreparation(reports map[string]EnvironmentPreparation, key string) str
 		}
 	}
 	return first
+}
+
+// BuildRAMWait records the failed allocation budget and the newest sample
+// the worker had when it observed the installer refusal.
+type BuildRAMWait struct {
+	At   time.Time `json:"at"`
+	Room uint64    `json:"room"`
+}
+
+func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample, room uint64) bool {
+	return p.RetryRAM != nil && (sample.MemoryStale || !sample.At.After(p.RetryRAM.At) || room <= p.RetryRAM.Room)
 }
 
 // EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
