@@ -76,7 +76,7 @@ def select(base):
     selection = {
         "skills": ".",
         "v7/plan": ".",
-        "v7/scenario": "^(TestPlacement|TestRestart|TestScenarioWorker|TestWait|TestJobRepliesSatisfyPinnedSchemas)$",
+        "v7/scenario": "^(TestPlacement|TestRestart|TestScenarioWorker|TestWait|TestJobRepliesSatisfyJobReplySchema)$",
     }
     packages = output("go", "list", "-f", "{{.ImportPath}}", "./...")
     for package in affected_packages(paths, {name.removeprefix("mycelium/") for name in packages}):

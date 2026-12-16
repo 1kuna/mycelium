@@ -256,7 +256,8 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, observe func(
 				shown[w.ID], ended[w.ID] = line, w.State.Terminal()
 			}
 			if !w.State.Terminal() {
-				pending[ids[i]] = w.Revision
+				delete(pending, ids[i])
+				pending[w.ID] = w.Revision
 				continue
 			}
 			delete(pending, ids[i])

@@ -1,8 +1,12 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,8 +21,7 @@ import (
 // bounded decisions: the finished job with its attempt, logs and
 // observation goes; the recent and live jobs and the learning stay.
 // A removal cut short by a decision's budget resumes in the next one, and
-// a cancel succeeds between any two decisions, including while a fan-out's
-// pieces outlive their expired parent.
+// a cancel succeeds between any two decisions.
 func TestCommandRecordRetention(t *testing.T) {
 	e := newEnv(t)
 	// Imported observations are not in time order: a young row leads.
@@ -65,8 +68,9 @@ func TestCommandRecordRetention(t *testing.T) {
 	e.clock.Advance(RecordRetention - 30*time.Minute)
 	r, _, _ := migrateCommands(t, e)
 	cutoff := e.clock.Now().Add(-RecordRetention).UnixNano()
+	applyEvent(t, r, command.Event{Op: command.Prune, Phase: pruneReferences}, testChoices(r))
 	decisions := 0
-	// Pieces go in the pass after the one that removes their parent.
+	// A second pass must not fold an observation twice.
 	for range 2 {
 		for _, phase := range pruneOrder {
 			var next uint64
@@ -78,13 +82,13 @@ func TestCommandRecordRetention(t *testing.T) {
 				if res.Removed > pruneDecision {
 					t.Fatalf("phase %d removed %d in one decision", phase, res.Removed)
 				}
-				if phase == pruneJobs && len(spare) > 0 {
+				if phase == pruneDetached && len(spare) > 0 {
 					f := testChoices(r)
 					f.Clock = e.clock.Now().UnixNano()
 					jobCommandAt(t, r, command.Request{Op: command.Cancel, First: spare[0]}, nil, f)
 					spare = spare[1:]
 				}
-				if phase == pruneJobs || phase == pruneObservations {
+				if phase == pruneDetached || phase == pruneObservations {
 					if next = res.Next; next == 0 {
 						break
 					}
@@ -127,4 +131,773 @@ func TestCommandRecordRetention(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+func indexJobLinks(t *testing.T, r *executor) {
+	t.Helper()
+	applyEvent(t, r, command.Event{Op: command.Prune, Phase: pruneReferences}, workerChoices(r, 2))
+}
+
+// A live family may have a large shared dictionary. Only its control
+// references and the immutable Supersedes field matter to expiry.
+func TestDetachedSharedInput(t *testing.T) {
+	t.Run("native", func(t *testing.T) { checkDetachedSharedInput(t, false) })
+	t.Run("imported", func(t *testing.T) { checkDetachedSharedInput(t, true) })
+}
+
+func checkDetachedSharedInput(t *testing.T, imported bool) {
+	e := newEnv(t)
+	protected := e.submit(spec("protected"))
+	expired := e.submit(spec("expired"))
+	for _, id := range []string{protected.ID, expired.ID} {
+		_, err := e.q.Cancel(e.ctx, id)
+		must(t, err)
+	}
+	e.clock.Advance(RecordRetention + time.Hour)
+	s := spec("live")
+	s.Supersedes = protected.ID
+	s.FanOut = &contract.FanOut{}
+	for i := range 128 {
+		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece-%d", i)})
+	}
+	files := contract.FileManifest{}
+	entries := 600
+	if imported {
+		entries = 60
+	}
+	for i := range entries {
+		files[fmt.Sprintf("%04d/%s", i, strings.Repeat("x", 8192))] = ref(i + 1)
+	}
+	s.SharedInputs = map[string]contract.SharedInput{"data": {NAS: "archive", Manifest: files}}
+	var live string
+	if imported {
+		live = e.submit(s).ID
+	}
+	r, _, _ := migrateCommands(t, e)
+	startPrime := time.Now()
+	indexJobLinks(t, r)
+	t.Logf("initial index %s", time.Since(startPrime))
+	if !imported {
+		got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2))
+		must(t, json.Unmarshal(got.Result, &live))
+	}
+	a := adminCommand{event: command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: e.clock.Now().Add(-RecordRetention).UnixNano()}}
+	start := time.Now()
+	must(t, a.preparePrune(t.Context(), r, r.data.Current()))
+	t.Logf("128 pieces, %d shared entries, expiry preparation %s", entries, time.Since(start))
+	family := a.value.(*jobExpiry).family
+	if len(family) != 1 || family[0].ID != expired.ID {
+		t.Fatal("lost live supersession reference or failed to detach unrelated job")
+	}
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		j, err := loadControl(v, live)
+		if err != nil {
+			return err
+		}
+		if len(j.Children) != 128 || j.SpecRef == 0 {
+			t.Fatal("missing external family spec")
+		}
+		for _, id := range append(j.Children, live) {
+			key, err := store.PagedData(v, store.Jobs, id)
+			if err != nil {
+				return err
+			}
+			links, err := readLinks(v, store.RowNumber(key))
+			if err != nil {
+				return err
+			}
+			if string(links[2][:]) != linkDigest(protected.ID) {
+				t.Fatal("lost supersession link")
+			}
+		}
+		return nil
+	}))
+}
+
+// The executor may replace or clear a pointer before the job expires.
+// Exercise every immutable payload namespace, then clear the current
+// pointers. Only the publication index can still find these allocations.
+func TestDetachedOwners(t *testing.T) {
+	r, _, _ := migrateCommands(t, newEnv(t))
+	indexJobLinks(t, r)
+	got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, spec("ledger"), workerChoices(r, 2))
+	var id string
+	must(t, json.Unmarshal(got.Result, &id))
+	jobCommandAt(t, r, command.Request{Op: command.Cancel, First: id}, nil, workerChoices(r, 2))
+	base := r.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	var keys []paged.Key
+	var independent paged.Key
+	must(t, r.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		_, err := store.EditPaged(b, next.Sequence, t0.UnixNano(), &paged.Cursor{}, func(tx *store.PagedTx) (bool, error) {
+			data, err := store.PagedData(b.View(), store.Jobs, id)
+			if err != nil {
+				return false, err
+			}
+			independent = store.DeliveryPrefix(store.RowNumber(data))
+			if err := putJSON(b, independent, "unrelated"); err != nil {
+				return false, err
+			}
+			seq := next.Sequence
+			j := pagedJob{Job: store.Job{ID: id}, SpecRef: seq, OutputRef: seq, CheckpointRef: seq, DependencyRef: seq, PauseRef: seq, FamilyRef: seq, TargetRef: seq, ProjectRef: seq}
+			step := jobStep{v: b.View(), tx: tx, f: command.Facts{Sequence: seq - 1}}
+			if err := step.recordPayloads(&j); err != nil {
+				return false, err
+			}
+			for space := paged.Configuration; space <= paged.Maintenance; space++ {
+				owner := seq
+				switch space {
+				case paged.History, paged.Piece:
+					owner = data.Seq
+				case paged.Configuration, paged.Fact, paged.Receipt, paged.Fence, paged.Event, paged.Log, paged.Counter, paged.Column, paged.Lookup, paged.Delivery, paged.Receiver, paged.Fragment, paged.Work, paged.RetiredSession, paged.Extension, paged.Demand, paged.DemandMember, paged.Expiry, paged.Maintenance:
+					continue
+				case paged.Attempt, paged.Worker:
+					continue // exercised by the staged worker cycles
+				}
+				key := paged.Key{Space: space, Owner: owner, Seq: 9, Ordinal: 7}
+				keys = append(keys, key)
+				if err := putJSON(b, key, "owned"); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
+		})
+		return err
+	}))
+	event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(time.Hour).UnixNano()}
+	for {
+		got := applyEvent(t, r, event, workerChoices(r, 2))
+		var out pruneResult
+		must(t, json.Unmarshal(got.Result, &out))
+		event.Ordinal = out.Next
+		if out.Next == 0 {
+			break
+		}
+	}
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		for _, key := range keys {
+			if err := v.Copy(key, io.Discard); !errors.Is(err, paged.ErrMissing) {
+				t.Fatalf("owned payload survived: %v %v", key, err)
+			}
+		}
+		var payload string
+		if err := readJSON(v, independent, &payload); err != nil || payload != "unrelated" {
+			t.Fatalf("delivery damaged: %q %v", payload, err)
+		}
+		return v.Verify()
+	}))
+}
+
+// Restore every committed intermediate state into a new owner. The first
+// pass uses the previous release's command to leave a partial deletion.
+func TestDetachedRecovery(t *testing.T) {
+	e := newEnv(t)
+	s := spec("accepted")
+	s.Outputs = map[string]string{"out": "out"}
+	s.SubmissionKey = "key"
+	old := e.submit(s)
+	ran := e.start("m", "s")
+	e.blobs.add(ref(7))
+	code := 0
+	result := contract.AttemptResult{Ref: ran, Machine: "m", Session: "s", Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute, Outputs: contract.FileManifest{"out": ref(7)}}
+	must(t, e.q.Complete(e.ctx, result))
+	e.checkin("m", "s")
+	e.checkin("m", "s")
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		// Three migrated attempts each need two source deletions and a
+		// row removal. The old eight-edit budget cuts the third mid-removal.
+		var a store.Attempt
+		if _, err := tx.Get(store.Attempts, store.AttemptID(ran), &a); err != nil {
+			return err
+		}
+		for range 2 {
+			a.Ref.Attempt++
+			if err := tx.PutAttempt(&a); err != nil {
+				return err
+			}
+		}
+		for range 3 * pruneDecision {
+			if _, err := tx.Append(store.Logs, store.LogRow{Job: old.ID, At: t0, Text: "line"}, old.ID, t0.UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	split := spec("split")
+	split.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	// Keep background planning from granting a piece between submission
+	// and cancellation. The accepted attempt is the only old observation.
+	split.Needs.Tools = []string{"absent"}
+	expired := e.submit(split)
+	_, err = e.q.Cancel(e.ctx, expired.ID)
+	must(t, err)
+	e.clock.Advance(RecordRetention + time.Hour)
+	keep := spec("keep")
+	keep.Outputs = s.Outputs
+	recent := e.submit(keep)
+	active := e.start("m", "s")
+	e.blobs.add(ref(9))
+	retry := result
+	retry.Ref = active
+	retry.Outputs = contract.FileManifest{"out": ref(9)}
+	family := e.submit(split)
+	r, _, _ := migrateCommands(t, e)
+	term := uint64(2)
+	choices := func() command.Facts {
+		f := workerChoices(r, term)
+		f.Clock = e.clock.Now().UnixNano()
+		return f
+	}
+	_, _, err = workerCommandAt(t, r, command.Complete, retry, choices())
+	must(t, err)
+	cutoff := e.clock.Now().Add(-RecordRetention).UnixNano()
+	prune := func(phase, next uint64) pruneResult {
+		receipt := applyEvent(t, r, command.Event{Op: command.Prune, Phase: phase, Cutoff: cutoff, Ordinal: next}, choices())
+		var out pruneResult
+		must(t, json.Unmarshal(receipt.Result, &out))
+		return out
+	}
+	prune(pruneObservations, 0)
+	if prune(pruneJobs, 0).Next == 0 {
+		t.Fatal("expected interrupted previous-release deletion")
+	}
+	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
+		row, err := firstRow(v, store.Attempts, "job", old.ID)
+		if err != nil || row == 0 {
+			t.Fatalf("missing interrupted attempt: %v", err)
+		}
+		a, err := attemptRow(v, row)
+		if err != nil {
+			return err
+		}
+		if err := restoreAttempt(v, &a, 1); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expected partially reclaimed source: %v", err)
+		}
+		return nil
+	}))
+	indexJobLinks(t, r)
+	// Check in before even the first cleanup command. This restored attempt
+	// used to send the worker down the missing source-slot path.
+	report := workerRound(1)
+	broken := ran
+	broken.Attempt += 2
+	report.Attempts = []contract.AttemptReport{{Ref: broken, Phase: contract.PhaseReleased}}
+	checkinCommand(t, r, report, term)
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		if _, ok, err := readCustodyAttempt(v, broken); err != nil || ok {
+			t.Fatalf("partially deleted attempt visible after activation: %v", err)
+		}
+		return nil
+	}))
+	var next uint64
+	interruptions := 0
+	for {
+		out := prune(pruneDetached, next)
+		prior := r
+		r = planCopy(t, prior)
+		must(t, prior.data.Close())
+		term++
+		interruptions++
+		before := r.data.Current()
+		_, changed, err := workerCommandAt(t, r, command.Complete, result, choices())
+		if !errors.Is(err, contract.ErrStale) || changed != nil {
+			t.Fatalf("expired attempt accepted: %v", err)
+		}
+		_, changed, err = workerCommandAt(t, r, command.Complete, retry, choices())
+		must(t, err)
+		if changed != nil || r.data.Current() != before {
+			t.Fatal("completion retry committed twice")
+		}
+		jobCommandAt(t, r, command.Request{Op: command.Cancel, First: family.ID}, nil, choices())
+		must(t, r.data.Read(e.ctx, func(v *paged.View) error {
+			if active, err := detachedExpiryActive(v); err != nil || !active {
+				t.Fatalf("lost activation: %v", err)
+			}
+			if err := v.Verify(); err != nil {
+				return err
+			}
+			if _, err := loadControl(v, old.ID); !errors.Is(err, paged.ErrMissing) {
+				t.Fatalf("expired job visible: %v", err)
+			}
+			if _, ok, err := readCustodyAttempt(v, ran); err != nil || ok {
+				t.Fatalf("expired attempt visible: %v", err)
+			}
+			kept, err := loadJob(v, recent.ID)
+			if err != nil {
+				return err
+			}
+			if kept.Outputs["out"] != ref(9) {
+				t.Fatal("lost accepted digest")
+			}
+			a, ok, err := readCustodyAttempt(v, active)
+			if err != nil || !ok || !a.Released {
+				t.Fatalf("lost release: %v", err)
+			}
+			var learned learn.State
+			if _, err := pagedRow(v, store.Settings, learnedSetting, &learned); err != nil || learned.Folded != 1 {
+				t.Fatalf("folded %d: %v", learned.Folded, err)
+			}
+			_, err = loadJob(v, expired.ID)
+			if err != nil && !errors.Is(err, paged.ErrMissing) {
+				return err
+			}
+			detached := err != nil
+			for _, child := range expired.FanOut.Children {
+				_, err := loadJob(v, child)
+				if errors.Is(err, paged.ErrMissing) != detached || !detached && err != nil {
+					t.Fatalf("partial family: %v", err)
+				}
+			}
+			for _, id := range append([]string{family.ID}, family.FanOut.Children...) {
+				j, err := loadJob(v, id)
+				if err != nil || !j.State.Terminal() {
+					t.Fatalf("incomplete cancel %s: %v", id, err)
+				}
+			}
+			return nil
+		}))
+		if out.Next == 0 {
+			break
+		}
+		// Simulate losing the reply and the caller's scan position once.
+		next = out.Next
+		if interruptions == 1 {
+			next = 0
+		}
+	}
+	if interruptions < 4 {
+		t.Fatalf("only %d boundaries", interruptions)
+	}
+	t.Logf("restored %d successive expiry decisions", interruptions)
+}
+
+// Original seed controls omit deletion receipts. A young receipt on a
+// piece protects both the piece and the shared family dictionaries.
+func TestDetachedPieceReceipt(t *testing.T) {
+	e := newEnv(t)
+	split := spec("family")
+	split.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	family := e.submit(split)
+	_, err := e.q.Cancel(e.ctx, family.ID)
+	must(t, err)
+	e.clock.Advance(RecordRetention + time.Hour)
+	receipt := e.clock.Now()
+	_, err = e.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutAttempt(&store.Attempt{
+			Ref:     contract.AttemptRef{Job: family.FanOut.Children[0], Attempt: 1},
+			EndedAt: &t0, Released: true, Deletion: &contract.DeletionReceipt{At: receipt, Verified: true},
+		})
+	})
+	must(t, err)
+	r, _, _ := migrateCommands(t, e)
+	indexJobLinks(t, r)
+	for _, expired := range []bool{false, true} {
+		event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: e.clock.Now().Add(-RecordRetention).UnixNano()}
+		if expired {
+			replayInterruptedDetach(t, r, event)
+		} else {
+			applyEvent(t, r, event, workerChoices(r, 2))
+		}
+		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			for _, id := range append([]string{family.ID}, family.FanOut.Children...) {
+				_, err := loadJob(v, id)
+				if expired && !errors.Is(err, paged.ErrMissing) || !expired && err != nil {
+					t.Fatalf("expired=%t id=%s err=%v", expired, id, err)
+				}
+			}
+			return nil
+		}))
+		e.clock.Advance(RecordRetention + time.Hour)
+	}
+}
+
+// Restart a follower between every private edit of the family. Its
+// visible root must jump directly from the original to the leader's.
+func replayInterruptedDetach(t *testing.T, r *executor, event command.Event) {
+	t.Helper()
+	ctx := t.Context()
+	other := planCopy(t, r)
+	base := other.data.Current()
+	in, err := event.Input()
+	must(t, err)
+	x, _, err := r.begin(ctx, in, bytes.NewReader(nil), workerChoices(r, 2), false)
+	must(t, err)
+	f := finishCommand(t, x)
+	must(t, x.publish(ctx, in, f))
+	for step := uint64(1); step <= f.Steps; step++ {
+		replay, _, err := other.begin(ctx, in, bytes.NewReader(nil), f, true)
+		must(t, err)
+		_, done, err := replay.step(ctx)
+		must(t, err)
+		if other.data.Current() != base || done != (step == f.Steps) {
+			t.Fatalf("unexpected publication or progress at step %d of %d", step, f.Steps)
+		}
+		if done {
+			must(t, replay.publish(ctx, in, f))
+			if other.data.Current() != r.data.Current() {
+				t.Fatal("different family on follower")
+			}
+			return
+		}
+		replay.request.close()
+		dir := other.scratch
+		must(t, other.data.Close())
+		other = testExecutor(t, dir)
+	}
+	t.Fatal("empty detach")
+}
+
+// A new submit may reuse a key immediately, even when the detached job
+// occupied the highest row and its dictionaries have not drained yet.
+func TestDetachedRebind(t *testing.T) {
+	r, _, _ := migrateCommands(t, newEnv(t))
+	s := spec("again")
+	s.SubmissionKey = "rebind"
+	now := t0
+	choices := func() command.Facts {
+		f := workerChoices(r, 2)
+		f.Clock = now.UnixNano()
+		return f
+	}
+	submit := func() string {
+		got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, choices())
+		var id string
+		must(t, json.Unmarshal(got.Result, &id))
+		return id
+	}
+	indexJobLinks(t, r)
+	old := submit()
+	jobCommandAt(t, r, command.Request{Op: command.Cancel, First: old}, nil, choices())
+	now = now.Add(RecordRetention + time.Hour)
+	event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: now.Add(-RecordRetention).UnixNano()}
+	var current string
+	for {
+		got := applyEvent(t, r, event, choices())
+		var out pruneResult
+		must(t, json.Unmarshal(got.Result, &out))
+		if current == "" {
+			current = submit()
+			if current == old {
+				t.Fatal("old submission still bound")
+			}
+			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+				key, err := store.PagedData(v, store.Jobs, current)
+				if err != nil {
+					return err
+				}
+				cursor, err := v.Seek(store.DetachedJob(0))
+				if err != nil || cursor.Key != store.DetachedJob(1) || store.RowNumber(key) <= 1 {
+					t.Fatalf("row reused before cleanup: %v %v %v", key, cursor.Key, err)
+				}
+				return nil
+			}))
+		}
+		if out.Next == 0 {
+			break
+		}
+		event.Ordinal = out.Next
+	}
+	if submit() != current {
+		t.Fatal("cleanup erased new binding")
+	}
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		_, err := loadJob(v, current)
+		return err
+	}))
+}
+
+// Keep the input and the retained window constant while the cumulative
+// number of admissions grows. Verify both logical records and SQLite reuse.
+func TestDetachedSpace(t *testing.T) {
+	r, _, _ := migrateCommands(t, newEnv(t))
+	now := t0
+	choices := func() command.Facts {
+		f := workerChoices(r, 2)
+		f.Clock = now.UnixNano()
+		return f
+	}
+	var prior contract.AttemptRef
+	report := workerRound(0)
+	report.ControlBytes = contract.ControlBytes
+	report.SetupPermits = 1
+	check := func() contract.CheckinReply {
+		report.Round++
+		report.Sample.Sequence++
+		report.Sample.At = now
+		f := choices()
+		f.Arrival = f.Clock
+		receipt, root, err := workerCommandAt(t, r, command.Checkin, report, f)
+		must(t, err)
+		var reply contract.CheckinReply
+		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			var err error
+			reply, err = receipt.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: 2}, root)
+			return err
+		}))
+		return reply
+	}
+	indexJobLinks(t, r)
+	verify := observeAssets(t, r)
+	var warm paged.Stats
+	var count int64
+	for cycle := range 10 {
+		now = now.Add(RecordRetention + time.Hour)
+		for i := range 2 {
+			s := spec("cancel")
+			s.SubmissionKey = fmt.Sprintf("key-%d-%d", cycle, i)
+			s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+			got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, choices())
+			var id string
+			must(t, json.Unmarshal(got.Result, &id))
+			jobCommandAt(t, r, command.Request{Op: command.Pause, First: id}, contract.PauseJobRequest{Reason: strings.Repeat("maintenance", 8192)}, choices())
+			if i == 0 {
+				jobCommandAt(t, r, command.Request{Op: command.Resume, First: id}, contract.ResumeJobRequest{IfRevision: 1}, choices())
+			}
+			jobCommandAt(t, r, command.Request{Op: command.Cancel, First: id}, nil, choices())
+		}
+		report.Staged = nil
+		check()
+		jobCommandAt(t, r, command.Request{Op: command.Submit}, spec("run"), choices())
+		applyEvent(t, r, command.Event{Op: command.Plan}, choices())
+		offers := check().Offers
+		if len(offers) != 1 {
+			t.Fatalf("cycle %d offers: %v", cycle, offers)
+		}
+		report.Staged = offers
+		start := find(check(), contract.ActStart)
+		if start == nil || start.Ref != offers[0].Ref {
+			t.Fatal("staged offer did not start")
+		}
+		code := 0
+		_, _, err := workerCommandAt(t, r, command.Complete, contract.AttemptResult{Ref: start.Ref, Machine: report.Machine, Session: report.Session, Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute}, choices())
+		must(t, err)
+		verify()
+		for _, phase := range []uint64{pruneEvents, pruneCompletions, pruneObservations, pruneDetached} {
+			event := command.Event{Op: command.Prune, Phase: phase, Cutoff: now.Add(-RecordRetention).UnixNano()}
+			for {
+				got := applyEvent(t, r, event, choices())
+				var out pruneResult
+				must(t, json.Unmarshal(got.Result, &out))
+				if phase == pruneDetached || phase == pruneObservations {
+					event.Ordinal = out.Next
+					if out.Next == 0 {
+						break
+					}
+				} else if out.Removed == 0 {
+					break
+				}
+			}
+		}
+		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			for _, ref := range []contract.AttemptRef{start.Ref, prior} {
+				if ref.Job == "" {
+					continue
+				}
+				id := completePrefix + store.AttemptID(ref)
+				receipt, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil)
+				if err != nil || (receipt.Sequence != 0) != (ref == start.Ref) {
+					t.Fatalf("completion receipt %v: %d, %v", ref, receipt.Sequence, err)
+				}
+			}
+			var pauses int
+			for record, err := v.Seek(paged.Key{Space: paged.Pause}); ; record, err = v.Next(record.Key) {
+				if err == io.EOF || err == nil && record.Space != paged.Pause {
+					break
+				}
+				if err != nil {
+					return err
+				}
+				pauses++
+			}
+			if pauses != 2 {
+				t.Fatalf("kept %d streamed pause payloads, want the two current families", pauses)
+			}
+			var record launchRecord
+			if err := readJSON(v, workerKey(workerLaunch, store.AttemptID(start.Ref)), &record); err != nil {
+				return err
+			}
+			if cycle > 0 {
+				if err := readJSON(v, workerKey(workerLaunch, store.AttemptID(prior)), &record); !errors.Is(err, paged.ErrMissing) {
+					t.Fatalf("expired launch %v survived: %v", prior, err)
+				}
+			}
+			return nil
+		}))
+		prior = start.Ref
+		must(t, r.data.CollectCycle(t.Context()))
+		stats := r.data.Stats()
+		root := r.data.Current()
+		t.Logf("cycle=%d facts=%d allocated=%d reusable=%d", cycle, root.Count, stats.AllocatedBytes, stats.ReusableBytes)
+		if cycle == 4 {
+			warm, count = stats, root.Count
+		}
+		if cycle > 4 && (root.Count != count || stats.ReusableBytes == 0 || stats.AllocatedBytes-warm.AllocatedBytes > warm.ReusableBytes/10 || stats.ReusableBytes < warm.ReusableBytes*9/10) {
+			t.Fatalf("projection did not stabilize within 10%% of warm reusable space")
+		}
+	}
+}
+
+func readMember(t *testing.T, env *env, e *executor) *Member {
+	owner := &terminalOwner{clock: env.clock, ctx: t.Context(), term: 2, exec: e}
+	return &Member{opened: readiness{2, workerChoices(e, 2).OpenedAt}, memberOwner: owner, clock: env.clock, config: env.cfg, exec: e}
+}
+
+// Legacy replicated projections keep serving until the exclusive owner
+// activates. Compare the same pinned job before and after removing the
+// new seed facts, including the receiver and failure advice.
+func TestLegacyJobReads(t *testing.T) {
+	env := newEnv(t)
+	s := spec("done")
+	s.Logs = "none"
+	s.ExpectedMinutes = 17
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "failed", Spec: s, Attempt: 1, Notify: "finish", State: contract.StateFailed, Queued: t0, FinishedAt: tptr(t0), Revision: 3, Reason: "stopped"})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	read := func() {
+		m := readMember(t, env, e)
+		reply, err := m.Wait(t.Context(), contract.WaitRequest{IDs: []string{"failed"}})
+		must(t, err)
+		if len(reply.Jobs) != 1 || reply.Jobs[0].Reason != "stopped" || reply.Jobs[0].Spec.ExpectedMinutes != 17 {
+			t.Fatalf("reply: %+v", reply)
+		}
+		heads, _, err := m.CompletionHeads(t.Context(), t0)
+		must(t, err)
+		if len(heads) != 1 || heads[0].Job.CompletionTarget != "finish" || heads[0].Job.Spec.Logs != "none" {
+			t.Fatalf("delivery: %+v", heads)
+		}
+		if err := m.PruneRecords(t.Context()); err != errSingleWriter {
+			t.Fatalf("unactivated expiry: %v", err)
+		}
+	}
+	read()
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		k, err := store.PagedData(b.View(), store.Jobs, "failed")
+		if err != nil {
+			return err
+		}
+		row := store.RowNumber(k)
+		for _, key := range []paged.Key{store.JobLinksKey(0), store.JobLinksKey(row), store.JobWaitKey(row)} {
+			if err := b.Delete(key); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	e = planCopy(t, e)
+	read()
+}
+
+func TestPartialDelivery(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		old := t0.Add(-2 * RecordRetention)
+		if err := tx.PutJob(&store.Job{ID: "expired", Spec: spec("old"), State: contract.StateCancelled, Queued: old, FinishedAt: &old, Revision: 2}); err != nil {
+			return err
+		}
+		for range pruneDecision - 1 {
+			if _, err := tx.Append(store.Logs, store.LogRow{Job: "expired", At: old, Text: "line"}, "expired", old.UnixNano()); err != nil {
+				return err
+			}
+		}
+		failed := spec("failed")
+		failed.Logs = "none"
+		if err := tx.PutJob(&store.Job{ID: "failed", Spec: failed, State: contract.StateFailed, Attempt: 1, Queued: t0, FinishedAt: tptr(t0), Notify: "failed", Revision: 2}); err != nil {
+			return err
+		}
+		fresh := spec("fresh")
+		fresh.Files = contract.FileManifest{}
+		for i := range 256 {
+			fresh.Files[fmt.Sprint(i)] = ref(1)
+		}
+		return tx.PutJob(&store.Job{ID: "pending", Spec: fresh, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Notify: "done", Outputs: contract.FileManifest{"out": ref(2)}, Revision: 2})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		j, err := loadControl(v, "expired")
+		if err != nil {
+			return err
+		}
+		if _, err := loadJob(v, j.ID); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expected interrupted spec deletion for %d: %v", j.SpecRef, err)
+		}
+		return nil
+	}))
+	m := readMember(t, env, e)
+	must(t, m.activate(t.Context(), 2))
+	var meter paged.ReadMeter
+	heads, _, err := m.CompletionHeads(meter.Context(t.Context()), t0)
+	must(t, err)
+	if meter.Pages.Load() > 32 {
+		t.Fatalf("delivery read input manifests: %d pages", meter.Pages.Load())
+	}
+	if len(heads) == 2 && heads[0].Job.ID == "failed" {
+		heads[0], heads[1] = heads[1], heads[0]
+	}
+	if len(heads) != 2 || heads[1].Job.ID != "failed" || strings.Contains(heads[1].Job.FailureAction(), "myce logs") || heads[0].Job.ID != "pending" || heads[0].Job.CompletionTarget != "done" || heads[0].Job.OutputRefs["out"] != ref(2) {
+		t.Fatalf("heads: %+v", heads)
+	}
+	_, err = m.View(t.Context())
+	must(t, err)
+}
+
+func TestWaitPieces(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		p := &store.Job{ID: "parent", Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
+		for k := range 33 {
+			id := fmt.Sprintf("piece%03d", k)
+			child := &store.Job{ID: id, Spec: p.Spec, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Parent: p.ID, Piece: id, Revision: 1}
+			switch k {
+			case 31:
+				child.State = contract.StateCancelled
+			case 32:
+				child.State = contract.StatePaused
+				child.FinishedAt = nil
+			default:
+				child.Outputs = contract.FileManifest{}
+				for i := range 256 {
+					child.Outputs[fmt.Sprint(i)] = ref(1)
+				}
+			}
+			p.Children = append(p.Children, id)
+			if err := tx.PutJob(child); err != nil {
+				return err
+			}
+		}
+		return tx.PutJob(p)
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	indexJobLinks(t, e)
+	m := readMember(t, env, e)
+	for round := range 2 {
+		var meter paged.ReadMeter
+		got, err := m.Wait(meter.Context(t.Context()), contract.WaitRequest{IDs: []string{"parent", "piece031"}})
+		must(t, err)
+		if len(got.Jobs) != 2 || got.Jobs[0].Reason != "31/33 pieces accepted, 1 paused, 1 cancelled" {
+			t.Fatalf("wait: %+v", got)
+		}
+		t.Logf("round %d read %d pages", round, meter.Pages.Load())
+		if round == 1 && meter.Pages.Load() > 15 {
+			t.Fatal("warm wait reread finished pieces")
+		}
+		checkinCommand(t, e, workerRound(uint64(round+1)), 2)
+	}
+	detail, err := m.Job(t.Context(), "parent")
+	must(t, err)
+	if detail.Reason != "31/33 pieces accepted, 1 paused, 1 cancelled" {
+		t.Fatalf("detail: %q", detail.Reason)
+	}
 }

@@ -107,6 +107,18 @@ func workerPrior(v *paged.View, key paged.Key, id []byte, next *roundFence) (dec
 		return decisionReceipt{}, paged.ErrCorrupt
 	}
 	if next == nil {
+		// Detachment retires the completion with its job, even while a
+		// later cleanup decision still owns the physical receipt.
+		attempt := strings.TrimPrefix(string(id), completePrefix)
+		end := strings.LastIndexByte(attempt, '/')
+		if end <= 0 {
+			return decisionReceipt{}, paged.ErrCorrupt
+		}
+		if _, err := store.PagedData(v, store.Jobs, attempt[:end]); errors.Is(err, paged.ErrMissing) {
+			return decisionReceipt{}, nil
+		} else if err != nil {
+			return decisionReceipt{}, err
+		}
 		return receipt, nil
 	}
 	old := receipt.Round
@@ -722,6 +734,13 @@ func (s *custodyStep) scanFleet() error {
 // Use its indexed control and the same file-free source as the live walk.
 func readCustodyAttempt(v *paged.View, ref contract.AttemptRef) (store.PagedAttempt, bool, error) {
 	var a store.PagedAttempt
+	// A detached attempt may still own storage, but no longer has
+	// custody. Never restore its partially reclaimed source slots.
+	if _, err := store.PagedData(v, store.Jobs, ref.Job); errors.Is(err, paged.ErrMissing) {
+		return a, false, nil
+	} else if err != nil {
+		return a, false, err
+	}
 	data, err := store.PagedData(v, store.Attempts, store.AttemptID(ref))
 	if errors.Is(err, paged.ErrMissing) {
 		return a, false, nil
@@ -1693,6 +1712,11 @@ func (e *executor) streamLaunch(ctx context.Context, machine, session, ledger st
 	key := workerKey(workerLaunch, store.AttemptID(version.Ref))
 	var saved, grant paged.Record
 	err := e.data.Read(ctx, func(v *paged.View) error {
+		if _, err := store.PagedData(v, store.Jobs, version.Ref.Job); errors.Is(err, paged.ErrMissing) {
+			return contract.ErrStale
+		} else if err != nil {
+			return err
+		}
 		data, err := store.PagedData(v, store.Attempts, store.AttemptID(version.Ref))
 		if err != nil {
 			return err

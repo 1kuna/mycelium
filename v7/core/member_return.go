@@ -66,6 +66,10 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 	m.contact = queueImage(Config{Clock: config.Clock})
 	m.contact.openedAt = config.Clock.Now()
 	m.demand = demandReader{clock: config.Clock, data: data, dir: scratch, cluster: profile.Cluster, generation: seal.Generation, barrier: m.transferBarrier}
+	if err := m.activate(ctx, seal.Term); err != nil {
+		stop()
+		return nil, nil, errors.Join(err, data.Close())
+	}
 	if err := e.prime(ctx, config.Clock); err != nil {
 		stop()
 		return nil, nil, errors.Join(err, data.Close())

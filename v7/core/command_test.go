@@ -2248,6 +2248,41 @@ func TestCommandDifferential(t *testing.T) {
 			return admit(t, e, r, f)
 		}}
 	}
+	run("oversized job priority", func(t *testing.T, e *env) trial {
+		s := spec("priority")
+		s.JobPriority, s.Preemptible = "low", true
+		id := e.submit(s).ID
+		priority := contract.PriorityRequest{Project: s.Project, Priority: "urgent"}
+		_, err := e.q.Reprioritize(e.ctx, id, priority)
+		must(t, err)
+
+		// Exceed a control page while staying within the request decoder's
+		// budget so both commands reach priority validation.
+		s.JobPriority = big[:paged.PageSize+1]
+		priority.Priority = s.JobPriority
+		r := contract.SubmitRequest{Spec: s}
+		check := func(err error) (any, error) {
+			t.Helper()
+			if code(err) != "job_priority_invalid" {
+				t.Fatalf("expected invalid job priority, got %v", err)
+			}
+			return nil, err
+		}
+		return trial{
+			req: command.Request{Op: command.Submit}, body: s, method: "submit", reject: true,
+			apply: func(command.Facts) (any, error) {
+				_, err := e.q.Submit(e.ctx, r)
+				return check(err)
+			},
+			follow: []trial{{
+				req: command.Request{Op: command.Reprioritize, First: id}, body: priority, method: "reprioritize", reject: true,
+				apply: func(command.Facts) (any, error) {
+					_, err := e.q.Reprioritize(e.ctx, id, priority)
+					return check(err)
+				},
+			}, cancelTrial(e, id)},
+		}
+	})
 	run("invalid dependency mappings", func(t *testing.T, e *env) trial {
 		p := e.submit(split("produce"))
 		s := spec("consume")
@@ -2960,8 +2995,8 @@ func TestCommandDifferential(t *testing.T) {
 		var walk func(reflect.Type, string, access)
 		walk = func(typ reflect.Type, path string, visit access) {
 			switch path {
-			case "Job.ID", "Job.State", "Job.Parent", "Job.Piece", "Job.Children", "Job.Pause", "Job.Dependency",
-				"Job.Spec.After", "Job.Spec.FanOut", "Job.Spec.Advanced", "Job.Spec.SubmissionKey", "Job.Spec.Class", "Job.Spec.Priority",
+			case "Job.ID", "Job.State", "Job.Parent", "Job.Piece", "Job.Children", "Job.Pause", "Job.Dependency", "Job.Priority",
+				"Job.Spec.After", "Job.Spec.FanOut", "Job.Spec.Advanced", "Job.Spec.SubmissionKey", "Job.Spec.Class", "Job.Spec.Priority", "Job.Spec.JobPriority",
 				"Attempt.Ref", "Attempt.Stop.Cause", "Attempt.Outcome", "Attempt.Phase", "Attempt.WorkerStop":
 				return
 			}

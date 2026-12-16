@@ -344,6 +344,33 @@ func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {
 	}
 }
 
+func TestWaitPrefix(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req contract.WaitRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		job := contract.WaitState{ID: jobID, Revision: 1, State: contract.StateRunning}
+		if calls.Add(1) == 1 {
+			if !slices.Equal(req.IDs, []string{"new"}) {
+				t.Errorf("first read: %+v", req)
+			}
+		} else {
+			if !slices.Equal(req.IDs, []string{jobID}) || req.After[jobID] != 1 {
+				t.Errorf("repeat read: %+v", req)
+			}
+			job.State, job.Revision = contract.StateSucceeded, 2
+		}
+		send(w, contract.WaitReply{Jobs: []contract.WaitState{job}})
+	}))
+	defer srv.Close()
+	_, diagnostic, code := runCLI(t, srv.URL, "", "wait", "new")
+	if code != 0 || calls.Load() != 2 {
+		t.Fatalf("exit %d, calls %d: %s", code, calls.Load(), diagnostic)
+	}
+}
+
 func TestWaitStallIsNotAJobFailure(t *testing.T) {
 	var calls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

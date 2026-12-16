@@ -30,12 +30,13 @@ const (
 type Stats struct {
 	// Cumulative wall time. Sync measures FULL SQLite commits on the
 	// confirmation and publication paths, including filesystem waits.
-	Sync, Cleanup                time.Duration
-	StepReads, StepWrites        int64 // read/write split at maximum combined step work
-	Current, Peak                [pools]int64
-	Readers, PeakReaders         int
-	PinnedBytes, PeakPinnedBytes int64
-	Reclaims                     int64 // pieces of collection run
+	Sync, Cleanup                 time.Duration
+	AllocatedBytes, ReusableBytes int64 // SQLite projection after the last sweep
+	StepReads, StepWrites         int64 // read/write split at maximum combined step work
+	Current, Peak                 [pools]int64
+	Readers, PeakReaders          int
+	PinnedBytes, PeakPinnedBytes  int64
+	Reclaims                      int64 // pieces of collection run
 }
 
 func (s *Store) Stats() Stats {
@@ -149,6 +150,17 @@ func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error
 	defer s.release(response, streamBytes)
 	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
 	defer cancel()
+	return s.pinned(ctx, fn)
+}
+
+// ReadActivation is the exclusive owner's pre-service scan. It shares
+// normal admission and pin accounting. Its lifetime is the migration
+// context, since a client read deadline could make startup impossible.
+func (s *Store) ReadActivation(ctx context.Context, fn func(*View) error) error {
+	if err := s.admit(ctx, false); err != nil {
+		return err
+	}
+	defer s.release(response, streamBytes)
 	return s.pinned(ctx, fn)
 }
 

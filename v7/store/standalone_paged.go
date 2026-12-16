@@ -297,15 +297,30 @@ func (t *PagedTx) scalar(table string, row int64, col int, value any) error {
 	return putColumn(t.b, table, row, col, c.Class, c.Bits, int64(len(c.Bytes)), bytes.NewReader(c.Bytes))
 }
 
+// DetachedJob reserves a job row while cleanup still owns dictionaries
+// addressed by that row. Reusing the highest row could alias a new job.
+func DetachedJob(row int64) paged.Key {
+	return paged.Key{Space: paged.Maintenance, Owner: math.MaxUint64, Seq: uint64(row)}
+}
+
 func (t *PagedTx) newRow(table string) (int64, error) {
 	last, err := t.b.View().Last(paged.Column, columnKey(table, 0, 0).Owner)
-	if err == io.EOF {
-		return 1, nil
-	}
-	if err != nil {
+	if err != nil && err != io.EOF {
 		return 0, err
 	}
-	n := int64(last.Seq ^ signBit)
+	var n int64
+	if err == nil {
+		n = int64(last.Seq ^ signBit)
+	}
+	if table == Jobs {
+		reserved, err := t.b.View().Last(paged.Maintenance, DetachedJob(0).Owner)
+		if err != nil && err != io.EOF {
+			return 0, err
+		}
+		if err == nil {
+			n = max(n, int64(reserved.Seq))
+		}
+	}
 	if n == math.MaxInt64 {
 		return 0, paged.ErrBase
 	}
@@ -884,6 +899,30 @@ func DeclarationKey(owner uint64, name string) paged.Key {
 	return k
 }
 
+// SeedAttemptDeletion reads the receipt omitted from the original seed
+// control index. Use the file-free copy when present. Previous expiry
+// commands may already have removed it, leaving the source column.
+func SeedAttemptDeletion(v *paged.View, row int64) (*contract.DeletionReceipt, error) {
+	data := Column(Attempts, row, "data")
+	key := paged.Key{Space: paged.Attempt, Owner: data.Seq, Seq: 3}
+	found, err := v.Seek(key)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if found.Key == key {
+		data = key
+	}
+	var receipt *contract.DeletionReceipt
+	d := json.NewDecoder(v.Reader(data))
+	err = readEntries(d, func(field string, _ uint64) error {
+		if field == "deletion" {
+			return d.Decode(&receipt)
+		}
+		return skipJSON(d)
+	})
+	return receipt, err
+}
+
 // Skip a seed subtree token by token, including nested dictionaries.
 func skipJSON(d *json.Decoder) error {
 	depth := 0
@@ -1130,6 +1169,8 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 	}
 	d := json.NewDecoder(b.View().Reader(key))
 	var j PagedJob
+	var facts JobWaitFields
+	var supersedes string
 	var a PagedAttempt
 	j.SpecRef = key.Seq
 	a.KeptRef = key.Seq
@@ -1209,6 +1250,23 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 		fields := map[string]json.RawMessage{}
 		err := readEntries(d, func(field string, _ uint64) error {
 			switch section + "." + field {
+			case "spec.supersedes":
+				return d.Decode(&supersedes)
+			case "spec.deadline":
+				return d.Decode(&facts.Deadline)
+			case "spec.expected_minutes":
+				return d.Decode(&facts.ExpectedMinutes)
+			case "spec.logs":
+				var logs string
+				if err := d.Decode(&logs); err != nil {
+					return err
+				}
+				facts.NoLogs = logs == "none"
+				return nil
+			case "jobs.last_hold":
+				return d.Decode(&facts.LastHold)
+			case "jobs.piece_holds":
+				return d.Decode(&facts.PieceHolds)
 			case "jobs.spec":
 				return project("spec", &j.Spec)
 			case "jobs.pause":
@@ -1335,10 +1393,10 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				return skipJSON(d)
 			case "jobs.reason":
 				j.OriginalReason = true
-				return skipJSON(d)
+				return d.Decode(&facts.Reason)
 			case "jobs.needs_you":
 				j.OriginalNeeds = true
-				return skipJSON(d)
+				return d.Decode(&facts.NeedsYou)
 			case "jobs.diagnostic_code":
 				var diag string
 				if err := d.Decode(&diag); err != nil {
@@ -1348,6 +1406,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 					j.Diagnostic = diag
 				} else {
 					j.OriginalDiagnostic = true
+					facts.Diagnostic = diag
 				}
 				return nil
 			case "attempts.machine":
@@ -1436,7 +1495,11 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 			if err := seedProgress(ctx, tx, b, key, &j); err != nil {
 				return err
 			}
+			facts.StartBuildWait = j.StartBuildWait
 			j.StartBuildWait = &BuildWait{}
+		}
+		if err := PutJobFacts(b, RowNumber(key), References(&j, supersedes), facts); err != nil {
+			return err
 		}
 		j.Spec = ControlSpec(j.Spec)
 		if err := j.projectLabels(b, key.Seq); err != nil {

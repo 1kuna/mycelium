@@ -62,6 +62,47 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	return m, nil
 }
 
+var errSingleWriter = errors.New("queue: record expiry activation requires a single writer")
+
+// Only the returned owner can run a migration before opening for service.
+// A replicated decision is subject to the agreement deadline.
+func (m *Member) activate(ctx context.Context, term uint64) error {
+	if _, ok := m.memberOwner.(*terminalOwner); !ok {
+		return errSingleWriter
+	}
+	root, err := m.memberOwner.Barrier(ctx, term)
+	if err != nil {
+		return err
+	}
+	var active bool
+	if err := m.exec.data.ReadControl(ctx, func(v *paged.View) error {
+		if v.Root().Index < root.Index {
+			return shared.ErrUnavailable
+		}
+		var err error
+		active, err = detachedExpiryActive(v)
+		return err
+	}); err != nil {
+		return err
+	}
+	if !active {
+		f, err := m.choices(term, 0)
+		if err != nil {
+			return err
+		}
+		in, err := (command.Event{Op: command.Prune, Phase: pruneReferences}).Input()
+		if err != nil {
+			return err
+		}
+		start := m.clock.Now()
+		if _, _, err := m.memberOwner.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil); err != nil {
+			return err
+		}
+		log.Printf("queue: activated job index in %s", m.clock.Now().Sub(start))
+	}
+	return nil
+}
+
 func (m *Member) read(ctx context.Context, fn func(*paged.View) error) error {
 	return m.readFrom(ctx, m.exec.data.ReadControl, fn)
 }
@@ -145,7 +186,7 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if report, checkin := body.(contract.Checkin); checkin || req.Op == command.Complete || req.Op == command.Submit || req.Op == command.SubmitNotify {
 		stats := m.exec.data.Stats()
 		d := candidate.Timing
-		log.Printf("queue decision op=%d term=%d index=%d round=%d retry=%t duplicate=%t failed=%t elapsed=%s wait=%s prepare=%s agreement=%s apply=%s sync=%s concurrent_cleanup=%s live_bytes=%d pinned_bytes=%d readers=%d", req.Op, term, root.Index, report.Round, report.Retry, candidate.Duplicate, err != nil, m.clock.Now().Sub(start), d.Wait, d.Prepare, d.Agreement, d.Apply, d.Sync, d.Cleanup, root.Bytes, stats.PinnedBytes, stats.Readers)
+		log.Printf("queue decision op=%d term=%d index=%d round=%d retry=%t duplicate=%t failed=%t elapsed=%s wait=%s prepare=%s agreement=%s apply=%s sync=%s concurrent_cleanup=%s live_bytes=%d allocated_bytes=%d reusable_bytes=%d pinned_bytes=%d readers=%d", req.Op, term, root.Index, report.Round, report.Retry, candidate.Duplicate, err != nil, m.clock.Now().Sub(start), d.Wait, d.Prepare, d.Agreement, d.Apply, d.Sync, d.Cleanup, root.Bytes, stats.AllocatedBytes, stats.ReusableBytes, stats.PinnedBytes, stats.Readers)
 	}
 	if err != nil || project == nil {
 		return err

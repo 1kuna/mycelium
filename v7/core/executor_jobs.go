@@ -654,6 +654,26 @@ func (s *jobStep) bind() error {
 }
 
 func (s *jobStep) insert(j pagedJob, note string) error {
+	if err := s.insertRow(j, note); err != nil {
+		return err
+	}
+	enabled, err := hasJobFacts(s.v)
+	if err != nil || !enabled {
+		return err
+	}
+	key, err := store.PagedData(s.v, store.Jobs, j.ID)
+	if err != nil {
+		return err
+	}
+	spec := s.req.value.(*submissionInput).spec
+	if j.State.Terminal() {
+		spec = j.Spec
+	}
+	fields := store.JobWaitFields{NoLogs: spec.Logs == "none", Deadline: spec.Deadline, ExpectedMinutes: spec.ExpectedMinutes}
+	return store.PutJobFacts(s.tx.Batch(), store.RowNumber(key), store.References((*store.PagedJob)(&j), spec.Supersedes), fields)
+}
+
+func (s *jobStep) insertRow(j pagedJob, note string) error {
 	if _, err := store.PagedData(s.v, store.Jobs, j.ID); !errors.Is(err, paged.ErrMissing) {
 		if err != nil {
 			return err
@@ -987,6 +1007,9 @@ func (s *jobStep) persist(j pagedJob, before jobVersion, note string, a *store.A
 	write := projectJob(s.now, store.PagedJob(j), before, note, a, pauseRef)
 	row := &write.row
 	if err := s.tx.PutJob(row); err != nil {
+		return err
+	}
+	if err := s.recordPayloads((*pagedJob)(row)); err != nil {
 		return err
 	}
 	if err := s.event(contract.Event{Kind: "job", Job: row.ID, Revision: row.Revision, State: row.State}); err != nil {

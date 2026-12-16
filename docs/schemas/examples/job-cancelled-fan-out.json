@@ -45,12 +45,6 @@
       }
     ]
   },
-  "priority_policy": {
-    "tier": "",
-    "index": 0,
-    "selector": "",
-    "revision": 0
-  },
   "cancelled_at": "2026-10-17T12:00:00Z",
   "waiting_since": "0001-01-01T00:00:00Z",
   "start_latency_seconds": 0,
@@ -77,7 +71,8 @@
       }
     },
     "environment": {},
-    "resumable": true
+    "resumable": true,
+    "job_priority": "normal"
   },
   "state": "cancelled",
   "attempt": 0,
