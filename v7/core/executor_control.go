@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"reflect"
@@ -12,6 +13,7 @@ import (
 
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
+	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
 	"mycelium/v7/store"
@@ -121,7 +123,7 @@ func (e *executor) primePlanner(ctx context.Context, term uint64) error {
 	})
 }
 
-func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, opening bool, plan *planHistory) (*plannerState, error) {
+func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, opening bool, request *adminCommand) (*plannerState, error) {
 	next := *p
 	next.index = v.Root().Index
 	jobs, attempts, hosts, usage := map[int64]bool{}, map[int64]bool{}, map[int64]bool{}, map[int64]bool{}
@@ -172,8 +174,8 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 			next.staging[key] = stagingControl{version, page}
 		}
 	}
-	if history && plan != nil {
-		next.history = *plan
+	if history && request != nil && request.op == command.Plan {
+		next.history = request.planning.historyState
 	} else if history {
 		var err error
 		next.history, err = readPlan(v, term)
@@ -219,8 +221,12 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 	if len(jobs) > 0 {
 		next.jobs = maps.Clone(p.jobs)
 		manifests := planManifests{}
+		var mounted readManifest
+		if request != nil {
+			mounted = p.mountedManifests(v.Root().Sequence, request)
+		}
 		for row := range jobs {
-			entry, err := readPlannerJob(v, row, p.jobs[row], manifests)
+			entry, err := readPlannerJob(v, row, p.jobs[row], manifests, mounted)
 			if err != nil {
 				return nil, err
 			}
@@ -331,7 +337,35 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 	return &next, nil
 }
 
-func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planManifests) (*liveJob, error) {
+// Existing mounts are immutable. New mounts come from the files selected
+// by the cascade or from the verified checkpoint command.
+func (p *plannerState) mountedManifests(sequence uint64, request *adminCommand) readManifest {
+	files := make(map[paged.Key]contract.FileManifest)
+	for _, entry := range p.jobs {
+		j := entry.job
+		if j.CheckpointRef != 0 && j.Checkpoint != nil {
+			files[paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef}] = j.Checkpoint.Files
+		}
+		if j.DependencyRef != 0 && j.Dependency != nil {
+			files[paged.Key{Space: paged.Dependency, Owner: j.DependencyRef}] = j.Dependency.Files
+		}
+	}
+	if checkpoint, ok := request.value.(contract.CheckpointPublication); ok {
+		files[paged.Key{Space: paged.Checkpoint, Owner: sequence}] = checkpoint.Checkpoint.Files
+	}
+	for ref, manifest := range request.dependencies {
+		files[paged.Key{Space: paged.Dependency, Owner: ref}] = manifest
+	}
+	return func(key paged.Key) (contract.FileManifest, error) {
+		manifest, ok := files[key]
+		if !ok {
+			return nil, fmt.Errorf("mount %v absent from control state and decision: %w", key, paged.ErrCorrupt)
+		}
+		return manifest, nil
+	}
+}
+
+func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planManifests, mounted readManifest) (*liveJob, error) {
 	key, err := store.LiveJobData(v, row)
 	if err != nil {
 		return nil, err
@@ -350,7 +384,7 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 			(*store.PagedJob)(&control).Restore(*prior.original)
 		}
 		control.Spec, control.MemoryRecipe, control.WorkRecipe = prior.job.Spec, prior.job.MemoryRecipe, prior.job.WorkRecipe
-		j, err := restoreJobDetails(v, &control, true, prior.job)
+		j, err := restoreJobDetails(v, &control, true, prior.job, mounted)
 		if err != nil {
 			return nil, err
 		}
@@ -364,6 +398,10 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 	}
 	var original *store.Job
 	j, err := expandJobSource(v, &control, true, &original)
+	if err != nil {
+		return nil, err
+	}
+	j, err = restoreJobDetails(v, j, true, nil, mounted)
 	if err != nil {
 		return nil, err
 	}
@@ -387,9 +425,15 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 		q.exts[j.Spec.ExtensionDigest] = *extension
 	}
 	q.compile(j.ID, j.Spec)
+	var mappings []string
+	if j.Spec.After != nil {
+		// Both seed conversion and submission write mapping ordinals
+		// in the canonical order of destination names.
+		mappings = slices.Sorted(maps.Keys(j.Spec.After.Outputs))
+	}
 	return &liveJob{
 		job: j, variants: q.variants[j.ID], refusal: q.specRefusals[j.ID],
-		staging: stagingKeys(q.variants), extension: extension, inputs: mountedInputs(&j.Job), original: original,
+		staging: stagingKeys(q.variants), mappings: mappings, extension: extension, inputs: mountedInputs(&j.Job), original: original,
 	}, nil
 }
 

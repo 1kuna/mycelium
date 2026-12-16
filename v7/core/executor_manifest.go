@@ -612,7 +612,11 @@ func loadWorkerJob(v *paged.View, id string) (*pagedJob, error) {
 }
 
 func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error) {
-	return expandJobSource(v, j, includeFiles, nil)
+	j, err := expandJobSource(v, j, includeFiles, nil)
+	if err != nil {
+		return nil, err
+	}
+	return restoreJobDetails(v, j, includeFiles, nil, nil)
 }
 
 func expandJobSource(v *paged.View, j *pagedJob, includeFiles bool, original **store.Job) (*pagedJob, error) {
@@ -694,10 +698,15 @@ func expandJobSource(v *paged.View, j *pagedJob, includeFiles bool, original **s
 		}
 		j.Spec = spec
 	}
-	return restoreJobDetails(v, j, includeFiles, nil)
+	return j, nil
 }
 
-func restoreJobDetails(v *paged.View, j *pagedJob, includeFiles bool, prior *pagedJob) (*pagedJob, error) {
+type readManifest func(paged.Key) (contract.FileManifest, error)
+
+func restoreJobDetails(v *paged.View, j *pagedJob, includeFiles bool, prior *pagedJob, manifest readManifest) (*pagedJob, error) {
+	if manifest == nil {
+		manifest = func(key paged.Key) (contract.FileManifest, error) { return readFileRange(v, key) }
+	}
 	if includeFiles && j.TargetRef != 0 && j.SpecRef < 1<<63 {
 		var target bytes.Buffer
 		if err := v.Copy(paged.Key{Space: paged.Target, Owner: j.TargetRef}, &target); err != nil {
@@ -717,7 +726,7 @@ func restoreJobDetails(v *paged.View, j *pagedJob, includeFiles bool, prior *pag
 		checkpoint.Files = prior.Checkpoint.Files
 		j.Checkpoint = &checkpoint
 	} else if includeFiles && j.CheckpointRef != 0 && j.Checkpoint != nil {
-		files, err := readFileRange(v, paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef})
+		files, err := manifest(paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef})
 		if err != nil {
 			return nil, err
 		}
@@ -744,7 +753,7 @@ func restoreJobDetails(v *paged.View, j *pagedJob, includeFiles bool, prior *pag
 			j.Dependency = &dependency
 			return j, nil
 		}
-		files, err := readFileRange(v, paged.Key{Space: paged.Dependency, Owner: j.DependencyRef})
+		files, err := manifest(paged.Key{Space: paged.Dependency, Owner: j.DependencyRef})
 		if err != nil {
 			return nil, err
 		}
@@ -1118,6 +1127,22 @@ func (s *jobStep) selectNext(j, producer, source *pagedJob, validate bool) (bool
 			m.destination.Ref = ref
 			if err := putJSON(s.tx.Batch(), key, m.destination); err != nil {
 				return false, err
+			}
+			if s.req.control != nil && s.req.dependencies[s.DependencyRef] != nil {
+				name := m.destination.Name
+				if m.destination.NameRef != nil {
+					var names []string
+					if validate {
+						names = s.req.value.(*submissionInput).mapped
+					} else if job := s.req.control.byID[j.ID]; job != nil {
+						names = job.mappings
+					}
+					if c.Ordinal >= uint64(len(names)) {
+						return false, paged.ErrCorrupt
+					}
+					name = names[c.Ordinal]
+				}
+				s.req.dependencies[s.DependencyRef][name] = ref
 			}
 		}
 	}

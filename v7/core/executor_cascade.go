@@ -702,6 +702,12 @@ func (s *jobStep) resolve(j *pagedJob, validate bool) (string, error) {
 				}
 				s.DependencyRef = k.Seq
 			}
+			if s.req.control != nil {
+				if s.req.dependencies == nil {
+					s.req.dependencies = map[uint64]contract.FileManifest{}
+				}
+				s.req.dependencies[s.DependencyRef] = contract.FileManifest{}
+			}
 		}
 		done, err := s.selectNext(j, producer, source, validate)
 		if err != nil || !done {

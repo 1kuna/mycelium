@@ -28,6 +28,7 @@ type liveJob struct {
 	variants  []contract.Variant
 	refusal   *contract.APIError
 	staging   []string
+	mappings  []string
 	extension *contract.Extension
 	inputs    plannerInputs
 	original  *store.Job

@@ -70,6 +70,7 @@ type adminCommand struct {
 	files                []contract.FileRef
 	outputs, kept        []string
 	checkpoint           []string
+	dependencies         map[uint64]contract.FileManifest // selected during this execution
 	event                command.Event
 	custodyBase          *custodyBase
 	planning             *planExecution

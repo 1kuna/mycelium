@@ -435,11 +435,7 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	if control := x.owner.control.Load(); control != nil {
 		prepare = func(v *paged.View, keys []paged.Key) error {
 			var err error
-			var plan *planHistory
-			if x.request.planning != nil && x.input.Op == command.Plan {
-				plan = &x.request.planning.historyState
-			}
-			next, err = control.advance(v, keys, x.facts.Term, false, plan)
+			next, err = control.advance(v, keys, x.facts.Term, false, x.request)
 			return err
 		}
 	}

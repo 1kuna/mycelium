@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -232,6 +233,66 @@ func TestMemberDueTimerAfterPlanUsesFinishedIndex(t *testing.T) {
 		t.Fatalf("timer used %d steps with 2,000 retained jobs", timing.timerSteps)
 	}
 	t.Logf("due timer used %d steps with 2,000 retained jobs", timing.timerSteps)
+}
+
+func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	producer := spec("produce")
+	producer.Outputs = map[string]string{}
+	outputs, inputs, checkpoint := contract.FileManifest{}, contract.FileManifest{}, contract.FileManifest{}
+	mapping := map[string]string{}
+	for i := range 128 {
+		out, in, part := fmt.Sprintf("out-%03d", i), fmt.Sprintf("in-%03d", i), fmt.Sprintf("part-%03d", i)
+		producer.Outputs[out] = out
+		mapping[in] = out
+		outputs[out], inputs[in], checkpoint[part] = ref(i+1), ref(i+1), ref(1000+i)
+		e.blobs.add(outputs[out], checkpoint[part])
+	}
+	marker := ref(2000)
+	e.blobs.add(marker)
+	job := e.submit(producer)
+	consumer := spec("consume")
+	consumer.After = &contract.PieceDependency{Job: job.ID, Outputs: mapping}
+	dependent := e.submit(consumer)
+	attempt := e.start("worker", "first")
+	if attempt.Job != job.ID {
+		t.Fatalf("started %s, expected %s", attempt.Job, job.ID)
+	}
+	x, _, _ := migrateCommands(t, e)
+	must(t, x.data.PrepareIndex(ctx))
+	must(t, x.prime(ctx, e.clock))
+	must(t, x.data.ReadDecision(ctx, x.primeImportedRecipes))
+	must(t, x.primePlanner(ctx, 2))
+	m := readMember(t, e, x)
+	m.cluster = "test"
+	m.contact = queueImage(Config{Clock: e.clock})
+	var save, complete paged.ReadMeter
+	ack, err := m.PublishCheckpoint(save.Context(ctx), contract.CheckpointPublication{
+		Ref: attempt, Machine: "worker", Session: "first", Marker: marker,
+		Checkpoint: contract.FileCheckpoint{Generation: 1, Files: checkpoint},
+	})
+	must(t, err)
+	entry := x.control.Load().byID[job.ID]
+	if !ack.Accepted || entry == nil || entry.job.Checkpoint == nil || !maps.Equal(entry.job.Checkpoint.Files, checkpoint) {
+		t.Fatal("control image lost the accepted checkpoint files")
+	}
+	code := 0
+	must(t, m.Complete(complete.Context(ctx), contract.AttemptResult{
+		Ref: attempt, Machine: "worker", Session: "first", ExitCode: &code,
+		Outcome: contract.OutcomeAccepted, Success: true, Released: true, Outputs: outputs,
+	}))
+	entry = x.control.Load().byID[dependent.ID]
+	if entry == nil || entry.job.Dependency == nil || !maps.Equal(entry.job.Dependency.Files, inputs) {
+		t.Fatal("control image lost the resolved dependency files")
+	}
+	for op, meter := range map[string]*paged.ReadMeter{"checkpoint": &save, "completion": &complete} {
+		pages := meter.Pages.Load()
+		t.Logf("%s read %d payload pages outside private execution", op, pages)
+		if pages >= int64(len(inputs)) {
+			t.Fatalf("%s read %d payload pages, enough to re-read the entire manifest", op, pages)
+		}
+	}
 }
 
 func TestMemberTickRanksResumedJobAtAdmission(t *testing.T) {
