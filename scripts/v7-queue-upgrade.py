@@ -22,8 +22,8 @@ def locked_directory(path):
 
 
 def upgrade(config, request, source):
-    exe = Path(config['binary'])
-    member = Path(config['member'])
+    exe = Path(config['binary']).expanduser()
+    member = Path(config['member']).expanduser()
     if not exe.is_absolute() or not member.is_absolute() or exe.is_symlink():
         raise ValueError('require the absolute service binary and member directory')
     if not (member / 'retired.json').is_file():

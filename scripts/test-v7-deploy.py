@@ -80,7 +80,8 @@ exit "$(cat "$4/result")"
 """
             def service(action):
                 return ['sh', '-c', 'echo "$1" >> "$2"', 'sh', action, str(events)]
-            spec = dict(shell='sh -c', member=tmp, binary=str(binary), artifact='myce-linux-amd64',
+            remote = Path('~') / os.path.relpath(root, Path.home())
+            spec = dict(shell='sh -c', member=str(remote), binary=str(remote / 'myce'), artifact='myce-linux-amd64',
                         stop=service('stop'), start=service('start'))
             target = dict(upgrade_from='old', version='new', publisher='https://example.test',
                           artifacts={spec['artifact']: deploy.hashlib.sha256(candidate).hexdigest()})

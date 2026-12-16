@@ -380,8 +380,8 @@ on a fresh copy. Investigate persistent IDs before proceeding.
 
 For this deployment add a private `queue_upgrade` object to the deploy
 config. Set `shell` to the queue host shell command, `member` and `binary`
-to absolute paths of the returned member directory and regular service
-executable, and `artifact` to its release filename. Supply `stop` and
+to absolute or `~/` paths on the queue host for the returned member directory
+and regular service executable, and `artifact` to its release filename. Supply `stop` and
 `start` as idempotent command argument arrays for the queue service alone.
 The shell needs Python 3 and permission to replace the service binary.
 Keep the existing publisher, signing key and CA through this release.
