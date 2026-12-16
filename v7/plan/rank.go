@@ -62,6 +62,7 @@ var reasonText = map[string][2]string{
 	contract.ReasonDarwinRepair:       {"the worker reports a usable plain macOS job account", "wait for automatic account repair"},
 	contract.ReasonDarwinJobCleanup:   {"the worker reports a usable plain macOS job account", "check the worker log for account repair errors"},
 	contract.ReasonOwnerBusy:          {"the owner lends the machine or the owner's use falls", "switch lending on, or wait for the owner"},
+	contract.ReasonLaunchFailure:      {"the worker reports a new session, release, or inventory fingerprint", "inspect the worker logs and restart the worker after repairing the launch fault"},
 	contract.ReasonProjectLimit:       {"a running job of the project finishes", "raise the project's limit in the policy, or wait"},
 }
 
