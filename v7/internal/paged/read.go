@@ -150,12 +150,7 @@ func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error
 	defer s.release(response, streamBytes)
 	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
 	defer cancel()
-	return s.pinned(ctx, func(v *View) error {
-		if bulk {
-			v.reader = s.readers
-		}
-		return fn(v)
-	})
+	return s.pinned(ctx, fn)
 }
 
 // pin is one generation that readers still hold. Generations share their
@@ -242,7 +237,9 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 		return err
 	}
 	meter, _ := ctx.Value(readMeterKey{}).(*ReadMeter)
-	v := &View{store: s, ctx: ctx, gen: g, changed: changed, meter: meter}
+	// Every pin refers to a committed generation, including subscriptions
+	// and command inputs that enter here without going through Read.
+	v := &View{store: s, reader: s.readers, ctx: ctx, gen: g, changed: changed, meter: meter}
 	if g.id < 0 {
 		v.cache = new(leafCache)
 	}
