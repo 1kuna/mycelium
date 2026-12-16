@@ -311,7 +311,7 @@ func TestYieldFencePassCost(t *testing.T) {
 func TestPassSpeed(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 1))
 	s := randomSnapshot(r, 12, 640)
-	t.Run("ordinary", func(t *testing.T) { checkPassSpeed(t, s) })
+	t.Run("ordinary", func(t *testing.T) { checkPassSpeed(t, s, 20*time.Millisecond) })
 	t.Run("replica sets", func(t *testing.T) {
 		for i := range 20 {
 			j := cardJob(fmt.Sprintf("replica%d", i), cardPlatforms[i/2%2], 1, 1, 4, 16)
@@ -322,11 +322,61 @@ func TestPassSpeed(t *testing.T) {
 		if len(New().Plan(s).ReplicaReasons) == 0 {
 			t.Fatal("no replica devices measured")
 		}
-		checkPassSpeed(t, s)
+		checkPassSpeed(t, s, 20*time.Millisecond)
 	})
+	for _, n := range []int{500, 1000} {
+		// The reviewed pass before ranked lookahead took 14 ms for
+		// 500 jobs and 28 ms for 1,000 on this shape.
+		baseline := time.Duration(n/500) * 14 * time.Millisecond
+		t.Run(fmt.Sprintf("portable/%d", n), func(t *testing.T) {
+			s := portableSnapshot(n, false)
+			if got := len(New().Plan(s).Starts); got != 24 {
+				t.Fatalf("placed %d jobs, want 24 starts", got)
+			}
+			checkPassSpeed(t, s, 3*baseline)
+		})
+		t.Run(fmt.Sprintf("portable accelerators/%d", n), func(t *testing.T) {
+			s := portableSnapshot(n, true)
+			p := New().Plan(s)
+			if len(p.Starts) != 12 || startOf(p, "job-0001") == nil {
+				t.Fatalf("scarce job or available accelerator left idle: %+v", p.Starts)
+			}
+			checkPassSpeed(t, s, 3*baseline)
+		})
+	}
 }
 
-func checkPassSpeed(t *testing.T, s contract.Snapshot) {
+func portableSnapshot(n int, accelerator bool) contract.Snapshot {
+	var machines []contract.MachineView
+	for i := range 12 {
+		id := fmt.Sprintf("worker-%02d", i)
+		switch {
+		case !accelerator:
+			machines = append(machines, node(id, 32, 64))
+		case i == 0:
+			machines = append(machines, node(id, 32, 64, card{"cuda:0", "cuda", 16}))
+		default:
+			machines = append(machines, node(id, 32, 64, card{"xpu:0", "xpu", 16}))
+		}
+	}
+	var jobs []contract.JobView
+	for i := range n {
+		id := fmt.Sprintf("job-%04d", i)
+		j := cpuJob(id, 1, 2)
+		if accelerator {
+			j = cardJob(id, "cuda", 1, 1, 2, 16)
+			if i != 1 {
+				xpu := j.Variants[0]
+				xpu.Target.Platform = "xpu"
+				j.Variants = append(j.Variants, xpu)
+			}
+		}
+		jobs = append(jobs, j)
+	}
+	return snapshot(machines, jobs...)
+}
+
+func checkPassSpeed(t *testing.T, s contract.Snapshot, limit time.Duration) {
 	t.Helper()
 	queued := 0
 	for _, j := range s.Jobs {
@@ -342,7 +392,6 @@ func checkPassSpeed(t *testing.T, s contract.Snapshot) {
 			New().Plan(s)
 		}
 	})
-	limit := 20 * time.Millisecond
 	if raceEnabled {
 		limit *= 20 // the race detector slows this pure loop by about an order of magnitude
 	}
