@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"maps"
 	"math"
 	"os"
@@ -1256,10 +1257,21 @@ var errBuildStepStillRunning = errors.New("isolated build did not stop before th
 type BuildCleanupPending struct {
 	KillReturned <-chan struct{}
 	Exited       <-chan contract.Exit
+	stopErr      error // published by KillReturned
 }
 
 func (*BuildCleanupPending) Error() string { return errBuildStepStillRunning.Error() }
 func (*BuildCleanupPending) Unwrap() error { return errBuildStepStillRunning }
+
+// StopResult reports whether the stop request returned and whether it failed.
+func (p *BuildCleanupPending) StopResult() (bool, error) {
+	select {
+	case <-p.KillReturned:
+		return true, p.stopErr
+	default:
+		return false, nil
+	}
+}
 
 // Settled consumes the exit receipt once. Discard this hold on success.
 func (p *BuildCleanupPending) Settled() bool {
@@ -1278,8 +1290,14 @@ func (p *BuildCleanupPending) Settled() bool {
 
 func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract.Exit) (contract.Exit, error) {
 	killReturned := make(chan struct{})
-	go func() { _ = p.Kill(); close(killReturned) }()
 	pending := &BuildCleanupPending{KillReturned: killReturned, Exited: done}
+	go func() {
+		pending.stopErr = p.Kill()
+		if pending.stopErr != nil {
+			log.Printf("worker: isolated installer stop: %v", pending.stopErr)
+		}
+		close(killReturned)
+	}()
 	select {
 	case <-killReturned:
 	case <-ctx.Done():

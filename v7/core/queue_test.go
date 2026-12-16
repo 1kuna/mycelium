@@ -3029,13 +3029,18 @@ func TestHostProfilePreparation(t *testing.T) {
 		}
 		return st.BuildCleanup
 	}
-	if h := hold(); h == nil || h.Cause.Code != contract.CauseBuildCleanup || h.ReservedBytes != grant ||
-		h.Owner != contract.OwnerMycelium || h.By == nil || !h.By.Equal(e.clock.Now().Add(time.Minute)) {
-		t.Fatalf("missing cleanup deadline: %+v", h)
+	e.clock.Advance(6 * time.Minute)
+	if h := hold(); h == nil || h.Cause.Code != contract.CauseBuildCleanup ||
+		h.Owner != contract.OwnerMycelium || h.By != nil || h.ReservedBytes != grant {
+		t.Fatalf("elapsed time changed installer custody or ownership: %+v", h)
 	}
-	e.clock.Advance(time.Minute)
+	report := req.Environments["isolated"]
+	report.Cause = &contract.Cause{Code: contract.CauseBuildCleanup,
+		Class: "host", Operation: "environment", DetailCode: contract.BuildCleanupStopFailed}
+	req.Environments["isolated"] = report
+	check()
 	if h := hold(); h == nil || h.Owner != contract.OwnerOperator || h.Next == "" || h.ReservedBytes != grant {
-		t.Fatalf("missing cleanup escalation: %+v", h)
+		t.Fatalf("missing escalation after a proven stop failure: %+v", h)
 	}
 	req.Environments, req.BuildRAM = nil, 0
 	check()

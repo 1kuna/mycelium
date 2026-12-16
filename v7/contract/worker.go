@@ -487,6 +487,7 @@ const (
 )
 
 const CauseBuildCleanup = "build_cleanup_pending"
+const BuildCleanupStopFailed = "installer_stop_failed"
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 
