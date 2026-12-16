@@ -22,8 +22,9 @@ const (
 )
 
 type Begin struct {
-	ID   string
-	Spec contract.ProcessSpec
+	ID      string
+	Spec    contract.ProcessSpec
+	StartBy *time.Time `json:"start_by,omitempty"`
 	// Older workers treat any successful reply as permission to record
 	// custody. Only return a structured refusal to a worker that expects it.
 	ReportCause bool
@@ -56,6 +57,9 @@ type guestCall func(context.Context, string, any, any) error
 
 func startGuest(ctx context.Context, call guestCall, req Begin, local contract.ProcessSpec) (contract.Custody, error) {
 	req.ReportCause = true
+	if deadline, ok := ctx.Deadline(); ok {
+		req.StartBy = &deadline
+	}
 	var reply Prepared
 	if err := call(ctx, "Begin", req, &reply); err != nil {
 		return contract.Custody{}, fmt.Errorf("prepare WSL attempt: %w", err)
@@ -74,19 +78,13 @@ func startGuest(ctx context.Context, call guestCall, req Begin, local contract.P
 	// Commit custody locally before sending the guest decision. A slow
 	// bridge must not hold the worker's launch lock.
 	err := local.ReleaseSupervisor(c, nil)
-	if err == nil {
-		err = context.Cause(ctx)
-	}
 	if err != nil {
 		// The suspended supervisor still needs a refusal when the local
 		// launch was cancelled. This uses no launch lock.
 		_ = call(context.WithoutCancel(ctx), "Confirm", Confirm{ID: req.ID, Refused: launchCause(err)}, new(bool))
 		return contract.Custody{}, err
 	}
-	decision := Confirm{ID: req.ID, Commit: true}
-	if deadline, ok := ctx.Deadline(); ok {
-		decision.StartBy = &deadline
-	}
+	decision := Confirm{ID: req.ID, Commit: true, StartBy: req.StartBy}
 	if err := call(ctx, "Confirm", decision, new(bool)); err != nil && transportError(err) && ctx.Err() == nil {
 		// The bridge keeps the result under the original ID.
 		_ = call(ctx, "Confirm", decision, new(bool))
