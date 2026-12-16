@@ -76,24 +76,32 @@ func mountedBuildVolume(stage, work string) (bool, error) {
 // The supervisor must have released the installer before cleanup. Leave
 // the stage in place if the mount could not be detached.
 func removeBuildStage(ctx context.Context, stage string) error {
-	if err := detachBuildVolume(context.WithoutCancel(ctx), stage); err != nil {
+	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
 		return err
 	}
 	return os.RemoveAll(stage)
 }
 
-func detachBuildVolume(ctx context.Context, stage string) error {
+func detachBuildVolume(ctx context.Context, stage string, detach func(context.Context, string) error) error {
 	work := filepath.Join(stage, "work")
 	mounted, err := mountedBuildVolume(stage, work)
 	if err != nil {
 		return err
 	}
+	if !mounted {
+		return nil
+	}
+	// Detach finishes before cleanup or publication can use the mount
+	// state. Cancellation may still stop publication after this returns.
+	if err := detach(context.WithoutCancel(ctx), work); err != nil {
+		return err
+	}
+	mounted, err = mountedBuildVolume(stage, work)
+	if err != nil {
+		return err
+	}
 	if mounted {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		if err := unmountBuildVolume(ctx, work); err != nil {
-			return err
-		}
+		return errors.New("isolated environment build volume is still mounted after detach")
 	}
 	return nil
 }

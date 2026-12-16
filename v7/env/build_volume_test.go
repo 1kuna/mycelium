@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -100,6 +102,33 @@ func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	}
 	if !full || total == 0 || total > 96<<20 {
 		t.Fatalf("bounded volume accepted %d bytes, disk full=%v", total, full)
+	}
+}
+
+func TestIsolatedBuildVolumeWaitsForSlowDetach(t *testing.T) {
+	requireBuildVolume(t)
+	stage := t.TempDir()
+	work, err := mountBuildVolume(t.Context(), stage, probeBytes, nil)
+	t.Cleanup(func() {
+		if err := removeBuildStage(t.Context(), stage); err != nil {
+			t.Error(err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		if err := detachBuildVolume(ctx, stage, func(ctx context.Context, path string) error {
+			cancel()
+			time.Sleep(31 * time.Second)
+			return unmountBuildVolume(ctx, path)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if mounted, err := mountedBuildVolume(stage, work); err != nil || mounted {
+		t.Fatalf("detach returned before unmount: mounted %v, err %v", mounted, err)
 	}
 }
 
