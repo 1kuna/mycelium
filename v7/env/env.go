@@ -174,8 +174,6 @@ func (c *Cache) isolatedBuildPrerequisite(checkStaging bool) *contract.CauseErro
 	return nil
 }
 
-const buildProbeDeadlineReason = "isolated build probe did not finish before its deadline"
-
 // A runner across a process boundary can return just the public cause,
 // without the underlying system error.
 func preparationHeadroom(err error) *contract.Cause {
@@ -188,28 +186,8 @@ func preparationHeadroom(err error) *contract.Cause {
 }
 
 // IsolatedBuildStatus returns nil when the runtime and staging storage passed.
+// The worker runs this off the check-in path while the qualification is pending.
 func (c *Cache) IsolatedBuildStatus(ctx context.Context) *contract.Cause {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	done := make(chan *contract.Cause, 1)
-	go func() { done <- c.isolatedBuildStatus(ctx) }()
-	select {
-	case reason := <-done:
-		return reason
-	case <-ctx.Done():
-		// Let the background work finish detaching its mount on shutdown.
-		// Leave a stage that cannot be cleaned in time for the next probe.
-		cleanup := time.NewTimer(40 * time.Second) // allow settling a mount and its bounded detach
-		defer cleanup.Stop()
-		select {
-		case <-done:
-		case <-cleanup.C:
-		}
-		return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: buildProbeDeadlineReason}
-	}
-}
-
-func (c *Cache) isolatedBuildStatus(ctx context.Context) *contract.Cause {
 	if failure := c.isolatedBuildPrerequisite(true); failure != nil {
 		return &failure.Cause
 	}
@@ -218,8 +196,8 @@ func (c *Cache) isolatedBuildStatus(ctx context.Context) *contract.Cause {
 
 func probeFailure(ctx context.Context, err error) *contract.Cause {
 	if err != nil {
-		if err == ctx.Err() {
-			return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: buildProbeDeadlineReason}
+		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
+			return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: "isolated build probe was canceled before qualification finished"}
 		}
 		if cause := preparationHeadroom(err); cause != nil {
 			return cause
