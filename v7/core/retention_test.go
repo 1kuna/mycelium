@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,6 +128,58 @@ func TestCommandRecordRetention(t *testing.T) {
 			t.Errorf("learned state folded %d (%v)", state.Folded, err)
 		}
 		return nil
+	}))
+}
+
+// A live family may have a large shared dictionary. Only its control
+// references and the immutable Supersedes field matter to expiry.
+func TestDetachedSharedInput(t *testing.T) {
+	e := newEnv(t)
+	protected := e.submit(spec("protected"))
+	expired := e.submit(spec("expired"))
+	for _, id := range []string{protected.ID, expired.ID} {
+		_, err := e.q.Cancel(e.ctx, id)
+		must(t, err)
+	}
+	e.clock.Advance(RecordRetention + time.Hour)
+	r, _, _ := migrateCommands(t, e)
+	s := spec("live")
+	s.Supersedes = protected.ID
+	s.FanOut = &contract.FanOut{}
+	for i := range 128 {
+		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece-%d", i)})
+	}
+	files := contract.FileManifest{}
+	for i := range 600 {
+		files[fmt.Sprintf("%04d/%s", i, strings.Repeat("x", 8192))] = ref(i + 1)
+	}
+	s.SharedInputs = map[string]contract.SharedInput{"data": {NAS: "archive", Manifest: files}}
+	got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2))
+	var live string
+	must(t, json.Unmarshal(got.Result, &live))
+	a := adminCommand{event: command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: e.clock.Now().Add(-RecordRetention).UnixNano()}}
+	start := time.Now()
+	must(t, a.preparePrune(t.Context(), r, r.data.Current()))
+	t.Logf("128 pieces, 5 MB shared dictionary, expiry preparation %s", time.Since(start))
+	family := a.value.(*jobExpiry).family
+	if len(family) != 1 || family[0].ID != expired.ID {
+		t.Fatal("lost live supersession reference or failed to detach unrelated job")
+	}
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		j, err := loadControl(v, live)
+		if err != nil {
+			return err
+		}
+		if len(j.Children) != 128 || j.SpecRef == 0 {
+			t.Fatal("missing external family spec")
+		}
+		return v.ReadStep(func(step *paged.View) error {
+			id, err := supersededJob(step, j.SpecRef)
+			if err == nil && id != protected.ID {
+				t.Fatal("wrong superseded job")
+			}
+			return err
+		})
 	}))
 }
 
@@ -443,6 +496,26 @@ func TestDetachedSpace(t *testing.T) {
 		f.Clock = now.UnixNano()
 		return f
 	}
+	var prior contract.AttemptRef
+	report := workerRound(0)
+	report.ControlBytes = contract.ControlBytes
+	report.SetupPermits = 1
+	check := func() contract.CheckinReply {
+		report.Round++
+		report.Sample.Sequence++
+		report.Sample.At = now
+		f := choices()
+		f.Arrival = f.Clock
+		receipt, root, err := workerCommandAt(t, r, command.Checkin, report, f)
+		must(t, err)
+		var reply contract.CheckinReply
+		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			var err error
+			reply, err = receipt.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: 2}, root)
+			return err
+		}))
+		return reply
+	}
 	var warm paged.Stats
 	var count int64
 	for cycle := range 10 {
@@ -456,6 +529,22 @@ func TestDetachedSpace(t *testing.T) {
 			must(t, json.Unmarshal(got.Result, &id))
 			jobCommandAt(t, r, command.Request{Op: command.Cancel, First: id}, nil, choices())
 		}
+		report.Staged = nil
+		check()
+		jobCommandAt(t, r, command.Request{Op: command.Submit}, spec("run"), choices())
+		applyEvent(t, r, command.Event{Op: command.Plan}, choices())
+		offers := check().Offers
+		if len(offers) != 1 {
+			t.Fatalf("cycle %d offers: %v", cycle, offers)
+		}
+		report.Staged = offers
+		start := find(check(), contract.ActStart)
+		if start == nil || start.Ref != offers[0].Ref {
+			t.Fatal("staged offer did not start")
+		}
+		code := 0
+		_, _, err := workerCommandAt(t, r, command.Complete, contract.AttemptResult{Ref: start.Ref, Machine: report.Machine, Session: report.Session, Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute}, choices())
+		must(t, err)
 		for _, phase := range []uint64{pruneEvents, pruneCompletions, pruneObservations, pruneDetached} {
 			event := command.Event{Op: command.Prune, Phase: phase, Cutoff: now.Add(-RecordRetention).UnixNano()}
 			for {
@@ -472,6 +561,29 @@ func TestDetachedSpace(t *testing.T) {
 				}
 			}
 		}
+		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			for _, ref := range []contract.AttemptRef{start.Ref, prior} {
+				if ref.Job == "" {
+					continue
+				}
+				id := completePrefix + store.AttemptID(ref)
+				receipt, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil)
+				if err != nil || (receipt.Sequence != 0) != (ref == start.Ref) {
+					t.Fatalf("completion receipt %v: %d, %v", ref, receipt.Sequence, err)
+				}
+			}
+			var record launchRecord
+			if err := readJSON(v, workerKey(workerLaunch, store.AttemptID(start.Ref)), &record); err != nil {
+				return err
+			}
+			if cycle > 0 {
+				if err := readJSON(v, workerKey(workerLaunch, store.AttemptID(prior)), &record); !errors.Is(err, paged.ErrMissing) {
+					t.Fatalf("expired launch %v survived: %v", prior, err)
+				}
+			}
+			return nil
+		}))
+		prior = start.Ref
 		must(t, r.data.CollectCycle(t.Context()))
 		stats := r.data.Stats()
 		root := r.data.Current()
@@ -479,7 +591,7 @@ func TestDetachedSpace(t *testing.T) {
 		if cycle == 4 {
 			warm, count = stats, root.Count
 		}
-		if cycle > 4 && (root.Count > count+pruneDecision || stats.ReusableBytes == 0 || stats.AllocatedBytes-warm.AllocatedBytes > warm.ReusableBytes/10 || stats.ReusableBytes < warm.ReusableBytes*9/10) {
+		if cycle > 4 && (root.Count != count || stats.ReusableBytes == 0 || stats.AllocatedBytes-warm.AllocatedBytes > warm.ReusableBytes/10 || stats.ReusableBytes < warm.ReusableBytes*9/10) {
 			t.Fatalf("projection did not stabilize within 10%% of warm reusable space")
 		}
 	}

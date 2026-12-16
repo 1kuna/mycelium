@@ -107,6 +107,18 @@ func workerPrior(v *paged.View, key paged.Key, id []byte, next *roundFence) (dec
 		return decisionReceipt{}, paged.ErrCorrupt
 	}
 	if next == nil {
+		// Detachment retires the completion with its job, even while a
+		// later cleanup decision still owns the physical receipt.
+		attempt := strings.TrimPrefix(string(id), completePrefix)
+		end := strings.LastIndexByte(attempt, '/')
+		if end <= 0 {
+			return decisionReceipt{}, paged.ErrCorrupt
+		}
+		if _, err := store.PagedData(v, store.Jobs, attempt[:end]); errors.Is(err, paged.ErrMissing) {
+			return decisionReceipt{}, nil
+		} else if err != nil {
+			return decisionReceipt{}, err
+		}
 		return receipt, nil
 	}
 	old := receipt.Round
@@ -1700,6 +1712,11 @@ func (e *executor) streamLaunch(ctx context.Context, machine, session, ledger st
 	key := workerKey(workerLaunch, store.AttemptID(version.Ref))
 	var saved, grant paged.Record
 	err := e.data.Read(ctx, func(v *paged.View) error {
+		if _, err := store.PagedData(v, store.Jobs, version.Ref.Job); errors.Is(err, paged.ErrMissing) {
+			return contract.ErrStale
+		} else if err != nil {
+			return err
+		}
 		data, err := store.PagedData(v, store.Attempts, store.AttemptID(version.Ref))
 		if err != nil {
 			return err

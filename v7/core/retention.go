@@ -885,13 +885,19 @@ func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64, detached bool
 	if err := store.CopyColumn(v, store.Attempts, row, "id", &id); err != nil {
 		return err
 	}
-	cursor := workerKey(workerLog, id.String()+"/combined")
-	found, err := v.Seek(cursor)
-	if err != nil && err != io.EOF {
-		return err
+	keys := []paged.Key{workerKey(workerLog, id.String()+"/combined")}
+	if detached {
+		keys = append(keys, workerKey(workerLaunch, id.String()),
+			workerKey(workerReceipt, completePrefix+id.String()))
 	}
-	if err == nil && found.Key == cursor {
-		return t.Batch().Delete(cursor)
+	for _, key := range keys {
+		found, err := v.Seek(key)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if err == nil && found.Key == key {
+			return t.Batch().Delete(key)
+		}
 	}
 	// The control index (slot 0) goes after the source slots it restores from.
 	start := paged.Key{Space: paged.Attempt, Owner: owner, Seq: 1}
@@ -913,7 +919,7 @@ func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64, detached bool
 			}
 		}
 	}
-	found, err = v.Seek(start)
+	found, err := v.Seek(start)
 	if err != nil && err != io.EOF {
 		return err
 	}

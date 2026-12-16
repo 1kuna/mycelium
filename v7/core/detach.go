@@ -80,6 +80,24 @@ func detachRecord(v *paged.View, j *pagedJob, row int64) (detachedJob, error) {
 	return d, nil
 }
 
+func supersededJob(v *paged.View, owner uint64) (string, error) {
+	type header struct {
+		Supersedes string `json:"supersedes"`
+	}
+	key := paged.Key{Space: paged.JobSpec, Owner: owner}
+	var spec header
+	if owner >= 1<<63 {
+		key.Seq = 2
+		var source struct {
+			Spec header `json:"spec"`
+		}
+		err := readWorkerJSON(v, key, &source)
+		return source.Spec.Supersedes, err
+	}
+	err := readWorkerJSON(v, key, &spec)
+	return spec.Supersedes, err
+}
+
 func detachedExpiryActive(v *paged.View) (bool, error) {
 	key := maintenanceKey(detachedExpiryVersion, 0)
 	found, err := v.Seek(key)
@@ -120,13 +138,21 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 				return named, nil
 			}
 			named = jobNames{}
+			// Parent and dependency IDs are in the control row. Only
+			// Supersedes lives exclusively in an external spec. Read its header
+			// once per owner without following any file dictionary.
+			seen := map[uint64]bool{}
 			err := visitLiveJobs(v, func(j *pagedJob) error {
-				full, err := expandJob(v, j, false)
-				if err != nil {
-					return err
+				namedByLive(&j.Job, named)
+				if j.SpecRef == 0 || seen[j.SpecRef] {
+					return nil
 				}
-				namedByLive(&full.Job, named)
-				return nil
+				seen[j.SpecRef] = true
+				id, err := supersededJob(v, j.SpecRef)
+				if id != "" {
+					named[id] = true
+				}
+				return err
 			})
 			return named, err
 		}
