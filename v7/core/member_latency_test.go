@@ -19,7 +19,7 @@ import (
 	"mycelium/v7/store"
 )
 
-func latencyMember(t *testing.T) *Member {
+func latencyMember(t *testing.T, setup ...func(*env)) *Member {
 	t.Helper()
 	env := newEnv(t)
 	const finished, live = 2000, 64
@@ -48,6 +48,9 @@ func latencyMember(t *testing.T) *Member {
 		return nil
 	})
 	must(t, err)
+	for _, prepare := range setup {
+		prepare(env)
+	}
 	e, _, _ := migrateCommands(t, env)
 	must(t, e.data.PrepareIndex(t.Context()))
 	must(t, e.prime(t.Context(), env.clock))
@@ -180,6 +183,8 @@ func TestMemberTickGrantsDuringSustainedCheckins(t *testing.T) {
 		report := diskHeartbeat(round)
 		report.Sample.At, report.Sample.DiskAt = t0, t0
 		report.Sample.Sequence = round
+		report.Sample.Disk[0].LentBytes = 60 << 30
+		report.Sample.Disk[0].RoomBytes = 10 << 30
 		report.Sample.FreeCPUs -= float64(round % 2)
 		report.Inventory.Tools = []string{"fixture-tool"}
 		report.Inventory.ToolsAsked = report.Inventory.Tools
@@ -227,7 +232,7 @@ func TestMemberTickGrantsDuringSustainedCheckins(t *testing.T) {
 			return err
 		}
 		if len(h.Plan.Starts) == 0 {
-			t.Fatalf("no grants after %d concurrent check-ins, blocked %v", perBurst, h.Plan.Reasons)
+			t.Fatalf("no grants after %d concurrent check-ins, first job blocked by %+v", perBurst, h.Plan.Reasons["work002000"])
 		}
 		for _, start := range h.Plan.Starts {
 			a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: start.Job, Attempt: 1})
@@ -296,6 +301,122 @@ func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
 		}
 		checkinWithReader(t, m, 3)
 	})
+}
+
+func TestMemberTickAndCustodyWithBulkPoolHeld(t *testing.T) {
+	var runningRef contract.AttemptRef
+	var sibling string
+	var clock *contract.FakeClock
+	m := latencyMember(t, func(e *env) {
+		clock = e.clock
+		s := spec("python", "train.py")
+		s.Files = contract.FileManifest{}
+		for i := range 900 {
+			file := ref(i + 1)
+			e.blobs.add(file)
+			s.Files[fmt.Sprintf("inputs/%04d.csv", i)] = file
+		}
+		s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}, MaxConcurrency: 1}
+		j := e.submit(s)
+		runningRef = e.start("producer", "execution")
+		for _, child := range j.FanOut.Children {
+			if child != runningRef.Job {
+				sibling = child
+			}
+		}
+		if sibling == "" || e.job(sibling).State != contract.StateQueued {
+			t.Fatalf("expected one queued sibling after starting %s", runningRef.Job)
+		}
+	})
+	must(t, m.exec.data.Read(t.Context(), m.exec.primeImportedRecipes))
+
+	const peak = 2 << 30
+	var completedAt time.Time
+	timing := &interveningCheckin{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
+		clock.Advance(time.Millisecond)
+		completedAt = clock.Now()
+		code := 0
+		return m.Complete(ctx, contract.AttemptResult{
+			Ref: runningRef, Machine: "producer", Session: "execution", ExitCode: &code,
+			Outcome: contract.OutcomeAccepted, Success: true, Released: true, Run: time.Minute,
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: peak, Clean: true}},
+		})
+	}}
+	m.memberOwner = timing
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// Twenty-eight admissions use the entire bulk reservation. Four also
+	// hold SQLite read transactions, occupying every bulk connection.
+	var hold func(int) error
+	hold = func(remaining int) error {
+		if remaining > 0 {
+			return m.exec.data.Read(ctx, func(v *paged.View) error {
+				if remaining > 4 {
+					return hold(remaining - 1)
+				}
+				return v.ReadStep(func(step *paged.View) error {
+					if _, err := step.Next(paged.Key{}); err != nil {
+						return err
+					}
+					return hold(remaining - 1)
+				})
+			})
+		}
+
+		report := diskHeartbeat(2)
+		report.Sample.At, report.Sample.DiskAt = t0, t0
+		report.Sample.Disk[0].LentBytes = 60 << 30
+		report.Sample.Disk[0].RoomBytes = 10 << 30
+		for i := range 520 {
+			report.Attempts = append(report.Attempts, contract.AttemptReport{
+				Ref:   contract.AttemptRef{Job: fmt.Sprintf("released-job-%012d", i), Attempt: 1},
+				Phase: contract.PhaseReleased,
+			})
+		}
+		start := time.Now()
+		reply, err := m.Checkin(ctx, report)
+		if err != nil {
+			return fmt.Errorf("large check-in: %w", err)
+		}
+		if len(reply.ReleaseAcks) != len(report.Attempts) {
+			t.Fatalf("received %d of %d release acknowledgements", len(reply.ReleaseAcks), len(report.Attempts))
+		}
+		checkinTime := time.Since(start)
+		if err := m.exec.data.ReadControl(ctx, func(v *paged.View) error {
+			row, err := v.Seek(workerKey(workerReceipt, checkinPrefix+report.Machine))
+			if err == nil && row.Size <= paged.PageSize/4 {
+				t.Fatalf("check-in receipt had only %d bytes", row.Size)
+			}
+			return err
+		}); err != nil {
+			return err
+		}
+		start = time.Now()
+		if err := m.Tick(ctx); err != nil {
+			return fmt.Errorf("tick with a superseding completion: %w", err)
+		}
+		t.Logf("held bulk pool: check-in %v, tick %v, plan writer %v and %d payload pages", checkinTime, time.Since(start), timing.planTime, timing.planPages)
+		if timing.planPages > 96 {
+			t.Fatalf("plan read %d payload pages while admitted", timing.planPages)
+		}
+		return m.exec.data.ReadControl(ctx, func(v *paged.View) error {
+			h, err := readPlan(v, 2)
+			if err != nil {
+				return err
+			}
+			if !completedAt.After(h.Plan.At) {
+				t.Fatalf("completion %v must postdate proposal clock %v", completedAt, h.Plan.At)
+			}
+			for _, start := range h.Plan.Starts {
+				if start.Job == sibling && start.Expected["ram"] == peak {
+					return nil
+				}
+			}
+			return fmt.Errorf("sibling %s did not use the admitted observation: %v, reason %+v", sibling, h.Plan.Starts, h.Plan.Reasons[sibling])
+		})
+	}
+	must(t, hold(28))
 }
 
 func checkinWithReader(t *testing.T, m *Member, round uint64) {

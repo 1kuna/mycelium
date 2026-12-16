@@ -155,7 +155,7 @@ func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 	}
 	f.Term = term
 	var due bool
-	err = m.bulkRead(ctx, func(v *paged.View) error {
+	err = m.read(ctx, func(v *paged.View) error {
 		q, p, _, err := m.exec.planImage(v, f)
 		if err != nil {
 			return err
@@ -186,7 +186,7 @@ func (m *Member) Tick(ctx context.Context) error {
 	machines := map[string]*machine{}
 	rows := map[string]uint64{}
 	rounds := map[string]uint64{}
-	err = m.bulkRead(ctx, func(v *paged.View) error {
+	err = m.read(ctx, func(v *paged.View) error {
 		return planRows(v, store.Machines, func(pin *paged.View, n int64) error {
 			host := new(machine)
 			if err := readWorkerJSON(pin, store.Column(store.Machines, n, "data"), &host.rec); err != nil {

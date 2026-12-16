@@ -9,13 +9,13 @@ import (
 )
 
 // liveJobs keeps each live job as a plan image reads it: expanded spec,
-// manifest and compiled variants, keyed by its data record and valid while
-// that record's digest holds. The spec, manifests and extensions it reads
+// manifest and compiled variants, keyed by row number and valid while the
+// control record's digest holds. The spec, manifests and extensions it reads
 // are immutable, and decisions copy a job before changing it, so images
 // share entries as the standalone queue shares its in-memory jobs.
 type liveJobs struct {
 	mu      sync.Mutex
-	jobs    map[paged.Key]*liveJob
+	jobs    map[int64]*liveJob
 	stamp   jobStamp
 	ordered []*liveJob
 	index   uint64
@@ -34,13 +34,13 @@ type liveJob struct {
 type livePass struct {
 	c       *liveJobs
 	index   uint64
-	seen    map[paged.Key]*liveJob
+	seen    map[int64]*liveJob
 	stamp   jobStamp
 	ordered []*liveJob
 }
 
 func (c *liveJobs) pass(index uint64) *livePass {
-	return &livePass{c: c, index: index, seen: map[paged.Key]*liveJob{}}
+	return &livePass{c: c, index: index, seen: map[int64]*liveJob{}}
 }
 
 // Job controls live in native columns or migrated spec projections.
@@ -70,18 +70,23 @@ func (p *livePass) unchanged(v *paged.View) ([]*liveJob, bool, error) {
 	return p.c.ordered, p.c.stamp == p.stamp, nil
 }
 
-func (p *livePass) get(data paged.Key, digest [32]byte) (*liveJob, bool) {
-	p.c.mu.Lock()
-	defer p.c.mu.Unlock()
-	j, ok := p.c.jobs[data]
-	if !ok || j.digest != digest {
-		return nil, false
+// Imported control rows move from JobSpec to their ordinary column on
+// the first write. Both keys carry the same encoded row number.
+func liveJobRow(data paged.Key) int64 {
+	if data.Space == paged.JobSpec {
+		data.Seq = data.Owner
 	}
-	return j, true
+	return store.RowNumber(data)
 }
 
-func (p *livePass) keep(data paged.Key, j *liveJob) {
-	p.seen[data] = j
+func (p *livePass) get(row int64) *liveJob {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	return p.c.jobs[row]
+}
+
+func (p *livePass) keep(row int64, j *liveJob) {
+	p.seen[row] = j
 	p.ordered = append(p.ordered, j)
 }
 

@@ -142,6 +142,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
 	w.obs = append(w.obs, o)
+	w.observed = append(w.observed, a.Ref)
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	if expired {
 		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {

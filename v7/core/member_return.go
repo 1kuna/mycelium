@@ -73,8 +73,10 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 	// Prime the historical inputs before serving. After publication starts,
 	// the observation index advances by appends and committed folds.
 	if err := data.Read(ctx, func(v *paged.View) error {
-		_, err := e.readObservations(v, &Queue{})
-		return err
+		if _, err := e.readObservations(v, &Queue{}, true); err != nil {
+			return err
+		}
+		return e.primeImportedRecipes(v)
 	}); err != nil {
 		stop()
 		return nil, nil, errors.Join(err, data.Close())
@@ -167,7 +169,7 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 		return shared.Candidate{}, base, err
 	}
 	applying = o.clock.Now()
-	if err := x.publish(ctx, in, final); err != nil {
+	if err := x.commit(ctx, in, final); err != nil {
 		return shared.Candidate{}, base, err
 	}
 	return shared.Candidate{Facts: final, Seal: x.seal, Receipt: x.key}, o.exec.data.Current(), nil

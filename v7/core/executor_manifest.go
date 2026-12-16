@@ -1230,7 +1230,7 @@ func loadObservation(v *paged.View, data []byte) ([]byte, error) {
 	}
 	if row.GrantRef != 0 {
 		var a store.Attempt
-		if err := readJSON(v, paged.Key{Space: paged.Attempt, Owner: row.GrantRef, Seq: 1}, &a); err != nil {
+		if err := readWorkerJSON(v, paged.Key{Space: paged.Attempt, Owner: row.GrantRef, Seq: 3}, &a); err != nil {
 			return nil, err
 		}
 		row.Machine, row.Variant = a.Machine, a.VariantKey
@@ -1242,33 +1242,85 @@ func loadObservation(v *paged.View, data []byte) ([]byte, error) {
 			row.Platform, row.Fingerprint = m.Inventory.KindFor(a.Target), m.Inventory.Fingerprint
 		}
 	}
-	j, err := loadJob(v, row.Job)
-	if err != nil {
-		return nil, err
-	}
-	if row.MemoryWork != "" || len(row.Peaks) > 0 {
-		j.Spec.Files = contract.FileManifest{}
-		if err := j.streamFiles(v, func(name string, ref contract.FileRef) error {
-			j.Spec.Files[name] = ref
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		row.MemoryWork = memoryWork(&j.Job)
-	}
-	if j.Parent != "" {
-		j, err = loadJob(v, j.Parent)
+	if !isWorkRecipe(row.Work) || row.MemoryWork == "" && len(row.Peaks) > 0 {
+		recipes, err := readObservationRecipes(v, row.Job)
 		if err != nil {
 			return nil, err
 		}
+		row.Work = recipes.work
+		if len(row.Peaks) > 0 {
+			row.MemoryWork = recipes.memory
+		}
 	}
-	j.Spec.Files = contract.FileManifest{}
-	if err := j.streamFiles(v, func(name string, ref contract.FileRef) error {
-		j.Spec.Files[name] = ref
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	row.Work = siblingRecipe(j.Spec)
+
 	return json.Marshal(row.Observation)
+}
+
+// Preparation may expand immutable manifests. The result carried into
+// the writer is always two recipe keys.
+func readObservationRecipes(v *paged.View, job string) (observationRecipes, error) {
+	j, err := loadJob(v, job)
+	if err != nil {
+		return observationRecipes{}, err
+	}
+	manifests := planManifests{}
+	if j.SpecRef != 0 {
+		j.Spec.Files, err = manifests.files(v, j)
+		if err != nil {
+			return observationRecipes{}, err
+		}
+	}
+	if j.Parent == "" {
+		return observationRecipes{siblingRecipe(j.Spec), memoryWork(&j.Job)}, nil
+	}
+	memory := memoryWork(&j.Job)
+	parent, err := loadJob(v, j.Parent)
+	if err != nil {
+		return observationRecipes{}, err
+	}
+	if parent.SpecRef != 0 {
+		parent.Spec.Files, err = manifests.files(v, parent)
+		if err != nil {
+			return observationRecipes{}, err
+		}
+	}
+	return observationRecipes{siblingRecipe(parent.Spec), memory}, nil
+}
+
+func (e *executor) primeImportedRecipes(v *paged.View) error {
+	e.importedRecipes = map[contract.AttemptRef]observationRecipes{}
+	byJob := map[string]observationRecipes{}
+	var after paged.Key
+	for {
+		next, data, err := store.NextLiveAttempt(v, after)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		after = next
+		if data == (paged.Key{}) {
+			continue
+		}
+		var a store.PagedAttempt
+		if err := readWorkerJSON(v, data, &a); err != nil {
+			return err
+		}
+		if a.WorkRecipe != "" {
+			continue
+		}
+		recipes, ok := byJob[a.Ref.Job]
+		if !ok {
+			recipes, err = readObservationRecipes(v, a.Ref.Job)
+			if errors.Is(err, paged.ErrMissing) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			byJob[a.Ref.Job] = recipes
+		}
+		e.importedRecipes[a.Ref] = recipes
+	}
 }

@@ -60,7 +60,6 @@ func TestLoadStalePlan(t *testing.T) {
 			in, err := (command.Event{Op: command.Plan}).Input()
 			must(t, err)
 			var prepare, wait, check []time.Duration
-			reused := 0
 			for i := range 21 {
 				f := workerChoices(e, 2)
 				ctx, err := e.propose(t.Context(), in, f, 2)
@@ -72,8 +71,8 @@ func TestLoadStalePlan(t *testing.T) {
 				x, _, err := e.begin(ctx, in, bytes.NewReader(nil), admitted, false)
 				must(t, err)
 				redo := time.Since(now)
-				if ctx.Value(proposalKey{}).(proposal).plan == x.request.planning {
-					reused++
+				if ctx.Value(proposalKey{}).(proposal).plan == x.request.planning || x.binding.Base != e.data.Current() {
+					t.Fatal("plan missed its admitted root")
 				}
 				final, err := x.finishPrivate(ctx)
 				must(t, err)
@@ -89,10 +88,6 @@ func TestLoadStalePlan(t *testing.T) {
 			for _, v := range [][]time.Duration{prepare, wait, check} {
 				slices.Sort(v)
 			}
-			if reused != 20 {
-				t.Fatalf("validated %d of 20 equivalent heartbeat plans", reused)
-			}
-			t.Logf("reused %d of 20 plans after equivalent disk refreshes (plus initial registration)", reused)
 			t.Logf("admission p50/p99 %v/%v, queued %v/%v, check-in %v/%v", prepare[9], prepare[19], wait[9], wait[19], check[9], check[19])
 		})
 	}

@@ -54,6 +54,8 @@ func (a *adminInput) retryID() []byte {
 }
 
 type adminCommand struct {
+	completionRecipes    observationRecipes
+	importedRecipes      map[contract.AttemptRef]observationRecipes
 	op                   command.Op
 	key                  string
 	literal, projectJSON string

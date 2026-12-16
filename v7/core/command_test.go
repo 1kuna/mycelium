@@ -41,6 +41,18 @@ import (
 	"mycelium/v7/store"
 )
 
+// Tests use the stored result to compare execution and replay. Serving
+// callers read receipts after the writer turn in Member.request.
+func (x *execution) publish(ctx context.Context, in command.Input, committed command.Facts) error {
+	if err := x.commit(ctx, in, committed); err != nil {
+		return err
+	}
+	if x.receipt.Result != nil {
+		return nil
+	}
+	return x.owner.data.ReadControl(ctx, func(v *paged.View) error { return readJSON(v, x.key, &x.receipt) })
+}
+
 // Keep reads explicit too. A new authority method must make a deliberate
 // choice even if the old term-bound leader implements it immediately.
 func TestCommandAuthority(t *testing.T) {

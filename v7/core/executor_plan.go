@@ -25,7 +25,6 @@ var planKey = paged.Key{Space: paged.Configuration, Owner: 3}
 
 type planHistory struct {
 	Term         uint64
-	LearnedAt    int64
 	Observations int
 	Plan         contract.Plan
 	Spells       []contract.CapacityMiss
@@ -98,7 +97,7 @@ func readPlan(v *paged.View, term uint64) (planHistory, error) {
 }
 
 // Every logical read revisits the same pinned generation.
-func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts, prior *planExecution) error {
+func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts, prior *planExecution, preparing bool) error {
 	q, p, h, err := e.planImage(v, f)
 	if err != nil {
 		return err
@@ -113,7 +112,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts, 
 	if a.op == command.CondemnFiles {
 		return a.holdFiles(v, q, p)
 	}
-	observations, err := e.readObservations(v, q)
+	observations, err := e.readObservations(v, q, preparing || e.importedRecipes == nil)
 	if err != nil {
 		return err
 	}
@@ -125,11 +124,8 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts, 
 	if err := materializeStaging(v, q, q.variants, staged, p.staging); err != nil {
 		return err
 	}
-	if seen := int(q.learned.Folded) + len(q.obs); h.LearnedAt == 0 || h.Observations != seen {
-		h.LearnedAt = f.Clock
-		h.Observations = seen
-	}
-	q.estimator = observations.estimate(q, h.LearnedAt)
+	h.Observations = int(q.learned.Folded) + len(q.obs)
+	q.estimator = observations.estimate(q)
 	if a.op == command.Replicas {
 		if err := p.admit(v, q, a.value.(*submissionInput), f); err != nil {
 			return err
@@ -253,28 +249,22 @@ type observationPrefix struct {
 	numbers       []int64
 	learned       *learn.State
 	learnedDigest [32]byte
-	estimator     atomic.Pointer[planEstimate]
+	estimator     atomic.Pointer[contract.Estimator]
 }
 
-type planEstimate struct {
-	at    int64
-	value contract.Estimator
-}
-
-func (p *observationPrefix) estimate(q *Queue, at int64) contract.Estimator {
+func (p *observationPrefix) estimate(q *Queue) contract.Estimator {
 	if p == nil {
-		return learn.Build(q.learned, q.obs, time.Unix(0, at).UTC())
+		return learn.BuildCommitted(q.learned, q.obs)
 	}
-	prior := p.estimator.Load()
-	if prior != nil && prior.at == at {
-		return prior.value
+	if prior := p.estimator.Load(); prior != nil {
+		return *prior
 	}
-	value := learn.Build(q.learned, q.obs, time.Unix(0, at).UTC())
-	p.estimator.CompareAndSwap(prior, &planEstimate{at, value})
+	value := learn.BuildCommitted(q.learned, q.obs)
+	p.estimator.CompareAndSwap(nil, &value)
 	return value
 }
 
-func (e *executor) readObservations(v *paged.View, q *Queue) (*observationPrefix, error) {
+func (e *executor) readObservations(v *paged.View, q *Queue, loadHistorical bool) (*observationPrefix, error) {
 	var cacheable bool
 	if _, err := pagedRow(v, store.Settings, custodyModelVersion, &cacheable); err != nil {
 		return nil, err
@@ -308,7 +298,7 @@ func (e *executor) readObservations(v *paged.View, q *Queue) (*observationPrefix
 		q.obs, after, numbers = prior.rows, prior.after, prior.numbers
 	}
 	err = planRowsAfter(v, store.Observations, after, func(pin *paged.View, n int64) error {
-		o, err := readObservation(v, pin, n)
+		o, err := readObservationRow(v, pin, n, loadHistorical)
 		if err != nil {
 			return err
 		}
@@ -373,6 +363,10 @@ func (e *executor) foldObservationPrefix(binding paged.Binding, removed []int64)
 // immutable file dictionaries; recover their recipe identities from v,
 // including jobs completed since the seed.
 func readObservation(v, pin *paged.View, n int64) (contract.Observation, error) {
+	return readObservationRow(v, pin, n, true)
+}
+
+func readObservationRow(v, pin *paged.View, n int64, loadHistorical bool) (contract.Observation, error) {
 	var raw bytes.Buffer
 	if err := pin.ReadStep(func(step *paged.View) error { return step.Copy(store.Column(store.Observations, n, "data"), &raw) }); err != nil {
 		return contract.Observation{}, err
@@ -381,7 +375,11 @@ func readObservation(v, pin *paged.View, n int64) (contract.Observation, error) 
 	if err := json.Unmarshal(raw.Bytes(), &o); err != nil {
 		return contract.Observation{}, err
 	}
-	if o.GrantRef != 0 || o.Job != "" && (!isWorkRecipe(o.Work) || o.MemoryWork == "" && len(o.Peaks) > 0) {
+	legacyRecipe := o.Job != "" && (!isWorkRecipe(o.Work) || o.MemoryWork == "" && len(o.Peaks) > 0)
+	if legacyRecipe && !loadHistorical {
+		return contract.Observation{}, fmt.Errorf("observation %d has no committed recipe: %w", n, paged.ErrCorrupt)
+	}
+	if o.GrantRef != 0 || legacyRecipe {
 		data, err := loadObservation(v, raw.Bytes())
 		if err != nil && !errors.Is(err, paged.ErrMissing) {
 			return contract.Observation{}, err
@@ -461,7 +459,9 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 		if err != nil {
 			return err
 		}
-		cached, hit := p.live.get(data, digest)
+		number := liveJobRow(data)
+		cached := p.live.get(number)
+		hit := cached != nil && cached.digest == digest
 		var j *pagedJob
 		if hit {
 			if indexed && cached.job.State.Terminal() {
@@ -474,24 +474,40 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 			if err := readJSON(v, data, &row); err != nil {
 				return err
 			}
-			if j, err = expandJob(v, &row, true); err != nil {
-				return err
-			}
-			if indexed && j.State.Terminal() {
+			if indexed && row.State.Terminal() {
 				// A row the index still holds live finished without an event.
 				continue
 			}
-			if j.SpecRef != 0 {
+			if j, err = expandJob(v, &row, true); err != nil {
+				return err
+			}
+			// A custody edit can change a family control row without
+			// changing the manifest or compiled placement inputs.
+			if row.SpecRef != 0 && cached != nil && cached.job.ID == row.ID && cached.job.SpecRef == row.SpecRef &&
+				cached.job.ManifestOwner() == row.ManifestOwner() && cached.job.PieceNumber == row.PieceNumber {
+				j.Spec = cached.job.Spec
+				j.MemoryRecipe, j.WorkRecipe = cached.job.MemoryRecipe, cached.job.WorkRecipe
+				hit = true
+			} else if j.SpecRef != 0 {
 				files, err := manifests.files(v, j)
 				if err != nil {
 					return err
 				}
 				j.Spec.Files = files
 			}
-			c := *j
-			cached = &liveJob{digest: digest, job: &c}
+			if hit {
+				c := *j
+				cached = &liveJob{digest: digest, job: &c, variants: cached.variants, refusal: cached.refusal}
+			} else {
+				j.MemoryRecipe = memoryRecipe(j.Spec)
+				if j.Parent == "" {
+					j.WorkRecipe = siblingRecipe(j.Spec)
+				}
+				c := *j
+				cached = &liveJob{digest: digest, job: &c}
+			}
 		}
-		p.live.keep(data, cached)
+		p.live.keep(number, cached)
 		if err := p.include(v, q, j, cached, hit); err != nil {
 			return err
 		}
@@ -726,8 +742,13 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	n -= len(p.jobs)
 	if n < len(p.attempts) {
 		id := p.attempts[n]
-		a := p.grants[id]
+		a, existing := p.grants[id]
 		a.Attempt = *w.attempts[id]
+		if !existing {
+			j := w.jobOr(a.Ref.Job)
+			a.WorkRecipe = workRecipe(j, w.jobOr(j.Parent))
+			a.MemoryWork = memoryWork(j)
+		}
 		return false, putRestoredAttempt(t, &a)
 	}
 	n -= len(p.attempts)

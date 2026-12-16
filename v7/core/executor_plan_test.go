@@ -213,7 +213,7 @@ func TestPlanObservationsPinnedPrefix(t *testing.T) {
 	}
 	read := func(v *paged.View, want ...string) {
 		q := new(Queue)
-		_, err := e.readObservations(v, q)
+		_, err := e.readObservations(v, q, true)
 		must(t, err)
 		var got []string
 		for _, o := range q.obs {

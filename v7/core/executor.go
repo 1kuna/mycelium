@@ -21,15 +21,16 @@ type executor struct {
 	data    *paged.Store
 	scratch string
 
-	observations atomic.Pointer[observationPrefix]
-	finished     finishedJobs
-	waitPlan     waitPlanCache
-	deliveries   deliveryIndex
-	statusPeaks  statusPeakIndex
-	extensions   extensionRows
-	live         liveJobs
-	alerts       func(contract.View) []contract.Alert
-	install      orderedInstaller
+	importedRecipes map[contract.AttemptRef]observationRecipes
+	observations    atomic.Pointer[observationPrefix]
+	finished        finishedJobs
+	waitPlan        waitPlanCache
+	deliveries      deliveryIndex
+	statusPeaks     statusPeakIndex
+	extensions      extensionRows
+	live            liveJobs
+	alerts          func(contract.View) []contract.Alert
+	install         orderedInstaller
 }
 
 type orderedInstaller func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error)
@@ -155,7 +156,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	} else if in.Epoch != 0 {
-		err := e.data.Read(ctx, func(v *paged.View) error {
+		err := e.data.ReadControl(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
 			}
@@ -205,6 +206,8 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		return nil, nil, err
 	}
 	a.finished, a.base = &e.finished, base.Index
+	a.importedRecipes = e.importedRecipes
+	a.completionRecipes, _ = ctx.Value(completionRecipesKey{}).(observationRecipes)
 	keep := false
 	defer func() {
 		if !keep {
@@ -273,7 +276,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			if !replay && prepared.event == in.Event {
 				prior = prepared.plan
 			}
-			return e.preparePlan(v, a, f, prior)
+			return e.preparePlan(v, a, f, prior, false)
 		}); err != nil {
 			return nil, nil, err
 		}
@@ -425,7 +428,7 @@ func (x *execution) checkpoint(s paged.Seal, done bool, err error) (command.Fact
 	return got, true, nil
 }
 
-func (x *execution) publish(ctx context.Context, input command.Input, committed command.Facts) error {
+func (x *execution) commit(ctx context.Context, input command.Input, committed command.Facts) error {
 	if x.seal.Steps == 0 {
 		return command.ErrFormat
 	}
@@ -442,8 +445,5 @@ func (x *execution) publish(ctx context.Context, input command.Input, committed 
 		x.owner.foldObservationPrefix(x.binding, fold.rows)
 	}
 
-	if x.receipt.Result != nil {
-		return nil
-	}
-	return x.owner.data.Read(ctx, func(v *paged.View) error { return readJSON(v, x.key, &x.receipt) })
+	return nil
 }

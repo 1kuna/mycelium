@@ -443,8 +443,41 @@ func publicationResult(dst any) func(*paged.View, decisionReceipt, *paged.Root) 
 	}
 }
 
+type completionRecipesKey struct{}
+
+// Older attempts may report their final receipt after leaving the live
+// set. Reconstruct their immutable recipes before entering the writer.
+func (m *Member) prepareCompletionRecipes(ctx context.Context, ref contract.AttemptRef) (context.Context, error) {
+	if m.exec.importedRecipes == nil {
+		return ctx, nil
+	}
+	if _, warmed := m.exec.importedRecipes[ref]; warmed {
+		return ctx, nil
+	}
+	err := m.read(ctx, func(v *paged.View) error {
+		grant, found, err := readAttemptControl(v, ref)
+		if err != nil || !found || grant.WorkRecipe != "" {
+			return err
+		}
+		recipes, err := readObservationRecipes(v, ref.Job)
+		if errors.Is(err, paged.ErrMissing) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ctx = context.WithValue(ctx, completionRecipesKey{}, recipes)
+		return nil
+	})
+	return ctx, err
+}
+
 func (m *Member) Complete(ctx context.Context, r contract.AttemptResult) error {
-	err := m.request(ctx, command.Request{Op: command.Complete}, r, 0, false, publicationResult(nil))
+	ctx, err := m.prepareCompletionRecipes(ctx, r.Ref)
+	if err != nil {
+		return err
+	}
+	err = m.request(ctx, command.Request{Op: command.Complete}, r, 0, false, publicationResult(nil))
 	if err != nil && ctx.Err() == nil {
 		log.Printf("queue: completion of %s/%d from %s refused: %v", r.Ref.Job, r.Ref.Attempt, r.Machine, err)
 	}

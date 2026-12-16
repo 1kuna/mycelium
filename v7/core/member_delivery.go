@@ -37,18 +37,18 @@ type proposal struct {
 }
 
 func (e *executor) propose(ctx context.Context, in command.Input, f command.Facts, term uint64) (context.Context, error) {
-	a := &adminCommand{op: in.Op, event: in.Event}
+	a := &adminCommand{op: in.Op, event: in.Event, importedRecipes: e.importedRecipes}
 	var base paged.Root
 	var err error
 	switch in.Op {
 	case command.Plan, command.Tick, command.HealthPass:
 		// Select the root from the pin itself. A check-in can publish
 		// between reader admission and acquiring that pin.
-		err = e.data.Read(ctx, func(v *paged.View) error {
+		err = e.data.ReadControl(ctx, func(v *paged.View) error {
 			base = v.Root()
 			f.Term, f.Sequence = term, base.Sequence
 			f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Index = base.Index, base.Term, base.Digest, base.Index+1
-			return e.preparePlan(v, a, f, nil)
+			return e.preparePlan(v, a, f, nil, true)
 		})
 	case command.Prune:
 		base = e.data.Current()

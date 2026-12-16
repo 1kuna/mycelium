@@ -529,6 +529,7 @@ type txn struct {
 	extra           []func(*store.Tx) error
 	usage           map[string]store.Use
 	obs             []contract.Observation
+	observed        []contract.AttemptRef
 	see             []contract.FileRef
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write

@@ -1311,10 +1311,13 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 			return err
 		}
 	}
-	for _, o := range w.obs {
-		// The custody view lacks external files. Mark the recipe for
-		// reconstruction from the immutable manifest before learning.
-		if jobs[o.Job].SpecRef != 0 {
+	for i, o := range w.obs {
+		// New grants bind both recipes while placement has the immutable
+		// job inputs. The custody projection only needs those identities.
+		if !s.req.observationRecipes(&o, grants[store.AttemptID(w.observed[i])], w.observed[i]) && jobs[o.Job].SpecRef != 0 {
+			if s.req.importedRecipes != nil {
+				return fmt.Errorf("attempt %v has no prepared observation recipes: %w", w.observed[i], paged.ErrCorrupt)
+			}
 			o.Work = ""
 		}
 		if err := s.enqueueEdit(custodyEdit{Observation: &o}); err != nil {
@@ -1337,6 +1340,30 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 		}
 	}
 	return nil
+}
+
+type observationRecipes struct {
+	work, memory contract.WorkKey
+}
+
+func (a *adminCommand) observationRecipes(o *contract.Observation, grant store.PagedAttempt, ref contract.AttemptRef) bool {
+	recipes := observationRecipes{grant.WorkRecipe, grant.MemoryWork}
+	if recipes.work == "" {
+		recipes = a.importedRecipes[ref]
+	}
+	if recipes.work == "" {
+		if complete, ok := a.value.(contract.AttemptResult); ok && complete.Ref == ref {
+			recipes = a.completionRecipes
+		}
+	}
+	if recipes.work == "" {
+		return false
+	}
+	o.Work = recipes.work
+	if len(o.Peaks) > 0 {
+		o.MemoryWork = recipes.memory
+	}
+	return true
 }
 
 // Settling a displaced peer's memory stop can advance its fence. Reuse
