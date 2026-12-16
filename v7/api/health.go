@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -131,6 +130,9 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 		for _, m := range v.Machines {
 			machine(m.ID)
 		}
+		for _, d := range v.Plan.DeviceFits {
+			machine(d.Machine).row.Devices = append(machine(d.Machine).row.Devices, d)
+		}
 		for _, s := range idleSpells(v) {
 			idle := &machine(s.machine).row.Idle
 			switch {
@@ -228,11 +230,11 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			for _, need := range jobs {
 				bytes = max(bytes, need)
 			}
-			m.row.Actions = append(m.row.Actions, contract.HealthAction{Cause: k.cause, Action: actionText(k, bytes), Bytes: bytes, Jobs: len(jobs)})
+			m.row.Actions = append(m.row.Actions, contract.HealthAction{Cause: k.cause, Action: (contract.CapacityAction{Cause: k.cause, Action: k.text, Bytes: bytes}).Description(), Bytes: bytes, Jobs: len(jobs)})
 		}
 		for _, a := range m.requests {
 			if a.Action == "free" {
-				a.Action = fmt.Sprintf("Free %s at the file store, based on the headroom at refusal", gibRoundedUp(a.Bytes))
+				a.Action = fmt.Sprintf("Free %s at the file store, based on the headroom at refusal", contract.CapacityGiB(a.Bytes))
 			}
 			m.row.Actions = append(m.row.Actions, a)
 		}
@@ -282,27 +284,4 @@ func projectIdleHours(v contract.View, project string, from time.Time) map[strin
 		}
 	}
 	return hours
-}
-
-func actionText(k actionKey, bytes uint64) string {
-	switch k.cause {
-	case contract.CapacityDisk:
-		return fmt.Sprintf("Recover up to %s of headroom on the worker volumes with the least space", gibRoundedUp(bytes))
-	case contract.CapacityMemory:
-		action := k.text
-		if bytes > 0 {
-			free := fmt.Sprintf("Free at least %s of RAM while keeping the reserve", gibRoundedUp(bytes))
-			if action == "" {
-				return free
-			}
-			return free + " and " + action
-		}
-		return "Clear OS memory pressure"
-	default:
-		return k.text
-	}
-}
-
-func gibRoundedUp(bytes uint64) string {
-	return fmt.Sprintf("%.2f GiB", math.Ceil(float64(bytes)*100/(1<<30))/100)
 }

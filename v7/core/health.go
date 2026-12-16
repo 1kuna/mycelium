@@ -92,7 +92,7 @@ func projectIdleSlots(p contract.Plan, previous map[projectSlot]time.Time) map[p
 	}
 	next := map[projectSlot]time.Time{}
 	for _, a := range p.Capacity {
-		if a.Project == "" {
+		if a.Project == "" || a.Cause != contract.CapacityVariant && a.Cause != contract.CapacityPin {
 			continue
 		}
 		for _, slot := range a.Slots {
