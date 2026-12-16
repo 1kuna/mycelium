@@ -3,6 +3,7 @@
 import fcntl
 import os
 from pathlib import Path
+import pwd
 import re
 import signal
 import stat
@@ -14,6 +15,7 @@ import sys
 SHARDS = {f"{i:02x}" for i in range(256)}
 OBJECT = re.compile(r"[0-9a-f]{64}-[ad]")
 LOCK_ENV = "GATE_GOCACHE_LOCK_FD"
+TEST_SLOT_ENV = "GATE_DARWIN_TEST_SLOT"
 
 
 def children(path):
@@ -76,7 +78,7 @@ def trim_alone(root, lock, cap):
         fcntl.flock(lock, fcntl.LOCK_SH)
 
 
-def run(command, root, lock, cap):
+def run(command, root, lock, cap, slot=None):
     interrupted = 0
     child = None
 
@@ -94,10 +96,13 @@ def run(command, root, lock, cap):
     trim_alone(root, lock, cap)
     if interrupted:
         return 128 + interrupted
-    # Inherit the lock so terminating the supervisor cannot free the cache
-    # while its command is still using it.
+    # Keep both locks with the gate if the supervisor exits first.
     env = dict(os.environ, GOCACHE=str(root), **{LOCK_ENV: str(lock)})
-    child = subprocess.Popen(command, env=env, start_new_session=True, pass_fds=(lock,))
+    descriptors = (lock,)
+    if slot is not None:
+        env[TEST_SLOT_ENV] = "held"
+        descriptors += (slot,)
+    child = subprocess.Popen(command, env=env, start_new_session=True, pass_fds=descriptors)
     if interrupted:
         forward(interrupted, None)
     status = child.wait()
@@ -118,9 +123,30 @@ def run(command, root, lock, cap):
     return status
 
 
+def run_release(command, root, lock, cap):
+    # Match testhost.openSlot even when the gate isolates HOME.
+    directory = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Caches"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    slot = os.open(directory / "mycelium-test-slot", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Waiting for the Mycelium release gate test slot", flush=True)
+            fcntl.flock(slot, fcntl.LOCK_EX)
+        print("Acquired the Mycelium release gate test slot", flush=True)
+        return run(command, root, lock, cap, slot)
+    finally:
+        os.close(slot)
+
+
 def main(command):
+    release_slot = bool(command and command[0] == "--test-slot")
+    if release_slot:
+        command = command[1:]
     if not command:
-        raise ValueError("usage: gate-go-cache.py COMMAND [ARGS ...]")
+        raise ValueError("usage: gate-go-cache.py [--test-slot] COMMAND [ARGS ...]")
+    os.environ.pop(TEST_SLOT_ENV, None)
     if sys.platform == "darwin":
         # Workers expose the Pixi bin directory without running activation
         # hooks. Use Apple's shims and the selected developer tools' SDK for
@@ -129,7 +155,7 @@ def main(command):
             ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True
         ).strip()
         os.environ.update(CC="/usr/bin/clang", CXX="/usr/bin/clang++", SDKROOT=sdk)
-    if os.environ.get("MYCE_JOB_ID"):
+    if os.environ.get("MYCE_JOB_ID") and not release_slot:
         scratch = Path(os.environ.get("MYCE_SCRATCH_DIR", ""))
         if not scratch.is_absolute() or not scratch.is_dir():
             raise ValueError("Mycelium gate requires the worker's absolute scratch directory")
@@ -148,6 +174,8 @@ def main(command):
     lock = os.open(root / "gate.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_SH)
+        if release_slot:
+            return run_release(command, root, lock, cap)
         return run(command, root, lock, cap)
     finally:
         os.close(lock)
