@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"github.com/Microsoft/go-winio"
@@ -108,23 +107,55 @@ func startLaunchPipe(name string, owner, logon *windows.SID) (net.Listener, erro
 	})
 }
 
-func sendWindowsLaunch(ctx context.Context, listener net.Listener, launch windowsLaunch) (net.Conn, error) {
-	// Local setup normally takes milliseconds. Bound a failed bootstrap even
-	// when the process never connects to the pipe.
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+// Closing the listener unblocks Accept if the launcher exits before opening
+// the pipe. After it connects, the pipe itself reports peer closure.
+func waitWindowsLauncher(ctx context.Context, process windows.Handle, listener net.Listener) (net.Conn, error) {
+	done, err := windows.CreateEvent(nil, 0, 0, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create Windows launcher wait event: %w", err)
+	}
+	defer windows.CloseHandle(done)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		wait, err := windows.WaitForMultipleObjects([]windows.Handle{done, process}, false, windows.INFINITE)
+		if err != nil {
+			cancel(fmt.Errorf("wait for Windows launcher: %w", err))
+		} else if wait == windows.WAIT_OBJECT_0+1 {
+			var code uint32
+			if err := windows.GetExitCodeProcess(process, &code); err != nil {
+				cancel(fmt.Errorf("read Windows launcher exit code: %w", err))
+			} else {
+				cancel(fmt.Errorf("Windows launcher exited with code %d before opening its pipe", code))
+			}
+		}
+	}()
+	defer func() {
+		_ = windows.SetEvent(done)
+		<-stopped
+	}()
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
 	conn, err := listener.Accept()
 	if err != nil {
-		return nil, fmt.Errorf("connect to the Windows runner launcher: %w", err)
+		return nil, fmt.Errorf("connect to the Windows runner launcher: %w", errors.Join(err, context.Cause(ctx)))
 	}
-	deadline, _ := ctx.Deadline()
-	if err := conn.SetWriteDeadline(deadline); err != nil {
-		conn.Close()
+	return conn, nil
+}
+
+func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net.Listener, launch windowsLaunch) (net.Conn, error) {
+	conn, err := waitWindowsLauncher(ctx, process, listener)
+	if err != nil {
 		return nil, err
 	}
-	if err := json.NewEncoder(conn).Encode(launch); err != nil {
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	err = json.NewEncoder(conn).Encode(launch)
+	if !stop() {
+		err = errors.Join(err, context.Cause(ctx))
+	}
+	if err != nil {
 		conn.Close()
 		return nil, err
 	}
@@ -145,7 +176,7 @@ func runWindowsChild(pipe string) int {
 	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
 		windows.OPEN_EXISTING, windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
 	if errors.Is(err, windows.ERROR_PIPE_BUSY) {
-		if ready, _, _ := waitNamedPipe.Call(uintptr(unsafe.Pointer(name)), 10000); ready == 0 {
+		if ready, _, _ := waitNamedPipe.Call(uintptr(unsafe.Pointer(name)), uintptr(windows.INFINITE)); ready == 0 {
 			return 1
 		}
 		handle, err = windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
