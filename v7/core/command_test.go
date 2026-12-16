@@ -322,6 +322,27 @@ func testExecutor(t *testing.T, dir string) *executor {
 	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 256 << 20, Lifetime: time.Minute}
 	return executorWithLimits(t, dir, limits)
 }
+
+// forkProjection copies a committed fixture for independent commands. Tests
+// that exercise snapshot installation still use Save and Install.
+func forkProjection(t *testing.T, source *executor) *executor {
+	t.Helper()
+	dir := t.TempDir()
+	copyFixtureDB(t, filepath.Join(source.scratch, "projection.db"), filepath.Join(dir, "projection.db"))
+	fork := testExecutor(t, dir)
+	if fork.data.Current() != source.data.Current() {
+		t.Fatal("projection fixture fork changed the published root")
+	}
+	return fork
+}
+
+func copyFixtureDB(t *testing.T, source, dest string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", source)
+	must(t, err)
+	_, err = db.ExecContext(t.Context(), "VACUUM INTO ?", dest)
+	must(t, errors.Join(err, db.Close()))
+}
 func executorWithLimits(t *testing.T, dir string, limits paged.Limits) *executor {
 	t.Helper()
 	s, err := paged.Open(dir, [16]byte{1}, limits)
@@ -4161,15 +4182,7 @@ func TestCommandStagedLaunch(t *testing.T) {
 	// successor and cancellation checks still exercise a live version.
 	// Copy at the SQLite layer so setup doesn't stream and reinstall the
 	// same 32 MiB manifest through the snapshot protocol.
-	dir := t.TempDir()
-	db, err := sql.Open("sqlite", filepath.Join(replica.scratch, "projection.db"))
-	must(t, err)
-	_, err = db.ExecContext(t.Context(), "VACUUM INTO ?", filepath.Join(dir, "projection.db"))
-	must(t, errors.Join(err, db.Close()))
-	fork := testExecutor(t, dir)
-	if fork.data.Current() != replica.data.Current() {
-		t.Fatal("staged projection fork changed the published root")
-	}
+	fork := forkProjection(t, replica)
 	report := c
 	report.Round++
 	report.Sample.Sequence++
@@ -4314,7 +4327,7 @@ func TestCheckinLargeOffers(t *testing.T) {
 			}
 			e.tick()
 			r, _, _ := migrateCommands(t, e)
-			checkinRoundProgress(t, planCopy(t, r), c)
+			checkinRoundProgress(t, forkProjection(t, r), c)
 			if count == 2 {
 				in, wire := captureAdmin(t, command.Request{Op: command.Checkin}, c)
 				blocked, _, err := r.begin(t.Context(), in, bytes.NewReader(wire), workerChoices(r, 2), false)
