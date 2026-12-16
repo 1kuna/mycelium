@@ -32,13 +32,18 @@ func launchError(err error, facility string) error {
 }
 
 func processStartError(err error) error {
-	if processCapacityError(err) {
-		return &contract.CauseError{Cause: contract.Cause{
-			Operation: "launch", Class: "host", Code: contract.CauseProcessCapacity,
-			Reason: "waiting for the operating system to make room for a new process",
-		}, Err: err}
+	cause := contract.Cause{Operation: "launch", Class: "host"}
+	switch {
+	case processCapacityError(err):
+		cause.Code = contract.CauseProcessCapacity
+		cause.Reason = "waiting for the operating system to make room for a new process"
+	case supervisorAccessError(err):
+		cause.Code = contract.CauseSupervisorAccess
+		cause.Reason = "restore the worker's supervisor executable and its execution permissions"
+	default:
+		return launchError(err, launchUnavailable)
 	}
-	return launchError(err, launchUnavailable)
+	return &contract.CauseError{Cause: cause, Err: err}
 }
 
 func launchResource(err error) string {

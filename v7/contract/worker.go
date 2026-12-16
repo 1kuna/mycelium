@@ -566,6 +566,9 @@ const (
 	// CauseProcessCapacity is emitted only when creating the supervisor fails
 	// before it acquires custody. Retrying the allocation can prove recovery.
 	CauseProcessCapacity = "process_capacity"
+	// CauseSupervisorAccess reports a pre-custody execution failure for the
+	// installed supervisor. A successful start proves the facility recovered.
+	CauseSupervisorAccess = "supervisor_access"
 )
 
 // CauseEnvironmentBuildFailed is a setup failure without recipe-wide
