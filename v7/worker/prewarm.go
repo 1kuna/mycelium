@@ -134,6 +134,12 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		default:
 			report.Cause = environmentFailure(failure, err)
 		}
+		if report.Cause.BuildDiskReservationGrew() {
+			// The larger reservation, published with the next evidence,
+			// determines whether another build fits.
+			report.RetryAt = nil
+			w.requestSample()
+		}
 		if report.Cause != nil {
 			report.Detail = report.Cause.Reason
 			if _, tail := env.InstallerEvidence(err); p.logs && tail != "" {
