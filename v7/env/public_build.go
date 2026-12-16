@@ -215,11 +215,13 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 	recipe := req.Recipe.Key
 	var unlock func()
 	var err error
-	if req.CacheOnly {
+	// A required wheel or isolated image has no alternative while its
+	// recipe is locked. A cache-only probe for an optional view can move on.
+	if req.CacheOnly && !isImageRecipe(req.Recipe) {
 		var ok bool
 		unlock, ok = c.tryLockKey(recipe)
 		if !ok {
-			return marker{}, false, unavailableImage(req, "environment image cache key is busy")
+			return marker{}, false, viewUnavailable("environment image cache key is busy")
 		}
 	} else {
 		unlock, err = c.lockKeyContext(ctx, recipe)
