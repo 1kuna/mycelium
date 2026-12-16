@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"io"
 
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
@@ -107,8 +108,15 @@ func (u legacySweepUpgrade) apply(t *store.PagedTx, c *paged.Cursor, f command.F
 			return false, err
 		}
 		sha := item.File.SHA256
-		if err := b.Delete(fileKey(fileCleanup, sha)); err != nil {
+		fence := fileKey(fileCleanup, sha)
+		record, err := b.View().Seek(fence)
+		if err != nil && err != io.EOF {
 			return false, err
+		}
+		if record.Key == fence {
+			if err := b.Delete(fence); err != nil {
+				return false, err
+			}
 		}
 		if err := b.Delete(oldKey); err != nil {
 			return false, err
