@@ -113,13 +113,6 @@ func TestWindowsLaunchWaitsForConnection(t *testing.T) {
 	defer cancel()
 	sent := make(chan error, 1)
 	go func() {
-		// Connect after the retired ten-second bootstrap deadline.
-		select {
-		case <-time.After(11 * time.Second):
-		case <-ctx.Done():
-			sent <- ctx.Err()
-			return
-		}
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
 		if err != nil {
 			cancel()
@@ -142,6 +135,52 @@ func TestWindowsLaunchWaitsForConnection(t *testing.T) {
 	if err := <-sent; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestWindowsBootstrapRefusesStalledPipe(t *testing.T) {
+	test := func(t *testing.T, want string, run func(context.Context) error) {
+		t.Helper()
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		watchdog := time.AfterFunc(2*windowsBootstrapTimeout, cancel)
+		defer watchdog.Stop()
+		err := run(ctx)
+		var refusal *contract.CauseError
+		if !errors.As(err, &refusal) || refusal.Cause.Code != launchUnavailable || refusal.Cause.Reason != want {
+			t.Fatalf("expected a route refusal for the stalled launcher: %v", err)
+		}
+	}
+	t.Run("connect", func(t *testing.T) {
+		test(t, "the Windows launcher did not open its pipe", func(ctx context.Context) error {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			process, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(os.Getpid()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer windows.CloseHandle(process)
+			conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{}, func() error {
+				t.Error("recorded custody before the launcher connected")
+				return nil
+			})
+			if conn != nil {
+				conn.Close()
+			}
+			return err
+		})
+	})
+	t.Run("write", func(t *testing.T) {
+		test(t, "the Windows launcher did not read the launch request", func(ctx context.Context) error {
+			worker, launcher := net.Pipe()
+			defer worker.Close()
+			defer launcher.Close()
+			return writeWindowsLaunch(ctx, worker, windowsLaunch{Dir: "fixture"})
+		})
+	})
 }
 
 func TestWindowsLaunchReportsEarlyExit(t *testing.T) {
