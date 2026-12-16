@@ -1060,8 +1060,9 @@ v7 has no rollback to an earlier release. Recover with a
 [v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
 state. r6.77 can't read v7 state, and the cutover's
 [finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
-state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). Restore a backup
-only as one complete generation, below.
+state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). The installer
+refuses an existing pre-v7 configuration before writing any files. Restore a
+backup only as one complete generation, below.
 
 ### Preserve one complete generation
 
