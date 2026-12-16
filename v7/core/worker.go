@@ -236,8 +236,8 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 	}
 	changed := false
 	err := d.change(func(w *txn) error {
-		w.checkinSampleAt = c.Sample.At
 		w.reportFence = c.Machine
+		w.checkinEvidence = c.Sample
 		rec := q.checkinMachine(w, m, c)
 		if w.custody != nil && c.Incomplete {
 			// In-flight evidence is contact only. Neither an omission nor
@@ -1365,6 +1365,10 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	j.Starts++
 	j.Refused = maps.Clone(j.Refused)
 	delete(j.Refused, a.Machine)
+	if _, held := j.DiskRetries[a.Machine]; held {
+		j.DiskRetries = maps.Clone(j.DiskRetries)
+		delete(j.DiskRetries, a.Machine)
+	}
 	w.note(j.ID, "started")
 	if late && j.Attempt == a.Ref.Attempt && !j.State.Terminal() && j.CancelledAt == nil {
 		q.finish(w, j, contract.StateFailed, "start_deadline_exceeded", "production start deadline exceeded")

@@ -307,6 +307,13 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
+	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
+		reason := p.reason(contract.ReasonDiskHeadroom, m.v.ID, nil, retry.Reason)
+		reason.Clears = "a fresh worker sample shows more disk room"
+		reason.Next = "free room on the worker volume or wait for the sweep"
+		r.block = &reason
+		return r
+	}
 	if v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
 		by := p.soon(m)
 		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for a worker that supports the locked npm cache")

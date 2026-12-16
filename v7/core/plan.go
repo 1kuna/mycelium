@@ -172,7 +172,7 @@ func (w *txn) holdReplacementRelease(a *store.Attempt) {
 	if j == nil || j.State != contract.StateQueued || j.ReplacementRelease != nil && !r.Until.After(j.ReplacementRelease.Until) {
 		return
 	}
-	floor := w.checkinSampleAt
+	floor := w.checkinEvidence.At
 	if m := w.q.machines[a.Machine]; m != nil && m.sample.At.After(floor) {
 		floor = m.sample.At
 	}
@@ -256,6 +256,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.Allowed, v.Excluded = q.allowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.Recheck = len(s.ExtensionCheck) > 0
+	v.DiskRetries = j.DiskRetries
 	// A save resumes on the target that wrote it and those its
 	// resume_compatibility lists; a portable helper save, anywhere.
 	if c := j.Checkpoint; c != nil && !contract.PortableCheckpoint(c.Generation, c.Files) {

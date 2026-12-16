@@ -212,6 +212,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				j.LastRAMRetry = w.now
 				w.replanRAM = a.Machine
 			}
+		} else if headroom && cause.Code == contract.CauseDiskHeadroom {
+			w.waitForDisk(j, a.Machine, cause)
 		} else {
 			deferWorker(j, a.Machine, cause, w.now)
 		}
@@ -267,6 +269,20 @@ func recordRefusal(j *store.Job, machine string) {
 	j.Refused = refused
 }
 
+func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause) {
+	sample := w.checkinEvidence
+	if w.reportFence != machine {
+		if m := w.q.machines[machine]; m != nil {
+			sample = m.sample
+		}
+	}
+	j.DiskRetries = maps.Clone(j.DiskRetries)
+	if j.DiskRetries == nil {
+		j.DiskRetries = make(map[string]contract.DiskRetry)
+	}
+	j.DiskRetries[machine] = sample.DiskRetry(cmp.Or(cause.Reason, causeText(cause)))
+}
+
 // Keep the deadline and public cause for each worker independently. The
 // job's most recent cause may belong to a different worker by the next pass.
 func deferWorker(j *store.Job, machine string, cause *contract.Cause, now time.Time) {
@@ -297,7 +313,7 @@ func (q *Queue) fenceMemoryReading(w *txn, machine string, stoppedAt time.Time) 
 		return
 	}
 	at := stoppedAt
-	for _, sampleAt := range []time.Time{m.sample.At, w.checkinSampleAt} {
+	for _, sampleAt := range []time.Time{m.sample.At, w.checkinEvidence.At} {
 		if sampleAt.After(at) {
 			at = sampleAt
 		}
