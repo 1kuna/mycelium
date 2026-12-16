@@ -8,6 +8,7 @@ import (
 	"io"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.etcd.io/raft/v3"
@@ -17,6 +18,54 @@ import (
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 )
+
+func TestForegroundAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &asyncDriver{commands: make(chan *decisionCall, 16), done: make(chan struct{})}
+		d.setTerm(2)
+		m := &Member{driver: d}
+		send := func(ctx context.Context) <-chan error {
+			out := make(chan error, 1)
+			go func() {
+				_, _, err := m.Decide(ctx, 2, command.Input{Op: command.Checkin}, io.NewSectionReader(bytes.NewReader(nil), 0, 0), command.Facts{}, false, nil)
+				out <- err
+			}()
+			synctest.Wait()
+			return out
+		}
+		var results []<-chan error
+		for range cap(d.commands) + 4 {
+			ch := send(t.Context())
+			select {
+			case err := <-ch:
+				t.Fatalf("early reply: %v", err)
+			default:
+			}
+			results = append(results, ch)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancelled := send(ctx)
+		cancel()
+		if err := <-cancelled; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		for _, result := range results {
+			call := <-d.commands
+			call.done <- decisionReply{}
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range cap(d.commands) {
+			d.commands <- &decisionCall{}
+		}
+		lost := send(t.Context())
+		d.setTerm(0)
+		if err := <-lost; !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+	})
+}
 
 func (m *rehearsalMember) program() CommandProgram {
 	return CommandProgram{Data: m.data, Replay: m.replay, Prepare: func(ctx context.Context, in command.Input, src *io.SectionReader, f command.Facts) (Candidate, error) {

@@ -137,6 +137,62 @@ func TestPlanProposalSuperseded(t *testing.T) {
 	}
 }
 
+func diskHeartbeat(round uint64) contract.Checkin {
+	c := workerRound(round)
+	c.Sample.DiskAt = t0.Add(time.Duration(round) * time.Millisecond)
+	c.Sample.Disk = []contract.DiskVolume{{
+		ID: "work", StateRoot: true, CacheRoot: true, TotalBytes: 100 << 30, FreeBytes: 50 << 30,
+	}}
+	return c
+}
+
+// The proposal clock and seed are chosen before admission. A heartbeat
+// can advance the root while leaving the actual placement input identical.
+// Replay on a cold follower must agree for both hits and invalidations.
+func TestPlanHeartbeat(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "queued", State: contract.StateQueued, Spec: spec("work"), Revision: 1, Queued: t0, WaitingSince: t0})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	in, err := (command.Event{Op: command.Plan}).Input()
+	must(t, err)
+	for i := range 5 {
+		checkinCommand(t, e, diskHeartbeat(uint64(2*i+1)), 2)
+		f := workerChoices(e, 2)
+		ctx, err := e.propose(t.Context(), in, f, 2)
+		must(t, err)
+		c := diskHeartbeat(uint64(2*i + 2))
+		c.Sample.Sequence = c.Round
+		c.Sample.At = time.Unix(0, f.Clock).UTC()
+		if i == 3 {
+			c.Sample.FreeCPUs--
+		}
+		if i == 4 {
+			c.Sample.Disk[0].FreeBytes--
+		}
+		checkinCommand(t, e, c, 2)
+		other := planCopy(t, e)
+		admitted := workerChoices(e, 2)
+		admitted.Clock, admitted.Seed = f.Clock, f.Seed
+		x, _, err := e.begin(ctx, in, bytes.NewReader(nil), admitted, false)
+		must(t, err)
+		if reused := x.request.planning == ctx.Value(proposalKey{}).(proposal).plan; i == 2 && !reused || i >= 3 && reused {
+			t.Fatalf("round %d reused=%t", i, reused)
+		}
+		committed := finishCommand(t, x)
+		must(t, x.publish(t.Context(), in, committed))
+		replay, _, err := other.begin(t.Context(), in, bytes.NewReader(nil), committed, true)
+		must(t, err)
+		finishCommand(t, replay)
+		must(t, replay.publish(t.Context(), in, committed))
+		if other.data.Current() != e.data.Current() {
+			t.Fatal("heartbeat proposal diverged from replay")
+		}
+	}
+}
+
 func TestPlanObservationsPinnedPrefix(t *testing.T) {
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
