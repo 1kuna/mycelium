@@ -68,6 +68,39 @@ def release_packages(version: str):
     return selected
 
 
+
+def pr_packages(base):
+    """Select whole common suites from the PR merge tree's Go changes."""
+    paths = output("git", "diff", "--name-only", "--no-renames", base, "HEAD")
+    if not paths or any(not path.endswith(".go") for path in paths):
+        return None
+    env = dict(os.environ, GOOS="linux", GOARCH="amd64")
+    template = '{{.ImportPath}}|{{join .Imports " "}}|{{join .TestImports " "}}|{{join .XTestImports " "}}'
+    imports = {}
+    for line in output("go", "list", "-f", template, "./...", env=env):
+        name, *deps = line.split("|")
+        imports[name] = set(" ".join(deps).split())
+
+    sources, tests = set(), set()
+    for path in paths:
+        package = "mycelium/" + str(pathlib.PurePosixPath(path).parent)
+        if package not in imports:
+            return None
+        if path.endswith("_test.go"):
+            tests.add(package)
+        else:
+            sources.add(package)
+    if sources:
+        # Scenario and dev also exercise behavior through subprocesses.
+        tests.update(("mycelium/v7/scenario", "mycelium/v7/dev"))
+        while True:
+            dependent = {name for name, deps in imports.items() if deps & sources}
+            if dependent <= sources:
+                break
+            sources.update(dependent)
+    return sorted(name.removeprefix("mycelium/") for name in sources | tests)
+
+
 def select(base):
     ancestor, = output("git", "merge-base", "HEAD", base)
     paths = set(output("git", "diff", "--name-only", "--no-renames", ancestor))
@@ -89,6 +122,8 @@ def select(base):
 if __name__ == "__main__":
     if sys.argv[1] == "--release":
         print(json.dumps(release_packages(sys.argv[2])))
+    elif sys.argv[1] == "--pr":
+        print(json.dumps(pr_packages(sys.argv[2])))
     elif sys.argv[1] == "--linux-only":
         # Every package's Linux-only tests: CI's release evidence for any base.
         for package, files in release_packages("")["linux"].items():

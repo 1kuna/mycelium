@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -131,6 +132,51 @@ func run(t *testing.T, dir string, argv ...string) string {
 
 // A uv lock builds once from its exact bytes, offline-capable, and is reused
 // until evicted; eviction makes the next use a rebuild.
+func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		recipe := contract.EnvironmentRecipe{Key: "shared", Build: []string{exe}}
+		old := filepath.Join(cache.envDir(recipe.Key), markerFile)
+		mustWrite(t, old, []byte(`{"key":"shared","backend":"pixi"}`), 0600)
+		first := sync.OnceFunc(cache.HoldRecovered())
+		last := sync.OnceFunc(cache.HoldRecovered())
+		defer first()
+		defer last()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		prepared := make(chan error, 1)
+		go func() {
+			act, err := cache.acquire(ctx, recipe, contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1}, io.Discard)
+			if err == nil {
+				cache.Release(act.Key)
+			}
+			prepared <- err
+		}()
+		first()
+		synctest.Wait()
+		select {
+		case err := <-prepared:
+			t.Fatalf("preparation returned before the last holder released custody: %v", err)
+		default:
+		}
+		if m, err := readMarker(filepath.Dir(old)); err != nil || m.Backend != "pixi" {
+			t.Fatalf("replaced the in-use marker: %+v, %v", m, err)
+		}
+		last()
+		if err := <-prepared; err != nil {
+			t.Fatalf("preparation did not continue after release: %v", err)
+		}
+		if m, err := readMarker(filepath.Dir(old)); err != nil || !m.matches(recipe) {
+			t.Fatalf("replacement marker did not match the recipe: %+v, %v", m, err)
+		}
+	})
+}
+
 func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	need(t, "uv")
 	need(t, "python3")
@@ -850,6 +896,25 @@ func TestOrdinaryBuildReportsNewerUVLock(t *testing.T) {
 	}
 }
 
+func TestSlowInstallerVersionPreservesLockFinding(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+			time.Sleep(5 * time.Second)
+			_, err := io.WriteString(spec.Logs, "uv 0.9.14\n")
+			return err
+		}}
+		cache := newCacheAt(dir, nil, runner, contract.SystemClock{})
+		lock := installerLock{tool: "uv", filename: "uv.lock", format: 1, rollingCutoffs: true}
+		_, err := cache.preflightInstaller(t.Context(), "uv", dir, nil, contract.EnvRequest{}, lock)
+		var finding *contract.CauseError
+		if !errors.As(err, &finding) || finding.Cause.DetailCode != contract.BuildDiagnosticLockVersion ||
+			!strings.Contains(finding.Cause.Reason, "0.9.14") {
+			t.Fatalf("slow installer version lost the lock finding: %v", err)
+		}
+	})
+}
+
 func TestPackageManagerLockPreflight(t *testing.T) {
 	for _, tc := range []struct {
 		tool, version, lock, data, want string
@@ -876,6 +941,31 @@ func TestPackageManagerLockPreflight(t *testing.T) {
 				t.Fatalf("preflight failed to report the lock version: %+v, %v", failure, err)
 			}
 		})
+	}
+}
+
+func TestOrdinaryBuildReportsSemanticUVLockRejection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake installer uses sh")
+	}
+	const output = "error: Failed to parse `uv.lock`\n  Caused by: TOML parse error at line 4, column 11\n  |\n4 | package = true\n  |           ^^^^\ninvalid type: boolean `true`, expected a sequence\n"
+	bin := t.TempDir()
+	mustWrite(t, filepath.Join(bin, "uv"), []byte("#!/bin/sh\ncat >&2 <<'EOF'\n"+output+"EOF\nexit 2\n"), 0700)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cache, runner, _ := newCache(t)
+	recipe := contract.EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{
+		"uv.lock":        []byte("version = 1\nrevision = 3\nrequires-python = \">=3.9\"\npackage = true\n"),
+		"pyproject.toml": []byte("[project]\nname = \"fixture\"\nversion = \"1.0\"\nrequires-python = \">=3.9\"\n"),
+	}}
+	_, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1 << 30})
+	var typed *contract.CauseError
+	if !errors.As(err, &typed) || typed.Cause.LaunchFaultCode() != "job_environment_invalid" ||
+		typed.Cause.Reason != "uv rejected the contents of uv.lock at line 4, column 11; regenerate the lock" ||
+		len(runner.started()) != 1 {
+		t.Fatalf("semantic rejection did not settle the install once: %v (%+v)", err, typed)
+	}
+	if _, tail := InstallerEvidence(err); tail != output {
+		t.Fatalf("lost private installer evidence: %q", tail)
 	}
 }
 
@@ -999,4 +1089,46 @@ func TestIsolatedBuildProbeUsesItsCallerContext(t *testing.T) {
 	if sweep.ctx != ctx || got == nil || got.Code != contract.CauseDiskHeadroom {
 		t.Fatalf("probe should use the caller's context and report the actual disk refusal: %+v", got)
 	}
+}
+
+func TestBackgroundPreparationWaitsForCacheKeyRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
+		recipe := contract.EnvironmentRecipe{Key: "shared"}
+		dir := cache.envDir(recipe.Key)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, markerFile), []byte(`{"key":"shared"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		unlock := sync.OnceFunc(cache.lockKey(recipe.Key))
+		defer unlock()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		prepared := make(chan error, 1)
+		go func() {
+			req := contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1, BuildRunning: func(running bool) {
+				if running {
+					t.Error("reported installer progress while waiting for the cache")
+				}
+			}}
+			act, err := cache.acquire(ctx, recipe, req, io.Discard)
+			if err == nil {
+				cache.Release(act.Key)
+			}
+			prepared <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-prepared:
+			t.Fatalf("preparation returned before the cache lock was released: %v", err)
+		default:
+		}
+		unlock()
+		if err := <-prepared; err != nil {
+			t.Fatalf("preparation did not continue after the cache lock was released: %v", err)
+		}
+	})
 }

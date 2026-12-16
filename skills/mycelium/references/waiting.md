@@ -47,7 +47,9 @@ observed by the planner.
 | `releasing` | mycelium | A stopping attempt still holds resources. The queue is waiting for exact release. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
+| `disk_headroom` | operator | A worker could not allocate disk space. The worker retries when a fresh reading shows more room. |
 | `retrying` | mycelium | Requeued after an attempt ended, or a worker asked for a retry delay (launch or environment-preparation headroom). Mycelium places it again automatically once an eligible worker's delay has passed; other eligible workers can take it sooner. |
+| `launch_failure` | operator | A launch prerequisite failed on this route. The hold names the last completed step. An eligible peer can take the job. After repair, the affected worker can take it again when it reports a new session, release, or inventory fingerprint. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
 | `paused` | consumer | Resume it when ready, or wait for the pause to expire. |
 | `needs_you` | consumer | Fix the spec, inputs, lock or recipe that `hold.detail` names. |
@@ -126,8 +128,10 @@ any job. Waiting for busy capacity or a
 host or card an operator turned off pauses the relative window. A required
 background build pauses it while the worker is running its installer and
 reporting progress on its preparation receipt.
-Waiting for a build slot, disk headroom or a retry
+Waiting for a build slot, disk headroom, an installer lock or a retry
 consumes the window. `start_by` and `give_up_at` never pause.
+After an attempt reports a disk allocation refusal, that worker waits for a
+fresh reading that shows more disk room. Other workers can still pick up the job.
 For a cold isolated Python build, `myce status` shows the bytes needed
 and the bytes available above the disk floor. When the worker records a larger reservation after `build_disk_limit`,
 the build can retry as soon as fresh disk evidence shows room for it. An allocation refusal on the cache volume waits for a fresh reading with more space.

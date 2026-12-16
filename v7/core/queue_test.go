@@ -71,6 +71,58 @@ func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
 	}
 }
 
+func TestConcurrentKeyedSubmitCommitsOneJob(t *testing.T) {
+	e := newEnv(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	// Both requests must pass the first lookup before either can commit.
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	e.q.cfg.CheckInputs = func(ctx context.Context, _ contract.Spec) []error {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return []error{ctx.Err()}
+		}
+	}
+	s := spec("echo", "concurrent")
+	s.SubmissionKey = "same-key"
+	type result struct {
+		job contract.Job
+		err error
+	}
+	replies := make(chan result, 2)
+	for range 2 {
+		go func() {
+			j, err := e.q.Submit(ctx, contract.SubmitRequest{Spec: s})
+			replies <- result{j, err}
+		}()
+	}
+	for range 2 {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("submissions did not reach preflight together")
+		}
+	}
+	close(release)
+	a, b := <-replies, <-replies
+	if a.err != nil || b.err != nil || a.job.ID == "" || a.job.ID != b.job.ID {
+		t.Fatalf("submission replies: %q (%v) and %q (%v)", a.job.ID, a.err, b.job.ID, b.err)
+	}
+	if err := e.q.db.Read(func(tx *store.Tx) error {
+		n, err := tx.Count(store.Jobs, "")
+		if err == nil && n != 1 {
+			t.Errorf("concurrent submissions left %d durable jobs", n)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
 	e := newEnv(t)
 	c, err := e.q.CancelKey(e.ctx, "p", "later")
@@ -1882,8 +1934,8 @@ func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 			e.clock.Advance(contract.EnvironmentRetryDelay)
 			e.checkin("m1", "s1")
 			e.tick()
-			if retry := find(e.checkin("m1", "s1"), contract.ActStart); retry == nil || retry.Ref.Job != j.ID {
-				t.Fatalf("worker was not offered the job after the headroom wait: %+v", retry)
+			if retry := find(e.checkin("m1", "s1"), contract.ActStart); retry != nil {
+				t.Fatalf("worker was offered the job without a new disk reading: %+v", retry)
 			}
 		})
 	}
@@ -2192,6 +2244,63 @@ func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
 	e.tick()
 	if st := find(check("unchanged"), contract.ActStart); st == nil || st.Ref.Job != j.ID {
 		t.Fatalf("unchanged cache did not become startable on the previous worker: %+v", st)
+	}
+}
+
+func TestBackgroundOwnerLockRejectionKeepsOutput(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+			CPUCores: 1, Cards: 1, MinDeviceBytes: 1 << 30,
+			Environment: &contract.EnvironmentRecipe{Key: "lock", Backend: "uv", LockFile: "uv.lock"},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	c := contract.Checkin{Machine: "worker", Session: "s", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+			{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+			{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
+		}}}
+	check := func() contract.CheckinReply {
+		t.Helper()
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	check()
+	spec := spec("x")
+	spec.Class = "production"
+	j := e.submit(spec)
+	e.tick()
+	build := check()
+	if build.PrepareID == "" || !build.PrepareLogs {
+		t.Fatalf("missing logged background preparation: %+v", build)
+	}
+	const output = "TOML parse error at line 4, column 11\n4 | package = true"
+	c.Environments = map[string]contract.EnvironmentPreparation{"lock": {
+		State: contract.EnvironmentFailed, PrepareID: build.PrepareID,
+		Cause: &contract.Cause{Operation: "environment", Class: "job", Code: "job_environment_invalid",
+			Reason: "uv rejected the contents of uv.lock at line 4, column 11; regenerate the lock"},
+	}}
+	c.PreparationLog = &contract.PreparationLog{PrepareID: build.PrepareID, Tail: output}
+	check()
+	e.tick()
+	check() // replay after settlement
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.Losses != 0 ||
+		got.DiagnosticCode != "job_environment_invalid" || !strings.Contains(got.Reason, "line 4, column 11") {
+		t.Fatalf("invalid lock did not fail as an owner error: %+v", got)
+	}
+	logs, err := e.q.Logs(e.ctx, j.ID, 0)
+	if err != nil || len(logs) != 1 || logs[0].Text != output+"\n" {
+		t.Fatalf("expected the installer's output exactly once: %+v %v", logs, err)
 	}
 }
 

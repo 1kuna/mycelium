@@ -158,8 +158,13 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+	return envFromDB(t, filepath.Join(t.TempDir(), "queue.db"))
+}
+
+func envFromDB(t *testing.T, path string) *env {
+	t.Helper()
 	e := &env{t: t, clock: contract.NewFakeClock(t0), blobs: &fakeBlobs{have: map[string]bool{}, gone: map[string]bool{}}, planner: &fakePlanner{}, ctx: context.Background()}
-	e.cfg = Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: e.clock, Blobs: e.blobs, Planner: e.planner,
+	e.cfg = Config{DB: path, Clock: e.clock, Blobs: e.blobs, Planner: e.planner,
 		Variants: cpuVariants, Register: register, LegacyFingerprint: legacy, FileRetention: DefaultFileRetention}
 	e.open()
 	return e

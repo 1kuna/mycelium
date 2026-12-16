@@ -155,6 +155,14 @@ func (g *cgroupGroup) setDiskWeight(weight int) error {
 	return os.WriteFile(path, []byte("default "+strconv.Itoa(weight)), 0)
 }
 
+// SetDiskWeight also covers adopted trees created before io was delegated.
+func (p *process) SetDiskWeight(weight int) error {
+	if g, ok := p.g.(*cgroupGroup); ok {
+		return g.setDiskWeight(weight)
+	}
+	return nil
+}
+
 func attemptCgroup(ref contract.AttemptRef) string {
 	return fmt.Sprintf("attempt-%s-%d", unsafeName.ReplaceAllString(ref.Job, "_"), ref.Attempt)
 }

@@ -15,12 +15,12 @@ import (
 	"mycelium/v7/install"
 )
 
-// An in-place swap of an r6.77 worker whose fleet token came from an
-// environment file outside Mycelium's folders keeps that file hidden from
-// jobs, and so are the credential files a co-installed r6.77 queue names
-// (r6.77 hid the configured paths of both roles).
-func TestHiddenCoversLegacyCredentialFiles(t *testing.T) {
+// A reinstall keeps the previous worker credential hidden from jobs after
+// writing the current credential. The worker also protects credentials
+// named in a co-installed queue's legacy configuration.
+func TestHiddenCoversPreviousWorkerAndQueueCredentials(t *testing.T) {
 	t.Setenv(contract.EnvToken, "")
+	t.Setenv(contract.EnvQueue, "")
 	root := t.TempDir()
 	home, _ := os.UserHomeDir()
 	base := filepath.Join(root, home, ".local", "share", "mycelium")
@@ -38,16 +38,20 @@ func TestHiddenCoversLegacyCredentialFiles(t *testing.T) {
 	write(queueEnv, client.CredentialsText("fleet-secret-token-abc", "http://127.0.0.1:1"))
 	write(filepath.Join(secrets, "hf_token"), []byte("hf-secret"))
 	write(password, []byte("pg-secret"))
-	config := func(role string, extra map[string]any) {
-		c := map[string]any{"role": role, "host_id": "h1", "state_dir": filepath.Join(base, role, "state"), "queue": "http://127.0.0.1:1"}
-		for k, v := range extra {
-			c[k] = v
-		}
-		data, _ := json.Marshal(c)
-		write(filepath.Join(base, role, "config.json"), data)
+	worker, err := json.Marshal(contract.NodeConfig{
+		Host: "h1", Queue: "http://127.0.0.1:1", Credentials: fleetEnv,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	config("worker", map[string]any{"environment_file": fleetEnv})
-	config("queue", map[string]any{"environment_file": queueEnv, "secret_root": secrets, "shared_authority_password_file": password})
+	write(filepath.Join(base, "worker", "config.json"), worker)
+	queue, err := json.Marshal(map[string]string{
+		"environment_file": queueEnv, "secret_root": secrets, "shared_authority_password_file": password,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(base, "queue", "config.json"), queue)
 
 	var out, errOut bytes.Buffer
 	if code := install.Main([]string{"install", "worker", "--root", root, "--role", "node"}, &out, &errOut); code != 0 {
@@ -58,7 +62,7 @@ func TestHiddenCoversLegacyCredentialFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.Contains(cfg.Hidden, fleetEnv) {
-		t.Fatalf("the installed config dropped the legacy environment file: %v", cfg.Hidden)
+		t.Fatalf("the reinstall dropped the previous credential: %v", cfg.Hidden)
 	}
 	roots, protected := hiddenPaths(filepath.Join(root, home), cfg)
 	for _, want := range []string{fleetEnv, queueEnv, secrets, password, cfg.Credentials} {

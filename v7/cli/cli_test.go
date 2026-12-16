@@ -2,9 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -203,8 +206,8 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	return out.String(), errOut.String(), code
 }
 
-// An upload session belongs to a digest. Another submitter can finish
-// that session while the first sender's PATCH is still in transit.
+// Another sender in the same checkout can finish the digest while a PATCH
+// is stalled. Queue pings keep answering, but the upload must still resume.
 func TestConcurrentReceipts(t *testing.T) {
 	t.Chdir(project(t))
 	queue, _ := newFake(t)
@@ -214,28 +217,32 @@ func TestConcurrentReceipts(t *testing.T) {
 	}
 	h := store.Handler()
 	var held atomic.Bool
-	entered, resume := make(chan struct{}), make(chan struct{})
+	entered, stalled := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/api/files/") {
 			queue.ServeHTTP(w, r)
 			return
 		}
 		if r.Method == http.MethodPatch && held.CompareAndSwap(false, true) {
+			_, _ = io.Copy(io.Discard, r.Body)
 			close(entered)
-			<-resume
+			<-r.Context().Done()
+			close(stalled)
+			return
 		}
 		h.ServeHTTP(w, r)
 	}))
 	defer srv.Close()
-	t.Setenv(contract.EnvQueue, srv.URL)
-	t.Setenv(contract.EnvToken, token)
-	t.Setenv("MYCE_NOTIFY", "")
 	run := func(key string) string {
 		var out, stderr bytes.Buffer
-		code := Main([]string{"run", "--entry", "report", "--key", key}, strings.NewReader(""), &out, &stderr)
+		s := stdio{strings.NewReader(""), &out, &stderr}
+		a := &authority{queue: srv.URL, token: token, err: &stderr}
+		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, "", false, "")
 		var r receipt
-		if code != 0 || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
-			t.Errorf("key %s exit %d: %s %s", key, code, out.String(), stderr.String())
+		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
+			t.Errorf("key %s: %v, %s %s", key, err, out.String(), stderr.String())
 		}
 		return r.JobID
 	}
@@ -245,10 +252,16 @@ func TestConcurrentReceipts(t *testing.T) {
 	case <-entered:
 	case id := <-first:
 		t.Fatalf("first sender ended before PATCH: %s", id)
+	case <-ctx.Done():
+		t.Fatal("first PATCH never arrived")
 	}
-	retry := run("same")
 	other := run("other")
-	close(resume)
+	retry := run("same")
+	select {
+	case <-stalled:
+	case <-ctx.Done():
+		t.Fatal("client did not cancel the stalled PATCH")
+	}
 	original := <-first
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
@@ -330,6 +343,59 @@ func TestExtensionCheckWaitFailureKeepsJobQueued(t *testing.T) {
 	if code == 0 || id == "" || f.jobs[id].State != contract.StateQueued || slices.Contains(f.requests, "POST /api/jobs/cancel") ||
 		!strings.Contains(diagnostic, "re-attach: myce wait "+id) {
 		t.Fatalf("exit %d, requests %v: %q", code, f.requests, diagnostic)
+	}
+}
+
+// The first invocation dies after the queue has committed the job. A fresh
+// invocation has to recover the identity from the arguments alone.
+func TestExtensionCheckReplaysAfterLostReply(t *testing.T) {
+	f, _ := newFake(t)
+	f.resolveEligible, f.finish = true, succeed(f, nil)
+	firstCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var dropped atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/jobs" && dropped.CompareAndSwap(false, true) {
+			reply := httptest.NewRecorder()
+			f.ServeHTTP(reply, r)
+			cancel()
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	args := []string{"check", "--gpu", "cpu", "--host", "m1", "fixture@1"}
+	var out, diagnostic bytes.Buffer
+	t.Setenv(contract.EnvQueue, srv.URL)
+	t.Setenv(contract.EnvToken, token)
+	firstErr := extension(firstCtx, stdio{strings.NewReader(""), &out, &diagnostic}, args)
+	if !errors.Is(firstErr, context.Canceled) || !dropped.Load() {
+		t.Fatalf("first check returned %v: %s %s", firstErr, out.String(), diagnostic.String())
+	}
+	run := func(extra ...string) {
+		cmd := append([]string{"extension"}, args...)
+		out, diagnostic, code := runCLI(t, srv.URL, "", append(cmd, extra...)...)
+		if code != 0 || !strings.Contains(out, "PASS check fixture@1") {
+			t.Fatalf("exit %d: %s %s", code, out, diagnostic)
+		}
+	}
+	run("--timeout", "600s", "--digest", strings.Repeat("a", 64))
+	f.mu.Lock()
+	if len(f.jobs) != 1 || f.jobs[jobID].State != contract.StateSucceeded {
+		t.Errorf("retry left %d jobs and did not finish the original %s", len(f.jobs), jobID)
+	}
+	f.mu.Unlock()
+	run("--timeout", "601s")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.jobs) != 2 {
+		t.Fatalf("changed timeout left %d jobs, want 2", len(f.jobs))
 	}
 }
 
@@ -420,6 +486,17 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &r); code != 0 || err != nil || r.Portability == nil ||
 		r.Portability.EligibleMachines != 1 || !strings.Contains(stderr, "darwin/arm64/metal") {
 		t.Fatalf("exit %d stdout %q stderr %q decode %v", code, stdout, stderr, err)
+	}
+}
+
+func TestStatusPrintsWorkerBinaryAndService(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"hyphas":[{"id":"worker-a","version":"v7.0.1","worker_service":"pending: Delegate=memory cpu -> Delegate=memory cpu io"}]}`)
+	}))
+	defer srv.Close()
+	out, stderr, code := runCLI(t, srv.URL, "", "status")
+	if code != 0 || !strings.Contains(out, "worker-a reported binary v7.0.1 · worker service pending: Delegate=memory cpu -> Delegate=memory cpu io") {
+		t.Fatalf("plain status exit %d: stdout %q, stderr %q", code, out, stderr)
 	}
 }
 

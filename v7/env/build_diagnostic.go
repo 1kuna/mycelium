@@ -93,6 +93,13 @@ func installerFailure(key string, err error, output installerOutput, lock instal
 	if detail == contract.BuildDiagnosticLockVersion {
 		return lock.failure(version(), err)
 	}
+	if lock.tool == "uv" {
+		if exit, tail := InstallerEvidence(err); exit != "" {
+			if rejection := rejectedUVLock([]byte(tail), err); rejection != nil {
+				return rejection
+			}
+		}
+	}
 	if errors.Is(err, exec.ErrNotFound) {
 		detail = contract.BuildDiagnosticMissingTool
 	} else if detail == contract.BuildDiagnosticInstaller && !IsInstallerExit(err) {

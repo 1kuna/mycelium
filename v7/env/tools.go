@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -72,8 +73,11 @@ var fetchTool = func(ctx context.Context, url string) (io.ReadCloser, error) {
 		return nil, err
 	}
 	c := http.Client{CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) > 5 || r.URL.Scheme != "https" {
+		if r.URL.Scheme != "https" {
 			return errors.New("tool download redirected off HTTPS")
+		}
+		if slices.ContainsFunc(via, func(previous *http.Request) bool { return previous.URL.String() == r.URL.String() }) {
+			return errors.New("tool download returned to an earlier URL before delivering the archive")
 		}
 		return nil
 	}}
