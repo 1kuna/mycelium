@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -29,6 +30,7 @@ type memberOwner interface {
 }
 
 type terminalOwner struct {
+	clock     contract.Clock
 	mu        sync.Mutex
 	collector sync.WaitGroup
 	exec      *executor
@@ -52,7 +54,7 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 	}
 	e := newCommandExecutor(data, scratch, alerts, install)
 	ctx, stop := context.WithCancel(ctx)
-	owner := &terminalOwner{exec: e, ctx: ctx, stop: stop, ready: make(chan struct{}), id: id, term: seal.Term}
+	owner := &terminalOwner{clock: config.Clock, exec: e, ctx: ctx, stop: stop, ready: make(chan struct{}), id: id, term: seal.Term}
 	close(owner.ready)
 	m := &Member{memberOwner: owner, config: config, exec: e, clock: config.Clock, cluster: profile.Cluster, seal: &seal}
 	if err := data.ReadControl(ctx, func(v *paged.View) error {
@@ -105,9 +107,30 @@ func (o *terminalOwner) Barrier(ctx context.Context, term uint64) (paged.Root, e
 	return o.exec.data.Current(), nil
 }
 
-func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, _ bool, fence func() error) (shared.Candidate, paged.Root, error) {
+func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, _ bool, fence func() error) (candidate shared.Candidate, root paged.Root, err error) {
+	queued := o.clock.Now()
+	cleanup := o.exec.data.Stats().Cleanup
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	admitted := o.clock.Now()
+	initialSync := o.exec.data.Stats().Sync
+	var applying time.Time
+	defer func() {
+		// The returned owner has no quorum phase. A duplicate or a
+		// failed preparation ends before publication starts.
+		end := o.clock.Now()
+		stats := o.exec.data.Stats()
+		d := &candidate.Timing
+		d.Wait = admitted.Sub(queued)
+		d.Sync = stats.Sync - initialSync
+		d.Cleanup = stats.Cleanup - cleanup
+		if applying.IsZero() {
+			d.Prepare = end.Sub(admitted)
+		} else {
+			d.Prepare = applying.Sub(admitted)
+			d.Apply = end.Sub(applying)
+		}
+	}()
 	base, err := o.Barrier(ctx, term)
 	if err != nil {
 		return shared.Candidate{}, base, err
@@ -134,6 +157,7 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	if _, err := o.Leadership(term); err != nil {
 		return shared.Candidate{}, base, err
 	}
+	applying = o.clock.Now()
 	if err := x.publish(ctx, in, final); err != nil {
 		return shared.Candidate{}, base, err
 	}
