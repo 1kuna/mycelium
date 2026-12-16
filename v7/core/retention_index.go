@@ -10,7 +10,6 @@ import (
 	"io"
 	"slices"
 	"strings"
-	"time"
 
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
@@ -51,32 +50,10 @@ func liveReferences(v *paged.View) (jobNames, error) {
 	return named, err
 }
 
-func restoreWait(w store.JobWaitFields, j *pagedJob) {
-	j.Spec.Deadline, j.Spec.ExpectedMinutes = w.Deadline, w.ExpectedMinutes
-	if w.NoLogs {
-		j.Spec.Logs = "none"
-	}
-	if j.OriginalReason {
-		j.Reason = w.Reason
-	}
-	if j.OriginalNeeds {
-		j.NeedsYou = w.NeedsYou
-	}
-	if j.OriginalDiagnostic {
-		j.Diagnostic = w.Diagnostic
-	}
-	if !j.WorkerUpdated && j.SpecRef >= 1<<63 {
-		j.LastHold, j.PieceHolds = w.LastHold, w.PieceHolds
-		if j.StartBuildWait != nil {
-			j.StartBuildWait = w.StartBuildWait
-		}
-	}
-}
-
 type activationRow struct {
-	row    int64
-	links  store.JobLinks
-	wait   string
+	row   int64
+	links store.JobLinks
+
 	assets []paged.Key
 }
 
@@ -161,7 +138,7 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 					return nil
 				}
 			}
-			links, fields, err := originalFacts(v, &j)
+			links, err := originalLinks(v, &j)
 			if errors.Is(err, paged.ErrMissing) {
 				partial[j.ID] = true
 				return nil
@@ -169,11 +146,7 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 			if err != nil {
 				return err
 			}
-			raw, err := json.Marshal(fields)
-			if err != nil {
-				return err
-			}
-			x.rows = append(x.rows, activationRow{row: row, assets: payloadRanges(&j, 0), links: links, wait: string(raw)})
+			x.rows = append(x.rows, activationRow{row: row, assets: payloadRanges(&j, 0), links: links})
 			return nil
 		})
 		if err != nil {
@@ -209,20 +182,15 @@ func checkRange(v *paged.View, space paged.Space, owner uint64, want int) error 
 	return nil
 }
 
-// Existing voters can project the same immutable facts until their
-// next single-writer activation. The source may be a seed or a native spec.
-func originalFacts(v *paged.View, j *pagedJob) (store.JobLinks, store.JobWaitFields, error) {
+// Only the exclusive upgrade reads immutable source inventories.
+func originalLinks(v *paged.View, j *pagedJob) (store.JobLinks, error) {
 	type specFields struct {
-		Files           map[string]json.RawMessage
-		SharedInputs    map[string]struct{ SHA256, NAS string } `json:"shared_inputs"`
-		Logs            string                                  `json:"logs"`
-		Supersedes      string                                  `json:"supersedes"`
-		Deadline        *time.Time                              `json:"deadline"`
-		ExpectedMinutes float64                                 `json:"expected_minutes"`
+		Files        map[string]json.RawMessage
+		SharedInputs map[string]struct{ SHA256, NAS string } `json:"shared_inputs"`
+		Supersedes   string                                  `json:"supersedes"`
 	}
 	var err error
 	var source struct {
-		store.JobWaitFields
 		Outputs    map[string]json.RawMessage
 		Checkpoint struct {
 			Files  map[string]json.RawMessage
@@ -231,7 +199,7 @@ func originalFacts(v *paged.View, j *pagedJob) (store.JobLinks, store.JobWaitFie
 		Dependency struct{ Files map[string]json.RawMessage }
 		Spec       specFields `json:"spec"`
 	}
-	source.Spec = specFields{Logs: j.Spec.Logs, Supersedes: j.Spec.Supersedes, Deadline: j.Spec.Deadline, ExpectedMinutes: j.Spec.ExpectedMinutes}
+	source.Spec.Supersedes = j.Spec.Supersedes
 	if j.SpecRef != 0 {
 		k := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}
 		if j.SpecRef >= 1<<63 {
@@ -271,9 +239,7 @@ func originalFacts(v *paged.View, j *pagedJob) (store.JobLinks, store.JobWaitFie
 			err = readJSON(v, k, &source.Spec)
 		}
 	}
-	source.Deadline, source.ExpectedMinutes = source.Spec.Deadline, source.Spec.ExpectedMinutes
-	source.NoLogs = source.Spec.Logs == "none"
-	return store.References((*store.PagedJob)(j), source.Spec.Supersedes), source.JobWaitFields, err
+	return store.References((*store.PagedJob)(j), source.Spec.Supersedes), err
 }
 
 func (a *adminCommand) indexReferences(t *store.PagedTx, c *paged.Cursor, r *pruneResult, finish func() (bool, error)) (bool, error) {
@@ -282,14 +248,6 @@ func (a *adminCommand) indexReferences(t *store.PagedTx, c *paged.Cursor, r *pru
 	r.Removed = 0
 	if c.Ordinal < uint64(len(x.rows)) {
 		entry := x.rows[c.Ordinal]
-		if c.After.Space == 0 {
-			done, err := b.Compose(c, store.JobWaitKey(entry.row), paged.Part{Text: entry.wait})
-			if done {
-				c.After = store.JobWaitKey(entry.row)
-			}
-			return false, err
-		}
-		c.After = paged.Key{}
 		if err := store.PutLinks(b, entry.row, entry.links); err != nil {
 			return false, err
 		}

@@ -227,9 +227,6 @@ func (a *adminCommand) detach(v *paged.View, t *store.PagedTx, c *paged.Cursor, 
 }
 
 func retireRow(t *store.PagedTx, d detachedJob) error {
-	if err := t.Batch().Delete(store.JobWaitKey(d.row)); err != nil {
-		return err
-	}
 	if err := t.Batch().Delete(store.JobLinksKey(d.row)); err != nil {
 		return err
 	}

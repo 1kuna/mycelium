@@ -22,19 +22,17 @@ import (
 // leadership term through admission, publication and reply projection.
 type Member struct {
 	memberOwner
-	seal            *contract.TerminalSeal
-	exec            *executor
-	config          Config
-	clock           contract.Clock
-	cluster         string
-	mu              sync.Mutex
-	opened          readiness
-	contact         *Queue
-	sweep           sync.Mutex
-	demand          demandReader
-	prune           sync.Mutex
-	activationAlert contract.Alert
-	planned         time.Time // last ordered plan; ticks plan at most every memberPlanEvery
+	seal    *contract.TerminalSeal
+	exec    *executor
+	config  Config
+	clock   contract.Clock
+	cluster string
+	mu      sync.Mutex
+	opened  readiness
+	contact *Queue
+	sweep   sync.Mutex
+	demand  demandReader
+	planned time.Time // last ordered plan; ticks plan at most every memberPlanEvery
 }
 
 // Coalesce placement work independently of timer and loss checks.
@@ -45,6 +43,9 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 		return nil, shared.ErrInvalidBootstrap
 	}
 	if err := data.PrepareIndex(ctx); err != nil {
+		return nil, err
+	}
+	if err := requireActivated(ctx, data); err != nil {
 		return nil, err
 	}
 	e := newCommandExecutor(data, scratch, alerts, install)
@@ -64,56 +65,33 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	return m, nil
 }
 
-var errSingleWriter = errors.New("queue: record expiry activation requires a single writer")
-
-// Leave a damaged generation readable and let the old retention pass
-// finish its own work. Other errors still abort opening the store.
-func (m *Member) tryActivate(ctx context.Context, term uint64) error {
-	err := m.activate(ctx, term)
-	var partial partialRecords
-	if err != nil && !errors.As(err, &partial) {
+func requireActivated(ctx context.Context, data *paged.Store) error {
+	return data.ReadControl(ctx, func(v *paged.View) error {
+		active, err := hasJobFacts(v)
+		if err == nil && !active {
+			return errors.New("queue: offline queue upgrade required before serving")
+		}
 		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err == nil {
-		m.activationAlert = contract.Alert{}
-	} else if m.activationAlert.Text != err.Error() {
-		log.Print(err)
-		m.activationAlert = contract.Alert{Code: "legacy_partial", Owner: contract.OwnerOperator, Since: m.clock.Now(), Text: err.Error()}
-	}
-	return nil
+	})
 }
 
-// Only the returned owner can run a migration.
+var errSingleWriter = errors.New("queue: record expiry activation requires a single writer")
+
+// Only the returned owner can run a migration before opening for service.
 // A replicated decision is subject to the agreement deadline.
 func (m *Member) activate(ctx context.Context, term uint64) error {
 	if _, ok := m.memberOwner.(*terminalOwner); !ok {
 		return errSingleWriter
 	}
-	root, err := m.memberOwner.Barrier(ctx, term)
-	if err != nil {
-		return err
-	}
 	var active bool
 	if err := m.exec.data.ReadControl(ctx, func(v *paged.View) error {
-		if v.Root().Index < root.Index {
-			return shared.ErrUnavailable
-		}
 		var err error
 		active, err = hasJobFacts(v)
 		return err
-	}); err != nil {
+	}); err != nil || active {
 		return err
 	}
-	if !active {
-		start := m.clock.Now()
-		if err := m.orderEvent(ctx, term, command.Event{Op: command.Prune, Phase: pruneReferences}, nil); err != nil {
-			return err
-		}
-		log.Printf("queue: activated job index in %s", m.clock.Now().Sub(start))
-	}
-	return nil
+	return m.orderEvent(ctx, term, command.Event{Op: command.Prune, Phase: pruneReferences}, nil)
 }
 
 func (m *Member) read(ctx context.Context, fn func(*paged.View) error) error {

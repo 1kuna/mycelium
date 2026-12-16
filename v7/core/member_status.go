@@ -31,14 +31,10 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 		}
 		m.mu.Lock()
 		contact := m.contact
-		alert := m.activationAlert
 		m.mu.Unlock()
 		q.heardFrom(contact)
 		q.mu.Lock()
 		out, err = q.view(q.clock.Now(), v.Root().Sequence)
-		if alert.Code != "" {
-			out.Alerts = append(out.Alerts, alert)
-		}
 		return err
 	})
 	return out, err
