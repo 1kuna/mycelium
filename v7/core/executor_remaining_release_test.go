@@ -14,6 +14,7 @@ import (
 )
 
 func TestRemainingReleaseEnvelope(t *testing.T) {
+	t.Parallel()
 	t.Run("prune", func(t *testing.T) { comparePrunePass(t, 1001, 1002) })
 	t.Run("sweep", compareSweepEnvelope)
 }
@@ -93,4 +94,7 @@ func compareSweepEnvelope(t *testing.T) {
 	compareSwept(t, e, r, 2000, 1)
 }
 
-func TestFanoutReleaseEnvelope(t *testing.T) { compareJobFanout(t, 4096, 256, 32<<20) }
+func TestFanoutReleaseEnvelope(t *testing.T) {
+	t.Parallel()
+	compareJobFanout(t, 4096, 256, 32<<20)
+}

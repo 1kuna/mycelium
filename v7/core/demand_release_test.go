@@ -15,9 +15,10 @@ import (
 )
 
 func TestDemandReleaseEnvelope(t *testing.T) {
+	t.Parallel()
 	t.Run("confirmed churn", testConfirmedChurn)
-	// TestDemandEnvelope checks every intermediate generation and 128-piece
-	// fanout. Here check the largest fanout and the final 28,672-key demand.
+	// TestDemandEnvelope checks intermediate generations and a representative
+	// fan-out. Here check the largest fan-out and the final 28,672-key demand.
 	testDemandEnvelope(t, [][3]int{{256, 4096, 1}, {0, 4096, 7}}, false)
 }
 
