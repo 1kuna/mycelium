@@ -27,13 +27,14 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 }
 
 func (m *Member) reportRetention(ctx context.Context) (err error) {
-	start := time.Now()
+	clock := contract.SystemClock{}
+	start := clock.Now()
 	cutoff := m.clock.Now().Add(-RecordRetention)
 	root := m.exec.data.Current()
 	log.Printf("queue retention report: status=incomplete root=%x sequence=%d cutoff=%s", root.Digest, root.Sequence, cutoff.UTC().Format(time.RFC3339Nano))
 	defer func() {
 		if err != nil {
-			log.Printf("queue retention report: status=incomplete elapsed=%s reason=%q", time.Since(start), err)
+			log.Printf("queue retention report: status=incomplete elapsed=%s reason=%q", clock.Now().Sub(start), err)
 		}
 	}()
 
@@ -50,7 +51,7 @@ func (m *Member) reportRetention(ctx context.Context) (err error) {
 		log.Printf("queue retention report: phase=conversion status=incomplete reason=%q", conversionErr)
 	}
 	var eligible, ambiguous, examined int
-	lastProgress := time.Now()
+	lastProgress := clock.Now()
 	err = m.reportRetentionRows(ctx, func(v *paged.View, next uint64) (uint64, error) {
 		x := new(jobExpiry)
 		root := v.Root()
@@ -70,14 +71,14 @@ func (m *Member) reportRetention(ctx context.Context) (err error) {
 			eligible++
 			log.Printf("queue retention report: root=%x outcome=detach id=%q members=%d", root.Digest, x.root.ID, len(x.family))
 		}
-		if time.Since(lastProgress) >= 2*time.Second {
-			log.Printf("queue retention report: phase=eligibility elapsed=%s rows=%d pages=%d bytes=%d", time.Since(start), examined, meter.Pages.Load(), meter.Bytes.Load())
-			lastProgress = time.Now()
+		if clock.Now().Sub(lastProgress) >= 2*time.Second {
+			log.Printf("queue retention report: phase=eligibility elapsed=%s rows=%d pages=%d bytes=%d", clock.Now().Sub(start), examined, meter.Pages.Load(), meter.Bytes.Load())
+			lastProgress = clock.Now()
 		}
 		return x.next, nil
 	})
 	if err == nil {
-		log.Printf("queue retention report: status=complete elapsed=%s rows=%d pages=%d bytes=%d eligible=%d ambiguous=%d markers=%d conversion_complete=%t", time.Since(start), examined, meter.Pages.Load(), meter.Bytes.Load(), eligible, ambiguous, len(witnesses), conversionErr == nil)
+		log.Printf("queue retention report: status=complete elapsed=%s rows=%d pages=%d bytes=%d eligible=%d ambiguous=%d markers=%d conversion_complete=%t", clock.Now().Sub(start), examined, meter.Pages.Load(), meter.Bytes.Load(), eligible, ambiguous, len(witnesses), conversionErr == nil)
 	}
 	return err
 }
@@ -100,7 +101,8 @@ func (m *Member) reportConversion(ctx context.Context) (map[int64]string, error)
 	log.Printf("queue retention report: phase=verify-conversion root=%x", root.Digest)
 	witnesses := make(map[int64]string)
 	seedPath := filepath.Join(m.exec.scratch, "seed.db")
-	start := time.Now()
+	clock := contract.SystemClock{}
+	start := clock.Now()
 	batchStart := start
 	var rows, bytes, batchBytes int64
 	err = store.ConversionHistoryFiles(ctx, m.config.DB, seedPath, fmt.Sprintf("%x", root.Cluster), pin, func(n int64, row bool) {
@@ -109,17 +111,16 @@ func (m *Member) reportConversion(ctx context.Context) (map[int64]string, error)
 		if batchBytes >= 1<<20 {
 			// Space the checksum reads between foreground work, using the
 			// same duty cycle as the serving expiry scan.
-			clock := contract.SystemClock{}
 			select {
 			case <-ctx.Done():
-			case <-clock.After(3 * time.Since(batchStart)):
+			case <-clock.After(3 * clock.Now().Sub(batchStart)):
 			}
-			batchStart, batchBytes = time.Now(), 0
+			batchStart, batchBytes = clock.Now(), 0
 		}
 		if row {
 			rows++
 			if rows%16384 == 0 {
-				log.Printf("queue retention report: phase=verify-conversion elapsed=%s rows=%d bytes=%d", time.Since(start), rows, bytes)
+				log.Printf("queue retention report: phase=verify-conversion elapsed=%s rows=%d bytes=%d", clock.Now().Sub(start), rows, bytes)
 			}
 		}
 	}, func(sequence uint64, seed *store.Tx) error {
