@@ -2708,26 +2708,31 @@ func TestCommandDifferential(t *testing.T) {
 				return e.q.policyDoc, err
 			}}
 	})
+	// Compare a keyed retry and a fresh admission against the same migrated receiver.
 	for _, pages := range []int{17, 24, 31} {
-		for _, retry := range []bool{false, true} {
-			run(fmt.Sprintf("aggregate pages=%d retry=%t", pages, retry), func(t *testing.T, e *env) trial {
-				s := spec("submit")
-				s.Project, s.SubmissionKey = big[:pages*paged.PageSize], "retry"
-				r := contract.SubmitRequest{Spec: s, NotifyTarget: big[:pages*paged.PageSize]}
-				must(t, e.q.SetReceiver(e.ctx, s.Project, r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
-				if retry {
-					_, err := e.q.Submit(e.ctx, r)
-					must(t, err)
+		run(fmt.Sprintf("aggregate pages=%d", pages), func(t *testing.T, e *env) trial {
+			s := spec("submit")
+			s.Project, s.SubmissionKey = big[:pages*paged.PageSize], "retry"
+			r := contract.SubmitRequest{Spec: s, NotifyTarget: big[:pages*paged.PageSize]}
+			must(t, e.q.SetReceiver(e.ctx, s.Project, r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
+			existing, err := e.q.Submit(e.ctx, r)
+			must(t, err)
+			request := func(req contract.SubmitRequest, apply func(command.Facts) (any, error)) trial {
+				return trial{req: command.Request{Op: command.SubmitNotify, First: req.NotifyTarget},
+					body: req.Spec, method: "submit", canonical: req, apply: apply}
+			}
+			retry := request(r, func(command.Facts) (any, error) {
+				j, err := e.q.Submit(e.ctx, r)
+				if err == nil && j.ID != existing.ID {
+					t.Fatalf("aggregate retry returned %q, want %q", j.ID, existing.ID)
 				}
-				return trial{req: command.Request{Op: command.SubmitNotify, First: r.NotifyTarget}, body: r.Spec, method: "submit", canonical: r, apply: func(f command.Facts) (any, error) {
-					if !retry {
-						return admit(t, e, r, f)
-					}
-					j, err := e.q.Submit(e.ctx, r)
-					return j.ID, err
-				}}
+				return j.ID, err
 			})
-		}
+			fresh := r
+			fresh.Spec.SubmissionKey = "fresh"
+			retry.follow = []trial{request(fresh, func(f command.Facts) (any, error) { return admit(t, e, fresh, f) })}
+			return retry
+		})
 	}
 	for _, migrated := range []bool{false, true} {
 		run(fmt.Sprintf("effective overlay migrated=%t", migrated), func(t *testing.T, e *env) trial {
