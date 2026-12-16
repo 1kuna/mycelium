@@ -31,7 +31,6 @@ type Member struct {
 	mu                sync.Mutex
 	opened            readiness
 	contact           *Queue
-	sweep             sync.Mutex
 	renewals          sync.Mutex
 	demand            demandReader
 	retentionReported atomic.Bool
@@ -128,14 +127,24 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 		}
 		req.Body, req.Length = bytes.NewReader(raw), int64(len(raw))
 	}
+	var generation uint64
+	if req.Op == command.Resume {
+		var err error
+		req.First, generation, err = m.verifyResume(ctx, req.First, body.(contract.ResumeJobRequest))
+		if err != nil {
+			return err
+		}
+	}
 	var buf bytes.Buffer
 	in, err := command.Capture(&buf, req)
 	if err != nil {
 		return err
 	}
-	generation, err := m.verify(ctx, req.Op, body)
-	if err != nil {
-		return err
+	if req.Op != command.Resume {
+		generation, err = m.verify(ctx, req.Op, body)
+		if err != nil {
+			return err
+		}
 	}
 	start := m.clock.Now()
 	facts, err := m.choices(term, arrival)

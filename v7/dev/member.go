@@ -132,7 +132,6 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 		return nil, err
 	}
 	n.routes = routes
-	config.RemoveFenced = n.removeFenced
 	if routes.remoteStore() {
 		config.Blobs = remoteBlobs{Blobs: config.Blobs, routes: routes}
 		config.CheckInputs = routes.checkInputs

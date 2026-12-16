@@ -1,15 +1,11 @@
 package core
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"io"
-	"io/fs"
 	"time"
 
-	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
@@ -21,16 +17,12 @@ type sweepItem struct {
 	File       store.File
 	Generation uint64
 }
-type sweepState struct {
-	Revision, Total, Recorded, Pending uint64
-	Cutoff                             int64
-}
 
 const (
-	sweepHeader = iota + 1
+	_ = iota + 1
 	sweepItems
-	sweepSuccess
-	sweepFence
+	_
+	fileCleanup
 	fileVersion
 	reuseRevision
 	_
@@ -39,7 +31,7 @@ const (
 	retentionEvidence
 	fileRenewals
 	fileRenewalJobs
-	sweepRenewals
+	sweepRevision
 )
 
 func maintenanceKey(owner, n uint64) paged.Key {
@@ -55,215 +47,113 @@ func (item sweepItem) binding() [32]byte {
 	return sha256.Sum256(raw)
 }
 
-func readSweep(v *paged.View) (s sweepState, err error) {
-	err = readJSON(v, maintenanceKey(sweepHeader, 0), &s)
-	if errors.Is(err, paged.ErrMissing) {
-		err = nil
-	}
-	return
-}
-
+// Condemn commits logical expiry and a separate physical cleanup obligation.
+// The held set and pending renewals are checked in this decision's base.
 func (a *adminCommand) condemn(t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
 	b := t.Batch()
 	v := b.View()
-	if c.Phase == 1 {
-		s, err := readSweep(v)
-		if err != nil || s.Revision != 0 {
-			return false, errors.Join(err, command.ErrConflict)
-		}
-		c.Phase++
+	if c.Phase == 1 && a.event.Ordinal != 0 {
+		c.After = store.AfterRow(store.Files, store.RowNumber(paged.Key{Seq: a.event.Ordinal}))
 	}
 	row, more, err := store.NextRow(v, store.Files, c.After)
 	if err != nil {
 		return false, err
 	}
-	cutoff := min(a.event.Cutoff, time.Unix(0, f.Clock).Add(-DefaultFileRetention).UnixNano())
-	if !more {
-		if c.Ordinal == 0 {
-			return true, nil
+	if !more || c.Phase > pruneBatch {
+		result := pruneResult{Removed: c.Ordinal}
+		if more {
+			result.Next = c.After.Seq
 		}
-		return true, putJSON(b, maintenanceKey(sweepHeader, 0), sweepState{Revision: f.Sequence + 1, Total: c.Ordinal, Cutoff: cutoff})
+		a.result, err = json.Marshal(result)
+		if err != nil || c.Ordinal == 0 {
+			return true, err
+		}
+		return true, putJSON(b, maintenanceKey(sweepRevision, 0), f.Sequence+1)
 	}
+	c.Phase++
 	c.After = store.AfterRow(store.Files, row)
 	var item sweepItem
 	if err := readJSON(v, store.Column(store.Files, row, "data"), &item.File); err != nil {
 		return false, err
 	}
+	cutoff := min(a.event.Cutoff, time.Unix(0, f.Clock).Add(-DefaultFileRetention).UnixNano())
 	sha := item.File.SHA256
 	if !item.File.Seen.Before(time.Unix(0, cutoff)) || a.held[sha] {
 		return false, nil
 	}
-	if err := readJSON(v, fileKey(fileVersion, sha), &item.Generation); err != nil && !errors.Is(err, paged.ErrMissing) {
+	item.Generation, err = currentGeneration(v, sha)
+	if err != nil {
 		return false, err
 	}
 	c.Ordinal++
-	if err := putJSON(b, maintenanceKey(sweepItems, c.Ordinal), item); err != nil {
+	target := item.target(f.Sequence+1, c.Ordinal)
+	if err := replaceGeneration(b, sha, removedGeneration); err != nil {
 		return false, err
 	}
-	return false, putJSON(b, fileKey(sweepFence, sha), sha)
+	if err := t.Delete(store.Files, sha); err != nil {
+		return false, err
+	}
+	if err := putJSON(b, target.key(), item); err != nil {
+		return false, err
+	}
+	return false, putJSON(b, fileKey(fileCleanup, sha), target)
 }
 
-// Resolve exactly the next immutable name on the leader. No pin or writer
-// survives the call into storage. A crash before ordering this observation
-// leaves the same obligation at the head.
-func (e *executor) nextUnlink(ctx context.Context, remove func(context.Context, contract.FileRef, uint64) error) (command.Event, error) {
-	var s sweepState
-	var item sweepItem
-	err := e.data.ReadControl(ctx, func(v *paged.View) error {
-		var err error
-		s, err = readSweep(v)
-		if err != nil || s.Revision == 0 || s.Pending == condemnBatch || s.Recorded == s.Total {
-			return err
-		}
-		return readJSON(v, maintenanceKey(sweepItems, s.Recorded+1), &item)
-	})
-	if err != nil {
-		return command.Event{}, err
-	}
-	if s.Revision == 0 {
-		return command.Event{}, io.EOF
-	}
-	event := command.Event{Op: command.FinishFileSweep, Revision: s.Revision, Ordinal: s.Recorded}
-	if s.Pending == condemnBatch || s.Recorded == s.Total {
-		event.Phase = 1
-		return event, nil
-	}
-	event.Ordinal++
-	event.Digest = item.binding()
-	err = remove(ctx, item.File.FileRef, item.Generation)
-	if ctx.Err() != nil {
-		return command.Event{}, ctx.Err()
-	}
-	if err == nil || errors.Is(err, fs.ErrNotExist) {
-		event.Success = 1
-		err = nil
-	}
-	return event, err
+func (item sweepItem) target(revision, ordinal uint64) SweepTarget {
+	return SweepTarget{item.File.FileRef, item.Generation, revision, ordinal}
 }
 
-func (a *adminCommand) finishSweep(t *store.PagedTx, c *paged.Cursor, revision uint64) (bool, error) {
+func (target SweepTarget) key() paged.Key {
+	return paged.Key{Space: paged.Maintenance, Owner: sweepItems, Seq: target.Revision, Ordinal: target.Ordinal}
+}
+
+func removalCurrent(v *paged.View, target SweepTarget) (bool, error) {
+	var current SweepTarget
+	err := readJSON(v, fileKey(fileCleanup, target.Ref.SHA256), &current)
+	if errors.Is(err, paged.ErrMissing) {
+		return false, nil
+	}
+	return current == target, err
+}
+
+func (a *adminCommand) finishSweep(t *store.PagedTx) (bool, error) {
 	b := t.Batch()
 	v := b.View()
-	s, err := readSweep(v)
-	if err != nil {
-		return false, err
-	}
 	r := a.event
-	if s.Revision == 0 || s.Revision != r.Revision {
-		return true, nil
-	}
-	header := maintenanceKey(sweepHeader, 0)
-	if r.Phase == 0 {
-		if r.Ordinal <= s.Recorded {
-			return true, nil
-		}
-		if r.Ordinal != s.Recorded+1 || r.Ordinal > s.Total || s.Pending >= condemnBatch {
-			return false, command.ErrConflict
-		}
-		var item sweepItem
-		if err := readJSON(v, maintenanceKey(sweepItems, r.Ordinal), &item); err != nil {
-			return false, err
-		}
-		if r.Digest != item.binding() {
-			return false, command.ErrConflict
-		}
-		// The high-water mark consumes failures as well. At most one batch of
-		// successful ordinals needs a separate durable record.
-		s.Recorded++
-		if r.Success == 1 {
-			s.Pending++
-			if err := putJSON(b, maintenanceKey(sweepSuccess, s.Pending), r.Ordinal); err != nil {
-				return false, err
-			}
-		}
-		return true, putJSON(b, header, s)
-	}
-	if r.Ordinal != s.Recorded || s.Pending < condemnBatch && s.Recorded < s.Total {
-		return true, nil
-	}
-	if c.Phase == 1 && c.Ordinal < s.Pending {
-		c.Ordinal++
-		k := maintenanceKey(sweepSuccess, c.Ordinal)
-		var n uint64
-		if err := readJSON(v, k, &n); err != nil {
-			return false, err
-		}
-		var item sweepItem
-		if err := readJSON(v, maintenanceKey(sweepItems, n), &item); err != nil {
-			return false, err
-		}
-		if err := b.Delete(k); err != nil {
-			return false, err
-		}
-		sha := item.File.SHA256
-		var file store.File
-		found, err := pagedRow(v, store.Files, sha, &file)
-		if err != nil || !found || !sweepExpired(file, time.Unix(0, s.Cutoff)) {
-			return false, err
-		}
-		generation, err := currentGeneration(v, sha)
-		if err != nil {
-			return false, err
-		}
-		if generation != item.Generation {
-			return false, nil
-		}
-		if err := replaceGeneration(b, sha, removedGeneration); err != nil {
-			return false, err
-		}
-		return false, t.Delete(store.Files, sha)
-	}
-	if s.Recorded < s.Total {
-		s.Pending = 0
-		return true, putJSON(b, header, s)
-	}
-	if c.Phase == 1 {
-		c.Phase++
-		c.Ordinal = 0
-	}
-	if c.Ordinal == s.Total {
-		return true, b.Delete(header)
-	}
-	c.Ordinal++
-	key := maintenanceKey(sweepItems, c.Ordinal)
+	key := SweepTarget{Revision: r.Revision, Ordinal: r.Ordinal}.key()
 	var item sweepItem
-	if err := readJSON(v, key, &item); err != nil {
-		return false, err
+	err := readJSON(v, key, &item)
+	if errors.Is(err, paged.ErrMissing) {
+		return true, nil
 	}
-	// A stat started before or during the sweep cannot renew surviving
-	// bytes. Advance only the reuse token, never the immutable file name.
-	sha := item.File.SHA256
-	generation, err := currentGeneration(v, sha)
 	if err != nil {
 		return false, err
 	}
-	if generation != removedGeneration {
-		if err := putJSON(b, fileKey(reuseRevision, sha), revision); err != nil {
+	if r.Digest != item.binding() {
+		return false, command.ErrConflict
+	}
+	target := item.target(r.Revision, r.Ordinal)
+	current, err := removalCurrent(v, target)
+	if err != nil {
+		return false, err
+	}
+	if current {
+		if err := b.Delete(fileKey(fileCleanup, target.Ref.SHA256)); err != nil {
 			return false, err
 		}
 	}
-	if err := settleSweepRenewal(v, t, item.File.FileRef, generation); err != nil {
-		return false, err
-	}
-	if err := b.Delete(fileKey(sweepFence, sha)); err != nil {
-		return false, err
-	}
-	return false, b.Delete(key)
+	return true, b.Delete(key)
 }
 
-func checkFileFence(v *paged.View, sha string) error {
-	var id string
-	err := readJSON(v, fileKey(sweepFence, sha), &id)
-	if errors.Is(err, paged.ErrMissing) {
-		return nil
-	}
+func requireUnexpiredFile(v *paged.View, sha string) error {
+	generation, err := currentGeneration(v, sha)
 	if err != nil {
 		return err
 	}
-	if id != sha {
-		return paged.ErrCorrupt
+	if generation == removedGeneration {
+		return reupload("file")
 	}
-	return reupload("file")
+	return nil
 }
 
 func (a *adminCommand) holdFiles(v *paged.View, q *Queue, p *planExecution) error {

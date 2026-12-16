@@ -61,92 +61,99 @@ func (m *Member) RecordStoreRefusal(machine, stage, remedy string, bytes uint64)
 	return m.request(context.Background(), command.Request{Op: command.RecordStoreRefusal, First: machine, Second: stage, Third: remedy, RefusedBytes: bytes}, nil, 0, true, nil)
 }
 
-// SweepTarget is checked again by the file owner while it serializes
-// removals across terms. A late request cannot name a subsequent upload.
+func (m *Member) FileExpired(ctx context.Context, sha string) (bool, error) {
+	var expired bool
+	err := m.read(ctx, func(v *paged.View) error {
+		generation, err := currentGeneration(v, sha)
+		expired = generation == removedGeneration
+		return err
+	})
+	return expired, err
+}
+
+// SweepTarget identifies the physical work for an already expired generation.
+// The file owner checks it while serializing against same-digest publication.
 type SweepTarget struct {
 	Ref                           contract.FileRef
 	Generation, Revision, Ordinal uint64
 }
 
-func (m *Member) CheckRemoval(ctx context.Context, target SweepTarget) error {
-	return m.read(ctx, func(v *paged.View) error {
-		s, err := readSweep(v)
-		if err != nil {
-			return err
-		}
-		if s.Revision == 0 || s.Revision != target.Revision || s.Recorded+1 != target.Ordinal || s.Pending == condemnBatch {
-			return command.ErrConflict
-		}
-		var item sweepItem
-		if err := readJSON(v, maintenanceKey(sweepItems, target.Ordinal), &item); err != nil {
-			return err
-		}
-		if item.File.FileRef != target.Ref || item.Generation != target.Generation {
-			return command.ErrConflict
-		}
-		return nil
+// CheckRemoval authenticates a physical reclaim against the current expiry.
+func (m *Member) CheckRemoval(ctx context.Context, target SweepTarget) (bool, error) {
+	var current bool
+	err := m.read(ctx, func(v *paged.View) error {
+		var err error
+		current, err = removalCurrent(v, target)
+		return err
 	})
+	return current, err
 }
 
-// Resume the existing sweep before selecting any new names. An interrupted
-// unlink is repeated against its still-fenced name, including after election.
-func (m *Member) SweepFiles(ctx context.Context, before time.Time, remove func(context.Context, contract.FileRef) error) error {
-	m.sweep.Lock()
-	defer m.sweep.Unlock()
+func (m *Member) ExpireFiles(ctx context.Context, before time.Time) error {
 	term := m.LeaderTerm()
-	var state sweepState
-	if err := m.read(ctx, func(v *paged.View) error {
-		var err error
-		state, err = readSweep(v)
-		return err
-	}); err != nil {
-		return err
+	var after uint64
+	for {
+		if err := m.renewFileRetention(ctx); err != nil {
+			return err
+		}
+		var result pruneResult
+		event := command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano(), Ordinal: after}
+		err := m.decideEvent(ctx, term, event, nil, &result)
+		if errors.Is(err, errFileRenewalPending) {
+			continue
+		}
+		if err != nil || result.Next == 0 {
+			return err
+		}
+		after = result.Next
 	}
-	if state.Revision == 0 {
-		for {
-			if err := m.renewFileRetention(ctx); err != nil {
-				return err
-			}
-			err := m.orderEvent(ctx, term, command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano()}, nil)
-			if errors.Is(err, errFileRenewalPending) {
-				continue // a completion handed over another range after the drain
-			}
+}
+
+// ReclaimFiles visits each committed obligation once per pass. Failed
+// physical work stays durable; it cannot restore the expired generation
+// or prevent the queue from ordering another expiry.
+func (m *Member) ReclaimFiles(ctx context.Context, remove func(context.Context, SweepTarget) error) error {
+	term := m.LeaderTerm()
+	after := maintenanceKey(sweepItems, 0)
+	var first error
+	for {
+		var target SweepTarget
+		var item sweepItem
+		var current bool
+		err := m.read(ctx, func(v *paged.View) error {
+			record, err := v.Next(after)
 			if err != nil {
 				return err
 			}
-			break
-		}
-	}
-	var first error
-	for {
-		if err := m.read(ctx, func(v *paged.View) error {
-			var err error
-			state, err = readSweep(v)
-			return err
-		}); err != nil {
-			return err
-		}
-		event, err := m.exec.nextUnlink(ctx, func(ctx context.Context, ref contract.FileRef, generation uint64) error {
-			if m.LeaderTerm() != term {
-				return shared.ErrUnavailable
+			if record.Space != after.Space || record.Owner != after.Owner {
+				return io.EOF
 			}
-			if m.config.RemoveFenced != nil {
-				return m.config.RemoveFenced(ctx, SweepTarget{ref, generation, state.Revision, state.Recorded + 1})
+			after = record.Key
+			if err := readJSON(v, after, &item); err != nil {
+				return err
 			}
-			return remove(ctx, ref)
+			target = item.target(after.Seq, after.Ordinal)
+			current, err = removalCurrent(v, target)
+			return err
 		})
-		if errors.Is(err, shared.ErrUnavailable) {
+		if errors.Is(err, io.EOF) {
+			return first
+		}
+		if err != nil {
 			return err
 		}
-		if event.Op != command.FinishFileSweep {
-			if errors.Is(err, io.EOF) {
-				return first
+		if current {
+			if err := remove(ctx, target); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if first == nil {
+					first = err
+				}
+				continue
 			}
-			return err
 		}
-		if first == nil {
-			first = err
-		}
+		event := command.Event{Op: command.FinishFileSweep, Revision: target.Revision, Ordinal: target.Ordinal, Digest: item.binding()}
 		if err := m.orderEvent(ctx, term, event, nil); err != nil {
 			return err
 		}

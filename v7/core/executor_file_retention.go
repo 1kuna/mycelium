@@ -187,7 +187,11 @@ func (b fileRenewalBatch) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor
 	if c.Ordinal < uint64(len(b.Refs)) {
 		ref := b.Refs[c.Ordinal]
 		c.Ordinal++
-		return false, renewRetainedFile(v, t, ref, b.Before.Clock)
+		generation, err := currentGeneration(v, ref.SHA256)
+		if err != nil || generation == removedGeneration {
+			return false, err
+		}
+		return false, renewFileIndex(v, t, ref, b.Before.Clock)
 	}
 	if b.After == (paged.Key{}) {
 		pin := fileRenewalPin(b.Before.Job, b.Key.Seq)
@@ -252,57 +256,4 @@ func (m *Member) renewFileRetention(ctx context.Context) error {
 			return err
 		}
 	}
-}
-
-// A fenced generation belongs to an already ordered unlink. Keep its desired
-// timestamp with the fence without changing Seen before the unlink settles.
-type sweepRenewal struct {
-	Generation uint64
-	Clock      int64
-}
-
-func renewRetainedFile(v *paged.View, t *store.PagedTx, ref contract.FileRef, clock int64) error {
-	generation, err := currentGeneration(v, ref.SHA256)
-	if err != nil || generation == removedGeneration {
-		return err
-	}
-	var fenced string
-	err = readJSON(v, fileKey(sweepFence, ref.SHA256), &fenced)
-	if errors.Is(err, paged.ErrMissing) {
-		return renewFileIndex(v, t, ref, clock)
-	}
-	if err != nil {
-		return err
-	}
-	if fenced != ref.SHA256 {
-		return paged.ErrCorrupt
-	}
-	key := fileKey(sweepRenewals, ref.SHA256)
-	var prior sweepRenewal
-	err = readJSON(v, key, &prior)
-	if err == nil && prior.Generation == generation && prior.Clock >= clock {
-		return nil
-	}
-	if err != nil && !errors.Is(err, paged.ErrMissing) {
-		return err
-	}
-	return putJSON(t.Batch(), key, sweepRenewal{Generation: generation, Clock: clock})
-}
-
-func settleSweepRenewal(v *paged.View, t *store.PagedTx, ref contract.FileRef, generation uint64) error {
-	key := fileKey(sweepRenewals, ref.SHA256)
-	var renewal sweepRenewal
-	err := readJSON(v, key, &renewal)
-	if errors.Is(err, paged.ErrMissing) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if generation != removedGeneration && renewal.Generation == generation {
-		if err := renewFileIndex(v, t, ref, renewal.Clock); err != nil {
-			return err
-		}
-	}
-	return t.Batch().Delete(key)
 }

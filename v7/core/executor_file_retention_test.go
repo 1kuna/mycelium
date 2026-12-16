@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"testing"
 	"time"
 
@@ -131,15 +132,12 @@ func TestCommandFileRenewalRecovery(t *testing.T) {
 	f.Clock = cutoff.Add(DefaultFileRetention).UnixNano()
 	applyEvent(t, reopened, sweep, f)
 	must(t, reopened.data.Read(t.Context(), func(v *paged.View) error {
-		state, err := readSweep(v)
+		record, err := v.Seek(maintenanceKey(sweepItems, 0))
 		if err != nil {
 			return err
 		}
-		if state.Total != 1 {
-			t.Fatalf("sweep selected %d files, want one unused file", state.Total)
-		}
 		var item sweepItem
-		if err := readJSON(v, maintenanceKey(sweepItems, 1), &item); err != nil {
+		if err := readJSON(v, record.Key, &item); err != nil {
 			return err
 		}
 		if item.File.FileRef != unused {
@@ -158,43 +156,54 @@ func TestCommandFileRenewalRecovery(t *testing.T) {
 
 func TestMemberRenewsFilesWhileUnlinkIsBlocked(t *testing.T) {
 	env := newEnv(t)
-	live, removed, retained := ref(1), ref(2), ref(3)
+	live, failed, blocked, checkpoint, expiredCheckpoint := ref(1), ref(2), ref(3), ref(4), ref(5)
 	s := spec("run")
 	s.Files = contract.FileManifest{"input": live}
 	env.blobs.add(live)
 	env.submit(s)
 	grant := env.start("m", "s")
-	for _, file := range []contract.FileRef{removed, retained} {
+	for _, file := range []contract.FileRef{failed, blocked, expiredCheckpoint} {
 		must(t, env.q.FileStored(t.Context(), file))
 	}
-	// These recoverable jobs were terminal when the sweep selected their
-	// old checkpoints. Reopen them during the sweep to exercise the fence.
-	for _, item := range []struct {
-		id   string
-		file contract.FileRef
-	}{{"reopen-removed", removed}, {"reopen-retained", retained}} {
-		_, err := env.q.db.Write(func(tx *store.Tx) error {
-			return tx.PutJob(&store.Job{ID: item.id, Spec: spec("checkpoint"), State: contract.StateFailed,
+	env.clock.Advance(2 * time.Hour)
+	must(t, env.q.FileStored(t.Context(), checkpoint))
+	env.blobs.add(checkpoint)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		jobs := []struct {
+			id     string
+			marker contract.FileRef
+		}{{"recoverable", checkpoint}, {"expired-checkpoint", expiredCheckpoint}}
+		for _, job := range jobs {
+			if err := tx.PutJob(&store.Job{ID: job.id, Spec: spec("checkpoint"), State: contract.StateFailed,
 				Diagnostic: "infrastructure_retries_exhausted", FinishedAt: tptr(t0), Queued: t0, Revision: 1,
-				Checkpoint: &store.Checkpoint{Generation: 1, Marker: item.file}})
-		})
-		must(t, err)
-	}
+				Checkpoint: &store.Checkpoint{Generation: 1, Marker: job.marker}}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
 	e, _, _ := migrateCommands(t, env)
 	m := readMember(t, env, e)
-	env.clock.Advance(DefaultFileRetention + time.Hour)
-	now := env.clock.Now()
+	env.clock.Advance(DefaultFileRetention - time.Hour)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
 	must(t, m.SetSetting(ctx, "retention-test", []byte("true")))
+	must(t, m.ExpireFiles(ctx, env.clock.Now().Add(-DefaultFileRetention)))
 
 	entered, release := make(chan struct{}), make(chan struct{})
-	sweepDone, renewalDone := make(chan struct{}), make(chan struct{})
-	unlinkErr := errors.New("unlink failed")
-	var sweepErr error
+	reclaimDone, renewalDone := make(chan struct{}), make(chan struct{})
+	nasErr := fmt.Errorf("NAS unlink failed after local expiry: %w", fs.ErrNotExist)
+	var reclaimErr error
 	go func() {
-		defer close(sweepDone)
-		sweepErr = m.SweepFiles(ctx, now.Add(-DefaultFileRetention), func(ctx context.Context, file contract.FileRef) error {
-			if file == removed {
+		defer close(reclaimDone)
+		reclaimErr = m.ReclaimFiles(ctx, func(ctx context.Context, target SweepTarget) error {
+			switch target.Ref {
+			case failed:
+				return nasErr
+			case expiredCheckpoint:
+				return nil
+			case blocked:
 				close(entered)
 				select {
 				case <-ctx.Done():
@@ -202,11 +211,9 @@ func TestMemberRenewsFilesWhileUnlinkIsBlocked(t *testing.T) {
 				case <-release:
 					return nil
 				}
+			default:
+				return fmt.Errorf("unexpected reclaim %+v", target.Ref)
 			}
-			if file != retained {
-				return fmt.Errorf("unexpected sweep target %+v", file)
-			}
-			return unlinkErr
 		})
 	}()
 	go func() {
@@ -216,57 +223,53 @@ func TestMemberRenewsFilesWhileUnlinkIsBlocked(t *testing.T) {
 	defer func() {
 		cancel()
 		<-renewalDone
-		<-sweepDone
+		<-reclaimDone
 	}()
 
 	select {
 	case <-entered:
-	case <-sweepDone:
-		t.Fatalf("sweep ended before the unlink barrier: %v", sweepErr)
+	case <-reclaimDone:
+		t.Fatalf("reclaim ended before the unlink barrier: %v", reclaimErr)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	for _, file := range []contract.FileRef{failed, blocked} {
+		expired, err := m.FileExpired(ctx, file.SHA256)
+		_, indexed, indexErr := m.IndexedFile(file.SHA256)
+		if err != nil || indexErr != nil || !expired || indexed {
+			t.Fatalf("logical expiry is waiting on physical cleanup for %+v: %t %t %v %v", file, expired, indexed, err, indexErr)
+		}
+	}
+	if _, err := m.Resume(ctx, "expired-checkpoint", contract.ResumeJobRequest{}); err == nil || code(err) != contract.CodeResultExpired {
+		t.Fatalf("resume admitted an expired checkpoint: %v", err)
+	}
+	// Resume leaves the job queued while the old checkpoint ages into the
+	// next sweep. Its committed custody has to win over that cutoff.
+	job, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
+	must(t, err)
+	if job.State != contract.StateQueued {
+		t.Fatalf("resume returned %s", job.State)
+	}
+	env.clock.Advance(2 * time.Hour)
+	now := env.clock.Now()
 	code := 0
 	must(t, m.Complete(ctx, contract.AttemptResult{
 		Ref: grant, Machine: "m", Session: "s", Success: true, ExitCode: &code,
 		Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute,
 	}))
-	for _, id := range []string{"reopen-removed", "reopen-retained"} {
-		_, err := m.Resume(ctx, id, contract.ResumeJobRequest{})
-		must(t, err)
-		_, err = m.Cancel(ctx, id)
-		must(t, err)
-	}
-
-	for {
-		index := e.data.Current().Index
-		err := e.data.Read(ctx, requireRenewedFiles)
-		if !errors.Is(err, errFileRenewalPending) {
-			must(t, err)
-			break
-		}
-		must(t, e.data.AwaitIndex(ctx, index+1))
-	}
+	must(t, m.ExpireFiles(ctx, now.Add(-DefaultFileRetention)))
 	must(t, e.data.Read(ctx, func(v *paged.View) error {
-		state, err := readSweep(v)
-		if err != nil || state.Revision == 0 || state.Recorded != 0 {
-			return fmt.Errorf("expected the first unlink to remain blocked: %+v, %v", state, err)
+		if err := requireRenewedFiles(v); err != nil {
+			return err
 		}
-		for _, file := range []contract.FileRef{live, removed, retained} {
+		for _, want := range []struct {
+			ref  contract.FileRef
+			seen time.Time
+		}{{live, now}, {checkpoint, t0.Add(2 * time.Hour)}} {
 			var row store.File
-			found, err := pagedRow(v, store.Files, file.SHA256, &row)
-			want := t0
-			if file == live {
-				want = now
-			}
-			if err != nil || !found || !row.Seen.Equal(want) {
-				return fmt.Errorf("file %+v seen at %v, want %v: %v", file, row.Seen, want, err)
-			}
-		}
-		for _, file := range []contract.FileRef{removed, retained} {
-			var pending sweepRenewal
-			if err := readJSON(v, fileKey(sweepRenewals, file.SHA256), &pending); err != nil || pending.Clock != now.UnixNano() {
-				return fmt.Errorf("renewal did not transfer to the active fence: %+v, %v", pending, err)
+			ok, err := pagedRow(v, store.Files, want.ref.SHA256, &row)
+			if err != nil || !ok || !row.Seen.Equal(want.seen) {
+				return fmt.Errorf("lost live custody for %+v: %+v, %v", want.ref, row, err)
 			}
 		}
 		return nil
@@ -274,25 +277,11 @@ func TestMemberRenewsFilesWhileUnlinkIsBlocked(t *testing.T) {
 
 	close(release)
 	select {
-	case <-sweepDone:
-		if !errors.Is(sweepErr, unlinkErr) {
-			t.Fatalf("expected the second unlink to fail: %v", sweepErr)
+	case <-reclaimDone:
+		if !errors.Is(reclaimErr, nasErr) {
+			t.Fatalf("expected the first unlink to fail: %v", reclaimErr)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	must(t, e.data.Read(ctx, func(v *paged.View) error {
-		for _, file := range []contract.FileRef{removed, retained} {
-			var pending sweepRenewal
-			if err := readJSON(v, fileKey(sweepRenewals, file.SHA256), &pending); !errors.Is(err, paged.ErrMissing) {
-				return fmt.Errorf("sweep left a fenced renewal: %+v, %v", pending, err)
-			}
-			var row store.File
-			found, err := pagedRow(v, store.Files, file.SHA256, &row)
-			if err != nil || found != (file == retained) || found && !row.Seen.Equal(now) {
-				return fmt.Errorf("wrong index after unlink of %+v: %+v, %v", file, row, err)
-			}
-		}
-		return nil
-	}))
 }

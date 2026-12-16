@@ -32,9 +32,9 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 		s.expireUploads(cutoff)
 	}
 	if ordered, ok := q.(interface {
-		SweepFiles(context.Context, time.Time, func(context.Context, contract.FileRef) error) error
+		ExpireFiles(context.Context, time.Time) error
 	}); ok {
-		return ordered.SweepFiles(ctx, cutoff, b.Remove)
+		return ordered.ExpireFiles(ctx, cutoff)
 	}
 	local, ok := q.(contract.FileSweep)
 	if !ok {

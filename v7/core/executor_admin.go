@@ -163,13 +163,13 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		}
 		method, canonical, a.value = "renew-file-retention", batch, batch
 	case command.CondemnFiles:
-		if in.Event != (command.Event{Op: in.Op, Cutoff: in.Event.Cutoff}) || in.Event.Cutoff == 0 {
+		if in.Event != (command.Event{Op: in.Op, Cutoff: in.Event.Cutoff, Ordinal: in.Event.Ordinal}) || in.Event.Cutoff == 0 {
 			return nil, command.ErrFormat
 		}
 		method, canonical = "condemn", in.Event
 	case command.FinishFileSweep:
 		r := in.Event
-		if r.Revision == 0 || r.Ordinal == 0 || r.Phase > 1 || r.Attempt != 0 || r.Cutoff != 0 || r.Phase == 1 && (r.Success != 0 || r.Digest != [32]byte{}) {
+		if r.Revision == 0 || r.Ordinal == 0 || r.Phase != 0 || r.Attempt != 0 || r.Cutoff != 0 || r.Success != 0 || r.Digest == [32]byte{} {
 			return nil, command.ErrFormat
 		}
 		method, canonical = "unlink", r
@@ -664,7 +664,7 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.RenewFileRetention:
 		return a.value.(fileRenewalBatch).apply(v, t, c)
 	case command.FinishFileSweep:
-		return a.finishSweep(t, c, f.Sequence+1)
+		return a.finishSweep(t)
 	case command.RecordStoreRefusal:
 		m := a.value.(contract.CapacityMiss)
 		m.At = time.Unix(0, f.Clock).UTC()
@@ -789,7 +789,7 @@ func (a *adminCommand) register(v *paged.View, t *store.PagedTx, c *paged.Cursor
 		if ref.SHA256 == "" {
 			return false, nil
 		}
-		if err := checkFileFence(v, ref.SHA256); err != nil {
+		if err := requireUnexpiredFile(v, ref.SHA256); err != nil {
 			return false, err
 		}
 		var file store.File

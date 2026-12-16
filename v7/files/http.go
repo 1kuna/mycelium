@@ -84,6 +84,13 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
 		return
 	}
+	if s.expired != nil {
+		gone, err := s.expired(r.Context(), sha)
+		if err != nil || gone {
+			writeBlobExpiry(w, gone, err)
+			return
+		}
+	}
 	f, info, gone, err := s.find(sha, -1)
 	var storage *contract.APIError
 	if r.Method == http.MethodHead && errors.As(err, &storage) && storage.Code == contract.CodeFileStoreUnavailable {
@@ -115,12 +122,8 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 			f = nil
 		}
 	}
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
-		return
-	}
-	if gone {
-		writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
+	if err != nil || gone {
+		writeBlobExpiry(w, gone, err)
 		return
 	}
 	if f == nil {
@@ -130,6 +133,14 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
 	http.ServeContent(counted{w, &s.index.served}, r, "", time.Time{}, f)
+}
+
+func writeBlobExpiry(w http.ResponseWriter, gone bool, err error) {
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
+	} else if gone {
+		writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
+	}
 }
 
 // relayBlob answers for a file the store handed to the machines that keep

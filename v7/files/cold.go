@@ -466,6 +466,10 @@ func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, origin
 }
 
 func (c *ColdTier) expire(ctx context.Context, ref contract.FileRef) error {
+	return c.remove(ctx, ref, func() (bool, error) { return true, nil })
+}
+
+func (c *ColdTier) remove(ctx context.Context, ref contract.FileRef, current func() (bool, error)) error {
 	if _, busy := c.mutations.LoadOrStore(ref.SHA256, struct{}{}); busy {
 		return unavailable()
 	}
@@ -473,7 +477,7 @@ func (c *ColdTier) expire(ctx context.Context, ref contract.FileRef) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := c.hot.expireLocal(ref); err != nil {
+	if changed, err := c.hot.expireGuarded(ctx, ref, current); err != nil || !changed {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

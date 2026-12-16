@@ -2,7 +2,6 @@ package core
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -11,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -123,142 +121,59 @@ func TestCommandMachineControls(t *testing.T) {
 	}
 }
 
+func firstSweepItem(t *testing.T, e *executor) (target SweepTarget, event command.Event) {
+	t.Helper()
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		record, err := v.Seek(maintenanceKey(sweepItems, 0))
+		if err != nil {
+			return err
+		}
+		var item sweepItem
+		if err := readJSON(v, record.Key, &item); err != nil {
+			return err
+		}
+		target = item.target(record.Seq, record.Ordinal)
+		event = command.Event{Op: command.FinishFileSweep, Revision: target.Revision, Ordinal: target.Ordinal, Digest: item.binding()}
+		return nil
+	}))
+	return target, event
+}
+
 func TestCommandSweepCrash(t *testing.T) {
 	e := newEnv(t)
-	for i := 1; i <= 4; i++ {
-		must(t, e.q.FileStored(e.ctx, ref(i)))
-	}
+	file := ref(1)
+	must(t, e.q.FileStored(e.ctx, file))
 	r, _, _ := migrateCommands(t, e)
 	e.clock.Advance(100 * time.Hour)
 	choices := func() command.Facts { f := testChoices(r); f.Clock = e.clock.Now().UnixNano(); return f }
-	// An old Stat on a surviving digest must fail even after the
-	// active condemnation has disappeared.
-	failed := ref(2)
-	e.blobs.add(failed)
-	resume, entered := make(chan struct{}), make(chan struct{})
-	e.blobs.block, e.blobs.statEntered = resume, entered
-	type reuseResult struct {
-		ok  bool
-		err error
-	}
-	outcome := make(chan reuseResult, 1)
-	go func() { ok, err := e.q.FileReused(e.ctx, failed); outcome <- reuseResult{ok, err} }()
-	<-entered
-	defer func() {
-		if resume != nil {
-			close(resume)
-		}
-	}()
 	before := e.clock.Now().Add(-DefaultFileRetention)
-	_, err := e.q.CondemnFiles(e.ctx, before)
-	must(t, err)
 	applyEvent(t, r, command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano()}, choices())
-	deleted := map[string]bool{}
-	remove := func(_ context.Context, file contract.FileRef, generation uint64) error {
-		if generation != 0 {
-			t.Fatal("wrong generation")
-		}
-		if deleted[file.SHA256] {
-			return fs.ErrNotExist
-		}
-		if file.SizeBytes%2 == 0 {
-			return fs.ErrPermission
-		}
-		deleted[file.SHA256] = true
-		return nil
-	}
-	first, err := r.nextUnlink(e.ctx, remove)
-	must(t, err)
+	first, event := firstSweepItem(t, r)
+
+	// A restart between logical expiry and physical acknowledgement
+	// preserves the cleanup obligation without restoring the file index.
 	dir := r.scratch
 	must(t, r.data.Close())
 	r = testExecutor(t, dir)
-	retry, err := r.nextUnlink(e.ctx, remove)
-	must(t, err)
-	if first != retry || retry.Success != 1 {
-		t.Fatal("retry lost the unlink")
+	retry, retryEvent := firstSweepItem(t, r)
+	if retry != first || retryEvent != event || retry.Ref != file {
+		t.Fatalf("restart changed the cleanup obligation: %+v", retry)
 	}
-	applyEvent(t, r, retry, choices())
-	applyEvent(t, r, first, choices())
-	for {
-		event, err := r.nextUnlink(e.ctx, remove)
-		if err == io.EOF {
-			break
-		}
-		if err != nil && !errors.Is(err, fs.ErrPermission) {
-			t.Fatal(err)
-		}
-		applyEvent(t, r, event, choices())
-	}
-	must(t, e.q.FinishFileSweep(e.ctx, []contract.FileRef{ref(1), ref(3)}))
-	if len(deleted) != 2 {
-		t.Fatal("duplicate or missing unlink")
-	}
-	close(resume)
-	resume = nil
-	result := <-outcome
-	if result.ok || code(result.err) != contract.CodeFileStoreBusy {
-		t.Fatalf("standalone accepted a delayed reuse: %+v", result)
-	}
-	compareSwept(t, e, r, 4, 0)
-	r = planCopy(t, r)
-	base := r.data.Current()
-	in, raw := captureAdmin(t, command.Request{Op: command.FileReused}, failed)
-	x, _, err := r.begin(e.ctx, in, bytes.NewReader(raw), choices(), false)
-	must(t, err)
-	for {
-		_, done, err := x.step(e.ctx)
-		if errors.Is(err, command.ErrConflict) {
-			break
-		}
-		if err != nil || done {
-			t.Fatalf("replica accepted delayed reuse after failed unlink: done=%t err=%v", done, err)
-		}
-	}
-	if r.data.Current() != base {
-		t.Fatal("rejected stat published a change")
-	}
-	if ok, err := e.q.FileReused(e.ctx, failed); err != nil || !ok {
-		t.Fatalf("fresh standalone stat %v %v", ok, err)
-	}
-	f := choices()
 	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
-		var err error
-		f.Generation, err = reuseGeneration(v, failed.SHA256)
-		if f.Generation != base.Sequence {
-			t.Fatal("missing completed sweep revision")
+		found, err := pagedRow(v, store.Files, file.SHA256, new(store.File))
+		if found {
+			return errors.New("restart restored expired index row")
 		}
-		generation, physicalErr := currentGeneration(v, failed.SHA256)
-		if generation != 0 {
-			t.Fatal("failed unlink renamed surviving bytes")
-		}
-		return errors.Join(err, physicalErr)
+		return err
 	}))
-	jobCommandAt(t, r, command.Request{Op: command.FileReused}, failed, f)
-}
-
-func compareSwept(t *testing.T, e *env, r *executor, n, parity int) {
-	t.Helper()
+	applyEvent(t, r, retryEvent, choices())
+	applyEvent(t, r, event, choices())
 	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
-		first, err := v.Seek(paged.Key{Space: paged.Maintenance, Owner: sweepHeader})
-		if err != io.EOF && (err != nil || first.Space == paged.Maintenance && first.Owner <= sweepFence) {
-			t.Fatalf("sweep leaked records: %+v %v", first, err)
+		found, err := removalCurrent(v, retry)
+		if found {
+			return errors.New("repeated cleanup retained its obligation")
 		}
-		for i := 1; i <= n; i++ {
-			sha := ref(i).SHA256
-			want, ok, err := e.q.IndexedFile(sha)
-			if err != nil {
-				return err
-			}
-			var got store.File
-			found, err := pagedRow(v, store.Files, sha, &got)
-			if err != nil {
-				return err
-			}
-			if found != ok || ok != (i%2 == parity) || got.FileRef != want {
-				t.Fatalf("file %d found=%v want=%v", i, found, ok)
-			}
-		}
-		return nil
+		return err
 	}))
 }
 
@@ -586,21 +501,23 @@ func TestCommandDelayedUnlink(t *testing.T) {
 	_, err := e.q.CondemnFiles(e.ctx, cutoff)
 	must(t, err)
 	applyEvent(t, r, command.Event{Op: command.CondemnFiles, Cutoff: cutoff.UnixNano()}, choices())
-	event, err := r.nextUnlink(e.ctx, func(ctx context.Context, ref contract.FileRef, generation uint64) error {
-		if generation != 0 || ref != file {
-			t.Fatal("wrong incarnation")
+	target, event := firstSweepItem(t, r)
+	if target.Generation != 0 || target.Ref != file {
+		t.Fatal("wrong incarnation")
+	}
+	must(t, e.q.FileStored(e.ctx, file))
+	jobCommandAt(t, r, command.Request{Op: command.FileStored}, file, choices())
+	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
+		current, err := removalCurrent(v, target)
+		if current {
+			t.Fatal("stale cleanup still authorizes deletion")
 		}
-		must(t, e.q.FileStored(ctx, ref))
-		jobCommandAt(t, r, command.Request{Op: command.FileStored}, ref, choices())
-		return nil
-	})
-	must(t, err)
-	applyEvent(t, r, event, choices())
-	event = command.Event{Op: command.FinishFileSweep, Phase: 1, Ordinal: event.Ordinal, Revision: event.Revision}
+		return err
+	}))
 	applyEvent(t, r, event, choices())
 	must(t, e.q.FinishFileSweep(e.ctx, []contract.FileRef{file}))
 	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
-		if err := checkFileFence(v, file.SHA256); err != nil {
+		if err := requireUnexpiredFile(v, file.SHA256); err != nil {
 			return err
 		}
 		var got store.File

@@ -779,7 +779,7 @@ func (s *jobStep) see(ref contract.FileRef) error {
 		return nil
 	}
 	if s.req != nil && s.req.op != command.FileStored && s.f.Callback != command.FileStored {
-		if err := checkFileFence(s.v, ref.SHA256); err != nil {
+		if err := requireUnexpiredFile(s.v, ref.SHA256); err != nil {
 			return err
 		}
 		switch s.req.op {

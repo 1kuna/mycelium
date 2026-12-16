@@ -992,3 +992,52 @@ func TestStorageQualification(t *testing.T) {
 		t.Fatal("accepted capped baseline")
 	}
 }
+
+func TestOrderedExpiryRemainsGoneDuringColdReclaim(t *testing.T) {
+	s, cold, index, _ := coldFixture(t)
+	first := putHot(t, s, index, "failed unlink")
+	second := putHot(t, s, index, "blocked unlink")
+	s.expired = func(_ context.Context, sha string) (bool, error) {
+		return sha == first.SHA256 || sha == second.SHA256, nil
+	}
+	assertGone := func(ref contract.FileRef) {
+		t.Helper()
+		reply := httptest.NewRecorder()
+		s.Handler().ServeHTTP(reply, httptest.NewRequest(http.MethodGet, blobsPath+ref.SHA256, nil))
+		if reply.Code != http.StatusGone {
+			t.Fatalf("expired blob returned %d: %s", reply.Code, reply.Body)
+		}
+	}
+	assertGone(second) // the ordered tombstone is visible before local cleanup
+	current := func() (bool, error) { return true, nil }
+	failure := errors.New("cold volume unavailable")
+	cold.open = func() (*os.Root, error) { return nil, failure }
+	if err := s.RemoveGuarded(t.Context(), first, current); !errors.Is(err, failure) {
+		t.Fatalf("reclaim did not report the NAS failure: %v", err)
+	}
+	if expired, err := s.Expired(t.Context(), first); !expired || err != nil {
+		t.Fatalf("failed NAS reclaim lost the local tombstone: %t, %v", expired, err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered, done := make(chan struct{}), make(chan struct{})
+	cold.open = func() (*os.Root, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	go func() {
+		defer close(done)
+		_ = s.RemoveGuarded(ctx, second, current)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cold reclaim failed to reach the unlink barrier")
+	}
+	assertGone(first)
+	assertGone(second)
+	cancel()
+	<-done
+}

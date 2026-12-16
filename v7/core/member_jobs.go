@@ -317,6 +317,80 @@ func (m *Member) Reprioritize(ctx context.Context, id string, r contract.Priorit
 func (m *Member) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {
 	return m.jobRequest(ctx, command.Request{Op: command.Pause, First: id}, r)
 }
+
+// Recovering a terminal job acquires custody again. Verify the released
+// files on a pin and let admission reject a concurrent expiry.
+func (m *Member) verifyResume(ctx context.Context, id string, r contract.ResumeJobRequest) (string, uint64, error) {
+	var seq uint64
+	var full string
+	var required []contract.FileRef
+	err := m.bulkRead(ctx, func(v *paged.View) error {
+		var err error
+		full, err = resolveJob(v, id)
+		if err != nil {
+			return err
+		}
+		row, err := loadControl(v, full)
+		if err != nil {
+			return err
+		}
+		if !recoverableCheckpoint(&row.Job) || row.PauseRevision != r.IfRevision {
+			return nil
+		}
+		seq = v.Root().Sequence
+		job, err := loadJob(v, full)
+		if err != nil {
+			return err
+		}
+		required = append(required, job.Checkpoint.Marker)
+		manifests := []contract.FileManifest{stored(job.Spec), job.Checkpoint.Files}
+		if job.Dependency != nil {
+			manifests = append(manifests, job.Dependency.Files)
+		}
+		for _, manifest := range manifests {
+			required = append(required, refs(manifest)...)
+		}
+		for _, file := range required {
+			if err := checkRecoveryFile(v, file.SHA256); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil || len(required) == 0 {
+		return full, seq, err
+	}
+	if m.config.Blobs == nil {
+		return "", 0, apiErr(410, contract.CodeResultExpired, "files required to resume this job are unavailable")
+	}
+	checked := map[contract.FileRef]bool{}
+	for _, file := range required {
+		if file.SHA256 == "" || checked[file] {
+			continue
+		}
+		checked[file] = true
+		present, err := m.config.Blobs.Stat(ctx, file)
+		if err != nil {
+			return "", 0, err
+		}
+		if !present {
+			return "", 0, apiErr(410, contract.CodeResultExpired, "files required to resume this job are unavailable")
+		}
+	}
+	return full, seq, nil
+}
+
+func checkRecoveryFile(v *paged.View, sha string) error {
+	generation, err := currentGeneration(v, sha)
+	if err != nil {
+		return err
+	}
+	if generation == removedGeneration {
+		return apiErr(410, contract.CodeResultExpired, "files required to resume this job have expired")
+	}
+	return nil
+}
+
 func (m *Member) Resume(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
 	return m.jobRequest(ctx, command.Request{Op: command.Resume, First: id}, r)
 }

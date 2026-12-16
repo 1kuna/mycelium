@@ -108,7 +108,7 @@ func reuseGeneration(v *paged.View, sha string) (uint64, error) {
 // The location describes exactly one incarnation. Retain a tombstone
 // after removal so a delayed stat of a seed (generation zero) cannot renew it.
 func replaceGeneration(b *paged.Batch, sha string, generation uint64) error {
-	for _, owner := range []uint64{fileLocation, reuseRevision} {
+	for _, owner := range []uint64{fileLocation, reuseRevision, fileCleanup} {
 		key := fileKey(owner, sha)
 		row, err := b.View().Seek(key)
 		if err != nil && err != io.EOF {
@@ -171,7 +171,7 @@ func (a *adminCommand) applyFile(t *store.PagedTx, f command.Facts) (bool, error
 		if ok, err := pagedRow(v, store.Files, sha, &file); err != nil || !ok {
 			return false, errors.Join(err, command.ErrConflict)
 		}
-		if err := checkFileFence(v, sha); err != nil {
+		if err := requireUnexpiredFile(v, sha); err != nil {
 			return false, err
 		}
 		return true, putJSON(b, fileKey(fileLocation, sha), a.event)

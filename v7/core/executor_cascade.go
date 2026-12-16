@@ -835,6 +835,16 @@ func (s *jobStep) transition(task jobTask) error {
 			}
 			_, err = d.reprioritize(j.ID, request)
 		case command.Resume:
+			if recoverableCheckpoint(j) {
+				var expiry uint64
+				err := readJSON(s.v, maintenanceKey(sweepRevision, 0), &expiry)
+				if err != nil && !errors.Is(err, paged.ErrMissing) {
+					return err
+				}
+				if expiry > s.f.Generation {
+					return command.ErrConflict
+				}
+			}
 			_, err = d.resumeJob(j.ID, s.req.value.(contract.ResumeJobRequest))
 		case command.Cancel, command.CancelKey:
 			_, err = d.cancelJob(j)

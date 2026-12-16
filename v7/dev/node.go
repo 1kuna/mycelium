@@ -133,6 +133,11 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return err
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return n.publishFile(ctx, fileCall{Method: "reused", Ref: ref})
+	}), files.OnExpired(func(ctx context.Context, sha string) (bool, error) {
+		if _, ok := n.Queue.(*core.Member); !ok {
+			return false, nil
+		}
+		return n.publishFile(ctx, fileCall{Method: "expired", Ref: contract.FileRef{SHA256: sha}})
 	}))
 	if err != nil {
 		return nil, err
@@ -310,8 +315,10 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	loop(&deliverErr, func() error {
 		return wrapLoop("delivery", api.Deliver(ctx, delivery, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
 	})
-	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
+	reclaim := make(chan struct{}, 1)
+	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx, reclaim)) })
 	if member, ok := delivery.(*core.Member); ok {
+		go n.reclaimFiles(ctx, member, reclaim)
 		joined.Add(1)
 		go func() {
 			defer joined.Done()
@@ -357,7 +364,7 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 }
 
 // sweep runs the retention sweep outside the queue lock.
-func (n *QueueNode) sweep(ctx context.Context) error {
+func (n *QueueNode) sweep(ctx context.Context, reclaim chan<- struct{}) error {
 	// A member scans the file inventory in an ordered decision. Give
 	// returning workers the first round before regular retention starts.
 	first := time.Duration(0)
@@ -372,8 +379,30 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 			next = n.cfg.Clock.After(sweepEvery)
 		case <-n.pressure:
 		}
-		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil && ctx.Err() == nil {
-			log.Printf("queue: file retention: %v", err)
+		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("queue: file retention: %v", err)
+			}
+			continue
+		}
+		select {
+		case reclaim <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Physical cleanup is independent of logical expiry and the leader's
+// writer. The next pass retries durable obligations left by failed unlinks.
+func (n *QueueNode) reclaimFiles(ctx context.Context, member *core.Member, wake <-chan struct{}) {
+	for ctx.Err() == nil {
+		if err := member.ReclaimFiles(ctx, n.removeFenced); err != nil && ctx.Err() == nil {
+			log.Printf("queue: file reclaim: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
 		}
 	}
 }
