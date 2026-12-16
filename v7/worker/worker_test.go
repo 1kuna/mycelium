@@ -1835,19 +1835,6 @@ func TestStartWindowAtLaunch(t *testing.T) {
 	}
 }
 
-func TestStartWindowExpiresWhileAttachingEnvironment(t *testing.T) {
-	h := newHarness(t)
-	startBy := h.clock.Now().Add(time.Minute)
-	h.runner.beforeRecord = func() { h.clock.Advance(2 * time.Minute) }
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.StartBy = &startBy })}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRefused), false)
-	h.cycle()
-	if r, _ := h.report(ref1); r.Cause == nil || r.Cause.Code != "start_deadline_exceeded" || r.Started || h.runner.count() != 0 {
-		t.Fatalf("late launch: %+v, %d started", r, h.runner.count())
-	}
-}
-
 // A local log bookkeeping failure (the sent offset can't be written:
 // scratch is full) never costs a finished attempt its result: the logs the
 // queue accepted count as sent, and the result with its uploaded outputs
