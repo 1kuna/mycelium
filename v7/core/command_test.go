@@ -4159,7 +4159,17 @@ func TestCommandStagedLaunch(t *testing.T) {
 	c.Sample.MemoryStale = false
 	// A fresh shortage retires the grant. Fork the staged state so the
 	// successor and cancellation checks still exercise a live version.
-	fork := planCopy(t, replica)
+	// Copy at the SQLite layer so setup doesn't stream and reinstall the
+	// same 32 MiB manifest through the snapshot protocol.
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(replica.scratch, "projection.db"))
+	must(t, err)
+	_, err = db.ExecContext(t.Context(), "VACUUM INTO ?", filepath.Join(dir, "projection.db"))
+	must(t, errors.Join(err, db.Close()))
+	fork := testExecutor(t, dir)
+	if fork.data.Current() != replica.data.Current() {
+		t.Fatal("staged projection fork changed the published root")
+	}
 	report := c
 	report.Round++
 	report.Sample.Sequence++
