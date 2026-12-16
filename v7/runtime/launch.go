@@ -32,6 +32,9 @@ func launchError(err error, facility string) error {
 }
 
 func processStartError(err error) error {
+	if descriptorCapacityError(err) {
+		return supervisorDescriptorError(err)
+	}
 	if processCapacityError(err) {
 		return &contract.CauseError{Cause: contract.Cause{
 			Operation: "launch", Class: "host", Code: contract.CauseProcessCapacity,
@@ -39,6 +42,16 @@ func processStartError(err error) error {
 		}, Err: err}
 	}
 	return launchError(err, launchUnavailable)
+}
+
+func supervisorDescriptorError(err error) error {
+	if !descriptorCapacityError(err) {
+		return err
+	}
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "launch", Class: "host", Code: contract.CauseDescriptorCapacity,
+		Reason: "waiting for the operating system to make room for supervisor file handles",
+	}, Err: err}
 }
 
 func launchResource(err error) string {

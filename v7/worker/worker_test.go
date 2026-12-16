@@ -409,6 +409,7 @@ func TestCheckOnlyHostRefusalWaitsForHeadroom(t *testing.T) {
 
 type processCapacityRunner struct {
 	*fakeRunner
+	cause     string
 	calls     atomic.Int64
 	available atomic.Bool
 }
@@ -417,16 +418,25 @@ func (r *processCapacityRunner) Start(ctx context.Context, spec contract.Process
 	r.calls.Add(1)
 	if !r.available.Load() {
 		return nil, &contract.CauseError{Cause: contract.Cause{
-			Operation: "launch", Class: "host", Code: contract.CauseProcessCapacity,
-			Reason: "waiting for process capacity",
+			Operation: "launch", Class: "host", Code: r.cause,
+			Reason: "waiting for supervisor capacity",
 		}}
 	}
 	return r.fakeRunner.Start(ctx, spec)
 }
 
 func TestLaunchWaitsForProcessCapacity(t *testing.T) {
+	testLaunchWaitsForSupervisor(t, contract.CauseProcessCapacity)
+}
+
+func TestLaunchWaitsForDescriptorCapacity(t *testing.T) {
+	testLaunchWaitsForSupervisor(t, contract.CauseDescriptorCapacity)
+}
+
+func testLaunchWaitsForSupervisor(t *testing.T, cause string) {
+	t.Helper()
 	h := newHarness(t)
-	runner := &processCapacityRunner{fakeRunner: h.runner}
+	runner := &processCapacityRunner{fakeRunner: h.runner, cause: cause}
 	h.w.cfg.Runner = runner
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 	h.cycle()
@@ -447,7 +457,7 @@ func TestLaunchWaitsForProcessCapacity(t *testing.T) {
 
 func TestLaunchCapacityWaitHonorsStartDeadline(t *testing.T) {
 	h := newHarness(t)
-	runner := &processCapacityRunner{fakeRunner: h.runner}
+	runner := &processCapacityRunner{fakeRunner: h.runner, cause: contract.CauseProcessCapacity}
 	h.w.cfg.Runner = runner
 	startBy := h.clock.Now().Add(time.Second)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
