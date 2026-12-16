@@ -41,6 +41,8 @@ import (
 	"mycelium/v7/procenv"
 )
 
+const overlaySetupTimeout = 10 * time.Second
+
 // Config is the runner's installed configuration.
 type Config struct {
 	StateRoot string // the worker's state root (custody records are the worker's own)
@@ -76,43 +78,40 @@ type Config struct {
 type Runner struct {
 	cfg      Config
 	exe      string
-	initMu   sync.Mutex
-	inited   bool
+	once     sync.Once
 	host     host
 	setup    error
 	cacheACL sync.Mutex // one Darwin cache ACL writer at a time
 }
 
 // New returns the runner. Host setup (cgroup delegation, sandbox detection)
-// happens on first use after the supervisor executable can be resolved.
+// happens on first use; its failure is returned by every Start.
 func New(cfg Config) contract.Runner { return &Runner{cfg: cfg} }
 
 func (r *Runner) init() error {
-	r.initMu.Lock()
-	defer r.initMu.Unlock()
-	if r.inited {
-		return r.setup
-	}
-	exe, err := os.Executable()
-	if err == nil {
-		exe, err = filepath.EvalSymlinks(exe)
-	}
-	if err != nil {
-		return processStartError(fmt.Errorf("runtime: own executable: %w", err))
-	}
-	r.exe, r.inited = exe, true
-	r.host, r.setup = newHost(r.cfg)
-	if r.setup == nil && r.cfg.PublicImages != "" {
-		if r.host.protectsPublicImages() {
-			// A mount-based policy needs this root before the first job,
-			// even if images are published while that job is running.
-			r.setup = os.MkdirAll(r.cfg.PublicImages, 0700)
-		} else if _, err := os.Lstat(r.cfg.PublicImages); errors.Is(err, os.ErrNotExist) {
-			r.cfg.PublicImages = ""
-		} else if err != nil {
-			r.setup = err
+	r.once.Do(func() {
+		exe, err := os.Executable()
+		if err == nil {
+			exe, err = filepath.EvalSymlinks(exe)
 		}
-	}
+		if err != nil {
+			r.setup = fmt.Errorf("runtime: own executable: %w", err)
+			return
+		}
+		r.exe = exe
+		r.host, r.setup = newHost(r.cfg)
+		if r.setup == nil && r.cfg.PublicImages != "" {
+			if r.host.protectsPublicImages() {
+				// A mount-based policy needs this root before the first job,
+				// even if images are published while that job is running.
+				r.setup = os.MkdirAll(r.cfg.PublicImages, 0700)
+			} else if _, err := os.Lstat(r.cfg.PublicImages); errors.Is(err, os.ErrNotExist) {
+				r.cfg.PublicImages = ""
+			} else if err != nil {
+				r.setup = err
+			}
+		}
+	})
 	return r.setup
 }
 
@@ -134,10 +133,6 @@ func Sandboxes() []string { return detectSandboxes() }
 func busyResource(err error) bool {
 	return errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ETXTBSY) ||
 		errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)
-}
-
-func supervisorAccessError(err error) bool {
-	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EACCES)
 }
 
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
@@ -364,14 +359,29 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 	io.ReadCloser
 	SetReadDeadline(time.Time) error
 }) (io.ReadCloser, error) {
-	stop := context.AfterFunc(ctx, func() { _ = pipe.SetReadDeadline(time.Now()) })
+	if err := pipe.SetReadDeadline(time.Now().Add(overlaySetupTimeout)); err != nil {
+		return nil, err
+	}
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = pipe.SetReadDeadline(time.Now())
+		close(cancelled)
+	})
 	reader := bufio.NewReader(pipe)
 	line, err := reader.ReadSlice('\n')
-	stop()
+	if !stop() {
+		<-cancelled
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: "launch_unavailable",
+				Reason: "the supervisor did not finish attaching the environment",
+			}, Err: err}
+		}
 		return nil, fmt.Errorf("runtime: wait for environment attachment: %w", err)
 	}
 	if string(line) != attachmentReady {
@@ -393,6 +403,9 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 		}
 		detail := fmt.Errorf("runtime: environment launch setup: %s", rec.Cause)
 		return nil, &contract.CauseError{Cause: *cause, Err: errors.Join(detail, contract.Exit{Cause: cause}.ResourceError())}
+	}
+	if err := pipe.SetReadDeadline(time.Time{}); err != nil {
+		return nil, err
 	}
 	return struct {
 		io.Reader

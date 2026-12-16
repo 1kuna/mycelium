@@ -467,6 +467,14 @@ func (s Sample) BuildDiskReading() BuildDiskWait {
 }
 
 func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) bool {
+	if p.RetryRAM != nil {
+		// Uncommitted builder RAM cannot exceed the pool's usable room.
+		// Admission also subtracts the reservations held on that worker.
+		ram := sample.RAMRetry("")
+		if ram.Blocked || p.WaitingForBuildRAM(sample, ram.Usable) {
+			return true
+		}
+	}
 	if p.RetryDisk != nil {
 		current := sample.BuildDiskReading()
 		return sample.DiskStale || !current.At.After(p.RetryDisk.At) || current.Room <= p.RetryDisk.Room
@@ -571,9 +579,6 @@ const (
 	// CauseProcessCapacity is emitted only when creating the supervisor fails
 	// before it acquires custody. Retrying the allocation can prove recovery.
 	CauseProcessCapacity = "process_capacity"
-	// CauseSupervisorAccess reports a pre-custody execution failure for the
-	// installed supervisor. A successful start proves the facility recovered.
-	CauseSupervisorAccess = "supervisor_access"
 )
 
 // CauseEnvironmentBuildFailed is a setup failure without recipe-wide

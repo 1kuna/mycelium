@@ -2048,6 +2048,29 @@ func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 	}
 }
 
+func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
+	const key = "recipe"
+	q := &Queue{plan: contract.Plan{
+		Prewarm:       map[string]*contract.EnvironmentRecipe{"m1": {Key: key}},
+		PrewarmDemand: map[string]contract.PrewarmDemand{"m1": {}},
+	}}
+	m := &store.Machine{ID: "m1", Inventory: inventory}
+	c := contract.Checkin{Prewarm: true, Sample: contract.Sample{At: t0.Add(time.Second), FreeCPUs: 8,
+		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 12 << 30}}},
+		Environments: map[string]contract.EnvironmentPreparation{key: {
+			State: contract.EnvironmentFailed, RetryRAM: &contract.BuildRAMWait{At: t0, Room: 12 << 30},
+		}},
+	}
+	w := &txn{now: c.Sample.At}
+	if recipe, _ := q.selectedPreparation(w, m, c, false, new(contract.CheckinReply)); recipe != "" {
+		t.Fatalf("replayed a stale plan without enough RAM to retry %q", recipe)
+	}
+	c.Sample.Pools[0].FreeBytes++
+	if recipe, demand := q.selectedPreparation(w, m, c, false, new(contract.CheckinReply)); recipe != key || demand == nil {
+		t.Fatalf("fresh evidence of improved RAM did not reopen preparation: %q, %+v", recipe, demand)
+	}
+}
+
 func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()

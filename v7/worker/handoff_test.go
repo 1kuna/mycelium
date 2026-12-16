@@ -683,6 +683,32 @@ func TestReplicatedRAMDuringCustodySync(t *testing.T) {
 	})
 }
 
+func TestStartDeadlineDuringCustodySync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		startBy := h.clock.Now().Add(time.Minute)
+		writes := 0
+		h.w.syncFile = func(f *os.File) error {
+			if f.Name() == recordPath(h.root, ref1)+".tmp" {
+				writes++
+				if writes == 2 {
+					h.clock.Advance(2 * time.Minute)
+				}
+			}
+			return f.Sync()
+		}
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.StartBy = &startBy })}})
+		h.cycle()
+		synctest.Wait()
+		h.cycle()
+		r, ok := h.report(ref1)
+		if writes < 2 || !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+			r.Cause.Code != "start_deadline_exceeded" || h.runner.count() != 0 {
+			t.Fatalf("released the supervisor after the owner deadline: %+v", r)
+		}
+	})
+}
+
 func TestReplicatedConcurrentReservations(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, api := replicatedWorker(t)

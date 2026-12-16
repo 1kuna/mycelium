@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -467,5 +468,67 @@ func TestConfirmReplayRetainsExactProcess(t *testing.T) {
 	}
 	if _, err := b.process("aborted"); err == nil || r.starts != 1 {
 		t.Fatalf("aborted start changed custody: starts=%d, err=%v", r.starts, err)
+	}
+}
+
+func TestMissingGuestConfirmRetainsExactExit(t *testing.T) {
+	for _, ownerDeadline := range []bool{true, false} {
+		t.Run(fmt.Sprintf("owner_deadline=%t", ownerDeadline), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				want := "launch_unavailable"
+				if ownerDeadline {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, time.Minute/2)
+					defer cancel()
+					want = "start_deadline_exceeded"
+				}
+				r := &testRunner{}
+				b := &Server{runner: r, decisions: map[string]*decision{}, processes: map[string]contract.Process{}}
+				req := Begin{ID: "start", Spec: contract.ProcessSpec{
+					Ref: contract.AttemptRef{Job: "job", Attempt: 1}, Dirs: contract.AttemptDirs{Root: Mount + "/attempts/job-1"},
+				}}
+				call := func(ctx context.Context, method string, in, out any) error {
+					switch method {
+					case "Begin":
+						return b.Begin(in.(Begin), out.(*Prepared))
+					case "Confirm":
+						// The bridge reconnects after the owner's deadline, or
+						// the host loses the pipe. Neither Confirm is delivered.
+						if ownerDeadline {
+							<-ctx.Done()
+							return ctx.Err()
+						}
+						return io.EOF
+					default:
+						t.Fatalf("unexpected call: %s", method)
+						return nil
+					}
+				}
+				var recorded contract.Custody
+				local := contract.ProcessSpec{Record: func(c contract.Custody) error { recorded = c; return nil }}
+				c, err := startGuest(ctx, call, req, local)
+				if err != nil || c != recorded || c.Ref != req.Spec.Ref {
+					t.Fatalf("lost local custody: %+v, %v", c, err)
+				}
+				var first, adopted contract.Exit
+				if err := b.Wait(req.ID, &first); err != nil || first.Cause == nil || first.Cause.Code != want || r.starts != 0 {
+					t.Fatalf("missing guest refusal %s: %+v, %v, starts=%d", want, first, err, r.starts)
+				}
+				c.Dirs, c.Group = req.Spec.Dirs, strings.TrimPrefix(c.Group, groupPrefix)
+				if err := b.Adopt(Resume{"restart", c}, new(bool)); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Wait("restart", &adopted); err != nil || adopted != first {
+					t.Fatalf("restart lost the exact guest exit: %+v, %v", adopted, err)
+				}
+				if err := b.Forget("restart", new(bool)); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Wait("restart", new(contract.Exit)); err == nil {
+					t.Fatal("collected guest exit is still retained")
+				}
+			})
+		})
 	}
 }

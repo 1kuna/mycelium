@@ -320,8 +320,7 @@ func TestXPUCleanupRechecksCgroupAfterPin(t *testing.T) {
 func TestUnavailablePidfdRefusesLaunchAndAdoption(t *testing.T) {
 	h := linuxHost{enforcer: "landlock", probePidfd: func() error { return syscall.ENOSYS }}
 	r := &Runner{}
-	r.host = h
-	r.inited = true
+	r.once.Do(func() { r.host = h })
 	s := spec(t, "true")
 	s.Record = func(contract.Custody) error {
 		t.Fatal("took custody without pidfd support")

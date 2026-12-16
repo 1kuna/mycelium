@@ -817,8 +817,10 @@ func TestSlowEnvironmentAttachmentPreservesReadinessAndExit(t *testing.T) {
 		defer exits.Close()
 		go func() {
 			defer supervisor.Close()
-			time.Sleep(11 * time.Second)
-			_, _ = io.WriteString(supervisor, attachmentReady+"exit record\n")
+			time.Sleep(overlaySetupTimeout - time.Second)
+			_, _ = io.WriteString(supervisor, attachmentReady)
+			time.Sleep(overlaySetupTimeout + time.Second)
+			_, _ = io.WriteString(supervisor, "exit record\n")
 		}()
 		stream, err := waitForEnvironmentAttachment(t.Context(), exits)
 		if err != nil {
@@ -828,6 +830,19 @@ func TestSlowEnvironmentAttachmentPreservesReadinessAndExit(t *testing.T) {
 		exit, err := io.ReadAll(stream)
 		if err != nil || string(exit) != "exit record\n" {
 			t.Fatalf("lost exit after readiness: %q, %v", exit, err)
+		}
+	})
+}
+
+func TestStalledEnvironmentAttachmentRefusesRoute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exits, supervisor := net.Pipe()
+		defer exits.Close()
+		defer supervisor.Close()
+		_, err := waitForEnvironmentAttachment(t.Context(), exits)
+		var refusal *contract.CauseError
+		if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &refusal) || refusal.Cause.Code != "launch_unavailable" {
+			t.Fatalf("stalled attachment did not refuse the worker route: %v", err)
 		}
 	})
 }
@@ -882,43 +897,13 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 func TestProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing.T) {
 	for errno, code := range map[syscall.Errno]string{
 		syscall.EAGAIN: contract.CauseProcessCapacity,
-		syscall.ENOENT: contract.CauseSupervisorAccess,
-		syscall.EACCES: contract.CauseSupervisorAccess,
-		syscall.EINVAL: launchUnavailable,
+		syscall.ENOENT: launchUnavailable,
 	} {
 		err := processStartError(&os.PathError{Op: "fork/exec", Path: "supervisor", Err: errno})
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || failure.Cause.Code != code || !errors.Is(err, errno) {
 			t.Fatalf("process start error for %v = %v, want %s and original errno", errno, err, code)
 		}
-	}
-}
-
-func TestSupervisorExecutableCanBeRestoredInPlace(t *testing.T) {
-	r := New(Config{Slice: testSlice()}).(*Runner)
-	if err := r.init(); err != nil {
-		t.Fatal(err)
-	}
-	executable := r.exe
-	r.exe = filepath.Join(t.TempDir(), "supervisor")
-	s := spec(t, "true")
-	if proc, err := r.Start(t.Context(), s); proc != nil || !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing executable: process %v, error %v", proc, err)
-	} else {
-		var cause *contract.CauseError
-		if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseSupervisorAccess {
-			t.Fatalf("supervisor access failure lost its cause: %v", err)
-		}
-	}
-	if err := os.Symlink(executable, r.exe); err != nil {
-		t.Fatal(err)
-	}
-	proc, err := r.Start(t.Context(), s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := <-proc.Done(); got.Code != 0 || got.Signaled {
-		t.Fatalf("restored supervisor did not run the payload: %+v", got)
 	}
 }
 

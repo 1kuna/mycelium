@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -60,11 +59,6 @@ func busyResource(err error) bool {
 
 func processCapacityError(err error) bool {
 	return errors.Is(err, windows.ERROR_MAX_THRDS_REACHED) || errors.Is(err, windows.ERROR_NO_SYSTEM_RESOURCES)
-}
-
-func supervisorAccessError(err error) bool {
-	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) ||
-		errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
@@ -206,22 +200,22 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		vars = append(vars, key+"="+value)
 	}
 	slices.Sort(vars)
-	var output net.Conn
-	err = s.ReleaseSupervisor(p.custody, func() error {
-		p.started = time.Now()
-		if _, err := windows.ResumeThread(proc.Thread); err != nil {
-			return fmt.Errorf("resume Windows launcher: %w", err)
-		}
-		var err error
-		output, err = sendWindowsLaunch(ctx, proc.Process, listener, windowsLaunch{
-			Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer,
-		})
-		return err
+	if _, err := windows.ResumeThread(proc.Thread); err != nil {
+		status.Close()
+		return abort(fmt.Errorf("resume Windows launcher: %w", err))
+	}
+	output, err := sendWindowsLaunch(ctx, proc.Process, listener, windowsLaunch{
+		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer,
+	}, func() error {
+		return s.ReleaseSupervisor(p.custody, nil)
 	})
 	if err != nil {
 		status.Close()
 		return abort(err)
 	}
+	p.mu.Lock()
+	p.started = time.Now()
+	p.mu.Unlock()
 	go p.watch(proc.Process, output, status, s.Logs)
 	return p, nil
 }
@@ -328,9 +322,13 @@ type windowsProcess struct {
 	last contract.AttemptReading
 }
 
-func (p *windowsProcess) Ref() contract.AttemptRef   { return p.custody.Ref }
-func (p *windowsProcess) Custody() contract.Custody  { return p.custody }
-func (p *windowsProcess) Started() (time.Time, bool) { return p.started, !p.started.IsZero() }
+func (p *windowsProcess) Ref() contract.AttemptRef  { return p.custody.Ref }
+func (p *windowsProcess) Custody() contract.Custody { return p.custody }
+func (p *windowsProcess) Started() (time.Time, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.started, !p.started.IsZero()
+}
 func (p *windowsProcess) LiveTree() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

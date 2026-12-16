@@ -94,8 +94,7 @@ func TestDRMMemoryCountsClientsPerCard(t *testing.T) {
 
 func TestLaunchRequiresKernelIsolation(t *testing.T) {
 	r := &Runner{}
-	r.host = linuxHost{}
-	r.inited = true
+	r.once.Do(func() { r.host = linuxHost{} })
 	for _, isolation := range []string{"", "unsandboxed", "sandboxed", "ci"} {
 		s := spec(t, "touch ran")
 		s.Isolation = isolation
@@ -402,8 +401,7 @@ func TestLandlockConfinement(t *testing.T) {
 	os.WriteFile(secretDir+"/data", []byte("data-ok"), 0o600)
 	exe, _ := os.Executable()
 	r := &Runner{cfg: Config{Hide: []string{token}}}
-	r.exe, r.host = exe, linuxHost{enforcer: "landlock"}
-	r.inited = true
+	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "landlock"} })
 	// Package managers move files between folders (uv, pip): Landlock
 	// refuses that unless the policy grants it (EXDEV).
 	script := `cat ` + token + ` ` + secretDir + `/data; touch /var/tmp/landlock-escape-$$ && echo wrote-outside; perl -e 'use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or die "socket denied\n"; print "socket ok\n"'; mkdir -p a b && echo x > a/f && perl -e 'rename("a/f", "b/f") or die "rename: $!\n"; print "moved-between-folders\n"'; echo done`
@@ -457,8 +455,7 @@ func TestBwrapConfinement(t *testing.T) {
 	os.WriteFile(token, []byte("fleet-secret"), 0o600)
 	exe, _ := os.Executable()
 	r := &Runner{cfg: Config{Hide: []string{token}}}
-	r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: sandboxMode().tool}
-	r.inited = true
+	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: sandboxMode().tool} })
 	var logs logBuf
 	s := spec(t, `cat `+token+`; python3 -c 'print("python-ok")'; echo done`)
 	s.Isolation, s.Logs, s.ReadRoots = "sandboxed", &logs, []string{secretDir}
