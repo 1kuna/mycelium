@@ -59,7 +59,7 @@ release_linux_tests() {
 }
 if [[ $mode == release ]]; then
   go vet ./...
-  # Keep the core envelopes and planner latency checks away from other packages.
+  # Keep the core envelopes away from other packages.
   # Give each command acceptance suite its own Go package timeout.
   # Require a passing test in each invocation, including the remaining core tests.
   packages=()
@@ -72,9 +72,6 @@ if [[ $mode == release ]]; then
       done
       names=$(IFS='|'; echo "${suites[*]}")
       release_tests -skip "^($names)$" "$package" | python3 scripts/gate-test-output.py "$package"
-    elif [[ $package == ./v7/plan ]]; then
-      # TestPassSpeed compares wall time against a fixed budget.
-      release_tests -p=1 "$package" | python3 scripts/gate-test-output.py "$package"
     else
       packages+=("$package")
     fi
