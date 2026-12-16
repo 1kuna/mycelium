@@ -108,6 +108,10 @@ jobs:
           - name: core-commands
             packages: ./v7/core
             run: ^TestCommand
+            skip: ^TestCommandDifferential$
+          - name: core-differential
+            packages: ./v7/core
+            run: ^TestCommandDifferential$
           - name: integration
             packages: ./v7/dev ./v7/scenario ./v7/store
     runs-on: ubuntu-24.04
