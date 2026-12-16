@@ -29,6 +29,7 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/store"
 	"mycelium/v7/worker"
 )
 
@@ -521,7 +522,7 @@ func approveCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	origin := f.String("release-url", "", "publisher HTTPS directory, for provisioning or rotation")
 	caFile := f.String("release-ca", "", "publisher CA PEM (default ordinary HTTPS trust)")
 	verifyOnly := f.Bool("verify-only", false, "verify the signed release without approving it")
-	standaloneOnly := f.Bool("standalone-only", false, "refuse approval on a replicated queue")
+	standaloneOnly := f.Bool("standalone-only", false, "require a single queue writer before approval")
 	force := f.Bool("allow-downgrade", false, "replace an equal or newer approval")
 	a := authorityFlags(f)
 	if err := parseMixed(f, args); err != nil {
@@ -578,12 +579,8 @@ func approveCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return json.NewEncoder(stdout).Encode(map[string]string{"verified_version": m.Version, "origin": ap.Origin})
 	}
 	if *standaloneOnly {
-		cluster, err := c.QueueCluster(ctx)
-		if err != nil {
-			return fmt.Errorf("cannot confirm standalone queue before approval: %w", err)
-		}
-		if cluster.Cluster != "" || len(cluster.SealKey) != 0 {
-			return errors.New("replicated queue approval stopped: the first rollout requires a mixed-version voter upgrade path")
+		if err := requireSingleQueueWriter(ctx, c); err != nil {
+			return err
 		}
 	}
 	var raw []byte
@@ -592,6 +589,36 @@ func approveCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	_, err = stdout.Write(raw)
 	return err
+}
+
+func requireSingleQueueWriter(ctx context.Context, c *client.Client) error {
+	cluster, err := c.QueueCluster(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot confirm standalone queue before approval: %w", err)
+	}
+	if cluster.Cluster == "" && len(cluster.SealKey) == 0 {
+		return nil // The original standalone authority has no cluster profile.
+	}
+	if !cluster.Valid() {
+		return errors.New("cannot confirm standalone queue before approval: invalid cluster profile")
+	}
+
+	// A returned writer serves its signed terminal generation before processing
+	// a worker report. A Raft member rejects a nonempty generation at the
+	// same point. Use an impossible generation and no worker identity so this
+	// probe cannot enter reconciliation, even against a standalone queue.
+	proof, err := c.Checkin(ctx, contract.Checkin{
+		Round:              1,
+		TerminalGeneration: strings.Repeat("0", store.MaxIdentityBytes+1),
+	})
+	const blocked = "replicated queue approval stopped: the first rollout requires a mixed-version voter upgrade path"
+	if err != nil {
+		return fmt.Errorf("%s: cannot confirm signed retirement: %w", blocked, err)
+	}
+	if proof.Seal == nil || !proof.Seal.Valid(cluster.SealKey, cluster.Cluster, 1) {
+		return errors.New(blocked + ": no valid signed retirement")
+	}
+	return nil
 }
 
 func fetch(ctx context.Context, hc *http.Client, u string) ([]byte, error) {
