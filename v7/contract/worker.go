@@ -501,8 +501,8 @@ func OtherPreparation(reports map[string]EnvironmentPreparation, key string) str
 	return first
 }
 
-// BuildRAMWait records the failed allocation budget and the newest sample
-// the worker had when it observed the installer refusal.
+// BuildRAMWait records the failed allocation budget and the sample used
+// to choose that budget, before the installer started.
 type BuildRAMWait struct {
 	At   time.Time `json:"at"`
 	Room uint64    `json:"room"`

@@ -383,32 +383,51 @@ func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
 func TestPreparationInstallerOOMWaitsForHeadroom(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
-	w.memoryAt = h.clock.Now()
-	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 8,
+	initial := h.clock.Now()
+	w.memoryAt = initial
+	w.sample = contract.Sample{At: initial, FreeCPUs: 8,
 		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 8 << 30}}}
 	p := newProc(ref1, contract.AttemptDirs{}, h.ev)
 	p.exit(contract.Exit{Code: 137, Signaled: true, OOM: true})
-	w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: p})
-	ctx, cancel := context.WithCancelCause(t.Context())
+	w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: installerWithReadingHook{
+		Process: p, afterExit: func() {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			// The sampler already observed the additional room before the
+			// installer reported the OOM at its original cap.
+			h.clock.Advance(time.Second)
+			w.sample.At, w.memoryAt = h.clock.Now(), h.clock.Now()
+			w.sample.Pools[0].FreeBytes = 10 << 30
+		},
+	}})
 	recipe := contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}}
-	prep := &preparation{key: recipe.Key, id: "request", cancel: cancel, done: make(chan struct{})}
-	w.buildEnvironment(ctx, prep, recipe, 8<<30)
-	if report := w.checkin().Environments[prep.key]; report.RetryRAM == nil || report.RetryAt != nil ||
-		report.Cause != nil || report.PrepareID != prep.id || !strings.Contains(report.Detail, "more RAM") {
+	reply := contract.CheckinReply{Recipe: &recipe, PrepareKey: recipe.Key, PrepareID: "request"}
+	w.applyPreparation(reply)
+	w.mu.Lock()
+	prep := w.preparation
+	w.mu.Unlock()
+	if prep == nil {
+		w.mu.Lock()
+		report := w.prepFailures[recipe.Key]
+		w.mu.Unlock()
+		if report.PrepareID != reply.PrepareID {
+			t.Fatalf("first preparation did not start: %+v", report)
+		}
+	} else {
+		<-prep.done
+	}
+	report := w.checkin().Environments[recipe.Key]
+	if report.RetryRAM == nil || report.RetryAt != nil ||
+		report.Cause != nil || report.PrepareID != reply.PrepareID || !strings.Contains(report.Detail, "more RAM") {
 		t.Fatalf("OOM did not record a RAM wait: %+v", report)
+	}
+	if report.RetryRAM.At != initial || report.RetryRAM.Room != 8<<30 {
+		t.Fatalf("OOM did not retain the sample and cap used at launch: %+v", report.RetryRAM)
 	}
 
 	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
 	w.cfg.Envs = builder
-	reply := contract.CheckinReply{Recipe: &recipe, PrepareKey: recipe.Key, PrepareID: "next"}
-	h.clock.Advance(time.Second)
-	w.sample.At, w.memoryAt = h.clock.Now(), h.clock.Now()
-	w.applyPreparation(reply)
-	if w.preparation != nil {
-		w.stopPreparation()
-		t.Fatal("time alone cleared the RAM wait")
-	}
-	w.sample.Pools[0].FreeBytes = 10 << 30
+	reply.PrepareID = "next"
 	w.attempts[ref1] = &attempt{phase: contract.PhaseRunning,
 		launch: contract.Launch{Expected: map[string]uint64{"ram": 2 << 30}}}
 	w.applyPreparation(reply)
@@ -425,9 +444,8 @@ func TestPreparationInstallerOOMWaitsForHeadroom(t *testing.T) {
 			t.Fatalf("builder received %d bytes of RAM", req.BackgroundRAM)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("builder did not start on the more generous RAM reading")
+		t.Fatal("builder did not start on the already available newer sample")
 	}
-
 }
 
 type installerWithReadingHook struct {
