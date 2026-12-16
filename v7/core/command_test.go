@@ -3295,7 +3295,7 @@ func TestContendedPlanReplay(t *testing.T) {
 func TestReturnedDecisionTiming(t *testing.T) {
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
-	o := terminalOwner{exec: e, ctx: t.Context(), term: 2}
+	o := terminalOwner{clock: contract.SystemClock{}, exec: e, ctx: t.Context(), term: 2}
 	in, raw := captureAdmin(t, command.Request{Op: command.Checkin}, workerRound(1))
 	for _, duplicate := range []bool{false, true} {
 		src := io.NewSectionReader(bytes.NewReader(raw), 0, int64(len(raw)))
