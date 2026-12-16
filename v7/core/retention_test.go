@@ -145,7 +145,7 @@ func TestDetachedSharedInput(t *testing.T) {
 	t.Run("imported", func(t *testing.T) { checkDetachedSharedInput(t, true) })
 }
 
-func checkDetachedSharedInput(t *testing.T, imported bool) {
+func checkDetachedSharedInput(t *testing.T, imported bool) (*executor, command.Event) {
 	e := newEnv(t)
 	protected := e.submit(spec("protected"))
 	expired := e.submit(spec("expired"))
@@ -212,6 +212,7 @@ func checkDetachedSharedInput(t *testing.T, imported bool) {
 		}
 		return nil
 	}))
+	return r, a.event
 }
 
 // The executor may replace or clear a pointer before the job expires.

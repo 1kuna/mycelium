@@ -6,7 +6,9 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"reflect"
 	"slices"
 	"strings"
@@ -140,6 +142,31 @@ func TestActivationRate(t *testing.T) {
 				measureActivation(t, e)
 			})
 		}
+	}
+}
+
+// Invalidate a prepared expiry with a real check-in. The returned
+// writer must redo its reference scan under the lock, even when the
+// unrelated live family shares a 5 MB input dictionary.
+func TestLoadExpiryTurn(t *testing.T) {
+	e, event := checkDetachedSharedInput(t, false)
+	in, err := event.Input()
+	must(t, err)
+	f := workerChoices(e, 2)
+	ctx, err := e.propose(t.Context(), in, f, 2)
+	must(t, err)
+	before := e.data.Current()
+	checkinCommand(t, e, workerRound(1), 2)
+	if e.data.Current() == before {
+		t.Fatal("check-in did not invalidate the expiry proposal")
+	}
+	owner := terminalOwner{clock: contract.SystemClock{}, ctx: t.Context(), term: 2, exec: e}
+	candidate, _, err := owner.Decide(ctx, 2, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil)
+	must(t, err)
+	elapsed := candidate.Timing.Prepare + candidate.Timing.Apply
+	t.Logf("stale expiry under writer lock: prepare %v, publish %v", candidate.Timing.Prepare, candidate.Timing.Apply)
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("expiry held the writer for %v", elapsed)
 	}
 }
 
