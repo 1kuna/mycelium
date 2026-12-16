@@ -32,13 +32,89 @@ type memberOwner interface {
 
 type terminalOwner struct {
 	clock     contract.Clock
-	mu        sync.Mutex
+	writer    decisionWriter
 	collector sync.WaitGroup
 	exec      *executor
 	ctx       context.Context
 	stop      context.CancelFunc
 	ready     chan struct{}
 	id, term  uint64
+}
+
+// Give waiting foreground work priority over maintenance, as the shared
+// owner does. Under continuous foreground load, admit one bounded
+// maintenance turn between bursts so the cleanup backlog can drain.
+const returnedControlBurst = 8
+
+type decisionWriter struct {
+	mu         sync.Mutex
+	changed    chan struct{}
+	active     bool
+	foreground int
+	background int
+	controls   int
+}
+
+func (w *decisionWriter) acquire(ctx context.Context, background bool) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	waiters := &w.background
+	if !background {
+		waiters = &w.foreground
+	}
+	(*waiters)++
+	defer func() {
+		(*waiters)--
+		if !w.active {
+			w.signal()
+		}
+	}()
+	for w.active || w.otherLaneFirst(background) {
+		if w.changed == nil {
+			w.changed = make(chan struct{})
+		}
+		changed := w.changed
+		w.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		w.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w.active = true
+	if background {
+		w.controls = 0
+	} else {
+		w.controls = min(w.controls+1, returnedControlBurst)
+	}
+	return nil
+}
+
+func (w *decisionWriter) otherLaneFirst(background bool) bool {
+	if background {
+		return w.foreground != 0 && w.controls < returnedControlBurst
+	}
+	return w.background != 0 && w.controls >= returnedControlBurst
+}
+
+func (w *decisionWriter) signal() {
+	if w.changed != nil {
+		close(w.changed)
+		w.changed = nil
+	}
+}
+
+func (w *decisionWriter) release() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.active = false
+	w.signal()
 }
 
 func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
@@ -110,8 +186,10 @@ func (o *terminalOwner) Done() <-chan struct{}              { return o.ctx.Done(
 func (o *terminalOwner) Close() error {
 	o.stop()
 	o.collector.Wait()
-	o.mu.Lock()
-	o.mu.Unlock()
+	if err := o.writer.acquire(context.Background(), false); err != nil {
+		return err
+	}
+	o.writer.release()
 	return nil
 }
 func (o *terminalOwner) Barrier(ctx context.Context, term uint64) (paged.Root, error) {
@@ -124,7 +202,7 @@ func (o *terminalOwner) Barrier(ctx context.Context, term uint64) (paged.Root, e
 	return o.exec.data.Current(), nil
 }
 
-func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, _ bool, fence func() error) (candidate shared.Candidate, root paged.Root, err error) {
+func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (candidate shared.Candidate, root paged.Root, err error) {
 	var expiryBase paged.Root
 	var expiry *jobExpiry
 	if in.Op == command.Prune && in.Event.Phase == pruneDetached {
@@ -152,8 +230,10 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	elapsed := contract.SystemClock{}
 	queued := elapsed.Now()
 	cleanup := o.exec.data.Stats().Cleanup
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	if err := o.writer.acquire(ctx, background); err != nil {
+		return shared.Candidate{}, o.exec.data.Current(), err
+	}
+	defer o.writer.release()
 	admitted := elapsed.Now()
 	initialSync := o.exec.data.Stats().Sync
 	var applying time.Time

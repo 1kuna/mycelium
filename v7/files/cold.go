@@ -59,7 +59,7 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 		disk: coldUsage, flush: flushColdFile}
 	c.open = c.openVolume
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context) error {
-		return verifyColdFile(ctx, root, path, ref, c.mount != "")
+		return verifyColdFile(ctx, root, path, ref, c.mount != "", c.budget)
 	}
 	s.cold = c
 	return c

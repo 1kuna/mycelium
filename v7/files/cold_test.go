@@ -1045,7 +1045,8 @@ func TestOrderedExpiryRemainsGoneDuringColdReclaim(t *testing.T) {
 func TestRestoreLegacyReplacementFromCold(t *testing.T) {
 	for _, hot := range []string{"missing hot", "corrupt hot"} {
 		t.Run(hot, func(t *testing.T) {
-			s, cold, index, _ := coldFixture(t)
+			s, cold, index, clock := coldFixture(t)
+			cold.budget = NewNASCopyBudget(1<<20, advancingCopyClock{clock})
 			const contents = "replacement in cold storage"
 			ref := putHot(t, s, index, contents)
 			// The replacement survived on the cold tier. The old unlink had
@@ -1077,6 +1078,9 @@ func TestRestoreLegacyReplacementFromCold(t *testing.T) {
 			})
 			if err != nil || !restored {
 				t.Fatalf("restored cold replacement = %t, %v", restored, err)
+			}
+			if cold.budget.next.IsZero() {
+				t.Fatal("legacy verification bypassed the NAS budget")
 			}
 			readBlob(t, s, ref, contents)
 		})

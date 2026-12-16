@@ -129,7 +129,7 @@ func (op Op) shape() shape {
 	switch op {
 	case Submit, Replicas, QueueReplicas, CancelKey, AddExtension, SetPolicy,
 		SetParity, RemoveParity, Checkin, Complete, PublishCheckpoint, AppendLogs,
-		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight, ImportJobHistory, RenewFileRetention, CondemnFiles, UpgradeFileSweep, SettleLegacyReplacement:
+		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight, ImportJobHistory, RenewFileRetention, CondemnFiles, FinishFileSweep, UpgradeFileSweep, SettleLegacyReplacement:
 		return body
 	case RenewBlob, RenewResume:
 		return first
@@ -141,7 +141,7 @@ func (op Op) shape() shape {
 		return first | second
 	case RecordStoreRefusal, ProjectWheel:
 		return first | second | third
-	case Tick, Plan, LoseMachine, Prune, FinishFileSweep,
+	case Tick, Plan, LoseMachine, Prune,
 		RecordCompletionDelivery, RecordSubmissionDelivery, HealthPass, HealthResult,
 		UploadProgress, MoveFile, ResolveOpened, MigrateCustody, ReconcileRelease,
 		IssueEpoch, RetireEpoch, PruneReceipts, TermBarrier, Activate, ChangeVersion,

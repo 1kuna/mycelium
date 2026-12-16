@@ -95,7 +95,7 @@ func TestCommandFileRenewalRecovery(t *testing.T) {
 
 	cutoff := t0.Add(time.Minute)
 	in, raw := captureAdmin(t, command.Request{Op: command.CondemnFiles}, fileExpiry{
-		Cutoff: cutoff.UnixNano(), Item: sweepItem{File: store.File{FileRef: ref(1)}},
+		Cutoff: cutoff.UnixNano(), Items: []sweepItem{{File: store.File{FileRef: ref(1)}}},
 	})
 	_, _, err = e.begin(t.Context(), in, bytes.NewReader(raw), renewalChoices(t, e), false)
 	if !errors.Is(err, errFileRenewalPending) {

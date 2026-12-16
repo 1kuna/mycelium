@@ -4,14 +4,11 @@ package core
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/command"
-	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
 
@@ -63,7 +60,7 @@ func compareSweepEnvelope(t *testing.T) {
 	must(t, m.SetSetting(t.Context(), "sweep-test", []byte("true")))
 	beforeExpiry := r.data.Current().Index
 	// Exercise the serving writer and collector together under the
-	// fixture's disk cap. A full sweep publishes one generation per file.
+	// fixture's disk cap. A full sweep publishes bounded generations.
 	ctx, stop := context.WithCancel(t.Context())
 	var collector sync.WaitGroup
 	collector.Go(func() { r.data.RunCollection(ctx) })
@@ -72,44 +69,27 @@ func compareSweepEnvelope(t *testing.T) {
 		collector.Wait()
 	}()
 	must(t, m.ExpireFiles(ctx, before))
-	if turns := r.data.Current().Index - beforeExpiry; turns != fileCount {
-		t.Fatalf("expiry published %d decisions for %d files", turns, fileCount)
+	wantTurns := (pruneBatch + pruneDecision - 1) / pruneDecision * (fileCount / pruneBatch)
+	if turns := r.data.Current().Index - beforeExpiry; turns != uint64(wantTurns) {
+		t.Fatalf("expiry published %d decisions for %d files, want %d", turns, fileCount, wantTurns)
 	}
 	t.Logf("collection last measured %d bytes allocated", r.data.Stats().AllocatedBytes)
-	// Snapshot all cleanup obligations after the expiry turn. Physical
-	// outcomes no longer decide whether any of these files are indexed.
-	base := r.data.Current()
-	next := base.Position
-	next.Index++
-	next.Sequence++
-	must(t, r.data.Update(e.ctx, base, next, func(b *paged.Batch) error {
-		after := maintenanceKey(sweepItems, 0)
-		for i := 1; i <= fileCount; i++ {
-			record, err := b.View().Next(after)
-			if err != nil {
-				return err
-			}
-			after = record.Key
-			target := SweepTarget{Revision: record.Seq, Ordinal: record.Ordinal}
-			var item sweepItem
-			if err := readJSON(b.View(), after, &item); err != nil {
-				return err
-			}
-			var file store.File
-			found, err := pagedRow(b.View(), store.Files, item.File.SHA256, &file)
-			if err != nil || found {
-				return fmt.Errorf("file %d still indexed: %t, %v", i, found, err)
-			}
-			event := command.Event{Op: command.FinishFileSweep, Ordinal: target.Ordinal, Revision: target.Revision, Digest: item.binding()}
-			a := adminCommand{event: event}
-			c := &paged.Cursor{Phase: 1}
-			done, err := store.EditPaged(b, next.Sequence, e.clock.Now().UnixNano(), c, a.finishSweep)
-			if err != nil || !done {
-				return fmt.Errorf("result %d: %v", i, err)
-			}
+	// Exercise physical acknowledgement through the serving writer at the
+	// same cap. Every file must leave the logical index before its unlink.
+	beforeReclaim := r.data.Current().Index
+	reclaimed := 0
+	must(t, m.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
+		_, found, err := m.IndexedFile(target.Ref.SHA256)
+		must(t, err)
+		if found {
+			t.Fatalf("file %s still indexed at reclaim", target.Ref.SHA256)
 		}
+		reclaimed++
 		return nil
 	}))
+	if turns := r.data.Current().Index - beforeReclaim; reclaimed != fileCount || turns != uint64((fileCount+pruneDecision-1)/pruneDecision) {
+		t.Fatalf("reclaimed %d of %d files in %d decisions", reclaimed, fileCount, turns)
+	}
 }
 
 func TestFanoutReleaseEnvelope(t *testing.T) {

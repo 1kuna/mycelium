@@ -143,7 +143,7 @@ func (b *baseRoot) copy(ctx context.Context, src io.Reader, ref contract.FileRef
 		if !info.Mode().IsRegular() {
 			return ErrIntegrity
 		}
-		if err := verifyColdFile(ctx, b.root, name, ref, b.mount != ""); err != nil {
+		if err := verifyColdFile(ctx, b.root, name, ref, b.mount != "", budget); err != nil {
 			return err
 		}
 		return errors.Join(syncDirectory(b.root, "."), b.check(0))
@@ -166,7 +166,7 @@ func (b *baseRoot) copy(ctx context.Context, src io.Reader, ref contract.FileRef
 	if n != ref.SizeBytes {
 		return ErrIntegrity
 	}
-	if err := verifyColdFile(ctx, b.root, tmp, ref, b.mount != ""); err != nil {
+	if err := verifyColdFile(ctx, b.root, tmp, ref, b.mount != "", budget); err != nil {
 		return err
 	}
 	if err := b.check(0); err != nil {
@@ -217,7 +217,7 @@ func (b *baseRoot) appendPrefix(ctx context.Context, name string, src io.ReaderA
 			return err
 		}
 	}
-	if err := verifyColdFile(ctx, b.root, name, ref, b.mount != ""); err != nil {
+	if err := verifyColdFile(ctx, b.root, name, ref, b.mount != "", budget); err != nil {
 		return err
 	}
 	return errors.Join(syncDirectory(b.root, "."), b.check(0))

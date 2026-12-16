@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -377,8 +379,9 @@ func measureFileExpiry(t *testing.T, finished int) fileExpiryTurn {
 	m.memberOwner = owner
 	meter := paged.ReadMeter{Space: paged.Output}
 	must(t, m.ExpireFiles(meter.Context(ctx), env.clock.Now().Add(-DefaultFileRetention)))
-	if len(owner.turns) != 2*pruneBatch || owner.outputs != 0 {
-		t.Fatalf("expiry used %d writer turns for %d unheld files and read %d outputs", len(owner.turns), 2*pruneBatch, owner.outputs)
+	wantTurns := 2 * ((pruneBatch + pruneDecision - 1) / pruneDecision)
+	if len(owner.turns) != wantTurns || owner.outputs != 0 {
+		t.Fatalf("expiry used %d writer turns, want %d, and read %d outputs", len(owner.turns), wantTurns, owner.outputs)
 	}
 	// Each output has one metadata visit and one payload read. A second
 	// custody pass would visit the entire retained fan-out again.
@@ -395,8 +398,8 @@ func measureFileExpiry(t *testing.T, finished int) fileExpiryTurn {
 	}
 	t.Logf("%d outputs, %d expiry turns: peak %d pages, %d directory records, %d steps, %s excluding durable sync",
 		finished*outputs, len(owner.turns), peak.pages, peak.records, peak.steps, peak.hold)
-	if peak.pages > 1 || peak.records > 64 || peak.steps > 10 {
-		t.Fatalf("single-file expiry exceeded its writer budget: %d pages, %d directory records, %d steps",
+	if peak.pages > pruneDecision || peak.records > 64*pruneDecision || peak.steps > 5*pruneDecision {
+		t.Fatalf("expiry batch exceeded its writer budget: %d pages, %d directory records, %d steps",
 			peak.pages, peak.records, peak.steps)
 	}
 	_, indexed, err := m.IndexedFile(last.SHA256)
@@ -447,7 +450,7 @@ func TestMemberFileExpiryRechecksResumedCustody(t *testing.T) {
 		if len(items) != 1 || items[0].File.FileRef != marker {
 			t.Fatalf("prepared expiry did not select the checkpoint: %+v", items)
 		}
-		expiry.Item = items[0]
+		expiry.Items = items
 		return nil
 	}))
 	// Resume wins admission after the expiry snapshot was prepared.
@@ -456,7 +459,7 @@ func TestMemberFileExpiryRechecksResumedCustody(t *testing.T) {
 	if job.State != contract.StateQueued {
 		t.Fatalf("resume left the job %s", job.State)
 	}
-	if err := m.expireFileRequest(ctx, command.CondemnFiles, expiry, marker.SHA256); !errors.Is(err, errFileCustodyMoved) {
+	if err := m.expireFileRequest(ctx, command.CondemnFiles, expiry, expiry.Items); !errors.Is(err, errFileCustodyMoved) {
 		t.Fatalf("admitting the old expiry snapshot returned %v", err)
 	}
 	must(t, m.ExpireFiles(ctx, before))
@@ -465,4 +468,223 @@ func TestMemberFileExpiryRechecksResumedCustody(t *testing.T) {
 	if !indexed {
 		t.Fatal("expiry removed the checkpoint after the job resumed")
 	}
+}
+
+func expiryFixture(t *testing.T, count int) (*Member, time.Time) {
+	t.Helper()
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for i := 1; i <= count; i++ {
+			file := store.File{FileRef: ref(i), Seen: t0}
+			if err := tx.Put(store.Files, file.SHA256, file, t0.UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	m := readMember(t, env, e)
+	must(t, m.SetSetting(t.Context(), "expiry-test", []byte("true")))
+	env.clock.Advance(DefaultFileRetention + time.Hour)
+	return m, env.clock.Now().Add(-DefaultFileRetention)
+}
+
+type interruptedFileExpiry struct {
+	memberOwner
+	err        error
+	dispatched bool
+}
+
+func (o *interruptedFileExpiry) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if in.Op == command.CondemnFiles {
+		if o.dispatched {
+			return shared.Candidate{}, paged.Root{}, o.err
+		}
+		o.dispatched = true
+	}
+	return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
+}
+
+func TestMemberReclaimsCommittedBatchAfterExpiryFails(t *testing.T) {
+	m, before := expiryFixture(t, 2*pruneDecision)
+	ctx := t.Context()
+	interrupted := errors.New("interrupted expiry")
+	m.memberOwner = &interruptedFileExpiry{memberOwner: m.memberOwner, err: interrupted}
+	if err := m.ExpireFiles(ctx, before); !errors.Is(err, interrupted) {
+		t.Fatalf("expiry returned %v, want interrupted scan", err)
+	}
+	select {
+	case <-m.FileReclaimWake():
+	default:
+		t.Fatal("committed prefix did not wake physical reclaim")
+	}
+	index := m.exec.data.Current().Index
+	removed := 0
+	must(t, m.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
+		removed++
+		return nil
+	}))
+	if removed != pruneDecision || m.exec.data.Current().Index != index+1 {
+		t.Fatalf("removed %d files in %d reclaim turns, want %d in one turn",
+			removed, m.exec.data.Current().Index-index, pruneDecision)
+	}
+	must(t, m.ReclaimFiles(ctx, func(context.Context, SweepTarget) error {
+		return errors.New("reclaim did not acknowledge its committed batch")
+	}))
+}
+
+func TestMemberCheckinTailDuringFileExpiryAndReclaim(t *testing.T) {
+	const files, samples = 512, 120
+	m, before := expiryFixture(t, files)
+	m.cluster = "expiry-backlog"
+	ctx, cancel := context.WithCancel(t.Context())
+	var background sync.WaitGroup
+	defer background.Wait()
+	defer cancel()
+	expired, reclaimed := make(chan error, 1), make(chan error, 1)
+	background.Go(func() { expired <- m.ExpireFiles(ctx, before) })
+	select {
+	case <-m.FileReclaimWake():
+	case err := <-expired:
+		t.Fatalf("expiry never woke reclaim: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	removed := 0
+	background.Go(func() {
+		for {
+			err := m.ReclaimFiles(ctx, func(context.Context, SweepTarget) error {
+				removed++
+				return nil
+			})
+			if err != nil || removed == files {
+				reclaimed <- err
+				return
+			}
+			select {
+			case <-ctx.Done():
+				reclaimed <- ctx.Err()
+				return
+			case <-m.FileReclaimWake():
+			}
+		}
+	})
+	var latency []time.Duration
+	for round := uint64(1); round <= samples; round++ {
+		report := workerRound(round)
+		report.Sample.At = m.clock.Now()
+		backlogged := len(expired) == 0 && len(reclaimed) == 0
+		start := time.Now()
+		_, err := m.Checkin(ctx, report)
+		must(t, err)
+		if backlogged {
+			latency = append(latency, time.Since(start))
+		}
+	}
+	must(t, <-expired)
+	must(t, <-reclaimed)
+	if len(latency) < 20 {
+		t.Fatalf("only %d check-ins overlapped both backlogs", len(latency))
+	}
+	slices.Sort(latency)
+	p99 := latency[(99*len(latency)+99)/100-1]
+	t.Logf("%d check-ins during %d expiries and reclaims: p99 %s, max %s", len(latency), files, p99, latency[len(latency)-1])
+}
+
+type writerWaitContext struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c writerWaitContext) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestDecisionWriterAdmitsWaitingForegroundFirst(t *testing.T) {
+	var writer decisionWriter
+	ctx := t.Context()
+	must(t, writer.acquire(ctx, false))
+	admitted := make(chan bool, 2)
+	for _, background := range []bool{true, false} {
+		waiting := make(chan struct{}, 1)
+		go func() {
+			if err := writer.acquire(writerWaitContext{ctx, waiting}, background); err != nil {
+				return
+			}
+			admitted <- background
+			writer.release()
+		}()
+		<-waiting
+	}
+	writer.release()
+	if <-admitted || !<-admitted {
+		t.Fatal("a queued background turn passed waiting foreground work")
+	}
+}
+
+type blockedLegacyProbes struct {
+	contract.Blobs
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p blockedLegacyProbes) RestoreLegacyReplacement(ctx context.Context, _ contract.FileRef, allowCold bool, _ func() (bool, error), _ func(bool) error) (bool, error) {
+	if !allowCold {
+		return true, nil
+	}
+	p.entered <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-p.release:
+		return false, nil
+	}
+}
+
+func TestMemberBoundsLegacyNASProbes(t *testing.T) {
+	m, _ := expiryFixture(t, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	probes := blockedLegacyProbes{
+		entered: make(chan struct{}, legacyProbeSlots+2),
+		release: make(chan struct{}),
+	}
+	m.config.Blobs = probes
+	base := m.exec.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, m.exec.data.Update(ctx, base, next, func(b *paged.Batch) error {
+		for i := 1; i <= legacyProbeSlots+2; i++ {
+			file := ref(i)
+			if err := putJSON(b, fileKey(legacyReplacement, file.SHA256), sweepItem{File: store.File{FileRef: file}}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	must(t, m.ReconcileLegacyReplacements(ctx))
+	for range legacyProbeSlots {
+		<-probes.entered
+	}
+	must(t, m.ReconcileLegacyReplacements(ctx))
+	if got := len(m.legacySlots); got != legacyProbeSlots {
+		t.Fatalf("reconciliation admitted %d workers, want %d", got, legacyProbeSlots)
+	}
+	select {
+	case <-probes.entered:
+		t.Fatal("another NAS probe ran while every slot was occupied")
+	default:
+	}
+	// Unblocking one worker starts a different digest while the others
+	// remain stalled.
+	probes.release <- struct{}{}
+	<-probes.entered
+	close(probes.release)
+	<-probes.entered
 }
