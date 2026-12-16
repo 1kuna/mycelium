@@ -267,6 +267,10 @@ func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
 	m := readMember(t, e, x)
 	m.cluster = "test"
 	m.contact = queueImage(Config{Clock: e.clock})
+	report := workerRound(1)
+	report.Attempts = []contract.AttemptReport{running(attempt)}
+	_, err := m.Checkin(ctx, report)
+	must(t, err)
 	var save, complete paged.ReadMeter
 	ack, err := m.PublishCheckpoint(save.Context(ctx), contract.CheckpointPublication{
 		Ref: attempt, Machine: "worker", Session: "first", Marker: marker,
@@ -285,6 +289,12 @@ func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
 	entry = x.control.Load().byID[dependent.ID]
 	if entry == nil || entry.job.Dependency == nil || !maps.Equal(entry.job.Dependency.Files, inputs) {
 		t.Fatal("control image lost the resolved dependency files")
+	}
+	late, err := m.Submit(ctx, contract.SubmitRequest{Spec: consumer})
+	must(t, err)
+	entry = x.control.Load().byID[late.ID]
+	if entry == nil || entry.job.Dependency == nil || !maps.Equal(entry.job.Dependency.Files, inputs) {
+		t.Fatal("control image lost the dependency files for a late submission")
 	}
 	for op, meter := range map[string]*paged.ReadMeter{"checkpoint": &save, "completion": &complete} {
 		pages := meter.Pages.Load()
