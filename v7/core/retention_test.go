@@ -686,9 +686,9 @@ func TestDetachedRebind(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				cursor, err := v.Seek(store.DetachedJob(0))
-				if err != nil || cursor.Key != store.DetachedJob(1) || store.RowNumber(key) <= 1 {
-					t.Fatalf("row reused before cleanup: %v %v %v", key, cursor.Key, err)
+				fence, err := store.ReadDetachingRows(v)
+				if err != nil || len(fence.Jobs) != 1 || fence.Jobs[0] != 1 || store.RowNumber(key) <= 1 {
+					t.Fatalf("row reused before cleanup: %v %+v %v", key, fence, err)
 				}
 				return nil
 			}))

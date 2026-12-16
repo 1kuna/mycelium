@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"slices"
@@ -27,7 +28,11 @@ func ReadDetachingRows(v *paged.View) (DetachingRows, error) {
 		if err != nil {
 			return nil, err
 		}
-		err = json.NewDecoder(v.Reader(DetachingFamily)).Decode(&rows)
+		var raw bytes.Buffer
+		if err := v.CopyStructured(DetachingFamily, &raw); err != nil {
+			return nil, err
+		}
+		err = json.Unmarshal(raw.Bytes(), &rows)
 		if err == nil && (rows.Next < 0 || rows.Next > len(rows.Jobs) || !slices.IsSorted(rows.Jobs)) {
 			err = paged.ErrCorrupt
 		}

@@ -165,7 +165,7 @@ func (e *executor) jobAt(v *paged.View, q queueView, id string) (contract.Job, e
 // set of recipe inputs. Older pins retain their own index during a swap.
 type statusPeakIndex struct {
 	mu      sync.Mutex
-	sources [4][32]byte
+	sources [5][32]byte
 	rows    *indexedRows[contract.Observation]
 }
 
@@ -177,7 +177,7 @@ func (cache *statusPeakIndex) forPin(v *paged.View) (*indexedRows[contract.Obser
 	if !indexed {
 		return new(indexedRows[contract.Observation]), nil
 	}
-	sources := [4][32]byte{jobs[0], jobs[1]}
+	sources := [5][32]byte{jobs[0], jobs[1]}
 	for i, space := range []paged.Space{paged.Manifest, paged.Target} {
 		first := paged.Key{Space: space}
 		last := paged.Key{Space: space, Owner: math.MaxUint64, Seq: math.MaxUint64, Ordinal: math.MaxUint64}
@@ -185,6 +185,12 @@ func (cache *statusPeakIndex) forPin(v *paged.View) (*indexedRows[contract.Obser
 		if err != nil {
 			return nil, err
 		}
+	}
+	// An observation loses its source at logical detachment, before
+	// the underlying columns change.
+	sources[4], _, err = v.RangeDigest(store.DetachingFamily, store.DetachingFamily)
+	if err != nil {
+		return nil, err
 	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()

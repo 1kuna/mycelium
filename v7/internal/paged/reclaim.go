@@ -26,6 +26,7 @@ import (
 // memory; a restart begins a new cycle.
 type reclaim struct {
 	phase          reclaimPhase
+	dropPending    bool   // another bounded generation drop is needed
 	reused         bitset // interning during marking, touched only by the writer
 	pages, objects bitset // reachable rows
 	// Rows at or above these were written after marking began. Each is a
@@ -124,7 +125,7 @@ func (s *Store) CollectCycle(ctx context.Context) error {
 		if err := s.reclaimPiece(ctx); err != nil {
 			return err
 		}
-		if s.reclaim.phase == dropGenerations {
+		if s.reclaim.phase == dropGenerations && !s.reclaim.dropPending {
 			var allocated, reusable int64
 			if err := s.cold.QueryRowContext(ctx, "SELECT page_count*page_size,freelist_count*page_size FROM pragma_page_count,pragma_page_size,pragma_freelist_count").Scan(&allocated, &reusable); err != nil {
 				return err
@@ -195,6 +196,7 @@ func (s *Store) reclaimPiece(ctx context.Context) (err error) {
 }
 
 func (s *Store) dropGenerations(ctx context.Context, tx *sql.Tx) error {
+	s.reclaim.dropPending = false
 	s.mu.Lock()
 	keep := []any{s.head.id}
 	for id := range s.pins {
@@ -249,7 +251,7 @@ func (s *Store) dropGenerations(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 		if work -= n + 1; n > 0 && work <= 0 {
-			s.scheduleCollection()
+			s.reclaim.dropPending = true
 			return nil // the rest of this generation's keys wait for the next piece
 		}
 		for _, query := range []string{"DELETE FROM directory WHERE gen=?", "DELETE FROM indexed WHERE gen=?", "DELETE FROM generations WHERE id=?"} {
@@ -258,7 +260,7 @@ func (s *Store) dropGenerations(ctx context.Context, tx *sql.Tx) error {
 			}
 		}
 	}
-	s.scheduleCollection()
+	s.reclaim.dropPending = true
 	return nil
 }
 
