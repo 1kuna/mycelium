@@ -134,7 +134,7 @@ func TestWindowsLaunchWaitsForConnection(t *testing.T) {
 		}
 		sent <- err
 	}()
-	conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{Dir: "fixture"})
+	conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{Dir: "fixture"}, nil)
 	if err != nil {
 		t.Fatalf("send to delayed launcher: %v", err)
 	}
@@ -160,7 +160,10 @@ func TestWindowsLaunchReportsEarlyExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(process)
-	conn, err := sendWindowsLaunch(t.Context(), process, listener, windowsLaunch{})
+	conn, err := sendWindowsLaunch(t.Context(), process, listener, windowsLaunch{}, func() error {
+		t.Error("recorded custody before the launcher connected")
+		return nil
+	})
 	if conn != nil {
 		conn.Close()
 	}

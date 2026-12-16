@@ -673,7 +673,13 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		if err != nil {
 			return err
 		}
-		return w.admitStart(a)
+		if err := w.admitStart(a); err != nil {
+			return err
+		}
+		if l.StartBy != nil && !w.clock.Now().Before(*l.StartBy) {
+			return startDeadlineExceeded
+		}
+		return nil
 	}
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
@@ -709,7 +715,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		if errors.Is(err, errLaunchReexec) {
 			return nil, nil // the next process can replay the pre-start record
 		}
-		if context.Cause(startCtx) == startDeadlineExceeded {
+		if errors.Is(err, startDeadlineExceeded) || context.Cause(startCtx) == startDeadlineExceeded {
 			return w.refuse(a, &startDeadlineExceeded.Cause, nil), nil
 		}
 		if errors.Is(err, contract.ErrImageCopyUnavailable) {
