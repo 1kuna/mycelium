@@ -175,8 +175,9 @@ func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src 
 
 func (m *Member) submit(call *decisionCall, background bool) decisionReply {
 	d := m.driver
-	if call.term == 0 || call.term != d.term.Load() {
-		return decisionReply{err: ErrUnavailable}
+	leadership, err := m.Leadership(call.term)
+	if err != nil {
+		return decisionReply{err: err}
 	}
 	ch := d.commands
 	if background {
@@ -189,7 +190,7 @@ func (m *Member) submit(call *decisionCall, background bool) decisionReply {
 		return decisionReply{err: call.ctx.Err()}
 	case <-d.done:
 		return decisionReply{err: ErrWithdrawn}
-	default:
+	case <-leadership.Done():
 		return decisionReply{err: ErrUnavailable}
 	}
 	// Wait until the owner releases the spool, even after cancellation.
