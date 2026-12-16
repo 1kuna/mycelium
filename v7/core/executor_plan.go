@@ -320,6 +320,19 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 	if err := p.readGrants(v, q); err != nil {
 		return err
 	}
+	previous, match, err := p.live.unchanged(v)
+	if err != nil {
+		return err
+	}
+	if match {
+		for _, cached := range previous {
+			j := *cached.job
+			if err := p.include(v, q, &j, cached, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	var after paged.Key
 	manifests := planManifests{}
 	// A replacement may reuse any expired tail row. Only an exact index
@@ -392,43 +405,50 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 			cached = &liveJob{digest: digest, job: &c}
 		}
 		p.live.keep(data, cached)
-		if j.PlannedStops > 0 && j.Attempt > 0 {
-			a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
-			if err != nil {
-				return err
-			}
-			if ok {
-				j.YieldTo = yieldedTo(&a.Attempt)
-			}
-		}
-		if digest := j.Spec.ExtensionDigest; digest != "" && q.exts[digest].Digest == "" {
-			ext, err := p.live.extension(v, digest)
-			if err != nil {
-				return err
-			}
-			q.exts[digest] = *ext
-		}
-		if _, ok := q.usage[j.Spec.Project]; !ok {
-			var use store.Use
-			if _, err := readWorkerRow(v, store.Usage, j.Spec.Project, &use); err != nil {
-				return err
-			}
-			q.usage[j.Spec.Project] = use
-		}
-		p.rows[j.ID] = j
-		q.jobs[j.ID] = &j.Job
-		if hit {
-			q.variants[j.ID] = cached.variants
-			delete(q.specRefusals, j.ID)
-			if cached.refusal != nil {
-				q.specRefusals[j.ID] = cached.refusal
-			}
-		} else {
-			q.compile(j.ID, j.Spec)
-			cached.variants, cached.refusal = q.variants[j.ID], q.specRefusals[j.ID]
+		if err := p.include(v, q, j, cached, hit); err != nil {
+			return err
 		}
 	}
 	p.live.finish()
+	return nil
+}
+
+func (p *planExecution) include(v *paged.View, q *Queue, j *pagedJob, cached *liveJob, hit bool) error {
+	if j.PlannedStops > 0 && j.Attempt > 0 {
+		a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
+		if err != nil {
+			return err
+		}
+		if ok {
+			j.YieldTo = yieldedTo(&a.Attempt)
+		}
+	}
+	if digest := j.Spec.ExtensionDigest; digest != "" && q.exts[digest].Digest == "" {
+		ext, err := p.live.extension(v, digest)
+		if err != nil {
+			return err
+		}
+		q.exts[digest] = *ext
+	}
+	if _, ok := q.usage[j.Spec.Project]; !ok {
+		var use store.Use
+		if _, err := readWorkerRow(v, store.Usage, j.Spec.Project, &use); err != nil {
+			return err
+		}
+		q.usage[j.Spec.Project] = use
+	}
+	p.rows[j.ID] = j
+	q.jobs[j.ID] = &j.Job
+	if hit {
+		q.variants[j.ID] = cached.variants
+		delete(q.specRefusals, j.ID)
+		if cached.refusal != nil {
+			q.specRefusals[j.ID] = cached.refusal
+		}
+	} else {
+		q.compile(j.ID, j.Spec)
+		cached.variants, cached.refusal = q.variants[j.ID], q.specRefusals[j.ID]
+	}
 	return nil
 }
 
