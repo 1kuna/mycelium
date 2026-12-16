@@ -165,7 +165,7 @@ func TestCheckinDeliveryHeader(t *testing.T) {
 	q := &checkinRecorder{fakeQueue: fixtureQueue()}
 	h := Handler(q, fakeBlobs{}, Options{Token: token})
 	w := serve(h, call{
-		method: "POST", path: contract.RouteCheckin,
+		method: "POST", path: "/api/workers/checkin",
 		body:   `{"session":"original","round":1,"retry":true}`,
 		header: map[string]string{contract.CheckinDeliveryHeader: "successor/2"},
 	})
