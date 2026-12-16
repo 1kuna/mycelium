@@ -23,6 +23,8 @@ type executor struct {
 
 	observations atomic.Pointer[observationPrefix]
 	finished     finishedJobs
+	waitPlan     waitPlanCache
+	deliveries   deliveryIndex
 	extensions   extensionRows
 	live         liveJobs
 	alerts       func(contract.View) []contract.Alert

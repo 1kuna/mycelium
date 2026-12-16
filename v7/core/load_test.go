@@ -7,12 +7,15 @@ package core
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
 
@@ -41,6 +44,87 @@ func seed(t *testing.T, path string, finished, live int) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLoadMemberReads(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for i := range 2000 {
+			j := &store.Job{ID: fmt.Sprintf("work%06d", i), Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
+			if i >= 1000 {
+				j.Notify = "finished"
+				j.State = contract.StateSucceeded
+				j.FinishedAt = tptr(t0)
+			}
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+			if i > 1000 {
+				if err := tx.RecordCompletion(j.ID, contract.WebhookOutcome{Delivered: true}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	must(t, e.prime(t.Context(), env.clock))
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	owner := &terminalOwner{clock: env.clock, ctx: t.Context(), term: 2, exec: e}
+	m := &Member{opened: readiness{2, workerChoices(e, 2).OpenedAt}, memberOwner: owner, clock: env.clock, config: env.cfg, exec: e}
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		r := contract.WaitRequest{IDs: []string{"work000001", "work001000", "work000001"}}
+		q, err := m.projection(v)
+		if err != nil {
+			return err
+		}
+		want, moved, err := q.waitStates(r.IDs, r.After)
+		if err != nil {
+			return err
+		}
+		got, changed, err := m.waitAt(v, r)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(got, want) || moved != changed {
+			t.Fatalf("scoped wait %+v, full view %+v", got, want)
+		}
+		return nil
+	}))
+	e.waitPlan = waitPlanCache{}
+	for round := range 3 {
+		var wait, delivery paged.ReadMeter
+		start := time.Now()
+		reply, err := m.Wait(wait.Context(t.Context()), contract.WaitRequest{IDs: []string{"work000001"}})
+		must(t, err)
+		elapsed := time.Since(start)
+		if len(reply.Jobs) != 1 || reply.Jobs[0].ID != "work000001" {
+			t.Fatalf("reply: %+v", reply)
+		}
+		start = time.Now()
+		heads, _, err := m.CompletionHeads(delivery.Context(t.Context()), t0)
+		must(t, err)
+		if len(heads) != 1 || heads[0].Job.ID != "work001000" {
+			t.Fatalf("heads: %+v", heads)
+		}
+		t.Logf("round %d wait %d pages %d bytes %v delivery %d pages %d bytes %v", round, wait.Pages.Load(), wait.Bytes.Load(), elapsed, delivery.Pages.Load(), delivery.Bytes.Load(), time.Since(start))
+		if round > 0 && (wait.Pages.Load() > 20 || delivery.Pages.Load() > 30) {
+			t.Fatal("unrelated rows read on a warm pass")
+		}
+		checkinCommand(t, e, workerRound(uint64(round+1)), 2)
+		if round == 2 {
+			outcome := heads[0].Outcome
+			outcome.Delivered = true
+			must(t, m.RecordCompletionDelivery(t.Context(), heads[0].Job.ID, outcome))
+			var ack paged.ReadMeter
+			remaining, _, err := m.CompletionHeads(ack.Context(t.Context()), t0)
+			must(t, err)
+			if len(remaining) != 0 || ack.Pages.Load() > 64 {
+				t.Fatalf("ack returned %d heads after %d pages", len(remaining), ack.Pages.Load())
+			}
+		}
 	}
 }
 

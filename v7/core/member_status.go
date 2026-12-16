@@ -2,12 +2,16 @@ package core
 
 import (
 	"context"
+	"io"
 	"math"
+	"slices"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
+	"mycelium/v7/store"
 )
 
 // viewBuild admits one full view build at a time, before any paged pin, so
@@ -122,6 +126,109 @@ func (m *Member) Events(ctx context.Context, after uint64) (<-chan contract.Even
 	return out, nil
 }
 
+// Only wait readers share this cache. A new published plan is decoded
+// once, even when many long polls wake together.
+type waitPlanCache struct {
+	mu     sync.Mutex
+	term   uint64
+	digest [32]byte
+	plan   contract.Plan
+}
+
+func (c *waitPlanCache) read(v *paged.View) (contract.Plan, error) {
+	r, err := v.Seek(planKey)
+	if err == io.EOF || err == nil && r.Key != planKey {
+		return contract.Plan{}, nil
+	}
+	if err != nil {
+		return contract.Plan{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	term := v.Root().Term
+	if c.term != term || c.digest != r.Digest {
+		h, err := readPlan(v, term)
+		if err != nil {
+			return contract.Plan{}, err
+		}
+		c.term, c.digest, c.plan = term, r.Digest, h.Plan
+	}
+	return c.plan, nil
+}
+
+// Resolve only the requested families. The plan supplies explanations,
+// while state, custody and build progress come from the same pin.
+func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitReply, bool, error) {
+	q := queueView{Queue: queueImage(m.config), pin: v}
+	q.clock = contract.NewFakeClock(m.clock.Now())
+	ids := slices.Clone(r.IDs)
+	var havePlan bool
+	for i, id := range ids {
+		full, err := resolveJob(v, id)
+		if err != nil {
+			return contract.WaitReply{}, false, err
+		}
+		ids[i] = full
+		j, err := loadJob(v, full)
+		if err != nil {
+			return contract.WaitReply{}, false, err
+		}
+		q.jobs[full] = &j.Job
+		if !j.State.Terminal() {
+			if !havePlan {
+				q.plan, err = m.exec.waitPlan.read(v)
+				if err != nil {
+					return contract.WaitReply{}, false, err
+				}
+				havePlan = true
+			}
+			for _, child := range j.Children {
+				c, err := loadJob(v, child)
+				if err != nil {
+					return contract.WaitReply{}, false, err
+				}
+				if !c.State.Terminal() {
+					q.jobs[child] = &c.Job
+				}
+			}
+		}
+		if j.Attempt > 0 {
+			ref := contract.AttemptRef{Job: full, Attempt: j.Attempt}
+			a, ok, err := readCustodyAttempt(v, ref)
+			if err != nil {
+				return contract.WaitReply{}, false, err
+			}
+			if ok && a.Live() {
+				q.attempts[store.AttemptID(ref)] = &a.Attempt
+			}
+		}
+		if build := j.StartBuildWait; build != nil {
+			worker := new(machine)
+			ok, err := readWorkerRow(v, store.Machines, build.Machine, &worker.rec)
+			if err != nil {
+				return contract.WaitReply{}, false, err
+			}
+			if ok {
+				q.machines[build.Machine] = worker
+			}
+		}
+	}
+	// Reply holds and advice can escape to callers. Keep their pointers
+	// independent of the immutable plan shared by other waiters.
+	reasons := q.plan.Reasons
+	q.plan.Reasons = make(map[string]contract.Reason, len(q.jobs))
+	for id := range q.jobs {
+		if reason, ok := reasons[id]; ok {
+			reason.VariantAdvice = slices.Clone(reason.VariantAdvice)
+			if reason.By != nil {
+				reason.By = tptr(*reason.By)
+			}
+			q.plan.Reasons[id] = reason
+		}
+	}
+	return q.waitStates(ids, r.After)
+}
+
 func (m *Member) Wait(ctx context.Context, r contract.WaitRequest) (contract.WaitReply, error) {
 	if err := validateWait(r); err != nil {
 		return contract.WaitReply{}, err
@@ -134,12 +241,9 @@ func (m *Member) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wai
 		if term != v.Root().Term {
 			return shared.ErrUnavailable
 		}
-		q, err := m.projection(v)
-		if err != nil {
-			return err
-		}
+		var err error
 		seq = v.Root().Sequence
-		reply, moved, err = q.waitStates(r.IDs, r.After)
+		reply, moved, err = m.waitAt(v, r)
 		return err
 	}
 	if err := m.bulkRead(ctx, read); err != nil || moved || r.Seconds <= 0 {

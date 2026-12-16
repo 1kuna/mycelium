@@ -13,6 +13,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -107,9 +108,19 @@ func (s *Store) wake() {
 	}
 }
 
+// ReadMeter measures logical value pages copied by a request. Index
+// lookups and SQLite cache behavior are independent of this count.
+type ReadMeter struct{ Pages, Bytes atomic.Int64 }
+type readMeterKey struct{}
+
+func (m *ReadMeter) Context(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readMeterKey{}, m)
+}
+
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
+	meter   *ReadMeter
 	cache   *leafCache
 	seed    *Batch
 	step    *stepTx
@@ -224,7 +235,8 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	v := &View{store: s, ctx: ctx, gen: g, changed: changed}
+	meter, _ := ctx.Value(readMeterKey{}).(*ReadMeter)
+	v := &View{store: s, ctx: ctx, gen: g, changed: changed, meter: meter}
 	if g.id < 0 {
 		v.cache = new(leafCache)
 	}
@@ -587,6 +599,10 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 		}
 		if int64(len(page)) != min(r.Size-offset, PageSize) {
 			return ErrCorrupt
+		}
+		if v.meter != nil {
+			v.meter.Pages.Add(1)
+			v.meter.Bytes.Add(int64(len(page)))
 		}
 		h.Write(page)
 		if err := write(dst, page); err != nil {
