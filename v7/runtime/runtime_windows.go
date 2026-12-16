@@ -61,11 +61,6 @@ func processCapacityError(err error) bool {
 	return errors.Is(err, windows.ERROR_MAX_THRDS_REACHED) || errors.Is(err, windows.ERROR_NO_SYSTEM_RESOURCES)
 }
 
-func supervisorAccessError(err error) bool {
-	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) ||
-		errors.Is(err, windows.ERROR_ACCESS_DENIED)
-}
-
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if s.IsolatedBuild {
 		return nil, errors.New("runtime: isolated environment builds are unavailable on Windows")
@@ -212,16 +207,15 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	output, err := sendWindowsLaunch(ctx, proc.Process, listener, windowsLaunch{
 		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer,
 	}, func() error {
-		if err := s.ReleaseSupervisor(p.custody, nil); err != nil {
-			return err
-		}
-		p.started = time.Now()
-		return nil
+		return s.ReleaseSupervisor(p.custody, nil)
 	})
 	if err != nil {
 		status.Close()
 		return abort(err)
 	}
+	p.mu.Lock()
+	p.started = time.Now()
+	p.mu.Unlock()
 	go p.watch(proc.Process, output, status, s.Logs)
 	return p, nil
 }
@@ -328,9 +322,13 @@ type windowsProcess struct {
 	last contract.AttemptReading
 }
 
-func (p *windowsProcess) Ref() contract.AttemptRef   { return p.custody.Ref }
-func (p *windowsProcess) Custody() contract.Custody  { return p.custody }
-func (p *windowsProcess) Started() (time.Time, bool) { return p.started, !p.started.IsZero() }
+func (p *windowsProcess) Ref() contract.AttemptRef  { return p.custody.Ref }
+func (p *windowsProcess) Custody() contract.Custody { return p.custody }
+func (p *windowsProcess) Started() (time.Time, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.started, !p.started.IsZero()
+}
 func (p *windowsProcess) LiveTree() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

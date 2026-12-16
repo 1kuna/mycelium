@@ -119,9 +119,17 @@ func (s *Store) wake() {
 	}
 }
 
-// ReadMeter measures logical value pages copied by a request. Index
-// lookups and SQLite cache behavior are independent of this count.
-type ReadMeter struct{ Pages, Bytes atomic.Int64 }
+// ReadMeter counts payload copied outside private execution and directory
+// records returned by lookups in either phase. The optional space filter
+// also counts payload pages and directory records in the selected space
+// across both phases.
+type ReadMeter struct {
+	Pages, Bytes atomic.Int64
+	Records      atomic.Int64
+	Space        Space
+	SpacePages   atomic.Int64
+	SpaceRecords atomic.Int64
+}
 type readMeterKey struct{}
 
 func (m *ReadMeter) Context(ctx context.Context) context.Context {
@@ -381,6 +389,16 @@ func scan(row *sql.Row) (Record, int64, error) {
 // In particular events resume by (sequence, ordinal) within a commit.
 func (v *View) Next(after Key) (Record, error) {
 	r, _, err := nextRecord(v.ctx, v.sql(), v.gen.id, after)
+	return v.meterRecord(r, err)
+}
+
+func (v *View) meterRecord(r Record, err error) (Record, error) {
+	if v.meter != nil && err == nil {
+		v.meter.Records.Add(1)
+		if r.Space == v.meter.Space {
+			v.meter.SpaceRecords.Add(1)
+		}
+	}
 	return r, err
 }
 
@@ -649,8 +667,13 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 			return ErrCorrupt
 		}
 		if v.meter != nil {
-			v.meter.Pages.Add(1)
-			v.meter.Bytes.Add(int64(len(page)))
+			if v.step == nil || v.step.readOnly {
+				v.meter.Pages.Add(1)
+				v.meter.Bytes.Add(int64(len(page)))
+			}
+			if k.Space == v.meter.Space {
+				v.meter.SpacePages.Add(1)
+			}
 		}
 		h.Write(page)
 		if err := write(dst, page); err != nil {

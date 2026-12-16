@@ -38,7 +38,7 @@ type decision struct {
 	proc       contract.Process
 	err        error
 	custody    contract.Custody
-	failed     *contract.Exit // committed, but the guest could not release the supervisor
+	failed     *contract.Exit // the guest could not release a possibly journaled supervisor
 }
 
 const socket = "/run/mycelium/bridge.sock"
@@ -128,7 +128,7 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 	b.decisions[req.ID] = d
 	b.mu.Unlock()
 	ready := make(chan contract.Custody, 1)
-	committed := false
+	retainFailure := false
 	s.Observe = func(p contract.Process) {
 		b.mu.Lock()
 		d.supervisor = p
@@ -139,7 +139,13 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 		d.custody = c
 		b.mu.Unlock()
 		ready <- c
-		timer := time.NewTimer(45 * time.Second) // an orphaned pipe must never authorize a start
+		// Whether Windows journaled custody is unknown until Confirm.
+		// The owner deadline is available even if that call never arrives.
+		expires := time.Now().Add(45 * time.Second)
+		if req.StartBy != nil && req.StartBy.Before(expires) {
+			expires = *req.StartBy
+		}
+		timer := time.NewTimer(time.Until(expires))
 		defer timer.Stop()
 		select {
 		case answer := <-d.commit:
@@ -147,15 +153,23 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 				return &contract.CauseError{Cause: *answer.Refused}
 			}
 			if answer.Commit {
-				committed = true
-				if answer.StartBy != nil && !time.Now().Before(*answer.StartBy) {
-					return &contract.CauseError{Cause: contract.Cause{
-						Operation: "start", Class: "job", Code: "start_deadline_exceeded",
-					}}
+				retainFailure = true
+				for _, deadline := range []*time.Time{req.StartBy, answer.StartBy} {
+					if deadline != nil && !time.Now().Before(*deadline) {
+						return guestStartDeadline()
+					}
 				}
 				return nil
 			}
 		case <-timer.C:
+			retainFailure = true
+			if req.StartBy != nil && !expires.Before(*req.StartBy) {
+				return guestStartDeadline()
+			}
+			return &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: "launch_unavailable",
+				Reason: "the Windows worker did not confirm the guest launch",
+			}}
 		}
 		return errors.New("the Windows worker did not commit guest custody")
 	}
@@ -173,9 +187,9 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 		}
 		d.supervisor = nil
 		d.proc, d.err = p, err
-		if committed && p == nil && err != nil {
-			// Windows has a durable record and will call Wait even if
-			// Confirm's reply was lost. Retain this exact failure until Forget.
+		if retainFailure && p == nil && err != nil {
+			// Windows may have journaled the supervisor even if Confirm never
+			// arrived. Keep the exact exit available for Wait and Adopt.
 			if cause == nil {
 				cause = &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}
 			}
@@ -197,6 +211,12 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 		}
 		return d.err
 	}
+}
+
+func guestStartDeadline() error {
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "start", Class: "job", Code: "start_deadline_exceeded",
+	}}
 }
 
 func linuxEnv(s contract.ProcessSpec) map[string]string {

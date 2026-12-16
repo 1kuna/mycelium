@@ -380,7 +380,7 @@ func (s *jobStep) indexAttempt() error {
 
 // Before settling a direct cancellation, renew every holder on the
 // piece. A migrated piece has an independent checkpoint and manifest.
-func (s *jobStep) beginRenew(j *pagedJob) error {
+func (s *jobStep) beginRenew(j *pagedJob, row int64) error {
 	if j.Attempt != 0 {
 		k, err := s.jobKey(activeAttempt, j.ID)
 		if err != nil {
@@ -397,6 +397,14 @@ func (s *jobStep) beginRenew(j *pagedJob) error {
 	s.RenewCheckpoint = j.CheckpointRef
 	s.PieceNumber = j.PieceNumber
 	s.After = paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}
+	if s.req.control != nil && j.SpecRef != 0 {
+		entry := s.req.control.jobs[row]
+		if entry == nil || entry.job.ID != j.ID || entry.job.SpecRef != j.SpecRef ||
+			entry.job.ManifestOwner() != j.ManifestOwner() || entry.job.PieceNumber != j.PieceNumber {
+			return paged.ErrCorrupt
+		}
+		s.RenewInputRow, s.RenewInputOrdinal = row, 0
+	}
 	return nil
 }
 
@@ -410,6 +418,17 @@ func shadowedInput(v *paged.View, owner, piece, ordinal uint64) (bool, error) {
 }
 
 func (s *jobStep) renew() error {
+	if s.RenewInputRow != 0 {
+		files := s.req.control.jobs[s.RenewInputRow].renewInputs
+		if s.RenewInputOrdinal == uint64(len(files)) {
+			s.RenewInputRow = 0
+			s.nextRenewalRange()
+			return nil
+		}
+		ref := files[s.RenewInputOrdinal]
+		s.RenewInputOrdinal++
+		return s.see(ref)
+	}
 	if s.After.Space == paged.Work {
 		r, err := s.v.Next(s.KeptAfter)
 		if err == io.EOF || err == nil && (r.Space != paged.Work || r.Owner != activeAttempt || r.Seq != s.KeptAfter.Seq) {
@@ -429,18 +448,7 @@ func (s *jobStep) renew() error {
 	}
 	r, err := s.v.Next(s.After)
 	if err == io.EOF || err == nil && (r.Space != s.After.Space || r.Owner != s.After.Owner || r.Space == paged.Attempt && r.Seq != 0) {
-		if s.After.Space == paged.Manifest && s.RenewCheckpoint != 0 {
-			s.After = paged.Key{Space: paged.Checkpoint, Owner: s.RenewCheckpoint}
-		} else if (s.After.Space == paged.Manifest || s.After.Space == paged.Checkpoint) && s.RenewOutput != 0 {
-			s.After = paged.Key{Space: paged.Output, Owner: s.RenewOutput}
-		} else if s.After.Space != paged.Dependency && s.After.Space != paged.Attempt && s.DependencyRef != 0 {
-			s.After = paged.Key{Space: paged.Dependency, Owner: s.DependencyRef}
-		} else if s.KeptAfter != (paged.Key{}) {
-			s.After = s.KeptAfter
-		} else {
-			s.Phase = s.ResumePhase
-			s.After = paged.Key{}
-		}
+		s.nextRenewalRange()
 		return nil
 	}
 	if err != nil {
@@ -470,6 +478,21 @@ func (s *jobStep) renew() error {
 	}
 	s.After = r.Key
 	return s.see(file.Ref)
+}
+
+func (s *jobStep) nextRenewalRange() {
+	switch space := s.After.Space; {
+	case space == paged.Manifest && s.RenewCheckpoint != 0:
+		s.After = paged.Key{Space: paged.Checkpoint, Owner: s.RenewCheckpoint}
+	case (space == paged.Manifest || space == paged.Checkpoint) && s.RenewOutput != 0:
+		s.After = paged.Key{Space: paged.Output, Owner: s.RenewOutput}
+	case space != paged.Dependency && space != paged.Attempt && s.DependencyRef != 0:
+		s.After = paged.Key{Space: paged.Dependency, Owner: s.DependencyRef}
+	case s.KeptAfter != (paged.Key{}):
+		s.After = s.KeptAfter
+	default:
+		s.Phase, s.After = s.ResumePhase, paged.Key{}
+	}
 }
 
 // The visited index owns one private copy and one place in first-touch
@@ -562,7 +585,7 @@ func (s *jobStep) flush() error {
 	// New pieces share a manifest with the parent. A direct piece
 	// transition must renew just the effective overlay.
 	if !isSubmission(s.req.op) && (j.Parent == "" || j.ID == s.Selected || j.SpecRef >= 1<<63 || s.req.workerCommand()) {
-		return s.beginRenew(j)
+		return s.beginRenew(j, n)
 	}
 	return nil
 }

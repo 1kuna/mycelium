@@ -969,9 +969,19 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 		}
 		if got.State != contract.StateQueued || got.InfrastructureRetries != 0 || got.Losses != 0 ||
 			got.ExecutionCause == nil || *got.ExecutionCause != refusal.Cause || got.Hold == nil ||
-			got.Hold.Scope != "m1" || got.Hold.By == nil || !got.Hold.By.Equal(clock.Now().Add(contract.EnvironmentRetryDelay)) {
+			got.Hold.Code != contract.ReasonLaunchFailure || got.Hold.Owner != contract.OwnerOperator ||
+			got.Hold.Scope != "m1" || got.Hold.By != nil || got.Hold.Clears == "" || got.Hold.Next == "" {
 			t.Fatalf("layout refusal did not settle as a machine wait: state=%s retries=%d losses=%d cause=%+v hold=%+v",
 				got.State, got.InfrastructureRetries, got.Losses, got.ExecutionCause, got.Hold)
+		}
+		// Elapsed time alone cannot repair a protected-storage overlap.
+		clock.Advance(contract.EnvironmentRetryDelay)
+		checkin("m1")
+		tick()
+		for _, directive := range checkin("m1") {
+			if directive.Action == contract.ActStart && directive.Ref.Job == job.ID {
+				t.Fatalf("unchanged layout was re-offered after the old retry delay: %+v", directive.Ref)
+			}
 		}
 		checkin("m2")
 		tick()

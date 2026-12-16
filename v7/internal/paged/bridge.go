@@ -62,7 +62,8 @@ func (b *Batch) flushSeed() error {
 
 // View is local to the batch and observes its earlier edits.
 func (b *Batch) View() *View {
-	v := &View{step: b.step, store: b.store, ctx: b.ctx, gen: generation{id: b.id}}
+	meter, _ := b.ctx.Value(readMeterKey{}).(*ReadMeter)
+	v := &View{step: b.step, store: b.store, ctx: b.ctx, gen: generation{id: b.id}, meter: meter}
 	if b.seed != nil {
 		v.seed = b
 	}
@@ -73,24 +74,24 @@ func (b *Batch) View() *View {
 func (v *View) Seek(key Key) (Record, error) {
 	if v.gen.id < 0 {
 		r, _, err := (directory{v.ctx, v.sql(), v.gen.id, primary}).record(key, false, false)
-		return r, err
+		return v.meterRecord(r, err)
 	}
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
 		WHERE gen=? AND k>=? ORDER BY k LIMIT 1`, v.gen.id, key.bytes())
 	r, _, err := scan(row)
-	return r, err
+	return v.meterRecord(r, err)
 }
 
 // Predecessor includes equality and never walks the expiry backlog.
 func (v *View) Predecessor(key Key) (Record, error) {
 	if v.gen.id < 0 {
 		r, _, err := (directory{v.ctx, v.sql(), v.gen.id, primary}).record(key, false, true)
-		return r, err
+		return v.meterRecord(r, err)
 	}
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
  WHERE gen=? AND k<=? ORDER BY k DESC LIMIT 1`, v.gen.id, key.bytes())
 	r, _, err := scan(row)
-	return r, err
+	return v.meterRecord(r, err)
 }
 
 // Last finds the greatest rowid in a table without walking earlier rows.
