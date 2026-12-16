@@ -376,8 +376,10 @@ it holds the existing service lock throughout the scan, even with an empty
 WAL. Both paths use the last committed decision time on the inspected root
 as `as_of`. A seed without
 a decision uses the Unix epoch and retains its history. The report lists
-`would_delete` with IDs, `legacy_partial` with IDs and failing readers,
-`preflight`, row counts and rows per second. A newer root gets its own check.
+`would_delete` with IDs, one `would_refuse` line per failed check with
+its ID, reader and reason, `legacy_partial` with all affected IDs, `preflight`,
+row counts and rows per second. Keep the report private. A newer root gets
+its own check.
 
 The upgrade finishes expired deletions and folds old observations into the
 learning state. Submission obligations expire on settlement or at their
@@ -385,8 +387,10 @@ deadline. Completion receipts stay for 72 hours after finish, including
 successful deliveries. Reopening a job clears the finish time and its next
 finish starts a fresh window with the original outcome. Active
 custody, recent deletion receipts and retained references protect the
-whole family. A missing attempt also blocks publication because the last
-receipt may be newer than the job. Check again after the previous service
+whole family. Cutover copied only attempts with kept files and started
+the v7 ledger empty. The check uses the original import transaction when
+retained, or the immutable revision-one seed state. Every later grant needs
+its own attempt row because its deletion receipt may be newer than the job. Check again after the previous service
 finishes pruning that family. The upgrade removes a stranded submission
 binding only after checking its identity and confirming its owner is absent
 from both the job inventory and ID index, or expires in the same decision.

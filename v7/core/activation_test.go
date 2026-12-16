@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/cutover"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
@@ -613,9 +614,9 @@ func TestActivationServing(t *testing.T) {
 func TestActivationMessage(t *testing.T) {
 	failures := activationFailures{}
 	for _, id := range []string{"sixth", "b", "c", "a", "e", "d"} {
-		failures.add(id, "Ledger")
+		failures.add(id, "Ledger", paged.ErrMissing)
 	}
-	failures.add("sixth", "Attempt")
+	failures.add("sixth", "Attempt", paged.ErrCorrupt)
 	err := failures.err()
 	if !LegacyPartial(err) || !strings.Contains(err.Error(), "legacy_partial=6 jobs=a, b, c, d, e, sixth") ||
 		!strings.Contains(err.Error(), "sixth=Attempt+Ledger") {
@@ -1035,8 +1036,14 @@ func TestActivationCompletionReceipts(t *testing.T) {
 				return err
 			}
 			if id == "reopened" {
+				if err := tx.Ledger(id, contract.LedgerEntry{At: j.Queued, Kind: "state", State: string(j.State)}); err != nil {
+					return err
+				}
 				j.State, j.FinishedAt, j.WaitingSince = contract.StateQueued, nil, t0
 				j.Revision++
+				if err := tx.Ledger(id, contract.LedgerEntry{At: t0, Kind: "state", State: string(j.State)}); err != nil {
+					return err
+				}
 				if err := tx.PutJob(j); err != nil {
 					return err
 				}
@@ -1132,4 +1139,80 @@ func TestActivationLedgerPrefix(t *testing.T) {
 		t.Fatalf("expected surviving suffix: %+v", page)
 	}
 	refusePartial(t, e, "suffix")
+}
+
+func TestActivationCutoverHistory(t *testing.T) {
+	dir := t.TempDir()
+	dump, db := filepath.Join(dir, "dump"), filepath.Join(dir, "queue.db")
+	var lines bytes.Buffer
+	enc := json.NewEncoder(&lines)
+	must(t, enc.Encode(map[string]any{"kind": "header", "release": "r6.77", "snapshot_at": t0}))
+	for _, id := range []string{"cancelled", "unstarted", "before-seed"} {
+		must(t, enc.Encode(map[string]any{"kind": "job", "id": id, "state": "queued", "queued": t0.Add(-time.Hour), "attempt": 1, "spec": spec("task")}))
+	}
+	must(t, os.WriteFile(dump, lines.Bytes(), 0600))
+	_, err := cutover.Import(dump, db, contract.NewFakeClock(t0))
+	must(t, err)
+	env := envFromDB(t, db)
+	_, err = env.q.Cancel(t.Context(), "before-seed")
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	jobCommandAt(t, e, command.Request{Op: command.Cancel, First: "cancelled"}, nil, workerChoices(e, 2))
+	page, err := readMember(t, env, e).Ledger(t.Context(), "cancelled", 0, -1, 100)
+	must(t, err)
+	if page.Complete || len(page.Entries) != 1 || page.Entries[0].State != string(contract.StateCancelled) {
+		t.Fatalf("expected cancellation without a creation entry: %+v", page)
+	}
+	copyDir := t.TempDir()
+	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(copyDir, "projection.db")))
+	must(t, RehearseUpgrade(t.Context(), copyDir, t.Output()))
+	measureActivation(t, e)
+}
+
+func TestActivationEmptyNativeLedger(t *testing.T) {
+	e, _, _ := migrateCommands(t, newEnv(t))
+	legacyProjection(t, e)
+	var ids []string
+	for _, task := range []string{"first", "second"} {
+		r, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, spec(task), workerChoices(e, 2))
+		var id string
+		must(t, json.Unmarshal(r.Result, &id))
+		ids = append(ids, id)
+		jobCommandAt(t, e, command.Request{Op: command.Cancel, First: id}, nil, workerChoices(e, 2))
+	}
+	// Reproduce the legacy ledger phase ending before the job row is removed.
+	seq := e.data.Current().Sequence + 1
+	activationEdit(t, e, func(b *paged.Batch) error {
+		_, err := store.EditPaged(b, seq, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
+			for _, id := range ids {
+				for range 2 {
+					row, err := firstRow(b.View(), store.Ledger, "job", id)
+					if err != nil {
+						return false, err
+					}
+					if row == 0 {
+						t.Fatal("missing fixture ledger")
+					}
+					if err := tx.PruneRow(store.Ledger, row); err != nil {
+						return false, err
+					}
+				}
+			}
+			return true, nil
+		})
+		return err
+	})
+	dir := t.TempDir()
+	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(dir, "projection.db")))
+	var out strings.Builder
+	if err := RehearseUpgrade(t.Context(), dir, &out); !LegacyPartial(err) {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		if !strings.Contains(out.String(), fmt.Sprintf("would_refuse id=%q reader=Ledger reason=\"missing creation", id)) {
+			t.Fatal(out.String())
+		}
+	}
+	refusePartial(t, e, ids...)
 }

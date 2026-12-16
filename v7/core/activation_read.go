@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -19,11 +20,22 @@ import (
 // A lookup can return a normal empty result after a range was partly
 // removed. Inventory checks cover those absences. For the contents of each
 // surviving record use the same readers as the serving member.
-type activationFailures map[string][]string
+type activationFailures map[string]map[string][]error
 
-func (f activationFailures) add(id, reader string) {
-	if !slices.Contains(f[id], reader) {
-		f[id] = append(f[id], reader)
+func (f activationFailures) add(id, reader string, reason error) {
+	if f[id] == nil {
+		f[id] = map[string][]error{}
+	}
+	f[id][reader] = append(f[id][reader], reason)
+}
+
+func (f activationFailures) report(out io.Writer) {
+	for _, id := range slices.Sorted(maps.Keys(f)) {
+		for _, reader := range slices.Sorted(maps.Keys(f[id])) {
+			for _, reason := range f[id][reader] {
+				fmt.Fprintf(out, "would_refuse id=%q reader=%s reason=%q\n", id, reader, reason.Error())
+			}
+		}
 	}
 }
 
@@ -38,8 +50,8 @@ func (f activationFailures) err() error {
 	slices.Sort(ids)
 	var details []string
 	for _, id := range ids {
-		slices.Sort(f[id])
-		details = append(details, id+"="+strings.Join(f[id], "+"))
+		readers := slices.Sorted(maps.Keys(f[id]))
+		details = append(details, id+"="+strings.Join(readers, "+"))
 	}
 	return fmt.Errorf("%w readers=%s", ids, strings.Join(details, ", "))
 }
@@ -57,7 +69,7 @@ func (f activationFailures) rows(v *paged.View, table, reader string, visit func
 			if id == "" {
 				id = fmt.Sprintf("%s/%d", table, n)
 			}
-			f.add(id, reader)
+			f.add(id, reader, err)
 		}
 		return v.Context().Err()
 	})
@@ -83,7 +95,7 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 			return err
 		}
 		if _, err := e.jobAt(v, view, id); err != nil {
-			failures.add(id, "Job")
+			failures.add(id, "Job", err)
 		}
 		// jobAt attaches all pieces while rendering a parent. Bound memory
 		// across unrelated finished families.
@@ -95,7 +107,7 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 		for after := int64(0); ; {
 			logs, err := view.logs(id, after)
 			if err != nil {
-				failures.add(id, "Logs")
+				failures.add(id, "Logs", err)
 				break
 			}
 			if len(logs) == 0 {
@@ -103,8 +115,8 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 			}
 			after = logs[len(logs)-1].Seq
 		}
-		if err := view.readLedgerPages(id); err != nil {
-			failures.add(id, "Ledger")
+		if err := view.readLedgerPages(id, row.seed); err != nil {
+			failures.add(id, "Ledger", err)
 		}
 	}
 	// A submission with a Job is a reverse index, unlike a cancellation
@@ -126,7 +138,7 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 			if !x.expiry.deleted[binding.Job] {
 				_, err := store.PagedData(v, store.Jobs, binding.Job)
 				if !errors.Is(err, paged.ErrMissing) {
-					failures.add(binding.Job, "Submission")
+					failures.add(binding.Job, "Submission", errors.Join(err, errors.New("binding and job index disagree")))
 					return nil
 				}
 			}
@@ -139,12 +151,12 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 		}
 		j, err := loadControl(v, binding.Job)
 		if err != nil {
-			failures.add(binding.Job, "Submission")
+			failures.add(binding.Job, "Submission", errors.Join(err, errors.New("binding and job index disagree")))
 			return nil
 		}
 		row, err := submissionRow(v, j)
 		if err != nil || row != n {
-			failures.add(binding.Job, "Submission")
+			failures.add(binding.Job, "Submission", errors.Join(err, errors.New("binding and job index disagree")))
 		}
 		return nil
 	}); err != nil {
@@ -159,7 +171,7 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 		read := scan.reader(table, now, retention, false, func(d *deliveryCandidate) {
 			if table == store.CompletionDeliveries {
 				if _, err := e.deliveries.completion(v, view, d, retention); err != nil {
-					failures.add(d.id, "CompletionHeads")
+					failures.add(d.id, "CompletionHeads", err)
 				}
 			}
 		})
@@ -180,18 +192,18 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 			}
 			if err := read(v, n); err != nil {
 				if table == store.CompletionDeliveries {
-					failures.add(id, "CompletionHeads")
+					failures.add(id, "CompletionHeads", err)
 				} else {
-					failures.add(id, "SubmissionHeads")
+					failures.add(id, "SubmissionHeads", err)
 				}
 			}
 			if table == store.SubmissionDeliveries {
 				if _, err := store.ReadSubmission(v, n); err != nil {
-					failures.add(id, "SubmissionOutcome")
+					failures.add(id, "SubmissionOutcome", err)
 				}
 				for _, key := range []paged.Key{store.DeliveryTarget(n), store.DeliveryPrefix(n)} {
 					if err := v.Copy(key, io.Discard); err != nil {
-						failures.add(id, "SubmissionOutcome")
+						failures.add(id, "SubmissionOutcome", err)
 					}
 				}
 			}
@@ -203,7 +215,7 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 	return errors.Join(planErr, failures.readAuxiliary(v, e, q, x.expiry))
 }
 
-func (q queueView) readLedgerPages(id string) error {
+func (q queueView) readLedgerPages(id string, seed seedHistory) error {
 	j, err := loadControl(q.pin, id)
 	if err != nil {
 		return err
@@ -214,10 +226,15 @@ func (q queueView) readLedgerPages(id string) error {
 		if err != nil {
 			return err
 		}
-		// A seed may have no ledger at all. A surviving suffix whose
-		// first entry no longer covers queueing cannot prove closure.
-		if page.HighWater != 0 && !page.Complete {
-			return paged.ErrMissing
+		// Cutover did not write a creation entry. A state transition
+		// after the seed still requires a v7 ledger entry.
+		if after == 0 && !page.Complete {
+			if seed.ID == "" {
+				return fmt.Errorf("missing creation at %s (ledger high water %d)", j.Queued.Format(time.RFC3339Nano), page.HighWater)
+			}
+			if page.HighWater == 0 && (seed.State != j.State || seed.Attempt != j.Attempt) {
+				return fmt.Errorf("empty ledger after transition from %s/%d to %s/%d", seed.State, seed.Attempt, j.State, j.Attempt)
+			}
 		}
 		if !page.HasMore {
 			return nil
@@ -274,7 +291,7 @@ func (f activationFailures) readAuxiliary(v *paged.View, e *executor, q *Queue, 
 			id := fmt.Sprintf("%d/%d/%d/%d", rec.Space, rec.Owner, rec.Seq, rec.Ordinal)
 			if rec.Space == paged.Event {
 				if err := readJSON(v, rec.Key, new(contract.Event)); err != nil {
-					f.add(id, "Events")
+					f.add(id, "Events", err)
 				}
 				continue
 			}
@@ -307,13 +324,13 @@ func (f activationFailures) readAuxiliary(v *paged.View, e *executor, q *Queue, 
 						return errors.Join(err, sourceErr)
 					}
 					id := fmt.Sprintf("demand/%d/%d/%d", c.After.Owner, c.After.Seq, c.After.Ordinal)
-					f.add(id, "FetchDemand")
+					f.add(id, "FetchDemand", sourceErr)
 				}
 			}
 		}
 	}
 	if err != nil {
-		f.add("demand", "FetchDemand")
+		f.add("demand", "FetchDemand", err)
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
@@ -324,12 +341,12 @@ func (f activationFailures) readTransfer(v *paged.View, rec paged.Record, id str
 	case workerDetails:
 		version := contract.WorkerVersion{Digest: fmt.Sprintf("%x", rec.Digest), Bytes: rec.Size}
 		if err := readDetails(v, version, io.Discard); err != nil {
-			f.add(id, "FetchDetails")
+			f.add(id, "FetchDetails", err)
 		}
 	case workerReply:
 		var reply contract.CheckinReply
 		if err := readWorkerJSON(v, rec.Key, &reply); err != nil {
-			f.add(id, "CheckinReply")
+			f.add(id, "CheckinReply", err)
 			return
 		}
 		for _, offer := range reply.Offers {
@@ -338,7 +355,7 @@ func (f activationFailures) readTransfer(v *paged.View, rec paged.Record, id str
 			}
 			a, found, err := readCustodyAttempt(v, offer.Ref)
 			if err != nil {
-				f.add(offer.Ref.Job, "FetchLaunch")
+				f.add(offer.Ref.Job, "FetchLaunch", err)
 			}
 			if !found || !a.Live() || !a.Executable() || a.Stop != nil || a.Reported {
 				continue
@@ -346,18 +363,18 @@ func (f activationFailures) readTransfer(v *paged.View, rec paged.Record, id str
 			key := workerKey(workerLaunch, store.AttemptID(offer.Ref))
 			var ad launchRecord
 			if err := readWorkerJSON(v, key, &ad); err != nil {
-				f.add(offer.Ref.Job, "FetchLaunch")
+				f.add(offer.Ref.Job, "FetchLaunch", err)
 			}
 		}
 		if reply.Details != nil {
 			if err := readDetails(v, *reply.Details, io.Discard); err != nil {
-				f.add(id, "FetchDetails")
+				f.add(id, "FetchDetails", err)
 			}
 		}
 	case workerLaunch:
 		var ad launchRecord
 		if err := readWorkerJSON(v, rec.Key, &ad); err != nil {
-			f.add(id, "FetchLaunch")
+			f.add(id, "FetchLaunch", err)
 			return
 		}
 		h := ad.Header
@@ -366,14 +383,14 @@ func (f activationFailures) readTransfer(v *paged.View, rec paged.Record, id str
 		}
 		version, _, err := h.Encode()
 		if err != nil || rec.Key != workerKey(workerLaunch, store.AttemptID(h.Launch.Ref)) {
-			f.add(id, "FetchLaunch")
+			f.add(id, "FetchLaunch", errors.Join(err, errors.New("launch header or key mismatch")))
 			return
 		}
 		read := func(fn func(*paged.View) error) error { return fn(v) }
 		err = readLaunch(read, h.Machine, h.Session, h.Ledger, version, 0, io.Discard)
 		// A stop, completion or rebind invalidates the advertisement.
 		if err != nil && !errors.Is(err, contract.ErrStale) {
-			f.add(version.Ref.Job, "FetchLaunch")
+			f.add(version.Ref.Job, "FetchLaunch", err)
 		}
 	}
 }
@@ -388,7 +405,7 @@ func (x *activation) observations(v *paged.View, failures activationFailures, ke
 		}
 		observation, err := readObservation(v, v, n)
 		if err != nil {
-			failures.add(o.Job, "Observation")
+			failures.add(o.Job, "Observation", err)
 			return nil
 		}
 		expired, err := expiredObservation(v, n, cutoff.UnixNano())
@@ -409,12 +426,12 @@ func (x *activation) observations(v *paged.View, failures activationFailures, ke
 				return err
 			}
 			if _, err := loadObservation(v, []byte(raw)); err != nil {
-				failures.add(o.Job, "Observation")
+				failures.add(o.Job, "Observation", err)
 			}
 		}
 		if !isWorkRecipe(o.Work) && o.Job != "" && (o.Peaks["ram"].Clean || o.Peaks["card"].Clean) {
 			if _, err := statusRecipe(v, map[string]contract.WorkKey{}, o.Job); err != nil {
-				failures.add(o.Job, "Peaks")
+				failures.add(o.Job, "Peaks", err)
 			}
 		}
 		return nil

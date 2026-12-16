@@ -55,6 +55,7 @@ func (x *activation) report(out io.Writer, now time.Time) {
 	}
 	slices.Sort(ids)
 	fmt.Fprintf(out, "as_of=%s would_delete=%d ids=%s\n", now.Format(time.RFC3339Nano), len(ids), strings.Join(ids, ","))
+	x.failures.report(out)
 }
 
 // Retention is a reachability decision. Start with live and recent records,

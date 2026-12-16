@@ -52,7 +52,67 @@ func liveReferences(v *paged.View) (jobNames, error) {
 	return named, err
 }
 
+// Cutover imports the current state at revision one, with no ledger and
+// only the attempts that own kept files. Anchor that history to the
+// immutable seed, never to counters changed by subsequent decisions.
+type seedHistory struct {
+	ID          string
+	Queued      time.Time
+	Revision    uint64
+	State       contract.JobState
+	Attempt     int
+	LastGranted int `json:"last_granted"`
+}
+
+// Import runs in a single transaction against an empty store and never
+// appends a ledger entry. When the first commit is still retained it also
+// identifies jobs changed by standalone v7 before conversion to pages.
+func cutoverHistory(v *paged.View) (map[string]seedHistory, error) {
+	history := map[string]seedHistory{}
+	var next int64
+	err := planRows(v, "changes", func(v *paged.View, row int64) error {
+		seq, err := readInt(v, "changes", row, "seq")
+		if err != nil {
+			return err
+		}
+		if seq != 1 {
+			return errFirst
+		}
+		n, err := readInt(v, "changes", row, "n")
+		if err != nil {
+			return err
+		}
+		if n != next {
+			// Only a suffix of the first commit remains.
+			clear(history)
+			return errFirst
+		}
+		next++
+		table, err := deliveryColumn(v, "changes", row, "tbl")
+		if err != nil {
+			return err
+		}
+		switch table {
+		case store.Ledger:
+			clear(history)
+			return errFirst
+		case store.Jobs:
+			var source seedHistory
+			if err := readJSON(v, store.Column("changes", row, "data"), &source); err != nil {
+				return err
+			}
+			history[source.ID] = source
+		}
+		return nil
+	})
+	if errors.Is(err, errFirst) {
+		err = nil
+	}
+	return history, err
+}
+
 type activationRow struct {
+	seed     seedHistory
 	id       string
 	children []string
 	row      int64
@@ -75,6 +135,7 @@ type activation struct {
 	rows                     []activationRow
 	expiry                   activationExpiry
 	approval                 json.RawMessage
+	failures                 activationFailures
 }
 
 // Validate the complete candidate index before writing its first key.
@@ -89,31 +150,31 @@ func (x *activation) checkReferences(attempts map[contract.AttemptRef]bool, part
 		jobs[digest] = true
 		for _, child := range job.children {
 			if _, exists := parents[child]; exists {
-				partial.add(job.id, "Children")
+				partial.add(job.id, "Children", fmt.Errorf("multiple parents claim %q", child))
 			}
 			parents[child] = digest
 		}
 	}
 	for _, job := range x.rows {
-		for _, target := range job.links {
+		for i, target := range job.links {
 			if target != empty && !jobs[target] {
-				partial.add(job.id, "Reference")
+				partial.add(job.id, "Reference", fmt.Errorf("unresolved %s digest %x", [...]string{"parent", "dependency", "supersedes"}[i], target))
 			}
 		}
 		for _, child := range job.children {
 			if !jobs[sha256.Sum256([]byte(child))] {
-				partial.add(job.id, "Children")
+				partial.add(job.id, "Children", fmt.Errorf("missing child %q", child))
 			}
 		}
 		parent, listed := parents[job.id]
 		if listed && parent != job.links[0] || !listed && job.links[0] != empty {
-			partial.add(job.id, "Parent")
+			partial.add(job.id, "Parent", errors.New("parent and child indexes disagree"))
 		}
 	}
 	for ref := range attempts {
 		id := ref.Job
 		if !jobs[sha256.Sum256([]byte(id))] {
-			partial.add(id, "AttemptOwner")
+			partial.add(id, "AttemptOwner", fmt.Errorf("missing owner of attempt %d", ref.Attempt))
 		}
 	}
 }
@@ -146,11 +207,17 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 	// Only payload checks on records selected for deletion may be
 	// discarded. Identity, custody and age evidence always gate publication.
 	partial := activationFailures{}
+	x.failures = partial
 	payload := activationFailures{}
 	keep := map[string]bool{}
 	cutoff := now.Add(-RecordRetention)
 	attempts := map[contract.AttemptRef]bool{}
-	err := partial.rows(v, store.Attempts, "Attempt", func(v *paged.View, row int64) error {
+	highest := map[string]int{}
+	history, err := cutoverHistory(v)
+	if err != nil {
+		return err
+	}
+	err = partial.rows(v, store.Attempts, "Attempt", func(v *paged.View, row int64) error {
 		a, err := attemptRow(v, row)
 		if err != nil {
 			return err
@@ -162,7 +229,7 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 		if a.KeptRef != 0 && a.Deletion == nil {
 			a.Deletion, err = store.SeedAttemptDeletion(v, row)
 			if err != nil {
-				partial.add(a.Ref.Job, "DeletionReceipt")
+				partial.add(a.Ref.Job, "DeletionReceipt", err)
 				keep[a.Ref.Job] = true
 			}
 		}
@@ -171,21 +238,22 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 		}
 		if attempts[a.Ref] || a.Ref.Attempt <= 0 {
 			keep[a.Ref.Job] = true
-			partial.add(a.Ref.Job, "AttemptIDs")
+			partial.add(a.Ref.Job, "AttemptIDs", fmt.Errorf("invalid or duplicate attempt %d", a.Ref.Attempt))
 		}
 		attempts[a.Ref] = true
+		highest[a.Ref.Job] = max(highest[a.Ref.Job], a.Ref.Attempt)
 		x.attempts++
 		// The imported control can still refer to the full grant even
 		// when the job reader uses the original inline attempt column.
 		if a.KeptRef != 0 {
 			full := a
 			if err := restoreAttempt(v, &full, 1); err != nil || full.Ref != a.Ref {
-				payload.add(a.Ref.Job, "Attempt")
+				payload.add(a.Ref.Job, "Attempt", errors.Join(fmt.Errorf("cannot restore attempt %d", a.Ref.Attempt), err))
 			}
 		}
 		current, found, err := readCustodyAttempt(v, a.Ref)
 		if err != nil || !found || current.Ref != a.Ref {
-			payload.add(a.Ref.Job, "CustodyAttempt")
+			payload.add(a.Ref.Job, "CustodyAttempt", errors.Join(fmt.Errorf("cannot resolve custody for attempt %d", a.Ref.Attempt), err))
 		}
 		return nil
 	})
@@ -216,16 +284,25 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 		if j.Spec.SubmissionKey != "" && j.Parent == "" {
 			binding, err := submissionRow(v, &j)
 			if err != nil || binding == 0 {
-				payload.add(j.ID, "Binding")
+				payload.add(j.ID, "Binding", errors.Join(errors.New("missing submission binding"), err))
 			}
 		}
-		for number := 1; number <= max(j.Attempt, j.LastGranted); number++ {
+		links, seed, err := originalLinks(v, &j, history)
+		if err != nil {
+			payload.add(j.ID, "Inventory", err)
+		}
+		high := max(j.Attempt, j.LastGranted)
+		if highest[j.ID] > high || seed.Attempt > high {
+			keep[j.ID] = true
+			partial.add(j.ID, "AttemptIDs", fmt.Errorf("attempt %d exceeds job high water %d", max(highest[j.ID], seed.Attempt), high))
+		}
+		for number := seed.Attempt + 1; number <= high; number++ {
 			if !attempts[contract.AttemptRef{Job: j.ID, Attempt: number}] {
 				// The old pruner could erase an imported attempt without
 				// checking its deletion receipt. Job finish time cannot
 				// bound that receipt, so protect the entire family.
 				keep[j.ID] = true
-				partial.add(j.ID, "AttemptIDs")
+				partial.add(j.ID, "AttemptIDs", fmt.Errorf("missing grant %d of %d (seed counter %d)", number, high, seed.Attempt))
 				break
 			}
 		}
@@ -238,7 +315,7 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 				return err
 			}
 			if found.Key == worker || len(j.Outputs) > 0 || len(j.Spec.Files) > 0 || len(j.Spec.SharedInputs) > 0 {
-				payload.add(j.ID, "Seed")
+				payload.add(j.ID, "Seed", errors.New("missing seed control"))
 			}
 		}
 		if a := j.Spec.After; a != nil && a.Piece != "" {
@@ -247,29 +324,27 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 				child, err := loadControl(v, id)
 				return err == nil && child.Piece == a.Piece
 			}) {
-				payload.add(j.ID, "DependencyPiece")
+				payload.add(j.ID, "DependencyPiece", errors.Join(fmt.Errorf("missing piece %q of %q", a.Piece, a.Job), err))
 			}
 		}
-		links, err := originalLinks(v, &j)
-		if err != nil {
-			payload.add(j.ID, "Inventory")
-		}
-		x.rows = append(x.rows, activationRow{id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links, finished: j.FinishedAt})
+		x.rows = append(x.rows, activationRow{seed: seed, id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links, finished: j.FinishedAt})
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 	if err := x.observations(v, partial, keep, cutoff); err != nil {
-		partial.add("observations", "Fold")
+		partial.add("observations", "Fold", err)
 	}
 	if err := x.classify(v, keep, attempts); err != nil {
 		return err
 	}
 	for id, readers := range payload {
 		if !x.expiry.deleted[id] {
-			for _, reader := range readers {
-				partial.add(id, reader)
+			for reader, reasons := range readers {
+				for _, reason := range reasons {
+					partial.add(id, reader, reason)
+				}
 			}
 		}
 	}
@@ -281,7 +356,7 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 			_, err := ledgerPause(v, row)
 			return err
 		}); err != nil {
-			partial.add(id, "Ledger")
+			partial.add(id, "Ledger", err)
 		}
 	}
 	err = x.readRecords(v, partial, now)
@@ -310,7 +385,7 @@ func checkRange(v *paged.View, space paged.Space, owner uint64, want int) error 
 }
 
 // Only the exclusive upgrade reads immutable source inventories.
-func originalLinks(v *paged.View, j *pagedJob) (store.JobLinks, error) {
+func originalLinks(v *paged.View, j *pagedJob, history map[string]seedHistory) (store.JobLinks, seedHistory, error) {
 	type specFields struct {
 		Files        map[string]json.RawMessage
 		SharedInputs map[string]struct{ SHA256, NAS string } `json:"shared_inputs"`
@@ -318,6 +393,7 @@ func originalLinks(v *paged.View, j *pagedJob) (store.JobLinks, error) {
 	}
 	var err error
 	var source struct {
+		seedHistory
 		Outputs    map[string]json.RawMessage
 		Checkpoint struct {
 			Files  map[string]json.RawMessage
@@ -331,6 +407,15 @@ func originalLinks(v *paged.View, j *pagedJob) (store.JobLinks, error) {
 		k := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}
 		if j.SpecRef >= 1<<63 {
 			err = readJSON(v, k, &source)
+			if err == nil && (source.ID != j.ID || !source.Queued.Equal(j.Queued)) {
+				err = fmt.Errorf("seed identity or queue time differs from control")
+			}
+			if original, ok := history[j.ID]; ok && original.Queued.Equal(j.Queued) {
+				source.seedHistory = original
+			}
+			if err != nil || source.Revision != 1 || source.LastGranted != 0 || source.State == contract.StateRunning || source.State == contract.StateStopping {
+				source.seedHistory = seedHistory{}
+			}
 			if err == nil {
 				k.Seq = 2
 				r, e := v.Seek(k)
@@ -366,7 +451,7 @@ func originalLinks(v *paged.View, j *pagedJob) (store.JobLinks, error) {
 			err = readJSON(v, k, &source.Spec)
 		}
 	}
-	return store.References((*store.PagedJob)(j), source.Spec.Supersedes), err
+	return store.References((*store.PagedJob)(j), source.Spec.Supersedes), source.seedHistory, err
 }
 
 func (a *adminCommand) indexReferences(t *store.PagedTx, c *paged.Cursor, r *pruneResult, finish func() (bool, error)) (bool, error) {
