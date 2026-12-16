@@ -66,7 +66,9 @@ func TestDevExtensionAddCheckAndSubmitByDigest(t *testing.T) {
 [ "$MYCE_CHECK_WORK" = extension:fixture ] && [ "$MYCE_WORK" = extension:fixture ] && [ "$MYCE_EXTENSION_NAME" = fixture ] || { echo check_environment_invalid >&2; exit 1; }
 cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
 	script := `set -e
+myce extension check --static fixture
 d=$(myce extension add fixture | cut -d' ' -f3)
+myce extension list | grep -Fq "$d"
 printf 'name: by-digest\nproject: p\nextension: fixture@1\nextension_digest: %s\nneeds: {platform: fake}\n' "$d" > job.yaml
 id=$(myce submit job.yaml)
 myce wait "$id" >/dev/null && echo submitted-by-digest-ok && echo "$id" > job.id
@@ -77,7 +79,7 @@ myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	code := Session(ctx, []string{"--", "sh", "-c", script}, strings.NewReader(""), &out, &errOut)
-	for _, want := range []string{"fixture@1 fake extension:fixture: qualified \ncheck ID ", "PASS check fixture@1\n", "submitted-by-digest-ok\n"} {
+	for _, want := range []string{"PASS static fixture@1", "fixture@1 fake extension:fixture: qualified \ncheck ID ", "PASS check fixture@1\n", "submitted-by-digest-ok\n"} {
 		if code != 0 || !strings.Contains(out.String(), want) {
 			t.Fatalf("exit %d, missing %q\nstdout %s\nstderr %s", code, want, out.String(), errOut.String())
 		}
