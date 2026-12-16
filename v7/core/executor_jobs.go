@@ -710,7 +710,7 @@ func (s *jobStep) create() error {
 			return err
 		}
 		row := store.RowNumber(key)
-		if err := putJSON(s.tx.Batch(), waitKey(row), waitFields{Deadline: input.spec.Deadline, ExpectedMinutes: input.spec.ExpectedMinutes}); err != nil {
+		if err := putJSON(s.tx.Batch(), waitKey(row), waitFields{NoLogs: input.spec.Logs == "none", Deadline: input.spec.Deadline, ExpectedMinutes: input.spec.ExpectedMinutes}); err != nil {
 			return err
 		}
 		if err := putLinks(s.tx.Batch(), row, references(&j, input.spec.Supersedes)); err != nil {
