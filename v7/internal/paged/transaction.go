@@ -124,6 +124,9 @@ func (s *stepTx) charge(size int64, writing bool) error {
 	return nil
 }
 
+// RemainingPages is shared by all reads and writes of this logical step.
+func (b *Batch) RemainingPages() int { return int(b.step.pages) }
+
 // ReserveInput accounts for a transfer from the verified command's
 // private scratch store. Call before fetching the payload, on the same
 // view as the resulting writes.

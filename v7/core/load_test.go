@@ -6,6 +6,7 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
 	"slices"
@@ -45,6 +46,55 @@ func seed(t *testing.T, path string, finished, live int) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLoadStalePlan(t *testing.T) {
+	for _, n := range []int{25, 250, 1000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			env := newEnv(t)
+			env.q.Close()
+			seed(t, env.cfg.DB, 0, n)
+			env.open()
+			e, _, _ := migrateCommands(t, env)
+			in, err := (command.Event{Op: command.Plan}).Input()
+			must(t, err)
+			var prepare, wait, check []time.Duration
+			reused := 0
+			for i := range 21 {
+				f := workerChoices(e, 2)
+				ctx, err := e.propose(t.Context(), in, f, 2)
+				must(t, err)
+				checkinCommand(t, e, workerRound(uint64(2*i+1)), 2)
+				now := time.Now()
+				admitted := workerChoices(e, 2)
+				admitted.Clock, admitted.Seed = f.Clock, f.Seed
+				x, _, err := e.begin(ctx, in, bytes.NewReader(nil), admitted, false)
+				must(t, err)
+				redo := time.Since(now)
+				if ctx.Value(proposalKey{}).(proposal).plan == x.request.planning {
+					reused++
+				}
+				final, err := x.finishPrivate(ctx)
+				must(t, err)
+				must(t, x.publish(ctx, in, final))
+				queued := time.Since(now)
+				checkinCommand(t, e, workerRound(uint64(2*i+2)), 2)
+				if i > 0 {
+					prepare = append(prepare, redo)
+					wait = append(wait, queued)
+					check = append(check, time.Since(now))
+				}
+			}
+			for _, v := range [][]time.Duration{prepare, wait, check} {
+				slices.Sort(v)
+			}
+			if reused != 20 {
+				t.Fatalf("validated %d of 20 equivalent heartbeat plans", reused)
+			}
+			t.Logf("validated %d of 21 passes", reused)
+			t.Logf("admission p50/p99 %v/%v, queued %v/%v, check-in %v/%v", prepare[9], prepare[19], wait[9], wait[19], check[9], check[19])
+		})
 	}
 }
 

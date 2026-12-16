@@ -34,6 +34,7 @@ import (
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -4267,6 +4268,71 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 	}
 	t.Logf("full evidence replayed across restart at the inventory write, %d steps", run.seal.Steps)
 	checkPools(t, r)
+}
+
+func TestCheckinLargeOffers(t *testing.T) {
+	for _, count := range []int{2, 3} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			e := newEnv(t)
+			e.q.cfg.Variants = environment.Variants
+			e.q.cfg.Planner = plan.New()
+			c := workerRound(1)
+			c.ControlBytes = contract.ControlBytes
+			c.SetupPermits = count
+			_, err := e.q.Checkin(t.Context(), c)
+			must(t, err)
+			for i := range count {
+				s := spec("stage", fmt.Sprint(i), strings.Repeat("x", 2040<<10))
+				s.Needs.CPUCores = 1
+				s.Needs.MemoryGB = 1
+				e.submit(s)
+			}
+			e.tick()
+			r, _, _ := migrateCommands(t, e)
+			// All headers fit the launch protocol separately. Together with
+			// the reply and sample they exceed one private step.
+			replica, run := replayWorkerRound(t, r, c, func(cursor *paged.Cursor) bool {
+				// Two offers fill the log in one step after moving the
+				// metadata into it. Three require a durable prefix.
+				if count == 2 {
+					return cursor.Phase == custodyWrite
+				}
+				if cursor.Phase != custodyDecide {
+					return false
+				}
+				var progress custodyProgress
+				must(t, cursor.LoadProgram(&progress))
+				return progress.Outputs != 0
+			})
+			var ad contract.CheckinReply
+			must(t, replica.data.Read(t.Context(), func(v *paged.View) error {
+				var err error
+				ad, err = run.receipt.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: 2}, &run.seal.Root)
+				return err
+			}))
+			if len(ad.Offers) != count {
+				t.Fatalf("offers: %d", len(ad.Offers))
+			}
+			for _, offer := range ad.Offers {
+				must(t, replica.streamLaunch(t.Context(), c.Machine, c.Session, c.Ledger, offer, 0, io.Discard))
+			}
+			c.Round++
+			c.Staged = ad.Offers
+			started := checkinCommand(t, replica, c, 2)
+			for _, offer := range ad.Offers {
+				if !slices.ContainsFunc(started.Directives, func(d contract.Directive) bool {
+					return d.Action == contract.ActStart && d.Ref == offer.Ref && d.Permit != nil && d.Permit.Digest == offer.Digest
+				}) {
+					t.Fatalf("missing permit for %v", offer.Ref)
+				}
+			}
+			c.Retry = true
+			if reply := checkinCommand(t, replica, c, 3); !reply.Binding.Replayed || len(reply.Directives) != 0 {
+				t.Fatal("repeated a start")
+			}
+			checkPools(t, replica)
+		})
+	}
 }
 
 func TestCommandWorkerEvidence(t *testing.T) {

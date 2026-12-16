@@ -197,11 +197,18 @@ type leaveRequest struct {
 	Now     bool   `json:"now"`
 }
 
+type custodySpill struct {
+	log   []byte
+	chunk int
+	next  uint64
+}
+
 // A current evidence upload and the previous machine may each occupy the
 // full structured input allowance. Bind them in separate, metered reads.
 // Neither belongs in a continuation, and retries stop at the receipt
 // before selecting or touching either payload.
 type custodyBase struct {
+	spill           *custodySpill
 	packed          bytes.Buffer
 	extensions      []paged.Key
 	openingMachines map[string]*machine
@@ -378,6 +385,7 @@ type custodyStep struct {
 	machine        string
 	ref            contract.AttemptRef
 	output         bytes.Buffer
+	writes         []checkinWrite
 	sizes          map[string]uint64
 	advertisements map[contract.AttemptRef]*launchBasis
 	retained       map[contract.AttemptRef]store.PagedAttempt
@@ -410,7 +418,22 @@ type custodyEffects struct {
 	Logs         []store.LogRow
 }
 
+type checkinWrite struct {
+	Key  paged.Key
+	Data json.RawMessage
+}
+
+func (s *custodyStep) stageWrite(key paged.Key, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	s.writes = append(s.writes, checkinWrite{key, raw})
+	return nil
+}
+
 type custodyEdit struct {
+	Write         *checkinWrite         `json:",omitempty"`
 	Forget        string                `json:",omitempty"`
 	Advertisement *launchRecord         `json:",omitempty"`
 	Job           *pagedJob             `json:",omitempty"`
@@ -455,10 +478,7 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 	case custodyStagingKeys, custodyStagingValues:
 		err = s.readStaging()
 	case custodyDecide:
-		err = s.decide()
-		if err == nil && s.output.Len() != 0 {
-			err = writeCustodyPages(t.Batch(), custodyOutput, &s.Outputs, s.output.Bytes())
-		}
+		err = s.writeDecision()
 	case custodyIndex:
 		err = s.jobStep.advance()
 		if s.Phase == jobDequeue {
@@ -473,6 +493,60 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 		return false, err
 	}
 	return false, c.SaveProgram(state)
+}
+
+// Ordinary rounds retain the exact edit order and seal of the rolling
+// predecessor. When a round spans steps, checkpoint only private log pages
+// until the entire log is present. Reopening can then derive the same bytes
+// from the original sample, grants and command, skipping the durable prefix.
+func (s *custodyStep) writeDecision() error {
+	if s.Outputs != 0 && s.req.custodyBase.spill != nil {
+		return s.writeSpill()
+	}
+	if err := s.decide(); err != nil {
+		return err
+	}
+	b := s.tx.Batch()
+	available := b.RemainingPages()
+	pages := (s.output.Len() + paged.PageSize - 1) / paged.PageSize
+	for _, w := range s.writes {
+		pages += (len(w.Data) + paged.PageSize - 1) / paged.PageSize
+	}
+	if s.req.op != command.Checkin || s.Outputs == 0 && pages <= available {
+		for _, w := range s.writes {
+			if err := b.Put(w.Key, 0, int64(len(w.Data)), bytes.NewReader(w.Data)); err != nil {
+				return err
+			}
+		}
+		return writeCustodyPages(b, custodyOutput, &s.Outputs, s.output.Bytes())
+	}
+	for i := range s.writes {
+		if err := s.enqueueEdit(custodyEdit{Write: &s.writes[i]}); err != nil {
+			return err
+		}
+	}
+	// The command holds the serialized bytes only while spilling. Reuse
+	// the first step's chunk size so replay after a restart (which must
+	// read the inputs again) takes exactly the same number of steps.
+	s.req.custodyBase.spill = &custodySpill{log: s.output.Bytes(), chunk: available * paged.PageSize, next: s.c.Phase}
+	return s.writeSpill()
+}
+
+func (s *custodyStep) writeSpill() error {
+	spill := s.req.custodyBase.spill
+	offset := s.Outputs * paged.PageSize
+	if offset >= uint64(len(spill.log)) || spill.chunk == 0 {
+		return paged.ErrCorrupt
+	}
+	pending := spill.log[offset:]
+	if len(pending) > spill.chunk {
+		pending = pending[:spill.chunk]
+		s.c.Phase = custodyDecide
+	} else {
+		s.c.Phase = spill.next
+		s.req.custodyBase.spill = nil
+	}
+	return writeCustodyPages(s.tx.Batch(), custodyOutput, &s.Outputs, pending)
 }
 
 func custodyPage(owner, number uint64) paged.Key {
@@ -1035,7 +1109,7 @@ func (s *custodyStep) decide() error {
 			write.install()
 		}
 		if previous != "" && previous != report.Session {
-			if err := putJSON(s.tx.Batch(), store.RetiredSessionKey(s.machine, previous), [2]string{s.machine, previous}); err != nil {
+			if err := s.stageWrite(store.RetiredSessionKey(s.machine, previous), [2]string{s.machine, previous}); err != nil {
 				return err
 			}
 		}
@@ -1057,19 +1131,19 @@ func (s *custodyStep) decide() error {
 		q.publishContact(placed, arrived, changed, &reply)
 		m = q.machines[s.machine]
 		sample := placementSample{Term: s.f.Term, Report: small, LastSeen: arrived, Gaps: m.gaps, Period: m.period, Preparing: m.preparing, BuildRAM: m.buildRAM, ReplanRAM: m.replanRAM}
-		if err := putJSON(s.tx.Batch(), workerKey(workerSample, s.machine), sample); err != nil {
+		if err := s.stageWrite(workerKey(workerSample, s.machine), sample); err != nil {
 			return err
 		}
 		// Only the authorizing call reads the applied action set. Duplicate
 		// lookups receive the acknowledgement vector in the round receipt.
 		if len(report.Environments) == 0 {
-			if err := budgetReply(s.tx.Batch(), report, &reply); err != nil {
+			if err := budgetReply(s.stageWrite, report, &reply); err != nil {
 				return err
 			}
 		} else {
 			releasePreparations(report, &reply, nil)
 		}
-		if err := putJSON(s.tx.Batch(), workerKey(workerReply, s.machine), reply); err != nil {
+		if err := s.stageWrite(workerKey(workerReply, s.machine), reply); err != nil {
 			return err
 		}
 		result = checkinReceipt{Ledger: report.Ledger, ReleaseAcks: reply.ReleaseAcks, DeletionAcks: reply.DeletionAcks}
@@ -1103,7 +1177,11 @@ func (s *custodyStep) decide() error {
 			}
 		}
 	}
-	if err := s.reply(result); err != nil {
+	if s.req.op == command.Checkin {
+		if err := s.stageWrite(progressKey, result); err != nil {
+			return err
+		}
+	} else if err := s.reply(result); err != nil {
 		return err
 	}
 	s.c.Phase = custodyWrite
@@ -1320,7 +1398,20 @@ func (s *custodyStep) persistEdit() error {
 	if err := json.Unmarshal(data.Bytes(), &edit); err != nil {
 		return err
 	}
+	persist := func(key paged.Key, raw []byte) error {
+		b := s.tx.Batch()
+		if s.c.Build.Object == 0 && len(raw) <= b.RemainingPages()*paged.PageSize {
+			return b.Put(key, 0, int64(len(raw)), bytes.NewReader(raw))
+		}
+		done, err := b.Compose(s.c, key, paged.Part{Text: string(raw)})
+		if !done {
+			s.Page, s.Offset = pageBefore, offsetBefore
+		}
+		return err
+	}
 	switch {
+	case edit.Write != nil:
+		return persist(edit.Write.Key, edit.Write.Data)
 	case edit.Forget != "":
 		for _, index := range []uint64{workerSample, workerPlan} {
 			key := workerKey(index, edit.Forget)
@@ -1337,7 +1428,11 @@ func (s *custodyStep) persistEdit() error {
 		return s.tx.Delete(store.Machines, edit.Forget)
 	case edit.Advertisement != nil:
 		key := workerKey(workerLaunch, store.AttemptID(edit.Advertisement.Header.Launch.Ref))
-		return putJSON(s.tx.Batch(), key, edit.Advertisement)
+		raw, err := json.Marshal(edit.Advertisement)
+		if err != nil {
+			return err
+		}
+		return persist(key, raw)
 	case edit.Job != nil:
 		return s.save(*edit.Job, edit.Before, edit.Note)
 	case edit.Visit != nil:
@@ -1454,7 +1549,7 @@ func (r decisionReceipt) checkinReply(v *paged.View, binding contract.CheckinBin
 
 // Include the binding and reserve maximum term and cluster widths before
 // accepting an action set. Overflow aborts the private result as a whole.
-func budgetReply(b *paged.Batch, c contract.Checkin, r *contract.CheckinReply) error {
+func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract.CheckinReply) error {
 	bound := *r
 	bound.Binding = &contract.CheckinBinding{Cluster: strings.Repeat("f", 64), Term: ^uint64(0), Machine: c.Machine, Ledger: c.Ledger, Session: c.Session, Round: c.Round, Replayed: true}
 	bound.Demand = &contract.DemandVersion{Root: strings.Repeat("f", 64), Next: -1 << 63}
@@ -1477,7 +1572,7 @@ func budgetReply(b *paged.Batch, c contract.Checkin, r *contract.CheckinReply) e
 		return command.ErrLimit
 	}
 	key := workerKey(workerDetails, version.Digest)
-	if err := b.Put(key, 0, int64(len(data)), bytes.NewReader(data)); err != nil {
+	if err := put(key, json.RawMessage(data)); err != nil {
 		return err
 	}
 	bound.Binding = nil
@@ -2036,7 +2131,7 @@ func (a *adminCommand) releaseBuilders(v *paged.View, t *store.PagedTx, c *paged
 		}
 	}
 	c.Phase, c.After = custodyFinish, paged.Key{}
-	if err := budgetReply(t.Batch(), report, &reply); err != nil {
+	if err := budgetReply(func(k paged.Key, value any) error { return putJSON(t.Batch(), k, value) }, report, &reply); err != nil {
 		return err
 	}
 	return putJSON(t.Batch(), key, reply)
