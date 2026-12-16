@@ -287,7 +287,7 @@ func (s *Store) recordStep(work *stepTx) {
 // A read-only step uses a control connection and the writer's page and
 // statement limits.
 func (s *Store) InputStep(ctx context.Context, base Root, fn func(*View) error) error {
-	return s.pinned(ctx, s.controlReads, func(v *View) error {
+	return s.ReadDecision(ctx, func(v *View) error {
 		if v.Root() != base {
 			return ErrBase
 		}

@@ -65,6 +65,7 @@ type planExecution struct {
 	jobs, attempts, machines, projects []string
 	rows                               map[string]*pagedJob
 	grants                             map[string]store.PagedAttempt
+	grantKeys                          map[paged.Key]string
 	history                            string
 	workers                            []string
 	staging                            stagingValues
@@ -233,6 +234,7 @@ func (p *planExecution) readGrants(v *paged.View, q *Queue) error {
 		}
 		id := store.AttemptID(a.Ref)
 		p.grants[id] = a
+		p.grantKeys[data] = id
 		q.attempts[id] = &a.Attempt
 	}
 	return nil
@@ -788,7 +790,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
 	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
-	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
+	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}, grantKeys: map[paged.Key]string{}}
 
 	h, err := readPlan(v, f.Term)
 	if err != nil {

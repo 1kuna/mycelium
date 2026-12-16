@@ -145,6 +145,9 @@ type Store struct {
 	cold           *sql.DB
 	readers        *sql.DB
 	controlReads   *sql.DB
+	decisionReads  *sql.DB
+	tickReads      *sql.DB
+	workerReads    *sql.DB
 	dirty          chan struct{}
 	workIndex      struct {
 		command [32]byte
@@ -252,18 +255,22 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	dsn.RawQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-8192)"
 	s.cold = quietsql.Open(dsn.String())
 	s.cold.SetMaxOpenConns(1)
-	// Bulk and control reads only access committed generations. They
-	// have separate connections so a bulk snapshot cannot queue an
-	// admitted decision behind database/sql connection acquisition.
-	// Keep the aggregate cache of both pools at 8 MiB.
-	dsn.RawQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-1024)&_pragma=mmap_size(0)"
-	s.readers = quietsql.Open(dsn.String())
-	s.readers.SetMaxOpenConns(4)
-	s.readers.SetMaxIdleConns(4)
+	// Committed reads have separate connection pools for serving
+	// projections, applying decisions, preparing ticks and replying to
+	// workers. Keep their aggregate cache within 8 MiB.
+	dsn.RawQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-744)&_pragma=mmap_size(0)"
+	openReadPool := func(n int) *sql.DB {
+		db := quietsql.Open(dsn.String())
+		db.SetMaxOpenConns(n)
+		db.SetMaxIdleConns(n)
+		return db
+	}
+	s.readers = openReadPool(4)
 	const controlConnections = controlReserve / streamBytes
-	s.controlReads = quietsql.Open(dsn.String())
-	s.controlReads.SetMaxOpenConns(controlConnections)
-	s.controlReads.SetMaxIdleConns(controlConnections)
+	s.controlReads = openReadPool(controlConnections)
+	s.decisionReads = openReadPool(1)
+	s.tickReads = openReadPool(1)
+	s.workerReads = openReadPool(1)
 	s.dir, err = os.Stat(abs)
 	if err == nil {
 		s.file, err = os.Lstat(filepath.Join(abs, "projection.db"))
@@ -350,11 +357,10 @@ func (s *Store) Close() error {
 	if s.cold != nil {
 		err = s.cold.Close()
 	}
-	if s.readers != nil {
-		err = errors.Join(err, s.readers.Close())
-	}
-	if s.controlReads != nil {
-		err = errors.Join(err, s.controlReads.Close())
+	for _, reads := range []*sql.DB{s.readers, s.controlReads, s.decisionReads, s.tickReads, s.workerReads} {
+		if reads != nil {
+			err = errors.Join(err, reads.Close())
+		}
 	}
 	return errors.Join(err, s.db.Close(), s.lock.Close())
 }

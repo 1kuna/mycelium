@@ -148,6 +148,11 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	}
 	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = base.Index, base.Term, base.Digest, base.Sequence
 	f.Index, f.Term, f.Verdict = base.Index+1, term, 1
+	admission := admitted
+	if p, ok := ctx.Value(proposalKey{}).(proposal); ok && p.clock != nil {
+		admission = p.clock.Now()
+	}
+	ctx = context.WithValue(ctx, decisionAdmissionKey{}, admission)
 	x, prior, err := o.exec.begin(ctx, in, src, f, false)
 	if err != nil {
 		return shared.Candidate{}, base, err

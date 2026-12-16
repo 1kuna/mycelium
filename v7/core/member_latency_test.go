@@ -248,6 +248,83 @@ func TestMemberTickGrantsDuringSustainedCheckins(t *testing.T) {
 	}))
 }
 
+func TestMemberTickAdmitsPlanAfterFanOutSubmission(t *testing.T) {
+	var specFiles contract.FileManifest
+	m := latencyMember(t, func(e *env) {
+		specFiles = contract.FileManifest{}
+		for i := range 900 {
+			file := ref(i + 1)
+			e.blobs.add(file)
+			specFiles[fmt.Sprintf("inputs/%04d.csv", i)] = file
+		}
+	})
+	report := diskHeartbeat(2)
+	report.Sample.At, report.Sample.DiskAt = t0, t0
+	report.Sample.Disk[0].LentBytes, report.Sample.Disk[0].RoomBytes = 60<<30, 10<<30
+	report.Inventory.Tools, report.Inventory.ToolsAsked = []string{"fixture-tool"}, []string{"fixture-tool"}
+	_, err := m.Checkin(t.Context(), report)
+	must(t, err)
+	var submissions int
+	timing := &interveningCheckin{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
+		submissions++
+		if submissions != 1 {
+			return errors.New("newly submitted fan-out superseded a prepared grant")
+		}
+		s := spec("python", "new.py")
+		s.Files = specFiles
+		s.FanOut = &contract.FanOut{}
+		for i := range 12 {
+			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece-%02d", i)})
+		}
+		_, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
+		return err
+	}}
+	m.memberOwner = timing
+	must(t, m.Tick(t.Context()))
+	t.Logf("plan admitted after fan-out: %v, %d payload pages", timing.planTime, timing.planPages)
+	if timing.planPages > 96 {
+		t.Fatalf("admitted plan read %d payload pages", timing.planPages)
+	}
+	must(t, m.exec.data.ReadTick(t.Context(), func(v *paged.View) error {
+		h, err := readPlan(v, 2)
+		if err == nil && (len(h.Plan.Starts) == 0 || h.Plan.Starts[0].Job != "work002000") {
+			t.Fatalf("prepared grant was displaced by a newcomer: %+v", h.Plan.Starts)
+		}
+		return err
+	}))
+}
+
+func TestMemberTickRechecksContactAtAdmission(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("python", "run.py"))
+	x, _, _ := migrateCommands(t, e)
+	m := readMember(t, e, x)
+	m.cluster = "test"
+	m.contact = queueImage(Config{Clock: e.clock})
+	report := diskHeartbeat(1)
+	report.Sample.At, report.Sample.DiskAt = t0, t0
+	report.Sample.Disk[0].LentBytes, report.Sample.Disk[0].RoomBytes = 60<<30, 10<<30
+	_, err := m.Checkin(t.Context(), report)
+	must(t, err)
+	var admissions int
+	m.memberOwner = &interveningCheckin{memberOwner: m.memberOwner, beforePlan: func(context.Context) error {
+		admissions++
+		if admissions == 1 {
+			e.clock.Advance(machineLossGrace)
+		}
+		return nil
+	}}
+	must(t, m.Tick(t.Context()))
+	if admissions != 2 {
+		t.Fatalf("expired contact took %d admissions, want an off-turn replacement", admissions)
+	}
+	got, err := m.Job(t.Context(), j.ID)
+	must(t, err)
+	if got.State != contract.StateQueued {
+		t.Fatalf("expired contact received a grant: %s", got.State)
+	}
+}
+
 func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
 	m := latencyMember(t)
 	t.Run("external WAL snapshot", func(t *testing.T) {
@@ -303,7 +380,7 @@ func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
 	})
 }
 
-func TestMemberTickAndCustodyWithBulkPoolHeld(t *testing.T) {
+func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 	var runningRef contract.AttemptRef
 	var sibling string
 	var clock *contract.FakeClock
@@ -333,8 +410,14 @@ func TestMemberTickAndCustodyWithBulkPoolHeld(t *testing.T) {
 	const peak = 2 << 30
 	var completedAt time.Time
 	timing := &interveningCheckin{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
+		if !completedAt.IsZero() {
+			return nil
+		}
 		clock.Advance(time.Millisecond)
 		completedAt = clock.Now()
+		// Keep the planner clock behind the committed observation even
+		// on the replacement proposal.
+		defer clock.Advance(-time.Millisecond)
 		code := 0
 		return m.Complete(ctx, contract.AttemptResult{
 			Ref: runningRef, Machine: "producer", Session: "execution", ExitCode: &code,
@@ -346,13 +429,17 @@ func TestMemberTickAndCustodyWithBulkPoolHeld(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	// Twenty-eight admissions use the entire bulk reservation. Four also
-	// hold SQLite read transactions, occupying every bulk connection.
+	// Consume all bulk and reply admissions and every connection in
+	// both pools before starting any of the worker or tick operations.
 	var hold func(int) error
 	hold = func(remaining int) error {
 		if remaining > 0 {
-			return m.exec.data.Read(ctx, func(v *paged.View) error {
-				if remaining > 4 {
+			read := m.exec.data.Read
+			if remaining <= 4 {
+				read = m.exec.data.ReadControl
+			}
+			return read(ctx, func(v *paged.View) error {
+				if remaining > 8 {
 					return hold(remaining - 1)
 				}
 				return v.ReadStep(func(step *paged.View) error {
@@ -383,7 +470,7 @@ func TestMemberTickAndCustodyWithBulkPoolHeld(t *testing.T) {
 			t.Fatalf("received %d of %d release acknowledgements", len(reply.ReleaseAcks), len(report.Attempts))
 		}
 		checkinTime := time.Since(start)
-		if err := m.exec.data.ReadControl(ctx, func(v *paged.View) error {
+		if err := m.exec.data.ReadWorker(ctx, func(v *paged.View) error {
 			row, err := v.Seek(workerKey(workerReceipt, checkinPrefix+report.Machine))
 			if err == nil && row.Size <= paged.PageSize/4 {
 				t.Fatalf("check-in receipt had only %d bytes", row.Size)
@@ -396,11 +483,11 @@ func TestMemberTickAndCustodyWithBulkPoolHeld(t *testing.T) {
 		if err := m.Tick(ctx); err != nil {
 			return fmt.Errorf("tick with a superseding completion: %w", err)
 		}
-		t.Logf("held bulk pool: check-in %v, tick %v, plan writer %v and %d payload pages", checkinTime, time.Since(start), timing.planTime, timing.planPages)
+		t.Logf("held bulk and reply pools: check-in %v, tick %v, plan writer %v and %d payload pages", checkinTime, time.Since(start), timing.planTime, timing.planPages)
 		if timing.planPages > 96 {
 			t.Fatalf("plan read %d payload pages while admitted", timing.planPages)
 		}
-		return m.exec.data.ReadControl(ctx, func(v *paged.View) error {
+		return m.exec.data.ReadTick(ctx, func(v *paged.View) error {
 			h, err := readPlan(v, 2)
 			if err != nil {
 				return err
@@ -416,7 +503,7 @@ func TestMemberTickAndCustodyWithBulkPoolHeld(t *testing.T) {
 			return fmt.Errorf("sibling %s did not use the admitted observation: %v, reason %+v", sibling, h.Plan.Starts, h.Plan.Reasons[sibling])
 		})
 	}
-	must(t, hold(28))
+	must(t, hold(32))
 }
 
 func checkinWithReader(t *testing.T, m *Member, round uint64) {

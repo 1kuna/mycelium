@@ -274,7 +274,7 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 	if err != nil {
 		return err
 	}
-	return data.ReadControl(ctx, func(v *paged.View) error {
+	return data.ReadDecision(ctx, func(v *paged.View) error {
 		if v.Root() != root {
 			return paged.ErrBase
 		}
@@ -2106,7 +2106,7 @@ func nextRecipeSource(v *paged.View, after paged.Key, claim func(string, int)) (
 }
 
 func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, root paged.Root, term uint64) error {
-	return data.ReadControl(ctx, func(v *paged.View) error {
+	return data.ReadDecision(ctx, func(v *paged.View) error {
 		if v.Root() != root {
 			return paged.ErrBase
 		}

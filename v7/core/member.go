@@ -134,14 +134,29 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if err != nil {
 		return err
 	}
-	facts, err := m.choices(term, arrival)
-	if err != nil {
-		return err
-	}
-	facts.Generation = generation
-	src := io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len()))
 	start := m.clock.Now()
-	candidate, root, err := m.Decide(ctx, term, in, src, facts, background, nil)
+	var candidate shared.Candidate
+	var root paged.Root
+	for {
+		var facts command.Facts
+		facts, err = m.choices(term, arrival)
+		if err != nil {
+			return err
+		}
+		facts.Generation = generation
+		src := io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len()))
+		prepared := ctx
+		if req.Op == command.Replicas {
+			prepared, err = m.exec.proposeReplicas(ctx, in, src, facts, term, m.clock)
+			if err != nil {
+				return err
+			}
+		}
+		candidate, root, err = m.Decide(prepared, term, in, src, facts, background, nil)
+		if !errors.Is(err, errPlanChanged) || ctx.Err() != nil {
+			break
+		}
+	}
 	if report, checkin := body.(contract.Checkin); checkin || req.Op == command.Complete || req.Op == command.Submit || req.Op == command.SubmitNotify {
 		stats := m.exec.data.Stats()
 		d := candidate.Timing
@@ -150,7 +165,11 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if err != nil || project == nil {
 		return err
 	}
-	return m.exec.data.ReadControl(ctx, func(v *paged.View) error {
+	read := m.exec.data.ReadControl
+	if req.Op == command.Checkin || req.Op == command.Complete {
+		read = m.exec.data.ReadWorker
+	}
+	return read(ctx, func(v *paged.View) error {
 		if m.LeaderTerm() != term || v.Root() != root {
 			return shared.ErrUnavailable
 		}
@@ -383,7 +402,11 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 	// Settlement can renew earlier checkpoint files even when this result
 	// adds no outputs. Fence those renewals against the same read position.
 	var seq uint64
-	if err := m.read(ctx, func(v *paged.View) error {
+	read := m.exec.data.ReadControl
+	if op == command.Complete {
+		read = m.exec.data.ReadWorker
+	}
+	if err := m.readFrom(ctx, read, func(v *paged.View) error {
 		seq = v.Root().Sequence
 		// The executor still checks the semantic digest and attempt fence.
 		// An acknowledged retry can arrive after its files have expired.
@@ -454,11 +477,16 @@ func (m *Member) prepareCompletionRecipes(ctx context.Context, ref contract.Atte
 	if _, warmed := m.exec.importedRecipes[ref]; warmed {
 		return ctx, nil
 	}
-	err := m.read(ctx, func(v *paged.View) error {
+	var needsRecipe bool
+	err := m.readFrom(ctx, m.exec.data.ReadWorker, func(v *paged.View) error {
 		grant, found, err := readAttemptControl(v, ref)
-		if err != nil || !found || grant.WorkRecipe != "" {
-			return err
-		}
+		needsRecipe = found && grant.WorkRecipe == ""
+		return err
+	})
+	if err != nil || !needsRecipe {
+		return ctx, err
+	}
+	err = m.bulkRead(ctx, func(v *paged.View) error {
 		recipes, err := readObservationRecipes(v, ref.Job)
 		if errors.Is(err, paged.ErrMissing) {
 			return nil

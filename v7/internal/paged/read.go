@@ -24,6 +24,9 @@ const (
 	preparation
 	apply
 	response
+	decisionRead
+	tickRead
+	workerRead
 	pools
 )
 
@@ -48,13 +51,17 @@ func (s *Store) Stats() Stats {
 // never refused for load: it waits until a slot frees, its context ends or
 // the store closes.
 func (s *Store) admit(ctx context.Context, bulk bool) error {
+	return s.admitRead(ctx, response, bulk)
+}
+
+func (s *Store) admitRead(ctx context.Context, lane pool, bulk bool) error {
 	for {
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			return busy("store closed")
 		}
-		if s.take(response, streamBytes, bulk) {
+		if s.take(lane, streamBytes, bulk) {
 			s.mu.Unlock()
 			return nil
 		}
@@ -84,6 +91,9 @@ func (s *Store) take(p pool, n int64, bulk bool) bool {
 	limit := int64(poolSize)
 	if p == response && bulk {
 		limit -= controlReserve
+	}
+	if p == decisionRead || p == tickRead || p == workerRead {
+		limit = streamBytes
 	}
 	if n > limit-s.stats.Current[p] {
 		return false
@@ -134,25 +144,38 @@ type View struct {
 func (v *View) Root() Root { return v.gen.Root }
 
 func (s *Store) Read(ctx context.Context, fn func(*View) error) error {
-	return s.read(ctx, true, fn)
+	return s.read(ctx, response, s.readers, true, fn)
 }
 
 // ReadControl reserves buffer space and connections for short control reads.
 func (s *Store) ReadControl(ctx context.Context, fn func(*View) error) error {
-	return s.read(ctx, false, fn)
+	return s.read(ctx, response, s.controlReads, false, fn)
+}
+
+// Writer input, tick preparation and worker replies each have a reserved
+// slot and connection independent of request projections.
+func (s *Store) ReadDecision(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, decisionRead, s.decisionReads, false, fn)
+}
+
+func (s *Store) ReadTick(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, tickRead, s.tickReads, false, fn)
+}
+
+func (s *Store) ReadWorker(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, workerRead, s.workerReads, false, fn)
 }
 func (v *View) Context() context.Context { return v.ctx }
 
-func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error {
-	if err := s.admit(ctx, bulk); err != nil {
+func (s *Store) read(ctx context.Context, lane pool, readers *sql.DB, bulk bool, fn func(*View) error) error {
+	if err := s.admitRead(ctx, lane, bulk); err != nil {
 		return err
 	}
-	defer s.release(response, streamBytes)
-	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
-	defer cancel()
-	readers := s.readers
-	if !bulk {
-		readers = s.controlReads
+	defer s.release(lane, streamBytes)
+	if lane == response {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.limits.Lifetime)
+		defer cancel()
 	}
 	return s.pinned(ctx, readers, fn)
 }
