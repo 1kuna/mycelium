@@ -148,19 +148,28 @@ func blockingOpen(tls *libc.TLS, vfs, path, file uintptr, flags int32, out uintp
 	open := *(*func(*libc.TLS, uintptr, uintptr, uintptr, int32, uintptr) int32)(unsafe.Pointer(&struct{ uintptr }{nativeOpen}))
 	rc := open(tls, vfs, path, file, flags, out)
 	if rc == sqlite3.SQLITE_OK && flags&sqlite3.SQLITE_OPEN_MAIN_DB != 0 {
-		methods := uintptr(unsafe.Pointer(&blockingIO))
-		blockingOnce.Do(func() {
-			var handle sqlite3.Tsqlite3_file
-			libc.Xmemcpy(tls, uintptr(unsafe.Pointer(&handle)), file, libc.Tsize_t(unsafe.Sizeof(handle)))
-			libc.Xmemcpy(tls, methods, handle.FpMethods, libc.Tsize_t(unsafe.Sizeof(blockingIO)))
-			nativeSync = blockingIO.FxSync
-			syncFile := blockingSync
-			blockingIO.FxSync = *(*uintptr)(unsafe.Pointer(&syncFile))
-		})
-		handle := sqlite3.Tsqlite3_file{FpMethods: methods}
-		libc.Xmemcpy(tls, file, uintptr(unsafe.Pointer(&handle)), libc.Tsize_t(unsafe.Sizeof(handle)))
+		blockingOnce.Do(func() { copyBlockingMethods(tls, file) })
+		installBlockingMethods(tls, file)
 	}
 	return rc
+}
+
+// The ccgo VFS passes native file handles as uintptr values.
+//
+//go:nocheckptr
+func copyBlockingMethods(tls *libc.TLS, file uintptr) {
+	var handle sqlite3.Tsqlite3_file
+	libc.Xmemcpy(tls, uintptr(unsafe.Pointer(&handle)), file, libc.Tsize_t(unsafe.Sizeof(handle)))
+	libc.Xmemcpy(tls, uintptr(unsafe.Pointer(&blockingIO)), handle.FpMethods, libc.Tsize_t(unsafe.Sizeof(blockingIO)))
+	nativeSync = blockingIO.FxSync
+	syncFile := blockingSync
+	blockingIO.FxSync = *(*uintptr)(unsafe.Pointer(&syncFile))
+}
+
+//go:nocheckptr
+func installBlockingMethods(tls *libc.TLS, file uintptr) {
+	handle := sqlite3.Tsqlite3_file{FpMethods: uintptr(unsafe.Pointer(&blockingIO))}
+	libc.Xmemcpy(tls, file, uintptr(unsafe.Pointer(&handle)), libc.Tsize_t(unsafe.Sizeof(handle)))
 }
 
 func blockingSync(tls *libc.TLS, file uintptr, flags int32) int32 {
