@@ -274,6 +274,17 @@ func (slowProbeBacking) Allocate(_ string, _ uint64, allocate func() (bool, erro
 	return allocate()
 }
 
+// Exercise the actual volume and probe script even where the build-volume
+// CI job cannot start a bubblewrap sandbox.
+type buildVolumeProbeRunner struct{ execRunner }
+
+func (r *buildVolumeProbeRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if err := os.MkdirAll(spec.Workdir, 0700); err != nil {
+		return nil, err
+	}
+	return r.execRunner.Start(ctx, spec)
+}
+
 func TestIsolatedBuildProbeWaitsForSlowMount(t *testing.T) {
 	requireBuildVolume(t)
 	root := t.TempDir()
@@ -286,7 +297,7 @@ func TestIsolatedBuildProbeWaitsForSlowMount(t *testing.T) {
 	installer := isolatedUVSource{path, fmt.Sprintf("%x", sum)}
 	stage := filepath.Join(root, "stage")
 	synctest.Test(t, func(t *testing.T) {
-		c := Cache{run: runtime.New(runtime.Config{})}
+		c := Cache{run: &buildVolumeProbeRunner{}}
 		if err := c.testBuildVolume(t.Context(), stage, installer, slowProbeBacking{}); err != nil {
 			t.Fatal(err)
 		}
