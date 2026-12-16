@@ -1452,7 +1452,7 @@ func (w *worker) checkin() contract.Checkin {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
-		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil && elapsed < contract.EnvironmentBuildLimit {
+		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil {
 			report.BuildElapsed = &elapsed
 		}
 		c.Environments[prep.key] = report

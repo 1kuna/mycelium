@@ -446,9 +446,6 @@ func OtherPreparation(reports map[string]EnvironmentPreparation, key string) str
 	return first
 }
 
-// EnvironmentBuildLimit bounds a background preparation, including downloads.
-const EnvironmentBuildLimit = 2 * time.Hour
-
 // EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
 const EnvironmentRetryDelay = time.Minute
 
