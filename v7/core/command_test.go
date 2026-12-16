@@ -3113,46 +3113,42 @@ func TestCommandDifferential(t *testing.T) {
 		}
 		walk(typ, typ.Name(), func(root reflect.Value, fill func(reflect.Value)) { fill(root) })
 		t.Logf("%s: %d oversized field paths", typ.Name(), len(fields))
-		for start := 0; start < len(fields); start += 7 {
-			group := fields[start:min(start+7, len(fields))]
-			run(fmt.Sprintf("schema-%s-%03d", typ.Name(), start), func(t *testing.T, e *env) trial {
-				inflate := func(record any) {
-					for _, field := range group {
-						t.Log(field.path)
-						field.fill(reflect.ValueOf(record).Elem())
-					}
+		run("schema-"+typ.Name()+"-all", func(t *testing.T, e *env) trial {
+			inflate := func(record any) {
+				for _, field := range fields {
+					t.Log(field.path)
+					field.fill(reflect.ValueOf(record).Elem())
 				}
-				id := e.submit(spec("schema")).ID
-				if typ == reflect.TypeFor[store.Job]() {
-					j := e.stored(id)
-					inflate(&j)
-					if shared := j.Spec.SharedInputs["member"]; shared.SHA256 != "" {
-						// Keep oversized metadata on the NAS input even when
-						// field batching separates NAS and SHA256. An uploaded
-						// archive uses its SHA256 as a file-store identity.
-						if shared.NAS == "" {
-							shared.NAS = "archive"
-						}
+			}
+			id := e.submit(spec("schema")).ID
+			if typ == reflect.TypeFor[store.Job]() {
+				j := e.stored(id)
+				inflate(&j)
+				if shared := j.Spec.SharedInputs["member"]; shared.SHA256 != "" {
+					// An uploaded archive uses its SHA256 as a file-store
+					// identity. Keep oversized metadata on a NAS input.
+					if shared.NAS == "" {
+						shared.NAS = "archive"
 						j.Spec.SharedInputs["member"] = shared
-						local := ref(81)
-						j.Spec.SharedInputs["uploaded"] = contract.SharedInput{SHA256: local.SHA256, SizeBytes: local.SizeBytes}
 					}
-					seedJob(t, e, j)
-				} else {
-					attempt := store.AttemptID(e.start("worker", "session"))
-					e.q.mu.Lock()
-					a := *e.q.attempts[attempt]
-					e.q.mu.Unlock()
-					a.Machine = "disconnected"
-					inflate(&a)
-					must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
-					e.q.mu.Lock()
-					e.q.attempts[attempt] = &a
-					e.q.mu.Unlock()
+					local := ref(81)
+					j.Spec.SharedInputs["uploaded"] = contract.SharedInput{SHA256: local.SHA256, SizeBytes: local.SizeBytes}
 				}
-				return sequence(t, e, id, typ == reflect.TypeFor[store.Attempt]())
-			})
-		}
+				seedJob(t, e, j)
+			} else {
+				attempt := store.AttemptID(e.start("worker", "session"))
+				e.q.mu.Lock()
+				a := *e.q.attempts[attempt]
+				e.q.mu.Unlock()
+				a.Machine = "disconnected"
+				inflate(&a)
+				must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
+				e.q.mu.Lock()
+				e.q.attempts[attempt] = &a
+				e.q.mu.Unlock()
+			}
+			return sequence(t, e, id, typ == reflect.TypeFor[store.Attempt]())
+		})
 	}
 }
 
