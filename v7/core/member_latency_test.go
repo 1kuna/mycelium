@@ -22,14 +22,20 @@ import (
 	"mycelium/v7/store"
 )
 
-func latencyMember(t *testing.T, setup ...func(*env)) *Member {
+func latencyMember(t *testing.T, wideRetainedJobs int, setup ...func(*env)) *Member {
 	t.Helper()
 	env := newEnv(t)
-	const finished, live = 2000, 64
+	const finished, live, manifestFiles = 2000, 64, 512
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		for i := range finished + live {
 			s := spec("python", "train.py", "--epochs", "10")
 			s.Files = contract.FileManifest{"data.csv": ref(i + 1)}
+			if i < wideRetainedJobs {
+				for file := range manifestFiles {
+					name := fmt.Sprintf("dataset/%06d/partition-%04d.csv", i, file)
+					s.Files[name] = ref(finished + live + 1 + i*manifestFiles + file)
+				}
+			}
 			s.Needs.Tools = []string{"fixture-tool"}
 			j := &store.Job{ID: fmt.Sprintf("work%06d", i), Spec: s, State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
 			if i < finished {
@@ -111,7 +117,9 @@ func (c admissionClock) Now() time.Time {
 }
 
 func TestMemberTickControlTurnLatency(t *testing.T) {
-	m := latencyMember(t, func(e *env) {
+	// The migrated observations lack recipe keys, so priming has to read
+	// these individual retained manifests to reconstruct those keys.
+	m := latencyMember(t, 24, func(e *env) {
 		s := spec("python", "fanout.py")
 		s.Files = contract.FileManifest{}
 		for i := range 900 {
@@ -184,6 +192,9 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 	if p99 >= latencyBudget || wait >= latencyBudget {
 		t.Fatalf("writer p99 and overlapping check-in wait must both stay below %v", latencyBudget)
 	}
+	if timing.planPages > 2 {
+		t.Fatalf("plan read %d payload pages, expected at most two for control state", timing.planPages)
+	}
 }
 
 func TestMemberTickRanksResumedJobAtAdmission(t *testing.T) {
@@ -251,7 +262,7 @@ func TestMemberTickRechecksContactAtAdmission(t *testing.T) {
 }
 
 func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
-	m := latencyMember(t)
+	m := latencyMember(t, 0)
 	t.Run("external WAL snapshot", func(t *testing.T) {
 		dsn := url.URL{Scheme: "file", Path: filepath.Join(m.exec.scratch, "projection.db"), RawQuery: "mode=ro"}
 		db, err := sql.Open("sqlite", dsn.String())
@@ -309,7 +320,7 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 	var runningRef contract.AttemptRef
 	var sibling string
 	var clock *contract.FakeClock
-	m := latencyMember(t, func(e *env) {
+	m := latencyMember(t, 0, func(e *env) {
 		clock = e.clock
 		s := spec("python", "train.py")
 		s.Files = contract.FileManifest{}
