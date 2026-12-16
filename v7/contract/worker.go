@@ -253,6 +253,7 @@ type AttemptReport struct {
 	Started         bool               `json:"started"`              // the command itself began; the queue reads StartedAt
 	StartedAt       *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
 	Cause           *Cause             `json:"cause,omitempty"`
+	RefusalLog      []byte             `json:"refusal_log,omitempty"`  // job output committed with a pre-start refusal
 	Checkpoint      *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
 	PrivateData     bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
 	Deletion        *DeletionReceipt   `json:"deletion,omitempty"`
@@ -417,6 +418,9 @@ func (r CheckinReply) FitsControl() bool {
 
 // PreparationLog travels separately because EnvironmentPreparation also
 // appears in shared status and can outlive the receipt that produced it.
+// PreparationLogTailLimit bounds the diagnostic output retained from a setup command.
+const PreparationLogTailLimit = 4096
+
 type PreparationLog struct {
 	PrepareID string `json:"prepare_id"`
 	Tail      string `json:"tail"`

@@ -128,6 +128,24 @@ var _ contract.Environments = (*Cache)(nil)
 // ErrQualification identifies a failure in the extension's check itself.
 var ErrQualification = errors.New("extension qualification failed")
 
+type qualificationError struct {
+	err  error
+	tail []byte
+}
+
+func (e *qualificationError) Error() string { return e.err.Error() }
+func (e *qualificationError) Unwrap() error { return e.err }
+
+// QualificationOutput returns the job-private output kept for the attempt
+// that actually ran the unsuccessful check.
+func QualificationOutput(err error) []byte {
+	var failure *qualificationError
+	if errors.As(err, &failure) {
+		return failure.tail
+	}
+	return nil
+}
+
 // New opens the cache at root and registers it with the machine's sweep.
 func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
 	return newCacheWithClock(root, sweep, run, contract.SystemClock{})
@@ -388,8 +406,18 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
 			if err == nil && r.Check {
-				if err = c.qualify(ctx, r, act, logs); err != nil && qualificationFailure(err) {
-					err = fmt.Errorf("%w: %w", ErrQualification, err)
+				// A launch check's output belongs to its verdict. Capture it
+				// until that verdict is known so a refusal can carry it.
+				var output installerOutput
+				checkLogs := logs
+				if !r.Recheck {
+					checkLogs = struct{ io.Writer }{&output}
+				}
+				err = c.qualify(ctx, r, act, checkLogs)
+				if err != nil && qualificationFailure(err) {
+					err = &qualificationError{err: fmt.Errorf("%w: %w", ErrQualification, err), tail: output.tail}
+				} else if len(output.tail) > 0 {
+					_, _ = logs.Write(output.tail)
 				}
 			}
 			viewStartFailed = (act.Overlay != nil || len(act.SidecarOverlays) > 0) &&
