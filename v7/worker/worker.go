@@ -123,6 +123,7 @@ type worker struct {
 	ledger            string
 	rounds            workerRounds
 	checkinTimes      []time.Duration // owned by the check-in loop
+	lastCheckin       time.Time       // last confirmed response, owned by the check-in loop
 	checkinFailures   int
 	demand            demandState
 	launches          launchCache
@@ -705,8 +706,8 @@ func (w *worker) cycle(ctx context.Context) {
 		log.Printf("worker: prepare check-in: %v", err)
 		return
 	}
-	// A slow queue still answers: wait for the reply. The client abandons
-	// the request only when the queue stops making progress.
+	// Each call is one exchange. The worker owns pacing and any durable
+	// round retry so a failed exchange is reported before the next one.
 	if seal := w.rounds.seal; seal != nil {
 		c.TerminalGeneration = seal.Generation
 	}
@@ -743,7 +744,11 @@ func (w *worker) cycle(ctx context.Context) {
 			w.mu.Unlock()
 		}
 		if ctx.Err() == nil {
-			log.Printf("worker: check-in: %v", err)
+			last := "none"
+			if !w.lastCheckin.IsZero() {
+				last = w.lastCheckin.UTC().Format(time.RFC3339)
+			}
+			log.Printf("worker: check-in round=%d retry=%t elapsed=%s last_confirmed=%s: %v", c.Round, c.Retry, w.clock.Now().Sub(started), last, err)
 			if !w.blockedSaid && runtime.GOOS == "darwin" && errors.Is(err, syscall.EHOSTUNREACH) {
 				w.blockedSaid = true
 				log.Print(localNetworkHint)
@@ -768,6 +773,7 @@ func (w *worker) cycle(ctx context.Context) {
 			log.Printf("worker: confirm check-in: %v", err)
 			return
 		}
+		w.lastCheckin = w.clock.Now()
 		if c.Session != w.session {
 			w.poke()
 			return
@@ -784,6 +790,8 @@ func (w *worker) cycle(ctx context.Context) {
 				return
 			}
 		}
+	} else {
+		w.lastCheckin = w.clock.Now()
 	}
 	w.blockedSaid = false
 	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
