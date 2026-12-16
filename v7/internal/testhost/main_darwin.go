@@ -2,81 +2,179 @@ package testhost
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
 
-// Main gives local macOS suites one shared slot and one Go execution thread.
-// CI runners are dedicated to their jobs and keep their normal parallelism.
+const slotName = "mycelium-test-slot"
+
+// Main bounds native test concurrency across worktrees. The release gate
+// owns the exclusive slot and supplies its own Go parallelism.
 func Main(m *testing.M) int {
-	// The release gate owns the same slot across all its test invocations.
 	if os.Getenv("GATE_DARWIN_TEST_SLOT") == "held" || os.Getenv("CI") == "true" {
 		return m.Run()
 	}
 	runtime.GOMAXPROCS(1)
-	file, err := openSlot()
+	flag.Parse()
+	filter := strings.Trim(flag.Lookup("test.run").Value.String(), "^$.*")
+	focused := filter != "" && filter != "Test"
+	files, err := openSlots(focused)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Mycelium test slot:", err)
 		return 1
 	}
-	defer file.Close()
-	suiteSlot = file
+	defer closeSlots(files)
+	suiteSlots = files
 	return m.Run()
 }
 
-func openSlot() (*os.File, error) {
+func openSlots(focused bool) ([]*os.File, error) {
 	account, err := user.Current()
 	if err != nil {
 		return nil, err
 	}
 	dir := filepath.Join(account.HomeDir, "Library", "Caches")
-	path := filepath.Join(dir, "mycelium-test-slot")
-	if inherited := os.Getenv(slotFD); inherited != "" {
-		fd, err := strconv.Atoi(inherited)
-		if err != nil || fd < 3 {
-			return nil, errors.New("invalid inherited test slot")
-		}
-		file := os.NewFile(uintptr(fd), path)
-		info, err := file.Stat()
-		expected, pathErr := os.Stat(path)
-		if err != nil || pathErr != nil || !os.SameFile(info, expected) {
-			file.Close()
-			return nil, errors.New("inherited descriptor does not name the test slot")
-		}
-		if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-			file.Close()
-			return nil, err
-		}
-		unix.CloseOnExec(fd)
-		return file, nil
-	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
+	path := filepath.Join(dir, slotName)
+	if inherited := os.Getenv(slotFD); inherited != "" {
+		return inheritedSlots(path, inherited)
+	}
+	var files []*os.File
+	mode := unix.LOCK_EX
+	if focused {
+		lane, err := openLane(path)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, lane)
+		mode = unix.LOCK_SH
+	}
+	// A waiting exclusive suite holds admission closed. Focused suites
+	// wait for their lane before entering here, so they cannot delay it.
+	admission, err := lockSlot(path+"-admit", unix.LOCK_EX, false)
+	if err != nil {
+		closeSlots(files)
+		return nil, err
+	}
+	defer admission.Close()
+	gate, err := lockSlot(path, mode, false)
+	if err != nil {
+		closeSlots(files)
+		return nil, err
+	}
+	return append([]*os.File{gate}, files...), nil
+}
+
+func laneCount() int {
+	// Reserve most CPU capacity for the host and keep SQLite I/O bounded
+	// even on larger machines. Each suite gets one Go execution thread.
+	return max(1, min(runtime.NumCPU()/6, 3))
+}
+
+func lanePath(path string, lane int) string {
+	return path + "-" + strconv.Itoa(lane)
+}
+
+func openLane(path string) (*os.File, error) {
+	count := laneCount()
+	first := os.Getpid() % count
+	for offset := range count {
+		file, err := lockSlot(lanePath(path, (first+offset)%count), unix.LOCK_EX, true)
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			return file, err
+		}
+	}
+	return lockSlot(lanePath(path, first), unix.LOCK_EX, false)
+}
+
+func lockSlot(path string, mode int, nonblocking bool) (*os.File, error) {
 	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}
-	err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
-	if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EINTR) {
-		fmt.Fprintln(os.Stderr, "Waiting for another Mycelium test suite")
-		for {
-			err = unix.Flock(fd, unix.LOCK_EX)
-			if !errors.Is(err, unix.EINTR) {
-				break
-			}
+	file := os.NewFile(uintptr(fd), path)
+	if err := flock(fd, mode|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) && !nonblocking {
+			fmt.Fprintln(os.Stderr, "Waiting for another Mycelium test suite")
+			err = flock(fd, mode)
+		}
+		if err != nil {
+			file.Close()
+			return nil, err
 		}
 	}
-	if err != nil {
-		unix.Close(fd)
-		return nil, err
+	return file, nil
+}
+
+func flock(fd, mode int) error {
+	for {
+		err := unix.Flock(fd, mode)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
 	}
-	return os.NewFile(uintptr(fd), path), nil
+}
+
+func inheritedSlots(path, value string) ([]*os.File, error) {
+	descriptors := strings.Split(value, ",")
+	if len(descriptors) > 2 {
+		return nil, errors.New("invalid inherited test slots")
+	}
+	var files []*os.File
+	for i, descriptor := range descriptors {
+		fd, err := strconv.Atoi(descriptor)
+		if err != nil || fd < 3 {
+			closeSlots(files)
+			return nil, errors.New("invalid inherited test slot descriptor")
+		}
+		file := os.NewFile(uintptr(fd), path)
+		files = append(files, file)
+		valid := sameSlot(file, path)
+		if i == 1 {
+			valid = false
+			for lane := range laneCount() {
+				if sameSlot(file, lanePath(path, lane)) {
+					valid = true
+					break
+				}
+			}
+		}
+		if !valid {
+			closeSlots(files)
+			return nil, errors.New("inherited descriptor does not name a test slot")
+		}
+		mode := unix.LOCK_EX
+		if i == 0 && len(descriptors) == 2 {
+			mode = unix.LOCK_SH
+		}
+		if err := flock(fd, mode|unix.LOCK_NB); err != nil {
+			closeSlots(files)
+			return nil, err
+		}
+		unix.CloseOnExec(fd)
+	}
+	return files, nil
+}
+
+func sameSlot(file *os.File, path string) bool {
+	info, err := file.Stat()
+	expected, pathErr := os.Stat(path)
+	return err == nil && pathErr == nil && os.SameFile(info, expected)
+}
+
+func closeSlots(files []*os.File) {
+	for _, file := range files {
+		file.Close()
+	}
 }

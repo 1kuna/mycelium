@@ -30,10 +30,12 @@ build cache under a filesystem lock. They trim allocated cache objects to
 objects left by an interrupted run.
 
 Local macOS runs of core, paged, shared, store, and worker each use one
-Go execution thread and wait for the same filesystem lock across checkouts.
-Replay and crash fixtures inherit their parent's lock. This applies to direct
-`go test` invocations and to gates. A dedicated CI runner with `CI=true` uses
-the regular Go scheduler and package parallelism.
+Go execution thread. A focused `go test -run '^TestName$'` shares a pool
+across checkouts, with one slot per six logical CPUs, at least one and at
+most three. Whole-package runs and the native release gate run exclusively.
+The release gate uses its own Go parallelism. Replay and crash fixtures
+inherit their parent's locks. A dedicated CI runner with `CI=true` uses the
+regular Go scheduler and package parallelism.
 
 ### Lima gates VM disk
 

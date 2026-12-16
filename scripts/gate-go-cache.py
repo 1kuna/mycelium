@@ -127,13 +127,22 @@ def run_release(command, root, lock, cap):
     # Match testhost.openSlot even when the gate isolates HOME.
     directory = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Caches"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    slot = os.open(directory / "mycelium-test-slot", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+    slot = os.open(directory / "mycelium-test-slot", flags, 0o600)
     try:
+        # Close admission while existing focused suites drain. Their children
+        # can still finish using the locks they inherited.
+        admission = os.open(directory / "mycelium-test-slot-admit", flags, 0o600)
         try:
-            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("Waiting for the Mycelium release gate test slot", flush=True)
-            fcntl.flock(slot, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("Waiting for the Mycelium release gate test slot", flush=True)
+                fcntl.flock(admission, fcntl.LOCK_EX)
+                fcntl.flock(slot, fcntl.LOCK_EX)
+        finally:
+            os.close(admission)
         print("Acquired the Mycelium release gate test slot", flush=True)
         return run(command, root, lock, cap, slot)
     finally:
