@@ -112,6 +112,13 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
 		// Keep a completed failure when cancellation or cleanup races with it.
 		buildFailed := failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode != "" || env.IsInstallerExit(err)
+		if !buildFailed && errors.Is(cancellation, context.DeadlineExceeded) && errors.Is(err, cancellation) {
+			// The worker's caller ended its lifetime. That is no verdict on
+			// the recipe, and any outstanding cleanup still holds its permit.
+			w.mu.Unlock()
+			w.poke()
+			return
+		}
 		headroom := environmentHeadroom(failure, err)
 		// Isolated build helpers can report a signal without wrapping cancellation.
 		pressureStoppedBuild := errors.Is(cancellation, errPreparationPressure) &&
