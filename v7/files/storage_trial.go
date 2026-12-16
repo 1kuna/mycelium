@@ -405,7 +405,7 @@ func (s trialStorage) openStored(sha string, size int64) (*os.File, os.FileInfo,
 	return checkedBlob(blob.file, size)
 }
 
-func (s trialStorage) install(ref contract.FileRef, path string) error {
+func (s trialStorage) install(ref contract.FileRef, path string, _ bool) error {
 	if err := s.trial.publish(ref.SHA256, path, ref, 0); err != nil {
 		return err
 	}

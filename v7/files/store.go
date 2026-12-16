@@ -62,7 +62,7 @@ type StoreOption func(*Store)
 // run with the sole writer for that digest.
 type localStorage interface {
 	openStored(string, int64) (*os.File, os.FileInfo, bool, error)
-	install(contract.FileRef, string) error
+	install(contract.FileRef, string, bool) error
 	removeStored(string) error
 	savePrefix(uploadState, int64, hash.Hash) error
 	clearUpload(string)
@@ -241,43 +241,62 @@ func (s *Store) LocalExpiryMarker(sha string) (bool, error) {
 // RestoreLegacyReplacement probes a replacement hidden by a legacy
 // marker. Cold I/O runs without the publication lock. The final hot
 // check and ordered settlement serialize with same-digest uploads.
-func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileRef, current func() (bool, error), settle func(bool) error) error {
+func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileRef, allowCold bool, current func() (bool, error), settle func(bool) error) (needsCold bool, err error) {
 	if !validRef(ref) {
-		return ErrIntegrity
+		return false, ErrIntegrity
 	}
 	sha := ref.SHA256
 	if s.cold != nil {
 		if _, busy := s.cold.mutations.LoadOrStore(sha, struct{}{}); busy {
-			return unavailable()
+			return false, unavailable()
 		}
 		defer s.cold.mutations.Delete(sha)
 	}
-	f, err := os.Open(s.blobPath(sha))
-	hot, err := replacementBlob(f, err, ref)
-	if err != nil {
-		return err
+	path := s.blobPath(sha)
+	var hot os.FileInfo
+	f, err := os.Open(path)
+	if err == nil {
+		hot, err = verifyBlobFile(ctx, f, ref, nil)
+		err = errors.Join(err, f.Close())
+	}
+	if err != nil && !missing(err) {
+		return false, err
 	}
 	var cold bool
-	probedCold := !hot && s.cold != nil
+	probedCold := hot == nil && s.cold != nil
 	if probedCold {
-		cold, err = s.cold.restoreReplacement(ref)
+		if !allowCold {
+			return true, nil
+		}
+		cold, err = s.cold.restoreReplacement(ctx, ref)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	release, err := s.lockPublication(ctx, sha)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer release()
 	if ok, err := current(); err != nil || !ok {
-		return err
+		return false, err
 	}
 	lock := s.placement(sha)
 	lock.Lock()
-	f, err = os.Open(s.blobPath(sha))
-	hot, err = replacementBlob(f, err, ref)
-	present := hot || cold
+	now, err := os.Stat(path)
+	present := cold
+	switch {
+	case err == nil:
+		// A new hot name takes precedence over any cold copy. Verify
+		// that exact inode on the next pass before making it readable.
+		if hot == nil || !os.SameFile(hot, now) || !hot.ModTime().Equal(now.ModTime()) || hot.Size() != now.Size() {
+			err = unavailable()
+		} else {
+			present = true
+		}
+	case missing(err):
+		err = nil
+	}
 	if err == nil && present {
 		marker := s.gonePath(sha)
 		err = unlink(marker)
@@ -287,31 +306,14 @@ func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileR
 	}
 	lock.Unlock()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !present {
 		if peer, _ := s.index.elsewhere(sha, ref.SizeBytes); peer || s.cold != nil && !probedCold {
-			return unavailable()
+			return false, unavailable()
 		}
 	}
-	return settle(present)
-}
-
-// A marker is never evidence of absence. Validate the opened inode and
-// distinguish a verified missing name from an unexpected file or I/O error.
-func replacementBlob(f *os.File, err error, ref contract.FileRef) (bool, error) {
-	if missing(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	info, err := f.Stat()
-	if err == nil && (!info.Mode().IsRegular() || info.Size() != ref.SizeBytes) {
-		err = ErrIntegrity
-	}
-	err = errors.Join(err, f.Close())
-	return err == nil, err
+	return false, settle(present)
 }
 
 func (s *Store) Expired(ctx context.Context, ref contract.FileRef) (bool, error) {
@@ -399,6 +401,10 @@ func (s *Store) Put(ctx context.Context, r io.Reader, ref contract.FileRef) erro
 	if err != nil || ok {
 		return err
 	}
+	return s.putVerified(ctx, r, ref, false)
+}
+
+func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef, reconcile bool) error {
 	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
 	if err != nil {
 		return err
@@ -409,7 +415,7 @@ func (s *Store) Put(ctx context.Context, r io.Reader, ref contract.FileRef) erro
 	if err := copyVerifiedFile(r, tmp, ref); err != nil {
 		return err
 	}
-	return s.place(ctx, ref, tmp)
+	return s.place(ctx, ref, tmp, reconcile)
 }
 
 // Remove removes bytes for the retention sweep. The tombstone is written
@@ -502,13 +508,22 @@ func (s *Store) presentLocal(sha string, size int64) (bool, error) {
 
 // place publishes verified local bytes, then commits their index entry
 // before acknowledgement.
-func (s *Store) place(ctx context.Context, ref contract.FileRef, path string) error {
+func (s *Store) place(ctx context.Context, ref contract.FileRef, path string, reconcile bool) error {
 	release, err := s.lockPublication(ctx, ref.SHA256)
 	if err != nil {
 		return err
 	}
 	defer release()
-	if err := s.placeLocked(ref, path); err != nil {
+	if reconcile {
+		// The fetch was authorized by quarantine. A concurrent upload
+		// or expiry may have settled that state before the bytes arrived.
+		_, err := s.expired(ctx, ref.SHA256)
+		var status *contract.APIError
+		if !errors.As(err, &status) || status.Code != contract.CodeFileReconciliationPending {
+			return unavailable()
+		}
+	}
+	if err := s.placeLocked(ref, path, reconcile); err != nil {
 		return err
 	}
 	if s.stored != nil {
@@ -517,30 +532,32 @@ func (s *Store) place(ctx context.Context, ref contract.FileRef, path string) er
 	return nil
 }
 
-func (s *Store) placeLocked(ref contract.FileRef, path string) error {
+func (s *Store) placeLocked(ref contract.FileRef, path string, replace bool) error {
 	sha := ref.SHA256
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := s.local.install(ref, path); err != nil {
+	if err := s.local.install(ref, path, replace); err != nil {
 		return err
 	}
 	s.index.landed(ref)
 	return nil
 }
 
-func (s *Store) install(ref contract.FileRef, path string) error {
+func (s *Store) install(ref contract.FileRef, path string, replace bool) error {
 	sha := ref.SHA256
-	f, _, _, err := openBlob(s.root, sha, ref.SizeBytes)
-	if f != nil {
-		f.Close()
-		if err := s.syncHotName(s.blobPath(sha)); err != nil {
+	if !replace {
+		f, _, _, err := openBlob(s.root, sha, ref.SizeBytes)
+		if f != nil {
+			f.Close()
+			if err := s.syncHotName(s.blobPath(sha)); err != nil {
+				return err
+			}
+			return unlink(path)
+		}
+		if err != nil {
 			return err
 		}
-		return unlink(path)
-	}
-	if err != nil {
-		return err
 	}
 	if err := s.makeShard(sha); err != nil {
 		return err
@@ -891,7 +908,7 @@ func (s *Store) finishUpload(st uploadState) error {
 		return ErrIntegrity
 	}
 	ref := contract.FileRef{SHA256: st.SHA256, SizeBytes: st.Size}
-	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256)); err != nil {
+	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256), false); err != nil {
 		return err
 	}
 	os.Remove(s.statePath(st.SHA256))

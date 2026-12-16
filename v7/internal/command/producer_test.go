@@ -65,12 +65,12 @@ func TestCommandProducers(t *testing.T) {
 	// through a shared helper. A new caller or an extra call fails closed.
 	sites := map[string]bool{
 		"serveBlob.reused": true, "relayBlob.reused": true, "Put.stored": true, "place.stored": true,
-		"Put.place": true, "finishUpload.place": true,
+		"putVerified.place": true, "finishUpload.place": true,
 		"create.finishUpload": true, "patch.finishUpload": true,
 		"create.createUpload": true, "serveProjectWheel.putProjectWheel": true,
 		"admitRequest.refused": true, "reserve.refused": true,
 		"servePreflight.admitRequest/preflight": true,
-		"Put.reserve/upload":                    true, "createUpload.reserve/upload": true,
+		"putVerified.reserve/upload":            true, "createUpload.reserve/upload": true,
 		"putProjectWheel.reserve/upload": true, "restoreUpload.reserve/upload_restore": true,
 	}
 	set := token.NewFileSet()

@@ -414,7 +414,7 @@ func readResumeInput(v *paged.View, id string, request contract.ResumeJobRequest
 	return input, required, nil
 }
 
-func (m *Member) verifyResume(ctx context.Context, id string, request contract.ResumeJobRequest) (string, resumeInput, error) {
+func (m *Member) verifyResume(ctx context.Context, id string, request contract.ResumeJobRequest) (string, resumeInput, map[string]contract.FileRef, error) {
 	var full string
 	var input resumeInput
 	var required map[string]contract.FileRef
@@ -427,21 +427,21 @@ func (m *Member) verifyResume(ctx context.Context, id string, request contract.R
 		return err
 	})
 	if err != nil || len(required) == 0 {
-		return full, input, err
+		return full, input, required, err
 	}
 	if m.config.Blobs == nil {
-		return "", input, apiErr(410, contract.CodeResultExpired, "files required to resume this job are unavailable")
+		return "", input, nil, apiErr(410, contract.CodeResultExpired, "files required to resume this job are unavailable")
 	}
 	for _, sha := range slices.Sorted(maps.Keys(required)) {
 		present, err := m.config.Blobs.Stat(ctx, required[sha])
 		if err != nil {
-			return "", input, err
+			return "", input, nil, err
 		}
 		if !present {
-			return "", input, apiErr(410, contract.CodeResultExpired, "files required to resume this job are unavailable")
+			return "", input, nil, apiErr(410, contract.CodeResultExpired, "files required to resume this job are unavailable")
 		}
 	}
-	return full, input, nil
+	return full, input, required, nil
 }
 
 func checkRecoveryFile(v *paged.View, sha string) error {
@@ -455,9 +455,63 @@ func checkRecoveryFile(v *paged.View, sha string) error {
 	return requireReconciledFile(v, sha)
 }
 
+// Track the expiry batches overlapping a verification. The gate orders
+// their publication against resume admission while check-ins keep using
+// the ordinary writer. Resume verifies manifests and blobs before taking the gate.
+type resumeCheck struct {
+	touched map[string]bool
+}
+
+func (m *Member) expireFileRequest(ctx context.Context, op command.Op, body any, items []sweepItem) error {
+	m.fileExpiry.Lock()
+	defer m.fileExpiry.Unlock()
+	if err := m.request(ctx, command.Request{Op: op}, body, 0, true, nil); err != nil {
+		return err
+	}
+	for check := range m.resumeChecks {
+		for _, item := range items {
+			check.touched[item.File.SHA256] = true
+		}
+	}
+	return nil
+}
+
+func (m *Member) resumeVerified(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
+	check := &resumeCheck{touched: map[string]bool{}}
+	m.fileExpiry.Lock()
+	if m.resumeChecks == nil {
+		m.resumeChecks = make(map[*resumeCheck]struct{})
+	}
+	m.resumeChecks[check] = struct{}{}
+	m.fileExpiry.Unlock()
+	full, input, required, err := m.verifyResume(ctx, id, r)
+	m.fileExpiry.Lock()
+	defer m.fileExpiry.Unlock()
+	delete(m.resumeChecks, check)
+	if err != nil {
+		return contract.Job{}, err
+	}
+	if input.JobDigest != [32]byte{} && len(check.touched) != 0 {
+		for sha := range check.touched {
+			if _, used := required[sha]; used {
+				return contract.Job{}, errResumeExpiryMoved
+			}
+		}
+		// No referenced digest was touched. Bind the original verification
+		// to the newer revision without rereading its manifest or blobs.
+		if err := m.read(ctx, func(v *paged.View) error {
+			input.ExpiryRevision, err = readFileExpiryRevision(v)
+			return err
+		}); err != nil {
+			return contract.Job{}, err
+		}
+	}
+	return m.jobRequest(ctx, command.Request{Op: command.Resume, First: full}, input)
+}
+
 func (m *Member) Resume(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
 	for {
-		job, err := m.jobRequest(ctx, command.Request{Op: command.Resume, First: id}, r)
+		job, err := m.resumeVerified(ctx, id, r)
 		if !errors.Is(err, errResumeExpiryMoved) {
 			return job, err
 		}
@@ -466,6 +520,7 @@ func (m *Member) Resume(ctx context.Context, id string, r contract.ResumeJobRequ
 		}
 	}
 }
+
 func (m *Member) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
 	var out contract.Cancellation
 	err := m.request(ctx, command.Request{Op: command.Cancel, First: id}, nil, 0, false, receiptValue(&out))

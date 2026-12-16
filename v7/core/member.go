@@ -32,6 +32,9 @@ type Member struct {
 	opened            readiness
 	contact           *Queue
 	renewals          sync.Mutex
+	legacyProbes      sync.Map
+	fileExpiry        sync.Mutex
+	resumeChecks      map[*resumeCheck]struct{}
 	demand            demandReader
 	retentionReported atomic.Bool
 	planned           time.Time // last ordered plan; ticks plan at most every memberPlanEvery
@@ -114,13 +117,7 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if term == 0 {
 		return shared.ErrUnavailable
 	}
-	if req.Op == command.Resume {
-		id, input, err := m.verifyResume(ctx, req.First, body.(contract.ResumeJobRequest))
-		if err != nil {
-			return err
-		}
-		req.First, body = id, input
-	}
+
 	if submit, ok := body.(contract.SubmitRequest); ok {
 		raw, err := json.Marshal(submit.Spec)
 		if err != nil {

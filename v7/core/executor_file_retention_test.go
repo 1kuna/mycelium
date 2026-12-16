@@ -373,14 +373,19 @@ func TestMemberResumeIgnoresUnrelatedExpiry(t *testing.T) {
 	for _, file := range []contract.FileRef{input, marker} {
 		must(t, m.FileStored(ctx, file))
 	}
+	checks := 0
 	blobs := m.config.Blobs
 	m.config.Blobs = expiryOnStat{Blobs: blobs, expire: func() error {
+		checks++
 		return m.ExpireFiles(ctx, now.Add(-DefaultFileRetention))
 	}}
 	job, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
 	must(t, err)
 	if job.State != contract.StateQueued {
 		t.Fatalf("resume after unrelated expiry returned %s", job.State)
+	}
+	if checks != 2 {
+		t.Fatalf("unrelated expiry repeated verification: %d blob checks for two files", checks)
 	}
 	expired, err := m.FileExpired(ctx, other.SHA256)
 	must(t, err)
@@ -400,6 +405,7 @@ func TestMemberResumesWith32000Inputs(t *testing.T) {
 	}
 	marker := ref(32_001)
 	env.blobs.add(marker)
+	must(t, env.q.FileStored(t.Context(), ref(32_002)))
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		return tx.PutJob(&store.Job{ID: "recoverable", Spec: spec, State: contract.StateFailed,
 			Diagnostic: "infrastructure_retries_exhausted", FinishedAt: tptr(t0), Queued: t0, Revision: 1,
@@ -410,9 +416,26 @@ func TestMemberResumesWith32000Inputs(t *testing.T) {
 	m := readMember(t, env, e)
 	ctx := t.Context()
 	must(t, m.SetSetting(ctx, "large-resume-test", []byte("true")))
+	env.clock.Advance(DefaultFileRetention + time.Hour)
+	checks := 0
+	m.config.Blobs = expiryOnStat{Blobs: m.config.Blobs, expire: func() error {
+		checks++
+		if checks == 1 {
+			return m.ExpireFiles(ctx, env.clock.Now().Add(-DefaultFileRetention))
+		}
+		return nil
+	}}
 	job, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
 	must(t, err)
 	if job.State != contract.StateQueued {
 		t.Fatalf("resume with %d inputs returned %s", len(spec.Files), job.State)
+	}
+	if checks != len(spec.Files)+1 {
+		t.Fatalf("unrelated expiry repeated verification: %d checks for %d files", checks, len(spec.Files)+1)
+	}
+	expired, err := m.FileExpired(ctx, ref(32_002).SHA256)
+	must(t, err)
+	if !expired {
+		t.Fatal("unrelated upload was not expired during verification")
 	}
 }

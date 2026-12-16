@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -183,7 +185,7 @@ func pendingLegacyReplacement(v *paged.View, sha string) (bool, error) {
 func requireReconciledFile(v *paged.View, sha string) error {
 	pending, err := pendingLegacyReplacement(v, sha)
 	if pending && err == nil {
-		return apiErr(503, contract.CodeFileStoreUnavailable, "file availability is pending legacy expiry reconciliation")
+		return apiErr(503, contract.CodeFileReconciliationPending, "file availability is pending legacy expiry reconciliation")
 	}
 	return err
 }
@@ -213,10 +215,15 @@ func (r legacyReplacementResult) apply(t *store.PagedTx, f command.Facts) (bool,
 	return true, putJSON(b, maintenanceKey(fileExpiryRevision, 0), f.Sequence+1)
 }
 
-// ReconcileLegacyReplacements visits pending items without pinning a queue
-// snapshot across a volume probe. A failed item remains pending for retry.
+type legacyReplacementStore interface {
+	RestoreLegacyReplacement(context.Context, contract.FileRef, bool, func() (bool, error), func(bool) error) (bool, error)
+}
+
+// ReconcileLegacyReplacements settles hot copies before starting any cold
+// work. Each unresolved digest may have one independent cold probe in flight.
 func (m *Member) ReconcileLegacyReplacements(ctx context.Context) error {
 	after := maintenanceKey(legacyReplacement, 0)
+	var cold []sweepItem
 	var first error
 	for ctx.Err() == nil {
 		var item sweepItem
@@ -232,37 +239,65 @@ func (m *Member) ReconcileLegacyReplacements(ctx context.Context) error {
 			return readJSON(v, after, &item)
 		})
 		if errors.Is(err, io.EOF) {
-			return first
+			break
 		}
 		if err != nil {
 			return err
 		}
-		blobs, ok := m.config.Blobs.(interface {
-			RestoreLegacyReplacement(context.Context, contract.FileRef, func() (bool, error), func(bool) error) error
-		})
-		if !ok {
-			return errors.New("cannot reconcile legacy expiry without its blob store")
-		}
 		sha := item.File.SHA256
-		err = blobs.RestoreLegacyReplacement(ctx, item.File.FileRef, func() (bool, error) {
-			var current bool
-			err := m.read(ctx, func(v *paged.View) error {
-				var pending sweepItem
-				err := readJSON(v, fileKey(legacyReplacement, sha), &pending)
-				if errors.Is(err, paged.ErrMissing) {
-					return nil
-				}
-				current = pending.Generation == item.Generation
-				return err
-			})
-			return current, err
-		}, func(present bool) error {
-			result := legacyReplacementResult{SHA: sha, Generation: item.Generation, Present: present}
-			return m.request(ctx, command.Request{Op: command.SettleLegacyReplacement}, result, 0, true, nil)
-		})
+		if started, busy := m.legacyProbes.Load(sha); busy {
+			log.Printf("queue: legacy file %s still checking NAS since %s", sha, started.(time.Time).UTC().Format(time.RFC3339))
+			continue
+		}
+		needsCold, err := m.reconcileLegacyReplacement(ctx, item, false)
 		if err != nil && first == nil {
 			first = err
 		}
+		if needsCold {
+			cold = append(cold, item)
+		}
 	}
-	return ctx.Err()
+	for _, item := range cold {
+		sha := item.File.SHA256
+		started := m.clock.Now()
+		if _, busy := m.legacyProbes.LoadOrStore(sha, started); busy {
+			continue
+		}
+		go func() {
+			defer m.legacyProbes.Delete(sha)
+			log.Printf("queue: legacy file %s checking NAS since %s", sha, started.UTC().Format(time.RFC3339))
+			_, err := m.reconcileLegacyReplacement(ctx, item, true)
+			if ctx.Err() == nil {
+				log.Printf("queue: legacy file %s NAS check ended after %s (error=%v)", sha, m.clock.Now().Sub(started), err)
+			}
+		}()
+	}
+	return first
+}
+
+func (m *Member) reconcileLegacyReplacement(ctx context.Context, item sweepItem, allowCold bool) (bool, error) {
+	blobs, ok := m.config.Blobs.(legacyReplacementStore)
+	if !ok {
+		return false, errors.New("cannot reconcile legacy expiry without its blob store")
+	}
+	sha := item.File.SHA256
+	return blobs.RestoreLegacyReplacement(ctx, item.File.FileRef, allowCold, func() (bool, error) {
+		var current bool
+		err := m.read(ctx, func(v *paged.View) error {
+			var pending sweepItem
+			err := readJSON(v, fileKey(legacyReplacement, sha), &pending)
+			if errors.Is(err, paged.ErrMissing) {
+				return nil
+			}
+			current = pending.Generation == item.Generation
+			return err
+		})
+		return current, err
+	}, func(present bool) error {
+		result := legacyReplacementResult{SHA: sha, Generation: item.Generation, Present: present}
+		if present {
+			return m.request(ctx, command.Request{Op: command.SettleLegacyReplacement}, result, 0, true, nil)
+		}
+		return m.expireFileRequest(ctx, command.SettleLegacyReplacement, result, []sweepItem{item})
+	})
 }

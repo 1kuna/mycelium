@@ -161,17 +161,19 @@ func openColdBlob(root *os.Root, sha string, size int64, checkExpiry bool) (*os.
 
 // restoreReplacement checks the bytes behind an old cold marker. The
 // caller owns the digest's cold mutation slot through settlement.
-func (c *ColdTier) restoreReplacement(ref contract.FileRef) (bool, error) {
+func (c *ColdTier) restoreReplacement(ctx context.Context, ref contract.FileRef) (bool, error) {
 	root, err := c.open()
 	if err != nil {
 		return false, err
 	}
 	defer root.Close()
 	path := blobPath("", ref.SHA256)
-	f, err := root.Open(path)
-	present, err := replacementBlob(f, err, ref)
-	if err != nil || !present {
-		return present, err
+	err = c.verify(root, path, ref, ctx)
+	if missing(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 	if err := root.Remove(path + ".expired"); err != nil && !missing(err) {
 		return false, err

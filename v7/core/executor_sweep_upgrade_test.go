@@ -29,7 +29,9 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	replacement := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(bytes))), SizeBytes: int64(len(bytes))}
 	lostBytes := "replacement unlinked by the old sweep"
 	lost := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(lostBytes))), SizeBytes: int64(len(lostBytes))}
-	refs := []contract.FileRef{ref(1), ref(2), ref(3), replacement, lost}
+	coldBytes := "second replacement survived on cold storage"
+	coldRef := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(coldBytes))), SizeBytes: int64(len(coldBytes))}
+	refs := []contract.FileRef{ref(1), ref(2), ref(3), replacement, lost, coldRef}
 	for _, file := range refs {
 		must(t, env.q.FileStored(ctx, file))
 	}
@@ -79,6 +81,9 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	jobCommandAt(t, e, command.Request{Op: command.FileStored}, replacement, workerChoices(e, 2))
 	must(t, blobs.Put(ctx, strings.NewReader(lostBytes), lost))
 	jobCommandAt(t, e, command.Request{Op: command.FileStored}, lost, workerChoices(e, 2))
+	must(t, blobs.Put(ctx, strings.NewReader(coldBytes), coldRef))
+	jobCommandAt(t, e, command.Request{Op: command.FileStored}, coldRef, workerChoices(e, 2))
+	must(t, blobs.RemoveGuarded(ctx, coldRef, func() (bool, error) { return true, nil }))
 	// The old unlink had already passed its fence check when the upload
 	// committed. Crash after the marker for the first replacement, and
 	// after unlinking the bytes for the second.
@@ -105,7 +110,7 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	}
 	must(t, e.data.Read(ctx, func(v *paged.View) error {
 		for _, key := range []paged.Key{maintenanceKey(legacySweepHeader, 0), maintenanceKey(legacySweepSuccess, 1),
-			maintenanceKey(sweepItems, 1), maintenanceKey(sweepItems, 2), maintenanceKey(sweepItems, 3), maintenanceKey(sweepItems, 4), maintenanceKey(sweepItems, 5),
+			maintenanceKey(sweepItems, 1), maintenanceKey(sweepItems, 2), maintenanceKey(sweepItems, 3), maintenanceKey(sweepItems, 4), maintenanceKey(sweepItems, 5), maintenanceKey(sweepItems, 6),
 			fileKey(fileCleanup, ref(3).SHA256), fileKey(fileCleanup, replacement.SHA256)} {
 			if err := readJSON(v, key, new(any)); !errors.Is(err, paged.ErrMissing) {
 				return fmt.Errorf("legacy sweep row %+v survived: %v", key, err)
@@ -124,14 +129,19 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 		}
 		response := httptest.NewRecorder()
 		blobs.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/files/blobs/"+lost.SHA256, nil))
-		if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), contract.CodeFileStoreUnavailable) {
+		if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), contract.CodeFileReconciliationPending) {
 			t.Fatalf("quarantined replacement: %d %s", response.Code, response.Body.String())
 		}
 		must(t, m.SetSetting(ctx, "available", []byte("true")))
 	}
 	checkServing()
-	if err := m.ReconcileLegacyReplacements(ctx); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing NAS should leave a visible error: %v", err)
+	missingNAS := stalledLegacyRestore{Store: blobs, done: make(chan legacyProbeResult, 2)}
+	m.config.Blobs = missingNAS
+	must(t, m.ReconcileLegacyReplacements(ctx))
+	for range 2 {
+		if err := waitLegacyProbe(t, missingNAS.done).err; !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("missing NAS should leave a visible error: %v", err)
+		}
 	}
 	checkServing()
 	got, err := blobs.Open(ctx, replacement)
@@ -149,7 +159,11 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	m = readMember(t, env, e)
 	m.seal = &contract.TerminalSeal{}
 	blobs.WithColdTier(cold, "", 0, m, env.clock, nil)
-	stalled := stalledLegacyRestore{Store: blobs, entered: make(chan struct{}), release: make(chan struct{})}
+	coldPath := filepath.Join(cold, "blobs", coldRef.SHA256[:2], coldRef.SHA256)
+	must(t, os.MkdirAll(filepath.Dir(coldPath), 0o700))
+	must(t, os.WriteFile(coldPath, []byte(coldBytes), 0o600))
+	stalled := stalledLegacyRestore{Store: blobs, blocked: lost, entered: make(chan struct{}),
+		release: make(chan struct{}), done: make(chan legacyProbeResult, 2)}
 	m.config.Blobs = stalled
 	// The configured replacement probe is blocked from the moment this
 	// startup begins. Only the later maintenance pass should enter it.
@@ -162,18 +176,23 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	default:
 	}
 	checkServing()
-	done := make(chan error, 1)
-	go func() { done <- m.ReconcileLegacyReplacements(ctx) }()
+	must(t, m.ReconcileLegacyReplacements(ctx))
 	select {
 	case <-stalled.entered:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing replacement did not enter the stalled NAS probe")
+	}
+	result := waitLegacyProbe(t, stalled.done)
+	must(t, result.err)
+	if result.ref != coldRef {
+		t.Fatalf("wrong reconciliation completed while NAS lookup stalled: %+v", result.ref)
 	}
 	checkServing()
-	must(t, os.Mkdir(cold, 0o700))
+	got, err = blobs.Open(ctx, coldRef)
+	must(t, err)
+	must(t, got.Close())
 	close(stalled.release)
-	must(t, <-done)
-	m.config.Blobs = blobs
+	must(t, waitLegacyProbe(t, stalled.done).err)
 
 	var reclaimed []SweepTarget
 	must(t, m.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
@@ -200,19 +219,43 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	}
 }
 
-type stalledLegacyRestore struct {
-	*files.Store
-	entered, release chan struct{}
+type legacyProbeResult struct {
+	ref contract.FileRef
+	err error
 }
 
-func (s stalledLegacyRestore) RestoreLegacyReplacement(ctx context.Context, ref contract.FileRef, current func() (bool, error), settle func(bool) error) error {
-	close(s.entered)
+func waitLegacyProbe(t *testing.T, done <-chan legacyProbeResult) legacyProbeResult {
+	t.Helper()
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.release:
-		return s.Store.RestoreLegacyReplacement(ctx, ref, current, settle)
+	case result := <-done:
+		return result
+	case <-time.After(5 * time.Second):
+		t.Fatal("legacy probe did not finish")
+		return legacyProbeResult{}
 	}
+}
+
+type stalledLegacyRestore struct {
+	*files.Store
+	blocked          contract.FileRef
+	entered, release chan struct{}
+	done             chan legacyProbeResult
+}
+
+func (s stalledLegacyRestore) RestoreLegacyReplacement(ctx context.Context, ref contract.FileRef, allowCold bool, current func() (bool, error), settle func(bool) error) (bool, error) {
+	if allowCold && ref == s.blocked {
+		close(s.entered)
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-s.release:
+		}
+	}
+	needsCold, err := s.Store.RestoreLegacyReplacement(ctx, ref, allowCold, current, settle)
+	if allowCold {
+		s.done <- legacyProbeResult{ref, err}
+	}
+	return needsCold, err
 }
 
 type timedFileExpiry struct {

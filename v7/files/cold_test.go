@@ -1059,7 +1059,7 @@ func TestRestoreLegacyReplacementFromCold(t *testing.T) {
 	cold.restoring.Store(true)
 	writeFile(t, path+".expired", nil)
 	var restored bool
-	err := s.RestoreLegacyReplacement(t.Context(), ref, func() (bool, error) { return true, nil }, func(present bool) error {
+	_, err := s.RestoreLegacyReplacement(t.Context(), ref, true, func() (bool, error) { return true, nil }, func(present bool) error {
 		restored = present
 		return nil
 	})
@@ -1097,12 +1097,13 @@ func TestLegacyReplacementProbeDoesNotBlockUpload(t *testing.T) {
 	settled := false
 	done := make(chan error, 1)
 	go func() {
-		done <- s.RestoreLegacyReplacement(ctx, ref, func() (bool, error) {
+		_, err := s.RestoreLegacyReplacement(ctx, ref, true, func() (bool, error) {
 			return !published, nil
 		}, func(bool) error {
 			settled = true
 			return nil
 		})
+		done <- err
 	}()
 	select {
 	case <-entered:
@@ -1119,4 +1120,37 @@ func TestLegacyReplacementProbeDoesNotBlockUpload(t *testing.T) {
 		t.Fatalf("superseded probe settled = %t, %v", settled, err)
 	}
 	readBlob(t, s, ref, contents)
+}
+
+func TestLegacyReplacementRejectsSameSizeCorruption(t *testing.T) {
+	for _, tier := range []string{"hot", "cold"} {
+		t.Run(tier, func(t *testing.T) {
+			s, cold, index, _ := coldFixture(t)
+			const contents = "verified content"
+			ref := putHot(t, s, index, contents)
+			if err := s.expireLocal(ref); err != nil {
+				t.Fatal(err)
+			}
+			root := s.root
+			if tier == "cold" {
+				root = cold.path
+			}
+			path := blobPath(root, ref.SHA256)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, path, []byte(strings.Repeat("X", len(contents))))
+			writeFile(t, path+".expired", nil)
+			_, err := s.RestoreLegacyReplacement(t.Context(), ref, true, func() (bool, error) { return true, nil }, func(bool) error {
+				t.Error("settled a corrupt copy")
+				return nil
+			})
+			if !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("same-size corrupt %s replacement returned %v", tier, err)
+			}
+			if _, err := os.Stat(path + ".expired"); err != nil {
+				t.Fatalf("removed the %s quarantine marker: %v", tier, err)
+			}
+		})
+	}
 }

@@ -123,7 +123,7 @@ func (m *Member) ExpireFiles(ctx context.Context, before time.Time) error {
 			return err
 		}
 		if len(batch.Items) != 0 {
-			err = m.request(ctx, command.Request{Op: command.CondemnFiles}, batch, 0, true, nil)
+			err = m.expireFileRequest(ctx, command.CondemnFiles, batch, batch.Items)
 			if errors.Is(err, errFileRenewalPending) || errors.Is(err, errFileCustodyMoved) {
 				continue
 			}
