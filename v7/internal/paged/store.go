@@ -152,6 +152,7 @@ type Store struct {
 	tickReads     *sql.DB
 	workerReads   *sql.DB
 	dirty         chan struct{}
+	stopWAL       func() error
 	workIndex     struct {
 		command [32]byte
 		gen     int64
@@ -231,14 +232,11 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact 
 	if filepath.VolumeName(abs) != "" {
 		path = "/" + path
 	}
-	// The writer has its own connection.
-	// Long scans resume by index, so checkpoints can recycle the WAL.
-	// Allow a normal worker round to reuse the same WAL across its durable
-	// steps. Leave half the disk reserve for the transaction crossing the
-	// checkpoint threshold, including its frame headers.
+	// The writer never runs a checkpoint in its commit hook. WAL
+	// backfill has a separate connection and never takes the writer turn.
 	pages := (limits.DiskBytes - walReserve - 2*limits.SnapshotBytes) / 4096
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"+
-		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(1024)"+
+		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(0)"+
 		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", pages)}
 	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
 	if err == nil {
@@ -294,6 +292,8 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact 
 		s.Close()
 		return nil, errors.Join(ErrBase, err)
 	}
+	dsn.RawQuery = walCheckpointQuery
+	s.stopWAL = startWALCheckpoints(dsn.String())
 	return s, nil
 }
 
@@ -381,8 +381,11 @@ func (s *Store) close(keepLock bool) error {
 	s.wake()
 	s.mu.Unlock()
 	var err error
+	if s.stopWAL != nil {
+		err = s.stopWAL()
+	}
 	if s.cold != nil {
-		err = s.cold.Close()
+		err = errors.Join(err, s.cold.Close())
 	}
 	for _, reads := range []*sql.DB{s.readers, s.controlReads, s.decisionReads, s.tickReads, s.workerReads} {
 		if reads != nil {

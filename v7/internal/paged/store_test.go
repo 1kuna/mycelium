@@ -229,6 +229,7 @@ func TestPagedConcurrentPins(t *testing.T) {
 	if err := s.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
+	stopBackgroundCheckpoint(t, s)
 	var busy, frames, checkpointed int
 	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed); err != nil || busy != 0 || frames != 0 {
 		t.Fatalf("reader pins WAL: %d %d %v", busy, frames, err)
@@ -1003,6 +1004,7 @@ func TestPagedBulkReaderPool(t *testing.T) {
 func TestReadBackupExcludesWriter(t *testing.T) {
 	dir := t.TempDir()
 	s := open(t, dir)
+	stopBackgroundCheckpoint(t, s)
 	var busy, frames, done int
 	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &done); err != nil || busy != 0 || frames != 0 {
 		t.Fatal("checkpoint", busy, frames, err)
