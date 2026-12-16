@@ -77,18 +77,18 @@ func compareSweepEnvelope(t *testing.T) {
 	// Exercise physical acknowledgement through the serving writer at the
 	// same cap. Every file must leave the logical index before its unlink.
 	beforeReclaim := r.data.Current().Index
-	removed := 0
+	reclaimed := 0
 	must(t, m.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
 		_, found, err := m.IndexedFile(target.Ref.SHA256)
 		must(t, err)
 		if found {
 			t.Fatalf("file %s still indexed at reclaim", target.Ref.SHA256)
 		}
-		removed++
+		reclaimed++
 		return nil
 	}))
-	if turns := r.data.Current().Index - beforeReclaim; removed != fileCount || turns != uint64((fileCount+pruneDecision-1)/pruneDecision) {
-		t.Fatalf("reclaimed %d of %d files in %d decisions", removed, fileCount, turns)
+	if turns := r.data.Current().Index - beforeReclaim; reclaimed != fileCount || turns != uint64((fileCount+pruneDecision-1)/pruneDecision) {
+		t.Fatalf("reclaimed %d of %d files in %d decisions", reclaimed, fileCount, turns)
 	}
 }
 
