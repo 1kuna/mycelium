@@ -258,19 +258,27 @@ func (s stalledLegacyRestore) RestoreLegacyReplacement(ctx context.Context, ref 
 	return needsCold, err
 }
 
-type timedFileExpiry struct {
+type observedFileExpiry struct {
 	memberOwner
-	turns   []shared.DecisionTiming
+	turns   []fileExpiryTurn
 	outputs int64
 }
 
-func (o *timedFileExpiry) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+type fileExpiryTurn struct {
+	timing         shared.DecisionTiming
+	pages, records int64
+	steps          uint64
+}
+
+func (o *observedFileExpiry) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
 	if in.Op != command.CondemnFiles {
 		return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
 	}
 	meter := paged.ReadMeter{Space: paged.Output}
 	c, root, err := o.memberOwner.Decide(meter.Context(ctx), term, in, src, f, background, fence)
-	o.turns = append(o.turns, c.Timing)
+	o.turns = append(o.turns, fileExpiryTurn{
+		timing: c.Timing, pages: meter.Pages.Load(), records: meter.Records.Load(), steps: c.Facts.Steps,
+	})
 	o.outputs += meter.SpaceRecords.Load() + meter.SpacePages.Load()
 	return c, root, err
 }
@@ -314,7 +322,7 @@ func TestMemberFileExpiryPreparesFanoutOnceOutsideWriter(t *testing.T) {
 	ctx := t.Context()
 	must(t, m.SetSetting(ctx, "expiry-test", []byte("true")))
 	env.clock.Advance(DefaultFileRetention + time.Hour)
-	owner := &timedFileExpiry{memberOwner: m.memberOwner}
+	owner := &observedFileExpiry{memberOwner: m.memberOwner}
 	m.memberOwner = owner
 	meter := paged.ReadMeter{Space: paged.Output}
 	must(t, m.ExpireFiles(meter.Context(ctx), env.clock.Now().Add(-DefaultFileRetention)))
@@ -326,11 +334,14 @@ func TestMemberFileExpiryPreparesFanoutOnceOutsideWriter(t *testing.T) {
 	if got := meter.SpaceRecords.Load(); got < finished*outputs || got > finished*outputs+finished+1 {
 		t.Fatalf("expiry scanned %d output records for %d files", got, finished*outputs)
 	}
-	for _, timing := range owner.turns {
-		hold := writerHold(timing)
-		t.Logf("expiry writer held %s, durable sync %s", hold, timing.Sync)
-		if hold-timing.Sync >= time.Second {
-			t.Fatalf("expiry writer held %s excluding durable sync", hold-timing.Sync)
+	for _, turn := range owner.turns {
+		t.Logf("expiry writer read %d pages and %d records across %d steps, held %s, durable sync %s",
+			turn.pages, turn.records, turn.steps, writerHold(turn.timing), turn.timing.Sync)
+		// A full batch currently takes 393 steps and about 4,710 directory
+		// reads. Bound the work per batch without depending on runner speed.
+		if turn.pages > pruneBatch || turn.records > 60*pruneBatch || turn.steps > 5*pruneBatch {
+			t.Fatalf("expiry writer exceeded the work budget: %d pages, %d records, %d steps",
+				turn.pages, turn.records, turn.steps)
 		}
 	}
 	_, indexed, err := m.IndexedFile(last.SHA256)
