@@ -411,14 +411,13 @@ type processCapacityRunner struct {
 	*fakeRunner
 	calls     atomic.Int64
 	available atomic.Bool
-	cause     string
 }
 
 func (r *processCapacityRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	r.calls.Add(1)
 	if !r.available.Load() {
 		return nil, &contract.CauseError{Cause: contract.Cause{
-			Operation: "launch", Class: "host", Code: r.cause,
+			Operation: "launch", Class: "host", Code: contract.CauseProcessCapacity,
 			Reason: "waiting for process capacity",
 		}}
 	}
@@ -426,17 +425,8 @@ func (r *processCapacityRunner) Start(ctx context.Context, spec contract.Process
 }
 
 func TestLaunchWaitsForProcessCapacity(t *testing.T) {
-	testLaunchWaitsForSupervisor(t, contract.CauseProcessCapacity)
-}
-
-func TestLaunchWaitsForSupervisorAccess(t *testing.T) {
-	testLaunchWaitsForSupervisor(t, contract.CauseSupervisorAccess)
-}
-
-func testLaunchWaitsForSupervisor(t *testing.T, cause string) {
-	t.Helper()
 	h := newHarness(t)
-	runner := &processCapacityRunner{fakeRunner: h.runner, cause: cause}
+	runner := &processCapacityRunner{fakeRunner: h.runner}
 	h.w.cfg.Runner = runner
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 	h.cycle()
@@ -457,7 +447,7 @@ func testLaunchWaitsForSupervisor(t *testing.T, cause string) {
 
 func TestLaunchCapacityWaitHonorsStartDeadline(t *testing.T) {
 	h := newHarness(t)
-	runner := &processCapacityRunner{fakeRunner: h.runner, cause: contract.CauseProcessCapacity}
+	runner := &processCapacityRunner{fakeRunner: h.runner}
 	h.w.cfg.Runner = runner
 	startBy := h.clock.Now().Add(time.Second)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {

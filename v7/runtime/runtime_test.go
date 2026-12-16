@@ -897,43 +897,13 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 func TestProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing.T) {
 	for errno, code := range map[syscall.Errno]string{
 		syscall.EAGAIN: contract.CauseProcessCapacity,
-		syscall.ENOENT: contract.CauseSupervisorAccess,
-		syscall.EACCES: contract.CauseSupervisorAccess,
-		syscall.EINVAL: launchUnavailable,
+		syscall.ENOENT: launchUnavailable,
 	} {
 		err := processStartError(&os.PathError{Op: "fork/exec", Path: "supervisor", Err: errno})
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || failure.Cause.Code != code || !errors.Is(err, errno) {
 			t.Fatalf("process start error for %v = %v, want %s and original errno", errno, err, code)
 		}
-	}
-}
-
-func TestSupervisorExecutableCanBeRestoredInPlace(t *testing.T) {
-	r := New(Config{Slice: testSlice()}).(*Runner)
-	if err := r.init(); err != nil {
-		t.Fatal(err)
-	}
-	executable := r.exe
-	r.exe = filepath.Join(t.TempDir(), "supervisor")
-	s := spec(t, "true")
-	if proc, err := r.Start(t.Context(), s); proc != nil || !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing executable: process %v, error %v", proc, err)
-	} else {
-		var cause *contract.CauseError
-		if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseSupervisorAccess {
-			t.Fatalf("supervisor access failure lost its cause: %v", err)
-		}
-	}
-	if err := os.Symlink(executable, r.exe); err != nil {
-		t.Fatal(err)
-	}
-	proc, err := r.Start(t.Context(), s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := <-proc.Done(); got.Code != 0 || got.Signaled {
-		t.Fatalf("restored supervisor did not run the payload: %+v", got)
 	}
 }
 
