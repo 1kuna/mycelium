@@ -775,6 +775,9 @@ func TestSettledReleaseByLedger(t *testing.T) {
 			if !custodyHeld(e, ref) {
 				t.Fatal("an incomplete ledger dropped the reservation")
 			}
+			if e.job(ref.Job).ReleasedAttempts[ref.Attempt] != "" {
+				t.Fatal("a superseded hold appeared as released")
+			}
 			c.LedgerComplete = true
 			reset := c
 			reset.Ledger = "reinstalled"
@@ -791,8 +794,80 @@ func TestSettledReleaseByLedger(t *testing.T) {
 			if custodyHeld(e, ref) {
 				t.Fatal("the original ledger did not durably release the settled attempt")
 			}
+			if e.job(ref.Job).ReleasedAttempts[ref.Attempt] != c.Machine {
+				t.Fatal("the job has no exact release for the superseded attempt")
+			}
 			if err := e.complete("m1", "successor", ref, true, "", nil); !errors.Is(err, contract.ErrStale) {
 				t.Fatalf("release changed the result fence: %v", err)
+			}
+		})
+	}
+}
+
+func TestEphemeralGrantLostBeforeStaging(t *testing.T) {
+	for _, delivery := range []string{"unsent", "lost offer reply", "lost offer returns before settlement", "reported staging"} {
+		t.Run(delivery, func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("ephemeral loss")
+			s.Advanced = &contract.Advanced{WorkerData: contract.WorkerDataEphemeral}
+			j := e.submit(s)
+			c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true}
+			send := func() contract.CheckinReply {
+				t.Helper()
+				c.Inventory = &inventory
+				c.Sample = contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+					Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30}}}
+				reply, err := e.q.Checkin(e.ctx, c)
+				must(t, err)
+				return reply
+			}
+			send()
+			e.tick()
+			ref := contract.AttemptRef{Job: j.ID, Attempt: 1}
+			if !custodyHeld(e, ref) {
+				t.Fatal("no initial grant")
+			}
+			if delivery != "unsent" {
+				if d := find(send(), contract.ActStart); d == nil || d.Ref != ref {
+					t.Fatalf("no initial offer: %+v", d)
+				}
+			}
+			if delivery == "reported staging" {
+				c.Attempts = []contract.AttemptReport{{Ref: ref, Phase: contract.PhaseStaging, PrivateData: true}}
+				send()
+				c.Attempts = nil
+			}
+			e.clock.Advance(machineLossGrace)
+			e.tick()
+			settled := delivery != "lost offer returns before settlement"
+			if settled {
+				e.clock.Advance(machineLossGrace)
+				e.tick()
+			}
+			if delivery != "unsent" {
+				c.LedgerComplete = false
+				send()
+				job := e.job(j.ID)
+				if !custodyHeld(e, ref) || job.WorkerDataDeletions[1].Verified || settled && job.WorkerDataPending[1] != c.Machine {
+					t.Fatal("incomplete inventory resolved an outstanding offer")
+				}
+				c.LedgerComplete = true
+				send()
+			}
+			e.reopen()
+			got := e.job(j.ID)
+			if custodyHeld(e, ref) {
+				t.Fatal("attempt still holds resources after release")
+			}
+			if delivery == "reported staging" {
+				if got.WorkerDataPending[1] != c.Machine || got.WorkerDataDeletions[1].Verified {
+					t.Fatalf("staged attempt lost its deletion obligation: %+v", got.WorkerDataDeletions)
+				}
+				return
+			}
+			receipt := got.WorkerDataDeletions[1]
+			if !receipt.Verified || !receipt.NothingHeld || receipt.Machine != c.Machine || len(receipt.Removed) != 0 || len(got.WorkerDataPending) != 0 {
+				t.Fatalf("receipt %+v, pending %v", receipt, got.WorkerDataPending)
 			}
 		})
 	}

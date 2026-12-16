@@ -152,6 +152,7 @@ type worker struct {
 
 	mu                sync.Mutex
 	attempts          map[contract.AttemptRef]*attempt
+	reclaiming        map[contract.AttemptRef]bool // prevents a delayed offer from opening a tree being removed
 	inventory         contract.Inventory
 	noRetainedData    bool // installed role or queue profile from the latest bound reply
 	sentInv           bool
@@ -226,6 +227,7 @@ func newWorker(cfg Config) (*worker, error) {
 		bound:       make(chan struct{}),
 		launchReady: make(chan struct{}),
 		attempts:    map[contract.AttemptRef]*attempt{},
+		reclaiming:  map[contract.AttemptRef]bool{},
 		period:      firstPeriod,
 	}
 	if cfg.Cluster != "" {
@@ -373,8 +375,10 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			w.mu.Unlock()
 			trim = true
 		case <-w.cfg.DiskTrim:
+			w.reclaimPreserved(ctx)
 			trim, all = true, true
 		case <-w.diskWake:
+			trim = true
 		}
 		if w.lend() {
 			trim = true
@@ -503,6 +507,7 @@ func (w *worker) start(ctx context.Context) error {
 	if w.cfg.Node.CacheRoot != "" {
 		w.cfg.Sweeper.Register(w.releasedImageCopies())
 	}
+	w.cfg.Sweeper.Register(preservedAttempts{w.cfg.Node.StateRoot})
 	dir := custodyDir(w.cfg.Node.StateRoot)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -1623,7 +1628,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		a := w.attempts[d.Ref]
 		switch d.Action {
 		case contract.ActStart:
-			if a == nil && d.Launch != nil && d.Launch.Ref == d.Ref {
+			if a == nil && !w.reclaiming[d.Ref] && d.Launch != nil && d.Launch.Ref == d.Ref {
 				if d.Permit != nil && d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy) {
 					continue
 				}
