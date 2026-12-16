@@ -895,6 +895,12 @@ func TestPagedBulkReaderPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer writer.Close()
+	if _, err := s.Save(ctx, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Read(ctx, (*View).Verify); err != nil {
+		t.Fatal(err)
+	}
 	first, err := s.readers.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
