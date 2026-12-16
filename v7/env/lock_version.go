@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -33,6 +34,26 @@ type installerLock struct {
 	tool, filename string
 	format         uint64
 	rollingCutoffs bool
+}
+
+// Reject syntax errors independently of the worker's uv version. A
+// syntactically valid lock may still require a newer worker tool.
+func validateUVLock(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	var lock map[string]any
+	err := toml.Unmarshal(data, &lock)
+	if err == nil {
+		return nil
+	}
+	var decode *toml.DecodeError
+	location := ""
+	if errors.As(err, &decode) {
+		line, column := decode.Position()
+		location = fmt.Sprintf(" at line %d, column %d", line, column)
+	}
+	return invalidRecipe(invalid("job_environment_invalid", "uv.lock has invalid TOML"+location+"; regenerate the lock"))
 }
 
 func readInstallerLock(recipe contract.EnvironmentRecipe, tool string) installerLock {

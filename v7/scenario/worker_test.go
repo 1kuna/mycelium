@@ -722,3 +722,24 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestScenarioBrokenUVLockFailsOnce(t *testing.T) {
+	t.Parallel()
+	l := newLive(t)
+	j := l.submit(contract.Spec{
+		Name: "broken lock", Project: "fixture", Run: contract.RunSpec{Command: []string{"/bin/sh", "-c", "exit 0"}},
+		AllowedMachines: []string{"fake-1"},
+		Environment: contract.Environment{LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{
+			"uv.lock":        []byte("version = 1\n[[package]\n"),
+			"pyproject.toml": []byte("[project]\nname = 'fixture'\nversion = '1'\n"),
+		}},
+	})
+	l.finishes(j.ID, 20*time.Second)
+	got := l.job(j.ID)
+	if got.State != contract.StateFailed || got.DiagnosticCode != "job_environment_invalid" ||
+		got.InfrastructureRetries != 0 || got.Attempt > 1 ||
+		!strings.Contains(got.Reason, "uv.lock has invalid TOML at line 2") ||
+		!strings.Contains(got.Reason, "regenerate the lock") {
+		t.Fatalf("broken lock did not produce one actionable failure: %+v", got)
+	}
+}

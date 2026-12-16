@@ -933,6 +933,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	custom := len(r.Build) > 0
 	npm := r.LockedNPM()
 	uv := r.LockFile != "" && (r.Backend == "" || r.Backend == "uv")
+	if uv {
+		if err := validateUVLock(r.Files["uv.lock"]); err != nil {
+			return marker{}, err
+		}
+	}
 	if err := c.settle(ctx, dir, custom, logs); err != nil {
 		return marker{}, err
 	}
