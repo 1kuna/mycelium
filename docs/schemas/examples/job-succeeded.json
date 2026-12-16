@@ -1,10 +1,4 @@
 {
-  "priority_policy": {
-    "tier": "",
-    "index": 0,
-    "selector": "",
-    "revision": 0
-  },
   "memory_attempts": [
     {
       "attempt": 1,
@@ -60,7 +54,8 @@
       }
     },
     "environment": {},
-    "resumable": true
+    "resumable": true,
+    "job_priority": "normal"
   },
   "state": "succeeded",
   "attempt": 1,

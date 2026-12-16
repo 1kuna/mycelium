@@ -18,7 +18,7 @@ import (
 
 // A running job's own progress file (MYCE_PROGRESS_FILE) reaches its job
 // reply as r6.77's application_progress, on the real queue, API, worker and
-// runner, and the reply still satisfies the pinned job schemas.
+// runner, and the reply still satisfies the published job reply schema.
 func TestDevJobReplyCarriesApplicationProgress(t *testing.T) {
 	exe, _ := os.Executable()
 	bin := t.TempDir()
@@ -47,7 +47,7 @@ myce cancel --wait "$id" >/dev/null`
 	}
 	body, _ := os.ReadFile(filepath.Join(dir, "reply.json"))
 	if err := pinned.Check(pinned.Job, body); err != nil {
-		t.Errorf("reply does not satisfy the pinned job schemas: %v", err)
+		t.Errorf("reply does not satisfy the published job reply schema: %v", err)
 	}
 	var j contract.Job
 	if err := json.Unmarshal(body, &j); err != nil {
