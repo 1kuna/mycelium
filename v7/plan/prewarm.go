@@ -36,11 +36,12 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 			continue
 		}
 		selected := p.out.Prewarm[r.m.v.ID]
+		state := r.m.v.Environments[r.missing.Key]
 		available = append(available, r)
 		if j.v.Replica && r.fits && r.fence == nil {
 			openings = append(openings, r)
 		}
-		if r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding || selected != nil {
+		if !state.RegistryWait && (state.State == contract.EnvironmentBuilding || selected != nil) {
 			shared = append(shared, r)
 		}
 	}
@@ -183,7 +184,11 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 	if j.v.Replica && r.fence == nil && p.canChoosePreparation(r) {
 		p.fenceRoom(r, p.now, true, p.releasedBy(r, p.now))
 	}
-	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, "waiting for a cached environment before granting the attempt")
+	detail := "waiting for a cached environment before granting the attempt"
+	if state.RegistryWait {
+		detail = state.Detail
+	}
+	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, detail)
 	reason.Clears, reason.Next = "the worker publishes the completed environment", "Mycelium prepares the environment"
 	p.out.Reasons[j.v.ID] = reason
 }

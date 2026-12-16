@@ -118,6 +118,7 @@ Wait, attached runs, log followers, Python waits, extension checks and health sh
 - **Upstream failure or cancellation** before launch: follow the job’s top-level `next` to recover the producer’s outputs if the work is still needed.
 - **Environment build failed** before the first attempt? Read the finding and installer exit in `myce status JOB_ID`, then the installer output in `myce logs JOB_ID` if logging is enabled.
   If status says `uv.lock` has invalid TOML, regenerate the lock and resubmit.
+- **Waiting for the package registry** during a background uv build? Keep the job ID. The worker retries the same installer step to check for recovery, and a worker with the environment ready can still run the job.
 - **Extension qualification failed** during launch? Read the failing attempt’s check output with `myce logs JOB_ID` if logging is enabled.
 - **A plain macOS job grant overlaps protected worker storage.** The affected route waits for new worker evidence. Correct the worker’s storage layout and restart the worker to make the route eligible again.
 - **Failed** work: do the `next:` line `myce status JOB_ID` prints. A launch refused for a cause in your job (save, input, lock, working folder) fails it. With logging enabled, the log ends `mycelium: launch refused (CODE): ERROR`.

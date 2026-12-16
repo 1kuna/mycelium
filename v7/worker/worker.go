@@ -1463,7 +1463,11 @@ func (w *worker) checkin() contract.Checkin {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
-		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil {
+		report.RegistryWait = prep.registryWait
+		if report.RegistryWait {
+			report.Detail = "waiting for the package registry to recover. Last completed step: started the installer"
+		}
+		if elapsed := w.clock.Now().Sub(prep.started); prep.running && !report.RegistryWait && prep.ctx.Err() == nil {
 			report.BuildElapsed = &elapsed
 		}
 		c.Environments[prep.key] = report

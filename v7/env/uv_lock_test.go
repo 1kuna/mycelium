@@ -76,6 +76,95 @@ func TestBackgroundUVGitLockWaitsForOtherBuild(t *testing.T) {
 	})
 }
 
+const uvUnavailableFixture = "  × Failed to download `fixture==1.0`\n" +
+	"  ╰─▶ HTTP status server error (503 Service Unavailable) for url\n" +
+	"      (https://files.pythonhosted.org/fixture.whl)\n"
+
+func TestBackgroundUVRegistryWaitsForRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		req := uvRecipe(t)
+		req.BackgroundRAM = 1 << 30
+		var recovered, waiting atomic.Bool
+		var syncs atomic.Int32
+		req.BuildRegistryWait = waiting.Store
+		runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+			if !slices.Contains(spec.Command, "sync") {
+				return nil
+			}
+			syncs.Add(1)
+			if recovered.Load() {
+				return nil
+			}
+			fmt.Fprint(spec.Logs, uvUnavailableFixture)
+			return &buildStepExit{exit: contract.Exit{Code: 1}, tail: uvUnavailableFixture}
+		}}
+		cache := New(t.TempDir(), nil, runner)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			act, err := cache.Prepare(ctx, req)
+			if err == nil {
+				cache.Release(act.Key)
+			}
+			result <- err
+		}()
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if !waiting.Load() || syncs.Load() < 2 || len(result) != 0 {
+			t.Errorf("registry outage ended the receipt: waiting %v, syncs %d, results %d",
+				waiting.Load(), syncs.Load(), len(result))
+		}
+		recovered.Store(true)
+		if err := <-result; err != nil || waiting.Load() {
+			t.Fatalf("the original preparation did not recover: %v, waiting %v", err, waiting.Load())
+		}
+	})
+}
+
+func TestBackgroundUVRegistryWaitHonorsCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		waiting := make(chan bool, 2)
+		req := contract.EnvRequest{BackgroundRAM: 1, BuildRegistryWait: func(wait bool) { waiting <- wait }}
+		result := make(chan error, 1)
+		var starts atomic.Int32
+		go func() {
+			_, _, err := runInstaller(ctx, req, "uv", nil, func(output *installerOutput) (contract.AttemptReading, error) {
+				starts.Add(1)
+				fmt.Fprint(output, uvUnavailableFixture)
+				return contract.AttemptReading{}, &buildStepExit{exit: contract.Exit{Code: 1}, tail: uvUnavailableFixture}
+			})
+			result <- err
+		}()
+		if !<-waiting {
+			t.Fatal("installer did not report the registry wait")
+		}
+		cancel()
+		if err := <-result; err != context.Canceled || <-waiting || starts.Load() != 1 {
+			t.Fatalf("registry wait continued after cancellation: %v, starts %d", err, starts.Load())
+		}
+	})
+}
+
+func TestUVRegistryWaitUsesSpecificServerFinding(t *testing.T) {
+	for _, tc := range []struct {
+		output string
+		wait   bool
+	}{
+		{"error: Request failed after 3 retries\n  Caused by: HTTP status server error (503 Service Unavailable) for url (https://pypi.org/simple/fixture/)\n", true},
+		{"  × Failed to download `fixture`\n  ╰─▶ HTTP status client error (404 Not Found) for url\n      (https://files.pythonhosted.org/fixture.whl)\n", false},
+		{"error: Failed to build `fixture`\n  Caused by: HTTP status server error (503 Service Unavailable) for url (https://pypi.org/simple/fixture/)\n", false},
+		{"error: Request failed after 3 retries\n", false},
+		{"error: installer exited with status 1\n", false},
+	} {
+		if got := failedUVRegistryRequest([]byte(tc.output)); got != tc.wait {
+			t.Errorf("registry wait = %t, want %t for %q", got, tc.wait, tc.output)
+		}
+	}
+}
+
 func TestUVInstallerWaitsForHeldCacheLock(t *testing.T) {
 	root := t.TempDir()
 	lockFile, err := os.Create(filepath.Join(root, ".lock"))

@@ -606,6 +606,7 @@ type EnvRequest struct {
 	RecordReusedImageView   func(key string) error // journal a view of an existing image during preparation
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
 	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting
+	BuildRegistryWait       func(bool)             // reports a confirmed upstream server outage while replaying an installer step
 	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit
 	AttemptOnly             bool                   // all package, image and extension paths belong to PrivateRoot
 	PrivateRoot             string                 // attempt-owned environments, downloads, extension setup and checks

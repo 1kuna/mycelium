@@ -17,12 +17,22 @@ import (
 
 var uvLockTimeout = regexp.MustCompile("Timeout \\([0-9]+s\\) when waiting for lock on `[^`\\n]*` at `([^`\\n]+)`, is another uv process running\\?")
 
-// uv can exit after waiting on its own lock timeout. Retry the same installer
-// step when we can verify that the named lock is available. Leave time spent
-// waiting outside the installer progress reported to the queue.
+// uv's request chain uses a plain "Caused by" prefix for index resolution
+// and a branch marker when it adds a package name to a download error.
+var uvRegistryOutage = regexp.MustCompile(`(?m)^[ \t]*(?:Caused by:|[├╰]─▶) HTTP status server error \((?:500|502|503|504) [^)\r\n]+\) for url(?:[ \t(]|\r?$)`)
+var uvRequestFailure = regexp.MustCompile(`(?m)^(?:error: Request failed after [0-9]+ retries\r?$|  × Failed to download )`)
+
+func failedUVRegistryRequest(output []byte) bool {
+	return uvRequestFailure.Match(output) && uvRegistryOutage.Match(output)
+}
+
+// Keep the same installer step through a proven lock wait or registry outage.
+// Waiting time does not count as installer progress.
 func runInstaller(ctx context.Context, req contract.EnvRequest, uvRoot string, env map[string]string, run func(*installerOutput) (contract.AttemptReading, error)) (contract.AttemptReading, installerOutput, error) {
 	var output installerOutput
+	var attemptStarted time.Time
 	execute := func() (contract.AttemptReading, error) {
+		attemptStarted = time.Now()
 		output.tail = output.tail[:0]
 		if req.BuildRunning != nil {
 			req.BuildRunning(true)
@@ -35,29 +45,53 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uvRoot string, e
 		return reading, output, err
 	}
 	released := map[string]bool{}
+	registryWait := false
+	defer func() {
+		if registryWait && req.BuildRegistryWait != nil {
+			req.BuildRegistryWait(false)
+		}
+	}()
 	for IsInstallerExit(err) {
+		outage := req.BackgroundRAM > 0 && failedUVRegistryRequest(output.tail)
 		if ctx.Err() != nil {
+			if outage {
+				return reading, output, context.Cause(ctx)
+			}
 			break // retain the completed installer's failure output
 		}
-		match := uvLockTimeout.FindSubmatch(output.tail)
-		if match == nil {
-			break
+		if outage != registryWait && req.BuildRegistryWait != nil {
+			req.BuildRegistryWait(outage)
 		}
-		path := string(match[1])
-		name := uvLockName(uvRoot, path, env)
-		if name == "" {
-			break
+		registryWait = outage
+		if registryWait {
+			// Replay the same uv operation to verify recovery. Pace retries
+			// by the last unsuccessful run, with a minimum for fast failures.
+			timer := time.NewTimer(max(time.Second, time.Since(attemptStarted)))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return reading, output, context.Cause(ctx)
+			case <-timer.C:
+			}
+		} else {
+			match := uvLockTimeout.FindSubmatch(output.tail)
+			if match == nil {
+				break
+			}
+			name := uvLockName(uvRoot, string(match[1]), env)
+			if name == "" {
+				break
+			}
+			available, waited := waitForUVLock(ctx, uvRoot, name)
+			if ctx.Err() != nil && waited {
+				return reading, output, context.Cause(ctx)
+			}
+			if ctx.Err() != nil || !available || released[name] && !waited {
+				// A repeat on an already available lock keeps its finding.
+				break
+			}
+			released[name] = true
 		}
-		available, waited := waitForUVLock(ctx, uvRoot, name)
-		if ctx.Err() != nil && waited {
-			return reading, output, context.Cause(ctx)
-		}
-		if ctx.Err() != nil || !available || released[name] && !waited {
-			// The same step again reported a timeout on an already
-			// available lock. Keep its diagnostic for investigation.
-			break
-		}
-		released[name] = true
 		next, nextErr := execute()
 		next.CPUSeconds += reading.CPUSeconds
 		peaks := maps.Clone(reading.HighWater)
