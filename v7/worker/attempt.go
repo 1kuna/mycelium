@@ -570,10 +570,14 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 				reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
 				return w.refuseViewFallback(a, reason, err), nil
 			}
-			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
-			if l.CheckOnly && errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
-				return w.checked(a, began, err), nil
+			if errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
+				if l.CheckOnly {
+					return w.checked(a, began, err), nil
+				}
+				return w.refuse(a, &contract.Cause{Operation: "qualification", Class: "host", Code: contract.CauseQualificationFailed,
+					Reason: "the extension qualification check failed on this route. Fix the extension or the machine, then run myce extension check"}, err), nil
 			}
+			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
 			return w.refuse(a, environmentFailure(cause, err), err), nil
 		}
 		if l.CheckOnly {
@@ -755,7 +759,7 @@ func (w *worker) checked(a *attempt, began time.Time, err error) *contract.Attem
 	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
 	if err != nil {
 		fmt.Fprintf(a.spool, "extension check failed: %v\n", err)
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: "qualification_failed"}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed}
 		return &res
 	}
 	fmt.Fprintln(a.spool, "extension check passed")

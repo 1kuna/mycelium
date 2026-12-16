@@ -467,6 +467,9 @@ func TestScenarioQualificationRefusalDeliversStderr(t *testing.T) {
 	l.eventually("the failed qualification reaches the queue", 20*time.Second, func() bool {
 		return l.job(j.ID).ExecutionCause != nil
 	})
+	if got := l.job(j.ID); got.State != contract.StateQueued || got.ExecutionCause.Code != contract.CauseQualificationFailed || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("qualification refusal: state %s, cause %+v, losses %d, retries %d", got.State, got.ExecutionCause, got.Losses, got.InfrastructureRetries)
+	}
 	logs, err := l.c.Logs(l.ctx, j.ID, 0)
 	if err != nil {
 		t.Fatal(err)
