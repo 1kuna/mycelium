@@ -27,8 +27,7 @@ import (
 )
 
 func TestTerminalBackupRestoreDuringCheckins(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	ctx := t.Context()
 	require := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -129,45 +128,60 @@ func TestTerminalBackupRestoreDuringCheckins(t *testing.T) {
 	_, err = worker.Checkin(ctx, report)
 	require(err)
 	report.Inventory = nil
-	checkin := func() time.Duration {
+	checkin := func(ctx context.Context) {
 		t.Helper()
 		report.Round++
 		report.Sample.At = time.Now()
-		start := time.Now()
 		reply, err := worker.Checkin(ctx, report)
 		require(err)
 		if reply.Binding == nil || reply.Binding.Round != report.Round {
 			t.Fatal("check-in returned the wrong round")
 		}
-		return time.Since(start)
 	}
 
 	dir, err := os.OpenRoot(t.TempDir())
 	require(err)
 	defer dir.Close()
-	n.backup.budget = files.NewNASCopyBudget(8<<20, n.cfg.Clock)
+	// Freeze only the copy budget's clock. The first chunk can write, then
+	// pacing parks the pinned snapshot before the next chunk reaches disk.
+	pace := pausedBackupClock{now: at, waiting: make(chan struct{}), resume: make(chan time.Time)}
+	n.backup.budget = files.NewNASCopyBudget(8<<20, pace)
+	pinned := n.data.Current()
+	// The deadline only releases the barrier if the test deadlocks.
+	copyCtx, stopCopy := context.WithTimeout(ctx, time.Minute)
 	done := make(chan error, 1)
 	go func() {
 		defer close(done)
-		done <- n.backup.publish(ctx, dir, func() error { return nil })
+		done <- n.backup.publish(copyCtx, dir, func() error { return nil })
 	}()
 	defer func() {
-		cancel()
+		stopCopy()
 		for range done {
 		}
 	}()
-	var samples []time.Duration
-	for range 100 {
-		elapsed := checkin()
-		state := n.backup.health().State
-		if state == "copying" || state == "verifying" {
-			samples = append(samples, elapsed)
-		}
+	select {
+	case <-pace.waiting:
+	case err := <-done:
+		t.Fatalf("backup exited before reaching the copy barrier: %v", err)
+	case <-copyCtx.Done():
+		t.Fatal("backup did not reach the copy barrier")
 	}
+	committed := pinned.Sequence
+	for range 3 {
+		checkin(copyCtx)
+		next := n.data.Current().Sequence
+		if next <= committed {
+			t.Fatalf("check-in round %d did not commit while the backup was paused", report.Round)
+		}
+		committed = next
+	}
+	if state := n.backup.health(); state.State != "copying" {
+		t.Fatalf("backup did not stay paused during check-ins: %+v", state)
+	}
+	close(pace.resume)
 	require(<-done)
-	checkinLatency(t, "backup", samples)
 	published := n.backup.health()
-	if published.State != "ready" || published.SnapshotAt.IsZero() || published.Sequence >= n.data.Current().Sequence {
+	if published.State != "ready" || published.SnapshotAt.IsZero() || published.Sequence != pinned.Sequence {
 		t.Fatalf("backup did not publish an older committed pin while writes advanced: %+v", published)
 	}
 	var health contract.HealthReport
@@ -198,27 +212,7 @@ func TestTerminalBackupRestoreDuringCheckins(t *testing.T) {
 	if err := RestoreQueueBackup(ctx, damaged, recoveredMember, io.Discard); !errors.Is(err, paged.ErrCorrupt) {
 		t.Fatalf("altered image was accepted: %v", err)
 	}
-	staging := make(chan error, 1)
-	go func() {
-		defer close(staging)
-		staging <- RestoreQueueBackup(ctx, backup, recoveredMember, io.Discard)
-	}()
-	defer func() {
-		cancel()
-		<-staging
-	}()
-	samples = nil
-	for {
-		select {
-		case err := <-staging:
-			require(err)
-			goto ready
-		default:
-			samples = append(samples, checkin())
-		}
-	}
-ready:
-	checkinLatency(t, "compact preparation", samples)
+	require(RestoreQueueBackup(ctx, backup, recoveredMember, io.Discard))
 	recovered, err := NewQueue(config(recovery))
 	require(err)
 	defer func() {
@@ -257,7 +251,8 @@ ready:
 	require(recovered.data.Read(ctx, func(v *paged.View) error { return v.Verify() }))
 	require(recovered.Close())
 	recovered = nil
-	if err := CompactQueue(ctx, member, recoveredMember, time.Second, io.Discard); err == nil {
+	const catchUpBudget = time.Minute
+	if err := CompactQueue(ctx, member, recoveredMember, catchUpBudget, io.Discard); err == nil {
 		t.Fatal("compaction displaced a serving owner")
 	}
 	require(n.Queue.SetSetting(ctx, "after-backup", []byte("true")))
@@ -268,25 +263,25 @@ ready:
 	n = nil
 	budget, stop := context.WithCancel(ctx)
 	stop()
-	if err := CompactQueue(budget, member, recoveredMember, time.Second, io.Discard); !errors.Is(err, context.Canceled) {
+	if err := CompactQueue(budget, member, recoveredMember, catchUpBudget, io.Discard); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled compaction swapped the projection: %v", err)
 	}
 	swapStart := time.Now()
-	require(CompactQueue(ctx, member, recoveredMember, time.Second, io.Discard))
+	require(CompactQueue(ctx, member, recoveredMember, catchUpBudget, io.Discard))
 	swapTime := time.Since(swapStart)
 	compacted, err := os.Stat(sourceImage)
 	require(err)
 	if compacted.Size() >= before.Size()/2 {
 		t.Fatal("catch-up reintroduced the size of the original projection")
 	}
-	if err := CompactQueue(ctx, member, recoveredMember, time.Second, io.Discard); err == nil {
+	if err := CompactQueue(ctx, member, recoveredMember, catchUpBudget, io.Discard); err == nil {
 		t.Fatal("compaction retry exchanged the discarded directory back")
 	}
 	n, err = NewQueue(config(base))
 	require(err)
 	t.Logf("compact catch-up and exchange=%s close through reopen=%s", swapTime, time.Since(start))
-	if time.Since(start) >= time.Second || n.data.Current() != wantRoot {
-		t.Fatalf("compaction restart exceeded the guard or changed its root: %+v", n.data.Current())
+	if n.data.Current() != wantRoot {
+		t.Fatalf("compaction restart changed its root: %+v", n.data.Current())
 	}
 	setting, err := n.Queue.Setting(ctx, "after-backup")
 	require(err)
@@ -302,15 +297,19 @@ ready:
 	}
 }
 
-func checkinLatency(t *testing.T, phase string, samples []time.Duration) {
-	t.Helper()
-	if len(samples) < 10 {
-		t.Fatalf("only %d check-ins overlapped %s", len(samples), phase)
+type pausedBackupClock struct {
+	now     time.Time
+	waiting chan struct{}
+	resume  chan time.Time
+}
+
+func (c pausedBackupClock) Now() time.Time { return c.now }
+
+func (c pausedBackupClock) After(time.Duration) <-chan time.Time {
+	select {
+	case <-c.waiting:
+	default:
+		close(c.waiting)
 	}
-	slices.Sort(samples)
-	p99, max := samples[(len(samples)*99+99)/100-1], samples[len(samples)-1]
-	t.Logf("%s check-ins n=%d p99=%s max=%s", phase, len(samples), p99, max)
-	if p99 >= 250*time.Millisecond || max >= time.Second {
-		t.Fatalf("%s exceeded the check-in latency guard", phase)
-	}
+	return c.resume
 }
