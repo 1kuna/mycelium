@@ -25,10 +25,10 @@ import (
 
 const latencyRetainedJobs = 2000
 
-func latencyMember(t *testing.T, wideRetainedJobs int, setup ...func(*env)) *Member {
+func latencyMember(t *testing.T, finished, wideRetainedJobs int, setup ...func(*env)) *Member {
 	t.Helper()
 	env := newEnv(t)
-	const finished, live, manifestFiles = latencyRetainedJobs, 64, 512
+	const live, manifestFiles = 64, 512
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		for i := range finished + live {
 			s := spec("python", "train.py", "--epochs", "10")
@@ -143,7 +143,7 @@ func (c admissionClock) Now() time.Time {
 func TestMemberTickControlTurnLatency(t *testing.T) {
 	// The migrated observations lack recipe keys, so priming has to read
 	// these individual retained manifests to reconstruct those keys.
-	m := latencyMember(t, 24, func(e *env) {
+	m := latencyMember(t, latencyRetainedJobs, 24, func(e *env) {
 		s := spec("python", "fanout.py")
 		s.Files = contract.FileManifest{}
 		for i := range 900 {
@@ -230,7 +230,7 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 func TestMemberDueTimerAfterPlanUsesFinishedIndex(t *testing.T) {
 	var id string
 	giveUp := t0.Add(time.Millisecond)
-	m := latencyMember(t, 0, func(e *env) {
+	m := latencyMember(t, latencyRetainedJobs, 0, func(e *env) {
 		s := spec("python", "expire.py")
 		s.Needs.Tools = []string{"absent-tool"}
 		s.GiveUpAt = &giveUp
@@ -390,7 +390,8 @@ func TestMemberTickRechecksContactAtAdmission(t *testing.T) {
 }
 
 func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
-	m := latencyMember(t, 0)
+	// The snapshots contend with the check-in regardless of job history.
+	m := latencyMember(t, 0, 0)
 	t.Run("external WAL snapshot", func(t *testing.T) {
 		dsn := url.URL{Scheme: "file", Path: filepath.Join(m.exec.scratch, "projection.db"), RawQuery: "mode=ro"}
 		db, err := sql.Open("sqlite", dsn.String())
@@ -462,7 +463,8 @@ func completionWithResponsePoolsHeld(t *testing.T, inputs int) uint64 {
 	var runningRef contract.AttemptRef
 	var sibling string
 	var clock *contract.FakeClock
-	m := latencyMember(t, 0, func(e *env) {
+	// Keep old and recent observations to compete with the new completion.
+	m := latencyMember(t, 2, 0, func(e *env) {
 		clock = e.clock
 		s := spec("python", "train.py")
 		s.Files = contract.FileManifest{}

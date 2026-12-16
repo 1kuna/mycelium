@@ -2235,27 +2235,30 @@ func TestCommandDifferential(t *testing.T) {
 		})
 	}
 	run("expired siblings", func(t *testing.T, e *env) trial {
+		// Keep each field within one page and both sets over a full step.
+		const pieces = 128
 		s := spec("split")
 		s.FanOut = &contract.FanOut{}
-		for i := range 256 {
-			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece%03d", i), Args: []string{big[:overStep/256+1]}})
+		for i := range pieces {
+			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece%03d", i), Args: []string{big[:overStep/pieces+1]}})
 		}
 		p := e.submit(s)
+		last := p.FanOut.Children[pieces-1]
 		e.q.mu.Lock()
 		err := e.q.tx(func(w *txn) error {
-			for _, id := range p.FanOut.Children[:255] {
+			for _, id := range p.FanOut.Children[:pieces-1] {
 				child := w.job(id)
-				child.LastHold = &contract.Hold{Code: "waiting", Reason: "waiting for room", Detail: big[:overStep/255+1]}
+				child.LastHold = &contract.Hold{Code: "waiting", Reason: "waiting for room", Detail: big[:overStep/(pieces-1)+1]}
 				e.q.finish(w, child, contract.StateFailed, "expired", "start deadline expired")
 			}
-			e.q.pause(w, w.job(p.FanOut.Children[255]), contract.JobPause{Reason: "pause"})
+			e.q.pause(w, w.job(last), contract.JobPause{Reason: "pause"})
 			return nil
 		})
 		e.q.mu.Unlock()
 		if err != nil {
 			t.Fatal(err)
 		}
-		return cancelTrial(e, p.FanOut.Children[255])
+		return cancelTrial(e, last)
 	})
 	run("yield reason unrelated", func(t *testing.T, e *env) trial {
 		id := e.submit(spec("yield")).ID
