@@ -47,6 +47,30 @@ type Member struct {
 	err     error
 }
 
+// WaitExpiryReaders joins first contact with both voters. A quorum can
+// elect a leader while the third voter is still opening its projection.
+func (m *Member) WaitExpiryReaders(ctx context.Context, term uint64) error {
+	leadership, err := m.Leadership(term)
+	if err != nil {
+		return err
+	}
+	for _, route := range m.network.routes {
+		select {
+		case <-route.ready:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-leadership.Done():
+			return ErrUnavailable
+		case <-m.done:
+			return ErrUnavailable
+		}
+	}
+	if !m.DetachedExpiryReady() {
+		return ErrUnavailable
+	}
+	return nil
+}
+
 // DetachedExpiryReady requires positive evidence from both other voters
 // before the first new command is proposed.
 func (m *Member) DetachedExpiryReady() bool {
