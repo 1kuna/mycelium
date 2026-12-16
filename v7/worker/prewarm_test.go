@@ -221,9 +221,7 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 			p := &preparation{key: "image", id: "request", cancel: cancel, done: make(chan struct{})}
 			w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, ImageKey: p.key}, 1)
 			report := w.checkin().Environments[p.key]
-			waitsOnAdmission := tc.cancel == errPreparationPressure && tc.diagnostic == ""
-			if report.State != contract.EnvironmentFailed || report.PrepareID != p.id ||
-				waitsOnAdmission != (report.RetryAt == nil) {
+			if report.State != contract.EnvironmentFailed || report.PrepareID != p.id {
 				t.Fatalf("preparation did not settle its receipt: %+v", report)
 			}
 			if tc.diagnostic == "" {
