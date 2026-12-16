@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -22,17 +23,18 @@ import (
 // leadership term through admission, publication and reply projection.
 type Member struct {
 	memberOwner
-	seal    *contract.TerminalSeal
-	exec    *executor
-	config  Config
-	clock   contract.Clock
-	cluster string
-	mu      sync.Mutex
-	opened  readiness
-	contact *Queue
-	sweep   sync.Mutex
-	demand  demandReader
-	planned time.Time // last ordered plan; ticks plan at most every memberPlanEvery
+	seal              *contract.TerminalSeal
+	exec              *executor
+	config            Config
+	clock             contract.Clock
+	cluster           string
+	mu                sync.Mutex
+	opened            readiness
+	contact           *Queue
+	sweep             sync.Mutex
+	demand            demandReader
+	retentionReported atomic.Bool
+	planned           time.Time // last ordered plan; ticks plan at most every memberPlanEvery
 }
 
 // Coalesce placement work independently of timer and loss checks.

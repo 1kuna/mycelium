@@ -891,7 +891,7 @@ func TestPruneReadOnlyBatches(t *testing.T) {
 			startBytes = meter.Bytes.Load()
 		}
 	}}
-	must(t, m.PruneRecords(meter.Context(t.Context())))
+	must(t, m.pruneRecords(meter.Context(t.Context())))
 	// The control image owns finish timestamps, so the empty scan
 	// needs no job value reads after the check-in.
 	if copied := meter.Bytes.Load() - startBytes; copied != 0 {
@@ -1324,7 +1324,7 @@ func TestPruneSubmissionOwnership(t *testing.T) {
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
 	m := readMember(t, env, e)
-	must(t, m.PruneRecords(t.Context()))
+	must(t, m.pruneRecords(t.Context()))
 	heads, _, _, err := m.SubmissionHeads(t.Context(), t0)
 	must(t, err)
 	if len(heads) != 1 || heads[0].Outcome.Fence.Row != 1 {

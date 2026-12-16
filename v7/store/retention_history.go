@@ -16,8 +16,14 @@ import (
 // source and its seed. The source has a cluster seal and a handoff fence;
 // the seed has the locally checksummed copy of the same conversion rows.
 func ConversionHistory(ctx context.Context, dir, cluster string, pin string, progress func(int64, bool), inspect func(uint64, *Tx) error) error {
-	open := func(name string) (*sql.DB, error) {
-		path := filepath.Join(dir, name)
+	return ConversionHistoryFiles(ctx, filepath.Join(dir, "queue.db"), filepath.Join(dir, "seed.db"), cluster, pin, progress, inspect)
+}
+
+// ConversionHistoryFiles verifies the same fenced source and sealed seed
+// when the member keeps them in separate directories.
+func ConversionHistoryFiles(ctx context.Context, sourcePath, seedPath, cluster, pin string, progress func(int64, bool), inspect func(uint64, *Tx) error) error {
+	open := func(path string) (*sql.DB, error) {
+		name := filepath.Base(path)
 		for _, suffix := range []string{"-wal", "-journal"} {
 			info, err := os.Stat(path + suffix)
 			if err == nil && info.Size() != 0 {
@@ -33,7 +39,7 @@ func ConversionHistory(ctx context.Context, dir, cluster string, pin string, pro
 		}
 		return sql.Open("sqlite", sqliteDSN(path, "mode=ro&immutable=1"))
 	}
-	seed, err := open("seed.db")
+	seed, err := open(seedPath)
 	if err != nil {
 		return err
 	}
@@ -50,7 +56,7 @@ func ConversionHistory(ctx context.Context, dir, cluster string, pin string, pro
 	if gotPin != pin || pin == "" {
 		return fmt.Errorf("%w: seed pin differs from projection", ErrManifest)
 	}
-	source, err := open("queue.db")
+	source, err := open(sourcePath)
 	if err != nil {
 		return err
 	}

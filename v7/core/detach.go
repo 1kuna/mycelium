@@ -192,7 +192,7 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 		cutoff := time.Unix(0, a.event.Cutoff)
 		if e.retention.image.Load() != nil {
 			return x.selectFamily(v, a.event.Ordinal, func(row int64) (*pagedJob, []int64, error) {
-				return e.retention.familyAt(base, row, cutoff)
+				return e.retention.familyAt(base, row, cutoff, nil)
 			})
 		}
 		// Replay and isolated storage tools reconstruct the same facts
@@ -206,7 +206,7 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 			}
 		}
 		return x.selectFamily(v, a.event.Ordinal, func(row int64) (*pagedJob, []int64, error) {
-			return image.candidate(row, cutoff)
+			return image.candidate(row, cutoff, nil)
 		})
 	})
 }
@@ -234,7 +234,7 @@ func (x *jobExpiry) selectFamily(v *paged.View, start uint64, candidate func(int
 	return err
 }
 
-func (p *retentionControl) candidate(row int64, cutoff time.Time) (*pagedJob, []int64, error) {
+func (p *retentionControl) candidate(row int64, cutoff time.Time, witnesses map[int64]string) (*pagedJob, []int64, error) {
 	fact, ok := p.jobs[row]
 	if !ok {
 		return nil, nil, nil
@@ -246,12 +246,12 @@ func (p *retentionControl) candidate(row int64, cutoff time.Time) (*pagedJob, []
 		}
 		return root, nil, nil
 	}
-	rows, err := p.family(row, cutoff)
+	rows, err := p.family(row, cutoff, witnesses)
 	return root, rows, err
 }
 
-func (p *retentionControl) family(row int64, cutoff time.Time) ([]int64, error) {
-	ok, err := p.eligible(row, "", cutoff)
+func (p *retentionControl) family(row int64, cutoff time.Time, witnesses map[int64]string) ([]int64, error) {
+	ok, err := p.eligible(row, "", cutoff, witnesses)
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -266,7 +266,7 @@ func (p *retentionControl) family(row int64, cutoff time.Time) ([]int64, error) 
 		if !ok || seen[n] {
 			return nil, uncertainExpiry{fmt.Sprintf("missing or duplicate piece %q", id)}
 		}
-		if ok, err := p.eligible(n, root.ID, cutoff); err != nil || !ok {
+		if ok, err := p.eligible(n, root.ID, cutoff, witnesses); err != nil || !ok {
 			if err != nil {
 				err = fmt.Errorf("piece %q: %w", id, err)
 			}
@@ -295,13 +295,17 @@ func (x *jobExpiry) logFindings() {
 	}
 }
 
-func (x *jobExpiry) retainUncertain(id string, err error) error {
+func isUncertainExpiry(err error) bool {
 	var uncertain uncertainExpiry
 	var syntax *json.SyntaxError
 	var shape *json.UnmarshalTypeError
 	var date *time.ParseError
-	if errors.As(err, &uncertain) || errors.As(err, &syntax) || errors.As(err, &shape) ||
-		errors.As(err, &date) || errors.Is(err, paged.ErrMissing) || errors.Is(err, paged.ErrCorrupt) {
+	return errors.As(err, &uncertain) || errors.As(err, &syntax) || errors.As(err, &shape) ||
+		errors.As(err, &date) || errors.Is(err, paged.ErrMissing) || errors.Is(err, paged.ErrCorrupt)
+}
+
+func (x *jobExpiry) retainUncertain(id string, err error) error {
+	if isUncertainExpiry(err) {
 		x.findings = append(x.findings, retainedFamily{id, err})
 		return nil
 	}

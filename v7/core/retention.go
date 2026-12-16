@@ -332,8 +332,8 @@ type pruneResult struct {
 	Next    uint64 `json:"next,omitempty"`
 }
 
-// PruneRecords runs one retention pass as ordered decisions.
-func (m *Member) PruneRecords(ctx context.Context) error {
+// pruneRecords runs one retention pass as ordered decisions.
+func (m *Member) pruneRecords(ctx context.Context) error {
 	if err := m.importRetentionProof(ctx); err != nil && ctx.Err() == nil {
 		log.Printf("queue retention: import conversion proof: %v", err)
 	}

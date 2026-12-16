@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -613,7 +614,9 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 	seed, err := store.OpenSeed(seedPath)
 	must(t, err)
 	t.Cleanup(func() { seed.Close() })
-	e := testExecutor(t, t.TempDir())
+	memberDir := filepath.Join(historyDir, "member")
+	must(t, os.Mkdir(memberDir, 0700))
+	e := testExecutor(t, memberDir)
 	must(t, seed.ConvertSeed(ctx, e.data))
 	root := e.data.Current()
 	cluster := fmt.Sprintf("%x", root.Cluster)
@@ -625,15 +628,16 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 	must(t, err)
 	must(t, j.FinishSeed(ctx, seed, e.data, manifest()))
 	root = e.data.Current()
-	log, err := os.OpenRoot(t.TempDir())
+	logRoot, err := os.OpenRoot(t.TempDir())
 	must(t, err)
-	defer log.Close()
-	_, err = j.IssueSeed(ctx, 1, manifest(), e.data, log, func(_ *os.Root, _ store.ReplicaID, bind func() error) error {
+	defer logRoot.Close()
+	_, err = j.IssueSeed(ctx, 1, manifest(), e.data, logRoot, func(_ *os.Root, _ store.ReplicaID, bind func() error) error {
 		return bind()
 	})
 	must(t, err)
 	must(t, seed.Close())
 	copyFixtureDB(t, env.cfg.DB, filepath.Join(historyDir, "queue.db"))
+	copyFixtureDB(t, seedPath, filepath.Join(e.scratch, "seed.db"))
 
 	pin, err := store.SeedPin(seedPath)
 	must(t, err)
@@ -699,7 +703,34 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 			t.Fatalf("missing %q: %s", fragment, &report)
 		}
 	}
-	must(t, e.ensureRetention(ctx))
+	// Exercise the serving maintenance entry, including the live seal and
+	// seed paths. The eligible imported job needs its hypothetical marker,
+	// while the older proof must not excuse the other job's missing grant.
+	before = e.data.Current()
+	m.config.DB = filepath.Join(historyDir, "queue.db")
+	env.clock.Advance(RecordRetention + time.Hour)
+	var servingReport bytes.Buffer
+	func() {
+		previous := log.Writer()
+		log.SetOutput(&servingReport)
+		defer log.SetOutput(previous)
+		must(t, m.PruneRecords(ctx))
+		must(t, m.PruneRecords(ctx))
+	}()
+	if e.data.Current() != before {
+		t.Fatal("report-only retention published a queue decision")
+	}
+	for _, fragment := range []string{
+		fmt.Sprintf("outcome=mark id=%q", later.ID),
+		fmt.Sprintf("outcome=detach id=%q", later.ID),
+		fmt.Sprintf("outcome=unconfirmed-marker id=%q", job.ID),
+		fmt.Sprintf("outcome=retain id=%q", job.ID),
+		"eligible=1 ambiguous=1 markers=1 conversion_complete=true",
+	} {
+		if strings.Count(servingReport.String(), fragment) != 1 {
+			t.Fatalf("expected one %q in serving report: %s", fragment, &servingReport)
+		}
+	}
 	must(t, m.importRetentionProof(ctx))
 	imported := e.data.Current()
 	must(t, m.importRetentionProof(ctx))

@@ -361,10 +361,13 @@ the publisher and fixing forward. Keep the running service in charge.
 
 ### Diagnose queue retention on a copy
 
-Queue releases use normal online approval. Queue retention checks finished
-families during serving. It detaches eligible jobs, pieces and submission
-bindings in one decision, then reclaims their records in bounded batches.
-Check the queue log for retained family IDs and the evidence each one lacks.
+Queue releases use normal online approval. This release runs record
+retention in report-only mode. The queue service log entries prefixed
+`queue retention report:` give the cutoff, roots, verified conversion
+sequence, eligible family IDs and sizes, retained families and reasons, and
+the job IDs and rows that would receive conversion evidence. The final entry
+gives totals and indicates whether conversion verification completed.
+Keep the log private. Record retention publishes no decisions in this release.
 
 Run the serving-reader diagnostic against an isolated, consistent SQLite
 backup named `projection.db`. A nonempty WAL or rollback journal stops the
@@ -390,9 +393,9 @@ To retain verified conversion evidence in the running queue, add an absolute
 output path for a proof file. The audit publishes the private file after
 checking the sealed baseline against the copy. Publish the finished file
 by atomic rename as `retention-proof.jsonl` in the serving member's private
-directory. The next retention pass checks the live seed pin, attempt
-identities and ledger prefix outside the writer, then records confirmed
-evidence in bounded decisions. Import progress survives a restart. At
+directory after an enablement release. The importer checks the live seed
+pin, attempt identities and ledger prefix outside the writer, then records
+confirmed evidence in bounded decisions. Import progress survives a restart. At
 expiry the regular age, custody, references and receipt rules still apply.
 
 ```sh

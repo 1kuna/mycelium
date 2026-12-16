@@ -382,7 +382,7 @@ func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), err
 	}, nil
 }
 
-func (p *retentionControl) eligible(row int64, parent string, cutoff time.Time) (bool, error) {
+func (p *retentionControl) eligible(row int64, parent string, cutoff time.Time, witnesses map[int64]string) (bool, error) {
 	fact, ok := p.jobs[row]
 	if !ok {
 		return false, uncertainExpiry{"missing family member"}
@@ -423,6 +423,9 @@ func (p *retentionControl) eligible(row int64, parent string, cutoff time.Time) 
 		grants[a.number] = true
 	}
 	if fact.imported {
+		if witnesses[row] == j.ID {
+			return true, nil
+		}
 		return true, fact.history
 	}
 	high := max(j.Attempt, j.LastGranted)
@@ -458,14 +461,14 @@ func retentionChange(key paged.Key) bool {
 
 // Copy the selection verdict for one family. The caller reads its pinned
 // rows and bindings without holding this mutex.
-func (s *retentionImage) familyAt(root paged.Root, row int64, cutoff time.Time) (*pagedJob, []int64, error) {
+func (s *retentionImage) familyAt(root paged.Root, row int64, cutoff time.Time, witnesses map[int64]string) (*pagedJob, []int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.image.Load()
 	if s.root != root || p == nil {
 		return nil, nil, errExpiryBaseMoved
 	}
-	return p.candidate(row, cutoff)
+	return p.candidate(row, cutoff, witnesses)
 }
 
 func (s *retentionImage) beginPublication() (*retentionControl, bool) {
