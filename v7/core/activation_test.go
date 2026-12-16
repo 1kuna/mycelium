@@ -1,6 +1,8 @@
 package core
 
 import (
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -462,6 +464,124 @@ func TestActivationHeldCompletion(t *testing.T) {
 		a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: "held", Attempt: 4})
 		if err != nil || !ok || a.Released || j.State != contract.StateSucceeded || j.Notify != "done" {
 			t.Fatalf("lost completion or custody: %s %+v %v", j.State, a, err)
+		}
+		return nil
+	}))
+}
+
+func TestActivationServing(t *testing.T) {
+	ctx := t.Context()
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		old := t0.Add(-2 * RecordRetention)
+		s := spec("expired")
+		s.SubmissionKey = "binding"
+		if err := tx.PutJob(&store.Job{ID: "old", Spec: s, State: contract.StateCancelled, Queued: old, FinishedAt: &old, Revision: 2}); err != nil {
+			return err
+		}
+		if err := tx.PutSubmission(&store.Submission{Project: s.Project, Key: s.SubmissionKey, Job: "old"}); err != nil {
+			return err
+		}
+		for range pruneDecision - 1 {
+			if _, err := tx.Append(store.Logs, store.LogRow{Job: "old", At: old, Text: "line"}, "old", old.UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+	refusePartial(t, e, "old")
+	root := e.data.Current()
+	must(t, e.data.RetireWriter(ctx, root))
+	must(t, e.data.Close())
+	pub, key, err := ed25519.GenerateKey(nil)
+	must(t, err)
+	profile := contract.QueueCluster{Cluster: hex.EncodeToString(root.Cluster[:]), SealKey: pub}
+	seal := contract.TerminalSeal{TerminalGeneration: contract.TerminalGeneration{Cluster: profile.Cluster, Term: root.Term, Index: root.Index, Sequence: root.Sequence, Generation: "test", Root: root.Digest}}
+	seal.Signature = ed25519.Sign(key, seal.SigningBytes())
+	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 256 << 20, Lifetime: time.Minute}
+	cfg := env.cfg
+	cfg.Clock = contract.SystemClock{}
+	m, data, err := OpenReturnedMember(ctx, 1, root, seal, profile, e.scratch, t.TempDir(), limits, cfg, e.alerts, e.install)
+	must(t, err)
+	defer data.Close()
+	defer m.Close()
+	if data.Current() != root {
+		t.Fatal("refusal changed root")
+	}
+	checkAlert := func(want bool) {
+		view, err := m.View(ctx)
+		must(t, err)
+		found := false
+		for _, alert := range view.Alerts {
+			if alert.Code == "legacy_partial" && strings.Contains(alert.Text, "legacy_partial=1 jobs=old") {
+				found = true
+			}
+		}
+		if found != want {
+			t.Fatalf("alerts %+v", view.Alerts)
+		}
+	}
+	checkAlert(true)
+	c := workerRound(1)
+	c.TerminalGeneration = seal.Generation
+	c.Sample.At = cfg.Clock.Now()
+	reply, err := m.Checkin(ctx, c)
+	must(t, err)
+	if reply.Binding == nil {
+		t.Fatal("no check-in binding")
+	}
+	newJob, err := m.Submit(ctx, contract.SubmitRequest{Spec: spec("new")})
+	must(t, err)
+	must(t, m.PruneRecords(ctx))
+	checkAlert(false)
+	must(t, data.Read(ctx, func(v *paged.View) error {
+		if active, err := hasJobFacts(v); err != nil || !active {
+			t.Fatalf("missing activation: %v", err)
+		}
+		if _, err := loadControl(v, "old"); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("old row survived: %v", err)
+		}
+		_, err := loadJob(v, newJob.ID)
+		return err
+	}))
+}
+
+func TestActivationMessage(t *testing.T) {
+	ids := partialRecords{"a", "b", "c", "d", "e", "sixth"}
+	if !strings.Contains(ids.Error(), "legacy_partial=6 jobs=a, b, c, d, e") || strings.Contains(ids.Error(), "sixth") {
+		t.Fatal(ids.Error())
+	}
+}
+
+func TestDetachedLongBinding(t *testing.T) {
+	env := newEnv(t)
+	s := spec("large")
+	s.Project = strings.Repeat("a", 2<<20)
+	s.SubmissionKey = "bound"
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"large", "later"} {
+			jobSpec := s
+			if id == "later" {
+				jobSpec = spec("later")
+			}
+			if err := tx.PutJob(&store.Job{ID: id, Spec: jobSpec, State: contract.StateCancelled, FinishedAt: tptr(t0), Queued: t0, Revision: 1}); err != nil {
+				return err
+			}
+		}
+		return tx.PutSubmission(&store.Submission{Project: s.Project, Key: s.SubmissionKey, Job: "large"})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	drainExpired(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		for _, table := range []string{store.Jobs, store.Submissions} {
+			if _, more, err := store.NextRow(v, table, paged.Key{}); err != nil || more {
+				t.Fatalf("retained %s: %v", table, err)
+			}
 		}
 		return nil
 	}))

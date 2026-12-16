@@ -85,7 +85,7 @@ type activationRow struct {
 type partialRecords []string
 
 func (ids partialRecords) Error() string {
-	return fmt.Sprintf("queue: activation refused, legacy_partial=%d jobs=%s", len(ids), strings.Join(ids, ", "))
+	return fmt.Sprintf("queue: activation refused, legacy_partial=%d jobs=%s", len(ids), strings.Join(ids[:min(5, len(ids))], ", "))
 }
 
 type activation struct {
@@ -135,6 +135,15 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 			var j pagedJob
 			if err := readJSON(v, key, &j); err != nil {
 				return err
+			}
+			if j.Spec.SubmissionKey != "" && j.Parent == "" {
+				binding, err := submissionRow(v, &j)
+				if err != nil {
+					return err
+				}
+				if binding == 0 {
+					partial[j.ID] = true
+				}
 			}
 			if max(j.Attempt, j.LastGranted) > counts[j.ID] {
 				partial[j.ID] = true

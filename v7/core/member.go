@@ -22,17 +22,19 @@ import (
 // leadership term through admission, publication and reply projection.
 type Member struct {
 	memberOwner
-	seal    *contract.TerminalSeal
-	exec    *executor
-	config  Config
-	clock   contract.Clock
-	cluster string
-	mu      sync.Mutex
-	opened  readiness
-	contact *Queue
-	sweep   sync.Mutex
-	demand  demandReader
-	planned time.Time // last ordered plan; ticks plan at most every memberPlanEvery
+	seal            *contract.TerminalSeal
+	exec            *executor
+	config          Config
+	clock           contract.Clock
+	cluster         string
+	mu              sync.Mutex
+	opened          readiness
+	contact         *Queue
+	sweep           sync.Mutex
+	demand          demandReader
+	prune           sync.Mutex
+	activationAlert contract.Alert
+	planned         time.Time // last ordered plan; ticks plan at most every memberPlanEvery
 }
 
 // Coalesce placement work independently of timer and loss checks.
@@ -64,7 +66,26 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 
 var errSingleWriter = errors.New("queue: record expiry activation requires a single writer")
 
-// Only the returned owner can run a migration before opening for service.
+// Leave a damaged generation readable and let the old retention pass
+// finish its own work. Other errors still abort opening the store.
+func (m *Member) tryActivate(ctx context.Context, term uint64) error {
+	err := m.activate(ctx, term)
+	var partial partialRecords
+	if err != nil && !errors.As(err, &partial) {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err == nil {
+		m.activationAlert = contract.Alert{}
+	} else if m.activationAlert.Text != err.Error() {
+		log.Print(err)
+		m.activationAlert = contract.Alert{Code: "legacy_partial", Owner: contract.OwnerOperator, Since: m.clock.Now(), Text: err.Error()}
+	}
+	return nil
+}
+
+// Only the returned owner can run a migration.
 // A replicated decision is subject to the agreement deadline.
 func (m *Member) activate(ctx context.Context, term uint64) error {
 	if _, ok := m.memberOwner.(*terminalOwner); !ok {
@@ -86,16 +107,8 @@ func (m *Member) activate(ctx context.Context, term uint64) error {
 		return err
 	}
 	if !active {
-		f, err := m.choices(term, 0)
-		if err != nil {
-			return err
-		}
-		in, err := (command.Event{Op: command.Prune, Phase: pruneReferences}).Input()
-		if err != nil {
-			return err
-		}
 		start := m.clock.Now()
-		if _, _, err := m.memberOwner.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil); err != nil {
+		if err := m.orderEvent(ctx, term, command.Event{Op: command.Prune, Phase: pruneReferences}, nil); err != nil {
 			return err
 		}
 		log.Printf("queue: activated job index in %s", m.clock.Now().Sub(start))
