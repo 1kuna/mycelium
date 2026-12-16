@@ -182,6 +182,20 @@ func checkDetachedSharedInput(t *testing.T, imported bool) (*executor, command.E
 		got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2))
 		must(t, json.Unmarshal(got.Result, &live))
 	}
+	// Each live row contributes the eight-byte lookup value and three
+	// SHA-256 links. Neither import layout nor input size may add reads.
+	var meter paged.ReadMeter
+	must(t, r.data.ReadControl(meter.Context(t.Context()), func(v *paged.View) error {
+		named, err := liveReferences(v)
+		if err == nil && !named[linkDigest(protected.ID)] {
+			t.Fatal("missing supersession target")
+		}
+		return err
+	}))
+	const referenceBytes = (128 + 1) * (8 + 3*32)
+	if copied := meter.Bytes.Load(); copied != referenceBytes {
+		t.Fatalf("reference scan copied %d bytes, want %d", copied, referenceBytes)
+	}
 	a := adminCommand{event: command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: e.clock.Now().Add(-RecordRetention).UnixNano()}}
 	start := time.Now()
 	must(t, a.preparePrune(t.Context(), r, r.data.Current()))
