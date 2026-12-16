@@ -257,7 +257,7 @@ func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
 	}
 }
 
-func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
+func TestPreparationReissuePausesWindowWithFreshProgress(t *testing.T) {
 	t.Parallel()
 	for _, reason := range []string{"worker restart", "resource wait"} {
 		t.Run(reason, func(t *testing.T) {
@@ -272,12 +272,12 @@ func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
 				t.Fatal("no initial preparation receipt")
 			}
 			// Keep the job's start window open while advancing past nearly
-			// all of the time allowed by its first preparation offer.
+			// all of the former two-hour preparation cutoff.
 			paused, err := f.pause(j.ID, contract.PauseJobRequest{Reason: "fixture pause"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			f.clock.Advance(contract.EnvironmentBuildLimit - 6*time.Second)
+			f.clock.Advance((2 * time.Hour) - 6*time.Second)
 			if reason == "worker restart" {
 				m.restartWorker()
 			} else {
@@ -285,7 +285,7 @@ func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
 			}
 			m.checkin()
 			m.environments = nil
-			f.restart() // the job's first preparation offer must survive reopening
+			f.restart()
 			m.checkin()
 			if _, err := f.resume(j.ID, paused.PauseRevision); err != nil {
 				t.Fatal(err)
@@ -301,9 +301,7 @@ func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
 			for range 14 {
 				f.step()
 			}
-			if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-				t.Fatalf("reissued receipt extended the job's pause deadline: %s %s", got.State, got.DiagnosticCode)
-			}
+			assertPreparation(t, f.job(j.ID), contract.EnvironmentBuilding)
 		})
 	}
 }
@@ -341,7 +339,7 @@ func TestBuildHeartbeatsDoNotRewriteSharingJobs(t *testing.T) {
 	}
 }
 
-func TestPreparationReceiptBoundsProductionWindowAcrossRestart(t *testing.T) {
+func TestSlowPreparationRetainsProductionWindowAcrossRestart(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
@@ -352,9 +350,8 @@ func TestPreparationReceiptBoundsProductionWindowAcrossRestart(t *testing.T) {
 	if receipt == "" {
 		t.Fatal("background preparation was not offered a receipt")
 	}
-	// A production job can join a build that has already used almost all
-	// of the receipt's time. The worker's reported elapsed time stays low.
-	f.clock.Advance(contract.EnvironmentBuildLimit - 8*time.Second)
+	// A production job joins a still-running build near the former cutoff.
+	f.clock.Advance((2 * time.Hour) - 8*time.Second)
 	elapsed := time.Second
 	m.environments = map[string]contract.EnvironmentPreparation{key: {
 		State: contract.EnvironmentBuilding, PrepareID: receipt, BuildElapsed: &elapsed,
@@ -370,8 +367,10 @@ func TestPreparationReceiptBoundsProductionWindowAcrossRestart(t *testing.T) {
 		}
 		f.step()
 	}
-	if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-		t.Fatalf("fresh heartbeats extended the production window past the receipt deadline: %s %s", got.State, got.DiagnosticCode)
+	assertPreparation(t, f.job(j.ID), contract.EnvironmentBuilding)
+	m.environments = nil
+	if again := m.checkin(); again.PrepareID != receipt {
+		t.Fatalf("offer changed receipt after two hours: %q, want %q", again.PrepareID, receipt)
 	}
 }
 
@@ -402,11 +401,11 @@ func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
 	}
 }
 
-func TestPreparationTimeoutSpendsOneRetry(t *testing.T) {
+func TestPreparationFailureSpendsOneRetry(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
-	s, key := gpuLock("build timed out")
+	s, key := gpuLock("build failed")
 	s.Class = "production"
 	j := f.submit(s)
 	f.step()

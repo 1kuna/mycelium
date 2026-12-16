@@ -623,7 +623,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	if err := os.MkdirAll(cache, 0700); err != nil {
 		return err
 	}
-	env := buildEnv(c.root, cache, 0)
+	env := buildEnv(c.root, cache)
 	maps.Copy(env, act.Env)
 	env[contract.EnvExtensionDir], env[contract.EnvExtensionCache] = extDir, cache
 	env[contract.EnvExtensionName], env[contract.EnvExtensionVersion] = x.Name, x.Version
@@ -976,7 +976,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	start := time.Now()
 	m := marker{Key: r.Key, Backend: r.Backend, Activation: map[string]string{}}
-	env := buildEnv(c.root, dir, req.BuildBudget)
+	env := buildEnv(c.root, dir)
 	if r.Binary != "" || custom && r.LockFile == "" {
 		activate(m.Activation, map[string]string{"PATH": "bin"})
 	}

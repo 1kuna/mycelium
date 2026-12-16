@@ -123,7 +123,7 @@ func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.Che
 	if in.TerminalGeneration != "" {
 		header = http.Header{contract.TerminalGenerationHeader: []string{in.TerminalGeneration}}
 	}
-	return reply, c.do(ctx, request{method: http.MethodPost, path: "/api/workers/checkin", body: body, header: header, singleAttempt: in.Round != 0}, &reply)
+	return reply, c.do(ctx, request{method: http.MethodPost, path: "/api/workers/checkin", body: body, header: header, singleAttempt: true}, &reply)
 }
 
 func (c *Client) Complete(ctx context.Context, r contract.AttemptResult) error {

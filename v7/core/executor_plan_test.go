@@ -931,16 +931,10 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 			t.Fatalf("building worker lost its recipe: %+v", again)
 		}
 		replayPlan(t, r, 2)
-		var deadline time.Time
 		for _, id := range jobs {
 			got := job(id)
-			if got.StartBuildWait == nil || got.StartBuildWait.Receipt != offer.PrepareID || got.BuildPauseDeadlines[key].IsZero() {
+			if got.StartBuildWait == nil || got.StartBuildWait.Receipt != offer.PrepareID {
 				t.Fatalf("plan did not pause %s on its build: %+v", id, got.Job)
-			}
-			if deadline.IsZero() {
-				deadline = got.BuildPauseDeadlines[key]
-			} else if !got.BuildPauseDeadlines[key].Equal(deadline) {
-				t.Fatal("jobs on one receipt got different cutoffs")
 			}
 		}
 		retry := time.Unix(0, workerChoices(r, 2).Clock).Add(time.Minute)

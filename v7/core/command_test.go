@@ -2605,7 +2605,6 @@ func TestCommandDifferential(t *testing.T) {
 			j := e.stored(e.submit(s).ID)
 			j.StartWait = tptr(e.clock.Now())
 			j.StartBuildWait = &store.BuildWait{Machine: "builder", Receipt: "build"}
-			j.BuildPauseDeadlines = map[string]time.Time{"recipe": e.clock.Now().Add(10 * time.Minute)}
 			p := &store.Preparation{ID: "build", Key: "recipe", ProgressUntil: e.clock.Now().Add(15 * time.Minute)}
 			if !fresh {
 				p.ID = "replacement"
