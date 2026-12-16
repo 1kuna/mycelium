@@ -44,6 +44,9 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 			report.QueueWALBytes = &size
 		}
 	}
+	if s.o.QueueWALLagFrames != nil {
+		report.QueueWALLagFrames = s.o.QueueWALLagFrames()
+	}
 	_ = json.NewEncoder(w).Encode(report)
 }
 

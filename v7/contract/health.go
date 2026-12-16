@@ -129,8 +129,9 @@ type HealthReport struct {
 	Machines    []MachineHealth   `json:"machines"`
 	Webhooks    *WebhookFailures  `json:"webhooks,omitempty"`
 
-	QueueBackup   *QueueBackupHealth `json:"queue_backup,omitempty"`
-	QueueWALBytes *int64             `json:"queue_wal_bytes,omitempty"`
+	QueueBackup       *QueueBackupHealth `json:"queue_backup,omitempty"`
+	QueueWALBytes     *int64             `json:"queue_wal_bytes,omitempty"`
+	QueueWALLagFrames *int64             `json:"queue_wal_lag_frames,omitempty"`
 }
 
 type QueueBackupHealth struct {

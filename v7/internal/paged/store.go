@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/internal/quietsql"
@@ -154,6 +155,7 @@ type Store struct {
 	workerReads   *sql.DB
 	dirty         chan struct{}
 	stopWAL       func() error
+	walLag        atomic.Int64
 	workIndex     struct {
 		command [32]byte
 		gen     int64
@@ -238,7 +240,7 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact 
 	pages := (limits.DiskBytes - walReserve - 2*limits.SnapshotBytes) / 4096
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"+
 		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&"+offlineAutoCheckpoint+
-		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", pages)}
+		"&"+offlineJournalLimit+"&_pragma=max_page_count(%d)", pages)}
 	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
 	if err == nil {
 		if compact {

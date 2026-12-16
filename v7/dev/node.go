@@ -228,6 +228,7 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	}
 	if n.data != nil {
 		o.QueueWALBytes = n.data.WALBytes
+		o.QueueWALLagFrames = n.data.WALLagFrames
 	}
 	if member, ok := n.Queue.(*core.Member); ok {
 		o.WorkerTransfer = member
