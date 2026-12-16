@@ -96,13 +96,16 @@ func TestCheckinReturnsControlBeforeRetry(t *testing.T) {
 func TestFrozenCheckin(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc(contract.RouteCheckin, func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get(contract.CheckinDeliveryHeader); got != "sender/9" {
+			t.Errorf("check-in delivery header = %q", got)
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil || string(body) != `{"round":8,"sample":{"old_field":1e6},"retry":true}` {
 			t.Errorf("lost original check-in on retry: %s, %v", body, err)
 		}
 		fmt.Fprint(w, `{}`)
 	})
-	c := contract.Checkin{Round: 8, Retry: true, Frozen: json.RawMessage(`{"round":8,"sample":{"old_field":1e6}}`)}
+	c := contract.Checkin{Round: 8, Retry: true, DeliverySession: "sender", DeliveryNumber: 9, Frozen: json.RawMessage(`{"round":8,"sample":{"old_field":1e6}}`)}
 	if _, err := testClient(t, mux).Checkin(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}

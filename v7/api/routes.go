@@ -402,6 +402,11 @@ func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.TerminalGeneration = r.Header.Get(contract.TerminalGenerationHeader)
+	if session, raw, ok := strings.Cut(r.Header.Get(contract.CheckinDeliveryHeader), "/"); ok && session != "" {
+		if number, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			c.DeliverySession, c.DeliveryNumber = session, number
+		}
+	}
 	out, err := s.q.Checkin(r.Context(), c)
 	if err != nil {
 		fail(w, err)

@@ -151,6 +151,29 @@ func TestWorkerReportDecoding(t *testing.T) {
 	}
 }
 
+type checkinRecorder struct {
+	*fakeQueue
+	received contract.Checkin
+}
+
+func (q *checkinRecorder) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	q.received = c
+	return q.fakeQueue.Checkin(ctx, c)
+}
+
+func TestCheckinDeliveryHeader(t *testing.T) {
+	q := &checkinRecorder{fakeQueue: fixtureQueue()}
+	h := Handler(q, fakeBlobs{}, Options{Token: token})
+	w := serve(h, call{
+		method: "POST", path: contract.RouteCheckin,
+		body:   `{"session":"original","round":1,"retry":true}`,
+		header: map[string]string{contract.CheckinDeliveryHeader: "successor/2"},
+	})
+	if w.Code != 200 || q.received.Session != "original" || q.received.DeliverySession != "successor" || q.received.DeliveryNumber != 2 {
+		t.Fatalf("check-in delivery lost at HTTP boundary: status %d, report %+v", w.Code, q.received)
+	}
+}
+
 func TestJobReplyEmptiesRunAndWaitView(t *testing.T) {
 	h := Handler(fixtureQueue(), fakeBlobs{}, Options{Token: token})
 	body := decodeBody(t, serve(h, call{method: "GET", path: "/api/jobs/example-job-id"}))

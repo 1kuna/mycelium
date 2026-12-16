@@ -17,6 +17,7 @@ import (
 // successor can supersede its inventory or claim its running attempts.
 type workerRounds struct {
 	number         uint64
+	delivery       uint64
 	highest        uint64
 	seal           *contract.TerminalSeal
 	switching      bool
