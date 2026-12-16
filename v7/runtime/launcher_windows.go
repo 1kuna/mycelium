@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -21,7 +22,10 @@ import (
 	"mycelium/v7/winaccount"
 )
 
-const childMarker = "_windows-attempt"
+// The worker and launcher come from the same installed executable. Reject
+// an older bootstrap before it can accept this protocol's launch request.
+const childMarker = "_windows-attempt-ack"
+const windowsLaunchAccepted = '\x06'
 const windowsBootstrapTimeout = 10 * time.Second
 
 func windowsBootstrapContext(ctx context.Context, reason string) (context.Context, context.CancelFunc) {
@@ -167,30 +171,42 @@ func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net
 			return nil, err
 		}
 	}
-	if err := writeWindowsLaunch(ctx, conn, launch); err != nil {
+	if err := confirmWindowsLaunch(ctx, conn, launch); err != nil {
 		conn.Close()
 		return nil, err
 	}
 	return conn, nil
 }
 
-func writeWindowsLaunch(ctx context.Context, conn net.Conn, launch windowsLaunch) error {
+func confirmWindowsLaunch(ctx context.Context, conn net.Conn, launch windowsLaunch) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetWriteDeadline(deadline); err != nil {
-			return err
+	const missingAck = "the Windows launcher did not acknowledge the launch request"
+	handoff, cancel := windowsBootstrapContext(ctx, missingAck)
+	defer cancel()
+	stop := context.AfterFunc(handoff, func() { conn.Close() })
+	err := json.NewEncoder(conn).Encode(launch)
+	if err == nil {
+		// A successful Write may only have filled the kernel's pipe buffer.
+		// Read exactly the acknowledgement so subsequent bytes remain job logs.
+		var ack [1]byte
+		_, err = io.ReadFull(conn, ack[:])
+		if err == nil && ack[0] != windowsLaunchAccepted {
+			err = errors.New("invalid Windows launcher acknowledgement")
 		}
 	}
-	write, cancel := windowsBootstrapContext(ctx, "the Windows launcher did not read the launch request")
-	defer cancel()
-	stop := context.AfterFunc(write, func() { conn.Close() })
-	err := json.NewEncoder(conn).Encode(launch)
-	if !stop() {
-		return errors.Join(err, context.Cause(write))
+	stop()
+	if cause := context.Cause(handoff); cause != nil {
+		return errors.Join(err, cause)
 	}
-	return err
+	if err != nil {
+		return &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: launchUnavailable,
+			Reason: missingAck,
+		}, Err: err}
+	}
+	return nil
 }
 
 // RunChild dispatches the trusted bootstrap in the dedicated account. Any
@@ -233,6 +249,9 @@ func runWindowsChild(pipe string) int {
 	cmd.Env, cmd.Dir = launch.Env, launch.Dir
 	cmd.Stdout, cmd.Stderr = conn, conn
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	if _, err := conn.Write([]byte{windowsLaunchAccepted}); err != nil {
+		return 1
+	}
 	return runWindowsCommand(cmd, launch.Status, (*exec.Cmd).Start)
 }
 
