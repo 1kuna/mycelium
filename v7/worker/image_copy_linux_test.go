@@ -293,20 +293,37 @@ variants:
 					job.State, job.ExecutionCause, job.Starts, job.Losses, job.InfrastructureRetries, ready, settledReason)
 			}
 
-			// Even if the worker recovers view capability immediately, the
-			// refused job keeps its retry delay on this machine.
-			w.mu.Lock()
-			w.inventory.WheelImageViewFailure, w.sentInv = "", false
-			w.mu.Unlock()
-			h.cycle()
+			// Tick with the capability still withdrawn. The same job must
+			// stay queued without a second grant.
 			if err := q.Tick(h.ctx); err != nil {
 				t.Fatal(err)
 			}
+			h.cycle()
 			job, err = q.Job(h.ctx, id)
-			if err != nil || job.Hold == nil || job.Hold.Kind != contract.ReasonRetrying ||
-				job.ExecutionCause == nil || job.Hold.Detail != job.ExecutionCause.Reason || job.Hold.Scope != w.cfg.Node.Host {
-				t.Fatalf("mount refusal did not hold this route: %+v, %v", job.Hold, err)
+			if err != nil || job.State != contract.StateQueued || job.Attempt != 1 {
+				t.Fatalf("job was granted while wheel views were unavailable: state=%s attempt=%d err=%v", job.State, job.Attempt, err)
 			}
+
+			// Simulate fresh proof of view capability after repairing the
+			// mount. The job can start again without advancing the clock.
+			if err := os.Remove(failBind); err != nil {
+				t.Fatal(err)
+			}
+			w.mu.Lock()
+			w.inventory.WheelImageViewFailure, w.sentInv = "", false
+			w.mu.Unlock()
+			w.setWheelViewsProven(true)
+			h.cycle()
+			h.until(func() bool {
+				if err := q.Tick(h.ctx); err != nil {
+					t.Fatal(err)
+				}
+				job, err = q.Job(h.ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return job.Attempt == 2
+			}, false)
 		})
 	}
 }
