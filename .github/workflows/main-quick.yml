@@ -160,6 +160,16 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the Linux-only release tests
         run: bash scripts/gate-checks.sh release-linux
+      - name: Run remaining whole release packages on pull requests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          # Use the signer's full selection, excluding only the whole packages
+          # already split across the release-package matrix above.
+          python3 scripts/gate-related.py --release unknown |
+            jq -er '.darwin - ["./v7/core", "./v7/dev", "./v7/scenario"] | .[]' > "$RUNNER_TEMP/release-packages"
+          mapfile -t packages < "$RUNNER_TEMP/release-packages"
+          bash scripts/gate-checks.sh release "${packages[@]}"
 
   windows:
     name: windows-${{ matrix.check }}

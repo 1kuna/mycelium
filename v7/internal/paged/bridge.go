@@ -142,7 +142,7 @@ func (v *View) Verify() error {
 		return ErrBase
 	}
 	g := generation{id: v.gen.id, Root: Root{Cluster: v.gen.Cluster, Version: v.gen.Version, Position: v.gen.Position}}
-	if err := v.store.measure(v.ctx, &g); err != nil {
+	if err := v.store.measure(v.ctx, v.sql(), &g); err != nil {
 		return err
 	}
 	if g.Root != v.Root() {
@@ -150,14 +150,14 @@ func (v *View) Verify() error {
 	}
 	var cursor Key
 	for {
-		r, object, err := v.store.next(v.ctx, v.gen.id, cursor)
+		r, object, err := nextRecord(v.ctx, v.sql(), v.gen.id, cursor)
 		if err == io.EOF {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		first, err := v.store.first(v.ctx, v.gen.id, object)
+		first, err := firstKey(v.ctx, v.sql(), v.gen.id, object)
 		if err != nil {
 			return err
 		}
