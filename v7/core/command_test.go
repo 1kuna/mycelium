@@ -194,24 +194,29 @@ variants:
 			t.Fatalf("lost lock for %v", v.Target)
 		}
 	}
-	record, err := os.CreateTemp(t.TempDir(), "encoded")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer record.Close()
 	facts := command.Facts{Canonicalizer: 1, Semantic: semantic}
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
-	if err := in.Encode(record, spool, facts); err != nil {
-		t.Fatal(err)
-	}
-	n, err := record.Seek(0, io.SeekCurrent)
-	if err != nil || n+128 > command.MaxBody+1024+17*128 {
-		t.Fatalf("amplified registration: %d %v", n, err)
-	}
+	// Decode the framed record as it is encoded. Keep the original spool
+	// for executor replay and avoid another full-size intermediate.
+	record, encoded := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		encoded.CloseWithError(in.Encode(encoded, spool, facts))
+	}()
+	defer func() {
+		record.Close()
+		<-done
+	}()
+	const recordLimit = command.MaxBody + 1024 + 16*128
+	wire := io.LimitedReader{R: record, N: recordLimit + 1}
 	h := sha256.New()
-	restored, f, err := command.Decode(h, io.NewSectionReader(record, 0, n))
+	restored, f, err := command.Decode(h, &wire)
+	if wire.N == 0 {
+		t.Fatalf("amplified registration: more than %d bytes", recordLimit)
+	}
 	if err != nil || f != facts || restored != in || [32]byte(h.Sum(nil)) != in.Digest {
 		t.Fatalf("recovery: %v", err)
 	}
@@ -3458,6 +3463,21 @@ func TestCommandRoundSnapshot(t *testing.T) {
 }
 
 func TestCommandWorkerLifecycle(t *testing.T) {
+	const manifestFiles = 257
+	manifest := func(t *testing.T, name string) contract.FileManifest {
+		t.Helper()
+		files := make(contract.FileManifest, manifestFiles)
+		prefix := name + "/" + strings.Repeat("segment/", 30)
+		for i := range manifestFiles {
+			files[fmt.Sprintf("%s%04d", prefix, i)] = ref(i + 1)
+		}
+		wire, err := json.Marshal(files)
+		must(t, err)
+		if len(wire) <= paged.PageSize {
+			t.Fatalf("manifest fits on one page: %d bytes", len(wire))
+		}
+		return files
+	}
 	for _, scenario := range []string{"shared lock", "checkpoint", "retained inputs"} {
 		t.Run("migration "+scenario, func(t *testing.T) {
 			e := newEnv(t)
@@ -3522,10 +3542,7 @@ variants:
 			}
 			if scenario == "checkpoint" {
 				p := contract.CheckpointPublication{Ref: a, Machine: "worker", Session: "first", Marker: ref(800), SaveSeconds: 1.25,
-					Checkpoint: contract.FileCheckpoint{Generation: 7, Files: contract.FileManifest{}}}
-				for i := range 700 {
-					p.Checkpoint.Files[fmt.Sprintf("part/%04d", i)] = ref(i + 1)
-				}
+					Checkpoint: contract.FileCheckpoint{Generation: 7, Files: manifest(t, "part")}}
 				e.blobs.add(refs(checkpointFiles(p))...)
 				ack, err := e.q.PublishCheckpoint(t.Context(), p)
 				must(t, err)
@@ -3649,7 +3666,7 @@ variants:
 					if saved.CheckpointRef == 0 || control.Checkpoint == nil || len(control.Checkpoint.Files) != 0 {
 						t.Fatal("checkpoint not held by reference")
 					}
-					for _, file := range []contract.FileRef{expected.Checkpoint.Marker, ref(1), ref(700)} {
+					for _, file := range []contract.FileRef{expected.Checkpoint.Marker, ref(1), ref(manifestFiles)} {
 						var record store.File
 						ok, err := pagedRow(v, store.Files, file.SHA256, &record)
 						if err != nil || !ok || !record.Seen.Equal(*expected.FinishedAt) {
@@ -3790,12 +3807,8 @@ variants:
 		c := workerRound(1)
 		c.Attempts = []contract.AttemptReport{running(a)}
 		checkinCommand(t, replica, c, 2)
-		kept := contract.FileManifest{}
-		for i := range 700 {
-			file := ref(i + 1)
-			e.blobs.add(file)
-			kept[fmt.Sprintf("evidence/%04d", i)] = file
-		}
+		kept := manifest(t, "evidence")
+		e.blobs.add(refs(kept)...)
 		result := contract.AttemptResult{Ref: a, Machine: c.Machine, Session: c.Session, Released: true, Outcome: contract.OutcomeJobFault, Kept: kept}
 		_, _, err = workerCommand(t, replica, command.Complete, result, 2)
 		must(t, err)
