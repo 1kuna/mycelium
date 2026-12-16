@@ -95,37 +95,53 @@ jobs:
       - name: Check offline smoke with user namespaces enabled
         run: *offline-smoke
 
-  # The macOS gate runs whole packages. Exercise the queue and its consumer
-  # routes on separate PR runners so a filter can't omit a contract failure.
+  pr-suites:
+    if: github.repository == '1kuna/mycelium' && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.suites.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: python3 scripts/test-gate-related.py
+      - id: suites
+        name: Select affected whole-package suites
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          SUITES: >-
+            [
+              {"name":"core","package":"core","skip":"^TestCommand"},
+              {"name":"core-commands","package":"core","run":"^TestCommand","skip":"^TestCommandDifferential$"},
+              {"name":"core-differential","package":"core","run":"^TestCommandDifferential$"},
+              {"name":"dev","package":"dev"},
+              {"name":"scenario","package":"scenario"},
+              {"name":"store","package":"store"}
+            ]
+        run: |
+          affected=null
+          if [[ "$(git rev-parse -q --verify HEAD^2)" == "$PR_HEAD" ]]; then
+            affected=$(python3 scripts/gate-related.py --pr HEAD^1)
+          fi
+          matrix=$(jq -c --argjson affected "$affected" '
+            [.[] | select(("v7/" + .package) as $name |
+              $affected == null or ($affected | index($name) != null))]
+          ' <<< "$SUITES")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   release-package:
     name: release-package-${{ matrix.name }}
-    if: github.repository == '1kuna/mycelium' && github.event_name == 'pull_request'
+    needs: pr-suites
+    if: needs.pr-suites.outputs.matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Keep the differential shards and split the remaining queue
-          # tests by their top-level names so new cases are covered.
-          - name: core
-            package: core
-            skip: &core-command-cases ^TestCommand
-          - name: core-commands
-            package: core
-            run: *core-command-cases
-            skip: ^TestCommandDifferential$
-          - name: core-differential
-            package: core
-            run: ^TestCommandDifferential$
-            skip: &job-schema-cases ^TestCommandDifferential$/^schema-Job-
-          - name: core-differential-job-schema
-            package: core
-            run: *job-schema-cases
-          - name: dev
-            package: dev
-          - name: scenario
-            package: scenario
-          - name: store
-            package: store
+        include: ${{ fromJSON(needs.pr-suites.outputs.matrix) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

@@ -44,6 +44,30 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(all(pattern == "." for pattern in selected.values()))
 
 
+class PullRequestSelectorTests(unittest.TestCase):
+    def selection(self, paths):
+        packages = [
+            "mycelium/v7/core|mycelium/v7/store||",
+            "mycelium/v7/store|||",
+            "mycelium/v7/worker||mycelium/v7/core|",
+            "mycelium/v7/plan|||",
+        ]
+        with patch.object(selector, "output", side_effect=[paths, packages]):
+            return selector.pr_packages("base")
+
+    def test_test_only_changes_do_not_affect_importers(self):
+        self.assertEqual(self.selection(["v7/store/store_test.go"]), ["v7/store"])
+
+    def test_source_changes_follow_transitive_and_test_imports(self):
+        self.assertEqual(self.selection(["v7/store/store.go"]),
+                         ["v7/core", "v7/dev", "v7/scenario", "v7/store", "v7/worker"])
+
+    def test_changes_with_unknown_impact_run_every_suite(self):
+        for paths in ([], ["go.mod"], ["v7/removed/example.go"], ["docs/schemas/example.json"]):
+            with self.subTest(paths=paths):
+                self.assertIsNone(self.selection(paths))
+
+
 class ReleaseSelectorTests(unittest.TestCase):
     def setUp(self):
         # The release selector also checks disk for tests excluded by go list.
