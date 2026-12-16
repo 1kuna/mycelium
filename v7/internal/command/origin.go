@@ -79,6 +79,7 @@ const (
 	ChangeMembership         Op = 61
 	Seal                     Op = 62
 	RestoreUpload            Op = 63
+	RenewFileRetention       Op = 64
 )
 
 var (
@@ -126,7 +127,7 @@ func (op Op) shape() shape {
 	switch op {
 	case Submit, Replicas, QueueReplicas, CancelKey, AddExtension, SetPolicy,
 		SetParity, RemoveParity, Checkin, Complete, PublishCheckpoint, AppendLogs,
-		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight, ImportJobHistory:
+		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight, ImportJobHistory, RenewFileRetention:
 		return body
 	case RenewBlob, RenewResume:
 		return first

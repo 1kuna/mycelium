@@ -37,6 +37,7 @@ const (
 	_ // store.JobReferences
 	jobAssets
 	retentionEvidence
+	fileRenewals
 )
 
 func maintenanceKey(owner, n uint64) paged.Key {
@@ -261,6 +262,9 @@ func checkFileFence(v *paged.View, sha string) error {
 }
 
 func (a *adminCommand) holdFiles(v *paged.View, q *Queue, p *planExecution) error {
+	if err := requireRenewedFiles(v); err != nil {
+		return err
+	}
 	if err := planRows(v, store.Extensions, func(v *paged.View, n int64) error {
 		var x store.RegisteredExtension
 		if err := readJSON(v, store.Column(store.Extensions, n, "data"), &x); err != nil {

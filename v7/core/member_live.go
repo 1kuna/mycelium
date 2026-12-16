@@ -23,16 +23,15 @@ type liveJobs struct {
 }
 
 type liveJob struct {
-	digest      [32]byte
-	job         *pagedJob
-	variants    []contract.Variant
-	refusal     *contract.APIError
-	staging     []string
-	mappings    []string
-	extension   *contract.Extension
-	inputs      plannerInputs
-	renewInputs []contract.FileRef
-	original    *store.Job
+	digest    [32]byte
+	job       *pagedJob
+	variants  []contract.Variant
+	refusal   *contract.APIError
+	staging   []string
+	mappings  []string
+	extension *contract.Extension
+	inputs    plannerInputs
+	original  *store.Job
 }
 
 // livePass is one image's use of the cache. It keeps the entries it saw

@@ -79,8 +79,6 @@ type jobProgress struct {
 	Selection          selection
 	ResumePhase, Phase uint8
 	DependencyRef      uint64
-	RenewOutput        uint64
-	RenewCheckpoint    uint64
 	AggregateRow       int64
 	AggregateFiles     uint64
 	SelectedRow        int64
@@ -100,12 +98,10 @@ type jobProgress struct {
 	MoreReceivers      bool
 	Files, ArchivePage uint64
 	Events             uint64
-	PieceNumber        uint64
 	ReplyProject       uint64
 	KeptAfter          paged.Key
+	Renewals           uint64
 	Flushed            uint64
-	RenewInputRow      int64
-	RenewInputOrdinal  uint64
 }
 
 type jobStep struct {
@@ -250,7 +246,7 @@ func (s *jobStep) advance() error {
 	case jobReport:
 		return s.report()
 	case jobRenew:
-		return s.renew()
+		return s.renewKept()
 	case jobAggregate:
 		return s.aggregate()
 	}
@@ -796,12 +792,7 @@ func (s *jobStep) see(ref contract.FileRef) error {
 			}
 		}
 	}
-	var file store.File
-	ok, err := pagedRow(s.v, store.Files, ref.SHA256, &file)
-	if err != nil || ok && !file.Seen.Before(s.now) {
-		return err
-	}
-	return writeRow(s.tx, store.Files, ref.SHA256, store.File{FileRef: ref, Seen: s.now}, s.f.Clock)
+	return renewFileIndex(s.v, s.tx, ref, s.f.Clock)
 }
 
 // Receiver rowids reflect registration order. Keep only the next

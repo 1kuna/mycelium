@@ -542,7 +542,7 @@ func TestCommandRemainingRoutes(t *testing.T) {
 // Classify every wire number independently of the decoder. Protocol-only
 // records are owned by Raft, and cannot be executed as queue mutations.
 func TestCommandWriterInventory(t *testing.T) {
-	for op := command.Op(1); op <= command.RestoreUpload; op++ {
+	for op := command.Op(1); op <= command.RenewFileRetention; op++ {
 		if op > command.Reprioritize && op < command.Tick {
 			continue
 		}

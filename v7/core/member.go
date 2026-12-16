@@ -386,8 +386,8 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 	default:
 		return 0, nil
 	}
-	// Settlement can renew earlier checkpoint files even when this result
-	// adds no outputs. Fence those renewals against the same read position.
+	// Bind the new outputs or checkpoint to the read position used for
+	// verification. Earlier manifests transfer through durable retention cursors.
 	var seq uint64
 	read := m.exec.data.ReadControl
 	if op == command.Complete {

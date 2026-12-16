@@ -1,0 +1,215 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"io"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/store"
+)
+
+var errFileRenewalPending = errors.New("file retention renewals pending")
+
+// A renewal owns its source until the last batch commits. After is a
+// position in an immutable manifest, not a copy of its variable-size files.
+type fileRenewal struct {
+	After paged.Key
+	Piece uint64
+	Clock int64
+}
+
+func (r fileRenewal) contains(key paged.Key) bool {
+	return key.Space == r.After.Space && key.Owner == r.After.Owner &&
+		(key.Space != paged.Attempt || key.Seq == 0)
+}
+
+func (s *jobStep) queueRenewal(after paged.Key, piece uint64) error {
+	if after.Owner == 0 {
+		return nil
+	}
+	renewal := fileRenewal{After: after, Clock: s.f.Clock}
+	if after.Space == paged.Manifest {
+		renewal.Piece = piece
+	}
+	record, err := s.v.Next(after)
+	if err == io.EOF || err == nil && !renewal.contains(record.Key) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s.Renewals++
+	key := maintenanceKey(fileRenewals, s.f.Sequence+1)
+	key.Ordinal = s.Renewals
+	return putJSON(s.tx.Batch(), key, renewal)
+}
+
+func firstFileRenewal(v *paged.View) (paged.Key, error) {
+	row, err := v.Seek(maintenanceKey(fileRenewals, 0))
+	if err == io.EOF || err == nil && (row.Space != paged.Maintenance || row.Owner != fileRenewals) {
+		return paged.Key{}, nil
+	}
+	return row.Key, err
+}
+
+func requireRenewedFiles(v *paged.View) error {
+	key, err := firstFileRenewal(v)
+	if err == nil && key != (paged.Key{}) {
+		return errFileRenewalPending
+	}
+	return err
+}
+
+// The maintenance producer reads an immutable range on a bulk pin. The
+// agreed batch carries only refs and advances exactly the cursor it used.
+type fileRenewalBatch struct {
+	Key    paged.Key
+	Before fileRenewal
+	After  paged.Key
+	Refs   []contract.FileRef
+}
+
+func (b fileRenewalBatch) valid() bool {
+	if b.Key.Space != paged.Maintenance || b.Key.Owner != fileRenewals || b.Key.Seq == 0 ||
+		b.Key.Ordinal == 0 || b.Before.After.Owner == 0 || len(b.Refs) > pruneDecision {
+		return false
+	}
+	switch b.Before.After.Space {
+	case paged.Manifest, paged.Checkpoint, paged.Output, paged.Dependency, paged.Attempt:
+	default:
+		return false
+	}
+	if b.After != (paged.Key{}) && (!b.Before.contains(b.After) ||
+		b.After.Seq < b.Before.After.Seq ||
+		b.After.Seq == b.Before.After.Seq && b.After.Ordinal <= b.Before.After.Ordinal) {
+		return false
+	}
+	for _, ref := range b.Refs {
+		if !ref.Valid() {
+			return false
+		}
+	}
+	return true
+}
+
+func prepareFileRenewal(v *paged.View) (batch fileRenewalBatch, err error) {
+	batch.Key, err = firstFileRenewal(v)
+	if err != nil || batch.Key == (paged.Key{}) {
+		return batch, err
+	}
+	if err := readJSON(v, batch.Key, &batch.Before); err != nil {
+		return batch, err
+	}
+	renewal := batch.Before
+	for range pruneDecision {
+		record, err := v.Next(renewal.After)
+		if err == io.EOF || err == nil && !renewal.contains(record.Key) {
+			return batch, nil
+		}
+		if err != nil {
+			return batch, err
+		}
+		renewal.After = record.Key
+		if record.Space == paged.Manifest && renewal.Piece != 0 {
+			switch record.Seq {
+			case renewal.Piece, 257: // the selected overlay and shared inputs
+			case 0:
+				shadow := paged.Key{Space: paged.Shadow, Owner: record.Owner, Seq: renewal.Piece, Ordinal: record.Ordinal}
+				found, err := v.Seek(shadow)
+				if err != nil && err != io.EOF {
+					return batch, err
+				}
+				if found.Key == shadow {
+					continue
+				}
+			default:
+				continue
+			}
+		}
+		var file store.ManifestFile
+		var scan paged.StringScan
+		for done := false; !done; {
+			if err := v.ReadStep(func(step *paged.View) error {
+				var err error
+				_, done, err = step.ReadMetadata(record.Key, &scan, "Name", &file)
+				return err
+			}); err != nil {
+				return batch, err
+			}
+		}
+		if file.Ref.SHA256 != "" {
+			batch.Refs = append(batch.Refs, file.Ref)
+		}
+	}
+	batch.After = renewal.After
+	return batch, nil
+}
+
+func (b fileRenewalBatch) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor) (bool, error) {
+	if c.Ordinal == 0 {
+		key, err := firstFileRenewal(v)
+		if err != nil {
+			return false, err
+		}
+		if key != b.Key {
+			return false, command.ErrConflict
+		}
+		var actual fileRenewal
+		if err := readJSON(v, key, &actual); err != nil {
+			return false, err
+		}
+		sweep, err := readSweep(v)
+		if err != nil {
+			return false, err
+		}
+		if actual != b.Before || sweep.Revision != 0 {
+			return false, command.ErrConflict
+		}
+	}
+	if c.Ordinal < uint64(len(b.Refs)) {
+		ref := b.Refs[c.Ordinal]
+		c.Ordinal++
+		generation, err := currentGeneration(v, ref.SHA256)
+		if err != nil || generation == removedGeneration {
+			return false, err
+		}
+		return false, renewFileIndex(v, t, ref, b.Before.Clock)
+	}
+	if b.After == (paged.Key{}) {
+		return true, t.Batch().Delete(b.Key)
+	}
+	next := b.Before
+	next.After = b.After
+	return true, putJSON(t.Batch(), b.Key, next)
+}
+
+func renewFileIndex(v *paged.View, t *store.PagedTx, ref contract.FileRef, clock int64) error {
+	now := time.Unix(0, clock).UTC()
+	var file store.File
+	ok, err := pagedRow(v, store.Files, ref.SHA256, &file)
+	if err != nil || ok && !file.Seen.Before(now) {
+		return err
+	}
+	return writeRow(t, store.Files, ref.SHA256, store.File{FileRef: ref, Seen: now}, clock)
+}
+
+func (m *Member) renewFileRetention(ctx context.Context) error {
+	for {
+		var batch fileRenewalBatch
+		err := m.bulkRead(ctx, func(v *paged.View) error {
+			var err error
+			batch, err = prepareFileRenewal(v)
+			return err
+		})
+		if err != nil || batch.Key == (paged.Key{}) {
+			return err
+		}
+		if err := m.request(ctx, command.Request{Op: command.RenewFileRetention}, batch, 0, true, nil); err != nil {
+			return err
+		}
+	}
+}

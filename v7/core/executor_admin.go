@@ -156,6 +156,12 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 			return nil, command.ErrFormat
 		}
 		method, canonical = "maintenance", in.Event
+	case command.RenewFileRetention:
+		var batch fileRenewalBatch
+		if err := decode(&batch); err != nil || in.Epoch != 0 || !batch.valid() {
+			return nil, command.ErrFormat
+		}
+		method, canonical, a.value = "renew-file-retention", batch, batch
 	case command.CondemnFiles:
 		if in.Event != (command.Event{Op: in.Op, Cutoff: in.Event.Cutoff}) || in.Event.Cutoff == 0 {
 			return nil, command.ErrFormat
@@ -650,11 +656,18 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.IssueEpoch, command.RetireEpoch, command.PruneReceipts:
 		return a.epoch(t, c, f)
 	case command.Prune:
+		if a.event.Phase == pruneDetached && c.Phase == 1 {
+			if err := requireRenewedFiles(v); err != nil {
+				return false, err
+			}
+		}
 		return a.prune(v, t, c, f)
 	case command.ImportJobHistory:
 		return a.value.(retentionImport).apply(v, t, c, f)
 	case command.CondemnFiles:
 		return a.condemn(t, c, f)
+	case command.RenewFileRetention:
+		return a.value.(fileRenewalBatch).apply(v, t, c)
 	case command.FinishFileSweep:
 		return a.finishSweep(t, c, f.Sequence+1)
 	case command.RecordStoreRefusal:

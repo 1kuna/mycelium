@@ -103,8 +103,18 @@ func (m *Member) SweepFiles(ctx context.Context, before time.Time, remove func(c
 		return err
 	}
 	if state.Revision == 0 {
-		if err := m.orderEvent(ctx, term, command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano()}, nil); err != nil {
-			return err
+		for {
+			if err := m.renewFileRetention(ctx); err != nil {
+				return err
+			}
+			err := m.orderEvent(ctx, term, command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano()}, nil)
+			if errors.Is(err, errFileRenewalPending) {
+				continue // a completion handed over another range after the drain
+			}
+			if err != nil {
+				return err
+			}
+			break
 		}
 	}
 	var first error
