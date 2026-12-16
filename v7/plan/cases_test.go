@@ -379,6 +379,27 @@ func TestPlacementRequiresReportedTools(t *testing.T) {
 	}
 }
 
+func TestWheelImageProofPendingKeepsRouteEligible(t *testing.T) {
+	m := node("a", 8, 32)
+	m.Prewarm = true
+	m.Inventory.WheelImageProbePending = true
+	j := cpuJob("wheel job", 1, 1)
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "wheel image", LockFile: "pylock.toml"}
+	if _, why := StaticFit(&j, &j.Variants[0], &m); why != "" {
+		t.Fatalf("pending proof failed admission: %s", why)
+	}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if len(p.Starts) != 0 || len(p.Prewarm) != 0 || p.Reasons[j.ID].Code != contract.ReasonPreparing {
+		t.Fatalf("pending proof should hold the route: %+v", p)
+	}
+	m.Inventory.WheelImageProbePending = false
+	m.Inventory.WheelImages = true
+	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if p.Prewarm[m.ID] != j.Variants[0].Environment {
+		t.Fatalf("the verified route should prepare the image: %+v", p)
+	}
+}
+
 func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {
 	j := cpuJob("j", 2, 4)
 	j.Variants[0].Target.OS = ""

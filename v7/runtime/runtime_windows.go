@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -187,27 +188,26 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if s.Observe != nil {
 		s.Observe(p)
 	}
-	if s.Record != nil {
-		if err := s.Record(p.custody); err != nil {
-			return abort(fmt.Errorf("record Windows custody: %w", err))
-		}
-	}
 	status, writer, err := launchStatusPipe(proc.Process)
 	if err != nil {
 		return abort(fmt.Errorf("create Windows launch status pipe: %w", err))
-	}
-	p.started = time.Now()
-	if _, err := windows.ResumeThread(proc.Thread); err != nil {
-		status.Close()
-		return abort(fmt.Errorf("resume Windows launcher: %w", err))
 	}
 	var vars []string
 	for key, value := range env {
 		vars = append(vars, key+"="+value)
 	}
 	slices.Sort(vars)
-	output, err := sendWindowsLaunch(ctx, proc.Process, listener, windowsLaunch{
-		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer,
+	var output net.Conn
+	err = s.ReleaseSupervisor(p.custody, func() error {
+		p.started = time.Now()
+		if _, err := windows.ResumeThread(proc.Thread); err != nil {
+			return fmt.Errorf("resume Windows launcher: %w", err)
+		}
+		var err error
+		output, err = sendWindowsLaunch(ctx, proc.Process, listener, windowsLaunch{
+			Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer,
+		})
+		return err
 	})
 	if err != nil {
 		status.Close()

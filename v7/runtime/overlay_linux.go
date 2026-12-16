@@ -66,8 +66,6 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, overlaySetupTimeout)
-	defer cancel()
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
@@ -145,23 +143,6 @@ func supportsRootlessVolatileOverlay(release string) bool {
 	}
 	minor, err := strconv.Atoi(parts[1])
 	return err == nil && (major > 5 || major == 5 && minor >= 11)
-}
-
-// OverlayViewsIdle checks for mount creators or supervisors in the handoff
-// window before a preparation or main process has journaled its custody.
-func (r *Runner) OverlayViewsIdle(root string) error {
-	dir, err := os.Open(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return fmt.Errorf("environment overlays may still be mounted: %w", err)
-	}
-	return nil
 }
 
 const overlayAttachments = int(contract.OverlayStageCount) + 1 // includes the mount proof

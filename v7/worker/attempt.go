@@ -667,28 +667,46 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
 	}
-	if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
-		// A production command never begins after its start window closed;
-		// the queue fails the job on the refusal.
-		return w.refuse(a, &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}, nil), nil
+	startCtx := a.launchCtx
+	if l.StartBy != nil {
+		remaining := l.StartBy.Sub(w.clock.Now())
+		if remaining <= 0 {
+			return w.refuse(a, &startDeadlineExceeded.Cause, nil), nil
+		}
+		var cancel context.CancelFunc
+		startCtx, cancel = context.WithTimeoutCause(startCtx, remaining, startDeadlineExceeded)
+		defer cancel()
 	}
-	// The tree must outlive this worker process (MY-55): it never ends with a context.
-	// An upgrade's re-exec waits for a start in flight: one between its
-	// custody record and the go-ahead would leave a supervisor that ran nothing.
-	w.startMu.Lock()
-	if w.reexec {
-		w.startMu.Unlock()
-		return nil, nil // the next process launches it again from its record
+	// An upgrade can proceed while a supervisor prepares. Hold the launch
+	// lock only while recording custody and giving the supervisor authority.
+	spec.AuthorizeStart = func(handoff func() error) error {
+		w.startMu.Lock()
+		defer w.startMu.Unlock()
+		if w.reexec {
+			return errLaunchReexec
+		}
+		if err := context.Cause(startCtx); err != nil {
+			return err
+		}
+		if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
+			return startDeadlineExceeded
+		}
+		return handoff()
 	}
 	var untrack func()
 	if w.sharedHost(a) || w.cfg.Cluster != "" {
 		untrack = w.trackSupervisor(a, &spec)
 	}
-	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
-	w.startMu.Unlock()
+	proc, err := w.cfg.Runner.Start(startCtx, spec)
 	if err != nil {
 		if untrack != nil {
 			untrack()
+		}
+		if errors.Is(err, errLaunchReexec) {
+			return nil, nil // the next process can replay the pre-start record
+		}
+		if context.Cause(startCtx) == startDeadlineExceeded {
+			return w.refuse(a, &startDeadlineExceeded.Cause, nil), nil
 		}
 		if errors.Is(err, contract.ErrImageCopyUnavailable) {
 			return w.refuseViewFallback(a, env.ImageCopyUnavailableReason, err), nil
@@ -728,6 +746,13 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	w.poke()
 	return nil, nil
 }
+
+var (
+	errLaunchReexec       = errors.New("worker re-exec has begun")
+	startDeadlineExceeded = &contract.CauseError{Cause: contract.Cause{
+		Operation: "start", Class: "job", Code: "start_deadline_exceeded",
+	}}
+)
 
 func (w *worker) refuseViewFallback(a *attempt, reason string, err error) *contract.AttemptResult {
 	failure := env.LaunchFallbackFailure(err, reason, func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) })
