@@ -380,6 +380,16 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		}{first, r}
 	case command.ResolveOpened:
 		method, canonical = "resolve", in.Event
+	case command.ImportJobHistory:
+		var batch retentionImport
+		if err := decode(&batch); err != nil {
+			return nil, err
+		}
+		if !batch.valid() {
+			return nil, command.ErrFormat
+		}
+		a.value = batch
+		method, canonical = "import-expiry-evidence", batch
 	case command.SetSetting:
 		if _, err := settingChange(first, body); err != nil {
 			return nil, err
@@ -638,6 +648,8 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.epoch(t, c, f)
 	case command.Prune:
 		return a.prune(v, t, c, f)
+	case command.ImportJobHistory:
+		return a.value.(retentionImport).apply(v, t, c, f)
 	case command.CondemnFiles:
 		return a.condemn(t, c, f)
 	case command.FinishFileSweep:

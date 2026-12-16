@@ -36,6 +36,7 @@ const (
 	_
 	_ // store.JobReferences
 	jobAssets
+	retentionEvidence
 )
 
 func maintenanceKey(owner, n uint64) paged.Key {

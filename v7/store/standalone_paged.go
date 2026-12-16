@@ -245,7 +245,7 @@ func (t *PagedTx) remove(table string, row int64, id any) error {
 // PruneRow removes history without appending a change about that history.
 func (t *PagedTx) PruneRow(table string, row int64) error {
 	switch table {
-	case "changes", CapacityMisses, Logs, Ledger, Observations, Jobs, Attempts, Submissions:
+	case "changes", "receipts", CapacityMisses, Logs, Ledger, Observations, Jobs, Attempts, Submissions:
 		return t.dropRow(table, row)
 	}
 	return t.fail(paged.ErrBase)

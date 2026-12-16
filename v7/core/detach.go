@@ -247,8 +247,16 @@ func (a *adminCommand) detach(v *paged.View, t *store.PagedTx, c *paged.Cursor, 
 }
 
 func retireRow(t *store.PagedTx, d detachedJob) error {
-	if err := t.Batch().Delete(store.JobLinksKey(d.row)); err != nil {
-		return err
+	for _, key := range []paged.Key{historyEvidenceKey(d.ID), store.JobLinksKey(d.row)} {
+		rec, err := t.Batch().View().Seek(key)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if rec.Key == key {
+			if err := t.Batch().Delete(key); err != nil {
+				return err
+			}
+		}
 	}
 	if d.binding != 0 {
 		if err := t.PruneRow(store.Submissions, d.binding); err != nil {

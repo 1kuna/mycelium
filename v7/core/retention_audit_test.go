@@ -467,7 +467,34 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 		t.Fatal("conversion was not verified")
 	}
 
+	clean := t.TempDir()
+	must(t, paged.CopySeed(ctx, e.scratch, filepath.Join(clean, "projection.db")))
+	proof := filepath.Join(e.scratch, retentionProofFile)
+	must(t, RehearseUpgrade(ctx, clean, io.Discard, historyDir, proof))
+	good, err := os.ReadFile(proof)
+	must(t, err)
+	must(t, os.WriteFile(proof, bytes.Replace(good, []byte(pin), []byte("wrong-pin"), 1), 0600))
+	// Move the fixture into its serving term so the member can take a read barrier.
+	jobCommandAt(t, e, command.Request{Op: command.SetSetting, First: "serving"}, true, workerChoices(e, 2))
+	m := readMember(t, env, e)
+	before := e.data.Current()
+	if err := m.importRetentionProof(ctx); !errors.Is(err, store.ErrManifest) || e.data.Current() != before {
+		t.Fatalf("mismatched proof changed the queue: %v", err)
+	}
+	must(t, os.WriteFile(proof, good, 0600))
 	editRetentionFixture(t, e, func(b *paged.Batch) error {
+		if err := b.Delete(store.SeedExpiryKey()); err != nil {
+			return err
+		}
+		for _, id := range []string{job.ID, later.ID} {
+			key, err := store.PagedData(b.View(), store.Jobs, id)
+			if err != nil {
+				return err
+			}
+			if err := b.Delete(store.JobLinksKey(store.RowNumber(key))); err != nil {
+				return err
+			}
+		}
 		_, err := store.EditPaged(b, b.View().Root().Sequence+1, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
 			row, err := store.PagedData(b.View(), store.Attempts, store.AttemptID(grant))
 			if err != nil {
@@ -486,6 +513,25 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 			t.Fatalf("missing %q: %s", fragment, &report)
 		}
 	}
+	must(t, m.importRetentionProof(ctx))
+	imported := e.data.Current()
+	must(t, m.importRetentionProof(ctx))
+	if e.data.Current() != imported {
+		t.Fatal("retry published conversion evidence twice")
+	}
+	drainExpired(t, e)
+	must(t, e.data.Read(ctx, func(v *paged.View) error {
+		if _, err := loadJob(v, job.ID); err != nil {
+			t.Fatalf("proof for an older snapshot expired an ambiguous job: %v", err)
+		}
+		if _, err := loadJob(v, later.ID); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("verified imported job did not expire: %v", err)
+		}
+		if marker, err := v.Seek(historyEvidenceKey(later.ID)); err != nil && err != io.EOF || marker.Key == historyEvidenceKey(later.ID) {
+			t.Fatalf("detached family left import evidence: %v %v", marker.Key, err)
+		}
+		return v.Verify()
+	}))
 	err = store.ConversionHistory(ctx, historyDir, cluster, "another-pin", func(int64, bool) {}, func(uint64, *store.Tx) error {
 		t.Fatal("accepted a different projection's seed")
 		return nil

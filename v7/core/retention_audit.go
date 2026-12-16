@@ -2,10 +2,13 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -431,6 +434,10 @@ func RehearseUpgrade(ctx context.Context, dir string, out io.Writer, historyDir 
 				return store.ErrManifest
 			}
 			a.write("conversion=verified sequence=%d\n", sequence)
+			if len(historyDir) == 2 {
+				header := retentionProofHeader{Pin: pin, Root: root.Digest, Sequence: sequence}
+				return a.exportRetentionProof(v, seed, header, historyDir[1])
+			}
 			return a.rowsForExpiry(v, cutoff, seed)
 		})
 	})
@@ -446,6 +453,61 @@ func RehearseUpgrade(ctx context.Context, dir string, out io.Writer, historyDir 
 	a.progress("complete")
 	a.write("status=complete findings=%d\n", a.findings.Load())
 	return a.writeErr
+}
+
+func (f *readerAudit) exportRetentionProof(v *paged.View, seed *store.Tx, header retentionProofHeader, path string) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".retention-proof-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	out := json.NewEncoder(file)
+	if err := out.Encode(header); err != nil {
+		return err
+	}
+	var writeErr error
+	var proven int
+	err = f.rows(v, store.Jobs, "ConversionProof", func(v *paged.View, row int64) error {
+		id, err := deliveryColumn(v, store.Jobs, row, "id")
+		if err != nil {
+			return err
+		}
+		j, err := loadControl(v, id)
+		if err != nil || j.SpecRef != store.Column(store.Jobs, row, "data").Seq {
+			return err
+		}
+		baseline, found, err := seed.ConversionJob(id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return uncertainExpiry{"job missing from the verified conversion"}
+		}
+		evidence := conversionBaseline(id, baseline)
+		if _, err := evidence.witness(v); err != nil {
+			return err
+		}
+		if writeErr == nil {
+			writeErr = out.Encode(evidence)
+			proven++
+		}
+		return nil
+	})
+	if err := errors.Join(err, writeErr, v.Context().Err()); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Link(file.Name(), path); err != nil {
+		return err
+	}
+	f.write("conversion_proof=%q jobs=%d\n", path, proven)
+	return nil
 }
 
 func (f *readerAudit) rowsForExpiry(v *paged.View, cutoff time.Time, seed *store.Tx) error {

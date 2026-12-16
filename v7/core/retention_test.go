@@ -349,7 +349,16 @@ func TestDetachedRecovery(t *testing.T) {
 	retry.Ref = active
 	retry.Outputs = contract.FileManifest{"out": ref(9)}
 	family := e.submit(split)
+	legacyReceipt := completePrefix + store.AttemptID(ran)
+	batch, _, err := e.q.db.Prepare(store.Operation{ID: legacyReceipt}, func(*store.Tx) ([]byte, error) { return nil, nil })
+	must(t, err)
+	_, err = e.q.db.ApplyBatch(batch)
+	must(t, err)
 	r, _, _ := migrateCommands(t, e)
+	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
+		_, err := store.PagedData(v, "receipts", legacyReceipt)
+		return err
+	}))
 	term := uint64(2)
 	choices := func() command.Facts {
 		f := workerChoices(r, term)
@@ -442,6 +451,13 @@ func TestDetachedRecovery(t *testing.T) {
 	if interruptions < 4 {
 		t.Fatalf("only %d boundaries", interruptions)
 	}
+	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
+		_, err := store.PagedData(v, "receipts", legacyReceipt)
+		if !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("imported completion receipt survived cleanup: %v", err)
+		}
+		return nil
+	}))
 	t.Logf("restored %d successive expiry decisions", interruptions)
 }
 

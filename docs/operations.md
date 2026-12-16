@@ -386,6 +386,19 @@ the sealed sequence. It reports gaps without modifying either copy.
 myce queue upgrade --dry-run COPY_DIR HISTORY_DIR
 ```
 
+To retain verified conversion evidence in the running queue, add an absolute
+output path for a proof file. The audit publishes the private file after
+checking the sealed baseline against the copy. Publish the finished file
+by atomic rename as `retention-proof.jsonl` in the serving member's private
+directory. The next retention pass checks the live seed pin, attempt
+identities and ledger prefix outside the writer, then records confirmed
+evidence in bounded decisions. Import progress survives a restart. At
+expiry the regular age, custody, references and receipt rules still apply.
+
+```sh
+myce queue upgrade --dry-run COPY_DIR HISTORY_DIR PROOF_FILE
+```
+
 The deploy driver also supports explicit offline approval for a returned
 single writer. If you configure it, give the private `queue_upgrade` object a
 queue-host `shell`, absolute or `~/` paths for `member` and `binary`, the

@@ -90,10 +90,10 @@ func ReadBackup(ctx context.Context, dir string, fn func(*View) error) error {
 	return err
 }
 
-// ConversionPin is read from the isolated projection's migration metadata.
+// ConversionPin is read from the projection's migration metadata.
 func (v *View) ConversionPin() (string, error) {
 	var pin string
-	err := v.reader.QueryRowContext(v.ctx, "SELECT pin FROM seed_source WHERE id=1").Scan(&pin)
+	err := v.sql().QueryRowContext(v.ctx, "SELECT pin FROM seed_source WHERE id=1").Scan(&pin)
 	return pin, err
 }
 

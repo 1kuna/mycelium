@@ -88,6 +88,17 @@ func expiryHistory(v *paged.View, j *pagedJob, row int64, attempts map[int]bool)
 			// record has been exposed to the destructive paged pruner.
 			return nil
 		}
+		var evidence retentionWitness
+		err = readJSON(v, historyEvidenceKey(j.ID), &evidence)
+		if err == nil {
+			if evidence.ID != j.ID || evidence.Row != row {
+				return uncertainExpiry{"conversion evidence refers to a different job row"}
+			}
+			return nil
+		}
+		if !errors.Is(err, paged.ErrMissing) {
+			return err
+		}
 		return uncertainExpiry{"missing verified conversion attempt and ledger baseline"}
 	}
 	if j.SpecRef == 0 {

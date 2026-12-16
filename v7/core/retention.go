@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"slices"
 	"strconv"
@@ -333,6 +334,9 @@ type pruneResult struct {
 
 // PruneRecords runs one retention pass as ordered decisions.
 func (m *Member) PruneRecords(ctx context.Context) error {
+	if err := m.importRetentionProof(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("queue retention: import conversion proof: %v", err)
+	}
 	term := m.LeaderTerm()
 	// A job must not age into eligibility after the fold has passed its
 	// observations. Keep one cutoff through the whole pass.
@@ -924,10 +928,11 @@ func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64) error {
 	if err := store.CopyColumn(v, store.Attempts, row, "id", &id); err != nil {
 		return err
 	}
+	receiptID := completePrefix + id.String()
 	keys := []paged.Key{
 		workerKey(workerLog, id.String()+"/combined"),
 		workerKey(workerLaunch, id.String()),
-		workerKey(workerReceipt, completePrefix+id.String()),
+		workerKey(workerReceipt, receiptID),
 	}
 	for _, key := range keys {
 		found, err := v.Seek(key)
@@ -937,6 +942,13 @@ func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64) error {
 		if err == nil && found.Key == key {
 			return t.Batch().Delete(key)
 		}
+	}
+	legacy, err := store.PagedData(v, "receipts", receiptID)
+	if err == nil {
+		return t.PruneRow("receipts", store.RowNumber(legacy))
+	}
+	if !errors.Is(err, paged.ErrMissing) {
+		return err
 	}
 	// The control index (slot 0) goes after the source slots it restores from.
 	start := paged.Key{Space: paged.Attempt, Owner: owner, Ordinal: 1}
