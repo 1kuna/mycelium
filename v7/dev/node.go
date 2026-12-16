@@ -133,6 +133,11 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return err
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return n.publishFile(ctx, fileCall{Method: "reused", Ref: ref})
+	}), files.OnExpired(func(ctx context.Context, sha string) (bool, error) {
+		if _, ok := n.Queue.(*core.Member); !ok {
+			return false, nil
+		}
+		return n.publishFile(ctx, fileCall{Method: "expired", Ref: contract.FileRef{SHA256: sha}})
 	}))
 	if err != nil {
 		return nil, err
@@ -195,6 +200,11 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 				n.Close()
 				return nil, err
 			}
+		}
+	}
+	if member, ok := q.(*core.Member); ok {
+		if err := member.UpgradeLegacyFileSweep(ctx); err != nil {
+			return nil, errors.Join(err, n.Close())
 		}
 	}
 	if cfg.NASRoot != "" {
@@ -291,10 +301,9 @@ func (n *QueueNode) Run(ctx context.Context) error {
 func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// Shutdown joins delivery and the sweep, never the mirror: a NAS write
-	// can block in the kernel for as long as the mount hangs. Each loop's
-	// result has its own place, so no completion that races cancellation
-	// can be taken for another's.
+	// Shutdown joins delivery and logical retention. Physical cleanup,
+	// legacy repair and the mirror can block in the kernel on a hung mount.
+	// Joined results have separate slots so cancellation cannot mix them up.
 	failed := make(chan error, 3) // a loop that ended early; never blocks a sender
 	var joined sync.WaitGroup
 	var deliverErr, sweepErr error
@@ -310,7 +319,19 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	loop(&deliverErr, func() error {
 		return wrapLoop("delivery", api.Deliver(ctx, delivery, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
 	})
-	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
+	reclaim := make(chan struct{}, 1)
+	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx, reclaim)) })
+	if member, ok := delivery.(*core.Member); ok {
+		go n.reclaimFiles(ctx, member, reclaim)
+		if n.routes == nil {
+			go n.reconcileLegacyReplacements(ctx, member)
+		}
+		joined.Add(1)
+		go func() {
+			defer joined.Done()
+			member.RunFileRetention(ctx)
+		}()
+	}
 	go n.pruneRecords(ctx)
 	if n.routes == nil || !n.routes.remoteStore() {
 		n.store.KeepCopies(ctx, n.host, n.Queue.OldestFiles)
@@ -350,7 +371,7 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 }
 
 // sweep runs the retention sweep outside the queue lock.
-func (n *QueueNode) sweep(ctx context.Context) error {
+func (n *QueueNode) sweep(ctx context.Context, reclaim chan<- struct{}) error {
 	// A member scans the file inventory in an ordered decision. Give
 	// returning workers the first round before regular retention starts.
 	first := time.Duration(0)
@@ -365,8 +386,43 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 			next = n.cfg.Clock.After(sweepEvery)
 		case <-n.pressure:
 		}
-		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil && ctx.Err() == nil {
-			log.Printf("queue: file retention: %v", err)
+		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("queue: file retention: %v", err)
+			}
+			continue
+		}
+		select {
+		case reclaim <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Physical cleanup is independent of logical expiry and the leader's
+// writer. The next pass retries durable obligations left by failed unlinks.
+func (n *QueueNode) reclaimFiles(ctx context.Context, member *core.Member, wake <-chan struct{}) {
+	for ctx.Err() == nil {
+		if err := member.ReclaimFiles(ctx, n.removeFenced); err != nil && ctx.Err() == nil {
+			log.Printf("queue: file reclaim: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		}
+	}
+}
+
+func (n *QueueNode) reconcileLegacyReplacements(ctx context.Context, member *core.Member) {
+	for ctx.Err() == nil {
+		if err := member.ReconcileLegacyReplacements(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("queue: legacy file reconciliation deferred: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.cfg.Clock.After(sweepEvery):
 		}
 	}
 }

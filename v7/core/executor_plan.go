@@ -109,9 +109,6 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 	if a.op == command.HealthPass {
 		return a.prepareHealth(v, q, e.alerts, f)
 	}
-	if a.op == command.CondemnFiles {
-		return a.holdFiles(v, q, p)
-	}
 	if a.control == nil {
 		observations, err := e.readObservations(v, q, true)
 		if err != nil {

@@ -816,12 +816,16 @@ func familyReport(v *paged.View, ref uint64, total int) (string, []contract.Piec
 	return reason, holds, nil
 }
 
-func loadControl(v *paged.View, id string) (*pagedJob, error) {
+func controlJobKey(v *paged.View, id string) (paged.Key, error) {
 	key, err := store.PagedData(v, store.Jobs, id)
 	if err != nil {
-		return nil, err
+		return paged.Key{}, err
 	}
-	key, err = store.LiveJobData(v, store.RowNumber(key))
+	return store.LiveJobData(v, store.RowNumber(key))
+}
+
+func loadControl(v *paged.View, id string) (*pagedJob, error) {
+	key, err := controlJobKey(v, id)
 	if err != nil {
 		return nil, err
 	}

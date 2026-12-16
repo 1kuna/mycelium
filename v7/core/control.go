@@ -278,12 +278,16 @@ func (q *Queue) Resume(ctx context.Context, id string, r contract.ResumeJobReque
 	return q.local().readJob(q.local().resumeJob(id, r))
 }
 
+func recoverableCheckpoint(j *store.Job) bool {
+	return j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.Checkpoint != nil && j.CancelledAt == nil
+}
+
 func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, error) {
 	j, err := q.find(id)
 	if err != nil {
 		return nil, err
 	}
-	reopen := j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.Checkpoint != nil && j.CancelledAt == nil
+	reopen := recoverableCheckpoint(j)
 	switch {
 	case j.PauseRevision != r.IfRevision:
 		return nil, apiErr(409, "job_pause_revision_conflict", "resume requires the current revision")

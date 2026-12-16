@@ -36,7 +36,7 @@ func roundTrip(t *testing.T, in Input, raw []byte) []byte {
 }
 
 func TestCommandOrigins(t *testing.T) {
-	for _, op := range []Op{Tick, Plan, LoseMachine, Prune, CondemnFiles, FinishFileSweep,
+	for _, op := range []Op{Tick, Plan, LoseMachine, Prune, FinishFileSweep,
 		RecordCompletionDelivery, RecordSubmissionDelivery, HealthPass, HealthResult, UploadProgress, MoveFile,
 		ResolveOpened, MigrateCustody, ReconcileRelease, IssueEpoch, RetireEpoch, PruneReceipts,
 		TermBarrier, Activate, ChangeVersion, ChangeMembership, Seal} {
@@ -66,7 +66,7 @@ func TestCommandOrigins(t *testing.T) {
 	}
 	for _, req := range []Request{
 		{Op: SetSetting, First: "key"},
-		{Op: FileStored}, {Op: FileReused}, {Op: WorkerInventory},
+		{Op: CondemnFiles}, {Op: FileStored}, {Op: FileReused}, {Op: WorkerInventory},
 	} {
 		var raw bytes.Buffer
 		req.Body, req.Length = strings.NewReader("data"), 4

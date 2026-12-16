@@ -351,8 +351,9 @@ func TestMemberFailover(t *testing.T) {
 		if !found || file != ref(1) {
 			t.Fatal("checkpoint missing from the cold index")
 		}
-		must(t, leader.SweepFiles(ctx, time.Now().Add(-DefaultFileRetention), func(_ context.Context, f contract.FileRef) error {
-			t.Fatalf("unexpected removal %v", f)
+		must(t, leader.ExpireFiles(ctx, time.Now().Add(-DefaultFileRetention)))
+		must(t, leader.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
+			t.Fatalf("unexpected removal %v", target.Ref)
 			return nil
 		}))
 		previous = term

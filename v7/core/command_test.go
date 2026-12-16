@@ -1052,7 +1052,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			var ledger int64
 			var after paged.Key
 			after.Space = paged.Event
-			compare := func(e *executor) {
+			compare := func(e *executor, sequence uint64) {
 				t.Helper()
 				if err := e.data.Read(ctx, func(v *paged.View) error {
 					for i, id := range w.order {
@@ -1123,7 +1123,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 						return false, err
 					}
 					want := w.jobs[w.order[i]]
-					if event.Index != i || event.Job != want.ID || event.Revision != want.Revision || event.State != want.State || event.Seq != v.Root().Sequence {
+					if event.Index != i || event.Job != want.ID || event.Revision != want.Revision || event.State != want.State || event.Seq != sequence {
 						t.Fatalf("event %d: %+v", i, event)
 					}
 					i++
@@ -1153,7 +1153,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 				}
 				checkPools(t, e)
 			}
-			compare(e)
+			compare(e, e.data.Current().Sequence)
 			q.jobs = w.jobs
 			for _, op := range []command.Op{command.Reprioritize, command.Pause, command.Resume, command.Cancel} {
 				req := command.Request{Op: op, First: id[:7]}
@@ -1186,7 +1186,9 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 					t.Fatal(err)
 				}
 				jobCommand(t, e, req, body)
-				compare(e)
+				sequence := e.data.Current().Sequence
+				drainFileRenewals(t, e)
+				compare(e, sequence)
 				q.jobs = w.jobs
 			}
 		})
@@ -1853,6 +1855,7 @@ func TestCommandPieceCancellation(t *testing.T) {
 		if _, err := source.q.Cancel(ctx, piece); err != nil {
 			t.Fatal(err)
 		}
+		drainFileRenewals(t, e)
 		if err := e.data.Read(ctx, func(v *paged.View) error {
 			if piece == first {
 				if err := source.q.db.Read(func(tx *store.Tx) error {
@@ -2015,6 +2018,24 @@ func TestCommandDifferential(t *testing.T) {
 					in, wire = captureAdmin(t, tc.req, tc.body)
 					tc.req.RetryID = checkinPrefix + tc.body.(contract.Checkin).Machine
 				} else {
+					if tc.req.Op == command.Resume {
+						request := tc.body.(contract.ResumeJobRequest)
+						must(t, engine.data.Read(ctx, func(v *paged.View) error {
+							id, err := resolveJob(v, tc.req.First)
+							if err != nil {
+								return err
+							}
+							input, _, err := readResumeInput(v, id, request)
+							if input.JobDigest != [32]byte{} {
+								tc.req.First, tc.body = id, input
+								tc.canonical = struct {
+									ID      string
+									Request contract.ResumeJobRequest
+								}{id, request}
+							}
+							return err
+						}))
+					}
 					tc.req.Epoch = 1
 					if tc.req.RetryID == "" {
 						tc.req.RetryID = fmt.Sprintf("request-%d", i)
@@ -2109,6 +2130,9 @@ func TestCommandDifferential(t *testing.T) {
 						t.Fatalf("receipt replay: %v", err)
 					}
 				}
+				// The standalone executor renews files synchronously. Compare the
+				// same effects after the member completes its durable handoff.
+				drainFileRenewals(t, engine)
 				err = engine.data.Read(ctx, func(v *paged.View) error {
 					var receipt decisionReceipt
 					if err := readJSON(v, x.key, &receipt); err != nil {
@@ -3702,6 +3726,7 @@ variants:
 					t.Fatalf("after completion got %d protected inputs, want %d", len(got.Needed), len(want.Needed))
 				}
 			}
+			drainFileRenewals(t, r)
 			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 				saved, err := loadJob(v, j.ID)
 				must(t, err)

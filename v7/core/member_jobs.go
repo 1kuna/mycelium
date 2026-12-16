@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -346,9 +348,208 @@ func (m *Member) Reprioritize(ctx context.Context, id string, r contract.Priorit
 func (m *Member) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {
 	return m.jobRequest(ctx, command.Request{Op: command.Pause, First: id}, r)
 }
-func (m *Member) Resume(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
-	return m.jobRequest(ctx, command.Request{Op: command.Resume, First: id}, r)
+
+// The job digest binds the immutable input, checkpoint and dependency
+// manifests. The expiry revision proves their ordered availability checks
+// still hold. A newer revision requires rechecking the job outside the writer.
+type resumeInput struct {
+	contract.ResumeJobRequest
+	JobDigest      [32]byte `json:"job_digest,omitempty"`
+	ExpiryRevision uint64   `json:"expiry_revision,omitempty"`
 }
+
+var errResumeExpiryMoved = errors.New("file expiry advanced during resume verification")
+
+func readFileExpiryRevision(v *paged.View) (uint64, error) {
+	var revision uint64
+	err := readJSON(v, maintenanceKey(fileExpiryRevision, 0), &revision)
+	if errors.Is(err, paged.ErrMissing) {
+		err = nil
+	}
+	return revision, err
+}
+
+func (r resumeInput) check(v *paged.View, id string) error {
+	key, err := controlJobKey(v, id)
+	if err != nil {
+		if errors.Is(err, paged.ErrMissing) {
+			return apiErr(409, "job_pause_revision_conflict", "the job changed during resume verification")
+		}
+		return err
+	}
+	digest, err := store.DataDigest(v, key)
+	if err != nil {
+		return err
+	}
+	if digest != r.JobDigest {
+		return apiErr(409, "job_pause_revision_conflict", "the job changed during resume verification")
+	}
+	revision, err := readFileExpiryRevision(v)
+	if err == nil && revision != r.ExpiryRevision {
+		return errResumeExpiryMoved
+	}
+	return err
+}
+
+func readResumeInput(v *paged.View, id string, request contract.ResumeJobRequest) (resumeInput, map[string]contract.FileRef, error) {
+	input := resumeInput{ResumeJobRequest: request}
+	row, err := loadControl(v, id)
+	if err != nil || !recoverableCheckpoint(&row.Job) || row.PauseRevision != request.IfRevision {
+		return input, nil, err
+	}
+	key, err := controlJobKey(v, id)
+	if err != nil {
+		return input, nil, err
+	}
+	input.JobDigest, err = store.DataDigest(v, key)
+	if err != nil {
+		return input, nil, err
+	}
+	job, err := expandJob(v, row, true)
+	if err != nil {
+		return input, nil, err
+	}
+	required := map[string]contract.FileRef{}
+	add := func(file contract.FileRef) {
+		if file.SHA256 != "" {
+			required[file.SHA256] = file
+		}
+	}
+	add(job.Checkpoint.Marker)
+	if err := job.streamFiles(v, func(_ string, file contract.FileRef) error {
+		add(file)
+		return nil
+	}); err != nil {
+		return input, nil, err
+	}
+	manifests := []contract.FileManifest{stored(job.Spec), job.Checkpoint.Files}
+	if job.Dependency != nil {
+		manifests = append(manifests, job.Dependency.Files)
+	}
+	for _, manifest := range manifests {
+		for _, file := range manifest {
+			add(file)
+		}
+	}
+	input.ExpiryRevision, err = readFileExpiryRevision(v)
+	if err != nil {
+		return input, nil, err
+	}
+	for sha := range required {
+		if err := checkRecoveryFile(v, sha); err != nil {
+			return input, nil, err
+		}
+	}
+	return input, required, nil
+}
+
+func (m *Member) verifyResume(ctx context.Context, id string, request contract.ResumeJobRequest) (string, resumeInput, map[string]contract.FileRef, error) {
+	var full string
+	var input resumeInput
+	var required map[string]contract.FileRef
+	err := m.bulkRead(ctx, func(v *paged.View) error {
+		var err error
+		full, err = resolveJob(v, id)
+		if err == nil {
+			input, required, err = readResumeInput(v, full, request)
+		}
+		return err
+	})
+	if err != nil || len(required) == 0 {
+		return full, input, required, err
+	}
+	if m.config.Blobs == nil {
+		return "", input, nil, apiErr(410, contract.CodeResultExpired, "files required to resume this job are unavailable")
+	}
+	for _, sha := range slices.Sorted(maps.Keys(required)) {
+		present, err := m.config.Blobs.Stat(ctx, required[sha])
+		if err != nil {
+			return "", input, nil, err
+		}
+		if !present {
+			return "", input, nil, apiErr(410, contract.CodeResultExpired, "files required to resume this job are unavailable")
+		}
+	}
+	return full, input, required, nil
+}
+
+func checkRecoveryFile(v *paged.View, sha string) error {
+	generation, err := currentGeneration(v, sha)
+	if err != nil {
+		return err
+	}
+	if generation == removedGeneration {
+		return apiErr(410, contract.CodeResultExpired, "files required to resume this job have expired")
+	}
+	return requireReconciledFile(v, sha)
+}
+
+// Track the expiry batches overlapping a verification. The gate orders
+// their publication against resume admission while check-ins keep using
+// the ordinary writer. Resume verifies manifests and blobs before taking the gate.
+type resumeCheck struct {
+	touched map[string]bool
+}
+
+func (m *Member) expireFileRequest(ctx context.Context, op command.Op, body any, items []sweepItem) error {
+	m.fileExpiry.Lock()
+	defer m.fileExpiry.Unlock()
+	if err := m.request(ctx, command.Request{Op: op}, body, 0, true, nil); err != nil {
+		return err
+	}
+	for check := range m.resumeChecks {
+		for _, item := range items {
+			check.touched[item.File.SHA256] = true
+		}
+	}
+	return nil
+}
+
+func (m *Member) resumeVerified(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
+	check := &resumeCheck{touched: map[string]bool{}}
+	m.fileExpiry.Lock()
+	if m.resumeChecks == nil {
+		m.resumeChecks = make(map[*resumeCheck]struct{})
+	}
+	m.resumeChecks[check] = struct{}{}
+	m.fileExpiry.Unlock()
+	full, input, required, err := m.verifyResume(ctx, id, r)
+	m.fileExpiry.Lock()
+	defer m.fileExpiry.Unlock()
+	delete(m.resumeChecks, check)
+	if err != nil {
+		return contract.Job{}, err
+	}
+	if input.JobDigest != [32]byte{} && len(check.touched) != 0 {
+		for sha := range check.touched {
+			if _, used := required[sha]; used {
+				return contract.Job{}, errResumeExpiryMoved
+			}
+		}
+		// No referenced digest was touched. Bind the original verification
+		// to the newer revision without rereading its manifest or blobs.
+		if err := m.read(ctx, func(v *paged.View) error {
+			input.ExpiryRevision, err = readFileExpiryRevision(v)
+			return err
+		}); err != nil {
+			return contract.Job{}, err
+		}
+	}
+	return m.jobRequest(ctx, command.Request{Op: command.Resume, First: full}, input)
+}
+
+func (m *Member) Resume(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
+	for {
+		job, err := m.resumeVerified(ctx, id, r)
+		if !errors.Is(err, errResumeExpiryMoved) {
+			return job, err
+		}
+		if err := ctx.Err(); err != nil {
+			return contract.Job{}, err
+		}
+	}
+}
+
 func (m *Member) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
 	var out contract.Cancellation
 	err := m.request(ctx, command.Request{Op: command.Cancel, First: id}, nil, 0, false, receiptValue(&out))

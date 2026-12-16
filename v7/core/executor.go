@@ -271,7 +271,27 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 			return nil, nil, err
 		}
 	}
-	if in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass {
+	if resume, ok := a.value.(resumeInput); ok && resume.JobDigest != [32]byte{} {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			return resume.check(v, a.key)
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	if batch, ok := a.value.(fileExpiryBatch); ok {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			return batch.check(v)
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	if in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.HealthPass {
 		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase

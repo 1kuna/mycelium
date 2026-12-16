@@ -7,13 +7,11 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -23,7 +21,6 @@ import (
 )
 
 type memberRoutes struct {
-	unlink          sync.Mutex
 	member          *core.Member
 	local, storage  uint64
 	listen          string
@@ -146,7 +143,6 @@ type fileCall struct {
 	Bytes                  uint64
 }
 type fileResult struct {
-	Failed   bool
 	Found    bool
 	Findings []*contract.APIError
 }
@@ -170,12 +166,18 @@ func (n *QueueNode) fileRPC(w http.ResponseWriter, req *http.Request) {
 }
 
 func (n *QueueNode) handleFile(ctx context.Context, in fileCall) (out fileResult, err error) {
-	if in.Method != "inputs" && in.Method != "refusal" && !in.Ref.Valid() {
+	if in.Method != "inputs" && in.Method != "refusal" && in.Method != "expired" && !in.Ref.Valid() {
 		return out, shared.ErrUnavailable
 	}
 	switch in.Method {
 	case "check":
-		err = n.routes.member.CheckRemoval(ctx, in.Target)
+		out.Found, err = n.routes.member.CheckRemoval(ctx, in.Target)
+	case "expired":
+		member, ok := n.Queue.(*core.Member)
+		if !ok || !contract.ValidSHA(in.Ref.SHA256) {
+			return out, shared.ErrUnavailable
+		}
+		out.Found, err = member.FileExpired(ctx, in.Ref.SHA256)
 	case "stored":
 		err = n.Queue.FileStored(ctx, in.Ref)
 	case "reused":
@@ -193,7 +195,7 @@ func (n *QueueNode) handleFile(ctx context.Context, in fileCall) (out fileResult
 			if in.Ref != in.Target.Ref {
 				return out, shared.ErrUnavailable
 			}
-			out.Failed, err = n.removeLocal(ctx, in.Target)
+			err = n.removeLocal(ctx, in.Target)
 		case "inputs":
 			if in.Spec == nil {
 				return out, shared.ErrUnavailable
@@ -274,38 +276,19 @@ func (b remoteBlobs) Stat(ctx context.Context, ref contract.FileRef) (bool, erro
 }
 
 func (n *QueueNode) removeFenced(ctx context.Context, target core.SweepTarget) error {
-	r := n.routes
-	var failed bool
-	var err error
-	if r.remoteStore() {
-		var out fileResult
-		out, err = r.call(ctx, r.storage, fileCall{Method: "remove", Target: target, Ref: target.Ref})
-		failed = out.Failed
-	} else {
-		failed, err = n.removeLocal(ctx, target)
+	if r := n.routes; r != nil && r.remoteStore() {
+		_, err := r.call(ctx, r.storage, fileCall{Method: "remove", Target: target, Ref: target.Ref})
+		return err
 	}
-	// An uncertain response leaves the obligation pending. The next leader
-	// repeats it before any later generation can be accepted.
-	if err != nil {
-		return errors.Join(shared.ErrUnavailable, err)
-	}
-	if failed {
-		return errors.New("file removal failed")
-	}
-	return nil
+	return n.removeLocal(ctx, target)
 }
 
-func (n *QueueNode) removeLocal(ctx context.Context, target core.SweepTarget) (bool, error) {
-	r := n.routes
-	r.unlink.Lock()
-	defer r.unlink.Unlock()
-	if r.member.LeaderTerm() != 0 {
-		if err := r.member.CheckRemoval(ctx, target); err != nil {
-			return false, err
+func (n *QueueNode) removeLocal(ctx context.Context, target core.SweepTarget) error {
+	return n.store.RemoveGuarded(ctx, target.Ref, func() (bool, error) {
+		if r := n.routes; r != nil && r.member.LeaderTerm() == 0 {
+			result, err := r.call(ctx, r.member.Leader(), fileCall{Method: "check", Ref: target.Ref, Target: target})
+			return result.Found, err
 		}
-	} else if _, err := r.call(ctx, r.member.Leader(), fileCall{Method: "check", Ref: target.Ref, Target: target}); err != nil {
-		return false, err
-	}
-	err := n.Blobs.Remove(ctx, target.Ref)
-	return err != nil && !errors.Is(err, fs.ErrNotExist), nil
+		return n.Queue.(*core.Member).CheckRemoval(ctx, target)
+	})
 }

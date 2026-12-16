@@ -378,121 +378,60 @@ func (s *jobStep) indexAttempt() error {
 	return putJSON(s.tx.Batch(), key, f)
 }
 
-// Before settling a direct cancellation, renew every holder on the
-// piece. A migrated piece has an independent checkpoint and manifest.
+// Transfer the immutable ranges to file retention in the same decision
+// that releases job custody. Only the range owners cross the writer turn.
 func (s *jobStep) beginRenew(j *pagedJob, row int64) error {
-	if j.Attempt != 0 {
-		k, err := s.jobKey(activeAttempt, j.ID)
-		if err != nil {
+	s.RenewJob = row
+	manifest := paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}
+	if err := s.queueRenewal(manifest, j.PieceNumber); err != nil {
+		return err
+	}
+	if j.PieceNumber != 0 {
+		manifest.Seq = j.PieceNumber
+		if err := s.queueRenewal(manifest, j.PieceNumber); err != nil {
 			return err
 		}
-		s.KeptAfter = k
+		manifest.Seq = 257 // shared input archives
+		if err := s.queueRenewal(manifest, j.PieceNumber); err != nil {
+			return err
+		}
 	}
-	if j.SpecRef == 0 && j.DependencyRef == 0 && j.CheckpointRef == 0 && s.KeptAfter == (paged.Key{}) {
+	for _, key := range [...]paged.Key{
+		{Space: paged.Checkpoint, Owner: j.CheckpointRef},
+		{Space: paged.Output, Owner: j.outputOwner()},
+		{Space: paged.Dependency, Owner: j.DependencyRef},
+	} {
+		if err := s.queueRenewal(key, j.PieceNumber); err != nil {
+			return err
+		}
+	}
+	if j.Attempt == 0 {
 		return nil
 	}
-	s.ResumePhase, s.Phase = s.Phase, jobRenew
-	s.DependencyRef = j.DependencyRef
-	s.RenewOutput = j.outputOwner()
-	s.RenewCheckpoint = j.CheckpointRef
-	s.PieceNumber = j.PieceNumber
-	s.After = paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}
-	if s.req.control != nil && j.SpecRef != 0 {
-		entry := s.req.control.jobs[row]
-		if entry == nil || entry.job.ID != j.ID || entry.job.SpecRef != j.SpecRef ||
-			entry.job.ManifestOwner() != j.ManifestOwner() || entry.job.PieceNumber != j.PieceNumber {
-			return paged.ErrCorrupt
-		}
-		s.RenewInputRow, s.RenewInputOrdinal = row, 0
+	key, err := s.jobKey(activeAttempt, j.ID)
+	if err != nil {
+		return err
 	}
+	s.KeptAfter = key
+	s.ResumePhase, s.Phase = s.Phase, jobRenew
 	return nil
 }
 
-func shadowedInput(v *paged.View, owner, piece, ordinal uint64) (bool, error) {
-	shadow := paged.Key{Space: paged.Shadow, Owner: owner, Seq: piece, Ordinal: ordinal}
-	found, err := v.Seek(shadow)
-	if err != nil && err != io.EOF {
-		return false, err
-	}
-	return found.Key == shadow, nil
-}
-
-func (s *jobStep) renew() error {
-	if s.RenewInputRow != 0 {
-		files := s.req.control.jobs[s.RenewInputRow].renewInputs
-		if s.RenewInputOrdinal == uint64(len(files)) {
-			s.RenewInputRow = 0
-			s.nextRenewalRange()
-			return nil
-		}
-		ref := files[s.RenewInputOrdinal]
-		s.RenewInputOrdinal++
-		return s.see(ref)
-	}
-	if s.After.Space == paged.Work {
-		r, err := s.v.Next(s.KeptAfter)
-		if err == io.EOF || err == nil && (r.Space != paged.Work || r.Owner != activeAttempt || r.Seq != s.KeptAfter.Seq) {
-			s.KeptAfter, s.After, s.Phase = paged.Key{}, paged.Key{}, s.ResumePhase
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		var a store.PagedAttempt
-		if err := readJSON(s.v, r.Key, &a); err != nil {
-			return err
-		}
-		s.KeptAfter = r.Key
-		s.After = paged.Key{Space: paged.Attempt, Owner: a.KeptFiles}
-		return nil
-	}
-	r, err := s.v.Next(s.After)
-	if err == io.EOF || err == nil && (r.Space != s.After.Space || r.Owner != s.After.Owner || r.Space == paged.Attempt && r.Seq != 0) {
-		s.nextRenewalRange()
+func (s *jobStep) renewKept() error {
+	r, err := s.v.Next(s.KeptAfter)
+	if err == io.EOF || err == nil && (r.Space != paged.Work || r.Owner != activeAttempt || r.Seq != s.KeptAfter.Seq) {
+		s.KeptAfter, s.Phase = paged.Key{}, s.ResumePhase
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if s.After.Space == paged.Manifest && s.PieceNumber != 0 {
-		if r.Seq != 0 && r.Seq != s.PieceNumber && r.Seq != 257 {
-			s.After = r.Key
-			return nil
-		}
-		if r.Seq == 0 {
-			shadowed, err := shadowedInput(s.v, r.Owner, s.PieceNumber, r.Ordinal)
-			if err != nil {
-				return err
-			}
-			if shadowed {
-				s.After = r.Key
-				return nil
-			}
-		}
-	}
-	// Even one migrated path can exceed a page. Only its ref is
-	// needed for retention. Advance the key after verifying the value.
-	var file store.ManifestFile
-	if _, done, err := s.v.ReadMetadata(r.Key, &s.c.Scan, "Name", &file); err != nil || !done {
+	var attempt store.PagedAttempt
+	if err := readJSON(s.v, r.Key, &attempt); err != nil {
 		return err
 	}
-	s.After = r.Key
-	return s.see(file.Ref)
-}
-
-func (s *jobStep) nextRenewalRange() {
-	switch space := s.After.Space; {
-	case space == paged.Manifest && s.RenewCheckpoint != 0:
-		s.After = paged.Key{Space: paged.Checkpoint, Owner: s.RenewCheckpoint}
-	case (space == paged.Manifest || space == paged.Checkpoint) && s.RenewOutput != 0:
-		s.After = paged.Key{Space: paged.Output, Owner: s.RenewOutput}
-	case space != paged.Dependency && space != paged.Attempt && s.DependencyRef != 0:
-		s.After = paged.Key{Space: paged.Dependency, Owner: s.DependencyRef}
-	case s.KeptAfter != (paged.Key{}):
-		s.After = s.KeptAfter
-	default:
-		s.Phase, s.After = s.ResumePhase, paged.Key{}
-	}
+	s.KeptAfter = r.Key
+	return s.queueRenewal(paged.Key{Space: paged.Attempt, Owner: attempt.KeptFiles}, 0)
 }
 
 // The visited index owns one private copy and one place in first-touch
@@ -896,7 +835,11 @@ func (s *jobStep) transition(task jobTask) error {
 			}
 			_, err = d.reprioritize(j.ID, request)
 		case command.Resume:
-			_, err = d.resumeJob(j.ID, s.req.value.(contract.ResumeJobRequest))
+			resume := s.req.value.(resumeInput)
+			if recoverableCheckpoint(j) && j.PauseRevision == resume.IfRevision && resume.JobDigest == [32]byte{} {
+				return apiErr(409, "job_pause_revision_conflict", "resume requires current file verification")
+			}
+			_, err = d.resumeJob(j.ID, resume.ResumeJobRequest)
 		case command.Cancel, command.CancelKey:
 			_, err = d.cancelJob(j)
 		default:

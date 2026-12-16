@@ -79,6 +79,9 @@ const (
 	ChangeMembership         Op = 61
 	Seal                     Op = 62
 	RestoreUpload            Op = 63
+	RenewFileRetention       Op = 64
+	UpgradeFileSweep         Op = 65
+	SettleLegacyReplacement  Op = 66
 )
 
 var (
@@ -126,7 +129,7 @@ func (op Op) shape() shape {
 	switch op {
 	case Submit, Replicas, QueueReplicas, CancelKey, AddExtension, SetPolicy,
 		SetParity, RemoveParity, Checkin, Complete, PublishCheckpoint, AppendLogs,
-		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight, ImportJobHistory:
+		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight, ImportJobHistory, RenewFileRetention, CondemnFiles, UpgradeFileSweep, SettleLegacyReplacement:
 		return body
 	case RenewBlob, RenewResume:
 		return first
@@ -138,7 +141,7 @@ func (op Op) shape() shape {
 		return first | second
 	case RecordStoreRefusal, ProjectWheel:
 		return first | second | third
-	case Tick, Plan, LoseMachine, Prune, CondemnFiles, FinishFileSweep,
+	case Tick, Plan, LoseMachine, Prune, FinishFileSweep,
 		RecordCompletionDelivery, RecordSubmissionDelivery, HealthPass, HealthResult,
 		UploadProgress, MoveFile, ResolveOpened, MigrateCustody, ReconcileRelease,
 		IssueEpoch, RetireEpoch, PruneReceipts, TermBarrier, Activate, ChangeVersion,

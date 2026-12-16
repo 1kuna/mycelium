@@ -445,6 +445,20 @@ func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
 }
 
 func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
+	var steps uint64
+	for _, inputs := range []int{9, 900} {
+		t.Run(fmt.Sprintf("%d inputs", inputs), func(t *testing.T) {
+			got := completionWithResponsePoolsHeld(t, inputs)
+			if steps != 0 && got != steps {
+				t.Fatalf("writer steps grew from %d to %d with manifest size", steps, got)
+			}
+			steps = got
+		})
+	}
+}
+
+func completionWithResponsePoolsHeld(t *testing.T, inputs int) uint64 {
+	t.Helper()
 	var runningRef contract.AttemptRef
 	var sibling string
 	var clock *contract.FakeClock
@@ -452,7 +466,7 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 		clock = e.clock
 		s := spec("python", "train.py")
 		s.Files = contract.FileManifest{}
-		for i := range 900 {
+		for i := range inputs {
 			file := ref(i + 1)
 			e.blobs.add(file)
 			s.Files[fmt.Sprintf("inputs/%04d.csv", i)] = file
@@ -534,7 +548,7 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 			return fmt.Errorf("tick with a completion before admission: %w", err)
 		}
 		t.Logf("held bulk and reply pools: check-in %v, tick %v, plan writer %v and %d payload pages", checkinTime, time.Since(start), writerHold(timing.plans[len(timing.plans)-1]), timing.planPages)
-		t.Logf("large completion held the writer %v across %d steps and read %d input manifest pages", writerHold(timing.completion.Timing), timing.completion.Facts.Steps, timing.renewPages)
+		t.Logf("completion held the writer %v across %d steps and read %d input manifest pages", writerHold(timing.completion.Timing), timing.completion.Facts.Steps, timing.renewPages)
 		if timing.renewPages != 0 {
 			t.Fatalf("completion reread %d input manifest pages", timing.renewPages)
 		}
@@ -542,15 +556,14 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 			t.Fatalf("plan read %d payload pages while admitted", timing.planPages)
 		}
 		return m.exec.data.ReadTick(ctx, func(v *paged.View) error {
-			for _, want := range []struct {
-				ref  contract.FileRef
-				seen time.Time
-			}{{ref(1), t0}, {ref(2), completedAt}, {piece, completedAt}, {ref(903), completedAt}} {
-				var f store.File
-				found, err := pagedRow(v, store.Files, want.ref.SHA256, &f)
-				if err != nil || !found || !f.Seen.Equal(want.seen) {
-					return fmt.Errorf("input %s seen at %v, want %v (found %t, error %v)", want.ref.SHA256, f.Seen, want.seen, found, err)
-				}
+			key, err := firstFileRenewal(v)
+			if err != nil || key == (paged.Key{}) {
+				return fmt.Errorf("completion published no durable file renewal: %v", err)
+			}
+			var file store.File
+			found, err := pagedRow(v, store.Files, ref(2).SHA256, &file)
+			if err != nil || !found || !file.Seen.Equal(t0) {
+				return fmt.Errorf("completion changed the input index before maintenance: %+v, %v", file, err)
 			}
 			h, err := readPlan(v, 2)
 			if err != nil {
@@ -567,6 +580,25 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 			return fmt.Errorf("sibling %s did not use the admitted observation: %v, reason %+v", sibling, h.Plan.Starts, h.Plan.Reasons[sibling])
 		})
 	}))
+	must(t, m.renewFileRetention(t.Context()))
+	must(t, m.exec.data.ReadTick(t.Context(), func(v *paged.View) error {
+		if err := requireRenewedFiles(v); err != nil {
+			return err
+		}
+		for _, want := range []struct {
+			ref  contract.FileRef
+			seen time.Time
+		}{{ref(1), t0}, {ref(2), completedAt}, {ref(inputs), completedAt}, {piece, completedAt}, {ref(903), completedAt}} {
+			var file store.File
+			found, err := pagedRow(v, store.Files, want.ref.SHA256, &file)
+			if err != nil || !found || !file.Seen.Equal(want.seen) {
+				return fmt.Errorf("input %s seen at %v, want %v (found %t, error %v)", want.ref.SHA256, file.Seen, want.seen, found, err)
+			}
+		}
+		return nil
+	}))
+	return timing.completion.Facts.Steps
+
 }
 
 func holdResponsePools(ctx context.Context, m *Member, connections bool, action func() error) error {

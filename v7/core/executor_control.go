@@ -447,22 +447,10 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 		// in the canonical order of destination names.
 		mappings = slices.Sorted(maps.Keys(j.Spec.After.Outputs))
 	}
-	var renewInputs []contract.FileRef
-	if j.SpecRef != 0 {
-		// Spec.Files already contains the effective overlay, and archive
-		// members do not get individual queue-store retention.
-		renewInputs = refs(j.Spec.Files)
-		for _, name := range slices.Sorted(maps.Keys(j.Spec.SharedInputs)) {
-			in := j.Spec.SharedInputs[name]
-			if in.NAS == "" && in.SHA256 != "" {
-				renewInputs = append(renewInputs, contract.FileRef{SHA256: in.SHA256, SizeBytes: in.SizeBytes})
-			}
-		}
-	}
 	return &liveJob{
 		job: j, variants: q.variants[j.ID], refusal: q.specRefusals[j.ID],
 		staging: stagingKeys(q.variants), mappings: mappings, extension: extension,
-		inputs: mountedInputs(&j.Job), renewInputs: renewInputs, original: original,
+		inputs: mountedInputs(&j.Job), original: original,
 	}, nil
 }
 

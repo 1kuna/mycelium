@@ -367,6 +367,7 @@ func TestDetachedRecovery(t *testing.T) {
 	}
 	_, _, err = workerCommandAt(t, r, command.Complete, retry, choices())
 	must(t, err)
+	drainFileRenewals(t, r)
 	cutoff := e.clock.Now().Add(-RecordRetention).UnixNano()
 	prune := func(phase, next uint64) pruneResult {
 		receipt := applyEvent(t, r, command.Event{Op: command.Prune, Phase: phase, Cutoff: cutoff, Ordinal: next}, choices())

@@ -392,7 +392,7 @@ func unknownExtension(s contract.Spec) error {
 
 func fileStoreUnavailable(err error) bool {
 	var e *contract.APIError
-	return errors.As(err, &e) && e.Code == contract.CodeFileStoreUnavailable
+	return errors.As(err, &e) && (e.Code == contract.CodeFileStoreUnavailable || e.Code == contract.CodeFileReconciliationPending)
 }
 
 // statAll checks that every file is in the store. A file the store never

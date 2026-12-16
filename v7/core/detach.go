@@ -220,6 +220,15 @@ func (x *jobExpiry) selectFamily(v *paged.View, start uint64, candidate func(int
 		if len(family) == 0 {
 			return false, nil
 		}
+		// A terminal family still owns any manifests queued for renewal.
+		// Leaving it visible preserves the entire family until those cursors
+		// drain while allowing unrelated families to advance.
+		for _, member := range family {
+			pinned, err := jobHasFileRenewal(v, member)
+			if err != nil || pinned {
+				return false, err
+			}
+		}
 		d, err := detachRecord(v, root, row)
 		if err != nil {
 			return false, x.retainUncertain(root.ID, err)

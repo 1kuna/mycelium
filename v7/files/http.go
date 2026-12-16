@@ -84,6 +84,23 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
 		return
 	}
+	if s.expired != nil {
+		gone, err := s.expired(r.Context(), sha)
+		var status *contract.APIError
+		if errors.As(err, &status) && status.Code == contract.CodeFileReconciliationPending {
+			if r.Method == http.MethodHead {
+				writeError(w, http.StatusNotFound, status.Code, status.Message)
+				return
+			}
+			if s.restorePeerBlob(r, sha) {
+				gone, err = s.expired(r.Context(), sha)
+			}
+		}
+		if err != nil || gone {
+			writeBlobExpiry(w, gone, err)
+			return
+		}
+	}
 	f, info, gone, err := s.find(sha, -1)
 	var storage *contract.APIError
 	if r.Method == http.MethodHead && errors.As(err, &storage) && storage.Code == contract.CodeFileStoreUnavailable {
@@ -115,12 +132,8 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 			f = nil
 		}
 	}
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
-		return
-	}
-	if gone {
-		writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
+	if err != nil || gone {
+		writeBlobExpiry(w, gone, err)
 		return
 	}
 	if f == nil {
@@ -130,6 +143,54 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
 	http.ServeContent(counted{w, &s.index.served}, r, "", time.Time{}, f)
+}
+
+func writeBlobExpiry(w http.ResponseWriter, gone bool, err error) {
+	var storage *contract.APIError
+	if errors.As(err, &storage) && (storage.Code == contract.CodeFileStoreUnavailable || storage.Code == contract.CodeFileReconciliationPending) {
+		writeError(w, http.StatusServiceUnavailable, storage.Code, storage.Message)
+	} else if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
+	} else if gone {
+		writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
+	}
+}
+
+// A quarantined digest can be restored from an authenticated holder.
+// The normal upload path verifies and publishes the complete file before
+// the read can serve it, including when the client requested a range.
+func (s *Store) restorePeerBlob(r *http.Request, sha string) bool {
+	if s.stored == nil {
+		return false
+	}
+	s.index.mu.RLock()
+	size, known := s.index.file(sha)
+	s.index.mu.RUnlock()
+	if !known {
+		return false
+	}
+	ref := contract.FileRef{SHA256: sha, SizeBytes: size}
+	for _, holder := range s.index.Holders(sha, "") {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, holder.URL+blobsPath+sha, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Authorization", r.Header.Get("Authorization"))
+		res, err := (&http.Client{Transport: contract.PinnedTransport(holder.Pin)}).Do(req)
+		if err != nil {
+			continue
+		}
+		if res.StatusCode == http.StatusOK {
+			err = s.putVerified(r.Context(), res.Body, ref, true)
+			res.Body.Close()
+			if err == nil {
+				return true
+			}
+		} else {
+			res.Body.Close()
+		}
+	}
+	return false
 }
 
 // relayBlob answers for a file the store handed to the machines that keep

@@ -31,7 +31,10 @@ type Member struct {
 	mu                sync.Mutex
 	opened            readiness
 	contact           *Queue
-	sweep             sync.Mutex
+	renewals          sync.Mutex
+	legacyProbes      sync.Map
+	fileExpiry        sync.Mutex
+	resumeChecks      map[*resumeCheck]struct{}
 	demand            demandReader
 	retentionReported atomic.Bool
 	planned           time.Time // last ordered plan; ticks plan at most every memberPlanEvery
@@ -114,6 +117,7 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if term == 0 {
 		return shared.ErrUnavailable
 	}
+
 	if submit, ok := body.(contract.SubmitRequest); ok {
 		raw, err := json.Marshal(submit.Spec)
 		if err != nil {
@@ -127,14 +131,17 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 		}
 		req.Body, req.Length = bytes.NewReader(raw), int64(len(raw))
 	}
+	var generation uint64
 	var buf bytes.Buffer
 	in, err := command.Capture(&buf, req)
 	if err != nil {
 		return err
 	}
-	generation, err := m.verify(ctx, req.Op, body)
-	if err != nil {
-		return err
+	if req.Op != command.Resume {
+		generation, err = m.verify(ctx, req.Op, body)
+		if err != nil {
+			return err
+		}
 	}
 	start := m.clock.Now()
 	facts, err := m.choices(term, arrival)
@@ -386,8 +393,8 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 	default:
 		return 0, nil
 	}
-	// Settlement can renew earlier checkpoint files even when this result
-	// adds no outputs. Fence those renewals against the same read position.
+	// Bind the new outputs or checkpoint to the read position used for
+	// verification. Earlier manifests transfer through durable retention cursors.
 	var seq uint64
 	read := m.exec.data.ReadControl
 	if op == command.Complete {

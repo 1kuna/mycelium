@@ -106,7 +106,7 @@ func remainingWriter(op command.Op) bool {
 		command.Invite, command.Redeem, command.SetRelease, command.ReconcileRelease,
 		command.UploadMetadata, command.AppendUpload, command.RenewBlob, command.RenewResume,
 		command.Preflight, command.ProjectWheel, command.RestoreUpload, command.UploadProgress, command.MoveFile,
-		command.Prune, command.CondemnFiles, command.FinishFileSweep, command.HealthPass, command.HealthResult,
+		command.Prune, command.CondemnFiles, command.FinishFileSweep, command.RenewFileRetention, command.UpgradeFileSweep, command.SettleLegacyReplacement, command.HealthPass, command.HealthResult,
 		command.MigrateCustody, command.IssueEpoch, command.RetireEpoch, command.PruneReceipts:
 		return true
 	}

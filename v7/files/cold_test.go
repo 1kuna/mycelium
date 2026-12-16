@@ -992,3 +992,179 @@ func TestStorageQualification(t *testing.T) {
 		t.Fatal("accepted capped baseline")
 	}
 }
+
+func TestOrderedExpiryRemainsGoneDuringColdReclaim(t *testing.T) {
+	s, cold, index, _ := coldFixture(t)
+	first := putHot(t, s, index, "failed unlink")
+	second := putHot(t, s, index, "blocked unlink")
+	s.expired = func(_ context.Context, sha string) (bool, error) {
+		return sha == first.SHA256 || sha == second.SHA256, nil
+	}
+	assertGone := func(ref contract.FileRef) {
+		t.Helper()
+		reply := httptest.NewRecorder()
+		s.Handler().ServeHTTP(reply, httptest.NewRequest(http.MethodGet, blobsPath+ref.SHA256, nil))
+		if reply.Code != http.StatusGone {
+			t.Fatalf("expired blob returned %d: %s", reply.Code, reply.Body)
+		}
+	}
+	assertGone(second) // the ordered tombstone is visible before local cleanup
+	current := func() (bool, error) { return true, nil }
+	failure := errors.New("cold volume unavailable")
+	cold.open = func() (*os.Root, error) { return nil, failure }
+	if err := s.RemoveGuarded(t.Context(), first, current); !errors.Is(err, failure) {
+		t.Fatalf("reclaim did not report the NAS failure: %v", err)
+	}
+	if expired, err := s.Expired(t.Context(), first); !expired || err != nil {
+		t.Fatalf("failed NAS reclaim lost the local tombstone: %t, %v", expired, err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered, done := make(chan struct{}), make(chan struct{})
+	cold.open = func() (*os.Root, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	go func() {
+		defer close(done)
+		_ = s.RemoveGuarded(ctx, second, current)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cold reclaim failed to reach the unlink barrier")
+	}
+	assertGone(first)
+	assertGone(second)
+	cancel()
+	<-done
+}
+
+func TestRestoreLegacyReplacementFromCold(t *testing.T) {
+	for _, hot := range []string{"missing hot", "corrupt hot"} {
+		t.Run(hot, func(t *testing.T) {
+			s, cold, index, _ := coldFixture(t)
+			const contents = "replacement in cold storage"
+			ref := putHot(t, s, index, contents)
+			// The replacement survived on the cold tier. The old unlink had
+			// already marked and deleted the hot file when the NAS call failed.
+			path := blobPath(cold.path, ref.SHA256)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, path, []byte(contents))
+			if err := s.expireLocal(ref); err != nil {
+				t.Fatal(err)
+			}
+			if hot == "corrupt hot" {
+				writeFile(t, s.blobPath(ref.SHA256), []byte(strings.Repeat("X", len(contents))))
+				needsCold, err := s.RestoreLegacyReplacement(t.Context(), ref, false, func() (bool, error) { return true, nil }, func(bool) error {
+					t.Fatal("settled corrupt hot bytes without checking cold storage")
+					return nil
+				})
+				if err != nil || !needsCold {
+					t.Fatalf("corrupt hot copy should defer to the cold probe: %t, %v", needsCold, err)
+				}
+			}
+			cold.restoring.Store(true)
+			writeFile(t, path+".expired", nil)
+			var restored bool
+			_, err := s.RestoreLegacyReplacement(t.Context(), ref, true, func() (bool, error) { return true, nil }, func(present bool) error {
+				restored = present
+				return nil
+			})
+			if err != nil || !restored {
+				t.Fatalf("restored cold replacement = %t, %v", restored, err)
+			}
+			readBlob(t, s, ref, contents)
+		})
+	}
+}
+
+func TestLegacyReplacementProbeDoesNotBlockUpload(t *testing.T) {
+	s, cold, index, _ := coldFixture(t)
+	const contents = "replacement uploaded while share is blocked"
+	ref := putHot(t, s, index, contents)
+	if err := s.expireLocal(ref); err != nil {
+		t.Fatal(err)
+	}
+	open := cold.open
+	entered, release := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cold.open = func() (*os.Root, error) {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return open()
+		}
+	}
+	published := false // published under the same-digest publication lock
+	s.stored = func(contract.FileRef) error {
+		published = true
+		return nil
+	}
+	settled := false
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.RestoreLegacyReplacement(ctx, ref, true, func() (bool, error) {
+			return !published, nil
+		}, func(bool) error {
+			settled = true
+			return nil
+		})
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconciliation did not enter the cold probe")
+	}
+	uploadCtx, cancelUpload := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelUpload()
+	if err := s.Put(uploadCtx, strings.NewReader(contents), ref); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil || settled {
+		t.Fatalf("superseded probe settled = %t, %v", settled, err)
+	}
+	readBlob(t, s, ref, contents)
+}
+
+func TestLegacyReplacementRejectsSameSizeCorruption(t *testing.T) {
+	for _, tier := range []string{"hot", "cold"} {
+		t.Run(tier, func(t *testing.T) {
+			s, cold, index, _ := coldFixture(t)
+			const contents = "verified content"
+			ref := putHot(t, s, index, contents)
+			if err := s.expireLocal(ref); err != nil {
+				t.Fatal(err)
+			}
+			root := s.root
+			if tier == "cold" {
+				root = cold.path
+			}
+			path := blobPath(root, ref.SHA256)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, path, []byte(strings.Repeat("X", len(contents))))
+			writeFile(t, path+".expired", nil)
+			_, err := s.RestoreLegacyReplacement(t.Context(), ref, true, func() (bool, error) { return true, nil }, func(bool) error {
+				t.Error("settled a corrupt copy")
+				return nil
+			})
+			if !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("same-size corrupt %s replacement returned %v", tier, err)
+			}
+			if _, err := os.Stat(path + ".expired"); err != nil {
+				t.Fatalf("removed the %s quarantine marker: %v", tier, err)
+			}
+		})
+	}
+}
