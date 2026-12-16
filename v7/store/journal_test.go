@@ -18,6 +18,8 @@ import (
 	"mycelium/v7/contract"
 
 	"modernc.org/sqlite"
+
+	"mycelium/v7/internal/testhost"
 )
 
 func startJournal(t *testing.T, d *DB) *Journal {
@@ -184,6 +186,7 @@ func runCrashChild(t *testing.T, test string, code int, env ...string) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+test+"$")
 	cmd.Env = append(os.Environ(), env...)
+	testhost.InheritSlot(cmd)
 	output, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != code {

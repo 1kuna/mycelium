@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"modernc.org/sqlite"
+
+	"mycelium/v7/internal/testhost"
 )
 
 func TestPagedSnapshot(t *testing.T) {
@@ -221,6 +223,7 @@ func TestPagedCrash(t *testing.T) {
 			}
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPagedCrash$")
 			cmd.Env = append(os.Environ(), "MYCE_PAGED_DIR="+dir, "MYCE_PAGED_CRASH="+point)
+			testhost.InheritSlot(cmd)
 			out, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != crash {

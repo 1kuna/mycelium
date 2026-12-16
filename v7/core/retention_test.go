@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -935,6 +936,10 @@ func (o waitSubscription) Leadership(term uint64) (context.Context, error) {
 }
 
 func TestWaitWithBusyWriter(t *testing.T) {
+	synctest.Test(t, waitWithBusyWriter)
+}
+
+func waitWithBusyWriter(t *testing.T) {
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		return tx.PutJob(&store.Job{ID: "queued", State: contract.StateQueued, Spec: spec("work"), Queued: t0, WaitingSince: t0, Revision: 3})
@@ -978,6 +983,9 @@ func TestWaitWithBusyWriter(t *testing.T) {
 	if len(reply.Jobs) != 1 || reply.Jobs[0].Revision != 4 || reply.Jobs[0].State != contract.StateCancelled {
 		t.Fatal(reply)
 	}
+	// Wait cancels its subscription when it returns. Let the subscriber
+	// release the read slot before the store cleanup tries to close it.
+	synctest.Wait()
 }
 
 func TestWaitPieces(t *testing.T) {
@@ -1033,15 +1041,22 @@ func TestWaitPieces(t *testing.T) {
 func TestLegacyDeliveryChange(t *testing.T) {
 	env := newEnv(t)
 	specJob := spec("work")
-	_, err := env.q.db.Write(func(tx *store.Tx) error {
+	const doneJobs, readBudget = 62, 256 << 10
+	outputs := contract.FileManifest{}
+	prefix := strings.Repeat("outputs/", 15)
+	for i := range 64 {
+		outputs[fmt.Sprint(prefix, i)] = ref(i + 1)
+	}
+	wire, err := json.Marshal(outputs)
+	must(t, err)
+	if doneJobs*len(wire) <= 2*readBudget {
+		t.Fatal("unrelated output payloads would fit inside the delivery read budget")
+	}
+	_, err = env.q.db.Write(func(tx *store.Tx) error {
 		if err := tx.PutJob(&store.Job{ID: "unrelated", Spec: specJob, State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}); err != nil {
 			return err
 		}
-		outputs := contract.FileManifest{}
-		for i := range 256 {
-			outputs[fmt.Sprint(i)] = ref(i + 1)
-		}
-		for i := range 62 {
+		for i := range doneJobs {
 			if err := tx.PutJob(&store.Job{ID: fmt.Sprintf("done%02d", i), Spec: specJob, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Outputs: outputs, Revision: 2}); err != nil {
 				return err
 			}
@@ -1072,7 +1087,7 @@ func TestLegacyDeliveryChange(t *testing.T) {
 		if pass == 1 && meter.Pages.Load() > 16 {
 			t.Errorf("warm delivery reread group")
 		}
-		if meter.Bytes.Load() > 256<<10 {
+		if meter.Bytes.Load() > readBudget {
 			t.Errorf("delivery read unrelated payloads")
 		}
 	}

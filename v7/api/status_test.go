@@ -48,6 +48,21 @@ func TestStatusNamesWheelViewWithdrawalAndMissingStagingDependency(t *testing.T)
 	}
 }
 
+func TestStatusKeepsReportedBinaryAndPendingServiceForSilentWorker(t *testing.T) {
+	v := statusFixture()
+	v.Machines[1].Version = "v7.0.1"
+	v.Machines[1].Inventory.WorkerService = "pending: Delegate=memory cpu -> Delegate=memory cpu io"
+	for _, m := range Status(v, nil).Machines {
+		if m.ID == v.Machines[1].ID {
+			if m.State != "silent" || m.Version != v.Machines[1].Version || m.WorkerService != v.Machines[1].Inventory.WorkerService {
+				t.Fatalf("lost the last report: %+v", m)
+			}
+			return
+		}
+	}
+	t.Fatal("silent worker was omitted")
+}
+
 // statusFixture: m1 runs production on cuda:0 and leaves cuda:1 idle beside
 // a ready job after a fresh check-in (a defect); m2 is silent with two
 // host-faulted jobs; m3 is off; one job waits on a NAS root; one is paused;

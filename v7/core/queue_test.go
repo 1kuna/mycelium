@@ -71,6 +71,58 @@ func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
 	}
 }
 
+func TestConcurrentKeyedSubmitCommitsOneJob(t *testing.T) {
+	e := newEnv(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	// Both requests must pass the first lookup before either can commit.
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	e.q.cfg.CheckInputs = func(ctx context.Context, _ contract.Spec) []error {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return []error{ctx.Err()}
+		}
+	}
+	s := spec("echo", "concurrent")
+	s.SubmissionKey = "same-key"
+	type result struct {
+		job contract.Job
+		err error
+	}
+	replies := make(chan result, 2)
+	for range 2 {
+		go func() {
+			j, err := e.q.Submit(ctx, contract.SubmitRequest{Spec: s})
+			replies <- result{j, err}
+		}()
+	}
+	for range 2 {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("submissions did not reach preflight together")
+		}
+	}
+	close(release)
+	a, b := <-replies, <-replies
+	if a.err != nil || b.err != nil || a.job.ID == "" || a.job.ID != b.job.ID {
+		t.Fatalf("submission replies: %q (%v) and %q (%v)", a.job.ID, a.err, b.job.ID, b.err)
+	}
+	if err := e.q.db.Read(func(tx *store.Tx) error {
+		n, err := tx.Count(store.Jobs, "")
+		if err == nil && n != 1 {
+			t.Errorf("concurrent submissions left %d durable jobs", n)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
 	e := newEnv(t)
 	c, err := e.q.CancelKey(e.ctx, "p", "later")
@@ -2377,19 +2429,21 @@ func TestBlockedStatNeverBlocksCheckins(t *testing.T) {
 	e.submit(spec("x"))
 	r := e.start("m1", "s1")
 	e.blobs.add(ref(1))
+	block, entered := make(chan struct{}), make(chan struct{})
 	e.blobs.mu.Lock()
-	e.blobs.block = make(chan struct{})
+	e.blobs.block, e.blobs.statEntered = block, entered
 	e.blobs.mu.Unlock()
 	done := make(chan error, 1)
 	go func() { done <- e.complete("m1", "s1", r, true, "", contract.FileManifest{"o": ref(1)}) }()
-	for {
-		e.blobs.mu.Lock()
-		n := e.blobs.stats
-		e.blobs.mu.Unlock()
-		if n > 0 {
-			break
+	defer func() {
+		if block != nil {
+			close(block)
 		}
-		time.Sleep(time.Millisecond)
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("completion returned before Stat: %v", err)
 	}
 	checked := make(chan struct{})
 	go func() { e.checkin("m2", "t1"); close(checked) }()
@@ -2398,7 +2452,8 @@ func TestBlockedStatNeverBlocksCheckins(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a check-in waited behind a blocked Stat")
 	}
-	close(e.blobs.block)
+	close(block)
+	block = nil
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -2502,16 +2557,19 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 	}
 	// race runs write with condemnation landing during its byte check.
 	race := func(condemn bool, write func() error) error {
+		block, entered := make(chan struct{}), make(chan struct{})
 		e.blobs.mu.Lock()
-		e.blobs.block, e.blobs.stats = make(chan struct{}), 0
+		e.blobs.block, e.blobs.statEntered = block, entered
 		e.blobs.mu.Unlock()
 		done := make(chan error, 1)
 		go func() { done <- write() }()
-		for e.blobs.mu.Lock(); e.blobs.stats == 0; e.blobs.mu.Lock() {
-			e.blobs.mu.Unlock()
-			time.Sleep(time.Millisecond)
+		select {
+		case <-entered:
+		case err := <-done:
+			close(block)
+			t.Fatalf("write returned before Stat: %v", err)
 		}
-		block := e.blobs.block
+		e.blobs.mu.Lock()
 		e.blobs.block = nil
 		e.blobs.mu.Unlock()
 		if condemn {

@@ -58,6 +58,10 @@ func (t *transfer) queue() source { return source{base: t.base, hc: t.hc} }
 // NewTransfer returns the client- and worker-side transfer over a queue's
 // file routes, authenticating with token. hc nil uses http.DefaultClient.
 func NewTransfer(base, token string, hc *http.Client) contract.Transfer {
+	return newTransfer(base, token, hc)
+}
+
+func newTransfer(base, token string, hc *http.Client) *transfer {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
@@ -111,12 +115,14 @@ func retryable(err error) bool {
 	var api *contract.APIError
 	if errors.As(err, &api) {
 		switch api.Status {
-		case 408, 409, 423, 429, 500, 502, 503, 504, http.StatusInsufficientStorage:
+		case http.StatusConflict:
+			return api.Code == "file_upload_offset_mismatch"
+		case 408, 423, 429, 500, 502, 503, 504, http.StatusInsufficientStorage:
 			return true
 		}
 		return false
 	}
-	return !errors.Is(err, ErrIntegrity) && !errors.Is(err, os.ErrNotExist)
+	return !errors.Is(err, ErrIntegrity) && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, contract.ErrIdentity)
 }
 
 // watchProgress includes the wait for headers. Callers renew the window
@@ -169,7 +175,6 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 	if body == nil {
 		p.service = max(p.service, time.Since(started))
 	}
-	p.abandoned = 0
 	tick()
 	res.Body = &tickReadCloser{ReadCloser: res.Body, tick: tick}
 	done := func() {
@@ -226,17 +231,28 @@ func apiError(res *http.Response) error {
 
 // ---- Put ------------------------------------------------------------------
 
+// Upload is the foreground form of Put. It returns a capacity refusal so
+// the caller can report the space the queue needs. Worker transfers can
+// keep waiting for space while they hold completed work.
+func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File) (contract.FileRef, error) {
+	return newTransfer(base, token, hc).put(ctx, f, false)
+}
+
 // Put uploads the open file f, from offset 0, unless the queue already
 // stores its bytes, resuming from the queue's accepted offset after any
 // cut, and returns the identity the queue verified. It reads f only through
 // ReadAt, never by its name.
 func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error) {
+	return t.put(ctx, f, true)
+}
+
+func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (contract.FileRef, error) {
 	ref, err := hashReader(f)
 	if err != nil {
 		return ref, err
 	}
 	p := &pace{}
-	accepted := int64(-1)
+	var accepted int64
 	for {
 		offset, err := t.send(ctx, p, f, ref)
 		if err == nil {
@@ -248,8 +264,12 @@ func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error
 		if !retryable(err) {
 			return ref, err
 		}
+		var api *contract.APIError
+		if !waitForCapacity && errors.As(err, &api) && api.Status == http.StatusInsufficientStorage {
+			return ref, err
+		}
 		if offset > accepted {
-			accepted, p.failures = offset, 0 // progress: retry at once
+			accepted, p.failures, p.abandoned = offset, 0, 0 // progress: retry at once
 			continue
 		}
 		if err := p.wait(ctx, err); err != nil {
@@ -261,8 +281,10 @@ func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error
 // send runs one upload attempt and returns the offset the queue had
 // accepted when it began sending.
 func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.FileRef) (int64, error) {
-	if ok, err := t.stored(ctx, p, ref); err != nil || ok {
-		return ref.SizeBytes, err
+	if ok, err := t.stored(ctx, p, ref); err != nil {
+		return -1, err
+	} else if ok {
+		return ref.SizeBytes, nil
 	}
 	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
 	tus := map[string]string{"Tus-Resumable": tusVersion}
@@ -299,7 +321,7 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 	length, err2 := strconv.ParseInt(res.Header.Get("Upload-Length"), 10, 64)
 	done()
 	if err1 != nil || err2 != nil || length != ref.SizeBytes || offset < 0 || offset > length {
-		return -1, fmt.Errorf("invalid upload offset")
+		return -1, fmt.Errorf("invalid upload offset or length: %w", ErrIntegrity)
 	}
 	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, io.NewSectionReader(f, offset, ref.SizeBytes-offset), ref.SizeBytes-offset, map[string]string{
 		"Tus-Resumable": tusVersion, "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": tusContent,
@@ -325,8 +347,10 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 // finishes and removes the session this one was appending to. The bytes are
 // then stored; otherwise the upload starts again.
 func (t *transfer) sessionGone(ctx context.Context, p *pace, ref contract.FileRef, offset int64) (int64, error) {
-	if ok, err := t.stored(ctx, p, ref); err != nil || ok {
-		return ref.SizeBytes, err
+	if ok, err := t.stored(ctx, p, ref); err != nil {
+		return offset, err
+	} else if ok {
+		return ref.SizeBytes, nil
 	}
 	return offset, errPending
 }
@@ -446,7 +470,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 			return err
 		}
 		if got {
-			p.failures = 0
+			p.failures, p.abandoned = 0, 0
 			continue
 		}
 		if err := p.wait(ctx, err); err != nil {

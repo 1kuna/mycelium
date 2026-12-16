@@ -348,9 +348,9 @@ func workerRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	service, activate := install.WorkerService(n, configPath, exe)
+	service := install.WorkerService(ctx, n, configPath, exe)
 	return runPlatformWorker(ctx, dev.WorkerConfig{
-		BinarySHA256: binary.SHA256, WorkerService: service, ActivateService: activate,
+		BinarySHA256: binary.SHA256, WorkerService: service,
 		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
 		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Restart: reexec,
 		Storage: func() (float64, error) {
