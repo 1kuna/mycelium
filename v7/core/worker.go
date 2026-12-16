@@ -267,7 +267,8 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			r, present := reported[id]
 			legacyRelease := old.Ledger == "" && old.Session != "" && legacyReleases[old.Ref] == old.Session &&
 				envMachine.Inventory.Kind.OS == "linux" && envMachine.Inventory.Containment == "cgroup-v2"
-			if !present && old.EndedAt != nil && !old.Unsent && c.LedgerComplete && c.Ledger != "" && (old.Ledger == c.Ledger || legacyRelease) {
+			originalLedger := c.LedgerComplete && c.Ledger != "" && old.Ledger == c.Ledger
+			if !present && old.EndedAt != nil && !old.Unsent && (originalLedger || c.LedgerComplete && c.Ledger != "" && legacyRelease) {
 				// This is the complete original launch ledger. Settlement
 				// precludes another offer, and cleanup is the only way the
 				// worker can drop an entry it used to launch work.
@@ -302,7 +303,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			if present {
 				q.tryRecover(w, a, r)
 			} else if c.Ledger == "" || c.LedgerComplete || a.Unsent {
-				if d := q.unreported(w, a, &envMachine); d != nil {
+				if d := q.unreported(w, a, &envMachine, originalLedger); d != nil {
 					reply.Directives = append(reply.Directives, *d)
 				}
 			}
@@ -728,7 +729,7 @@ func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
 
 // unreported handles an attempt bound to this session that the check-in
 // did not list.
-func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView) *contract.Directive {
+func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView, originalLedger bool) *contract.Directive {
 	if a.Executable() && !a.Reported && a.Stop == nil {
 		// A start reply might have been lost or crossed a re-exec. The
 		// custodian's complete inventory and AttemptRef make replay safe.
@@ -743,7 +744,11 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView) *
 			return nil
 		}
 	}
-	q.releaseAttempt(w, w.attempt(store.AttemptID(a.Ref)), &contract.Cause{Operation: "worker", Class: "dropped"})
+	a = w.attempt(store.AttemptID(a.Ref))
+	if originalLedger {
+		a.ReleaseSource = "custody_ledger"
+	}
+	q.releaseAttempt(w, a, &contract.Cause{Operation: "worker", Class: "dropped"})
 	return nil
 }
 
@@ -931,7 +936,10 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		return true
 	})
 	sample := c.Sample
-	if len(starts) == 0 && demand == nil {
+	// An incomplete round can still provide current capacity for planning.
+	// Delivery needs its own complete evidence. Keep the grant for that
+	// round so republishing evidence does not withdraw and replan it.
+	if c.Incomplete || len(starts) == 0 && demand == nil {
 		return nil
 	}
 	var builderHeads []string

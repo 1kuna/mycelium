@@ -34,6 +34,12 @@ const (
 	bulkPeer
 )
 
+// The frames are unchanged. The protocol name attests to the executor
+// support needed to confirm a check-in that spills its edit log.
+func checkinSpillProtocol(lane peerLane) string {
+	return fmt.Sprintf("myce-raft/1+checkin-spill/%d", lane)
+}
+
 func (id peerIdentity) tlsConfig(lane peerLane, server bool) (*tls.Config, error) {
 	if id.local == 0 || id.remote == 0 || id.local == id.remote || id.cluster == [16]byte{} || id.peer == nil || len(id.certificate.Certificate) == 0 {
 		return nil, errPeerIdentity
@@ -49,12 +55,13 @@ func (id peerIdentity) tlsConfig(lane peerLane, server bool) (*tls.Config, error
 	roots := x509.NewCertPool()
 	roots.AddCert(id.peer)
 	pin := sha256.Sum256(id.peer.Raw)
-	protocol := fmt.Sprintf("myce-raft/1/%d", lane)
+	legacy := fmt.Sprintf("myce-raft/1/%d", lane)
+	spill := checkinSpillProtocol(lane)
 	cfg := &tls.Config{
 		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{id.certificate},
-		NextProtos: []string{protocol}, SessionTicketsDisabled: true,
+		NextProtos: []string{spill, legacy}, SessionTicketsDisabled: true,
 		VerifyConnection: func(state tls.ConnectionState) error {
-			if state.NegotiatedProtocol != protocol || len(state.PeerCertificates) != 1 || sha256.Sum256(state.PeerCertificates[0].Raw) != pin {
+			if (state.NegotiatedProtocol != spill && state.NegotiatedProtocol != legacy) || len(state.PeerCertificates) != 1 || sha256.Sum256(state.PeerCertificates[0].Raw) != pin {
 				return errPeerIdentity
 			}
 			return nil

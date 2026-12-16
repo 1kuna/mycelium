@@ -1,6 +1,8 @@
 package api
 
 import (
+	"reflect"
+
 	"slices"
 	"testing"
 	"time"
@@ -101,5 +103,21 @@ func TestHealthOpeningProgress(t *testing.T) {
 	v.Jobs[0].State = contract.StateRunning
 	if got := healthOf(v, "p"); got.OldestReady != nil || len(got.Openings) != 0 {
 		t.Fatalf("stale wait %+v", got)
+	}
+}
+
+func TestHealthAndIdleStatusUsePublishedDeviceFit(t *testing.T) {
+	d := contract.DeviceFit{
+		Machine: "m1", Slot: "xpu:0",
+		Obstacles: []contract.DeviceObstacle{{Kind: contract.DeviceShortage, Job: "job", Detail: "cores: needs 8.0, 4.0 free"}},
+	}
+	v := contract.View{Plan: contract.Plan{DeviceFits: []contract.DeviceFit{d}}}
+	health := healthOf(v, "")
+	if len(health.Machines) != 1 || !reflect.DeepEqual(health.Machines[0].Devices, []contract.DeviceFit{d}) ||
+		!reflect.DeepEqual(idleOf(v).Devices, []contract.DeviceFit{d}) {
+		t.Fatalf("device answer diverged from plan: health %+v, status %+v", health, idleOf(v))
+	}
+	if scoped := healthOf(v, "other"); len(scoped.Machines) != 0 {
+		t.Fatalf("project health exposed fleet device diagnoses: %+v", scoped.Machines)
 	}
 }

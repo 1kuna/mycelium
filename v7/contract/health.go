@@ -2,8 +2,35 @@ package contract
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
+
+const (
+	DeviceBackend    = "untested_backend"
+	DeviceShortage   = "measured_shortage"
+	DeviceDependency = "dependency"
+	DeviceProtected  = "protected_start"
+	DeviceDefect     = "scheduling_mistake"
+	DeviceConstraint = "constraint"
+)
+
+// DeviceFit describes unused capacity after the plan's starts have been
+// charged. Obstacles are in rank order, with one job per kind of obstacle.
+type DeviceFit struct {
+	Machine   string           `json:"machine"`
+	Slot      string           `json:"slot"`
+	Job       string           `json:"feasible_job,omitempty"`
+	Obstacles []DeviceObstacle `json:"obstacles,omitempty"`
+	Change    *CapacityAction  `json:"single_change,omitempty"`
+}
+
+type DeviceObstacle struct {
+	Kind   string `json:"kind"`
+	Job    string `json:"job"`
+	Code   string `json:"code,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
 
 const CapacityWindow = 24 * time.Hour
 
@@ -51,7 +78,30 @@ type CapacityAction struct {
 	Machine, Job, Cause, Action string
 	Project                     string
 	Bytes                       uint64
-	Slots                       []string // available CPU pool or devices for a variant or pin change
+	Slots                       []string // CPU pool or devices that can take the job after the action
+}
+
+func (a CapacityAction) Description() string {
+	switch a.Cause {
+	case CapacityDisk:
+		return fmt.Sprintf("Recover up to %s of headroom on the worker volumes with the least space", CapacityGiB(a.Bytes))
+	case CapacityMemory:
+		action := a.Action
+		if a.Bytes > 0 {
+			free := fmt.Sprintf("Free at least %s of RAM while keeping the reserve", CapacityGiB(a.Bytes))
+			if action == "" {
+				return free
+			}
+			return free + " and " + action
+		}
+		return "Clear OS memory pressure"
+	default:
+		return a.Action
+	}
+}
+
+func CapacityGiB(bytes uint64) string {
+	return fmt.Sprintf("%.2f GiB", math.Ceil(float64(bytes)*100/(1<<30))/100)
 }
 
 // CapacityMiss records a block observation, a refusal, or a closed project
@@ -107,6 +157,7 @@ type MachineHealth struct {
 	Missed      map[string]int      `json:"missed_jobs"`
 	Refusals    map[string]int      `json:"storage_refusals"`
 	Actions     []HealthAction      `json:"actions"`
+	Devices     []DeviceFit         `json:"idle_devices,omitempty"`
 	Processes   []ProcessMemory     `json:"local_processes,omitempty"`
 	BlockedJobs map[string][]string `json:"blocked_jobs,omitempty"` // for project health, by cause
 

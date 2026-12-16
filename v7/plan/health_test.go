@@ -129,3 +129,49 @@ func TestShardedOpportunitiesRespectFences(t *testing.T) {
 		t.Fatalf("the head needs its pinned card after CPU release, got %v", got)
 	}
 }
+
+func TestIdleDeviceShowsRankedLocalObstaclesAndOneChange(t *testing.T) {
+	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
+	holder := cpuJob("holder", 4, 2)
+	run(&m, &holder, t0.Add(-time.Minute))
+
+	head := cardJob("head", "xpu", 1, 6, 2, 4)
+	head.Priority, head.PinDevice = "urgent", "xpu:0"
+	head.Variants[0].Exclusive = true
+	dependent := cardJob("dependent", "xpu", 1, 1, 2, 4)
+	dependent.Ready, dependent.Upstream = false, holder.ID
+	protected := cardJob("protected", "xpu", 1, 1, 2, 4)
+	protected.PinDevice = "xpu:0"
+	port := cardJob("port", "cuda", 1, 1, 2, 4)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, head, dependent, protected, port))
+	card0, card1 := p.DeviceFits[1], p.DeviceFits[2]
+	want := []contract.DeviceObstacle{
+		{Kind: contract.DeviceShortage, Job: head.ID, Code: contract.ReasonWaitingForRoom, Detail: "cores: needs 6.0, 4.0 free"},
+		{Kind: contract.DeviceDependency, Job: dependent.ID, Code: contract.ReasonUpstream, Detail: holder.ID},
+		{Kind: contract.DeviceBackend, Job: port.ID, Code: missingVariant, Detail: "no variant for xpu"},
+		{Kind: contract.DeviceProtected, Job: protected.ID, Code: contract.ReasonBehindHigher, Detail: "behind " + head.ID},
+	}
+	if card0.Slot != "xpu:0" || card0.Job != "" || card0.Change != nil || !slices.Equal(card0.Obstacles, want) {
+		t.Fatalf("protected card: %+v", card0)
+	}
+	if card1.Slot != "xpu:1" || card1.Job != "" || card1.Change == nil || card1.Change.Job != port.ID ||
+		card1.Change.Cause != contract.CapacityVariant {
+		t.Fatalf("unused card should have one tested capacity change: %+v", card1)
+	}
+}
+
+func TestIdleDeviceNamesFirstFeasibleMissedStart(t *testing.T) {
+	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24})
+	high := cardJob("high", "xpu", 1, 1, 2, 4)
+	high.Priority = "urgent"
+	low := cardJob("low", "xpu", 1, 1, 2, 4)
+	s := snapshot([]contract.MachineView{m}, low, high)
+	p := newPass(&s)
+	// Inject a scheduler omission by skipping the rank loop.
+	_, reports := p.idle(nil)
+	card := reports[1]
+	if card.Job != high.ID || len(card.Obstacles) != 1 || card.Obstacles[0].Kind != contract.DeviceDefect ||
+		card.Obstacles[0].Job != high.ID {
+		t.Fatalf("omitted start should name the highest-ranked feasible job: %+v", card)
+	}
+}

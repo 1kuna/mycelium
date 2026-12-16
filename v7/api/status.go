@@ -558,7 +558,8 @@ type statusDoc struct {
 }
 
 type idleSection struct {
-	Slots []idleSlot `json:"slots"`
+	Slots   []idleSlot           `json:"slots"`
+	Devices []contract.DeviceFit `json:"devices,omitempty"`
 }
 
 type idleSlot struct {
@@ -634,7 +635,7 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 
 func idleOf(v contract.View) *idleSection {
 	spells := idleSpells(v)
-	out := &idleSection{Slots: []idleSlot{}}
+	out := &idleSection{Slots: []idleSlot{}, Devices: v.Plan.DeviceFits}
 	for _, s := range v.Plan.Idle {
 		i := slices.IndexFunc(spells, func(p spell) bool { return p.machine == s.Machine && p.slot == s.Slot })
 		out.Slots = append(out.Slots, idleSlot{Machine: s.Machine, Slot: s.Slot, Job: s.Job, Code: s.Code,

@@ -95,6 +95,12 @@ The queue pins the ledger identity at the first start offer and
 rejects a replaced ledger under a known machine ID. A worker with a fresh
 machine ID has no authority over the old machine's reservations. Inventory
 can establish cleanup without reopening the result fence.
+For ephemeral work, an unsent grant or a released offer absent from its
+complete original ledger with no report of staging or execution yields
+a `nothing_held` receipt. A worker with a preserved attempt directory
+checks the queue's settlement and release for that attempt and machine.
+It can reclaim the old directory while a replacement attempt runs and
+reports a superseded directory with unresolved custody for reconciliation.
 The queue accepts exact reports while a ledger-aware worker cannot verify
 its ledger identity. It returns unsent grants for placement on healthy peers,
 and the worker waits for a complete check-in before replaying a launch.

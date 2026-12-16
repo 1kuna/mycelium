@@ -12,6 +12,7 @@ const (
 	missingVariant = contract.CapacityVariant
 	restrictivePin = contract.CapacityPin
 	declaredMemory = "declared_memory"
+	verifyHostPeak = "Measure the workload peak RAM and verify its declaration"
 )
 
 type opportunity struct {
@@ -19,6 +20,7 @@ type opportunity struct {
 	platform           string // missing variant's platform; cpu for any host-only route
 	slack              int64  // remaining memory on the fullest pool
 	idle, diskWait     bool
+	pinWait            bool
 }
 
 type adviceKey struct {
@@ -83,10 +85,10 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 					fit.idleCards++
 				}
 				fit.slack = min(fit.slack, a.slack)
-				if a.diskWait {
+				if a.diskWait || a.code == declaredMemory {
 					continue
 				}
-				if diagnose && (a.code == missingVariant || a.code == restrictivePin) {
+				if diagnose && !a.pinWait && (a.code == missingVariant || a.code == restrictivePin) {
 					action := p.capacity(j, m, a.code, a.action, 0)
 					if !slices.Contains(action.Slots, a.slot) {
 						action.Slots = append(action.Slots, a.slot)
@@ -111,6 +113,10 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 			unit := "machines have"
 			if fit.machines == 1 {
 				unit = "machine has"
+			}
+			if fit.action == verifyHostPeak {
+				advice = append(advice, fit.action+".")
+				continue
 			}
 			room := "unused capacity"
 			if fit.idleCards > 0 {
@@ -164,7 +170,7 @@ func (p *pass) adviseEarlierGPU(chosen *route, routes []*route) {
 }
 
 func (p *pass) opportunities(j, candidate *job, m *machine) []opportunity {
-	if m.block != nil || m.cpu <= 0 || m.slack("ram", nil) <= 0 {
+	if p.limit(j) != "" || m.block != nil || m.cpu <= 0 || m.slack("ram", nil) <= 0 {
 		return nil
 	}
 	kind := m.v.Inventory.Kind
@@ -186,19 +192,9 @@ func (p *pass) opportunities(j, candidate *job, m *machine) []opportunity {
 			}
 			continue
 		}
-		// Recheck the declared host bound with only that bound relaxed.
-		// A learned estimate that differs from the declaration stays intact.
-		free := uint64(m.slack("ram", nil))
-		declaredTooLarge := e.DeclaredHost && e.PeakHost > free
-		if v.MinHostBytes <= m.v.Inventory.RAMBytes && !declaredTooLarge {
-			continue
-		}
-		v.MinHostBytes = 0
-		if declaredTooLarge {
-			e.PeakHost = free
-		}
-		if r := p.variantNow(j, vi, m, &v, e); r.startable() {
-			out = p.addOpportunities(out, r, declaredMemory, fmt.Sprintf("Measure the %s workload and lower its declaration only if it fits in %s of allocatable RAM", platform, gib(int64(free))), false)
+
+		if e.DeclaredHost && clampBytes(e.PeakHost) > m.slack("ram", nil) && ruleOut(j.v, &v, m) == "" {
+			out = append(out, opportunity{code: declaredMemory, action: verifyHostPeak})
 		}
 	}
 	for _, platform := range kind.Platforms {
@@ -219,11 +215,15 @@ func (p *pass) opportunities(j, candidate *job, m *machine) []opportunity {
 				continue
 			}
 			action := "Add and test a variant targeting " + platform
-			if hostPin || j.v.PinDevice != "" && platform != "cpu" {
+			pinWait := hostPin || j.v.PinDevice != "" && platform != "cpu"
+			if pinWait {
 				action += " and relax its pin"
 			}
 			n := len(out)
 			out = p.addOpportunities(out, r, missingVariant, action, diskWait)
+			for i := n; i < len(out); i++ {
+				out[i].pinWait = pinWait
+			}
 			if len(out) > n {
 				break
 			}

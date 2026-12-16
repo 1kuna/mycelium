@@ -9,7 +9,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
-
+	"math"
+	"reflect"
 	"slices"
 	"time"
 
@@ -61,6 +62,7 @@ func (h *planHistory) remember(plan contract.Plan) {
 // The empty trigger and an immediate submission use the same immutable
 // input. Only the former replaces the last published scheduling pass.
 type planExecution struct {
+	validation                         *placementInputs
 	live                               *livePass // expanded live jobs shared across images
 	finished                           *finishedJobs
 	write                              *txn
@@ -99,7 +101,7 @@ func readPlan(v *paged.View, term uint64) (planHistory, error) {
 
 // Every logical read revisits the same pinned generation. Idle worker
 // downloads cannot consume the control reservation or change this view.
-func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCommand, f command.Facts) error {
+func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCommand, f command.Facts, speculative bool) error {
 	return e.data.ReadControl(ctx, func(v *paged.View) error {
 		if v.Root() != base {
 			return paged.ErrBase
@@ -120,6 +122,12 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		}
 		if err := e.readObservations(v, q); err != nil {
 			return err
+		}
+		if speculative && a.op == command.Plan {
+			p.validation, err = placementAt(v, q, f)
+			if err != nil {
+				return err
+			}
 		}
 		if err := materializeStaging(v, q, q.variants); err != nil {
 			return err
@@ -157,6 +165,10 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		}
 		p.history = string(data)
 		if w := p.write; w != nil {
+			// Custody edits can bind the exact sample sequence and timestamp.
+			if len(w.attempts) > 0 || len(w.machines) > 0 {
+				p.validation = nil
+			}
 			for _, id := range slices.Sorted(maps.Keys(w.jobs)) {
 				if p.rows[id] != nil {
 					p.jobs = append(p.jobs, id)
@@ -168,6 +180,88 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		}
 		return nil
 	})
+}
+
+// Receipt churn and heartbeat clocks change the root even when the
+// placement decision is identical. Compare all source columns, migrated
+// controls, referenced payloads and prior plan, then the current worker
+// views at the decision clock. Only a pass without custody edits qualifies.
+type placementInputs struct {
+	seed          [32]byte
+	term          uint64
+	clock, opened int64
+	history, rows [32]byte
+	tables        [][32]byte
+	workers       map[string]placementWorker
+}
+
+type placementWorker struct {
+	view    contract.MachineView
+	staging *contract.WorkerVersion
+}
+
+func placementAt(v *paged.View, q *Queue, f command.Facts) (*placementInputs, error) {
+	for _, j := range q.jobs {
+		if j.ReplacementRelease != nil {
+			return nil, nil
+		}
+	}
+	inputs := &placementInputs{seed: f.Seed, term: f.Term, clock: f.Clock, opened: f.OpenedAt}
+	var err error
+	inputs.history, _, err = v.RangeDigest(planKey, planKey)
+	if err != nil {
+		return nil, err
+	}
+	var indexed bool
+	for _, table := range []string{store.Jobs, store.Attempts, store.Machines, store.Usage, store.Policies, store.Settings, store.Observations, store.Extensions} {
+		first := store.Column(table, math.MinInt64, "data")
+		first.Ordinal = 0
+		digest, ok, err := v.RangeDigest(first, store.AfterRow(table, math.MaxInt64))
+		if !ok || err != nil {
+			return nil, err
+		}
+		inputs.tables = append(inputs.tables, digest)
+	}
+	inputs.rows, indexed, err = v.RangeDigest(paged.Key{Space: paged.JobSpec}, paged.Key{Space: paged.Target, Owner: math.MaxUint64, Seq: math.MaxUint64, Ordinal: math.MaxUint64})
+	if !indexed || err != nil {
+		return nil, err
+	}
+	inputs.workers = map[string]placementWorker{}
+	for id, m := range q.machines {
+		view := q.machineView(m, q.clock.Now(), nil)
+		// materializeStaging expands this map after capture. Its referenced
+		// pages are content-addressed by the worker's staging root.
+		view.BuildStaging = maps.Clone(view.BuildStaging)
+		// Sample identity fences grants and replacement releases. Neither is
+		// present here. Freshness, allowance and RAM admission are already
+		// evaluated against the original sample by machineView.
+		view.Sample.At = time.Time{}
+		view.Sample.DiskAt = time.Time{}
+		view.Sample.Sequence = 0
+		inputs.workers[id] = placementWorker{view, m.stagingRoot}
+	}
+	return inputs, nil
+}
+
+func (p *placementInputs) matches(ctx context.Context, e *executor, base paged.Root, f command.Facts) (bool, error) {
+	if p.seed != f.Seed || p.term != f.Term || p.clock != f.Clock || p.opened != f.OpenedAt {
+		return false, nil
+	}
+	var same bool
+	err := e.data.ReadControl(ctx, func(v *paged.View) error {
+		if v.Root() != base {
+			return paged.ErrBase
+		}
+		q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC())})
+		q.openedAt = time.Unix(0, f.OpenedAt).UTC()
+		if err := readPlanMachines(v, q.machines, f.Term); err != nil {
+			return err
+		}
+		current, err := placementAt(v, q, f)
+		same = reflect.DeepEqual(p, current)
+		return err
+	})
+	return same, err
 }
 
 func planRows(v *paged.View, table string, fn func(*paged.View, int64) error) error {
@@ -320,6 +414,19 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 	if err := p.readGrants(v, q); err != nil {
 		return err
 	}
+	previous, match, err := p.live.unchanged(v)
+	if err != nil {
+		return err
+	}
+	if match {
+		for _, cached := range previous {
+			j := *cached.job
+			if err := p.include(v, q, &j, cached, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	var after paged.Key
 	manifests := planManifests{}
 	// A replacement may reuse any expired tail row. Only an exact index
@@ -392,43 +499,50 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 			cached = &liveJob{digest: digest, job: &c}
 		}
 		p.live.keep(data, cached)
-		if j.PlannedStops > 0 && j.Attempt > 0 {
-			a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
-			if err != nil {
-				return err
-			}
-			if ok {
-				j.YieldTo = yieldedTo(&a.Attempt)
-			}
-		}
-		if digest := j.Spec.ExtensionDigest; digest != "" && q.exts[digest].Digest == "" {
-			ext, err := p.live.extension(v, digest)
-			if err != nil {
-				return err
-			}
-			q.exts[digest] = *ext
-		}
-		if _, ok := q.usage[j.Spec.Project]; !ok {
-			var use store.Use
-			if _, err := readWorkerRow(v, store.Usage, j.Spec.Project, &use); err != nil {
-				return err
-			}
-			q.usage[j.Spec.Project] = use
-		}
-		p.rows[j.ID] = j
-		q.jobs[j.ID] = &j.Job
-		if hit {
-			q.variants[j.ID] = cached.variants
-			delete(q.specRefusals, j.ID)
-			if cached.refusal != nil {
-				q.specRefusals[j.ID] = cached.refusal
-			}
-		} else {
-			q.compile(j.ID, j.Spec)
-			cached.variants, cached.refusal = q.variants[j.ID], q.specRefusals[j.ID]
+		if err := p.include(v, q, j, cached, hit); err != nil {
+			return err
 		}
 	}
 	p.live.finish()
+	return nil
+}
+
+func (p *planExecution) include(v *paged.View, q *Queue, j *pagedJob, cached *liveJob, hit bool) error {
+	if j.PlannedStops > 0 && j.Attempt > 0 {
+		a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
+		if err != nil {
+			return err
+		}
+		if ok {
+			j.YieldTo = yieldedTo(&a.Attempt)
+		}
+	}
+	if digest := j.Spec.ExtensionDigest; digest != "" && q.exts[digest].Digest == "" {
+		ext, err := p.live.extension(v, digest)
+		if err != nil {
+			return err
+		}
+		q.exts[digest] = *ext
+	}
+	if _, ok := q.usage[j.Spec.Project]; !ok {
+		var use store.Use
+		if _, err := readWorkerRow(v, store.Usage, j.Spec.Project, &use); err != nil {
+			return err
+		}
+		q.usage[j.Spec.Project] = use
+	}
+	p.rows[j.ID] = j
+	q.jobs[j.ID] = &j.Job
+	if hit {
+		q.variants[j.ID] = cached.variants
+		delete(q.specRefusals, j.ID)
+		if cached.refusal != nil {
+			q.specRefusals[j.ID] = cached.refusal
+		}
+	} else {
+		q.compile(j.ID, j.Spec)
+		cached.variants, cached.refusal = q.variants[j.ID], q.specRefusals[j.ID]
+	}
 	return nil
 }
 

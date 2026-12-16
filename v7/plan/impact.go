@@ -1,79 +1,93 @@
 package plan
 
-// A job counts once on each machine, even when several variants fit.
-// Build the index only for a real tie. Recheck a machine after a start,
-// preparation, forecast fence or replica preview changes its room.
-type fitIndex struct {
-	machines map[*machine]fitSet
-	count    map[*job]int
+import "slices"
+
+// Compare the work that can start after either placement. The first rank
+// that can start in only one replay decides. Counting lost routes equates
+// one blocked urgent job with one blocked low job and misses contention
+// between jobs which can individually fit on the same remaining machine.
+func (p *pass) compareFill(a, b *route) int {
+	return slices.Compare(p.fillAfter(b, true), p.fillAfter(a, true))
 }
 
-type fitSet struct {
-	jobs  []*job
-	stamp fitStamp
-}
-
-type fitStamp struct {
-	holders, permits, fences, claims int
-	recipe                           string
-	staging                          int64
-}
-
-func (p *pass) refreshFits(current *job) {
-	if p.fits.machines == nil {
-		p.fits = fitIndex{machines: map[*machine]fitSet{}, count: map[*job]int{}}
+// The shadow pass prefers the route that leaves the next affected rank a
+// legal start. Unlike a shadow pass that just picks by machine ID, this
+// can see that the remaining portable job should leave a contested route.
+func (p *pass) availabilityTie(a, b *route) (int, string) {
+	if a.backfill == b.backfill {
+		if c := slices.Compare(p.fillAfter(b, false), p.fillAfter(a, false)); c != 0 {
+			return c, "leaves room for the next affected rank"
+		}
 	}
+	return p.placementTie(a, b)
+}
+
+func (p *pass) fillAfter(first *route, allocate bool) []uint8 {
+	score := &first.fill
+	if !allocate {
+		score = &first.available
+	}
+	if *score != nil {
+		return *score
+	}
+	charged := []*route{first}
+	p.chargeStart(first, first.devices)
+	bits := make([]uint8, len(p.order))
+	*score = bits
+	permits := 0
 	for _, m := range p.machines {
-		if m.block != nil {
+		if m.block == nil {
+			permits += max(0, m.setupFree)
+		}
+	}
+	for i, j := range p.order {
+		if permits == 0 {
+			break
+		}
+		if j.rank.compare(first.j.rank) <= 0 || !j.v.Ready || j.v.Reason != nil || p.limit(j) != "" {
 			continue
 		}
-		prev, ok := p.fits.machines[m]
-		stamp := fitStamp{holders: len(m.holders), permits: m.setupFree, fences: len(m.fences),
-			claims: len(p.claims), recipe: m.preparationKey, staging: m.preparationDisk}
-		if ok && stamp == prev.stamp {
+		routes := p.immediateRoutes(j, !allocate)
+		if len(routes) != 0 {
+			bits[i] = 1
+			if allocate {
+				r, _ := p.pick(routes, p.availabilityTie)
+				p.chargeStart(r, r.devices)
+				charged = append(charged, r)
+				permits--
+			}
+		}
+	}
+	for i := len(charged) - 1; i >= 0; i-- {
+		r := charged[i]
+		p.unhold(r, r.m.holders[len(r.m.holders)-1])
+		r.m.setupFree++
+	}
+	return *score
+}
+
+// A replay considers immediate placements with the same eligibility, cost
+// comparison, room and fences. Tie breaking in the replay avoids recursing
+// through combinations of future choices.
+func (p *pass) immediateRoutes(j *job, firstFit bool) []*route {
+	if j.v.YieldTo != "" {
+		j.yield = p.yieldFence(p.jobs[j.v.YieldTo])
+		defer func() { j.yield = nil }()
+	}
+	var routes []*route
+	for _, m := range p.machines {
+		if m.block != nil || m.setupFree < 1 {
 			continue
 		}
-		for _, j := range prev.jobs {
-			p.fits.count[j]--
-		}
-		next := fitSet{stamp: stamp, jobs: prev.jobs[:0]}
-		for _, j := range p.order {
-			if j.rank.compare(current.rank) <= 0 || !j.v.Ready || j.v.Reason != nil || p.limit(j) != "" {
-				continue
-			}
-			if p.fitsNow(j, m) {
-				next.jobs = append(next.jobs, j)
-				p.fits.count[j]++
+		for vi := range j.v.Variants {
+			r := p.routeNow(j, vi, m)
+			if r.startable() {
+				if firstFit {
+					return []*route{r}
+				}
+				routes = append(routes, p.startOptions(r)...)
 			}
 		}
-		p.fits.machines[m] = next
 	}
-}
-
-func (p *pass) fitsNow(j *job, m *machine) bool {
-	for vi := range j.v.Variants {
-		if p.routeNow(j, vi, m).startable() {
-			return true
-		}
-	}
-	return false
-}
-
-// Project and group slots disappear equally on every tied route. Count
-// only losses caused by this particular allocation, including its permit.
-func (p *pass) losses(r *route) int {
-	if r.lossKnown {
-		return r.losses
-	}
-	r.lossKnown = true
-	p.refreshFits(r.j)
-	h := p.chargeStart(r, r.devices)
-	for _, j := range p.fits.machines[r.m].jobs {
-		if p.fits.count[j] == 1 && j.rank.compare(r.j.rank) > 0 && p.limit(j) == "" && !p.fitsNow(j, r.m) {
-			r.losses++
-		}
-	}
-	p.unhold(r, h)
-	r.m.setupFree++
-	return r.losses
+	return gateShared(preferIsolatedRoutes(routes))
 }

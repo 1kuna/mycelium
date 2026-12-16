@@ -109,6 +109,7 @@ type Job struct {
 	MemoryAttempts      []AttemptMemory         `json:"memory_attempts,omitempty"`
 	WorkerDataDeletions map[int]DeletionReceipt `json:"worker_data_deletions,omitempty"`
 	WorkerDataPending   map[int]string          `json:"worker_data_pending,omitempty"` // ended ephemeral attempt -> host that still owes its deletion receipt
+	ReleasedAttempts    map[int]string          `json:"released_attempts,omitempty"`   // settled and released attempt -> custodial machine
 	KeptFiles           map[int]FileManifest    `json:"kept_files,omitempty"`          // failed attempt -> its keep_on_failure files (myce result --attempt N)
 
 	SpecProjection *SpecProjection `json:"spec_projection,omitempty"` // set by Public
