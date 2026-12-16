@@ -550,8 +550,6 @@ const BuildCleanupStopFailed = "installer_stop_failed"
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 
-const CauseQualificationFailed = "qualification_failed"
-
 const (
 	CauseDiskHeadroom   = "disk_headroom"
 	CauseMemoryHeadroom = "memory_headroom"
