@@ -284,10 +284,10 @@ const (
 	pruneEvents       = iota // change log, its events and event receipts
 	pruneMisses              // capacity misses past contract.CapacityWindow
 	pruneCompletions         // completion deliveries past contract.WebhookRetention
-	pruneJobs                // previous-release log replay only
+	pruneJobs                // previous-release replay and draining interrupted expiry
 	pruneObservations        // observations, folded into learnedSetting
 
-	pruneReferences // one quiescent activation, before serving
+	pruneReferences // publish compact facts together after a clean scan
 	pruneDetached   // atomically detach whole families, then drain their records
 	prunePhases
 )
@@ -305,27 +305,38 @@ type pruneResult struct {
 
 // PruneRecords runs one retention pass as ordered decisions.
 func (m *Member) PruneRecords(ctx context.Context) error {
+	// The last legacy pass and activation must not overlap another
+	// caller that selected the old prune phase on an earlier root.
+	if !m.prune.TryLock() {
+		return nil
+	}
+	defer m.prune.Unlock()
+	var active bool
 	if err := m.read(ctx, func(v *paged.View) error {
-		active, err := hasJobFacts(v)
-		if err == nil && !active {
-			return errSingleWriter
-		}
+		var err error
+		active, err = hasJobFacts(v)
 		return err
 	}); err != nil {
 		return err
+	}
+	if !active && m.seal == nil {
+		return errSingleWriter
 	}
 	term := m.LeaderTerm()
 	// A job must not age into eligibility after the fold has passed its
 	// observations. Keep one cutoff through the whole pass.
 	now := m.clock.Now()
 	for _, phase := range pruneOrder {
+		if phase == pruneDetached && !active {
+			phase = pruneJobs
+		}
 		var next uint64
 		for {
 			event := command.Event{Op: command.Prune, Phase: phase, Ordinal: next}
 			switch phase {
 			case pruneEvents:
 				event.Cutoff = now.Add(-HistoryRetention).UnixNano()
-			case pruneDetached, pruneObservations:
+			case pruneDetached, pruneJobs, pruneObservations:
 				event.Cutoff = now.Add(-RecordRetention).UnixNano()
 			}
 			var r pruneResult
@@ -334,7 +345,7 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 				return err
 			}
 			took := m.clock.Now().Sub(start)
-			if phase == pruneDetached || phase == pruneObservations {
+			if phase == pruneDetached || phase == pruneJobs || phase == pruneObservations {
 				if next = r.Next; next == 0 {
 					break
 				}
@@ -347,6 +358,9 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 			case <-m.clock.After(took): // leave the writer free at least half the time
 			}
 		}
+	}
+	if !active {
+		return m.tryActivate(ctx, term)
 	}
 	return nil
 }
