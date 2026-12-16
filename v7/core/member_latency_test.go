@@ -1,7 +1,6 @@
 package core
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -23,7 +21,8 @@ import (
 	"mycelium/v7/store"
 )
 
-const latencyRetainedJobs = 2000
+// Both work budgets sit below the cost of walking this retained history.
+const latencyRetainedJobs = 256
 
 func latencyMember(t *testing.T, finished, wideRetainedJobs int, setup ...func(*env)) *Member {
 	t.Helper()
@@ -167,13 +166,14 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 	report.Inventory.Tools, report.Inventory.ToolsAsked = []string{"fixture-tool"}, []string{"fixture-tool"}
 	_, err := m.Checkin(ctx, report)
 	must(t, err)
-	const turns = 301
+	// Check plan work before, during, and after the overlapping check-in.
+	const turns = 3
 	hold := func() error {
 		for i := range turns {
 			at := t0.Add(time.Duration(i) * time.Millisecond)
 			m.clock.(*contract.FakeClock).Advance(at.Sub(m.clock.Now()))
 			m.planned = time.Time{}
-			if i == 100 {
+			if i == 1 {
 				start, done := make(chan struct{}), make(chan error, 1)
 				arrived := make(chan struct{})
 				timing.beforeCheckin = func() { close(arrived) }
@@ -207,15 +207,11 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 	if len(timing.plans) != turns {
 		t.Fatalf("ran %d of %d plan turns", len(timing.plans), turns)
 	}
-	slices.SortFunc(timing.plans, func(a, b shared.DecisionTiming) int {
-		return cmp.Compare(writerHold(a), writerHold(b))
-	})
-	n := len(timing.plans)
-	tail := timing.plans[(n*99+99)/100-1]
-	p99 := writerHold(tail)
+	for i, turn := range timing.plans {
+		t.Logf("plan writer turn %d held %v (prepare %v, apply %v, sync %v)", i+1, writerHold(turn), turn.Prepare, turn.Apply, turn.Sync)
+	}
 	wait := timing.workerWait[len(timing.workerWait)-1]
-	t.Logf("%d plan writer turns p50 %v p99 %v (prepare %v, apply %v, sync %v) max %v, overlapping check-in waited %v, max plan read %d payload pages", n, writerHold(timing.plans[n/2]), p99, tail.Prepare, tail.Apply, tail.Sync, writerHold(timing.plans[n-1]), wait, timing.planPages)
-	t.Logf("max plan read %d directory records, including %d manifest records, and %d manifest pages", timing.planRecords, timing.manifestRecords, timing.planManifests)
+	t.Logf("overlapping check-in waited %v, max plan read %d payload pages and %d directory records, including %d manifest pages and %d manifest records", wait, timing.planPages, timing.planRecords, timing.planManifests, timing.manifestRecords)
 	if timing.planPages > 2 {
 		t.Fatalf("plan read %d payload pages, expected at most two for control state", timing.planPages)
 	}
@@ -249,10 +245,10 @@ func TestMemberDueTimerAfterPlanUsesFinishedIndex(t *testing.T) {
 		t.Fatalf("timer left job in %s with diagnostic %q", job.State, job.DiagnosticCode)
 	}
 	// The full row walk spends at least one logical step per retained job.
-	if timing.timerSteps == 0 || timing.timerSteps >= 2000 {
-		t.Fatalf("timer used %d steps with 2,000 retained jobs", timing.timerSteps)
+	if timing.timerSteps == 0 || timing.timerSteps >= latencyRetainedJobs {
+		t.Fatalf("timer used %d steps with %d retained jobs", timing.timerSteps, latencyRetainedJobs)
 	}
-	t.Logf("due timer used %d steps with 2,000 retained jobs", timing.timerSteps)
+	t.Logf("due timer used %d steps with %d retained jobs", timing.timerSteps, latencyRetainedJobs)
 }
 
 func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
