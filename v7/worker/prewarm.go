@@ -13,17 +13,18 @@ import (
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 
 type preparation struct {
-	key        string
-	id         string
-	logs       bool
-	diskWeight int
-	started    time.Time
-	ramAt      time.Time // evidence paired with the installer memory limit
-	disk       contract.BuildDiskWait
-	running    bool // inside the installer after disk admission and key acquisition
-	ctx        context.Context
-	cancel     context.CancelCauseFunc
-	done       chan struct{}
+	key          string
+	id           string
+	logs         bool
+	diskWeight   int
+	started      time.Time
+	ramAt        time.Time // evidence paired with the installer memory limit
+	disk         contract.BuildDiskWait
+	running      bool // inside the installer after disk admission and key acquisition
+	registryWait bool
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	done         chan struct{}
 }
 
 type preparationCleanup struct {
@@ -130,7 +131,14 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			if running {
 				w.poke()
 			}
-		}})
+		},
+		BuildRegistryWait: func(waiting bool) {
+			w.mu.Lock()
+			p.registryWait = waiting
+			w.mu.Unlock()
+			w.poke()
+		},
+	})
 	if err == nil {
 		w.cfg.Envs.Release(act.Key)
 	}

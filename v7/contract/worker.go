@@ -440,8 +440,9 @@ type EnvironmentPreparation struct {
 	CleanupRAM     uint64         `json:"cleanup_ram,omitempty"`     // already charged to the attempt grant
 	CleanupElapsed time.Duration  `json:"cleanup_elapsed,omitempty"` // time waiting for installer stop and exit on the worker
 	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // live build only, measured on the worker's clock
-	PrepareID      string         `json:"prepare_id,omitempty"`      // request that produced the reported build
-	Cause          *Cause         `json:"cause,omitempty"`           // absent for resource waits
+	RegistryWait   bool           `json:"registry_wait,omitempty"`
+	PrepareID      string         `json:"prepare_id,omitempty"` // request that produced the reported build
+	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
 	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
 }
 

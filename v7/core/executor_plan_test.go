@@ -954,6 +954,18 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 				t.Fatalf("plan did not pause %s on its build: %+v", id, got.Job)
 			}
 		}
+		wait := c.Environments[key]
+		wait.RegistryWait = true
+		c.Environments[key] = wait
+		if again := check(); again.PrepareKey != key {
+			t.Fatalf("registry wait dropped the preparation: %+v", again)
+		}
+		replayPlan(t, r, 2)
+		for _, id := range jobs {
+			if got := job(id); got.StartBuildWait != nil || got.Losses != 0 {
+				t.Fatalf("registry wait paused or charged %s: %+v", id, got.Job)
+			}
+		}
 		retry := time.Unix(0, workerChoices(r, 2).Clock).Add(time.Minute)
 		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: offer.PrepareID,
 			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
