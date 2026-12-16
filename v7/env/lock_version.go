@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"golang.org/x/mod/semver"
@@ -123,8 +122,6 @@ var packageManagerVersion = regexp.MustCompile(`^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1
 // installer. Only a numeric release from this probe can appear in a cause.
 func (c *Cache) installerVersion(ctx context.Context, argv0, dir string, environ map[string]string, req contract.EnvRequest, tool string) (version string, upstream bool) {
 	var output installerOutput
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
 	_, err := c.exec(ctx, []string{argv0, "--version"}, dir, environ, nil, nil, false, req, req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
 	if err != nil {
 		return "", false
