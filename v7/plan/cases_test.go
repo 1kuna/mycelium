@@ -1863,3 +1863,35 @@ func TestPortAdviceReranksSharedSlots(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestOpaquePreparationFailureWaitsForWorkerRepair(t *testing.T) {
+	m := node("broken", 16, 128, card{"cuda:0", "cuda", 24})
+	m.Prewarm = true
+	m.Environments = map[string]contract.EnvironmentPreparation{
+		"recipe": {State: contract.EnvironmentFailed, PrepareID: "failed",
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+				DetailCode: contract.BuildDiagnosticInstaller, Reason: "the installer exited unsuccessfully"}},
+	}
+	j := cardJob("j", "cuda", 1, 4, 16, 20)
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	reason := p.Reasons[j.ID]
+	if p.Prewarm[m.ID] != nil || reason.Code != contract.ReasonLaunchFailure || reason.Owner != contract.OwnerOperator ||
+		!strings.Contains(reason.Detail, "Last completed step: started the installer") {
+		t.Fatalf("expected the last successful step without another offer: %+v", p)
+	}
+
+	peer := node("healthy", 16, 128, card{"cuda:0", "cuda", 24})
+	peer.Prewarm = true
+	p = planChecked(t, snapshot([]contract.MachineView{m, peer}, j))
+	if p.Prewarm[m.ID] != nil || p.Prewarm[peer.ID] != j.Variants[0].Environment {
+		t.Fatalf("the failed host blocked the healthy peer: %+v", p.Prewarm)
+	}
+
+	m.Environments = nil // a fresh worker session has no failed preparation
+	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if p.Prewarm[m.ID] != j.Variants[0].Environment {
+		t.Fatalf("the new session did not make the recipe eligible: %+v", p.Prewarm)
+	}
+}

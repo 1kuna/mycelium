@@ -145,6 +145,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		}
 		if report.Cause != nil {
 			report.Detail = report.Cause.Reason
+			if detail := report.Cause.BuildRepairDetail(); detail != "" {
+				report.RetryAt, report.Detail = nil, detail
+			}
 			if _, tail := env.InstallerEvidence(err); p.logs && tail != "" {
 				w.prepLog = &contract.PreparationLog{PrepareID: p.id, Tail: tail}
 			}

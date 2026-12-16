@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -464,7 +465,25 @@ func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) boo
 		current := sample.BuildDiskReading()
 		return sample.DiskStale || !current.At.After(p.RetryDisk.At) || current.Room <= p.RetryDisk.Room
 	}
-	return p.RetryAt != nil && now.Before(*p.RetryAt)
+	return p.Cause.BuildRepairDetail() != "" || p.RetryAt != nil && now.Before(*p.RetryAt)
+}
+
+// BuildRepairDetail describes an opaque background failure. Repeating the
+// build in the same worker session has no evidence of improvement.
+func (c *Cause) BuildRepairDetail() string {
+	if c == nil || c.Code != CauseEnvironmentBuildFailed || c.Class != "host" {
+		return ""
+	}
+	var step string
+	switch c.DetailCode {
+	case BuildDiagnosticSetup:
+		step = "received the build request"
+	case BuildDiagnosticInstaller:
+		step = "started the installer"
+	default:
+		return ""
+	}
+	return cmp.Or(c.Reason, BuildDiagnosticReason(c.DetailCode)) + ". Last completed step: " + step
 }
 
 // OtherPreparation returns the recipe occupying the worker's serial builder

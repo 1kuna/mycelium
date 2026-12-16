@@ -2248,6 +2248,20 @@ func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
 }
 
 func TestBackgroundOwnerLockRejectionKeepsOutput(t *testing.T) {
+	cause := &contract.Cause{Operation: "environment", Class: "job", Code: "job_environment_invalid",
+		Reason: "uv rejected the contents of uv.lock at line 4, column 11; regenerate the lock"}
+	const output = "TOML parse error at line 4, column 11\n4 | package = true"
+	testBackgroundFailureKeepsOutput(t, cause, output)
+}
+
+func TestBackgroundOpaqueInstallerExitWaitsAndKeepsOutput(t *testing.T) {
+	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+		DetailCode: contract.BuildDiagnosticInstaller, Reason: "the environment installer exited unsuccessfully (exit 1)"}
+	testBackgroundFailureKeepsOutput(t, cause, "installer stderr")
+}
+
+func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, output string) {
+	t.Helper()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -2283,24 +2297,47 @@ func TestBackgroundOwnerLockRejectionKeepsOutput(t *testing.T) {
 	if build.PrepareID == "" || !build.PrepareLogs {
 		t.Fatalf("missing logged background preparation: %+v", build)
 	}
-	const output = "TOML parse error at line 4, column 11\n4 | package = true"
 	c.Environments = map[string]contract.EnvironmentPreparation{"lock": {
-		State: contract.EnvironmentFailed, PrepareID: build.PrepareID,
-		Cause: &contract.Cause{Operation: "environment", Class: "job", Code: "job_environment_invalid",
-			Reason: "uv rejected the contents of uv.lock at line 4, column 11; regenerate the lock"},
+		State: contract.EnvironmentFailed, PrepareID: build.PrepareID, Cause: cause,
 	}}
 	c.PreparationLog = &contract.PreparationLog{PrepareID: build.PrepareID, Tail: output}
 	check()
 	e.tick()
 	check() // replay after settlement
 	e.tick()
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.Losses != 0 ||
-		got.DiagnosticCode != "job_environment_invalid" || !strings.Contains(got.Reason, "line 4, column 11") {
-		t.Fatalf("invalid lock did not fail as an owner error: %+v", got)
+	got := e.job(j.ID)
+	if got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("build finding spent a retry: %+v", got)
 	}
 	logs, err := e.q.Logs(e.ctx, j.ID, 0)
-	if err != nil || len(logs) != 1 || logs[0].Text != output+"\n" {
+	if err != nil || len(logs) != 1 || !strings.HasSuffix(logs[0].Text, output+"\n") {
 		t.Fatalf("expected the installer's output exactly once: %+v %v", logs, err)
+	}
+	if cause.Class == "job" {
+		if got.State != contract.StateFailed || got.DiagnosticCode != "job_environment_invalid" ||
+			!strings.Contains(got.Reason, "line 4, column 11") || logs[0].Text != output+"\n" {
+			t.Fatalf("invalid lock did not fail as an owner error: %+v", got)
+		}
+		return
+	}
+	if got.State != contract.StateQueued || got.Hold == nil || got.Hold.Code != contract.ReasonLaunchFailure ||
+		!strings.Contains(got.Hold.Detail, "Last completed step: started the installer") {
+		t.Fatalf("opaque installer exit did not name a repair hold: %+v", got)
+	}
+	e.reopen()
+	e.clock.Advance(2 * time.Minute)
+	c.Sample.At = e.clock.Now()
+	check()
+	e.tick()
+	if reply := check(); reply.PrepareID != "" || reply.Recipe != nil {
+		t.Fatalf("queue restart or elapsed time retried the same failed route: %+v", reply)
+	}
+	c.PreviousSession, c.Session = c.Session, "repaired"
+	c.Environments, c.PreparationLog = nil, nil
+	check()
+	e.tick()
+	if reply := check(); reply.PrepareID == "" || reply.PrepareID == build.PrepareID {
+		t.Fatalf("the repaired worker did not receive a new preparation: %+v", reply)
 	}
 }
 

@@ -133,6 +133,9 @@ Waiting for a build slot, disk headroom, an installer lock or a retry
 consumes the window. `start_by` and `give_up_at` never pause.
 After an attempt reports a disk allocation refusal, that worker waits for a
 fresh reading that shows more disk room. Other workers can still pick up the job.
+If an environment setup or installer exits without a specific recovery signal,
+the affected worker reports the last completed step. Inspect the build log and
+restart the worker after repair. Other eligible workers can still build the recipe.
 For a cold isolated Python build, `myce status` shows the bytes needed
 and the bytes available above the disk floor. When the worker records a larger reservation after `build_disk_limit`,
 the build can retry as soon as fresh disk evidence shows room for it. An allocation refusal on the cache volume waits for a fresh reading with more space.
