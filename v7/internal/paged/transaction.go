@@ -348,6 +348,9 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 		return Seal{}, false, busy("writer busy")
 	}
 	defer s.writer.Unlock()
+	if err := s.awaitWAL(ctx); err != nil {
+		return Seal{}, false, err
+	}
 	if err := s.synchronous(false); err != nil {
 		return Seal{}, false, err
 	}
@@ -607,6 +610,9 @@ func (s *Store) PublishWithChanges(ctx context.Context, b Binding, want Seal, ma
 		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
+	if err := s.awaitWAL(ctx); err != nil {
+		return err
+	}
 	ctx = uninterrupted(ctx)
 	if b.Base != s.Current() {
 		return ErrBase

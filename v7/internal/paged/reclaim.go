@@ -168,6 +168,9 @@ func (s *Store) trimCompact(ctx context.Context) error {
 func (s *Store) trimCompactPage(ctx context.Context) error {
 	s.writer.turn.Lock()
 	defer s.writer.turn.Unlock()
+	if err := s.awaitWAL(ctx); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -200,6 +203,9 @@ func (s *Store) reclaimPiece(ctx context.Context) (err error) {
 	}
 	s.writer.turn.Lock()
 	defer s.writer.turn.Unlock()
+	if err := s.awaitWAL(ctx); err != nil {
+		return err
+	}
 	ctx = uninterrupted(ctx)
 	if err := s.synchronous(false); err != nil {
 		return err
