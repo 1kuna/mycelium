@@ -153,7 +153,7 @@ type View struct {
 
 // Memo reuses decoded facts within an immutable pin, including its read steps.
 func (v *View) Memo(key Key, read func() (any, error)) (any, error) {
-	if v.seed != nil || v.step != nil && !v.step.readOnly {
+	if v.seed != nil || v.step != nil && v.step.reader == nil {
 		return read()
 	}
 	if value, ok := v.memo[key]; ok {
@@ -300,9 +300,7 @@ func (s *Store) pinned(ctx context.Context, readers *sql.DB, fn func(*View) erro
 	}
 	err := fn(v)
 	// A dropped reader fails on whichever page fetch comes next.
-	// database/sql can finish automatic rollback before a pinned step
-	// observes cancellation. Report the cause only for that race.
-	if cause := context.Cause(ctx); errors.Is(cause, ErrBusy) || cause != nil && err == sql.ErrTxDone {
+	if cause := context.Cause(ctx); errors.Is(cause, ErrBusy) {
 		return cause
 	}
 	if err != nil {
@@ -680,7 +678,7 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 			return ErrCorrupt
 		}
 		if v.meter != nil {
-			if v.step == nil || v.step.readOnly {
+			if v.step == nil || v.step.reader != nil {
 				v.meter.Pages.Add(1)
 				v.meter.Bytes.Add(int64(len(page)))
 			}
@@ -725,7 +723,6 @@ func (s *Store) Collect(ctx context.Context) error {
 		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
-	stop := ctx
 	ctx = uninterrupted(ctx)
 	if !s.reserve(preparation, workBytes, false) {
 		return busy("preparation pool full")
@@ -760,11 +757,11 @@ func (s *Store) Collect(ctx context.Context) error {
 			return err
 		}
 		if hasIndex {
-			if err := s.removeIndex(stop, id); err != nil {
+			if err := s.removeIndex(ctx, id); err != nil {
 				return err
 			}
 		}
-		if err := s.remove(stop, id, "DELETE FROM facts WHERE rowid IN (SELECT rowid FROM facts WHERE gen=? LIMIT 64)", "DELETE FROM generations WHERE id=?"); err != nil {
+		if err := s.remove(ctx, id, "DELETE FROM facts WHERE rowid IN (SELECT rowid FROM facts WHERE gen=? LIMIT 64)", "DELETE FROM generations WHERE id=?"); err != nil {
 			return err
 		}
 	}
@@ -798,7 +795,7 @@ func (s *Store) Collect(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, "UPDATE objects SET bucket=NULL WHERE id=?", id); err != nil {
 			return err
 		}
-		if err := s.remove(stop, id, "DELETE FROM pages WHERE rowid IN (SELECT rowid FROM pages WHERE object=? LIMIT 16)", "DELETE FROM objects WHERE id=?"); err != nil {
+		if err := s.remove(ctx, id, "DELETE FROM pages WHERE rowid IN (SELECT rowid FROM pages WHERE object=? LIMIT 16)", "DELETE FROM objects WHERE id=?"); err != nil {
 			return err
 		}
 	}
@@ -808,20 +805,13 @@ func (s *Store) remove(ctx context.Context, id int64, children, parent string) e
 	if err := s.removeChildren(ctx, id, children); err != nil {
 		return err
 	}
-	if err := s.awaitWAL(ctx); err != nil {
-		return err
-	}
-	_, err := s.db.ExecContext(uninterrupted(ctx), parent, id)
+	_, err := s.db.ExecContext(ctx, parent, id)
 	return err
 }
 
 func (s *Store) removeChildren(ctx context.Context, id int64, children string) error {
-	write := uninterrupted(ctx)
 	for {
-		if err := s.awaitWAL(ctx); err != nil {
-			return err
-		}
-		result, err := s.db.ExecContext(write, children, id)
+		result, err := s.db.ExecContext(ctx, children, id)
 		if err != nil {
 			return err
 		}

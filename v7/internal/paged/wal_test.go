@@ -3,10 +3,9 @@ package paged
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
-	"net/url"
-	"os"
-	"path/filepath"
+	"fmt"
+
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,7 +15,6 @@ import (
 	"mycelium/v7/internal/quietsql"
 
 	"modernc.org/libc"
-	sqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
@@ -28,8 +26,7 @@ func TestWALCheckpointSyncDoesNotHoldDecisionWriter(t *testing.T) {
 }
 
 func checkpointSyncDoesNotHoldWriter(t *testing.T, wal bool) {
-	dir := t.TempDir()
-	s := open(t, dir)
+	s := open(t, t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	if err := s.PrepareIndex(ctx); err != nil {
@@ -42,22 +39,22 @@ func checkpointSyncDoesNotHoldWriter(t *testing.T, wal bool) {
 	if got := scalar(t, s, "PRAGMA wal_autocheckpoint"); got != 0 {
 		t.Fatalf("serving writer auto-checkpoint threshold = %d", got)
 	}
-	if _, err := s.db.Exec("CREATE TABLE checkpoint_fixture(n)"); err != nil {
+	if _, err := s.db.Exec("CREATE TABLE checkpoint_fixture(n); INSERT INTO checkpoint_fixture VALUES(zeroblob(?))", walPressureBytes); err != nil {
 		t.Fatal(err)
+	}
+	if size, err := s.WALBytes(); err != nil || size < walPressureBytes {
+		t.Fatalf("checkpoint fixture did not cross WAL pressure: bytes=%d err=%v", size, err)
 	}
 	if err := registerBlockingSyncVFS(); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.ToSlash(filepath.Join(dir, "projection.db"))
-	if filepath.VolumeName(dir) != "" {
-		path = "/" + path
-	}
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: walCheckpointQuery + "&vfs=" + blockingSyncVFSName}
+	dsn := s.writerURL
+	dsn.RawQuery = walCheckpointQuery + "&vfs=" + blockingSyncVFSName
 	block := &blockedSync{wal: wal, entered: make(chan struct{}), release: make(chan struct{})}
 	release := sync.OnceFunc(func() { close(block.release) })
 	checkpointSync.Store(block)
 	defer checkpointSync.Store(nil)
-	stop := s.wal.start(dsn.String())
+	stop := startWALCheckpoints(dsn.String(), s.walPath())
 	defer func() {
 		release()
 		if err := stop(); err != nil {
@@ -71,23 +68,8 @@ func checkpointSyncDoesNotHoldWriter(t *testing.T, wal bool) {
 	}
 
 	key := Key{Space: Worker, Owner: 1}
-	binding := Binding{Base: s.Current(), Next: Position{1, 1, 1}, Command: sha256.Sum256([]byte("round"))}
 	committed := make(chan error, 1)
-	go func() {
-		for {
-			seal, done, err := s.AdvanceIndexed(ctx, binding, 0, func(b *Batch, _ *Cursor) (bool, error) {
-				return true, put(b, key, "round")
-			})
-			if err != nil {
-				committed <- err
-				return
-			}
-			if done {
-				committed <- s.Publish(ctx, binding, seal)
-				return
-			}
-		}
-	}()
+	go func() { committed <- publishWALDecision(ctx, s, key, "round") }()
 	select {
 	case err := <-committed:
 		if err != nil {
@@ -99,7 +81,7 @@ func checkpointSyncDoesNotHoldWriter(t *testing.T, wal bool) {
 		t.Fatal("decision did not commit while checkpoint sync was blocked")
 	}
 	if err := s.ReadWorker(ctx, func(v *View) error {
-		if v.Root().Position != binding.Next {
+		if v.Root().Position != (Position{1, 1, 1}) {
 			return ErrBase
 		}
 		record, err := v.Seek(key)
@@ -120,112 +102,114 @@ func stopTestCheckpoint(t *testing.T, s *Store) {
 	s.stopWAL = nil
 }
 
-func TestWALPressureWaitsForReaderAndResets(t *testing.T) {
+// A bulk consumer pauses after reading bytes from a real read step. The
+// generation must stay readable, but the step's SQLite snapshot must
+// already be gone so a passive checkpoint can keep up with new decisions.
+func TestPinnedReadStepDoesNotHoldWAL(t *testing.T) {
 	s := open(t, t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	if err := s.PrepareIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.StartServing(ctx); err != nil {
 		t.Fatal(err)
 	}
 	stopTestCheckpoint(t, s)
-	if _, err := s.db.Exec("CREATE TABLE pressure_fixture(body BLOB)"); err != nil {
+	key := Key{Space: Worker, Owner: 1}
+	if err := publishWALDecision(ctx, s, key, "old"); err != nil {
 		t.Fatal(err)
 	}
-	tx, err := s.cold.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	var count int
-	if err := tx.QueryRow("SELECT count(*) FROM pressure_fixture").Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	// Generate committed frames beyond the reader's end mark.
-	for walSize(t, s) < walYieldBytes {
-		if _, err := s.db.Exec("INSERT INTO pressure_fixture VALUES(zeroblob(524288))"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	size := walSize(t, s)
+	base := s.Current()
+	paused := make(chan struct{})
 	done := make(chan error, 1)
-	go func() { done <- s.Probe(ctx) }()
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	go func() {
+		done <- s.Read(ctx, func(v *View) error {
+			return v.ReadStep(func(step *View) error {
+				var body strings.Builder
+				if err := step.Copy(key, &body); err != nil {
+					return err
+				}
+				close(paused)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if err := step.Copy(key, &body); err != nil {
+					return err
+				}
+				if step.Root() != base || body.String() != "oldold" {
+					return fmt.Errorf("pinned read moved to a new generation")
+				}
+				return nil
+			})
+		})
+	}()
 	select {
-	case <-s.wal.wake:
+	case <-paused:
 	case err := <-done:
-		t.Fatalf("writer completed before yielding: %v", err)
+		t.Fatalf("read step exited before pausing: %v", err)
 	case <-ctx.Done():
-		t.Fatal("writer did not yield")
+		t.Fatal("read step did not pause")
 	}
-	// A real checkpoint against the pinned snapshot cannot reset the WAL.
+
 	dsn := s.writerURL
 	dsn.RawQuery = walCheckpointQuery
 	checkpointer := quietsql.Open(dsn.String())
 	defer checkpointer.Close()
-	var busy, frames, copied int
-	if err := checkpointer.QueryRow("PRAGMA main.wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &copied); err != nil || busy != 1 {
-		t.Fatalf("pinned checkpoint: busy=%d frames=%d copied=%d err=%v", busy, frames, copied, err)
-	}
-	select {
-	case err := <-done:
-		t.Fatalf("writer completed with reader pinned: %v", err)
-	default:
-	}
-	if got := walSize(t, s); got != size || got > walReserve {
-		t.Fatalf("WAL grew while paused: before=%d after=%d", size, got)
-	}
-	s.stopWAL = s.wal.start(dsn.String())
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
+	payload := strings.Repeat("x", 512<<10)
+	var peak int64
+	for range 3 {
+		// A burst crosses the soft threshold. Checkpoint at a known
+		// boundary, then prove the next burst can reuse the same space.
+		for range 18 {
+			if err := publishWALDecision(ctx, s, key, payload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		size, err := s.WALBytes()
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-ctx.Done():
-		t.Fatal("writer did not resume after reader released")
+		peak = max(peak, size)
+		if size < walPressureBytes || size > walReserve {
+			t.Fatalf("unexpected WAL size after writer burst: %d bytes", size)
+		}
+		var busy, frames, copied int
+		err = checkpointer.QueryRowContext(ctx, "PRAGMA main.wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &copied)
+		if err != nil || busy != 0 || frames == 0 || copied != frames {
+			t.Fatalf("paused read step pinned the WAL: busy=%d frames=%d copied=%d err=%v", busy, frames, copied, err)
+		}
 	}
-	if got := walSize(t, s); got >= walYieldBytes {
-		t.Fatalf("WAL did not reset: %d bytes", got)
+	if got := s.Current().Index - base.Index; got != 54 {
+		t.Fatalf("committed %d decisions during the paused read", got)
 	}
-}
-
-func TestServingWALHardLimitRollsBack(t *testing.T) {
-	s := open(t, t.TempDir())
-	ctx := t.Context()
-	if err := s.StartServing(ctx); err != nil {
-		t.Fatal(err)
-	}
-	stopTestCheckpoint(t, s)
-	if _, err := s.db.Exec("CREATE TABLE oversized_fixture(body BLOB)"); err != nil {
-		t.Fatal(err)
-	}
-	_, err := s.db.Exec("INSERT INTO oversized_fixture VALUES(zeroblob(?))", 2*walReserve)
-	var sqliteErr *sqlite.Error
-	if !errors.As(err, &sqliteErr) || sqliteErr.Code() != sqlite3.SQLITE_FULL {
-		t.Fatalf("oversized transaction: %v", err)
-	}
-	if got := scalar(t, s, "SELECT count(*) FROM oversized_fixture"); got != 0 {
-		t.Fatalf("failed transaction published %d rows", got)
-	}
-	if got := walSize(t, s); got > walReserve {
-		t.Fatalf("WAL exceeded reserve: %d bytes", got)
-	}
-	dsn := s.writerURL
-	dsn.RawQuery = walCheckpointQuery
-	s.stopWAL = s.wal.start(dsn.String())
-	if err := s.Probe(ctx); err != nil {
+	t.Logf("54 decisions committed with an old generation pinned; WAL peaked at %d bytes", peak)
+	release()
+	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 }
 
-func walSize(t *testing.T, s *Store) int64 {
-	t.Helper()
-	info, err := os.Stat(s.wal.path)
-	if err != nil {
-		t.Fatal(err)
+func publishWALDecision(ctx context.Context, s *Store, key Key, value string) error {
+	base := s.Current()
+	next := Position{base.Index + 1, 1, base.Sequence + 1}
+	binding := Binding{Base: base, Next: next, Command: sha256.Sum256(fmt.Appendf(nil, "round %d", next.Index))}
+	for {
+		seal, done, err := s.AdvanceIndexed(ctx, binding, 0, func(b *Batch, _ *Cursor) (bool, error) {
+			return true, put(b, key, value)
+		})
+		if err != nil {
+			return err
+		}
+		if done {
+			return s.Publish(ctx, binding, seal)
+		}
 	}
-	return info.Size()
 }
 
 const blockingSyncVFSName = "mycelium-test-block-checkpoint-sync"
@@ -251,12 +235,30 @@ var (
 // Only the checkpoint connection uses this VFS. Shared-memory locks and
 // the serving writer's own syncs remain native.
 var registerBlockingSyncVFS = sync.OnceValue(func() error {
+	tls := libc.NewTLS()
+	defer tls.Close()
+	ptr := uintptr(unsafe.Pointer(&blockingVFS))
+	native := sqlite3.Xsqlite3_vfs_find(tls, 0)
+	if native == 0 {
+		return fmt.Errorf("paged: SQLite default VFS unavailable")
+	}
+	libc.Xmemcpy(tls, ptr, native, libc.Tsize_t(unsafe.Sizeof(blockingVFS)))
+	name, err := libc.CString(blockingSyncVFSName)
+	if err != nil {
+		return err
+	}
+	blockingVFS.FpNext, blockingVFS.FzName = 0, name
 	open := blockingOpen
-	return registerWALVFS(&blockingVFS, blockingSyncVFSName, *(*uintptr)(unsafe.Pointer(&open)), &nativeOpen)
+	nativeOpen, blockingVFS.FxOpen = blockingVFS.FxOpen, *(*uintptr)(unsafe.Pointer(&open))
+	if rc := sqlite3.Xsqlite3_vfs_register(tls, ptr, 0); rc != sqlite3.SQLITE_OK {
+		return fmt.Errorf("register blocking SQLite VFS: %d", rc)
+	}
+	return nil
 })
 
 func blockingOpen(tls *libc.TLS, vfs, path, file uintptr, flags int32, out uintptr) int32 {
-	rc := nativeVFSOpen(nativeOpen, tls, vfs, path, file, flags, out)
+	open := *(*func(*libc.TLS, uintptr, uintptr, uintptr, int32, uintptr) int32)(unsafe.Pointer(&struct{ uintptr }{nativeOpen}))
+	rc := open(tls, vfs, path, file, flags, out)
 	if rc != sqlite3.SQLITE_OK {
 		return rc
 	}
@@ -293,4 +295,19 @@ func blockingSync(tls *libc.TLS, file uintptr, flags int32, wal bool, native uin
 	}
 	syncFile := *(*func(*libc.TLS, uintptr, int32) int32)(unsafe.Pointer(&struct{ uintptr }{native}))
 	return syncFile(tls, file, flags)
+}
+
+// The ccgo VFS passes native file handles as uintptr values.
+//
+//go:nocheckptr
+func copyWALMethods(tls *libc.TLS, file uintptr, methods *sqlite3.Tsqlite3_io_methods) {
+	var handle sqlite3.Tsqlite3_file
+	libc.Xmemcpy(tls, uintptr(unsafe.Pointer(&handle)), file, libc.Tsize_t(unsafe.Sizeof(handle)))
+	libc.Xmemcpy(tls, uintptr(unsafe.Pointer(methods)), handle.FpMethods, libc.Tsize_t(unsafe.Sizeof(*methods)))
+}
+
+//go:nocheckptr
+func setWALMethods(tls *libc.TLS, file uintptr, methods *sqlite3.Tsqlite3_io_methods) {
+	handle := sqlite3.Tsqlite3_file{FpMethods: uintptr(unsafe.Pointer(methods))}
+	libc.Xmemcpy(tls, file, uintptr(unsafe.Pointer(&handle)), libc.Tsize_t(unsafe.Sizeof(handle)))
 }

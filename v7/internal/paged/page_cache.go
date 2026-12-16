@@ -90,7 +90,7 @@ func (d directory) sharedPages() (*pageCache, bool) {
 	case readDB:
 		return db.pages, true
 	case *stepTx:
-		return db.shared, db.readOnly
+		return db.shared, db.reader != nil
 	}
 	return nil, false
 }

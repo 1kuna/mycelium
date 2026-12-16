@@ -189,6 +189,9 @@ func TestTerminalBackupRestoreDuringCheckins(t *testing.T) {
 	if health.QueueBackup == nil || *health.QueueBackup != published {
 		t.Fatalf("backup age missing from health: %+v", health.QueueBackup)
 	}
+	if health.QueueWALBytes == nil || *health.QueueWALBytes < 0 {
+		t.Fatalf("serving WAL size missing or invalid in health: %+v", health)
+	}
 
 	backup := filepath.Join(dir.Name(), backupName)
 	info, err := os.Stat(backup)

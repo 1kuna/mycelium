@@ -17,7 +17,6 @@ func (s *Store) PrepareIndex(ctx context.Context) error {
 		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
-	stop := ctx
 	ctx = uninterrupted(ctx)
 	if !s.reserve(preparation, workBytes, false) {
 		return busy("preparation pool full")
@@ -26,9 +25,6 @@ func (s *Store) PrepareIndex(ctx context.Context) error {
 	gen := s.head.id
 	if gen < 0 {
 		return nil
-	}
-	if err := s.awaitWAL(stop); err != nil {
-		return err
 	}
 	if _, err := s.db.ExecContext(ctx, indexSchema); err != nil {
 		return err
@@ -40,7 +36,7 @@ func (s *Store) PrepareIndex(ctx context.Context) error {
 	if ready {
 		return nil
 	}
-	if err := s.removeIndex(stop, gen); err != nil {
+	if err := s.removeIndex(ctx, gen); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, "DROP TABLE IF EXISTS temp.build_keys; CREATE TEMP TABLE build_keys(k BLOB PRIMARY KEY) WITHOUT ROWID"); err != nil {
@@ -54,17 +50,8 @@ func (s *Store) PrepareIndex(ctx context.Context) error {
 	var after Key
 	var count, total, payload int64
 	var h frontier
-	// Indexing an old projection or an installed snapshot writes one leaf
-	// per transaction. Let the serving checkpoint owner reset between
-	// leaves just as it can between private decision steps.
-	beginLeaf := func() (*sql.Tx, error) {
-		if err := s.awaitWAL(stop); err != nil {
-			return nil, err
-		}
-		return s.db.BeginTx(ctx, nil)
-	}
 	for {
-		tx, err := beginLeaf()
+		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
@@ -135,7 +122,7 @@ func (s *Store) PrepareIndex(ctx context.Context) error {
 			return err
 		}
 		if len(data) > 0 {
-			tx, err := beginLeaf()
+			tx, err := s.db.BeginTx(ctx, nil)
 			if err != nil {
 				return err
 			}
@@ -150,9 +137,6 @@ func (s *Store) PrepareIndex(ctx context.Context) error {
 		if len(data) < cap(data) {
 			break
 		}
-	}
-	if err := s.awaitWAL(stop); err != nil {
-		return err
 	}
 	_, err := s.db.ExecContext(ctx, "INSERT INTO indexed VALUES(?,?)", gen, payload)
 	return err

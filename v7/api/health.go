@@ -39,6 +39,11 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		state := s.o.QueueBackup()
 		report.QueueBackup = &state
 	}
+	if s.o.QueueWALBytes != nil {
+		if size, err := s.o.QueueWALBytes(); err == nil {
+			report.QueueWALBytes = &size
+		}
+	}
 	_ = json.NewEncoder(w).Encode(report)
 }
 

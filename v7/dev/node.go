@@ -226,6 +226,9 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	if n.backup != nil {
 		o.QueueBackup = n.backup.health
 	}
+	if n.data != nil {
+		o.QueueWALBytes = n.data.WALBytes
+	}
 	if member, ok := n.Queue.(*core.Member); ok {
 		o.WorkerTransfer = member
 		o.Cluster = n.cluster

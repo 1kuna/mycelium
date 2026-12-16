@@ -154,7 +154,6 @@ type Store struct {
 	workerReads   *sql.DB
 	dirty         chan struct{}
 	stopWAL       func() error
-	wal           *walCheckpoint
 	workIndex     struct {
 		command [32]byte
 		gen     int64
@@ -424,7 +423,6 @@ func (s *Store) Current() Root {
 // A batch has one owner. An error, including a failed write that the
 // caller ignores, poisons the entire private generation.
 type Batch struct {
-	stageContext context.Context // cancelable admission for autocommit staging
 	seedIndex    *stepTx
 	seedSequence uint64
 	compact      bool
@@ -461,9 +459,6 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
-	if err := s.awaitWAL(ctx); err != nil {
-		return err
-	}
 	stop := ctx
 	ctx = uninterrupted(ctx)
 	pool := preparation
@@ -480,7 +475,7 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 	if base != old.Root || next.Index <= base.Index || next.Term == 0 || next.Term < base.Term || next.Sequence < base.Sequence {
 		return ErrBase
 	}
-	b := &Batch{store: s, ctx: ctx, stageContext: stop}
+	b := &Batch{store: s, ctx: ctx}
 	defer func() { b.err = ErrBase }()
 	if err := s.db.QueryRowContext(ctx, newGeneration).Scan(&b.id); err != nil {
 		return err
@@ -517,9 +512,6 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 		if err := beforePublish(&View{ctx: ctx, store: s, gen: g}); err != nil {
 			return err
 		}
-	}
-	if err := s.awaitWAL(stop); err != nil {
-		return err
 	}
 	res, err := s.db.Exec("UPDATE active SET gen=?,root=? WHERE singleton=1 AND gen=?", b.id, raw, old.id)
 	if err != nil {
@@ -558,20 +550,10 @@ func (s *Store) publish(g generation, added int64) {
 	s.mu.Unlock()
 }
 
-func (b *Batch) awaitWAL() error {
-	if b.stageContext == nil {
-		return nil
-	}
-	return b.store.awaitWAL(b.stageContext)
-}
-
 func (b *Batch) clone(from int64) error {
 	if from < 0 {
 		var after Key
 		for {
-			if err := b.awaitWAL(); err != nil {
-				return err
-			}
 			tx, err := b.store.db.BeginTx(b.ctx, nil)
 			if err != nil {
 				return err
@@ -588,9 +570,6 @@ func (b *Batch) clone(from int64) error {
 	}
 	after := Key{}.bytes()
 	for {
-		if err := b.awaitWAL(); err != nil {
-			return err
-		}
 		res, err := b.sql().ExecContext(b.ctx, `INSERT INTO facts SELECT ?,k,attr,object FROM facts
             WHERE gen=? AND k>? ORDER BY k LIMIT ?`, b.id, from, after, batchSize)
 		if err != nil {
@@ -691,9 +670,6 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 			return 0, err
 		}
 	}
-	if err := b.awaitWAL(); err != nil {
-		return 0, err
-	}
 	db := b.sql()
 	var id int64
 	if err := db.QueryRowContext(b.ctx, "INSERT INTO objects(size) VALUES(?) RETURNING id", size).Scan(&id); err != nil {
@@ -703,9 +679,6 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 	buf := make([]byte, min(size, PageSize))
 	for offset := int64(0); offset < size; {
 		if err := b.ctx.Err(); err != nil {
-			return 0, err
-		}
-		if err := b.awaitWAL(); err != nil {
 			return 0, err
 		}
 		part := buf[:min(size-offset, PageSize)]
@@ -746,9 +719,6 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 			return candidate, nil
 		}
 	}
-	if err := b.awaitWAL(); err != nil {
-		return 0, err
-	}
 	_, err := db.ExecContext(b.ctx, "UPDATE objects SET digest=?,bucket=? WHERE id=?", sum[:], bucket[:], id)
 	return id, err
 }
@@ -783,9 +753,6 @@ func valid(k Key, attr int64) bool {
 }
 
 func (b *Batch) bind(k Key, attr, id int64) error {
-	if err := b.awaitWAL(); err != nil {
-		return b.fail(err)
-	}
 	var err error
 	if b.id < 0 && k.Space != Work {
 		err = b.indexEdit(k, attr, id)
@@ -831,9 +798,6 @@ func (b *Batch) Delete(k Key) error {
 	if b.err != nil {
 		return b.err
 	}
-	if err := b.awaitWAL(); err != nil {
-		return b.fail(err)
-	}
 	if b.step != nil {
 		if err := b.step.effect(b, k, true); err != nil {
 			return b.fail(err)
@@ -869,9 +833,6 @@ func (s *Store) Probe(ctx context.Context) error {
 		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
-	if err := s.awaitWAL(ctx); err != nil {
-		return err
-	}
 	ctx = uninterrupted(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

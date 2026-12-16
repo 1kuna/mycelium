@@ -27,9 +27,6 @@ func (s *Store) Confirm(ctx context.Context, b Binding, want Seal) error {
 		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
-	if err := s.awaitWAL(ctx); err != nil {
-		return err
-	}
 	ctx = uninterrupted(ctx)
 	if b.Base != s.Current() {
 		return ErrBase
