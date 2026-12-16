@@ -332,14 +332,14 @@ func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	if s.Observe != nil {
 		s.Observe(p)
 	}
-	if s.Record != nil {
-		if err := s.Record(p.Custody()); err != nil {
-			return nil, err
+	if err := s.ReleaseSupervisor(p.Custody(), func() error {
+		if r.recorded != nil {
+			r.recorded <- struct{}{}
+			<-r.proceed
 		}
-	}
-	if r.recorded != nil {
-		r.recorded <- struct{}{}
-		<-r.proceed
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	// Only this attempt must be durable. An older attempt's deletion
 	// acknowledgement can remove its record while this launch starts.

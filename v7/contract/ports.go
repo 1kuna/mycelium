@@ -438,9 +438,29 @@ type ProcessSpec struct {
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.
 	Record func(Custody) error `json:"-"`
+	// AuthorizeStart, when set, guards recording and releasing the suspended
+	// supervisor as one handoff. Preparation and teardown run outside it.
+	AuthorizeStart func(func() error) error `json:"-"`
 	// Observe makes a suspended local supervisor available to the memory
 	// sampler before Record. It conveys no authority to run the command.
 	Observe func(Process) `json:"-"`
+}
+
+// ReleaseSupervisor makes custody durable before giving the supervisor
+// permission to run a job. A refused handoff leaves it to the caller to stop.
+func (s ProcessSpec) ReleaseSupervisor(c Custody, release func() error) error {
+	handoff := func() error {
+		if s.Record != nil {
+			if err := s.Record(c); err != nil {
+				return err
+			}
+		}
+		return release()
+	}
+	if s.AuthorizeStart != nil {
+		return s.AuthorizeStart(handoff)
+	}
+	return handoff()
 }
 
 // OverlayStage selects a one-use attachment of the attempt's environment view.

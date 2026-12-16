@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -307,7 +308,11 @@ func (g *cgroupGroup) started(int, string) {
 func (g *cgroupGroup) contained() bool { return true }
 
 func (g *cgroupGroup) members() ([]int, error) {
-	data, err := os.ReadFile(filepath.Join(g.path, "cgroup.procs"))
+	return g.pids("cgroup.procs")
+}
+
+func (g *cgroupGroup) pids(file string) ([]int, error) {
+	data, err := os.ReadFile(filepath.Join(g.path, file))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -325,7 +330,7 @@ func (g *cgroupGroup) members() ([]int, error) {
 
 // waitEvent waits until cgroup.events shows key at want. The kernel updates
 // it asynchronously after freeze and kill requests.
-func (g *cgroupGroup) waitEvent(key string, want uint64) error {
+func (g *cgroupGroup) waitEvent(key string, want uint64, stalled func() error) error {
 	pause := time.Millisecond
 	for {
 		ev, err := g.keyed("cgroup.events")
@@ -335,8 +340,17 @@ func (g *cgroupGroup) waitEvent(key string, want uint64) error {
 		if err != nil {
 			return err
 		}
-		if ev[key] == want {
+		value, ok := ev[key]
+		if !ok {
+			return fmt.Errorf("runtime: cgroup.events has no %s counter", key)
+		}
+		if value == want {
 			return nil
+		}
+		if stalled != nil {
+			if err := stalled(); err != nil {
+				return err
+			}
 		}
 		time.Sleep(pause)
 		pause = min(2*pause, 50*time.Millisecond)
@@ -347,7 +361,7 @@ func (g *cgroupGroup) freeze() error {
 	if err := g.write("cgroup.freeze", "1"); err != nil {
 		return err
 	}
-	return g.waitEvent("frozen", 1)
+	return g.waitEvent("frozen", 1, nil)
 }
 
 func (g *cgroupGroup) thaw(background bool) error {
@@ -368,7 +382,37 @@ func (g *cgroupGroup) kill() error {
 	if err := g.write("cgroup.kill", "1"); err != nil {
 		return err
 	}
-	return g.waitEvent("populated", 0)
+	return g.waitKilled(statFields)
+}
+
+// Once the kernel accepts SIGKILL, the same uninterruptible threads in
+// consecutive censuses prove a blocked drain. The watcher still needs the
+// populated=0 event before it can close Done and release custody.
+func (g *cgroupGroup) waitKilled(stat func(int) ([]string, error)) error {
+	var previous map[int]string
+	return g.waitEvent("populated", 0, func() error {
+		threads, err := g.pids("cgroup.threads")
+		if err != nil {
+			return err
+		}
+		blocked := make(map[int]string, len(threads))
+		for _, tid := range threads {
+			fields, err := stat(tid)
+			if err != nil || fields[0] != "D" {
+				continue
+			}
+			blocked[tid] = fields[19]
+		}
+		if len(blocked) == 0 || len(blocked) != len(threads) {
+			previous = nil
+			return nil
+		}
+		if maps.Equal(previous, blocked) {
+			return errDrainBlocked
+		}
+		previous = blocked
+		return nil
+	})
 }
 
 // memory is the counting rule's anon + shmem + kernel, excluding page cache.

@@ -467,6 +467,65 @@ func TestScenarioQualificationRefusalDeliversStderr(t *testing.T) {
 	l.eventually("the failed qualification reaches the queue", 20*time.Second, func() bool {
 		return l.job(j.ID).ExecutionCause != nil
 	})
+	if got := l.job(j.ID); got.State != contract.StateQueued || got.ExecutionCause.Code != contract.CauseQualificationFailed || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("qualification refusal: state %s, cause %+v, losses %d, retries %d", got.State, got.ExecutionCause, got.Losses, got.InfrastructureRetries)
+	}
+	logs, err := l.c.Logs(l.ctx, j.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, row := range logs {
+		if strings.Contains(row.Text, stderr) && row.Attempt == 1 {
+			seen++
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("owner saw %d copies of the first qualification stderr, logs: %+v", seen, logs)
+	}
+}
+
+func TestScenarioEphemeralQualificationUsesHealthyRoute(t *testing.T) {
+	t.Parallel()
+	const stderr = "fixture qualification: fake-1 cannot produce the expected result"
+	l := newLive(t)
+	if _, err := l.node.Queue.SetHostOff(l.ctx, contract.HostOff{Machine: "fake-2", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	gate := filepath.Join(l.root, "qualification-gate")
+	// Release the check on failure too, before the workers are stopped.
+	t.Cleanup(func() { _ = os.WriteFile(gate, nil, 0600) })
+	x := fixtureExtension()
+	x.Files["check.sh"] = []byte(`
+if [ "$MYCE_MACHINE" = fake-1 ]; then
+    while [ ! -f ` + strconv.Quote(gate) + ` ]; do sleep 0.05; done
+    echo '` + stderr + `' >&2
+    exit 1
+fi
+[ "$MYCE_MACHINE" = fake-2 ] && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"
+`)
+	if registered, err := l.node.Queue.AddExtension(l.ctx, x); err != nil || !registered.OK {
+		t.Fatalf("register: %+v %v", registered, err)
+	}
+	j := l.submit(contract.Spec{Name: "qualification routes", Project: "fixture",
+		Extension: "fixture@1", WorkerData: contract.WorkerDataEphemeral})
+	l.eventually("the first grant goes to fake-1", 20*time.Second, func() bool {
+		current := l.job(j.ID)
+		return current.Attempt == 1 && current.Machine == "fake-1"
+	})
+	if _, err := l.node.Queue.SetHostOff(l.ctx, contract.HostOff{Machine: "fake-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	l.finishes(j.ID, 30*time.Second)
+	got := l.job(j.ID)
+	if got.State != contract.StateSucceeded || got.Attempt != 2 || got.Machine != "fake-2" || got.Starts != 1 ||
+		got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("qualification route: state %s, attempt %d on %s, starts %d, losses %d, retries %d",
+			got.State, got.Attempt, got.Machine, got.Starts, got.Losses, got.InfrastructureRetries)
+	}
 	logs, err := l.c.Logs(l.ctx, j.ID, 0)
 	if err != nil {
 		t.Fatal(err)

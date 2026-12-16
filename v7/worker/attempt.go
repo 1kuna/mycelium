@@ -61,6 +61,7 @@ type attempt struct {
 	proc            contract.Process
 	supervisor      contract.Process // suspended launch or environment step charged to this grant
 	refusedSequence uint64
+	refusedDisk     *contract.DiskRetry
 	stop            *stopReq
 	frozenAt        time.Time
 	reading         contract.AttemptReading
@@ -95,7 +96,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
-	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, RefusedDisk: a.refusedDisk, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
 	// The first check-in after adoption can be the last chance to reclaim
 	// a grant before the queue offers its replacement.
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
@@ -169,6 +170,10 @@ func (w *worker) startLocked(l contract.Launch) {
 	} else {
 		go w.life(a)
 		return
+	}
+	if a.cause.Code == contract.CauseDiskHeadroom {
+		a.refusedDisk = diskRefusal(w.sample)
+		w.requestSample()
 	}
 	a.phase = contract.PhaseRefused
 	go w.awaitAndEnd(a)
@@ -570,10 +575,14 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 				reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
 				return w.refuseViewFallback(a, reason, err), nil
 			}
-			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
-			if l.CheckOnly && errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
-				return w.checked(a, began, err), nil
+			if errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
+				if l.CheckOnly {
+					return w.checked(a, began, err), nil
+				}
+				return w.refuse(a, &contract.Cause{Operation: "qualification", Class: "host", Code: contract.CauseQualificationFailed,
+					Reason: "the extension qualification check failed on this route. Fix the extension or the machine, then run myce extension check"}, err), nil
 			}
+			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
 			return w.refuse(a, environmentFailure(cause, err), err), nil
 		}
 		if l.CheckOnly {
@@ -667,28 +676,46 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
 	}
-	if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
-		// A production command never begins after its start window closed;
-		// the queue fails the job on the refusal.
-		return w.refuse(a, &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}, nil), nil
+	startCtx := a.launchCtx
+	if l.StartBy != nil {
+		remaining := l.StartBy.Sub(w.clock.Now())
+		if remaining <= 0 {
+			return w.refuse(a, &startDeadlineExceeded.Cause, nil), nil
+		}
+		var cancel context.CancelFunc
+		startCtx, cancel = context.WithTimeoutCause(startCtx, remaining, startDeadlineExceeded)
+		defer cancel()
 	}
-	// The tree must outlive this worker process (MY-55): it never ends with a context.
-	// An upgrade's re-exec waits for a start in flight: one between its
-	// custody record and the go-ahead would leave a supervisor that ran nothing.
-	w.startMu.Lock()
-	if w.reexec {
-		w.startMu.Unlock()
-		return nil, nil // the next process launches it again from its record
+	// An upgrade can proceed while a supervisor prepares. Hold the launch
+	// lock only while recording custody and giving the supervisor authority.
+	spec.AuthorizeStart = func(handoff func() error) error {
+		w.startMu.Lock()
+		defer w.startMu.Unlock()
+		if w.reexec {
+			return errLaunchReexec
+		}
+		if err := context.Cause(startCtx); err != nil {
+			return err
+		}
+		if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
+			return startDeadlineExceeded
+		}
+		return handoff()
 	}
 	var untrack func()
 	if w.sharedHost(a) || w.cfg.Cluster != "" {
 		untrack = w.trackSupervisor(a, &spec)
 	}
-	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
-	w.startMu.Unlock()
+	proc, err := w.cfg.Runner.Start(startCtx, spec)
 	if err != nil {
 		if untrack != nil {
 			untrack()
+		}
+		if errors.Is(err, errLaunchReexec) {
+			return nil, nil // the next process can replay the pre-start record
+		}
+		if context.Cause(startCtx) == startDeadlineExceeded {
+			return w.refuse(a, &startDeadlineExceeded.Cause, nil), nil
 		}
 		if errors.Is(err, contract.ErrImageCopyUnavailable) {
 			return w.refuseViewFallback(a, env.ImageCopyUnavailableReason, err), nil
@@ -729,6 +756,13 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	return nil, nil
 }
 
+var (
+	errLaunchReexec       = errors.New("worker re-exec has begun")
+	startDeadlineExceeded = &contract.CauseError{Cause: contract.Cause{
+		Operation: "start", Class: "job", Code: "start_deadline_exceeded",
+	}}
+)
+
 func (w *worker) refuseViewFallback(a *attempt, reason string, err error) *contract.AttemptResult {
 	failure := env.LaunchFallbackFailure(err, reason, func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) })
 	return w.refuse(a, causeOf(failure, contract.CauseEnvironmentNotReady), failure)
@@ -748,7 +782,7 @@ func (w *worker) checked(a *attempt, began time.Time, err error) *contract.Attem
 	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
 	if err != nil {
 		fmt.Fprintf(a.spool, "extension check failed: %v\n", err)
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: "qualification_failed"}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed}
 		return &res
 	}
 	fmt.Fprintln(a.spool, "extension check passed")
@@ -793,6 +827,11 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 //
 // The queue stops accepting logs when the attempt ends. Flush the public
 // refusal before the report.
+func diskRefusal(sample contract.Sample) *contract.DiskRetry {
+	reading := sample.DiskRetry("")
+	return &reading
+}
+
 func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
@@ -801,7 +840,11 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if pressure != nil {
 		cause = pressure
 	}
+	var refusedDisk *contract.DiskRetry
 	if cause.Code == contract.CauseDiskHeadroom {
+		w.mu.Lock()
+		refusedDisk = diskRefusal(w.sample)
+		w.mu.Unlock()
 		w.requestSample()
 	} else if !cause.ReservationSuperseded() {
 		w.refreshAfterLaunchFault(cause)
@@ -839,7 +882,16 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		}
 	}
 	w.mu.Lock()
-	a.phase, a.cause, a.refusalLog = contract.PhaseRefused, cause, refusalLog
+	a.phase, a.cause, a.refusalLog, a.refusedDisk = contract.PhaseRefused, cause, refusalLog, refusedDisk
+	var miss *env.CacheMiss
+	if errors.As(err, &miss) {
+		// Withdraw the stale publication in the same check-in as its
+		// refusal. A full sample can advertise it again after publication.
+		ready := slices.Clone(w.diskReady)
+		w.diskReady = slices.DeleteFunc(ready, func(key string) bool { return key == miss.Key })
+		w.probeGeneration++
+		w.requestSample()
+	}
 	// Report the lost capability with the refusal so a replan cannot
 	// send this worker the same broken isolated build.
 	if cause.Code == contract.CauseIsolatedBuildUnavailable && a.launch.Variant.UsesIsolatedImages() {

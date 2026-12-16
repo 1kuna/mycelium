@@ -128,7 +128,9 @@ func compareDemand(t *testing.T, e *env, r *executor, round uint64) contract.Che
 var demandLimits = paged.Limits{DiskBytes: 4 << 30, SnapshotBytes: 1 << 30, PinnedBytes: 1 << 30, Lifetime: time.Minute}
 
 func TestDemandEnvelope(t *testing.T) {
-	testDemandEnvelope(t, [][3]int{{1, 0, 1}, {128, 512, 1}, {0, 16, 7}}, true)
+	// Keep two demand pages and shared-file fan-out here. The release
+	// envelope still covers the largest fan-out and final demand.
+	testDemandEnvelope(t, [][3]int{{1, 0, 1}, {16, 512, 1}, {0, 16, 7}}, true)
 }
 
 func testDemandEnvelope(t *testing.T, sizes [][3]int, compareEachRound bool) {

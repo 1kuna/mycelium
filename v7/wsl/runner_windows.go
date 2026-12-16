@@ -25,7 +25,7 @@ func (r *Runner) Start(ctx context.Context, local contract.ProcessSpec) (contrac
 	}
 	s := local
 	s.Dirs, s.Workdir = r.Guest.dirs(s.Dirs), r.Guest.translate(s.Workdir)
-	s.Record, s.Logs, s.Observe = nil, nil, nil
+	s.Record, s.AuthorizeStart, s.Logs, s.Observe = nil, nil, nil, nil
 	s.Env = maps.Clone(local.Env)
 	for k, v := range s.Env {
 		s.Env[k] = r.Guest.translate(v)

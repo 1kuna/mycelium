@@ -338,8 +338,12 @@ func custodyError(err error) error {
 	if errors.As(err, &typed) && typed.Cause.Code == "custody_unresolved" {
 		return err
 	}
+	cause := contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved"}
+	if errors.Is(err, errDrainBlocked) {
+		cause.Reason = "attempt threads remain in uninterruptible kernel sleep after the stop request"
+	}
 	return &contract.CauseError{
-		Cause: contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved"},
+		Cause: cause,
 		Err:   err,
 	}
 }
@@ -352,6 +356,8 @@ func (p *process) retain(err error) {
 	p.mu.Unlock()
 	fmt.Fprintln(os.Stderr, "mycelium runtime: custody unresolved:", err)
 }
+
+var errDrainBlocked = errors.New("runtime: attempt threads remain in uninterruptible kernel sleep after SIGKILL")
 
 // watch waits for the supervisor, then removes whatever remains of the tree
 // and reports the exit.
@@ -376,7 +382,7 @@ func (p *process) watch(wait func() error) {
 		// A launcher can still be exiting on EOF when its supervisor
 		// dies. While membership is unproven, scans send no signals.
 		// Only an empty scan, a finished drain or a settled lease lets go.
-		for err != nil && (errors.Is(err, errUnprovenSession) || errors.Is(err, context.DeadlineExceeded) || p.plan.Policy.JobUser != "") {
+		for err != nil && (errors.Is(err, errUnprovenSession) || errors.Is(err, errDrainBlocked) || errors.Is(err, context.DeadlineExceeded) || p.plan.Policy.JobUser != "") {
 			time.Sleep(capPeriod)
 			err = cleanup()
 		}

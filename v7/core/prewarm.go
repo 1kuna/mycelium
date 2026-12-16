@@ -144,7 +144,10 @@ func (q *Queue) settleBuilds(w *txn) {
 				if j.Spec.Logs != "none" {
 					w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
 				}
-				if !failure.BuildDiskReservationGrew() {
+				if detail := failure.BuildRepairDetail(); detail != "" {
+					w.job(jid).Cause = failure
+					w.note(jid, detail)
+				} else if !failure.BuildDiskReservationGrew() {
 					q.retryEnvironmentBuild(w, w.job(jid), id, failure)
 				}
 			case failure.Code == contract.CauseIsolatedBuildUnavailable:
@@ -159,6 +162,9 @@ func (q *Queue) settleBuilds(w *txn) {
 // A registration can protect cached files without reserving a builder.
 func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live map[string]string) {
 	for key, report := range c.Environments {
+		if report.Cause != nil && report.Cause.Code == contract.CauseBuildCleanup {
+			continue
+		}
 		if _, needed := live[key]; needed {
 			continue
 		}
@@ -179,7 +185,7 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 		return "", nil
 	}
 	state := c.Environments[r.Key]
-	if state.RetryAt != nil && w.now.Before(*state.RetryAt) {
+	if state.WaitingToRetry(w.now, c.Sample) {
 		return "", nil
 	}
 	if state.State == contract.EnvironmentBuilding {

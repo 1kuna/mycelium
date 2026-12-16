@@ -257,6 +257,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.Recheck = len(s.ExtensionCheck) > 0
 	v.DiskRetries = j.DiskRetries
+	v.RAMRetries = j.RAMRetries
 	// A save resumes on the target that wrote it and those its
 	// resume_compatibility lists; a portable helper save, anywhere.
 	if c := j.Checkpoint; c != nil && !contract.PortableCheckpoint(c.Generation, c.Files) {

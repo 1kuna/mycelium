@@ -14,27 +14,11 @@ import (
 	"mycelium/v7/store"
 )
 
-// Retry budgets (§2.2): production requeues at most twice after counted
-// infrastructure losses; everything else fails at the third.
-const (
-	productionRetries = 2
-	otherLosses       = 3
-)
-
-func lossExhausted(j *store.Job) bool {
-	if j.Spec.Class == "production" {
-		return j.InfraRetries >= productionRetries
-	}
-	return j.Losses+1 >= otherLosses
-}
-
-func recordLoss(j *store.Job) bool {
-	exhausted := lossExhausted(j)
+func recordLoss(j *store.Job) {
 	j.Losses++
-	if j.Spec.Class == "production" && !exhausted {
+	if j.Spec.Class == "production" {
 		j.InfraRetries++
 	}
-	return exhausted
 }
 
 const usageHalfLife = 24 * time.Hour
@@ -53,15 +37,20 @@ func yieldedTo(a *store.Attempt) string {
 
 // endAttempt records how an attempt ended and settles its job. res carries
 // the worker's measurements when it reported a result.
-func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult) {
+func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, refusedDisk *contract.DiskRetry) {
 	if a.EndedAt != nil {
 		return
 	}
 	// Refusals and exits describe the same worker conditions. Staging,
 	// preparation and launch all use the same headroom codes.
 	var headroom, launchWait, launchRetry bool
+	qualificationRefusal := outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused &&
+		cause != nil && cause.Code == contract.CauseQualificationFailed
 	if outcome == contract.OutcomeHostFault && cause != nil {
-		if a.Phase == contract.PhaseRefused && cause.BuildDiskReservationGrew() {
+		if qualificationRefusal {
+			// The worker's recorded verdict rules out only that route.
+			outcome = contract.OutcomePlanned
+		} else if a.Phase == contract.PhaseRefused && cause.BuildDiskReservationGrew() {
 			// The next pass can place the job with its corrected disk demand.
 			outcome = contract.OutcomePlanned
 		} else if pressure := cause.Headroom(nil); pressure != nil {
@@ -70,9 +59,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			switch cause.Code {
 			case contract.CauseLaunchBusy:
 				launchWait, outcome = true, contract.OutcomePlanned
-			case contract.CauseDarwinPlainJobIsolation:
-				launchWait = a.Phase == contract.PhaseRefused && a.StartedAt == nil
-			case "launch_unavailable", "launcher_failed", "supervisor_failed":
+			case "launcher_failed", "supervisor_failed":
 				launchRetry = true
 			}
 		}
@@ -202,7 +189,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
-	case outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused && lastLaunchStep != "":
+	case outcome == contract.OutcomeHostFault && a.StartedAt == nil && lastLaunchStep != "":
 		m := w.machine(a.Machine)
 		hold := contract.LaunchFailure{
 			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
@@ -222,6 +209,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.requeue(w, j, hold.Detail)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
+	case qualificationRefusal:
+		j.Cause = cause
+		recordRefusal(j, a.Machine)
+		q.requeue(w, j, cause.Reason)
 	case headroom || launchWait || environmentWait:
 		j.Cause = cause
 		if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
@@ -233,17 +224,16 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				w.replanRAM = a.Machine
 			}
 		} else if headroom && cause.Code == contract.CauseDiskHeadroom {
-			w.waitForDisk(j, a.Machine, cause)
-		} else {
+			w.waitForDisk(j, a.Machine, cause, refusedDisk)
+		} else if headroom && cause.Code == contract.CauseMemoryHeadroom {
+			w.waitForRAM(j, a.Machine, cause)
+		} else if !environmentWait || !w.viewWithdrawn(a.Machine, cause) {
 			deferWorker(j, a.Machine, cause, w.now)
 		}
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
 	case outcome == contract.OutcomeHostFault && (launchRetry || a.StartedAt != nil):
 		j.Cause = cause
-		if recordLoss(j) {
-			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
-			return
-		}
+		recordLoss(j)
 		if launchRetry {
 			recordRefusal(j, a.Machine)
 			deferWorker(j, a.Machine, cause, w.now)
@@ -273,10 +263,7 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, caus
 	if cause.DetailCode != "" {
 		finding = cause.DetailCode + ": " + finding
 	}
-	if recordLoss(j) {
-		q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "environment build retries exhausted. "+finding)
-		return
-	}
+	recordLoss(j)
 	q.requeue(w, j, "environment build failed on "+machine+": "+finding)
 }
 
@@ -289,7 +276,7 @@ func launchFailureStep(cause *contract.Cause) string {
 		return "received the launch grant"
 	case "attempt_dirs":
 		return "recorded attempt custody"
-	case "launch_failed":
+	case "launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation:
 		return "prepared the attempt for launch"
 	default:
 		return ""
@@ -305,23 +292,57 @@ func recordRefusal(j *store.Job, machine string) {
 	j.Refused = refused
 }
 
-func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause) {
-	sample := w.checkinEvidence
-	if w.reportFence != machine {
-		if m := w.q.machines[machine]; m != nil {
-			sample = m.sample
-		}
+// The planner's capability rule already excludes protected image grants
+// when the refusal arrives with the worker's withdrawn capability.
+func (w *txn) viewWithdrawn(machine string, cause *contract.Cause) bool {
+	if cause.DetailCode != contract.EnvironmentViewWithdrawn {
+		return false
 	}
+	inv := w.machine(machine).Inventory
+	return !inv.WheelImages && inv.WheelImageViewFailure != ""
+}
+
+func (w *txn) refusalSample(machine string) contract.Sample {
+	if w.reportFence == machine {
+		return w.checkinEvidence
+	}
+	if m := w.q.machines[machine]; m != nil {
+		return m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB)
+	}
+	return contract.Sample{}
+}
+
+func (w *txn) waitForRAM(j *store.Job, machine string, cause *contract.Cause) {
+	j.RAMRetries = maps.Clone(j.RAMRetries)
+	if j.RAMRetries == nil {
+		j.RAMRetries = make(map[string]contract.RAMRetry)
+	}
+	j.RAMRetries[machine] = w.refusalSample(machine).RAMRetry(cmp.Or(cause.Reason, causeText(cause)))
+}
+
+func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause, refused *contract.DiskRetry) {
 	j.DiskRetries = maps.Clone(j.DiskRetries)
 	if j.DiskRetries == nil {
 		j.DiskRetries = make(map[string]contract.DiskRetry)
 	}
-	j.DiskRetries[machine] = sample.DiskRetry(cmp.Or(cause.Reason, causeText(cause)))
+	reason := cmp.Or(cause.Reason, causeText(cause))
+	if refused == nil || refused.At.IsZero() {
+		j.DiskRetries[machine] = w.refusalSample(machine).DiskRetry(reason)
+		return
+	}
+	retry := *refused
+	retry.Reason = reason
+	j.DiskRetries[machine] = retry
 }
 
 // Keep the deadline and public cause for each worker independently. The
 // job's most recent cause may belong to a different worker by the next pass.
 func deferWorker(j *store.Job, machine string, cause *contract.Cause, now time.Time) {
+	if cause.Code == contract.CauseEnvironmentNotReady && cause.DetailCode == contract.EnvironmentCacheMiss {
+		// The worker withdrew the publication. Normal readiness checks
+		// keep cache-only grants out until it is available again.
+		return
+	}
 	wait := map[string]time.Time{machine: now.Add(contract.EnvironmentRetryDelay)}
 	reasons := map[string]string{machine: cmp.Or(cause.Reason, causeText(cause))}
 	for id, until := range j.EnvironmentHeadroomUntil {

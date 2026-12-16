@@ -230,8 +230,7 @@ start the fence already computes.
   head's room free. Work with an unknown duration backfills by room only, as now.
 - **A failed route stays a route.** Its lower success makes it costlier, so the
   job tries elsewhere first, and returns when that route is the best or the
-  only one. A job stops trying only through its retry budget or `give_up_at`,
-  which is a clearing condition, not a wait.
+  only one. An explicit `give_up_at` still ends the job.
 - **Preemption and moves keep their rules** (MY-26, MY-30, MY-56, MY-70) and are
   costed with the same estimates: a move costs the measured save plus setup at
   the destination.
@@ -426,9 +425,8 @@ per-machine waiting list needs cleaning up.
 **Sudden loss** (unplugged, asleep without notice, network drop). The
 [custody deadline](v7/custody-model.md) lets saving jobs resume from their
 last accepted save and other jobs start over on a reachable machine.
-Experiments and deadline jobs fail after three counted infrastructure losses.
-Production requeues at most twice, then fails with
-`infrastructure_retries_exhausted`. Planned stops spend neither budget.
+Infrastructure losses are recorded in the job history. A requeue keeps the
+same job ID and owner deadlines. Planned stops do not count as losses.
 See [retries and start windows](scheduling.md).
 
 **Power and network loss are normal.**

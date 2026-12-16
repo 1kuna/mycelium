@@ -33,6 +33,7 @@ func TestLaunchHostOOMRaisesNextGrant(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
+	m.ownerRAM = gib
 	j := f.submit(sized(command("spike"), 1))
 	f.until("initial grant", m.runsAny(j.ID))
 	a := m.attempt(j.ID)
@@ -46,7 +47,7 @@ func TestLaunchHostOOMRaisesNextGrant(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f.until("wait for worker memory", func() bool { return f.reason(j.ID) == contract.ReasonRetrying })
+	f.until("wait for worker memory", func() bool { return f.reason(j.ID) == contract.ReasonMemoryHeadroom })
 	j = f.job(j.ID)
 	if j.State != contract.StateQueued || j.Losses != 0 || j.InfrastructureRetries != 0 ||
 		j.ExecutionCause == nil || j.ExecutionCause.Code != contract.CauseMemoryHeadroom {
@@ -56,8 +57,10 @@ func TestLaunchHostOOMRaisesNextGrant(t *testing.T) {
 		t.Fatalf("lost kernel peak: %+v", j.MemoryAttempts)
 	}
 	f.restart()
-	f.clock.Advance(contract.EnvironmentRetryDelay)
+	f.clock.Advance(2 * time.Minute)
 	m.checkin()
+	f.until("unchanged RAM still holds the route", func() bool { return f.reason(j.ID) == contract.ReasonMemoryHeadroom })
+	m.ownerRAM = 0
 	f.until("retry with more room", func() bool { a := m.attempt(j.ID); return a != nil && a.ref.Attempt == 2 })
 	if got := m.attempt(j.ID).launch.Expected["ram"]; got != 4*gib {
 		t.Fatalf("retry reserved %d bytes, want twice the 2 GiB kernel peak", got)

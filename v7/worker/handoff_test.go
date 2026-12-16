@@ -551,12 +551,12 @@ func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (cont
 		r.h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 2<<30 - 1 })
 		r.h.w.observe(r.h.ctx, false)
 	}
-	if s.Record != nil {
-		if err := s.Record(p.Custody()); err != nil {
-			return nil, err
-		}
+	if err := s.ReleaseSupervisor(p.Custody(), func() error {
+		r.released = append(r.released, cmd)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
-	r.released = append(r.released, cmd)
 	if r.holdCheck && cmd == "check" {
 		r.check = p
 	} else {

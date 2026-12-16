@@ -251,7 +251,7 @@ trigger the same teardown. A refusal with no tree needs no signal.
 | r3–r4, r6–r8 · Restart, missing stop time, signal error or failed journal | Keep the first window and stop evidence through adoption and exact cleanup. Unknown stops give no new credit. A checked live tree can receive a failed SIGTERM again. |
 | r4–r5, #3035 · Stalled drain or local memory stop on XPU | Route around the stop after its first window or when it cannot meet an absolute start deadline. Ask an eligible alternate to yield. Wait for exact release and a fresh memory check. |
 | r4–r6 · OOM during drain or memory move | Retain the OOM and kernel peak. Only a verified RAM move with a higher feasible reservation gets a free memory retry. |
-| r5–r6 · Repeating within-reservation launcher fault | Charge the normal retry budget and stop when it runs out. Both old and new reports keep the fault. |
+| r5–r6 · Repeating within-reservation launcher fault | Record each infrastructure loss and preserve the job ID. Both old and new reports keep the fault. |
 | r6 · Undelivered stop races exit 2, a refusal or wall time | Keep the failure and its regular disposition. An unhandled order cannot turn it into a move. |
 | r6–r8 · Cancel during a drain, including before its first report | Close publication immediately. Keep the original forecast and save grace across clock skew and restart. |
 | r6 · Alternate route changes while a yield is pending | Keep one alternate in flight per waiter until its exact release or original deadline, even across restart. |

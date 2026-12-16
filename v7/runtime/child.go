@@ -242,10 +242,15 @@ func supervise(path string, disposable bool) int {
 		return fault(errors.New("the worker and supervisor disagree on environment attachment"))
 	}
 	// Keep worker control, output, diagnostics and exit (0–3), then one
-	// mount and one lease per prepared overlay. Only mounts go to the launcher.
+	// mount and one lease per prepared overlay, and the attempt lease.
+	// Only mounts go to the launcher.
 	first := 4
 	if p.PreparedOverlays {
 		first += 2 * len(p.overlays())
+	}
+	if p.needsAttachment() {
+		syscall.CloseOnExec(first)
+		first++
 	}
 	if err := closeInheritedFiles(first); err != nil {
 		return fault(fmt.Errorf("close inherited supervisor files: %w", err))
@@ -402,7 +407,21 @@ func supervise(path string, disposable bool) int {
 			}()
 		}
 	}
-	if !p.needsAttachment() {
+	var attachPermit <-chan bool
+	if p.needsAttachment() {
+		permit := make(chan bool, 1)
+		attachPermit = permit
+		// The worker may re-exec while confinement is still preparing.
+		// Losing the control pipe before the handoff ends this launch.
+		go func() {
+			line, _ := worker.ReadString('\n')
+			if line != goAhead {
+				ctl.Close()
+				_ = cmd.Process.Kill()
+			}
+			permit <- line == goAhead
+		}()
+	} else {
 		watchHarness()
 	}
 	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild && !p.needsAttachment()
@@ -418,7 +437,7 @@ func supervise(path string, disposable bool) int {
 					ctl.Close()
 					continue
 				}
-				if line, _ := worker.ReadString('\n'); line != goAhead {
+				if !<-attachPermit {
 					ctl.Close()
 					continue
 				}

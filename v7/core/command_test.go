@@ -206,24 +206,29 @@ variants:
 			t.Fatalf("lost lock for %v", v.Target)
 		}
 	}
-	record, err := os.CreateTemp(t.TempDir(), "encoded")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer record.Close()
 	facts := command.Facts{Canonicalizer: 1, Semantic: semantic}
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
-	if err := in.Encode(record, spool, facts); err != nil {
-		t.Fatal(err)
-	}
-	n, err := record.Seek(0, io.SeekCurrent)
-	if err != nil || n+128 > command.MaxBody+1024+17*128 {
-		t.Fatalf("amplified registration: %d %v", n, err)
-	}
+	// Decode the framed record as it is encoded. Keep the original spool
+	// for executor replay and avoid another full-size intermediate.
+	record, encoded := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		encoded.CloseWithError(in.Encode(encoded, spool, facts))
+	}()
+	defer func() {
+		record.Close()
+		<-done
+	}()
+	const recordLimit = command.MaxBody + 1024 + 16*128
+	wire := io.LimitedReader{R: record, N: recordLimit + 1}
 	h := sha256.New()
-	restored, f, err := command.Decode(h, io.NewSectionReader(record, 0, n))
+	restored, f, err := command.Decode(h, &wire)
+	if wire.N == 0 {
+		t.Fatalf("amplified registration: more than %d bytes", recordLimit)
+	}
 	if err != nil || f != facts || restored != in || [32]byte(h.Sum(nil)) != in.Digest {
 		t.Fatalf("recovery: %v", err)
 	}
@@ -2203,27 +2208,38 @@ func TestCommandDifferential(t *testing.T) {
 		}
 		return cancelTrial(e, e.submit(spec("other")).ID)
 	})
-	for _, legacy := range []bool{false, true} {
-		run(fmt.Sprintf("nested keyed retry legacy=%t", legacy), func(t *testing.T, e *env) trial {
+	run("nested keyed retries", func(t *testing.T, e *env) trial {
+		list := contract.FileManifest{}
+		// Preserve a manifest larger than one command step, with
+		// fewer rows for the seed converter and the retry fingerprint.
+		const entries = 4096
+		prefix := strings.Repeat("segment/", overStep/entries/len("segment/")+1)
+		for i := range entries {
+			list[fmt.Sprintf("%s%06d", prefix, i)] = ref(i + 1)
+		}
+		e.q.cfg.LegacyFingerprint = author.LegacyFingerprint
+		retry := func(key string, legacy bool) trial {
 			s := spec("archive")
-			s.SubmissionKey = "archive"
-			list := contract.FileManifest{}
-			for i := range 30000 {
-				list[fmt.Sprintf("dir/%06d/%064d", i, i)] = ref(i + 1)
-			}
+			s.SubmissionKey = key
 			s.SharedInputs = map[string]contract.SharedInput{"one": {NAS: "archive", Manifest: list}}
 			j := e.submit(s)
 			if legacy {
-				e.q.cfg.LegacyFingerprint = author.LegacyFingerprint
 				sub := store.Submission{Project: s.Project, Key: s.SubmissionKey, Legacy: author.LegacyFingerprint(s), Job: j.ID}
-				if err := e.q.write(func(tx *store.Tx) error { return tx.PutSubmission(&sub) }); err != nil {
-					t.Fatal(err)
-				}
+				must(t, e.q.write(func(tx *store.Tx) error { return tx.PutSubmission(&sub) }))
 			}
 			r := contract.SubmitRequest{Spec: s}
-			return trial{req: command.Request{Op: command.Submit}, body: s, method: "submit", canonical: r, apply: func(command.Facts) (any, error) { j, err := e.q.Submit(e.ctx, r); return j.ID, err }}
-		})
-	}
+			return trial{req: command.Request{Op: command.Submit}, body: s, method: "submit", canonical: r, apply: func(command.Facts) (any, error) {
+				got, err := e.q.Submit(e.ctx, r)
+				if err == nil && got.ID != j.ID {
+					t.Fatalf("keyed retry of %q returned %q, want %q", key, got.ID, j.ID)
+				}
+				return got.ID, err
+			}}
+		}
+		modern := retry("archive-modern", false)
+		modern.follow = []trial{retry("archive-legacy", true)}
+		return modern
+	})
 	// Grow sets as well as individual values. Each member itself spans a
 	// page, and traversing the set takes more than a full command step.
 	keys := make([]string, 65)
@@ -2709,26 +2725,31 @@ func TestCommandDifferential(t *testing.T) {
 				return e.q.policyDoc, err
 			}}
 	})
+	// Compare a keyed retry and a fresh admission against the same migrated receiver.
 	for _, pages := range []int{17, 24, 31} {
-		for _, retry := range []bool{false, true} {
-			run(fmt.Sprintf("aggregate pages=%d retry=%t", pages, retry), func(t *testing.T, e *env) trial {
-				s := spec("submit")
-				s.Project, s.SubmissionKey = big[:pages*paged.PageSize], "retry"
-				r := contract.SubmitRequest{Spec: s, NotifyTarget: big[:pages*paged.PageSize]}
-				must(t, e.q.SetReceiver(e.ctx, s.Project, r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
-				if retry {
-					_, err := e.q.Submit(e.ctx, r)
-					must(t, err)
+		run(fmt.Sprintf("aggregate pages=%d", pages), func(t *testing.T, e *env) trial {
+			s := spec("submit")
+			s.Project, s.SubmissionKey = big[:pages*paged.PageSize], "retry"
+			r := contract.SubmitRequest{Spec: s, NotifyTarget: big[:pages*paged.PageSize]}
+			must(t, e.q.SetReceiver(e.ctx, s.Project, r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
+			existing, err := e.q.Submit(e.ctx, r)
+			must(t, err)
+			request := func(req contract.SubmitRequest, apply func(command.Facts) (any, error)) trial {
+				return trial{req: command.Request{Op: command.SubmitNotify, First: req.NotifyTarget},
+					body: req.Spec, method: "submit", canonical: req, apply: apply}
+			}
+			retry := request(r, func(command.Facts) (any, error) {
+				j, err := e.q.Submit(e.ctx, r)
+				if err == nil && j.ID != existing.ID {
+					t.Fatalf("aggregate retry returned %q, want %q", j.ID, existing.ID)
 				}
-				return trial{req: command.Request{Op: command.SubmitNotify, First: r.NotifyTarget}, body: r.Spec, method: "submit", canonical: r, apply: func(f command.Facts) (any, error) {
-					if !retry {
-						return admit(t, e, r, f)
-					}
-					j, err := e.q.Submit(e.ctx, r)
-					return j.ID, err
-				}}
+				return j.ID, err
 			})
-		}
+			fresh := r
+			fresh.Spec.SubmissionKey = "fresh"
+			retry.follow = []trial{request(fresh, func(f command.Facts) (any, error) { return admit(t, e, fresh, f) })}
+			return retry
+		})
 	}
 	for _, migrated := range []bool{false, true} {
 		run(fmt.Sprintf("effective overlay migrated=%t", migrated), func(t *testing.T, e *env) trial {
@@ -3451,6 +3472,21 @@ func TestCommandRoundSnapshot(t *testing.T) {
 }
 
 func TestCommandWorkerLifecycle(t *testing.T) {
+	const manifestFiles = 257
+	manifest := func(t *testing.T, name string) contract.FileManifest {
+		t.Helper()
+		files := make(contract.FileManifest, manifestFiles)
+		prefix := name + "/" + strings.Repeat("segment/", 30)
+		for i := range manifestFiles {
+			files[fmt.Sprintf("%s%04d", prefix, i)] = ref(i + 1)
+		}
+		wire, err := json.Marshal(files)
+		must(t, err)
+		if len(wire) <= paged.PageSize {
+			t.Fatalf("manifest fits on one page: %d bytes", len(wire))
+		}
+		return files
+	}
 	for _, scenario := range []string{"shared lock", "checkpoint", "retained inputs"} {
 		t.Run("migration "+scenario, func(t *testing.T) {
 			e := newEnv(t)
@@ -3515,10 +3551,7 @@ variants:
 			}
 			if scenario == "checkpoint" {
 				p := contract.CheckpointPublication{Ref: a, Machine: "worker", Session: "first", Marker: ref(800), SaveSeconds: 1.25,
-					Checkpoint: contract.FileCheckpoint{Generation: 7, Files: contract.FileManifest{}}}
-				for i := range 700 {
-					p.Checkpoint.Files[fmt.Sprintf("part/%04d", i)] = ref(i + 1)
-				}
+					Checkpoint: contract.FileCheckpoint{Generation: 7, Files: manifest(t, "part")}}
 				e.blobs.add(refs(checkpointFiles(p))...)
 				ack, err := e.q.PublishCheckpoint(t.Context(), p)
 				must(t, err)
@@ -3642,7 +3675,7 @@ variants:
 					if saved.CheckpointRef == 0 || control.Checkpoint == nil || len(control.Checkpoint.Files) != 0 {
 						t.Fatal("checkpoint not held by reference")
 					}
-					for _, file := range []contract.FileRef{expected.Checkpoint.Marker, ref(1), ref(700)} {
+					for _, file := range []contract.FileRef{expected.Checkpoint.Marker, ref(1), ref(manifestFiles)} {
 						var record store.File
 						ok, err := pagedRow(v, store.Files, file.SHA256, &record)
 						if err != nil || !ok || !record.Seen.Equal(*expected.FinishedAt) {
@@ -3783,12 +3816,8 @@ variants:
 		c := workerRound(1)
 		c.Attempts = []contract.AttemptReport{running(a)}
 		checkinCommand(t, replica, c, 2)
-		kept := contract.FileManifest{}
-		for i := range 700 {
-			file := ref(i + 1)
-			e.blobs.add(file)
-			kept[fmt.Sprintf("evidence/%04d", i)] = file
-		}
+		kept := manifest(t, "evidence")
+		e.blobs.add(refs(kept)...)
 		result := contract.AttemptResult{Ref: a, Machine: c.Machine, Session: c.Session, Released: true, Outcome: contract.OutcomeJobFault, Kept: kept}
 		_, _, err = workerCommand(t, replica, command.Complete, result, 2)
 		must(t, err)

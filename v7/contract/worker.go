@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -244,6 +245,7 @@ const CauseSetupBusy = "setup_busy"
 
 type AttemptReport struct {
 	RefusedSequence uint64             `json:"refused_sequence,omitempty"` // reading that invalidated the reservation
+	RefusedDisk     *DiskRetry         `json:"refused_disk,omitempty"`     // volume reading at the disk refusal
 	Ref             AttemptRef         `json:"ref"`
 	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase           AttemptPhase       `json:"phase"`
@@ -433,11 +435,56 @@ type EnvironmentPreparation struct {
 	State          string         `json:"state"`
 	Detail         string         `json:"detail,omitempty"`
 	RetryAt        *time.Time     `json:"retry_at,omitempty"`
+	RetryDisk      *BuildDiskWait `json:"retry_disk,omitempty"`
 	CleanupRAM     uint64         `json:"cleanup_ram,omitempty"`     // already charged to the attempt grant
 	CleanupElapsed time.Duration  `json:"cleanup_elapsed,omitempty"` // time waiting for installer stop and exit on the worker
 	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // live build only, measured on the worker's clock
 	PrepareID      string         `json:"prepare_id,omitempty"`      // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`           // absent for resource waits
+	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
+}
+
+// BuildDiskWait records the cache-volume reading at an allocation refusal.
+type BuildDiskWait struct {
+	At   time.Time `json:"at"`
+	Room uint64    `json:"room"`
+}
+
+func (s Sample) BuildDiskReading() BuildDiskWait {
+	reading := BuildDiskWait{At: s.DiskAt}
+	for _, v := range s.Disk {
+		if v.CacheRoot {
+			reading.Room = v.RoomBytes
+			break
+		}
+	}
+	return reading
+}
+
+func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) bool {
+	if p.RetryDisk != nil {
+		current := sample.BuildDiskReading()
+		return sample.DiskStale || !current.At.After(p.RetryDisk.At) || current.Room <= p.RetryDisk.Room
+	}
+	return p.Cause.BuildRepairDetail() != "" || p.RetryAt != nil && now.Before(*p.RetryAt)
+}
+
+// BuildRepairDetail describes an opaque background failure. Repeating the
+// build in the same worker session has no evidence of improvement.
+func (c *Cause) BuildRepairDetail() string {
+	if c == nil || c.Code != CauseEnvironmentBuildFailed || c.Class != "host" {
+		return ""
+	}
+	var step string
+	switch c.DetailCode {
+	case BuildDiagnosticSetup:
+		step = "received the build request"
+	case BuildDiagnosticInstaller:
+		step = "started the installer"
+	default:
+		return ""
+	}
+	return cmp.Or(c.Reason, BuildDiagnosticReason(c.DetailCode)) + ". Last completed step: " + step
 }
 
 // OtherPreparation returns the recipe occupying the worker's serial builder
@@ -445,11 +492,25 @@ type EnvironmentPreparation struct {
 func OtherPreparation(reports map[string]EnvironmentPreparation, key string) string {
 	var first string
 	for active, report := range reports {
+		if report.Cause != nil && report.Cause.Code == CauseBuildCleanup {
+			continue
+		}
 		if active != key && report.State == EnvironmentBuilding && (first == "" || active < first) {
 			first = active
 		}
 	}
 	return first
+}
+
+// BuildRAMWait records the failed allocation budget and the sample used
+// to choose that budget, before the installer started.
+type BuildRAMWait struct {
+	At   time.Time `json:"at"`
+	Room uint64    `json:"room"`
+}
+
+func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample, room uint64) bool {
+	return p.RetryRAM != nil && (sample.MemoryStale || !sample.At.After(p.RetryRAM.At) || room <= p.RetryRAM.Room)
 }
 
 // EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
@@ -492,6 +553,11 @@ const CauseBuildCleanup = "build_cleanup_pending"
 const BuildCleanupStopFailed = "installer_stop_failed"
 
 const CauseEnvironmentNotReady = "environment_not_ready"
+const EnvironmentCacheMiss = "cache_miss"
+
+const CauseQualificationFailed = "qualification_failed"
+
+const EnvironmentViewWithdrawn = "wheel_image_view_withdrawn"
 
 const (
 	CauseDiskHeadroom   = "disk_headroom"

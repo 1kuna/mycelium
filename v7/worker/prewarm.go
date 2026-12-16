@@ -18,10 +18,41 @@ type preparation struct {
 	logs       bool
 	diskWeight int
 	started    time.Time
-	running    bool // inside the installer after disk admission and key acquisition
+	ramAt      time.Time // evidence paired with the installer memory limit
+	running    bool      // inside the installer after disk admission and key acquisition
 	ctx        context.Context
 	cancel     context.CancelCauseFunc
 	done       chan struct{}
+}
+
+type preparationCleanup struct {
+	id      string
+	ram     uint64
+	since   time.Time
+	pending *env.BuildCleanupPending
+}
+
+func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key string, pending *env.BuildCleanupPending, elapsed time.Duration, ram uint64) map[string]contract.EnvironmentPreparation {
+	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup,
+		Reason: "waiting for the isolated installer stop request to return"}
+	if pending != nil {
+		if returned, err := pending.StopResult(); err != nil {
+			cause.DetailCode = contract.BuildCleanupStopFailed
+			cause.Reason = "the isolated installer stop did not clear the process tree"
+			var failure *contract.CauseError
+			if errors.As(err, &failure) && failure.Cause.Code == "custody_unresolved" && failure.Cause.Reason != "" {
+				cause.Reason = failure.Cause.Reason
+			}
+		} else if returned {
+			cause.Reason = "the isolated installer stop request returned; waiting for process exit"
+		}
+	}
+	if reports == nil {
+		reports = make(map[string]contract.EnvironmentPreparation)
+	}
+	reports[key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, Cause: cause,
+		Detail: cause.Reason, CleanupElapsed: elapsed, CleanupRAM: ram}
+	return reports
 }
 
 // Count custody, including pre-start records recovered before the first
@@ -56,21 +87,29 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	r := reply.Recipe
-	if w.noRetainedData || r == nil || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
+	if w.noRetainedData || r == nil || len(w.buildCleanup) > 0 || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
 		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
 	}
-	if failed := w.prepFailures[r.Key]; failed.RetryAt != nil && w.clock.Now().Before(*failed.RetryAt) {
+	if w.prepFailures[r.Key].WaitingToRetry(w.clock.Now(), w.sample) {
+		return
+	}
+	if w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period {
+		// Recheck the receipt with the queue once the sampler replaces
+		// the old reading. A delayed reply can outlive its evidence.
+		w.refreshRAM = true
+		w.requestSample()
 		return
 	}
 	ram := w.preparationRAM(w.sample)
-	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.DiskFull() {
+	if ram == 0 || w.sample.FreeCPUs < 1 || w.sample.DiskFull() ||
+		w.prepFailures[r.Key].WaitingForBuildRAM(w.sample, ram) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, diskWeight: reply.PrepareDiskWeight,
-		started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+		started: w.clock.Now(), ramAt: w.sample.At, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
 	go w.buildEnvironment(ctx, p, *r, ram)
@@ -97,13 +136,20 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	w.mu.Lock()
 	var pending *env.BuildCleanupPending
 	if errors.As(err, &pending) {
-		w.buildCleanup = append(w.buildCleanup, pending)
+		w.buildCleanup = append(w.buildCleanup, preparationCleanup{p.id, ram, w.clock.Now(), pending})
 	}
 	w.preparation = nil
-	if cancellation := context.Cause(ctx); err != nil && !errors.Is(cancellation, context.Canceled) {
+	if cancellation := context.Cause(ctx); err != nil && pending == nil && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
 		// Keep a completed failure when cancellation or cleanup races with it.
 		buildFailed := failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode != "" || env.IsInstallerExit(err)
+		if !buildFailed && errors.Is(cancellation, context.DeadlineExceeded) && errors.Is(err, cancellation) {
+			// The worker's caller ended its lifetime. That is no verdict on
+			// the recipe, and any outstanding cleanup still holds its permit.
+			w.mu.Unlock()
+			w.poke()
+			return
+		}
 		headroom := environmentHeadroom(failure, err)
 		// Isolated build helpers can report a signal without wrapping cancellation.
 		pressureStoppedBuild := errors.Is(cancellation, errPreparationPressure) &&
@@ -111,8 +157,18 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		retry := w.clock.Now().Add(contract.EnvironmentRetryDelay)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
+		case !buildFailed && headroom != nil && headroom.Code == contract.CauseMemoryHeadroom:
+			report.RetryAt = nil
+			report.RetryRAM = &contract.BuildRAMWait{At: p.ramAt, Room: ram}
+			report.Detail = "waiting for more RAM for the environment build"
+			w.requestSample()
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
+		case !buildFailed && headroom != nil && headroom.Code == contract.CauseDiskHeadroom:
+			reading := w.sample.BuildDiskReading()
+			report.RetryAt, report.RetryDisk = nil, &reading
+			report.Detail = "waiting for more space on the environment cache volume"
+			w.requestSample()
 		case !buildFailed && (pressureStoppedBuild || headroom != nil):
 			report.Detail = "waiting for host or disk headroom to retry the build"
 			if headroom == nil {
@@ -134,6 +190,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		}
 		if report.Cause != nil {
 			report.Detail = report.Cause.Reason
+			if detail := report.Cause.BuildRepairDetail(); detail != "" {
+				report.RetryAt, report.Detail = nil, detail
+			}
 			if _, tail := env.InstallerEvidence(err); p.logs && tail != "" {
 				w.prepLog = &contract.PreparationLog{PrepareID: p.id, Tail: tail}
 			}
@@ -145,6 +204,17 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		reported = report.Cause
 	}
 	w.mu.Unlock()
+	if pending != nil {
+		// Publish a stop failure promptly. Check-in retains the reservation
+		// until both the stop and exit receipts have arrived.
+		go func() {
+			select {
+			case <-w.ctx.Done():
+			case <-pending.KillReturned:
+				w.poke()
+			}
+		}()
+	}
 	if reported != nil {
 		log.Printf("worker: environment %.12q: %s: %s; error: %.1024q", p.key, reported.DetailCode, reported.Reason, environmentErrorText(err))
 	}
