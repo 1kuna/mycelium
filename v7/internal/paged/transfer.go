@@ -6,29 +6,36 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"mycelium/v7/internal/quietsql"
 	"net/url"
 	"path/filepath"
 )
 
-// Open a separate WAL reader. Neither copying the initial file nor
+// seedDSN names a separate WAL reader. Neither copying the initial file nor
 // sending a suffix holds the projection writer or the queue connection.
-func seedReader(dir string) (*sql.DB, error) {
+func seedDSN(dir string) (string, error) {
 	path, err := filepath.Abs(filepath.Join(dir, "projection.db"))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	path = filepath.ToSlash(path)
 	if filepath.VolumeName(path) != "" {
 		path = "/" + path
 	}
 	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
-	return sql.Open("sqlite", uri.String())
+	return uri.String(), nil
 }
 
 // CopySeed makes a closed, self-contained image. Transport it before
 // asking for changes since its embedded sequence.
 func CopySeed(ctx context.Context, dir, dst string) error {
-	db, err := seedReader(dir)
+	dsn, err := seedDSN(dir)
+	if err != nil {
+		return err
+	}
+	// Cancellation reaches SQLite here on purpose: it ends a long copy,
+	// and the pool closes right after.
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return err
 	}
@@ -41,10 +48,11 @@ func CopySeed(ctx context.Context, dir, dst string) error {
 // includes deletions and derived keys. A receiver can skip any number
 // of intermediate roots and validates the new root before committing.
 func SendSeed(ctx context.Context, dir string, base Root, out io.Writer) error {
-	db, err := seedReader(dir)
+	dsn, err := seedDSN(dir)
 	if err != nil {
 		return err
 	}
+	db := quietsql.Open(dsn)
 	defer db.Close()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

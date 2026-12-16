@@ -346,10 +346,7 @@ func (d *DB) copySeed(ctx context.Context, stage seedStage, created os.FileInfo,
 	if err := tx.Rollback(); err != nil {
 		return err
 	}
-	copy, err := sql.Open("sqlite", sqliteDSN(file.path, file.options+"mode=rw"))
-	if err != nil {
-		return err
-	}
+	copy := quietsql.Open(sqliteDSN(file.path, file.options+"mode=rw"))
 	defer copy.Close()
 	var copied uint64
 	if err := copy.QueryRowContext(ctx, "SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&copied); err != nil {
@@ -418,10 +415,7 @@ func seedPinAt(root *os.Root, name string) (string, error) {
 		return "", err
 	}
 	defer file.Close()
-	seed, err := sql.Open("sqlite", sqliteDSN(file.path, file.options+"mode=ro&_pragma=query_only(1)"))
-	if err != nil {
-		return "", err
-	}
+	seed := quietsql.Open(sqliteDSN(file.path, file.options+"mode=ro&_pragma=query_only(1)"))
 	pin, _, err := inspectSeed(context.Background(), seed)
 	return pin, errors.Join(err, seed.Close())
 }

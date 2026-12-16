@@ -13,8 +13,10 @@ import (
 	"sync"
 	"time"
 
-	_ "modernc.org/sqlite"
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/quietsql"
+
+	_ "modernc.org/sqlite"
 )
 
 type demandState struct {
@@ -123,10 +125,7 @@ func (w *worker) demandDB() (*sql.DB, error) {
 	}
 	path := filepath.Join(w.cfg.Node.StateRoot, "demand.db")
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	db, err := sql.Open("sqlite", u.String()+"?_pragma=journal_mode(WAL)&_pragma=cache_size(-1024)&_pragma=synchronous(FULL)&_pragma=max_page_count(32768)")
-	if err != nil {
-		return nil, err
-	}
+	db := quietsql.Open(u.String() + "?_pragma=journal_mode(WAL)&_pragma=cache_size(-1024)&_pragma=synchronous(FULL)&_pragma=max_page_count(32768)")
 	db.SetMaxOpenConns(2)
 	if _, err := db.Exec(downloadSchema); err != nil {
 		db.Close()
