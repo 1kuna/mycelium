@@ -47,6 +47,7 @@ observed by the planner.
 | `releasing` | mycelium | A stopping attempt still holds resources. The queue is waiting for exact release. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
+| `memory_headroom` | operator | A worker could not allocate RAM. It can retry when a fresh reading shows more usable RAM or that memory pressure cleared. |
 | `disk_headroom` | operator | A worker could not allocate disk space. The worker retries when a fresh reading shows more room. |
 | `retrying` | mycelium | Requeued after an attempt ended, or a worker asked for a retry delay (launch or environment-preparation headroom). Mycelium places it again automatically once an eligible worker's delay has passed; other eligible workers can take it sooner. |
 | `launch_failure` | operator | A launch prerequisite failed on this route. The hold names the last completed step. An eligible peer can take the job. After repair, the affected worker can take it again when it reports a new session, release, or inventory fingerprint. |

@@ -237,7 +237,6 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 	changed := false
 	err := d.change(func(w *txn) error {
 		w.reportFence = c.Machine
-		w.checkinEvidence = c.Sample
 		rec := q.checkinMachine(w, m, c)
 		if w.custody != nil && c.Incomplete {
 			// In-flight evidence is contact only. Neither an omission nor
@@ -246,6 +245,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			return nil
 		}
 		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
+		w.checkinEvidence = c.Sample
 		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
 		for _, proof := range c.LegacyReleases {
 			if q.attempts[store.AttemptID(proof.Ref)] == nil {
@@ -1369,6 +1369,10 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	if _, held := j.DiskRetries[a.Machine]; held {
 		j.DiskRetries = maps.Clone(j.DiskRetries)
 		delete(j.DiskRetries, a.Machine)
+	}
+	if _, held := j.RAMRetries[a.Machine]; held {
+		j.RAMRetries = maps.Clone(j.RAMRetries)
+		delete(j.RAMRetries, a.Machine)
 	}
 	w.note(j.ID, "started")
 	if late && j.Attempt == a.Ref.Attempt && !j.State.Terminal() && j.CancelledAt == nil {

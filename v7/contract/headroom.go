@@ -115,3 +115,31 @@ func (r DiskRetry) Waiting(sample Sample) bool {
 	}
 	return true
 }
+
+// RAMRetry records the host RAM observed alongside an allocation refusal.
+type RAMRetry struct {
+	At      time.Time `json:"at"`
+	Usable  uint64    `json:"usable"`
+	Blocked bool      `json:"blocked"`
+	Reason  string    `json:"reason"`
+}
+
+func (s Sample) RAMRetry(reason string) RAMRetry {
+	retry := RAMRetry{At: s.At, Blocked: true, Reason: reason}
+	for _, p := range s.Pools {
+		if p.Name == "ram" && p.CapacityBytes > 0 {
+			retry.Usable = min(p.Ceiling(), p.FreeBytes-min(p.FreeBytes, p.AdmissionReserve()))
+			retry.Blocked = p.BlocksStart()
+			break
+		}
+	}
+	return retry
+}
+
+func (r RAMRetry) Waiting(sample Sample) bool {
+	if sample.MemoryStale || !sample.At.After(r.At) {
+		return true
+	}
+	current := sample.RAMRetry("")
+	return current.Blocked || current.Usable == 0 || !r.Blocked && current.Usable <= r.Usable
+}
