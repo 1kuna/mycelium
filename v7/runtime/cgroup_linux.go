@@ -21,7 +21,10 @@ import (
 	"mycelium/v7/contract"
 )
 
-const cgroupRoot = "/sys/fs/cgroup"
+const (
+	cgroupRoot = "/sys/fs/cgroup"
+	workerLeaf = "worker"
+)
 
 // cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
 // CPU weight, freeze and exact kill by the kernel.
@@ -56,11 +59,11 @@ func setupSlice(slice string) (string, error) {
 		return "", err
 	}
 	if self == slice {
-		leaf := filepath.Join(slice, "worker")
-		if err := os.MkdirAll(leaf, 0o755); err != nil {
+		self = filepath.Join(slice, workerLeaf)
+		if err := os.MkdirAll(self, 0o755); err != nil {
 			return "", err
 		}
-		if err := os.WriteFile(filepath.Join(leaf, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
+		if err := os.WriteFile(filepath.Join(self, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
 			return "", fmt.Errorf("runtime: move worker into its leaf: %w", err)
 		}
 	}
@@ -71,7 +74,45 @@ func setupSlice(slice string) (string, error) {
 	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte(controllers), 0); err != nil {
 		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
 	}
+	if err := setWorkerDiskWeight(slice, self); err != nil {
+		return "", err
+	}
 	return slice, nil
+}
+
+func setWorkerDiskWeight(slice, self string) error {
+	if self != filepath.Join(slice, workerLeaf) {
+		return nil
+	}
+	return setDiskWeight(self, contract.ControlDiskWeight)
+}
+
+// PreferQueueIO applies the installed queue's weight even when its unit
+// predates IOWeight. A standalone queue keeps the weight of its caller.
+func PreferQueueIO(unit string) error {
+	self, err := ownCgroup()
+	if err != nil {
+		return nil
+	}
+	return setQueueDiskWeight(self, unit)
+}
+
+func setQueueDiskWeight(self, unit string) error {
+	if filepath.Base(self) != unit {
+		return nil
+	}
+	path := filepath.Join(self, "io.weight")
+	current, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("runtime: read %s: %w", path, err)
+	}
+	if first, _, _ := strings.Cut(string(current), "\n"); first != "default 100" {
+		return nil // the service manager set a weight
+	}
+	return setDiskWeight(self, contract.ControlDiskWeight)
 }
 
 func ownCgroup() (string, error) {
@@ -149,11 +190,20 @@ func (g *cgroupGroup) configure(weight int, limit uint64) error {
 // Set the share on the attempt's outer group, a sibling of other attempts.
 // The file is absent where the I/O controller is unavailable.
 func (g *cgroupGroup) setDiskWeight(weight int) error {
-	path := filepath.Join(g.attemptPath(), "io.weight")
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+	return setDiskWeight(g.attemptPath(), weight)
+}
+
+func setDiskWeight(group string, weight int) error {
+	path := filepath.Join(group, "io.weight")
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	return os.WriteFile(path, []byte("default "+strconv.Itoa(weight)), 0)
+	if err != nil {
+		return fmt.Errorf("runtime: open %s: %w", path, err)
+	}
+	_, err = f.WriteString("default " + strconv.Itoa(weight))
+	return errors.Join(err, f.Close())
 }
 
 // SetDiskWeight also covers adopted trees created before io was delegated.

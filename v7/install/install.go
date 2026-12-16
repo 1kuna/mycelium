@@ -581,7 +581,7 @@ func (s Setup) UnitText() string {
 			// throttled writeback, and on ext4 every journal commit, the
 			// queue's fsyncs included, waits for it. Weights take effect where
 			// the device has a proportional I/O controller (BFQ or io.cost).
-			extra = "IOWeight=1000\n"
+			extra = fmt.Sprintf("IOWeight=%d\n", contract.ControlDiskWeight)
 		}
 		if s.Node.Path != "" {
 			extra += "Environment=" + strings.ReplaceAll(strconv.Quote("PATH="+s.Node.Path), "%", "%%") + "\n"

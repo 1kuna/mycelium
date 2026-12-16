@@ -142,6 +142,11 @@ func TestWorkerServiceLiveDelegation(t *testing.T) {
 	if first, _, _ := strings.Cut(string(data), "\n"); first != "default 120" {
 		t.Fatalf("io.weight = %q", data)
 	}
+	data, err = os.ReadFile(filepath.Join(s.Node.Slice, "worker", "io.weight"))
+	must(err)
+	if first, _, _ := strings.Cut(string(data), "\n"); first != "default 1000" {
+		t.Fatalf("worker io.weight = %q", data)
+	}
 	if !weighted.LiveTree() || adopted.Custody() != c || services() != before {
 		t.Fatal("migration changed worker invocation or attempt identity")
 	}
