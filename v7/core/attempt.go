@@ -14,27 +14,11 @@ import (
 	"mycelium/v7/store"
 )
 
-// Retry budgets (§2.2): production requeues at most twice after counted
-// infrastructure losses; everything else fails at the third.
-const (
-	productionRetries = 2
-	otherLosses       = 3
-)
-
-func lossExhausted(j *store.Job) bool {
-	if j.Spec.Class == "production" {
-		return j.InfraRetries >= productionRetries
-	}
-	return j.Losses+1 >= otherLosses
-}
-
-func recordLoss(j *store.Job) bool {
-	exhausted := lossExhausted(j)
+func recordLoss(j *store.Job) {
 	j.Losses++
-	if j.Spec.Class == "production" && !exhausted {
+	if j.Spec.Class == "production" {
 		j.InfraRetries++
 	}
-	return exhausted
 }
 
 const usageHalfLife = 24 * time.Hour
@@ -218,10 +202,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
 	case outcome == contract.OutcomeHostFault && (launchRetry || a.StartedAt != nil):
 		j.Cause = cause
-		if recordLoss(j) {
-			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
-			return
-		}
+		recordLoss(j)
 		if launchRetry {
 			recordRefusal(j, a.Machine)
 			deferWorker(j, a.Machine, cause, w.now)
@@ -251,10 +232,7 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, caus
 	if cause.DetailCode != "" {
 		finding = cause.DetailCode + ": " + finding
 	}
-	if recordLoss(j) {
-		q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "environment build retries exhausted. "+finding)
-		return
-	}
+	recordLoss(j)
 	q.requeue(w, j, "environment build failed on "+machine+": "+finding)
 }
 

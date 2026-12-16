@@ -131,9 +131,8 @@ consumes the window. `start_by` and `give_up_at` never pause.
 For a cold isolated Python build, `myce status` shows the bytes needed
 and the bytes available above the disk floor. When the worker records a larger reservation after `build_disk_limit`,
 the build can retry as soon as fresh disk evidence shows room for it.
-Infrastructure interruptions requeue it at most
-twice; its own failures don't retry. Other classes fail at the third
-infrastructure loss.
+Infrastructure interruptions requeue work under the same job ID and record
+the loss in its history. A command failure still ends the job.
 
 ## Job reply fields
 

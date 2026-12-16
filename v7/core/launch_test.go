@@ -143,7 +143,7 @@ func TestUpgradeKeepsExistingHeadroomDelay(t *testing.T) {
 	}
 }
 
-func TestRepeatedLaunchRefusalUsesInfrastructureBudget(t *testing.T) {
+func TestRepeatedLaunchRefusalKeepsJobRunnable(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -167,8 +167,18 @@ func TestRepeatedLaunchRefusalUsesInfrastructureBudget(t *testing.T) {
 		e.clock.Advance(contract.EnvironmentRetryDelay)
 	}
 	e.reopen()
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
-		got.Losses != 3 || got.InfrastructureRetries != 2 || got.Starts != 0 {
-		t.Fatalf("unexpected final state %s (%s), losses %d, retries %d, starts %d", got.State, got.DiagnosticCode, got.Losses, got.InfrastructureRetries, got.Starts)
+	if got := e.job(j.ID); got.State.Terminal() ||
+		got.Losses != 3 || got.InfrastructureRetries != 3 || got.Starts != 0 {
+		t.Fatalf("unexpected state %s (%s), losses %d, retries %d, starts %d", got.State, got.DiagnosticCode, got.Losses, got.InfrastructureRetries, got.Starts)
+	}
+	r := e.start("m1", "s1")
+	if r.Job != j.ID || r.Attempt != 4 {
+		t.Fatalf("unexpected replacement: %+v", r)
+	}
+	if err := e.complete("m1", "s1", r, true, contract.OutcomeAccepted, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateSucceeded {
+		t.Fatalf("replacement did not succeed: %+v", got)
 	}
 }

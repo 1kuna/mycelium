@@ -675,29 +675,35 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 	}
 }
 
-func TestProductionFailsAfterTwoInfrastructureRequeues(t *testing.T) {
-	e := newEnv(t)
-	s := spec("serve")
-	s.Class = "production"
-	j := e.submit(s)
-	for i := 0; i < 3; i++ {
-		r := e.start("m1", "s1")
-		if err := e.complete("m1", "s1", r, false, contract.OutcomeHostFault, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	got := e.job(j.ID)
-	if got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" || got.InfrastructureRetries != 2 {
-		t.Fatalf("%s %s retries=%d", got.State, got.DiagnosticCode, got.InfrastructureRetries)
-	}
-	s2 := spec("exp")
-	j2 := e.submit(s2)
-	for i := 0; i < 3; i++ {
-		r := e.start("m1", "s1")
-		e.complete("m1", "s1", r, false, contract.OutcomeHostFault, nil)
-	}
-	if got := e.job(j2.ID); got.State != contract.StateFailed || got.Losses != 3 {
-		t.Fatalf("experiment: %s losses=%d", got.State, got.Losses)
+func TestInfrastructureLossHistoryKeepsJobRunnable(t *testing.T) {
+	for _, class := range []string{"production", "experiment"} {
+		t.Run(class, func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("x")
+			s.Class = class
+			j := e.submit(s)
+			for i := 0; i < 3; i++ {
+				r := e.start("m1", "s1")
+				if err := e.complete("m1", "s1", r, false, contract.OutcomeHostFault, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.reopen()
+			r := e.start("m1", "s1")
+			if r.Job != j.ID || r.Attempt != 4 {
+				t.Fatalf("unexpected replacement: %+v", r)
+			}
+			if err := e.complete("m1", "s1", r, true, contract.OutcomeAccepted, nil); err != nil {
+				t.Fatal(err)
+			}
+			retries := 0
+			if class == "production" {
+				retries = 3
+			}
+			if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Losses != 3 || got.InfrastructureRetries != retries {
+				t.Fatalf("unexpected result: %+v", got)
+			}
+		})
 	}
 }
 
@@ -1788,8 +1794,8 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 }
 
 // An opaque setup failure stays a host fault. Try another eligible host
-// before spending another retry on the first, and count the bounded budget
-// even though the command never started.
+// before retrying the first, and record the loss even though the command
+// never started.
 func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
@@ -1821,12 +1827,21 @@ func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	e.tick()
 	third := find(e.checkin("m1", "s1"), contract.ActStart)
 	if third == nil {
-		t.Fatal("last retry was not offered")
+		t.Fatal("first route was not offered again")
 	}
 	refuse("m1", "s1", third)
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
-		got.InfrastructureRetries != 2 || got.Starts != 0 {
-		t.Fatalf("setup refusals bypassed the infrastructure budget: %+v", got)
+	if got := e.job(j.ID); got.State.Terminal() || got.Losses != 3 || got.InfrastructureRetries != 3 || got.Starts != 0 {
+		t.Fatalf("unexpected setup refusal history: %+v", got)
+	}
+	r := e.start("m2", "s2")
+	if r.Job != j.ID || r.Attempt != 4 {
+		t.Fatalf("unexpected replacement: %+v", r)
+	}
+	if err := e.complete("m2", "s2", r, true, contract.OutcomeAccepted, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateSucceeded {
+		t.Fatalf("replacement did not succeed: %+v", got)
 	}
 }
 
@@ -1981,7 +1996,7 @@ func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 	}
 }
 
-func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
+func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -2127,10 +2142,10 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	host, id = selectBuild()
 	fail(host, id, 3)
 	e.tick()
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
-		got.InfrastructureRetries != 2 || got.Losses != 3 || got.Attempt != 0 || got.ExecutionCause == nil ||
-		got.ExecutionCause.DetailCode != detail || got.ExecutionCause.Reason != reason || !strings.Contains(got.Reason, reason) {
-		t.Fatalf("cold build did not exhaust the budget without a grant: %+v", got)
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.DiagnosticCode != "" ||
+		got.InfrastructureRetries != 3 || got.Losses != 3 || got.Attempt != 0 || got.ExecutionCause == nil ||
+		got.ExecutionCause.DetailCode != detail || got.ExecutionCause.Reason != reason {
+		t.Fatalf("unexpected cold build state: %+v", got)
 	}
 	history, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
 	for _, entry := range history.Entries {
@@ -2143,13 +2158,9 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	}) {
 		t.Fatalf("missing prewarm finding in attempt-0 history: %+v, %v", history, err)
 	}
-	for _, host := range hosts {
-		if r := check(host); r.PrepareID != "" {
-			t.Fatalf("requested a fourth build on %s: %+v", host, r)
-		}
-	}
-	if heads, _, err := e.q.CompletionHeads(e.ctx, e.clock.Now()); err != nil || len(heads) != 1 || heads[0].Payload.JobID != j.ID {
-		t.Fatalf("expected a single completion obligation: %+v, %v", heads, err)
+	selectBuild()
+	if heads, _, err := e.q.CompletionHeads(e.ctx, e.clock.Now()); err != nil || len(heads) != 0 {
+		t.Fatalf("reported a completion for a job still preparing: %+v, %v", heads, err)
 	}
 }
 

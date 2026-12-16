@@ -1456,8 +1456,7 @@ var placementState = map[string]bool{
 }
 
 // deterministic are the launch refusals a rerun on the same machine meets
-// again. Environment builds use typed recipe faults or the infrastructure
-// budget instead.
+// again. Environment builds report typed recipe or host faults.
 var deterministic = map[string]bool{"launch_failed": true, "attempt_dirs": true, "custody_unwritable": true}
 
 // refused records a deterministic launch refusal. A machine that refused
