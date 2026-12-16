@@ -306,7 +306,7 @@ type pruneResult struct {
 // PruneRecords runs one retention pass as ordered decisions.
 func (m *Member) PruneRecords(ctx context.Context) error {
 	if err := m.read(ctx, func(v *paged.View) error {
-		active, err := detachedExpiryActive(v)
+		active, err := hasJobFacts(v)
 		if err == nil && !active {
 			return errSingleWriter
 		}

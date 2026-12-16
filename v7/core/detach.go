@@ -71,7 +71,7 @@ func (s *jobStep) recordPayloads(j *pagedJob) error {
 	if len(ranges) == 0 {
 		return nil
 	}
-	active, err := detachedExpiryActive(s.v)
+	active, err := hasJobFacts(s.v)
 	if err != nil || !active {
 		return err
 	}
@@ -89,8 +89,7 @@ var jobSpaces = []paged.Space{paged.Family, paged.Piece, paged.History, paged.Jo
 func detachRecord(v *paged.View, j *pagedJob, row int64) (detachedJob, error) {
 	d := detachedJob{ID: j.ID, row: row, Ranges: payloadRanges(j, 0)}
 	owner := store.Column(store.Jobs, row, "data").Seq
-	// Row-based keys remain reserved by the cursor, including a seed
-	// already missing its immutable spec. Delivery rows have a separate
+	// Row-based keys remain reserved by the cursor. Delivery rows have a separate
 	// allocator and lifetime, even if their row number happens to match.
 	for _, space := range jobSpaces {
 		d.Ranges = append(d.Ranges, paged.Key{Space: space, Owner: owner})
@@ -115,8 +114,8 @@ func detachRecord(v *paged.View, j *pagedJob, row int64) (detachedJob, error) {
 	return d, nil
 }
 
-func detachedExpiryActive(v *paged.View) (bool, error) {
-	key := maintenanceKey(detachedExpiryVersion, 0)
+func hasJobFacts(v *paged.View) (bool, error) {
+	key := store.JobLinksKey(0)
 	found, err := v.Seek(key)
 	if err == io.EOF {
 		return false, nil
@@ -129,7 +128,7 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 		if v.Root() != base {
 			return paged.ErrBase
 		}
-		if active, err := detachedExpiryActive(v); err != nil {
+		if active, err := hasJobFacts(v); err != nil {
 			return err
 		} else if !active {
 			return paged.ErrBase

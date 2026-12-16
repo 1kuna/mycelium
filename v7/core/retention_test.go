@@ -362,6 +362,9 @@ func TestDetachedRecovery(t *testing.T) {
 		return out
 	}
 	prune(pruneObservations, 0)
+	clean := r
+	r = planCopy(t, clean)
+	legacyProjection(t, r)
 	if prune(pruneJobs, 0).Next == 0 {
 		t.Fatal("expected interrupted previous-release deletion")
 	}
@@ -379,20 +382,9 @@ func TestDetachedRecovery(t *testing.T) {
 		}
 		return nil
 	}))
-	indexJobLinks(t, r)
-	// Check in before even the first cleanup command. This restored attempt
-	// used to send the worker down the missing source-slot path.
-	report := workerRound(1)
-	broken := ran
-	broken.Attempt += 2
-	report.Attempts = []contract.AttemptReport{{Ref: broken, Phase: contract.PhaseReleased}}
-	checkinCommand(t, r, report, term)
-	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
-		if _, ok, err := readCustodyAttempt(v, broken); err != nil || ok {
-			t.Fatalf("partially deleted attempt visible after activation: %v", err)
-		}
-		return nil
-	}))
+	refusePartial(t, r, old.ID)
+	must(t, r.data.Close())
+	r = clean
 	var next uint64
 	interruptions := 0
 	for {
@@ -414,7 +406,7 @@ func TestDetachedRecovery(t *testing.T) {
 		}
 		jobCommandAt(t, r, command.Request{Op: command.Cancel, First: family.ID}, nil, choices())
 		must(t, r.data.Read(e.ctx, func(v *paged.View) error {
-			if active, err := detachedExpiryActive(v); err != nil || !active {
+			if active, err := hasJobFacts(v); err != nil || !active {
 				t.Fatalf("lost activation: %v", err)
 			}
 			if err := v.Verify(); err != nil {

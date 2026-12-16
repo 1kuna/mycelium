@@ -3,10 +3,11 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,7 +43,7 @@ func measureActivation(t *testing.T, e *executor) {
 	owner := &terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: e.data.Current().Term, exec: e}
 	m := &Member{memberOwner: owner, exec: e, clock: owner.clock}
 	must(t, e.data.ReadActivation(ctx, func(v *paged.View) error {
-		if active, err := detachedExpiryActive(v); err != nil {
+		if active, err := hasJobFacts(v); err != nil {
 			return err
 		} else if active {
 			t.Fatal("copy is already activated")
@@ -53,7 +54,14 @@ func measureActivation(t *testing.T, e *executor) {
 		return nil
 	}))
 	start := time.Now()
-	must(t, m.activate(ctx, owner.term))
+	err := m.activate(ctx, owner.term)
+	var partial partialRecords
+	if errors.As(err, &partial) {
+		t.Logf("legacy_partial=%d first=%v", len(partial), []string(partial[:min(5, len(partial))]))
+		t.FailNow()
+	}
+	must(t, err)
+	t.Log("legacy_partial=0")
 	elapsed := time.Since(start)
 	must(t, e.data.ReadActivation(ctx, func(v *paged.View) error {
 		return planRows(v, store.Jobs, func(v *paged.View, row int64) error {
@@ -86,6 +94,7 @@ func TestActivationBackup(t *testing.T) {
 	env := newEnv(t)
 	env.submit(spec("original"))
 	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
 	must(t, e.data.PrepareIndex(t.Context()))
 	copyDir := t.TempDir()
 	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(copyDir, "projection.db")))
@@ -252,6 +261,7 @@ func TestActivationCancelled(t *testing.T) {
 // from every committed boundary, including the final removed job.
 func TestActivationBoundaries(t *testing.T) {
 	e, _, _ := migrateCommands(t, newEnv(t))
+	legacyProjection(t, e)
 	c := workerRound(1)
 	c.ControlBytes = contract.ControlBytes
 	c.SetupPermits = 1
@@ -300,38 +310,28 @@ func TestActivationBoundaries(t *testing.T) {
 				return nil
 			}))
 		}
-		indexJobLinks(t, copy)
-		checkinCommand(t, copy, c, 2)
-		drainExpired(t, copy)
-		must(t, copy.data.Read(t.Context(), func(v *paged.View) error {
-			for _, key := range keys {
-				if err := v.Copy(key, io.Discard); !errors.Is(err, paged.ErrMissing) {
-					t.Fatalf("boundary %d stranded %v: %v", boundary, key, err)
+		if boundary > 0 && next != 0 {
+			refusePartial(t, copy, ref.Job)
+		} else {
+			indexJobLinks(t, copy)
+			checkinCommand(t, copy, c, 2)
+			drainExpired(t, copy)
+			must(t, copy.data.Read(t.Context(), func(v *paged.View) error {
+				for _, table := range []string{store.Jobs, store.Attempts, store.Logs, store.Ledger} {
+					if _, more, err := store.NextRow(v, table, paged.Key{}); more || err != nil {
+						t.Fatalf("boundary %d retained %s: %v", boundary, table, err)
+					}
 				}
-			}
-			for _, table := range []string{store.Jobs, store.Attempts, store.Logs, store.Ledger} {
-				if _, more, err := store.NextRow(v, table, paged.Key{}); more || err != nil {
-					t.Fatalf("boundary %d retained %s: %v", boundary, table, err)
+				if boundary == 0 {
+					for _, key := range keys {
+						if err := v.Copy(key, io.Discard); !errors.Is(err, paged.ErrMissing) {
+							t.Fatalf("stranded %v: %v", key, err)
+						}
+					}
 				}
-			}
-			r, err := v.Seek(store.JobLinksKey(1))
-			if err != nil && err != io.EOF {
-				return err
-			}
-			if r.Space == paged.Maintenance && r.Owner == store.JobReferences {
-				t.Fatalf("boundary %d stranded job facts %v", boundary, r.Key)
-			}
-			for _, space := range slices.Concat(jobSpaces, []paged.Space{paged.Attempt}) {
-				rec, err := v.Seek(paged.Key{Space: space})
-				if err != nil && err != io.EOF {
-					return err
-				}
-				if rec.Space == space {
-					t.Fatalf("boundary %d stranded %v", boundary, rec.Key)
-				}
-			}
-			return v.Verify()
-		}))
+				return v.Verify()
+			}))
+		}
 		must(t, copy.data.Close())
 		if boundary > 0 && next == 0 {
 			t.Logf("verified %d old prune boundaries", boundary)
@@ -342,4 +342,127 @@ func TestActivationBoundaries(t *testing.T) {
 		must(t, json.Unmarshal(receipt.Result, &out))
 		next = out.Next
 	}
+}
+
+// Reproduce a projection written before compact job facts existed.
+func legacyProjection(t *testing.T, e *executor) {
+	t.Helper()
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		prefix := store.JobLinksKey(0)
+		for rec, err := b.View().Seek(prefix); ; rec, err = b.View().Seek(prefix) {
+			if err == io.EOF || err == nil && (rec.Space != prefix.Space || rec.Owner != prefix.Owner) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if err := b.Delete(rec.Key); err != nil {
+				return err
+			}
+		}
+	}))
+}
+
+func refusePartial(t *testing.T, e *executor, id string) {
+	t.Helper()
+	ctx := t.Context()
+	before := e.data.Current()
+	owner := &terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: before.Term, exec: e}
+	m := &Member{memberOwner: owner, exec: e, clock: owner.clock}
+	err := m.activate(ctx, before.Term)
+	var partial partialRecords
+	if !errors.As(err, &partial) || len(partial) != 1 || partial[0] != id || !strings.Contains(err.Error(), "legacy_partial=1") {
+		t.Fatalf("expected refusal for %s: %v", id, err)
+	}
+	if e.data.Current() != before {
+		t.Fatal("refusal changed root")
+	}
+	must(t, e.data.Read(ctx, func(v *paged.View) error { return v.Verify() }))
+}
+
+func TestActivationOutputs(t *testing.T) {
+	env := newEnv(t)
+	outputs := contract.FileManifest{}
+	for i := range 13 {
+		outputs[fmt.Sprint(i)] = ref(i + 1)
+	}
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "outputs", Spec: spec("outputs"), Outputs: outputs, State: contract.StateSucceeded, FinishedAt: tptr(t0), Queued: t0, Revision: 1})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(time.Hour).UnixNano()}, workerChoices(e, 2))
+	refusePartial(t, e, "outputs")
+}
+
+func TestActivationResumed(t *testing.T) {
+	env := newEnv(t)
+
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		j := &store.Job{ID: "resumed", Checkpoint: &store.Checkpoint{Generation: 1, Marker: ref(1), Files: contract.FileManifest{"state": ref(2)}}, State: contract.StateFailed, Diagnostic: "infrastructure_retries_exhausted", Attempt: 3, FinishedAt: tptr(t0), Spec: spec("run"), Queued: t0, WaitingSince: t0, Revision: 1}
+		if err := tx.PutJob(j); err != nil {
+			return err
+		}
+		for i := 1; i <= 3; i++ {
+			a := &store.Attempt{Ref: contract.AttemptRef{Job: j.ID, Attempt: i}, Released: true, EndedAt: tptr(t0)}
+			if err := tx.PutAttempt(a); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(time.Hour).UnixNano()}, workerChoices(e, 2))
+	jobCommandAt(t, e, command.Request{Op: command.Resume, First: "resumed"}, contract.ResumeJobRequest{}, workerChoices(e, 2))
+	refusePartial(t, e, "resumed")
+}
+
+func TestActivationHeldCompletion(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		j := &store.Job{ID: "held", Spec: spec("run"), State: contract.StateSucceeded, Attempt: 4, Notify: "done", FinishedAt: tptr(t0), Queued: t0, Revision: 1}
+		if err := tx.PutJob(j); err != nil {
+			return err
+		}
+		for i := 1; i <= 4; i++ {
+			a := &store.Attempt{Ref: contract.AttemptRef{Job: j.ID, Attempt: i}, Released: i < 4, EndedAt: tptr(t0)}
+			if err := tx.PutAttempt(a); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		k, err := store.PagedData(b.View(), store.Attempts, "held/3")
+		if err != nil {
+			return err
+		}
+		return b.Delete(paged.Key{Space: paged.Attempt, Owner: k.Seq, Seq: 1})
+	}))
+	refusePartial(t, e, "held")
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		j, err := loadControl(v, "held")
+		if err != nil {
+			return err
+		}
+		a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: "held", Attempt: 4})
+		if err != nil || !ok || a.Released || j.State != contract.StateSucceeded || j.Notify != "done" {
+			t.Fatalf("lost completion or custody: %s %+v %v", j.State, a, err)
+		}
+		return nil
+	}))
 }

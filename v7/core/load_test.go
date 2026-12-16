@@ -138,7 +138,18 @@ func TestActivationRate(t *testing.T) {
 				env.q.Close()
 				seed(t, env.cfg.DB, finished, n-finished)
 				env.open()
+				_, err := env.q.db.Write(func(tx *store.Tx) error {
+					for i := range finished {
+						ref := contract.AttemptRef{Job: fmt.Sprintf("job%06d", i), Attempt: 1}
+						if err := tx.PutAttempt(&store.Attempt{Ref: ref, EndedAt: tptr(t0), Released: true}); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				must(t, err)
 				e, _, _ := migrateCommands(t, env)
+				legacyProjection(t, e)
 				measureActivation(t, e)
 			})
 		}

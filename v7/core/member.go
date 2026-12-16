@@ -80,7 +80,7 @@ func (m *Member) activate(ctx context.Context, term uint64) error {
 			return shared.ErrUnavailable
 		}
 		var err error
-		active, err = detachedExpiryActive(v)
+		active, err = hasJobFacts(v)
 		return err
 	}); err != nil {
 		return err
