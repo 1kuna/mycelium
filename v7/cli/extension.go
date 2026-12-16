@@ -2,8 +2,7 @@ package cli
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -259,7 +258,7 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		return errors.New("FAIL: digest mismatch")
 	}
 	id := deviceID(r.platform, r.device)
-	spec := contract.Spec{Name: "extension-check", Project: checkProject, SubmissionKey: newCheckID(), RequireTarget: true,
+	spec := contract.Spec{Name: "extension-check", Project: checkProject, RequireTarget: true,
 		Extension: r.selector, ExtensionDigest: e.Digest, AllowedMachines: []string{r.host},
 		Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{r.platform}}}, WallTime: r.timeout.String(),
 		ExclusiveDevice: r.reserve}
@@ -268,6 +267,13 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		spec.RequirementReasons = map[string]string{"device": "architecture: extension check on this device"}
 	}
 	spec.ExtensionCheck, _ = json.Marshal(map[string]string{"work": "extension:" + e.Name, "timeout": r.timeout.String()})
+	// Hash the resolved check spec so equivalent CLI invocations replay
+	// the same job. The extension digest also identifies its bundled baseline.
+	identity, err := json.Marshal(spec)
+	if err != nil {
+		return err
+	}
+	spec.SubmissionKey = fmt.Sprintf("check-%x", sha256.Sum256(identity))
 	if err := checkTarget(ctx, c, spec, r.host, r.platform); err != nil {
 		return err
 	}
@@ -334,10 +340,4 @@ func checkTarget(ctx context.Context, c *client.Client, spec contract.Spec, host
 		msg += ": " + why
 	}
 	return errors.New(msg)
-}
-
-func newCheckID() string {
-	b := make([]byte, 16)
-	rand.Read(b)
-	return hex.EncodeToString(b)
 }
