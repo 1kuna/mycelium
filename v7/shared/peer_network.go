@@ -34,6 +34,17 @@ type peerNetwork struct {
 	limits peerLimits
 }
 
+func (n *peerNetwork) checkinSpillReady() bool {
+	protocol := checkinSpillProtocol(controlPeer)
+	for _, route := range n.routes {
+		w := route.writer.Load()
+		if w == nil || w.sockets.control.ConnectionState().NegotiatedProtocol != protocol {
+			return false
+		}
+	}
+	return true
+}
+
 func newPeerNetwork(ctx context.Context, cluster [16]byte, member uint64, certificate tls.Certificate, peers []peerEndpoint, limits peerLimits) (*peerNetwork, error) {
 	if !limits.valid() || len(peers) == 0 || len(peers) >= maxMembers {
 		return nil, ErrInvalidBootstrap

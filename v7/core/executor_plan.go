@@ -236,6 +236,7 @@ func placementAt(v *paged.View, q *Queue, f command.Facts) (*placementInputs, er
 		// present here. Freshness, allowance and RAM admission are already
 		// evaluated against the original sample by machineView.
 		view.Sample.At = time.Time{}
+		view.Sample.DiskAt = time.Time{}
 		view.Sample.Sequence = 0
 		inputs.workers[id] = placementWorker{view, m.stagingRoot}
 	}

@@ -198,9 +198,8 @@ type leaveRequest struct {
 }
 
 type custodySpill struct {
-	log   []byte
-	chunk int
-	next  uint64
+	log  []byte
+	next uint64
 }
 
 // A current evidence upload and the previous machine may each occupy the
@@ -209,6 +208,7 @@ type custodySpill struct {
 // before selecting or touching either payload.
 type custodyBase struct {
 	spill           *custodySpill
+	spillAllowed    func() error
 	packed          bytes.Buffer
 	extensions      []paged.Key
 	openingMachines map[string]*machine
@@ -343,6 +343,7 @@ const (
 	custodyFleet
 	custodyDeletions
 	custodyHeads
+	custodySpillLog
 )
 
 const (
@@ -479,6 +480,8 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 		err = s.readStaging()
 	case custodyDecide:
 		err = s.writeDecision()
+	case custodySpillLog:
+		err = s.writeSpill()
 	case custodyIndex:
 		err = s.jobStep.advance()
 		if s.Phase == jobDequeue {
@@ -500,9 +503,6 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 // until the entire log is present. Reopening can then derive the same bytes
 // from the original sample, grants and command, skipping the durable prefix.
 func (s *custodyStep) writeDecision() error {
-	if s.Outputs != 0 && s.req.custodyBase.spill != nil {
-		return s.writeSpill()
-	}
 	if err := s.decide(); err != nil {
 		return err
 	}
@@ -512,7 +512,7 @@ func (s *custodyStep) writeDecision() error {
 	for _, w := range s.writes {
 		pages += (len(w.Data) + paged.PageSize - 1) / paged.PageSize
 	}
-	if s.req.op != command.Checkin || s.Outputs == 0 && pages <= available {
+	if s.req.op != command.Checkin || pages <= available {
 		for _, w := range s.writes {
 			if err := b.Put(w.Key, 0, int64(len(w.Data)), bytes.NewReader(w.Data)); err != nil {
 				return err
@@ -520,33 +520,63 @@ func (s *custodyStep) writeDecision() error {
 		}
 		return writeCustodyPages(b, custodyOutput, &s.Outputs, s.output.Bytes())
 	}
+	if err := s.buildSpill(); err != nil {
+		return err
+	}
+	// The decision can use every page for reads. Start writing on a
+	// fresh step with the same budget on both the leader and replay.
+	s.c.Phase = custodySpillLog
+	return nil
+}
+
+func (s *custodyStep) buildSpill() error {
+	base := s.req.custodyBase
+	if base.spillAllowed != nil {
+		if err := base.spillAllowed(); err != nil {
+			return err
+		}
+	}
 	for i := range s.writes {
 		if err := s.enqueueEdit(custodyEdit{Write: &s.writes[i]}); err != nil {
 			return err
 		}
 	}
-	// The command holds the serialized bytes only while spilling. Reuse
-	// the first step's chunk size so replay after a restart (which must
-	// read the inputs again) takes exactly the same number of steps.
-	s.req.custodyBase.spill = &custodySpill{log: s.output.Bytes(), chunk: available * paged.PageSize, next: s.c.Phase}
-	return s.writeSpill()
+	base.spill = &custodySpill{log: s.output.Bytes(), next: s.c.Phase}
+	return nil
 }
 
 func (s *custodyStep) writeSpill() error {
-	spill := s.req.custodyBase.spill
+	base := s.req.custodyBase
+	b := s.tx.Batch()
+	if base.spill == nil {
+		// Only the log prefix has changed since custodyDecide. Regenerate
+		// the same bytes on the private snapshot before appending to it.
+		err := b.RebuildInput(func(v *paged.View) error {
+			s.v = v
+			return s.decide()
+		})
+		if err != nil {
+			return err
+		}
+		if err := s.buildSpill(); err != nil {
+			return err
+		}
+		s.c.Phase = custodySpillLog
+	}
+	spill := base.spill
 	offset := s.Outputs * paged.PageSize
-	if offset >= uint64(len(spill.log)) || spill.chunk == 0 {
+	if offset >= uint64(len(spill.log)) {
 		return paged.ErrCorrupt
 	}
 	pending := spill.log[offset:]
-	if len(pending) > spill.chunk {
-		pending = pending[:spill.chunk]
-		s.c.Phase = custodyDecide
+	chunk := b.RemainingPages() * paged.PageSize
+	if len(pending) > chunk {
+		pending = pending[:chunk]
 	} else {
 		s.c.Phase = spill.next
-		s.req.custodyBase.spill = nil
+		base.spill = nil
 	}
-	return writeCustodyPages(s.tx.Batch(), custodyOutput, &s.Outputs, pending)
+	return writeCustodyPages(b, custodyOutput, &s.Outputs, pending)
 }
 
 func custodyPage(owner, number uint64) paged.Key {

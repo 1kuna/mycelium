@@ -65,7 +65,7 @@ func TestLoadStalePlan(t *testing.T) {
 				f := workerChoices(e, 2)
 				ctx, err := e.propose(t.Context(), in, f, 2)
 				must(t, err)
-				checkinCommand(t, e, workerRound(uint64(2*i+1)), 2)
+				checkinCommand(t, e, diskHeartbeat(uint64(2*i+1)), 2)
 				now := time.Now()
 				admitted := workerChoices(e, 2)
 				admitted.Clock, admitted.Seed = f.Clock, f.Seed
@@ -79,7 +79,7 @@ func TestLoadStalePlan(t *testing.T) {
 				must(t, err)
 				must(t, x.publish(ctx, in, final))
 				queued := time.Since(now)
-				checkinCommand(t, e, workerRound(uint64(2*i+2)), 2)
+				checkinCommand(t, e, diskHeartbeat(uint64(2*i+2)), 2)
 				if i > 0 {
 					prepare = append(prepare, redo)
 					wait = append(wait, queued)
@@ -92,7 +92,7 @@ func TestLoadStalePlan(t *testing.T) {
 			if reused != 20 {
 				t.Fatalf("validated %d of 20 equivalent heartbeat plans", reused)
 			}
-			t.Logf("validated %d of 21 passes", reused)
+			t.Logf("reused %d of 20 plans after equivalent disk refreshes (plus initial registration)", reused)
 			t.Logf("admission p50/p99 %v/%v, queued %v/%v, check-in %v/%v", prepare[9], prepare[19], wait[9], wait[19], check[9], check[19])
 		})
 	}

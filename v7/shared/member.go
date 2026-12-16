@@ -47,7 +47,7 @@ type Member struct {
 }
 
 func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram) (*Member, error) {
-	if cfg.Clock == nil || cfg.Tick <= 0 || program.Data == nil || len(cfg.Peers) != 2 {
+	if cfg.Clock == nil || cfg.Tick <= 0 || program.Data == nil || program.Prepare == nil || len(cfg.Peers) != 2 {
 		return nil, ErrInvalidBootstrap
 	}
 	current := program.Data.Current()
@@ -108,6 +108,11 @@ func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram
 	network, err := newPeerNetwork(ctx, program.Data.Current().Cluster, cfg.Member, cfg.Identity, endpoints, limits)
 	if err != nil {
 		return nil, err
+	}
+	prepare := program.Prepare
+	program.Prepare = func(ctx context.Context, in command.Input, src *io.SectionReader, f command.Facts) (Candidate, error) {
+		ctx = context.WithValue(ctx, checkinSpillCapability{}, network.checkinSpillReady)
+		return prepare(ctx, in, src, f)
 	}
 	conf := Config{ReplicaID: cfg.ReplicaID, Clock: cfg.Clock, Transport: network, LocalTimeout: cfg.LocalTimeout, CommitTimeout: cfg.CommitTimeout}
 	d, err := newAsyncDriver(ctx, conf, disk, program, window, network.send, network.prepare, network.reply)

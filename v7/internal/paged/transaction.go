@@ -127,6 +127,25 @@ func (s *stepTx) charge(size int64, writing bool) error {
 // RemainingPages is shared by all reads and writes of this logical step.
 func (b *Batch) RemainingPages() int { return int(b.step.pages) }
 
+// RebuildInput reconstructs an ephemeral input from the private generation
+// after restart. It uses a separate read meter on the same SQL snapshot so
+// recovery leaves the continuation's write budget and step count unchanged.
+func (b *Batch) RebuildInput(fn func(*View) error) error {
+	v := b.View()
+	work := newStep(b.step.Tx, &b.store.pages)
+	work.cache, work.radix = b.step.cache, b.step.radix
+	work.operations = b.step.operations
+	v.step = work
+	defer b.store.recordStep(work)
+	if err := fn(v); err != nil {
+		return err
+	}
+	if work.operations < 0 {
+		return busy("rebuild input operations exhausted")
+	}
+	return nil
+}
+
 // ReserveInput accounts for a transfer from the verified command's
 // private scratch store. Call before fetching the payload, on the same
 // view as the resulting writes.

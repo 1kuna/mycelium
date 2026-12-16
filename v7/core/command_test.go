@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -35,6 +36,7 @@ import (
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/plan"
+	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
 
@@ -3523,7 +3525,7 @@ variants:
 				got = checkinCommand(t, r, c, 2)
 			} else {
 				var run *execution
-				r, run = replayWorkerRound(t, r, c, func(cur *paged.Cursor) bool {
+				r, run = replayWorkerRound(t, r, c, func(_ *paged.Batch, cur *paged.Cursor) bool {
 					if cur.Phase != custodyExtensions || cur.Pair[0].Offset == 0 {
 						return false
 					}
@@ -4180,7 +4182,7 @@ func TestCommandStagedLaunch(t *testing.T) {
 	checkPools(t, replica)
 }
 
-func replayWorkerRound(t *testing.T, e *executor, c contract.Checkin, stop func(*paged.Cursor) bool) (*executor, *execution) {
+func replayWorkerRound(t *testing.T, e *executor, c contract.Checkin, stop func(*paged.Batch, *paged.Cursor) bool) (*executor, *execution) {
 	t.Helper()
 	ctx := t.Context()
 	dir, saved := t.TempDir(), t.TempDir()
@@ -4203,7 +4205,7 @@ func replayWorkerRound(t *testing.T, e *executor, c contract.Checkin, stop func(
 	for !interrupted {
 		_, done, err := r.data.StepIndexed(ctx, replay.binding, facts.Steps, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
 			done, err := replay.run(b, c)
-			interrupted = stop(c)
+			interrupted = stop(b, c)
 			return done, err
 		})
 		must(t, err)
@@ -4235,7 +4237,7 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 	c.Sample.Sequence, c.Retry, c.Version = c.Round, false, "updated"
 	elapsed := 5 * time.Second
 	c.BuildTimes = []contract.BuildTime{{Index: 0, Build: &elapsed}}
-	r, run := replayWorkerRound(t, e, c, func(cur *paged.Cursor) bool {
+	r, run := replayWorkerRound(t, e, c, func(_ *paged.Batch, cur *paged.Cursor) bool {
 		return cur.Phase == custodyWrite
 	})
 	must(t, r.data.Read(ctx, func(v *paged.View) error {
@@ -4289,15 +4291,26 @@ func TestCheckinLargeOffers(t *testing.T) {
 			}
 			e.tick()
 			r, _, _ := migrateCommands(t, e)
+			checkinRoundProgress(t, planCopy(t, r), c)
+			if count == 2 {
+				in, wire := captureAdmin(t, command.Request{Op: command.Checkin}, c)
+				blocked, _, err := r.begin(t.Context(), in, bytes.NewReader(wire), workerChoices(r, 2), false)
+				must(t, err)
+				blocked.request.custodyBase.spillAllowed = func() error { return shared.ErrUnavailable }
+				_, err = blocked.finishPrivate(t.Context())
+				if !errors.Is(err, shared.ErrUnavailable) || r.data.Current() != blocked.binding.Base {
+					t.Fatalf("unsupported spill: %v", err)
+				}
+			}
 			// All headers fit the launch protocol separately. Together with
 			// the reply and sample they exceed one private step.
-			replica, run := replayWorkerRound(t, r, c, func(cursor *paged.Cursor) bool {
+			replica, run := replayWorkerRound(t, r, c, func(_ *paged.Batch, cursor *paged.Cursor) bool {
 				// Two offers fill the log in one step after moving the
 				// metadata into it. Three require a durable prefix.
 				if count == 2 {
 					return cursor.Phase == custodyWrite
 				}
-				if cursor.Phase != custodyDecide {
+				if cursor.Phase != custodySpillLog {
 					return false
 				}
 				var progress custodyProgress
@@ -4332,6 +4345,98 @@ func TestCheckinLargeOffers(t *testing.T) {
 			}
 			checkPools(t, replica)
 		})
+	}
+}
+
+type roundWaitClock struct {
+	contract.SystemClock
+	calls            atomic.Int32
+	admitted, queued chan struct{}
+}
+
+func (c *roundWaitClock) Now() time.Time {
+	now := time.Now()
+	switch c.calls.Add(1) {
+	case 2:
+		// Start both callers after the large round owns the writer.
+		close(c.admitted)
+		<-c.queued
+		return time.Now()
+	case 4:
+		close(c.queued)
+	}
+	return now
+}
+
+func checkinRoundProgress(t *testing.T, e *executor, c contract.Checkin) {
+	t.Helper()
+	ctx := t.Context()
+	clock := &roundWaitClock{admitted: make(chan struct{}), queued: make(chan struct{})}
+	o := terminalOwner{clock: clock, exec: e, ctx: ctx, term: 2}
+	f := workerChoices(e, o.term)
+	other := workerRound(1)
+	other.Machine = "unrelated"
+	spec := spec("concurrent")
+	spec.SubmissionKey = "concurrent-submit"
+	type decision struct {
+		in  command.Input
+		raw []byte
+	}
+	inputs := make([]decision, 3)
+	inputs[0].in, inputs[0].raw = captureAdmin(t, command.Request{Op: command.Checkin}, c)
+	inputs[1].in, inputs[1].raw = captureAdmin(t, command.Request{Op: command.Submit}, spec)
+	inputs[2].in, inputs[2].raw = captureAdmin(t, command.Request{Op: command.Checkin}, other)
+	type result struct {
+		candidate shared.Candidate
+		root      paged.Root
+		err       error
+	}
+	var results [3]chan result
+	for i, input := range inputs {
+		if i == 1 {
+			<-clock.admitted
+		}
+		results[i] = make(chan result, 1)
+		go func() {
+			src := io.NewSectionReader(bytes.NewReader(input.raw), 0, int64(len(input.raw)))
+			candidate, root, err := o.Decide(ctx, 2, input.in, src, f, false, nil)
+			results[i] <- result{candidate, root, err}
+		}()
+	}
+	large, submit, checkin := <-results[0], <-results[1], <-results[2]
+	for _, r := range []result{large, submit, checkin} {
+		must(t, r.err)
+	}
+	if min(submit.root.Index, checkin.root.Index) != large.root.Index+1 ||
+		max(submit.root.Index, checkin.root.Index) != large.root.Index+2 {
+		t.Fatalf("queued commands did not commit after the large round: %d, %d, %d", large.root.Index, submit.root.Index, checkin.root.Index)
+	}
+	t.Logf("large round prepare %v, apply %v, concurrent submit wait %v, unrelated check-in wait %v",
+		large.candidate.Timing.Prepare, large.candidate.Timing.Apply, submit.candidate.Timing.Wait, checkin.candidate.Timing.Wait)
+}
+
+func TestCheckinDecisionReadsFullStep(t *testing.T) {
+	env := newEnv(t)
+	// A valid policy with a large comment uses the entire decision meter.
+	// The first check-in still needs to record its sample, reply and receipt.
+	policy := "version: 1\n#" + strings.Repeat("x", (paged.StepPages-2)*paged.PageSize)
+	_, err := env.q.SetPolicy(t.Context(), []byte(policy), 0)
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	c := workerRound(1)
+	replica, _ := replayWorkerRound(t, e, c, func(b *paged.Batch, cursor *paged.Cursor) bool {
+		if cursor.Phase != custodySpillLog {
+			return false
+		}
+		var progress custodyProgress
+		must(t, cursor.LoadProgram(&progress))
+		if b.RemainingPages() != 0 || progress.Outputs != 0 {
+			t.Fatalf("spill initialization used %d spare pages and wrote %d log pages", b.RemainingPages(), progress.Outputs)
+		}
+		return true
+	})
+	if reply := checkinCommand(t, replica, c, 2); !reply.Binding.Replayed {
+		t.Fatal("lost receipt for the resumed spill")
 	}
 }
 
