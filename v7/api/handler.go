@@ -43,6 +43,7 @@ type Options struct {
 	Local          *contract.CompactLocal
 	Release        string   // queue release, shown as queue_release in status
 	NotifyAllow    []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
+	QueueBackup    func() contract.QueueBackupHealth
 }
 
 // maxBody bounds one request body the handler decodes whole in memory. It

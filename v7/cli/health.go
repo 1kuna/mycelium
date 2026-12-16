@@ -94,6 +94,19 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
 			w.SubmissionRetrying, w.CompletionRetrying)
 	}
+	if b := report.QueueBackup; b != nil {
+		fmt.Fprintf(&text, "Queue backup %s", b.State)
+		if !b.SnapshotAt.IsZero() {
+			fmt.Fprintf(&text, ", last snapshot %s ago at sequence %d", max(0, report.Now.Sub(b.SnapshotAt)).Round(time.Second), b.Sequence)
+		}
+		if b.BytesWritten > 0 {
+			fmt.Fprintf(&text, ", %d bytes written", b.BytesWritten)
+		}
+		if b.Reason != "" {
+			fmt.Fprintf(&text, ", %s", b.Reason)
+		}
+		fmt.Fprintln(&text, ".")
+	}
 	if w := report.OldestReady; w != nil {
 		fmt.Fprintf(&text, "Oldest ready job %s has waited %s.\n", w.ID, report.Now.Sub(w.Since).Round(time.Second))
 	}

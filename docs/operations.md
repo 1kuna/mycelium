@@ -1111,8 +1111,6 @@ continue, subject to their inputs and external dependencies. Moving the queue
 changes its failure domain; it does not provide automatic failover or replicated
 availability. Keep the database on a local filesystem, not a network share.
 
-Use the installer, service manager, a verified stopped-state backup and SQLite
-integrity checking. There is no `myce backup` or `myce restore` command.
 The database holds project receiver URLs and credential digests. Make every
 backup or copy owner-only: run `sqlite3 .backup` and any copy under `umask
 077`, check the result is mode `0600` in a `0700` directory, and protect
@@ -1121,6 +1119,59 @@ journals, snapshots and staging copies as carrying the full URLs.
 Rehearse on an isolated queue fixture before an authorized cutover. Measure disk
 headroom, transfer and verification time, and restore/rejoin time for the actual
 roots; derive downtime and recovery expectations from that rehearsal.
+
+### Schedule backups of a terminal queue
+
+For a paged queue with a signed retirement receipt, create a private directory
+on the independent backup mount. Add `queue-backup.json` beside the installed
+`queue.db`. Supply the absolute mount and its private destination directory
+as `mount` and `directory`. Set `interval_seconds` to the desired delay
+between a completed pass and the next attempt. The queue starts the first
+pass when the release starts. It shares the background NAS copy allowance
+configured by `nas_copy_bytes_per_second` in `file-store.json`.
+
+The queue reads a committed root on its bulk connections and streams its live
+records, including attempts, ledger and receipts. It syncs and checks the
+image on the mounted destination before publishing `queue-backup.bin`.
+Allow space for the previous image and the new one. `myce health` reports the
+last published root's age and sequence, progress during a copy, and refusals.
+Use observed snapshot age under load to qualify the recovery window. Queue
+logs give the cause of a refusal. An unavailable mount or exhausted pin
+budget can delay the next successful backup.
+
+Keep the queue's independently preserved `member.json` and signed
+`retired.json` with the private configuration inventory below. Preserve
+referenced file-store bytes separately. To drill recovery, copy those two
+receipts into an isolated member directory and run
+`myce queue restore-backup BACKUP_FILE MEMBER_DIR` with absolute paths. The
+command verifies the image and binds the rebuilt database to its new physical
+directory. It requires a member directory without a projection. Start the
+isolated queue and compare job, attempt and ledger records. Fence the old
+authority and reconcile worker custody and external files before exposing a
+disaster recovery queue to workers.
+
+### Compact at a planned restart
+
+Use a fresh verified backup to build a prepared member with the restore
+command while the queue serves. Put the prepared member on the same local
+volume as the active projection and leave it stopped. Plan the staging I/O
+and reserve space for both projections.
+
+At an authorized queue restart, stop the queue with the service manager.
+Run `myce queue compact MEMBER_DIR PREPARED_MEMBER_DIR CATCH_UP_BUDGET`
+with both absolute paths and a Go duration sized from the isolated rehearsal.
+The command opens both exclusive projection locks, walks the changed
+index ranges, and checks that the prepared database reproduces the final
+live root exactly. It closes both SQLite handles and atomically exchanges
+the directories only if the prepared file is smaller. An expired catch-up
+budget refuses the exchange. Start the queue through the service manager
+and verify worker check-ins, health, and the active projection size.
+
+Report the service pause separately from the catch-up budget. The filesystem
+exchange, durability sync and queue startup take their own time. Keep the
+retired directory private until the restarted queue and backup are verified.
+The new projection releases surplus free pages a page at a time in the
+background collector.
 
 ### No release rollback
 

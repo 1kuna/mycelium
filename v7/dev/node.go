@@ -67,6 +67,7 @@ type QueueNode struct {
 	Handler  http.Handler
 	cfg      QueueConfig
 	mirror   mirror // nil without a NAS root
+	backup   *queueBackup
 	pressure <-chan struct{}
 	cold     *files.ColdTier
 	store    *files.Store
@@ -193,6 +194,9 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		n.Blobs = remoteBlobs{Blobs: blobs, routes: n.routes}
 	}
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
+	if n.backup != nil {
+		n.backup.budget = budget
+	}
 	if cfg.FileStore.Mount != "" {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 		if cfg.FileStore.Migrate {
@@ -219,6 +223,9 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 // add the install handlers, which need the open queue.
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
+	if n.backup != nil {
+		o.QueueBackup = n.backup.health
+	}
 	if member, ok := n.Queue.(*core.Member); ok {
 		o.WorkerTransfer = member
 		o.Cluster = n.cluster
@@ -349,6 +356,9 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 				failed <- wrapLoop("checkpoint mirror", err)
 			}
 		}()
+	}
+	if n.backup != nil {
+		go n.backup.run(ctx)
 	}
 	clock := n.cfg.Clock
 	for {

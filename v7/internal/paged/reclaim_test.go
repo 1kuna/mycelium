@@ -7,6 +7,43 @@ import (
 	"testing"
 )
 
+func TestCompactProjectionTrimsReusablePages(t *testing.T) {
+	ctx := t.Context()
+	s, err := OpenCompact(t.TempDir(), cluster, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	keep := Key{Space: Fact, Owner: 1}
+	discard := Key{Space: Fact, Owner: 2}
+	update(t, s, func(b *Batch) error {
+		if err := put(b, keep, "live"); err != nil {
+			return err
+		}
+		data := make([]byte, 2*walReserve)
+		return b.Put(discard, 0, int64(len(data)), bytes.NewReader(data))
+	})
+	update(t, s, func(b *Batch) error { return b.Delete(discard) })
+	if err := s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := scalar(t, s, "PRAGMA page_count")
+	if err := s.CollectCycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after := scalar(t, s, "PRAGMA page_count")
+	free := scalar(t, s, "PRAGMA freelist_count")
+	t.Logf("incremental vacuum allocated pages %d -> %d, reusable pages %d", before, after, free)
+	if after >= before || free > walReserve/4096 {
+		t.Fatal("compacted projection retained surplus free pages")
+	}
+	checkValue(t, s, keep, "live")
+}
+
 // A serving store publishes a generation per decision. Nothing removed the
 // superseded ones, so the projection grew until it hit its page limit and
 // every write failed.

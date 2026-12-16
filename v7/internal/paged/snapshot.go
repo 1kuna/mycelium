@@ -24,7 +24,7 @@ type snapshotRecord struct {
 }
 
 type snapshotFile struct {
-	*os.File
+	io.Writer
 	left int64
 }
 
@@ -32,7 +32,7 @@ func (f *snapshotFile) Write(p []byte) (int, error) {
 	if int64(len(p)) > f.left {
 		return 0, busy("snapshot space exhausted")
 	}
-	n, err := f.File.Write(p)
+	n, err := f.Writer.Write(p)
 	f.left -= int64(n)
 	return n, err
 }
@@ -78,7 +78,7 @@ func (s *Store) SaveBound(ctx context.Context, dir *os.Root, bind func(*View) er
 		}
 		defer dir.Remove(pending)
 		defer f.Close()
-		if err := v.snapshot(&snapshotFile{File: f, left: s.limits.SnapshotBytes}); err != nil {
+		if err := v.snapshot(&snapshotFile{Writer: f, left: s.limits.SnapshotBytes}); err != nil {
 			return err
 		}
 		if err := f.Sync(); err != nil {
@@ -134,6 +134,40 @@ func (s *Store) SaveBound(ctx context.Context, dir *os.Root, bind func(*View) er
 		return nil
 	})
 	return result, err
+}
+
+// WriteBackup streams a committed root through the bulk pool. Unlike a
+// request, backup has no wall clock deadline. The store can still evict
+// its pin to protect writer headroom.
+func (s *Store) WriteBackup(ctx context.Context, write func(context.Context, Root, func(io.Writer) error) error) error {
+	return s.backupPin(ctx, func(v *View) error {
+		return write(v.ctx, v.Root(), func(out io.Writer) error {
+			return v.snapshot(&snapshotFile{Writer: out, left: s.limits.SnapshotBytes})
+		})
+	})
+}
+
+func (s *Store) backupPin(ctx context.Context, fn func(*View) error) error {
+	if err := s.admit(ctx, true); err != nil {
+		return err
+	}
+	defer s.release(response, streamBytes)
+	return s.pinned(ctx, s.readers, fn)
+}
+
+// SnapshotRoot reads the header only. InstallCommitted verifies the
+// advertised root, payload and trailer before installing it.
+func SnapshotRoot(in io.Reader) (Root, error) {
+	var tag [8]byte
+	var root Root
+	if err := binary.Read(in, binary.BigEndian, &tag); err != nil {
+		return root, err
+	}
+	if tag != magic {
+		return root, ErrCorrupt
+	}
+	err := binary.Read(in, binary.BigEndian, &root)
+	return root, err
 }
 
 func (v *View) snapshot(dst io.Writer) error {
@@ -241,15 +275,8 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 	base := s.Current()
 	h := sha256.New()
 	r := io.TeeReader(src, h)
-	var tag [8]byte
-	var root Root
-	if err := binary.Read(r, binary.BigEndian, &tag); err != nil {
-		return err
-	}
-	if tag != magic {
-		return ErrCorrupt
-	}
-	if err := binary.Read(r, binary.BigEndian, &root); err != nil {
+	root, err := SnapshotRoot(r)
+	if err != nil {
 		return err
 	}
 	if root.Version != Format || root.Cluster != base.Cluster || boundary != nil && *boundary != root {
