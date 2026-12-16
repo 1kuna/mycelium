@@ -66,6 +66,7 @@ type Queue struct {
 	pending      *txn                  // reserved standalone write; only its machine fences are read during I/O
 	jobs         map[string]*store.Job // non-terminal jobs
 	variants     map[string][]contract.Variant
+	planInputs   map[string]*liveJob
 	pieces       map[string]accepted           // live fan-out parent -> its succeeded pieces
 	specRefusals map[string]*contract.APIError // job -> why the variant compiler refuses its spec
 	attempts     map[string]*store.Attempt     // attempts not yet proven released
@@ -182,7 +183,8 @@ type machine struct {
 	gaps     []time.Duration
 	ready    []string
 	cached   []string
-	reported int // attempts listed by the last check-in
+	round    uint64 // committed worker receipt
+	reported int    // attempts listed by the last check-in
 	lost     bool
 
 	replanRAM         bool // a replicated reservation was refused pending a fresh reading

@@ -25,109 +25,17 @@ func (m *Member) orderEvent(ctx context.Context, term uint64, event command.Even
 	return err
 }
 
-// A proposal is private to one caller. The returned writer uses its read
-// set to validate the prepared edits against the admitted generation.
-type proposalKey struct{}
-type proposal struct {
-	base  paged.Root
-	input command.Input
-	value any
-	plan  *planExecution
-	guard *planGuard
-	clock contract.Clock
-}
-
-func (e *executor) propose(ctx context.Context, in command.Input, f command.Facts, term uint64) (context.Context, error) {
-	a := &adminCommand{op: in.Op, event: in.Event, importedRecipes: e.importedRecipes}
-	var base paged.Root
-	var guard *planGuard
-	var err error
-	switch in.Op {
-	case command.Plan, command.Tick, command.HealthPass, command.CondemnFiles:
-		// Select the root from the pin itself. A check-in can publish
-		// between reader admission and acquiring that pin.
-		err = e.data.ReadTick(ctx, func(v *paged.View) error {
-			base = v.Root()
-			f.Term, f.Sequence = term, base.Sequence
-			f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Index = base.Index, base.Term, base.Digest, base.Index+1
-			if err := e.preparePlan(v, a, f, nil, true); err != nil {
-				return err
-			}
-			if in.Op == command.Plan || in.Op == command.Tick {
-				guard, err = preparePlanGuard(v, a)
-			}
-			return err
-		})
-	case command.Prune:
-		base = e.data.Current()
-		err = a.preparePrune(ctx, e, base)
-		if errors.Is(err, paged.ErrBase) && e.data.Current() != base {
-			return ctx, nil
-		}
-	default:
-		return ctx, nil
-	}
-	if err != nil {
-		return ctx, err
-	}
-	return context.WithValue(ctx, proposalKey{}, proposal{base: base, input: in, value: a.value, plan: a.planning, guard: guard}), nil
-}
-
-func (e *executor) proposeReplicas(ctx context.Context, in command.Input, src *io.SectionReader, f command.Facts, term uint64, clock contract.Clock) (context.Context, error) {
-	data := &adminInput{in: in}
-	if err := in.WriteSegment(io.Discard, io.TeeReader(io.NewSectionReader(src, 0, src.Size()), data)); err != nil {
-		return ctx, err
-	}
-	body, err := in.Field(src, command.Body)
-	if err != nil {
-		return ctx, err
-	}
-	a, err := decodeAdmin(ctx, in, data.raw, body)
-	if err != nil {
-		return ctx, err
-	}
-	defer a.close()
-	p := proposal{input: in, clock: clock}
-	err = e.data.ReadTick(ctx, func(v *paged.View) error {
-		p.base = v.Root()
-		f.Term, f.Sequence = term, p.base.Sequence
-		f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Index = p.base.Index, p.base.Term, p.base.Digest, p.base.Index+1
-		if err := a.value.(*submissionInput).bindRegistration(v); err != nil {
-			return err
-		}
-		if err := e.preparePlan(v, a, f, nil, true); err != nil {
-			return err
-		}
-		p.plan = a.planning
-		p.guard, err = preparePlanGuard(v, a)
-		return err
-	})
-	return context.WithValue(ctx, proposalKey{}, p), err
-}
-
 func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error) (shared.Candidate, error) {
 	in, err := event.Input()
 	if err != nil {
 		return shared.Candidate{}, err
 	}
-	for {
-		f, err := m.choices(term, 0)
-		if err != nil {
-			return shared.Candidate{}, err
-		}
-		prepared, err := m.exec.propose(ctx, in, f, term)
-		if err != nil {
-			return shared.Candidate{}, err
-		}
-		if p, ok := prepared.Value(proposalKey{}).(proposal); ok {
-			p.clock = m.clock
-			prepared = context.WithValue(prepared, proposalKey{}, p)
-		}
-		c, _, err := m.Decide(prepared, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
-		if !errors.Is(err, errPlanChanged) || ctx.Err() != nil {
-			return c, err
-		}
+	f, err := m.choices(term, 0)
+	if err != nil {
+		return shared.Candidate{}, err
 	}
+	c, _, err := m.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
+	return c, err
 }
 
 type deliveryCandidate struct {

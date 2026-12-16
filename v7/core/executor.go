@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"sync/atomic"
-	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -30,6 +29,7 @@ type executor struct {
 	statusPeaks     statusPeakIndex
 	extensions      extensionRows
 	live            liveJobs
+	control         atomic.Pointer[plannerState]
 	alerts          func(contract.View) []contract.Alert
 	install         orderedInstaller
 }
@@ -51,8 +51,6 @@ type execution struct {
 	key       paged.Key
 	replaying bool
 }
-
-type decisionAdmissionKey struct{}
 
 type decisionReceipt struct {
 	command.Receipt
@@ -110,8 +108,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	// Advance the finished-job index from the committed base; the job walk
 	// below reads it instead of every finished row. Members build it in the
 	// background at open; until then the walk reads every row.
-	_, terminal := ctx.Value(decisionAdmissionKey{}).(time.Time)
-	if !terminal || in.Op != command.Plan {
+	if e.control.Load() == nil || in.Op != command.Plan && in.Op != command.Tick {
 		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return nil
@@ -213,7 +210,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	}
 	a.finished, a.base = &e.finished, base.Index
 	a.importedRecipes = e.importedRecipes
-	a.completionRecipes, _ = ctx.Value(completionRecipesKey{}).(observationRecipes)
+	a.control = e.control.Load()
 	keep := false
 	defer func() {
 		if !keep {
@@ -256,32 +253,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	}
-	prepared, ok := ctx.Value(proposalKey{}).(proposal)
-	useProposal := ok && !replay && prepared.input == in && prepared.base == base
-	if admitted, terminal := ctx.Value(decisionAdmissionKey{}).(time.Time); terminal && needsPreparedDecision(in.Op) {
-		rebase := in.Op == command.Plan || in.Op == command.Tick
-		if !ok || prepared.input != in || !useProposal && (!rebase || prepared.guard == nil) {
-			return nil, nil, errPlanChanged
-		}
-		if prepared.guard != nil {
-			err := e.data.ReadDecision(ctx, func(v *paged.View) error {
-				if v.Root() != base {
-					return paged.ErrBase
-				}
-				return prepared.guard.validate(v, prepared.plan, prepared.base != base, f.Term, admitted)
-			})
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		useProposal = true
-	}
-	if useProposal {
-		a.planning = prepared.plan
-		if in.Op != command.Replicas {
-			a.value = prepared.value
-		}
-	} else if a.op == command.Prune {
+	if a.op == command.Prune {
 		if err := a.preparePrune(ctx, e, base); err != nil {
 			return nil, nil, err
 		}
@@ -292,16 +264,12 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	}
-	if !useProposal && (in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass) {
+	if in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass {
 		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
 			}
-			var prior *planExecution
-			if !replay && prepared.input == in {
-				prior = prepared.plan
-			}
-			return e.preparePlan(v, a, f, prior, false)
+			return e.preparePlan(v, a, f)
 		}); err != nil {
 			return nil, nil, err
 		}
@@ -317,14 +285,6 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	receipt := decisionReceipt{Receipt: command.Receipt{Canonicalizer: version, Semantic: a.semantic, Sequence: next.Sequence}, ID: id, Round: round}
 	keep = true
 	return &execution{owner: e, input: in, binding: binding, facts: f, request: a, receipt: receipt, key: key, replaying: replay}, nil, nil
-}
-
-func needsPreparedDecision(op command.Op) bool {
-	switch op {
-	case command.Plan, command.Tick, command.Replicas, command.HealthPass, command.CondemnFiles, command.Prune:
-		return true
-	}
-	return false
 }
 
 type readiness struct {
@@ -470,11 +430,27 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	if input != x.input || want != committed {
 		return command.ErrIntegrity
 	}
-	if err := x.owner.data.Publish(ctx, x.binding, x.seal); err != nil {
+	var next *plannerState
+	var prepare func(*paged.View, []paged.Key) error
+	if control := x.owner.control.Load(); control != nil {
+		prepare = func(v *paged.View, keys []paged.Key) error {
+			var err error
+			var plan *planHistory
+			if x.request.planning != nil && x.input.Op == command.Plan {
+				plan = &x.request.planning.historyState
+			}
+			next, err = control.advance(v, keys, x.facts.Term, false, plan)
+			return err
+		}
+	}
+	if err := x.owner.data.PublishWithChanges(ctx, x.binding, x.seal, prepare); err != nil {
 		return err
 	}
+	if next != nil {
+		x.owner.control.Store(next)
+	}
 
-	if fold, ok := x.request.value.(*observationFold); ok {
+	if fold, ok := x.request.value.(*observationFold); ok && next == nil {
 		x.owner.foldObservationPrefix(x.binding, fold.rows)
 	}
 

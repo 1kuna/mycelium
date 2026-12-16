@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/url"
 	"path/filepath"
-	"sync/atomic"
+	"runtime"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,239 +58,145 @@ func latencyMember(t *testing.T, setup ...func(*env)) *Member {
 	must(t, e.prime(t.Context(), env.clock))
 	m := readMember(t, env, e)
 	m.cluster = "test"
-	m.memberOwner.(*terminalOwner).clock = contract.SystemClock{}
+	must(t, e.primePlanner(t.Context(), 2))
 	m.contact = queueImage(Config{Clock: env.clock})
 	_, err = m.Checkin(t.Context(), workerRound(1))
 	must(t, err)
 	return m
 }
 
-type interveningCheckin struct {
+type observedDecisions struct {
 	memberOwner
-	beforePlan func(context.Context) error
-	planTime   time.Duration
-	planPages  int64
+	beforePlan           func(context.Context) error
+	planTime, workerWait []time.Duration
+	planPages            int64
 }
 
-func (o *interveningCheckin) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
-	if in.Op != command.Plan {
-		return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
-	}
-	if err := o.beforePlan(ctx); err != nil {
-		return shared.Candidate{}, paged.Root{}, err
+func (o *observedDecisions) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if in.Op == command.Plan && o.beforePlan != nil {
+		if err := o.beforePlan(ctx); err != nil {
+			return shared.Candidate{}, paged.Root{}, err
+		}
 	}
 	var meter paged.ReadMeter
-	owner := o.memberOwner.(*terminalOwner)
-	clock := &turnReadClock{owner: owner, meter: &meter}
-	owner.clock = clock
-	defer func() { owner.clock = contract.SystemClock{} }()
-	c, root, err := owner.Decide(meter.Context(ctx), term, in, src, f, background, fence)
-	o.planTime = c.Timing.Prepare + c.Timing.Apply
-	o.planPages = clock.pages
+	c, root, err := o.memberOwner.Decide(meter.Context(ctx), term, in, src, f, background, fence)
+	switch in.Op {
+	case command.Plan:
+		o.planTime = append(o.planTime, c.Timing.Prepare+c.Timing.Apply)
+		o.planPages = max(o.planPages, meter.Pages.Load())
+	case command.Checkin:
+		o.workerWait = append(o.workerWait, c.Timing.Wait)
+	}
 	return c, root, err
 }
 
-// Count payload reads only between admission and release, regardless of
-// machine speed or how often an obsolete proposal is rebuilt off-lock.
-type turnReadClock struct {
-	contract.SystemClock
-	owner *terminalOwner
-	meter *paged.ReadMeter
-	first int64
-	pages int64
-	held  bool
+type admissionClock struct {
+	contract.Clock
+	onAdmit func()
 }
 
-func (c *turnReadClock) Now() time.Time {
-	if c.owner.mu.TryLock() {
-		c.owner.mu.Unlock()
-		c.held = false
-	} else if pages := c.meter.Pages.Load(); !c.held {
-		c.first, c.held = pages, true
-	} else {
-		c.pages = pages - c.first
+func (c admissionClock) Now() time.Time {
+	if c.onAdmit != nil {
+		c.onAdmit()
 	}
-	return c.SystemClock.Now()
+	return c.Clock.Now()
 }
 
-func TestMemberTickSupersededPlanLeavesWriterFree(t *testing.T) {
-	m := latencyMember(t)
-	timing := &interveningCheckin{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
-		// The first inventory adds a placement candidate, invalidating a
-		// plan that was prepared before it arrived.
-		report := workerRound(1)
-		report.Machine = "worker-2"
-		if _, err := m.Checkin(ctx, report); err != nil {
-			return err
-		}
-		// The admitted plan must use the updated learning state without
-		// rereading every retained observation.
-		return m.orderEvent(ctx, 2, command.Event{Op: command.Prune, Phase: pruneObservations, Cutoff: t0.Add(-7 * 24 * time.Hour).UnixNano()}, nil)
-	}}
-	m.memberOwner = timing
-	start := time.Now()
-	must(t, m.Tick(t.Context()))
-	t.Logf("tick %v, plan writer turn %v, %d payload pages read inside turn", time.Since(start), timing.planTime, timing.planPages)
-	if timing.planTime <= 0 || timing.planPages > 64 {
-		t.Fatal("planning rebuilt the image inside the writer turn")
-	}
-	must(t, m.exec.data.Read(t.Context(), func(v *paged.View) error {
-		h, err := readPlan(v, 2)
-		if err == nil && (h.Observations != 2000 || h.Plan.At.IsZero()) {
-			t.Fatalf("incomplete plan after superseded proposal: %d observations at %v", h.Observations, h.Plan.At)
-		}
-		return err
-	}))
-}
-
-// Each time the plan approaches the writer lock, let a worker finish
-// another burst of check-ins. Every burst changes the sample a fresh
-// grant must use. Retrying the proposal leaves the driver in this loop.
-type checkinBurstClock struct {
-	contract.SystemClock
-	owner *terminalOwner
-	armed atomic.Bool
-	burst func()
-}
-
-func (c *checkinBurstClock) Now() time.Time {
-	if c.armed.CompareAndSwap(true, false) {
-		if c.owner.mu.TryLock() {
-			c.owner.mu.Unlock()
-			c.burst()
-		}
-		c.armed.Store(true)
-	}
-	return c.SystemClock.Now()
-}
-
-type planAdmission struct {
-	memberOwner
-	clock *checkinBurstClock
-}
-
-func (o planAdmission) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
-	if in.Op == command.Plan {
-		o.clock.armed.Store(true)
-		defer o.clock.armed.Store(false)
-	}
-	return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
-}
-
-func TestMemberTickGrantsDuringSustainedCheckins(t *testing.T) {
-	m := latencyMember(t)
-	owner := m.memberOwner.(*terminalOwner)
-	ctx := t.Context()
-	ready := func(round uint64) contract.Checkin {
-		report := diskHeartbeat(round)
-		report.Sample.At, report.Sample.DiskAt = t0, t0
-		report.Sample.Sequence = round
-		report.Sample.Disk[0].LentBytes = 60 << 30
-		report.Sample.Disk[0].RoomBytes = 10 << 30
-		report.Sample.FreeCPUs -= float64(round % 2)
-		report.Inventory.Tools = []string{"fixture-tool"}
-		report.Inventory.ToolsAsked = report.Inventory.Tools
-		return report
-	}
-	_, err := m.Checkin(ctx, ready(2))
-	must(t, err)
-
-	const perBurst = 8
-	bursts, checked := make(chan struct{}), make(chan error)
-	defer close(bursts)
-	go func() {
-		round := uint64(2)
-		for range bursts {
-			var err error
-			for range perBurst {
-				round++
-				if _, err = m.Checkin(ctx, ready(round)); err != nil {
-					break
-				}
-			}
-			checked <- err
-		}
-	}()
-	count := 0
-	var checkinErr error
-	clock := &checkinBurstClock{owner: owner, burst: func() {
-		count++
-		if count <= 2 {
-			bursts <- struct{}{}
-			checkinErr = errors.Join(checkinErr, <-checked)
-		}
-	}}
-	owner.clock = clock
-	m.memberOwner = planAdmission{owner, clock}
-	start := time.Now()
-	must(t, m.Tick(ctx))
-	must(t, checkinErr)
-	if count != 1 {
-		t.Fatalf("plan needed %d writer admissions under check-in traffic", count)
-	}
-	must(t, m.exec.data.Read(ctx, func(v *paged.View) error {
-		h, err := readPlan(v, 2)
-		if err != nil {
-			return err
-		}
-		if len(h.Plan.Starts) == 0 {
-			t.Fatalf("no grants after %d concurrent check-ins, first job blocked by %+v", perBurst, h.Plan.Reasons["work002000"])
-		}
-		for _, start := range h.Plan.Starts {
-			a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: start.Job, Attempt: 1})
-			if err != nil {
-				return err
-			}
-			if !ok || a.PlannedOn.Sequence != 2+perBurst {
-				t.Fatalf("grant %s did not use latest sample: %+v", start.Job, a)
-			}
-		}
-		t.Logf("tick granted %d jobs in %v with %d concurrent check-ins", len(h.Plan.Starts), time.Since(start), perBurst)
-		return nil
-	}))
-}
-
-func TestMemberTickAdmitsPlanAfterFanOutSubmission(t *testing.T) {
-	var specFiles contract.FileManifest
+func TestMemberTickControlTurnLatency(t *testing.T) {
 	m := latencyMember(t, func(e *env) {
-		specFiles = contract.FileManifest{}
+		s := spec("python", "fanout.py")
+		s.Files = contract.FileManifest{}
 		for i := range 900 {
-			file := ref(i + 1)
-			e.blobs.add(file)
-			specFiles[fmt.Sprintf("inputs/%04d.csv", i)] = file
+			f := ref(i + 1)
+			e.blobs.add(f)
+			s.Files[fmt.Sprintf("inputs/%04d.csv", i)] = f
 		}
+		s.FanOut = &contract.FanOut{MaxConcurrency: 1}
+		for i := range 12 {
+			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece-%02d", i)})
+		}
+		e.submit(s)
 	})
+	ctx := t.Context()
+	owner := m.memberOwner.(*terminalOwner)
+	timing := &observedDecisions{memberOwner: owner}
+	m.memberOwner = timing
 	report := diskHeartbeat(2)
 	report.Sample.At, report.Sample.DiskAt = t0, t0
 	report.Sample.Disk[0].LentBytes, report.Sample.Disk[0].RoomBytes = 60<<30, 10<<30
 	report.Inventory.Tools, report.Inventory.ToolsAsked = []string{"fixture-tool"}, []string{"fixture-tool"}
-	_, err := m.Checkin(t.Context(), report)
+	_, err := m.Checkin(ctx, report)
 	must(t, err)
-	var submissions int
-	timing := &interveningCheckin{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
-		submissions++
-		if submissions != 1 {
-			return errors.New("newly submitted fan-out superseded a prepared grant")
+	hold := func() error {
+		const turns = 301
+		for i := range turns {
+			at := t0.Add(time.Duration(i) * time.Millisecond)
+			m.clock.(*contract.FakeClock).Advance(at.Sub(m.clock.Now()))
+			m.planned = time.Time{}
+			if i == 100 {
+				start, done := make(chan struct{}), make(chan error, 1)
+				var once sync.Once
+				owner.clock = admissionClock{Clock: m.clock, onAdmit: func() {
+					once.Do(func() {
+						close(start)
+						runtime.Gosched()
+					})
+				}}
+				go func() {
+					<-start
+					next := report
+					next.Round, next.Sample.Sequence = 3, 3
+					next.Sample.At, next.Sample.FreeCPUs = at, report.Sample.FreeCPUs-0.125
+					_, err := m.Checkin(ctx, next)
+					done <- err
+				}()
+				must(t, m.Tick(ctx))
+				must(t, <-done)
+				owner.clock = m.clock
+			} else if err := m.Tick(ctx); err != nil {
+				return err
+			}
 		}
-		s := spec("python", "new.py")
-		s.Files = specFiles
-		s.FanOut = &contract.FanOut{}
-		for i := range 12 {
-			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece-%02d", i)})
-		}
-		_, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
+		return nil
+	}
+	must(t, holdResponsePools(ctx, m, false, hold))
+	slices.Sort(timing.planTime)
+	n := len(timing.planTime)
+	p99 := timing.planTime[(n*99+99)/100-1]
+	wait := timing.workerWait[len(timing.workerWait)-1]
+	t.Logf("%d plan writer turns p50 %v p99 %v max %v, overlapping check-in waited %v, max plan read %d payload pages", n, timing.planTime[n/2], p99, timing.planTime[n-1], wait, timing.planPages)
+	if p99 >= 10*time.Millisecond || wait >= 10*time.Millisecond {
+		t.Fatalf("writer latency exceeds single-digit milliseconds")
+	}
+}
+
+func TestMemberTickRanksResumedJobAtAdmission(t *testing.T) {
+	e := newEnv(t)
+	resumedSpec := spec("python", "urgent.py")
+	resumedSpec.JobPriority = "urgent"
+	urgent := e.submit(resumedSpec)
+	e.submit(spec("python", "normal.py"))
+	pause, err := e.q.Pause(t.Context(), urgent.ID, contract.PauseJobRequest{Reason: "fixture pause"})
+	must(t, err)
+	x, _, _ := migrateCommands(t, e)
+	m := readMember(t, e, x)
+	m.cluster = "test"
+	m.contact = queueImage(Config{Clock: e.clock})
+	must(t, x.primePlanner(t.Context(), 2))
+	report := diskHeartbeat(1)
+	report.Sample.At, report.Sample.DiskAt = t0, t0
+	report.Sample.Disk[0].LentBytes, report.Sample.Disk[0].RoomBytes = 60<<30, 10<<30
+	_, err = m.Checkin(t.Context(), report)
+	must(t, err)
+	m.memberOwner = &observedDecisions{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
+		_, err := m.Resume(ctx, urgent.ID, contract.ResumeJobRequest{IfRevision: pause.PauseRevision})
 		return err
 	}}
-	m.memberOwner = timing
 	must(t, m.Tick(t.Context()))
-	t.Logf("plan admitted after fan-out: %v, %d payload pages", timing.planTime, timing.planPages)
-	if timing.planPages > 96 {
-		t.Fatalf("admitted plan read %d payload pages", timing.planPages)
-	}
 	must(t, m.exec.data.ReadTick(t.Context(), func(v *paged.View) error {
 		h, err := readPlan(v, 2)
-		if err == nil && (len(h.Plan.Starts) == 0 || h.Plan.Starts[0].Job != "work002000") {
-			t.Fatalf("prepared grant was displaced by a newcomer: %+v", h.Plan.Starts)
+		if err == nil && (len(h.Plan.Starts) == 0 || h.Plan.Starts[0].Job != urgent.ID) {
+			t.Fatalf("resumed urgent job missed admission: %+v", h.Plan.Starts)
 		}
 		return err
 	}))
@@ -301,13 +209,14 @@ func TestMemberTickRechecksContactAtAdmission(t *testing.T) {
 	m := readMember(t, e, x)
 	m.cluster = "test"
 	m.contact = queueImage(Config{Clock: e.clock})
+	must(t, x.primePlanner(t.Context(), 2))
 	report := diskHeartbeat(1)
 	report.Sample.At, report.Sample.DiskAt = t0, t0
 	report.Sample.Disk[0].LentBytes, report.Sample.Disk[0].RoomBytes = 60<<30, 10<<30
 	_, err := m.Checkin(t.Context(), report)
 	must(t, err)
 	var admissions int
-	m.memberOwner = &interveningCheckin{memberOwner: m.memberOwner, beforePlan: func(context.Context) error {
+	m.memberOwner = &observedDecisions{memberOwner: m.memberOwner, beforePlan: func(context.Context) error {
 		admissions++
 		if admissions == 1 {
 			e.clock.Advance(machineLossGrace)
@@ -315,8 +224,8 @@ func TestMemberTickRechecksContactAtAdmission(t *testing.T) {
 		return nil
 	}}
 	must(t, m.Tick(t.Context()))
-	if admissions != 2 {
-		t.Fatalf("expired contact took %d admissions, want an off-turn replacement", admissions)
+	if admissions != 1 {
+		t.Fatalf("expired contact took %d admissions, want one", admissions)
 	}
 	got, err := m.Job(t.Context(), j.ID)
 	must(t, err)
@@ -409,7 +318,7 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 
 	const peak = 2 << 30
 	var completedAt time.Time
-	timing := &interveningCheckin{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
+	timing := &observedDecisions{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
 		if !completedAt.IsZero() {
 			return nil
 		}
@@ -429,28 +338,7 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	// Consume all bulk and reply admissions and every connection in
-	// both pools before starting any of the worker or tick operations.
-	var hold func(int) error
-	hold = func(remaining int) error {
-		if remaining > 0 {
-			read := m.exec.data.Read
-			if remaining <= 4 {
-				read = m.exec.data.ReadControl
-			}
-			return read(ctx, func(v *paged.View) error {
-				if remaining > 8 {
-					return hold(remaining - 1)
-				}
-				return v.ReadStep(func(step *paged.View) error {
-					if _, err := step.Next(paged.Key{}); err != nil {
-						return err
-					}
-					return hold(remaining - 1)
-				})
-			})
-		}
-
+	must(t, holdResponsePools(ctx, m, true, func() error {
 		report := diskHeartbeat(2)
 		report.Sample.At, report.Sample.DiskAt = t0, t0
 		report.Sample.Disk[0].LentBytes = 60 << 30
@@ -483,7 +371,7 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 		if err := m.Tick(ctx); err != nil {
 			return fmt.Errorf("tick with a superseding completion: %w", err)
 		}
-		t.Logf("held bulk and reply pools: check-in %v, tick %v, plan writer %v and %d payload pages", checkinTime, time.Since(start), timing.planTime, timing.planPages)
+		t.Logf("held bulk and reply pools: check-in %v, tick %v, plan writer %v and %d payload pages", checkinTime, time.Since(start), timing.planTime[len(timing.planTime)-1], timing.planPages)
 		if timing.planPages > 96 {
 			t.Fatalf("plan read %d payload pages while admitted", timing.planPages)
 		}
@@ -502,8 +390,35 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 			}
 			return fmt.Errorf("sibling %s did not use the admitted observation: %v, reason %+v", sibling, h.Plan.Starts, h.Plan.Reasons[sibling])
 		})
+	}))
+}
+
+func holdResponsePools(ctx context.Context, m *Member, connections bool, action func() error) error {
+	// Consume every bulk and reply admission. The custody regression
+	// also keeps SQLite transactions open on every public connection.
+	var hold func(int) error
+	hold = func(remaining int) error {
+		if remaining > 0 {
+			read := m.exec.data.Read
+			if remaining <= 4 {
+				read = m.exec.data.ReadControl
+			}
+			return read(ctx, func(v *paged.View) error {
+				if !connections || remaining > 8 {
+					return hold(remaining - 1)
+				}
+				return v.ReadStep(func(step *paged.View) error {
+					if _, err := step.Next(paged.Key{}); err != nil {
+						return err
+					}
+					return hold(remaining - 1)
+				})
+			})
+		}
+
+		return action()
 	}
-	must(t, hold(32))
+	return hold(32)
 }
 
 func checkinWithReader(t *testing.T, m *Member, round uint64) {

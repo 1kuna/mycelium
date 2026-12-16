@@ -143,31 +143,57 @@ func (m *Member) SweepFiles(ctx context.Context, before time.Time, remove func(c
 	}
 }
 
-// timersDue runs the tick's timer pass on a pinned read, outside the
-// executor. Building that image took seconds under the executor lock every
-// second, and check-ins queued behind it (12-14). Only a tick that changes
-// something is ordered; the decision recomputes it at its own base, and a
-// timer that comes due after this read is caught by the next tick.
+// Only order a timer turn when the committed image contains a due edit.
+// Admission computes it again against the latest published control state.
 func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 	f, err := m.choices(term, 0)
 	if err != nil {
 		return false, err
 	}
 	f.Term = term
+	check := func(q *Queue, p *planExecution) (bool, error) {
+		a := &adminCommand{op: command.Tick, planning: p}
+		if err := a.prepareTick(q, f); err != nil {
+			return false, err
+		}
+		return len(a.value.([]byte)) != 0, nil
+	}
+	if state := m.exec.control.Load(); state != nil {
+		q, p, _ := controlPlanImage(state, f)
+		return check(q, p)
+	}
 	var due bool
 	err = m.readFrom(ctx, m.exec.data.ReadTick, func(v *paged.View) error {
 		q, p, _, err := m.exec.planImage(v, f)
 		if err != nil {
 			return err
 		}
-		a := &adminCommand{op: command.Tick, planning: p}
-		if err := a.prepareTick(q, f); err != nil {
-			return err
-		}
-		due = len(a.value.([]byte)) != 0
-		return nil
+		due, err = check(q, p)
+		return err
 	})
 	return due, err
+}
+
+func restoreMachineRound(v *paged.View, host *machine) error {
+	var receipt decisionReceipt
+	key := checkinPrefix + host.rec.ID
+	err := readWorkerJSON(v, workerKey(workerReceipt, key), &receipt)
+	if errors.Is(err, paged.ErrMissing) {
+		var legacy store.Receipt
+		if _, err := readWorkerRow(v, "receipts", key, &legacy); err != nil {
+			return err
+		}
+		host.round = legacy.Round
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if receipt.Round == nil {
+		return paged.ErrCorrupt
+	}
+	host.round = receipt.Round.Round
+	return nil
 }
 
 func (m *Member) Tick(ctx context.Context) error {
@@ -185,42 +211,28 @@ func (m *Member) Tick(ctx context.Context) error {
 	}
 	machines := map[string]*machine{}
 	rows := map[string]uint64{}
-	rounds := map[string]uint64{}
-	err = m.readFrom(ctx, m.exec.data.ReadTick, func(v *paged.View) error {
-		return planRows(v, store.Machines, func(pin *paged.View, n int64) error {
-			host := new(machine)
-			if err := readWorkerJSON(pin, store.Column(store.Machines, n, "data"), &host.rec); err != nil {
-				return err
-			}
-			if err := host.restoreSample(pin, term, false); err != nil {
-				return err
-			}
-			id := host.rec.ID
-			// A loss event names the machine by its key, as decisions decode it.
-			machines[id], rows[id] = host, store.AfterRow(store.Machines, n).Seq
-			var receipt decisionReceipt
-			key := checkinPrefix + id
-			err := readWorkerJSON(pin, workerKey(workerReceipt, key), &receipt)
-			if errors.Is(err, paged.ErrMissing) {
-				var legacy store.Receipt
-				if _, err := readWorkerRow(pin, "receipts", key, &legacy); err != nil {
+	if state := m.exec.control.Load(); state != nil {
+		for row, host := range state.hosts {
+			clone := *host
+			machines[host.rec.ID], rows[host.rec.ID] = &clone, store.AfterRow(store.Machines, row).Seq
+		}
+	} else {
+		err = m.readFrom(ctx, m.exec.data.ReadTick, func(v *paged.View) error {
+			return planRows(v, store.Machines, func(pin *paged.View, n int64) error {
+				host := new(machine)
+				if err := readWorkerJSON(pin, store.Column(store.Machines, n, "data"), &host.rec); err != nil {
 					return err
 				}
-				rounds[id] = legacy.Round
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if receipt.Round == nil {
-				return paged.ErrCorrupt
-			}
-			rounds[id] = receipt.Round.Round
-			return nil
+				if err := host.restoreSample(pin, term, false); err != nil {
+					return err
+				}
+				machines[host.rec.ID], rows[host.rec.ID] = host, store.AfterRow(store.Machines, n).Seq
+				return restoreMachineRound(pin, host)
+			})
 		})
-	})
-	if err != nil {
-		return err
+		if err != nil {
+			return err
+		}
 	}
 	q.mu.Lock()
 	q.machines = machines
@@ -228,7 +240,7 @@ func (m *Member) Tick(ctx context.Context) error {
 		q.bindContact(&host.rec)
 		q.contactMu.Lock()
 		c := q.contacts[id]
-		c.round = rounds[id]
+		c.round = host.round
 		q.contacts[id] = c
 		q.contactMu.Unlock()
 	}

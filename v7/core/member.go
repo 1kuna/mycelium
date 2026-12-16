@@ -135,28 +135,13 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 		return err
 	}
 	start := m.clock.Now()
-	var candidate shared.Candidate
-	var root paged.Root
-	for {
-		var facts command.Facts
-		facts, err = m.choices(term, arrival)
-		if err != nil {
-			return err
-		}
-		facts.Generation = generation
-		src := io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len()))
-		prepared := ctx
-		if req.Op == command.Replicas {
-			prepared, err = m.exec.proposeReplicas(ctx, in, src, facts, term, m.clock)
-			if err != nil {
-				return err
-			}
-		}
-		candidate, root, err = m.Decide(prepared, term, in, src, facts, background, nil)
-		if !errors.Is(err, errPlanChanged) || ctx.Err() != nil {
-			break
-		}
+	facts, err := m.choices(term, arrival)
+	if err != nil {
+		return err
 	}
+	facts.Generation = generation
+	src := io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len()))
+	candidate, root, err := m.Decide(ctx, term, in, src, facts, background, nil)
 	if report, checkin := body.(contract.Checkin); checkin || req.Op == command.Complete || req.Op == command.Submit || req.Op == command.SubmitNotify {
 		stats := m.exec.data.Stats()
 		d := candidate.Timing
@@ -466,46 +451,8 @@ func publicationResult(dst any) func(*paged.View, decisionReceipt, *paged.Root) 
 	}
 }
 
-type completionRecipesKey struct{}
-
-// Older attempts may report their final receipt after leaving the live
-// set. Reconstruct their immutable recipes before entering the writer.
-func (m *Member) prepareCompletionRecipes(ctx context.Context, ref contract.AttemptRef) (context.Context, error) {
-	if m.exec.importedRecipes == nil {
-		return ctx, nil
-	}
-	if _, warmed := m.exec.importedRecipes[ref]; warmed {
-		return ctx, nil
-	}
-	var needsRecipe bool
-	err := m.readFrom(ctx, m.exec.data.ReadWorker, func(v *paged.View) error {
-		grant, found, err := readAttemptControl(v, ref)
-		needsRecipe = found && grant.WorkRecipe == ""
-		return err
-	})
-	if err != nil || !needsRecipe {
-		return ctx, err
-	}
-	err = m.bulkRead(ctx, func(v *paged.View) error {
-		recipes, err := readObservationRecipes(v, ref.Job)
-		if errors.Is(err, paged.ErrMissing) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		ctx = context.WithValue(ctx, completionRecipesKey{}, recipes)
-		return nil
-	})
-	return ctx, err
-}
-
 func (m *Member) Complete(ctx context.Context, r contract.AttemptResult) error {
-	ctx, err := m.prepareCompletionRecipes(ctx, r.Ref)
-	if err != nil {
-		return err
-	}
-	err = m.request(ctx, command.Request{Op: command.Complete}, r, 0, false, publicationResult(nil))
+	err := m.request(ctx, command.Request{Op: command.Complete}, r, 0, false, publicationResult(nil))
 	if err != nil && ctx.Err() == nil {
 		log.Printf("queue: completion of %s/%d from %s refused: %v", r.Ref.Job, r.Ref.Attempt, r.Machine, err)
 	}

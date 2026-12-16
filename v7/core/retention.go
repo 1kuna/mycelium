@@ -411,7 +411,7 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 	if a.event.Phase != pruneObservations && a.event.Phase != pruneJobs && a.event.Phase != pruneLegacyJobs {
 		return nil
 	}
-	return e.data.ReadControl(ctx, func(v *paged.View) error {
+	return e.data.ReadDecision(ctx, func(v *paged.View) error {
 		if v.Root() != base {
 			return paged.ErrBase
 		}

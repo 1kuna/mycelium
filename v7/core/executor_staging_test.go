@@ -62,7 +62,7 @@ func TestCommandStagingInventory(t *testing.T) {
 		}
 		q := &Queue{machines: map[string]*machine{c.Machine: m}}
 		variants := map[string][]contract.Variant{"job": {{Environment: &contract.EnvironmentRecipe{Key: "key-1", ImageKey: "key-4"}, SidecarEnvironments: []contract.EnvironmentRecipe{{Key: "key-131"}, {Key: "absent"}}}}}
-		if err := materializeStaging(v, q, variants, nil, nil); err != nil {
+		if err := materializeStaging(v, q, variants); err != nil {
 			return err
 		}
 		if len(m.buildStaging) != 3 {

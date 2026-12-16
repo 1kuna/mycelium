@@ -70,14 +70,13 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 		stop()
 		return nil, nil, errors.Join(err, data.Close())
 	}
-	// Prime the historical inputs before serving. After publication starts,
-	// the observation index advances by appends and committed folds.
-	if err := data.Read(ctx, func(v *paged.View) error {
-		if _, err := e.readObservations(v, &Queue{}, true); err != nil {
-			return err
-		}
-		return e.primeImportedRecipes(v)
-	}); err != nil {
+	// A late worker settlement can name an imported attempt that has
+	// already left the live set. Warm its immutable recipe at open.
+	if err := data.ReadDecision(ctx, e.primeImportedRecipes); err != nil {
+		stop()
+		return nil, nil, errors.Join(err, data.Close())
+	}
+	if err := e.primePlanner(ctx, seal.Term); err != nil {
 		stop()
 		return nil, nil, errors.Join(err, data.Close())
 	}
@@ -119,17 +118,17 @@ func (o *terminalOwner) Barrier(ctx context.Context, term uint64) (paged.Root, e
 }
 
 func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, _ bool, fence func() error) (candidate shared.Candidate, root paged.Root, err error) {
-	queued := o.clock.Now()
+	queued := time.Now()
 	cleanup := o.exec.data.Stats().Cleanup
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	admitted := o.clock.Now()
+	admitted := time.Now()
 	initialSync := o.exec.data.Stats().Sync
 	var applying time.Time
 	defer func() {
 		// The returned owner has no quorum phase. A duplicate or a
 		// failed preparation ends before publication starts.
-		end := o.clock.Now()
+		end := time.Now()
 		stats := o.exec.data.Stats()
 		d := &candidate.Timing
 		d.Wait = admitted.Sub(queued)
@@ -148,11 +147,9 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	}
 	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = base.Index, base.Term, base.Digest, base.Sequence
 	f.Index, f.Term, f.Verdict = base.Index+1, term, 1
-	admission := admitted
-	if p, ok := ctx.Value(proposalKey{}).(proposal); ok && p.clock != nil {
-		admission = p.clock.Now()
+	if in.Op == command.Plan || in.Op == command.Tick || in.Op == command.Replicas {
+		f.Clock = o.clock.Now().UnixNano()
 	}
-	ctx = context.WithValue(ctx, decisionAdmissionKey{}, admission)
 	x, prior, err := o.exec.begin(ctx, in, src, f, false)
 	if err != nil {
 		return shared.Candidate{}, base, err
@@ -173,7 +170,7 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	if _, err := o.Leadership(term); err != nil {
 		return shared.Candidate{}, base, err
 	}
-	applying = o.clock.Now()
+	applying = time.Now()
 	if err := x.commit(ctx, in, final); err != nil {
 		return shared.Candidate{}, base, err
 	}

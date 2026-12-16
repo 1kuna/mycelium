@@ -279,7 +279,14 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
-	setDisk(&v, j)
+	if input := q.planInputs[j.ID]; input != nil {
+		v.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
+		v.PrivateDisk, v.SetupDisk = input.inputs.disk, input.inputs.setup
+		v.MemoryWork, v.Inputs = input.inputs.memory, input.inputs.keys
+	} else {
+		setDisk(&v, j)
+		v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
+	}
 	v.Entry, v.PortField = s.Name, "needs.platform"
 	if s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
 		v.PortField = "target-specific variant"
@@ -294,8 +301,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.Deadline = s.Deadline
 	v.StartBy = q.startBy(j, q.clock.Now())
 	v.GiveUpAt = s.GiveUpAt
-	v.Work, v.MemoryWork = q.work(j), memoryWork(j)
-	v.Inputs = q.inputKeys(j)
+	v.Work = q.work(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.Logs = s.Logs != "none"
 	v.EnvironmentHeadroomUntil, v.RetryReasons = j.EnvironmentHeadroomUntil, j.RetryReasons
@@ -411,7 +417,7 @@ func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
 
 // inputKeys are the input cache keys a job's attempt stages (its uploaded
 // and dependency files, shared inputs and model snapshots).
-func (q *Queue) inputKeys(j *store.Job) []string {
+func inputKeys(j *store.Job) []string {
 	files := j.Spec.Files
 	if j.Dependency != nil && len(j.Dependency.Files) > 0 {
 		files = maps.Clone(files)
@@ -644,7 +650,7 @@ func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]str
 		if protectRegistered && j.Spec.ExtensionDigest != "" {
 			protected[j.Spec.ExtensionDigest] = true
 		}
-		for _, k := range q.inputKeys(j) {
+		for _, k := range inputKeys(j) {
 			need(k, j.Spec.Class)
 		}
 		variantDemand(q.variants[j.ID], j.Spec.Class, need)

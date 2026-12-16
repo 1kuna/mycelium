@@ -65,10 +65,9 @@ type planExecution struct {
 	jobs, attempts, machines, projects []string
 	rows                               map[string]*pagedJob
 	grants                             map[string]store.PagedAttempt
-	grantKeys                          map[paged.Key]string
 	history                            string
+	historyState                       planHistory
 	workers                            []string
-	staging                            stagingValues
 	plan                               contract.Plan
 	refusal                            error
 }
@@ -98,7 +97,7 @@ func readPlan(v *paged.View, term uint64) (planHistory, error) {
 }
 
 // Every logical read revisits the same pinned generation.
-func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts, prior *planExecution, preparing bool) error {
+func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) error {
 	q, p, h, err := e.planImage(v, f)
 	if err != nil {
 		return err
@@ -113,22 +112,24 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts, 
 	if a.op == command.CondemnFiles {
 		return a.holdFiles(v, q, p)
 	}
-	observations, err := e.readObservations(v, q, preparing || e.importedRecipes == nil)
-	if err != nil {
-		return err
+	if a.control == nil {
+		observations, err := e.readObservations(v, q, true)
+		if err != nil {
+			return err
+		}
+		h.Observations = int(q.learned.Folded) + len(q.obs)
+		q.estimator = observations.estimate(q)
+		if err := materializeStaging(v, q, q.variants); err != nil {
+			return err
+		}
+	} else {
+		h.Observations = int(a.control.learned.Folded) + len(a.control.obs)
+		if err := applyStaging(q, a.control.keys, a.control.stagingSize); err != nil {
+			return err
+		}
 	}
-	var staged stagingValues
-	if prior != nil {
-		staged = prior.staging
-	}
-	p.staging = make(stagingValues)
-	if err := materializeStaging(v, q, q.variants, staged, p.staging); err != nil {
-		return err
-	}
-	h.Observations = int(q.learned.Folded) + len(q.obs)
-	q.estimator = observations.estimate(q)
 	if a.op == command.Replicas {
-		if err := p.admit(v, q, a.value.(*submissionInput), f); err != nil {
+		if err := p.admit(v, q, a.value.(*submissionInput), f, a.control); err != nil {
 			return err
 		}
 	} else {
@@ -153,7 +154,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts, 
 	if err != nil {
 		return err
 	}
-	p.history = string(data)
+	p.history, p.historyState = string(data), h
 	if w := p.write; w != nil {
 		for _, id := range slices.Sorted(maps.Keys(w.jobs)) {
 			if p.rows[id] != nil {
@@ -234,7 +235,6 @@ func (p *planExecution) readGrants(v *paged.View, q *Queue) error {
 		}
 		id := store.AttemptID(a.Ref)
 		p.grants[id] = a
-		p.grantKeys[data] = id
 		q.attempts[id] = &a.Attempt
 	}
 	return nil
@@ -608,7 +608,7 @@ func planFiles(v *paged.View, owner, piece uint64, visit func(store.ManifestFile
 	}
 }
 
-func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f command.Facts) error {
+func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f command.Facts, control *plannerState) error {
 	spec := input.spec
 	if err := validateReplicas(spec, input.preflight); err != nil {
 		p.refusal = err
@@ -655,7 +655,12 @@ func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f
 		p.refusal = err
 		return nil
 	}
-	if err := materializeStaging(v, q, map[string][]contract.Variant{"": variants}, nil, nil); err != nil {
+	replicaVariants := map[string][]contract.Variant{"": variants}
+	if control == nil {
+		if err := materializeStaging(v, q, replicaVariants); err != nil {
+			return err
+		}
+	} else if err := applyStaging(q, stagingKeys(replicaVariants), control.stagingSize); err != nil {
 		return err
 	}
 	id := func(n int) string { return derivedID(f.Seed, "job", uint64(n)) }
@@ -787,22 +792,44 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	return true, nil
 }
 
-func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
+func newPlanQueue(f command.Facts) *Queue {
 	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
-	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}, grantKeys: map[paged.Key]string{}}
+	return q
+}
 
-	h, err := readPlan(v, f.Term)
-	if err != nil {
-		return nil, nil, h, err
-	}
+func loadPlanHistory(q *Queue, h planHistory) {
 	q.plan = h.Plan
 	q.capacitySpells = map[projectSlot]time.Time{}
 	for _, spell := range h.Spells {
 		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since
 	}
+}
+
+func controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecution, planHistory) {
+	q := newPlanQueue(f)
+	p, h := state.image(q), state.history
+	loadPlanHistory(q, h)
+	return q, p, h
+}
+
+func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
+	if control := e.control.Load(); control != nil {
+		if control.index != v.Root().Index {
+			return nil, nil, planHistory{}, paged.ErrBase
+		}
+		q, p, h := controlPlanImage(control, f)
+		return q, p, h, nil
+	}
+	q := newPlanQueue(f)
+	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
+	h, err := readPlan(v, f.Term)
+	if err != nil {
+		return nil, nil, h, err
+	}
 	if err := p.image(v, q, f); err != nil {
 		return nil, nil, h, err
 	}
+	loadPlanHistory(q, h)
 	return q, p, h, nil
 }

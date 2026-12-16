@@ -3334,9 +3334,8 @@ func decisionReplay(t *testing.T, serving bool) {
 	checkPools(t, e)
 }
 
-// Model a check-in arriving exactly when a stale plan gets its fair
-// turn. Its response includes the full recompute and publication. Keep the
-// same 100 alternating submits and check-ins as the isolated replay.
+// Measure replay over 100 alternating submissions and check-ins, with
+// periodic planning decisions and collection active.
 func TestContendedPlanReplay(t *testing.T) {
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
@@ -3348,8 +3347,6 @@ func TestContendedPlanReplay(t *testing.T) {
 	must(t, err)
 	var reports, redos, waits []time.Duration
 	for group := range 4 {
-		prepared, err := e.propose(ctx, in, workerChoices(e, 2), 2)
-		must(t, err)
 		for i := range 25 {
 			n := group*25 + i
 			s := spec("work")
@@ -3359,7 +3356,7 @@ func TestContendedPlanReplay(t *testing.T) {
 			c.Attempts = []contract.AttemptReport{{Ref: contract.AttemptRef{Job: "released", Attempt: 1}, Phase: contract.PhaseReleased}}
 			arrival := time.Now()
 			if i == 24 {
-				x, _, err := e.begin(prepared, in, bytes.NewReader(nil), workerChoices(e, 2), false)
+				x, _, err := e.begin(ctx, in, bytes.NewReader(nil), workerChoices(e, 2), false)
 				must(t, err)
 				redos = append(redos, time.Since(arrival))
 				f, err := x.finishPrivate(ctx)

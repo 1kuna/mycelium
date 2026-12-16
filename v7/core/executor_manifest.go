@@ -612,6 +612,10 @@ func loadWorkerJob(v *paged.View, id string) (*pagedJob, error) {
 }
 
 func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error) {
+	return expandJobSource(v, j, includeFiles, nil)
+}
+
+func expandJobSource(v *paged.View, j *pagedJob, includeFiles bool, original **store.Job) (*pagedJob, error) {
 	if j.ProjectRef != 0 && j.SpecRef == 0 {
 		if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &j.Spec.Project); err != nil {
 			return nil, err
@@ -635,6 +639,10 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 			spec = source.Spec
 			spec.Files = nil
 			(*store.PagedJob)(j).Restore(source)
+			if original != nil {
+				source.Spec = contract.Spec{}
+				*original = &source
+			}
 			if !includeFiles && j.PauseRef != 0 && j.Pause != nil {
 				j.Pause.Reason = ""
 			}
@@ -686,6 +694,10 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 		}
 		j.Spec = spec
 	}
+	return restoreJobDetails(v, j, includeFiles, nil)
+}
+
+func restoreJobDetails(v *paged.View, j *pagedJob, includeFiles bool, prior *pagedJob) (*pagedJob, error) {
 	if includeFiles && j.TargetRef != 0 && j.SpecRef < 1<<63 {
 		var target bytes.Buffer
 		if err := v.Copy(paged.Key{Space: paged.Target, Owner: j.TargetRef}, &target); err != nil {
@@ -700,7 +712,11 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 	} else if j.Yielded && j.Pause != nil {
 		j.Reason = j.Pause.Reason
 	}
-	if includeFiles && j.CheckpointRef != 0 && j.Checkpoint != nil {
+	if includeFiles && j.CheckpointRef != 0 && j.Checkpoint != nil && prior != nil && prior.CheckpointRef == j.CheckpointRef && prior.Checkpoint != nil {
+		checkpoint := *j.Checkpoint
+		checkpoint.Files = prior.Checkpoint.Files
+		j.Checkpoint = &checkpoint
+	} else if includeFiles && j.CheckpointRef != 0 && j.Checkpoint != nil {
 		files, err := readFileRange(v, paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef})
 		if err != nil {
 			return nil, err
@@ -709,7 +725,9 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 			j.Checkpoint.Files = files
 		}
 	}
-	if includeFiles && j.OutputRef != 0 {
+	if includeFiles && j.OutputRef != 0 && prior != nil && prior.OutputRef == j.OutputRef {
+		j.Outputs = prior.Outputs
+	} else if includeFiles && j.OutputRef != 0 {
 		files, err := readFileRange(v, paged.Key{Space: paged.Output, Owner: j.OutputRef})
 		if err != nil {
 			return nil, err
@@ -719,6 +737,12 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 	if includeFiles && j.DependencyRef != 0 {
 		if j.Dependency == nil {
 			return nil, paged.ErrCorrupt
+		}
+		if prior != nil && prior.DependencyRef == j.DependencyRef && prior.Dependency != nil {
+			dependency := *j.Dependency
+			dependency.Files = prior.Dependency.Files
+			j.Dependency = &dependency
+			return j, nil
 		}
 		files, err := readFileRange(v, paged.Key{Space: paged.Dependency, Owner: j.DependencyRef})
 		if err != nil {
@@ -1290,31 +1314,28 @@ func readObservationRecipes(v *paged.View, job string) (observationRecipes, erro
 func (e *executor) primeImportedRecipes(v *paged.View) error {
 	e.importedRecipes = map[contract.AttemptRef]observationRecipes{}
 	byJob := map[string]observationRecipes{}
-	var after paged.Key
-	for {
-		next, data, err := store.NextLiveAttempt(v, after)
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
+	return planRows(v, store.Attempts, func(pin *paged.View, row int64) error {
+		key := store.Column(store.Attempts, row, "data")
+		index := paged.Key{Space: paged.Attempt, Owner: key.Seq}
+		rec, err := pin.Seek(index)
+		if err != nil && err != io.EOF {
 			return err
 		}
-		after = next
-		if data == (paged.Key{}) {
-			continue
+		if rec.Key == index {
+			key = index
 		}
 		var a store.PagedAttempt
-		if err := readWorkerJSON(v, data, &a); err != nil {
+		if err := readWorkerJSON(pin, key, &a); err != nil {
 			return err
 		}
 		if a.WorkRecipe != "" {
-			continue
+			return nil
 		}
 		recipes, ok := byJob[a.Ref.Job]
 		if !ok {
 			recipes, err = readObservationRecipes(v, a.Ref.Job)
 			if errors.Is(err, paged.ErrMissing) {
-				continue
+				return nil
 			}
 			if err != nil {
 				return err
@@ -1322,5 +1343,6 @@ func (e *executor) primeImportedRecipes(v *paged.View) error {
 			byJob[a.Ref.Job] = recipes
 		}
 		e.importedRecipes[a.Ref] = recipes
-	}
+		return nil
+	})
 }

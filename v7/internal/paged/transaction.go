@@ -592,6 +592,13 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 // switches the entire generation in one transaction. The caller supplies
 // an ordered decision, never the result of a partial step.
 func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
+	return s.PublishWithChanges(ctx, b, want, nil)
+}
+
+// PublishWithChanges lets the owner prepare an in-memory projection from
+// the sealed generation before making it current. Install the prepared
+// projection only after PublishWithChanges succeeds.
+func (s *Store) PublishWithChanges(ctx context.Context, b Binding, want Seal, prepare func(*View, []Key) error) error {
 	if !s.writer.TryLock() {
 		return busy("writer busy")
 	}
@@ -614,6 +621,34 @@ func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
 	}
 	if c.Phase != sealed || c.Seal != want || c.BaseID != s.head.id {
 		return ErrCorrupt
+	}
+	if prepare != nil {
+		rows, err := tx.QueryContext(ctx, "SELECT k FROM changed_keys WHERE gen=? ORDER BY k", c.Generation)
+		if err != nil {
+			return err
+		}
+		var keys []Key
+		for rows.Next() {
+			var raw []byte
+			var key Key
+			if err := rows.Scan(&raw); err != nil {
+				rows.Close()
+				return err
+			}
+			if _, err := binary.Decode(raw, binary.BigEndian, &key); err != nil {
+				rows.Close()
+				return err
+			}
+			keys = append(keys, key)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		meter, _ := ctx.Value(readMeterKey{}).(*ReadMeter)
+		view := &View{store: s, reader: s.decisionReads, cache: new(leafCache), meter: meter, ctx: ctx, gen: generation{id: c.Generation, Root: want.Root}}
+		if err := prepare(view, keys); err != nil {
+			return err
+		}
 	}
 	raw, _ := binary.Append(nil, binary.BigEndian, want.Root)
 	base, _ := binary.Append(nil, binary.BigEndian, b.Base)
