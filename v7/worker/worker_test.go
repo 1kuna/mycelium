@@ -1248,6 +1248,121 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 	}
 }
 
+type blockedAttachmentRunner struct {
+	*fakeRunner
+	entered chan struct{}
+	ready   chan struct{}
+	result  chan error
+}
+
+func (r blockedAttachmentRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	close(r.entered)
+	select {
+	case <-ctx.Done():
+		r.result <- ctx.Err()
+		return nil, ctx.Err()
+	case <-r.ready:
+		p, err := r.fakeRunner.Start(ctx, s)
+		r.result <- err
+		return p, err
+	}
+}
+
+func TestUpgradeDoesNotWaitForEnvironmentAttachment(t *testing.T) {
+	h := newHarness(t)
+	runner := blockedAttachmentRunner{fakeRunner: h.runner, entered: make(chan struct{}),
+		ready: make(chan struct{}), result: make(chan error, 1)}
+	h.w.cfg.Runner = runner
+	h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	select {
+	case <-runner.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the launch did not reach attachment")
+	}
+	upgraded := make(chan struct{})
+	go func() {
+		h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+		close(upgraded)
+	}()
+	select {
+	case <-upgraded:
+	case <-time.After(5 * time.Second):
+		close(runner.ready)
+		<-upgraded
+		t.Fatal("upgrade blocked on the waiting attachment")
+	}
+	close(runner.ready)
+	select {
+	case err := <-runner.result:
+		if !errors.Is(err, errLaunchReexec) {
+			t.Fatalf("attachment was permitted to launch after re-exec: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ready attachment did not attempt its final handoff")
+	}
+	h.w.mu.Lock()
+	custody := h.w.attempts[ref1].rec.Custody
+	h.w.mu.Unlock()
+	if custody != nil || h.runner.count() != 0 {
+		t.Fatalf("the old worker recorded or started the job: %+v", custody)
+	}
+}
+
+func TestStopCancelsWaitingEnvironmentAttachment(t *testing.T) {
+	h := newHarness(t)
+	runner := blockedAttachmentRunner{fakeRunner: h.runner, entered: make(chan struct{}),
+		ready: make(chan struct{}), result: make(chan error, 1)}
+	t.Cleanup(func() { close(runner.ready) })
+	h.w.cfg.Runner = runner
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	select {
+	case <-runner.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the launch did not reach attachment")
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Cause: contract.StopLeave}}})
+	h.cycle()
+	select {
+	case err := <-runner.result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("attachment did not report cancellation: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stop did not cancel the attachment wait")
+	}
+	if h.runner.count() != 0 {
+		t.Fatal("the cancelled attachment started a payload")
+	}
+}
+
+func TestStartWindowExcludesLateEnvironmentAttachment(t *testing.T) {
+	h := newHarness(t)
+	runner := blockedAttachmentRunner{fakeRunner: h.runner, entered: make(chan struct{}),
+		ready: make(chan struct{}), result: make(chan error, 1)}
+	h.w.cfg.Runner = runner
+	deadline := h.clock.Now().Add(time.Minute)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.StartBy = &deadline
+	})}})
+	h.cycle()
+	select {
+	case <-runner.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the launch did not reach attachment")
+	}
+	h.clock.Advance(time.Minute + time.Second)
+	close(runner.ready)
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	report, _ := h.report(ref1)
+	if report.Cause == nil || report.Cause.Code != "start_deadline_exceeded" || h.runner.count() != 0 {
+		t.Fatalf("late attachment: %+v, %d started", report, h.runner.count())
+	}
+}
+
 func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
 	state := t.TempDir()
 	dirs := attemptDirs(state, "job-1-1")
@@ -3411,7 +3526,7 @@ func (r lateLaunchViewRunner) OverlayViewsIdle(string) error { return r.idleErr 
 func (r lateLaunchViewRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	if spec.EnvOverlay != nil || len(spec.SidecarOverlays) > 0 {
 		if r.recorded {
-			if err := spec.Record(contract.Custody{Ref: spec.Ref, Dirs: spec.Dirs, Leader: 42}); err != nil {
+			if err := spec.ReleaseSupervisor(contract.Custody{Ref: spec.Ref, Dirs: spec.Dirs, Leader: 42}, func() error { return nil }); err != nil {
 				return nil, err
 			}
 		}
@@ -3696,20 +3811,69 @@ func TestWheelImageInventoryNeedsProvenView(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
-			h.w.cfg.Envs = wheelProbeEnvs{probe: func(_ context.Context, root string) error {
-				if filepath.Dir(root) != attemptsDir(h.w.cfg.Node.StateRoot) {
+			h.stop()
+			h.w.wg.Wait()
+			cfg := h.config()
+			entered, release := make(chan struct{}), make(chan struct{})
+			var signaled atomic.Bool
+			cfg.Envs = wheelProbeEnvs{probe: func(ctx context.Context, root string) error {
+				if filepath.Dir(root) != attemptsDir(cfg.Node.StateRoot) {
 					t.Errorf("probe outside the attempt volume: %s", root)
 				}
-				return tc.err
+				if !signaled.Swap(true) {
+					close(entered)
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-release:
+					return tc.err
+				}
 			}}
-			if err := h.w.start(t.Context()); err != nil {
+			w, err := newWorker(cfg)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if inv := h.w.checkin().Inventory; inv == nil || inv.WheelImages != (tc.err == nil) {
-				t.Fatalf("advertised wheel capability = %+v with probe error %v", inv, tc.err)
+			ctx, stop := context.WithCancel(t.Context())
+			started, startDone := make(chan error, 1), make(chan struct{})
+			go func() {
+				defer close(startDone)
+				started <- w.start(ctx)
+			}()
+			t.Cleanup(func() { stop(); <-startDone; w.wg.Wait() })
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("wheel proof never started")
 			}
-			if !h.w.shieldsWheelCache {
-				t.Fatal("failure to clone must still record the runner's cache visibility protections")
+			select {
+			case err := <-started:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker startup blocked on wheel proof")
+			}
+			h.w, h.ctx = w, ctx
+			h.cycle()
+			if inv := h.api.last().Inventory; inv == nil || inv.WheelImages || !inv.WheelImageProbePending {
+				t.Fatalf("unproven capability on first check-in: %+v", inv)
+			}
+			close(release)
+			h.until(func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				return !w.inventory.WheelImageProbePending
+			}, false)
+			h.cycle()
+			w.mu.Lock()
+			got := w.inventory.WheelImages
+			w.mu.Unlock()
+			if got != (tc.err == nil) {
+				t.Fatalf("advertised wheel capability = %v with probe error %v", got, tc.err)
+			}
+			if !w.shieldsWheelCache {
+				t.Fatal("the runner must protect visibility of the wheel cache during the probe")
 			}
 		})
 	}
@@ -3769,6 +3933,12 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 `, strings.Repeat("a", 64)),
 		}},
 	}}
+	worker := &harness{t: t, w: w, ctx: ctx, clock: h.clock}
+	worker.until(func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return !w.inventory.WheelImageProbePending
+	}, false)
 	w.cycle(ctx)
 	if _, err := q.Submit(ctx, submit); err == nil {
 		t.Fatal("accepted a wheel job while the only worker could not create a view")
@@ -3778,35 +3948,11 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 	if err := os.Chmod(attempts, 0700); err != nil {
 		t.Fatal(err)
 	}
-	// A failed proof is not retried within one check-in period, whatever
-	// signals arrive; storage that never recovers must not cost a probe per sample.
-	probes := 0
-	probe := w.wheelViewProbe
-	w.wheelViewProbe = func(ctx context.Context, root string, withdraw func()) error {
-		probes++
-		return probe(ctx, root, withdraw)
-	}
-	for range 20 {
-		w.refreshWheelViews(ctx)
-	}
-	if probes != 0 {
-		t.Fatalf("retried a failed wheel view proof %d times within one period", probes)
-	}
-	h.clock.Advance(w.currentPeriod())
-	// A full sample rechecks wheel views even without an inventory signal.
-	h.prober.gate = make(chan struct{})
-	h.prober.entered = make(chan struct{}, 1)
-	sampled := make(chan struct{})
-	go func() {
-		defer close(sampled)
-		w.sampleLoop(ctx)
-	}()
-	defer func() { stop(); <-sampled }()
-	select {
-	case <-h.prober.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("sampler did not recheck wheel views")
-	}
+	worker.until(func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.wheelViewsProven
+	}, true)
 	w.cycle(ctx)
 	if _, err := q.Submit(ctx, submit); err != nil {
 		t.Fatalf("submit after storage recovery in the same session: %v", err)

@@ -70,19 +70,20 @@ func startGuest(ctx context.Context, call guestCall, req Begin, local contract.P
 	if local.Observe != nil {
 		local.Observe(newProcess(ctx, call, contract.SystemClock{}, req.ID, c))
 	}
-	var err error
-	if local.Record != nil {
-		err = local.Record(c)
-	}
-	decision := Confirm{ID: req.ID, Commit: err == nil, Refused: launchCause(err)}
-	confirmErr := call(ctx, "Confirm", decision, new(bool))
+	// Finish the guest decision even if the attempt context is cancelled
+	// while the supervisor is suspended.
+	confirm := context.WithoutCancel(ctx)
+	err := local.ReleaseSupervisor(c, func() error {
+		decision := Confirm{ID: req.ID, Commit: true}
+		if err := call(confirm, "Confirm", decision, new(bool)); err != nil && transportError(err) {
+			// The bridge keeps the result under the original ID.
+			_ = call(confirm, "Confirm", decision, new(bool))
+		}
+		return nil
+	})
 	if err != nil {
+		_ = call(confirm, "Confirm", Confirm{ID: req.ID, Refused: launchCause(err)}, new(bool))
 		return contract.Custody{}, err
-	}
-	if confirmErr != nil && transportError(confirmErr) {
-		// Replay the same decision after a broken pipe. The bridge keeps
-		// the resulting process under the original ID until it is collected.
-		_ = call(ctx, "Confirm", decision, new(bool))
 	}
 	// Custody is durable. A lost reply must not discard a running command.
 	return c, nil

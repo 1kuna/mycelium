@@ -159,7 +159,6 @@ type worker struct {
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
 	isolatesBuilds    bool
 	wheelViewsChecked bool
-	wheelViewFailed   time.Time // when the last proof failed; retried at most once per check-in period
 	sample            contract.Sample
 	diskReady         []string
 	diskCached        []string
@@ -445,8 +444,6 @@ func (w *worker) sampleLoop(ctx context.Context) {
 			full = full || began.Sub(sampled) >= w.currentPeriod()
 			if readInv {
 				w.refreshInventory(ctx)
-			} else if full {
-				w.refreshWheelViews(ctx)
 			}
 			w.observe(ctx, full)
 			if took, period := w.clock.Now().Sub(began), w.currentPeriod(); took > period {
@@ -540,7 +537,7 @@ func (w *worker) start(ctx context.Context) error {
 	}); ok && support.SupportsWheelImages() {
 		w.shieldsWheelCache = true
 		w.wheelViewProbe = support.ProbeWheelViews
-		w.refreshWheelViews(ctx)
+		w.inventory.WheelImageProbePending = true
 	}
 	if err := w.recover(ctx); err != nil {
 		return err
@@ -560,6 +557,9 @@ func (w *worker) start(ctx context.Context) error {
 	w.stopLogs = stop
 	w.wg.Add(1)
 	go w.sendLogs(logs)
+	if w.wheelViewProbe != nil {
+		w.wg.Go(func() { w.wheelViewLoop(logs) })
+	}
 	if probesBuilds {
 		w.wg.Add(1)
 		go func() {
@@ -800,7 +800,8 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	// A build can withdraw its capability while the old inventory is in flight.
 	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
-		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure {
+		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageProbePending == w.inventory.WheelImageProbePending &&
+		c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure {
 		w.sentInv = true
 	}
 	if !w.saved {
@@ -1297,29 +1298,37 @@ func (w *worker) phasesLocked() map[contract.AttemptRef]contract.AttemptPhase {
 	return out
 }
 
-// Refresh on the sampler so probing a new mount cannot delay check-ins.
+// Mount proofs and cleanup can block on storage. Keep them off both the
+// check-in loop and the sampler that supplies RAM admission evidence.
+func (w *worker) wheelViewLoop(ctx context.Context) {
+	for ctx.Err() == nil {
+		w.refreshWheelViews(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.clock.After(w.currentPeriod()):
+		}
+	}
+}
+
 func (w *worker) refreshWheelViews(ctx context.Context) {
 	if w.wheelViewProbe == nil {
 		return
 	}
-	now := w.clock.Now()
 	w.mu.Lock()
-	if w.inventory.WheelImageViewFailure != "" || w.wheelViewsChecked && !w.wheelViewsProven && now.Sub(w.wheelViewFailed) < w.period {
+	if w.inventory.WheelImageViewFailure != "" {
 		w.mu.Unlock()
 		return
 	}
 	logFailure := !w.wheelViewsChecked || w.wheelViewsProven
-	w.wheelViewsChecked = true
 	w.mu.Unlock()
 	err := w.wheelViewProbe(ctx, filepath.Join(attemptsDir(w.cfg.Node.StateRoot), "environment-view"), func() {
-		w.setWheelViewsProven(false)
+		w.mu.Lock()
+		w.wheelViewsChecked, w.wheelViewsProven = false, false
+		w.mu.Unlock()
+		w.poke()
 	})
 	w.setWheelViewsProven(err == nil)
-	if err != nil {
-		w.mu.Lock()
-		w.wheelViewFailed = w.clock.Now()
-		w.mu.Unlock()
-	}
 	if err != nil && logFailure {
 		log.Printf("worker: verified wheel image view unavailable: %v", err)
 	}
@@ -1327,8 +1336,8 @@ func (w *worker) refreshWheelViews(ctx context.Context) {
 
 func (w *worker) setWheelViewsProven(proven bool) {
 	w.mu.Lock()
-	changed := w.wheelViewsProven != proven
-	w.wheelViewsProven = proven
+	changed := !w.wheelViewsChecked || w.wheelViewsProven != proven
+	w.wheelViewsChecked, w.wheelViewsProven = true, proven
 	w.mu.Unlock()
 	if changed {
 		w.poke()
@@ -1403,8 +1412,11 @@ func (w *worker) checkin() contract.Checkin {
 	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
 		w.inventory.DarwinJobRetirement, w.sentInv = inv.DarwinJobRetirement, false
 	}
-	if ready := w.wheelImagesReadyLocked(); w.inventory.WheelImages != ready {
-		w.inventory.WheelImages, w.sentInv = ready, false
+	viewsReady := w.wheelImagesReadyLocked()
+	proofPending := w.wheelViewProbe != nil && w.inventory.WheelImageViewFailure == "" &&
+		(!w.wheelViewsChecked || w.wheelViewsProven && !viewsReady)
+	if w.inventory.WheelImages != viewsReady || w.inventory.WheelImageProbePending != proofPending {
+		w.inventory.WheelImages, w.inventory.WheelImageProbePending, w.sentInv = viewsReady, proofPending, false
 	}
 	if w.isolatesBuilds {
 		state := "waiting for protected copy-on-write views"
@@ -1667,7 +1679,6 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 }
 
 func (w *worker) refreshInventory(ctx context.Context) {
-	w.refreshWheelViews(ctx)
 	inv, err := w.cfg.Prober.Inventory(ctx)
 	if err != nil {
 		log.Printf("worker: inventory: %v", err)
@@ -1680,6 +1691,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
 	inv.WheelImages = w.inventory.WheelImages
+	inv.WheelImageProbePending = w.inventory.WheelImageProbePending
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.ProjectNPM = true

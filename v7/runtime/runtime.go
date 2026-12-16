@@ -35,11 +35,11 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"mycelium/v7/contract"
 	"mycelium/v7/procenv"
 )
-
-const overlaySetupTimeout = 10 * time.Second
 
 // Config is the runner's installed configuration.
 type Config struct {
@@ -169,6 +169,20 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		leases = append(leases, view.Lease)
 	}
 	p.PreparedOverlays = len(mounts) > 0
+	if p.needsAttachment() {
+		// Keep the attempt tree and all its views pinned even if this
+		// worker re-execs before the supervisor can record normal custody.
+		lease, err := os.Open(s.Dirs.Root)
+		if err != nil {
+			return nil, err
+		}
+		defer lease.Close()
+		if err := unix.Flock(int(lease.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			return nil, fmt.Errorf("lease environment attachment: %w", err)
+		}
+		leases = append(leases, lease)
+	}
+
 	g, attr, err := r.host.newGroup(p)
 	if err != nil {
 		return nil, err
@@ -287,7 +301,11 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		return abort(fmt.Errorf("runtime: supervisor identity: %w", err))
 	}
-	var exits io.ReadCloser = exitR
+	proc := newProcess(r.host, p, g, cmd.Process.Pid, birth)
+	proc.exits = exitR
+	if s.Observe != nil {
+		s.Observe(proc)
+	}
 	if p.needsAttachment() {
 		if _, err := io.WriteString(hold, attachAhead); err != nil {
 			return abort(fmt.Errorf("runtime: begin environment attachment: %w", err))
@@ -296,20 +314,13 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		if err != nil {
 			return abort(err)
 		}
-		exits = stream
+		proc.exits = stream
 	}
-	proc := newProcess(r.host, p, g, cmd.Process.Pid, birth)
-	proc.exits = exits
-	if s.Observe != nil {
-		s.Observe(proc)
-	}
-	if s.Record != nil {
-		if err := s.Record(proc.Custody()); err != nil {
-			return abort(fmt.Errorf("runtime: record custody: %w", err))
-		}
-	}
-	if _, err := io.WriteString(hold, goAhead); err != nil {
-		return abort(fmt.Errorf("runtime: release supervisor: %w", err))
+	if err := s.ReleaseSupervisor(proc.Custody(), func() error {
+		_, err := io.WriteString(hold, goAhead)
+		return err
+	}); err != nil {
+		return abort(fmt.Errorf("runtime: authorize supervisor: %w", err))
 	}
 	// For a disposable attempt Cmd.Wait owns the write end until exit.
 	// A crash closes it in the kernel, even if no cleanup code runs.
@@ -323,12 +334,29 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	return proc, nil
 }
 
+// OverlayViewsIdle checks for mount creators or supervisors in the handoff
+// window before a preparation or main process has journaled its custody.
+func (r *Runner) OverlayViewsIdle(root string) error {
+	dir, err := os.Open(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return fmt.Errorf("environment views may still be attached: %w", err)
+	}
+	return nil
+}
+
 // The first line for a launch with environment mounts is a readiness marker or the
 // supervisor's exit record. Keep the buffered reader for the final exit.
-func waitForEnvironmentAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser, error) {
-	if err := pipe.SetReadDeadline(time.Now().Add(overlaySetupTimeout)); err != nil {
-		return nil, err
-	}
+func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
+	io.ReadCloser
+	SetReadDeadline(time.Time) error
+}) (io.ReadCloser, error) {
 	stop := context.AfterFunc(ctx, func() { _ = pipe.SetReadDeadline(time.Now()) })
 	reader := bufio.NewReader(pipe)
 	line, err := reader.ReadSlice('\n')
@@ -358,9 +386,6 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe *os.File) (io.ReadCl
 		}
 		detail := fmt.Errorf("runtime: environment launch setup: %s", rec.Cause)
 		return nil, &contract.CauseError{Cause: *cause, Err: errors.Join(detail, contract.Exit{Cause: cause}.ResourceError())}
-	}
-	if err := pipe.SetReadDeadline(time.Time{}); err != nil {
-		return nil, err
 	}
 	return struct {
 		io.Reader
