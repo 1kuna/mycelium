@@ -226,7 +226,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			w.waitForDisk(j, a.Machine, cause)
 		} else if headroom && cause.Code == contract.CauseMemoryHeadroom {
 			w.waitForRAM(j, a.Machine, cause)
-		} else {
+		} else if !environmentWait || !w.viewWithdrawn(a.Machine, cause) {
 			deferWorker(j, a.Machine, cause, w.now)
 		}
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
@@ -289,6 +289,16 @@ func recordRefusal(j *store.Job, machine string) {
 	}
 	refused[machine]++
 	j.Refused = refused
+}
+
+// The planner's capability rule already excludes protected image grants
+// when the refusal arrives with the worker's withdrawn capability.
+func (w *txn) viewWithdrawn(machine string, cause *contract.Cause) bool {
+	if cause.DetailCode != contract.EnvironmentViewWithdrawn {
+		return false
+	}
+	inv := w.machine(machine).Inventory
+	return !inv.WheelImages && inv.WheelImageViewFailure != ""
 }
 
 func (w *txn) refusalSample(machine string) contract.Sample {

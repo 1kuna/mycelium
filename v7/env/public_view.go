@@ -229,7 +229,8 @@ func LaunchFallbackFailure(err error, reason string, withdraw func(string)) erro
 		withdraw(reason)
 	}
 	return &contract.CauseError{Cause: contract.Cause{
-		Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady, Reason: reason,
+		Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady,
+		DetailCode: contract.EnvironmentViewWithdrawn, Reason: reason,
 	}, Err: err}
 }
 

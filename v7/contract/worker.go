@@ -556,6 +556,8 @@ const EnvironmentCacheMiss = "cache_miss"
 
 const CauseQualificationFailed = "qualification_failed"
 
+const EnvironmentViewWithdrawn = "wheel_image_view_withdrawn"
+
 const (
 	CauseDiskHeadroom   = "disk_headroom"
 	CauseMemoryHeadroom = "memory_headroom"
