@@ -3,6 +3,7 @@ package files
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"log"
 	"maps"
 	"os"
@@ -118,8 +119,8 @@ func PlaceCopies(size uint64, condemned bool, hs []CopyHolder) CopyDecision {
 	}
 
 	for _, target := range hs {
-		if !target.Present || target.Kept || target.Room < size {
-			continue
+		if target.Machine == storeName || !target.Present || target.Kept || target.Room < size {
+			continue // the store keeps what it holds and is never asked to keep more
 		}
 		added := target
 		added.Kept, added.Releasing = true, false
@@ -173,6 +174,11 @@ type copies struct {
 	host      string              // the queue's own machine; "" while the store keeps no copies
 	own       map[string]int64    // the store's own files
 	refs      map[string]int64    // the files the queue's index references, wherever their bytes are
+	unheld    []string            // referenced files nothing reports and the store does not hold, to look for
+	readable  map[string]struct{} // those the store can still read, from wherever it reads: it is their source
+	offered   string              // the one of them now being given its first kept copy
+	doubted   map[string][]string // suspect files read from disk, by machine, until that machine reports
+	doubtful  bool                // a suspect appeared or went since they were last written
 	listing   map[string]struct{} // files removed while own was first listed; nil once it is complete
 	condemned map[string]struct{} // digests retention removed and nothing stored again
 	dirty     map[string]struct{} // digests whose holders changed
@@ -293,7 +299,181 @@ func (x *index) referenced(refs []contract.FileRef) {
 		}
 	}
 	x.refs = now
+	x.unheld = x.unheld[:0]
+	for sha := range now {
+		if x.nowhere(sha) {
+			x.unheld = append(x.unheld, sha)
+		}
+	}
+	slices.Sort(x.unheld)
+	for sha := range x.readable {
+		if _, still := now[sha]; !still {
+			delete(x.readable, sha)
+		}
+	}
 	x.nudge()
+}
+
+// nextUnheld is the next referenced file to look for in the store: one
+// that nothing reports and the store does not hold, such as a file only
+// its cold tier has. One at a time gets its first kept copy, so the files
+// that are already somewhere never wait behind them, and none is looked
+// for while no machine is free to take it.
+func (x *index) nextUnheld() (contract.FileRef, bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !x.active() || x.feeding != "" || !x.idle() {
+		return contract.FileRef{}, false
+	}
+	if x.offered != "" {
+		if _, changed := x.dirty[x.offered]; changed {
+			return contract.FileRef{}, false
+		}
+		if _, waits := x.waiting[x.offered]; waits {
+			// No machine could take it after all. The files behind it go
+			// on; this one is looked for again later.
+			delete(x.waiting, x.offered)
+			delete(x.readable, x.offered)
+		}
+		x.offered = ""
+	}
+	x.unheld = slices.DeleteFunc(x.unheld, func(sha string) bool { return !x.nowhere(sha) })
+	// A file no free machine can take now, for its size or because the
+	// machine already failed to fetch it, stays in line; the files behind
+	// it go first.
+	i := slices.IndexFunc(x.unheld, func(sha string) bool {
+		for _, h := range x.machines {
+			_, failed := h.failed[sha]
+			if h.present && h.fetching == "" && h.room > 0 && h.room >= x.refs[sha] && !failed {
+				return true
+			}
+		}
+		return false
+	})
+	if i < 0 {
+		return contract.FileRef{}, false
+	}
+	sha := x.unheld[i]
+	x.unheld = slices.Delete(x.unheld, i, i+1)
+	return contract.FileRef{SHA256: sha, SizeBytes: x.refs[sha]}, true
+}
+
+// nowhere reports a referenced file whose bytes the store does not hold
+// and no present machine reports, and that the store is not already the
+// source for.
+func (x *index) nowhere(sha string) bool {
+	_, referenced := x.refs[sha]
+	_, own := x.own[sha]
+	_, read := x.readable[sha]
+	if !referenced || own || read {
+		return false
+	}
+	for machine := range x.holders[sha] {
+		if x.machines[machine].present {
+			return false
+		}
+	}
+	return true
+}
+
+// offer records that the store can read ref, so a machine may fetch it.
+func (x *index) offer(ref contract.FileRef) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.refs[ref.SHA256] != ref.SizeBytes {
+		return
+	}
+	if x.readable == nil {
+		x.readable = map[string]struct{}{}
+	}
+	x.readable[ref.SHA256] = struct{}{}
+	x.offered = ref.SHA256
+	x.touch(ref.SHA256)
+	x.nudge()
+}
+
+// feeds reports whether the machine at host is fetching sha from the store
+// as the copy the store alone can give: a background read, paced.
+func (x *index) feeds(sha, host string) bool {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	if x.feeding != sha {
+		return false
+	}
+	for _, h := range x.machines {
+		if h.fetching == sha && h.host == host {
+			return true
+		}
+	}
+	return false
+}
+
+// doubt stops counting machine h's copy of sha until it has hashed it.
+func (x *index) doubt(h *holding, sha string) {
+	if _, was := h.suspect[sha]; !was {
+		h.suspect = set(h.suspect, sha)
+		x.doubtful = true
+		x.touch(sha)
+	}
+}
+
+// trust counts it again, or forgets a file the machine no longer has.
+func (x *index) trust(h *holding, sha string) {
+	if _, was := h.suspect[sha]; was {
+		delete(h.suspect, sha)
+		x.doubtful = true
+		x.touch(sha)
+	}
+}
+
+// suspects is every suspect file by machine when any changed since it was
+// last asked, for the store to write down.
+func (x *index) suspects() (map[string][]string, bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !x.doubtful {
+		return nil, false
+	}
+	x.doubtful = false
+	out := map[string][]string{}
+	for machine, shas := range x.doubted {
+		out[machine] = shas
+	}
+	for machine, h := range x.machines {
+		if len(h.suspect) > 0 {
+			out[machine] = slices.Sorted(maps.Keys(h.suspect))
+		}
+	}
+	return out, true
+}
+
+// remember takes the suspects a previous queue process wrote down. Each
+// machine's apply when it first reports its files to this process.
+func (x *index) remember(doubted map[string][]string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.doubted = doubted
+	for machine, h := range x.machines {
+		if h.version != "" {
+			x.recall(machine, h) // it listed its files before the record was read
+		}
+	}
+}
+
+// recall doubts what a previous queue process doubted of machine's files,
+// now that it has listed them, until the machine has hashed them.
+func (x *index) recall(machine string, h *holding) {
+	shas, had := x.doubted[machine]
+	if !had {
+		return
+	}
+	for _, sha := range shas {
+		if _, held := h.files[sha]; held {
+			x.doubt(h, sha)
+		}
+	}
+	delete(x.doubted, machine)
+	x.doubtful = true
 }
 
 // listed completes own with what the store held when it opened.
@@ -329,8 +509,7 @@ func (x *index) suspect(sha string, machines []string) {
 	for _, machine := range machines {
 		if h := x.machines[machine]; h != nil {
 			if _, held := h.files[sha]; held {
-				h.suspect = set(h.suspect, sha)
-				x.touch(sha)
+				x.doubt(h, sha)
 			}
 		}
 	}
@@ -372,6 +551,7 @@ func (x *index) keeps(machine string, h *holding, kept []string) {
 		h.keptBytes += size
 		if _, was := h.kept[sha]; !was {
 			x.touch(sha)
+			delete(x.readable, sha) // its first copy exists: the next comes from this machine
 		}
 		if _, asked := h.keeping[sha]; asked {
 			delete(h.keeping, sha)
@@ -474,6 +654,12 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 			h.failed = set(h.failed, sha)
 			x.fetched(h, sha)
 			x.touch(sha)
+			if sha == x.offered {
+				// The store could not feed it after all. The files behind
+				// it go on; this one is looked for again later.
+				delete(x.readable, sha)
+				x.offered = ""
+			}
 		}
 	}
 	x.look(x.now())
@@ -586,6 +772,10 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 		_, c.Releasing = x.ownGoing[sha]
 		c.Fixed = !c.WantsOut
 		hs = append(hs, c)
+	} else if _, ok := x.readable[sha]; ok {
+		// The store reads these bytes from somewhere it does not count,
+		// its cold tier: a source for the first kept copy, not a copy.
+		hs = append(hs, CopyHolder{Machine: storeName, Hosts: []string{x.host}, Present: true, Cached: true})
 	}
 	for name, h := range x.machines {
 		_, held := h.files[sha]
@@ -631,7 +821,7 @@ func (x *index) decide(sha string) {
 		// Bytes of another size are not this file: their holder hashes
 		// them again, and removes what the hash proves wrong.
 		if h := x.machines[machine]; !condemned && h.files[sha] != size {
-			h.suspect = set(h.suspect, sha)
+			x.doubt(h, sha)
 		}
 	}
 	all := x.holdersOf(sha, size, true, false)
@@ -909,6 +1099,8 @@ func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]cont
 	s.index.mu.Lock()
 	s.index.host = host
 	s.index.mu.Unlock()
+	s.loadSuspects()
+	seek := make(chan struct{}, 1)
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -949,8 +1141,89 @@ func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]cont
 					log.Printf("queue: could not release %s to the machines that keep it: %v", sha, err)
 				}
 			}
+			s.saveSuspects()
+			select {
+			case seek <- struct{}{}:
+			default:
+			}
 		}
 	}()
+	// Looking for a file in the store's cold tier can wait on a share for
+	// as long as the share likes. It has its own turn, so the files that
+	// are somewhere are never placed late because of it.
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-seek:
+				s.offerUnheld()
+			}
+		}
+	}()
+}
+
+// offerUnheld looks in the store, cold tier included, for the next
+// referenced file that nothing reports, and offers it to the machines when
+// it is there. A file that is not there is passed over until the index is
+// read again; a store that cannot say now is asked again at the next wake.
+func (s *Store) offerUnheld() {
+	ref, ok := s.index.nextUnheld()
+	if !ok {
+		return
+	}
+	f, _, _, err := s.find(ref.SHA256, ref.SizeBytes)
+	if f != nil {
+		f.Close()
+		s.index.offer(ref)
+		return
+	}
+	s.index.mu.Lock()
+	if err != nil {
+		s.index.unheld = slices.Insert(s.index.unheld, 0, ref.SHA256)
+	} else {
+		s.index.nudge() // not there: look for the next one
+	}
+	s.index.mu.Unlock()
+}
+
+func (s *Store) suspectsPath() string { return filepath.Join(s.root, "suspects.json") }
+
+// saveSuspects writes down which copies are not trusted, so a restarted
+// queue does not count them again before their machines have hashed them.
+func (s *Store) saveSuspects() {
+	doubted, changed := s.index.suspects()
+	if !changed {
+		return
+	}
+	data, err := json.Marshal(doubted)
+	if err == nil {
+		err = writeAtomic(s.suspectsPath(), data)
+	}
+	if err != nil {
+		log.Printf("queue: could not record suspect copies: %v", err)
+		s.index.mu.Lock()
+		s.index.doubtful = true // written at the next wake
+		s.index.mu.Unlock()
+	}
+}
+
+// loadSuspects reads them back. A record that cannot be read is no reason
+// to trust or to doubt anything: the next failed read names its holders.
+func (s *Store) loadSuspects() {
+	data, err := os.ReadFile(s.suspectsPath())
+	if missing(err) {
+		return
+	}
+	var doubted map[string][]string
+	if err == nil {
+		err = json.Unmarshal(data, &doubted)
+	}
+	if err != nil {
+		log.Printf("queue: could not read suspect copies: %v", err)
+		return
+	}
+	s.index.remember(doubted)
 }
 
 // short is how far the store's disk is from the room it should have: the

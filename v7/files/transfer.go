@@ -153,6 +153,9 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 		req.ContentLength = size
 	}
 	req.Header.Set("Authorization", "Bearer "+t.token)
+	if background(ctx) {
+		req.Header.Set(backgroundHeader, "1") // work ahead of need: the queue may pace it
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}

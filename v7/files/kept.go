@@ -251,16 +251,38 @@ func (k *Keeper) drop(sha string) {
 	_ = localfs.SyncParent(kept)
 }
 
+// adoptions remembers the files Adopt last copied, by path, so an upload
+// that is tried again does not copy an unchanged file again.
+type adoptions struct {
+	mu   sync.Mutex
+	seen map[string]adoption
+}
+
+type adoption struct {
+	info os.FileInfo
+	key  string
+}
+
 // Adopt copies a file this machine is about to upload into its cache,
 // read through the same open handle, so the second kept copy of a result
-// is the producer's own and nothing is sent for it. It runs before the
-// upload: the queue places a new file's copies on what machines list after
-// it lands. It is a cache write like any other, skipped with no idle room,
-// and a machine that lends nothing to keep files in skips it altogether.
+// or checkpoint is the producer's own and nothing is sent for it. It runs
+// before the upload: the queue places a new file's copies on what machines
+// list after it lands. It is a cache write like any other, skipped with no
+// idle room, and a machine that lends nothing to keep files in skips it
+// altogether. A file that has not changed since it was last adopted, and
+// is still in the cache, is not copied again.
 func (s *Stager) Adopt(ctx context.Context, f *os.File) {
 	info, err := f.Stat()
 	if !s.keeps || err != nil || !info.Mode().IsRegular() {
 		return
+	}
+	s.adopted.mu.Lock()
+	last, again := s.adopted.seen[f.Name()]
+	s.adopted.mu.Unlock()
+	if again && os.SameFile(last.info, info) && last.info.Size() == info.Size() && last.info.ModTime().Equal(info.ModTime()) {
+		if _, err := os.Stat(filepath.Join(s.root, last.key)); err == nil {
+			return
+		}
 	}
 	ctx = WithBackground(ctx)
 	release, err := s.reserveFile(ctx, s.root, "tmp/adopt/data", uint64(info.Size()))
@@ -290,6 +312,17 @@ func (s *Stager) Adopt(ctx context.Context, f *os.File) {
 	defer lock.Unlock()
 	path := filepath.Join(s.root, key)
 	if _, err := os.Stat(path); err != nil {
-		_ = os.Rename(tmp, path)
+		if err := os.Rename(tmp, path); err != nil {
+			return
+		}
 	}
+	s.adopted.mu.Lock()
+	if len(s.adopted.seen) >= 1024 {
+		s.adopted.seen = nil // attempts that ended long ago
+	}
+	if s.adopted.seen == nil {
+		s.adopted.seen = map[string]adoption{}
+	}
+	s.adopted.seen[f.Name()] = adoption{info, key}
+	s.adopted.mu.Unlock()
 }

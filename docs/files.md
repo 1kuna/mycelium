@@ -147,8 +147,10 @@ in its answer to the worker's holdings report:
 The queue picks the machine for a copy in this order: machines installed
 with `--storage-role storage`, then machines whose cache already has the
 bytes, then the most room left in the reservation. A worker copies each
-result into its cache before uploading it, so the second copy of a result is
-normally its producer's and nothing is sent for it. A job succeeds on the
+result and each checkpoint file into its cache before uploading it, so the
+second copy is normally its producer's and nothing is sent for it. An upload
+that is tried again does not copy an unchanged file again. Jobs whose data
+may not stay on the machine skip this. A job succeeds on the
 one verified copy in the queue's store, as before.
 
 When a holder stops reporting, its copies stop counting and the queue asks
@@ -181,7 +183,9 @@ hash it again: a whole file counts again, a damaged one is removed and
 replaced from a whole copy. Only a hash that ran to the end and differs
 removes a file. A file that could not be read stays, does not count, and is
 hashed again at the next report. A kept file of the wrong size is treated
-the same way.
+the same way. The queue writes the copies it does not trust to
+`suspects.json` in its store, so a restarted queue does not count them
+again before their machines have hashed them.
 
 The queue's store keeps its copy while its disk has room, so clients read
 it without a hop. When the disk is short of its headroom, the store hands
@@ -195,7 +199,20 @@ away the read is `file_store_unavailable`, not unknown.
 
 One machine at a time fetches a file that only the queue's store holds, and
 each machine fetches one file at a time, so repair adds one read stream to
-the queue's disk at most.
+the queue's disk at most. That stream is read at the queue's copy rate
+(`nas_copy_bytes_per_second`) when one is set.
+
+A referenced file that no machine reports and the store does not hold may
+still be readable through the store, from its cold tier. The queue looks
+for these one at a time, while a machine is free and nothing else is
+waiting on the store, and gives each its first kept copy by the same single
+paced stream. Its second copy then comes from that machine. The bytes go
+from the share to the machine without touching the queue's disk. A file
+that is not there, or that no free machine can take or could fetch, is
+passed over and looked for again when the index is next read. The share is
+read on its own turn, so a share that stops answering never delays the
+placing of files that are somewhere. Only a fetch made ahead of need is
+paced: a job reading the same file at the same time is not.
 
 `myce file holdings` shows the result under `copies`, for every file the
 queue's index references: files and bytes at two copies

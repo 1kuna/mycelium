@@ -3,9 +3,11 @@ package files
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -249,8 +251,191 @@ func TestAReferencedFileWithNoCopyIsCountedAndNamed(t *testing.T) {
 	f.handOff()
 	f.want(kept.SHA256, "a", "b")
 	f.kill("a")
-	f.now = f.now.Add(3 * contract.IdlePeriod)
+	f.advance(3 * contract.IdlePeriod)
 	if c := f.q.store.Holdings().Copies; c.Safe != 0 || c.None != 2 {
 		t.Fatalf("status %+v with every holder away, want both files counted with no copy", c)
+	}
+}
+
+// ---- Slice 3 review ---------------------------------------------------------
+
+// coldFleet is a fleet whose store reads cold files from a second folder.
+func coldFleet(t *testing.T, machines ...string) (*fleet, *ColdTier, *coldInventory) {
+	f := newFleet(t)
+	for _, m := range machines {
+		f.join(m, lent, false)
+	}
+	f.settle(nil)
+	index := &coldInventory{}
+	cold := f.q.store.WithColdTier(t.TempDir(), "", 100, index, contract.NewFakeClock(time.Now()), nil)
+	return f, cold, index
+}
+
+// One cold file whose bytes no machine can verify must not stop the cold
+// files behind it from getting their kept copies. The index is read again
+// between rounds, as the minute tick does while paced copies run.
+func TestOneBadColdFileDoesNotHoldUpTheRest(t *testing.T) {
+	f, cold, index := coldFleet(t, "a", "b")
+	s, x := f.q.store, f.q.store.index
+	bad := refOf(pattern(1 << 20))
+	rotten := pattern(1 << 20)
+	rotten[100] ^= 0xff // same size, wrong bytes: only a hash finds it
+	writeFile(t, blobPath(cold.path, bad.SHA256), rotten)
+	refs := []contract.FileRef{bad}
+	var good []contract.FileRef
+	for i := 0; len(good) < 3; i++ {
+		data := append(pattern(1<<20), byte(i))
+		// Good files that sort after the bad one, so it is always first in line.
+		if ref := refOf(data); ref.SHA256 > bad.SHA256 {
+			writeFile(t, blobPath(cold.path, ref.SHA256), data)
+			good = append(good, ref)
+		}
+	}
+	refs = append(refs, good...)
+	*index = coldInventory(refs)
+	for range 60 {
+		x.referenced(refs)
+		f.loop()
+		x.settle()
+		// Reports without the harness's wait for quiet: the bad file never is.
+		for _, m := range []string{"a", "b"} {
+			w := f.workers[m]
+			if _, err := w.r.once(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			for busy := true; busy; time.Sleep(time.Millisecond) {
+				w.keeper.mu.Lock()
+				busy = len(w.keeper.fetching)+len(w.keeper.checking) > 0
+				w.keeper.mu.Unlock()
+			}
+			x.settle()
+		}
+		if s.Holdings().Copies.Safe == 3 {
+			return
+		}
+	}
+	t.Fatalf("status %+v after 60 rounds: the good cold files wait behind the bad one", s.Holdings().Copies)
+}
+
+// An empty cold file gets kept copies like any other.
+func TestAnEmptyColdFileIsKept(t *testing.T) {
+	f, cold, index := coldFleet(t, "a", "b")
+	s, x := f.q.store, f.q.store.index
+	empty := refOf(nil)
+	writeFile(t, blobPath(cold.path, empty.SHA256), nil)
+	*index = coldInventory{empty}
+	x.referenced([]contract.FileRef{empty})
+	for range 10 {
+		f.loop()
+		f.settle(nil)
+	}
+	if c := s.Holdings().Copies; c.Safe != 1 {
+		t.Fatalf("status %+v: the empty cold file has no kept copies", c)
+	}
+}
+
+// hungInventory is a cold tier that stops answering once hung is set.
+type hungInventory struct {
+	coldInventory
+	hung atomic.Bool
+	hang chan struct{}
+}
+
+func (i *hungInventory) IndexedFile(sha string) (contract.FileRef, bool, error) {
+	if i.hung.Load() {
+		<-i.hang
+	}
+	return i.coldInventory.IndexedFile(sha)
+}
+
+// A cold tier that hangs while the queue looks for a cold file must not
+// stop the files that are somewhere from being placed: here a file whose
+// second holder leaves is in the store's own folder the whole time.
+func TestAHungColdLookupDoesNotStopPlacement(t *testing.T) {
+	f := newFleet(t)
+	f.join("a", lent, false)
+	f.join("b", lent, false)
+	f.settle(nil)
+	s, x := f.q.store, f.q.store.index
+	ref := f.publish("a", pattern(1<<20))
+	f.settle(nil)
+	f.want(ref.SHA256, "a", "queue-host")
+	coldRef := refOf(pattern(1 << 10))
+	index := &hungInventory{coldInventory: coldInventory{coldRef}, hang: make(chan struct{})}
+	s.WithColdTier(t.TempDir(), "", 100, index, contract.NewFakeClock(time.Now()), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { close(index.hang); cancel() })
+	s.KeepCopies(ctx, "queue-host", func() ([]contract.FileRef, error) {
+		return []contract.FileRef{coldRef, ref}, nil
+	})
+	time.Sleep(200 * time.Millisecond) // the index is read and the loop is running
+	index.hung.Store(true)
+	x.nudge()
+	time.Sleep(200 * time.Millisecond) // the loop is now inside the cold lookup
+	f.kill("a")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := f.workers["b"].r.once(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		x.nudge()
+		if slices.Contains(f.keepers(ref.SHA256), "b") {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("the file is kept on %v after its holder left: nothing is placed while the cold lookup hangs", f.keepers(ref.SHA256))
+}
+
+// A machine that reports before the restarted queue has read its record
+// of suspects is doubted all the same.
+func TestSuspectsApplyToAMachineThatReportedFirst(t *testing.T) {
+	f := newFleet(t)
+	f.join("a", lent, false)
+	f.settle(nil)
+	ref := f.publish("a", pattern(1<<20))
+	f.settle(nil)
+	s := f.q.store
+	s.index.suspect(ref.SHA256, []string{"a"})
+	f.loop()
+
+	// The queue restarts. Its server answers reports before Run starts
+	// the two-copy rule, which is where the record is read.
+	s.index = newIndex()
+	s.index.now = f.clock
+	a := f.workers["a"]
+	body := a.r.report
+	body.Files, body.Kept, body.Seq = a.r.files, a.r.kept, body.Seq+1
+	body.Version = contract.HoldingsVersion(body.Files, body.Kept)
+	s.index.report(body, "127.0.0.1")
+	s.index.host = "queue-host"
+	s.loadSuspects()
+	s.index.listed(s.list())
+	body.Files, body.Kept, body.Seq = nil, nil, body.Seq+1 // unchanged: the version alone
+	reply := s.index.report(body, "127.0.0.1")
+	if len(reply.Check) != 1 {
+		t.Fatalf("the restarted queue asked a to check %v, want the suspect file", reply.Check)
+	}
+	if got := s.Holders(ref.SHA256); len(got) != 0 {
+		t.Fatalf("the restarted queue offers the suspect copy on %v", got)
+	}
+}
+
+// Only a fetch made ahead of need tells the queue so. A job's own read of
+// the file a machine is being fed is not held to the background pace.
+func TestOnlyBackgroundFetchesAreMarked(t *testing.T) {
+	var marked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		marked = append(marked, r.Header.Get(backgroundHeader))
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	tr := NewTransfer(srv.URL, "secret-token", srv.Client())
+	ref, dest := refOf(pattern(1<<10)), filepath.Join(t.TempDir(), "got")
+	_ = tr.Get(context.Background(), ref, dest)
+	asJob := len(marked)
+	_ = tr.Get(WithBackground(context.Background()), ref, dest)
+	if asJob == 0 || len(marked) == asJob || slices.Contains(marked[:asJob], "1") || slices.Contains(marked[asJob:], "") {
+		t.Fatalf("requests were marked %q, the first %d for a job", marked, asJob)
 	}
 }

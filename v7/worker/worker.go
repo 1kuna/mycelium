@@ -66,7 +66,7 @@ type Config struct {
 	Collect         func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
-	Publish func(ref contract.AttemptRef, dir, session string) Publisher
+	Publish func(t contract.Transfer, ref contract.AttemptRef, dir, session string) Publisher
 	Clock   contract.Clock
 	Version string
 	Bound   func() // optional notification after the queue accepts the session

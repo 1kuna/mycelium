@@ -1390,7 +1390,7 @@ func TestLegacyQualificationIgnoresCleanedWork(t *testing.T) {
 // final save, then its result, once the queue holds it under the new session.
 func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 	h := newHarness(t)
-	h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
+	h.publish = func(_ contract.Transfer, ref contract.AttemptRef, dir, session string) Publisher {
 		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
 	}
 	h.restart()
@@ -1961,7 +1961,7 @@ func (h *harness) saves() []contract.CheckpointPublication {
 // delivered, at once.
 func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 	h := newHarness(t)
-	h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
+	h.publish = func(_ contract.Transfer, ref contract.AttemptRef, dir, session string) Publisher {
 		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
 	}
 	h.restart()
@@ -2011,7 +2011,7 @@ func TestPlannedStopKeepsTheFinalSaveUntilPublished(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
-			h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
+			h.publish = func(_ contract.Transfer, ref contract.AttemptRef, dir, session string) Publisher {
 				return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
 			}
 			h.restart()
@@ -2538,7 +2538,7 @@ func TestJobSymlinksNeverLeadAWorkerReadOutside(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
-			h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
+			h.publish = func(_ contract.Transfer, ref contract.AttemptRef, dir, session string) Publisher {
 				return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
 			}
 			h.collect = func(dir string, outputs map[string]string) ([]string, error) {
@@ -4157,6 +4157,45 @@ func TestRegisterOffAcceptsASandboxedLane(t *testing.T) {
 	err := RegisterOff(t.Context(), &registerAPI{}, laneProber{probe.Fake(4, 8, nil), []contract.ExecutionLane{windows}}, n, "test")
 	if err == nil || !strings.Contains(err.Error(), "kernel sandbox") {
 		t.Fatalf("an unsandboxed worker joined: %v", err)
+	}
+}
+
+type adoptingStager struct {
+	fakeStager
+	adopted *[]string
+}
+
+func (s adoptingStager) Adopt(_ context.Context, f *os.File) {
+	*s.adopted = append(*s.adopted, f.Name())
+}
+
+// Results and checkpoints go up by the same transfer, which copies each
+// file into the machine's cache first unless the attempt's data may not
+// stay on it.
+func TestUploadsAreCachedFirstUnlessTheDataMayNotStay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "checkpoint")
+	if err := os.WriteFile(path, []byte("state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		private, none bool
+		want          int
+	}{"retained": {want: 1}, "private data": {private: true}, "no retained data": {none: true}} {
+		var adopted []string
+		w := &worker{cfg: Config{Stager: adoptingStager{adopted: &adopted}, Transfer: &fakeTransfer{blobs: map[string][]byte{}}}}
+		a := &attempt{launch: contract.Launch{NoRetainedData: tc.none}}
+		a.rec.PrivateData = tc.private
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.uploads(a).Put(context.Background(), f); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		if len(adopted) != tc.want {
+			t.Errorf("%s: cached %d files before upload, want %d", name, len(adopted), tc.want)
+		}
 	}
 }
 

@@ -435,7 +435,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	var staged uint64
 	var findings []error
 	if l.Resumable {
-		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
+		a.pub = w.cfg.Publish(w.uploads(a), a.ref, a.dirs.Checkpoint, w.session)
 		n, err := w.restore(a)
 		if err != nil {
 			findings = append(findings, err)
@@ -966,7 +966,7 @@ func slicesIndex(devices []contract.Device, id string) int {
 func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 	if a.launch.Resumable {
 		if a.pub == nil { // adopted after a restart: publish beside the running tree again
-			a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
+			a.pub = w.cfg.Publish(w.uploads(a), a.ref, a.dirs.Checkpoint, w.session)
 		}
 		var ctx context.Context
 		ctx, a.pubStop = context.WithCancel(a.ctx)
@@ -1237,14 +1237,33 @@ func (w *worker) putIn(a *attempt, dir, rel string) (contract.FileRef, error) {
 	}
 	defer f.Close()
 	var ref contract.FileRef
-	if cache, ok := w.cfg.Stager.(interface {
-		Adopt(context.Context, *os.File)
-	}); ok && !a.rec.PrivateData && !a.launch.NoRetainedData {
-		// The producer's cache is the cheapest place for a second copy.
-		cache.Adopt(a.ctx, f)
-	}
-	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
+	t := w.uploads(a)
+	err = w.retry(a, func() (err error) { ref, err = t.Put(a.ctx, f); return err })
 	return ref, err
+}
+
+// uploads is the transfer attempt a's results and checkpoints go up by.
+// The producer's cache is the cheapest place for a file's second copy, so
+// a machine that may retain a's data copies each file there before it is
+// sent.
+func (w *worker) uploads(a *attempt) contract.Transfer {
+	cache, ok := w.cfg.Stager.(interface {
+		Adopt(context.Context, *os.File)
+	})
+	if !ok || a.rec.PrivateData || a.launch.NoRetainedData {
+		return w.cfg.Transfer
+	}
+	return adopting{w.cfg.Transfer, cache.Adopt}
+}
+
+type adopting struct {
+	contract.Transfer
+	adopt func(context.Context, *os.File)
+}
+
+func (t adopting) Put(ctx context.Context, f *os.File) (contract.FileRef, error) {
+	t.adopt(ctx, f)
+	return t.Transfer.Put(ctx, f)
 }
 
 // jobsFile: the job left no regular file there (missing, a symlink on the

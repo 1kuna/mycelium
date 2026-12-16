@@ -42,6 +42,7 @@ type Store struct {
 	stored     func(contract.FileRef) error
 	refused    func(stage, remedy string, bytes uint64)
 	reused     func(context.Context, contract.FileRef) (bool, error)
+	pace       *NASCopyBudget // nil reads background copies unpaced
 	disk       func(string) (free, total uint64, err error)
 	need       atomic.Uint64 // most recent attainable admission demand
 	pressure   chan struct{}
@@ -104,6 +105,10 @@ func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
 	}
 	return s, nil
 }
+
+// PaceCopies reads the copies only the store can give a machine through
+// budget, the one the queue's other background copies share.
+func (s *Store) PaceCopies(budget *NASCopyBudget) { s.pace = budget }
 
 func blobPath(root, sha string) string        { return filepath.Join(root, "blobs", sha[:2], sha) }
 func uploadPath(root, sha string) string      { return filepath.Join(root, "uploads", sha) }
