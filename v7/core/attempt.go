@@ -44,13 +44,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	// Refusals and exits describe the same worker conditions. Staging,
 	// preparation and launch all use the same headroom codes.
 	var headroom, launchWait, launchRetry bool
-	qualificationRefusal := outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused &&
-		cause != nil && cause.Code == contract.CauseQualificationFailed
 	if outcome == contract.OutcomeHostFault && cause != nil {
-		if qualificationRefusal {
-			// The worker's recorded verdict rules out only that route.
-			outcome = contract.OutcomePlanned
-		} else if a.Phase == contract.PhaseRefused && cause.BuildDiskReservationGrew() {
+		if a.Phase == contract.PhaseRefused && cause.BuildDiskReservationGrew() {
 			// The next pass can place the job with its corrected disk demand.
 			outcome = contract.OutcomePlanned
 		} else if pressure := cause.Headroom(nil); pressure != nil {
@@ -210,9 +205,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.requeue(w, j, hold.Detail)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
-	case qualificationRefusal:
-		j.Cause = cause
-		q.requeue(w, j, cause.Reason)
 	case headroom || launchWait || environmentWait:
 		j.Cause = cause
 		if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
