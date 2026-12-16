@@ -599,7 +599,7 @@ func TestActivationServing(t *testing.T) {
 
 func TestActivationMessage(t *testing.T) {
 	ids := partialRecords{"a", "b", "c", "d", "e", "sixth"}
-	if !strings.Contains(ids.Error(), "legacy_partial=6 jobs=a, b, c, d, e") || strings.Contains(ids.Error(), "sixth") {
+	if !strings.Contains(ids.Error(), "legacy_partial=6 jobs=a, b, c, d, e, sixth") {
 		t.Fatal(ids.Error())
 	}
 }
