@@ -744,6 +744,11 @@ func TestPartialDelivery(t *testing.T) {
 				return err
 			}
 		}
+		failed := spec("failed")
+		failed.Logs = "none"
+		if err := tx.PutJob(&store.Job{ID: "failed", Spec: failed, State: contract.StateFailed, Attempt: 1, Queued: t0, FinishedAt: tptr(t0), Notify: "failed", Revision: 2}); err != nil {
+			return err
+		}
 		fresh := spec("fresh")
 		fresh.Files = contract.FileManifest{}
 		for i := range 256 {
@@ -772,7 +777,10 @@ func TestPartialDelivery(t *testing.T) {
 	if meter.Pages.Load() > 32 {
 		t.Fatalf("delivery read input manifests: %d pages", meter.Pages.Load())
 	}
-	if len(heads) != 1 || heads[0].Job.ID != "pending" || heads[0].Job.CompletionTarget != "done" || heads[0].Job.OutputRefs["out"] != ref(2) {
+	if len(heads) == 2 && heads[0].Job.ID == "failed" {
+		heads[0], heads[1] = heads[1], heads[0]
+	}
+	if len(heads) != 2 || heads[1].Job.ID != "failed" || strings.Contains(heads[1].Job.FailureAction(), "myce logs") || heads[0].Job.ID != "pending" || heads[0].Job.CompletionTarget != "done" || heads[0].Job.OutputRefs["out"] != ref(2) {
 		t.Fatalf("heads: %+v", heads)
 	}
 	_, err = m.View(t.Context())
@@ -824,7 +832,7 @@ func TestWaitPieces(t *testing.T) {
 	}
 	detail, err := m.Job(t.Context(), "parent")
 	must(t, err)
-	if !strings.Contains(detail.Reason, "1 cancelled") {
+	if detail.Reason != "31/33 pieces accepted, 1 paused, 1 cancelled" {
 		t.Fatalf("detail: %q", detail.Reason)
 	}
 }

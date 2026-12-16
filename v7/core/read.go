@@ -403,7 +403,7 @@ func (q *Queue) pieceStatus(j *store.Job) (string, []string, []contract.PieceHol
 			}
 		}
 	}
-	text := fmt.Sprintf("%d/%d pieces accepted", tally.n, len(j.Children))
+	text := fmt.Sprintf("%d/%d pieces accepted", counts[contract.StateSucceeded], len(j.Children))
 	for _, state := range []contract.JobState{contract.StateRunning, contract.StateQueued, contract.StateStopping, contract.StatePaused, contract.StateCancelled, contract.StateFailed} {
 		if n := counts[state]; n > 0 {
 			text += fmt.Sprintf(", %d %s", n, state)
