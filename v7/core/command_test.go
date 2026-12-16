@@ -1885,15 +1885,23 @@ func must(t *testing.T, err error) {
 	}
 }
 
-const differentialSourceDB = "command-differential.db"
+const commandSourceDB = "command-migration-source.db"
+
+// newCommandSource creates a standalone fixture for tests of the migrated
+// projection. It keeps the real seed backup and conversion but does not
+// exercise crash recovery of the standalone source.
+func newCommandSource(t *testing.T) *env {
+	t.Helper()
+	return envFromDB(t, filepath.Join(t.TempDir(), commandSourceDB))
+}
 
 func init() {
 	sqlite.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, dsn string) error {
 		uri, err := url.Parse(dsn)
-		if err != nil || filepath.Base(uri.Path) != differentialSourceDB || uri.Query().Get("mode") != "rwc" {
+		if err != nil || filepath.Base(uri.Path) != commandSourceDB || uri.Query().Get("mode") != "rwc" {
 			return nil
 		}
-		// The standalone oracle commits sequentially to a disposable file.
+		// The standalone source commits to a disposable file.
 		// It still runs the real seed backup, conversion, and reopen paths.
 		ctx := context.Background()
 		rows, err := conn.QueryContext(ctx, "PRAGMA journal_mode=MEMORY", nil)
@@ -1905,7 +1913,7 @@ func init() {
 			return err
 		}
 		if mode[0] != "memory" {
-			return fmt.Errorf("differential source journal is %v, want memory", mode[0])
+			return fmt.Errorf("command migration source journal is %v, want memory", mode[0])
 		}
 		_, err = conn.ExecContext(ctx, "PRAGMA synchronous=OFF", nil)
 		return err
@@ -1940,7 +1948,7 @@ func TestCommandDifferential(t *testing.T) {
 	run := func(name string, seed func(*testing.T, *env) trial) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
-			source := envFromDB(t, filepath.Join(t.TempDir(), differentialSourceDB))
+			source := newCommandSource(t)
 			// Only explicit Tick calls in the fixture can plan. Otherwise
 			// a background grant can overwrite a seeded dependency between
 			// its durable write and the matching in-memory installation.
@@ -4152,7 +4160,7 @@ func (link *launchLink) Write(p []byte) (int, error) {
 }
 
 func TestCommandStagedLaunch(t *testing.T) {
-	e := newEnv(t)
+	e := newCommandSource(t)
 	e.q.cfg.Variants = environment.Variants
 	c := workerRound(1)
 	c.ControlBytes = contract.ControlBytes
