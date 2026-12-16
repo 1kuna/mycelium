@@ -57,6 +57,7 @@ type attempt struct {
 	phase           contract.AttemptPhase
 	mainAt          *time.Time // when the command itself began (Process.Started); nil until it has
 	cause           *contract.Cause
+	refusalLog      []byte
 	proc            contract.Process
 	supervisor      contract.Process // suspended launch or environment step charged to this grant
 	refusedSequence uint64
@@ -93,7 +94,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
-	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
+	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
 	// The first check-in after adoption can be the last chance to reclaim
 	// a grant before the queue offers its replacement.
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
@@ -808,7 +809,11 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 			log.Printf("worker: %v: %s: %v", a.ref, cause.Code, err)
 		}
 	}
-	if a.spool != nil && a.launch.Logs != "none" {
+	var refusalLog []byte
+	if a.launch.Logs != "none" {
+		refusalLog = env.QualificationOutput(err)
+	}
+	if a.spool != nil && a.launch.Logs != "none" && len(refusalLog) == 0 {
 		if err != nil {
 			if _, tail := env.InstallerEvidence(err); tail != "" {
 				fmt.Fprintln(a.spool, tail)
@@ -830,7 +835,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		}
 	}
 	w.mu.Lock()
-	a.phase, a.cause = contract.PhaseRefused, cause
+	a.phase, a.cause, a.refusalLog = contract.PhaseRefused, cause, refusalLog
 	// Report the lost capability with the refusal so a replan cannot
 	// send this worker the same broken isolated build.
 	if cause.Code == contract.CauseIsolatedBuildUnavailable && a.launch.Variant.UsesIsolatedImages() {

@@ -484,7 +484,11 @@ type stalledEnvs struct {
 	entered chan struct{}
 }
 
-func (e stalledEnvs) Prepare(ctx context.Context, _ contract.EnvRequest) (contract.Activation, error) {
+func (e stalledEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.BuildRunning != nil {
+		req.BuildRunning(true)
+		defer req.BuildRunning(false)
+	}
 	e.entered <- struct{}{}
 	<-ctx.Done()
 	return contract.Activation{}, ctx.Err()

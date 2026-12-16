@@ -648,6 +648,10 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 				m.RAMFloor = max(m.RAMFloor, wa.PlannedOn.Sequence)
 			}
 		}
+		if j := w.jobOr(a.Ref.Job); j != nil && j.Spec.Logs != "none" && len(r.RefusalLog) > 0 {
+			tail := r.RefusalLog[max(0, len(r.RefusalLog)-contract.PreparationLogTailLimit):]
+			w.log(store.LogRow{Job: a.Ref.Job, Attempt: a.Ref.Attempt, At: w.now, Raw: tail})
+		}
 		q.endAttempt(w, wa, outcome, r.Cause, nil)
 		if outcome == contract.OutcomeHostFault && r.Cause != nil && deterministic[r.Cause.Code] {
 			q.refused(w, w.job(a.Ref.Job), a.Machine, r.Cause)
