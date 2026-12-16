@@ -3,7 +3,9 @@
 package core
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,8 +23,9 @@ func TestRemainingReleaseEnvelope(t *testing.T) {
 
 func compareSweepEnvelope(t *testing.T) {
 	e := newEnv(t)
+	const fileCount = 2000
 	_, err := e.q.db.Write(func(tx *store.Tx) error {
-		for i := 1; i <= 2000; i++ {
+		for i := 1; i <= fileCount; i++ {
 			f := store.File{FileRef: ref(i), Seen: t0}
 			if err := tx.Put(store.Files, f.SHA256, f, t0.UnixNano()); err != nil {
 				return err
@@ -33,8 +36,6 @@ func compareSweepEnvelope(t *testing.T) {
 	must(t, err)
 	e.clock.Advance(100 * time.Hour)
 	r, _, _ := migrateCommands(t, e)
-	f := testChoices(r)
-	f.Clock = e.clock.Now().UnixNano()
 	before := e.clock.Now().Add(-DefaultFileRetention)
 	files, err := e.q.CondemnFiles(e.ctx, before)
 	must(t, err)
@@ -55,10 +56,26 @@ func compareSweepEnvelope(t *testing.T) {
 		}
 		fenced += len(c.Changes)
 	}
-	if fenced != 1000 {
-		t.Fatalf("standalone fenced %d files in %d commits, want 1000", fenced, len(commits))
+	if fenced != fileCount/2 {
+		t.Fatalf("standalone fenced %d files in %d commits, want %d", fenced, len(commits), fileCount/2)
 	}
-	applyExpiry(t, r, before, f)
+	m := readMember(t, e, r)
+	must(t, m.SetSetting(t.Context(), "sweep-test", []byte("true")))
+	beforeExpiry := r.data.Current().Index
+	// Exercise the serving writer and collector together under the
+	// fixture's disk cap. A full sweep publishes one generation per file.
+	ctx, stop := context.WithCancel(t.Context())
+	var collector sync.WaitGroup
+	collector.Go(func() { r.data.RunCollection(ctx) })
+	defer func() {
+		stop()
+		collector.Wait()
+	}()
+	must(t, m.ExpireFiles(ctx, before))
+	if turns := r.data.Current().Index - beforeExpiry; turns != fileCount {
+		t.Fatalf("expiry published %d decisions for %d files", turns, fileCount)
+	}
+	t.Logf("collection last measured %d bytes allocated", r.data.Stats().AllocatedBytes)
 	// Snapshot all cleanup obligations after the expiry turn. Physical
 	// outcomes no longer decide whether any of these files are indexed.
 	base := r.data.Current()
@@ -67,7 +84,7 @@ func compareSweepEnvelope(t *testing.T) {
 	next.Sequence++
 	must(t, r.data.Update(e.ctx, base, next, func(b *paged.Batch) error {
 		after := maintenanceKey(sweepItems, 0)
-		for i := 1; i <= 2000; i++ {
+		for i := 1; i <= fileCount; i++ {
 			record, err := b.View().Next(after)
 			if err != nil {
 				return err
@@ -86,7 +103,7 @@ func compareSweepEnvelope(t *testing.T) {
 			event := command.Event{Op: command.FinishFileSweep, Ordinal: target.Ordinal, Revision: target.Revision, Digest: item.binding()}
 			a := adminCommand{event: event}
 			c := &paged.Cursor{Phase: 1}
-			done, err := store.EditPaged(b, next.Sequence, f.Clock, c, a.finishSweep)
+			done, err := store.EditPaged(b, next.Sequence, e.clock.Now().UnixNano(), c, a.finishSweep)
 			if err != nil || !done {
 				return fmt.Errorf("result %d: %v", i, err)
 			}

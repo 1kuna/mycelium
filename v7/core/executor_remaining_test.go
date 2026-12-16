@@ -59,14 +59,14 @@ func applyExpiry(t *testing.T, r *executor, cutoff time.Time, f command.Facts) {
 	}))
 	var after paged.Key
 	for {
-		batch := fileExpiryBatch{Custody: custody, Cutoff: cutoff.UnixNano()}
+		var items []sweepItem
 		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 			var err error
-			batch.Items, after, err = scanFileExpiry(v, after, cutoff, held)
+			items, after, err = scanFileExpiry(v, after, cutoff, held)
 			return err
 		}))
-		if len(batch.Items) > 0 {
-			jobCommandAt(t, r, command.Request{Op: command.CondemnFiles}, batch, f)
+		for _, item := range items {
+			jobCommandAt(t, r, command.Request{Op: command.CondemnFiles}, fileExpiry{Custody: custody, Cutoff: cutoff.UnixNano(), Item: item}, f)
 			next := testChoices(r)
 			f.Index, f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = next.Index, next.BaseIndex, next.BaseTerm, next.BaseRoot, next.Sequence
 		}

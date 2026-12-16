@@ -83,13 +83,24 @@ type Mirror struct {
 	root   string
 	clock  contract.Clock
 	budget *NASCopyBudget
-	pass   sync.Mutex       // one pass at a time; held across NAS I/O
-	done   map[string]int64 // job -> generation known mirrored; under pass
+	pass   sync.Mutex              // one pass at a time; held across NAS I/O
+	done   map[string]int64        // job -> generation known mirrored; under pass
+	repair map[string]mirrorRepair // partial verification by job; under pass
 
 	mu       sync.Mutex // the health below; never held across NAS I/O
 	running  bool       // a pass is under way
 	progress time.Time  // the running pass started, or last read a byte
 	failing  time.Time  // the first pass of the current failing run; zero once a pass succeeds
+}
+
+type mirrorRepair struct {
+	generation int64
+	files      map[string]mirrorVerifiedFile
+}
+
+type mirrorVerifiedFile struct {
+	ref  contract.FileRef
+	info os.FileInfo
 }
 
 // mirrorStuckAfter is how long a pass may move no byte before status calls
@@ -109,7 +120,7 @@ type checkpointReader interface {
 
 // NewMirror mirrors into nasRoot.
 func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock, budget *NASCopyBudget) *Mirror {
-	return &Mirror{b: b, root: nasRoot, clock: clock, budget: budget, done: map[string]int64{}}
+	return &Mirror{b: b, root: nasRoot, clock: clock, budget: budget, done: map[string]int64{}, repair: map[string]mirrorRepair{}}
 }
 
 // Run mirrors at start, after each committed job change, and mirrorRetry
@@ -268,10 +279,12 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 				errs = append(errs, err)
 			}
 			delete(m.done, j.ID)
+			delete(m.repair, j.ID)
 			continue
 		}
 		cp := j.ResumeFiles
 		if cp == nil || cp.Generation <= m.done[j.ID] {
+			delete(m.repair, j.ID)
 			continue
 		}
 		if reader != nil && cp.Files == nil {
@@ -317,6 +330,12 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 		}
 	}
 	if !matching {
+		repair := m.repair[job]
+		if repair.generation != cp.Generation || repair.files == nil {
+			repair = mirrorRepair{generation: cp.Generation, files: make(map[string]mirrorVerifiedFile)}
+			m.repair[job] = repair
+		}
+		var errs []error
 		for name, ref := range cp.Files {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -325,21 +344,17 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 				return ErrIntegrity
 			}
 			dest := filepath.Join(dir, filepath.FromSlash(name))
-			// A partial copy or an invalid marker does not establish
-			// that an existing file of the right size has the right bytes.
-			if found, err := hashFile(dest); err == nil && found == ref {
-				m.moved()
+			verified := repair.files[name]
+			info, err := m.repairFile(ctx, dest, ref, verified)
+			if err != nil {
+				delete(repair.files, name)
+				errs = append(errs, err)
 				continue
 			}
-			r, err := m.b.Open(ctx, ref)
-			if err != nil {
-				return err
-			}
-			err = copyVerified(progressReader{m.budget.reader(ctx, r), m.moved}, dest, ref)
-			r.Close()
-			if err != nil {
-				return err
-			}
+			repair.files[name] = mirrorVerifiedFile{ref, info}
+		}
+		if err := errors.Join(errs...); err != nil {
+			return err
 		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
@@ -350,6 +365,7 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 		}
 	}
 	m.done[job] = cp.Generation
+	delete(m.repair, job)
 	keep := contract.CheckpointGenerationDir + strconv.FormatInt(cp.Generation, 10)
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
@@ -358,6 +374,37 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 		}
 	}
 	return nil
+}
+
+func (m *Mirror) repairFile(ctx context.Context, path string, ref contract.FileRef, verified mirrorVerifiedFile) (os.FileInfo, error) {
+	// Use metadata only after this pass sequence verified the exact inode.
+	info, err := os.Stat(path)
+	if err == nil && info.Mode().IsRegular() && info.Size() == ref.SizeBytes {
+		if verified.ref == ref && verified.info != nil && os.SameFile(info, verified.info) && info.ModTime().Equal(verified.info.ModTime()) {
+			return info, nil
+		}
+		if f, err := os.Open(path); err == nil {
+			opened, statErr := f.Stat()
+			if statErr == nil && os.SameFile(info, opened) {
+				found, err := hashContent(progressReader{m.budget.reader(ctx, f), m.moved})
+				closeErr := f.Close()
+				if err == nil && closeErr == nil && found == ref {
+					return opened, nil
+				}
+			} else {
+				f.Close()
+			}
+		}
+	}
+	r, err := m.b.Open(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	err = copyVerified(progressReader{m.budget.reader(ctx, r), m.moved}, path, ref)
+	if err = errors.Join(err, r.Close()); err != nil {
+		return nil, err
+	}
+	return os.Stat(path)
 }
 
 // progressReader marks progress on every read: io.Copy reads only after

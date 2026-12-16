@@ -53,22 +53,14 @@ func (item sweepItem) binding() [32]byte {
 
 var errFileCustodyMoved = errors.New("file expiry custody changed")
 
-type fileExpiryBatch struct {
+type fileExpiry struct {
 	Custody [32]byte
 	Cutoff  int64
-	Items   []sweepItem
+	Item    sweepItem
 }
 
-func (p fileExpiryBatch) valid() bool {
-	if p.Cutoff == 0 || len(p.Items) == 0 || len(p.Items) > pruneBatch {
-		return false
-	}
-	for _, item := range p.Items {
-		if !item.File.FileRef.Valid() || item.Generation == removedGeneration {
-			return false
-		}
-	}
-	return true
+func (p fileExpiry) valid() bool {
+	return p.Cutoff != 0 && p.Item.File.FileRef.Valid() && p.Item.Generation != removedGeneration
 }
 
 // Only committed references can change the held set. Subtree digests bind
@@ -107,7 +99,7 @@ func fileCustodyDigest(v *paged.View) ([32]byte, error) {
 	return digest, nil
 }
 
-func (p fileExpiryBatch) check(base *paged.View) error {
+func (p fileExpiry) check(base *paged.View) error {
 	if err := requireRenewedFiles(base); err != nil {
 		return err
 	}
@@ -118,31 +110,27 @@ func (p fileExpiryBatch) check(base *paged.View) error {
 	return err
 }
 
-func (p fileExpiryBatch) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
-	if c.Ordinal == uint64(len(p.Items)) {
-		return true, nil
-	}
-	item := p.Items[c.Ordinal]
-	c.Ordinal++
+func (p fileExpiry) apply(t *store.PagedTx, f command.Facts) (bool, error) {
+	item := p.Item
 	sha := item.File.SHA256
 	pending, err := pendingLegacyReplacement(t.Batch().View(), sha)
 	if pending || err != nil {
-		return false, err
+		return true, err
 	}
 	var current store.File
 	found, err := pagedRow(t.Batch().View(), store.Files, sha, &current)
 	if err != nil || !found {
-		return false, err
+		return true, err
 	}
 	cutoff := min(p.Cutoff, time.Unix(0, f.Clock).Add(-DefaultFileRetention).UnixNano())
 	if !current.Seen.Before(time.Unix(0, cutoff)) {
-		return false, nil
+		return true, nil
 	}
 	generation, err := currentGeneration(t.Batch().View(), sha)
 	if err != nil || generation != item.Generation {
-		return false, err
+		return true, err
 	}
-	return false, expireFile(t, item, f.Sequence+1, c.Ordinal)
+	return true, expireFile(t, item, f.Sequence+1, 1)
 }
 
 func expireFile(t *store.PagedTx, item sweepItem, revision, ordinal uint64) error {

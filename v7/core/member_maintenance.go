@@ -96,12 +96,14 @@ func (m *Member) ExpireFiles(ctx context.Context, before time.Time) error {
 	var after paged.Key
 	var custody [32]byte
 	var held map[string]bool
+	expiry := fileExpiry{Cutoff: before.UnixNano()}
+scan:
 	for {
 		if err := m.renewFileRetention(ctx); err != nil {
 			return err
 		}
-		batch := fileExpiryBatch{Cutoff: before.UnixNano()}
 		var next paged.Key
+		var items []sweepItem
 		err := m.bulkRead(ctx, func(v *paged.View) error {
 			digest, err := fileCustodyDigest(v)
 			if err != nil {
@@ -114,18 +116,21 @@ func (m *Member) ExpireFiles(ctx context.Context, before time.Time) error {
 				}
 				custody = digest
 			}
-			batch.Custody = custody
-			cutoff := time.Unix(0, min(batch.Cutoff, m.clock.Now().Add(-DefaultFileRetention).UnixNano()))
-			batch.Items, next, err = scanFileExpiry(v, after, cutoff, held)
+			cutoff := time.Unix(0, min(expiry.Cutoff, m.clock.Now().Add(-DefaultFileRetention).UnixNano()))
+			items, next, err = scanFileExpiry(v, after, cutoff, held)
 			return err
 		})
 		if err != nil {
 			return err
 		}
-		if len(batch.Items) != 0 {
-			err = m.expireFileRequest(ctx, command.CondemnFiles, batch, batch.Items)
+		// Scan in pages, but publish each independent expiry in its own
+		// writer turn. A page of candidates must not monopolize the writer.
+		expiry.Custody = custody
+		for _, item := range items {
+			expiry.Item = item
+			err = m.expireFileRequest(ctx, command.CondemnFiles, expiry, item.File.SHA256)
 			if errors.Is(err, errFileRenewalPending) || errors.Is(err, errFileCustodyMoved) {
-				continue
+				continue scan
 			}
 			if err != nil {
 				return err

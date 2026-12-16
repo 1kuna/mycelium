@@ -174,11 +174,11 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		}
 		method, canonical, a.value = "settle-legacy-replacement", result, result
 	case command.CondemnFiles:
-		var batch fileExpiryBatch
-		if err := decode(&batch); err != nil || in.Epoch != 0 || !batch.valid() {
+		var expiry fileExpiry
+		if err := decode(&expiry); err != nil || in.Epoch != 0 || !expiry.valid() {
 			return nil, command.ErrFormat
 		}
-		method, canonical, a.value = "condemn-files", batch, batch
+		method, canonical, a.value = "condemn-files", expiry, expiry
 	case command.FinishFileSweep:
 		r := in.Event
 		if r.Revision == 0 || r.Ordinal == 0 || r.Phase != 0 || r.Attempt != 0 || r.Cutoff != 0 || r.Success != 0 || r.Digest == [32]byte{} {
@@ -679,7 +679,7 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.SettleLegacyReplacement:
 		return a.value.(legacyReplacementResult).apply(t, f)
 	case command.CondemnFiles:
-		return a.value.(fileExpiryBatch).apply(t, c, f)
+		return a.value.(fileExpiry).apply(t, f)
 	case command.RenewFileRetention:
 		return a.value.(fileRenewalBatch).apply(v, t, c)
 	case command.FinishFileSweep:
