@@ -90,22 +90,48 @@ func (m *Member) CheckRemoval(ctx context.Context, target SweepTarget) (bool, er
 }
 
 func (m *Member) ExpireFiles(ctx context.Context, before time.Time) error {
-	term := m.LeaderTerm()
-	var after uint64
+	var after paged.Key
+	var custody [32]byte
+	var held map[string]bool
 	for {
 		if err := m.renewFileRetention(ctx); err != nil {
 			return err
 		}
-		var result pruneResult
-		event := command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano(), Ordinal: after}
-		err := m.decideEvent(ctx, term, event, nil, &result)
-		if errors.Is(err, errFileRenewalPending) {
-			continue
-		}
-		if err != nil || result.Next == 0 {
+		batch := fileExpiryBatch{Cutoff: before.UnixNano()}
+		var next paged.Key
+		err := m.bulkRead(ctx, func(v *paged.View) error {
+			digest, err := fileCustodyDigest(v)
+			if err != nil {
+				return err
+			}
+			if held == nil || digest != custody {
+				held, err = readFileCustody(v)
+				if err != nil {
+					return err
+				}
+				custody = digest
+			}
+			batch.Custody = custody
+			cutoff := time.Unix(0, min(batch.Cutoff, m.clock.Now().Add(-DefaultFileRetention).UnixNano()))
+			batch.Items, next, err = scanFileExpiry(v, after, cutoff, held)
+			return err
+		})
+		if err != nil {
 			return err
 		}
-		after = result.Next
+		if len(batch.Items) != 0 {
+			err = m.request(ctx, command.Request{Op: command.CondemnFiles}, batch, 0, true, nil)
+			if errors.Is(err, errFileRenewalPending) || errors.Is(err, errFileCustodyMoved) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if next == (paged.Key{}) {
+			return nil
+		}
+		after = next
 	}
 }
 

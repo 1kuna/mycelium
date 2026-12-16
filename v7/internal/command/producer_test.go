@@ -59,7 +59,8 @@ func TestCommandProducers(t *testing.T) {
 	} {
 		expected[pattern]++
 	}
-	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal}
+	// OnExpired consults ordered state without producing a command.
+	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal, "OnExpired": 0}
 	// Count each call once, including branches that reach the same hook
 	// through a shared helper. A new caller or an extra call fails closed.
 	sites := map[string]bool{
@@ -119,7 +120,7 @@ func TestCommandProducers(t *testing.T) {
 			if fn, ok := node.(*ast.FuncDecl); ok {
 				caller = fn.Name.Name
 				if pkg == "files" && fn.Type.Results != nil && types.ExprString(fn.Type.Results.List[0].Type) == "StoreOption" {
-					if hooks[caller] == 0 {
+					if _, classified := hooks[caller]; !classified {
 						t.Errorf("unclassified file callback %s", caller)
 					}
 					delete(hooks, caller)

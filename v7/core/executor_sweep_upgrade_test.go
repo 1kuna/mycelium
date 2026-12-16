@@ -1,0 +1,236 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/files"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
+	"mycelium/v7/store"
+)
+
+func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	refs := []int{1, 2, 3, 4}
+	for _, n := range refs {
+		must(t, env.q.FileStored(ctx, ref(n)))
+	}
+	e, _, _ := migrateCommands(t, env)
+	must(t, e.data.PrepareIndex(ctx))
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(ctx, base, next, func(b *paged.Batch) error {
+		header := struct {
+			Revision, Total, Recorded, Pending uint64
+			Cutoff                             int64
+		}{next.Sequence, uint64(len(refs)), 1, 1, t0.UnixNano()}
+		if err := putJSON(b, maintenanceKey(legacySweepHeader, 0), header); err != nil {
+			return err
+		}
+		if err := putJSON(b, maintenanceKey(legacySweepSuccess, 1), uint64(1)); err != nil {
+			return err
+		}
+		for i, n := range refs {
+			file := store.File{FileRef: ref(n), Seen: t0}
+			if err := putJSON(b, maintenanceKey(sweepItems, uint64(i+1)), sweepItem{File: file}); err != nil {
+				return err
+			}
+			if err := putJSON(b, fileKey(fileCleanup, file.SHA256), file.SHA256); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	blobs, err := files.OpenStore(t.TempDir(), 0)
+	must(t, err)
+	// An old unlink can install its local marker before the NAS operation
+	// or the acknowledgement. The second marker has no acknowledgement. The
+	// fourth file has been re-uploaded, leaving an item at ordinal zero.
+	must(t, blobs.RemoveGuarded(ctx, ref(1), func() (bool, error) { return true, nil }))
+	must(t, blobs.RemoveGuarded(ctx, ref(2), func() (bool, error) { return true, nil }))
+	jobCommandAt(t, e, command.Request{Op: command.FileStored}, ref(4), workerChoices(e, 2))
+	dir := e.scratch
+	must(t, e.data.Close())
+	e = testExecutor(t, dir)
+	m := readMember(t, env, e)
+	m.config.Blobs = blobs
+	// Startup conversion is one root publication, and another startup is a no-op.
+	index := e.data.Current().Index
+	must(t, m.upgradeFileSweep(ctx))
+	must(t, m.upgradeFileSweep(ctx))
+	if got := e.data.Current().Index; got != index+1 {
+		t.Fatalf("startup published %d roots", got-index)
+	}
+	must(t, e.data.Read(ctx, func(v *paged.View) error {
+		for _, key := range []paged.Key{maintenanceKey(legacySweepHeader, 0), maintenanceKey(legacySweepSuccess, 1),
+			maintenanceKey(sweepItems, 1), maintenanceKey(sweepItems, 2), maintenanceKey(sweepItems, 3), maintenanceKey(sweepItems, 4),
+			fileKey(fileCleanup, ref(3).SHA256), fileKey(fileCleanup, ref(4).SHA256)} {
+			if err := readJSON(v, key, new(any)); !errors.Is(err, paged.ErrMissing) {
+				return fmt.Errorf("legacy sweep row %+v survived: %v", key, err)
+			}
+		}
+		return nil
+	}))
+	var reclaimed []SweepTarget
+	must(t, m.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
+		reclaimed = append(reclaimed, target)
+		return nil
+	}))
+	if len(reclaimed) != 2 || reclaimed[0].Ref != ref(1) || reclaimed[1].Ref != ref(2) {
+		t.Fatalf("wrong reclamation obligations: %+v", reclaimed)
+	}
+	for _, target := range reclaimed {
+		if target.Ordinal == 0 || target.Generation != 0 {
+			t.Fatalf("unbound reclamation obligation: %+v", target)
+		}
+	}
+	for _, n := range refs {
+		digest := ref(n).SHA256
+		expired, err := m.FileExpired(ctx, digest)
+		must(t, err)
+		_, indexed, err := m.IndexedFile(digest)
+		must(t, err)
+		if expired != (n <= 2) || indexed == expired {
+			t.Fatalf("file %d expired=%t indexed=%t", n, expired, indexed)
+		}
+	}
+}
+
+type timedFileExpiry struct {
+	memberOwner
+	beforeExpiry func() error
+	turns        []shared.DecisionTiming
+	outputs      int64
+}
+
+func (o *timedFileExpiry) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if in.Op != command.CondemnFiles {
+		return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
+	}
+	if o.beforeExpiry != nil {
+		if err := o.beforeExpiry(); err != nil {
+			return shared.Candidate{}, paged.Root{}, err
+		}
+	}
+	meter := paged.ReadMeter{Space: paged.Output}
+	c, root, err := o.memberOwner.Decide(meter.Context(ctx), term, in, src, f, background, fence)
+	o.turns = append(o.turns, c.Timing)
+	o.outputs += meter.SpaceRecords.Load() + meter.SpacePages.Load()
+	return c, root, err
+}
+
+func TestMemberFileExpiryPreparesFanoutOnceOutsideWriter(t *testing.T) {
+	env := newEnv(t)
+	const finished, outputs = 255, 160
+	last := ref(finished * outputs)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		parent := &store.Job{ID: "parent", Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
+		for i := range finished + 1 {
+			id := fmt.Sprintf("piece%03d", i)
+			child := &store.Job{ID: id, Spec: parent.Spec, State: contract.StatePaused, Queued: t0, Parent: parent.ID, Piece: id, Revision: 1}
+			if i < finished {
+				child.State, child.FinishedAt = contract.StateSucceeded, tptr(t0)
+				child.Outputs = contract.FileManifest{}
+				for j := range outputs {
+					child.Outputs[fmt.Sprintf("out%03d", j)] = ref(i*outputs + j + 1)
+				}
+			}
+			parent.Children = append(parent.Children, id)
+			if err := tx.PutJob(child); err != nil {
+				return err
+			}
+		}
+		if err := tx.PutJob(parent); err != nil {
+			return err
+		}
+		for i := range 2 * pruneBatch {
+			f := store.File{FileRef: ref(finished*outputs + i + 1), Seen: t0}
+			if err := tx.Put(store.Files, f.SHA256, f, t0.UnixNano()); err != nil {
+				return err
+			}
+		}
+		return tx.Put(store.Files, last.SHA256, store.File{FileRef: last, Seen: t0}, t0.UnixNano())
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	m := readMember(t, env, e)
+	ctx := t.Context()
+	must(t, m.SetSetting(ctx, "expiry-test", []byte("true")))
+	env.clock.Advance(DefaultFileRetention + time.Hour)
+	owner := &timedFileExpiry{memberOwner: m.memberOwner}
+	m.memberOwner = owner
+	meter := paged.ReadMeter{Space: paged.Output}
+	must(t, m.ExpireFiles(meter.Context(ctx), env.clock.Now().Add(-DefaultFileRetention)))
+	if len(owner.turns) < 2 || owner.outputs != 0 {
+		t.Fatalf("expiry performed output reads under the writer: %d reads across %d turns", owner.outputs, len(owner.turns))
+	}
+	// Each output has one metadata visit and one payload read. A second
+	// custody pass would visit the entire retained fan-out again.
+	if got := meter.SpaceRecords.Load(); got < finished*outputs || got > finished*outputs+finished+1 {
+		t.Fatalf("expiry scanned %d output records for %d files", got, finished*outputs)
+	}
+	for _, timing := range owner.turns {
+		hold := writerHold(timing)
+		t.Logf("expiry writer held %s, durable sync %s", hold, timing.Sync)
+		if hold-timing.Sync >= time.Second {
+			t.Fatalf("expiry writer held %s excluding durable sync", hold-timing.Sync)
+		}
+	}
+	_, indexed, err := m.IndexedFile(last.SHA256)
+	must(t, err)
+	if !indexed {
+		t.Fatal("expiry discarded an accepted output of the live fan-out")
+	}
+	_, indexed, err = m.IndexedFile(ref(finished*outputs + 2*pruneBatch).SHA256)
+	must(t, err)
+	if indexed {
+		t.Fatal("expiry skipped unheld files after the first batch")
+	}
+}
+
+func TestMemberFileExpiryRechecksResumedCustody(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	marker := ref(1)
+	env.blobs.add(marker)
+	must(t, env.q.FileStored(ctx, marker))
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "recoverable", Spec: spec("checkpoint"), State: contract.StateFailed,
+			Diagnostic: "infrastructure_retries_exhausted", FinishedAt: tptr(t0), Queued: t0, Revision: 1,
+			Checkpoint: &store.Checkpoint{Generation: 1, Marker: marker}})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	m := readMember(t, env, e)
+	must(t, m.SetSetting(ctx, "expiry-race-test", []byte("true")))
+	owner := &timedFileExpiry{memberOwner: m.memberOwner}
+	m.memberOwner = owner
+	owner.beforeExpiry = func() error {
+		owner.beforeExpiry = nil
+		job, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
+		if err == nil && job.State != contract.StateQueued {
+			return fmt.Errorf("resume left the job %s", job.State)
+		}
+		return err
+	}
+	env.clock.Advance(DefaultFileRetention + time.Hour)
+	must(t, m.ExpireFiles(ctx, env.clock.Now().Add(-DefaultFileRetention)))
+	if len(owner.turns) != 1 {
+		t.Fatalf("expected one stale expiry attempt, got %d", len(owner.turns))
+	}
+	_, indexed, err := m.IndexedFile(marker.SHA256)
+	must(t, err)
+	if !indexed {
+		t.Fatal("expiry removed the checkpoint after the job resumed")
+	}
+}

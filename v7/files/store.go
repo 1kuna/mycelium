@@ -225,6 +225,14 @@ func (s *Store) Stat(_ context.Context, ref contract.FileRef) (bool, error) {
 	return false, err
 }
 
+// LocalExpiryMarker reads the old store tombstone during queue startup.
+func (s *Store) LocalExpiryMarker(sha string) (bool, error) {
+	if !validSHA(sha) {
+		return false, ErrIntegrity
+	}
+	return exists(s.gonePath(sha))
+}
+
 func (s *Store) Expired(ctx context.Context, ref contract.FileRef) (bool, error) {
 	if !validSHA(ref.SHA256) {
 		return false, ErrIntegrity

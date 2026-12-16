@@ -39,6 +39,43 @@ func applyEvent(t *testing.T, r *executor, event command.Event, f command.Facts)
 	return x.receipt
 }
 
+func applyExpiry(t *testing.T, r *executor, cutoff time.Time, f command.Facts) {
+	t.Helper()
+	if r.data.Current().Term < f.Term {
+		jobCommandAt(t, r, command.Request{Op: command.SetSetting, First: "sweep-test"}, true, f)
+		base := r.data.Current()
+		f.Index, f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = base.Index+1, base.Index, base.Term, base.Digest, base.Sequence
+	}
+	var custody [32]byte
+	var held map[string]bool
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		var err error
+		custody, err = fileCustodyDigest(v)
+		if err != nil {
+			return err
+		}
+		held, err = readFileCustody(v)
+		return err
+	}))
+	var after paged.Key
+	for {
+		batch := fileExpiryBatch{Custody: custody, Cutoff: cutoff.UnixNano()}
+		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			var err error
+			batch.Items, after, err = scanFileExpiry(v, after, cutoff, held)
+			return err
+		}))
+		if len(batch.Items) > 0 {
+			jobCommandAt(t, r, command.Request{Op: command.CondemnFiles}, batch, f)
+			next := testChoices(r)
+			f.Index, f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = next.Index, next.BaseIndex, next.BaseTerm, next.BaseRoot, next.Sequence
+		}
+		if after == (paged.Key{}) {
+			return
+		}
+	}
+}
+
 func TestCommandMachineControls(t *testing.T) {
 	for _, count := range []int{1, 5} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
@@ -147,7 +184,7 @@ func TestCommandSweepCrash(t *testing.T) {
 	e.clock.Advance(100 * time.Hour)
 	choices := func() command.Facts { f := testChoices(r); f.Clock = e.clock.Now().UnixNano(); return f }
 	before := e.clock.Now().Add(-DefaultFileRetention)
-	applyEvent(t, r, command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano()}, choices())
+	applyExpiry(t, r, before, choices())
 	first, event := firstSweepItem(t, r)
 
 	// A restart between logical expiry and physical acknowledgement
@@ -457,7 +494,7 @@ func TestCommandRemainingRoutes(t *testing.T) {
 // Classify every wire number independently of the decoder. Protocol-only
 // records are owned by Raft, and cannot be executed as queue mutations.
 func TestCommandWriterInventory(t *testing.T) {
-	for op := command.Op(1); op <= command.RenewFileRetention; op++ {
+	for op := command.Op(1); op <= command.UpgradeFileSweep; op++ {
 		if op > command.Reprioritize && op < command.Tick {
 			continue
 		}
@@ -500,7 +537,7 @@ func TestCommandDelayedUnlink(t *testing.T) {
 	cutoff := e.clock.Now().Add(-DefaultFileRetention)
 	_, err := e.q.CondemnFiles(e.ctx, cutoff)
 	must(t, err)
-	applyEvent(t, r, command.Event{Op: command.CondemnFiles, Cutoff: cutoff.UnixNano()}, choices())
+	applyExpiry(t, r, cutoff, choices())
 	target, event := firstSweepItem(t, r)
 	if target.Generation != 0 || target.Ref != file {
 		t.Fatal("wrong incarnation")

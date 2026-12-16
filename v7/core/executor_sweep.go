@@ -4,8 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io"
+	"math"
 	"time"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
@@ -47,56 +50,114 @@ func (item sweepItem) binding() [32]byte {
 	return sha256.Sum256(raw)
 }
 
-// Condemn commits logical expiry and a separate physical cleanup obligation.
-// The held set and pending renewals are checked in this decision's base.
-func (a *adminCommand) condemn(t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
-	b := t.Batch()
-	v := b.View()
-	if c.Phase == 1 && a.event.Ordinal != 0 {
-		c.After = store.AfterRow(store.Files, store.RowNumber(paged.Key{Seq: a.event.Ordinal}))
+var errFileCustodyMoved = errors.New("file expiry custody changed")
+
+type fileExpiryBatch struct {
+	Custody [32]byte
+	Cutoff  int64
+	Items   []sweepItem
+}
+
+func (p fileExpiryBatch) valid() bool {
+	if p.Cutoff == 0 || len(p.Items) == 0 || len(p.Items) > pruneBatch {
+		return false
 	}
-	row, more, err := store.NextRow(v, store.Files, c.After)
-	if err != nil {
-		return false, err
-	}
-	if !more || c.Phase > pruneBatch {
-		result := pruneResult{Removed: c.Ordinal}
-		if more {
-			result.Next = c.After.Seq
+	for _, item := range p.Items {
+		if !item.File.FileRef.Valid() || item.Generation == removedGeneration {
+			return false
 		}
-		a.result, err = json.Marshal(result)
-		if err != nil || c.Ordinal == 0 {
-			return true, err
+	}
+	return true
+}
+
+// Only committed references can change the held set. Subtree digests bind
+// those ranges without reading their manifests or scanning their rows.
+func fileCustodyDigest(v *paged.View) ([32]byte, error) {
+	h := sha256.New()
+	fold := func(space paged.Space, first, last uint64) error {
+		digest, indexed, err := v.RangeDigest(paged.Key{Space: space, Owner: first},
+			paged.Key{Space: space, Owner: last, Seq: math.MaxUint64, Ordinal: math.MaxUint64})
+		if err != nil {
+			return err
 		}
-		return true, putJSON(b, maintenanceKey(sweepRevision, 0), f.Sequence+1)
+		if !indexed {
+			return paged.ErrBase
+		}
+		h.Write(digest[:])
+		return nil
 	}
-	c.Phase++
-	c.After = store.AfterRow(store.Files, row)
-	var item sweepItem
-	if err := readJSON(v, store.Column(store.Files, row, "data"), &item.File); err != nil {
-		return false, err
+	for _, table := range []string{store.Jobs, store.Attempts, store.Extensions} {
+		owner := store.Column(table, 0, "data").Owner
+		if err := fold(paged.Column, owner, owner); err != nil {
+			return [32]byte{}, err
+		}
 	}
-	cutoff := min(a.event.Cutoff, time.Unix(0, f.Clock).Add(-DefaultFileRetention).UnixNano())
+	for _, space := range []paged.Space{paged.JobSpec, paged.Manifest, paged.Output,
+		paged.Attempt, paged.Dependency, paged.SharedInput, paged.Checkpoint} {
+		if err := fold(space, 0, math.MaxUint64); err != nil {
+			return [32]byte{}, err
+		}
+	}
+	if err := fold(paged.Maintenance, store.DetachingFamily.Owner, store.DetachingFamily.Owner); err != nil {
+		return [32]byte{}, err
+	}
+	var digest [32]byte
+	h.Sum(digest[:0])
+	return digest, nil
+}
+
+func (p fileExpiryBatch) check(base *paged.View) error {
+	if err := requireRenewedFiles(base); err != nil {
+		return err
+	}
+	digest, err := fileCustodyDigest(base)
+	if err == nil && digest != p.Custody {
+		return errFileCustodyMoved
+	}
+	return err
+}
+
+func (p fileExpiryBatch) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
+	if c.Ordinal == uint64(len(p.Items)) {
+		if c.After == (paged.Key{}) {
+			return true, nil
+		}
+		return true, putJSON(t.Batch(), maintenanceKey(sweepRevision, 0), f.Sequence+1)
+	}
+	item := p.Items[c.Ordinal]
+	c.Ordinal++
 	sha := item.File.SHA256
-	if !item.File.Seen.Before(time.Unix(0, cutoff)) || a.held[sha] {
+	var current store.File
+	found, err := pagedRow(t.Batch().View(), store.Files, sha, &current)
+	if err != nil || !found {
+		return false, err
+	}
+	cutoff := min(p.Cutoff, time.Unix(0, f.Clock).Add(-DefaultFileRetention).UnixNano())
+	if !current.Seen.Before(time.Unix(0, cutoff)) {
 		return false, nil
 	}
-	item.Generation, err = currentGeneration(v, sha)
-	if err != nil {
+	generation, err := currentGeneration(t.Batch().View(), sha)
+	if err != nil || generation != item.Generation {
 		return false, err
 	}
-	c.Ordinal++
-	target := item.target(f.Sequence+1, c.Ordinal)
+	c.After = maintenanceKey(sweepRevision, 0)
+	return false, expireFile(t, item, f.Sequence+1, c.Ordinal)
+}
+
+func expireFile(t *store.PagedTx, item sweepItem, revision, ordinal uint64) error {
+	b := t.Batch()
+	sha := item.File.SHA256
+	target := item.target(revision, ordinal)
 	if err := replaceGeneration(b, sha, removedGeneration); err != nil {
-		return false, err
+		return err
 	}
 	if err := t.Delete(store.Files, sha); err != nil {
-		return false, err
+		return err
 	}
 	if err := putJSON(b, target.key(), item); err != nil {
-		return false, err
+		return err
 	}
-	return false, putJSON(b, fileKey(fileCleanup, sha), target)
+	return putJSON(b, fileKey(fileCleanup, sha), target)
 }
 
 func (item sweepItem) target(revision, ordinal uint64) SweepTarget {
@@ -156,55 +217,133 @@ func requireUnexpiredFile(v *paged.View, sha string) error {
 	return nil
 }
 
-func (a *adminCommand) holdFiles(v *paged.View, q *Queue, p *planExecution) error {
-	if err := requireRenewedFiles(v); err != nil {
-		return err
+func readFileCustody(v *paged.View) (map[string]bool, error) {
+	held := map[string]bool{}
+	hold := func(files contract.FileManifest) {
+		for _, ref := range files {
+			held[ref.SHA256] = true
+		}
 	}
-	if err := planRows(v, store.Extensions, func(v *paged.View, n int64) error {
+	manifests := planManifests{}
+	var after paged.Key
+	for {
+		next, data, err := store.NextLiveJob(v, after)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		after = next
+		if data == (paged.Key{}) {
+			continue
+		}
+		var row pagedJob
+		if err := readJSON(v, data, &row); err != nil {
+			return nil, err
+		}
+		j, err := expandJob(v, &row, true)
+		if err != nil {
+			return nil, err
+		}
+		if j.SpecRef != 0 {
+			j.Spec.Files, err = manifests.files(v, j)
+			if err != nil {
+				return nil, err
+			}
+		}
+		hold(stored(j.Spec))
+		hold(j.Outputs)
+		if j.Dependency != nil {
+			hold(j.Dependency.Files)
+		}
+		if j.Checkpoint != nil {
+			hold(j.Checkpoint.Files)
+			held[j.Checkpoint.Marker.SHA256] = true
+		}
+		for _, child := range j.Children {
+			piece, err := loadControl(v, child)
+			if err != nil {
+				return nil, err
+			}
+			if piece.State != contract.StateSucceeded {
+				continue
+			}
+			switch {
+			case piece.OutputRef != 0:
+				piece.Outputs, err = readFileRange(v, paged.Key{Space: paged.Output, Owner: piece.OutputRef})
+			case piece.SpecRef >= 1<<63:
+				// A seed piece can still carry the outputs in its source job.
+				piece, err = expandJobSource(v, piece, true, nil)
+			}
+			if err != nil {
+				return nil, err
+			}
+			hold(piece.Outputs)
+		}
+	}
+	after = paged.Key{}
+	for {
+		next, data, err := store.NextLiveAttempt(v, after)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		after = next
+		if data == (paged.Key{}) {
+			continue
+		}
+		var grant store.PagedAttempt
+		if err := readWorkerJSON(v, data, &grant); err != nil {
+			return nil, err
+		}
+		if grant.KeptRef != 0 {
+			if err := restoreAttempt(v, &grant, 1); err != nil {
+				return nil, err
+			}
+		} else if grant.KeptFiles != 0 {
+			grant.Kept, err = readFileRange(v, paged.Key{Space: paged.Attempt, Owner: grant.KeptFiles})
+			if err != nil {
+				return nil, err
+			}
+		}
+		hold(grant.Kept)
+	}
+	err := planRows(v, store.Extensions, func(v *paged.View, n int64) error {
 		var x store.RegisteredExtension
 		if err := readJSON(v, store.Column(store.Extensions, n, "data"), &x); err != nil {
 			return err
 		}
-		q.exts[x.Digest] = x.Extension
+		for _, ref := range extensionFiles(x.Extension) {
+			held[ref.SHA256] = true
+		}
 		return nil
-	}); err != nil {
-		return err
-	}
-	for id, j := range q.jobs {
-		if len(j.Children) == 0 {
+	})
+	return held, err
+}
+
+func scanFileExpiry(v *paged.View, after paged.Key, cutoff time.Time, held map[string]bool) ([]sweepItem, paged.Key, error) {
+	var items []sweepItem
+	for range pruneBatch {
+		row, more, err := store.NextRow(v, store.Files, after)
+		if err != nil || !more {
+			return items, paged.Key{}, err
+		}
+		after = store.AfterRow(store.Files, row)
+		var item sweepItem
+		if err := readJSON(v, store.Column(store.Files, row, "data"), &item.File); err != nil {
+			return nil, paged.Key{}, err
+		}
+		if !item.File.Seen.Before(cutoff) || held[item.File.SHA256] {
 			continue
 		}
-		out := newAccepted()
-		for _, child := range j.Children {
-			row, err := loadControl(v, child)
-			if err != nil {
-				return err
-			}
-			if row.State.Terminal() {
-				full, err := expandJob(v, row, true)
-				if err != nil {
-					return err
-				}
-				out.count(&full.Job)
-			}
+		item.Generation, err = currentGeneration(v, item.File.SHA256)
+		if err != nil {
+			return nil, paged.Key{}, err
 		}
-		q.pieces[id] = out
+		items = append(items, item)
 	}
-	for id, grant := range p.grants {
-		if grant.KeptRef != 0 {
-			if err := restoreAttempt(v, &grant, 1); err != nil {
-				return err
-			}
-		} else if grant.KeptFiles != 0 {
-			files, err := readFileRange(v, paged.Key{Space: paged.Attempt, Owner: grant.KeptFiles})
-			if err != nil {
-				return err
-			}
-			grant.Kept = files
-		}
-		q.attempts[id] = &grant.Attempt
-	}
-	a.held = q.held()
-	a.planning = nil
-	return nil
+	return items, after, nil
 }

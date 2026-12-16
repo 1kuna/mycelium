@@ -3,7 +3,6 @@
 package core
 
 import (
-	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -59,20 +58,7 @@ func compareSweepEnvelope(t *testing.T) {
 	if fenced != 1000 {
 		t.Fatalf("standalone fenced %d files in %d commits, want 1000", fenced, len(commits))
 	}
-	for after := uint64(0); ; {
-		f = testChoices(r)
-		f.Clock = e.clock.Now().UnixNano()
-		receipt := applyEvent(t, r, command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano(), Ordinal: after}, f)
-		var result pruneResult
-		must(t, json.Unmarshal(receipt.Result, &result))
-		if result.Removed != pruneBatch {
-			t.Fatalf("expiry batch processed %d files", result.Removed)
-		}
-		after = result.Next
-		if after == 0 {
-			break
-		}
-	}
+	applyExpiry(t, r, before, f)
 	// Snapshot all cleanup obligations after the expiry turn. Physical
 	// outcomes no longer decide whether any of these files are indexed.
 	base := r.data.Current()

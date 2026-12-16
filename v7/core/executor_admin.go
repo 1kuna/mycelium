@@ -74,7 +74,6 @@ type adminCommand struct {
 	event                command.Event
 	custodyBase          *custodyBase
 	planning             *planExecution
-	held                 map[string]bool
 	finished             *finishedJobs // finished-job index at base
 	base                 uint64
 }
@@ -162,11 +161,18 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 			return nil, command.ErrFormat
 		}
 		method, canonical, a.value = "renew-file-retention", batch, batch
-	case command.CondemnFiles:
-		if in.Event != (command.Event{Op: in.Op, Cutoff: in.Event.Cutoff, Ordinal: in.Event.Ordinal}) || in.Event.Cutoff == 0 {
+	case command.UpgradeFileSweep:
+		var upgrade legacySweepUpgrade
+		if err := decode(&upgrade); err != nil || in.Epoch != 0 || !upgrade.valid() {
 			return nil, command.ErrFormat
 		}
-		method, canonical = "condemn", in.Event
+		method, canonical, a.value = "upgrade-file-sweep", upgrade, upgrade
+	case command.CondemnFiles:
+		var batch fileExpiryBatch
+		if err := decode(&batch); err != nil || in.Epoch != 0 || !batch.valid() {
+			return nil, command.ErrFormat
+		}
+		method, canonical, a.value = "condemn-files", batch, batch
 	case command.FinishFileSweep:
 		r := in.Event
 		if r.Revision == 0 || r.Ordinal == 0 || r.Phase != 0 || r.Attempt != 0 || r.Cutoff != 0 || r.Success != 0 || r.Digest == [32]byte{} {
@@ -659,8 +665,10 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.prune(v, t, c, f)
 	case command.ImportJobHistory:
 		return a.value.(retentionImport).apply(v, t, c, f)
+	case command.UpgradeFileSweep:
+		return a.value.(legacySweepUpgrade).apply(t, c, f)
 	case command.CondemnFiles:
-		return a.condemn(t, c, f)
+		return a.value.(fileExpiryBatch).apply(t, c, f)
 	case command.RenewFileRetention:
 		return a.value.(fileRenewalBatch).apply(v, t, c)
 	case command.FinishFileSweep:

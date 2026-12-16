@@ -842,7 +842,7 @@ func (s *jobStep) transition(task jobTask) error {
 					return err
 				}
 				if expiry > s.f.Generation {
-					return command.ErrConflict
+					return apiErr(410, contract.CodeResultExpired, "files required to resume this job have expired")
 				}
 			}
 			_, err = d.resumeJob(j.ID, s.req.value.(contract.ResumeJobRequest))

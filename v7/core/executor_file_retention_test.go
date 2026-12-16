@@ -94,10 +94,10 @@ func TestCommandFileRenewalRecovery(t *testing.T) {
 	}))
 
 	cutoff := t0.Add(time.Minute)
-	sweep := command.Event{Op: command.CondemnFiles, Cutoff: cutoff.UnixNano()}
-	in, err := sweep.Input()
-	must(t, err)
-	_, _, err = e.begin(t.Context(), in, bytes.NewReader(nil), renewalChoices(t, e), false)
+	in, raw := captureAdmin(t, command.Request{Op: command.CondemnFiles}, fileExpiryBatch{
+		Cutoff: cutoff.UnixNano(), Items: []sweepItem{{File: store.File{FileRef: ref(1)}}},
+	})
+	_, _, err = e.begin(t.Context(), in, bytes.NewReader(raw), renewalChoices(t, e), false)
 	if !errors.Is(err, errFileRenewalPending) {
 		t.Fatalf("sweep saw the undrained terminal manifest: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestCommandFileRenewalRecovery(t *testing.T) {
 	if remaining.Key != batch.Key || remaining.Before.After != batch.After || len(remaining.Refs) != 2 {
 		t.Fatalf("renewal lost its continuation after reopen: %+v", remaining)
 	}
-	in, raw := captureAdmin(t, command.Request{Op: command.RenewFileRetention}, batch)
+	in, raw = captureAdmin(t, command.Request{Op: command.RenewFileRetention}, batch)
 	x, _, err := reopened.begin(t.Context(), in, bytes.NewReader(raw), renewalChoices(t, reopened), false)
 	must(t, err)
 	for {
@@ -130,7 +130,7 @@ func TestCommandFileRenewalRecovery(t *testing.T) {
 	drainFileRenewals(t, reopened)
 	f = renewalChoices(t, reopened)
 	f.Clock = cutoff.Add(DefaultFileRetention).UnixNano()
-	applyEvent(t, reopened, sweep, f)
+	applyExpiry(t, reopened, cutoff, f)
 	must(t, reopened.data.Read(t.Context(), func(v *paged.View) error {
 		record, err := v.Seek(maintenanceKey(sweepItems, 0))
 		if err != nil {
@@ -184,6 +184,7 @@ func TestMemberRenewsFilesWhileUnlinkIsBlocked(t *testing.T) {
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
+	must(t, e.data.PrepareIndex(t.Context()))
 	m := readMember(t, env, e)
 	env.clock.Advance(DefaultFileRetention - time.Hour)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -283,5 +284,48 @@ func TestMemberRenewsFilesWhileUnlinkIsBlocked(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+type expiryOnStat struct {
+	contract.Blobs
+	expire func() error
+}
+
+func (b expiryOnStat) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
+	if err := b.expire(); err != nil {
+		return false, err
+	}
+	// The read proved the bytes existed before logical expiry committed.
+	return true, nil
+}
+
+func TestMemberResumeExpiryRaceReturnsGone(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	marker := ref(1)
+	must(t, env.q.FileStored(ctx, marker))
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "recoverable", Spec: spec("checkpoint"), State: contract.StateFailed,
+			Diagnostic: "infrastructure_retries_exhausted", FinishedAt: tptr(t0), Queued: t0, Revision: 1,
+			Checkpoint: &store.Checkpoint{Generation: 1, Marker: marker}})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	m := readMember(t, env, e)
+	must(t, m.SetSetting(ctx, "resume-expiry-test", []byte("true")))
+	env.clock.Advance(DefaultFileRetention + time.Hour)
+	m.config.Blobs = expiryOnStat{Blobs: m.config.Blobs, expire: func() error {
+		return m.ExpireFiles(ctx, env.clock.Now().Add(-DefaultFileRetention))
+	}}
+	_, err = m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
+	var apiErr *contract.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != 410 || apiErr.Code != contract.CodeResultExpired {
+		t.Fatalf("resume after a concurrent expiry returned %v, want 410", err)
+	}
+	expired, err := m.FileExpired(ctx, marker.SHA256)
+	must(t, err)
+	if !expired {
+		t.Fatal("fixture did not expire the checkpoint between verification and admission")
 	}
 }
