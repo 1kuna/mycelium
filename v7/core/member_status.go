@@ -195,7 +195,7 @@ func (c *waitPlanCache) finishedPieces(v *paged.View, parent *pagedJob) (accepte
 	return tally, nil
 }
 
-func waitJob(v *paged.View, id string) (*pagedJob, error) {
+func (idx *deliveryIndex) waitJob(v *paged.View, id string) (*pagedJob, error) {
 	key, err := store.PagedData(v, store.Jobs, id)
 	if err != nil {
 		return nil, err
@@ -210,10 +210,13 @@ func waitJob(v *paged.View, id string) (*pagedJob, error) {
 	if err != nil {
 		return nil, err
 	}
-	if indexed {
+	// Imported start windows need the original per-recipe cap as
+	// well as the matching worker receipt from the current pin.
+	needsCap := j.SpecRef >= 1<<63 && !j.WorkerUpdated && j.StartBuildWait != nil
+	if indexed && !needsCap {
 		err = readJSON(v, store.JobWaitKey(row), &fields)
 	} else {
-		_, fields, err = originalFacts(v, j)
+		_, fields, err = idx.importedFacts(v, j)
 	}
 	if err != nil {
 		return nil, err
@@ -235,7 +238,7 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 			return contract.WaitReply{}, false, err
 		}
 		ids[i] = full
-		j, err := waitJob(v, full)
+		j, err := m.exec.deliveries.waitJob(v, full)
 		if err != nil {
 			return contract.WaitReply{}, false, err
 		}
@@ -259,7 +262,7 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 				if q.pieces[full].done[child] {
 					continue
 				}
-				c, err := waitJob(v, child)
+				c, err := m.exec.deliveries.waitJob(v, child)
 				if err != nil {
 					return contract.WaitReply{}, false, err
 				}
