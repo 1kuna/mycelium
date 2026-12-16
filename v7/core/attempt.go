@@ -37,7 +37,7 @@ func yieldedTo(a *store.Attempt) string {
 
 // endAttempt records how an attempt ended and settles its job. res carries
 // the worker's measurements when it reported a result.
-func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, refusedDisk *contract.DiskRetry) {
+func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, refusal *contract.AttemptReport) {
 	if a.EndedAt != nil {
 		return
 	}
@@ -223,9 +223,19 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				w.replanRAM = a.Machine
 			}
 		} else if headroom && cause.Code == contract.CauseDiskHeadroom {
+			var refusedDisk *contract.DiskRetry
+			if refusal != nil {
+				refusedDisk = refusal.RefusedDisk
+			}
 			w.waitForDisk(j, a.Machine, cause, refusedDisk)
 		} else if headroom && cause.Code == contract.CauseMemoryHeadroom {
-			w.waitForRAM(j, a.Machine, cause)
+			var refusedRAM *contract.RAMRetry
+			if refusal != nil {
+				refusedRAM = refusal.RefusedRAM
+			} else if res != nil {
+				refusedRAM = res.RefusedRAM
+			}
+			w.waitForRAM(j, a.Machine, cause, refusedRAM)
 		} else if !environmentWait || !w.viewWithdrawn(a.Machine, cause) {
 			deferWorker(j, a.Machine, cause, w.now)
 		}
@@ -311,12 +321,19 @@ func (w *txn) refusalSample(machine string) contract.Sample {
 	return contract.Sample{}
 }
 
-func (w *txn) waitForRAM(j *store.Job, machine string, cause *contract.Cause) {
+func (w *txn) waitForRAM(j *store.Job, machine string, cause *contract.Cause, refused *contract.RAMRetry) {
 	j.RAMRetries = maps.Clone(j.RAMRetries)
 	if j.RAMRetries == nil {
 		j.RAMRetries = make(map[string]contract.RAMRetry)
 	}
-	j.RAMRetries[machine] = w.refusalSample(machine).RAMRetry(cmp.Or(cause.Reason, causeText(cause)))
+	reason := cmp.Or(cause.Reason, causeText(cause))
+	if refused == nil || refused.At.IsZero() {
+		j.RAMRetries[machine] = w.refusalSample(machine).RAMRetry(reason)
+		return
+	}
+	retry := *refused
+	retry.Reason = reason
+	j.RAMRetries[machine] = retry
 }
 
 func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause, refused *contract.DiskRetry) {

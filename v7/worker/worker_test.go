@@ -493,6 +493,9 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				h.cycle()
 				report, _ := h.report(ref1)
 				cause = report.Cause
+				if tc.want == contract.CauseMemoryHeadroom && (report.RefusedRAM == nil || report.RefusedRAM.At.IsZero()) {
+					t.Fatalf("worker omitted the allocation-time RAM reading: %+v", report)
+				}
 				h.api.mu.Lock()
 				logs := strings.Join(h.api.logs, "")
 				h.api.mu.Unlock()
@@ -512,6 +515,9 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				h.runner.proc(0).exit(tc.exit)
 				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 				result, _ := h.api.result()
+				if tc.want == contract.CauseMemoryHeadroom && (result.RefusedRAM == nil || result.RefusedRAM.At.IsZero()) {
+					t.Fatalf("worker omitted the exit-time RAM reading: %+v", result)
+				}
 				if result.Outcome != contract.OutcomeHostFault || (result.StartedAt != nil) != tc.started {
 					t.Fatalf("host pressure charged to the command or wrong start time: %+v", result)
 				}

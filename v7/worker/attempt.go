@@ -62,6 +62,7 @@ type attempt struct {
 	supervisor      contract.Process // suspended launch or environment step charged to this grant
 	refusedSequence uint64
 	refusedDisk     *contract.DiskRetry
+	refusedRAM      *contract.RAMRetry
 	stop            *stopReq
 	frozenAt        time.Time
 	reading         contract.AttemptReading
@@ -96,7 +97,8 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
-	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, RefusedDisk: a.refusedDisk, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
+		RefusedDisk: a.refusedDisk, RefusedRAM: a.refusedRAM, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
 	// The first check-in after adoption can be the last chance to reclaim
 	// a grant before the queue offers its replacement.
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
@@ -862,17 +864,13 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 	w.requestSample()
 }
 
-// refuse ends a launch the worker can't make. The queue settles it using
-// the reported cause. A stop or let-go
-// that cancelled the launch is reported as what it is instead.
-//
-// The queue stops accepting logs when the attempt ends. Flush the public
-// refusal before the report.
 func diskRefusal(sample contract.Sample) *contract.DiskRetry {
 	reading := sample.DiskRetry("")
 	return &reading
 }
 
+// refuse ends a launch using the evidence at refusal. Flush the public reason
+// before reporting the end, since the queue stops accepting logs after that.
 func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
@@ -882,12 +880,19 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		cause = pressure
 	}
 	var refusedDisk *contract.DiskRetry
+	var refusedRAM *contract.RAMRetry
 	if cause.Code == contract.CauseDiskHeadroom {
 		w.mu.Lock()
 		refusedDisk = diskRefusal(w.sample)
 		w.mu.Unlock()
 		w.requestSample()
 	} else if !cause.ReservationSuperseded() {
+		if cause.Code == contract.CauseMemoryHeadroom {
+			w.mu.Lock()
+			reading := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
+			w.mu.Unlock()
+			refusedRAM = &reading
+		}
 		w.refreshAfterLaunchFault(cause)
 	}
 	if err != nil {
@@ -924,6 +929,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	}
 	w.mu.Lock()
 	a.phase, a.cause, a.refusalLog, a.refusedDisk = contract.PhaseRefused, cause, refusalLog, refusedDisk
+	a.refusedRAM = refusedRAM
 	var miss *env.CacheMiss
 	if errors.As(err, &miss) {
 		// Withdraw the stale publication in the same check-in as its
@@ -1124,6 +1130,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		stop = &copy
 	}
 	reading := a.reading
+	var ramAtExit *contract.RAMRetry
+	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom {
+		snapshot := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
+		ramAtExit = &snapshot
+	}
 	res := w.baseResult(a)
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
 	w.mu.Unlock()
@@ -1192,6 +1203,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		}
 	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
+	}
+	if res.Cause != nil && res.Cause.Code == contract.CauseMemoryHeadroom {
+		res.RefusedRAM = ramAtExit
 	}
 	if a.pubDone != nil && !w.publishFinal(a, res.Outcome) {
 		return nil

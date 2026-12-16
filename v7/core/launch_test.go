@@ -438,6 +438,61 @@ func TestRAMAllocationWaitsForRecovery(t *testing.T) {
 	}
 }
 
+func TestRAMRecoveryBeforeRefusalDelivery(t *testing.T) {
+	for _, via := range []string{"refusal", "exit"} {
+		t.Run(via, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.reopen()
+			j := e.submit(spec("x"))
+			inv := inventory
+			c := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv,
+				Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+					Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}}
+			check := func() contract.CheckinReply {
+				t.Helper()
+				reply, err := e.q.Checkin(e.ctx, c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reply
+			}
+			check()
+			e.tick()
+			first := find(check(), contract.ActStart)
+			if first == nil {
+				t.Fatal("missing initial grant")
+			}
+			e.clock.Advance(time.Second)
+			refused := &contract.RAMRetry{At: e.clock.Now(), Usable: 1 << 30, Blocked: true}
+			e.clock.Advance(time.Second)
+			c.Sample.At = e.clock.Now()
+			cause := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom}
+			if via == "refusal" {
+				c.Attempts = []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause, RefusedRAM: refused}}
+				check()
+				c.Attempts = nil
+			} else {
+				check()
+				if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: first.Ref, Machine: c.Machine, Session: c.Session,
+					Released: true, Outcome: contract.OutcomeHostFault, Cause: cause, RefusedRAM: refused}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.reopen()
+			check()
+			e.tick()
+			retry := find(check(), contract.ActStart)
+			if retry == nil || retry.Ref.Job != j.ID {
+				t.Fatalf("the already recovered RAM reading did not retry the original job: %+v", retry)
+			}
+			if got := e.job(j.ID); got.Losses != 0 || got.InfrastructureRetries != 0 {
+				t.Fatalf("RAM recovery was charged as a retry: %+v", got)
+			}
+		})
+	}
+}
+
 func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
