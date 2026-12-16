@@ -44,6 +44,21 @@ func seed(t *testing.T, path string, finished, live int) {
 	}
 }
 
+func TestActivationRate(t *testing.T) {
+	for _, n := range []int{128, 512} {
+		for _, finished := range []int{0, n} {
+			t.Run(fmt.Sprintf("%d/%d", n, finished), func(t *testing.T) {
+				env := newEnv(t)
+				env.q.Close()
+				seed(t, env.cfg.DB, finished, n-finished)
+				env.open()
+				e, _, _ := migrateCommands(t, env)
+				measureActivation(t, e)
+			})
+		}
+	}
+}
+
 func TestLoadOpensRetainedQueueQuickly(t *testing.T) {
 	e := newEnv(t)
 	e.q.Close()

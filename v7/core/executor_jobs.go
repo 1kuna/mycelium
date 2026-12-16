@@ -709,7 +709,11 @@ func (s *jobStep) create() error {
 		if err != nil {
 			return err
 		}
-		if err := putLinks(s.tx.Batch(), store.RowNumber(key), references(&j, input.spec.Supersedes)); err != nil {
+		row := store.RowNumber(key)
+		if err := putJSON(s.tx.Batch(), waitKey(row), waitFields{Deadline: input.spec.Deadline, ExpectedMinutes: input.spec.ExpectedMinutes}); err != nil {
+			return err
+		}
+		if err := putLinks(s.tx.Batch(), row, references(&j, input.spec.Supersedes)); err != nil {
 			return err
 		}
 	}

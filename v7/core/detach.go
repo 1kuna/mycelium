@@ -127,11 +127,9 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 		if v.Root() != base {
 			return paged.ErrBase
 		}
-		var cursor paged.Key
-		if err := readJSON(v, maintenanceKey(detachedExpiryVersion, 0), &cursor); err != nil {
+		if active, err := detachedExpiryActive(v); err != nil {
 			return err
-		}
-		if cursor != (paged.Key{}) {
+		} else if !active {
 			return paged.ErrBase
 		}
 		x := &jobExpiry{}
@@ -208,24 +206,24 @@ func (a *adminCommand) detach(v *paged.View, t *store.PagedTx, c *paged.Cursor, 
 		return finish()
 	}
 	d := x.family[c.Ordinal]
+	c.Ordinal++
+	if err := t.Batch().Delete(waitKey(d.row)); err != nil {
+		return false, err
+	}
+	if err := t.Batch().Delete(maintenanceKey(jobReferences, uint64(d.row))); err != nil {
+		return false, err
+	}
+	return false, retireRow(t, d)
+}
+
+func retireRow(t *store.PagedTx, d detachedJob) error {
 	if d.binding != "" {
 		if err := t.Expire(store.Submissions, d.binding); err != nil {
-			return false, err
+			return err
 		}
 	}
 	if err := putJSON(t.Batch(), store.DetachedJob(d.row), d); err != nil {
-		return false, err
+		return err
 	}
-	ref := maintenanceKey(jobReferences, uint64(d.row))
-	found, err := v.Seek(ref)
-	if err != nil && err != io.EOF {
-		return false, err
-	}
-	if found.Key == ref {
-		if err := t.Batch().Delete(ref); err != nil {
-			return false, err
-		}
-	}
-	c.Ordinal++
-	return false, t.PruneRow(store.Jobs, d.row)
+	return t.PruneRow(store.Jobs, d.row)
 }

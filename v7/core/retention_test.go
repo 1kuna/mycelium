@@ -68,6 +68,7 @@ func TestCommandRecordRetention(t *testing.T) {
 	e.clock.Advance(RecordRetention - 30*time.Minute)
 	r, _, _ := migrateCommands(t, e)
 	cutoff := e.clock.Now().Add(-RecordRetention).UnixNano()
+	applyEvent(t, r, command.Event{Op: command.Prune, Phase: pruneReferences}, testChoices(r))
 	decisions := 0
 	// A second pass must not fold an observation twice.
 	for range 2 {
@@ -87,7 +88,7 @@ func TestCommandRecordRetention(t *testing.T) {
 					jobCommandAt(t, r, command.Request{Op: command.Cancel, First: spare[0]}, nil, f)
 					spare = spare[1:]
 				}
-				if phase == pruneDetached || phase == pruneObservations || phase == pruneReferences {
+				if phase == pruneDetached || phase == pruneObservations {
 					if next = res.Next; next == 0 {
 						break
 					}
@@ -134,14 +135,7 @@ func TestCommandRecordRetention(t *testing.T) {
 
 func indexJobLinks(t *testing.T, r *executor) {
 	t.Helper()
-	for {
-		got := applyEvent(t, r, command.Event{Op: command.Prune, Phase: pruneReferences}, workerChoices(r, 2))
-		var result pruneResult
-		must(t, json.Unmarshal(got.Result, &result))
-		if result.Next == 0 {
-			return
-		}
-	}
+	applyEvent(t, r, command.Event{Op: command.Prune, Phase: pruneReferences}, workerChoices(r, 2))
 }
 
 // A live family may have a large shared dictionary. Only its control
@@ -633,6 +627,7 @@ func TestDetachedSpace(t *testing.T) {
 		return reply
 	}
 	indexJobLinks(t, r)
+	verify := observeAssets(t, r)
 	var warm paged.Stats
 	var count int64
 	for cycle := range 10 {
@@ -666,6 +661,7 @@ func TestDetachedSpace(t *testing.T) {
 		code := 0
 		_, _, err := workerCommandAt(t, r, command.Complete, contract.AttemptResult{Ref: start.Ref, Machine: report.Machine, Session: report.Session, Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute}, choices())
 		must(t, err)
+		verify()
 		for _, phase := range []uint64{pruneEvents, pruneCompletions, pruneObservations, pruneDetached} {
 			event := command.Event{Op: command.Prune, Phase: phase, Cutoff: now.Add(-RecordRetention).UnixNano()}
 			for {

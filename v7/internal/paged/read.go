@@ -142,6 +142,17 @@ func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error
 	return s.pinned(ctx, fn)
 }
 
+// ReadActivation is the exclusive owner's pre-service scan. It shares
+// normal admission and pin accounting. Its lifetime is the migration
+// context, since a client read deadline could make startup impossible.
+func (s *Store) ReadActivation(ctx context.Context, fn func(*View) error) error {
+	if err := s.admit(ctx, false); err != nil {
+		return err
+	}
+	defer s.release(response, streamBytes)
+	return s.pinned(ctx, fn)
+}
+
 // pin is one generation that readers still hold. Generations share their
 // unchanged pages, so the disk every pin and the head need together is at
 // most the oldest pinned generation plus what was written after it.

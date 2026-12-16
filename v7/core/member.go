@@ -22,17 +22,19 @@ import (
 // leadership term through admission, publication and reply projection.
 type Member struct {
 	memberOwner
-	seal    *contract.TerminalSeal
-	exec    *executor
-	config  Config
-	clock   contract.Clock
-	cluster string
-	mu      sync.Mutex
-	opened  readiness
-	contact *Queue
-	sweep   sync.Mutex
-	demand  demandReader
-	planned time.Time // last ordered plan; ticks plan at most every memberPlanEvery
+	seal         *contract.TerminalSeal
+	exec         *executor
+	config       Config
+	clock        contract.Clock
+	cluster      string
+	mu           sync.Mutex
+	opened       readiness
+	contact      *Queue
+	sweep        sync.Mutex
+	activationMu sync.Mutex
+	activated    bool
+	demand       demandReader
+	planned      time.Time // last ordered plan; ticks plan at most every memberPlanEvery
 }
 
 // Coalesce placement work independently of timer and loss checks.
@@ -60,6 +62,67 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 		}
 	}()
 	return m, nil
+}
+
+// Before exposing a new-format projection, the exclusive owner commits
+// one migration. All requests use this gate, including the first request
+// of a new leader. Followers replay the same private steps. After a crash
+// the marker is either present with every row or absent with none.
+func (m *Member) activate(ctx context.Context, term uint64) error {
+	m.activationMu.Lock()
+	defer m.activationMu.Unlock()
+	if m.activated {
+		return nil
+	}
+	root, err := m.memberOwner.Barrier(ctx, term)
+	if err != nil {
+		return err
+	}
+	var active bool
+	if err := m.exec.data.ReadControl(ctx, func(v *paged.View) error {
+		if v.Root().Index < root.Index {
+			return shared.ErrUnavailable
+		}
+		var err error
+		active, err = detachedExpiryActive(v)
+		return err
+	}); err != nil {
+		return err
+	}
+	if !active {
+		if !m.DetachedExpiryReady() {
+			return shared.ErrUnavailable
+		}
+		f, err := m.choices(term, 0)
+		if err != nil {
+			return err
+		}
+		in, err := (command.Event{Op: command.Prune, Phase: pruneReferences}).Input()
+		if err != nil {
+			return err
+		}
+		start := m.clock.Now()
+		if _, _, err := m.memberOwner.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil); err != nil {
+			return err
+		}
+		log.Printf("queue: activated job index in %s", m.clock.Now().Sub(start))
+	}
+	m.activated = true
+	return nil
+}
+
+func (m *Member) Barrier(ctx context.Context, term uint64) (paged.Root, error) {
+	if err := m.activate(ctx, term); err != nil {
+		return paged.Root{}, err
+	}
+	return m.memberOwner.Barrier(ctx, term)
+}
+
+func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if err := m.activate(ctx, term); err != nil {
+		return shared.Candidate{}, paged.Root{}, err
+	}
+	return m.memberOwner.Decide(ctx, term, in, src, f, background, fence)
 }
 
 func (m *Member) read(ctx context.Context, fn func(*paged.View) error) error {

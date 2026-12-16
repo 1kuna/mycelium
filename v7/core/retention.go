@@ -287,14 +287,14 @@ const (
 	pruneJobs                // previous-release log replay only
 	pruneObservations        // observations, folded into learnedSetting
 
-	pruneReferences // build the live reference index once
+	pruneReferences // one quiescent activation, before serving
 	pruneDetached   // atomically detach whole families, then drain their records
 	prunePhases
 )
 
 // pruneOrder folds observations before their jobs go, so recipe recovery
 // still finds the job.
-var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneCompletions, pruneObservations, pruneReferences, pruneDetached}
+var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneCompletions, pruneObservations, pruneDetached}
 
 // pruneResult is a Prune decision's reply. For phases that walk their
 // table, Next is the row to resume from; the pass ends when it is zero.
@@ -310,17 +310,6 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 	// observations. Keep one cutoff through the whole pass.
 	now := m.clock.Now()
 	for _, phase := range pruneOrder {
-		if phase == pruneReferences && !m.DetachedExpiryReady() {
-			var activated bool
-			err := m.read(ctx, func(v *paged.View) error {
-				var err error
-				activated, err = detachedExpiryActive(v)
-				return err
-			})
-			if err != nil || !activated {
-				return err
-			}
-		}
 		var next uint64
 		for {
 			event := command.Event{Op: command.Prune, Phase: phase, Ordinal: next}
@@ -336,7 +325,7 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 				return err
 			}
 			took := m.clock.Now().Sub(start)
-			if phase == pruneDetached || phase == pruneObservations || phase == pruneReferences {
+			if phase == pruneDetached || phase == pruneObservations {
 				if next = r.Next; next == 0 {
 					break
 				}

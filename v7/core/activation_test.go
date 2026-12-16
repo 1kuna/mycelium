@@ -1,0 +1,219 @@
+package core
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/store"
+)
+
+// Use a consistent online backup, never a live member directory.
+// The restore is deliberately excluded from the activation measurement.
+func TestActivationCopy(t *testing.T) {
+	dir := os.Getenv("MYCE_PROJECTION_COPY")
+	if dir == "" {
+		t.Skip("requires an offline projection copy")
+	}
+	measureCopy(t, dir)
+}
+
+func measureCopy(t *testing.T, dir string) {
+	scratch := t.TempDir()
+	limits := paged.Limits{DiskBytes: 1 << 40, SnapshotBytes: 256 << 30, PinnedBytes: 512 << 30, Lifetime: time.Hour}
+	data, err := paged.RehearseCopy(t.Context(), dir, scratch, limits)
+	must(t, err)
+	defer data.Close()
+	measureActivation(t, newCommandExecutor(data, scratch, nil, nil))
+}
+
+func measureActivation(t *testing.T, e *executor) {
+	ctx := t.Context()
+	must(t, e.data.PrepareIndex(ctx))
+	var live, finished int
+	owner := &terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: e.data.Current().Term, exec: e}
+	m := &Member{memberOwner: owner, exec: e, clock: owner.clock}
+	must(t, e.data.ReadActivation(ctx, func(v *paged.View) error {
+		if active, err := detachedExpiryActive(v); err != nil {
+			return err
+		} else if active {
+			t.Fatal("copy is already activated")
+		}
+		if err := readWorkerJSON(v, readinessKey, &m.opened); err != nil && !errors.Is(err, paged.ErrMissing) {
+			return err
+		}
+		return nil
+	}))
+	start := time.Now()
+	must(t, m.activate(ctx, owner.term))
+	elapsed := time.Since(start)
+	must(t, e.data.ReadActivation(ctx, func(v *paged.View) error {
+		return planRows(v, store.Jobs, func(v *paged.View, row int64) error {
+			k, err := store.LiveJobData(v, row)
+			if err != nil {
+				return err
+			}
+			var j pagedJob
+			if err := readJSON(v, k, &j); err != nil {
+				return err
+			}
+			if j.State.Terminal() {
+				finished++
+			} else {
+				live++
+			}
+			return nil
+		})
+	}))
+	t.Logf("live=%d finished=%d", live, finished)
+	t.Logf("activation=%v rows_per_second=%.1f", elapsed, float64(live+finished)/elapsed.Seconds())
+	root := e.data.Current()
+	m.activated = false
+	must(t, m.activate(ctx, owner.term))
+	if root != e.data.Current() {
+		t.Fatal("second activation wrote a decision")
+	}
+}
+
+func TestActivationBackup(t *testing.T) {
+	env := newEnv(t)
+	env.submit(spec("original"))
+	e, _, _ := migrateCommands(t, env)
+	must(t, e.data.PrepareIndex(t.Context()))
+	copyDir := t.TempDir()
+	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(copyDir, "projection.db")))
+	measureCopy(t, copyDir)
+}
+
+// An actual writer can introduce new payloads without changing a list
+// in the test. Every decision-owned range must have a durable job owner.
+func observeAssets(t *testing.T, e *executor) func() {
+	seen := map[paged.Key]bool{}
+	e.data.ObserveBind = func(k paged.Key) {
+		switch k.Space {
+		case paged.Configuration, paged.Fact, paged.Receipt, paged.Fence, paged.Counter, paged.Event, paged.Log, paged.History, paged.Piece, paged.Column, paged.Lookup, paged.Work, paged.Worker, paged.RetiredSession, paged.Extension, paged.Demand, paged.DemandMember, paged.Expiry, paged.Maintenance, paged.Receiver, paged.Delivery, paged.Fragment, paged.Attempt:
+			return
+		}
+		if k.Owner > 0 && k.Owner < 1<<63 {
+			seen[paged.Key{Space: k.Space, Owner: k.Owner}] = true
+		}
+	}
+	return func() {
+		t.Helper()
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			prefix := maintenanceKey(jobAssets, 0)
+			for r, err := v.Seek(prefix); ; r, err = v.Next(r.Key) {
+				if err == io.EOF || err == nil && (r.Space != prefix.Space || r.Owner != prefix.Owner) {
+					break
+				}
+				if err != nil {
+					return err
+				}
+				var keys []paged.Key
+				if err := readJSON(v, r.Key, &keys); err != nil {
+					return err
+				}
+				for _, k := range keys {
+					delete(seen, k)
+				}
+			}
+			for k := range seen {
+				t.Errorf("published job payload without an owner: %v", k)
+			}
+			return nil
+		}))
+	}
+}
+
+func TestActivationReopen(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		j := &store.Job{ID: "reopen", State: contract.StateFailed, Diagnostic: "infrastructure_retries_exhausted", Checkpoint: &store.Checkpoint{Generation: 1, Marker: ref(1), Files: contract.FileManifest{"state": ref(2)}}, FinishedAt: tptr(t0), Spec: spec("run"), Revision: 1, Queued: t0, WaitingSince: t0}
+		if err := tx.PutJob(j); err != nil {
+			return err
+		}
+		return tx.PutJob(&store.Job{ID: "expired", State: contract.StateCancelled, FinishedAt: tptr(t0), Spec: spec("expired"), Revision: 1, Queued: t0, WaitingSince: t0})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	indexJobLinks(t, e)
+	jobCommandAt(t, e, command.Request{Op: command.Resume, First: "reopen"}, contract.ResumeJobRequest{}, workerChoices(e, 2))
+	drainExpired(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		j, err := loadJob(v, "reopen")
+		if err != nil {
+			return err
+		}
+		if j.State != contract.StateQueued || j.Checkpoint == nil {
+			t.Fatal("lost reopened job")
+		}
+		if _, err := loadControl(v, "expired"); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expiry blocked: %v", err)
+		}
+		return nil
+	}))
+}
+
+func drainExpired(t *testing.T, e *executor) {
+	event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(time.Hour).UnixNano()}
+	for {
+		receipt := applyEvent(t, e, event, workerChoices(e, 2))
+		var result pruneResult
+		must(t, json.Unmarshal(receipt.Result, &result))
+		if result.Next == 0 {
+			return
+		}
+		event.Ordinal = result.Next
+	}
+}
+
+func TestActivationCheckpoints(t *testing.T) {
+	env := newEnv(t)
+	env.submit(spec("worker"))
+	grant := env.start("m", "s")
+	e, _, _ := migrateCommands(t, env)
+	var owners []uint64
+	var verify func()
+	for generation := int64(1); generation <= 3; generation++ {
+		if generation == 3 {
+			indexJobLinks(t, e)
+			verify = observeAssets(t, e)
+		}
+		p := contract.CheckpointPublication{Ref: grant, Machine: "m", Session: "s", Checkpoint: contract.FileCheckpoint{Generation: generation, Files: contract.FileManifest{"state": ref(int(generation))}}, Marker: ref(4)}
+		got, _, err := workerCommand(t, e, command.PublishCheckpoint, p, 2)
+		must(t, err)
+		var ack contract.CheckpointAck
+		must(t, json.Unmarshal(got.Result, &ack))
+		if !ack.Accepted {
+			t.Fatalf("checkpoint %d: %+v", generation, ack)
+		}
+		owners = append(owners, e.data.Current().Sequence)
+	}
+	verify()
+	code := 0
+	_, _, err := workerCommand(t, e, command.Complete, contract.AttemptResult{Ref: grant, Machine: "m", Session: "s", Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute}, 2)
+	must(t, err)
+	verify()
+	drainExpired(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		for _, owner := range owners {
+			for _, space := range []paged.Space{paged.Checkpoint, paged.LaunchFiles} {
+				r, err := v.Seek(paged.Key{Space: space, Owner: owner})
+				if err != nil && err != io.EOF {
+					return err
+				}
+				if r.Owner == owner && r.Space == space {
+					t.Fatalf("checkpoint payload survived: %v", r.Key)
+				}
+			}
+		}
+		return nil
+	}))
+}
