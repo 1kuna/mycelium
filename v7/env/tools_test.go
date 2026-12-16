@@ -7,9 +7,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -54,5 +57,47 @@ func TestPinnedToolWhenPathLacksIt(t *testing.T) {
 	}
 	if _, err := c.tool(t.Context(), "npm", os.Getenv("PATH")); err == nil {
 		t.Fatal("npm has no pinned release and is not on PATH")
+	}
+}
+
+func TestPinnedToolFetchFollowsNewHTTPSRedirects(t *testing.T) {
+	const source = "https://example.org/tool.tar.gz"
+	const payload = "archive bytes"
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	for _, tc := range []struct{ name, target, finding string }{
+		{name: "long chain"},
+		{name: "cycle", target: source, finding: "earlier URL"},
+		{name: "downgrade", target: "http://example.org/tool.tar.gz", finding: "off HTTPS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			http.DefaultTransport = wheelTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				target := tc.target
+				if calls <= 8 {
+					target = fmt.Sprintf("https://example.org/asset/%d", calls)
+				}
+				if calls <= 9 && target != "" {
+					return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {target}}, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
+			})
+			body, err := fetchTool(t.Context(), source)
+			if tc.finding != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.finding) || calls != 9 {
+					t.Fatalf("redirect finding: %v, requests %d", err, calls)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer body.Close()
+			got, err := io.ReadAll(body)
+			if err != nil || string(got) != payload || calls != 9 {
+				t.Fatalf("archive: %q, %v, requests %d", got, err, calls)
+			}
+		})
 	}
 }
