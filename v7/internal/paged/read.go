@@ -118,13 +118,16 @@ func (s *Store) wake() {
 	}
 }
 
-// ReadMeter counts payload copied outside private execution. SpacePages,
-// when requested, also counts copies in the selected space during execution.
-// Index lookups and SQLite cache behavior are independent of these counts.
+// ReadMeter counts payload copied outside private execution and directory
+// records returned by lookups in either phase. The optional space filter
+// also counts payload pages and directory records in the selected space
+// across both phases.
 type ReadMeter struct {
 	Pages, Bytes atomic.Int64
-	Space        Space // optional filter for SpacePages
+	Records      atomic.Int64
+	Space        Space
 	SpacePages   atomic.Int64
+	SpaceRecords atomic.Int64
 }
 type readMeterKey struct{}
 
@@ -366,6 +369,16 @@ func scan(row *sql.Row) (Record, int64, error) {
 // In particular events resume by (sequence, ordinal) within a commit.
 func (v *View) Next(after Key) (Record, error) {
 	r, _, err := nextRecord(v.ctx, v.sql(), v.gen.id, after)
+	return v.meterRecord(r, err)
+}
+
+func (v *View) meterRecord(r Record, err error) (Record, error) {
+	if v.meter != nil && err == nil {
+		v.meter.Records.Add(1)
+		if r.Space == v.meter.Space {
+			v.meter.SpaceRecords.Add(1)
+		}
+	}
 	return r, err
 }
 

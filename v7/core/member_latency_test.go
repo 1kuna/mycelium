@@ -23,10 +23,12 @@ import (
 	"mycelium/v7/store"
 )
 
+const latencyRetainedJobs = 2000
+
 func latencyMember(t *testing.T, wideRetainedJobs int, setup ...func(*env)) *Member {
 	t.Helper()
 	env := newEnv(t)
-	const finished, live, manifestFiles = 2000, 64, 512
+	const finished, live, manifestFiles = latencyRetainedJobs, 64, 512
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		for i := range finished + live {
 			s := spec("python", "train.py", "--epochs", "10")
@@ -82,15 +84,17 @@ func latencyMember(t *testing.T, wideRetainedJobs int, setup ...func(*env)) *Mem
 
 type observedDecisions struct {
 	memberOwner
-	beforePlan    func(context.Context) error
-	beforeCheckin func()
-	plans         []shared.DecisionTiming
-	workerWait    []time.Duration
-	planPages     int64
-	planManifests int64
-	completion    shared.Candidate
-	renewPages    int64
-	timerSteps    uint64
+	beforePlan      func(context.Context) error
+	beforeCheckin   func()
+	plans           []shared.DecisionTiming
+	workerWait      []time.Duration
+	planPages       int64
+	planManifests   int64
+	planRecords     int64
+	manifestRecords int64
+	completion      shared.Candidate
+	renewPages      int64
+	timerSteps      uint64
 }
 
 func writerHold(t shared.DecisionTiming) time.Duration { return t.Prepare + t.Apply }
@@ -111,6 +115,8 @@ func (o *observedDecisions) Decide(ctx context.Context, term uint64, in command.
 		o.plans = append(o.plans, c.Timing)
 		o.planPages = max(o.planPages, meter.Pages.Load())
 		o.planManifests = max(o.planManifests, meter.SpacePages.Load())
+		o.planRecords = max(o.planRecords, meter.Records.Load())
+		o.manifestRecords = max(o.manifestRecords, meter.SpaceRecords.Load())
 	case command.Tick:
 		o.timerSteps = c.Facts.Steps
 	case command.Checkin:
@@ -209,11 +215,15 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 	p99 := writerHold(tail)
 	wait := timing.workerWait[len(timing.workerWait)-1]
 	t.Logf("%d plan writer turns p50 %v p99 %v (prepare %v, apply %v, sync %v) max %v, overlapping check-in waited %v, max plan read %d payload pages", n, writerHold(timing.plans[n/2]), p99, tail.Prepare, tail.Apply, tail.Sync, writerHold(timing.plans[n-1]), wait, timing.planPages)
+	t.Logf("max plan read %d directory records, including %d manifest records, and %d manifest pages", timing.planRecords, timing.manifestRecords, timing.planManifests)
 	if timing.planPages > 2 {
 		t.Fatalf("plan read %d payload pages, expected at most two for control state", timing.planPages)
 	}
-	if timing.planManifests != 0 {
-		t.Fatalf("plan read %d input manifest pages", timing.planManifests)
+	if timing.planRecords >= latencyRetainedJobs {
+		t.Fatalf("plan read %d directory records with %d retained jobs", timing.planRecords, latencyRetainedJobs)
+	}
+	if timing.planManifests != 0 || timing.manifestRecords != 0 {
+		t.Fatalf("plan read %d input manifest pages and %d manifest directory records", timing.planManifests, timing.manifestRecords)
 	}
 }
 

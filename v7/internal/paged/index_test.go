@@ -5,8 +5,51 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 )
+
+func TestReadMeterCountsPrivateManifestReads(t *testing.T) {
+	s := open(t, t.TempDir())
+	key := Key{Space: Manifest, Owner: 1, Ordinal: 1}
+	fact := Key{Space: Fact, Owner: 1}
+	update(t, s, func(b *Batch) error {
+		if err := put(b, fact, "control"); err != nil {
+			return err
+		}
+		return put(b, key, "input reference")
+	})
+	if err := s.PrepareIndex(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	meter := ReadMeter{Space: Manifest}
+	ctx := meter.Context(t.Context())
+	binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("inspect manifest"))}
+	_, done, err := s.AdvanceIndexed(ctx, binding, 0, func(b *Batch, _ *Cursor) (bool, error) {
+		v := b.View()
+		start := Key{Space: Manifest, Owner: 1}
+		for _, lookup := range []struct {
+			find func(Key) (Record, error)
+			from Key
+			want Key
+		}{{v.Seek, start, key}, {v.Next, start, key}, {v.Predecessor, key, key}, {v.Seek, fact, fact}} {
+			r, err := lookup.find(lookup.from)
+			if err != nil || r.Key != lookup.want {
+				return false, fmt.Errorf("read directory record: got %v, want %v, error %v", r.Key, lookup.want, err)
+			}
+		}
+		return true, v.Copy(key, io.Discard)
+	})
+	if err != nil || !done {
+		t.Fatalf("private step: done %t, error %v", done, err)
+	}
+	if records, pages, public := meter.SpaceRecords.Load(), meter.SpacePages.Load(), meter.Pages.Load(); records != 3 || pages != 1 || public != 0 {
+		t.Fatalf("counted %d manifest records, %d manifest pages, and %d public pages", records, pages, public)
+	}
+	if records := meter.Records.Load(); records != 4 {
+		t.Fatalf("counted %d directory records, want four", records)
+	}
+}
 
 func TestIndexedGenerations(t *testing.T) {
 	ctx := t.Context()
