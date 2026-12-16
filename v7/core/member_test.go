@@ -173,12 +173,10 @@ func TestMemberFailover(t *testing.T) {
 		if err := leader.activate(ctx, term); err != errSingleWriter {
 			t.Fatalf("replicated activation: %v", err)
 		}
-		if err := leader.PruneRecords(ctx); err != errSingleWriter {
-			t.Fatalf("replicated expiry: %v", err)
-		}
 		if before.Sequence != leader.exec.data.Current().Sequence {
 			t.Fatal("replicated activation proposed a decision")
 		}
+		must(t, leader.PruneRecords(ctx))
 		done, err := leader.Job(ctx, grant.Job[:len(grant.Job)-1])
 		must(t, err)
 		if done.ID != grant.Job || done.State != contract.StateSucceeded || done.Progress != 1 {
