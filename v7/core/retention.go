@@ -284,9 +284,10 @@ const (
 	pruneEvents       = iota // change log, its events and event receipts
 	pruneMisses              // capacity misses past contract.CapacityWindow
 	pruneCompletions         // completion deliveries past contract.WebhookRetention
-	pruneJobs                // previous-release log replay only
+	pruneLegacyJobs          // original ownership set, replay only
 	pruneObservations        // observations, folded into learnedSetting
 
+	pruneJobs       // previous-release job ownership, replay only
 	pruneReferences // one quiescent activation, before serving
 	pruneDetached   // atomically detach whole families, then drain their records
 	prunePhases
@@ -429,7 +430,7 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 	if a.event.Phase == pruneDetached {
 		return a.prepareDetach(ctx, e, base)
 	}
-	if a.event.Phase != pruneObservations && a.event.Phase != pruneJobs {
+	if a.event.Phase != pruneObservations && a.event.Phase != pruneJobs && a.event.Phase != pruneLegacyJobs {
 		return nil
 	}
 	return e.data.ReadControl(ctx, func(v *paged.View) error {
@@ -445,7 +446,7 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 			return named, visitLiveJobs(v, func(j *pagedJob) error { namedByLive(&j.Job, named); return nil })
 		}
 		cutoff := time.Unix(0, a.event.Cutoff)
-		if a.event.Phase == pruneJobs {
+		if a.event.Phase == pruneJobs || a.event.Phase == pruneLegacyJobs {
 			x := &jobExpiry{}
 			a.value = x
 			var err error
@@ -556,7 +557,7 @@ func (a *adminCommand) prune(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.indexReferences(t, c, &r, finish)
 	case pruneDetached:
 		return a.detach(v, t, c, &r, finish)
-	case pruneJobs:
+	case pruneJobs, pruneLegacyJobs:
 		return a.pruneJobs(v, t, c, &r, finish)
 	}
 	return false, command.ErrFormat
@@ -777,7 +778,7 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		c.Ordinal++
 		return false, t.Expire(store.Submissions, job.binding)
 	case expireOwned:
-		owned := ownedRanges(job.row, job.migrated)
+		owned := ownedRanges(job.row, job.migrated, a.event.Phase == pruneLegacyJobs)
 		var asset paged.Key
 		if job.detached != nil {
 			owned = job.detached.Ranges
@@ -1003,9 +1004,15 @@ func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64, detached bool
 // ownedRanges are the key ranges only this job row owns: those keyed by the
 // row itself, and a migrated job's records keyed by its source row. Specs,
 // manifests and outputs of a native submission are shared by its pieces.
-func ownedRanges(row int64, migrated bool) []paged.Key {
+func ownedRanges(row int64, migrated, legacy bool) []paged.Key {
 	owner := store.Column(store.Jobs, row, "data").Seq
-	spaces := []paged.Space{paged.Piece, paged.History, paged.Fragment, paged.Delivery}
+	spaces := []paged.Space{paged.Piece, paged.History}
+	// Submission deliveries have an independent row allocator. Only
+	// DeleteDelivery owns their keys. An already ordered legacy decision
+	// must reproduce its original edits and checksum during recovery.
+	if legacy {
+		spaces = append(spaces, paged.Fragment, paged.Delivery)
+	}
 	if migrated {
 		spaces = append(spaces, paged.Manifest, paged.Output, paged.Checkpoint, paged.Dependency, paged.Shadow, paged.SharedInput, paged.JobSpec)
 	}

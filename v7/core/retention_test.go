@@ -1137,3 +1137,45 @@ func TestStatusPeakExpiry(t *testing.T) {
 		t.Fatalf("peak after deleting source: warm=%d cold=%d", warm, cold)
 	}
 }
+
+func TestPruneSubmissionOwnership(t *testing.T) {
+	env := newEnv(t)
+	hook := contract.Receiver{URL: "https://example.invalid/submitted", Event: contract.EventSubmitted}
+	must(t, env.q.SetReceiver(env.ctx, "p", "hook", hook))
+	fresh := submissionDelivery(&store.Job{ID: "fresh", Spec: spec("run"), Queued: t0}, "hook")
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		old := t0.Add(-2 * RecordRetention)
+		if err := tx.PutJob(&store.Job{ID: "expired", Spec: spec("old"), State: contract.StateCancelled, Queued: old, FinishedAt: &old, Revision: 2}); err != nil {
+			return err
+		}
+		return tx.Put(store.SubmissionDeliveries, fresh.Payload.ID, fresh)
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	m := readMember(t, env, e)
+	must(t, m.PruneRecords(t.Context()))
+	heads, _, _, err := m.SubmissionHeads(t.Context(), t0)
+	must(t, err)
+	if len(heads) != 1 || heads[0].Outcome.Fence.Row != 1 {
+		t.Fatal("missing delivery on row one")
+	}
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		if _, err := loadControl(v, "expired"); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expired job: %v", err)
+		}
+		return nil
+	}))
+	out := contract.WebhookOutcome{Fence: heads[0].Outcome.Fence, Error: "receiver_http_503"}
+	must(t, m.RecordSubmissionDelivery(t.Context(), fresh.Payload.ID, out))
+	heads, _, _, err = m.SubmissionHeads(t.Context(), t0.Add(time.Hour))
+	must(t, err)
+	if len(heads) != 1 || heads[0].Outcome.Failures != 1 {
+		t.Fatal("delivery did not record the failure")
+	}
+	must(t, m.RecordSubmissionDelivery(t.Context(), fresh.Payload.ID, contract.WebhookOutcome{Fence: heads[0].Outcome.Fence, Delivered: true}))
+	heads, oldest, _, err := m.SubmissionHeads(t.Context(), t0.Add(time.Hour))
+	must(t, err)
+	if len(heads) != 0 || oldest != nil {
+		t.Fatal("settled delivery remains")
+	}
+}
