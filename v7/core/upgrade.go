@@ -76,9 +76,9 @@ func rehearseActivation(ctx context.Context, e *executor, out io.Writer) error {
 	}); err != nil {
 		return err
 	}
-	start := time.Now()
+	start := owner.clock.Now()
 	err := m.activate(ctx, owner.term)
-	fmt.Fprintf(out, "activation=%v\n", time.Since(start))
+	fmt.Fprintf(out, "activation=%v\n", owner.clock.Now().Sub(start))
 	if err == nil {
 		fmt.Fprintln(out, "legacy_partial=0")
 	}
