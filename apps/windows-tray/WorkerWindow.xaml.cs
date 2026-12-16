@@ -37,15 +37,37 @@ public partial class WorkerWindow : Window
         tray = new Forms.NotifyIcon
         {
             Text = "Mycelium",
-            Icon = System.Drawing.SystemIcons.Application,
+            Icon = TrayIcon(),
             ContextMenuStrip = menu,
             Visible = true,
         };
         tray.DoubleClick += (_, _) => Dispatcher.InvokeAsync(Reveal);
+        Icon = System.Windows.Media.Imaging.BitmapFrame.Create(Resource("app.ico"));
+        // Follow the taskbar between light and dark.
+        UserPreferenceChangedEventHandler theme = (_, e) =>
+        {
+            if (e.Category == UserPreferenceCategory.General)
+                Dispatcher.InvokeAsync(() => { var old = tray.Icon; tray.Icon = TrayIcon(); old?.Dispose(); });
+        };
+        SystemEvents.UserPreferenceChanged += theme;
+        Closed += (_, _) => SystemEvents.UserPreferenceChanged -= theme;
         Steps.ItemsSource = steps;
         clock.Tick += (_, _) => { foreach (var s in steps) s.Tick(); };
         Loaded += async (_, _) => await LoadStatus();
         Closed += (_, _) => { tray.Dispose(); menu.Dispose(); };
+    }
+
+    private static Stream Resource(string name) =>
+        typeof(WorkerWindow).Assembly.GetManifestResourceStream(name)
+        ?? throw new InvalidOperationException($"The app was built without {name}.");
+
+    /// The mark in the taskbar's colour scheme: dark on a light taskbar.
+    private static System.Drawing.Icon TrayIcon()
+    {
+        bool light = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "SystemUsesLightTheme", 0) is int v && v == 1;
+        using var stream = Resource(light ? "tray-light.ico" : "tray-dark.ico");
+        return new System.Drawing.Icon(stream, Forms.SystemInformation.SmallIconSize);
     }
 
     protected override void OnClosing(CancelEventArgs e)

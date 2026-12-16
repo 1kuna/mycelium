@@ -38,6 +38,9 @@ def build(output, version, notary_profile):
         bin_dir = run(*swift_args, '--show-bin-path', text=True, capture_output=True).stdout.strip()
         shutil.copy2(Path(bin_dir) / 'MyceliumMenuBar', contents / 'MacOS' / 'Mycelium')
         shutil.copy2(APP / 'Resources' / 'Info.plist', contents / 'Info.plist')
+        resources = contents / 'Resources'
+        run('python3', str(ROOT / 'scripts' / 'build-icons.py'), 'mac', '--out', str(resources))
+        shutil.copy2(ROOT / 'assets' / 'logo' / 'mark.svg', resources / 'MenuBarMark.svg')
         worker = contents / 'Helpers' / 'myce'
         run('go', 'build', '-trimpath', '-ldflags', '-X main.version=' + version, '-o', str(worker), './v7/cmd',
             env=dict(os.environ, GOOS='darwin', GOARCH='arm64', CGO_ENABLED='1', GOWORK='off'))

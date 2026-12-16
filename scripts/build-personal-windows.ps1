@@ -26,8 +26,16 @@ Push-Location (Join-Path $PSScriptRoot '..')
 try {
     New-Item -ItemType Directory -Path (Join-Path $stage 'payload') | Out-Null
     $payload = Join-Path $stage 'payload'
+    $icons = Join-Path $stage 'icons'
+    python scripts/build-icons.py windows --out $icons
+    Add-Type -AssemblyName System.Drawing
+    foreach ($art in 'installer-dialog', 'installer-banner') {
+        $image = [System.Drawing.Image]::FromFile((Join-Path $icons "$art.png"))
+        $image.Save((Join-Path $icons "$art.bmp"), [System.Drawing.Imaging.ImageFormat]::Bmp)
+        $image.Dispose()
+    }
     dotnet publish (Join-Path $project 'Mycelium.Windows.csproj') -c Release -r win-x64 --self-contained `
-        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none `
+        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none "-p:IconDir=$icons" `
         --artifacts-path (Join-Path $stage 'obj') -o $payload
     $env:GOOS = 'windows'
     $env:GOARCH = 'amd64'
@@ -41,7 +49,7 @@ try {
     Sign-Artifact $worker
     $object = Join-Path $stage 'Mycelium.wixobj'
     & (Join-Path $wix 'candle.exe') -nologo -ext WixUIExtension -ext WixUtilExtension `
-        "-dStage=$payload" "-dProductVersion=$InstallerVersion" `
+        "-dStage=$payload" "-dIcons=$icons" "-dProductVersion=$InstallerVersion" `
         -out $object (Join-Path $project 'Installer.wxs')
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outputPath) | Out-Null
     & (Join-Path $wix 'light.exe') -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us `

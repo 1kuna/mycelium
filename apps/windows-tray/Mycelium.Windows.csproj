@@ -8,5 +8,13 @@
     <AssemblyName>Mycelium</AssemblyName>
     <RootNamespace>Mycelium.Windows</RootNamespace>
     <Nullable>enable</Nullable>
+    <ApplicationIcon>$(IconDir)/app.ico</ApplicationIcon>
   </PropertyGroup>
+  <!-- Icons come from assets/logo through scripts/build-icons.py. -->
+  <ItemGroup>
+    <EmbeddedResource Include="$(IconDir)/app.ico;$(IconDir)/tray-light.ico;$(IconDir)/tray-dark.ico" LogicalName="%(Filename)%(Extension)" />
+  </ItemGroup>
+  <Target Name="RequireIcons" BeforeTargets="BeforeBuild" Condition="'$(IconDir)' == ''">
+    <Error Text="Pass -p:IconDir=DIR after running: python3 scripts/build-icons.py windows --out DIR" />
+  </Target>
 </Project>
