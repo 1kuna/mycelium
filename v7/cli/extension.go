@@ -40,12 +40,8 @@ func extension(ctx context.Context, s stdio, args []string) error {
 		return extensionInit(s, args[1:])
 	}
 	f, a := newFlags(s, "extension "+args[0])
-	f.String("root", "", "accepted for r6.77 compatibility; v7 keeps extensions in the queue's registry")
 	envCache := f.String("environment-cache", "", "the worker's environment cache, for list --gpu (default: installed worker cache)")
-	f.Int64("environment-cache-bytes", 0, "accepted for r6.77 compatibility; the worker sizes its own cache")
 	reserve := f.Bool("reserve", false, "hold the target device for the check alone (GPU checks)")
-	f.String("owner", "", "accepted for r6.77 compatibility")
-	f.String("reason", "extension qualification", "accepted for r6.77 compatibility")
 	lifetime := f.Duration("max-lifetime", 24*time.Hour, "reservation backstop, at most 24h")
 	static := f.Bool("static", false, "validate folder without executing or qualifying")
 	hostID := f.String("host", "", "the host to check on (default: this machine's installed worker)")
