@@ -125,8 +125,13 @@ func TestPinnedReadStepDoesNotHoldWAL(t *testing.T) {
 	done := make(chan error, 1)
 	resume := make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
-	defer release()
+	defer func() {
+		release()
+		for range done {
+		}
+	}()
 	go func() {
+		defer close(done)
 		done <- s.Read(ctx, func(v *View) error {
 			return v.ReadStep(func(step *View) error {
 				var body strings.Builder

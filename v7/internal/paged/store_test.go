@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -996,6 +997,28 @@ func TestPagedBulkReaderPool(t *testing.T) {
 		return v.ReadStep(read)
 	}); err != nil {
 		t.Fatal(err)
+	}
+
+	// Reserve every public connection while the control lanes read.
+	for _, pool := range []*sql.DB{s.readers, s.controlReads} {
+		held := 0
+		if pool == s.readers {
+			held = 1
+		}
+		for i := held; i < pool.Stats().MaxOpenConnections; i++ {
+			conn, err := pool.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+		}
+	}
+	ready, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	for _, readLane := range []func(context.Context, func(*View) error) error{s.ReadDecision, s.ReadTick, s.ReadWorker} {
+		if err := readLane(ready, func(v *View) error { return v.ReadStep(read) }); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 func TestReadBackupExcludesWriter(t *testing.T) {
