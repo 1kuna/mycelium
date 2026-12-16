@@ -62,11 +62,6 @@ func processCapacityError(err error) bool {
 	return errors.Is(err, windows.ERROR_MAX_THRDS_REACHED) || errors.Is(err, windows.ERROR_NO_SYSTEM_RESOURCES)
 }
 
-func supervisorAccessError(err error) bool {
-	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) ||
-		errors.Is(err, windows.ERROR_ACCESS_DENIED)
-}
-
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if s.IsolatedBuild {
 		return nil, errors.New("runtime: isolated environment builds are unavailable on Windows")

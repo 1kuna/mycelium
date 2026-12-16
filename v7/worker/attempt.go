@@ -751,8 +751,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	return nil, nil
 }
 
-// Retry recoverable supervisor creation failures before custody. The grant's
-// launch context governs cancellation, including an explicit owner deadline.
+// Try the real process allocation again when the OS reports exhaustion
+// before creating a supervisor. Keep the grant and let its context govern
+// cancellation, including an explicit owner start deadline.
 func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.ProcessSpec) (contract.Process, func(), error) {
 	reported := false
 	for {
@@ -777,8 +778,7 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 			untrack()
 		}
 		var failure *contract.CauseError
-		if proc != nil || !errors.As(err, &failure) ||
-			failure.Cause.Code != contract.CauseProcessCapacity && failure.Cause.Code != contract.CauseSupervisorAccess {
+		if proc != nil || !errors.As(err, &failure) || failure.Cause.Code != contract.CauseProcessCapacity {
 			return proc, nil, err
 		}
 		w.mu.Lock()
