@@ -380,7 +380,8 @@ func (s *jobStep) indexAttempt() error {
 
 // Transfer the immutable ranges to file retention in the same decision
 // that releases job custody. Only the range owners cross the writer turn.
-func (s *jobStep) beginRenew(j *pagedJob) error {
+func (s *jobStep) beginRenew(j *pagedJob, row int64) error {
+	s.RenewJob = row
 	for _, key := range [...]paged.Key{
 		{Space: paged.Manifest, Owner: j.ManifestOwner()},
 		{Space: paged.Checkpoint, Owner: j.CheckpointRef},
@@ -510,7 +511,7 @@ func (s *jobStep) flush() error {
 	// New pieces share a manifest with the parent. A direct piece
 	// transition must renew just the effective overlay.
 	if !isSubmission(s.req.op) && (j.Parent == "" || j.ID == s.Selected || j.SpecRef >= 1<<63 || s.req.workerCommand()) {
-		return s.beginRenew(j)
+		return s.beginRenew(j, n)
 	}
 	return nil
 }

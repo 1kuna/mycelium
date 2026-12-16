@@ -101,6 +101,7 @@ type jobProgress struct {
 	ReplyProject       uint64
 	KeptAfter          paged.Key
 	Renewals           uint64
+	RenewJob           int64
 	Flushed            uint64
 }
 

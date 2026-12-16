@@ -147,6 +147,7 @@ func TestFreshSeedCheckpoints(t *testing.T) {
 	_, _, err := workerCommand(t, e, command.Complete, contract.AttemptResult{Ref: grant, Machine: "m", Session: "s", Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute}, 2)
 	must(t, err)
 	verify()
+	drainFileRenewals(t, e)
 	drainExpired(t, e)
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		for _, owner := range owners {

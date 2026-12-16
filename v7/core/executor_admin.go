@@ -656,11 +656,6 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.IssueEpoch, command.RetireEpoch, command.PruneReceipts:
 		return a.epoch(t, c, f)
 	case command.Prune:
-		if a.event.Phase == pruneDetached && c.Phase == 1 {
-			if err := requireRenewedFiles(v); err != nil {
-				return false, err
-			}
-		}
 		return a.prune(v, t, c, f)
 	case command.ImportJobHistory:
 		return a.value.(retentionImport).apply(v, t, c, f)

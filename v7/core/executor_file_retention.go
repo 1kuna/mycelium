@@ -20,6 +20,7 @@ type fileRenewal struct {
 	After paged.Key
 	Piece uint64
 	Clock int64
+	Job   int64
 }
 
 func (r fileRenewal) contains(key paged.Key) bool {
@@ -31,7 +32,7 @@ func (s *jobStep) queueRenewal(after paged.Key, piece uint64) error {
 	if after.Owner == 0 {
 		return nil
 	}
-	renewal := fileRenewal{After: after, Clock: s.f.Clock}
+	renewal := fileRenewal{After: after, Clock: s.f.Clock, Job: s.RenewJob}
 	if after.Space == paged.Manifest {
 		renewal.Piece = piece
 	}
@@ -45,7 +46,28 @@ func (s *jobStep) queueRenewal(after paged.Key, piece uint64) error {
 	s.Renewals++
 	key := maintenanceKey(fileRenewals, s.f.Sequence+1)
 	key.Ordinal = s.Renewals
-	return putJSON(s.tx.Batch(), key, renewal)
+	if err := putJSON(s.tx.Batch(), key, renewal); err != nil {
+		return err
+	}
+	pin := fileRenewalPin(renewal.Job, key.Seq)
+	var remaining uint64
+	if err := readJSON(s.v, pin, &remaining); err != nil && !errors.Is(err, paged.ErrMissing) {
+		return err
+	}
+	return putJSON(s.tx.Batch(), pin, remaining+1)
+}
+
+func fileRenewalPin(row int64, sequence uint64) paged.Key {
+	return paged.Key{Space: paged.Maintenance, Owner: fileRenewalJobs, Seq: uint64(row), Ordinal: sequence}
+}
+
+func jobHasFileRenewal(v *paged.View, row int64) (bool, error) {
+	first := fileRenewalPin(row, 0)
+	record, err := v.Seek(first)
+	if err == io.EOF {
+		return false, nil
+	}
+	return record.Space == first.Space && record.Owner == first.Owner && record.Seq == first.Seq, err
 }
 
 func firstFileRenewal(v *paged.View) (paged.Key, error) {
@@ -180,7 +202,21 @@ func (b fileRenewalBatch) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor
 		return false, renewFileIndex(v, t, ref, b.Before.Clock)
 	}
 	if b.After == (paged.Key{}) {
-		return true, t.Batch().Delete(b.Key)
+		pin := fileRenewalPin(b.Before.Job, b.Key.Seq)
+		var remaining uint64
+		if err := readJSON(v, pin, &remaining); err != nil {
+			return false, err
+		}
+		if err := t.Batch().Delete(b.Key); err != nil {
+			return false, err
+		}
+		if remaining == 1 {
+			return true, t.Batch().Delete(pin)
+		}
+		if remaining == 0 {
+			return false, paged.ErrCorrupt
+		}
+		return true, putJSON(t.Batch(), pin, remaining-1)
 	}
 	next := b.Before
 	next.After = b.After

@@ -38,6 +38,7 @@ const (
 	jobAssets
 	retentionEvidence
 	fileRenewals
+	fileRenewalJobs
 )
 
 func maintenanceKey(owner, n uint64) paged.Key {

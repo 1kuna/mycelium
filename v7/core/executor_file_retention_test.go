@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -62,10 +63,33 @@ func TestCommandFileRenewalRecovery(t *testing.T) {
 	unused := ref(pruneDecision + 10)
 	must(t, env.q.FileStored(t.Context(), unused))
 	j := env.submit(s)
+	unrelated := env.submit(spec("unrelated"))
+	_, err := env.q.Cancel(t.Context(), unrelated.ID)
+	must(t, err)
 	e, _, _ := migrateCommands(t, env)
 	f := workerChoices(e, 2)
 	f.Clock = t0.Add(time.Hour).UnixNano()
 	jobCommandAt(t, e, command.Request{Op: command.Cancel, First: j.ID}, nil, f)
+
+	prune := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(2 * time.Hour).UnixNano()}
+	for {
+		receipt := applyEvent(t, e, prune, renewalChoices(t, e))
+		var result pruneResult
+		must(t, json.Unmarshal(receipt.Result, &result))
+		if result.Next == 0 {
+			break
+		}
+		prune.Ordinal = result.Next
+	}
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		if _, err := loadControl(v, j.ID); err != nil {
+			t.Fatalf("record expiry lost the source of a pending renewal: %v", err)
+		}
+		if _, err := loadControl(v, unrelated.ID); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("the pending renewal blocked expiry of an unrelated job: %v", err)
+		}
+		return nil
+	}))
 
 	cutoff := t0.Add(time.Minute)
 	sweep := command.Event{Op: command.CondemnFiles, Cutoff: cutoff.UnixNano()}
