@@ -672,6 +672,7 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 		t.Fatalf("mismatched proof changed the queue: %v", err)
 	}
 	must(t, os.WriteFile(proof, good, 0600))
+	const payloadBytes = 2 * paged.PageSize
 	editRetentionFixture(t, e, func(b *paged.Batch) error {
 		if err := b.Delete(store.SeedExpiryKey()); err != nil {
 			return err
@@ -685,7 +686,21 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 				return err
 			}
 		}
-		_, err := store.EditPaged(b, b.View().Root().Sequence+1, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
+		key, err := store.PagedData(b.View(), store.Jobs, later.ID)
+		if err != nil {
+			return err
+		}
+		owned := paged.Key{Space: paged.Output, Owner: key.Seq}
+		if err := b.Put(owned, 0, payloadBytes, strings.NewReader(strings.Repeat("a", payloadBytes))); err != nil {
+			return err
+		}
+		// An owned prefix can appear in the registry and the migrated row's
+		// implicit ranges. The report should count the payload only once.
+		asset := maintenanceKey(jobAssets, uint64(store.RowNumber(key)))
+		if err := putJSON(b, asset, []paged.Key{owned}); err != nil {
+			return err
+		}
+		_, err = store.EditPaged(b, b.View().Root().Sequence+1, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
 			row, err := store.PagedData(b.View(), store.Attempts, store.AttemptID(grant))
 			if err != nil {
 				return false, err
@@ -706,6 +721,7 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 	// Exercise the serving maintenance entry, including the live seal and
 	// seed paths. The eligible imported job needs its hypothetical marker,
 	// while the older proof must not excuse the other job's missing grant.
+	jobCommandAt(t, e, command.Request{Op: command.SetSetting, First: "serving"}, true, workerChoices(e, 2))
 	before = e.data.Current()
 	m.config.DB = filepath.Join(historyDir, "queue.db")
 	env.clock.Advance(RecordRetention + time.Hour)
@@ -726,10 +742,21 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 		fmt.Sprintf("outcome=unconfirmed-marker id=%q", job.ID),
 		fmt.Sprintf("outcome=retain id=%q", job.ID),
 		"eligible=1 ambiguous=1 markers=1 conversion_complete=true",
+		"phase=projection kind=jobs keys=",
+		"phase=projection kind=files keys=",
+		"phase=projection scope=sqlite_current page_size=",
+		"phase=exclusions reason=other families=1 members=1 blocking_members=1",
+		"phase=finish-age age=7d_to_14d families=2",
 	} {
 		if strings.Count(servingReport.String(), fragment) != 1 {
 			t.Fatalf("expected one %q in serving report: %s", fragment, &servingReport)
 		}
+	}
+	_, usage, found := strings.Cut(servingReport.String(), fmt.Sprintf("outcome=detach id=%q members=1 ", later.ID))
+	var rows, indexes, owned int64
+	if n, err := fmt.Sscanf(usage, "row_bytes=%d index_bytes=%d owned_payload_bytes=%d", &rows, &indexes, &owned); !found || err != nil || n != 3 ||
+		rows <= 0 || indexes <= 0 || owned < payloadBytes || owned >= 2*payloadBytes {
+		t.Fatalf("invalid family usage: row=%d index=%d owned=%d error=%v", rows, indexes, owned, err)
 	}
 	must(t, m.importRetentionProof(ctx))
 	imported := e.data.Current()

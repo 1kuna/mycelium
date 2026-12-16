@@ -42,6 +42,9 @@ func (m *Member) reportRetention(ctx context.Context) (err error) {
 	return m.withRetentionReportRoot(ctx, func(v *paged.View, seed *store.Tx) error {
 		root := v.Root()
 		log.Printf("queue retention report: phase=control-image root=%x sequence=%d cutoff=%s", root.Digest, root.Sequence, cutoff.UTC().Format(time.RFC3339Nano))
+		if err := reportProjectionUsage(v); err != nil {
+			return err
+		}
 		image, err := retentionControlAt(v)
 		if err != nil {
 			return err
@@ -62,7 +65,9 @@ func reportEligibleFamilies(v *paged.View, image *retentionControl, witnesses ma
 	clock := contract.SystemClock{}
 	lastProgress := clock.Now()
 	root := v.Root()
-	var eligible, ambiguous, examined int
+	var eligible, eligibleMembers, ambiguous, examined int
+	var totals familyUsage
+	detachable, uncertain := make(map[string]bool), make(map[string]bool)
 	for next := uint64(0); ; {
 		x := new(jobExpiry)
 		if err := x.selectFamily(v, next, func(row int64) (*pagedJob, []int64, error) {
@@ -73,11 +78,22 @@ func reportEligibleFamilies(v *paged.View, image *retentionControl, witnesses ma
 		}
 		for _, finding := range x.findings {
 			ambiguous++
+			uncertain[finding.id] = true
 			log.Printf("queue retention report: root=%x outcome=retain id=%q reason=%q", root.Digest, finding.id, finding.reason)
 		}
 		if len(x.family) != 0 {
 			eligible++
-			log.Printf("queue retention report: root=%x outcome=detach id=%q members=%d", root.Digest, x.root.ID, len(x.family))
+			eligibleMembers += len(x.family)
+			detachable[x.root.ID] = true
+			usage, err := expiryFamilyUsage(v, image, x)
+			if err != nil {
+				return err
+			}
+			totals.rowBytes += usage.rowBytes
+			totals.indexBytes += usage.indexBytes
+			totals.ownedPayloadBytes += usage.ownedPayloadBytes
+			log.Printf("queue retention report: root=%x outcome=detach id=%q members=%d row_bytes=%d index_bytes=%d owned_payload_bytes=%d",
+				root.Digest, x.root.ID, len(x.family), usage.rowBytes, usage.indexBytes, usage.ownedPayloadBytes)
 		}
 		if clock.Now().Sub(lastProgress) >= 2*time.Second {
 			log.Printf("queue retention report: phase=eligibility elapsed=%s rows=%d pages=%d bytes=%d", clock.Now().Sub(start), examined, meter.Pages.Load(), meter.Bytes.Load())
@@ -91,7 +107,11 @@ func reportEligibleFamilies(v *paged.View, image *retentionControl, witnesses ma
 	if err := v.Context().Err(); err != nil {
 		return err
 	}
-	log.Printf("queue retention report: status=complete root=%x elapsed=%s rows=%d pages=%d bytes=%d eligible=%d ambiguous=%d markers=%d conversion_complete=%t", root.Digest, clock.Now().Sub(start), examined, meter.Pages.Load(), meter.Bytes.Load(), eligible, ambiguous, len(witnesses), conversionComplete)
+	summary := summarizeRetention(image, witnesses, cutoff, detachable, uncertain)
+	summary.report(root)
+	log.Printf("queue retention report: status=complete root=%x elapsed=%s rows=%d pages=%d bytes=%d families=%d members=%d eligible=%d ambiguous=%d markers=%d conversion_complete=%t eligible_members=%d eligible_row_bytes=%d eligible_index_bytes=%d eligible_owned_payload_bytes=%d",
+		root.Digest, clock.Now().Sub(start), examined, meter.Pages.Load(), meter.Bytes.Load(), summary.families, summary.members,
+		eligible, ambiguous, len(witnesses), conversionComplete, eligibleMembers, totals.rowBytes, totals.indexBytes, totals.ownedPayloadBytes)
 	return nil
 }
 
