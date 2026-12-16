@@ -26,8 +26,8 @@ func (m *Member) orderEvent(ctx context.Context, term uint64, event command.Even
 }
 
 // A proposal is private to one caller. Followers and recovery reconstruct
-// the same edits from the ordered input. A later generation must prove
-// placement inputs unchanged before it can reuse a pass without custody changes.
+// the same edits from the ordered input. The writer applies a proposal only
+// at its original root.
 type proposalKey struct{}
 type proposal struct {
 	base  paged.Root
@@ -37,34 +37,32 @@ type proposal struct {
 }
 
 func (e *executor) propose(ctx context.Context, in command.Input, f command.Facts, term uint64) (context.Context, error) {
+	a := &adminCommand{op: in.Op, event: in.Event}
+	var base paged.Root
+	var err error
 	switch in.Op {
-	case command.Plan, command.Tick, command.HealthPass, command.Prune:
+	case command.Plan, command.Tick, command.HealthPass:
+		// Select the root from the pin itself. A check-in can publish
+		// between reader admission and acquiring that pin.
+		err = e.data.Read(ctx, func(v *paged.View) error {
+			base = v.Root()
+			f.Term, f.Sequence = term, base.Sequence
+			f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Index = base.Index, base.Term, base.Digest, base.Index+1
+			return e.preparePlan(v, a, f, nil)
+		})
+	case command.Prune:
+		base = e.data.Current()
+		err = a.preparePrune(ctx, e, base)
+		if errors.Is(err, paged.ErrBase) && e.data.Current() != base {
+			return ctx, nil
+		}
 	default:
-		return ctx, nil
-	}
-	base := e.data.Current()
-	prepared, err := e.eventProposal(ctx, in, f, term, base)
-	if errors.Is(err, paged.ErrBase) && e.data.Current() != base {
 		return ctx, nil
 	}
 	if err != nil {
 		return ctx, err
 	}
-	return context.WithValue(ctx, proposalKey{}, prepared), nil
-}
-
-func (e *executor) eventProposal(ctx context.Context, in command.Input, f command.Facts, term uint64, base paged.Root) (proposal, error) {
-	f.Term, f.Sequence = term, base.Sequence
-	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Index = base.Index, base.Term, base.Digest, base.Index+1
-	a := &adminCommand{op: in.Op, event: in.Event}
-	var err error
-	switch in.Op {
-	case command.Plan, command.Tick, command.HealthPass:
-		err = e.preparePlan(ctx, base, a, f, true)
-	case command.Prune:
-		err = a.preparePrune(ctx, e, base)
-	}
-	return proposal{base, in.Event, a.value, a.planning}, err
+	return context.WithValue(ctx, proposalKey{}, proposal{base, in.Event, a.value, a.planning}), nil
 }
 
 func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error) (shared.Candidate, error) {

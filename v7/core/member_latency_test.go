@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,8 +118,8 @@ func TestMemberTickSupersededPlanLeavesWriterFree(t *testing.T) {
 		if _, err := m.Checkin(ctx, report); err != nil {
 			return err
 		}
-		// Folding an expired observation invalidates the cached prefix,
-		// forcing the superseded pass to reload the retained observations.
+		// The admitted plan must use the updated learning state without
+		// rereading every retained observation.
 		return m.orderEvent(ctx, 2, command.Event{Op: command.Prune, Phase: pruneObservations, Cutoff: t0.Add(-7 * 24 * time.Hour).UnixNano()}, nil)
 	}}
 	m.memberOwner = timing
@@ -134,6 +135,111 @@ func TestMemberTickSupersededPlanLeavesWriterFree(t *testing.T) {
 			t.Fatalf("incomplete plan after superseded proposal: %d observations at %v", h.Observations, h.Plan.At)
 		}
 		return err
+	}))
+}
+
+// Each time the plan approaches the writer lock, let a worker finish
+// another burst of check-ins. Every burst changes the sample a fresh
+// grant must use. Retrying the proposal leaves the driver in this loop.
+type checkinBurstClock struct {
+	contract.SystemClock
+	owner *terminalOwner
+	armed atomic.Bool
+	burst func()
+}
+
+func (c *checkinBurstClock) Now() time.Time {
+	if c.armed.CompareAndSwap(true, false) {
+		if c.owner.mu.TryLock() {
+			c.owner.mu.Unlock()
+			c.burst()
+		}
+		c.armed.Store(true)
+	}
+	return c.SystemClock.Now()
+}
+
+type planAdmission struct {
+	memberOwner
+	clock *checkinBurstClock
+}
+
+func (o planAdmission) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if in.Op == command.Plan {
+		o.clock.armed.Store(true)
+		defer o.clock.armed.Store(false)
+	}
+	return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
+}
+
+func TestMemberTickGrantsDuringSustainedCheckins(t *testing.T) {
+	m := latencyMember(t)
+	owner := m.memberOwner.(*terminalOwner)
+	ctx := t.Context()
+	ready := func(round uint64) contract.Checkin {
+		report := diskHeartbeat(round)
+		report.Sample.At, report.Sample.DiskAt = t0, t0
+		report.Sample.Sequence = round
+		report.Sample.FreeCPUs -= float64(round % 2)
+		report.Inventory.Tools = []string{"fixture-tool"}
+		report.Inventory.ToolsAsked = report.Inventory.Tools
+		return report
+	}
+	_, err := m.Checkin(ctx, ready(2))
+	must(t, err)
+
+	const perBurst = 8
+	bursts, checked := make(chan struct{}), make(chan error)
+	defer close(bursts)
+	go func() {
+		round := uint64(2)
+		for range bursts {
+			var err error
+			for range perBurst {
+				round++
+				if _, err = m.Checkin(ctx, ready(round)); err != nil {
+					break
+				}
+			}
+			checked <- err
+		}
+	}()
+	count := 0
+	var checkinErr error
+	clock := &checkinBurstClock{owner: owner, burst: func() {
+		count++
+		if count <= 2 {
+			bursts <- struct{}{}
+			checkinErr = errors.Join(checkinErr, <-checked)
+		}
+	}}
+	owner.clock = clock
+	m.memberOwner = planAdmission{owner, clock}
+	start := time.Now()
+	must(t, m.Tick(ctx))
+	must(t, checkinErr)
+	if count != 1 {
+		t.Fatalf("plan needed %d writer admissions under check-in traffic", count)
+	}
+	must(t, m.exec.data.Read(ctx, func(v *paged.View) error {
+		h, err := readPlan(v, 2)
+		if err != nil {
+			return err
+		}
+		if len(h.Plan.Starts) == 0 {
+			t.Fatalf("no grants after %d concurrent check-ins, blocked %v", perBurst, h.Plan.Reasons)
+		}
+		for _, start := range h.Plan.Starts {
+			a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: start.Job, Attempt: 1})
+			if err != nil {
+				return err
+			}
+			if !ok || a.PlannedOn.Sequence != 2+perBurst {
+				t.Fatalf("grant %s did not use latest sample: %+v", start.Job, a)
+			}
+		}
+		t.Logf("tick granted %d jobs in %v with %d concurrent check-ins", len(h.Plan.Starts), time.Since(start), perBurst)
+		return nil
 	}))
 }
 

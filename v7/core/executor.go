@@ -248,16 +248,9 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		}
 	}
 	prepared, ok := ctx.Value(proposalKey{}).(proposal)
-	// A foreground decision can supersede speculative work. Recompute
-	// against the admitted root in this fair turn, as followers do. Rejoining
-	// the queue would let a continuous check-in stream starve maintenance.
+	// A foreground decision can supersede speculative work. Decide once
+	// at the admitted root using the live-job and observation indexes.
 	useProposal := ok && !replay && prepared.event == in.Event && prepared.base == base
-	if ok && !replay && prepared.event == in.Event && !useProposal && in.Op == command.Plan && prepared.plan != nil && prepared.plan.validation != nil {
-		useProposal, err = prepared.plan.validation.matches(ctx, e, base, f)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
 	if useProposal {
 		a.planning, a.value = prepared.plan, prepared.value
 	} else if a.op == command.Prune {
@@ -272,7 +265,16 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		}
 	}
 	if !useProposal && (in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass) {
-		if err := e.preparePlan(ctx, base, a, f, false); err != nil {
+		if err := e.data.ReadControl(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			var prior *planExecution
+			if !replay && prepared.event == in.Event {
+				prior = prepared.plan
+			}
+			return e.preparePlan(v, a, f, prior)
+		}); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -434,6 +436,10 @@ func (x *execution) publish(ctx context.Context, input command.Input, committed 
 	}
 	if err := x.owner.data.Publish(ctx, x.binding, x.seal); err != nil {
 		return err
+	}
+
+	if fold, ok := x.request.value.(*observationFold); ok {
+		x.owner.foldObservationPrefix(x.binding, fold.rows)
 	}
 
 	if x.receipt.Result != nil {

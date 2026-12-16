@@ -146,9 +146,8 @@ func diskHeartbeat(round uint64) contract.Checkin {
 	return c
 }
 
-// The proposal clock and seed are chosen before admission. A heartbeat
-// can advance the root while leaving the actual placement input identical.
-// Replay on a cold follower must agree for both hits and invalidations.
+// The order uses the admitted root even if only a heartbeat changed.
+// Replay on a cold follower must agree with the refreshed decision.
 func TestPlanHeartbeat(t *testing.T) {
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
@@ -178,8 +177,8 @@ func TestPlanHeartbeat(t *testing.T) {
 		admitted.Clock, admitted.Seed = f.Clock, f.Seed
 		x, _, err := e.begin(ctx, in, bytes.NewReader(nil), admitted, false)
 		must(t, err)
-		if reused := x.request.planning == ctx.Value(proposalKey{}).(proposal).plan; i == 2 && !reused || i >= 3 && reused {
-			t.Fatalf("round %d reused=%t", i, reused)
+		if x.request.planning == ctx.Value(proposalKey{}).(proposal).plan {
+			t.Fatalf("round %d reused a superseded proposal", i)
 		}
 		committed := finishCommand(t, x)
 		must(t, x.publish(t.Context(), in, committed))
@@ -214,7 +213,8 @@ func TestPlanObservationsPinnedPrefix(t *testing.T) {
 	}
 	read := func(v *paged.View, want ...string) {
 		q := new(Queue)
-		must(t, e.readObservations(v, q))
+		_, err := e.readObservations(v, q)
+		must(t, err)
 		var got []string
 		for _, o := range q.obs {
 			got = append(got, o.Machine)

@@ -266,15 +266,6 @@ func (m *Member) Tick(ctx context.Context) error {
 			return fmt.Errorf("tick decision: %w", err)
 		}
 	}
-	// Reconstruct historical recipes on a pinned reader before taking
-	// the returned writer. Planning reads the tail at its actual base.
-	if m.seal != nil && m.exec.observations.Load() == nil {
-		if err := m.bulkRead(ctx, func(v *paged.View) error {
-			return m.exec.readObservations(v, &Queue{})
-		}); err != nil {
-			return err
-		}
-	}
 	now := m.clock.Now()
 	m.mu.Lock()
 	due := m.planned.IsZero() || now.Sub(m.planned) >= memberPlanEvery

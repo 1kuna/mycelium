@@ -70,6 +70,15 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 		stop()
 		return nil, nil, errors.Join(err, data.Close())
 	}
+	// Prime the historical inputs before serving. After publication starts,
+	// the observation index advances by appends and committed folds.
+	if err := data.Read(ctx, func(v *paged.View) error {
+		_, err := e.readObservations(v, &Queue{})
+		return err
+	}); err != nil {
+		stop()
+		return nil, nil, errors.Join(err, data.Close())
+	}
 	owner.collector.Go(func() { data.RunCollection(ctx) })
 	return m, data, nil
 }
@@ -107,51 +116,7 @@ func (o *terminalOwner) Barrier(ctx context.Context, term uint64) (paged.Root, e
 	return o.exec.data.Current(), nil
 }
 
-var errPlanSuperseded = errors.New("plan superseded before the writer turn")
-
-func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, _ bool, fence func() error) (shared.Candidate, paged.Root, error) {
-	if in.Op != command.Tick && in.Op != command.Plan {
-		return o.commitDecision(ctx, term, in, src, f, fence, nil)
-	}
-	prepared, _ := ctx.Value(proposalKey{}).(proposal)
-	if prepared.event != in.Event {
-		prepared = proposal{}
-	}
-	for {
-		base, err := o.Barrier(ctx, term)
-		if err != nil {
-			return shared.Candidate{}, base, err
-		}
-		if prepared.base != base || prepared.event != in.Event {
-			// Equivalent heartbeat samples can advance the root without
-			// changing placement. Check that possibility on a pinned
-			// reader before competing for the writer turn.
-			same := false
-			if prepared.plan != nil && prepared.plan.validation != nil {
-				choices := f
-				choices.Term = term
-				same, err = prepared.plan.validation.matches(ctx, o.exec, base, choices)
-			}
-			if err == nil && !same {
-				prepared, err = o.exec.eventProposal(ctx, in, f, term, base)
-			}
-			if errors.Is(err, paged.ErrBase) && o.exec.data.Current() != base {
-				continue
-			}
-			if err != nil {
-				return shared.Candidate{}, base, err
-			}
-			prepared.base = base
-		}
-		proposed := context.WithValue(ctx, proposalKey{}, prepared)
-		candidate, root, err := o.commitDecision(proposed, term, in, src, f, fence, &prepared.base)
-		if err != errPlanSuperseded {
-			return candidate, root, err
-		}
-	}
-}
-
-func (o *terminalOwner) commitDecision(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, fence func() error, proposedBase *paged.Root) (candidate shared.Candidate, root paged.Root, err error) {
+func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, _ bool, fence func() error) (candidate shared.Candidate, root paged.Root, err error) {
 	queued := o.clock.Now()
 	cleanup := o.exec.data.Stats().Cleanup
 	o.mu.Lock()
@@ -178,9 +143,6 @@ func (o *terminalOwner) commitDecision(ctx context.Context, term uint64, in comm
 	base, err := o.Barrier(ctx, term)
 	if err != nil {
 		return shared.Candidate{}, base, err
-	}
-	if proposedBase != nil && *proposedBase != base {
-		return shared.Candidate{}, base, errPlanSuperseded
 	}
 	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = base.Index, base.Term, base.Digest, base.Sequence
 	f.Index, f.Term, f.Verdict = base.Index+1, term, 1

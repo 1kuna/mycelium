@@ -92,7 +92,16 @@ func stagingKeys(variants map[string][]contract.Variant) []string {
 	return slices.Sorted(maps.Keys(keys))
 }
 
-func materializeStaging(v *paged.View, q *Queue, variants map[string][]contract.Variant) error {
+// A staging root names immutable pages. A refresh measures only keys
+// absent from the speculative pass for the worker's current root.
+type stagingLookup struct {
+	root contract.WorkerVersion
+	key  string
+}
+
+type stagingValues map[stagingLookup]uint64
+
+func materializeStaging(v *paged.View, q *Queue, variants map[string][]contract.Variant, prior, measured stagingValues) error {
 	var keys []string
 	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
 		m := q.machines[id]
@@ -106,15 +115,25 @@ func materializeStaging(v *paged.View, q *Queue, variants map[string][]contract.
 			m.buildStaging = map[string]uint64{}
 		}
 		for _, key := range keys {
-			err := v.ReadStep(func(step *paged.View) error {
-				size, err := stagingSize(step, *m.stagingRoot, key)
-				if err == nil && size != 0 {
-					m.buildStaging[key] = size
+			lookup := stagingLookup{*m.stagingRoot, key}
+			size, known := measured[lookup]
+			if !known {
+				size, known = prior[lookup]
+			}
+			if !known {
+				if err := v.ReadStep(func(step *paged.View) error {
+					var err error
+					size, err = stagingSize(step, lookup.root, key)
+					return err
+				}); err != nil {
+					return err
 				}
-				return err
-			})
-			if err != nil {
-				return err
+			}
+			if measured != nil {
+				measured[lookup] = size
+			}
+			if size != 0 {
+				m.buildStaging[key] = size
 			}
 		}
 	}
