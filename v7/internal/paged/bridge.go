@@ -16,23 +16,7 @@ import (
 // Replace builds a fresh index from a verified seed. Reuse the object
 // store so old pins and interrupted conversion can coexist with staging.
 func (s *Store) Replace(ctx context.Context, base Root, next Position, fn func(*Batch) error) error {
-	return s.stage(ctx, base, next, nil, false, func(b *Batch) error {
-		if err := b.flushSeed(); err != nil {
-			return err
-		}
-		defer func() {
-			if b.seed != nil {
-				b.seed.Rollback()
-			}
-		}()
-		if err := fn(b); err != nil {
-			return err
-		}
-		if b.err != nil {
-			return b.err
-		}
-		return b.commitSeed()
-	})
+	return s.stage(ctx, base, next, nil, false, fn)
 }
 
 func (b *Batch) commitSeed() error {
@@ -45,7 +29,7 @@ func (b *Batch) commitSeed() error {
 	return nil
 }
 
-// Seed conversion writes only an unpublished generation. Group small
+// Staging writes only an unpublished generation. Group small
 // objects into bounded durable transactions instead of syncing every
 // object, page, digest and reference individually.
 func (b *Batch) flushSeed() error {

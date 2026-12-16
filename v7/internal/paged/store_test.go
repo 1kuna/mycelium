@@ -59,6 +59,38 @@ func checkValue(t *testing.T, s *Store, k Key, want string) {
 	}
 }
 
+func TestPagedStagingTransactions(t *testing.T) {
+	s := open(t, t.TempDir())
+	key := Key{Space: Fact, Owner: 1}
+	orphan := &Batch{store: s, ctx: t.Context()}
+	if err := put(orphan, key, "invalid"); !errors.Is(err, ErrBase) {
+		t.Fatalf("unbound batch: %v", err)
+	}
+	before := s.Current()
+	commits := 0
+	s.SeedCheckpoint = func() {
+		commits++
+		if s.Current() != before {
+			t.Fatal("published a partial generation")
+		}
+	}
+	update(t, s, func(b *Batch) error {
+		if err := put(b, key, "linked"); err != nil {
+			return err
+		}
+		for n := range 2 * StepPages {
+			if err := b.Link(Key{Space: Fact, Owner: 2, Seq: uint64(n)}, 0, key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if commits != 3 {
+		t.Fatalf("staging commits: %d", commits)
+	}
+	checkValue(t, s, Key{Space: Fact, Owner: 2, Seq: 2*StepPages - 1}, "linked")
+}
+
 func TestPagedCollision(t *testing.T) {
 	s := open(t, t.TempDir())
 	s.bucket = func([32]byte) [32]byte { return [32]byte{} }

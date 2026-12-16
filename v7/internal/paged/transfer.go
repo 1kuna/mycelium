@@ -43,48 +43,27 @@ func seedReader(dir string, immutable bool) (*sql.DB, error) {
 	return sql.Open("sqlite", uri.String())
 }
 
-// RehearseCopy restores a closed SQLite backup into an empty scratch
-// directory through the logical snapshot protocol. The backup is only
-// read. A returned writer's physical identity never travels with the data.
-func RehearseCopy(ctx context.Context, dir, scratch string, limits Limits) (*Store, error) {
+// ReadBackup exposes only a view over the closed immutable projection.
+// No writer, directory lock, WAL or scratch copy is required.
+func ReadBackup(ctx context.Context, dir string, fn func(*View) error) error {
 	db, err := seedReader(dir, true)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer db.Close()
 	var raw []byte
 	var g generation
-	if err := db.QueryRowContext(ctx, "SELECT gen, root FROM active WHERE singleton=1").Scan(&g.id, &raw); err != nil {
-		return nil, err
+	if err := db.QueryRowContext(ctx, "SELECT gen,root FROM active JOIN generations ON id=gen WHERE singleton=1").Scan(&g.id, &raw); err != nil {
+		return err
 	}
-	if n, err := binary.Decode(raw, binary.BigEndian, &g.Root); err != nil || n != len(raw) || g.Version != Format {
-		return nil, ErrCorrupt
+	if n, err := binary.Decode(raw, binary.BigEndian, &g.Root); err != nil || n != len(raw) || g.Version != Format || g.Count < 0 || g.Bytes < 0 {
+		return ErrCorrupt
 	}
-	dst, err := Open(scratch, g.Cluster, limits)
-	if err != nil {
-		return nil, err
-	}
-	if dst.Current().Index != 0 {
-		return nil, errors.Join(ErrBase, dst.Close())
-	}
-	source := &Store{db: db, cold: db, limits: limits}
-	v := &View{store: source, ctx: ctx, gen: g}
+	v := &View{store: &Store{cold: db}, reader: db, ctx: ctx, gen: g}
 	if g.id < 0 {
 		v.cache = new(leafCache)
 	}
-	reader, writer := io.Pipe()
-	done := make(chan error, 1)
-	go func() {
-		err := v.snapshot(writer)
-		writer.CloseWithError(err)
-		done <- err
-	}()
-	err = dst.InstallCommitted(ctx, reader, g.Root)
-	reader.CloseWithError(err)
-	if err = errors.Join(err, <-done); err != nil {
-		return nil, errors.Join(err, dst.Close())
-	}
-	return dst, nil
+	return fn(v)
 }
 
 // CopySeed makes a closed, self-contained image. Transport it before

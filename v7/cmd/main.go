@@ -56,12 +56,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return roleExit(stderr, errors.New("usage: myce queue upgrade --dry-run COPY_DIR | --apply MEMBER_DIR"))
 			}
 			if args[2] == "--dry-run" {
-				scratch, err := os.MkdirTemp("", "myce-upgrade-")
-				if err != nil {
-					return roleExit(stderr, err)
-				}
-				defer os.RemoveAll(scratch)
-				return roleExit(stderr, core.RehearseUpgrade(context.Background(), args[3], scratch, stdout))
+				return roleExit(stderr, core.RehearseUpgrade(context.Background(), args[3], stdout))
 			}
 			err := dev.UpgradeQueue(context.Background(), args[3], version, stdin)
 			if core.LegacyPartial(err) {

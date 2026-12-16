@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
-	"mycelium/v7/store"
 )
 
 // UpgradeReturnedMember holds the physical writer from approval validation
@@ -44,64 +42,24 @@ func LegacyPartial(err error) bool {
 	return errors.As(err, &ids)
 }
 
-// RehearseUpgrade writes only to a logical restore in empty scratch space.
-// Report the activation separately from the copy and the inventory walk.
-func RehearseUpgrade(ctx context.Context, dir, scratch string, out io.Writer) (err error) {
-	limits := paged.Limits{DiskBytes: 1 << 40, SnapshotBytes: 256 << 30, PinnedBytes: 512 << 30, Lifetime: time.Hour}
-	data, err := paged.RehearseCopy(ctx, dir, scratch, limits)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, data.Close()) }()
-	return rehearseActivation(ctx, newCommandExecutor(data, scratch, nil, nil), out)
-}
-
-func rehearseActivation(ctx context.Context, e *executor, out io.Writer) error {
-	if err := e.data.PrepareIndex(ctx); err != nil {
-		return err
-	}
-	owner := &terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: e.data.Current().Term, exec: e}
-	m := &Member{memberOwner: owner, exec: e, clock: owner.clock}
-	var live, finished int
-	if err := e.data.ReadActivation(ctx, func(v *paged.View) error {
+// RehearseUpgrade uses the same activation inventory and closure check as
+// apply. Only the exclusive physical writer may publish the resulting index.
+func RehearseUpgrade(ctx context.Context, dir string, out io.Writer) error {
+	return paged.ReadBackup(ctx, dir, func(v *paged.View) error {
 		if active, err := hasJobFacts(v); err != nil {
 			return err
 		} else if active {
 			return errors.New("queue: copy already upgraded")
 		}
-		if err := readWorkerJSON(v, readinessKey, &m.opened); err != nil && !errors.Is(err, paged.ErrMissing) {
-			return err
+		clock := contract.SystemClock{}
+		start := clock.Now()
+		var x activation
+		err := x.scan(v)
+		elapsed := clock.Now().Sub(start)
+		fmt.Fprintf(out, "preflight=%v live=%d finished=%d attempts=%d rows_per_second=%.0f\n", elapsed, x.live, x.finished, x.attempts, float64(x.live+x.finished+x.attempts)/elapsed.Seconds())
+		if err == nil {
+			fmt.Fprintln(out, "legacy_partial=0")
 		}
-		return nil
-	}); err != nil {
 		return err
-	}
-	start := owner.clock.Now()
-	err := m.activate(ctx, owner.term)
-	fmt.Fprintf(out, "activation=%v\n", owner.clock.Now().Sub(start))
-	if err == nil {
-		fmt.Fprintln(out, "legacy_partial=0")
-	}
-	if countErr := e.data.ReadActivation(ctx, func(v *paged.View) error {
-		return planRows(v, store.Jobs, func(v *paged.View, row int64) error {
-			key, err := store.LiveJobData(v, row)
-			if err != nil {
-				return err
-			}
-			var j pagedJob
-			if err := readJSON(v, key, &j); err != nil {
-				return err
-			}
-			if j.State.Terminal() {
-				finished++
-			} else {
-				live++
-			}
-			return nil
-		})
-	}); countErr != nil {
-		return errors.Join(err, countErr)
-	}
-	fmt.Fprintf(out, "live=%d finished=%d\n", live, finished)
-	return err
+	})
 }

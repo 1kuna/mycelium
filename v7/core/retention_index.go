@@ -68,7 +68,8 @@ func (ids partialRecords) Error() string {
 }
 
 type activation struct {
-	rows []activationRow
+	live, finished, attempts int
+	rows                     []activationRow
 }
 
 // Validate the complete candidate index before writing its first key.
@@ -121,90 +122,100 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 		if active, err := hasJobFacts(v); err != nil || active {
 			return err
 		}
-		partial := map[string]bool{}
-		counts := map[string]int{}
-		err := planRows(v, store.Attempts, func(v *paged.View, row int64) error {
-			a, err := attemptRow(v, row)
-			if err != nil {
-				return err
-			}
-			counts[a.Ref.Job]++
-			if a.KeptRef != 0 {
-				for _, slot := range []uint64{1, 3} {
-					key := paged.Key{Space: paged.Attempt, Owner: a.KeptRef, Seq: slot}
-					found, err := v.Seek(key)
-					if err != nil && err != io.EOF {
-						return err
-					}
-					if found.Key != key {
-						partial[a.Ref.Job] = true
-					}
-				}
-			}
-			return nil
-		})
+		return x.scan(v)
+	})
+}
+
+func (x *activation) scan(v *paged.View) error {
+	partial := map[string]bool{}
+	counts := map[string]int{}
+	err := planRows(v, store.Attempts, func(v *paged.View, row int64) error {
+		a, err := attemptRow(v, row)
 		if err != nil {
 			return err
 		}
-		err = planRows(v, store.Jobs, func(v *paged.View, row int64) error {
-			key, err := store.LiveJobData(v, row)
-			if err != nil {
-				return err
-			}
-			var j pagedJob
-			if err := readJSON(v, key, &j); err != nil {
-				return err
-			}
-			if j.Spec.SubmissionKey != "" && j.Parent == "" {
-				binding, err := submissionRow(v, &j)
-				if err != nil && !errors.Is(err, paged.ErrMissing) {
-					return err
-				}
-				if binding == 0 {
-					partial[j.ID] = true
-				}
-			}
-			if max(j.Attempt, j.LastGranted) > counts[j.ID] {
-				partial[j.ID] = true
-			}
-			// Deleting slot 1 exposes the original column. A native inline
-			// job has no seed slots or embedded file dictionaries.
-			if j.SpecRef == 0 {
-				worker := paged.Key{Space: paged.JobSpec, Owner: store.Column(store.Jobs, row, "data").Seq, Seq: 2}
-				found, err := v.Seek(worker)
+		counts[a.Ref.Job]++
+		x.attempts++
+		if a.KeptRef != 0 {
+			for _, slot := range []uint64{1, 3} {
+				key := paged.Key{Space: paged.Attempt, Owner: a.KeptRef, Seq: slot}
+				found, err := v.Seek(key)
 				if err != nil && err != io.EOF {
 					return err
 				}
-				if found.Key == worker || len(j.Outputs) > 0 || len(j.Spec.Files) > 0 || len(j.Spec.SharedInputs) > 0 {
-					partial[j.ID] = true
-					return nil
+				if found.Key != key {
+					partial[a.Ref.Job] = true
 				}
 			}
-			links, err := originalLinks(v, &j)
-			if errors.Is(err, paged.ErrMissing) {
-				partial[j.ID] = true
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			x.rows = append(x.rows, activationRow{id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links})
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		x.checkReferences(counts, partial)
-		if len(partial) > 0 {
-			ids := make(partialRecords, 0, len(partial))
-			for id := range partial {
-				ids = append(ids, id)
-			}
-			slices.Sort(ids)
-			return ids
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	err = planRows(v, store.Jobs, func(v *paged.View, row int64) error {
+		key, err := store.LiveJobData(v, row)
+		if err != nil {
+			return err
+		}
+		var j pagedJob
+		if err := readJSON(v, key, &j); err != nil {
+			return err
+		}
+		if j.State.Terminal() {
+			x.finished++
+		} else {
+			x.live++
+		}
+		if j.Spec.SubmissionKey != "" && j.Parent == "" {
+			binding, err := submissionRow(v, &j)
+			if err != nil && !errors.Is(err, paged.ErrMissing) {
+				return err
+			}
+			if binding == 0 {
+				partial[j.ID] = true
+			}
+		}
+		if max(j.Attempt, j.LastGranted) > counts[j.ID] {
+			partial[j.ID] = true
+		}
+		// Deleting slot 1 exposes the original column. A native inline
+		// job has no seed slots or embedded file dictionaries.
+		if j.SpecRef == 0 {
+			worker := paged.Key{Space: paged.JobSpec, Owner: store.Column(store.Jobs, row, "data").Seq, Seq: 2}
+			found, err := v.Seek(worker)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if found.Key == worker || len(j.Outputs) > 0 || len(j.Spec.Files) > 0 || len(j.Spec.SharedInputs) > 0 {
+				partial[j.ID] = true
+				return nil
+			}
+		}
+		links, err := originalLinks(v, &j)
+		if errors.Is(err, paged.ErrMissing) {
+			partial[j.ID] = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		x.rows = append(x.rows, activationRow{id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	x.checkReferences(counts, partial)
+	if len(partial) > 0 {
+		ids := make(partialRecords, 0, len(partial))
+		for id := range partial {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	return nil
 }
 
 // Old prune erased these ranges from their lowest key up. The immutable

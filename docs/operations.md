@@ -364,17 +364,19 @@ the publisher and fixing forward. Keep the running service in charge.
 A returned queue with an older projection needs an exclusive upgrade before
 this release can serve. Keep the previous version running until the planned
 pause. Rehearse from this checkout with a consistent, closed SQLite backup
-named `projection.db` in a separate directory. Allow space in `TMPDIR` for
-a logical restore and index build.
+named `projection.db` in a separate directory. Checkpoint the backup before
+rehearsal. A nonempty WAL or rollback journal stops the check.
 
 ```sh
 python3 scripts/v7-deploy.py --rehearse-queue-upgrade COPY_DIR
 ```
 
-The rehearsal reads the backup and runs the same activation decision on
-scratch storage. Schedule from `activation` plus service stop, release
-approval and startup time. The restore and row count are outside that
-measurement. Any `legacy_partial=N` above zero includes up to five job IDs.
+The rehearsal opens the backup in immutable mode and runs the same
+inventory and reference checks as activation. It prints `preflight`, job
+and attempt counts, and rows per second. The service pause also includes
+stopping the service, publishing the index, approving the release and
+starting the new service. Only the exclusive writer publishes the index.
+Any `legacy_partial=N` above zero includes up to five job IDs.
 Leave the previous service running for another retention pass and repeat
 on a fresh copy. Investigate persistent IDs before proceeding.
 

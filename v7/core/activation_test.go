@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -21,6 +22,34 @@ import (
 	"mycelium/v7/store"
 )
 
+func rehearseActivation(ctx context.Context, e *executor, out io.Writer) error {
+	if err := e.data.PrepareIndex(ctx); err != nil {
+		return err
+	}
+	owner := &terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: e.data.Current().Term, exec: e}
+	m := &Member{memberOwner: owner, exec: e, clock: owner.clock}
+	if err := e.data.ReadActivation(ctx, func(v *paged.View) error {
+		if active, err := hasJobFacts(v); err != nil {
+			return err
+		} else if active {
+			return errors.New("queue: copy already upgraded")
+		}
+		if err := readWorkerJSON(v, readinessKey, &m.opened); err != nil && !errors.Is(err, paged.ErrMissing) {
+			return err
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	start := owner.clock.Now()
+	err := m.activate(ctx, owner.term)
+	fmt.Fprintf(out, "activation=%v\n", owner.clock.Now().Sub(start))
+	if err == nil {
+		fmt.Fprintln(out, "legacy_partial=0")
+	}
+	return err
+}
+
 func measureActivation(t *testing.T, e *executor) {
 	must(t, rehearseActivation(t.Context(), e, t.Output()))
 }
@@ -33,7 +62,7 @@ func TestActivationBackup(t *testing.T) {
 	must(t, e.data.PrepareIndex(t.Context()))
 	copyDir := t.TempDir()
 	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(copyDir, "projection.db")))
-	must(t, RehearseUpgrade(t.Context(), copyDir, t.TempDir(), t.Output()))
+	must(t, RehearseUpgrade(t.Context(), copyDir, t.Output()))
 }
 
 func TestActivationClosedWAL(t *testing.T) {
@@ -48,12 +77,12 @@ func TestActivationClosedWAL(t *testing.T) {
 		return names
 	}
 	before := listing()
-	must(t, RehearseUpgrade(t.Context(), e.scratch, t.TempDir(), t.Output()))
+	must(t, RehearseUpgrade(t.Context(), e.scratch, t.Output()))
 	if after := listing(); !slices.Equal(before, after) {
 		t.Fatalf("backup directory changed: %v -> %v", before, after)
 	}
 	must(t, os.WriteFile(filepath.Join(e.scratch, "projection.db-wal"), []byte("uncheckpointed"), 0600))
-	if err := RehearseUpgrade(t.Context(), e.scratch, t.TempDir(), io.Discard); err == nil {
+	if err := RehearseUpgrade(t.Context(), e.scratch, io.Discard); err == nil {
 		t.Fatal("ignored outstanding WAL")
 	}
 }
@@ -103,6 +132,12 @@ func TestActivationDanglingReferences(t *testing.T) {
 		}
 		return nil
 	}))
+	copyDir := t.TempDir()
+	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(copyDir, "projection.db")))
+	err = RehearseUpgrade(t.Context(), copyDir, t.Output())
+	if !LegacyPartial(err) || !strings.Contains(err.Error(), "legacy_partial=2") {
+		t.Fatalf("backup preflight accepted dangling children: %v", err)
+	}
 	refusePartial(t, e, family.FanOut.Children...)
 }
 
