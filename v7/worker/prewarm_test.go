@@ -170,7 +170,7 @@ func TestPreparationFailureCheckin(t *testing.T) {
 			report := c.Environments[p.key]
 			if tc.pressure {
 				if report.Detail != "waiting for host or disk headroom to retry the build" || report.Cause != nil ||
-					report.RetryAt == nil || report.PrepareID != p.id || !w.isolatesBuilds || w.inventory.IsolatedEnvironmentBuilds != "ready" {
+					report.RetryAt != nil || report.PrepareID != p.id || !w.isolatesBuilds || w.inventory.IsolatedEnvironmentBuilds != "ready" {
 					t.Fatalf("canceled detach should wait without withdrawing isolation: report %+v, inventory %+v", report, c.Inventory)
 				}
 				return
@@ -221,11 +221,15 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 			p := &preparation{key: "image", id: "request", cancel: cancel, done: make(chan struct{})}
 			w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, ImageKey: p.key}, 1)
 			report := w.checkin().Environments[p.key]
-			if report.State != contract.EnvironmentFailed || report.PrepareID != p.id || report.RetryAt == nil {
+			if report.State != contract.EnvironmentFailed || report.PrepareID != p.id {
 				t.Fatalf("preparation did not settle its receipt: %+v", report)
 			}
 			if tc.diagnostic == "" {
-				if report.Cause != nil || report.Detail != "waiting for host or disk headroom to retry the build" {
+				if errors.Is(tc.err, syscall.ENOSPC) {
+					if report.Cause != nil || report.RetryDisk == nil || report.RetryAt != nil {
+						t.Fatalf("disk allocation refusal did not wait for evidence: %+v", report)
+					}
+				} else if report.Cause != nil || report.Detail != "waiting for host or disk headroom to retry the build" {
 					t.Fatalf("resource refusal spent a retry: %+v", report)
 				}
 			} else if report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
@@ -274,7 +278,14 @@ func TestPreparationInstallerEvidence(t *testing.T) {
 			checkin := h.w.checkin()
 			report := checkin.Environments[p.key]
 			want := contract.BuildDiagnosticReason(tc.code) + " (exit 1)"
-			if report.Cause == nil || report.Cause.DetailCode != tc.code || report.Cause.Reason != want || report.Detail != want {
+			wantDetail := want
+			if tc.code == contract.BuildDiagnosticInstaller {
+				wantDetail += ". Last completed step: started the installer"
+				if report.RetryAt != nil {
+					t.Fatalf("opaque failure still carries a timed retry: %+v", report)
+				}
+			}
+			if report.Cause == nil || report.Cause.DetailCode != tc.code || report.Cause.Reason != want || report.Detail != wantDetail {
 				t.Fatalf("expected only the fixed finding and numeric exit: %+v", report.Cause)
 			}
 			if !tc.logs || tc.output == "" {
@@ -315,19 +326,90 @@ func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
 				runner = failedInstaller{proc: p, output: "mycelium runtime: reserve the exit record: no space left on device\n"}
 			}
 			h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+			w := h.w
+			w.memoryAt = h.clock.Now()
+			w.sample = contract.Sample{DiskAt: h.clock.Now(), FreeCPUs: 8,
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 30 << 30}},
+				Disk:  []contract.DiskVolume{{ID: "cache", CacheRoot: true, RoomBytes: 0}}}
 			ctx, cancel := context.WithCancelCause(t.Context())
-			checkPreparationWaitsForHeadroom(t, h.w, ctx, cancel, contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}})
+			recipe := contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}}
+			p := &preparation{key: recipe.Key, id: "request", cancel: cancel, done: make(chan struct{})}
+			w.buildEnvironment(ctx, p, recipe, 1)
+			report := w.checkin().Environments[p.key]
+			if report.PrepareID != p.id || report.State != contract.EnvironmentFailed || report.Cause != nil ||
+				report.RetryAt != nil || report.RetryDisk == nil || !strings.Contains(report.Detail, "cache volume") {
+				t.Fatalf("did not preserve the disk wait and receipt: %+v", report)
+			}
+			builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
+			w.cfg.Envs = builder
+			reply := contract.CheckinReply{Recipe: &recipe, PrepareKey: recipe.Key, PrepareID: "next"}
+			w.sample.Disk[0].RoomBytes = 10 << 30
+			w.applyPreparation(reply)
+			if w.preparation != nil {
+				w.stopPreparation()
+				t.Fatal("retry accepted superseded disk evidence")
+			}
+			h.clock.Advance(time.Second)
+			w.sample.DiskAt = h.clock.Now()
+			w.applyPreparation(reply)
+			defer w.stopPreparation()
+			select {
+			case <-builder.request:
+			case <-time.After(time.Second):
+				t.Fatal("builder did not start on fresh headroom")
+			}
 		})
 	}
 }
 
 func TestPreparationInstallerOOMWaitsForHeadroom(t *testing.T) {
 	h := newHarness(t)
+	w := h.w
+	w.memoryAt = h.clock.Now()
+	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 8,
+		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 8 << 30}}}
 	p := newProc(ref1, contract.AttemptDirs{}, h.ev)
 	p.exit(contract.Exit{Code: 137, Signaled: true, OOM: true})
-	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: p})
+	w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: p})
 	ctx, cancel := context.WithCancelCause(t.Context())
-	checkPreparationWaitsForHeadroom(t, h.w, ctx, cancel, contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}})
+	recipe := contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}}
+	prep := &preparation{key: recipe.Key, id: "request", cancel: cancel, done: make(chan struct{})}
+	w.buildEnvironment(ctx, prep, recipe, 8<<30)
+	if report := w.checkin().Environments[prep.key]; report.RetryRAM == nil || report.RetryAt != nil ||
+		report.Cause != nil || report.PrepareID != prep.id || !strings.Contains(report.Detail, "more RAM") {
+		t.Fatalf("OOM did not record a RAM wait: %+v", report)
+	}
+
+	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
+	w.cfg.Envs = builder
+	reply := contract.CheckinReply{Recipe: &recipe, PrepareKey: recipe.Key, PrepareID: "next"}
+	h.clock.Advance(time.Second)
+	w.sample.At, w.memoryAt = h.clock.Now(), h.clock.Now()
+	w.applyPreparation(reply)
+	if w.preparation != nil {
+		w.stopPreparation()
+		t.Fatal("time alone cleared the RAM wait")
+	}
+	w.sample.Pools[0].FreeBytes = 10 << 30
+	w.attempts[ref1] = &attempt{phase: contract.PhaseRunning,
+		launch: contract.Launch{Expected: map[string]uint64{"ram": 2 << 30}}}
+	w.applyPreparation(reply)
+	if w.preparation != nil {
+		w.stopPreparation()
+		t.Fatal("already reserved RAM cleared the wait")
+	}
+	delete(w.attempts, ref1)
+	w.applyPreparation(reply)
+	defer w.stopPreparation()
+	select {
+	case req := <-builder.request:
+		if req.BackgroundRAM != 10<<30 {
+			t.Fatalf("builder received %d bytes of RAM", req.BackgroundRAM)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("builder did not start on the more generous RAM reading")
+	}
+
 }
 
 type installerWithReadingHook struct {
@@ -621,5 +703,98 @@ func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	}
 	if report := h.w.checkin().Environments[recipe.Key]; report.Cause != nil {
 		t.Fatalf("yield must not spend a retry: %+v", report)
+	}
+}
+
+func TestPreparationResumesWhenPressureClears(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	recipe := &contract.EnvironmentRecipe{Key: "experiment"}
+	reply := contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"}
+	entered := make(chan struct{}, 1)
+	w.cfg.Envs = stalledEnvs{entered: entered}
+	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 2,
+		Pools: []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}}
+	w.memoryAt = h.clock.Now()
+	w.applyPreparation(reply)
+	defer w.stopPreparation()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("build never entered")
+	}
+	w.mu.Lock()
+	prep := w.preparation
+	w.sample.Pools[0].FreeBytes = 0
+	w.checkPreparation(w.sample, true)
+	w.mu.Unlock()
+	select {
+	case <-prep.done:
+	case <-time.After(time.Second):
+		t.Fatal("build did not yield under measured RAM pressure")
+	}
+	report := w.checkin().Environments[recipe.Key]
+	if report.PrepareID != prep.id || report.RetryAt != nil || report.Cause != nil {
+		t.Fatalf("pressure did not settle the preparation without a timer: %+v", report)
+	}
+
+	reply.PrepareID = "next"
+	w.applyPreparation(reply)
+	if w.preparation != nil {
+		t.Fatal("started a build while RAM was still exhausted")
+	}
+	h.clock.Advance(time.Second)
+	w.sample.At, w.memoryAt = h.clock.Now(), h.clock.Now()
+	w.sample.Pools[0].FreeBytes = 4 << 30
+	w.applyPreparation(reply)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("build did not resume when RAM pressure cleared")
+	}
+}
+
+func TestDelayedPreparationRefreshesMemoryAndKeepsReceipt(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	entered := make(chan struct{}, 1)
+	w.cfg.Envs = stalledEnvs{entered: entered}
+	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 2,
+		Pools: []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}}
+	w.memoryAt = h.clock.Now()
+	recipe := &contract.EnvironmentRecipe{Key: "experiment"}
+	reply := contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"}
+	t.Cleanup(w.stopPreparation)
+
+	h.clock.Advance(w.period + time.Second)
+	w.applyPreparation(reply)
+	if w.preparation != nil || !w.refreshRAM {
+		t.Fatal("the delayed reply used an old memory reading")
+	}
+	select {
+	case <-w.sampleWake:
+	default:
+		t.Fatal("the delayed reply did not request a new reading")
+	}
+	if report := w.checkin().Environments[recipe.Key]; report.Cause != nil || report.RetryAt != nil {
+		t.Fatalf("the delayed reply recorded a preparation failure: %+v", report)
+	}
+
+	w.mu.Lock()
+	fresh := w.sample
+	fresh.At = h.clock.Now()
+	w.applyLocked(fresh, true, true)
+	w.mu.Unlock()
+	if w.checkin().Sample.MemoryStale {
+		t.Fatal("the new reading did not become available for check-in")
+	}
+	w.applyPreparation(reply)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("the original preparation did not start with fresh evidence")
+	}
+	if prep := w.checkin().Environments[recipe.Key]; prep.PrepareID != reply.PrepareID || prep.State != contract.EnvironmentBuilding {
+		t.Fatalf("the preparation changed receipt after refreshing memory: %+v", prep)
 	}
 }

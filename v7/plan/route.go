@@ -330,6 +330,13 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
+	if retry, ok := j.v.RAMRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
+		reason := p.reason(contract.ReasonMemoryHeadroom, m.v.ID, nil, retry.Reason)
+		reason.Clears = "a fresh worker sample shows more usable RAM or that memory pressure cleared"
+		reason.Next = "free RAM on the worker or wait for its memory pressure to clear"
+		r.block = &reason
+		return r
+	}
 	if v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
 		by := p.soon(m)
 		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for a worker that supports the locked npm cache")
@@ -337,6 +344,15 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		return r
 	}
 	r.missing = v.MissingBeforeGrant(j.v.Ephemeral, m.v, m.v.Ready)
+	if r.missing != nil {
+		if detail := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); detail != "" {
+			reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, detail)
+			reason.Clears = "the worker restarts or reports the requested environment ready"
+			reason.Next = "inspect the environment build log and restart the worker after repair"
+			r.block = &reason
+			return r
+		}
+	}
 	if v.Cards > 0 {
 		var off string
 		live := 0

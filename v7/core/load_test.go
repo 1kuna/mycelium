@@ -100,10 +100,14 @@ func TestLoadStalePlan(t *testing.T) {
 
 func TestLoadMemberReads(t *testing.T) {
 	env := newEnv(t)
+	// An unscoped scan still visits more jobs than any read budget below.
+	const jobsPerState = 128
+	const liveID = "work000001"
+	pendingID := fmt.Sprintf("work%06d", jobsPerState)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
-		for i := range 2000 {
+		for i := range 2 * jobsPerState {
 			j := &store.Job{ID: fmt.Sprintf("work%06d", i), Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
-			if i >= 1000 {
+			if i >= jobsPerState {
 				j.Notify = "finished"
 				j.State = contract.StateSucceeded
 				j.FinishedAt = tptr(t0)
@@ -111,7 +115,7 @@ func TestLoadMemberReads(t *testing.T) {
 			if err := tx.PutJob(j); err != nil {
 				return err
 			}
-			if i > 1000 {
+			if i > jobsPerState {
 				if err := tx.RecordCompletion(j.ID, contract.WebhookOutcome{Delivered: true}); err != nil {
 					return err
 				}
@@ -124,8 +128,9 @@ func TestLoadMemberReads(t *testing.T) {
 	must(t, e.prime(t.Context(), env.clock))
 	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
 	m := readMember(t, env, e)
-	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
-		r := contract.WaitRequest{IDs: []string{"work000001", "work001000", "work000001"}}
+	var full paged.ReadMeter
+	must(t, e.data.Read(full.Context(t.Context()), func(v *paged.View) error {
+		r := contract.WaitRequest{IDs: []string{liveID, pendingID, liveID}}
 		q, err := m.projection(v)
 		if err != nil {
 			return err
@@ -143,20 +148,23 @@ func TestLoadMemberReads(t *testing.T) {
 		}
 		return nil
 	}))
+	if pages := full.Pages.Load(); pages <= 64 {
+		t.Fatalf("full projection reads only %d pages, fixture cannot detect an unscoped read", pages)
+	}
 	e.waitPlan = waitPlanCache{}
 	for round := range 3 {
 		var wait, delivery paged.ReadMeter
 		start := time.Now()
-		reply, err := m.Wait(wait.Context(t.Context()), contract.WaitRequest{IDs: []string{"work000001"}})
+		reply, err := m.Wait(wait.Context(t.Context()), contract.WaitRequest{IDs: []string{liveID}})
 		must(t, err)
 		elapsed := time.Since(start)
-		if len(reply.Jobs) != 1 || reply.Jobs[0].ID != "work000001" {
+		if len(reply.Jobs) != 1 || reply.Jobs[0].ID != liveID {
 			t.Fatalf("reply: %+v", reply)
 		}
 		start = time.Now()
 		heads, _, err := m.CompletionHeads(delivery.Context(t.Context()), t0)
 		must(t, err)
-		if len(heads) != 1 || heads[0].Payload.JobID != "work001000" {
+		if len(heads) != 1 || heads[0].Payload.JobID != pendingID {
 			t.Fatalf("heads: %+v", heads)
 		}
 		t.Logf("round %d wait %d pages %d bytes %v delivery %d pages %d bytes %v", round, wait.Pages.Load(), wait.Bytes.Load(), elapsed, delivery.Pages.Load(), delivery.Bytes.Load(), time.Since(start))
@@ -310,10 +318,9 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const parents, pieces, finished = 80, 256, 240
+	const parents, pieces, finished = 3, 256, 240
 	s := spec("python", "piece.py")
-	// Keep the pieces queued while the synthetic workers check in. The test
-	// measures projecting and settling a partly finished fan-out under load.
+	// Keep the pieces queued while the worker checks in.
 	s.Needs.Tools = []string{"fixture-tool"}
 	_, err = db.Write(func(tx *store.Tx) error {
 		for i := range parents {
@@ -340,27 +347,98 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.open()
-	checkinsDuring(e, "view", func() error {
-		v, err := e.q.View(e.ctx)
-		for _, j := range v.Jobs {
-			if j.ID == "fan000" && j.Reason != fmt.Sprintf("%d/%d pieces accepted, %d queued", finished, pieces, pieces-finished) {
-				return fmt.Errorf("fan-out reason %q", j.Reason)
-			}
+	q := e.q
+	// Projection and cancellation staging run under the writer lock. Remove
+	// the history reader while exercising them so any row lookup fails.
+	withoutHistory := func(work func()) {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		db := q.db
+		q.db = nil
+		defer func() { q.db = db }()
+		work()
+	}
+	checkView := func(t *testing.T, v contract.View) {
+		t.Helper()
+		want := fmt.Sprintf("%d/%d pieces accepted, %d queued", finished, pieces, pieces-finished)
+		i := slices.IndexFunc(v.Jobs, func(j contract.Job) bool { return j.ID == "fan000" })
+		if i < 0 {
+			t.Error("fan-out missing from view")
+		} else if got := v.Jobs[i].Reason; got != want {
+			t.Errorf("fan-out reason %q, want %q", got, want)
 		}
-		return err
+	}
+	withoutHistory(func() {
+		v, _ := q.liveView(e.clock.Now(), 0)
+		checkView(t, v)
 	})
-	checkinsDuring(e, "piece finish", func() error {
-		for i := range parents {
-			for k := finished; k < pieces; k++ {
-				if _, err := e.q.Cancel(e.ctx, fmt.Sprintf("fan%03d-%03d", i, k)); err != nil {
-					return err
-				}
+	t.Run("check-in during view", func(t *testing.T) {
+		e.checkin("m0", "s")
+		// Stop the view in advisory work, between live projection and
+		// the retained read. A check-in must already have the queue free.
+		entered, resume := make(chan struct{}), make(chan struct{})
+		q.portAdvice = func(id string, advice []string) []string {
+			if id == "fan000" {
+				close(entered)
+				<-resume
 			}
+			return advice
 		}
-		return nil
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			v, err := q.View(e.ctx)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			checkView(t, v)
+		}()
+		defer func() {
+			close(resume)
+			<-done
+			q.portAdvice = nil
+		}()
+		select {
+		case <-entered:
+		case <-done:
+			t.Fatal("view did not reach fan-out advice")
+		}
+		if !q.mu.TryLock() {
+			t.Fatal("view held the queue lock during fan-out advice")
+		}
+		q.mu.Unlock()
+		reply, err := q.Checkin(e.ctx, contract.Checkin{Machine: "m0", Session: "s"})
+		if err != nil || reply.Period == 0 {
+			t.Fatalf("check-in during fan-out view: %+v, %v", reply, err)
+		}
 	})
-	j, err := e.q.Job(e.ctx, "fan000")
-	if err != nil || j.State != contract.StateFailed || !strings.HasPrefix(j.Reason, fmt.Sprintf("%d/%d pieces failed: p%03d,", pieces-finished, pieces, finished)) {
+	wantFailure := fmt.Sprintf("%d/%d pieces failed: p%03d,", pieces-finished, pieces, finished)
+	for i := range parents {
+		for k := finished; k < pieces; k++ {
+			id := fmt.Sprintf("fan%03d-%03d", i, k)
+			if i == 0 && k == pieces-1 {
+				withoutHistory(func() {
+					w, err := q.stage(func(w *txn) error {
+						q.cancel(w, w.job(id), cancelRequested)
+						return nil
+					})
+					must(t, err)
+					if w == nil {
+						t.Fatal("cancel staged no work")
+					}
+					j := w.jobs["fan000"]
+					if j == nil || j.State != contract.StateFailed || !strings.HasPrefix(j.Reason, wantFailure) {
+						t.Fatalf("staged fan-out settlement: %+v", j)
+					}
+				})
+			}
+			_, err := q.Cancel(e.ctx, id)
+			must(t, err)
+		}
+	}
+	j, err := q.Job(e.ctx, "fan000")
+	if err != nil || j.State != contract.StateFailed || !strings.HasPrefix(j.Reason, wantFailure) {
 		t.Fatalf("settled fan-out %+v: %v", j, err)
 	}
 }

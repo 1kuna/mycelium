@@ -363,3 +363,14 @@ func TestSessionControlFailureRetainsCustody(t *testing.T) {
 	default:
 	}
 }
+
+func TestBubblewrapProbeWaitsForExit(t *testing.T) {
+	probe := filepath.Join(t.TempDir(), "bwrap")
+	// The command takes longer than the retired ten-second probe timeout.
+	if err := os.WriteFile(probe, []byte("#!/bin/sh\n/bin/sleep 11\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeBubblewrap(probe); err != nil {
+		t.Fatalf("slow sandbox capability probe failed: %v", err)
+	}
+}

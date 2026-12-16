@@ -2191,27 +2191,38 @@ func TestCommandDifferential(t *testing.T) {
 		}
 		return cancelTrial(e, e.submit(spec("other")).ID)
 	})
-	for _, legacy := range []bool{false, true} {
-		run(fmt.Sprintf("nested keyed retry legacy=%t", legacy), func(t *testing.T, e *env) trial {
+	run("nested keyed retries", func(t *testing.T, e *env) trial {
+		list := contract.FileManifest{}
+		// Preserve a manifest larger than one command step, with
+		// fewer rows for the seed converter and the retry fingerprint.
+		const entries = 4096
+		prefix := strings.Repeat("segment/", overStep/entries/len("segment/")+1)
+		for i := range entries {
+			list[fmt.Sprintf("%s%06d", prefix, i)] = ref(i + 1)
+		}
+		e.q.cfg.LegacyFingerprint = author.LegacyFingerprint
+		retry := func(key string, legacy bool) trial {
 			s := spec("archive")
-			s.SubmissionKey = "archive"
-			list := contract.FileManifest{}
-			for i := range 30000 {
-				list[fmt.Sprintf("dir/%06d/%064d", i, i)] = ref(i + 1)
-			}
+			s.SubmissionKey = key
 			s.SharedInputs = map[string]contract.SharedInput{"one": {NAS: "archive", Manifest: list}}
 			j := e.submit(s)
 			if legacy {
-				e.q.cfg.LegacyFingerprint = author.LegacyFingerprint
 				sub := store.Submission{Project: s.Project, Key: s.SubmissionKey, Legacy: author.LegacyFingerprint(s), Job: j.ID}
-				if err := e.q.write(func(tx *store.Tx) error { return tx.PutSubmission(&sub) }); err != nil {
-					t.Fatal(err)
-				}
+				must(t, e.q.write(func(tx *store.Tx) error { return tx.PutSubmission(&sub) }))
 			}
 			r := contract.SubmitRequest{Spec: s}
-			return trial{req: command.Request{Op: command.Submit}, body: s, method: "submit", canonical: r, apply: func(command.Facts) (any, error) { j, err := e.q.Submit(e.ctx, r); return j.ID, err }}
-		})
-	}
+			return trial{req: command.Request{Op: command.Submit}, body: s, method: "submit", canonical: r, apply: func(command.Facts) (any, error) {
+				got, err := e.q.Submit(e.ctx, r)
+				if err == nil && got.ID != j.ID {
+					t.Fatalf("keyed retry of %q returned %q, want %q", key, got.ID, j.ID)
+				}
+				return got.ID, err
+			}}
+		}
+		modern := retry("archive-modern", false)
+		modern.follow = []trial{retry("archive-legacy", true)}
+		return modern
+	})
 	// Grow sets as well as individual values. Each member itself spans a
 	// page, and traversing the set takes more than a full command step.
 	keys := make([]string, 65)
@@ -2697,26 +2708,31 @@ func TestCommandDifferential(t *testing.T) {
 				return e.q.policyDoc, err
 			}}
 	})
+	// Compare a keyed retry and a fresh admission against the same migrated receiver.
 	for _, pages := range []int{17, 24, 31} {
-		for _, retry := range []bool{false, true} {
-			run(fmt.Sprintf("aggregate pages=%d retry=%t", pages, retry), func(t *testing.T, e *env) trial {
-				s := spec("submit")
-				s.Project, s.SubmissionKey = big[:pages*paged.PageSize], "retry"
-				r := contract.SubmitRequest{Spec: s, NotifyTarget: big[:pages*paged.PageSize]}
-				must(t, e.q.SetReceiver(e.ctx, s.Project, r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
-				if retry {
-					_, err := e.q.Submit(e.ctx, r)
-					must(t, err)
+		run(fmt.Sprintf("aggregate pages=%d", pages), func(t *testing.T, e *env) trial {
+			s := spec("submit")
+			s.Project, s.SubmissionKey = big[:pages*paged.PageSize], "retry"
+			r := contract.SubmitRequest{Spec: s, NotifyTarget: big[:pages*paged.PageSize]}
+			must(t, e.q.SetReceiver(e.ctx, s.Project, r.NotifyTarget, contract.Receiver{URL: "https://example.invalid/" + big}))
+			existing, err := e.q.Submit(e.ctx, r)
+			must(t, err)
+			request := func(req contract.SubmitRequest, apply func(command.Facts) (any, error)) trial {
+				return trial{req: command.Request{Op: command.SubmitNotify, First: req.NotifyTarget},
+					body: req.Spec, method: "submit", canonical: req, apply: apply}
+			}
+			retry := request(r, func(command.Facts) (any, error) {
+				j, err := e.q.Submit(e.ctx, r)
+				if err == nil && j.ID != existing.ID {
+					t.Fatalf("aggregate retry returned %q, want %q", j.ID, existing.ID)
 				}
-				return trial{req: command.Request{Op: command.SubmitNotify, First: r.NotifyTarget}, body: r.Spec, method: "submit", canonical: r, apply: func(f command.Facts) (any, error) {
-					if !retry {
-						return admit(t, e, r, f)
-					}
-					j, err := e.q.Submit(e.ctx, r)
-					return j.ID, err
-				}}
+				return j.ID, err
 			})
-		}
+			fresh := r
+			fresh.Spec.SubmissionKey = "fresh"
+			retry.follow = []trial{request(fresh, func(f command.Facts) (any, error) { return admit(t, e, fresh, f) })}
+			return retry
+		})
 	}
 	for _, migrated := range []bool{false, true} {
 		run(fmt.Sprintf("effective overlay migrated=%t", migrated), func(t *testing.T, e *env) trial {

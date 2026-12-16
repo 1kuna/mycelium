@@ -100,9 +100,9 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 	if failure.Code == contract.CauseEnvironmentBuildFailed {
 		fault.Log = fmt.Sprintf("mycelium: environment build failed (%s): %s\n",
 			cmp.Or(failure.DetailCode, failure.Code), failure.Reason)
-		if output := c.PreparationLog; output != nil && output.PrepareID == p.ID {
-			fault.Log += output.Tail + "\n"
-		}
+	}
+	if output := c.PreparationLog; output != nil && output.PrepareID == p.ID {
+		fault.Log += output.Tail + "\n"
 	}
 	updated := *p
 	updated.Fault = fault
@@ -136,12 +136,18 @@ func (q *Queue) settleBuilds(w *txn) {
 			case fault != "":
 				j = w.job(jid)
 				j.Cause = failure
+				if j.Spec.Logs != "none" && p.Fault.Log != "" {
+					w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
+				}
 				q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+". Fix and resubmit.")
 			case failure.Code == contract.CauseEnvironmentBuildFailed:
 				if j.Spec.Logs != "none" {
 					w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
 				}
-				if !failure.BuildDiskReservationGrew() {
+				if detail := failure.BuildRepairDetail(); detail != "" {
+					w.job(jid).Cause = failure
+					w.note(jid, detail)
+				} else if !failure.BuildDiskReservationGrew() {
 					q.retryEnvironmentBuild(w, w.job(jid), id, failure)
 				}
 			case failure.Code == contract.CauseIsolatedBuildUnavailable:
@@ -179,7 +185,7 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 		return "", nil
 	}
 	state := c.Environments[r.Key]
-	if state.RetryAt != nil && w.now.Before(*state.RetryAt) {
+	if state.WaitingToRetry(w.now, c.Sample) {
 		return "", nil
 	}
 	if state.State == contract.EnvironmentBuilding {

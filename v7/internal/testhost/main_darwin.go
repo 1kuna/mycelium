@@ -16,7 +16,8 @@ import (
 // Main gives local macOS suites one shared slot and one Go execution thread.
 // CI runners are dedicated to their jobs and keep their normal parallelism.
 func Main(m *testing.M) int {
-	if os.Getenv("CI") == "true" {
+	// The release gate owns the same slot across all its test invocations.
+	if os.Getenv("GATE_DARWIN_TEST_SLOT") == "held" || os.Getenv("CI") == "true" {
 		return m.Run()
 	}
 	runtime.GOMAXPROCS(1)

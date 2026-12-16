@@ -91,11 +91,19 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
 	}
-	if failed := w.prepFailures[r.Key]; failed.RetryAt != nil && w.clock.Now().Before(*failed.RetryAt) {
+	if w.prepFailures[r.Key].WaitingToRetry(w.clock.Now(), w.sample) {
+		return
+	}
+	if w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period {
+		// Recheck the receipt with the queue once the sampler replaces
+		// the old reading. A delayed reply can outlive its evidence.
+		w.refreshRAM = true
+		w.requestSample()
 		return
 	}
 	ram := w.preparationRAM(w.sample)
-	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.DiskFull() {
+	if ram == 0 || w.sample.FreeCPUs < 1 || w.sample.DiskFull() ||
+		w.prepFailures[r.Key].WaitingForBuildRAM(w.sample, ram) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
@@ -141,10 +149,23 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		retry := w.clock.Now().Add(contract.EnvironmentRetryDelay)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
+		case !buildFailed && headroom != nil && headroom.Code == contract.CauseMemoryHeadroom:
+			report.RetryAt = nil
+			report.RetryRAM = &contract.BuildRAMWait{At: w.sample.At, Room: ram}
+			report.Detail = "waiting for more RAM for the environment build"
+			w.requestSample()
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
+		case !buildFailed && headroom != nil && headroom.Code == contract.CauseDiskHeadroom:
+			reading := w.sample.BuildDiskReading()
+			report.RetryAt, report.RetryDisk = nil, &reading
+			report.Detail = "waiting for more space on the environment cache volume"
+			w.requestSample()
 		case !buildFailed && (pressureStoppedBuild || headroom != nil):
 			report.Detail = "waiting for host or disk headroom to retry the build"
+			if headroom == nil {
+				report.RetryAt = nil
+			}
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"
 		case isolated && cancellation == nil && failure.Code == contract.CauseIsolatedBuildUnavailable:
@@ -161,6 +182,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		}
 		if report.Cause != nil {
 			report.Detail = report.Cause.Reason
+			if detail := report.Cause.BuildRepairDetail(); detail != "" {
+				report.RetryAt, report.Detail = nil, detail
+			}
 			if _, tail := env.InstallerEvidence(err); p.logs && tail != "" {
 				w.prepLog = &contract.PreparationLog{PrepareID: p.id, Tail: tail}
 			}
