@@ -135,7 +135,7 @@ func TestActivationDanglingReferences(t *testing.T) {
 	copyDir := t.TempDir()
 	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(copyDir, "projection.db")))
 	err = RehearseUpgrade(t.Context(), copyDir, t.Output())
-	if LegacyPartialSummary(err) == "" || !strings.Contains(err.Error(), "legacy_partial=2") {
+	if !LegacyPartial(err) || !strings.Contains(err.Error(), "legacy_partial=2") {
 		t.Fatalf("backup preflight accepted dangling children: %v", err)
 	}
 	refusePartial(t, e, family.FanOut.Children...)
@@ -598,15 +598,17 @@ func TestActivationServing(t *testing.T) {
 }
 
 func TestActivationMessage(t *testing.T) {
-	ids := partialRecords{"a", "b", "c", "d", "e", "sixth"}
-	if !strings.Contains(ids.Error(), "legacy_partial=6 jobs=a, b, c, d, e, sixth") {
-		t.Fatal(ids.Error())
+	failures := activationFailures{}
+	for _, id := range []string{"sixth", "b", "c", "a", "e", "d"} {
+		failures.add(id, "Ledger")
 	}
-	err := fmt.Errorf("%w readers=sixth=Ledger", ids)
-	if got := LegacyPartialSummary(err); got != "queue: activation refused, legacy_partial=6 jobs=a, b, c, d, e" {
-		t.Fatalf("deployment refusal: %q", got)
+	failures.add("sixth", "Attempt")
+	err := failures.err()
+	if !LegacyPartial(err) || !strings.Contains(err.Error(), "legacy_partial=6 jobs=a, b, c, d, e, sixth") ||
+		!strings.Contains(err.Error(), "sixth=Attempt+Ledger") {
+		t.Fatalf("incomplete activation refusal: %v", err)
 	}
-	if LegacyPartialSummary(paged.ErrBase) != "" {
+	if LegacyPartial(paged.ErrBase) {
 		t.Fatal("unknown upgrade outcome classified as a partial")
 	}
 }
@@ -679,7 +681,7 @@ func TestActivationLedgerGrant(t *testing.T) {
 	dir := t.TempDir()
 	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(dir, "projection.db")))
 	err = RehearseUpgrade(t.Context(), dir, t.Output())
-	if LegacyPartialSummary(err) == "" || !strings.Contains(err.Error(), "finished=Ledger") {
+	if !LegacyPartial(err) || !strings.Contains(err.Error(), "finished=Ledger") {
 		t.Fatalf("missing ledger diagnostic: %v", err)
 	}
 }
