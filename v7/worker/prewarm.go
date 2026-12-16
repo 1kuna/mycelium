@@ -128,8 +128,8 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
 		case !buildFailed && headroom != nil && headroom.Code == contract.CauseDiskHeadroom:
-			report.RetryAt = nil
-			report.RetryDisk = &contract.BuildDiskWait{At: w.sample.DiskAt}
+			reading := w.sample.BuildDiskReading()
+			report.RetryAt, report.RetryDisk = nil, &reading
 			report.Detail = "waiting for more space on the environment cache volume"
 			w.requestSample()
 		case !buildFailed && (pressureStoppedBuild || headroom != nil):
