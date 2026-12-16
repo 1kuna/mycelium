@@ -160,10 +160,9 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   window only when its attempt ends without one or its machine reports no
   start in a check-in sampled after the cutoff, never by when a report
   arrives. `memory_limit_gb` hard cap.
-- **Retries.** Planned stops spend nothing. Sudden loss counts: experiments
-  and deadline jobs fail after three counted infrastructure losses;
-  production requeues at most twice, then fails with
-  `infrastructure_retries_exhausted`. A command's own failure doesn't retry.
+- **Retries.** Planned stops do not count as losses. Infrastructure losses
+  are recorded in the job history and the job keeps its ID when requeued.
+  An owner deadline still applies. A command's own failure doesn't retry.
   A failed route stays a route: its lower success makes it costlier (§2.4).
 - **Preflight and failures** ([MY-75](../DECISIONS.md#my-75)). Submission
   validates the job spec, extension and version, environment lock and its
@@ -860,12 +859,12 @@ launch without a separate round trip.
 3. The worker reports N's phase on every check-in. A launch it can't make
    (local room gone, staging failed, build failed) is reported `refused` with
    a typed cause. A job fault ends the job and sends one completion. An
-   environment build failure without evidence of a job fault counts against
-   the infrastructure retry budget and prefers another eligible machine.
-   An unavailable launcher, launcher failure or supervisor failure
-   uses that same budget, even before the command starts. The affected
+   environment build failure without evidence of a job fault records an
+   infrastructure loss and prefers another eligible machine. An unavailable
+   launcher, launcher failure or supervisor failure counts as a loss even
+   before the command starts. The affected
    worker waits one minute before retrying that job. A busy launcher and
-   disk or memory shortages use the same wait without spending a retry,
+   disk or memory shortages use the same wait without counting a loss,
    starting with the first custody write. Other eligible workers can take
    the job immediately.
    A launch fault reported on exit follows the same rules. A host OOM kill
@@ -938,7 +937,7 @@ halves of §2.3, §2.5 and §2.6. Submission (validation, folding `advanced`,
 idempotent keys, 409 conflicts, reserved cancelled keys), cancellation with
 exact release, pause/resume/yield, pieces and dependencies, attempts (grant,
 start, adopt, stale refusal, complete, accept or fail), checkpoint
-acceptance, loss and retry budgets, `give_up_at`, start windows, retention
+acceptance, loss history, `give_up_at`, start windows, retention
 marking (72 h) and the file reference index with `CondemnFiles`, completion
 bookkeeping for `--notify`, host maintenance, leave, policy, parity,
 settings, logs and the job ledger, the post-commit event stream, building
@@ -987,8 +986,8 @@ Publish after apply. The existing event stream alone cannot seed a replica.
   success); a different spec gives `submission_key_conflict`; cancel by key
   before submit reserves the key; cancelling a running job stays `pending`
   until the worker's exact release, then `confirmed`; pause/resume revision
-  checks; deploy-length gaps preserve custody; expiry requeues from the last accepted save with the right counter; production fails after two infrastructure
-  requeues; planned stops charge nothing; `give_up_at` and `start_by` fail
+  checks; deploy-length gaps preserve custody; expiry requeues from the last accepted save with the right counter; production and experiments can succeed after repeated
+  infrastructure losses; planned stops charge nothing; `give_up_at` and `start_by` fail
   visibly; a dependency becomes ready on its piece's acceptance; stale
   results, checkpoints and logs are refused.
 - Restart: stop the process mid-flight (fake clock), reopen; running and pre-start grants survive the full reconnect window;
