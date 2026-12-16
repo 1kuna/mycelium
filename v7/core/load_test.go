@@ -348,6 +348,11 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	}
 	e.open()
 	q := e.q
+	// Check-ins should exercise custody without publishing a background
+	// plan that can replace the view's advice hook.
+	q.mu.Lock()
+	q.planning = true
+	q.mu.Unlock()
 	// Projection and cancellation staging run under the writer lock. Remove
 	// the history reader while exercising them so any row lookup fails.
 	withoutHistory := func(work func()) {
@@ -377,6 +382,7 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 		// Stop the view in advisory work, between live projection and
 		// the retained read. A check-in must already have the queue free.
 		entered, resume := make(chan struct{}), make(chan struct{})
+		q.mu.Lock()
 		q.portAdvice = func(id string, advice []string) []string {
 			if id == "fan000" {
 				close(entered)
@@ -384,6 +390,7 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 			}
 			return advice
 		}
+		q.mu.Unlock()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -397,7 +404,9 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 		defer func() {
 			close(resume)
 			<-done
+			q.mu.Lock()
 			q.portAdvice = nil
+			q.mu.Unlock()
 		}()
 		select {
 		case <-entered:
