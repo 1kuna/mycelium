@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,13 +83,8 @@ type mode struct{ enforcer, tool string }
 // sandboxMode is decided once per worker process: bubblewrap when it can
 // create namespaces here, else Landlock when the kernel has it, else none.
 var sandboxMode = sync.OnceValue(func() mode {
-	if bwrap, err := exec.LookPath("bwrap"); err == nil {
-		log.Print("runtime: checking whether bubblewrap can create sandbox namespaces")
-		err := probeBubblewrap(bwrap)
-		if err == nil {
-			return mode{"bwrap", bwrap}
-		}
-		log.Printf("runtime: bubblewrap namespace check failed: %v", err)
+	if bwrap, err := exec.LookPath("bwrap"); err == nil && probeBubblewrap(bwrap) == nil {
+		return mode{"bwrap", bwrap}
 	}
 	if landlockABI() >= 1 {
 		if _, err := unix.PrctlRetInt(unix.PR_GET_SECCOMP, 0, 0, 0, 0); err == nil {
