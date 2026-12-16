@@ -210,7 +210,7 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-          cache: false
+          cache: ${{ matrix.check == 'msi' }}
       - name: Install a standard runner identity for native tests
         if: matrix.check == 'runtime' || matrix.check == 'commands'
         shell: pwsh
@@ -268,21 +268,38 @@ jobs:
           if ($env:MYCE_TEST_BOOTSTRAP) {
             & $env:MYCE_TEST_BOOTSTRAP _personal-windows runner-remove
           }
-      - name: Build and exercise the Windows MSI
+      - name: Download and verify the previous Windows MSI
         if: matrix.check == 'msi'
+        timeout-minutes: 2
         shell: pwsh
         run: |
-          $msi = "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
+          $PSNativeCommandUseErrorActionPreference = $true
           $previous = "$env:RUNNER_TEMP/qualification-previous.msi"
           $previousVersion = 'windows-personal-226fad852'
           $url = "https://github.com/1kuna/mycelium/releases/download/$previousVersion/Mycelium-Windows-amd64.msi"
-          Invoke-WebRequest -Uri $url -OutFile $previous
+          curl.exe --fail --location --silent --show-error --connect-timeout 10 --max-time 35 `
+            --retry 2 --retry-max-time 45 --output $previous $url
           if ((Get-FileHash $previous).Hash -ne '6403fa94d29cb36a230dc8a65a953099178572acf7061554ca05c2f088f60c36') {
             throw 'The previous released MSI checksum does not match'
           }
+          "MYCE_PREVIOUS_MSI_VERSION=$previousVersion" >> $env:GITHUB_ENV
+      - name: Build the Windows MSI
+        if: matrix.check == 'msi'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $version = "windows-personal-$(git rev-parse --short=9 HEAD)"
-          ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.1 -Output $msi
-          ./scripts/test-personal-windows.ps1 -Msi $msi -PreviousMsi $previous -PreviousVersion $previousVersion -Version $version
+          ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.1 -Output "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
+          "MYCE_MSI_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Qualify Windows MSI install, upgrade, and uninstall
+        if: matrix.check == 'msi'
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          ./scripts/test-personal-windows.ps1 -Msi "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi" `
+            -PreviousMsi "$env:RUNNER_TEMP/qualification-previous.msi" `
+            -PreviousVersion $env:MYCE_PREVIOUS_MSI_VERSION -Version $env:MYCE_MSI_VERSION
       - name: Retain the tested installer for a Windows release
         if: matrix.check == 'msi' && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
