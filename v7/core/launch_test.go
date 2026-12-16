@@ -21,9 +21,23 @@ func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
 			e.cfg.Planner = plan.New()
 			e.reopen()
 			j := e.submit(spec("x"))
-			e.checkin("m1", "s1")
+			const room = 12 << 30
+			checkin := func(at time.Time, room uint64, reports ...contract.AttemptReport) contract.CheckinReply {
+				inv := inventory
+				sample := contract.Sample{At: e.clock.Now(), DiskAt: at, FreeCPUs: 8,
+					Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
+					Disk: []contract.DiskVolume{{ID: "worker", StateRoot: true, CacheRoot: true,
+						TotalBytes: 128 << 30, FreeBytes: 72 << 30, LentBytes: 50 << 30, RoomBytes: room}}}
+				reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv,
+					SupportsSharedHost: true, Sample: sample, Attempts: reports})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reply
+			}
+			checkin(t0, room)
 			e.tick()
-			first := find(e.checkin("m1", "s1"), contract.ActStart)
+			first := find(checkin(t0, room), contract.ActStart)
 			if first == nil {
 				t.Fatal("missing offer")
 			}
@@ -34,15 +48,26 @@ func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
 					t.Fatalf("untyped launch refusal: %+v", cause)
 				}
 			}
-			e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause})
+			checkin(t0, room, contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause})
 			e.reopen()
-			e.checkin("m1", "s1")
+			e.clock.Advance(time.Second)
+			checkin(e.clock.Now(), room)
 			e.tick()
 			got := e.job(j.ID)
 			if got.State != contract.StateQueued || got.Losses != 0 || got.ExecutionCause == nil ||
 				got.ExecutionCause.Code != contract.CauseDiskHeadroom || got.Hold == nil || got.Hold.Scope != "m1" ||
-				got.Hold.By == nil || !got.Hold.By.Equal(t0.Add(contract.EnvironmentRetryDelay)) {
+				got.Hold.By != nil || !strings.Contains(got.Hold.Clears, "more disk room") {
 				t.Fatalf("disk refusal after restart: state %s, losses %d, cause %+v, hold %+v", got.State, got.Losses, got.ExecutionCause, got.Hold)
+			}
+			if retry := find(checkin(t0, room+1<<30), contract.ActStart); retry != nil {
+				t.Fatalf("older disk sample cleared the wait: %+v", retry.Ref)
+			}
+			e.clock.Advance(time.Second)
+			checkin(e.clock.Now(), room+1<<30)
+			e.tick()
+			retry := find(checkin(e.clock.Now(), room+1<<30), contract.ActStart)
+			if retry == nil || retry.Ref.Job != j.ID {
+				t.Fatalf("fresh disk room did not retry the original job: %+v", retry)
 			}
 		})
 	}

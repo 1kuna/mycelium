@@ -61,6 +61,9 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	if m.Sample.DiskStale || m.Sample.DiskFull() {
 		return false
 	}
+	if retry, ok := j.DiskRetries[m.ID]; ok && retry.Waiting(m.Sample) {
+		return false
+	}
 	for _, variant := range j.Variants {
 		v := variant.ForInventory(m.Inventory)
 		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing != nil && missing.Key == recipe &&
@@ -87,6 +90,9 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	v := *r.v
 	if why := ruleOut(j.v, &v, m); why != "" {
 		return why, false
+	}
+	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
+		return retry.Reason, true
 	}
 	// Grants written before separate peaks were recorded still have
 	// their declared minimum, even though Expected holds the whole card.

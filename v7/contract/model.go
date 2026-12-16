@@ -759,6 +759,8 @@ type JobView struct {
 	PrivateDisk DiskNeeds  // input manifests and job disk declarations before selecting a host
 	Ephemeral   bool       // job-owned data must stay under its attempt's private root
 
+	DiskRetries map[string]DiskRetry `json:"-"`
+
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 
 	RetryReasons             map[string]string    `json:"-"` // public diagnosis for each worker retry delay

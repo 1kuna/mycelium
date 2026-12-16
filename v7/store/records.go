@@ -42,8 +42,9 @@ type Job struct {
 	Refused map[string]int `json:"refused,omitempty"`
 	// Preparation and launch share one retry deadline per worker. Older
 	// headroom waits have the deadline alone.
-	EnvironmentHeadroomUntil map[string]time.Time `json:"environment_headroom_until,omitempty"`
-	RetryReasons             map[string]string    `json:"retry_reasons,omitempty"`
+	EnvironmentHeadroomUntil map[string]time.Time          `json:"environment_headroom_until,omitempty"`
+	DiskRetries              map[string]contract.DiskRetry `json:"disk_retries,omitempty"`
+	RetryReasons             map[string]string             `json:"retry_reasons,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`
