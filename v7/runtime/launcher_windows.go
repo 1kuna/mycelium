@@ -145,21 +145,39 @@ func waitWindowsLauncher(ctx context.Context, process windows.Handle, listener n
 	return conn, nil
 }
 
-func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net.Listener, launch windowsLaunch) (net.Conn, error) {
+func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net.Listener, launch windowsLaunch, record func() error) (net.Conn, error) {
 	conn, err := waitWindowsLauncher(ctx, process, listener)
 	if err != nil {
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	err = json.NewEncoder(conn).Encode(launch)
-	if !stop() {
-		err = errors.Join(err, context.Cause(ctx))
+	if record != nil {
+		if err := record(); err != nil {
+			conn.Close()
+			return nil, err
+		}
 	}
-	if err != nil {
+	if err := writeWindowsLaunch(ctx, conn, launch); err != nil {
 		conn.Close()
 		return nil, err
 	}
 	return conn, nil
+}
+
+func writeWindowsLaunch(ctx context.Context, conn net.Conn, launch windowsLaunch) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	err := json.NewEncoder(conn).Encode(launch)
+	if !stop() {
+		return errors.Join(err, context.Cause(ctx))
+	}
+	return err
 }
 
 // RunChild dispatches the trusted bootstrap in the dedicated account. Any
