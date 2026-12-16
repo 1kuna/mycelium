@@ -7,8 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,76 @@ func TestActivationBackup(t *testing.T) {
 	copyDir := t.TempDir()
 	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(copyDir, "projection.db")))
 	must(t, RehearseUpgrade(t.Context(), copyDir, t.TempDir(), t.Output()))
+}
+
+func TestActivationClosedWAL(t *testing.T) {
+	env := newEnv(t)
+	env.submit(spec("backup"))
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	must(t, e.data.Close())
+	listing := func() []string {
+		names, err := filepath.Glob(filepath.Join(e.scratch, "*"))
+		must(t, err)
+		return names
+	}
+	before := listing()
+	must(t, RehearseUpgrade(t.Context(), e.scratch, t.TempDir(), t.Output()))
+	if after := listing(); !slices.Equal(before, after) {
+		t.Fatalf("backup directory changed: %v -> %v", before, after)
+	}
+	must(t, os.WriteFile(filepath.Join(e.scratch, "projection.db-wal"), []byte("uncheckpointed"), 0600))
+	if err := RehearseUpgrade(t.Context(), e.scratch, t.TempDir(), io.Discard); err == nil {
+		t.Fatal("ignored outstanding WAL")
+	}
+}
+
+func TestActivationMissingTargets(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"dependency", "replacement"} {
+			s := spec(id)
+			if id == "dependency" {
+				s.After = &contract.PieceDependency{Job: "missing"}
+			} else {
+				s.Supersedes = "missing"
+			}
+			if err := tx.PutJob(&store.Job{ID: id, Spec: s, State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	refusePartial(t, e, "dependency", "replacement")
+}
+
+func TestActivationDanglingReferences(t *testing.T) {
+	env := newEnv(t)
+	s := spec("family")
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	family := env.submit(s)
+	_, err := env.q.Cancel(t.Context(), family.ID)
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	// The old decision selects against the prior root. Both children still
+	// see their parent, even as that decision removes it.
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(time.Hour).UnixNano()}, workerChoices(e, 2))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		if _, err := loadControl(v, family.ID); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expected missing parent: %v", err)
+		}
+		for _, id := range family.FanOut.Children {
+			if _, err := loadControl(v, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	refusePartial(t, e, family.FanOut.Children...)
 }
 
 // An actual writer can introduce new payloads without changing a list
@@ -295,16 +366,15 @@ func legacyProjection(t *testing.T, e *executor) {
 	}))
 }
 
-func refusePartial(t *testing.T, e *executor, id string) {
+func refusePartial(t *testing.T, e *executor, ids ...string) {
 	t.Helper()
 	ctx := t.Context()
 	before := e.data.Current()
-	owner := &terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: before.Term, exec: e}
-	m := &Member{memberOwner: owner, exec: e, clock: owner.clock}
-	err := m.activate(ctx, before.Term)
+	err := rehearseActivation(ctx, e, t.Output())
 	var partial partialRecords
-	if !errors.As(err, &partial) || len(partial) != 1 || partial[0] != id || !strings.Contains(err.Error(), "legacy_partial=1") {
-		t.Fatalf("expected refusal for %s: %v", id, err)
+	want := slices.Sorted(slices.Values(ids))
+	if !errors.As(err, &partial) || !slices.Equal(partial, want) || !strings.Contains(err.Error(), fmt.Sprintf("legacy_partial=%d", len(ids))) {
+		t.Fatalf("expected refusal for %v: %v", ids, err)
 	}
 	if e.data.Current() != before {
 		t.Fatal("refusal changed root")

@@ -256,8 +256,16 @@ def convergence(cli, auth, version, expected, start, deadline, *, roster, artifa
 
 def save(path, value):
     tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(value, indent=2) + '\n')
+    with tmp.open('w') as out:
+        out.write(json.dumps(value, indent=2) + '\n')
+        out.flush()
+        os.fsync(out.fileno())
     tmp.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def deploy(cfg, timeout):

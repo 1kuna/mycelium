@@ -7,12 +7,13 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 )
 
 // Open a separate WAL reader. Neither copying the initial file nor
 // sending a suffix holds the projection writer or the queue connection.
-func seedReader(dir string) (*sql.DB, error) {
+func seedReader(dir string, immutable bool) (*sql.DB, error) {
 	path, err := filepath.Abs(filepath.Join(dir, "projection.db"))
 	if err != nil {
 		return nil, err
@@ -22,6 +23,23 @@ func seedReader(dir string) (*sql.DB, error) {
 		path = "/" + path
 	}
 	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
+	if immutable {
+		// SQLite skips journal recovery for immutable files. Only a closed,
+		// self-contained backup can be rehearsed this way.
+		for _, suffix := range []string{"-wal", "-journal"} {
+			info, err := os.Stat(filepath.Join(dir, "projection.db"+suffix))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if info.Size() != 0 {
+				return nil, errors.New("queue: rehearsal requires a checkpointed backup")
+			}
+		}
+		uri.RawQuery += "&immutable=1"
+	}
 	return sql.Open("sqlite", uri.String())
 }
 
@@ -29,7 +47,7 @@ func seedReader(dir string) (*sql.DB, error) {
 // directory through the logical snapshot protocol. The backup is only
 // read. A returned writer's physical identity never travels with the data.
 func RehearseCopy(ctx context.Context, dir, scratch string, limits Limits) (*Store, error) {
-	db, err := seedReader(dir)
+	db, err := seedReader(dir, true)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +90,7 @@ func RehearseCopy(ctx context.Context, dir, scratch string, limits Limits) (*Sto
 // CopySeed makes a closed, self-contained image. Transport it before
 // asking for changes since its embedded sequence.
 func CopySeed(ctx context.Context, dir, dst string) error {
-	db, err := seedReader(dir)
+	db, err := seedReader(dir, false)
 	if err != nil {
 		return err
 	}
@@ -85,7 +103,7 @@ func CopySeed(ctx context.Context, dir, dst string) error {
 // includes deletions and derived keys. A receiver can skip any number
 // of intermediate roots and validates the new root before committing.
 func SendSeed(ctx context.Context, dir string, base Root, out io.Writer) error {
-	db, err := seedReader(dir)
+	db, err := seedReader(dir, false)
 	if err != nil {
 		return err
 	}

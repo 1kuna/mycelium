@@ -51,8 +51,10 @@ func liveReferences(v *paged.View) (jobNames, error) {
 }
 
 type activationRow struct {
-	row   int64
-	links store.JobLinks
+	id       string
+	children []string
+	row      int64
+	links    store.JobLinks
 
 	assets []paged.Key
 }
@@ -67,6 +69,46 @@ func (ids partialRecords) Error() string {
 
 type activation struct {
 	rows []activationRow
+}
+
+// Validate the complete candidate index before writing its first key.
+// A reference may point forward in row order. The empty link is the
+// representation of an absent optional reference.
+func (x *activation) checkReferences(attempts map[string]int, partial jobNames) {
+	empty := sha256.Sum256(nil)
+	jobs := make(map[[sha256.Size]byte]bool, len(x.rows))
+	parents := map[string][sha256.Size]byte{}
+	for _, job := range x.rows {
+		digest := sha256.Sum256([]byte(job.id))
+		jobs[digest] = true
+		for _, child := range job.children {
+			if _, exists := parents[child]; exists {
+				partial[job.id] = true
+			}
+			parents[child] = digest
+		}
+	}
+	for _, job := range x.rows {
+		for _, target := range job.links {
+			if target != empty && !jobs[target] {
+				partial[job.id] = true
+			}
+		}
+		for _, child := range job.children {
+			if !jobs[sha256.Sum256([]byte(child))] {
+				partial[job.id] = true
+			}
+		}
+		parent, listed := parents[job.id]
+		if listed && parent != job.links[0] || !listed && job.links[0] != empty {
+			partial[job.id] = true
+		}
+	}
+	for id := range attempts {
+		if !jobs[sha256.Sum256([]byte(id))] {
+			partial[id] = true
+		}
+	}
 }
 
 func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base paged.Root) error {
@@ -115,7 +157,7 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 			}
 			if j.Spec.SubmissionKey != "" && j.Parent == "" {
 				binding, err := submissionRow(v, &j)
-				if err != nil {
+				if err != nil && !errors.Is(err, paged.ErrMissing) {
 					return err
 				}
 				if binding == 0 {
@@ -146,12 +188,13 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 			if err != nil {
 				return err
 			}
-			x.rows = append(x.rows, activationRow{row: row, assets: payloadRanges(&j, 0), links: links})
+			x.rows = append(x.rows, activationRow{id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links})
 			return nil
 		})
 		if err != nil {
 			return err
 		}
+		x.checkReferences(counts, partial)
 		if len(partial) > 0 {
 			ids := make(partialRecords, 0, len(partial))
 			for id := range partial {

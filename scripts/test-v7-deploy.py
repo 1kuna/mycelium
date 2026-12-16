@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -120,6 +121,21 @@ exit "$(cat "$4/result")"
                                 publish=fake_publish, status=status, upgrade_queue=upgrade,
                                 convergence=convergence, run=Mock(side_effect=AssertionError)), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                # Lose the directory sync after replacement. The queue must
+                # still be serving and a retry must sync the saved intent.
+                intent = Path(tmp) / 'commit.json'
+                fsync = os.fsync
+
+                def fail_intent_sync(fd):
+                    if (stat.S_ISDIR(os.fstat(fd).st_mode) and
+                            json.loads(intent.read_text()).get('upgrade_from') == 'old'):
+                        raise OSError('intent not durable')
+                    fsync(fd)
+
+                with patch.object(os, 'fsync', side_effect=fail_intent_sync):
+                    with self.assertRaisesRegex(OSError, 'intent not durable'):
+                        deploy.deploy(cfg, 1)
+                upgrade.assert_not_called()
                 with self.assertRaises(subprocess.CalledProcessError):
                     deploy.deploy(cfg, 1)
                 self.assertEqual(deploy.deploy(cfg, 1), 0)
