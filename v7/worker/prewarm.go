@@ -66,7 +66,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	ram := w.preparationRAM(w.sample)
 	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.DiskFull() ||
-		w.prepFailures[r.Key].WaitingForBuildRAM(w.sample) {
+		w.prepFailures[r.Key].WaitingForBuildRAM(w.sample, ram) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
@@ -112,13 +112,13 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		retry := w.clock.Now().Add(contract.EnvironmentRetryDelay)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
-		case failure.LaunchFaultCode() != "":
-			report.Cause, report.Detail = failure, failure.Reason
 		case !buildFailed && headroom != nil && headroom.Code == contract.CauseMemoryHeadroom:
-			reading := w.sample.BuildRAMReading()
-			report.RetryAt, report.RetryRAM = nil, &reading
+			report.RetryAt = nil
+			report.RetryRAM = &contract.BuildRAMWait{At: w.sample.At, Room: ram}
 			report.Detail = "waiting for more RAM for the environment build"
 			w.requestSample()
+		case failure.LaunchFaultCode() != "":
+			report.Cause, report.Detail = failure, failure.Reason
 		case !buildFailed && (pressureStoppedBuild || headroom != nil):
 			report.Detail = "waiting for host or disk headroom to retry the build"
 		case failure.Code == contract.CauseEnvironmentNotReady:

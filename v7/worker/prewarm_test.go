@@ -350,6 +350,14 @@ func TestPreparationInstallerOOMWaitsForHeadroom(t *testing.T) {
 		t.Fatal("time alone cleared the RAM wait")
 	}
 	w.sample.Pools[0].FreeBytes = 10 << 30
+	w.attempts[ref1] = &attempt{phase: contract.PhaseRunning,
+		launch: contract.Launch{Expected: map[string]uint64{"ram": 2 << 30}}}
+	w.applyPreparation(reply)
+	if w.preparation != nil {
+		w.stopPreparation()
+		t.Fatal("already reserved RAM cleared the wait")
+	}
+	delete(w.attempts, ref1)
 	w.applyPreparation(reply)
 	defer w.stopPreparation()
 	select {

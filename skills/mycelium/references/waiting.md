@@ -131,8 +131,6 @@ consumes the window. `start_by` and `give_up_at` never pause.
 For a cold isolated Python build, `myce status` shows the bytes needed
 and the bytes available above the disk floor. When the worker records a larger reservation after `build_disk_limit`,
 the build can retry as soon as fresh disk evidence shows room for it.
-After an installer runs out of RAM during background preparation, the worker
-can retry on a fresh reading that shows more room.
 Infrastructure interruptions requeue it at most
 twice; its own failures don't retry. Other classes fail at the third
 infrastructure loss.
@@ -153,6 +151,9 @@ infrastructure loss.
 - `extension` (`name`, `version`, `digest`): the registered extension it runs,
   from its first grant. It stays after the job succeeds, fails or is cancelled;
   cite this `digest` as the exact extension a finished job ran.
+An installer that exhausts its background RAM allocation can retry when a
+fresh reading supports a larger allocation.
+
 - `environment_preparation`: the worker preparing the next missing recipe
   and its state. A route needs its main and sidecar images ready before it
   can receive a grant. If a worker loses build isolation, the job can use

@@ -433,12 +433,12 @@ type EnvironmentPreparation struct {
 	State          string         `json:"state"`
 	Detail         string         `json:"detail,omitempty"`
 	RetryAt        *time.Time     `json:"retry_at,omitempty"`
-	CleanupRAM     uint64         `json:"cleanup_ram,omitempty"` // already charged to the attempt grant
-	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
+	CleanupRAM     uint64         `json:"cleanup_ram,omitempty"`     // already charged to the attempt grant
 	CleanupElapsed time.Duration  `json:"cleanup_elapsed,omitempty"` // time waiting for installer stop and exit on the worker
 	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // live build only, measured on the worker's clock
 	PrepareID      string         `json:"prepare_id,omitempty"`      // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`           // absent for resource waits
+	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
 }
 
 // OtherPreparation returns the recipe occupying the worker's serial builder
@@ -453,30 +453,15 @@ func OtherPreparation(reports map[string]EnvironmentPreparation, key string) str
 	return first
 }
 
-// BuildRAMWait records the RAM reading when the worker could not allocate
-// memory for an installer.
+// BuildRAMWait records the failed allocation budget and the newest sample
+// the worker had when it observed the installer refusal.
 type BuildRAMWait struct {
 	At   time.Time `json:"at"`
 	Room uint64    `json:"room"`
 }
 
-func (s Sample) BuildRAMReading() BuildRAMWait {
-	reading := BuildRAMWait{At: s.At}
-	for _, pool := range s.Pools {
-		if pool.Name == "ram" && !pool.BlocksStart() {
-			reading.Room = min(pool.Ceiling(), pool.FreeBytes-min(pool.FreeBytes, pool.AdmissionReserve()))
-			break
-		}
-	}
-	return reading
-}
-
-func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample) bool {
-	if p.RetryRAM == nil {
-		return false
-	}
-	current := sample.BuildRAMReading()
-	return sample.MemoryStale || !current.At.After(p.RetryRAM.At) || current.Room <= p.RetryRAM.Room
+func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample, room uint64) bool {
+	return p.RetryRAM != nil && (sample.MemoryStale || !sample.At.After(p.RetryRAM.At) || room <= p.RetryRAM.Room)
 }
 
 // EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
