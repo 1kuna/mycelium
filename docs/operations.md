@@ -376,7 +376,7 @@ inventory and reference checks as activation. It prints `preflight`, job
 and attempt counts, and rows per second. The service pause also includes
 stopping the service, publishing the index, approving the release and
 starting the new service. Only the exclusive writer publishes the index.
-Any `legacy_partial=N` above zero includes up to five job IDs.
+Any `legacy_partial=N` above zero lists every affected job ID.
 Leave the previous service running for another retention pass and repeat
 on a fresh copy. Investigate persistent IDs before proceeding.
 

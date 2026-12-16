@@ -64,7 +64,7 @@ type activationRow struct {
 type partialRecords []string
 
 func (ids partialRecords) Error() string {
-	return fmt.Sprintf("queue: activation refused, legacy_partial=%d jobs=%s", len(ids), strings.Join(ids[:min(5, len(ids))], ", "))
+	return fmt.Sprintf("queue: activation refused, legacy_partial=%d jobs=%s", len(ids), strings.Join(ids, ", "))
 }
 
 type activation struct {
