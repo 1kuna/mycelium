@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -480,6 +481,33 @@ func TestPagedAdmission(t *testing.T) {
 	err = s.Update(ctx, base, Position{1, 1, 1}, func(b *Batch) error { return b.Put(Key{Space: Fact}, 0, 1<<20, pattern('y')) })
 	if err == nil || s.Current() != base {
 		t.Fatalf("capacity failure published: %v", err)
+	}
+	checkReleased(t, s)
+}
+
+func TestCancelledInputTransaction(t *testing.T) {
+	s := open(t, t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := s.InputStep(ctx, s.Current(), func(v *View) error {
+		v.readPool().SetMaxOpenConns(1)
+		cancel()
+		// Getting the only connection back proves database/sql has already
+		// rolled the step back before its next statement.
+		conn, err := v.readPool().Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		var n int
+		err = v.step.Tx.QueryRow("SELECT 1").Scan(&n)
+		if !errors.Is(err, sql.ErrTxDone) {
+			t.Fatalf("rollback: %v", err)
+		}
+		return err
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("input error: %v", err)
 	}
 	checkReleased(t, s)
 }

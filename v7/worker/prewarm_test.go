@@ -236,6 +236,21 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 	}
 }
 
+func TestPreparationWithMeasuredDiskGrowthHasNoRetryDelay(t *testing.T) {
+	h := newHarness(t)
+	cause := contract.Cause{Operation: "environment", Class: contract.BuildReservationGrew,
+		Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticDiskLimit}
+	h.w.cfg.Envs = failedPreparation{cause: cause, err: syscall.ENOSPC}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	p := &preparation{key: "image", id: "request", cancel: cancel, done: make(chan struct{})}
+	h.w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, ImageKey: p.key}, 1)
+	report := h.w.checkin().Environments[p.key]
+	if report.PrepareID != p.id || report.Cause == nil || report.Cause.Class != contract.BuildReservationGrew ||
+		report.Cause.DetailCode != contract.BuildDiagnosticDiskLimit || report.RetryAt != nil {
+		t.Fatalf("the next build must wait for its larger disk reservation, without a retry delay: %+v", report)
+	}
+}
+
 func TestPreparationInstallerEvidence(t *testing.T) {
 	const lock = "× Failed to download and build fixture-client\n╰─▶ Timeout (300s) when waiting for lock on a private repository"
 	for _, tc := range []struct {

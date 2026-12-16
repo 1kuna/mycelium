@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"time"
 
@@ -38,6 +39,18 @@ type CommandProgram struct {
 }
 
 type stepObserver struct{}
+
+type checkinSpillCapability struct{}
+
+// RequireCheckinSpill checks all authenticated peers before a replicated
+// leader can spill a new round. Standalone execution has no peer gate,
+// and committed commands replay independently of the current connections.
+func RequireCheckinSpill(ctx context.Context) error {
+	if ready, ok := ctx.Value(checkinSpillCapability{}).(func() bool); ok && !ready() {
+		return fmt.Errorf("%w: check-in spill requires all peers to support it", ErrUnavailable)
+	}
+	return nil
+}
 
 // StepCompleted reports a durable checkpoint. Peer traffic, retries and
 // scheduling a new goroutine are not evidence of executor progress.

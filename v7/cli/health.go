@@ -114,6 +114,9 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		} else {
 			fmt.Fprintf(&text, "\n%s  %.2f idle device or CPU pool hours these gaps kept you from\n", m.ID, m.Idle.Opportunity)
 		}
+		for _, d := range m.Devices {
+			printDeviceFit(&text, d)
+		}
 		for _, state := range []string{contract.EnvironmentPending, contract.EnvironmentBuilding, contract.EnvironmentReady, contract.EnvironmentFailed} {
 			if n := m.Environments[state]; n > 0 {
 				fmt.Fprintf(&text, "  Environment %s for %d waiting %s.\n", state, n, plural(n, "job"))
@@ -147,6 +150,25 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	}
 	_, err := io.WriteString(out, text.String())
 	return err
+}
+
+func printDeviceFit(out io.Writer, d contract.DeviceFit) {
+	switch {
+	case d.Job != "":
+		fmt.Fprintf(out, "  %s can take %s now.\n", d.Slot, d.Job)
+	case len(d.Obstacles) == 0:
+		fmt.Fprintf(out, "  %s has no waiting work for its backend.\n", d.Slot)
+	default:
+		fmt.Fprintf(out, "  %s has no feasible waiting job.\n", d.Slot)
+	}
+	for _, o := range d.Obstacles {
+		fmt.Fprintf(out, "    %s for %s (%s).\n", strings.ReplaceAll(o.Kind, "_", " "), o.Job, o.Detail)
+	}
+	if d.Change != nil {
+		fmt.Fprintf(out, "    %s to admit %s.\n", d.Change.Description(), d.Change.Job)
+	} else if len(d.Obstacles) > 0 && d.Job == "" {
+		fmt.Fprintln(out, "    No single change was verified to admit work here.")
+	}
 }
 
 func plural(n int, noun string) string {

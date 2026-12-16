@@ -3,6 +3,7 @@ package shared
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -84,6 +85,56 @@ func TestPeerTLSBinding(t *testing.T) {
 	bad.cluster[0]++
 	if _, err := bad.tlsConfig(controlPeer, true); err == nil {
 		t.Fatal("accepted foreign cluster")
+	}
+}
+
+func TestCheckinSpillNegotiation(t *testing.T) {
+	network := &peerNetwork{routes: map[uint64]*peerRoute{2: {}, 3: {}}}
+	ctx := context.WithValue(t.Context(), checkinSpillCapability{}, network.checkinSpillReady)
+	if !errors.Is(RequireCheckinSpill(ctx), ErrUnavailable) {
+		t.Fatal("disconnected peers counted as capable")
+	}
+	connect := func(member uint64, legacy bool) {
+		cluster := [16]byte{1}
+		a := membertest.Identity(t, PeerName(cluster, 1), 1)
+		b := membertest.Identity(t, PeerName(cluster, member), member)
+		client, err := (peerIdentity{cluster, 1, member, a, b.Leaf}).tlsConfig(controlPeer, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server, err := (peerIdentity{cluster, member, 1, b, a.Leaf}).tlsConfig(controlPeer, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if legacy {
+			server.NextProtos = []string{"myce-raft/1/1"}
+		}
+		left, right := net.Pipe()
+		t.Cleanup(func() { left.Close(); right.Close() })
+		conn := tls.Client(left, client)
+		handshake, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- tls.Server(right, server).HandshakeContext(handshake) }()
+		if err := conn.HandshakeContext(handshake); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		network.routes[member].writer.Store(&peerWriter{sockets: &peerSockets{control: conn}})
+	}
+	connect(2, false)
+	connect(3, true)
+	if !errors.Is(RequireCheckinSpill(ctx), ErrUnavailable) {
+		t.Fatal("legacy peer counted as capable")
+	}
+	connect(3, false)
+	if err := RequireCheckinSpill(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := RequireCheckinSpill(t.Context()); err != nil {
+		t.Fatal("standalone needs no peer capability", err)
 	}
 }
 

@@ -883,6 +883,7 @@ type Plan struct {
 	Reasons    map[string]Reason // every non-running, non-terminal job
 	Fences     []Fence
 	Idle       []IdleSlot
+	DeviceFits []DeviceFit `json:",omitempty"`
 	Capacity   []CapacityAction
 	Ranked     []string                     // job IDs in rank order (status and tests read it)
 	VolumeNeed map[string]map[string]uint64 `json:",omitempty"` // worker -> volume -> headroom needed

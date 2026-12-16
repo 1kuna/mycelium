@@ -30,7 +30,7 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p.placeRanked()
 	p.settle()
 	p.prefetch()
-	p.out.Idle = p.idle(p.advise())
+	p.out.Idle, p.out.DeviceFits = p.idle(p.advise())
 	p.replicaDevices()
 	return p.out
 }
@@ -47,7 +47,6 @@ func (p *pass) placeRanked() {
 }
 
 type pass struct {
-	fits          fitIndex
 	drain         *drainSearch
 	claims        []*fence
 	s             *contract.Snapshot
@@ -67,7 +66,6 @@ type job struct {
 	rank    rankKey
 	yield   *fence // room owed to the named waiter while choosing this job's route
 	started *route
-	here    map[string]contract.Reason // what blocks it on each machine
 }
 
 func newPass(s *contract.Snapshot) *pass {
@@ -81,7 +79,7 @@ func newPass(s *contract.Snapshot) *pass {
 	}
 	for i := range s.Jobs {
 		jv := &s.Jobs[i]
-		j := &job{v: jv, rank: p.rankOf(jv), here: map[string]contract.Reason{}}
+		j := &job{v: jv, rank: p.rankOf(jv)}
 		p.jobs[jv.ID] = j
 		switch {
 		case jv.State.Terminal():
