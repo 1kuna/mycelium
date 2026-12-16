@@ -362,7 +362,9 @@ the publisher and fixing forward. Keep the running service in charge.
 ### Diagnose queue retention on a copy
 
 Queue releases use normal online approval. This release runs record
-retention in report-only mode. The queue service log entries prefixed
+retention in report-only mode. Eligibility and seed witnesses use one
+pinned projection root. The report builds a private control image without
+refreshing it during publication. The queue service log entries prefixed
 `queue retention report:` give the cutoff, roots, verified conversion
 sequence, eligible family IDs and sizes, retained families and reasons, and
 the job IDs and rows that would receive conversion evidence. The final entry

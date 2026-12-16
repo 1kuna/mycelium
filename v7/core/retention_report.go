@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -40,29 +39,38 @@ func (m *Member) reportRetention(ctx context.Context) (err error) {
 
 	meter := new(paged.ReadMeter)
 	ctx = meter.Context(ctx)
-	if err := m.exec.ensureRetention(ctx); err != nil {
-		return err
-	}
-	witnesses, conversionErr := m.reportConversion(ctx)
-	if conversionErr != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		log.Printf("queue retention report: phase=conversion status=incomplete reason=%q", conversionErr)
-	}
-	var eligible, ambiguous, examined int
-	lastProgress := clock.Now()
-	err = m.reportRetentionRows(ctx, func(v *paged.View, next uint64) (uint64, error) {
-		x := new(jobExpiry)
+	return m.withRetentionReportRoot(ctx, func(v *paged.View, seed *store.Tx) error {
 		root := v.Root()
-		count := 0
-		if err := x.selectFamily(v, next, func(row int64) (*pagedJob, []int64, error) {
-			count++
-			return m.exec.retention.familyAt(root, row, cutoff, witnesses)
-		}); err != nil {
-			return next, err
+		log.Printf("queue retention report: phase=control-image root=%x sequence=%d cutoff=%s", root.Digest, root.Sequence, cutoff.UTC().Format(time.RFC3339Nano))
+		image, err := retentionControlAt(v)
+		if err != nil {
+			return err
 		}
-		examined += count
+		witnesses := make(map[int64]string)
+		if seed != nil {
+			if err := planRows(v, store.Jobs, func(v *paged.View, row int64) error {
+				return reportWitness(v, seed, row, witnesses)
+			}); err != nil {
+				return err
+			}
+		}
+		return reportEligibleFamilies(v, image, witnesses, cutoff, start, meter, seed != nil)
+	})
+}
+
+func reportEligibleFamilies(v *paged.View, image *retentionControl, witnesses map[int64]string, cutoff, start time.Time, meter *paged.ReadMeter, conversionComplete bool) error {
+	clock := contract.SystemClock{}
+	lastProgress := clock.Now()
+	root := v.Root()
+	var eligible, ambiguous, examined int
+	for next := uint64(0); ; {
+		x := new(jobExpiry)
+		if err := x.selectFamily(v, next, func(row int64) (*pagedJob, []int64, error) {
+			examined++
+			return image.candidate(row, cutoff, witnesses)
+		}); err != nil {
+			return err
+		}
 		for _, finding := range x.findings {
 			ambiguous++
 			log.Printf("queue retention report: root=%x outcome=retain id=%q reason=%q", root.Digest, finding.id, finding.reason)
@@ -75,18 +83,22 @@ func (m *Member) reportRetention(ctx context.Context) (err error) {
 			log.Printf("queue retention report: phase=eligibility elapsed=%s rows=%d pages=%d bytes=%d", clock.Now().Sub(start), examined, meter.Pages.Load(), meter.Bytes.Load())
 			lastProgress = clock.Now()
 		}
-		return x.next, nil
-	})
-	if err == nil {
-		log.Printf("queue retention report: status=complete elapsed=%s rows=%d pages=%d bytes=%d eligible=%d ambiguous=%d markers=%d conversion_complete=%t", clock.Now().Sub(start), examined, meter.Pages.Load(), meter.Bytes.Load(), eligible, ambiguous, len(witnesses), conversionErr == nil)
+		next = x.next
+		if next == 0 {
+			break
+		}
 	}
-	return err
+	if err := v.Context().Err(); err != nil {
+		return err
+	}
+	log.Printf("queue retention report: status=complete root=%x elapsed=%s rows=%d pages=%d bytes=%d eligible=%d ambiguous=%d markers=%d conversion_complete=%t", root.Digest, clock.Now().Sub(start), examined, meter.Pages.Load(), meter.Bytes.Load(), eligible, ambiguous, len(witnesses), conversionComplete)
+	return nil
 }
 
-// reportConversion uses the same sealed-source and surviving-prefix proof as
-// proof import. Verified witnesses are local to the report. As in the importer,
-// a witness applies only to the same job identity and row.
-func (m *Member) reportConversion(ctx context.Context) (map[int64]string, error) {
+// Verify the sealed baseline before pinning the projection for the report.
+// The pin spans image construction, marker verification and eligibility.
+// The private image is never registered with the publication path.
+func (m *Member) withRetentionReportRoot(ctx context.Context, inspect func(*paged.View, *store.Tx) error) error {
 	var pin string
 	var root paged.Root
 	err := m.bulkRead(ctx, func(v *paged.View) error {
@@ -95,17 +107,39 @@ func (m *Member) reportConversion(ctx context.Context) (map[int64]string, error)
 		pin, err = v.ConversionPin()
 		return err
 	})
-	if err != nil {
-		return nil, err
+	if err == nil {
+		var inspecting bool
+		err = m.withVerifiedRetentionSeed(ctx, root, pin, func(sequence uint64, seed *store.Tx) error {
+			return m.bulkRead(ctx, func(v *paged.View) error {
+				if v.Root().Cluster != root.Cluster {
+					return store.ErrManifest
+				}
+				if err := bindRetentionProof(v, retentionProofHeader{Pin: pin, Sequence: sequence}, v.Root().Sequence); err != nil {
+					return err
+				}
+				inspecting = true
+				return inspect(v, seed)
+			})
+		})
+		if err == nil || inspecting {
+			return err
+		}
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	log.Printf("queue retention report: phase=conversion status=incomplete reason=%q", err)
+	return m.bulkRead(ctx, func(v *paged.View) error { return inspect(v, nil) })
+}
+
+func (m *Member) withVerifiedRetentionSeed(ctx context.Context, root paged.Root, pin string, inspect func(uint64, *store.Tx) error) error {
 	log.Printf("queue retention report: phase=verify-conversion root=%x", root.Digest)
-	witnesses := make(map[int64]string)
 	seedPath := filepath.Join(m.exec.scratch, "seed.db")
 	clock := contract.SystemClock{}
 	start := clock.Now()
 	batchStart := start
 	var rows, bytes, batchBytes int64
-	err = store.ConversionHistoryFiles(ctx, m.config.DB, seedPath, fmt.Sprintf("%x", root.Cluster), pin, func(n int64, row bool) {
+	return store.ConversionHistoryFiles(ctx, m.config.DB, seedPath, fmt.Sprintf("%x", root.Cluster), pin, func(n int64, row bool) {
 		bytes += n
 		batchBytes += n
 		if batchBytes >= 1<<20 {
@@ -128,19 +162,8 @@ func (m *Member) reportConversion(ctx context.Context) (map[int64]string, error)
 			return store.ErrManifest
 		}
 		log.Printf("queue retention report: phase=conversion sequence=%d baseline=verified rows=%d bytes=%d", sequence, rows, bytes)
-		return m.reportRetentionRows(ctx, func(v *paged.View, next uint64) (uint64, error) {
-			if err := bindRetentionProof(v, retentionProofHeader{Pin: pin, Sequence: sequence}, v.Root().Sequence); err != nil {
-				return next, err
-			}
-			return scanRows(v, store.Jobs, next, func(row int64) (bool, error) {
-				return false, reportWitness(v, seed, row, witnesses)
-			})
-		})
+		return inspect(sequence, seed)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return witnesses, nil
 }
 
 func reportWitness(v *paged.View, seed *store.Tx, row int64, witnesses map[int64]string) error {
@@ -180,30 +203,4 @@ func reportUnconfirmed(v *paged.View, id string, err error) error {
 	}
 	log.Printf("queue retention report: root=%x outcome=unconfirmed-marker id=%q reason=%q", v.Root().Digest, id, err)
 	return nil
-}
-
-// Match the serving expiry batch size and duty cycle. Each batch uses the
-// bulk reader, and waiting never holds that reader or a publishing lock.
-func (m *Member) reportRetentionRows(ctx context.Context, visit func(*paged.View, uint64) (uint64, error)) error {
-	clock := contract.SystemClock{}
-	var next uint64
-	for {
-		start := clock.Now()
-		err := m.bulkRead(ctx, func(v *paged.View) error {
-			n, err := visit(v, next)
-			if err == nil {
-				next = n
-			}
-			return err
-		})
-		stale := errors.Is(err, errExpiryBaseMoved)
-		if err != nil && !stale || err == nil && next == 0 {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-clock.After(3 * clock.Now().Sub(start)):
-		}
-	}
 }
