@@ -253,7 +253,10 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 		if req.PrivateRoot != "" && !isImageRecipe(req.Recipe) && !publicPythonRecipe(req.Recipe) {
 			return marker{}, false, viewUnavailable("no verified image is ready. Shared uv.lock builds need verified public registry wheels for every dependency")
 		}
-		return marker{}, false, unavailableImage(req, "environment image is no longer ready")
+		if isImageRecipe(req.Recipe) {
+			return marker{}, false, cacheMiss(recipe)
+		}
+		return marker{}, false, viewUnavailable("environment image is no longer ready")
 	}
 	if req.ViewRoot != "" && !req.ForceImageCopy && (!isImageRecipe(req.Recipe) || req.ImageCopyRoot == "") {
 		if err := c.probeView(ctx, req); err != nil {

@@ -212,7 +212,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				j.LastRAMRetry = w.now
 				w.replanRAM = a.Machine
 			}
-		} else {
+		} else if !environmentWait || cause.DetailCode != contract.EnvironmentCacheMiss {
 			deferWorker(j, a.Machine, cause, w.now)
 		}
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))

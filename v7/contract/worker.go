@@ -492,6 +492,7 @@ const CauseBuildCleanup = "build_cleanup_pending"
 const BuildCleanupStopFailed = "installer_stop_failed"
 
 const CauseEnvironmentNotReady = "environment_not_ready"
+const EnvironmentCacheMiss = "cache_miss"
 
 const (
 	CauseDiskHeadroom   = "disk_headroom"

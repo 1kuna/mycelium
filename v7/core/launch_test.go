@@ -143,6 +143,57 @@ func TestUpgradeKeepsExistingHeadroomDelay(t *testing.T) {
 	}
 }
 
+func TestEnvironmentCacheMissRetriesAfterPublication(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+			CPUCores: 1, Cards: 1, MinDeviceBytes: 1 << 30,
+			Environment: &contract.EnvironmentRecipe{Key: "image", Backend: "uv"},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	check := func(ready []string, reports ...contract.AttemptReport) contract.CheckinReply {
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "worker", Session: "session",
+			Inventory: &inv, Prewarm: true, Ready: ready, Attempts: reports,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+				{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+				{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
+			}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	ready := []string{"image"}
+	check(ready)
+	s := spec("x")
+	s.Class = "production"
+	j := e.submit(s)
+	e.tick()
+	first := find(check(ready), contract.ActStart)
+	if first == nil || !first.Launch.CacheOnly {
+		t.Fatalf("missing initial cache-only grant: %+v", first)
+	}
+	check(nil, contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused,
+		Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady,
+			DetailCode: contract.EnvironmentCacheMiss, Reason: "the environment cache is no longer ready"}})
+	e.tick()
+	if r := check(nil); r.PrepareKey != "image" || find(r, contract.ActStart) != nil {
+		t.Fatalf("lost cache should request preparation before a new launch: %+v", r)
+	}
+	e.clock.Advance(time.Second)
+	check(ready)
+	e.tick()
+	if next := find(check(ready), contract.ActStart); next == nil || next.Ref.Job != j.ID {
+		t.Fatalf("published cache did not reoffer job %s: %+v", j.ID, next)
+	}
+}
+
 func TestRepeatedLaunchRefusalUsesInfrastructureBudget(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()

@@ -709,6 +709,20 @@ func environmentNotReady(reason string) error {
 	return &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady}, Err: errors.New(reason)}
 }
 
+// CacheMiss identifies the local recipe whose previously advertised
+// publication could no longer be acquired.
+type CacheMiss struct{ Key string }
+
+func (*CacheMiss) Error() string { return "the environment cache is no longer ready" }
+
+func cacheMiss(key string) error {
+	miss := &CacheMiss{Key: key}
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady,
+		DetailCode: contract.EnvironmentCacheMiss, Reason: miss.Error(),
+	}, Err: miss}
+}
+
 // acquire holds an environment from the start of preparation through Release.
 // Claim it under the key lock so the sweep cannot evict it before launch.
 func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ contract.Activation, err error) {
@@ -729,7 +743,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			act.ViewReason = viewReason
 			return act, nil
 		}
-		return contract.Activation{}, environmentNotReady("environment cache is no longer ready")
+		return contract.Activation{}, cacheMiss(r.Key)
 	}
 	var unlock func()
 	if req.BackgroundRAM > 0 {

@@ -4028,6 +4028,28 @@ func TestDiskFreshnessCachePublication(t *testing.T) {
 	}
 }
 
+func TestEnvironmentCacheMissWithdrawsPublication(t *testing.T) {
+	h := newHarness(t)
+	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
+		FreeBytes: 50 << 30, RoomBytes: 15 << 30}}
+	h.w.cfg.Envs = publishedRecipes{keys: []string{"missing", "other"}}
+	h.w.observe(h.ctx, true)
+	cache := env.New(t.TempDir(), nil, h.runner)
+	_, err := cache.Prepare(t.Context(), contract.EnvRequest{CacheOnly: true, Recipe: contract.EnvironmentRecipe{Key: "missing"}})
+	if err == nil {
+		t.Fatal("missing cache was acquired")
+	}
+	a := h.w.newAttempt(contract.Launch{Ref: ref1, Logs: "none"}, record{})
+	defer a.cancel()
+	h.w.attempts[ref1] = a
+	h.w.refuse(a, causeOf(err, contract.CauseEnvironmentBuildFailed), err)
+	c := h.w.checkin()
+	if !slices.Equal(c.Ready, []string{"other"}) || len(c.Attempts) != 1 || c.Attempts[0].Cause == nil ||
+		c.Attempts[0].Cause.DetailCode != contract.EnvironmentCacheMiss {
+		t.Fatalf("missing recipe was not withdrawn with the refusal: ready %v, reports %+v", c.Ready, c.Attempts)
+	}
+}
+
 // The owner changes the storage reservation in the installed config; the
 // running worker applies it at its next disk pass, without a restart.
 func TestStorageReservationChangesWithoutRestart(t *testing.T) {
