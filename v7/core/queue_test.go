@@ -2247,6 +2247,63 @@ func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
 	}
 }
 
+func TestBackgroundOwnerLockRejectionKeepsOutput(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+			CPUCores: 1, Cards: 1, MinDeviceBytes: 1 << 30,
+			Environment: &contract.EnvironmentRecipe{Key: "lock", Backend: "uv", LockFile: "uv.lock"},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	c := contract.Checkin{Machine: "worker", Session: "s", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+			{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+			{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
+		}}}
+	check := func() contract.CheckinReply {
+		t.Helper()
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	check()
+	spec := spec("x")
+	spec.Class = "production"
+	j := e.submit(spec)
+	e.tick()
+	build := check()
+	if build.PrepareID == "" || !build.PrepareLogs {
+		t.Fatalf("missing logged background preparation: %+v", build)
+	}
+	const output = "TOML parse error at line 4, column 11\n4 | package = true"
+	c.Environments = map[string]contract.EnvironmentPreparation{"lock": {
+		State: contract.EnvironmentFailed, PrepareID: build.PrepareID,
+		Cause: &contract.Cause{Operation: "environment", Class: "job", Code: "job_environment_invalid",
+			Reason: "uv rejected the contents of uv.lock at line 4, column 11; regenerate the lock"},
+	}}
+	c.PreparationLog = &contract.PreparationLog{PrepareID: build.PrepareID, Tail: output}
+	check()
+	e.tick()
+	check() // replay after settlement
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.Losses != 0 ||
+		got.DiagnosticCode != "job_environment_invalid" || !strings.Contains(got.Reason, "line 4, column 11") {
+		t.Fatalf("invalid lock did not fail as an owner error: %+v", got)
+	}
+	logs, err := e.q.Logs(e.ctx, j.ID, 0)
+	if err != nil || len(logs) != 1 || logs[0].Text != output+"\n" {
+		t.Fatalf("expected the installer's output exactly once: %+v %v", logs, err)
+	}
+}
+
 func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {

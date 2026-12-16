@@ -587,7 +587,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := localfs.CopyDiskTree(ctx, publish, os.DirFS(image), relocated, allocatePublication); err != nil {
 		return marker{}, err
 	}
-	if err := detachBuildVolume(ctx, stage); err != nil {
+	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
 		if canceled := ctx.Err(); canceled != nil {
 			return marker{}, canceled
 		}

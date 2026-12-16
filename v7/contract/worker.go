@@ -433,11 +433,38 @@ type EnvironmentPreparation struct {
 	State          string         `json:"state"`
 	Detail         string         `json:"detail,omitempty"`
 	RetryAt        *time.Time     `json:"retry_at,omitempty"`
+	RetryDisk      *BuildDiskWait `json:"retry_disk,omitempty"`
 	CleanupRAM     uint64         `json:"cleanup_ram,omitempty"`     // already charged to the attempt grant
 	CleanupElapsed time.Duration  `json:"cleanup_elapsed,omitempty"` // time waiting for installer stop and exit on the worker
 	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // live build only, measured on the worker's clock
 	PrepareID      string         `json:"prepare_id,omitempty"`      // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`           // absent for resource waits
+	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
+}
+
+// BuildDiskWait records the cache-volume reading at an allocation refusal.
+type BuildDiskWait struct {
+	At   time.Time `json:"at"`
+	Room uint64    `json:"room"`
+}
+
+func (s Sample) BuildDiskReading() BuildDiskWait {
+	reading := BuildDiskWait{At: s.DiskAt}
+	for _, v := range s.Disk {
+		if v.CacheRoot {
+			reading.Room = v.RoomBytes
+			break
+		}
+	}
+	return reading
+}
+
+func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) bool {
+	if p.RetryDisk != nil {
+		current := sample.BuildDiskReading()
+		return sample.DiskStale || !current.At.After(p.RetryDisk.At) || current.Room <= p.RetryDisk.Room
+	}
+	return p.RetryAt != nil && now.Before(*p.RetryAt)
 }
 
 // OtherPreparation returns the recipe occupying the worker's serial builder
@@ -450,6 +477,17 @@ func OtherPreparation(reports map[string]EnvironmentPreparation, key string) str
 		}
 	}
 	return first
+}
+
+// BuildRAMWait records the failed allocation budget and the newest sample
+// the worker had when it observed the installer refusal.
+type BuildRAMWait struct {
+	At   time.Time `json:"at"`
+	Room uint64    `json:"room"`
+}
+
+func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample, room uint64) bool {
+	return p.RetryRAM != nil && (sample.MemoryStale || !sample.At.After(p.RetryRAM.At) || room <= p.RetryRAM.Room)
 }
 
 // EnvironmentRetryDelay gives a worker time to recover headroom before trying again.

@@ -840,6 +840,7 @@ func (j *PagedJob) Restore(source Job) {
 		j.LastHold, j.PieceHolds, j.Outputs = source.LastHold, source.PieceHolds, source.Outputs
 		j.Checkpoint, j.Cause = source.Checkpoint, source.Cause
 		j.DiskRetries = source.DiskRetries
+		j.RAMRetries = source.RAMRetries
 	}
 	j.Fingerprint, j.Notify = source.Fingerprint, source.Notify
 	if !j.WorkerUpdated && j.StartBuildWait != nil {
