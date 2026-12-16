@@ -41,7 +41,7 @@ class ReleaseTests(unittest.TestCase):
                            worker_service="pending: Delegate=memory cpu -> Delegate=memory cpu io")
                 rows = [dict(id=name, fresh=name=="busy" or len(versions)==3,
                              inventory=inv, release=dict(version=versions[0])) for name in ("busy","away")]
-                return dict(queue_release=versions[0], machines=rows)
+                return dict(queue_release=versions[0], indexed_expiry=True, machines=rows)
 
             lost = subprocess.CalledProcessError(1, ["approve"])
             approve = Mock(side_effect=[lost, "ok", "ok"])
@@ -78,6 +78,11 @@ class ReleaseTests(unittest.TestCase):
             binary.chmod(0o755)
             candidate = b"""#!/bin/sh
 if test "$1" = version; then echo '{"version":"new"}'; exit 0; fi
+if test "$1 $2 $3" = "queue upgrade --dry-run"; then
+  test -f "$4/projection.db" || exit 8
+  echo rehearse >> "$4/../events"
+  exit 0
+fi
 test "$1 $2 $3" = "queue upgrade --apply" || exit 4
 test -x "$4/myce" || exit 5
 cat >/dev/null
@@ -105,6 +110,15 @@ exit "$(cat "$4/result")"
                 (root / 'result').write_text(str(code) + '\n')
                 deploy.upgrade_queue(dict(queue_upgrade=spec), root, target)
 
+            def build(out, version, targets):
+                self.assertEqual(targets, [('linux', 'amd64', '0')])
+                (out / spec['artifact']).write_bytes(candidate.replace(b'"new"', json.dumps(version).encode()))
+
+            with patch.multiple(deploy, clean_commit=lambda: 'commit', build=build):
+                deploy.rehearse_stopped(dict(queue_upgrade=spec))
+            self.assertEqual(events.read_text().splitlines(), ['stop', 'rehearse', 'start'])
+            self.assertIn('old', binary.read_text())
+            events.unlink()
             with self.assertRaisesRegex(ValueError, 'previous queue restarted'):
                 run(3)
             self.assertIn('old', binary.read_text())
@@ -126,7 +140,7 @@ exit "$(cat "$4/result")"
 real_run = subprocess.run
 def run(*args, **kwargs):
     result = real_run(*args, **kwargs)
-    if '--apply' in args[0]:
+    if os.environ['CRASH_AT'] in args[0]:
         os._exit(19)
     return result
 subprocess.run = run
@@ -134,16 +148,37 @@ subprocess.run = run
             script = script.replace("if __name__ == '__main__':", interrupt + "\nif __name__ == '__main__':")
             request = dict(previous='old', version='new', digest=target['artifacts'][spec['artifact']])
             header = json.dumps(dict(config=spec, request=request)).encode() + b'\n'
-            for code, expected in [(1, 'old'), (7, 'new')]:
+            for phase, code, expected in [('stop', 0, 'old'), ('--apply', 1, 'old'), ('--apply', 7, 'new')]:
+                events.unlink(missing_ok=True)
                 with sqlite3.connect(root / 'projection' / 'projection.db') as conn:
                     conn.execute("UPDATE generations SET root='old'")
                 binary.unlink()
                 binary.write_text('#!/bin/sh\necho \'{"version":"old"}\'\n')
                 binary.chmod(0o755)
                 (root / 'result').write_text(str(code) + '\n')
-                child = subprocess.run([sys.executable, '-c', script], input=header + candidate)
-                self.assertEqual(child.returncode, 19)
+                child = subprocess.run([sys.executable, '-c', script], input=header + candidate,
+                                       env=dict(os.environ, CRASH_AT=phase), capture_output=True)
+                self.assertEqual(child.returncode, 19, child.stderr)
+                # The independent guard must have started the service before
+                # a retry or any manual invocation of the binary.
+                steps = ['stop', 'start'] if phase == 'stop' else ['stop', str(code), 'start']
+                self.assertEqual(events.read_text().splitlines(), steps, child.stderr)
+                self.assertNotIn('MYCE_UPGRADE_LOCK', binary.read_text())
                 self.assertEqual(json.loads(subprocess.check_output([binary, 'version']))['version'], expected)
+
+    def test_legacy_queue_requires_offline_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(ledger=tmp, publisher_url='https://example.test')
+            mac = Mock()
+            mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT,
+                                sign=DEFAULT, running_release=lambda _: 'old', check_release=Mock(return_value=[]),
+                                publish=fake_publish, status=Mock(return_value=dict(queue_release='old')),
+                                run=DEFAULT, upgrade_queue=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, 'configure queue_upgrade'):
+                    deploy.deploy(cfg, 1)
+                calls['run'].assert_not_called()
+                calls['upgrade_queue'].assert_not_called()
 
     def test_resume_upgrade_without_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -311,7 +346,7 @@ esac
                 fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, publish=fake_publish,
                                       clean_commit=Mock(return_value="commit"), run=tool,
                                       running_release=Mock(return_value="old"),
-                                      status=Mock(return_value={"queue_release": running}))
+                                      status=Mock(return_value={"queue_release": running, "indexed_expiry": True}))
                 with fake, patch.object(deploy.subprocess, "run", Mock(return_value=Mock(returncode=0))), \
                         contextlib.redirect_stderr(io.StringIO()):
                     if approved:

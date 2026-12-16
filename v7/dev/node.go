@@ -211,6 +211,7 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
 	if member, ok := n.Queue.(*core.Member); ok {
 		o.WorkerTransfer = member
+		o.IndexedExpiry = true
 		o.Cluster = n.cluster
 	}
 	h := api.Handler(n.health(), n.Blobs, o)

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -29,6 +30,47 @@ def published_root(db):
         return conn.execute('SELECT root FROM active JOIN generations ON id=gen WHERE singleton=1').fetchone()[0]
     finally:
         conn.close()
+
+
+def installed_version(exe, directory):
+    # If the publication launcher is installed, this resolves it under
+    # the same directory lock before systemd tries to execute the service.
+    env = dict(os.environ, MYCE_UPGRADE_LOCK=str(directory))
+    return json.loads(subprocess.check_output([exe, 'version'], pass_fds=(directory,), env=env))['version']
+
+
+@contextmanager
+def service_pause(exe, directory, stop, start):
+    # Arm recovery before stop. The guard owns the restart even if the
+    # remote driver dies without unwinding its stack. Stop and the writer
+    # inherit the socket so restart cannot race an unfinished child.
+    reader, lifetime = socket.socketpair()
+    guard = os.fork()
+    if not guard:
+        lifetime.close()
+        try:
+            os.setsid()
+            reader.sendall(b'1')
+            reader.recv(1)
+            try:
+                installed_version(exe, directory)
+            finally:
+                subprocess.run(start, check=True)
+        except BaseException as exc:
+            print('queue recovery failed:', exc, file=sys.stderr, flush=True)
+            os._exit(1)
+        os._exit(0)
+    reader.close()
+    try:
+        if lifetime.recv(1) != b'1':
+            raise RuntimeError('queue restart guard did not start')
+        subprocess.run(stop, check=True, pass_fds=(lifetime.fileno(),))
+        yield lifetime.fileno()
+    finally:
+        lifetime.close()
+        _, status = os.waitpid(guard, 0)
+        if status:
+            raise RuntimeError('queue restart failed; rerun this release')
 
 
 def upgrade(config, request, source):
@@ -58,8 +100,11 @@ def upgrade(config, request, source):
             version = json.loads(subprocess.check_output([candidate, 'version']))['version']
             if version != request['version']:
                 raise ValueError('queue binary reports a different version')
-            current = json.loads(subprocess.check_output([exe, 'version'], pass_fds=(directory,),
-                                                         env=dict(os.environ, MYCE_UPGRADE_LOCK=str(directory))))['version']
+            current = installed_version(exe, directory)
+            if request.get('rehearse'):
+                with service_pause(exe, directory, stop, start) as lifetime:
+                    return subprocess.call([candidate, 'queue', 'upgrade', '--dry-run', db.parent],
+                                           pass_fds=(lifetime,))
             if current == version:
                 if hashlib.sha256(exe.read_bytes()).hexdigest() != request['digest']:
                     raise ValueError('installed release digest differs')
@@ -71,8 +116,7 @@ def upgrade(config, request, source):
                 raise ValueError('service binary changed before the upgrade')
             previous.unlink(missing_ok=True)
             pending.unlink(missing_ok=True)
-            subprocess.run(stop, check=True)
-            try:
+            with service_pause(exe, directory, stop, start) as lifetime:
                 before = published_root(db)
                 os.link(exe, previous)
                 os.link(candidate, pending)
@@ -101,18 +145,10 @@ os.execv({str(exe)!r}, sys.argv)
                 launcher.replace(exe)
                 os.fsync(directory)
                 result = subprocess.run([candidate, 'queue', 'upgrade', '--apply', member],
-                                        input=json.dumps(request).encode(), pass_fds=(directory,))
-            finally:
-                try:
-                    if previous.exists() and pending.exists():
-                        committed = published_root(db) != before
-                        selected = pending if committed else previous
-                        selected.replace(exe)
-                    os.fsync(directory)
-                finally:
-                    subprocess.run(start, check=True)
-                previous.unlink(missing_ok=True)
-                pending.unlink(missing_ok=True)
+                                        input=json.dumps(request).encode(), pass_fds=(lifetime,))
+                committed = published_root(db) != before
+            previous.unlink(missing_ok=True)
+            pending.unlink(missing_ok=True)
             return 0 if committed else result.returncode or 1
 
 

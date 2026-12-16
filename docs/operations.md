@@ -380,9 +380,14 @@ a decision uses the Unix epoch and retains its history. The report lists
 The upgrade finishes expired deletions, folds old observations into the
 learning state and clears settled or expired webhook obligations. Active
 custody, recent deletion receipts and retained references protect the
-whole family. Any unreadable retained record blocks publication. Inspect
+whole family. A missing attempt also blocks publication because the last
+receipt may be newer than the job. Check again after the previous service
+finishes pruning that family. The upgrade removes a stranded submission
+binding only after checking its identity and confirming its owner is absent
+from both the job inventory and ID index, or expires in the same decision.
+Any unreadable retained record blocks publication. Inspect
 the reported records before retrying. Budget minutes on a busy disk.
-Rehearsal excludes publication and service transitions. The upgrade runs
+The reported preflight time excludes publication and service transitions. The upgrade runs
 at the normal service priority.
 
 For this deployment add a private `queue_upgrade` object to the deploy
@@ -392,6 +397,17 @@ and regular service executable, and `artifact` to its release filename. Supply `
 `start` as idempotent command argument arrays for the queue service alone.
 The shell needs Python 3 and permission to replace the service binary.
 Keep the existing publisher, signing key and CA through this release.
+
+To rehearse directly on the queue host, schedule a service pause and run
+the following command from the clean release checkout. It builds the queue
+artifact locally and uses the same service guard as the upgrade. The
+read-only check runs on the closed projection. The guard restarts the
+installed service even on refusal or driver exit. A live read transaction
+can stall check-ins for the duration of the scan.
+
+```sh
+python3 scripts/v7-deploy.py --rehearse-stopped-queue DEPLOY_CONFIG
+```
 
 Run the usual driver with that config. It stages and hashes the qualified
 binary before stopping the queue. Attempts continue while check-ins pause.
@@ -404,7 +420,9 @@ makes the same choice from the committed SQLite root after a host restart.
 Workers keep running their attempts and resume check-ins on startup.
 
 After interruption rerun the same commit with the same ledger and config.
-Confirm convergence and retention progress, then remove `queue_upgrade`
+Confirm convergence, retention progress and `indexed_expiry: true` in
+`myce status --sections machines`. The driver requires this evidence for
+online approval. Then remove `queue_upgrade`
 from the config for subsequent releases. Existing voter groups must first
 complete the signed return with the previous release.
 

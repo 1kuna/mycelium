@@ -428,6 +428,17 @@ func TestInstalledQueueMembers(t *testing.T) {
 	_, opts.Fleet = install.Handlers(returned.Queue, "", "test", nil)
 	single := httptest.NewServer(returned.HandlerWith(opts))
 	defer single.Close()
+	singleClient, err := client.New(client.Config{Queue: single.URL, Token: "test"})
+	check(err)
+	status, err := singleClient.Status(t.Context(), "sections=machines")
+	check(err)
+	var capability struct {
+		IndexedExpiry bool `json:"indexed_expiry"`
+	}
+	check(json.Unmarshal(status, &capability))
+	if !capability.IndexedExpiry {
+		t.Fatal("deploy cannot verify activated projection")
+	}
 	before := returned.data.Current()
 	if code, stderr := guardedApproval(single.URL); code != 0 {
 		t.Fatalf("guarded approval after signed return: exit %d, %s", code, stderr)

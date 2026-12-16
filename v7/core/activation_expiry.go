@@ -36,7 +36,6 @@ type activationExpiry struct {
 	fold       observationFold
 	bindings   []int64
 	deliveries []expiredDelivery
-	workerKeys []paged.Key
 	deleted    map[string]bool
 }
 
@@ -61,7 +60,7 @@ func (x *activation) report(out io.Writer, now time.Time) {
 // Retention is a reachability decision. Start with live and recent records,
 // including custody and deletion receipts. A retained piece keeps its whole
 // family, and every reference from a retained record must still resolve.
-func (x *activation) classify(v *paged.View, keep map[string]bool, attempts map[contract.AttemptRef]bool, failures activationFailures) error {
+func (x *activation) classify(v *paged.View, keep map[string]bool, attempts map[contract.AttemptRef]bool) error {
 	byDigest := map[[32]byte]string{}
 	edges := map[string][]string{}
 	for _, row := range x.rows {
@@ -106,18 +105,6 @@ func (x *activation) classify(v *paged.View, keep map[string]bool, attempts map[
 		d.addRowRanges()
 		x.expiry.jobs = append(x.expiry.jobs, expiringJob{row: row.row, detached: &d, finished: row.finished})
 		x.expiry.deleted[row.id] = true
-		delete(failures, row.id)
-		// The previous prune could remove an attempt row before its
-		// advertisement, receipt and log cursor. Their keys are hashed.
-		for i := 1; i <= row.granted; i++ {
-			ref := contract.AttemptRef{Job: row.id, Attempt: i}
-			if attempts[ref] {
-				continue
-			}
-			id := store.AttemptID(ref)
-			x.expiry.workerKeys = append(x.expiry.workerKeys, workerKey(workerLaunch, id),
-				workerKey(workerReceipt, completePrefix+id), workerKey(workerLog, id+"/combined"))
-		}
 	}
 	x.rows = retained
 	for ref := range attempts {

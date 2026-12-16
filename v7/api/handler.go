@@ -33,6 +33,7 @@ import (
 type Options struct {
 	Cluster        *contract.QueueCluster
 	WorkerTransfer contract.WorkerTransfer
+	IndexedExpiry  bool
 	Token          string
 	Fingerprint    string // pinned joining identity, echoed by /api/ping
 	Resolve        contract.AdviceFunc

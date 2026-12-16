@@ -963,31 +963,40 @@ func attemptRow(v *paged.View, row int64) (store.PagedAttempt, error) {
 
 // Resume clears the job's pause pointer. Its ledger still owns the
 // streamed reason until detachment. Several pieces may share one reason.
-func expireLedgerStep(v *paged.View, t *store.PagedTx, row int64) error {
+func ledgerPause(v *paged.View, row int64) (uint64, error) {
 	key := store.Column(store.Ledger, row, "data")
 	record, err := v.Seek(key)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if record.Key != key {
-		return paged.ErrMissing
+		return 0, paged.ErrMissing
 	}
 	// Native ledger entries are bounded by encodeControl. Larger
 	// imported entries predate external reasons.
-	if record.Size <= paged.PageSize {
-		var entry store.PagedLedger
-		if err := readJSON(v, key, &entry); err != nil {
+	if record.Size > paged.PageSize {
+		return 0, nil
+	}
+	var entry store.PagedLedger
+	if err := readJSON(v, key, &entry); err != nil {
+		return 0, err
+	}
+	return entry.PauseRef, nil
+}
+
+func expireLedgerStep(v *paged.View, t *store.PagedTx, row int64) error {
+	ref, err := ledgerPause(v, row)
+	if err != nil {
+		return err
+	}
+	if ref != 0 && ref < 1<<63 {
+		pause := paged.Key{Space: paged.Pause, Owner: ref}
+		found, err := v.Seek(pause)
+		if err != nil && err != io.EOF {
 			return err
 		}
-		if entry.PauseRef != 0 && entry.PauseRef < 1<<63 {
-			pause := paged.Key{Space: paged.Pause, Owner: entry.PauseRef}
-			found, err := v.Seek(pause)
-			if err != nil && err != io.EOF {
-				return err
-			}
-			if found.Key == pause {
-				return t.Batch().Delete(pause)
-			}
+		if found.Key == pause {
+			return t.Batch().Delete(pause)
 		}
 	}
 	return t.PruneRow(store.Ledger, row)

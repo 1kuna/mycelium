@@ -551,6 +551,7 @@ func (o statusQuery) wants(names ...string) bool {
 // for sections=idle, the job page for paged selections, and the plan and
 // machine detail for detail=full.
 type statusDoc struct {
+	IndexedExpiry bool `json:"indexed_expiry,omitempty"`
 	contract.CompactStatus
 	Idle     *idleSection `json:"idle,omitempty"`
 	JobsPage *jobsPage    `json:"jobs_page"`
@@ -596,6 +597,8 @@ type planDetail struct {
 func (s *server) document(v contract.View, o statusQuery) statusDoc {
 	doc := statusDoc{CompactStatus: Status(v, s.o.Local)}
 	doc.Release = s.o.Release
+	// Member startup verifies the compact index before serving requests.
+	doc.IndexedExpiry = s.o.IndexedExpiry
 	jobs, paused, page := selectJobs(v, o)
 	if o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != "" {
 		doc.Jobs, doc.Paused = jobs, paused

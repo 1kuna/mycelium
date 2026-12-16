@@ -399,6 +399,11 @@ func TestDetachedRecovery(t *testing.T) {
 		}
 		return nil
 	}))
+	// Earlier attempts are completely gone, including their receipt
+	// evidence. Refuse until legacy expiry has finished this job.
+	refusePartial(t, r, old.ID)
+	for next := prune(pruneJobs, 0).Next; next != 0; next = prune(pruneJobs, next).Next {
+	}
 	applyEvent(t, r, command.Event{Op: command.Prune, Phase: pruneReferences, Cutoff: e.clock.Now().UnixNano()}, choices())
 	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
 		if _, err := loadControl(v, old.ID); !errors.Is(err, paged.ErrMissing) {

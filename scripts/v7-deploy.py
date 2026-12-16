@@ -284,13 +284,30 @@ def upgrade_queue(cfg, out, target):
                    origin=target['publisher'] + '/' + version,
                    signed=base64.b64encode((out / 'release.json').read_bytes()).decode(),
                    digest=target['artifacts'][artifact])
-    script = Path(__file__).with_name('v7-queue-upgrade.py').read_text()
     # On resume, fetch the exact qualified bytes from the immutable release.
     binary = out / artifact
     if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != request['digest']:
         with binary.open('wb') as dst:
             remote = cfg['publisher_dir'] + '/' + shlex.quote(version + '/' + artifact)
             subprocess.run(shlex.split(cfg['publisher_sh']) + ['cat ' + remote], stdout=dst, check=True)
+    run_queue_step(spec, request, binary)
+
+
+def rehearse_stopped(cfg):
+    spec = cfg['queue_upgrade']
+    targets = [t for t in TARGETS if f'myce-{t[0]}-{t[1]}' == spec['artifact']]
+    if not targets:
+        raise ValueError('unknown queue artifact')
+    version = 'rehearse-' + clean_commit()[:9]
+    with tempfile.TemporaryDirectory() as tmp:
+        build(Path(tmp), version, targets)
+        binary = Path(tmp) / spec['artifact']
+        request = dict(rehearse=True, version=version, digest=hashlib.sha256(binary.read_bytes()).hexdigest())
+        run_queue_step(spec, request, binary)
+
+
+def run_queue_step(spec, request, binary):
+    script = Path(__file__).with_name('v7-queue-upgrade.py').read_text()
     header = json.dumps(dict(config=spec, request=request)).encode() + b'\n'
     result = subprocess.run(shlex.split(spec['shell']) + ['python3 -c ' + shlex.quote(script)],
                             input=header + binary.read_bytes(), stdout=sys.stderr)
@@ -373,6 +390,8 @@ def deploy_locked(cfg, timeout, root):
                 inv = row.get('inventory', {})
                 roster[name] = dict(version=row.get('version'), state=row.get('state'),
                                     inventory={k: inv[k] for k in ('binary_sha256', 'worker_service') if k in inv})
+            if before.get('indexed_expiry') is not True and (not cfg.get('queue_upgrade') or running == version):
+                raise ValueError('queue requires offline activation; configure queue_upgrade before approval')
             if 'queue_upgrade' in cfg and running != version:
                 if not running:
                     raise ValueError('queue upgrade requires the current release identity')
@@ -418,7 +437,10 @@ def deploy_locked(cfg, timeout, root):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--rehearse-queue-upgrade', type=Path, metavar='COPY_DIR')
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument('--rehearse-stopped-queue', action='store_true',
+                       help='pause the queue service, rehearse on its closed projection, then restart')
+    modes.add_argument('--rehearse-queue-upgrade', type=Path, metavar='COPY_DIR')
     p.add_argument('config', nargs='?', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
@@ -432,6 +454,9 @@ def main():
     if not args.config:
         p.error('a deploy config is required')
     cfg = json.loads(args.config.read_text())
+    if args.rehearse_stopped_queue:
+        rehearse_stopped(cfg)
+        return 0
     return deploy(cfg, args.timeout)
 
 

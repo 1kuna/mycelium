@@ -107,6 +107,13 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 			failures.add(id, "Ledger")
 		}
 	}
+	// A submission with a Job is a reverse index, unlike a cancellation
+	// reservation. Reconcile it with both the row inventory and the ID
+	// index. An unreadable job or a broken index must still block activation.
+	owners := make(map[string]bool, len(x.rows))
+	for _, row := range x.rows {
+		owners[row.id] = true
+	}
 	if err := failures.rows(v, store.Submissions, "Submission", func(v *paged.View, n int64) error {
 		var binding store.Submission
 		if err := readJSON(v, store.Column(store.Submissions, n, "data"), &binding); err != nil {
@@ -115,7 +122,18 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 		if binding.Job == "" {
 			return nil
 		}
-		if x.expiry.deleted[binding.Job] {
+		if !owners[binding.Job] {
+			if !x.expiry.deleted[binding.Job] {
+				_, err := store.PagedData(v, store.Jobs, binding.Job)
+				if !errors.Is(err, paged.ErrMissing) {
+					failures.add(binding.Job, "Submission")
+					return nil
+				}
+			}
+			id, err := deliveryColumn(v, store.Submissions, n, "id")
+			if err != nil || id != store.SubmissionID(binding.Project, binding.Key) {
+				return paged.ErrCorrupt
+			}
 			x.expiry.bindings = append(x.expiry.bindings, n)
 			return nil
 		}
@@ -264,6 +282,27 @@ func (f activationFailures) readAuxiliary(v *paged.View, e *executor, q *Queue, 
 		defer db.Close()
 		build := demandBuild{db: db, view: v, clock: at}
 		_, err = build.run(version)
+		if err != nil {
+			// Replay individual sources into rolled-back scratch transactions.
+			// A broken source cannot hide another one or claim its recipe.
+			c := demandCursor{After: paged.Key{Space: paged.Demand}}
+			for c.Phase == 0 {
+				previous := c.After
+				tx, beginErr := db.BeginTx(v.Context(), nil)
+				if beginErr != nil {
+					return errors.Join(err, beginErr)
+				}
+				sourceErr := build.source(tx, &c)
+				tx.Rollback()
+				if sourceErr != nil {
+					if previous == c.After {
+						return errors.Join(err, sourceErr)
+					}
+					id := fmt.Sprintf("demand/%d/%d/%d", c.After.Owner, c.After.Seq, c.After.Ordinal)
+					f.add(id, "FetchDemand")
+				}
+			}
+		}
 	}
 	if err != nil {
 		f.add("demand", "FetchDemand")

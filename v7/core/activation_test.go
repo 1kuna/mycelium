@@ -361,28 +361,32 @@ func TestActivationBoundaries(t *testing.T) {
 		if boundary > 0 && next != 0 {
 			refusePartial(t, copy, ref.Job)
 		}
-		// Once the same rows cross the retention boundary, the upgrade
-		// finishes every partial job without waiting for another old pass.
+		// Even after the job ages out, a missing attempt has no evidence
+		// of receipt age. Only complete inventories may be retired.
 		activationEdit(t, copy, func(b *paged.Batch) error {
 			return putJSON(b, demandClock, t0.Add(RecordRetention+time.Hour).UnixNano())
 		})
-		measureActivation(t, copy)
-		checkinCommand(t, copy, c, 2)
-		must(t, copy.data.Read(t.Context(), func(v *paged.View) error {
-			for _, table := range []string{store.Jobs, store.Attempts, store.Logs, store.Ledger} {
-				if _, more, err := store.NextRow(v, table, paged.Key{}); more || err != nil {
-					t.Fatalf("boundary %d retained %s: %v", boundary, table, err)
-				}
-			}
-			if boundary == 0 || next != 0 {
-				for _, key := range keys {
-					if err := v.Copy(key, io.Discard); !errors.Is(err, paged.ErrMissing) {
-						t.Fatalf("stranded %v: %v", key, err)
+		if boundary > 0 && next != 0 {
+			refusePartial(t, copy, ref.Job)
+		} else {
+			measureActivation(t, copy)
+			checkinCommand(t, copy, c, 2)
+			must(t, copy.data.Read(t.Context(), func(v *paged.View) error {
+				for _, table := range []string{store.Jobs, store.Attempts, store.Logs, store.Ledger} {
+					if _, more, err := store.NextRow(v, table, paged.Key{}); more || err != nil {
+						t.Fatalf("boundary %d retained %s: %v", boundary, table, err)
 					}
 				}
-			}
-			return v.Verify()
-		}))
+				if boundary == 0 || next != 0 {
+					for _, key := range keys {
+						if err := v.Copy(key, io.Discard); !errors.Is(err, paged.ErrMissing) {
+							t.Fatalf("stranded %v: %v", key, err)
+						}
+					}
+				}
+				return v.Verify()
+			}))
+		}
 		must(t, copy.data.Close())
 		if boundary > 0 && next == 0 {
 			t.Logf("verified %d old prune boundaries", boundary)
@@ -798,7 +802,7 @@ func TestActivationReaderFailures(t *testing.T) {
 	must(t, e.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
 		return putJSON(b, store.Column(store.Observations, 1, "data"), pagedObservation{Observation: contract.Observation{Job: "observed", At: t0}, GrantRef: 123, Inventory: true})
 	}))
-	refusePartial(t, e, "gone", "attempt", "consumer", "observed")
+	refusePartial(t, e, "attempt", "consumer", "observed")
 }
 
 func activationEdit(t *testing.T, e *executor, edit func(*paged.Batch) error) {
@@ -816,7 +820,9 @@ func TestActivationMalformedObservation(t *testing.T) {
 		if err := tx.Observe(contract.Observation{At: t0}); err != nil {
 			return err
 		}
-		return tx.PutSubmission(&store.Submission{Job: "later", Project: "p", Key: "key"})
+		s := spec("later")
+		s.SubmissionKey = "missing"
+		return tx.PutJob(&store.Job{ID: "later", State: contract.StateQueued, Queued: t0, WaitingSince: t0, Spec: s, Revision: 1})
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
@@ -919,4 +925,96 @@ func TestActivationInterruptedPublication(t *testing.T) {
 		}
 		return v.Verify()
 	}))
+}
+
+func TestActivationMissingReceipt(t *testing.T) {
+	env := newEnv(t)
+	old := t0.Add(-2 * RecordRetention)
+	ref := contract.AttemptRef{Job: "receipt", Attempt: 1}
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.PutJob(&store.Job{ID: ref.Job, Spec: spec("result"), State: contract.StateSucceeded, Attempt: 1, LastGranted: 1, Queued: old, FinishedAt: &old, Revision: 2}); err != nil {
+			return err
+		}
+		if err := tx.PutAttempt(&store.Attempt{Ref: ref, Released: true, EndedAt: &old, Deletion: &contract.DeletionReceipt{At: t0.Add(-24 * time.Hour), Verified: true}}); err != nil {
+			return err
+		}
+		for range pruneDecision {
+			if _, err := tx.Append(store.Logs, store.LogRow{Job: ref.Job, At: old, Text: "result"}, ref.Job, old.UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		if _, err := store.PagedData(v, store.Attempts, store.AttemptID(ref)); !errors.Is(err, paged.ErrMissing) {
+			t.Fatal("legacy attempt still present", err)
+		}
+		_, err := loadControl(v, ref.Job)
+		return err
+	}))
+	refusePartial(t, e, ref.Job)
+}
+
+func TestActivationOrphanBinding(t *testing.T) {
+	e, _, _ := migrateCommands(t, newEnv(t))
+	legacyProjection(t, e)
+	s := spec("long project")
+	s.Project = strings.Repeat("a", 8192)
+	s.SubmissionKey = "retry"
+	submit := func() string {
+		result, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+		var id string
+		must(t, json.Unmarshal(result.Result, &id))
+		return id
+	}
+	jobID := submit()
+	jobCommandAt(t, e, command.Request{Op: command.Cancel, First: jobID}, nil, workerChoices(e, 2))
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(time.Hour).UnixNano()}, workerChoices(e, 2))
+	id := store.SubmissionID(s.Project, s.SubmissionKey)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		if _, err := store.PagedData(v, store.Jobs, jobID); !errors.Is(err, paged.ErrMissing) {
+			t.Fatal("legacy job still present", err)
+		}
+		_, err := store.PagedData(v, store.Submissions, id)
+		return err
+	}))
+	measureActivation(t, e)
+	if submit() == jobID {
+		t.Fatal("rebound to expired job")
+	}
+}
+
+func TestActivationCleanupInputs(t *testing.T) {
+	env := newEnv(t)
+	old := t0.Add(-2 * RecordRetention)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.PutJob(&store.Job{ID: "expired", Spec: spec("work"), State: contract.StateCancelled, Queued: old, FinishedAt: &old, Revision: 1}); err != nil {
+			return err
+		}
+		return tx.Ledger("expired", contract.LedgerEntry{At: old})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	activationEdit(t, e, func(b *paged.Batch) error {
+		for _, k := range []paged.Key{store.Column(store.Ledger, 1, "data"), {Space: paged.Demand, Owner: store.DemandJobs, Seq: 1}, {Space: paged.Demand, Owner: store.DemandJobs, Seq: 2}} {
+			if err := b.Put(k, 0, 1, strings.NewReader("{")); err != nil {
+				return err
+			}
+		}
+		return putJSON(b, demandClock, t0.UnixNano())
+	})
+	dir := t.TempDir()
+	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(dir, "projection.db")))
+	err = RehearseUpgrade(t.Context(), dir, t.Output())
+	for _, msg := range []string{"expired=Ledger", "demand/1/1/0=FetchDemand", "demand/1/2/0=FetchDemand"} {
+		if !LegacyPartial(err) || !strings.Contains(err.Error(), msg) {
+			t.Fatalf("missing %s: %v", msg, err)
+		}
+	}
+	refusePartial(t, e, "expired", "demand", "demand/1/1/0", "demand/1/2/0")
 }

@@ -59,7 +59,6 @@ type activationRow struct {
 	links    store.JobLinks
 
 	assets   []paged.Key
-	granted  int
 	finished *time.Time
 }
 
@@ -144,7 +143,10 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 }
 
 func (x *activation) scan(v *paged.View, now time.Time) error {
+	// Only payload checks on records selected for deletion may be
+	// discarded. Identity, custody and age evidence always gate publication.
 	partial := activationFailures{}
+	payload := activationFailures{}
 	keep := map[string]bool{}
 	cutoff := now.Add(-RecordRetention)
 	attempts := map[contract.AttemptRef]bool{}
@@ -164,10 +166,11 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 				keep[a.Ref.Job] = true
 			}
 		}
-		if !expiredAttempt(&a.Attempt, cutoff) {
+		if a.EndedAt == nil || a.Deletion != nil && a.Deletion.At.IsZero() || !expiredAttempt(&a.Attempt, cutoff) {
 			keep[a.Ref.Job] = true
 		}
 		if attempts[a.Ref] || a.Ref.Attempt <= 0 {
+			keep[a.Ref.Job] = true
 			partial.add(a.Ref.Job, "AttemptIDs")
 		}
 		attempts[a.Ref] = true
@@ -177,12 +180,12 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 		if a.KeptRef != 0 {
 			full := a
 			if err := restoreAttempt(v, &full, 1); err != nil || full.Ref != a.Ref {
-				partial.add(a.Ref.Job, "Attempt")
+				payload.add(a.Ref.Job, "Attempt")
 			}
 		}
 		current, found, err := readCustodyAttempt(v, a.Ref)
 		if err != nil || !found || current.Ref != a.Ref {
-			partial.add(a.Ref.Job, "CustodyAttempt")
+			payload.add(a.Ref.Job, "CustodyAttempt")
 		}
 		return nil
 	})
@@ -202,7 +205,7 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 		if err != nil || id == "" || id != j.ID {
 			return paged.ErrCorrupt
 		}
-		if !j.State.Terminal() || j.FinishedAt == nil || !j.FinishedAt.Before(cutoff) {
+		if !j.State.Terminal() || j.FinishedAt == nil || j.FinishedAt.IsZero() || !j.FinishedAt.Before(cutoff) {
 			keep[j.ID] = true
 		}
 		if j.State.Terminal() {
@@ -213,11 +216,15 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 		if j.Spec.SubmissionKey != "" && j.Parent == "" {
 			binding, err := submissionRow(v, &j)
 			if err != nil || binding == 0 {
-				partial.add(j.ID, "Binding")
+				payload.add(j.ID, "Binding")
 			}
 		}
 		for number := 1; number <= max(j.Attempt, j.LastGranted); number++ {
 			if !attempts[contract.AttemptRef{Job: j.ID, Attempt: number}] {
+				// The old pruner could erase an imported attempt without
+				// checking its deletion receipt. Job finish time cannot
+				// bound that receipt, so protect the entire family.
+				keep[j.ID] = true
 				partial.add(j.ID, "AttemptIDs")
 				break
 			}
@@ -231,7 +238,7 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 				return err
 			}
 			if found.Key == worker || len(j.Outputs) > 0 || len(j.Spec.Files) > 0 || len(j.Spec.SharedInputs) > 0 {
-				partial.add(j.ID, "Seed")
+				payload.add(j.ID, "Seed")
 			}
 		}
 		if a := j.Spec.After; a != nil && a.Piece != "" {
@@ -240,14 +247,14 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 				child, err := loadControl(v, id)
 				return err == nil && child.Piece == a.Piece
 			}) {
-				partial.add(j.ID, "DependencyPiece")
+				payload.add(j.ID, "DependencyPiece")
 			}
 		}
 		links, err := originalLinks(v, &j)
 		if err != nil {
-			partial.add(j.ID, "Inventory")
+			payload.add(j.ID, "Inventory")
 		}
-		x.rows = append(x.rows, activationRow{id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links, finished: j.FinishedAt, granted: max(j.Attempt, j.LastGranted)})
+		x.rows = append(x.rows, activationRow{id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links, finished: j.FinishedAt})
 		return nil
 	})
 	if err != nil {
@@ -256,10 +263,27 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 	if err := x.observations(v, partial, keep, cutoff); err != nil {
 		partial.add("observations", "Fold")
 	}
-	if err := x.classify(v, keep, attempts, partial); err != nil {
+	if err := x.classify(v, keep, attempts); err != nil {
 		return err
 	}
+	for id, readers := range payload {
+		if !x.expiry.deleted[id] {
+			for _, reader := range readers {
+				partial.add(id, reader)
+			}
+		}
+	}
 	x.checkReferences(attempts, partial)
+	// The cleanup program reads ledger ownership even for expired jobs.
+	// Validate those inputs with the very same decoder before publication.
+	for id := range x.expiry.deleted {
+		if err := store.LookupRows(v, store.Ledger, "job", id, func(row int64) error {
+			_, err := ledgerPause(v, row)
+			return err
+		}); err != nil {
+			partial.add(id, "Ledger")
+		}
+	}
 	err = x.readRecords(v, partial, now)
 	if ctxErr := v.Context().Err(); ctxErr != nil {
 		return ctxErr
@@ -367,19 +391,6 @@ func (a *adminCommand) indexReferences(t *store.PagedTx, c *paged.Cursor, r *pru
 		return false, t.PruneRow(store.Observations, x.expiry.fold.rows[i])
 	}
 	i -= len(x.expiry.fold.rows)
-	if i < len(x.expiry.workerKeys) {
-		c.Ordinal++
-		k := x.expiry.workerKeys[i]
-		r, err := b.View().Seek(k)
-		if err == io.EOF || err == nil && r.Key != k {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		return false, b.Delete(k)
-	}
-	i -= len(x.expiry.workerKeys)
 	if i < len(x.expiry.bindings) {
 		c.Ordinal++
 		return false, t.PruneRow(store.Submissions, x.expiry.bindings[i])
