@@ -158,7 +158,8 @@ subprocess.run = run
                                 sign=DEFAULT, running_release=lambda _: 'old', check_release=Mock(return_value=[]),
                                 publish=fake_publish, status=Mock(return_value=dict(queue_release='old')),
                                 run=DEFAULT, upgrade_queue=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
-                with patch.object(deploy, 'convergence', return_value=dict(all_converged=True, machines=[])):
+                receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
+                with patch.object(deploy, 'convergence', return_value=receipt):
                     self.assertEqual(deploy.deploy(cfg, 1), 0)
                 calls['run'].assert_called_once()
                 calls['upgrade_queue'].assert_not_called()

@@ -193,6 +193,15 @@ func (t *Tx) FailedCompletions(now time.Time, retention time.Duration) (int, err
 	return count, err
 }
 
+// RetainsCompletion protects receipts for reopened jobs and completions
+// still within the webhook window.
+func (t *Tx) RetainsCompletion(id string, cutoff time.Time) (bool, error) {
+	var retained bool
+	err := t.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM completion_deliveries
+		WHERE id=? AND (finished IS NULL OR finished>?))`, id, webhookTimeKey(cutoff)).Scan(&retained)
+	return retained, err
+}
+
 // ExpireCompletions prunes the durable receipts after the full webhook
 // window, even when configured result retention is shorter.
 func (t *Tx) ExpireCompletions(cutoff time.Time, limit int) error {

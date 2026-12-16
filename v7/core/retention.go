@@ -256,7 +256,11 @@ func expireSQLiteFamily(db pruningStore, id string, cutoff time.Time) error {
 			if !pastJobRetention(j, cutoff) || named[j.ID] {
 				return nil
 			}
-			err := tx.Attempts("job=?", []any{j.ID}, func(a *store.Attempt) error {
+			retained, err := tx.RetainsCompletion(j.ID, cutoff.Add(RecordRetention-contract.WebhookRetention))
+			if err != nil || retained {
+				return err
+			}
+			err = tx.Attempts("job=?", []any{j.ID}, func(a *store.Attempt) error {
 				if !expiredAttempt(a, cutoff) {
 					return errFirst
 				}
@@ -276,6 +280,9 @@ func expireSQLiteFamily(db pruningStore, id string, cutoff time.Time) error {
 				}
 			}
 			if _, err := tx.Expire(store.Jobs, "id=?", j.ID); err != nil {
+				return err
+			}
+			if err := tx.Delete(store.CompletionDeliveries, j.ID); err != nil {
 				return err
 			}
 		}
@@ -964,7 +971,3 @@ func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64) error {
 	}
 	return t.PruneRow(store.Attempts, row)
 }
-
-// ownedRanges are the key ranges only this job row owns: those keyed by the
-// row itself, and a migrated job's records keyed by its source row. Specs,
-// manifests and outputs of a native submission are shared by its pieces.

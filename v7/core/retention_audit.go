@@ -19,6 +19,7 @@ import (
 
 type readerAudit struct {
 	out               io.Writer
+	clock             contract.Clock
 	start             time.Time
 	meter             paged.ReadMeter
 	mu                sync.Mutex
@@ -50,7 +51,7 @@ func (a *readerAudit) progress(phase string) {
 		a.phase = phase
 	}
 	a.print("phase=%s elapsed=%s rows=%d pages=%d bytes=%d findings=%d\n",
-		a.phase, time.Since(a.start), a.visited.Load(), a.meter.Pages.Load(), a.meter.Bytes.Load(), a.findings.Load())
+		a.phase, a.clock.Now().Sub(a.start), a.visited.Load(), a.meter.Pages.Load(), a.meter.Bytes.Load(), a.findings.Load())
 }
 
 func (a *readerAudit) row() {
@@ -121,13 +122,28 @@ func (f *readerAudit) readRecords(v *paged.View, now time.Time) error {
 	}); err != nil {
 		return err
 	}
+	detached := make(map[string]bool)
+	cursor := store.DetachedJob(0)
+	for rec, err := v.Seek(cursor); ; rec, err = v.Next(rec.Key) {
+		if err == io.EOF || err == nil && (rec.Space != cursor.Space || rec.Owner != cursor.Owner) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		var job detachedJob
+		if err := readJSON(v, rec.Key, &job); err != nil {
+			return err
+		}
+		detached[job.ID] = true
+	}
 	if err := f.rows(v, store.Attempts, "CustodyAttempt", func(v *paged.View, row int64) error {
 		a, err := attemptRow(v, row)
 		if err != nil {
 			return err
 		}
 		_, found, err := readCustodyAttempt(v, a.Ref)
-		if !found && err == nil {
+		if !found && err == nil && !detached[a.Ref.Job] {
 			err = paged.ErrMissing
 		}
 		return err
@@ -369,8 +385,9 @@ func (f *readerAudit) readTransfer(v *paged.View, rec paged.Record, id string) {
 
 // RehearseUpgrade runs serving readers against an isolated, closed copy.
 func RehearseUpgrade(ctx context.Context, dir string, out io.Writer, historyDir ...string) error {
-	now := time.Now().UTC()
-	a := readerAudit{out: out, start: now}
+	clock := contract.SystemClock{}
+	now := clock.Now().UTC()
+	a := readerAudit{out: out, clock: clock, start: now}
 	a.write("status=incomplete root=%q cutoff=%s\n", dir, now.Add(-RecordRetention).Format(time.RFC3339Nano))
 	if len(historyDir) != 0 {
 		a.write("history_root=%q\n", historyDir[0])
@@ -380,11 +397,9 @@ func RehearseUpgrade(ctx context.Context, dir string, out io.Writer, historyDir 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
 		for {
 			select {
-			case <-ticker.C:
+			case <-clock.After(2 * time.Second):
 				a.progress("")
 			case <-heartbeat.Done():
 				return
