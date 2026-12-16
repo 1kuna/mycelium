@@ -40,47 +40,10 @@ type MemberConfig struct {
 // Member owns the Raft log and the peer connections. Its caller owns
 // the projection and must keep it open until Close returns.
 type Member struct {
-	network *peerNetwork
-	driver  *asyncDriver
-	cancel  context.CancelFunc
-	done    chan struct{}
-	err     error
-}
-
-// WaitExpiryReaders joins first contact with both voters. A quorum can
-// elect a leader while the third voter is still opening its projection.
-func (m *Member) WaitExpiryReaders(ctx context.Context, term uint64) error {
-	leadership, err := m.Leadership(term)
-	if err != nil {
-		return err
-	}
-	for _, route := range m.network.routes {
-		select {
-		case <-route.ready:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-leadership.Done():
-			return ErrUnavailable
-		case <-m.done:
-			return ErrUnavailable
-		}
-	}
-	if !m.DetachedExpiryReady() {
-		return ErrUnavailable
-	}
-	return nil
-}
-
-// DetachedExpiryReady requires positive evidence from both other voters
-// before the first new command is proposed.
-func (m *Member) DetachedExpiryReady() bool {
-	for _, route := range m.network.routes {
-		w := route.writer.Load()
-		if w == nil || w.sockets.control.ConnectionState().NegotiatedProtocol != peerProtocol(controlPeer) {
-			return false
-		}
-	}
-	return true
+	driver *asyncDriver
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
 }
 
 func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram) (*Member, error) {
@@ -167,7 +130,7 @@ func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram
 		}
 	})
 	started = true
-	m := &Member{network: network, driver: d, cancel: cancel, done: make(chan struct{})}
+	m := &Member{driver: d, cancel: cancel, done: make(chan struct{})}
 	go func() {
 		defer close(m.done)
 		err := d.run(ctx)

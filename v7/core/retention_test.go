@@ -379,6 +379,19 @@ func TestDetachedRecovery(t *testing.T) {
 		return nil
 	}))
 	indexJobLinks(t, r)
+	// Check in before even the first cleanup command. This restored attempt
+	// used to send the worker down the missing source-slot path.
+	report := workerRound(1)
+	broken := ran
+	broken.Attempt += 2
+	report.Attempts = []contract.AttemptReport{{Ref: broken, Phase: contract.PhaseReleased}}
+	checkinCommand(t, r, report, term)
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		if _, ok, err := readCustodyAttempt(v, broken); err != nil || ok {
+			t.Fatalf("partially deleted attempt visible after activation: %v", err)
+		}
+		return nil
+	}))
 	var next uint64
 	interruptions := 0
 	for {

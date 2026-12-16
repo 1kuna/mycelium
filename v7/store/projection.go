@@ -106,6 +106,12 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 			if err != nil {
 				return err
 			}
+			// The format marker belongs to this conversion, independently of
+			// protection data rebuilt when journal updates arrive.
+			b.SeedSource(JobLinksKey(0))
+			if err := b.Put(JobLinksKey(0), 0, 1, strings.NewReader("1")); err != nil {
+				return err
+			}
 			b.SeedSource(protectionSource)
 			if err := seedProtection(t, b); err != nil {
 				return err
