@@ -70,10 +70,10 @@ func TestLoadMemberReads(t *testing.T) {
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
+	indexJobLinks(t, e)
 	must(t, e.prime(t.Context(), env.clock))
 	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
-	owner := &terminalOwner{clock: env.clock, ctx: t.Context(), term: 2, exec: e}
-	m := &Member{opened: readiness{2, workerChoices(e, 2).OpenedAt}, memberOwner: owner, clock: env.clock, config: env.cfg, exec: e}
+	m := readMember(t, env, e)
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		r := contract.WaitRequest{IDs: []string{"work000001", "work001000", "work000001"}}
 		q, err := m.projection(v)

@@ -318,10 +318,27 @@ func TestHealthHook(t *testing.T) {
 	}
 }
 
+type observedWait struct {
+	*fakeQueue
+	read chan struct{}
+}
+
+func (f observedWait) Wait(ctx context.Context, r contract.WaitRequest) (contract.WaitReply, error) {
+	out, err := f.fakeQueue.Wait(ctx, r)
+	if len(r.After) > 0 {
+		select {
+		case f.read <- struct{}{}:
+		default:
+		}
+	}
+	return out, err
+}
+
 func TestWaitLongPoll(t *testing.T) {
 	f := fixtureQueue()
 	f.errs["View"] = errors.New("subscribing must not load the entire queue")
-	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	read := make(chan struct{}, 1)
+	h := Handler(observedWait{f, read}, fakeBlobs{}, Options{Token: token})
 	post := func(body string) map[string]any {
 		return decodeBody(t, serve(h, call{method: "POST", path: "/api/wait", body: body}))
 	}
@@ -329,10 +346,17 @@ func TestWaitLongPoll(t *testing.T) {
 		t.Fatalf("an unseen revision must answer at once: %v", got)
 	}
 	reply := make(chan map[string]any, 1)
-	go func() { reply <- post(`{"ids":["example-job-id"],"after":{"example-job-id":3},"seconds":30}`) }()
+	go func() { reply <- post(`{"ids":["example"],"after":{"example":3},"seconds":30}`) }()
 	eventually(t, "the waiter to subscribe", func() bool { return f.subscribers() == 1 })
-	time.Sleep(10 * time.Millisecond)
+	select {
+	case <-read:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
 	f.publish(contract.Event{Kind: "machine"}) // not a job change: keeps waiting
+	// The prefix became ambiguous after the first read. This poll is
+	// already bound to the job whose revision the caller saw.
+	f.put(contract.Job{ID: "example-other", Revision: 1})
 	j, _ := f.find("example-job-id")
 	j.Revision, j.State = 4, contract.StateRunning
 	f.put(j)

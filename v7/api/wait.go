@@ -39,7 +39,7 @@ func (s *server) wait(w http.ResponseWriter, r *http.Request) {
 		defer leave()
 	}
 	read := contract.WaitRequest{IDs: req.IDs, After: req.After}
-	for last := req.Seconds == 0; ; {
+	for last, resolved := req.Seconds == 0, false; ; {
 		var changed <-chan struct{}
 		if !last {
 			var err error
@@ -58,6 +58,15 @@ func (s *server) wait(w http.ResponseWriter, r *http.Request) {
 		if last || passed(req, out) {
 			reply(w, out)
 			return
+		}
+		// Bind each prefix to the job the first read resolved. Keep req
+		// intact so passed can still match the original revision keys.
+		if !resolved {
+			resolved = true
+			read.IDs = make([]string, len(out.Jobs))
+			for i, job := range out.Jobs {
+				read.IDs[i] = job.ID
+			}
 		}
 		select {
 		case <-changed:

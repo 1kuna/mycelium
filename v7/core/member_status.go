@@ -129,10 +129,12 @@ func (m *Member) Events(ctx context.Context, after uint64) (<-chan contract.Even
 // Only wait readers share this cache. A new published plan is decoded
 // once, even when many long polls wake together.
 type waitPlanCache struct {
-	mu     sync.Mutex
-	term   uint64
-	digest [32]byte
-	plan   contract.Plan
+	mu       sync.Mutex
+	term     uint64
+	digest   [32]byte
+	plan     contract.Plan
+	jobs     [2][32]byte
+	families map[string]accepted
 }
 
 func (c *waitPlanCache) read(v *paged.View) (contract.Plan, error) {
@@ -156,6 +158,61 @@ func (c *waitPlanCache) read(v *paged.View) (contract.Plan, error) {
 	return c.plan, nil
 }
 
+// Only terminal state is needed to tally finished pieces. A check-in
+// changing machine samples leaves both job ranges unchanged.
+func (c *waitPlanCache) finishedPieces(v *paged.View, parent *pagedJob) (accepted, error) {
+	stamp, indexed, err := deliveryStamp(v, store.Jobs, math.MinInt64, math.MaxInt64)
+	if err != nil {
+		return accepted{}, err
+	}
+	c.mu.Lock()
+	if indexed && stamp == c.jobs {
+		if tally, ok := c.families[parent.ID]; ok {
+			c.mu.Unlock()
+			return tally, nil
+		}
+	}
+	c.mu.Unlock()
+	tally := newAccepted()
+	for _, id := range parent.Children {
+		child, err := loadControl(v, id)
+		if err != nil {
+			return accepted{}, err
+		}
+		if child.State.Terminal() {
+			tally.count(&child.Job)
+		}
+	}
+	if indexed {
+		c.mu.Lock()
+		if stamp != c.jobs || c.families == nil {
+			c.jobs = stamp
+			c.families = map[string]accepted{}
+		}
+		c.families[parent.ID] = tally
+		c.mu.Unlock()
+	}
+	return tally, nil
+}
+
+func waitJob(v *paged.View, id string) (*pagedJob, error) {
+	key, err := store.PagedData(v, store.Jobs, id)
+	if err != nil {
+		return nil, err
+	}
+	row := store.RowNumber(key)
+	j, err := controlAt(v, id, row)
+	if err != nil {
+		return nil, err
+	}
+	var w waitFields
+	if err := readJSON(v, waitKey(row), &w); err != nil {
+		return nil, err
+	}
+	w.restore(j)
+	return j, restoreReport(v, j)
+}
+
 // Resolve only the requested families. The plan supplies explanations,
 // while state, custody and build progress come from the same pin.
 func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitReply, bool, error) {
@@ -169,7 +226,7 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 			return contract.WaitReply{}, false, err
 		}
 		ids[i] = full
-		j, err := loadJob(v, full)
+		j, err := waitJob(v, full)
 		if err != nil {
 			return contract.WaitReply{}, false, err
 		}
@@ -182,14 +239,22 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 				}
 				havePlan = true
 			}
-			for _, child := range j.Children {
-				c, err := loadJob(v, child)
+			if len(j.Children) > 0 {
+				tally, err := m.exec.waitPlan.finishedPieces(v, j)
 				if err != nil {
 					return contract.WaitReply{}, false, err
 				}
-				if !c.State.Terminal() {
-					q.jobs[child] = &c.Job
+				q.pieces[full] = tally
+			}
+			for _, child := range j.Children {
+				if q.pieces[full].done[child] {
+					continue
 				}
+				c, err := waitJob(v, child)
+				if err != nil {
+					return contract.WaitReply{}, false, err
+				}
+				q.jobs[child] = &c.Job
 			}
 		}
 		if j.Attempt > 0 {

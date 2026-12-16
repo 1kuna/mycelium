@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -190,6 +191,10 @@ func pendingCompletion(v *paged.View, row int64) (int64, bool, error) {
 }
 
 func replacementJob(v *paged.View, row int64) (replacement, bool, error) {
+	links, err := readLinks(v, row)
+	if err != nil || links[2] == sha256.Sum256(nil) {
+		return replacement{}, false, err
+	}
 	key, err := store.LiveJobData(v, row)
 	if err != nil {
 		return replacement{}, false, err
@@ -198,34 +203,10 @@ func replacementJob(v *paged.View, row int64) (replacement, bool, error) {
 	if err := readJSON(v, key, &j); err != nil {
 		return replacement{}, false, err
 	}
-	// Only the supersession link matters. Skip files and shared inputs.
-	old := j.Spec.Supersedes
-	if j.SpecRef != 0 {
-		key = paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}
-		type link struct {
-			Supersedes string `json:"supersedes"`
-		}
-		if j.SpecRef >= 1<<63 {
-			key.Seq = 2
-			var source struct {
-				Spec link `json:"spec"`
-			}
-			if err := readJSON(v, key, &source); err != nil {
-				return replacement{}, false, err
-			}
-			old = source.Spec.Supersedes
-		} else {
-			var spec link
-			if err := readJSON(v, key, &spec); err != nil {
-				return replacement{}, false, err
-			}
-			old = spec.Supersedes
-		}
-	}
-	if old == "" || j.State.Terminal() && j.FinishedAt == nil {
+	if j.State.Terminal() && j.FinishedAt == nil {
 		return replacement{}, false, nil
 	}
-	r := replacement{id: old}
+	r := replacement{id: string(links[2][:])}
 	if j.State.Terminal() {
 		r.finished = j.FinishedAt
 	}
@@ -349,7 +330,7 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 					}
 				}
 			}
-			if superseded[d.id] {
+			if superseded[linkDigest(d.id)] {
 				return nil
 			}
 			if !countOnly {
@@ -415,11 +396,25 @@ func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []co
 		}
 		for _, lane := range scan.lanes {
 			if d := lane.head; d != nil {
-				j, err := q.pinnedJob(d.id)
+				j, err := waitJob(v, d.id)
 				if err != nil {
 					return err
 				}
-				heads = append(heads, contract.CompletionDelivery{Job: q.record(j), Outcome: d.outcome, Expires: d.created.Add(min(retention, contract.WebhookRetention))})
+				if j.ProjectRef != 0 {
+					if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &j.Spec.Project); err != nil {
+						return err
+					}
+				}
+				j.Notify = strings.TrimPrefix(d.target, j.Spec.Project+"/")
+				// The webhook carries result references for the selected head.
+				// Only that payload needs its output list.
+				if j.OutputRef != 0 {
+					j.Outputs, err = readFileRange(v, paged.Key{Space: paged.Output, Owner: j.OutputRef})
+					if err != nil {
+						return err
+					}
+				}
+				heads = append(heads, contract.CompletionDelivery{Job: q.record(&j.Job), Outcome: d.outcome, Expires: d.created.Add(min(retention, contract.WebhookRetention))})
 			}
 		}
 		return nil

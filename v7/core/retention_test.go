@@ -726,3 +726,105 @@ func TestDetachedSpace(t *testing.T) {
 		}
 	}
 }
+
+func readMember(t *testing.T, env *env, e *executor) *Member {
+	owner := &terminalOwner{clock: env.clock, ctx: t.Context(), term: 2, exec: e}
+	return &Member{opened: readiness{2, workerChoices(e, 2).OpenedAt}, memberOwner: owner, clock: env.clock, config: env.cfg, exec: e}
+}
+
+func TestPartialDelivery(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		old := t0.Add(-2 * RecordRetention)
+		if err := tx.PutJob(&store.Job{ID: "expired", Spec: spec("old"), State: contract.StateCancelled, Queued: old, FinishedAt: &old, Revision: 2}); err != nil {
+			return err
+		}
+		for range pruneDecision - 1 {
+			if _, err := tx.Append(store.Logs, store.LogRow{Job: "expired", At: old, Text: "line"}, "expired", old.UnixNano()); err != nil {
+				return err
+			}
+		}
+		fresh := spec("fresh")
+		fresh.Files = contract.FileManifest{}
+		for i := range 256 {
+			fresh.Files[fmt.Sprint(i)] = ref(1)
+		}
+		return tx.PutJob(&store.Job{ID: "pending", Spec: fresh, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Notify: "done", Outputs: contract.FileManifest{"out": ref(2)}, Revision: 2})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		j, err := loadControl(v, "expired")
+		if err != nil {
+			return err
+		}
+		if _, err := loadJob(v, j.ID); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expected interrupted spec deletion for %d: %v", j.SpecRef, err)
+		}
+		return nil
+	}))
+	m := readMember(t, env, e)
+	must(t, m.activate(t.Context(), 2))
+	var meter paged.ReadMeter
+	heads, _, err := m.CompletionHeads(meter.Context(t.Context()), t0)
+	must(t, err)
+	if meter.Pages.Load() > 32 {
+		t.Fatalf("delivery read input manifests: %d pages", meter.Pages.Load())
+	}
+	if len(heads) != 1 || heads[0].Job.ID != "pending" || heads[0].Job.CompletionTarget != "done" || heads[0].Job.OutputRefs["out"] != ref(2) {
+		t.Fatalf("heads: %+v", heads)
+	}
+	_, err = m.View(t.Context())
+	must(t, err)
+}
+
+func TestWaitPieces(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		p := &store.Job{ID: "parent", Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
+		for k := range 33 {
+			id := fmt.Sprintf("piece%03d", k)
+			child := &store.Job{ID: id, Spec: p.Spec, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Parent: p.ID, Piece: id, Revision: 1}
+			switch k {
+			case 31:
+				child.State = contract.StateCancelled
+			case 32:
+				child.State = contract.StatePaused
+				child.FinishedAt = nil
+			default:
+				child.Outputs = contract.FileManifest{}
+				for i := range 256 {
+					child.Outputs[fmt.Sprint(i)] = ref(1)
+				}
+			}
+			p.Children = append(p.Children, id)
+			if err := tx.PutJob(child); err != nil {
+				return err
+			}
+		}
+		return tx.PutJob(p)
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	indexJobLinks(t, e)
+	m := readMember(t, env, e)
+	for round := range 2 {
+		var meter paged.ReadMeter
+		got, err := m.Wait(meter.Context(t.Context()), contract.WaitRequest{IDs: []string{"parent", "piece031"}})
+		must(t, err)
+		if len(got.Jobs) != 2 || got.Jobs[0].Reason != "31/33 pieces accepted, 1 paused, 1 cancelled" {
+			t.Fatalf("wait: %+v", got)
+		}
+		t.Logf("round %d read %d pages", round, meter.Pages.Load())
+		if round == 1 && meter.Pages.Load() > 15 {
+			t.Fatal("warm wait reread finished pieces")
+		}
+		checkinCommand(t, e, workerRound(uint64(round+1)), 2)
+	}
+	detail, err := m.Job(t.Context(), "parent")
+	must(t, err)
+	if !strings.Contains(detail.Reason, "1 cancelled") {
+		t.Fatalf("detail: %q", detail.Reason)
+	}
+}
