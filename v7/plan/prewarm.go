@@ -111,7 +111,7 @@ func (p *pass) canPrepare(r *route) bool {
 	if state.RetryAt != nil && p.now.Before(*state.RetryAt) {
 		return false
 	}
-	if !m.v.Prewarm || m.block != nil || p.preparationDiskBlocked(r) {
+	if !m.v.Prewarm || m.block != nil || p.preparationDiskBlocked(r) || state.WaitingForBuildRAM(m.v.Sample) {
 		return false
 	}
 	if state.State == contract.EnvironmentBuilding {

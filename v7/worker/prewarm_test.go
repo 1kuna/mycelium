@@ -323,11 +323,44 @@ func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
 
 func TestPreparationInstallerOOMWaitsForHeadroom(t *testing.T) {
 	h := newHarness(t)
+	w := h.w
+	w.memoryAt = h.clock.Now()
+	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 8,
+		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 8 << 30}}}
 	p := newProc(ref1, contract.AttemptDirs{}, h.ev)
 	p.exit(contract.Exit{Code: 137, Signaled: true, OOM: true})
-	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: p})
+	w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: p})
 	ctx, cancel := context.WithCancelCause(t.Context())
-	checkPreparationWaitsForHeadroom(t, h.w, ctx, cancel, contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}})
+	recipe := contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}}
+	prep := &preparation{key: recipe.Key, id: "request", cancel: cancel, done: make(chan struct{})}
+	w.buildEnvironment(ctx, prep, recipe, 8<<30)
+	if report := w.checkin().Environments[prep.key]; report.RetryRAM == nil || report.RetryAt != nil ||
+		report.Cause != nil || report.PrepareID != prep.id || !strings.Contains(report.Detail, "more RAM") {
+		t.Fatalf("OOM did not record a RAM wait: %+v", report)
+	}
+
+	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
+	w.cfg.Envs = builder
+	reply := contract.CheckinReply{Recipe: &recipe, PrepareKey: recipe.Key, PrepareID: "next"}
+	h.clock.Advance(time.Second)
+	w.sample.At, w.memoryAt = h.clock.Now(), h.clock.Now()
+	w.applyPreparation(reply)
+	if w.preparation != nil {
+		w.stopPreparation()
+		t.Fatal("time alone cleared the RAM wait")
+	}
+	w.sample.Pools[0].FreeBytes = 10 << 30
+	w.applyPreparation(reply)
+	defer w.stopPreparation()
+	select {
+	case req := <-builder.request:
+		if req.BackgroundRAM != 10<<30 {
+			t.Fatalf("builder received %d bytes of RAM", req.BackgroundRAM)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("builder did not start on the more generous RAM reading")
+	}
+
 }
 
 type installerWithReadingHook struct {

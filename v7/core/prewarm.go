@@ -183,7 +183,7 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 		reply.PrepareKey = r.Key
 		return r.Key, nil
 	}
-	if c.Sample.DiskStale || c.Sample.DiskFull() {
+	if c.Sample.DiskStale || c.Sample.DiskFull() || state.WaitingForBuildRAM(c.Sample) {
 		return "", nil
 	}
 	if active := contract.OtherPreparation(c.Environments, r.Key); active != "" {
