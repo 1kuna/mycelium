@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 
 	"mycelium/v7/contract"
@@ -123,6 +124,9 @@ func TestWindowsLaunchWaitsForConnection(t *testing.T) {
 		if err == nil && launch.Dir != "fixture" {
 			err = fmt.Errorf("unexpected launch request: %+v", launch)
 		}
+		if err == nil {
+			_, err = conn.Write(append([]byte{windowsLaunchAccepted}, "job output"...))
+		}
 		sent <- err
 	}()
 	conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{Dir: "fixture"}, nil)
@@ -130,6 +134,9 @@ func TestWindowsLaunchWaitsForConnection(t *testing.T) {
 		t.Fatalf("send to delayed launcher: %v", err)
 	}
 	defer conn.Close()
+	if output, err := io.ReadAll(conn); err != nil || string(output) != "job output" {
+		t.Fatalf("acknowledgement changed the job output: %q, %v", output, err)
+	}
 	if err := <-sent; err != nil {
 		t.Fatal(err)
 	}
@@ -172,13 +179,50 @@ func TestWindowsBootstrapRefusesStalledPipe(t *testing.T) {
 		})
 	})
 	t.Run("write", func(t *testing.T) {
-		test(t, "the Windows launcher did not read the launch request", func(ctx context.Context) error {
+		test(t, "the Windows launcher did not acknowledge the launch request", func(ctx context.Context) error {
 			worker, launcher := net.Pipe()
 			defer worker.Close()
 			defer launcher.Close()
-			return writeWindowsLaunch(ctx, worker, windowsLaunch{Dir: "fixture"})
+			return confirmWindowsLaunch(ctx, worker, windowsLaunch{Dir: "fixture"})
 		})
 	})
+	t.Run("buffered write without acknowledgement", func(t *testing.T) {
+		test(t, "the Windows launcher did not acknowledge the launch request", func(ctx context.Context) error {
+			name := `\\.\pipe\Mycelium.Test.` + rand.Text()
+			listener, err := winio.ListenPipe(name, &winio.PipeConfig{OutputBufferSize: 4096})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			launcher, err := winio.DialPipeContext(ctx, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer launcher.Close()
+			worker, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer worker.Close()
+			pipe := &observedLaunchWrite{Conn: worker}
+			err = confirmWindowsLaunch(ctx, pipe, windowsLaunch{Dir: "fixture"})
+			if !pipe.written {
+				t.Fatal("the fixture must complete the buffered write without the launcher reading")
+			}
+			return err
+		})
+	})
+}
+
+type observedLaunchWrite struct {
+	net.Conn
+	written bool
+}
+
+func (c *observedLaunchWrite) Write(data []byte) (int, error) {
+	n, err := c.Conn.Write(data)
+	c.written = err == nil && n == len(data)
+	return n, err
 }
 
 func TestWindowsLaunchReportsEarlyExit(t *testing.T) {
