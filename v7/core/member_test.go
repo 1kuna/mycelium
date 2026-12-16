@@ -373,16 +373,38 @@ type blockedCheckpointCopy struct {
 }
 
 func (b *blockedCheckpointCopy) Open(ctx context.Context, ref contract.FileRef) (io.ReadCloser, error) {
-	if b.started != nil {
-		close(b.started)
-		b.started = nil
+	r, err := b.Blobs.Open(ctx, ref)
+	if err != nil || b.started == nil {
+		return r, err
+	}
+	copy := &checkpointCopyReader{ReadCloser: r, ctx: ctx, started: b.started, resume: b.resume}
+	b.started = nil
+	return copy, nil
+}
+
+type checkpointCopyReader struct {
+	io.ReadCloser
+	ctx     context.Context
+	started chan struct{}
+	resume  <-chan struct{}
+	wrote   bool
+}
+
+func (r *checkpointCopyReader) Read(p []byte) (int, error) {
+	if !r.wrote {
+		r.wrote = true
+		return r.ReadCloser.Read(p[:1])
+	}
+	if r.started != nil {
+		close(r.started)
+		r.started = nil
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-b.resume:
+		case <-r.ctx.Done():
+			return 0, r.ctx.Err()
+		case <-r.resume:
 		}
 	}
-	return b.Blobs.Open(ctx, ref)
+	return r.ReadCloser.Read(p)
 }
 
 func testMemberMirrorRenewal(t *testing.T, ctx context.Context, leader *Member, blobs contract.Blobs, grant contract.AttemptRef, machine, session string, next contract.FileCheckpoint) {
