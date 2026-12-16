@@ -70,6 +70,7 @@ type Cache struct {
 	packages     sync.RWMutex // shared prepares exclude retirement of auxiliary package trees
 	mu           sync.Mutex
 	inUse        map[string]int
+	usersChanged chan struct{}
 	recovered    int // adopted commands can still open paths from either cache layout
 	keyLock      map[string]chan struct{}
 	buildTools   *Cache // pinned tools shared by public and project image builds
@@ -672,8 +673,44 @@ func (c *Cache) Release(keys ...string) {
 
 // release drops one hold with c.mu held.
 func (c *Cache) release(key string) {
-	if c.inUse[key]--; c.inUse[key] <= 0 {
+	switch c.inUse[key] {
+	case 0:
+		return
+	case 1:
 		delete(c.inUse, key)
+	default:
+		c.inUse[key]--
+	}
+	c.notifyUsersChanged()
+}
+
+// notifyUsersChanged wakes waiters with c.mu held.
+func (c *Cache) notifyUsersChanged() {
+	if c.usersChanged != nil {
+		close(c.usersChanged)
+		c.usersChanged = nil
+	}
+}
+
+// waitToReplace includes the caller's own hold. The key lock keeps newer
+// builders from replacing the tree while other users release it.
+func (c *Cache) waitToReplace(ctx context.Context, key string) error {
+	for {
+		c.mu.Lock()
+		if c.recovered == 0 && c.inUse[key] == 1 {
+			c.mu.Unlock()
+			return ctx.Err()
+		}
+		if c.usersChanged == nil {
+			c.usersChanged = make(chan struct{})
+		}
+		changed := c.usersChanged
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
 	}
 }
 
@@ -768,11 +805,8 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	// A stale published build is replaced from scratch, so wait like an
 	// eviction until no attempt can still be running from it.
 	if exists(filepath.Join(dir, markerFile)) || r.LockedNPM() && exists(dir) {
-		c.mu.Lock()
-		held := c.recovered > 0 || c.inUse[r.Key] > 1
-		c.mu.Unlock()
-		if held {
-			return contract.Activation{}, environmentNotReady("an attempt may still be using the earlier build of this environment")
+		if err := c.waitToReplace(ctx, r.Key); err != nil {
+			return contract.Activation{}, err
 		}
 	}
 	need := c.measuredBytes(r.Key)

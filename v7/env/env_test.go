@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -131,6 +132,51 @@ func run(t *testing.T, dir string, argv ...string) string {
 
 // A uv lock builds once from its exact bytes, offline-capable, and is reused
 // until evicted; eviction makes the next use a rebuild.
+func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		recipe := contract.EnvironmentRecipe{Key: "shared", Build: []string{exe}}
+		old := filepath.Join(cache.envDir(recipe.Key), markerFile)
+		mustWrite(t, old, []byte(`{"key":"shared","backend":"pixi"}`), 0600)
+		first := sync.OnceFunc(cache.HoldRecovered())
+		last := sync.OnceFunc(cache.HoldRecovered())
+		defer first()
+		defer last()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		prepared := make(chan error, 1)
+		go func() {
+			act, err := cache.acquire(ctx, recipe, contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1}, io.Discard)
+			if err == nil {
+				cache.Release(act.Key)
+			}
+			prepared <- err
+		}()
+		first()
+		synctest.Wait()
+		select {
+		case err := <-prepared:
+			t.Fatalf("preparation returned before the last holder released custody: %v", err)
+		default:
+		}
+		if m, err := readMarker(filepath.Dir(old)); err != nil || m.Backend != "pixi" {
+			t.Fatalf("replaced the in-use marker: %+v, %v", m, err)
+		}
+		last()
+		if err := <-prepared; err != nil {
+			t.Fatalf("preparation did not continue after release: %v", err)
+		}
+		if m, err := readMarker(filepath.Dir(old)); err != nil || !m.matches(recipe) {
+			t.Fatalf("replacement marker did not match the recipe: %+v, %v", m, err)
+		}
+	})
+}
+
 func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	need(t, "uv")
 	need(t, "python3")
