@@ -467,7 +467,8 @@ func TestDetachedFamilyBatches(t *testing.T) {
 	s := spec("large-family")
 	s.SubmissionKey = "family-key"
 	s.FanOut = &contract.FanOut{}
-	for i := range 256 {
+	// Leave physical rows for a partial batch after both cursor resets.
+	for i := range 2 * pruneDecision {
 		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprint(i)})
 	}
 	family := env.submit(s)
@@ -549,13 +550,15 @@ func TestDetachedFamilyBatches(t *testing.T) {
 		}
 	}
 	remaining := len(ids)
-	for turn := 0; remaining != 0; turn++ {
-		if turn < 2 {
+	const restarts = 2
+	turn := 0
+	for ; remaining != 0; turn++ {
+		if turn < restarts {
 			e = planCopy(t, e)
 			must(t, e.ensureRetention(t.Context()))
 			event.Ordinal = 0 // Restart can lose the caller's scan cursor.
 		}
-		if event.Ordinal == 0 && turn >= 2 {
+		if event.Ordinal == 0 && turn >= restarts {
 			t.Fatal("retirement lost its continuation")
 		}
 		prune()
@@ -572,6 +575,9 @@ func TestDetachedFamilyBatches(t *testing.T) {
 			}
 			return nil
 		}))
+	}
+	if turn <= restarts {
+		t.Fatalf("retirement finished in %d batches before continuing from a saved cursor", turn)
 	}
 }
 
