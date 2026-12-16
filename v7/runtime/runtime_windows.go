@@ -58,6 +58,10 @@ func busyResource(err error) bool {
 		errors.Is(err, windows.ERROR_TOO_MANY_OPEN_FILES)
 }
 
+func processCapacityError(err error) bool {
+	return errors.Is(err, windows.ERROR_MAX_THRDS_REACHED) || errors.Is(err, windows.ERROR_NO_SYSTEM_RESOURCES)
+}
+
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if s.IsolatedBuild {
 		return nil, errors.New("runtime: isolated environment builds are unavailable on Windows")
@@ -140,7 +144,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	proc, err := startWindowsLauncher(launcher, pipe, creds)
 	if err != nil {
 		windows.CloseHandle(job)
-		return nil, launchError(err, launchUnavailable)
+		return nil, processStartError(err)
 	}
 	defer windows.CloseHandle(proc.Thread)
 	abort := func(err error) (contract.Process, error) {

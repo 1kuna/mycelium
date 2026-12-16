@@ -563,6 +563,9 @@ const (
 	CauseDiskHeadroom   = "disk_headroom"
 	CauseMemoryHeadroom = "memory_headroom"
 	CauseLaunchBusy     = "launch_busy"
+	// CauseProcessCapacity is emitted only when creating the supervisor fails
+	// before it acquires custody. Retrying the allocation can prove recovery.
+	CauseProcessCapacity = "process_capacity"
 )
 
 // CauseEnvironmentBuildFailed is a setup failure without recipe-wide

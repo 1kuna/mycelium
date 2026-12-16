@@ -702,15 +702,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		return handoff()
 	}
-	var untrack func()
-	if w.sharedHost(a) || w.cfg.Cluster != "" {
-		untrack = w.trackSupervisor(a, &spec)
-	}
-	proc, err := w.cfg.Runner.Start(startCtx, spec)
+	proc, untrack, err := w.startSupervisor(startCtx, a, spec)
 	if err != nil {
-		if untrack != nil {
-			untrack()
-		}
 		if errors.Is(err, errLaunchReexec) {
 			return nil, nil // the next process can replay the pre-start record
 		}
@@ -754,6 +747,54 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	w.mu.Unlock()
 	w.poke()
 	return nil, nil
+}
+
+// Try the real process allocation again when the OS reports exhaustion
+// before creating a supervisor. Keep the grant and let its context govern
+// cancellation, including an explicit owner start deadline.
+func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.ProcessSpec) (contract.Process, func(), error) {
+	reported := false
+	for {
+		if err := context.Cause(ctx); err != nil {
+			return nil, nil, err
+		}
+		w.startMu.Lock()
+		reexec := w.reexec
+		w.startMu.Unlock()
+		if reexec {
+			return nil, nil, errLaunchReexec
+		}
+		var untrack func()
+		if w.sharedHost(a) || w.cfg.Cluster != "" {
+			untrack = w.trackSupervisor(a, &spec)
+		}
+		proc, err := w.cfg.Runner.Start(ctx, spec)
+		if err == nil {
+			return proc, untrack, nil
+		}
+		if untrack != nil {
+			untrack()
+		}
+		var failure *contract.CauseError
+		if proc != nil || !errors.As(err, &failure) || failure.Cause.Code != contract.CauseProcessCapacity {
+			return proc, nil, err
+		}
+		w.mu.Lock()
+		recorded := a.rec.Custody != nil
+		w.mu.Unlock()
+		if recorded {
+			return nil, nil, err
+		}
+		if !reported {
+			fmt.Fprintln(a.spool, failure.Cause.Reason)
+			reported = true
+		}
+		select {
+		case <-w.clock.After(firstPeriod):
+		case <-ctx.Done():
+			return nil, nil, context.Cause(ctx)
+		}
+	}
 }
 
 var (

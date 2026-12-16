@@ -261,7 +261,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		exitR.Close()
 		g.close()
-		return nil, launchError(fmt.Errorf("runtime: start supervisor: %w", err), launchUnavailable)
+		return nil, processStartError(fmt.Errorf("runtime: start supervisor: %w", err))
 	}
 	for _, mount := range mounts {
 		_ = mount.Close()

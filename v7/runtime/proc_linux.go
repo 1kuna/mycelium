@@ -16,6 +16,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func processCapacityError(err error) bool { return errors.Is(err, syscall.EAGAIN) }
+
 func supervisorCodeHash() (string, error) {
 	exe, err := os.Open("/proc/self/exe")
 	if err != nil {
