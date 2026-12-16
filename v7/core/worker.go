@@ -350,6 +350,9 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 				w.attempt(id).PeakSamples = peaks
 			}
 		}
+		if changed := w.machines[c.Machine]; changed != nil {
+			rec = changed
+		}
 		if m != nil {
 			q.recordBuildProgress(w, rec, c, m.allowance())
 		}
@@ -642,11 +645,16 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 				outcome = contract.OutcomePlanned
 			}
 		}
-		if w.replicated() && outcome == contract.OutcomeHostFault && r.Cause.ReservationSuperseded() {
+		if outcome == contract.OutcomeHostFault && r.Cause.ReservationSuperseded() {
 			m := w.machine(wa.Machine)
-			m.RAMFloor = max(m.RAMFloor, r.RefusedSequence)
+			floor := r.RefusedSequence
 			if wa.PlannedOn.Session == wa.Session {
-				m.RAMFloor = max(m.RAMFloor, wa.PlannedOn.Sequence)
+				floor = max(floor, wa.PlannedOn.Sequence)
+			}
+			if floor == 0 {
+				q.fenceMemoryReading(w, wa.Machine, time.Time{})
+			} else {
+				m.RAMFloor = max(m.RAMFloor, floor)
 			}
 		}
 		if j := w.jobOr(a.Ref.Job); j != nil && j.Spec.Logs != "none" && len(r.RefusalLog) > 0 {

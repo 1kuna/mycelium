@@ -204,11 +204,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
 	case headroom || launchWait || environmentWait:
 		j.Cause = cause
-		if w.replicated() && a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
+		if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
 			// Only retiring a live grant earns an immediate pass. Alternating
 			// readings may invalidate its replacement too. Let the regular
 			// scheduler handle that case until the next busy heartbeat.
-			if !w.now.Before(j.LastRAMRetry.Add(busyPeriod)) {
+			if w.replicated() && !w.now.Before(j.LastRAMRetry.Add(busyPeriod)) {
 				j.LastRAMRetry = w.now
 				w.replanRAM = a.Machine
 			}
@@ -288,7 +288,11 @@ func (q *Queue) fenceMemoryStop(w *txn, a *store.Attempt, stoppedAt time.Time) {
 		(a.Cause == nil || a.Cause.Code != contract.CauseMemoryOverExpected) {
 		return
 	}
-	m := q.machines[a.Machine]
+	q.fenceMemoryReading(w, a.Machine, stoppedAt)
+}
+
+func (q *Queue) fenceMemoryReading(w *txn, machine string, stoppedAt time.Time) {
+	m := q.machines[machine]
 	if m == nil {
 		return
 	}
@@ -299,7 +303,7 @@ func (q *Queue) fenceMemoryStop(w *txn, a *store.Attempt, stoppedAt time.Time) {
 		}
 	}
 	if at.After(m.rec.MemoryStopAt) {
-		w.machine(a.Machine).MemoryStopAt = at
+		w.machine(machine).MemoryStopAt = at
 	}
 }
 

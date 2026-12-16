@@ -114,6 +114,45 @@ func TestLaunchFailureBackoff(t *testing.T) {
 	}
 }
 
+func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	j := e.submit(spec("x"))
+	checkin := func(sequence uint64, reports ...contract.AttemptReport) contract.CheckinReply {
+		inv := inventory
+		sample := contract.Sample{At: e.clock.Now(), Sequence: sequence, FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: sample, Attempts: reports})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	checkin(5)
+	e.tick()
+	first := find(checkin(5), contract.ActStart)
+	if first == nil {
+		t.Fatal("missing first offer")
+	}
+	checkin(5, contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused,
+		Cause: &contract.ErrLaunchRAM.Cause, RefusedSequence: 5})
+	e.tick()
+	if retry := find(checkin(5), contract.ActStart); retry != nil {
+		t.Fatalf("reoffered a reservation on the refused sample: %+v", retry.Ref)
+	}
+	if got := e.job(j.ID); got.Losses != 0 || got.Hold == nil || got.Hold.Kind != contract.ReasonWaitingForRoom ||
+		got.Hold.Detail != "awaiting a RAM reading to confirm available memory" {
+		t.Fatalf("superseded sample did not report a memory wait: %+v", got)
+	}
+	e.clock.Advance(time.Second)
+	checkin(6)
+	e.tick()
+	if retry := find(checkin(6), contract.ActStart); retry == nil || retry.Ref.Job != j.ID {
+		t.Fatalf("fresh sample did not retry the original reservation: %+v", retry)
+	}
+}
+
 func TestUpgradeKeepsExistingHeadroomDelay(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
