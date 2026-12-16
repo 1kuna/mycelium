@@ -110,6 +110,59 @@ func TestDirectWheelCache(t *testing.T) {
 	}
 }
 
+func TestDirectWheelRedirectsContinueUntilDownloadOrCycle(t *testing.T) {
+	const payload = "verified wheel"
+	const filename = "fixture-1.0-py3-none-any.whl"
+	const source = "https://github.com/org/project/releases/download/v1/" + filename
+	const asset = "https://release-assets.githubusercontent.com/fixture?sig=private&hop="
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	for _, cycle := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cycle=%t", cycle), func(t *testing.T) {
+			calls := 0
+			http.DefaultTransport = wheelTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls > 1 && r.Referer() != "" {
+					t.Error("redirect carried a referer")
+				}
+				switch {
+				case calls <= 12:
+					return &http.Response{StatusCode: http.StatusFound, Header: http.Header{
+						"Location": {fmt.Sprintf("%s%d", asset, calls)},
+					}, Body: http.NoBody}, nil
+				case cycle && calls == 13:
+					return &http.Response{StatusCode: http.StatusFound, Header: http.Header{
+						"Location": {asset + "1"},
+					}, Body: http.NoBody}, nil
+				default:
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
+				}
+			})
+			wheel, err := publicWheel(source, fmt.Sprintf("%x", sha256.Sum256([]byte(payload))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{}).public
+			f, err := cache.openDirectWheel(t.Context(), wheel, t.TempDir(), true)
+			if cycle {
+				if !errors.Is(err, contract.ErrPublicEnvironmentBuild) || !strings.Contains(err.Error(), "earlier URL") ||
+					strings.Contains(err.Error(), "sig=private") || calls != 13 {
+					t.Fatalf("redirect cycle: calls %d, error %v", calls, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			bytes, err := io.ReadAll(f)
+			if err != nil || string(bytes) != payload || calls != 13 {
+				t.Fatalf("verified wheel: bytes %q, calls %d, error %v", bytes, calls, err)
+			}
+		})
+	}
+}
+
 func TestPublicFallbackRetainsOnlyVerifiedWheels(t *testing.T) {
 	const first = "https://files.pythonhosted.org/first-1.0-py3-none-any.whl"
 	const second = "https://files.pythonhosted.org/second-1.0-py3-none-any.whl"
