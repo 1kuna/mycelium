@@ -20,6 +20,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
+	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/membertest"
 	"mycelium/v7/internal/paged"
@@ -73,9 +74,7 @@ func TestMemberFailover(t *testing.T) {
 		must(t, err)
 		seed, err := store.OpenSeed(paths.Queue)
 		must(t, err)
-		dataDir, cluster := t.TempDir(), [16]byte{1}
-		limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}
-		data, err := paged.Open(dataDir, cluster, limits)
+		data, err := paged.Open(t.TempDir(), [16]byte{1}, paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute})
 		must(t, err)
 		t.Cleanup(func() { data.Close() })
 		must(t, seed.ConvertSeed(ctx, data))
@@ -86,13 +85,6 @@ func TestMemberFailover(t *testing.T) {
 		}
 		identity, err := enrollment.Provision(ctx, journal, id, strings.NewReader(inventory))
 		must(t, err)
-		// Enrollment reads a full snapshot. Exercise the short read
-		// lifetime only while the member serves the small test queue.
-		must(t, data.Close())
-		limits.Lifetime = memberTestReadLifetime
-		reopened, err := paged.Open(dataDir, cluster, limits)
-		must(t, err)
-		data = reopened
 		cfg := shared.MemberConfig{
 			ReplicaID: identity, Seed: data.Current(), Log: paths.Log, Identity: cert,
 			Clock: contract.SystemClock{}, Tick: 50 * time.Millisecond,
@@ -187,11 +179,6 @@ func TestMemberFailover(t *testing.T) {
 			if !ack.Accepted || ack.Generation != 1 {
 				t.Fatalf("checkpoint acknowledgement %+v", ack)
 			}
-			next := contract.FileCheckpoint{Generation: 2, Files: contract.FileManifest{"generation-2/state": stateRef}}
-			t.Run("checkpoint mirror renews subscription during copy", func(t *testing.T) {
-				testMemberMirrorRenewal(t, ctx, leader, blobs, grant, completion.Machine, completion.Session, next)
-			})
-			checkpoint = next
 		}
 		must(t, leader.Complete(ctx, completion))
 		must(t, leader.pruneRecords(ctx))
@@ -416,9 +403,36 @@ func (r *checkpointCopyReader) Read(p []byte) (int, error) {
 	return r.ReadCloser.Read(p)
 }
 
-func testMemberMirrorRenewal(t *testing.T, ctx context.Context, leader *Member, blobs contract.Blobs, grant contract.AttemptRef, machine, session string, next contract.FileCheckpoint) {
-	t.Helper()
-	ctx, cancel := context.WithCancel(ctx)
+func TestMemberMirrorRenewsDuringCopy(t *testing.T) {
+	env := newEnv(t)
+	job := spec("mirror")
+	job.Resumable, job.CheckpointPolicy = true, "local_files"
+	env.submit(job)
+	grant := env.start("publisher", "session")
+	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: memberTestReadLifetime}
+	replica, _, _ := migrateInto(t, env, executorWithLimits(t, t.TempDir(), limits))
+	leader := readMember(t, env, replica)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	blobs, err := files.OpenStore(t.TempDir(), 0)
+	must(t, err)
+	const state = "accepted checkpoint bytes"
+	refState := contract.FileRef{SHA256: contract.VersionOf([]byte(state)).Digest, SizeBytes: int64(len(state))}
+	must(t, blobs.Put(ctx, strings.NewReader(state), refState))
+	publish := func(cp contract.FileCheckpoint) {
+		t.Helper()
+		receipt, _, err := workerCommand(t, replica, command.PublishCheckpoint, contract.CheckpointPublication{
+			Ref: grant, Machine: "publisher", Session: "session", Marker: ref(2), Checkpoint: cp,
+		}, 2)
+		must(t, err)
+		var ack contract.CheckpointAck
+		must(t, json.Unmarshal(receipt.Result, &ack))
+		if !ack.Accepted || ack.Generation != cp.Generation {
+			t.Fatalf("checkpoint acknowledgement %+v", ack)
+		}
+	}
+	publish(contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state": refState}})
 	started, resume := make(chan struct{}), make(chan struct{})
 	source := &blockedCheckpointCopy{Blobs: blobs, started: started, resume: resume}
 	nas := t.TempDir()
@@ -437,13 +451,8 @@ func testMemberMirrorRenewal(t *testing.T, ctx context.Context, leader *Member, 
 	// Hold the copy across the subscription lifetime, then publish while
 	// the mirror still can't receive the event.
 	time.Sleep(memberTestReadLifetime)
-	ack, err := leader.PublishCheckpoint(ctx, contract.CheckpointPublication{
-		Ref: grant, Machine: machine, Session: session, Marker: ref(2), Checkpoint: next,
-	})
-	must(t, err)
-	if !ack.Accepted || ack.Generation != next.Generation {
-		t.Fatalf("new checkpoint acknowledgement %+v", ack)
-	}
+	next := contract.FileCheckpoint{Generation: 2, Files: contract.FileManifest{"generation-2/state": refState}}
+	publish(next)
 	// Let the event pin expire too while its send is blocked by the copy.
 	time.Sleep(memberTestReadLifetime)
 	close(resume)
