@@ -363,8 +363,8 @@ func (f *fakeQueue) CompletionHeads(_ context.Context, now time.Time) ([]contrac
 			next = earliest(next, *outcome.RetryAt)
 			continue
 		}
-		if old, ok := heads[target]; !ok || j.ID < old.Job.ID {
-			heads[target] = contract.CompletionDelivery{Job: j, Outcome: outcome}
+		if old, ok := heads[target]; !ok || j.ID < old.Payload.JobID {
+			heads[target] = j.Completion(outcome, time.Time{})
 		}
 	}
 	var result []contract.CompletionDelivery

@@ -106,7 +106,7 @@ func TestLoadMemberReads(t *testing.T) {
 		start = time.Now()
 		heads, _, err := m.CompletionHeads(delivery.Context(t.Context()), t0)
 		must(t, err)
-		if len(heads) != 1 || heads[0].Job.ID != "work001000" {
+		if len(heads) != 1 || heads[0].Payload.JobID != "work001000" {
 			t.Fatalf("heads: %+v", heads)
 		}
 		t.Logf("round %d wait %d pages %d bytes %v delivery %d pages %d bytes %v", round, wait.Pages.Load(), wait.Bytes.Load(), elapsed, delivery.Pages.Load(), delivery.Bytes.Load(), time.Since(start))
@@ -117,7 +117,7 @@ func TestLoadMemberReads(t *testing.T) {
 		if round == 2 {
 			outcome := heads[0].Outcome
 			outcome.Delivered = true
-			must(t, m.RecordCompletionDelivery(t.Context(), heads[0].Job.ID, outcome))
+			must(t, m.RecordCompletionDelivery(t.Context(), heads[0].Payload.JobID, outcome))
 			var ack paged.ReadMeter
 			remaining, _, err := m.CompletionHeads(ack.Context(t.Context()), t0)
 			must(t, err)

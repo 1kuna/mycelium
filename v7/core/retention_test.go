@@ -145,7 +145,7 @@ func TestLegacyJobReads(t *testing.T) {
 		if err := tx.PutJob(&store.Job{ID: "paused", State: contract.StatePaused, Spec: s, Queued: t0, Revision: 2, PauseRevision: 2, Pause: &contract.JobPause{Reason: "held"}}); err != nil {
 			return err
 		}
-		return tx.PutJob(&store.Job{ID: "failed", Spec: s, Attempt: 1, Notify: "finish", State: contract.StateFailed, Queued: t0, FinishedAt: tptr(t0), Revision: 3, Reason: "stopped"})
+		return tx.PutJob(&store.Job{ID: "failed", Spec: s, Attempt: 1, Notify: "finish", State: contract.StateFailed, Queued: t0, FinishedAt: tptr(t0), Revision: 3, Reason: "stopped", Diagnostic: "infrastructure_retries_exhausted", Checkpoint: &store.Checkpoint{Generation: 3, Files: contract.FileManifest{"saved": ref(1)}}})
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
@@ -157,9 +157,14 @@ func TestLegacyJobReads(t *testing.T) {
 		if len(reply.Jobs) != 2 || reply.Jobs[1].Hold == nil || reply.Jobs[1].Hold.Detail != "held" || reply.Jobs[0].Reason != "stopped" || reply.Jobs[0].Spec.ExpectedMinutes != 17 {
 			t.Fatalf("reply: %+v", reply)
 		}
+		job, err := m.Job(t.Context(), "failed")
+		must(t, err)
+		if job.ResumeFiles == nil || job.ResumeFiles.Generation != 3 || job.ResumeFiles.Files["saved"] != ref(1) || len(job.Spec.Run.Command) == 0 {
+			t.Fatalf("job lost checkpoint or command: %+v", job)
+		}
 		heads, _, err := m.CompletionHeads(t.Context(), t0)
 		must(t, err)
-		if len(heads) != 1 || heads[0].Job.CompletionTarget != "finish" || heads[0].Job.Spec.Logs != "none" {
+		if len(heads) != 1 || heads[0].ReceiverName != "finish" || heads[0].Payload.JobID != "failed" || heads[0].Payload.Reason != "stopped" || !strings.Contains(heads[0].Payload.Next, "retained checkpoint") {
 			t.Fatalf("delivery: %+v", heads)
 		}
 	}
@@ -215,10 +220,10 @@ func TestPartialDelivery(t *testing.T) {
 	if meter.Pages.Load() > 32 {
 		t.Fatalf("delivery read input manifests: %d pages", meter.Pages.Load())
 	}
-	if len(heads) == 2 && heads[0].Job.ID == "failed" {
+	if len(heads) == 2 && heads[0].Payload.JobID == "failed" {
 		heads[0], heads[1] = heads[1], heads[0]
 	}
-	if len(heads) != 2 || heads[1].Job.ID != "failed" || strings.Contains(heads[1].Job.FailureAction(), "myce logs") || heads[0].Job.ID != "pending" || heads[0].Job.CompletionTarget != "done" || heads[0].Job.OutputRefs["out"] != ref(2) {
+	if len(heads) != 2 || heads[1].Payload.JobID != "failed" || strings.Contains(heads[1].Payload.Next, "myce logs") || heads[0].Payload.JobID != "pending" || heads[0].ReceiverName != "done" || heads[0].Payload.ResultReference["out"] != ref(2) {
 		t.Fatalf("heads: %+v", heads)
 	}
 	_, err = m.View(t.Context())
@@ -310,7 +315,7 @@ func TestLegacyDeliveryChange(t *testing.T) {
 		var meter paged.ReadMeter
 		heads, _, err := m.CompletionHeads(meter.Context(t.Context()), t0)
 		must(t, err)
-		if len(heads) != 1 || heads[0].Job.ID != "pending" {
+		if len(heads) != 1 || heads[0].Payload.JobID != "pending" {
 			t.Fatalf("delivery: %+v", heads)
 		}
 		t.Logf("pass=%d pages=%d bytes=%d", pass, meter.Pages.Load(), meter.Bytes.Load())
@@ -392,4 +397,74 @@ func TestStatusRecipe(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+func TestWaitDuringAttemptExpiry(t *testing.T) {
+	env := newEnv(t)
+	old := t0.Add(-2 * RecordRetention)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.PutJob(&store.Job{ID: "failed", State: contract.StateFailed, Spec: spec("task"), Attempt: 3, Revision: 3, Queued: old, FinishedAt: &old}); err != nil {
+			return err
+		}
+		for n := 1; n <= 3; n++ {
+			if err := tx.PutAttempt(&store.Attempt{Ref: contract.AttemptRef{Job: "failed", Attempt: n}, StartedAt: &old, EndedAt: &old, Released: true}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		_, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: "failed", Attempt: 3})
+		if ok || !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expected interrupted source deletion: %v %v", ok, err)
+		}
+		return nil
+	}))
+	reply, err := readMember(t, env, e).Wait(t.Context(), contract.WaitRequest{IDs: []string{"failed"}})
+	must(t, err)
+	if len(reply.Jobs) != 1 || reply.Jobs[0].Revision != 3 || reply.Jobs[0].State != contract.StateFailed || reply.Jobs[0].StartedAt != nil {
+		t.Fatal(reply)
+	}
+}
+
+func TestStatusPeakExpiry(t *testing.T) {
+	env := newEnv(t)
+	old := t0.Add(-2 * RecordRetention)
+	s := spec("work")
+	s.ExcludedMachines = []string{"worker"}
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"source", "target"} {
+			at := t0
+			if id == "source" {
+				at = old
+			}
+			if err := tx.PutJob(&store.Job{ID: id, Spec: s, State: contract.StateSucceeded, Queued: at, FinishedAt: &at, Revision: 1}); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Append(store.Observations, contract.Observation{Job: "source", At: t0, Peaks: map[string]contract.PoolPeak{"ram": {Clean: true, Bytes: 1234}}}, t0.UnixNano())
+		return err
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	checkinCommand(t, e, workerRound(1), 2)
+	peak := func(e *executor) int64 {
+		job, err := readMember(t, env, e).Job(t.Context(), "target")
+		must(t, err)
+		if job.Portability == nil {
+			t.Fatal("missing portability")
+		}
+		return int64(job.Portability.HostPeak)
+	}
+	if peak(e) != 1234 {
+		t.Fatal("missing original peak")
+	}
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+	warm, cold := peak(e), peak(planCopy(t, e))
+	if warm != cold || cold != 0 {
+		t.Fatalf("peak after deleting source: warm=%d cold=%d", warm, cold)
+	}
 }

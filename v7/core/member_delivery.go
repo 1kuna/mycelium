@@ -473,7 +473,7 @@ func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []co
 						return err
 					}
 				}
-				heads = append(heads, contract.CompletionDelivery{Job: q.record(&j.Job), Outcome: d.outcome, Expires: d.created.Add(min(retention, contract.WebhookRetention))})
+				heads = append(heads, q.record(&j.Job).Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))))
 			}
 		}
 		return nil

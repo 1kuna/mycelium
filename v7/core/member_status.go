@@ -272,7 +272,7 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 		}
 		if j.Attempt > 0 {
 			ref := contract.AttemptRef{Job: full, Attempt: j.Attempt}
-			a, ok, err := readCustodyAttempt(v, ref)
+			a, ok, err := readAttemptControl(v, ref)
 			if err != nil {
 				return contract.WaitReply{}, false, err
 			}

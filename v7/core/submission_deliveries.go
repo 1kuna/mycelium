@@ -115,10 +115,7 @@ func (q queueView) completionHeads(now time.Time) (completionBatch, error) {
 		selected, next, err := tx.CompletionHeads(now, retention)
 		out.nextRetry = next
 		for _, head := range selected {
-			out.heads = append(out.heads, contract.CompletionDelivery{
-				Job: q.record(&head.Job), Outcome: head.Outcome,
-				Expires: head.Job.FinishedAt.Add(min(retention, contract.WebhookRetention)),
-			})
+			out.heads = append(out.heads, q.record(&head.Job).Completion(head.Outcome, head.Job.FinishedAt.Add(min(retention, contract.WebhookRetention))))
 		}
 		return err
 	})
