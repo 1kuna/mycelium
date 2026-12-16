@@ -189,7 +189,7 @@ func (s *jobStep) indexLive() (handled, more bool, err error) {
 		return true, false, err
 	}
 	if !ok {
-		if s.Finished {
+		if s.Finished || s.req.control != nil {
 			return true, false, shared.ErrUnavailable
 		}
 		return false, false, nil

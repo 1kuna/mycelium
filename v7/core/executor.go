@@ -105,10 +105,10 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if err := e.data.PrepareIndex(ctx); err != nil {
 		return nil, nil, err
 	}
-	// Advance the finished-job index from the committed base; the job walk
-	// below reads it instead of every finished row. Members build it in the
-	// background at open; until then the walk reads every row.
-	if e.control.Load() == nil || in.Op != command.Plan && in.Op != command.Tick {
+	// A timer decision can enter the custody cascade, which needs the
+	// finished-job index at this exact base. Placement with a control
+	// image has its own live rows and never enters that cascade.
+	if e.control.Load() == nil || in.Op != command.Plan {
 		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return nil

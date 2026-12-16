@@ -86,6 +86,7 @@ type observedDecisions struct {
 	plans         []shared.DecisionTiming
 	workerWait    []time.Duration
 	planPages     int64
+	timerSteps    uint64
 }
 
 func writerHold(t shared.DecisionTiming) time.Duration { return t.Prepare + t.Apply }
@@ -105,6 +106,8 @@ func (o *observedDecisions) Decide(ctx context.Context, term uint64, in command.
 	case command.Plan:
 		o.plans = append(o.plans, c.Timing)
 		o.planPages = max(o.planPages, meter.Pages.Load())
+	case command.Tick:
+		o.timerSteps = c.Facts.Steps
 	case command.Checkin:
 		o.workerWait = append(o.workerWait, c.Timing.Wait)
 	}
@@ -201,6 +204,34 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 	if timing.planPages > 2 {
 		t.Fatalf("plan read %d payload pages, expected at most two for control state", timing.planPages)
 	}
+}
+
+func TestMemberDueTimerAfterPlanUsesFinishedIndex(t *testing.T) {
+	var id string
+	giveUp := t0.Add(time.Millisecond)
+	m := latencyMember(t, 0, func(e *env) {
+		s := spec("python", "expire.py")
+		s.Needs.Tools = []string{"absent-tool"}
+		s.GiveUpAt = &giveUp
+		id = e.submit(s).ID
+	})
+	ctx := t.Context()
+	timing := &observedDecisions{memberOwner: m.memberOwner}
+	m.memberOwner = timing
+	term := m.LeaderTerm()
+	must(t, m.orderEvent(ctx, term, command.Event{Op: command.Plan}, nil))
+	m.clock.(*contract.FakeClock).Advance(time.Millisecond)
+	must(t, m.Tick(ctx))
+	job, err := m.Job(ctx, id)
+	must(t, err)
+	if job.State != contract.StateFailed || job.DiagnosticCode != "give_up_at_reached" {
+		t.Fatalf("timer left job in %s with diagnostic %q", job.State, job.DiagnosticCode)
+	}
+	// The full row walk spends at least one logical step per retained job.
+	if timing.timerSteps == 0 || timing.timerSteps >= 2000 {
+		t.Fatalf("timer used %d steps with 2,000 retained jobs", timing.timerSteps)
+	}
+	t.Logf("due timer used %d steps with 2,000 retained jobs", timing.timerSteps)
 }
 
 func TestMemberTickRanksResumedJobAtAdmission(t *testing.T) {
