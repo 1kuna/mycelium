@@ -397,7 +397,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			}
 		}
 	}()
-	volume, err := mountBuildVolume(ctx, stage, staging, hold)
+	volume, err := c.mountBuildVolume(ctx, stage, staging, hold, req.DiskWeight)
 	if err != nil {
 		if errors.Is(err, syscall.ENOSPC) {
 			return marker{}, err

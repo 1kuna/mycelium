@@ -549,6 +549,8 @@ permit. Drain before reducing the limit and restart the worker to apply it.
 On Linux, the installed queue and the worker's own control cgroup have a
 weight of 1000. Attempts and environment builds get their own weights before
 their processes start. A build uses the priority of the job that requested it.
+The formatter and FUSE server for a bounded build volume also use the
+build's weight, since the server writes the backing image.
 The worker unit delegates `io` (`Delegate=memory cpu io`). Earlier managed
 worker units acquire delegation during [binary takeover](#apply-worker-io-delegation).
 Other platforms do not set Linux disk weights.

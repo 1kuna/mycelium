@@ -390,6 +390,37 @@ func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
 	}
 }
 
+func TestBuildVolumeCommandStartsInWeightedGroup(t *testing.T) {
+	slice := testSlice()
+	if slice == "" {
+		t.Skip("needs a delegated cgroup v2 slice with io")
+	}
+	r := &Runner{cfg: Config{Slice: slice}}
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
+	slice = r.host.(linuxHost).slice
+	if _, err := os.Stat(filepath.Join(slice, workerLeaf, "io.weight")); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("slice does not delegate io to its children")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd := exec.CommandContext(t.Context(), "cat", "/proc/self/cgroup")
+	cmd.Stdout = &out
+	if err := r.RunBuildVolumeCommand(cmd, contract.DiskWeight("experiment", "normal")); err != nil {
+		t.Fatal(err)
+	}
+	group := filepath.Join(slice, "env-volume-io-2")
+	if want := "0::" + strings.TrimPrefix(group, cgroupRoot); strings.TrimSpace(out.String()) != want {
+		t.Fatalf("volume command cgroup = %q; want %q", out.String(), want)
+	}
+	data, err := os.ReadFile(filepath.Join(group, "io.weight"))
+	if first, _, _ := strings.Cut(string(data), "\n"); err != nil || first != "default 2" {
+		t.Fatalf("volume command io.weight = %q, %v", data, err)
+	}
+}
+
 // A cgroup memory cap kills inside its attempt only: a sibling attempt and
 // the worker keep running.
 func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {

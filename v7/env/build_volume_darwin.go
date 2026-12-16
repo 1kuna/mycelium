@@ -3,6 +3,7 @@ package env
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"syscall"
@@ -16,7 +17,7 @@ const buildVolumeBacking = "staging.dmg"
 
 func buildVolumeDependencyProblem() string { return "" }
 
-func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, hold contract.DiskReservation) error {
+func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, hold contract.DiskReservation, _ func(*exec.Cmd) error) error {
 	image := filepath.Join(stage, buildVolumeBacking)
 	args := []string{"create", "-quiet", "-sectors", strconv.FormatUint(bytes/512, 10), "-type", "UDIF",
 		"-nospotlight", "-fs", "Case-sensitive APFS", "-volname", "Mycelium environment build", image}

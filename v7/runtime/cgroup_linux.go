@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -204,6 +205,44 @@ func setDiskWeight(group string, weight int) error {
 	}
 	_, err = f.WriteString("default " + strconv.Itoa(weight))
 	return errors.Join(err, f.Close())
+}
+
+// RunBuildVolumeCommand puts the formatter and FUSE server in the build's
+// I/O class before either can touch the backing image. The FUSE server
+// stays there after it daemonizes. Helpers of the same weight share a group
+// for the lifetime of the delegated worker unit.
+func (r *Runner) RunBuildVolumeCommand(cmd *exec.Cmd, weight int) error {
+	if err := r.init(); err != nil {
+		return err
+	}
+	slice := r.host.(linuxHost).slice
+	if slice == "" {
+		return cmd.Run()
+	}
+	if _, err := os.Stat(filepath.Join(slice, workerLeaf, "io.weight")); errors.Is(err, fs.ErrNotExist) {
+		return cmd.Run()
+	} else if err != nil {
+		return err
+	}
+	weight = max(1, weight)
+	group := filepath.Join(slice, "env-volume-io-"+strconv.Itoa(weight))
+	if err := os.MkdirAll(group, 0755); err != nil {
+		return err
+	}
+	if err := setDiskWeight(group, weight); err != nil {
+		return err
+	}
+	fd, err := os.Open(group)
+	if err != nil {
+		return err
+	}
+	defer fd.Close()
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.UseCgroupFD = true
+	cmd.SysProcAttr.CgroupFD = int(fd.Fd())
+	return cmd.Run()
 }
 
 // SetDiskWeight also covers adopted trees created before io was delegated.
