@@ -14,6 +14,7 @@ import (
 // route is one way a job can run: one variant on one machine.
 type route struct {
 	fill          []uint8
+	greedy        *bool
 	available     []uint8
 	residentBlock bool
 
@@ -224,11 +225,14 @@ func (r *route) sizeHost() {
 }
 
 func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
-	r := p.eligibleRoute(j, vi, m, v, e)
+	return p.fitRoute(p.eligibleRoute(j, vi, m, v, e))
+}
+
+func (p *pass) fitRoute(r *route) *route {
 	if !r.open() {
 		return r
 	}
-	if result := p.admit(admission{m: m, start: r}, false); result.fits {
+	if result := p.admit(admission{m: r.m, start: r}, false); result.fits {
 		r.fits, r.devices, r.start, r.known = true, result.cards, p.now, true
 		r.fence, r.backfill = p.fenceOf(r, nil, result.conflict)
 	}
@@ -236,6 +240,32 @@ func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e con
 }
 
 func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
+	r := p.routeTemplate(j, vi, m, v, e, true)
+	if !r.open() {
+		return r
+	}
+	r.cands = m.uncontestedFirst(j, r.cands)
+	if !r.diskFits() {
+		r.diskBlocked = true
+		by := p.soon(m)
+		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, diskDeficit)
+		r.block = &b
+		return r
+	}
+	if r.missing == nil && m.setupFree <= 0 {
+		by := p.soon(m)
+		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "waiting for a setup permit")
+		r.block = &b
+		return r
+	}
+	r.prepare = !contract.Prepared(*r.v, m.v.Ready)
+	return r
+}
+
+// routeTemplate resolves worker-specific needs and eligibility. Shadow
+// placements share this template and check actual disk headroom at
+// admission. The ceiling explanation depends on live shared reservations.
+func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate, checkDiskCeiling bool) *route {
 	if v.Environment != nil || len(v.SidecarEnvironments) != 0 {
 		selected := v.ForInventory(m.v.Inventory)
 		v = &selected
@@ -256,7 +286,7 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.ruled = "too little guest memory for its expected peak"
 	case r.cores > cpuCapacity(m.v):
 		r.ruled = "too few cores"
-	case !r.diskPossible():
+	case checkDiskCeiling && !r.diskPossible():
 		r.ruled = "storage reservation too small"
 	}
 	if r.ruled != "" {
@@ -305,7 +335,6 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 				r.block = &b
 			}
 		}
-		r.cands = m.uncontestedFirst(j, r.cands)
 	}
 	if m.block != nil {
 		r.block = m.block
@@ -318,23 +347,6 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 			r.block = &block
 		}
 	}
-	if r.block != nil {
-		return r
-	}
-	if !r.diskFits() {
-		r.diskBlocked = true
-		by := p.soon(m)
-		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, diskDeficit)
-		r.block = &b
-		return r
-	}
-	if r.missing == nil && m.setupFree <= 0 {
-		by := p.soon(m)
-		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "waiting for a setup permit")
-		r.block = &b
-		return r
-	}
-	r.prepare = !contract.Prepared(*v, m.v.Ready)
 	return r
 }
 

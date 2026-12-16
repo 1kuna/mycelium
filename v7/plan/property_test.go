@@ -324,6 +324,66 @@ func TestPassSpeed(t *testing.T) {
 		}
 		checkPassSpeed(t, s)
 	})
+	for _, n := range []int{500, 1000} {
+		t.Run(fmt.Sprintf("portable/%d", n), func(t *testing.T) {
+			s := portableSnapshot(n, false)
+			if got := len(New().Plan(s).Starts); got != 24 {
+				t.Fatalf("placed %d jobs, want 24 starts", got)
+			}
+			checkPortableAllocations(t, s, 225)
+		})
+		t.Run(fmt.Sprintf("portable accelerators/%d", n), func(t *testing.T) {
+			s := portableSnapshot(n, true)
+			p := New().Plan(s)
+			if len(p.Starts) != 12 || startOf(p, "job-0001") == nil {
+				t.Fatalf("scarce job or available accelerator left idle: %+v", p.Starts)
+			}
+			checkPortableAllocations(t, s, 550)
+		})
+	}
+}
+
+func portableSnapshot(n int, accelerator bool) contract.Snapshot {
+	var machines []contract.MachineView
+	for i := range 12 {
+		id := fmt.Sprintf("worker-%02d", i)
+		switch {
+		case !accelerator:
+			machines = append(machines, node(id, 32, 64))
+		case i == 0:
+			machines = append(machines, node(id, 32, 64, card{"cuda:0", "cuda", 16}))
+		default:
+			machines = append(machines, node(id, 32, 64, card{"xpu:0", "xpu", 16}))
+		}
+	}
+	var jobs []contract.JobView
+	for i := range n {
+		id := fmt.Sprintf("job-%04d", i)
+		j := cpuJob(id, 1, 2)
+		if accelerator {
+			j = cardJob(id, "cuda", 1, 1, 2, 16)
+			if i != 1 {
+				xpu := j.Variants[0]
+				xpu.Target.Platform = "xpu"
+				j.Variants = append(j.Variants, xpu)
+			}
+		}
+		jobs = append(jobs, j)
+	}
+	return snapshot(machines, jobs...)
+}
+
+// Measure the work per queued job. The indexed pass uses about 150
+// allocations per CPU job and up to 440 per accelerator job on these shapes.
+// Leave headroom for compiler and runtime differences.
+func checkPortableAllocations(t *testing.T, s contract.Snapshot, limit float64) {
+	t.Helper()
+	allocs := testing.AllocsPerRun(3, func() { New().Plan(s) })
+	perJob := allocs / float64(len(s.Jobs))
+	if perJob > limit {
+		t.Fatalf("%.0f allocations per queued job, want at most %.0f", perJob, limit)
+	}
+	t.Logf("%.0f allocations per queued job", perJob)
 }
 
 func checkPassSpeed(t *testing.T, s contract.Snapshot) {
