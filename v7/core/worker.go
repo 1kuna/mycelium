@@ -468,7 +468,7 @@ func (q *Queue) missingLedger(c contract.Checkin, reports map[string]contract.At
 func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
 	return maps.EqualFunc(a, b, func(x, y contract.EnvironmentPreparation) bool {
 		return x.State == y.State && x.Detail == y.Detail && x.PrepareID == y.PrepareID &&
-			reflect.DeepEqual(x.RetryAt, y.RetryAt) && reflect.DeepEqual(x.BuildElapsed, y.BuildElapsed)
+			reflect.DeepEqual(x.RetryAt, y.RetryAt) && reflect.DeepEqual(x.RetryDisk, y.RetryDisk) && reflect.DeepEqual(x.BuildElapsed, y.BuildElapsed)
 	})
 }
 

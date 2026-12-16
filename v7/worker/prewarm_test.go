@@ -225,7 +225,11 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 				t.Fatalf("preparation did not settle its receipt: %+v", report)
 			}
 			if tc.diagnostic == "" {
-				if report.Cause != nil || report.Detail != "waiting for host or disk headroom to retry the build" {
+				if errors.Is(tc.err, syscall.ENOSPC) {
+					if report.Cause != nil || report.RetryDisk == nil || report.RetryAt != nil {
+						t.Fatalf("disk allocation refusal did not wait for evidence: %+v", report)
+					}
+				} else if report.Cause != nil || report.Detail != "waiting for host or disk headroom to retry the build" {
 					t.Fatalf("resource refusal spent a retry: %+v", report)
 				}
 			} else if report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
@@ -315,8 +319,38 @@ func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
 				runner = failedInstaller{proc: p, output: "mycelium runtime: reserve the exit record: no space left on device\n"}
 			}
 			h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+			w := h.w
+			w.memoryAt = h.clock.Now()
+			w.sample = contract.Sample{DiskAt: h.clock.Now(), FreeCPUs: 8,
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 30 << 30}},
+				Disk:  []contract.DiskVolume{{ID: "cache", CacheRoot: true, RoomBytes: 0}}}
 			ctx, cancel := context.WithCancelCause(t.Context())
-			checkPreparationWaitsForHeadroom(t, h.w, ctx, cancel, contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}})
+			recipe := contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}}
+			p := &preparation{key: recipe.Key, id: "request", cancel: cancel, done: make(chan struct{})}
+			w.buildEnvironment(ctx, p, recipe, 1)
+			report := w.checkin().Environments[p.key]
+			if report.PrepareID != p.id || report.State != contract.EnvironmentFailed || report.Cause != nil ||
+				report.RetryAt != nil || report.RetryDisk == nil || !strings.Contains(report.Detail, "cache volume") {
+				t.Fatalf("did not preserve the disk wait and receipt: %+v", report)
+			}
+			builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
+			w.cfg.Envs = builder
+			reply := contract.CheckinReply{Recipe: &recipe, PrepareKey: recipe.Key, PrepareID: "next"}
+			w.sample.Disk[0].RoomBytes = 10 << 30
+			w.applyPreparation(reply)
+			if w.preparation != nil {
+				w.stopPreparation()
+				t.Fatal("retry accepted superseded disk evidence")
+			}
+			h.clock.Advance(time.Second)
+			w.sample.DiskAt = h.clock.Now()
+			w.applyPreparation(reply)
+			defer w.stopPreparation()
+			select {
+			case <-builder.request:
+			case <-time.After(time.Second):
+				t.Fatal("builder did not start on fresh headroom")
+			}
 		})
 	}
 }
