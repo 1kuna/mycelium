@@ -70,9 +70,10 @@ func liveReferences(v *paged.View) (jobNames, error) {
 	return named, err
 }
 
-// Immutable fields used by wait but absent from the bounded control
+// Immutable fields used by wait and delivery but absent from the bounded control
 // projection. Only the activation pass reads an imported source.
 type waitFields struct {
+	NoLogs          bool                 `json:"no_logs,omitempty"`
 	Deadline        *time.Time           `json:"deadline,omitempty"`
 	ExpectedMinutes float64              `json:"expected_minutes,omitempty"`
 	Reason          string               `json:"reason,omitempty"`
@@ -91,6 +92,9 @@ func waitKey(row int64) paged.Key {
 
 func (w waitFields) restore(j *pagedJob) {
 	j.Spec.Deadline, j.Spec.ExpectedMinutes = w.Deadline, w.ExpectedMinutes
+	if w.NoLogs {
+		j.Spec.Logs = "none"
+	}
 	if j.OriginalReason {
 		j.Reason = w.Reason
 	}
@@ -147,6 +151,7 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 			entry := activationRow{row: row, assets: payloadRanges(&j, 0)}
 			checkpoints[j.CheckpointRef] = true
 			type specFields struct {
+				Logs            string     `json:"logs"`
 				Supersedes      string     `json:"supersedes"`
 				Deadline        *time.Time `json:"deadline"`
 				ExpectedMinutes float64    `json:"expected_minutes"`
@@ -155,7 +160,7 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 				waitFields
 				Spec specFields `json:"spec"`
 			}
-			source.Spec = specFields{j.Spec.Supersedes, j.Spec.Deadline, j.Spec.ExpectedMinutes}
+			source.Spec = specFields{j.Spec.Logs, j.Spec.Supersedes, j.Spec.Deadline, j.Spec.ExpectedMinutes}
 			if j.SpecRef != 0 {
 				k := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}
 				if j.SpecRef >= 1<<63 {
@@ -177,6 +182,7 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 			}
 			entry.links = references(&j, source.Spec.Supersedes)
 			source.Deadline, source.ExpectedMinutes = source.Spec.Deadline, source.Spec.ExpectedMinutes
+			source.NoLogs = source.Spec.Logs == "none"
 			raw, err := json.Marshal(source.waitFields)
 			if err != nil {
 				return err
