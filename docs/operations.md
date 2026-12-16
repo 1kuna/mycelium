@@ -1323,10 +1323,7 @@ projects:
 
 Each worker's storage reservation governs its admission (see
 [the worker storage reservation](#v7-worker-storage-reservation)). The queue
-file store keeps the disk floor (about 40 GiB free, MY-58) as its limit. Installed
-services may still pass the retired `--file-store-bytes`,
-`--file-store-production-reserve` and
-`--file-cache-bytes` for one release; they are ignored.
+file store keeps the disk floor (about 40 GiB free, MY-58) as its limit.
 
 Inspect checkpoint evidence with `myce status JOB_ID --history`.
 
