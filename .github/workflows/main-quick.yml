@@ -120,6 +120,8 @@ jobs:
             package: dev
           - name: scenario
             package: scenario
+          - name: store
+            package: store
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -167,7 +169,7 @@ jobs:
           # Use the signer's full selection, excluding only the whole packages
           # already split across the release-package matrix above.
           python3 scripts/gate-related.py --release unknown |
-            jq -er '.darwin - ["./v7/core", "./v7/dev", "./v7/scenario"] | .[]' > "$RUNNER_TEMP/release-packages"
+            jq -er '.darwin - ["./v7/core", "./v7/dev", "./v7/scenario", "./v7/store"] | .[]' > "$RUNNER_TEMP/release-packages"
           mapfile -t packages < "$RUNNER_TEMP/release-packages"
           bash scripts/gate-checks.sh release "${packages[@]}"
 

@@ -47,7 +47,7 @@ export PYTHONDONTWRITEBYTECODE=1
 # Require actual passing tests for each selected package, even when Go
 # exits successfully after skipping every test or finding no test files.
 release_tests() {
-  go test -json -count=1 -p=1 -vet=off "$@"
+  go test -json -count=1 -vet=off "$@"
 }
 release_linux_tests() {
   # The signer already ran the common tests, including bulk load checks.
@@ -55,7 +55,7 @@ release_linux_tests() {
   local files names
   IFS=, read -r -a files <<< "$2"
   names=$(go run scripts/gate-test-names.go "$1" "${files[@]}" | paste -sd '|' -) || return 1
-  release_tests -run "^($names)$" "$1" | python3 scripts/gate-test-output.py "$1" --linux-files "$2"
+  release_tests -p=1 -run "^($names)$" "$1" | python3 scripts/gate-test-output.py "$1" --linux-files "$2"
 }
 if [[ $mode == release ]]; then
   go vet ./...
@@ -65,7 +65,7 @@ if [[ $mode == release ]]; then
   packages=()
   for package in "$@"; do
     if [[ $package == ./v7/core ]]; then
-      release_tests -tags=demand_release -parallel=1 -timeout=45m -run '^Test(Demand|Remaining|Fanout)ReleaseEnvelope$' "$package" | python3 scripts/gate-test-output.py "$package"
+      release_tests -p=1 -tags=demand_release -parallel=1 -timeout=45m -run '^Test(Demand|Remaining|Fanout)ReleaseEnvelope$' "$package" | python3 scripts/gate-test-output.py "$package"
       suites=(TestCommandJobFanout TestCommandJobHistory TestCommandDifferential)
       for suite in "${suites[@]}"; do
         release_tests -run "^$suite$" "$package" | python3 scripts/gate-test-output.py "$package"
@@ -77,7 +77,7 @@ if [[ $mode == release ]]; then
     fi
   done
   if (( ${#packages[@]} )); then
-    release_tests "${packages[@]}" | python3 scripts/gate-test-output.py "${packages[@]}"
+    release_tests -p=4 "${packages[@]}" | python3 scripts/gate-test-output.py "${packages[@]}"
   fi
   exit 0
 fi
