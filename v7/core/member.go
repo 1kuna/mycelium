@@ -32,6 +32,7 @@ type Member struct {
 	contact      *Queue
 	sweep        sync.Mutex
 	activationMu sync.Mutex
+	activating   chan struct{}
 	activated    bool
 	demand       demandReader
 	planned      time.Time // last ordered plan; ticks plan at most every memberPlanEvery
@@ -69,11 +70,34 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 // of a new leader. Followers replay the same private steps. After a crash
 // the marker is either present with every row or absent with none.
 func (m *Member) activate(ctx context.Context, term uint64) error {
-	m.activationMu.Lock()
-	defer m.activationMu.Unlock()
-	if m.activated {
-		return nil
+	for {
+		m.activationMu.Lock()
+		if m.activated {
+			m.activationMu.Unlock()
+			return nil
+		}
+		if done := m.activating; done != nil {
+			m.activationMu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		m.activating = make(chan struct{})
+		m.activationMu.Unlock()
+		err := m.ensureActivation(ctx, term)
+		m.activationMu.Lock()
+		m.activated = err == nil
+		close(m.activating)
+		m.activating = nil
+		m.activationMu.Unlock()
+		return err
 	}
+}
+
+func (m *Member) ensureActivation(ctx context.Context, term uint64) error {
 	root, err := m.memberOwner.Barrier(ctx, term)
 	if err != nil {
 		return err
@@ -90,8 +114,8 @@ func (m *Member) activate(ctx context.Context, term uint64) error {
 		return err
 	}
 	if !active {
-		if !m.DetachedExpiryReady() {
-			return shared.ErrUnavailable
+		if err := m.WaitExpiryReaders(ctx, term); err != nil {
+			return err
 		}
 		f, err := m.choices(term, 0)
 		if err != nil {
@@ -107,7 +131,6 @@ func (m *Member) activate(ctx context.Context, term uint64) error {
 		}
 		log.Printf("queue: activated job index in %s", m.clock.Now().Sub(start))
 	}
-	m.activated = true
 	return nil
 }
 
