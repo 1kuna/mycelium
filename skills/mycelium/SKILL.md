@@ -78,6 +78,13 @@ A machine that cannot take your job points to a gap in the job. After submitting
 
 For a long wait, `myce health --project PROJECT` shows the oldest ready job and each protected opening. Check how many holders still count against it. A command can finish while cleanup still holds resources. A new check-in deadline alone shows no progress.
 
+Fleet-wide `myce health` shows the remaining room on each idle device and CPU
+pool after planned starts. Read the first feasible job or the ranked obstacles,
+including untested backends, measured shortages, dependencies and protected
+starts. A scheduling mistake names a feasible job the planner omitted. A
+listed change is an isolated fit check for that job. For machine-readable
+output, use `myce health --json` or `myce status --sections idle --json`.
+
 ## 4. Declare GPU and memory needs
 
 Declare what the job truly needs; Mycelium matches it to machines. When only one machine fits, add variants or a shardable split if the job can use them, or shrink it only when the smaller job gives acceptable results.

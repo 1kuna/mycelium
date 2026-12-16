@@ -927,7 +927,10 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		return true
 	})
 	sample := c.Sample
-	if len(starts) == 0 && demand == nil {
+	// An incomplete round can still provide current capacity for planning.
+	// Delivery needs its own complete evidence. Keep the grant for that
+	// round so republishing evidence does not withdraw and replan it.
+	if c.Incomplete || len(starts) == 0 && demand == nil {
 		return nil
 	}
 	var builderHeads []string

@@ -414,6 +414,9 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 				s := spec("background")
 				s.Class = "experiment"
 				s.Needs.CPUCores = 8
+				if history == 1 {
+					s.Needs.CPUCores, s.Needs.MemoryGB = 6, 4
+				}
 				s.Preemptible = true
 				e.submit(s)
 				check(sample())
@@ -437,7 +440,7 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 			if history == 1 {
 				// The same-tier holder cannot be stopped for age alone.
 				s.Class = "experiment"
-
+				s.Needs.CPUCores, s.Needs.MemoryGB = 6, 4
 			}
 			head := e.submit(s)
 			r, j, _ := migrateCommands(t, e)
@@ -513,7 +516,12 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 				if again := replayPlan(t, r, 2); again.Openings[head.ID] == nil || again.Openings[head.ID].Generation != o.Generation {
 					t.Fatalf("uploaded evidence rebuilt the opening: %+v", again.Openings)
 				}
-				for range 3 {
+				backfill := spec("disjoint")
+				backfill.Class, backfill.Needs.CPUCores, backfill.Needs.MemoryGB = "experiment", 2, 4
+				event, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, backfill, workerChoices(r, 2))
+				var disjoint string
+				must(t, json.Unmarshal(event.Result, &disjoint))
+				for i := range 3 {
 					pending := c
 					pending.Round = round + 1
 					round++
@@ -524,6 +532,11 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 						t.Fatalf("incomplete round changed custody: %+v", reply)
 					}
 					again := replayPlan(t, r, 2)
+					if i == 0 && !slices.ContainsFunc(again.Starts, func(st contract.Start) bool {
+						return st.Job == disjoint && st.Machine == c.Machine && slices.Contains(st.AfterOpenings, head.ID)
+					}) {
+						t.Fatalf("incomplete round withheld disjoint room: %+v", again)
+					}
 					kept := again.Openings[head.ID]
 					if kept == nil || kept.Generation != o.Generation || !kept.Since.Equal(o.Since) || len(again.Stops) != 0 {
 						t.Fatalf("incomplete round rebuilt the opening: %+v", again.Openings)
@@ -536,6 +549,10 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 					var grant store.PagedAttempt
 					if _, err := pagedRow(v, store.Attempts, store.AttemptID(ref), &grant); err != nil || !grant.Live() {
 						t.Fatalf("incomplete rounds retired the holder: %+v %v", grant, err)
+					}
+					first := contract.AttemptRef{Job: disjoint, Attempt: 1}
+					if _, err := pagedRow(v, store.Attempts, store.AttemptID(first), &grant); err != nil || !grant.Live() || !grant.Unsent {
+						t.Fatalf("incomplete rounds replaced an unsent grant: %+v %v", grant, err)
 					}
 					return nil
 				}))
