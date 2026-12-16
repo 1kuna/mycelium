@@ -536,9 +536,9 @@ type txn struct {
 	custody         *custodyEffects       // detached, paged transaction
 	preparing       *store.Tx             // leader's rollback-only transaction
 	lookupErr       error
-	checkinSampleAt time.Time // incoming sample, still unpublished during reconciliation
-	reportFence     string    // a check-in, sleep or removal also changes volatile state for this machine
-	replanRAM       string    // machine that retired a superseded grant in this transaction
+	checkinEvidence contract.Sample // incoming sample, still unpublished during reconciliation
+	reportFence     string          // a check-in, sleep or removal also changes volatile state for this machine
+	replanRAM       string          // machine that retired a superseded grant in this transaction
 	kick            bool
 	fleet           *contract.FleetRelease
 }

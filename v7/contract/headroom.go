@@ -1,8 +1,10 @@
 package contract
 
 import (
+	"cmp"
 	"errors"
 	"syscall"
+	"time"
 )
 
 // ErrLaunchRAM is an allocation refused by local admission before a
@@ -79,4 +81,37 @@ func (e Exit) ResourceError() error {
 		return syscall.ENOMEM
 	}
 	return nil
+}
+
+// DiskRetry records the space the worker reported beside a disk refusal.
+// The operation can stage on either worker volume, so keep their readings
+// separate. Other volumes cannot make a refused reservation eligible.
+type DiskRetry struct {
+	At     time.Time         `json:"at"`
+	Room   map[string]uint64 `json:"room"`
+	Reason string            `json:"reason"`
+}
+
+func (s Sample) DiskRetry(reason string) DiskRetry {
+	retry := DiskRetry{At: cmp.Or(s.DiskAt, s.At), Room: make(map[string]uint64, len(s.Disk)), Reason: reason}
+	legacy := !s.HasVolumeLedger()
+	for _, v := range s.Disk {
+		if v.StateRoot || v.CacheRoot || legacy {
+			retry.Room[v.ID] = v.RoomBytes
+		}
+	}
+	return retry
+}
+
+func (r DiskRetry) Waiting(sample Sample) bool {
+	if sample.DiskStale || !cmp.Or(sample.DiskAt, sample.At).After(r.At) {
+		return true
+	}
+	legacy := !sample.HasVolumeLedger()
+	for _, v := range sample.Disk {
+		if (v.StateRoot || v.CacheRoot || legacy) && v.RoomBytes > r.Room[v.ID] {
+			return false
+		}
+	}
+	return true
 }

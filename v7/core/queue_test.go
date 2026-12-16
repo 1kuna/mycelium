@@ -1934,8 +1934,8 @@ func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 			e.clock.Advance(contract.EnvironmentRetryDelay)
 			e.checkin("m1", "s1")
 			e.tick()
-			if retry := find(e.checkin("m1", "s1"), contract.ActStart); retry == nil || retry.Ref.Job != j.ID {
-				t.Fatalf("worker was not offered the job after the headroom wait: %+v", retry)
+			if retry := find(e.checkin("m1", "s1"), contract.ActStart); retry != nil {
+				t.Fatalf("worker was offered the job without a new disk reading: %+v", retry)
 			}
 		})
 	}

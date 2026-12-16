@@ -39,11 +39,13 @@ type Job struct {
 	YieldTo         string    `json:"-"` // from the last attempt's scarce-host stop, until the next grant
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
-	Refused map[string]int `json:"refused,omitempty"`
+	Refused        map[string]int                               `json:"refused,omitempty"`
+	LaunchFailures map[string]map[string]contract.LaunchFailure `json:"launch_failures,omitempty"`
 	// Preparation and launch share one retry deadline per worker. Older
 	// headroom waits have the deadline alone.
-	EnvironmentHeadroomUntil map[string]time.Time `json:"environment_headroom_until,omitempty"`
-	RetryReasons             map[string]string    `json:"retry_reasons,omitempty"`
+	EnvironmentHeadroomUntil map[string]time.Time          `json:"environment_headroom_until,omitempty"`
+	DiskRetries              map[string]contract.DiskRetry `json:"disk_retries,omitempty"`
+	RetryReasons             map[string]string             `json:"retry_reasons,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`

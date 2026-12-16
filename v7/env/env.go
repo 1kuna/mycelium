@@ -1012,15 +1012,14 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		if err != nil {
 			return marker{}, err
 		}
-		var output installerOutput
 		fmt.Fprintf(logs, "environment %s: running build step\n", short(r.Key))
-		if req.BuildRunning != nil {
-			req.BuildRunning(true)
+		var uvRoot string
+		if tool == "uv" {
+			uvRoot = c.root
 		}
-		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
-		if req.BuildRunning != nil {
-			req.BuildRunning(false)
-		}
+		reading, output, err := runInstaller(ctx, req, uvRoot, stepEnv, func(output *installerOutput) (contract.AttemptReading, error) {
+			return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
+		})
 		if err != nil {
 			err = installerFailure(r.Key, err, output, lock, version)
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean

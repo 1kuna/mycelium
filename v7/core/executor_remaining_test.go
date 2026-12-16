@@ -43,75 +43,83 @@ func applyEvent(t *testing.T, r *executor, event command.Event, f command.Facts)
 
 func TestCommandMachineControls(t *testing.T) {
 	for _, count := range []int{1, 5} {
-		for _, op := range []command.Op{command.Leave, command.Sleep, command.SetHostOff} {
-			for _, delta := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond} {
-				t.Run(fmt.Sprint(count, "/", op, "/", delta), func(t *testing.T) {
-					e := newEnv(t)
-					for i := range count {
-						e.checkin(fmt.Sprint("m", i), "session")
-					}
-					e.reopen()
-					e.q.StartServing()
-					r, _, _ := migrateCommands(t, e)
-					follower := planCopy(t, r)
-					dir := follower.scratch
-					must(t, follower.data.Close())
-					e.clock.Advance(machineLossGrace + delta)
-					f := testChoices(r)
-					f.Clock = e.clock.Now().UnixNano()
-					f.OpenedAt = e.q.openedAt.UnixNano()
-					req := command.Request{Op: op, First: "m0"}
-					var body, want any
-					var err error
-					switch op {
-					case command.Leave:
-						body = map[string]bool{"now": true}
-						want, err = e.q.Leave(e.ctx, "m0", true)
-					case command.Sleep:
-						req.First = ""
-						n := contract.SleepNotice{Machine: "m0", Session: "session"}
-						body = n
-						err = e.q.Sleep(e.ctx, n)
-					case command.SetHostOff:
-						h := contract.HostOff{Machine: "m0", Off: true}
-						body = h
-						want, err = e.q.SetHostOff(e.ctx, h)
-					}
-					must(t, err)
-					receipt, committed := jobCommandAt(t, r, req, body, f)
-					raw, err := json.Marshal(want)
-					must(t, err)
-					if !bytes.Equal(receipt.Result, raw) {
-						t.Fatalf("reply %s want %s", receipt.Result, raw)
-					}
-					e.clock.Advance(365 * 24 * time.Hour)
-					follower = testExecutor(t, dir)
-					in, wire := captureAdmin(t, req, body)
-					x, _, err := follower.begin(e.ctx, in, bytes.NewReader(wire), committed, true)
-					must(t, err)
-					finishCommand(t, x)
-					must(t, x.publish(e.ctx, in, committed))
-					if r.data.Current() != follower.data.Current() {
-						t.Fatal("different effects after restart")
-					}
-					must(t, follower.data.Read(e.ctx, func(v *paged.View) error {
-						for i := range count {
-							id := fmt.Sprint("m", i)
-							var got store.Machine
-							found, err := pagedRow(v, store.Machines, id, &got)
-							if err != nil {
-								return err
-							}
-							m := e.q.machines[id]
-							if found != (m != nil) || found && !reflect.DeepEqual(got, m.rec) {
-								t.Fatalf("inventory differs for %s: %+v vs %+v", id, got, m)
-							}
-						}
-						return nil
-					}))
-				})
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			seed := newEnv(t)
+			for i := range count {
+				seed.checkin(fmt.Sprint("m", i), "session")
 			}
-		}
+			seed.reopen()
+			seed.q.StartServing()
+			projected, _, _ := migrateCommands(t, seed)
+			installed := planCopy(t, projected)
+			for _, op := range []command.Op{command.Leave, command.Sleep, command.SetHostOff} {
+				for _, delta := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond} {
+					t.Run(fmt.Sprint(op, "/", delta), func(t *testing.T) {
+						path := filepath.Join(t.TempDir(), "queue.db")
+						copyFixtureDB(t, seed.cfg.DB, path)
+						e := envFromDB(t, path)
+						e.q.StartServing()
+						r := forkProjection(t, projected)
+						follower := forkProjection(t, installed)
+						dir := follower.scratch
+						must(t, follower.data.Close())
+						e.clock.Advance(machineLossGrace + delta)
+						f := testChoices(r)
+						f.Clock = e.clock.Now().UnixNano()
+						f.OpenedAt = e.q.openedAt.UnixNano()
+						req := command.Request{Op: op, First: "m0"}
+						var body, want any
+						var err error
+						switch op {
+						case command.Leave:
+							body = map[string]bool{"now": true}
+							want, err = e.q.Leave(e.ctx, "m0", true)
+						case command.Sleep:
+							req.First = ""
+							n := contract.SleepNotice{Machine: "m0", Session: "session"}
+							body = n
+							err = e.q.Sleep(e.ctx, n)
+						case command.SetHostOff:
+							h := contract.HostOff{Machine: "m0", Off: true}
+							body = h
+							want, err = e.q.SetHostOff(e.ctx, h)
+						}
+						must(t, err)
+						receipt, committed := jobCommandAt(t, r, req, body, f)
+						raw, err := json.Marshal(want)
+						must(t, err)
+						if !bytes.Equal(receipt.Result, raw) {
+							t.Fatalf("reply %s want %s", receipt.Result, raw)
+						}
+						e.clock.Advance(365 * 24 * time.Hour)
+						follower = testExecutor(t, dir)
+						in, wire := captureAdmin(t, req, body)
+						x, _, err := follower.begin(e.ctx, in, bytes.NewReader(wire), committed, true)
+						must(t, err)
+						finishCommand(t, x)
+						must(t, x.publish(e.ctx, in, committed))
+						if r.data.Current() != follower.data.Current() {
+							t.Fatal("different effects after restart")
+						}
+						must(t, follower.data.Read(e.ctx, func(v *paged.View) error {
+							for i := range count {
+								id := fmt.Sprint("m", i)
+								var got store.Machine
+								found, err := pagedRow(v, store.Machines, id, &got)
+								if err != nil {
+									return err
+								}
+								m := e.q.machines[id]
+								if found != (m != nil) || found && !reflect.DeepEqual(got, m.rec) {
+									t.Fatalf("inventory differs for %s: %+v vs %+v", id, got, m)
+								}
+							}
+							return nil
+						}))
+					})
+				}
+			}
+		})
 	}
 }
 
