@@ -65,6 +65,11 @@ Holds clear themselves or by their owner's action, and send no completion.
 Keep the same job and key through every hold. Send holds owned by someone
 else to that owner with the job ID, attempt and kind.
 
+An installer cleanup hold retains its RAM until the tree exits. If the
+host reports `installer_stop_failed` for a foreground or background
+installer, give the operator the host hold so they can drain the worker,
+inspect the failed stop, and confirm cleanup before resuming.
+
 `custody_unconfirmed` names earlier attempts whose reservations still need
 exact release evidence. Give the fleet operator the machine and attempt IDs
 from the hold. The compact machine status counts ended or expired attempts

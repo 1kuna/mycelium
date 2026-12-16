@@ -445,6 +445,9 @@ type EnvironmentPreparation struct {
 func OtherPreparation(reports map[string]EnvironmentPreparation, key string) string {
 	var first string
 	for active, report := range reports {
+		if report.Cause != nil && report.Cause.Code == CauseBuildCleanup {
+			continue
+		}
 		if active != key && report.State == EnvironmentBuilding && (first == "" || active < first) {
 			first = active
 		}

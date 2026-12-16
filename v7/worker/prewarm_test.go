@@ -458,7 +458,11 @@ func TestPreparationCleanupHold(t *testing.T) {
 			w.memoryAt = h.clock.Now()
 			w.sample = contract.Sample{FreeCPUs: 2, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}}
 			recipe := &contract.EnvironmentRecipe{Key: "env"}
+			reportKey := "preparation/build"
+			reserved := w.preparationRAM(w.sample)
+			var grant uint64
 			if shared {
+				reportKey, reserved, grant = "attempt/job-1/1", 0, 1<<30
 				h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 					l.Variant.Environment = recipe
 					l.InteractiveReserveGB = 8
@@ -469,16 +473,16 @@ func TestPreparationCleanupHold(t *testing.T) {
 				h.cycle()
 				h.until(func() bool { return w.checkin().BuildCleanup }, false)
 			} else {
-				w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: "env"})
+				w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: "env", PrepareID: "build"})
 				w.stopPreparation()
 			}
 			h.clock.Advance(6 * time.Minute)
 			c := w.checkin()
-			report, occupied := c.Environments["env"]
-			if h.freeSetups() != 1 || !c.BuildCleanup || occupied != shared || c.BuildRAM != 0 {
+			report, occupied := c.Environments[reportKey]
+			if h.freeSetups() != 1 || !c.BuildCleanup || !occupied || c.BuildRAM != reserved {
 				t.Fatalf("cleanup or duplicate reservation: %+v, shared=%v", c, shared)
 			}
-			if shared && (report.CleanupRAM != 1<<30 || report.CleanupElapsed != 6*time.Minute || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup) {
+			if report.CleanupRAM != grant || report.CleanupElapsed != 6*time.Minute || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup {
 				t.Fatalf("missing cleanup hold: %+v", c)
 			}
 			exit <- contract.Exit{Signaled: true}
@@ -493,6 +497,25 @@ func TestPreparationCleanupHold(t *testing.T) {
 				t.Fatalf("stale cleanup hold: %+v", c)
 			}
 		})
+	}
+}
+
+func TestCleanupReportsEachAttemptSharingRecipe(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	recipe := &contract.EnvironmentRecipe{Key: "same"}
+	for _, number := range []int{1, 2} {
+		ref := contract.AttemptRef{Job: "job-1", Attempt: number}
+		a := w.newAttempt(contract.Launch{Ref: ref, Variant: contract.Variant{Environment: recipe}}, record{})
+		defer a.cancel()
+		a.cleanupSince = h.clock.Now()
+		w.attempts[ref] = a
+	}
+	resp := w.checkin()
+	for _, key := range []string{"attempt/job-1/1", "attempt/job-1/2"} {
+		if report := resp.Environments[key]; report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup {
+			t.Fatalf("missing %s in cleanup reports: %+v", key, resp.Environments)
+		}
 	}
 }
 

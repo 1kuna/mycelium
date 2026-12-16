@@ -191,7 +191,7 @@ type worker struct {
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
 	preparation  *preparation
-	buildCleanup []*env.BuildCleanupPending
+	buildCleanup []preparationCleanup
 	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
 	prepFailures map[string]contract.EnvironmentPreparation
 }
@@ -1435,9 +1435,16 @@ func (w *worker) checkin() contract.Checkin {
 		Attempts:           []contract.AttemptReport{},
 	}
 	// An installer still exiting holds its permit through cleanup.
-	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, (*env.BuildCleanupPending).Settled)
+	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, func(cleanup preparationCleanup) bool {
+		return cleanup.pending.Settled()
+	})
 	c.BuildCleanup = len(w.buildCleanup) > 0
 	c.Environments = maps.Clone(w.prepFailures)
+	for _, cleanup := range w.buildCleanup {
+		c.BuildRAM += cleanup.ram
+		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
+			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)
+	}
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
 		if c.Environments == nil {
@@ -1471,26 +1478,9 @@ func (w *worker) checkin() contract.Checkin {
 		c.Attempts = append(c.Attempts, a.report())
 		if !a.cleanupSince.IsZero() {
 			c.BuildCleanup = true
-			if c.Environments == nil {
-				c.Environments = map[string]contract.EnvironmentPreparation{}
-			}
-			cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop request to return"}
-			if pending := a.cleanupPending; pending != nil {
-				if returned, err := pending.StopResult(); err != nil {
-					cause.DetailCode = contract.BuildCleanupStopFailed
-					cause.Reason = "the isolated installer stop request failed and the process has not confirmed exit"
-				} else if returned {
-					cause.Reason = "the isolated installer stop request returned; waiting for process exit"
-				}
-			}
-			key := a.ref.Job
-			if recipe := a.launch.Variant.Environment; recipe != nil {
-				key = recipe.Key
-			}
-			c.Environments[key] = contract.EnvironmentPreparation{
-				State: contract.EnvironmentBuilding, Cause: cause, Detail: cause.Reason,
-				CleanupElapsed: w.clock.Now().Sub(a.cleanupSince), CleanupRAM: a.launch.Expected["ram"],
-			}
+			key := fmt.Sprintf("attempt/%s/%d", a.ref.Job, a.ref.Attempt)
+			c.Environments = putCleanupReport(c.Environments, key, a.cleanupPending,
+				w.clock.Now().Sub(a.cleanupSince), a.launch.Expected["ram"])
 		}
 	}
 	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })
