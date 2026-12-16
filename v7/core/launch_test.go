@@ -110,6 +110,8 @@ func TestLaunchFailureBackoff(t *testing.T) {
 				losses, outcome := 1, contract.OutcomeHostFault
 				if code == contract.CauseDiskHeadroom || code == contract.CauseMemoryHeadroom || code == contract.CauseLaunchBusy {
 					losses, outcome = 0, contract.OutcomePlanned
+				} else if code == "launch_unavailable" {
+					losses = 0
 				}
 				got := e.job(j.ID)
 				if got.State != contract.StateQueued || got.InfrastructureRetries != losses || got.Losses != losses ||
@@ -208,6 +210,15 @@ func TestUpgradeKeepsExistingHeadroomDelay(t *testing.T) {
 }
 
 func TestLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T) {
+	for _, code := range []string{"launch_failed", "launch_unavailable"} {
+		t.Run(code, func(t *testing.T) {
+			testLaunchFaultWaitsForChangedWorkerEvidence(t, code)
+		})
+	}
+}
+
+func testLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T, code string) {
+	t.Helper()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -220,7 +231,7 @@ func TestLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T) {
 			t.Fatalf("missing grant %d on %s: %+v", attempt, machine, start)
 		}
 		e.checkin(machine, session, contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
-			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}})
+			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: code}})
 	}
 	e.checkin("m1", "s1")
 	refuse("m1", "s1", 1)
@@ -279,7 +290,7 @@ func TestRepeatedLaunchRefusalUsesInfrastructureBudget(t *testing.T) {
 			t.Fatalf("expected offer %d, got %+v", n, start)
 		}
 		refusal := contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
-			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launch_unavailable"}}
+			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed"}}
 		e.checkin("m1", "s1", refusal)
 		e.tick()
 		if retry := find(e.checkin("m1", "s1", refusal), contract.ActStart); retry != nil {
