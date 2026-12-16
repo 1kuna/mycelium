@@ -166,8 +166,12 @@ func (r Receiver) MatchesSubmission(class string) bool {
 	return r.Event == EventSubmitted && (r.Class == "" || r.Class == class)
 }
 
-// DiskWeight uses JobTier order. Preserve the default disk share of 100
-// or more for production and leave the queue's weight of 1000 above jobs.
+// ControlDiskWeight is the Linux share for the queue and the worker's
+// control leaf. It exceeds every attempt and environment-build share.
+const ControlDiskWeight = 1000
+
+// DiskWeight uses JobTier order and preserves the default disk share of
+// 100 or more for production.
 func DiskWeight(class, priority string) int {
 	weights := [...]int{120, 110, 100, 60, 40, 20, 3, 2, 1}
 	return weights[JobTier(class, priority)]

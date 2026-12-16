@@ -45,6 +45,7 @@ const (
 // one, and never returns in that case. Every binary that uses the runner
 // (myce, and test binaries through TestMain) calls it first in main.
 func RunChild() {
+	runBuildPublicationChild()
 	if len(os.Args) >= 4 && os.Args[1] == procenv.BackgroundArg {
 		// Linux nice is per thread. Exec on the same thread that changed
 		// priority, before Go starts any threads in the target program.

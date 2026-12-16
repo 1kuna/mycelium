@@ -539,6 +539,9 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)
+		if cfg.Installed {
+			runtime.LogDiskProfiles(n.StateRoot, n.CacheRoot, environments, projectWheels)
+		}
 	}
 	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))
 	if err := files.Learn(sweeper, filepath.Join(n.StateRoot, "cache-value.json")); err != nil {

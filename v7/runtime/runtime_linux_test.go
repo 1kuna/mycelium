@@ -339,6 +339,84 @@ func oomFixture(t *testing.T, p *plan, adopted bool) *cgroupGroup {
 	return g
 }
 
+func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
+	slice := t.TempDir()
+	queue := filepath.Join(slice, "myce-queue.service")
+	worker := filepath.Join(slice, workerLeaf)
+	production := filepath.Join(slice, attemptCgroup(contract.AttemptRef{Job: "production", Attempt: 1}))
+	install := filepath.Join(slice, attemptCgroup(contract.AttemptRef{Job: "env-build"}))
+	leaf := filepath.Join(production, limitLeaf)
+	initial := "default 100"
+	for _, group := range []string{slice, queue, worker, production, leaf, install} {
+		if err := os.MkdirAll(group, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(group, "io.weight"), []byte(initial), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := setQueueDiskWeight(queue, filepath.Base(queue)); err != nil {
+		t.Fatal(err)
+	}
+	if err := setQueueDiskWeight(slice, filepath.Base(queue)); err != nil {
+		t.Fatal(err)
+	}
+	setWorkerDiskWeight(slice, worker)
+	setWorkerDiskWeight(slice, install)
+	if err := (&cgroupGroup{path: leaf}).setDiskWeight(contract.DiskWeight("production", "urgent")); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&cgroupGroup{path: install}).setDiskWeight(contract.DiskWeight("experiment", "normal")); err != nil {
+		t.Fatal(err)
+	}
+	for group, want := range map[string]string{
+		slice: initial, queue: "default 1000", worker: "default 1000", production: "default 120", leaf: initial, install: "default 2",
+	} {
+		path := filepath.Join(group, "io.weight")
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v; want %q", path, got, err, want)
+		}
+	}
+	withoutIO := t.TempDir()
+	if err := (&cgroupGroup{path: withoutIO}).setDiskWeight(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(withoutIO, "io.weight")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing controller created a weight file: %v", err)
+	}
+}
+
+func TestBuildVolumeCommandStartsInWeightedGroup(t *testing.T) {
+	slice := testSlice()
+	if slice == "" {
+		t.Skip("needs a delegated cgroup v2 slice with io")
+	}
+	r := &Runner{cfg: Config{Slice: slice}}
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
+	slice = r.host.(linuxHost).slice
+	if _, err := os.Stat(filepath.Join(slice, workerLeaf, "io.weight")); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("slice does not delegate io to its children")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd := exec.CommandContext(t.Context(), "cat", "/proc/self/cgroup")
+	cmd.Stdout = &out
+	if err := r.RunBuildVolumeCommand(cmd, contract.DiskWeight("experiment", "normal")); err != nil {
+		t.Fatal(err)
+	}
+	group := filepath.Join(slice, "env-volume-io-2")
+	if want := "0::" + strings.TrimPrefix(group, cgroupRoot); strings.TrimSpace(out.String()) != want {
+		t.Fatalf("volume command cgroup = %q; want %q", out.String(), want)
+	}
+	data, err := os.ReadFile(filepath.Join(group, "io.weight"))
+	if first, _, _ := strings.Cut(string(data), "\n"); err != nil || first != "default 2" {
+		t.Fatalf("volume command io.weight = %q, %v", data, err)
+	}
+}
+
 // A cgroup memory cap kills inside its attempt only: a sibling attempt and
 // the worker keep running.
 func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {

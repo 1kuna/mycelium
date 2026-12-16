@@ -546,9 +546,14 @@ permit. Drain before reducing the limit and restart the worker to apply it.
 
 ### Share a host's disk with more important work
 
-Linux sets an I/O weight when an attempt or environment build starts. A
-build uses the priority of the job that requested it. The installed queue
-unit sets `IOWeight=1000`.
+On Linux, the installed queue and the worker's own control cgroup have a
+weight of 1000. Attempts and environment builds get their own weights before
+their processes start. A build uses the priority of the job that requested it.
+The formatter and FUSE server for a bounded build volume also use the
+build's weight, since the server writes the backing image.
+The worker unit delegates `io` (`Delegate=memory cpu io`). Earlier managed
+worker units acquire delegation during [binary takeover](#apply-worker-io-delegation).
+Other platforms do not set Linux disk weights.
 
 | Work | Urgent | Normal | Low |
 | --- | ---: | ---: | ---: |
@@ -564,25 +569,29 @@ throttled writeback. On ext4 every journal commit waits for that data, so
 each queue fsync waited about a second on Dec 14, every check-in timed out
 and the fleet fell silent.
 
-Weights take effect only where the device has a proportional controller.
-Use `io.cost` with latency targets; the default `io.cost` settings (no
-latency target) and BFQ both made synced writes slower under a saturating
-job on Dec 15. The worker unit delegates `io` (`Delegate=memory cpu io`);
-earlier managed units pick up this change during [binary takeover](#apply-worker-io-delegation).
-Without the controller, attempts run unweighted. Enabling `io.cost` is a root change for the whole
-host, made on purpose and kept across reboots with a udev rule. For an
-NVMe disk:
+The weights above use cgroup v2 `io.weight`. On Linux, `io.cost` enforces
+that interface per device. Check both the service cgroups' `io.weight` and
+the device row in `/sys/fs/cgroup/io.cost.qos`. A weight can be present
+even when the device's controller is disabled. Installed Linux workers log
+the io.cost status of their state and cache devices at startup, including
+missing profiles, disabled controllers and automatic models.
 
-```sh
-# /etc/udev/rules.d/60-iocost.rules
-ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="nvme[0-9]*n[0-9]*", \
-  RUN+="/bin/sh -c 'echo $major:$minor enable=1 ctrl=user rpct=90 rlat=5000 wpct=90 wlat=10000 min=5 max=100 > /sys/fs/cgroup/io.cost.qos'"
-```
+Enabling `io.cost` is a host-level root operation. Measure the device's
+read and write throughput and latency on representative work, then choose
+coefficients in `io.cost.model` and latency targets and rate bounds in
+`io.cost.qos` for that device. The kernel's
+[`iocost_coef_gen.py`](https://github.com/torvalds/linux/blob/master/tools/cgroup/iocost_coef_gen.py)
+can derive coefficients on a scratch device. Verify a full worker
+check-in window under competing writes and measure job throughput when
+control I/O is quiet. Compare each cgroup's `io.stat` deltas and use
+`iocost:iocost_inuse_transfer` to check redistribution while the queue
+and job alternate demand. The device-wide rate appears as `cost.vrate`
+in the root `io.stat`. A badly matched model or QoS target can make
+both serving latency and disk throughput worse.
 
-Apply it with `udevadm control --reload && udevadm trigger --action=change
---subsystem-match=block`, and check `/sys/fs/cgroup/io.cost.qos`. Undo
-with `echo "MAJ:MIN enable=0" > /sys/fs/cgroup/io.cost.qos` and remove the
-rule.
+Persist a validated profile only for the tested device. To roll back
+a live profile, write `MAJ:MIN enable=0` to `io.cost.qos`, restore the
+previous model and QoS, and restore or disable its boot rule.
 
 Remove a bandwidth cap left on a worker unit, then lift any rate the worker
 wrote into its own leaf:

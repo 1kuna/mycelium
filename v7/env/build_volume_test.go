@@ -76,7 +76,7 @@ func TestSharedBuildHelperPriority(t *testing.T) {
 func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
-	work, err := mountBuildVolume(t.Context(), stage, 96<<20, nil)
+	work, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, nil, 0)
 	t.Cleanup(func() {
 		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)
@@ -108,7 +108,7 @@ func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 func TestIsolatedBuildVolumeWaitsForSlowDetach(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
-	work, err := mountBuildVolume(t.Context(), stage, probeBytes, nil)
+	work, err := (&Cache{}).mountBuildVolume(t.Context(), stage, probeBytes, nil, 0)
 	t.Cleanup(func() {
 		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -21,7 +23,10 @@ import (
 	"mycelium/v7/contract"
 )
 
-const cgroupRoot = "/sys/fs/cgroup"
+const (
+	cgroupRoot = "/sys/fs/cgroup"
+	workerLeaf = "worker"
+)
 
 // cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
 // CPU weight, freeze and exact kill by the kernel.
@@ -56,11 +61,11 @@ func setupSlice(slice string) (string, error) {
 		return "", err
 	}
 	if self == slice {
-		leaf := filepath.Join(slice, "worker")
-		if err := os.MkdirAll(leaf, 0o755); err != nil {
+		self = filepath.Join(slice, workerLeaf)
+		if err := os.MkdirAll(self, 0o755); err != nil {
 			return "", err
 		}
-		if err := os.WriteFile(filepath.Join(leaf, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
+		if err := os.WriteFile(filepath.Join(self, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
 			return "", fmt.Errorf("runtime: move worker into its leaf: %w", err)
 		}
 	}
@@ -71,7 +76,44 @@ func setupSlice(slice string) (string, error) {
 	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte(controllers), 0); err != nil {
 		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
 	}
+	setWorkerDiskWeight(slice, self)
 	return slice, nil
+}
+
+func setWorkerDiskWeight(slice, self string) {
+	if self == filepath.Join(slice, workerLeaf) {
+		if err := setDiskWeight(self, contract.ControlDiskWeight); err != nil {
+			log.Printf("worker: set control I/O weight: %v", err)
+		}
+	}
+}
+
+// PreferQueueIO applies the installed queue's weight even when its unit
+// predates IOWeight. A standalone queue keeps the weight of its caller.
+func PreferQueueIO(unit string) error {
+	self, err := ownCgroup()
+	if err != nil {
+		return nil
+	}
+	return setQueueDiskWeight(self, unit)
+}
+
+func setQueueDiskWeight(self, unit string) error {
+	if filepath.Base(self) != unit {
+		return nil
+	}
+	path := filepath.Join(self, "io.weight")
+	current, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("runtime: read %s: %w", path, err)
+	}
+	if first, _, _ := strings.Cut(string(current), "\n"); first != "default 100" {
+		return nil // the service manager set a weight
+	}
+	return setDiskWeight(self, contract.ControlDiskWeight)
 }
 
 func ownCgroup() (string, error) {
@@ -149,11 +191,68 @@ func (g *cgroupGroup) configure(weight int, limit uint64) error {
 // Set the share on the attempt's outer group, a sibling of other attempts.
 // The file is absent where the I/O controller is unavailable.
 func (g *cgroupGroup) setDiskWeight(weight int) error {
-	path := filepath.Join(g.attemptPath(), "io.weight")
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+	return setDiskWeight(g.attemptPath(), weight)
+}
+
+func setDiskWeight(group string, weight int) error {
+	path := filepath.Join(group, "io.weight")
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	return os.WriteFile(path, []byte("default "+strconv.Itoa(weight)), 0)
+	if err != nil {
+		return fmt.Errorf("runtime: open %s: %w", path, err)
+	}
+	_, err = f.WriteString("default " + strconv.Itoa(weight))
+	return errors.Join(err, f.Close())
+}
+
+// RunBuildVolumeCommand puts the formatter and FUSE server in the build's
+// I/O class before either can touch the backing image. The FUSE server
+// stays there after it daemonizes. Helpers of the same weight share a group
+// for the lifetime of the delegated worker unit.
+func (r *Runner) RunBuildVolumeCommand(cmd *exec.Cmd, weight int) error {
+	fd, err := r.configureBuildIO(cmd, weight)
+	if err != nil {
+		return err
+	}
+	if fd != nil {
+		defer fd.Close()
+	}
+	return cmd.Run()
+}
+
+func (r *Runner) configureBuildIO(cmd *exec.Cmd, weight int) (*os.File, error) {
+	if err := r.init(); err != nil {
+		return nil, err
+	}
+	slice := r.host.(linuxHost).slice
+	if slice == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(filepath.Join(slice, workerLeaf, "io.weight")); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	weight = max(1, weight)
+	group := filepath.Join(slice, "env-volume-io-"+strconv.Itoa(weight))
+	if err := os.MkdirAll(group, 0755); err != nil {
+		return nil, err
+	}
+	if err := setDiskWeight(group, weight); err != nil {
+		return nil, err
+	}
+	fd, err := os.Open(group)
+	if err != nil {
+		return nil, err
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.UseCgroupFD = true
+	cmd.SysProcAttr.CgroupFD = int(fd.Fd())
+	return fd, nil
 }
 
 // SetDiskWeight also covers adopted trees created before io was delegated.

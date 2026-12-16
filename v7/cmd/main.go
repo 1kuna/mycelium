@@ -206,6 +206,10 @@ func queueRole(args []string) error {
 		n.NASRoot = ""
 		n.JoiningListen = ""
 	}
+	unit := (install.Layout{OS: goruntime.GOOS, Role: "queue"}).Unit()
+	if err := runtime.PreferQueueIO(filepath.Base(unit)); err != nil {
+		fmt.Fprintf(os.Stderr, "queue: set control I/O weight: %v\n", err)
+	}
 	hook = cmp.Or(hook, n.HealthHook)
 	if len(allow) == 0 {
 		allow = n.NotifyAllow

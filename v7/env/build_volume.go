@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"syscall"
@@ -18,12 +19,16 @@ import (
 // The installer may write only on the bounded volume. Account for the
 // backing file before mounting it so installer writes cannot consume new
 // space on the worker volume between disk samples.
-func mountBuildVolume(ctx context.Context, stage string, bytes uint64, hold contract.DiskReservation) (string, error) {
+func (c *Cache) mountBuildVolume(ctx context.Context, stage string, bytes uint64, hold contract.DiskReservation, diskWeight int) (string, error) {
 	work := filepath.Join(stage, "work")
 	if err := os.MkdirAll(work, 0700); err != nil {
 		return "", err
 	}
-	if err := createBuildVolume(ctx, stage, work, bytes, hold); err != nil {
+	run := (*exec.Cmd).Run
+	if runner, ok := c.run.(interface{ RunBuildVolumeCommand(*exec.Cmd, int) error }); ok {
+		run = func(cmd *exec.Cmd) error { return runner.RunBuildVolumeCommand(cmd, diskWeight) }
+	}
+	if err := createBuildVolume(ctx, stage, work, bytes, hold, run); err != nil {
 		return "", err
 	}
 	mounted, err := mountedBuildVolume(stage, work)
@@ -191,7 +196,7 @@ func (c *Cache) testBuildVolume(ctx context.Context, stage string, installer iso
 	}
 	// Once mounting starts, wait for the helper's actual result before
 	// cleanup inspects the mount. Killing an attaching helper can race it.
-	volume, err := mountBuildVolume(context.WithoutCancel(ctx), stage, probeBytes, hold)
+	volume, err := c.mountBuildVolume(context.WithoutCancel(ctx), stage, probeBytes, hold, 0)
 	if err != nil {
 		return err
 	}
