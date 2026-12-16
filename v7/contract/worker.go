@@ -25,9 +25,10 @@ const (
 )
 
 const (
-	WorkerProtocolHeader = "X-Myce-Worker-Protocol"
-	WorkerProtocol       = "v7"
-	ControlBytes         = 64 << 10
+	WorkerProtocolHeader  = "X-Myce-Worker-Protocol"
+	CheckinDeliveryHeader = "X-Myce-Checkin-Delivery"
+	WorkerProtocol        = "v7"
+	ControlBytes          = 64 << 10
 	// Reserve space in both directions for the transport and binding.
 	ControlFraming = 4 << 10
 	// Auxiliary structured reports have their own decoder budget. Launch
@@ -38,6 +39,8 @@ const (
 // Checkin is POST /api/workers/checkin, sent every Period and on any change.
 type Checkin struct {
 	TerminalGeneration string            `json:"-"`
+	DeliverySession    string            `json:"-"` // worker process sending this HTTP exchange
+	DeliveryNumber     uint64            `json:"-"` // increasing within the sending process
 	Demand             *DemandProof      `json:"demand,omitempty"`
 	BuildTimes         []BuildTime       `json:"build_times,omitempty"`
 	Progress           []AttemptProgress `json:"progress,omitempty"`

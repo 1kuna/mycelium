@@ -171,6 +171,9 @@ func TestReplicatedHandoff(t *testing.T) {
 			if packet(t, api.last()) != original || api.session != second {
 				t.Fatal("restart failed to resolve the exact pending handoff")
 			}
+			if api.sent.DeliverySession != third || api.sent.DeliveryNumber == 0 {
+				t.Fatal("predecessor's round did not carry the successor's delivery")
+			}
 			h.expectBound(false)
 			if !h.gone(ref1)() {
 				t.Fatal("acted on a predecessor's reply")
@@ -310,6 +313,7 @@ func TestReplicatedRoundRetry(t *testing.T) {
 	api.drop = 1
 	h.w.cycle(h.ctx)
 	wantRetry := api.last()
+	first := api.sent
 	wantRetry.Retry = true
 	want := packet(t, wantRetry)
 	h.clock.Advance(time.Minute)
@@ -320,6 +324,9 @@ func TestReplicatedRoundRetry(t *testing.T) {
 	h.cycle()
 	if packet(t, api.last()) != want {
 		t.Fatal("retry changed the outstanding inventory")
+	}
+	if first.DeliverySession != h.w.session || api.sent.DeliverySession != first.DeliverySession || api.sent.DeliveryNumber <= first.DeliveryNumber {
+		t.Fatal("retry did not carry a fresh delivery from the same worker process")
 	}
 	h.expectBound(false)
 	if !h.gone(ref1)() {

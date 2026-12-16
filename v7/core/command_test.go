@@ -4707,8 +4707,9 @@ func TestCommandWorkerEvidence(t *testing.T) {
 }
 
 // Select and prepare a timer, then stall the owner while the next worker
-// round arrives. Only the first arrival extends custody. Once that window
-// closes, the committed timer and a later exact release survive a restart.
+// round arrives. A fresh delivery protects the live grant past the frozen
+// round's first window. Once contact ends, the timer and exact release survive
+// a restart.
 func TestCommandContactDuringLoss(t *testing.T) {
 	e := newEnv(t)
 	e.q.cfg.Variants = environment.Variants
@@ -4746,8 +4747,18 @@ func TestCommandContactDuringLoss(t *testing.T) {
 	if err := selectLoss(); !errors.Is(err, command.ErrConflict) {
 		t.Fatalf("first contact missed proposal admission: %v", err)
 	}
-	e.clock.Advance(machineLossGrace - time.Millisecond)
-	if !e.q.noteRound(c).Equal(arrived) || !errors.Is(selectLoss(), command.ErrConflict) {
+	e.clock.Advance(machineLossGrace / 2)
+	retry := c
+	retry.Retry, retry.DeliverySession, retry.DeliveryNumber = true, c.Session, 1
+	if !e.q.noteRound(retry).Equal(arrived) {
+		t.Fatal("fresh delivery changed the frozen report's arrival")
+	}
+	e.clock.Advance(machineLossGrace / 2)
+	if err := selectLoss(); !errors.Is(err, command.ErrConflict) {
+		t.Fatalf("still receiving the worker's pending round: %v", err)
+	}
+	e.clock.Advance(machineLossGrace/2 - time.Millisecond)
+	if !e.q.noteRound(retry).Equal(arrived) || !errors.Is(selectLoss(), command.ErrConflict) {
 		t.Fatal("duplicate advanced or lost original contact")
 	}
 	e.clock.Advance(time.Millisecond)
@@ -4774,7 +4785,7 @@ func TestCommandContactDuringLoss(t *testing.T) {
 			var use store.Use
 			found, err := pagedRow(v, store.Usage, j.Spec.Project, &use)
 			must(t, err)
-			if found != released || released && use.Seconds != 2*machineLossGrace.Seconds() {
+			if found != released || released && use.Seconds != (5*machineLossGrace/2).Seconds() {
 				t.Fatalf("charge %+v, released=%t", use, released)
 			}
 			return nil
@@ -4807,6 +4818,39 @@ func TestCommandContactDuringLoss(t *testing.T) {
 		assert(true, true, 1)
 	}
 	checkPools(t, r)
+}
+
+func TestCheckinDeliveryAfterCommit(t *testing.T) {
+	e := newEnv(t)
+	c := workerRound(2)
+	q := e.q
+	q.contacts[c.Machine] = machineContact{session: c.Session, ledger: c.Ledger, round: c.Round, previous: []string{"retired"}}
+	c.Retry, c.DeliverySession, c.DeliveryNumber = true, c.Session, 1
+	arrived := q.noteRound(c)
+
+	e.clock.Advance(machineLossGrace)
+	// A replacement worker can be delivering its predecessor's frozen round
+	// while waiting for the receipt it needs before it can send a new round.
+	c.DeliverySession = "successor"
+	if !q.noteRound(c).Equal(arrived) || !q.contacts[c.Machine].arrived.Equal(e.clock.Now()) {
+		t.Fatal("a fresh delivery of the committed round did not prove contact")
+	}
+	last := e.clock.Now()
+	e.clock.Advance(machineLossGrace)
+	q.noteRound(c)
+	c.DeliveryNumber++
+	older := c
+	older.Round--
+	q.noteRound(older)
+	retired := c
+	retired.Session, retired.PreviousSession = "retired", c.Session
+	q.noteRound(retired)
+	wrongLedger := c
+	wrongLedger.Ledger = "unrelated"
+	q.noteRound(wrongLedger)
+	if !q.contacts[c.Machine].arrived.Equal(last) {
+		t.Fatal("duplicate, stale round, retired session or unrelated ledger extended contact")
+	}
 }
 
 func TestCommandLaunchCacheLoss(t *testing.T) {

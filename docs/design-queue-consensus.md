@@ -276,7 +276,7 @@ result on a survivor even if the proposer dies before publishing.
   ones before new placement and preserves earlier grants and their fences.
 - **Loss and retry.** First arrivals still protect custody even during
   a stalled write. Treat each machine's loss deadline as an independent
-  timer. The leader checks pending arrivals, round, session, reconnect
+  timer. The leader checks transport contact, round, session, reconnect
   grace and fleet-wide silence under the contact lock. Seal the eligible
   machine's stable row ID, binding revision and cutoff in the timer
   command. This moves loss out of [the fleet tick](../v7/core/tick.go).
@@ -803,8 +803,12 @@ interpreting an omission, updating contact or releasing anything.
 
 Track first arrival for a prospective new round independently of the
 writer so a stall cannot spend the worker's custody window. Validate that
-arrival against the session and round fence before using it. Duplicates
-cannot extend contact. A successor proves ledger continuity. Commit the
+arrival against the session and round fence before using it. A fresh HTTP
+delivery can extend transport contact while the worker waits for the latest
+round's receipt, without refreshing the frozen inventory. Each sending
+process numbers its deliveries outside the report digest. A repeated
+delivery or a stale session or round cannot extend contact. A successor
+proves ledger continuity. Commit the
 new binding, its first round and retirement of the predecessor together.
 Retain retired session fences across restart, expiry and leave. A delayed
 predecessor inventory cannot rebind, prove omission or refresh custody.

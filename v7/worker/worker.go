@@ -707,6 +707,10 @@ func (w *worker) cycle(ctx context.Context) {
 	if seal := w.rounds.seal; seal != nil {
 		c.TerminalGeneration = seal.Generation
 	}
+	if c.Round != 0 {
+		w.rounds.delivery++
+		c.DeliverySession, c.DeliveryNumber = w.session, w.rounds.delivery
+	}
 	started := w.clock.Now()
 	reply, err := w.cfg.API.Checkin(ctx, c)
 	w.checkinTimes = append(w.checkinTimes, w.clock.Now().Sub(started))
