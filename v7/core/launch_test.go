@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -170,5 +171,72 @@ func TestRepeatedLaunchRefusalUsesInfrastructureBudget(t *testing.T) {
 	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
 		got.Losses != 3 || got.InfrastructureRetries != 2 || got.Starts != 0 {
 		t.Fatalf("unexpected final state %s (%s), losses %d, retries %d, starts %d", got.State, got.DiagnosticCode, got.Losses, got.InfrastructureRetries, got.Starts)
+	}
+}
+
+// A machine whose staging fails for a host reason (its NAS mount is gone)
+// refuses the same job again on every offer. It waits out the retry delay
+// while a healthy machine takes the job, and the job keeps its retries.
+func TestRefusedStagingDefersTheMachine(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	j := e.submit(spec("x"))
+	e.checkin("m1", "s1")
+	e.tick()
+	first := find(e.checkin("m1", "s1"), contract.ActStart)
+	if first == nil {
+		t.Fatal("missing first offer")
+	}
+	cause := &contract.Cause{Operation: "input_staging", Class: "storage_unavailable", Reason: `shared input "data"`}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause})
+	e.reopen()
+	for range 3 {
+		e.checkin("m1", "s1")
+		e.tick()
+		if again := find(e.checkin("m1", "s1"), contract.ActStart); again != nil {
+			t.Fatalf("regranted to the refusing machine: %+v", again.Ref)
+		}
+	}
+	got := e.job(j.ID)
+	if got.State != contract.StateQueued || got.Losses != 0 || got.InfrastructureRetries != 0 ||
+		got.Hold == nil || got.Hold.Scope != "m1" || !strings.Contains(got.Hold.Detail, cause.Reason) {
+		t.Fatalf("state %s, losses %d, retries %d, hold %+v", got.State, got.Losses, got.InfrastructureRetries, got.Hold)
+	}
+	history, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
+	if err != nil || !slices.ContainsFunc(history.Entries, func(entry contract.LedgerEntry) bool {
+		return entry.Reason == `host_fault: input_staging storage_unavailable: shared input "data"`
+	}) {
+		t.Fatalf("history does not name the input: %+v, %v", history.Entries, err)
+	}
+	e.checkin("m2", "s2")
+	e.tick()
+	if next := find(e.checkin("m2", "s2"), contract.ActStart); next == nil || next.Ref.Job != j.ID {
+		t.Fatal("a healthy machine did not take the job")
+	}
+}
+
+// A grant the queue takes back before delivery says why in the job's history.
+func TestWithdrawnGrantNamesWhy(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	j := e.submit(spec("x"))
+	e.checkin("m1", "s1")
+	e.tick()
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true, Stop: true}); err != nil {
+		t.Fatal(err)
+	}
+	e.checkin("m1", "s1")
+	history, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
+	if err != nil || !slices.ContainsFunc(history.Entries, func(entry contract.LedgerEntry) bool {
+		return entry.State == "queued" && entry.Attempt == 1 && entry.Reason == "planned: queue stop maintenance"
+	}) {
+		t.Fatalf("withdrawal without a named cause: %+v, %v", history.Entries, err)
+	}
+	for _, entry := range history.Entries {
+		if strings.Contains(entry.Reason, "no cause reported") {
+			t.Fatalf("unnamed withdrawal: %+v", entry)
+		}
 	}
 }

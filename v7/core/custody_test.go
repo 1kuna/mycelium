@@ -116,6 +116,7 @@ func TestAttemptCustody(t *testing.T) {
 					}
 					if replacement == "offered then requeued" {
 						e.checkin("m2", "t1", contract.AttemptReport{Ref: offered.Ref, Phase: contract.PhaseRefused})
+						e.checkin("m3", "u1") // the refusing machine waits out its retry delay
 						e.tick()
 						if got := e.job(j.ID); got.Attempt != 3 {
 							t.Fatalf("expected a later unsent grant, got %d", got.Attempt)

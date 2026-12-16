@@ -227,6 +227,14 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			deferWorker(j, a.Machine, cause, w.now)
 		}
 		q.requeue(w, j, "lost: "+causeText(cause))
+	case outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused:
+		// The worker refused before it took custody, so nothing ran and the
+		// job keeps its retries. Whatever stopped this machine (a missing NAS
+		// mount, an unwritable store) is still there on the next pass, so the
+		// machine waits out the retry delay and other eligible machines go first.
+		j.Cause = cause
+		deferWorker(j, a.Machine, cause, w.now)
+		q.requeue(w, j, string(outcome)+": "+endText(a, cause))
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
 		j.State, j.Reason = contract.StatePaused, j.Pause.Reason
 		j.PausedAt = tptr(w.now)
@@ -240,8 +248,20 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 			j.YieldTo = yieldedTo(a)
 		}
-		q.requeue(w, j, string(outcome)+": "+causeText(cause))
+		q.requeue(w, j, string(outcome)+": "+endText(a, cause))
 	}
+}
+
+// endText says why an attempt ended: the worker's cause with its reason, or
+// the queue's own stop when the worker reported none.
+func endText(a *store.Attempt, cause *contract.Cause) string {
+	if cause == nil && a.Stop != nil {
+		return "queue stop " + string(a.Stop.Cause)
+	}
+	if cause != nil && cause.Reason != "" {
+		return causeText(cause) + ": " + cause.Reason
+	}
+	return causeText(cause)
 }
 
 func buildReservationGrew(cause *contract.Cause) bool {
@@ -276,7 +296,11 @@ func recordRefusal(j *store.Job, machine string) {
 // job's most recent cause may belong to a different worker by the next pass.
 func deferWorker(j *store.Job, machine string, cause *contract.Cause, now time.Time) {
 	wait := map[string]time.Time{machine: now.Add(contract.EnvironmentRetryDelay)}
-	reasons := map[string]string{machine: cmp.Or(cause.Reason, causeText(cause))}
+	why := causeText(cause)
+	if cause != nil {
+		why = cmp.Or(cause.Reason, why)
+	}
+	reasons := map[string]string{machine: why}
 	for id, until := range j.EnvironmentHeadroomUntil {
 		if id != machine && until.After(now) {
 			wait[id] = until
