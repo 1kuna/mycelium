@@ -61,13 +61,20 @@ func latencyMember(t *testing.T, wideRetainedJobs int, setup ...func(*env)) *Mem
 		prepare(env)
 	}
 	e, _, _ := migrateCommands(t, env)
-	must(t, e.data.PrepareIndex(t.Context()))
-	must(t, e.prime(t.Context(), env.clock))
+	ctx := t.Context()
+	start := time.Now()
+	must(t, e.data.PrepareIndex(ctx))
+	must(t, e.prime(ctx, env.clock))
+	must(t, e.data.ReadDecision(ctx, e.primeImportedRecipes))
+	build := time.Now()
+	must(t, e.primePlanner(ctx, 2))
+	ready := time.Now()
+	state := e.control.Load()
+	t.Logf("startup priming %v after seed conversion, including %v for the control image (%d live job rows, %d observations)", ready.Sub(start), ready.Sub(build), len(state.jobs), len(state.obs))
 	m := readMember(t, env, e)
 	m.cluster = "test"
-	must(t, e.primePlanner(t.Context(), 2))
 	m.contact = queueImage(Config{Clock: env.clock})
-	_, err = m.Checkin(t.Context(), workerRound(1))
+	_, err = m.Checkin(ctx, workerRound(1))
 	must(t, err)
 	return m
 }
@@ -341,8 +348,6 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 			t.Fatalf("expected one queued sibling after starting %s", runningRef.Job)
 		}
 	})
-	must(t, m.exec.data.Read(t.Context(), m.exec.primeImportedRecipes))
-
 	const peak = 2 << 30
 	var completedAt time.Time
 	timing := &observedDecisions{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
