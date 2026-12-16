@@ -1,8 +1,8 @@
 package runtime
 
 import (
-	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -86,14 +85,12 @@ type mode struct{ enforcer, tool string }
 // create namespaces here, else Landlock when the kernel has it, else none.
 var sandboxMode = sync.OnceValue(func() mode {
 	if bwrap, err := exec.LookPath("bwrap"); err == nil {
-		// A hung tool must not stall the worker; /bin/true needs milliseconds.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
-		cmd.Env = []string{}
-		if cmd.Run() == nil {
+		log.Print("runtime: checking whether bubblewrap can create sandbox namespaces")
+		err := probeBubblewrap(bwrap)
+		if err == nil {
 			return mode{"bwrap", bwrap}
 		}
+		log.Printf("runtime: bubblewrap namespace check failed: %v", err)
 	}
 	if landlockABI() >= 1 {
 		if _, err := unix.PrctlRetInt(unix.PR_GET_SECCOMP, 0, 0, 0, 0); err == nil {
@@ -102,6 +99,12 @@ var sandboxMode = sync.OnceValue(func() mode {
 	}
 	return mode{}
 })
+
+func probeBubblewrap(bwrap string) error {
+	cmd := exec.Command(bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
+	cmd.Env = []string{}
+	return cmd.Run()
+}
 
 func detectSandboxes() []string {
 	if m := sandboxMode(); m.enforcer != "" {
