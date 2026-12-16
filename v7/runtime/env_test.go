@@ -70,7 +70,7 @@ func TestJobEnvironmentReachesOnlyTheConfinement(t *testing.T) {
 	for name, r := range rs {
 		for _, isolation := range []string{"sandboxed", "unsandboxed"} {
 			t.Run(name+"/"+isolation, func(t *testing.T) {
-				s := spec(t, `echo "inside=$LD_LIBRARY_PATH"; touch ready; while :; do sleep 0.05; done`)
+				s := spec(t, `echo "inside=$LD_LIBRARY_PATH"; while :; do sleep 0.05; done`)
 				for k, v := range loader {
 					s.Env[k] = v
 				}
