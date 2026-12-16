@@ -66,7 +66,6 @@ func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, p
 		return nil, nil, err
 	}
 	ctx, w.cancel = context.WithCancel(ctx)
-	w.server.ReadHeaderTimeout = 5 * time.Second
 	w.server.Handler = http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		w.mu.Lock()
 		entry := w.wheels[req.URL.Path]
