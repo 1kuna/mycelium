@@ -88,6 +88,10 @@ func (sum *rowChecksum) foldBatch(tx *sql.Tx, b *writeBatch) error {
 }
 
 func verifySeed(ctx context.Context, tx *sql.Tx) (string, seedDigest, error) {
+	return verifySeedVisit(ctx, tx, nil)
+}
+
+func verifySeedVisit(ctx context.Context, tx *sql.Tx, visit visitColumn) (string, seedDigest, error) {
 	var pin, result string
 	var expected []byte
 	var markers int
@@ -107,7 +111,7 @@ func verifySeed(ctx context.Context, tx *sql.Tx) (string, seedDigest, error) {
 	if result != "ok" {
 		return "", seedDigest{}, fmt.Errorf("store: seed integrity check: %s", result)
 	}
-	actual, err := queueDigest(ctx, tx)
+	actual, err := scanSource(ctx, tx, visit)
 	if err != nil {
 		return "", seedDigest{}, err
 	}

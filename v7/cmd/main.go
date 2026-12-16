@@ -26,6 +26,7 @@ import (
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/core"
 	"mycelium/v7/dev"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
@@ -50,6 +51,15 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
+		case len(args) > 1 && args[0] == "queue" && args[1] == "upgrade":
+			if len(args) >= 4 && args[2] == "--dry-run" && filepath.IsAbs(args[3]) &&
+				(len(args) == 4 || len(args) == 5 && filepath.IsAbs(args[4])) {
+				return roleExit(stderr, core.RehearseUpgrade(context.Background(), args[3], stdout, args[4:]...))
+			}
+			if len(args) != 4 || args[2] != "--apply" || !filepath.IsAbs(args[3]) {
+				return roleExit(stderr, errors.New("usage: myce queue upgrade --dry-run COPY_DIR [HISTORY_DIR] | --apply MEMBER_DIR"))
+			}
+			return roleExit(stderr, dev.UpgradeQueue(context.Background(), args[3], version, stdin))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "enroll":
 			if len(args) != 4 || !filepath.IsAbs(args[3]) {
 				return roleExit(stderr, errors.New("usage: myce queue enroll copy|send|receive|local|issue=ID|accept MEMBER_DIR"))

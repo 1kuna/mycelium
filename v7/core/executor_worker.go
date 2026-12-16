@@ -107,6 +107,18 @@ func workerPrior(v *paged.View, key paged.Key, id []byte, next *roundFence) (dec
 		return decisionReceipt{}, paged.ErrCorrupt
 	}
 	if next == nil {
+		// Detachment retires the completion with its job, even while a
+		// later cleanup decision still owns the physical receipt.
+		attempt := strings.TrimPrefix(string(id), completePrefix)
+		end := strings.LastIndexByte(attempt, '/')
+		if end <= 0 {
+			return decisionReceipt{}, paged.ErrCorrupt
+		}
+		if _, err := store.PagedData(v, store.Jobs, attempt[:end]); errors.Is(err, paged.ErrMissing) {
+			return decisionReceipt{}, nil
+		} else if err != nil {
+			return decisionReceipt{}, err
+		}
 		return receipt, nil
 	}
 	old := receipt.Round
@@ -844,6 +856,13 @@ func readCustodyAttempt(v *paged.View, ref contract.AttemptRef) (store.PagedAtte
 // removes the immutable source used for full custody reconciliation.
 func readAttemptControl(v *paged.View, ref contract.AttemptRef) (store.PagedAttempt, bool, error) {
 	var a store.PagedAttempt
+	// A detached attempt may still own storage, but no longer has
+	// custody. Never restore its partially reclaimed source slots.
+	if _, err := store.PagedData(v, store.Jobs, ref.Job); errors.Is(err, paged.ErrMissing) {
+		return a, false, nil
+	} else if err != nil {
+		return a, false, err
+	}
 	data, err := store.PagedData(v, store.Attempts, store.AttemptID(ref))
 	if errors.Is(err, paged.ErrMissing) {
 		return a, false, nil
@@ -1618,18 +1637,22 @@ func (e *executor) streamDetails(ctx context.Context, version contract.WorkerVer
 	// Release the generation pin before an arbitrary transport write.
 	var data bytes.Buffer
 	err := e.data.Read(ctx, func(v *paged.View) error {
-		key := workerKey(workerDetails, version.Digest)
-		rec, err := v.Seek(key)
-		if err != nil || rec.Key != key || rec.Size != version.Bytes || hex.EncodeToString(rec.Digest[:]) != version.Digest {
-			return contract.ErrStale
-		}
-		return v.Copy(key, &data)
+		return readDetails(v, version, &data)
 	})
 	if err != nil {
 		return err
 	}
 	_, err = data.WriteTo(w)
 	return err
+}
+
+func readDetails(v *paged.View, version contract.WorkerVersion, dst io.Writer) error {
+	key := workerKey(workerDetails, version.Digest)
+	rec, err := v.Seek(key)
+	if err != nil || rec.Key != key || rec.Size != version.Bytes || hex.EncodeToString(rec.Digest[:]) != version.Digest {
+		return contract.ErrStale
+	}
+	return v.Copy(key, dst)
 }
 
 type logPosition struct {
@@ -1816,6 +1839,10 @@ func (s *custodyStep) authorize(c contract.Checkin, d *contract.Directive, reply
 // keys are stable across generations. Refuse a changed description rather
 // than splice two versions after a grant or checkpoint changes.
 func (e *executor) streamLaunch(ctx context.Context, machine, session, ledger string, version contract.LaunchVersion, offset int64, dst io.Writer) error {
+	return readLaunch(func(fn func(*paged.View) error) error { return e.data.Read(ctx, fn) }, machine, session, ledger, version, offset, dst)
+}
+
+func readLaunch(read func(func(*paged.View) error) error, machine, session, ledger string, version contract.LaunchVersion, offset int64, dst io.Writer) error {
 	if offset < 0 || offset > version.Bytes {
 		return launch.ErrInvalid
 	}
@@ -1823,7 +1850,12 @@ func (e *executor) streamLaunch(ctx context.Context, machine, session, ledger st
 	var header []byte
 	key := workerKey(workerLaunch, store.AttemptID(version.Ref))
 	var saved, grant paged.Record
-	err := e.data.Read(ctx, func(v *paged.View) error {
+	err := read(func(v *paged.View) error {
+		if _, err := store.PagedData(v, store.Jobs, version.Ref.Job); errors.Is(err, paged.ErrMissing) {
+			return contract.ErrStale
+		} else if err != nil {
+			return err
+		}
 		data, err := store.PagedData(v, store.Attempts, store.AttemptID(version.Ref))
 		if err != nil {
 			return err
@@ -1876,7 +1908,7 @@ func (e *executor) streamLaunch(ctx context.Context, machine, session, ledger st
 		it := fileCursor{key: first}
 		for out.bytes-start < size {
 			buf.Reset()
-			err := e.data.Read(ctx, func(v *paged.View) error {
+			err := read(func(v *paged.View) error {
 				record, err := v.Seek(key)
 				if err != nil || record != saved {
 					return errors.Join(err, contract.ErrStale)

@@ -41,6 +41,21 @@ type terminalOwner struct {
 }
 
 func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
+	m, data, err := openReturned(ctx, id, root, seal, profile, dir, scratch, limits, config, alerts, install)
+	if err != nil {
+		return nil, nil, err
+	}
+	owner := m.memberOwner.(*terminalOwner)
+	if err := m.exec.prime(ctx, config.Clock); err != nil {
+		return nil, nil, errors.Join(err, m.Close(), data.Close())
+	}
+	owner.collector.Go(func() { data.RunCollection(owner.ctx) })
+	return m, data, nil
+}
+
+// The signed retirement root and the physical writer binding must both
+// match before either startup or the offline upgrade can access a writer.
+func openReturned(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
 	if seal.Root != root.Digest || seal.Term != root.Term || seal.Index != root.Index || seal.Sequence != root.Sequence || hex.EncodeToString(root.Cluster[:]) != profile.Cluster || id == 0 || !seal.Valid(profile.SealKey, profile.Cluster, 1) || config.Clock == nil || alerts == nil || install == nil {
 		return nil, nil, shared.ErrInvalidBootstrap
 	}
@@ -66,11 +81,6 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 	m.contact = queueImage(Config{Clock: config.Clock})
 	m.contact.openedAt = config.Clock.Now()
 	m.demand = demandReader{clock: config.Clock, data: data, dir: scratch, cluster: profile.Cluster, generation: seal.Generation, barrier: m.transferBarrier}
-	if err := e.prime(ctx, config.Clock); err != nil {
-		stop()
-		return nil, nil, errors.Join(err, data.Close())
-	}
-	owner.collector.Go(func() { data.RunCollection(ctx) })
 	return m, data, nil
 }
 

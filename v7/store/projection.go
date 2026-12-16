@@ -106,6 +106,11 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 			if err != nil {
 				return err
 			}
+			// Bind expiry provenance to the conversion, outside refreshed protection data.
+			b.SeedSource(SeedExpiryKey())
+			if err := b.Put(SeedExpiryKey(), 0, 1, strings.NewReader("1")); err != nil {
+				return err
+			}
 			b.SeedSource(protectionSource)
 			if err := seedProtection(t, b); err != nil {
 				return err

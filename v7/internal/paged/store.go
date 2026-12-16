@@ -137,15 +137,17 @@ type Limits struct {
 type Store struct {
 	// SeedCheckpoint observes disk use at each durable conversion boundary.
 	SeedCheckpoint func()
-	db             *sql.DB
-	lock           *os.File
-	dir, file      os.FileInfo
-	limits         Limits
-	writer         writerGate
-	cold           *sql.DB
-	readers        *sql.DB
-	dirty          chan struct{}
-	workIndex      struct {
+	// ObserveBind records successful key writes in ownership tests.
+	ObserveBind func(Key)
+	db          *sql.DB
+	lock        *os.File
+	dir, file   os.FileInfo
+	limits      Limits
+	writer      writerGate
+	cold        *sql.DB
+	readers     *sql.DB
+	dirty       chan struct{}
+	workIndex   struct {
 		command [32]byte
 		gen     int64
 		steps   uint64
@@ -710,6 +712,9 @@ func (b *Batch) bind(k Key, attr, id int64) error {
 	} else {
 		_, err = b.sql().ExecContext(b.ctx, `INSERT INTO facts VALUES(?,?,?,?)
         ON CONFLICT(gen,k) DO UPDATE SET attr=excluded.attr,object=excluded.object`, b.id, k.bytes(), attr, id)
+	}
+	if err == nil && b.store.ObserveBind != nil {
+		b.store.ObserveBind(k)
 	}
 	if err == nil && b.origin.Space != 0 && k.Space != Column && k.Space != Lookup && k.Space != Demand && k.Space != DemandMember && k.Space != Expiry {
 		_, err = b.seed.Exec("INSERT OR IGNORE INTO seed_keys VALUES(?,?)", b.origin.bytes(), k.bytes())
