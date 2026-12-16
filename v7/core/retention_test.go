@@ -155,12 +155,13 @@ func checkDetachedSharedInput(t *testing.T, imported bool) (*executor, command.E
 		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece-%d", i)})
 	}
 	files := contract.FileManifest{}
-	entries := 600
-	if imported {
-		entries = 60
-	}
+	// A multi-page manifest makes an accidental payload read observable
+	// in either storage layout.
+	const pathBytes = 8 << 10
+	const entries = 4 * paged.PageSize / pathBytes
+	suffix := strings.Repeat("x", pathBytes)
 	for i := range entries {
-		files[fmt.Sprintf("%04d/%s", i, strings.Repeat("x", 8192))] = ref(i + 1)
+		files[fmt.Sprintf("%04d/%s", i, suffix)] = ref(i + 1)
 	}
 	s.SharedInputs = map[string]contract.SharedInput{"data": {NAS: "archive", Manifest: files}}
 	var live string
