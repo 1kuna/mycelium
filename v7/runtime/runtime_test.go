@@ -879,6 +879,19 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 	}
 }
 
+func TestProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing.T) {
+	for errno, code := range map[syscall.Errno]string{
+		syscall.EAGAIN: contract.CauseProcessCapacity,
+		syscall.ENOENT: launchUnavailable,
+	} {
+		err := processStartError(&os.PathError{Op: "fork/exec", Path: "supervisor", Err: errno})
+		var failure *contract.CauseError
+		if !errors.As(err, &failure) || failure.Cause.Code != code || !errors.Is(err, errno) {
+			t.Fatalf("process start error for %v = %v, want %s and original errno", errno, err, code)
+		}
+	}
+}
+
 // A host resource refusal must survive the attachment handshake. Treating it
 // as an unavailable view would send the worker into another preparation.
 func TestOverlayResourcePrecedesViewFailure(t *testing.T) {

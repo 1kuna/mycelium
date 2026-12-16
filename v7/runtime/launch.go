@@ -31,6 +31,16 @@ func launchError(err error, facility string) error {
 	return err
 }
 
+func processStartError(err error) error {
+	if processCapacityError(err) {
+		return &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: contract.CauseProcessCapacity,
+			Reason: "waiting for the operating system to make room for a new process",
+		}, Err: err}
+	}
+	return launchError(err, launchUnavailable)
+}
+
 func launchResource(err error) string {
 	if code := contract.HeadroomCode(err); code != "" {
 		return code
