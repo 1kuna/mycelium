@@ -3307,10 +3307,6 @@
           "$ref": "#/$defs/PreemptionPlacement",
           "x-contract": "diagnostic"
         },
-        "priority_policy": {
-          "$ref": "#/$defs/PriorityMatch",
-          "x-contract": "diagnostic"
-        },
         "production_backoff": {
           "additionalProperties": {
             "$ref": "#/$defs/ProductionBackoff"
@@ -3532,7 +3528,6 @@
         }
       },
       "required": [
-        "priority_policy",
         "start_latency_seconds",
         "starts",
         "losses",
@@ -3545,7 +3540,12 @@
         "front",
         "checkpoint"
       ],
-      "type": "object"
+      "type": "object",
+      "not": {
+        "required": [
+          "priority_policy"
+        ]
+      }
     },
     "JobCPUDemand": {
       "properties": {
@@ -5720,6 +5720,16 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
+        "job_priority": {
+          "description": "Effective scheduling priority of this job. Defaults to normal.",
+          "enum": [
+            "urgent",
+            "normal",
+            "low"
+          ],
+          "type": "string",
+          "x-contract": "stable"
+        },
         "keep_on_failure": {
           "items": {
             "$ref": "#/$defs/KeepFile"
@@ -5890,7 +5900,8 @@
         "priority",
         "run",
         "needs",
-        "resumable"
+        "resumable",
+        "job_priority"
       ],
       "type": "object"
     },
@@ -6636,6 +6647,6 @@
   },
   "$ref": "#/$defs/Job",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Generated from Job and Spec JSON types by TestWireSchemas. This is a reply schema, not submission validation: a cancelled reservation has a minimal zero-valued spec. x-contract marks stable identity/lifecycle fields versus diagnostic projections; reason text is never a machine contract. Optional fields follow Go omitempty; observation replies include spec_projection describing omitted spec fields, including files and run. Additional diagnostics may grow.",
-  "title": "Mycelium Job reply v1"
+  "description": "This is a reply schema, not submission validation: a cancelled reservation has a minimal zero-valued spec. x-contract marks stable identity/lifecycle fields versus diagnostic projections; reason text is never a machine contract. Optional fields follow Go omitempty; observation replies include spec_projection describing omitted spec fields, including files and run. Additional diagnostics may grow.",
+  "title": "Mycelium Job reply v2"
 }

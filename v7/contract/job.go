@@ -40,12 +40,9 @@ func (s JobState) Terminal() bool {
 	return s == StateSucceeded || s == StateFailed || s == StateCancelled
 }
 
-// Job is the reply of GET /api/jobs/{id} and of a submit. It carries the
-// fields consumers read today (Python client, CLI, skill references, the
-// docs/schemas/examples), and every field, nested ones included, that the
-// job schemas pinned clients validate against require (package pinned:
-// r6.77's and r6.10's job-v1), with r6.77's meaning. Everything here is computed from stored facts and
-// the latest plan when asked; none of it is stored as derived state.
+// Job is the reply of GET /api/jobs/{id} and of a submit. Its wire schema
+// lives in docs/schemas/job-v2.schema.json. The queue computes the reply from
+// stored facts and the latest plan when asked.
 //
 // The queue reads it with the stored spec whole (completion delivery reads
 // supersedes); every reply carries Public's projection instead.
@@ -109,7 +106,6 @@ type Job struct {
 	Batch               *BatchState             `json:"batch,omitempty"`
 	Cancellation        *Cancellation           `json:"cancellation,omitempty"`
 	CancellationScope   *CancellationScope      `json:"cancellation_scope,omitempty"`
-	PriorityPolicy      *PriorityPolicyRef      `json:"priority_policy,omitempty"`
 	MemoryAttempts      []AttemptMemory         `json:"memory_attempts,omitempty"`
 	WorkerDataDeletions map[int]DeletionReceipt `json:"worker_data_deletions,omitempty"`
 	WorkerDataPending   map[int]string          `json:"worker_data_pending,omitempty"` // ended ephemeral attempt -> host that still owes its deletion receipt
@@ -313,13 +309,6 @@ type CancellationMember struct {
 	State      string `json:"state"`
 	WillNotRun bool   `json:"will_not_run"`
 	Release    string `json:"release"`
-}
-
-type PriorityPolicyRef struct {
-	Tier     string `json:"tier"`
-	Index    int    `json:"index"`
-	Selector string `json:"selector"`
-	Revision uint64 `json:"revision"`
 }
 
 type AttemptMemory struct {
