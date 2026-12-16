@@ -96,6 +96,12 @@ func status(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	for _, m := range view.Machines {
+		if m.Version != "" || m.WorkerService != "" {
+			if _, err := fmt.Fprintf(s.out, "%s reported binary %s · worker service %s\n",
+				m.ID, cmpOr(oneLine(m.Version), "unknown"), cmpOr(oneLine(m.WorkerService), "unknown")); err != nil {
+				return err
+			}
+		}
 		if reason := oneLine(m.WheelImageViewFailure); reason != "" {
 			if _, err := fmt.Fprintf(s.out, "%s wheel images unavailable: %s\n", m.ID, reason); err != nil {
 				return err

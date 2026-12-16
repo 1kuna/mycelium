@@ -446,11 +446,10 @@ type WorkerConfig struct {
 	DiskTrim       <-chan os.Signal
 	Storage        func() (float64, error) // the installed storage_gb, reread on each disk pass
 
-	BinarySHA256    string
-	WorkerService   string
-	ActivateService func(context.Context) error
-	Upgrade         func(ctx context.Context, t contract.ReleaseTarget) error
-	Restart         func() error
+	BinarySHA256  string
+	WorkerService string
+	Upgrade       func(ctx context.Context, t contract.ReleaseTarget) error
+	Restart       func() error
 
 	disposable bool // only the temporary workers created by myce dev
 }
@@ -531,7 +530,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
-		BinarySHA256: cfg.BinarySHA256, WorkerService: cfg.WorkerService, ActivateService: cfg.ActivateService,
+		BinarySHA256: cfg.BinarySHA256, WorkerService: cfg.WorkerService,
 		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Storage: cfg.Storage,
 	}
 	if cfg.Installed {
