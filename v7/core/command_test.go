@@ -34,6 +34,7 @@ import (
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/store"
 )
 
@@ -533,6 +534,7 @@ func TestCommandExecutorReplay(t *testing.T) {
 	}
 	child := exec.CommandContext(t.Context(), exe, "-test.run=^TestCommandExecutorReplay$", "-test.v")
 	child.Env = append(os.Environ(), "MYCE_EXECUTOR_FIXTURE="+dir, "TZ=Pacific/Honolulu", "GOMAXPROCS=1", "GODEBUG=cpu.all=off,cryptocustomrand=1")
+	testhost.InheritSlot(child)
 	out, err := child.CombinedOutput()
 	if err != nil {
 		t.Fatalf("replay %v: %s", err, out)

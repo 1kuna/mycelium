@@ -97,7 +97,6 @@ type fakeBlobs struct {
 	gone        map[string]bool
 	block       chan struct{}
 	statEntered chan struct{}
-	stats       int
 }
 
 func (b *fakeBlobs) add(refs ...contract.FileRef) {
@@ -132,7 +131,6 @@ func (b *fakeBlobs) Stat(ctx context.Context, ref contract.FileRef) (bool, error
 		close(b.statEntered)
 		b.statEntered = nil
 	}
-	b.stats++
 	b.mu.Unlock()
 	if block != nil {
 		<-block
