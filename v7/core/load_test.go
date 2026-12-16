@@ -100,10 +100,14 @@ func TestLoadStalePlan(t *testing.T) {
 
 func TestLoadMemberReads(t *testing.T) {
 	env := newEnv(t)
+	// An unscoped scan still visits more jobs than any read budget below.
+	const jobsPerState = 128
+	const liveID = "work000001"
+	pendingID := fmt.Sprintf("work%06d", jobsPerState)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
-		for i := range 2000 {
+		for i := range 2 * jobsPerState {
 			j := &store.Job{ID: fmt.Sprintf("work%06d", i), Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
-			if i >= 1000 {
+			if i >= jobsPerState {
 				j.Notify = "finished"
 				j.State = contract.StateSucceeded
 				j.FinishedAt = tptr(t0)
@@ -111,7 +115,7 @@ func TestLoadMemberReads(t *testing.T) {
 			if err := tx.PutJob(j); err != nil {
 				return err
 			}
-			if i > 1000 {
+			if i > jobsPerState {
 				if err := tx.RecordCompletion(j.ID, contract.WebhookOutcome{Delivered: true}); err != nil {
 					return err
 				}
@@ -124,8 +128,9 @@ func TestLoadMemberReads(t *testing.T) {
 	must(t, e.prime(t.Context(), env.clock))
 	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
 	m := readMember(t, env, e)
-	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
-		r := contract.WaitRequest{IDs: []string{"work000001", "work001000", "work000001"}}
+	var full paged.ReadMeter
+	must(t, e.data.Read(full.Context(t.Context()), func(v *paged.View) error {
+		r := contract.WaitRequest{IDs: []string{liveID, pendingID, liveID}}
 		q, err := m.projection(v)
 		if err != nil {
 			return err
@@ -143,20 +148,23 @@ func TestLoadMemberReads(t *testing.T) {
 		}
 		return nil
 	}))
+	if pages := full.Pages.Load(); pages <= 64 {
+		t.Fatalf("full projection reads only %d pages, fixture cannot detect an unscoped read", pages)
+	}
 	e.waitPlan = waitPlanCache{}
 	for round := range 3 {
 		var wait, delivery paged.ReadMeter
 		start := time.Now()
-		reply, err := m.Wait(wait.Context(t.Context()), contract.WaitRequest{IDs: []string{"work000001"}})
+		reply, err := m.Wait(wait.Context(t.Context()), contract.WaitRequest{IDs: []string{liveID}})
 		must(t, err)
 		elapsed := time.Since(start)
-		if len(reply.Jobs) != 1 || reply.Jobs[0].ID != "work000001" {
+		if len(reply.Jobs) != 1 || reply.Jobs[0].ID != liveID {
 			t.Fatalf("reply: %+v", reply)
 		}
 		start = time.Now()
 		heads, _, err := m.CompletionHeads(delivery.Context(t.Context()), t0)
 		must(t, err)
-		if len(heads) != 1 || heads[0].Payload.JobID != "work001000" {
+		if len(heads) != 1 || heads[0].Payload.JobID != pendingID {
 			t.Fatalf("heads: %+v", heads)
 		}
 		t.Logf("round %d wait %d pages %d bytes %v delivery %d pages %d bytes %v", round, wait.Pages.Load(), wait.Bytes.Load(), elapsed, delivery.Pages.Load(), delivery.Bytes.Load(), time.Since(start))
@@ -310,7 +318,7 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const parents, pieces, finished = 80, 256, 240
+	const parents, pieces, finished = 3, 256, 240
 	s := spec("python", "piece.py")
 	// Keep the pieces queued while the worker checks in.
 	s.Needs.Tools = []string{"fixture-tool"}

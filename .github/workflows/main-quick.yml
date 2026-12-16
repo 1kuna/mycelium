@@ -170,7 +170,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
@@ -182,16 +182,26 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the Linux-only release tests
         run: bash scripts/gate-checks.sh release-linux
-      - name: Run remaining whole release packages on pull requests
+      - name: Run affected common release packages on pull requests
         if: github.event_name == 'pull_request'
         shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          # Use the signer's full selection, excluding only the whole packages
-          # already split across the release-package matrix above.
+          affected=null
+          if [[ "$(git rev-parse -q --verify HEAD^2)" == "$PR_HEAD" ]]; then
+            affected=$(python3 scripts/gate-related.py --pr HEAD^1)
+          fi
           python3 scripts/gate-related.py --release unknown |
-            jq -er '.darwin - ["./v7/core", "./v7/dev", "./v7/scenario", "./v7/store"] | .[]' > "$RUNNER_TEMP/release-packages"
+            jq -r --argjson affected "$affected" '
+              .darwin - ["./v7/core", "./v7/dev", "./v7/scenario", "./v7/store"]
+              | .[]
+              | select(. as $path | $affected == null or ($affected | index($path | ltrimstr("./")) != null))
+            ' > "$RUNNER_TEMP/release-packages"
           mapfile -t packages < "$RUNNER_TEMP/release-packages"
-          bash scripts/gate-checks.sh release "${packages[@]}"
+          if (( ${#packages[@]} )); then
+            bash scripts/gate-checks.sh release "${packages[@]}"
+          fi
 
   windows:
     name: windows-${{ matrix.check }}
