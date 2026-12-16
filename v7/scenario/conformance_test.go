@@ -53,12 +53,12 @@ func (f *fleet) raw(method, path string, body any) []byte {
 	return data
 }
 
-// conform checks one reply body against every pinned consumer schema of
-// its kind (pinned.Check) and returns it decoded.
+// conform checks one reply against the published schemas for its kind and
+// returns it decoded.
 func (f *fleet) conform(kind pinned.Kind, label string, body []byte) map[string]any {
 	f.t.Helper()
 	if err := pinned.Check(kind, body); err != nil {
-		f.t.Errorf("%s does not satisfy the pinned %s schemas:\n%v\nreply: %s", label, kind, err, body)
+		f.t.Errorf("%s does not satisfy the %s schemas:\n%v\nreply: %s", label, kind, err, body)
 	}
 	var v map[string]any
 	_ = json.Unmarshal(body, &v)
@@ -70,19 +70,21 @@ func (f *fleet) conformJob(label, id string) map[string]any {
 	return f.conform(pinned.Job, label+" GET", f.raw("GET", "/api/jobs/"+id, nil))
 }
 
-// Every job reply a consumer can receive, for every job shape, satisfies
-// the job schemas pinned clients validate against (r6.77's and r6.10's
-// published job-v1 and the consumer-pinned copy). v7's first live hour
-// failed them all: batch had no concurrency, a dependency no job or piece.
-func TestJobRepliesSatisfyPinnedSchemas(t *testing.T) {
+// Every job reply a consumer can receive satisfies the current job schema.
+// v7's first live hour broke this contract: batch had no concurrency and a
+// dependency had neither a job nor a piece.
+func TestJobRepliesSatisfyJobReplySchema(t *testing.T) {
 	t.Parallel()
 	t.Run("plain job through its lifetime", func(t *testing.T) {
 		f := newFleet(t)
 		s := resumable(command("train"))
 		s.Outputs = map[string]string{"out.txt": "out.txt"}
+		s.JobPriority = "urgent"
 		j := f.conform(pinned.Job, "submit", f.raw("POST", "/api/jobs", keyed(s, "plain-1")))
 		id := j["id"].(string)
-		f.conformJob("queued", id)
+		if got := f.conformJob("queued", id)["spec"].(map[string]any)["job_priority"]; got != "urgent" {
+			t.Errorf("queued job priority = %v, want urgent", got)
+		}
 		p := f.conform(pinned.Job, "pause", f.raw("POST", "/api/jobs/"+id+"/pause", contract.PauseJobRequest{Reason: "later"}))
 		f.conformJob("paused", id)
 		f.conform(pinned.Job, "resume", f.raw("POST", "/api/jobs/"+id+"/resume", contract.ResumeJobRequest{IfRevision: uint64(p["pause_revision"].(float64))}))
@@ -279,8 +281,8 @@ func TestJobRepliesSatisfyPinnedSchemas(t *testing.T) {
 	})
 }
 
-// Jobs imported from r6.77 at cutover answer in the pinned shapes too.
-func TestImportedJobRepliesSatisfyPinnedSchemas(t *testing.T) {
+// Jobs imported from r6.77 at cutover satisfy the current reply schema too.
+func TestImportedJobRepliesSatisfyJobReplySchema(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	db := filepath.Join(root, "queue", "queue.db")

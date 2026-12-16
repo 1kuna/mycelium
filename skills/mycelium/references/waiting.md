@@ -139,6 +139,8 @@ infrastructure loss.
 
 `myce status --json JOB` describes the current attempt:
 
+- `spec.job_priority` gives the job’s effective scheduling priority
+  (`urgent`, `normal` or `low`). It replaces `priority_policy` in full job replies.
 - `attempt`, `machine` and `allocated_devices`: where it runs.
 - `device_exclusive`: `true` when it holds those devices alone, `false` when
   it can share them; absent before a grant.
