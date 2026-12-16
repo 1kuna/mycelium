@@ -3,11 +3,14 @@ package core
 import (
 	"bytes"
 	"context"
+
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -85,11 +88,195 @@ type deliveryLane struct {
 	retry time.Time
 }
 
+// The indexes contain only facts from the pinned generation. Time windows,
+// receiver changes, retry deadlines and term fences are evaluated on every pass.
+// Only delivery readers take this lock.
+type deliveryIndex struct {
+	imported     sync.Map // immutable seed digest -> compact report JSON
+	pending      indexedRows[int64]
+	replacements indexedRows[replacement]
+}
+
+type replacement struct {
+	id       string
+	finished *time.Time // nil while live
+}
+
+// indexedRows shares immutable selection results between readers of the
+// same table. A changed group is rebuilt from the caller's pinned generation.
+type indexedRows[T any] struct {
+	mu sync.Mutex
+	rowGroup[T]
+	groups map[int64]rowGroup[T]
+}
+
+type rowGroup[T any] struct {
+	stamp [2][32]byte
+	rows  []T
+}
+
+// Imported job control rows can live in JobSpec under the same encoded
+// row number. References from control to the original spec are immutable.
+func rowStamp(v *paged.View, table string, lo, hi int64) ([2][32]byte, bool, error) {
+	first := store.Column(table, lo, "data")
+	first.Ordinal = 0
+	last := store.AfterRow(table, hi)
+	var stamp [2][32]byte
+	var indexed bool
+	var err error
+	stamp[0], indexed, err = v.RangeDigest(first, last)
+	if err == nil && indexed && table == store.Jobs {
+		stamp[1], _, err = v.RangeDigest(paged.Key{Space: paged.JobSpec, Owner: first.Seq}, paged.Key{Space: paged.JobSpec, Owner: last.Seq, Seq: math.MaxUint64, Ordinal: math.MaxUint64})
+	}
+	return stamp, indexed, err
+}
+
+// Recheck only changed groups when a job changes or a receiver acknowledges
+// delivery. Seek to the next occupied group to handle sparse row numbers.
+func (idx *indexedRows[T]) read(v *paged.View, table string, selectRow func(*paged.View, int64) (T, bool, error)) ([]T, error) {
+	stamp, indexed, err := rowStamp(v, table, math.MinInt64, math.MaxInt64)
+	if err != nil {
+		return nil, err
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if indexed && stamp == idx.stamp {
+		return idx.rows, nil
+	}
+	groups := map[int64]rowGroup[T]{}
+	var rows []T
+	var after paged.Key
+	for {
+		row, more, err := store.NextRow(v, table, after)
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			break
+		}
+		start := row &^ 63
+		end := start + 63
+		after = store.AfterRow(table, end)
+		part, _, err := rowStamp(v, table, start, end)
+		if err != nil {
+			return nil, err
+		}
+		group, ok := idx.groups[start]
+		if !indexed || !ok || group.stamp != part {
+			group = rowGroup[T]{stamp: part}
+			for more && row <= end {
+				item, keep, err := selectRow(v, row)
+				if err != nil {
+					return nil, err
+				}
+				if keep {
+					group.rows = append(group.rows, item)
+				}
+				row, more, err = store.NextRow(v, table, store.AfterRow(table, row))
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		groups[start] = group
+		rows = append(rows, group.rows...)
+	}
+	if indexed {
+		idx.groups, idx.stamp, idx.rows = groups, stamp, rows
+	}
+	return rows, nil
+}
+
+func pendingCompletion(v *paged.View, row int64) (int64, bool, error) {
+	var outcome contract.WebhookOutcome
+	err := readJSON(v, store.Column(store.CompletionDeliveries, row, "data"), &outcome)
+	return row, !outcome.Delivered, err
+}
+
+// The immutable worker copy omits file dictionaries. Cache only report
+// fields by digest and decode a fresh copy for pointers escaping to callers.
+type deliveryReport struct {
+	Pause               *contract.JobPause `json:"pause,omitempty"`
+	PauseRevision       uint64             `json:"pause_revision,omitempty"`
+	Reason              string
+	NeedsYou            string               `json:"needs_you"`
+	Diagnostic          string               `json:"diagnostic_code"`
+	LastHold            *contract.Hold       `json:"last_hold"`
+	PieceHolds          []contract.PieceHold `json:"piece_holds"`
+	StartBuildWait      *store.BuildWait     `json:"start_build_wait"`
+	BuildPauseDeadlines map[string]time.Time `json:"build_pause_deadlines,omitempty"`
+	Spec                struct {
+		Logs            string     `json:"logs"`
+		Supersedes      string     `json:"supersedes"`
+		Deadline        *time.Time `json:"deadline"`
+		ExpectedMinutes float64    `json:"expected_minutes"`
+	}
+}
+
+func (idx *deliveryIndex) report(v *paged.View, j *pagedJob) (deliveryReport, error) {
+	var report deliveryReport
+	key := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}
+	if j.SpecRef == 0 {
+		report.Spec.Logs, report.Spec.Supersedes = j.Spec.Logs, j.Spec.Supersedes
+		report.Spec.Deadline, report.Spec.ExpectedMinutes = j.Spec.Deadline, j.Spec.ExpectedMinutes
+		return report, nil
+	}
+	if j.SpecRef < 1<<63 {
+		err := readJSON(v, key, &report.Spec)
+		return report, err
+	}
+	key.Seq = 2
+	found, err := v.Seek(key)
+	if err == io.EOF || err == nil && found.Key != key {
+		err = paged.ErrMissing
+	}
+	if err != nil {
+		return report, err
+	}
+	if raw, ok := idx.imported.Load(found.Digest); ok {
+		err = json.Unmarshal(raw.([]byte), &report)
+	} else if err = readJSON(v, key, &report); err == nil {
+		var raw []byte
+		raw, err = json.Marshal(report)
+		if err == nil {
+			idx.imported.Store(found.Digest, raw)
+		}
+	}
+	return report, err
+}
+
+func (idx *deliveryIndex) replacementJob(v *paged.View, row int64) (replacement, bool, error) {
+	key, err := store.LiveJobData(v, row)
+	if err != nil {
+		return replacement{}, false, err
+	}
+	var j pagedJob
+	if err := readJSON(v, key, &j); err != nil {
+		return replacement{}, false, err
+	}
+	report, err := idx.report(v, &j)
+	// Retention can remove the seed before its terminal control row.
+	if errors.Is(err, paged.ErrMissing) && j.State.Terminal() {
+		return replacement{}, false, nil
+	}
+	if err != nil || report.Spec.Supersedes == "" {
+		return replacement{}, false, err
+	}
+	if j.State.Terminal() && j.FinishedAt == nil {
+		return replacement{}, false, nil
+	}
+	r := replacement{id: report.Spec.Supersedes}
+	if j.State.Terminal() {
+		r.finished = j.FinishedAt
+	}
+	return r, true, nil
+}
+
 type deliveryScan struct {
-	finished *finishedJobs // live and retained jobs, for supersession
-	lanes    map[string]*deliveryLane
-	oldest   *contract.SubmissionDelivery
-	failed   int
+	index  *deliveryIndex
+	lanes  map[string]*deliveryLane
+	oldest *contract.SubmissionDelivery
+	failed int
 }
 
 func (s *deliveryScan) nextRetry() time.Time {
@@ -131,7 +318,7 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 	s.lanes = map[string]*deliveryLane{}
 	submission := table == store.SubmissionDeliveries
 	var superseded map[string]bool
-	return planRows(v, table, func(v *paged.View, n int64) error {
+	visit := func(v *paged.View, n int64) error {
 		raw, err := deliveryColumn(v, table, n, "data")
 		if err != nil {
 			return err
@@ -186,18 +373,20 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 			}
 		} else {
 			if superseded == nil {
-				superseded = map[string]bool{}
+				links, err := s.index.replacements.read(v, store.Jobs, s.index.replacementJob)
+				if err != nil {
+					return err
+				}
 				window := max(retention, contract.WebhookRetention)
 				if countOnly {
 					window = retention
 				}
-				if err := s.finished.recent(v, now.Add(-window).UnixNano(), func(j *store.Job) error {
-					if j.Spec.Supersedes != "" && (!j.State.Terminal() || j.FinishedAt != nil && !j.FinishedAt.Before(now.Add(-window))) {
-						superseded[j.Spec.Supersedes] = true
+				cutoff := now.Add(-window)
+				superseded = map[string]bool{}
+				for _, link := range links {
+					if link.finished == nil || !link.finished.Before(cutoff) {
+						superseded[link.id] = true
 					}
-					return nil
-				}); err != nil {
-					return err
 				}
 			}
 			if superseded[d.id] {
@@ -225,7 +414,20 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 			s.consider(d, now)
 		}
 		return nil
-	})
+	}
+	if submission {
+		return planRows(v, table, visit)
+	}
+	pending, err := s.index.pending.read(v, table, pendingCompletion)
+	if err != nil {
+		return err
+	}
+	for _, row := range pending {
+		if err := visit(v, row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *Member) SubmissionHeads(ctx context.Context, now time.Time) (heads []contract.SubmissionDelivery, oldest *contract.SubmissionDelivery, next time.Time, err error) {
@@ -243,7 +445,7 @@ func (m *Member) SubmissionHeads(ctx context.Context, now time.Time) (heads []co
 }
 
 func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []contract.CompletionDelivery, next time.Time, err error) {
-	scan := deliveryScan{finished: &m.exec.finished}
+	scan := deliveryScan{index: &m.exec.deliveries}
 	err = m.bulkRead(ctx, func(v *paged.View) error {
 		q := queueView{Queue: queueImage(m.config), pin: v}
 		q.clock = m.clock
@@ -253,11 +455,25 @@ func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []co
 		}
 		for _, lane := range scan.lanes {
 			if d := lane.head; d != nil {
-				j, err := q.pinnedJob(d.id)
+				j, err := m.exec.deliveries.waitJob(v, d.id)
 				if err != nil {
 					return err
 				}
-				heads = append(heads, contract.CompletionDelivery{Job: q.record(j), Outcome: d.outcome, Expires: d.created.Add(min(retention, contract.WebhookRetention))})
+				if j.ProjectRef != 0 {
+					if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &j.Spec.Project); err != nil {
+						return err
+					}
+				}
+				j.Notify = strings.TrimPrefix(d.target, j.Spec.Project+"/")
+				// The webhook carries result references for the selected head.
+				// Only that payload needs its output list.
+				if j.OutputRef != 0 {
+					j.Outputs, err = readFileRange(v, paged.Key{Space: paged.Output, Owner: j.OutputRef})
+					if err != nil {
+						return err
+					}
+				}
+				heads = append(heads, q.record(&j.Job).Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))))
 			}
 		}
 		return nil
@@ -265,7 +481,7 @@ func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []co
 	return heads, scan.nextRetry(), err
 }
 func (m *Member) failed(ctx context.Context, table string, now time.Time) (int, error) {
-	scan := deliveryScan{finished: &m.exec.finished}
+	scan := deliveryScan{index: &m.exec.deliveries}
 	err := m.bulkRead(ctx, func(v *paged.View) error {
 		return scan.scan(v, table, now, queueImage(m.config).resultRetention(), true)
 	})

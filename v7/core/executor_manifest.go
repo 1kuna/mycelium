@@ -693,12 +693,11 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 		}
 		j.Notify = strings.TrimPrefix(target.String(), j.Spec.Project+"/")
 	}
-	if includeFiles && j.PauseRef != 0 && j.Pause != nil {
-		if err := readJSON(v, paged.Key{Space: paged.Pause, Owner: j.PauseRef}, &j.Pause.Reason); err != nil {
+	if includeFiles {
+		if err := restoreReport(v, j); err != nil {
 			return nil, err
 		}
-	}
-	if j.Yielded && j.Pause != nil {
+	} else if j.Yielded && j.Pause != nil {
 		j.Reason = j.Pause.Reason
 	}
 	if includeFiles && j.CheckpointRef != 0 && j.Checkpoint != nil {
@@ -727,21 +726,33 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 		}
 		j.Dependency.Files = files
 	}
-	if includeFiles && j.Missing != nil {
+	return j, nil
+}
+
+func restoreReport(v *paged.View, j *pagedJob) error {
+	if j.PauseRef != 0 && j.Pause != nil {
+		if err := readJSON(v, paged.Key{Space: paged.Pause, Owner: j.PauseRef}, &j.Pause.Reason); err != nil {
+			return err
+		}
+	}
+	if j.Yielded && j.Pause != nil {
+		j.Reason = j.Pause.Reason
+	}
+	if j.Missing != nil {
 		reason, err := missingReason(v, *j.Missing)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		j.Reason = reason
 	}
-	if includeFiles && j.FamilyRef != 0 {
+	if j.FamilyRef != 0 {
 		reason, holds, err := familyReport(v, j.FamilyRef, len(j.Children))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		j.Reason, j.PieceHolds = reason, holds
 	}
-	return j, nil
+	return nil
 }
 
 func familyReport(v *paged.View, ref uint64, total int) (string, []contract.PieceHold, error) {
@@ -773,20 +784,16 @@ func familyReport(v *paged.View, ref uint64, total int) (string, []contract.Piec
 }
 
 func loadControl(v *paged.View, id string) (*pagedJob, error) {
-	var j pagedJob
-	k, err := store.PagedData(v, store.Jobs, id)
+	key, err := store.PagedData(v, store.Jobs, id)
 	if err != nil {
 		return nil, err
 	}
-	index := paged.Key{Space: paged.JobSpec, Owner: k.Seq, Seq: 1}
-	projection, err := v.Seek(index)
-	if err != nil && err != io.EOF {
+	key, err = store.LiveJobData(v, store.RowNumber(key))
+	if err != nil {
 		return nil, err
 	}
-	if projection.Key == index {
-		k = index
-	}
-	if err := readJSON(v, k, &j); err != nil {
+	var j pagedJob
+	if err := readJSON(v, key, &j); err != nil {
 		return nil, err
 	}
 	if j.ID != id {

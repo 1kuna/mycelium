@@ -185,10 +185,37 @@ type SubmissionDelivery struct {
 	Outcome      WebhookOutcome    `json:"outcome"`
 }
 
+// CompletionWebhook is the completion payload.
+type CompletionWebhook struct {
+	Hold            *Hold        `json:"hold,omitempty"`
+	PieceHolds      []PieceHold  `json:"piece_holds,omitempty"`
+	ID              string       `json:"delivery_id"`
+	Event           string       `json:"event"`
+	JobID           string       `json:"job_id"`
+	State           string       `json:"status"`
+	FinishedAt      *time.Time   `json:"finished_at,omitempty"`
+	ResultReference FileManifest `json:"result_reference"`
+	DiagnosticCode  string       `json:"diagnostic_code,omitempty"`
+	Reason          string       `json:"reason,omitempty"`
+	Next            string       `json:"next,omitempty"`
+}
+
+// CompletionDelivery names the local receiver and the entire wire payload.
 type CompletionDelivery struct {
-	Job     Job
-	Outcome WebhookOutcome
-	Expires time.Time
+	Project      string
+	ReceiverName string
+	Payload      CompletionWebhook
+	Outcome      WebhookOutcome
+	Expires      time.Time
+}
+
+func (j Job) Completion(outcome WebhookOutcome, expires time.Time) CompletionDelivery {
+	event := CompletionWebhook{ID: "job-completion/" + j.ID, Event: EventCompleted, JobID: j.ID, State: string(j.State), FinishedAt: j.FinishedAt, ResultReference: j.OutputRefs}
+	if j.State == StateFailed {
+		event.Hold, event.PieceHolds = j.Hold, j.PieceHolds
+		event.DiagnosticCode, event.Reason, event.Next = j.DiagnosticCode, j.Reason, j.FailureAction()
+	}
+	return CompletionDelivery{Project: j.Spec.Project, ReceiverName: j.CompletionTarget, Payload: event, Outcome: outcome, Expires: expires}
 }
 
 // DeliveryFence identifies the exact obligation and receiver selected before a POST.
