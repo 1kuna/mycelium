@@ -124,6 +124,9 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 		}
 	} else {
 		h.Observations = int(a.control.learned.Folded) + len(a.control.obs)
+		if a.op == command.Plan {
+			q.buildTiers = a.control.tiers
+		}
 		if err := applyStaging(q, a.control.keys, a.control.stagingSize); err != nil {
 			return err
 		}

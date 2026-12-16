@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -67,10 +68,14 @@ func latencyMember(t *testing.T, setup ...func(*env)) *Member {
 
 type observedDecisions struct {
 	memberOwner
-	beforePlan           func(context.Context) error
-	planTime, workerWait []time.Duration
-	planPages            int64
+	beforePlan    func(context.Context) error
+	beforeCheckin func()
+	plans         []shared.DecisionTiming
+	workerWait    []time.Duration
+	planPages     int64
 }
+
+func writerHold(t shared.DecisionTiming) time.Duration { return t.Prepare + t.Apply }
 
 func (o *observedDecisions) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
 	if in.Op == command.Plan && o.beforePlan != nil {
@@ -78,11 +83,14 @@ func (o *observedDecisions) Decide(ctx context.Context, term uint64, in command.
 			return shared.Candidate{}, paged.Root{}, err
 		}
 	}
+	if in.Op == command.Checkin && o.beforeCheckin != nil {
+		o.beforeCheckin()
+	}
 	var meter paged.ReadMeter
 	c, root, err := o.memberOwner.Decide(meter.Context(ctx), term, in, src, f, background, fence)
 	switch in.Op {
 	case command.Plan:
-		o.planTime = append(o.planTime, c.Timing.Prepare+c.Timing.Apply)
+		o.plans = append(o.plans, c.Timing)
 		o.planPages = max(o.planPages, meter.Pages.Load())
 	case command.Checkin:
 		o.workerWait = append(o.workerWait, c.Timing.Wait)
@@ -135,10 +143,13 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 			m.planned = time.Time{}
 			if i == 100 {
 				start, done := make(chan struct{}), make(chan error, 1)
+				arrived := make(chan struct{})
+				timing.beforeCheckin = func() { close(arrived) }
 				var once sync.Once
 				owner.clock = admissionClock{Clock: m.clock, onAdmit: func() {
 					once.Do(func() {
 						close(start)
+						<-arrived
 						runtime.Gosched()
 					})
 				}}
@@ -153,6 +164,7 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 				must(t, m.Tick(ctx))
 				must(t, <-done)
 				owner.clock = m.clock
+				timing.beforeCheckin = nil
 			} else if err := m.Tick(ctx); err != nil {
 				return err
 			}
@@ -160,11 +172,14 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 		return nil
 	}
 	must(t, holdResponsePools(ctx, m, false, hold))
-	slices.Sort(timing.planTime)
-	n := len(timing.planTime)
-	p99 := timing.planTime[(n*99+99)/100-1]
+	slices.SortFunc(timing.plans, func(a, b shared.DecisionTiming) int {
+		return cmp.Compare(writerHold(a), writerHold(b))
+	})
+	n := len(timing.plans)
+	tail := timing.plans[(n*99+99)/100-1]
+	p99 := writerHold(tail)
 	wait := timing.workerWait[len(timing.workerWait)-1]
-	t.Logf("%d plan writer turns p50 %v p99 %v max %v, overlapping check-in waited %v, max plan read %d payload pages", n, timing.planTime[n/2], p99, timing.planTime[n-1], wait, timing.planPages)
+	t.Logf("%d plan writer turns p50 %v p99 %v (prepare %v, apply %v, sync %v) max %v, overlapping check-in waited %v, max plan read %d payload pages", n, writerHold(timing.plans[n/2]), p99, tail.Prepare, tail.Apply, tail.Sync, writerHold(timing.plans[n-1]), wait, timing.planPages)
 	if p99 >= 10*time.Millisecond || wait >= 10*time.Millisecond {
 		t.Fatalf("writer latency exceeds single-digit milliseconds")
 	}
@@ -324,8 +339,8 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 		}
 		clock.Advance(time.Millisecond)
 		completedAt = clock.Now()
-		// Keep the planner clock behind the committed observation even
-		// on the replacement proposal.
+		// Move the clock back after committing to verify the plan sees
+		// the latest observation even if its timestamp is in the future.
 		defer clock.Advance(-time.Millisecond)
 		code := 0
 		return m.Complete(ctx, contract.AttemptResult{
@@ -369,9 +384,9 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 		}
 		start = time.Now()
 		if err := m.Tick(ctx); err != nil {
-			return fmt.Errorf("tick with a superseding completion: %w", err)
+			return fmt.Errorf("tick with a completion before admission: %w", err)
 		}
-		t.Logf("held bulk and reply pools: check-in %v, tick %v, plan writer %v and %d payload pages", checkinTime, time.Since(start), timing.planTime[len(timing.planTime)-1], timing.planPages)
+		t.Logf("held bulk and reply pools: check-in %v, tick %v, plan writer %v and %d payload pages", checkinTime, time.Since(start), writerHold(timing.plans[len(timing.plans)-1]), timing.planPages)
 		if timing.planPages > 96 {
 			t.Fatalf("plan read %d payload pages while admitted", timing.planPages)
 		}
@@ -381,7 +396,7 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 				return err
 			}
 			if !completedAt.After(h.Plan.At) {
-				t.Fatalf("completion %v must postdate proposal clock %v", completedAt, h.Plan.At)
+				t.Fatalf("completion %v must postdate the plan clock %v", completedAt, h.Plan.At)
 			}
 			for _, start := range h.Plan.Starts {
 				if start.Job == sibling && start.Expected["ram"] == peak {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"runtime/trace"
 	"sync"
 	"time"
 
@@ -118,17 +119,19 @@ func (o *terminalOwner) Barrier(ctx context.Context, term uint64) (paged.Root, e
 }
 
 func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, _ bool, fence func() error) (candidate shared.Candidate, root paged.Root, err error) {
-	queued := time.Now()
+	// Measure real elapsed time independently of the scheduling clock.
+	elapsed := contract.SystemClock{}
+	queued := elapsed.Now()
 	cleanup := o.exec.data.Stats().Cleanup
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	admitted := time.Now()
+	admitted := elapsed.Now()
 	initialSync := o.exec.data.Stats().Sync
 	var applying time.Time
 	defer func() {
 		// The returned owner has no quorum phase. A duplicate or a
 		// failed preparation ends before publication starts.
-		end := time.Now()
+		end := elapsed.Now()
 		stats := o.exec.data.Stats()
 		d := &candidate.Timing
 		d.Wait = admitted.Sub(queued)
@@ -150,7 +153,9 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	if in.Op == command.Plan || in.Op == command.Tick || in.Op == command.Replicas {
 		f.Clock = o.clock.Now().UnixNano()
 	}
+	prepare := trace.StartRegion(ctx, "queue decision prepare")
 	x, prior, err := o.exec.begin(ctx, in, src, f, false)
+	prepare.End()
 	if err != nil {
 		return shared.Candidate{}, base, err
 	}
@@ -158,7 +163,9 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 		raw, err := json.Marshal(prior)
 		return shared.Candidate{Duplicate: true, Result: raw}, base, err
 	}
+	execute := trace.StartRegion(ctx, "queue decision execute")
 	final, err := x.finishPrivate(ctx)
+	execute.End()
 	if err != nil {
 		return shared.Candidate{}, base, err
 	}
@@ -170,7 +177,7 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	if _, err := o.Leadership(term); err != nil {
 		return shared.Candidate{}, base, err
 	}
-	applying = time.Now()
+	applying = elapsed.Now()
 	if err := x.commit(ctx, in, final); err != nil {
 		return shared.Candidate{}, base, err
 	}

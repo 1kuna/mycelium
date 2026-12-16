@@ -21,7 +21,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -4393,31 +4393,21 @@ func TestCheckinLargeOffers(t *testing.T) {
 	}
 }
 
-type roundWaitClock struct {
-	contract.SystemClock
-	calls            atomic.Int32
-	admitted, queued chan struct{}
+type admittedRoundInput struct {
+	io.ReaderAt
+	once  sync.Once
+	admit func()
 }
 
-func (c *roundWaitClock) Now() time.Time {
-	now := time.Now()
-	switch c.calls.Add(1) {
-	case 2:
-		// Start both callers after the large round owns the writer.
-		close(c.admitted)
-		<-c.queued
-		return time.Now()
-	case 4:
-		close(c.queued)
-	}
-	return now
+func (r *admittedRoundInput) ReadAt(p []byte, offset int64) (int, error) {
+	r.once.Do(r.admit)
+	return r.ReaderAt.ReadAt(p, offset)
 }
 
 func checkinRoundProgress(t *testing.T, e *executor, c contract.Checkin) {
 	t.Helper()
 	ctx := t.Context()
-	clock := &roundWaitClock{admitted: make(chan struct{}), queued: make(chan struct{})}
-	o := terminalOwner{clock: clock, exec: e, ctx: ctx, term: 2}
+	o := terminalOwner{clock: contract.SystemClock{}, exec: e, ctx: ctx, term: 2}
 	f := workerChoices(e, o.term)
 	other := workerRound(1)
 	other.Machine = "unrelated"
@@ -4437,13 +4427,29 @@ func checkinRoundProgress(t *testing.T, e *executor, c contract.Checkin) {
 		err       error
 	}
 	var results [3]chan result
+	admitted := make(chan struct{})
+	queued := make(chan struct{}, 2)
 	for i, input := range inputs {
 		if i == 1 {
-			<-clock.admitted
+			select {
+			case <-admitted:
+			case r := <-results[0]:
+				t.Fatalf("large round returned before reading its input: %v", r.err)
+			}
 		}
 		results[i] = make(chan result, 1)
 		go func() {
-			src := io.NewSectionReader(bytes.NewReader(input.raw), 0, int64(len(input.raw)))
+			var body io.ReaderAt = bytes.NewReader(input.raw)
+			if i == 0 {
+				body = &admittedRoundInput{ReaderAt: body, admit: func() {
+					close(admitted)
+					<-queued
+					<-queued
+				}}
+			} else {
+				queued <- struct{}{}
+			}
+			src := io.NewSectionReader(body, 0, int64(len(input.raw)))
 			candidate, root, err := o.Decide(ctx, 2, input.in, src, f, false, nil)
 			results[i] <- result{candidate, root, err}
 		}()
