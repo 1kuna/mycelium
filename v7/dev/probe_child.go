@@ -21,8 +21,8 @@ type volumeProbe struct {
 	Deadline time.Time
 }
 
-// The probe has its own deadline. Once started, let it finish and detach
-// even if the harness exits abruptly in the middle of the mount operation.
+// Pass through a caller deadline when present. Once started, let the child
+// finish and detach even if the harness exits during the mount operation.
 func probeVolume(ctx context.Context, cfg runtime.Config, uv string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -62,9 +62,15 @@ func RunProbeChild() {
 	if json.NewDecoder(os.Stdin).Decode(&p) != nil || !p.Runner.Disposable || p.Runner.Installed {
 		os.Exit(125)
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), p.Deadline)
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if !p.Deadline.IsZero() {
+		ctx, cancel = context.WithDeadline(ctx, p.Deadline)
+	}
 	cause := env.ProbeDevVolume(ctx, p.Runner.EnvironmentCache, p.UV, runtime.New(p.Runner))
-	cancel()
+	if cancel != nil {
+		cancel()
+	}
 	json.NewEncoder(os.Stdout).Encode(cause)
 	os.Exit(0)
 }
