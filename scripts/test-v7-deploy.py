@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 import stat
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,10 @@ class ReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'retired.json').touch()
+            (root / 'projection').mkdir()
+            with sqlite3.connect(root / 'projection' / 'projection.db') as conn:
+                conn.executescript("CREATE TABLE active(gen,singleton); INSERT INTO active VALUES(1,1); "
+                                   "CREATE TABLE generations(id,root); INSERT INTO generations VALUES(1,'old');")
             binary = root / 'myce'
             events = root / 'events'
             binary.write_text('#!/bin/sh\necho \'{"version":"old"}\'\n')
@@ -74,9 +79,16 @@ class ReleaseTests(unittest.TestCase):
             candidate = b"""#!/bin/sh
 if test "$1" = version; then echo '{"version":"new"}'; exit 0; fi
 test "$1 $2 $3" = "queue upgrade --apply" || exit 4
-test ! -e "$4/myce" || exit 5
+test -x "$4/myce" || exit 5
 cat >/dev/null
 cat "$4/result" >> "$4/events"
+if test "$(cat "$4/result")" -eq 0 || test "$(cat "$4/result")" -eq 7; then
+  python3 - "$4/projection/projection.db" <<'PYTHON'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as conn:
+    conn.execute("UPDATE generations SET root='new'")
+PYTHON
+fi
 exit "$(cat "$4/result")"
 """
             def service(action):
@@ -98,14 +110,40 @@ exit "$(cat "$4/result")"
             self.assertIn('old', binary.read_text())
             with self.assertRaises(subprocess.CalledProcessError):
                 run(1)
-            self.assertFalse(binary.exists())
-            self.assertTrue((root / 'myce.before-upgrade').exists())
-            run(0)
+            self.assertIn('old', binary.read_text())
+            self.assertFalse((root / 'myce.before-upgrade').exists())
+            run(7)  # publication succeeded, then the process died
             run(0)  # lost start acknowledgment
             self.assertEqual(binary.read_bytes(), candidate)
             self.assertFalse((root / 'myce.before-upgrade').exists())
             self.assertEqual(events.read_text().splitlines(),
-                             ['stop', '3', 'start', 'stop', '1', 'stop', '0', 'start', 'start'])
+                             ['stop', '3', 'start', 'stop', '1', 'start', 'stop', '7', 'start', 'start'])
+
+            # Lose the remote driver after the child exits, before finally.
+            # A reboot must select the matching binary without the driver.
+            script = Path(__file__).with_name('v7-queue-upgrade.py').read_text()
+            interrupt = """
+real_run = subprocess.run
+def run(*args, **kwargs):
+    result = real_run(*args, **kwargs)
+    if '--apply' in args[0]:
+        os._exit(19)
+    return result
+subprocess.run = run
+"""
+            script = script.replace("if __name__ == '__main__':", interrupt + "\nif __name__ == '__main__':")
+            request = dict(previous='old', version='new', digest=target['artifacts'][spec['artifact']])
+            header = json.dumps(dict(config=spec, request=request)).encode() + b'\n'
+            for code, expected in [(1, 'old'), (7, 'new')]:
+                with sqlite3.connect(root / 'projection' / 'projection.db') as conn:
+                    conn.execute("UPDATE generations SET root='old'")
+                binary.unlink()
+                binary.write_text('#!/bin/sh\necho \'{"version":"old"}\'\n')
+                binary.chmod(0o755)
+                (root / 'result').write_text(str(code) + '\n')
+                child = subprocess.run([sys.executable, '-c', script], input=header + candidate)
+                self.assertEqual(child.returncode, 19)
+                self.assertEqual(json.loads(subprocess.check_output([binary, 'version']))['version'], expected)
 
     def test_resume_upgrade_without_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -409,6 +447,7 @@ import json
 import os
 import shutil
 import stat
+import sqlite3
 import sys
 from pathlib import Path
 

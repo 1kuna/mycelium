@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -397,7 +398,13 @@ func TestDetachedRecovery(t *testing.T) {
 		}
 		return nil
 	}))
-	refusePartial(t, r, old.ID)
+	applyEvent(t, r, command.Event{Op: command.Prune, Phase: pruneReferences, Cutoff: e.clock.Now().UnixNano()}, choices())
+	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
+		if _, err := loadControl(v, old.ID); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("partial deletion survived upgrade: %v", err)
+		}
+		return v.Verify()
+	}))
 	must(t, r.data.Close())
 	r = clean
 	var next uint64
@@ -1233,6 +1240,25 @@ func TestPruneSubmissionOwnership(t *testing.T) {
 	prune := command.Event{Op: command.Prune, Phase: pruneLegacyJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}
 	applyEvent(t, broken, prune, workerChoices(broken, 2))
 	refusePartial(t, broken, fresh.Payload.ID)
+	// At the exact delivery deadline both paths must reach the same
+	// decision using the frozen projection clock, despite missing keys.
+	activationEdit(t, broken, func(b *paged.Batch) error {
+		return putJSON(b, demandClock, fresh.Payload.Expires().UnixNano())
+	})
+	dir := t.TempDir()
+	must(t, paged.CopySeed(t.Context(), broken.scratch, filepath.Join(dir, "projection.db")))
+	var report strings.Builder
+	must(t, RehearseUpgrade(t.Context(), dir, &report))
+	if !strings.Contains(report.String(), "would_delete=1 ids="+store.SubmissionDeliveries+"/"+fresh.Payload.ID) {
+		t.Fatalf("missing delivery: %s", report.String())
+	}
+	measureActivation(t, broken)
+	must(t, broken.data.Read(t.Context(), func(v *paged.View) error {
+		if _, more, err := store.NextRow(v, store.SubmissionDeliveries, paged.Key{}); err != nil || more {
+			t.Fatalf("stranded submission: %v", err)
+		}
+		return v.Verify()
+	}))
 	prune.Phase = pruneJobs
 	applyEvent(t, e, prune, workerChoices(e, 2))
 	m := readMember(t, env, e)

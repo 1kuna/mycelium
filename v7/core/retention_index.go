@@ -58,7 +58,9 @@ type activationRow struct {
 	row      int64
 	links    store.JobLinks
 
-	assets []paged.Key
+	assets   []paged.Key
+	granted  int
+	finished *time.Time
 }
 
 // Legacy prune could commit between individual payload removals. Never infer
@@ -72,6 +74,8 @@ func (ids partialRecords) Error() string {
 type activation struct {
 	live, finished, attempts int
 	rows                     []activationRow
+	expiry                   activationExpiry
+	approval                 json.RawMessage
 }
 
 // Validate the complete candidate index before writing its first key.
@@ -117,6 +121,13 @@ func (x *activation) checkReferences(attempts map[contract.AttemptRef]bool, part
 
 func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base paged.Root) error {
 	x := new(activation)
+	if a.event.Digest != ([32]byte{}) {
+		raw, ok := ctx.Value(offlineRelease{}).([]byte)
+		if !ok || sha256.Sum256(raw) != a.event.Digest {
+			return paged.ErrBase
+		}
+		x.approval = raw
+	}
 	a.value = x
 	return e.data.ReadActivation(ctx, func(v *paged.View) error {
 		if v.Root() != base {
@@ -125,17 +136,36 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 		if active, err := hasJobFacts(v); err != nil || active {
 			return err
 		}
-		return x.scan(v, time.Unix(0, a.event.Cutoff).UTC())
+		if err := x.scan(v, time.Unix(0, a.event.Cutoff).UTC()); err != nil {
+			return fmt.Errorf("queue: offline validation: %w", err)
+		}
+		return nil
 	})
 }
 
 func (x *activation) scan(v *paged.View, now time.Time) error {
 	partial := activationFailures{}
+	keep := map[string]bool{}
+	cutoff := now.Add(-RecordRetention)
 	attempts := map[contract.AttemptRef]bool{}
-	err := planRows(v, store.Attempts, func(v *paged.View, row int64) error {
+	err := partial.rows(v, store.Attempts, "Attempt", func(v *paged.View, row int64) error {
 		a, err := attemptRow(v, row)
 		if err != nil {
 			return err
+		}
+		id, err := deliveryColumn(v, store.Attempts, row, "id")
+		if err != nil || id != store.AttemptID(a.Ref) || a.Ref.Job == "" {
+			return paged.ErrCorrupt
+		}
+		if a.KeptRef != 0 && a.Deletion == nil {
+			a.Deletion, err = store.SeedAttemptDeletion(v, row)
+			if err != nil {
+				partial.add(a.Ref.Job, "DeletionReceipt")
+				keep[a.Ref.Job] = true
+			}
+		}
+		if !expiredAttempt(&a.Attempt, cutoff) {
+			keep[a.Ref.Job] = true
 		}
 		if attempts[a.Ref] || a.Ref.Attempt <= 0 {
 			partial.add(a.Ref.Job, "AttemptIDs")
@@ -159,7 +189,7 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	err = planRows(v, store.Jobs, func(v *paged.View, row int64) error {
+	err = partial.rows(v, store.Jobs, "Job", func(v *paged.View, row int64) error {
 		key, err := store.LiveJobData(v, row)
 		if err != nil {
 			return err
@@ -168,6 +198,13 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 		if err := readJSON(v, key, &j); err != nil {
 			return err
 		}
+		id, err := deliveryColumn(v, store.Jobs, row, "id")
+		if err != nil || id == "" || id != j.ID {
+			return paged.ErrCorrupt
+		}
+		if !j.State.Terminal() || j.FinishedAt == nil || !j.FinishedAt.Before(cutoff) {
+			keep[j.ID] = true
+		}
 		if j.State.Terminal() {
 			x.finished++
 		} else {
@@ -175,10 +212,7 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 		}
 		if j.Spec.SubmissionKey != "" && j.Parent == "" {
 			binding, err := submissionRow(v, &j)
-			if err != nil && !errors.Is(err, paged.ErrMissing) {
-				return err
-			}
-			if binding == 0 {
+			if err != nil || binding == 0 {
 				partial.add(j.ID, "Binding")
 			}
 		}
@@ -210,15 +244,19 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 			}
 		}
 		links, err := originalLinks(v, &j)
-		if errors.Is(err, paged.ErrMissing) {
+		if err != nil {
 			partial.add(j.ID, "Inventory")
-		} else if err != nil {
-			return err
 		}
-		x.rows = append(x.rows, activationRow{id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links})
+		x.rows = append(x.rows, activationRow{id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links, finished: j.FinishedAt, granted: max(j.Attempt, j.LastGranted)})
 		return nil
 	})
 	if err != nil {
+		return err
+	}
+	if err := x.observations(v, partial, keep, cutoff); err != nil {
+		partial.add("observations", "Fold")
+	}
+	if err := x.classify(v, keep, attempts, partial); err != nil {
 		return err
 	}
 	x.checkReferences(attempts, partial)
@@ -311,8 +349,56 @@ func (a *adminCommand) indexReferences(t *store.PagedTx, c *paged.Cursor, r *pru
 	x := a.value.(*activation)
 	b := t.Batch()
 	r.Removed = 0
-	if c.Ordinal < uint64(len(x.rows)) {
-		entry := x.rows[c.Ordinal]
+	// Each step edits the same unpublished generation. Reuse the normal
+	// cleanup program without publishing its intermediate cursors.
+	if c.Phase <= expireRow {
+		done, err := pruneJobSteps(b.View(), t, c, r, &jobExpiry{jobs: x.expiry.jobs}, pruneReferences, func() (bool, error) {
+			c.Phase, c.Ordinal = expireRow+1, 0
+			return false, c.SaveProgram(expireProgram{})
+		})
+		if err != nil {
+			return false, fmt.Errorf("queue: retiring expired records in phase %d: %w", c.Phase, err)
+		}
+		return done, nil
+	}
+	i := int(c.Ordinal)
+	if i < len(x.expiry.fold.rows) {
+		c.Ordinal++
+		return false, t.PruneRow(store.Observations, x.expiry.fold.rows[i])
+	}
+	i -= len(x.expiry.fold.rows)
+	if i < len(x.expiry.workerKeys) {
+		c.Ordinal++
+		k := x.expiry.workerKeys[i]
+		r, err := b.View().Seek(k)
+		if err == io.EOF || err == nil && r.Key != k {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return false, b.Delete(k)
+	}
+	i -= len(x.expiry.workerKeys)
+	if i < len(x.expiry.bindings) {
+		c.Ordinal++
+		return false, t.PruneRow(store.Submissions, x.expiry.bindings[i])
+	}
+	i -= len(x.expiry.bindings)
+	if i < len(x.expiry.deliveries) {
+		c.Ordinal++
+		d := x.expiry.deliveries[i]
+		if d.table == store.SubmissionDeliveries {
+			return false, t.DeleteDelivery(d.row)
+		}
+		return false, t.Delete(d.table, d.id)
+	}
+	i -= len(x.expiry.deliveries)
+	if i < len(x.rows) {
+		entry := x.rows[i]
+		if err := t.RestoreJobFinish(entry.row, entry.finished); err != nil {
+			return false, err
+		}
 		if err := store.PutLinks(b, entry.row, entry.links); err != nil {
 			return false, err
 		}
@@ -322,6 +408,27 @@ func (a *adminCommand) indexReferences(t *store.PagedTx, c *paged.Cursor, r *pru
 			}
 		}
 		c.Ordinal++
+		return false, nil
+	}
+	i -= len(x.rows)
+	for _, setting := range []struct {
+		key   string
+		value json.RawMessage
+	}{{learnedSetting, x.expiry.fold.state}, {contract.SettingRelease, x.approval}} {
+		if len(setting.value) == 0 {
+			continue
+		}
+		if i > 0 {
+			i--
+			continue
+		}
+		a.key = setting.key
+		done, err := a.write(t, c, store.Settings, setting.value)
+		if err != nil || !done {
+			return false, err
+		}
+		a.literal = ""
+		*c = paged.Cursor{Phase: expireRow + 1, Ordinal: c.Ordinal + 1, Change: c.Change}
 		return false, nil
 	}
 	if err := b.Put(store.JobLinksKey(0), 0, 1, strings.NewReader("1")); err != nil {

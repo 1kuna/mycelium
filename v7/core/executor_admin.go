@@ -148,6 +148,9 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		}
 		if in.Op == command.Prune {
 			want.Phase, want.Ordinal = in.Event.Phase, in.Event.Ordinal
+			if want.Phase == pruneReferences {
+				want.Digest = in.Event.Digest
+			}
 		}
 		if in.Event != want || want.Phase >= prunePhases {
 			return nil, command.ErrFormat

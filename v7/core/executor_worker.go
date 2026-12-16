@@ -1637,18 +1637,22 @@ func (e *executor) streamDetails(ctx context.Context, version contract.WorkerVer
 	// Release the generation pin before an arbitrary transport write.
 	var data bytes.Buffer
 	err := e.data.Read(ctx, func(v *paged.View) error {
-		key := workerKey(workerDetails, version.Digest)
-		rec, err := v.Seek(key)
-		if err != nil || rec.Key != key || rec.Size != version.Bytes || hex.EncodeToString(rec.Digest[:]) != version.Digest {
-			return contract.ErrStale
-		}
-		return v.Copy(key, &data)
+		return readDetails(v, version, &data)
 	})
 	if err != nil {
 		return err
 	}
 	_, err = data.WriteTo(w)
 	return err
+}
+
+func readDetails(v *paged.View, version contract.WorkerVersion, dst io.Writer) error {
+	key := workerKey(workerDetails, version.Digest)
+	rec, err := v.Seek(key)
+	if err != nil || rec.Key != key || rec.Size != version.Bytes || hex.EncodeToString(rec.Digest[:]) != version.Digest {
+		return contract.ErrStale
+	}
+	return v.Copy(key, dst)
 }
 
 type logPosition struct {
@@ -1835,6 +1839,10 @@ func (s *custodyStep) authorize(c contract.Checkin, d *contract.Directive, reply
 // keys are stable across generations. Refuse a changed description rather
 // than splice two versions after a grant or checkpoint changes.
 func (e *executor) streamLaunch(ctx context.Context, machine, session, ledger string, version contract.LaunchVersion, offset int64, dst io.Writer) error {
+	return readLaunch(func(fn func(*paged.View) error) error { return e.data.Read(ctx, fn) }, machine, session, ledger, version, offset, dst)
+}
+
+func readLaunch(read func(func(*paged.View) error) error, machine, session, ledger string, version contract.LaunchVersion, offset int64, dst io.Writer) error {
 	if offset < 0 || offset > version.Bytes {
 		return launch.ErrInvalid
 	}
@@ -1842,7 +1850,7 @@ func (e *executor) streamLaunch(ctx context.Context, machine, session, ledger st
 	var header []byte
 	key := workerKey(workerLaunch, store.AttemptID(version.Ref))
 	var saved, grant paged.Record
-	err := e.data.Read(ctx, func(v *paged.View) error {
+	err := read(func(v *paged.View) error {
 		if _, err := store.PagedData(v, store.Jobs, version.Ref.Job); errors.Is(err, paged.ErrMissing) {
 			return contract.ErrStale
 		} else if err != nil {
@@ -1900,7 +1908,7 @@ func (e *executor) streamLaunch(ctx context.Context, machine, session, ledger st
 		it := fileCursor{key: first}
 		for out.bytes-start < size {
 			buf.Reset()
-			err := e.data.Read(ctx, func(v *paged.View) error {
+			err := read(func(v *paged.View) error {
 				record, err := v.Seek(key)
 				if err != nil || record != saved {
 					return errors.Join(err, contract.ErrStale)

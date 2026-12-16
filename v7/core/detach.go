@@ -89,15 +89,19 @@ var jobSpaces = []paged.Space{paged.Family, paged.Piece, paged.History, paged.Jo
 
 func detachRecord(v *paged.View, j *pagedJob, row int64) (detachedJob, error) {
 	d := detachedJob{ID: j.ID, row: row, Ranges: payloadRanges(j, 0)}
-	owner := store.Column(store.Jobs, row, "data").Seq
+	d.addRowRanges()
+	var err error
+	d.binding, err = submissionRow(v, j)
+	return d, err
+}
+
+func (d *detachedJob) addRowRanges() {
+	owner := store.Column(store.Jobs, d.row, "data").Seq
 	// Row-based keys remain reserved by the cursor. Delivery rows have a separate
 	// allocator and lifetime, even if their row number happens to match.
 	for _, space := range jobSpaces {
 		d.Ranges = append(d.Ranges, paged.Key{Space: space, Owner: owner})
 	}
-	var err error
-	d.binding, err = submissionRow(v, j)
-	return d, err
 }
 
 // Resolve and compare the entire key on the pinned base. In the decision

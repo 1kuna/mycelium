@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -84,14 +85,29 @@ func (m *Member) activate(ctx context.Context, term uint64) error {
 		return errSingleWriter
 	}
 	var active bool
+	var asOf time.Time
 	if err := m.exec.data.ReadControl(ctx, func(v *paged.View) error {
 		var err error
 		active, err = hasJobFacts(v)
+		if err == nil && !active {
+			asOf, err = activationClock(v)
+		}
 		return err
-	}); err != nil || active {
+	}); err != nil {
 		return err
 	}
-	return m.orderEvent(ctx, term, command.Event{Op: command.Prune, Phase: pruneReferences, Cutoff: m.clock.Now().UnixNano()}, nil)
+	approval, _ := ctx.Value(offlineRelease{}).([]byte)
+	if active {
+		if len(approval) != 0 {
+			return m.SetSetting(ctx, contract.SettingRelease, approval)
+		}
+		return nil
+	}
+	event := command.Event{Op: command.Prune, Phase: pruneReferences, Cutoff: asOf.UnixNano()}
+	if len(approval) != 0 {
+		event.Digest = sha256.Sum256(approval)
+	}
+	return m.orderEvent(ctx, term, event, nil)
 }
 
 func (m *Member) read(ctx context.Context, fn func(*paged.View) error) error {

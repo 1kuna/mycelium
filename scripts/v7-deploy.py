@@ -295,7 +295,7 @@ def upgrade_queue(cfg, out, target):
     result = subprocess.run(shlex.split(spec['shell']) + ['python3 -c ' + shlex.quote(script)],
                             input=header + binary.read_bytes(), stdout=sys.stderr)
     if result.returncode == 3:
-        raise ValueError('legacy partial records remain; previous queue restarted, retry after retention')
+        raise ValueError('retained records failed validation; previous queue restarted, inspect the reported IDs')
     result.check_returncode()
 
 

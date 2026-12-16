@@ -1,8 +1,10 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -42,6 +44,25 @@ func (f activationFailures) err() error {
 	return fmt.Errorf("%w readers=%s", ids, strings.Join(details, ", "))
 }
 
+// A damaged value must not hide the next row. Even when a row has lost
+// its identity column, operators can locate it by table and row number.
+func (f activationFailures) rows(v *paged.View, table, reader string, visit func(*paged.View, int64) error) error {
+	return planRows(v, table, func(v *paged.View, n int64) error {
+		if err := visit(v, n); err != nil {
+			id := ""
+			switch table {
+			case store.Attempts, store.Jobs, store.Files, store.Extensions, store.CompletionDeliveries, store.SubmissionDeliveries:
+				id, _ = deliveryColumn(v, table, n, "id")
+			}
+			if id == "" {
+				id = fmt.Sprintf("%s/%d", table, n)
+			}
+			f.add(id, reader)
+		}
+		return v.Context().Err()
+	})
+}
+
 func (x *activation) readRecords(v *paged.View, failures activationFailures, now time.Time) error {
 	// An activation owns its caches. It must never borrow a projection from
 	// a later root or leave an incomplete image in the serving executor.
@@ -71,16 +92,31 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 				delete(q.jobs, child)
 			}
 		}
+		for after := int64(0); ; {
+			logs, err := view.logs(id, after)
+			if err != nil {
+				failures.add(id, "Logs")
+				break
+			}
+			if len(logs) == 0 {
+				break
+			}
+			after = logs[len(logs)-1].Seq
+		}
 		if err := view.readLedgerPages(id); err != nil {
 			failures.add(id, "Ledger")
 		}
 	}
-	if err := planRows(v, store.Submissions, func(v *paged.View, n int64) error {
+	if err := failures.rows(v, store.Submissions, "Submission", func(v *paged.View, n int64) error {
 		var binding store.Submission
 		if err := readJSON(v, store.Column(store.Submissions, n, "data"), &binding); err != nil {
 			return err
 		}
 		if binding.Job == "" {
+			return nil
+		}
+		if x.expiry.deleted[binding.Job] {
+			x.expiry.bindings = append(x.expiry.bindings, n)
 			return nil
 		}
 		j, err := loadControl(v, binding.Job)
@@ -96,35 +132,8 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 	}); err != nil {
 		return err
 	}
-	if err := planRows(v, store.Observations, func(v *paged.View, n int64) error {
-		var o pagedObservation
-		key := store.Column(store.Observations, n, "data")
-		if err := readJSON(v, key, &o); err != nil {
-			return err
-		}
-		if o.GrantRef != 0 {
-			raw, err := deliveryColumn(v, store.Observations, n, "data")
-			if err != nil {
-				return err
-			}
-			if _, err := loadObservation(v, []byte(raw)); err != nil {
-				failures.add(o.Job, "Observation")
-			}
-		}
-		if _, err := readObservation(v, v, n); err != nil {
-			failures.add(o.Job, "Observation")
-		}
-		if !isWorkRecipe(o.Work) && o.Job != "" && (o.Peaks["ram"].Clean || o.Peaks["card"].Clean) {
-			if _, err := statusRecipe(v, map[string]contract.WorkKey{}, o.Job); err != nil {
-				failures.add(o.Job, "Peaks")
-			}
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
 	if _, _, err := view.reportPeaks(""); err != nil {
-		return fmt.Errorf("activation peaks: %w", err)
+		planErr = errors.Join(planErr, fmt.Errorf("activation peaks: %w", err))
 	}
 	for _, table := range []string{store.SubmissionDeliveries, store.CompletionDeliveries} {
 		scan := deliveryScan{index: &e.deliveries}
@@ -138,10 +147,18 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 		})
 		// Walk the table directly so a broken row cannot stop index
 		// construction before the remaining obligations are checked.
-		if err := planRows(v, table, func(v *paged.View, n int64) error {
+		if err := failures.rows(v, table, "Delivery", func(v *paged.View, n int64) error {
 			id, err := deliveryColumn(v, table, n, "id")
 			if err != nil {
 				return err
+			}
+			expired, err := expiredObligation(v, table, n, id, now)
+			if err != nil {
+				return err
+			}
+			if expired {
+				x.expiry.deliveries = append(x.expiry.deliveries, expiredDelivery{id, n, table})
+				return nil
 			}
 			if err := read(v, n); err != nil {
 				if table == store.CompletionDeliveries {
@@ -165,7 +182,7 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 			return fmt.Errorf("activation %s: %w", table, err)
 		}
 	}
-	return planErr
+	return errors.Join(planErr, failures.readAuxiliary(v, e, q, x.expiry))
 }
 
 func (q queueView) readLedgerPages(id string) error {
@@ -181,4 +198,180 @@ func (q queueView) readLedgerPages(id string) error {
 		}
 		after, high = page.Next, page.HighWater
 	}
+}
+
+// Audit records that have no job row to drive their reader. Ordered event
+// coordinates and table row numbers also identify malformed JSON.
+func (f activationFailures) readAuxiliary(v *paged.View, e *executor, q *Queue, expiry activationExpiry) error {
+	var errs []error
+	files := f.rows(v, store.Files, "OldestFiles", func(v *paged.View, n int64) error {
+		var file store.File
+		if err := readWorkerJSON(v, store.Column(store.Files, n, "data"), &file); err != nil {
+			return err
+		}
+		found, err := pagedRow(v, store.Files, file.SHA256, &file)
+		if err == nil && !found {
+			return paged.ErrMissing
+		}
+		return err
+	})
+	errs = append(errs, files)
+	// The aggregate readers stop on their first error. Only on failure
+	// enumerate the individual inputs again to identify every broken row.
+	if _, err := (queueView{pin: v}).capacityHistory(time.Unix(0, math.MinInt64), time.Unix(0, math.MaxInt64)); err != nil {
+		rows := f.rows(v, store.CapacityMisses, "CapacityHistory", func(v *paged.View, n int64) error {
+			if _, err := readInt(v, store.CapacityMisses, n, "at"); err != nil {
+				return err
+			}
+			return readJSON(v, store.Column(store.CapacityMisses, n, "data"), new(capacityRow))
+		})
+		errs = append(errs, err, rows)
+	}
+	if err := e.extensions.read(v, q); err != nil {
+		rows := f.rows(v, store.Extensions, "Extensions", func(v *paged.View, n int64) error {
+			return readJSON(v, store.Column(store.Extensions, n, "data"), new(store.RegisteredExtension))
+		})
+		errs = append(errs, err, rows)
+	} else {
+		_, err = q.Extensions(v.Context())
+		errs = append(errs, err)
+	}
+	for _, prefix := range []paged.Key{{Space: paged.Event}, {Space: paged.Worker, Owner: workerReply}, {Space: paged.Worker, Owner: workerDetails}, {Space: paged.Worker, Owner: workerLaunch}} {
+		for rec, err := v.Seek(prefix); ; rec, err = v.Next(rec.Key) {
+			if err == io.EOF || err == nil && (rec.Space != prefix.Space || rec.Space == paged.Worker && rec.Owner != prefix.Owner) {
+				break
+			}
+			if err != nil {
+				errs = append(errs, err)
+				break
+			}
+			id := fmt.Sprintf("%d/%d/%d/%d", rec.Space, rec.Owner, rec.Seq, rec.Ordinal)
+			if rec.Space == paged.Event {
+				if err := readJSON(v, rec.Key, new(contract.Event)); err != nil {
+					f.add(id, "Events")
+				}
+				continue
+			}
+			f.readTransfer(v, rec, id, expiry.deleted)
+		}
+	}
+	version, at, err := currentDemand(v)
+	if err == nil {
+		db, dbErr := openDemand("")
+		if dbErr != nil {
+			return errors.Join(append(errs, dbErr)...)
+		}
+		defer db.Close()
+		build := demandBuild{db: db, view: v, clock: at}
+		_, err = build.run(version)
+	}
+	if err != nil {
+		f.add("demand", "FetchDemand")
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (f activationFailures) readTransfer(v *paged.View, rec paged.Record, id string, deleted map[string]bool) {
+	switch rec.Owner {
+	case workerDetails:
+		version := contract.WorkerVersion{Digest: fmt.Sprintf("%x", rec.Digest), Bytes: rec.Size}
+		if err := readDetails(v, version, io.Discard); err != nil {
+			f.add(id, "FetchDetails")
+		}
+	case workerReply:
+		var reply contract.CheckinReply
+		if err := readWorkerJSON(v, rec.Key, &reply); err != nil {
+			f.add(id, "CheckinReply")
+			return
+		}
+		for _, offer := range reply.Offers {
+			if deleted[offer.Ref.Job] {
+				continue
+			}
+			a, found, err := readCustodyAttempt(v, offer.Ref)
+			if err != nil {
+				f.add(offer.Ref.Job, "FetchLaunch")
+			}
+			if !found || !a.Live() || !a.Executable() || a.Stop != nil || a.Reported {
+				continue
+			}
+			key := workerKey(workerLaunch, store.AttemptID(offer.Ref))
+			var ad launchRecord
+			if err := readWorkerJSON(v, key, &ad); err != nil {
+				f.add(offer.Ref.Job, "FetchLaunch")
+			}
+		}
+		if reply.Details != nil {
+			if err := readDetails(v, *reply.Details, io.Discard); err != nil {
+				f.add(id, "FetchDetails")
+			}
+		}
+	case workerLaunch:
+		var ad launchRecord
+		if err := readWorkerJSON(v, rec.Key, &ad); err != nil {
+			f.add(id, "FetchLaunch")
+			return
+		}
+		h := ad.Header
+		if deleted[h.Launch.Ref.Job] {
+			return
+		}
+		version, _, err := h.Encode()
+		if err != nil || rec.Key != workerKey(workerLaunch, store.AttemptID(h.Launch.Ref)) {
+			f.add(id, "FetchLaunch")
+			return
+		}
+		read := func(fn func(*paged.View) error) error { return fn(v) }
+		err = readLaunch(read, h.Machine, h.Session, h.Ledger, version, 0, io.Discard)
+		// A stop, completion or rebind invalidates the advertisement.
+		if err != nil && !errors.Is(err, contract.ErrStale) {
+			f.add(version.Ref.Job, "FetchLaunch")
+		}
+	}
+}
+
+func (x *activation) observations(v *paged.View, failures activationFailures, keep map[string]bool, cutoff time.Time) error {
+	var batch []contract.Observation
+	if err := failures.rows(v, store.Observations, "Observation", func(v *paged.View, n int64) error {
+		var o pagedObservation
+		key := store.Column(store.Observations, n, "data")
+		if err := readJSON(v, key, &o); err != nil {
+			return err
+		}
+		observation, err := readObservation(v, v, n)
+		if err != nil {
+			failures.add(o.Job, "Observation")
+			return nil
+		}
+		if !observation.At.IsZero() && observation.At.Before(cutoff) {
+			batch = append(batch, observation)
+			x.expiry.fold.rows = append(x.expiry.fold.rows, n)
+			return nil
+		}
+		if o.GrantRef != 0 || !isWorkRecipe(o.Work) {
+			keep[o.Job] = true
+		}
+		if o.GrantRef != 0 {
+			raw, err := deliveryColumn(v, store.Observations, n, "data")
+			if err != nil {
+				return err
+			}
+			if _, err := loadObservation(v, []byte(raw)); err != nil {
+				failures.add(o.Job, "Observation")
+			}
+		}
+		if !isWorkRecipe(o.Work) && o.Job != "" && (o.Peaks["ram"].Clean || o.Peaks["card"].Clean) {
+			if _, err := statusRecipe(v, map[string]contract.WorkKey{}, o.Job); err != nil {
+				failures.add(o.Job, "Peaks")
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(batch) != 0 {
+		return x.expiry.fold.prepare(v, batch)
+	}
+	return nil
 }

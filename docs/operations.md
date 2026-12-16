@@ -371,17 +371,19 @@ rehearsal. A nonempty WAL or rollback journal stops the check.
 python3 scripts/v7-deploy.py --rehearse-queue-upgrade COPY_DIR
 ```
 
-The rehearsal opens the backup in immutable mode and runs the same
-inventory and reference checks as activation. It prints `preflight`, job
-and attempt counts, and rows per second. The service pause also includes
-stopping the service, publishing the index, approving the release and
-starting the new service. Only the exclusive writer publishes the index.
-Any `legacy_partial=N` above zero lists every affected ID and failing reader.
-Budget minutes for the offline scan on a busy disk. The upgrade runs at
-the normal service priority. The read-only rehearsal measures its own
-storage and excludes publication and service transitions.
-Leave the previous service running for another retention pass and repeat
-on a fresh copy. Investigate persistent IDs before proceeding.
+Rehearsal opens the backup in immutable mode. Both paths use the last
+committed decision time on the inspected root as `as_of`. A seed without
+a decision uses the Unix epoch and retains its history. The report lists
+`would_delete` with IDs, `legacy_partial` with IDs and failing readers,
+`preflight`, row counts and rows per second. A newer root gets its own check.
+
+The upgrade finishes expired deletions, folds old observations into the
+learning state and clears settled or expired webhook obligations. Active
+custody, recent deletion receipts and retained references protect the
+whole family. Any unreadable retained record blocks publication. Inspect
+the reported records before retrying. Budget minutes on a busy disk.
+Rehearsal excludes publication and service transitions. The upgrade runs
+at the normal service priority.
 
 For this deployment add a private `queue_upgrade` object to the deploy
 config. Set `shell` to the queue host shell command, `member` and `binary`
@@ -393,16 +395,15 @@ Keep the existing publisher, signing key and CA through this release.
 
 Run the usual driver with that config. It stages and hashes the qualified
 binary before stopping the queue. Attempts continue while check-ins pause.
-The driver moves the old executable aside to fence restarts, verifies the
-signed retirement and physical binding, then publishes the complete index
-and marker in one decision. On a partial record it restores and starts the
-previous binary with the original projection. On success it records signed
-approval before installing and starting the new queue. Startup enables
-worker downloads and check-ins resume.
+The driver verifies signed retirement and physical binding. The exclusive
+writer publishes cleanup, rebuilt indexes, activation and signed approval
+in one decision. The driver starts the previous executable on the original
+root after a refusal or other pre-publication failure. After publication
+it starts the approved executable. A temporary launcher at the service path
+makes the same choice from the committed SQLite root after a host restart.
+Workers keep running their attempts and resume check-ins on startup.
 
-After interruption rerun the same commit with the same ledger and config,
-including when the queue is down. An uncertain result leaves the service
-fenced until that retry. Never start the older binary after activation.
+After interruption rerun the same commit with the same ledger and config.
 Confirm convergence and retention progress, then remove `queue_upgrade`
 from the config for subsequent releases. Existing voter groups must first
 complete the signed return with the previous release.

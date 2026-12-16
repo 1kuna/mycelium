@@ -242,6 +242,11 @@ func (t *PagedTx) remove(table string, row int64, id any) error {
 	return t.fail(t.change(table, row, id, "delete"))
 }
 
+// Rebuild the expiry index from the control record during offline conversion.
+func (t *PagedTx) RestoreJobFinish(row int64, at *time.Time) error {
+	return t.scalar(Jobs, row, int(Column(Jobs, row, "finished").Ordinal), nanos(at))
+}
+
 // PruneRow removes history without appending a change about that history.
 func (t *PagedTx) PruneRow(table string, row int64) error {
 	switch table {

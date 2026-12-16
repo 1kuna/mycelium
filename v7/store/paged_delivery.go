@@ -209,7 +209,15 @@ func (t *PagedTx) DeleteDelivery(row int64) error {
 		return err
 	}
 	for i := range uint64(4) {
-		if err := t.b.Delete(deliveryKey(row, i)); err != nil {
+		k := deliveryKey(row, i)
+		rec, err := t.b.View().Seek(k)
+		if err == io.EOF || err == nil && rec.Key != k {
+			continue // An older prune may already have removed this part.
+		}
+		if err != nil {
+			return err
+		}
+		if err := t.b.Delete(k); err != nil {
 			return err
 		}
 	}

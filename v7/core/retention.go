@@ -397,6 +397,7 @@ type jobExpiry struct {
 
 type expiringJob struct {
 	detached *detachedJob
+	finished *time.Time
 	row      int64
 	migrated bool   // the row came from the seed and owns its source records
 	binding  string // submission binding to release, if it still names the job
@@ -501,35 +502,40 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 		if err != nil || len(batch) == 0 {
 			return err
 		}
-		state := new(learn.State)
-		if _, err := pagedRow(v, store.Settings, learnedSetting, state); err != nil {
-			return err
-		}
-		live := map[string]bool{}
-		// Only job-scoped routes need a liveness check. Resolve each
-		// distinct owner once instead of loading every live job per fold.
-		state.Fold(batch, func(job string) bool {
-			if active, ok := live[job]; ok || err != nil {
-				return active
-			}
-			key, lookupErr := store.PagedData(v, store.Jobs, job)
-			if lookupErr == nil {
-				var flag int64
-				flag, err = readInt(v, store.Jobs, store.RowNumber(key), "live")
-				live[job] = flag == 1
-			} else if errors.Is(lookupErr, paged.ErrMissing) {
-				live[job] = false
-			} else {
-				err = lookupErr
-			}
-			return live[job]
-		})
-		if err != nil {
-			return err
-		}
-		fold.state, err = json.Marshal(state)
-		return err
+		return fold.prepare(v, batch)
 	})
+}
+
+func (fold *observationFold) prepare(v *paged.View, batch []contract.Observation) error {
+	var err error
+	state := new(learn.State)
+	if _, err := pagedRow(v, store.Settings, learnedSetting, state); err != nil {
+		return err
+	}
+	live := map[string]bool{}
+	// Only job-scoped routes need a liveness check. Resolve each
+	// distinct owner once instead of loading every live job per fold.
+	state.Fold(batch, func(job string) bool {
+		if active, ok := live[job]; ok || err != nil {
+			return active
+		}
+		key, lookupErr := store.PagedData(v, store.Jobs, job)
+		if lookupErr == nil {
+			var flag int64
+			flag, err = readInt(v, store.Jobs, store.RowNumber(key), "live")
+			live[job] = flag == 1
+		} else if errors.Is(lookupErr, paged.ErrMissing) {
+			live[job] = false
+		} else {
+			err = lookupErr
+		}
+		return live[job]
+	})
+	if err != nil {
+		return err
+	}
+	fold.state, err = json.Marshal(state)
+	return err
 }
 
 func visitLiveJobs(v *paged.View, visit func(*pagedJob) error) error {
@@ -750,7 +756,10 @@ func firstRow(v *paged.View, table, column, id string) (int64, error) {
 // pruneJobs removes the prepared jobs. A removal can span decisions: once
 // the budget is spent, the next decision resumes at the unfinished job.
 func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Cursor, r *pruneResult, finish func() (bool, error)) (bool, error) {
-	x := a.value.(*jobExpiry)
+	return pruneJobSteps(v, t, c, r, a.value.(*jobExpiry), a.event.Phase, finish)
+}
+
+func pruneJobSteps(v *paged.View, t *store.PagedTx, c *paged.Cursor, r *pruneResult, x *jobExpiry, phase uint64, finish func() (bool, error)) (bool, error) {
 	var p expireProgram
 	if err := c.LoadProgram(&p); err != nil {
 		return false, err
@@ -760,7 +769,7 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		return finish()
 	}
 	job := x.jobs[p.Job]
-	if c.Ordinal >= pruneDecision {
+	if phase != pruneReferences && c.Ordinal >= pruneDecision {
 		r.Next = uint64(job.row)
 		if job.detached != nil {
 			r.Next = x.next
@@ -800,7 +809,7 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		c.Ordinal++
 		return false, t.Expire(store.Submissions, job.binding)
 	case expireOwned:
-		owned := ownedRanges(job.row, job.migrated, a.event.Phase == pruneLegacyJobs)
+		owned := ownedRanges(job.row, job.migrated, phase == pruneLegacyJobs)
 		var asset paged.Key
 		if job.detached != nil {
 			owned = job.detached.Ranges
@@ -852,8 +861,13 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 		if err := c.SaveProgram(expireProgram{Job: p.Job + 1}); err != nil {
 			return false, err
 		}
-		if job.detached != nil {
+		if job.detached != nil && phase != pruneReferences {
 			return false, t.Batch().Delete(store.DetachedJob(job.row))
+		}
+		if phase == pruneReferences {
+			if err := t.RestoreJobFinish(job.row, job.finished); err != nil {
+				return false, err
+			}
 		}
 		return false, t.PruneRow(store.Jobs, job.row)
 	}

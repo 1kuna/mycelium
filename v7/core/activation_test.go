@@ -1,8 +1,10 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -139,6 +141,18 @@ func TestActivationDanglingReferences(t *testing.T) {
 		t.Fatalf("backup preflight accepted dangling children: %v", err)
 	}
 	refusePartial(t, e, family.FanOut.Children...)
+	activationEdit(t, e, func(b *paged.Batch) error {
+		return putJSON(b, demandClock, t0.Add(RecordRetention+time.Hour).UnixNano())
+	})
+	measureActivation(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		for _, id := range family.FanOut.Children {
+			if _, err := loadControl(v, id); !errors.Is(err, paged.ErrMissing) {
+				t.Fatalf("expired orphan %s survived: %v", id, err)
+			}
+		}
+		return v.Verify()
+	}))
 }
 
 // An actual writer can introduce new payloads without changing a list
@@ -346,26 +360,29 @@ func TestActivationBoundaries(t *testing.T) {
 		}
 		if boundary > 0 && next != 0 {
 			refusePartial(t, copy, ref.Job)
-		} else {
-			indexJobLinks(t, copy)
-			checkinCommand(t, copy, c, 2)
-			drainExpired(t, copy)
-			must(t, copy.data.Read(t.Context(), func(v *paged.View) error {
-				for _, table := range []string{store.Jobs, store.Attempts, store.Logs, store.Ledger} {
-					if _, more, err := store.NextRow(v, table, paged.Key{}); more || err != nil {
-						t.Fatalf("boundary %d retained %s: %v", boundary, table, err)
-					}
-				}
-				if boundary == 0 {
-					for _, key := range keys {
-						if err := v.Copy(key, io.Discard); !errors.Is(err, paged.ErrMissing) {
-							t.Fatalf("stranded %v: %v", key, err)
-						}
-					}
-				}
-				return v.Verify()
-			}))
 		}
+		// Once the same rows cross the retention boundary, the upgrade
+		// finishes every partial job without waiting for another old pass.
+		activationEdit(t, copy, func(b *paged.Batch) error {
+			return putJSON(b, demandClock, t0.Add(RecordRetention+time.Hour).UnixNano())
+		})
+		measureActivation(t, copy)
+		checkinCommand(t, copy, c, 2)
+		must(t, copy.data.Read(t.Context(), func(v *paged.View) error {
+			for _, table := range []string{store.Jobs, store.Attempts, store.Logs, store.Ledger} {
+				if _, more, err := store.NextRow(v, table, paged.Key{}); more || err != nil {
+					t.Fatalf("boundary %d retained %s: %v", boundary, table, err)
+				}
+			}
+			if boundary == 0 || next != 0 {
+				for _, key := range keys {
+					if err := v.Copy(key, io.Discard); !errors.Is(err, paged.ErrMissing) {
+						t.Fatalf("stranded %v: %v", key, err)
+					}
+				}
+			}
+			return v.Verify()
+		}))
 		must(t, copy.data.Close())
 		if boundary > 0 && next == 0 {
 			t.Logf("verified %d old prune boundaries", boundary)
@@ -524,7 +541,13 @@ func TestActivationServing(t *testing.T) {
 	e, _, _ := migrateCommands(t, env)
 	legacyProjection(t, e)
 	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
-	refusePartial(t, e, "old")
+	dir := t.TempDir()
+	must(t, paged.CopySeed(ctx, e.scratch, filepath.Join(dir, "projection.db")))
+	var report strings.Builder
+	must(t, RehearseUpgrade(ctx, dir, &report))
+	if !strings.Contains(report.String(), "would_delete=1 ids=job/old") {
+		t.Fatalf("missing expired record: %s", report.String())
+	}
 	if _, err := OpenMember(ctx, shared.MemberConfig{}, e.data, e.scratch, env.cfg, e.alerts, e.install); err == nil || !strings.Contains(err.Error(), "offline queue upgrade required") {
 		t.Fatalf("unactivated voter startup: %v", err)
 	}
@@ -548,27 +571,13 @@ func TestActivationServing(t *testing.T) {
 	upgrade := func() error {
 		return UpgradeReturnedMember(ctx, 1, root, seal, profile, e.scratch, t.TempDir(), limits, e.alerts, e.install, func(old []byte) ([]byte, error) { return nil, nil })
 	}
-	if err := upgrade(); err == nil || !strings.Contains(err.Error(), "legacy_partial=1 jobs=old") {
-		t.Fatalf("upgrade refusal: %v", err)
-	}
-	// Only the previous binary issues pruneJobs. Reproduce its next pass
-	// on the original physical writer, then repeat the upgrade after close.
-	old, data, err := openReturned(ctx, 1, root, seal, profile, e.scratch, t.TempDir(), limits, cfg, e.alerts, e.install)
-	must(t, err)
-	if data.Current() != root {
-		t.Fatal("refusal changed root")
-	}
-	must(t, old.orderEvent(ctx, root.Term, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, nil))
-	drained := data.Current()
-	must(t, old.Close())
-	must(t, data.Close())
 	must(t, upgrade())
 	must(t, upgrade())
 	m, data, err := open()
 	must(t, err)
 	defer data.Close()
 	defer m.Close()
-	if data.Current().Index != drained.Index+1 {
+	if data.Current().Index != root.Index+1 {
 		t.Fatal("upgrade must publish exactly once")
 	}
 	if err := upgrade(); err == nil {
@@ -790,4 +799,124 @@ func TestActivationReaderFailures(t *testing.T) {
 		return putJSON(b, store.Column(store.Observations, 1, "data"), pagedObservation{Observation: contract.Observation{Job: "observed", At: t0}, GrantRef: 123, Inventory: true})
 	}))
 	refusePartial(t, e, "gone", "attempt", "consumer", "observed")
+}
+
+func activationEdit(t *testing.T, e *executor, edit func(*paged.Batch) error) {
+	t.Helper()
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(t.Context(), base, next, edit))
+}
+
+func TestActivationMalformedObservation(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.Observe(contract.Observation{At: t0}); err != nil {
+			return err
+		}
+		return tx.PutSubmission(&store.Submission{Job: "later", Project: "p", Key: "key"})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	activationEdit(t, e, func(b *paged.Batch) error {
+		return b.Put(store.Column(store.Observations, 1, "data"), 0, 1, strings.NewReader("{"))
+	})
+	refusePartial(t, e, "later", store.Observations+"/1")
+}
+
+func TestActivationFinishIndex(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"broken", "later"} {
+			if err := tx.PutJob(&store.Job{ID: id, Spec: spec("work"), Queued: t0, State: contract.StateSucceeded, FinishedAt: tptr(t0), Revision: 1}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	activationEdit(t, e, func(b *paged.Batch) error {
+		return b.Delete(store.Column(store.Jobs, 1, "finished"))
+	})
+	measureActivation(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		at, err := readInt(v, store.Jobs, 1, "finished")
+		if err != nil || at != t0.UnixNano() {
+			t.Fatalf("wrong finish: %d %v", at, err)
+		}
+		return nil
+	}))
+	drainExpired(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		if _, more, err := store.NextRow(v, store.Jobs, paged.Key{}); err != nil || more {
+			t.Fatalf("expiry stopped at damaged row: %v", err)
+		}
+		return nil
+	}))
+}
+
+func TestActivationInterruptedPublication(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.PutJob(&store.Job{ID: "old", Spec: spec("work"), Queued: t0, State: contract.StateSucceeded, FinishedAt: tptr(t0), Revision: 1}); err != nil {
+			return err
+		}
+		return tx.Observe(contract.Observation{At: t0, Job: "old"})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	before := e.data.Current()
+	approval := []byte(`{"padding":"` + strings.Repeat("x", 2*paged.PageSize) + `"}`)
+	ctx := context.WithValue(t.Context(), offlineRelease{}, approval)
+	asOf := t0.Add(RecordRetention + time.Second).UnixNano()
+	in, err := (command.Event{Op: command.Prune, Phase: pruneReferences, Cutoff: asOf, Digest: sha256.Sum256(approval)}).Input()
+	must(t, err)
+	f := workerChoices(e, 2)
+	f.Clock = asOf
+	for {
+		run, _, err := e.begin(ctx, in, bytes.NewReader(nil), f, false)
+		must(t, err)
+		final, done, err := run.step(ctx)
+		must(t, err)
+		if e.data.Current() != before {
+			t.Fatal("published an intermediate root")
+		}
+		if done {
+			must(t, run.publish(ctx, in, final))
+			break
+		}
+		run.request.close()
+		must(t, e.data.Close())
+		e = testExecutor(t, e.scratch)
+		if e.data.Current() != before {
+			t.Fatal("reopened an intermediate root")
+		}
+	}
+	must(t, e.data.Close())
+	e = testExecutor(t, e.scratch)
+	must(t, e.data.Read(ctx, func(v *paged.View) error {
+		if active, err := hasJobFacts(v); err != nil || !active || v.Root().Index != before.Index+1 {
+			t.Fatalf("activation failed to publish: %v", err)
+		}
+		for _, table := range []string{store.Jobs, store.Observations} {
+			if _, more, err := store.NextRow(v, table, paged.Key{}); err != nil || more {
+				t.Fatalf("retained %s: %v", table, err)
+			}
+		}
+		var state struct{ Folded int }
+		var release json.RawMessage
+		if ok, err := pagedRow(v, store.Settings, learnedSetting, &state); err != nil || !ok || state.Folded != 1 {
+			t.Fatalf("lost observation: %+v %v", state, err)
+		}
+		if ok, err := pagedRow(v, store.Settings, contract.SettingRelease, &release); err != nil || !ok || !bytes.Equal(release, approval) {
+			t.Fatalf("lost approval: %v", err)
+		}
+		return v.Verify()
+	}))
 }
