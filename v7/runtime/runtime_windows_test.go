@@ -194,14 +194,23 @@ func TestWindowsBootstrapRefusesStalledPipe(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer listener.Close()
-			launcher, err := winio.DialPipeContext(ctx, name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer launcher.Close()
+			var launcher net.Conn
+			var dialErr error
+			dialed := make(chan struct{})
+			go func() {
+				defer close(dialed)
+				launcher, dialErr = winio.DialPipeContext(ctx, name)
+				if dialErr != nil {
+					listener.Close()
+				}
+			}()
 			worker, err := listener.Accept()
+			<-dialed
+			if launcher != nil {
+				defer launcher.Close()
+			}
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(errors.Join(err, dialErr))
 			}
 			defer worker.Close()
 			pipe := &observedLaunchWrite{Conn: worker}
