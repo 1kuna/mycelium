@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -331,10 +332,18 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 			}
 			var r pruneResult
 			start := m.clock.Now()
-			if err := m.orderResult(ctx, term, event, &r); err != nil {
+			if err := m.decideEvent(ctx, term, event, nil, &r); err != nil {
 				return err
 			}
 			took := m.clock.Now().Sub(start)
+			// Give foreground decisions and other disk users three parts
+			// of wall time per part spent preparing and ordering a batch.
+			// Include read-only scans and transitions between phases.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-m.clock.After(3 * took):
+			}
 			if phase == pruneDetached || phase == pruneObservations {
 				if next = r.Next; next == 0 {
 					break
@@ -342,29 +351,25 @@ func (m *Member) PruneRecords(ctx context.Context) error {
 			} else if r.Removed == 0 {
 				break
 			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-m.clock.After(took): // leave the writer free at least half the time
-			}
 		}
 	}
 	return nil
 }
 
-func (m *Member) orderResult(ctx context.Context, term uint64, event command.Event, out any) error {
-	c, err := m.decideEvent(ctx, term, event, nil)
-	if err != nil {
-		return err
+func (r *pruneResult) emptyScan(value any) bool {
+	switch x := value.(type) {
+	case *observationFold:
+		if len(x.rows) == 0 {
+			r.Next = x.next
+			return true
+		}
+	case *jobExpiry:
+		if len(x.jobs) == 0 && len(x.family) == 0 {
+			r.Next = x.next
+			return true
+		}
 	}
-	if c.Result != nil {
-		return json.Unmarshal(c.Result, out)
-	}
-	var receipt decisionReceipt
-	if err := m.read(ctx, func(v *paged.View) error { return readJSON(v, c.Receipt, &receipt) }); err != nil {
-		return err
-	}
-	return json.Unmarshal(receipt.Result, out)
+	return false
 }
 
 // Observations imported from r6.77 and jobs (which finish out of order) are
@@ -501,10 +506,27 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 			return err
 		}
 		live := map[string]bool{}
-		if err := visitLiveJobs(v, func(j *pagedJob) error { live[j.ID] = true; return nil }); err != nil {
+		// Only job-scoped routes need a liveness check. Resolve each
+		// distinct owner once instead of loading every live job per fold.
+		state.Fold(batch, func(job string) bool {
+			if active, ok := live[job]; ok || err != nil {
+				return active
+			}
+			key, lookupErr := store.PagedData(v, store.Jobs, job)
+			if lookupErr == nil {
+				var flag int64
+				flag, err = readInt(v, store.Jobs, store.RowNumber(key), "live")
+				live[job] = flag == 1
+			} else if errors.Is(lookupErr, paged.ErrMissing) {
+				live[job] = false
+			} else {
+				err = lookupErr
+			}
+			return live[job]
+		})
+		if err != nil {
 			return err
 		}
-		state.Fold(batch, func(job string) bool { return live[job] })
 		fold.state, err = json.Marshal(state)
 		return err
 	})
@@ -839,12 +861,29 @@ func (a *adminCommand) pruneJobs(v *paged.View, t *store.PagedTx, c *paged.Curso
 }
 
 func eligibleRow(v *paged.View, row int64, cutoff time.Time, names func() (jobNames, error), family string, detached bool) (*pagedJob, bool, error) {
-	var id bytes.Buffer
-	if err := store.CopyColumn(v, store.Jobs, row, "id", &id); err != nil {
+	// The finish cell is null for live jobs and eight bytes otherwise.
+	// Follow the row directly only for candidates past the cutoff.
+	if detached {
+		var finished bytes.Buffer
+		if err := v.Copy(store.Column(store.Jobs, row, "finished"), &finished); err != nil {
+			return nil, false, err
+		}
+		if finished.Len() == 0 {
+			return nil, false, nil
+		}
+		if finished.Len() != 8 {
+			return nil, false, paged.ErrCorrupt
+		}
+		if int64(binary.LittleEndian.Uint64(finished.Bytes())) >= cutoff.UnixNano() {
+			return nil, false, nil
+		}
+	}
+	key, err := store.LiveJobData(v, row)
+	if err != nil {
 		return nil, false, err
 	}
-	j, err := loadControl(v, id.String())
-	if err != nil {
+	j := new(pagedJob)
+	if err := readJSON(v, key, j); err != nil {
 		return nil, false, err
 	}
 	parent := false

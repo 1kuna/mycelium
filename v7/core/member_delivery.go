@@ -16,13 +16,11 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
-	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
 
 func (m *Member) orderEvent(ctx context.Context, term uint64, event command.Event, fence func() error) error {
-	_, err := m.decideEvent(ctx, term, event, fence)
-	return err
+	return m.decideEvent(ctx, term, event, fence, nil)
 }
 
 // A proposal is private to one caller. Followers and recovery reconstruct
@@ -59,21 +57,42 @@ func (e *executor) propose(ctx context.Context, in command.Input, f command.Fact
 	return context.WithValue(ctx, proposalKey{}, proposal{base, in.Event, a.value, a.planning}), nil
 }
 
-func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error) (shared.Candidate, error) {
+func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error, result *pruneResult) error {
 	in, err := event.Input()
 	if err != nil {
-		return shared.Candidate{}, err
+		return err
 	}
 	f, err := m.choices(term, 0)
 	if err != nil {
-		return shared.Candidate{}, err
+		return err
 	}
 	prepared, err := m.exec.propose(ctx, in, f, term)
 	if err != nil {
-		return shared.Candidate{}, err
+		return err
+	}
+	if result != nil {
+		// An empty scan advances only this caller's cursor. A concurrent
+		// change can make a row eligible for the next pass, just as it can
+		// after the cursor advances past a committed removal.
+		if _, err := m.Leadership(term); err != nil {
+			return err
+		}
+		if p, ok := prepared.Value(proposalKey{}).(proposal); ok && p.event == event && result.emptyScan(p.value) {
+			return nil
+		}
 	}
 	c, _, err := m.Decide(prepared, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
-	return c, err
+	if err != nil || result == nil {
+		return err
+	}
+	if c.Result != nil {
+		return json.Unmarshal(c.Result, result)
+	}
+	var receipt decisionReceipt
+	if err := m.read(ctx, func(v *paged.View) error { return readJSON(v, c.Receipt, &receipt) }); err != nil {
+		return err
+	}
+	return json.Unmarshal(receipt.Result, result)
 }
 
 type deliveryCandidate struct {

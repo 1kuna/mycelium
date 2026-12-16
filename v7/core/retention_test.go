@@ -739,6 +739,66 @@ func readMember(t *testing.T, env *env, e *executor) *Member {
 	return &Member{opened: readiness{2, workerChoices(e, 2).OpenedAt}, memberOwner: owner, clock: env.clock, config: env.cfg, exec: e}
 }
 
+type retentionClock struct {
+	*contract.FakeClock
+	yield func(time.Duration)
+}
+
+func (c retentionClock) Now() time.Time {
+	c.Advance(time.Millisecond)
+	return c.FakeClock.Now()
+}
+
+func (c retentionClock) After(d time.Duration) <-chan time.Time {
+	c.yield(d)
+	c.Advance(d)
+	return c.FakeClock.After(0)
+}
+
+func TestPruneReadOnlyBatches(t *testing.T) {
+	env := newEnv(t)
+	for i := range 3 * pruneDecision {
+		j := env.submit(spec(fmt.Sprint(i)))
+		if i%2 == 0 {
+			_, err := env.q.Cancel(t.Context(), j.ID)
+			must(t, err)
+		}
+	}
+	e, _, _ := migrateCommands(t, env)
+	indexJobLinks(t, e)
+	m := readMember(t, env, e)
+	m.cluster = "test"
+	var meter paged.ReadMeter
+	var yields int
+	var before uint64
+	var startBytes int64
+	m.clock = retentionClock{env.clock, func(d time.Duration) {
+		yields++
+		if d < 3*time.Millisecond {
+			t.Fatalf("batch %d skipped its disk yield: %v", yields, d)
+		}
+		// After the last head phase, check in while retention has
+		// yielded. The observation and job scans have no work to commit.
+		if yields == 3 {
+			c := workerRound(1)
+			c.Sample.At = env.clock.Now()
+			_, err := m.Checkin(t.Context(), c)
+			must(t, err)
+			before = e.data.Current().Index
+			startBytes = meter.Bytes.Load()
+		}
+	}}
+	must(t, m.PruneRecords(meter.Context(t.Context())))
+	// Only the 12 terminal timestamps have contents. Live timestamps
+	// are null. Any ID or job payload would exceed this read budget.
+	if copied := meter.Bytes.Load() - startBytes; copied != 3*pruneDecision/2*8 {
+		t.Fatalf("copied %d logical bytes during read-only scans", copied)
+	}
+	if yields < len(pruneOrder)+2 || before == 0 || e.data.Current().Index != before {
+		t.Fatalf("empty scans took writer turns or skipped yields: yields=%d index=%d -> %d", yields, before, e.data.Current().Index)
+	}
+}
+
 func TestLegacyJobReads(t *testing.T) {
 	env := newEnv(t)
 	s := spec("done")
