@@ -141,6 +141,7 @@ type Store struct {
 	// ObserveBind records successful key writes in ownership tests.
 	ObserveBind   func(Key)
 	db            *sql.DB
+	writerURL     url.URL
 	lock          *os.File
 	dir, file     os.FileInfo
 	limits        Limits
@@ -232,11 +233,11 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact 
 	if filepath.VolumeName(abs) != "" {
 		path = "/" + path
 	}
-	// The writer never runs a checkpoint in its commit hook. WAL
-	// backfill has a separate connection and never takes the writer turn.
+	// Offline seed builds pace themselves with auto-checkpoints to bound
+	// their scratch space. StartServing moves backfill off the writer.
 	pages := (limits.DiskBytes - walReserve - 2*limits.SnapshotBytes) / 4096
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"+
-		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(0)"+
+		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&"+offlineAutoCheckpoint+
 		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", pages)}
 	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
 	if err == nil {
@@ -255,7 +256,7 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact 
 	db := quietsql.Open(dsn.String())
 	db.SetMaxOpenConns(1)
 	s := &Store{
-		db: db, lock: lock, limits: limits, pins: make(map[int64]*pin), staged: make(map[int64]int64),
+		db: db, writerURL: dsn, lock: lock, limits: limits, pins: make(map[int64]*pin), staged: make(map[int64]int64),
 		changed: make(chan struct{}), dirty: make(chan struct{}, 1),
 		bucket: func(d [32]byte) [32]byte { return d },
 	}
@@ -292,8 +293,6 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact 
 		s.Close()
 		return nil, errors.Join(ErrBase, err)
 	}
-	dsn.RawQuery = walCheckpointQuery
-	s.stopWAL = startWALCheckpoints(dsn.String())
 	return s, nil
 }
 

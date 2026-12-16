@@ -1024,6 +1024,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			if e.data.Current() != root {
 				t.Fatal("reload changed published root")
 			}
+			must(t, e.data.StartServing(ctx))
 			collectCtx, stopCollection := context.WithCancel(ctx)
 			var collector sync.WaitGroup
 			collector.Go(func() { e.data.RunCollection(collectCtx) })

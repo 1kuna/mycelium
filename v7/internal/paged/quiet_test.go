@@ -14,7 +14,6 @@ import (
 // it (12-14: the queue's WAL grew past 3 GB and every read slowed).
 func TestCancelledReadsLeaveWALCheckpointable(t *testing.T) {
 	s := open(t, t.TempDir())
-	stopBackgroundCheckpoint(t, s)
 	update(t, s, func(b *Batch) error {
 		for j := range 300 {
 			if err := put(b, Key{Space: Fact, Owner: uint64(j)}, strings.Repeat("x", 3000)); err != nil {

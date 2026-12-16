@@ -22,13 +22,22 @@ import (
 func TestWALCheckpointSyncDoesNotHoldDecisionWriter(t *testing.T) {
 	dir := t.TempDir()
 	s := open(t, dir)
-	stopBackgroundCheckpoint(t, s)
-	if got := scalar(t, s, "PRAGMA wal_autocheckpoint"); got != 0 {
-		t.Fatalf("writer auto-checkpoint threshold = %d", got)
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	if err := s.PrepareIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartServing(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.stopWAL(); err != nil {
+		t.Fatal(err)
+	}
+	s.stopWAL = nil
+	if got := scalar(t, s, "PRAGMA wal_autocheckpoint"); got != 0 {
+		t.Fatalf("serving writer auto-checkpoint threshold = %d", got)
+	}
+	if _, err := s.db.Exec("CREATE TABLE checkpoint_fixture(n)"); err != nil {
 		t.Fatal(err)
 	}
 	if err := registerBlockingSyncVFS(); err != nil {
@@ -96,16 +105,6 @@ func TestWALCheckpointSyncDoesNotHoldDecisionWriter(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// Tests inspecting the WAL with a manual checkpoint own backfill for the
-// duration of the test. Otherwise they can race the background owner.
-func stopBackgroundCheckpoint(t *testing.T, s *Store) {
-	t.Helper()
-	if err := s.stopWAL(); err != nil {
-		t.Fatal(err)
-	}
-	s.stopWAL = nil
 }
 
 const blockingSyncVFSName = "mycelium-test-block-checkpoint-sync"

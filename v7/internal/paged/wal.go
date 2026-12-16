@@ -4,14 +4,45 @@ import (
 	"context"
 	"database/sql"
 	"log"
+	"strings"
 	"time"
 
 	"mycelium/v7/internal/quietsql"
 )
 
+// StartServing switches the offline projection to a serving writer before
+// commands or collection start. Put the pragma in the new connection's
+// DSN so database/sql cannot restore auto-checkpointing on reconnect.
+func (s *Store) StartServing(ctx context.Context) error {
+	if !s.writer.TryLock() {
+		return busy("writer busy")
+	}
+	defer s.writer.Unlock()
+	if s.stopWAL != nil {
+		return nil
+	}
+	dsn := s.writerURL
+	dsn.RawQuery = strings.Replace(dsn.RawQuery, offlineAutoCheckpoint, "_pragma=wal_autocheckpoint(0)", 1)
+	writer := quietsql.Open(dsn.String())
+	writer.SetMaxOpenConns(1)
+	if err := writer.PingContext(ctx); err != nil {
+		writer.Close()
+		return err
+	}
+	if err := s.db.Close(); err != nil {
+		writer.Close()
+		return err
+	}
+	s.db = writer
+	dsn.RawQuery = walCheckpointQuery
+	s.stopWAL = startWALCheckpoints(dsn.String())
+	return nil
+}
+
 const (
-	walCheckpointQuery = "mode=rw&_pragma=synchronous(FULL)&_pragma=busy_timeout(0)&_pragma=wal_autocheckpoint(0)"
-	walCheckpointEvery = 100 * time.Millisecond
+	offlineAutoCheckpoint = "_pragma=wal_autocheckpoint(1024)"
+	walCheckpointQuery    = "mode=rw&_pragma=synchronous(FULL)&_pragma=busy_timeout(0)&_pragma=wal_autocheckpoint(0)"
+	walCheckpointEvery    = 100 * time.Millisecond
 )
 
 // Checkpoint on a connection that no command or collector needs. PASSIVE
