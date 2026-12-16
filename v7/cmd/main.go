@@ -59,8 +59,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return roleExit(stderr, core.RehearseUpgrade(context.Background(), args[3], stdout))
 			}
 			err := dev.UpgradeQueue(context.Background(), args[3], version, stdin)
-			if core.LegacyPartial(err) {
-				fmt.Fprintln(stderr, err)
+			if summary := core.LegacyPartialSummary(err); summary != "" {
+				fmt.Fprintln(stderr, summary)
 				return 3
 			}
 			return roleExit(stderr, err)

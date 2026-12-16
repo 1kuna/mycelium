@@ -37,9 +37,14 @@ func UpgradeReturnedMember(ctx context.Context, id uint64, root paged.Root, seal
 	return m.SetSetting(ctx, contract.SettingRelease, next)
 }
 
-func LegacyPartial(err error) bool {
+// LegacyPartialSummary bounds the deployment log. The offline rehearsal
+// retains the full error with every affected identity and failing reader.
+func LegacyPartialSummary(err error) string {
 	var ids partialRecords
-	return errors.As(err, &ids)
+	if !errors.As(err, &ids) {
+		return ""
+	}
+	return ids.summary(5)
 }
 
 // RehearseUpgrade uses the same activation inventory and closure check as
