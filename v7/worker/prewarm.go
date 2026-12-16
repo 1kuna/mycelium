@@ -64,8 +64,15 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	if w.prepFailures[r.Key].WaitingToRetry(w.clock.Now(), w.sample) {
 		return
 	}
+	if w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period {
+		// Recheck the receipt with the queue once the sampler replaces
+		// the old reading. A delayed reply can outlive its evidence.
+		w.refreshRAM = true
+		w.requestSample()
+		return
+	}
 	ram := w.preparationRAM(w.sample)
-	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.DiskFull() ||
+	if ram == 0 || w.sample.FreeCPUs < 1 || w.sample.DiskFull() ||
 		w.prepFailures[r.Key].WaitingForBuildRAM(w.sample, ram) {
 		return
 	}

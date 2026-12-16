@@ -723,3 +723,48 @@ func TestPreparationResumesWhenPressureClears(t *testing.T) {
 		t.Fatal("build did not resume when RAM pressure cleared")
 	}
 }
+
+func TestDelayedPreparationRefreshesMemoryAndKeepsReceipt(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	entered := make(chan struct{}, 1)
+	w.cfg.Envs = stalledEnvs{entered: entered}
+	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 2,
+		Pools: []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}}
+	w.memoryAt = h.clock.Now()
+	recipe := &contract.EnvironmentRecipe{Key: "experiment"}
+	reply := contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"}
+	t.Cleanup(w.stopPreparation)
+
+	h.clock.Advance(w.period + time.Second)
+	w.applyPreparation(reply)
+	if w.preparation != nil || !w.refreshRAM {
+		t.Fatal("the delayed reply used an old memory reading")
+	}
+	select {
+	case <-w.sampleWake:
+	default:
+		t.Fatal("the delayed reply did not request a new reading")
+	}
+	if report := w.checkin().Environments[recipe.Key]; report.Cause != nil || report.RetryAt != nil {
+		t.Fatalf("the delayed reply recorded a preparation failure: %+v", report)
+	}
+
+	w.mu.Lock()
+	fresh := w.sample
+	fresh.At = h.clock.Now()
+	w.applyLocked(fresh, true, true)
+	w.mu.Unlock()
+	if w.checkin().Sample.MemoryStale {
+		t.Fatal("the new reading did not become available for check-in")
+	}
+	w.applyPreparation(reply)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("the original preparation did not start with fresh evidence")
+	}
+	if prep := w.checkin().Environments[recipe.Key]; prep.PrepareID != reply.PrepareID || prep.State != contract.EnvironmentBuilding {
+		t.Fatalf("the preparation changed receipt after refreshing memory: %+v", prep)
+	}
+}
