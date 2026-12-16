@@ -62,7 +62,8 @@ func (b *Batch) flushSeed() error {
 
 // View is local to the batch and observes its earlier edits.
 func (b *Batch) View() *View {
-	v := &View{step: b.step, store: b.store, ctx: b.ctx, gen: generation{id: b.id}}
+	meter, _ := b.ctx.Value(readMeterKey{}).(*ReadMeter)
+	v := &View{step: b.step, store: b.store, ctx: b.ctx, gen: generation{id: b.id}, meter: meter}
 	if b.seed != nil {
 		v.seed = b
 	}

@@ -104,6 +104,8 @@ type jobProgress struct {
 	ReplyProject       uint64
 	KeptAfter          paged.Key
 	Flushed            uint64
+	RenewInputRow      int64
+	RenewInputOrdinal  uint64
 }
 
 type jobStep struct {

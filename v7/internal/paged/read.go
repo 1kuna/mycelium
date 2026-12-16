@@ -118,9 +118,14 @@ func (s *Store) wake() {
 	}
 }
 
-// ReadMeter measures logical value pages copied by a request. Index
-// lookups and SQLite cache behavior are independent of this count.
-type ReadMeter struct{ Pages, Bytes atomic.Int64 }
+// ReadMeter counts payload copied outside private execution. SpacePages,
+// when requested, also counts copies in the selected space during execution.
+// Index lookups and SQLite cache behavior are independent of these counts.
+type ReadMeter struct {
+	Pages, Bytes atomic.Int64
+	Space        Space // optional filter for SpacePages
+	SpacePages   atomic.Int64
+}
 type readMeterKey struct{}
 
 func (m *ReadMeter) Context(ctx context.Context) context.Context {
@@ -629,8 +634,13 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 			return ErrCorrupt
 		}
 		if v.meter != nil {
-			v.meter.Pages.Add(1)
-			v.meter.Bytes.Add(int64(len(page)))
+			if v.step == nil || v.step.readOnly {
+				v.meter.Pages.Add(1)
+				v.meter.Bytes.Add(int64(len(page)))
+			}
+			if k.Space == v.meter.Space {
+				v.meter.SpacePages.Add(1)
+			}
 		}
 		h.Write(page)
 		if err := write(dst, page); err != nil {
