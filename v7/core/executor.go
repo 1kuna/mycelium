@@ -281,12 +281,12 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 			return nil, nil, err
 		}
 	}
-	if batch, ok := a.value.(fileExpiryBatch); ok {
+	if expiry, ok := a.value.(fileExpiry); ok {
 		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
 			}
-			return batch.check(v)
+			return expiry.check(v)
 		}); err != nil {
 			return nil, nil, err
 		}

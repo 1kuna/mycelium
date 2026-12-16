@@ -357,6 +357,6 @@ func (m *Member) reconcileLegacyReplacement(ctx context.Context, item sweepItem,
 			return apiErr(503, contract.CodeFileReconciliationPending, "checkpoint or job file has no verified copy")
 		}
 		result.Custody = snapshot.digest
-		return m.expireFileRequest(ctx, command.SettleLegacyReplacement, result, []sweepItem{item})
+		return m.expireFileRequest(ctx, command.SettleLegacyReplacement, result, sha)
 	})
 }

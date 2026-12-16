@@ -300,7 +300,7 @@ type observedFileExpiry struct {
 }
 
 type fileExpiryTurn struct {
-	timing         shared.DecisionTiming
+	hold           time.Duration
 	pages, records int64
 	steps          uint64
 }
@@ -312,16 +312,32 @@ func (o *observedFileExpiry) Decide(ctx context.Context, term uint64, in command
 	meter := paged.ReadMeter{Space: paged.Output}
 	c, root, err := o.memberOwner.Decide(meter.Context(ctx), term, in, src, f, background, fence)
 	o.turns = append(o.turns, fileExpiryTurn{
-		timing: c.Timing, pages: meter.Pages.Load(), records: meter.Records.Load(), steps: c.Facts.Steps,
+		hold: writerHold(c.Timing) - c.Timing.Sync, pages: meter.Pages.Load(), records: meter.Records.Load(), steps: c.Facts.Steps,
 	})
 	o.outputs += meter.SpaceRecords.Load() + meter.SpacePages.Load()
 	return c, root, err
 }
 
 func TestMemberFileExpiryPreparesFanoutOnceOutsideWriter(t *testing.T) {
+	var smaller fileExpiryTurn
+	if !t.Run("64 pieces", func(t *testing.T) {
+		smaller = measureFileExpiry(t, 64)
+	}) {
+		return
+	}
+	t.Run("255 pieces", func(t *testing.T) {
+		larger := measureFileExpiry(t, 255)
+		if larger.pages > smaller.pages || larger.records > smaller.records || larger.steps > smaller.steps {
+			t.Fatalf("more history increased writer work from %d pages, %d records, %d steps to %d pages, %d records, %d steps",
+				smaller.pages, smaller.records, smaller.steps, larger.pages, larger.records, larger.steps)
+		}
+	})
+}
+
+func measureFileExpiry(t *testing.T, finished int) fileExpiryTurn {
+	t.Helper()
 	env := newEnv(t)
-	// Keep multi-page output sets and more than one expiry batch.
-	const finished, outputs = 64, 160
+	const outputs = 160
 	last := ref(finished * outputs)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		parent := &store.Job{ID: "parent", Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
@@ -361,23 +377,27 @@ func TestMemberFileExpiryPreparesFanoutOnceOutsideWriter(t *testing.T) {
 	m.memberOwner = owner
 	meter := paged.ReadMeter{Space: paged.Output}
 	must(t, m.ExpireFiles(meter.Context(ctx), env.clock.Now().Add(-DefaultFileRetention)))
-	if len(owner.turns) < 2 || owner.outputs != 0 {
-		t.Fatalf("expiry performed output reads under the writer: %d reads across %d turns", owner.outputs, len(owner.turns))
+	if len(owner.turns) != 2*pruneBatch || owner.outputs != 0 {
+		t.Fatalf("expiry used %d writer turns for %d unheld files and read %d outputs", len(owner.turns), 2*pruneBatch, owner.outputs)
 	}
 	// Each output has one metadata visit and one payload read. A second
 	// custody pass would visit the entire retained fan-out again.
-	if got := meter.SpaceRecords.Load(); got < finished*outputs || got > finished*outputs+finished+1 {
-		t.Fatalf("expiry scanned %d output records for %d files", got, finished*outputs)
+	outputCount := int64(finished * outputs)
+	if got := meter.SpaceRecords.Load(); got < outputCount || got > outputCount+int64(finished)+1 {
+		t.Fatalf("expiry scanned %d output records for %d files", got, outputCount)
 	}
+	var peak fileExpiryTurn
 	for _, turn := range owner.turns {
-		t.Logf("expiry writer read %d pages and %d records across %d steps, held %s, durable sync %s",
-			turn.pages, turn.records, turn.steps, writerHold(turn.timing), turn.timing.Sync)
-		// A full batch currently takes 393 steps and about 4,710 directory
-		// reads. Bound the work per batch without depending on runner speed.
-		if turn.pages > pruneBatch || turn.records > 60*pruneBatch || turn.steps > 5*pruneBatch {
-			t.Fatalf("expiry writer exceeded the work budget: %d pages, %d records, %d steps",
-				turn.pages, turn.records, turn.steps)
-		}
+		peak.hold = max(peak.hold, turn.hold)
+		peak.pages = max(peak.pages, turn.pages)
+		peak.records = max(peak.records, turn.records)
+		peak.steps = max(peak.steps, turn.steps)
+	}
+	t.Logf("%d outputs, %d expiry turns: peak %d pages, %d directory records, %d steps, %s excluding durable sync",
+		finished*outputs, len(owner.turns), peak.pages, peak.records, peak.steps, peak.hold)
+	if peak.pages > 1 || peak.records > 64 || peak.steps > 10 {
+		t.Fatalf("single-file expiry exceeded its writer budget: %d pages, %d directory records, %d steps",
+			peak.pages, peak.records, peak.steps)
 	}
 	_, indexed, err := m.IndexedFile(last.SHA256)
 	must(t, err)
@@ -389,6 +409,7 @@ func TestMemberFileExpiryPreparesFanoutOnceOutsideWriter(t *testing.T) {
 	if indexed {
 		t.Fatal("expiry skipped unheld files after the first batch")
 	}
+	return peak
 }
 
 func TestMemberFileExpiryRechecksResumedCustody(t *testing.T) {
@@ -408,10 +429,10 @@ func TestMemberFileExpiryRechecksResumedCustody(t *testing.T) {
 	must(t, m.SetSetting(ctx, "expiry-race-test", []byte("true")))
 	env.clock.Advance(DefaultFileRetention + time.Hour)
 	before := env.clock.Now().Add(-DefaultFileRetention)
-	batch := fileExpiryBatch{Cutoff: before.UnixNano()}
+	expiry := fileExpiry{Cutoff: before.UnixNano()}
 	must(t, m.bulkRead(ctx, func(v *paged.View) error {
 		var err error
-		batch.Custody, err = fileCustodyDigest(v)
+		expiry.Custody, err = fileCustodyDigest(v)
 		if err != nil {
 			return err
 		}
@@ -419,19 +440,23 @@ func TestMemberFileExpiryRechecksResumedCustody(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		batch.Items, _, err = scanFileExpiry(v, paged.Key{}, before, held)
-		return err
+		items, _, err := scanFileExpiry(v, paged.Key{}, before, held)
+		if err != nil {
+			return err
+		}
+		if len(items) != 1 || items[0].File.FileRef != marker {
+			t.Fatalf("prepared expiry did not select the checkpoint: %+v", items)
+		}
+		expiry.Item = items[0]
+		return nil
 	}))
-	if len(batch.Items) != 1 || batch.Items[0].File.FileRef != marker {
-		t.Fatalf("prepared expiry did not select the checkpoint: %+v", batch.Items)
-	}
 	// Resume wins admission after the expiry snapshot was prepared.
 	job, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
 	must(t, err)
 	if job.State != contract.StateQueued {
 		t.Fatalf("resume left the job %s", job.State)
 	}
-	if err := m.expireFileRequest(ctx, command.CondemnFiles, batch, batch.Items); !errors.Is(err, errFileCustodyMoved) {
+	if err := m.expireFileRequest(ctx, command.CondemnFiles, expiry, marker.SHA256); !errors.Is(err, errFileCustodyMoved) {
 		t.Fatalf("admitting the old expiry snapshot returned %v", err)
 	}
 	must(t, m.ExpireFiles(ctx, before))

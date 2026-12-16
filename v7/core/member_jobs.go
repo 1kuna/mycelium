@@ -499,16 +499,14 @@ type resumeCheck struct {
 	touched map[string]bool
 }
 
-func (m *Member) expireFileRequest(ctx context.Context, op command.Op, body any, items []sweepItem) error {
+func (m *Member) expireFileRequest(ctx context.Context, op command.Op, body any, sha string) error {
 	m.fileExpiry.Lock()
 	defer m.fileExpiry.Unlock()
 	if err := m.request(ctx, command.Request{Op: op}, body, 0, true, nil); err != nil {
 		return err
 	}
 	for check := range m.resumeChecks {
-		for _, item := range items {
-			check.touched[item.File.SHA256] = true
-		}
+		check.touched[sha] = true
 	}
 	return nil
 }
