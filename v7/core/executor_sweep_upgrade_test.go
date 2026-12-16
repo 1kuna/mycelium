@@ -260,19 +260,13 @@ func (s stalledLegacyRestore) RestoreLegacyReplacement(ctx context.Context, ref 
 
 type timedFileExpiry struct {
 	memberOwner
-	beforeExpiry func() error
-	turns        []shared.DecisionTiming
-	outputs      int64
+	turns   []shared.DecisionTiming
+	outputs int64
 }
 
 func (o *timedFileExpiry) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
 	if in.Op != command.CondemnFiles {
 		return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
-	}
-	if o.beforeExpiry != nil {
-		if err := o.beforeExpiry(); err != nil {
-			return shared.Candidate{}, paged.Root{}, err
-		}
 	}
 	meter := paged.ReadMeter{Space: paged.Output}
 	c, root, err := o.memberOwner.Decide(meter.Context(ctx), term, in, src, f, background, fence)
@@ -365,21 +359,35 @@ func TestMemberFileExpiryRechecksResumedCustody(t *testing.T) {
 	e, _, _ := migrateCommands(t, env)
 	m := readMember(t, env, e)
 	must(t, m.SetSetting(ctx, "expiry-race-test", []byte("true")))
-	owner := &timedFileExpiry{memberOwner: m.memberOwner}
-	m.memberOwner = owner
-	owner.beforeExpiry = func() error {
-		owner.beforeExpiry = nil
-		job, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
-		if err == nil && job.State != contract.StateQueued {
-			return fmt.Errorf("resume left the job %s", job.State)
-		}
-		return err
-	}
 	env.clock.Advance(DefaultFileRetention + time.Hour)
-	must(t, m.ExpireFiles(ctx, env.clock.Now().Add(-DefaultFileRetention)))
-	if len(owner.turns) != 1 {
-		t.Fatalf("expected one stale expiry attempt, got %d", len(owner.turns))
+	before := env.clock.Now().Add(-DefaultFileRetention)
+	batch := fileExpiryBatch{Cutoff: before.UnixNano()}
+	must(t, m.bulkRead(ctx, func(v *paged.View) error {
+		var err error
+		batch.Custody, err = fileCustodyDigest(v)
+		if err != nil {
+			return err
+		}
+		held, err := readFileCustody(v)
+		if err != nil {
+			return err
+		}
+		batch.Items, _, err = scanFileExpiry(v, paged.Key{}, before, held)
+		return err
+	}))
+	if len(batch.Items) != 1 || batch.Items[0].File.FileRef != marker {
+		t.Fatalf("prepared expiry did not select the checkpoint: %+v", batch.Items)
 	}
+	// Resume wins admission after the expiry snapshot was prepared.
+	job, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
+	must(t, err)
+	if job.State != contract.StateQueued {
+		t.Fatalf("resume left the job %s", job.State)
+	}
+	if err := m.expireFileRequest(ctx, command.CondemnFiles, batch, batch.Items); !errors.Is(err, errFileCustodyMoved) {
+		t.Fatalf("admitting the old expiry snapshot returned %v", err)
+	}
+	must(t, m.ExpireFiles(ctx, before))
 	_, indexed, err := m.IndexedFile(marker.SHA256)
 	must(t, err)
 	if !indexed {
