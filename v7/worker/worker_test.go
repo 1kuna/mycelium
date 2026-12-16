@@ -484,6 +484,27 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 	}
 }
 
+func TestDiskRefusalKeepsReadingAcrossRecovery(t *testing.T) {
+	h := newHarness(t)
+	refusedAt := h.clock.Now()
+	h.prober.set(func(s *contract.Sample) {
+		s.Disk = []contract.DiskVolume{{ID: "worker", StateRoot: true}}
+	})
+	h.w.cfg.Runner = failedInstaller{err: syscall.ENOSPC}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.clock.Advance(time.Second)
+	h.prober.set(func(s *contract.Sample) {
+		s.Disk = []contract.DiskVolume{{ID: "worker", StateRoot: true, RoomBytes: 12 << 30}}
+	})
+	h.cycle()
+	report, _ := h.report(ref1)
+	if disk := report.RefusedDisk; disk == nil || !disk.At.Equal(refusedAt) || len(disk.Room) != 1 || disk.Room["worker"] != 0 {
+		t.Fatalf("disk refusal used the recovered reading: %+v", disk)
+	}
+}
+
 // A launch the worker can't make is reported refused with a cause and
 // cleaned after the queue releases it.
 func TestRefusedLaunchReportsCause(t *testing.T) {

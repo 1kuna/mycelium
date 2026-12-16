@@ -73,6 +73,63 @@ func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
 	}
 }
 
+func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	s := spec("true")
+	s.Disk = &contract.DiskNeeds{MinScratchBytes: 4 << 30}
+	j := e.submit(s)
+	const room = 12 << 30
+	checkin := func(at time.Time, capacity uint64, reports ...contract.AttemptReport) contract.CheckinReply {
+		t.Helper()
+		inv := inventory
+		sample := contract.Sample{At: e.clock.Now(), DiskAt: at, FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
+			Disk: []contract.DiskVolume{{ID: "worker", StateRoot: true, CacheRoot: true,
+				TotalBytes: 128 << 30, FreeBytes: 72 << 30, LentBytes: 50 << 30, RoomBytes: capacity}}}
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv,
+			SupportsSharedHost: true, Sample: sample, Attempts: reports})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	checkin(t0, room)
+	e.tick()
+	first := find(checkin(t0, room), contract.ActStart)
+	if first == nil {
+		t.Fatal("missing initial grant")
+	}
+	e.clock.Advance(time.Second)
+	refusedAt := e.clock.Now()
+	e.clock.Advance(time.Second)
+	// The refusal was held for its logs. Its check-in already sees the
+	// recovered volume, while the refusal still describes the full one.
+	checkin(e.clock.Now(), room, contract.AttemptReport{
+		Ref: first.Ref, Phase: contract.PhaseRefused,
+		Cause:       &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom},
+		RefusedDisk: &contract.DiskRetry{At: refusedAt, Room: map[string]uint64{"worker": 0}},
+	})
+	e.reopen()
+	e.clock.Advance(time.Second)
+	checkin(e.clock.Now(), 1<<30)
+	e.tick()
+	if got := find(checkin(e.clock.Now(), 1<<30), contract.ActStart); got != nil {
+		t.Fatalf("a newer reading that cannot fit the grant authorized it: %+v", got.Ref)
+	}
+	e.clock.Advance(time.Second)
+	checkin(e.clock.Now(), room)
+	e.tick()
+	retry := find(checkin(e.clock.Now(), room), contract.ActStart)
+	if retry == nil || retry.Ref.Job != j.ID {
+		t.Fatalf("the already recovered volume did not retry the original job: %+v", retry)
+	}
+	if got := e.job(j.ID); got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("disk recovery was charged as a retry: %+v", got)
+	}
+}
+
 // A launch can fail before the worker takes custody (refusal) or after
 // (exit). The same host condition must lead to the same retry decision.
 func TestLaunchFailureBackoff(t *testing.T) {

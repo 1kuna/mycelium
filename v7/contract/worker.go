@@ -245,6 +245,7 @@ const CauseSetupBusy = "setup_busy"
 
 type AttemptReport struct {
 	RefusedSequence uint64             `json:"refused_sequence,omitempty"` // reading that invalidated the reservation
+	RefusedDisk     *DiskRetry         `json:"refused_disk,omitempty"`     // volume reading at the disk refusal
 	Ref             AttemptRef         `json:"ref"`
 	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase           AttemptPhase       `json:"phase"`

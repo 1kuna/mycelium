@@ -292,14 +292,30 @@ jobs:
           $version = "windows-personal-$(git rev-parse --short=9 HEAD)"
           ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.1 -Output "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
           "MYCE_MSI_VERSION=$version" >> $env:GITHUB_ENV
-      - name: Qualify Windows MSI install, upgrade, and uninstall
+      - name: Inspect the built MSI and install the previous release
         if: matrix.check == 'msi'
-        timeout-minutes: 6
+        timeout-minutes: 3
         shell: pwsh
         run: |
           ./scripts/test-personal-windows.ps1 -Msi "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi" `
             -PreviousMsi "$env:RUNNER_TEMP/qualification-previous.msi" `
-            -PreviousVersion $env:MYCE_PREVIOUS_MSI_VERSION -Version $env:MYCE_MSI_VERSION
+            -PreviousVersion $env:MYCE_PREVIOUS_MSI_VERSION -Version $env:MYCE_MSI_VERSION -Phase Install
+      - name: Upgrade the Windows MSI and launch the app
+        if: matrix.check == 'msi'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          ./scripts/test-personal-windows.ps1 -Msi "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi" `
+            -PreviousMsi "$env:RUNNER_TEMP/qualification-previous.msi" `
+            -PreviousVersion $env:MYCE_PREVIOUS_MSI_VERSION -Version $env:MYCE_MSI_VERSION -Phase Upgrade
+      - name: Uninstall the Windows MSI and check retained data
+        if: matrix.check == 'msi'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          ./scripts/test-personal-windows.ps1 -Msi "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi" `
+            -PreviousMsi "$env:RUNNER_TEMP/qualification-previous.msi" `
+            -PreviousVersion $env:MYCE_PREVIOUS_MSI_VERSION -Version $env:MYCE_MSI_VERSION -Phase Uninstall
       - name: Retain the tested installer for a Windows release
         if: matrix.check == 'msi' && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -37,7 +37,7 @@ func yieldedTo(a *store.Attempt) string {
 
 // endAttempt records how an attempt ended and settles its job. res carries
 // the worker's measurements when it reported a result.
-func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult) {
+func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, refusedDisk *contract.DiskRetry) {
 	if a.EndedAt != nil {
 		return
 	}
@@ -223,7 +223,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				w.replanRAM = a.Machine
 			}
 		} else if headroom && cause.Code == contract.CauseDiskHeadroom {
-			w.waitForDisk(j, a.Machine, cause)
+			w.waitForDisk(j, a.Machine, cause, refusedDisk)
 		} else if headroom && cause.Code == contract.CauseMemoryHeadroom {
 			w.waitForRAM(j, a.Machine, cause)
 		} else if !environmentWait || !w.viewWithdrawn(a.Machine, cause) {
@@ -319,12 +319,19 @@ func (w *txn) waitForRAM(j *store.Job, machine string, cause *contract.Cause) {
 	j.RAMRetries[machine] = w.refusalSample(machine).RAMRetry(cmp.Or(cause.Reason, causeText(cause)))
 }
 
-func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause) {
+func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause, refused *contract.DiskRetry) {
 	j.DiskRetries = maps.Clone(j.DiskRetries)
 	if j.DiskRetries == nil {
 		j.DiskRetries = make(map[string]contract.DiskRetry)
 	}
-	j.DiskRetries[machine] = w.refusalSample(machine).DiskRetry(cmp.Or(cause.Reason, causeText(cause)))
+	reason := cmp.Or(cause.Reason, causeText(cause))
+	if refused == nil || refused.At.IsZero() {
+		j.DiskRetries[machine] = w.refusalSample(machine).DiskRetry(reason)
+		return
+	}
+	retry := *refused
+	retry.Reason = reason
+	j.DiskRetries[machine] = retry
 }
 
 // Keep the deadline and public cause for each worker independently. The

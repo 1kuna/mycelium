@@ -61,6 +61,7 @@ type attempt struct {
 	proc            contract.Process
 	supervisor      contract.Process // suspended launch or environment step charged to this grant
 	refusedSequence uint64
+	refusedDisk     *contract.DiskRetry
 	stop            *stopReq
 	frozenAt        time.Time
 	reading         contract.AttemptReading
@@ -95,7 +96,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
-	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, RefusedDisk: a.refusedDisk, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
 	// The first check-in after adoption can be the last chance to reclaim
 	// a grant before the queue offers its replacement.
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
@@ -169,6 +170,10 @@ func (w *worker) startLocked(l contract.Launch) {
 	} else {
 		go w.life(a)
 		return
+	}
+	if a.cause.Code == contract.CauseDiskHeadroom {
+		a.refusedDisk = diskRefusal(w.sample)
+		w.requestSample()
 	}
 	a.phase = contract.PhaseRefused
 	go w.awaitAndEnd(a)
@@ -822,6 +827,11 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 //
 // The queue stops accepting logs when the attempt ends. Flush the public
 // refusal before the report.
+func diskRefusal(sample contract.Sample) *contract.DiskRetry {
+	reading := sample.DiskRetry("")
+	return &reading
+}
+
 func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
@@ -830,7 +840,11 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if pressure != nil {
 		cause = pressure
 	}
+	var refusedDisk *contract.DiskRetry
 	if cause.Code == contract.CauseDiskHeadroom {
+		w.mu.Lock()
+		refusedDisk = diskRefusal(w.sample)
+		w.mu.Unlock()
 		w.requestSample()
 	} else if !cause.ReservationSuperseded() {
 		w.refreshAfterLaunchFault(cause)
@@ -868,7 +882,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		}
 	}
 	w.mu.Lock()
-	a.phase, a.cause, a.refusalLog = contract.PhaseRefused, cause, refusalLog
+	a.phase, a.cause, a.refusalLog, a.refusedDisk = contract.PhaseRefused, cause, refusalLog, refusedDisk
 	var miss *env.CacheMiss
 	if errors.As(err, &miss) {
 		// Withdraw the stale publication in the same check-in as its
