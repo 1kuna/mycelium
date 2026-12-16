@@ -16,26 +16,34 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
-	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
 
 func (m *Member) orderEvent(ctx context.Context, term uint64, event command.Event, fence func() error) error {
-	_, err := m.decideEvent(ctx, term, event, fence)
-	return err
+	return m.decideEvent(ctx, term, event, fence, nil)
 }
 
-func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error) (shared.Candidate, error) {
+func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error, result *pruneResult) error {
 	in, err := event.Input()
 	if err != nil {
-		return shared.Candidate{}, err
+		return err
 	}
 	f, err := m.choices(term, 0)
 	if err != nil {
-		return shared.Candidate{}, err
+		return err
 	}
 	c, _, err := m.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
-	return c, err
+	if err != nil || result == nil {
+		return err
+	}
+	if c.Result != nil {
+		return json.Unmarshal(c.Result, result)
+	}
+	var receipt decisionReceipt
+	if err := m.read(ctx, func(v *paged.View) error { return readJSON(v, c.Receipt, &receipt) }); err != nil {
+		return err
+	}
+	return json.Unmarshal(receipt.Result, result)
 }
 
 type deliveryCandidate struct {
@@ -276,11 +284,12 @@ func deliveryColumn(v *paged.View, table string, n int64, col string) (string, e
 	return b.String(), err
 }
 
-func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retention time.Duration, countOnly bool) error {
-	s.lanes = map[string]*deliveryLane{}
+// reader resolves each candidate before retry scheduling and lane selection.
+// Offline validation uses the same reader with a different consumer.
+func (s *deliveryScan) reader(table string, now time.Time, retention time.Duration, countOnly bool, accept func(*deliveryCandidate)) func(*paged.View, int64) error {
 	submission := table == store.SubmissionDeliveries
 	var superseded map[string]bool
-	visit := func(v *paged.View, n int64) error {
+	return func(v *paged.View, n int64) error {
 		raw, err := deliveryColumn(v, table, n, "data")
 		if err != nil {
 			return err
@@ -330,7 +339,7 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 			if s.oldest == nil || d.created.Before(s.oldest.Payload.SubmittedAt) {
 				s.oldest = &d.submission
 			}
-			if !recv.MatchesSubmission(d.submission.Payload.Class) || !now.Before(d.submission.Payload.Expires()) {
+			if !recv.MatchesSubmission(d.submission.Payload.Class) || expiredSubmission(d.submission, now) {
 				return nil
 			}
 		} else {
@@ -373,11 +382,18 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 			s.failed++
 		}
 		if !countOnly {
-			s.consider(d, now)
+			accept(d)
 		}
 		return nil
 	}
-	if submission {
+}
+
+func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retention time.Duration, countOnly bool) error {
+	s.lanes = map[string]*deliveryLane{}
+	visit := s.reader(table, now, retention, countOnly, func(d *deliveryCandidate) {
+		s.consider(d, now)
+	})
+	if table == store.SubmissionDeliveries {
 		return planRows(v, table, visit)
 	}
 	pending, err := s.index.pending.read(v, table, pendingCompletion)
@@ -417,30 +433,38 @@ func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []co
 		}
 		for _, lane := range scan.lanes {
 			if d := lane.head; d != nil {
-				j, err := m.exec.deliveries.waitJob(v, d.id)
+				head, err := m.exec.deliveries.completion(v, q, d, retention)
 				if err != nil {
 					return err
 				}
-				if j.ProjectRef != 0 {
-					if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &j.Spec.Project); err != nil {
-						return err
-					}
-				}
-				j.Notify = strings.TrimPrefix(d.target, j.Spec.Project+"/")
-				// The webhook carries result references for the selected head.
-				// Only that payload needs its output list.
-				if j.OutputRef != 0 {
-					j.Outputs, err = readFileRange(v, paged.Key{Space: paged.Output, Owner: j.OutputRef})
-					if err != nil {
-						return err
-					}
-				}
-				heads = append(heads, q.record(&j.Job).Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))))
+				heads = append(heads, head)
 			}
 		}
 		return nil
 	})
 	return heads, scan.nextRetry(), err
+}
+
+func (idx *deliveryIndex) completion(v *paged.View, q queueView, d *deliveryCandidate, retention time.Duration) (contract.CompletionDelivery, error) {
+	j, err := idx.waitJob(v, d.id)
+	if err != nil {
+		return contract.CompletionDelivery{}, err
+	}
+	if j.ProjectRef != 0 {
+		if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &j.Spec.Project); err != nil {
+			return contract.CompletionDelivery{}, err
+		}
+	}
+	j.Notify = strings.TrimPrefix(d.target, j.Spec.Project+"/")
+	// The webhook carries result references for the selected head.
+	// Only that payload needs its output list.
+	if j.OutputRef != 0 {
+		j.Outputs, err = readFileRange(v, paged.Key{Space: paged.Output, Owner: j.OutputRef})
+		if err != nil {
+			return contract.CompletionDelivery{}, err
+		}
+	}
+	return q.record(&j.Job).Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))), nil
 }
 func (m *Member) failed(ctx context.Context, table string, now time.Time) (int, error) {
 	scan := deliveryScan{index: &m.exec.deliveries}

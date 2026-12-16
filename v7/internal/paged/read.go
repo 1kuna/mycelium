@@ -33,12 +33,13 @@ const (
 type Stats struct {
 	// Cumulative wall time. Sync measures FULL SQLite commits on the
 	// confirmation and publication paths, including filesystem waits.
-	Sync, Cleanup                time.Duration
-	StepReads, StepWrites        int64 // read/write split at maximum combined step work
-	Current, Peak                [pools]int64
-	Readers, PeakReaders         int
-	PinnedBytes, PeakPinnedBytes int64
-	Reclaims                     int64 // pieces of collection run
+	Sync, Cleanup                 time.Duration
+	AllocatedBytes, ReusableBytes int64 // SQLite projection after the last sweep
+	StepReads, StepWrites         int64 // read/write split at maximum combined step work
+	Current, Peak                 [pools]int64
+	Readers, PeakReaders          int
+	PinnedBytes, PeakPinnedBytes  int64
+	Reclaims                      int64 // pieces of collection run
 }
 
 func (s *Store) Stats() Stats {
@@ -138,6 +139,7 @@ func (m *ReadMeter) Context(ctx context.Context) context.Context {
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
+	memo    map[Key]any
 	reader  *sql.DB
 	meter   *ReadMeter
 	cache   *leafCache
@@ -147,6 +149,24 @@ type View struct {
 	ctx     context.Context
 	gen     generation
 	changed <-chan struct{}
+}
+
+// Memo reuses decoded facts within an immutable pin, including its read steps.
+func (v *View) Memo(key Key, read func() (any, error)) (any, error) {
+	if v.seed != nil || v.step != nil && !v.step.readOnly {
+		return read()
+	}
+	if value, ok := v.memo[key]; ok {
+		return value, nil
+	}
+	value, err := read()
+	if err == nil {
+		if v.memo == nil {
+			v.memo = make(map[Key]any)
+		}
+		v.memo[key] = value
+	}
+	return value, err
 }
 
 func (v *View) Root() Root { return v.gen.Root }

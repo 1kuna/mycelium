@@ -298,7 +298,11 @@ func (s *Store) InputStep(ctx context.Context, base Root, fn func(*View) error) 
 // ReadStep applies the executor's read budget to one reduction step.
 // Copy the handle so the enclosing pin survives the read transaction
 // and concurrent publications cannot change its generation.
-func (v View) ReadStep(fn func(*View) error) error {
+func (pin *View) ReadStep(fn func(*View) error) error {
+	if pin.memo == nil {
+		pin.memo = make(map[Key]any)
+	}
+	v := *pin
 	if v.step != nil || v.seed != nil {
 		return ErrBase
 	}
@@ -592,13 +596,13 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 // switches the entire generation in one transaction. The caller supplies
 // an ordered decision, never the result of a partial step.
 func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
-	return s.PublishWithChanges(ctx, b, want, nil)
+	return s.PublishWithChanges(ctx, b, want, nil, nil)
 }
 
 // PublishWithChanges lets the owner prepare an in-memory projection from
 // the sealed generation before making it current. Install the prepared
 // projection only after PublishWithChanges succeeds.
-func (s *Store) PublishWithChanges(ctx context.Context, b Binding, want Seal, prepare func(*View, []Key) error) error {
+func (s *Store) PublishWithChanges(ctx context.Context, b Binding, want Seal, match func(Key) bool, prepare func(*View, []Key) error) error {
 	if !s.writer.TryLock() {
 		return busy("writer busy")
 	}
@@ -629,7 +633,7 @@ func (s *Store) PublishWithChanges(ctx context.Context, b Binding, want Seal, pr
 		}
 		var keys []Key
 		for rows.Next() {
-			var raw []byte
+			var raw sql.RawBytes
 			var key Key
 			if err := rows.Scan(&raw); err != nil {
 				rows.Close()
@@ -639,7 +643,9 @@ func (s *Store) PublishWithChanges(ctx context.Context, b Binding, want Seal, pr
 				rows.Close()
 				return err
 			}
-			keys = append(keys, key)
+			if match == nil || match(key) {
+				keys = append(keys, key)
+			}
 		}
 		if err := rows.Err(); err != nil {
 			return err

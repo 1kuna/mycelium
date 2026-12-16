@@ -1,0 +1,760 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/cutover"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/memberfs"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
+	"mycelium/v7/store"
+)
+
+func TestRetentionAuditBackup(t *testing.T) {
+	env := newEnv(t)
+	env.submit(spec("original"))
+	e, _, _ := migrateCommands(t, env)
+	must(t, e.data.PrepareIndex(t.Context()))
+	copyDir := t.TempDir()
+	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(copyDir, "projection.db")))
+	var report bytes.Buffer
+	must(t, RehearseUpgrade(t.Context(), copyDir, &report))
+	for _, token := range []string{"status=incomplete root=", "cutoff=", "projection_root=", "rows=", "pages=", "bytes=", "status=complete"} {
+		if !strings.Contains(report.String(), token) {
+			t.Fatalf("missing %q: %s", token, &report)
+		}
+	}
+}
+
+func TestRetentionAuditClosedWAL(t *testing.T) {
+	env := newEnv(t)
+	env.submit(spec("backup"))
+	e, _, _ := migrateCommands(t, env)
+	must(t, e.data.Close())
+	listing := func() []string {
+		names, err := filepath.Glob(filepath.Join(e.scratch, "*"))
+		must(t, err)
+		return names
+	}
+	before := listing()
+	must(t, RehearseUpgrade(t.Context(), e.scratch, t.Output()))
+	if after := listing(); !slices.Equal(before, after) {
+		t.Fatalf("backup directory changed: %v -> %v", before, after)
+	}
+	must(t, os.WriteFile(filepath.Join(e.scratch, "projection.db-wal"), []byte("uncheckpointed"), 0600))
+	var interrupted bytes.Buffer
+	if err := RehearseUpgrade(t.Context(), e.scratch, &interrupted); err == nil {
+		t.Fatal("ignored outstanding WAL")
+	}
+	if report := interrupted.String(); !strings.HasPrefix(report, "status=incomplete root=") || strings.Contains(report, "status=complete") {
+		t.Fatalf("failed audit should leave an incomplete report: %s", report)
+	}
+}
+
+func TestDetachedReopen(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		j := &store.Job{ID: "reopen", Notify: "done", State: contract.StateFailed, Diagnostic: "infrastructure_retries_exhausted", Checkpoint: &store.Checkpoint{Generation: 1, Marker: ref(1), Files: contract.FileManifest{"state": ref(2)}}, FinishedAt: tptr(t0), Spec: spec("run"), Revision: 1, Queued: t0, WaitingSince: t0}
+		if err := tx.PutJob(j); err != nil {
+			return err
+		}
+		return tx.PutJob(&store.Job{ID: "expired", State: contract.StateCancelled, FinishedAt: tptr(t0), Spec: spec("expired"), Revision: 1, Queued: t0, WaitingSince: t0})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	must(t, e.ensureRetention(t.Context()))
+	receiptTime := func() time.Time {
+		receipts := e.retention.image.Load().completion["reopen"]
+		if len(receipts) != 1 {
+			t.Fatalf("reopened job has %d receipt rows", len(receipts))
+		}
+		for _, receipt := range receipts {
+			return receipt.finished
+		}
+		return time.Time{}
+	}
+	if got := receiptTime(); !got.Equal(t0) {
+		t.Fatalf("initial completion finish %v, want %v", got, t0)
+	}
+	jobCommandAt(t, e, command.Request{Op: command.Resume, First: "reopen"}, contract.ResumeJobRequest{}, workerChoices(e, 2))
+	if got := receiptTime(); !got.IsZero() {
+		t.Fatalf("reopening left a terminal completion in the control image: %v", got)
+	}
+	drainExpired(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		j, err := loadJob(v, "reopen")
+		if err != nil {
+			return err
+		}
+		if j.State != contract.StateQueued || j.Checkpoint == nil {
+			t.Fatal("lost reopened job")
+		}
+		if _, err := loadControl(v, "expired"); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expiry blocked: %v", err)
+		}
+		return nil
+	}))
+}
+
+func drainExpired(t *testing.T, e *executor) {
+	event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(time.Hour).UnixNano()}
+	for {
+		receipt := applyEvent(t, e, event, workerChoices(e, 2))
+		var result pruneResult
+		must(t, json.Unmarshal(receipt.Result, &result))
+		if result.Next == 0 {
+			return
+		}
+		event.Ordinal = result.Next
+	}
+}
+
+func TestFreshSeedCheckpoints(t *testing.T) {
+	env := newEnv(t)
+	env.submit(spec("worker"))
+	grant := env.start("m", "s")
+	e, _, _ := migrateCommands(t, env)
+	var owners []uint64
+	verify := observeAssets(t, e)
+	for generation := int64(1); generation <= 3; generation++ {
+		p := contract.CheckpointPublication{Ref: grant, Machine: "m", Session: "s", Checkpoint: contract.FileCheckpoint{Generation: generation, Files: contract.FileManifest{"state": ref(int(generation))}}, Marker: ref(4)}
+		got, _, err := workerCommand(t, e, command.PublishCheckpoint, p, 2)
+		must(t, err)
+		var ack contract.CheckpointAck
+		must(t, json.Unmarshal(got.Result, &ack))
+		if !ack.Accepted {
+			t.Fatalf("checkpoint %d: %+v", generation, ack)
+		}
+		owners = append(owners, e.data.Current().Sequence)
+	}
+	verify()
+	code := 0
+	_, _, err := workerCommand(t, e, command.Complete, contract.AttemptResult{Ref: grant, Machine: "m", Session: "s", Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute}, 2)
+	must(t, err)
+	verify()
+	drainExpired(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		for _, owner := range owners {
+			for _, space := range []paged.Space{paged.Checkpoint, paged.LaunchFiles} {
+				r, err := v.Seek(paged.Key{Space: space, Owner: owner})
+				if err != nil && err != io.EOF {
+					return err
+				}
+				if r.Owner == owner && r.Space == space {
+					t.Fatalf("checkpoint payload survived: %v", r.Key)
+				}
+			}
+		}
+		return nil
+	}))
+}
+
+func TestCancelledSubmissionLinks(t *testing.T) {
+	e, _, _ := migrateCommands(t, newEnv(t))
+	s := spec("never")
+	s.SubmissionKey = "cancel"
+	jobCommandAt(t, e, command.Request{Op: command.CancelKey}, map[string]string{"project": s.Project, "submission_key": s.SubmissionKey}, workerChoices(e, 2))
+	receipt, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+	var id string
+	must(t, json.Unmarshal(receipt.Result, &id))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		j, err := loadControl(v, id)
+		if err != nil {
+			return err
+		}
+		if j.State != contract.StateCancelled {
+			t.Fatalf("state: %v", j.State)
+		}
+		key, err := store.PagedData(v, store.Jobs, id)
+		if err != nil {
+			return err
+		}
+		row := store.RowNumber(key)
+		_, err = readLinks(v, row)
+		return err
+	}))
+}
+
+func longBindingFixture(t *testing.T) (*env, *executor) {
+	t.Helper()
+	env := newEnv(t)
+	s := spec("large")
+	s.Project = strings.Repeat("a", 2<<20)
+	s.SubmissionKey = "bound"
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"large", "later"} {
+			jobSpec := s
+			if id == "later" {
+				jobSpec = spec("later")
+			}
+			if err := tx.PutJob(&store.Job{ID: id, Spec: jobSpec, State: contract.StateCancelled, FinishedAt: tptr(t0), Queued: t0, Revision: 1}); err != nil {
+				return err
+			}
+		}
+		return tx.PutSubmission(&store.Submission{Project: s.Project, Key: s.SubmissionKey, Job: "large"})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	return env, e
+}
+
+func TestDetachedLongBinding(t *testing.T) {
+	_, e := longBindingFixture(t)
+	drainExpired(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		for _, table := range []string{store.Jobs, store.Submissions} {
+			if _, more, err := store.NextRow(v, table, paged.Key{}); err != nil || more {
+				t.Fatalf("retained %s: %v", table, err)
+			}
+		}
+		return nil
+	}))
+}
+
+// Pause at the point where the paged reader has pinned its input root.
+type expiryPinContext struct {
+	context.Context
+	meter *paged.ReadMeter
+	onPin func()
+}
+
+func (c expiryPinContext) Value(key any) any {
+	v := c.Context.Value(key)
+	if meter, ok := v.(*paged.ReadMeter); ok && meter == c.meter {
+		c.onPin()
+	}
+	return v
+}
+
+func TestDetachedLongBindingLeavesWriterFree(t *testing.T) {
+	env, e := longBindingFixture(t)
+	must(t, e.ensureRetention(t.Context()))
+	m := readMember(t, env, e)
+	m.cluster = "test"
+	in, err := (command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(time.Hour).UnixNano()}).Input()
+	must(t, err)
+	decide := func(ctx context.Context) (shared.Candidate, error) {
+		f, err := m.choices(2, 0)
+		if err != nil {
+			return shared.Candidate{}, err
+		}
+		c, _, err := m.Decide(ctx, 2, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil)
+		return c, err
+	}
+	var meter paged.ReadMeter
+	pinned, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := decide(expiryPinContext{Context: meter.Context(ctx), meter: &meter, onPin: sync.OnceFunc(func() {
+			close(pinned)
+			<-resume
+		})})
+		finished <- err
+	}()
+	select {
+	case <-pinned:
+	case err := <-finished:
+		t.Fatalf("expiry finished before pinning: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	checkin := make(chan error, 1)
+	checkinStart := time.Now()
+	go func() {
+		c := workerRound(1)
+		c.Sample.At = env.clock.Now()
+		_, err := m.Checkin(ctx, c)
+		checkin <- err
+	}()
+	select {
+	case err := <-checkin:
+		must(t, err)
+		t.Logf("check-in while the expiry pin was paused: %v", time.Since(checkinStart))
+	case <-ctx.Done():
+		t.Fatal("check-in waited for expiry preparation")
+	}
+	unblock()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, paged.ErrBase) {
+			t.Fatalf("expiry used a stale base: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	must(t, e.data.Read(ctx, func(v *paged.View) error {
+		_, err := loadControl(v, "large")
+		return err
+	}))
+	var retryMeter paged.ReadMeter
+	start := time.Now()
+	c, err := decide(retryMeter.Context(ctx))
+	must(t, err)
+	t.Logf("long binding read %d bytes, total %v, writer wait %v, prepare and execute %v, publish %v",
+		retryMeter.Bytes.Load(), time.Since(start), c.Timing.Wait, c.Timing.Prepare, c.Timing.Apply)
+	if retryMeter.Bytes.Load() < 2<<20 {
+		t.Fatal("expiry did not read the large binding")
+	}
+	must(t, e.data.Read(ctx, func(v *paged.View) error {
+		if _, err := loadControl(v, "large"); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("fresh expiry did not detach the long binding: %v", err)
+		}
+		return nil
+	}))
+}
+
+func TestDetachedPreUpgradeInlineJob(t *testing.T) {
+	env := newEnv(t)
+	e, _, _ := migrateCommands(t, env)
+	s := spec("inline")
+	s.SubmissionKey = "inline"
+	got, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+	var id string
+	must(t, json.Unmarshal(got.Result, &id))
+	c := workerRound(1)
+	c.ControlBytes, c.SetupPermits = contract.ControlBytes, 1
+	c.Sample.At = time.Unix(0, workerChoices(e, 2).Clock)
+	checkinCommand(t, e, c, 2)
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	c.Round++
+	c.Sample.Sequence++
+	c.Sample.At = time.Unix(0, workerChoices(e, 2).Clock)
+	c.Staged = checkinCommand(t, e, c, 2).Offers
+	if len(c.Staged) != 1 {
+		t.Fatalf("inline job offers: %v", c.Staged)
+	}
+	c.Round++
+	c.Sample.Sequence++
+	c.Sample.At = time.Unix(0, workerChoices(e, 2).Clock)
+	launch := find(checkinCommand(t, e, c, 2), contract.ActStart)
+	if launch == nil || launch.Ref.Job != id {
+		t.Fatal("inline job did not start")
+	}
+	code := 0
+	_, _, err := workerCommand(t, e, command.Complete, contract.AttemptResult{
+		Ref: launch.Ref, Machine: c.Machine, Session: c.Session, Success: true,
+		ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute,
+	}, 2)
+	must(t, err)
+	editRetentionFixture(t, e, func(b *paged.Batch) error {
+		key, err := store.PagedData(b.View(), store.Jobs, id)
+		if err != nil {
+			return err
+		}
+		job, err := loadControl(b.View(), id)
+		if err != nil {
+			return err
+		}
+		if job.SpecRef != 0 || job.Attempt != 1 {
+			t.Fatalf("fixture is not an inline job with a completed grant: spec=%d attempt=%d", job.SpecRef, job.Attempt)
+		}
+		// Older inline publications did not persist compact live references.
+		return b.Delete(store.JobLinksKey(store.RowNumber(key)))
+	})
+	must(t, e.ensureRetention(t.Context()))
+	drainExpired(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		for table, key := range map[string]string{
+			store.Jobs: id, store.Submissions: store.SubmissionID(s.Project, s.SubmissionKey),
+			store.Attempts: store.AttemptID(launch.Ref),
+		} {
+			if _, err := store.PagedData(v, table, key); !errors.Is(err, paged.ErrMissing) {
+				t.Fatalf("pre-upgrade inline job left %s behind: %v", table, err)
+			}
+		}
+		return v.Verify()
+	}))
+}
+
+func editRetentionFixture(t *testing.T, e *executor, edit func(*paged.Batch) error) {
+	t.Helper()
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(t.Context(), base, next, edit))
+}
+
+func TestDetachedCutoverHistory(t *testing.T) {
+	dir := t.TempDir()
+	dump, db := filepath.Join(dir, "dump"), filepath.Join(t.TempDir(), "queue.db")
+	var lines bytes.Buffer
+	enc := json.NewEncoder(&lines)
+	must(t, enc.Encode(map[string]any{"kind": "header", "release": "r6.77", "snapshot_at": t0}))
+	for _, id := range []string{"cancelled", "unstarted", "before-seed"} {
+		must(t, enc.Encode(map[string]any{"kind": "job", "id": id, "state": "queued", "queued": t0.Add(-time.Hour), "attempt": 1, "spec": spec("task")}))
+	}
+	must(t, os.WriteFile(dump, lines.Bytes(), 0600))
+	_, err := cutover.Import(dump, db, contract.NewFakeClock(t0))
+	must(t, err)
+	env := envFromDB(t, db)
+	_, err = env.q.Cancel(t.Context(), "before-seed")
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	jobCommandAt(t, e, command.Request{Op: command.Cancel, First: "cancelled"}, nil, workerChoices(e, 2))
+	page, err := readMember(t, env, e).Ledger(t.Context(), "cancelled", 0, -1, 100)
+	must(t, err)
+	if page.Complete || len(page.Entries) != 1 || page.Entries[0].State != string(contract.StateCancelled) {
+		t.Fatalf("expected cancellation without a creation entry: %+v", page)
+	}
+
+	drainExpired(t, e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		for _, id := range []string{"cancelled", "before-seed"} {
+			if _, err := loadControl(v, id); !errors.Is(err, paged.ErrMissing) {
+				t.Fatalf("verified import %q did not expire: %v", id, err)
+			}
+		}
+		return nil
+	}))
+}
+
+// An actual writer can introduce new payloads without changing a list
+// in the test. Every decision-owned range must have a durable job owner.
+func observeAssets(t *testing.T, e *executor) func() {
+	seen := map[paged.Key]bool{}
+	e.data.ObserveBind = func(k paged.Key) {
+		switch k.Space {
+		case paged.Configuration, paged.Fact, paged.Receipt, paged.Fence, paged.Counter, paged.Event, paged.Log, paged.History, paged.Piece, paged.Column, paged.Lookup, paged.Work, paged.Worker, paged.RetiredSession, paged.Extension, paged.Demand, paged.DemandMember, paged.Expiry, paged.Maintenance, paged.Receiver, paged.Delivery, paged.Fragment, paged.Attempt:
+			return
+		}
+		if k.Owner > 0 && k.Owner < 1<<63 {
+			seen[paged.Key{Space: k.Space, Owner: k.Owner}] = true
+		}
+	}
+	return func() {
+		t.Helper()
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			prefix := maintenanceKey(jobAssets, 0)
+			for r, err := v.Seek(prefix); ; r, err = v.Next(r.Key) {
+				if err == io.EOF || err == nil && (r.Space != prefix.Space || r.Owner != prefix.Owner) {
+					break
+				}
+				if err != nil {
+					return err
+				}
+				var keys []paged.Key
+				if err := readJSON(v, r.Key, &keys); err != nil {
+					return err
+				}
+				for _, k := range keys {
+					delete(seen, k)
+				}
+			}
+			for k := range seen {
+				t.Errorf("published job payload without an owner: %v", k)
+			}
+			return nil
+		}))
+	}
+}
+
+func TestHistoricalFamilyDoesNotBlockExpiry(t *testing.T) {
+	for _, ageJournal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("aged=%t", ageJournal), func(t *testing.T) {
+			env := newEnv(t)
+			keyed := spec("historical")
+			keyed.SubmissionKey = "historical"
+			historical := env.submit(keyed)
+			_, err := env.q.Cancel(t.Context(), historical.ID)
+			must(t, err)
+			e, _, _ := migrateCommands(t, env)
+			editRetentionFixture(t, e, func(b *paged.Batch) error {
+				return b.Delete(store.SeedExpiryKey())
+			})
+			if ageJournal {
+				editRetentionFixture(t, e, func(b *paged.Batch) error {
+					_, err := store.EditPaged(b, b.View().Root().Sequence+1, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
+						for row, more, err := store.NextRow(b.View(), "changes", paged.Key{}); more || err != nil; row, more, err = store.NextRow(b.View(), "changes", paged.Key{}) {
+							if err != nil {
+								return false, err
+							}
+							if err := tx.PruneRow("changes", row); err != nil {
+								return false, err
+							}
+						}
+						return true, nil
+					})
+					return err
+				})
+			}
+			submit := func(name string) string {
+				out, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, spec(name), workerChoices(e, 2))
+				var id string
+				must(t, json.Unmarshal(out.Result, &id))
+				jobCommandAt(t, e, command.Request{Op: command.Cancel, First: id}, nil, workerChoices(e, 2))
+				return id
+			}
+			partial, eligible := submit("partial"), submit("eligible")
+			editRetentionFixture(t, e, func(b *paged.Batch) error {
+				_, err := store.EditPaged(b, b.View().Root().Sequence+1, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
+					return true, store.LookupRows(b.View(), store.Ledger, "job", partial, func(row int64) error {
+						return tx.PruneRow(store.Ledger, row)
+					})
+				})
+				return err
+			})
+			drainExpired(t, e)
+			must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+				for _, id := range []string{historical.ID, partial} {
+					if _, err := loadJob(v, id); err != nil {
+						t.Fatalf("lost retained job %q: %v", id, err)
+					}
+				}
+				if _, err := loadJob(v, eligible); !errors.Is(err, paged.ErrMissing) {
+					t.Fatalf("unrelated family did not drain: %v", err)
+				}
+				if _, err := store.PagedData(v, store.Submissions, store.SubmissionID(keyed.Project, keyed.SubmissionKey)); err != nil {
+					t.Fatal(err)
+				}
+				return v.Verify()
+			}))
+			dir := t.TempDir()
+			must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(dir, "projection.db")))
+			var report bytes.Buffer
+			must(t, RehearseUpgrade(t.Context(), dir, &report))
+			for _, finding := range []string{
+				fmt.Sprintf("id=%q reader=ExpiryEvidence reason=%q", historical.ID, "missing verified conversion attempt and ledger baseline"),
+				fmt.Sprintf("id=%q reader=ExpiryEvidence reason=%q", partial, "missing creation ledger entry"),
+			} {
+				if !strings.Contains(report.String(), finding) {
+					t.Fatalf("missing %s in %s", finding, &report)
+				}
+			}
+		})
+	}
+}
+
+func TestDetachedCompletionReceipts(t *testing.T) {
+	env := newEnv(t)
+	past := t0.Add(-2 * RecordRetention)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"old", "retained", "reopened"} {
+			j := &store.Job{ID: id, Spec: spec("task"), Notify: "done", State: contract.StateFailed, Queued: past, FinishedAt: &past, Revision: 1}
+			if id == "retained" {
+				j.FinishedAt = tptr(t0.Add(-contract.WebhookRetention + time.Nanosecond))
+			}
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+			if err := tx.RecordCompletion(id, contract.WebhookOutcome{Delivered: true}); err != nil {
+				return err
+			}
+			if id == "reopened" {
+				j.State, j.FinishedAt, j.WaitingSince = contract.StateQueued, nil, t0
+				if err := tx.PutJob(j); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	// Give the retained job an older finish than its separate receipt.
+	editRetentionFixture(t, e, func(b *paged.Batch) error {
+		_, err := store.EditPaged(b, b.View().Root().Sequence+1, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
+			j, err := loadControl(b.View(), "retained")
+			if err != nil {
+				return false, err
+			}
+			j.FinishedAt = &past
+			return true, tx.PutJob((*store.PagedJob)(j))
+		})
+		return err
+	})
+	must(t, e.ensureRetention(t.Context()))
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		for _, id := range []string{"old", "retained", "reopened"} {
+			var outcome contract.WebhookOutcome
+			ok, err := pagedRow(v, store.CompletionDeliveries, id, &outcome)
+			if err != nil || ok != (id != "old") || ok && !outcome.Delivered {
+				t.Fatalf("%s receipt present=%t outcome=%+v err=%v", id, ok, outcome, err)
+			}
+		}
+		return v.Verify()
+	}))
+}
+
+func TestRetentionAuditSealedHistory(t *testing.T) {
+	ctx := t.Context()
+	env := newEnv(t)
+	job := env.submit(spec("conversion"))
+	grant := env.start("m", "s")
+	must(t, env.complete("m", "s", grant, true, contract.OutcomeAccepted, nil))
+	env.checkin("m", "s")
+	env.checkin("m", "s")
+	j, err := env.q.db.StartJournal()
+	must(t, err)
+	t.Cleanup(func() { j.Close() })
+	historyDir := t.TempDir()
+	seedPath := filepath.Join(historyDir, "seed.db")
+	_, err = j.BackupSeed(ctx, memberfs.Paths{Queue: seedPath, Log: filepath.Join(historyDir, "log.db")})
+	must(t, err)
+	seed, err := store.OpenSeed(seedPath)
+	must(t, err)
+	t.Cleanup(func() { seed.Close() })
+	memberDir := filepath.Join(historyDir, "member")
+	must(t, os.Mkdir(memberDir, 0700))
+	e := testExecutor(t, memberDir)
+	must(t, seed.ConvertSeed(ctx, e.data))
+	root := e.data.Current()
+	cluster := fmt.Sprintf("%x", root.Cluster)
+	manifest := func() store.Manifest {
+		return store.Manifest{Cluster: cluster, Membership: []byte("test-voter"), Inventory: strings.NewReader("test-inventory")}
+	}
+	later := env.submit(spec("during conversion"))
+	_, err = env.q.Cancel(ctx, later.ID)
+	must(t, err)
+	must(t, j.FinishSeed(ctx, seed, e.data, manifest()))
+	root = e.data.Current()
+	logRoot, err := os.OpenRoot(t.TempDir())
+	must(t, err)
+	defer logRoot.Close()
+	_, err = j.IssueSeed(ctx, 1, manifest(), e.data, logRoot, func(_ *os.Root, _ store.ReplicaID, bind func() error) error {
+		return bind()
+	})
+	must(t, err)
+	must(t, seed.Close())
+	copyFixtureDB(t, env.cfg.DB, filepath.Join(historyDir, "queue.db"))
+	copyFixtureDB(t, seedPath, filepath.Join(e.scratch, "seed.db"))
+
+	pin, err := store.SeedPin(seedPath)
+	must(t, err)
+	verified := false
+	must(t, store.ConversionHistory(ctx, historyDir, cluster, pin, func(int64, bool) {}, func(sequence uint64, tx *store.Tx) error {
+		baseline, found, err := tx.ConversionJob(job.ID)
+		if err != nil || !found || !slices.Equal(baseline.Attempts, []string{store.AttemptID(grant)}) || len(baseline.Ledger) == 0 || sequence != root.Sequence {
+			t.Fatalf("invalid conversion history: seq=%d found=%t baseline=%+v err=%v", sequence, found, baseline, err)
+		}
+		if _, found, err := tx.ConversionJob(later.ID); err != nil || !found {
+			t.Fatalf("sealed seed omitted final journal tail: found=%t err=%v", found, err)
+		}
+		verified = true
+		return nil
+	}))
+	if !verified {
+		t.Fatal("conversion was not verified")
+	}
+
+	clean := t.TempDir()
+	must(t, paged.CopySeed(ctx, e.scratch, filepath.Join(clean, "projection.db")))
+	proof := filepath.Join(e.scratch, retentionProofFile)
+	must(t, RehearseUpgrade(ctx, clean, io.Discard, historyDir, proof))
+	good, err := os.ReadFile(proof)
+	must(t, err)
+	must(t, os.WriteFile(proof, bytes.Replace(good, []byte(pin), []byte("wrong-pin"), 1), 0600))
+	// Move the fixture into its serving term so the member can take a read barrier.
+	jobCommandAt(t, e, command.Request{Op: command.SetSetting, First: "serving"}, true, workerChoices(e, 2))
+	m := readMember(t, env, e)
+	before := e.data.Current()
+	if err := m.importRetentionProof(ctx); !errors.Is(err, store.ErrManifest) || e.data.Current() != before {
+		t.Fatalf("mismatched proof changed the queue: %v", err)
+	}
+	must(t, os.WriteFile(proof, good, 0600))
+	editRetentionFixture(t, e, func(b *paged.Batch) error {
+		if err := b.Delete(store.SeedExpiryKey()); err != nil {
+			return err
+		}
+		for _, id := range []string{job.ID, later.ID} {
+			key, err := store.PagedData(b.View(), store.Jobs, id)
+			if err != nil {
+				return err
+			}
+			if err := b.Delete(store.JobLinksKey(store.RowNumber(key))); err != nil {
+				return err
+			}
+		}
+		_, err := store.EditPaged(b, b.View().Root().Sequence+1, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
+			row, err := store.PagedData(b.View(), store.Attempts, store.AttemptID(grant))
+			if err != nil {
+				return false, err
+			}
+			return true, tx.PruneRow(store.Attempts, store.RowNumber(row))
+		})
+		return err
+	})
+	dir := t.TempDir()
+	must(t, paged.CopySeed(ctx, e.scratch, filepath.Join(dir, "projection.db")))
+	var report bytes.Buffer
+	must(t, RehearseUpgrade(ctx, dir, &report, historyDir))
+	for _, fragment := range []string{"conversion=verified", "missing conversion attempt", "status=complete"} {
+		if !strings.Contains(report.String(), fragment) {
+			t.Fatalf("missing %q: %s", fragment, &report)
+		}
+	}
+	// Exercise the serving maintenance entry, including the live seal and
+	// seed paths. The eligible imported job needs its hypothetical marker,
+	// while the older proof must not excuse the other job's missing grant.
+	before = e.data.Current()
+	m.config.DB = filepath.Join(historyDir, "queue.db")
+	env.clock.Advance(RecordRetention + time.Hour)
+	var servingReport bytes.Buffer
+	func() {
+		previous := log.Writer()
+		log.SetOutput(&servingReport)
+		defer log.SetOutput(previous)
+		must(t, m.PruneRecords(ctx))
+		must(t, m.PruneRecords(ctx))
+	}()
+	if e.data.Current() != before {
+		t.Fatal("report-only retention published a queue decision")
+	}
+	for _, fragment := range []string{
+		fmt.Sprintf("outcome=mark id=%q", later.ID),
+		fmt.Sprintf("outcome=detach id=%q", later.ID),
+		fmt.Sprintf("outcome=unconfirmed-marker id=%q", job.ID),
+		fmt.Sprintf("outcome=retain id=%q", job.ID),
+		"eligible=1 ambiguous=1 markers=1 conversion_complete=true",
+	} {
+		if strings.Count(servingReport.String(), fragment) != 1 {
+			t.Fatalf("expected one %q in serving report: %s", fragment, &servingReport)
+		}
+	}
+	must(t, m.importRetentionProof(ctx))
+	imported := e.data.Current()
+	must(t, m.importRetentionProof(ctx))
+	if e.data.Current() != imported {
+		t.Fatal("retry published conversion evidence twice")
+	}
+	drainExpired(t, e)
+	must(t, e.data.Read(ctx, func(v *paged.View) error {
+		if _, err := loadJob(v, job.ID); err != nil {
+			t.Fatalf("proof for an older snapshot expired an ambiguous job: %v", err)
+		}
+		if _, err := loadJob(v, later.ID); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("verified imported job did not expire: %v", err)
+		}
+		if marker, err := v.Seek(historyEvidenceKey(later.ID)); err != nil && err != io.EOF || marker.Key == historyEvidenceKey(later.ID) {
+			t.Fatalf("detached family left import evidence: %v %v", marker.Key, err)
+		}
+		return v.Verify()
+	}))
+	err = store.ConversionHistory(ctx, historyDir, cluster, "another-pin", func(int64, bool) {}, func(uint64, *store.Tx) error {
+		t.Fatal("accepted a different projection's seed")
+		return nil
+	})
+	if !errors.Is(err, store.ErrManifest) {
+		t.Fatal(err)
+	}
+}

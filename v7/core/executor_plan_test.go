@@ -85,7 +85,7 @@ func TestPlanReplacement(t *testing.T) {
 	old := submit("old")
 	jobCommandAt(t, r, command.Request{Op: command.Cancel, First: old}, nil, workerChoices(r, 2))
 	must(t, r.data.Read(t.Context(), r.finished.refresh))
-	event := command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(time.Hour).UnixNano()}
+	event := command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(time.Hour).UnixNano()}
 	for {
 		got := applyEvent(t, r, event, workerChoices(r, 2))
 		var out pruneResult

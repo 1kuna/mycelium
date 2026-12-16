@@ -6,7 +6,9 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"reflect"
 	"slices"
 	"strings"
@@ -133,6 +135,26 @@ func TestLoadMemberReads(t *testing.T) {
 				t.Fatalf("ack returned %d heads after %d pages", len(remaining), ack.Pages.Load())
 			}
 		}
+	}
+}
+
+// Check-in updates the control image before retention enters the writer.
+func TestLoadExpiryTurn(t *testing.T) {
+	e, event := checkDetachedSharedInput(t, false)
+	must(t, e.primePlanner(t.Context(), 2))
+	must(t, e.ensureRetention(t.Context()))
+	in, err := event.Input()
+	must(t, err)
+	checkinCommand(t, e, workerRound(1), 2)
+	f := workerChoices(e, 2)
+	ctx := t.Context()
+	var meter paged.ReadMeter
+	owner := terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: 2, exec: e}
+	candidate, _, err := owner.Decide(meter.Context(ctx), 2, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil)
+	must(t, err)
+	t.Logf("expiry writer prepare %v, publish %v, read %d bytes", candidate.Timing.Prepare, candidate.Timing.Apply, meter.Bytes.Load())
+	if meter.Bytes.Load() >= 1<<20 {
+		t.Fatal("expiry read the unrelated live family's payload")
 	}
 }
 

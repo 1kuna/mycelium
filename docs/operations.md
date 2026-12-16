@@ -359,6 +359,59 @@ and published bytes. If approval stops because the queue is down, restore
 queue authority first. A signature or digest refusal requires investigating
 the publisher and fixing forward. Keep the running service in charge.
 
+### Diagnose queue retention on a copy
+
+Queue releases use normal online approval. This release runs record
+retention in report-only mode. The queue service log entries prefixed
+`queue retention report:` give the cutoff, roots, verified conversion
+sequence, eligible family IDs and sizes, retained families and reasons, and
+the job IDs and rows that would receive conversion evidence. The final entry
+gives totals and indicates whether conversion verification completed.
+Keep the log private. Record retention publishes no decisions in this release.
+
+Run the serving-reader diagnostic against an isolated, consistent SQLite
+backup named `projection.db`. A nonempty WAL or rollback journal stops the
+check. The diagnostic records its root and retention cutoff at the start,
+streams progress and findings, and marks the report complete after the final
+reader finishes. Keep the report private.
+
+```sh
+python3 scripts/v7-deploy.py --rehearse-queue-upgrade COPY_DIR
+```
+
+To compare conversion history, put isolated, checkpointed copies of the
+fenced source `queue.db` and the final conversion `seed.db` in a second
+directory. The diagnostic checks the seed checksum and pin, the source seal
+for the projection's cluster, and the exact job, attempt and ledger rows at
+the sealed sequence. It reports gaps without modifying either copy.
+
+```sh
+myce queue upgrade --dry-run COPY_DIR HISTORY_DIR
+```
+
+To retain verified conversion evidence in the running queue, add an absolute
+output path for a proof file. The audit publishes the private file after
+checking the sealed baseline against the copy. Publish the finished file
+by atomic rename as `retention-proof.jsonl` in the serving member's private
+directory after an enablement release. The importer checks the live seed
+pin, attempt identities and ledger prefix outside the writer, then records
+confirmed evidence in bounded decisions. Import progress survives a restart. At
+expiry the regular age, custody, references and receipt rules still apply.
+
+```sh
+myce queue upgrade --dry-run COPY_DIR HISTORY_DIR PROOF_FILE
+```
+
+The deploy driver also supports explicit offline approval for a returned
+single writer. If you configure it, give the private `queue_upgrade` object a
+queue-host `shell`, absolute or `~/` paths for `member` and `binary`, the
+qualified release `artifact` name, and idempotent `stop` and `start` command
+arrays. The driver stages and verifies the executable before pausing the
+service. A restart guard selects the executable matching the committed
+release approval and restarts the queue after interruption.
+
+### Deploy configuration
+
 `DEPLOY_CONFIG` is a private JSON file. Never commit it:
 
 ```json

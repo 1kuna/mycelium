@@ -51,6 +51,7 @@ const (
 	Preflight          Op = 33
 	ProjectWheel       Op = 34
 	Reprioritize       Op = 35
+	ImportJobHistory   Op = 36
 
 	// Fixed-size observations. A delivery or sweep result identifies one
 	// committed obligation. The selected rows and retry state live at base.
@@ -125,7 +126,7 @@ func (op Op) shape() shape {
 	switch op {
 	case Submit, Replicas, QueueReplicas, CancelKey, AddExtension, SetPolicy,
 		SetParity, RemoveParity, Checkin, Complete, PublishCheckpoint, AppendLogs,
-		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight:
+		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight, ImportJobHistory:
 		return body
 	case RenewBlob, RenewResume:
 		return first

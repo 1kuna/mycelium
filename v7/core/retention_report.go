@@ -1,0 +1,209 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"path/filepath"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/store"
+)
+
+// PruneRecords is report-only for this release. The serving maintenance loop
+// enters here and never reaches the decision-publishing retention pass.
+func (m *Member) PruneRecords(ctx context.Context) error {
+	if !m.retentionReported.CompareAndSwap(false, true) {
+		return nil
+	}
+	if err := m.reportRetention(ctx); err != nil {
+		m.retentionReported.Store(false)
+		return err
+	}
+	return nil
+}
+
+func (m *Member) reportRetention(ctx context.Context) (err error) {
+	clock := contract.SystemClock{}
+	start := clock.Now()
+	cutoff := m.clock.Now().Add(-RecordRetention)
+	root := m.exec.data.Current()
+	log.Printf("queue retention report: status=incomplete root=%x sequence=%d cutoff=%s", root.Digest, root.Sequence, cutoff.UTC().Format(time.RFC3339Nano))
+	defer func() {
+		if err != nil {
+			log.Printf("queue retention report: status=incomplete elapsed=%s reason=%q", clock.Now().Sub(start), err)
+		}
+	}()
+
+	meter := new(paged.ReadMeter)
+	ctx = meter.Context(ctx)
+	if err := m.exec.ensureRetention(ctx); err != nil {
+		return err
+	}
+	witnesses, conversionErr := m.reportConversion(ctx)
+	if conversionErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("queue retention report: phase=conversion status=incomplete reason=%q", conversionErr)
+	}
+	var eligible, ambiguous, examined int
+	lastProgress := clock.Now()
+	err = m.reportRetentionRows(ctx, func(v *paged.View, next uint64) (uint64, error) {
+		x := new(jobExpiry)
+		root := v.Root()
+		count := 0
+		if err := x.selectFamily(v, next, func(row int64) (*pagedJob, []int64, error) {
+			count++
+			return m.exec.retention.familyAt(root, row, cutoff, witnesses)
+		}); err != nil {
+			return next, err
+		}
+		examined += count
+		for _, finding := range x.findings {
+			ambiguous++
+			log.Printf("queue retention report: root=%x outcome=retain id=%q reason=%q", root.Digest, finding.id, finding.reason)
+		}
+		if len(x.family) != 0 {
+			eligible++
+			log.Printf("queue retention report: root=%x outcome=detach id=%q members=%d", root.Digest, x.root.ID, len(x.family))
+		}
+		if clock.Now().Sub(lastProgress) >= 2*time.Second {
+			log.Printf("queue retention report: phase=eligibility elapsed=%s rows=%d pages=%d bytes=%d", clock.Now().Sub(start), examined, meter.Pages.Load(), meter.Bytes.Load())
+			lastProgress = clock.Now()
+		}
+		return x.next, nil
+	})
+	if err == nil {
+		log.Printf("queue retention report: status=complete elapsed=%s rows=%d pages=%d bytes=%d eligible=%d ambiguous=%d markers=%d conversion_complete=%t", clock.Now().Sub(start), examined, meter.Pages.Load(), meter.Bytes.Load(), eligible, ambiguous, len(witnesses), conversionErr == nil)
+	}
+	return err
+}
+
+// reportConversion uses the same sealed-source and surviving-prefix proof as
+// proof import. Verified witnesses are local to the report. As in the importer,
+// a witness applies only to the same job identity and row.
+func (m *Member) reportConversion(ctx context.Context) (map[int64]string, error) {
+	var pin string
+	var root paged.Root
+	err := m.bulkRead(ctx, func(v *paged.View) error {
+		root = v.Root()
+		var err error
+		pin, err = v.ConversionPin()
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("queue retention report: phase=verify-conversion root=%x", root.Digest)
+	witnesses := make(map[int64]string)
+	seedPath := filepath.Join(m.exec.scratch, "seed.db")
+	clock := contract.SystemClock{}
+	start := clock.Now()
+	batchStart := start
+	var rows, bytes, batchBytes int64
+	err = store.ConversionHistoryFiles(ctx, m.config.DB, seedPath, fmt.Sprintf("%x", root.Cluster), pin, func(n int64, row bool) {
+		bytes += n
+		batchBytes += n
+		if batchBytes >= 1<<20 {
+			// Space the checksum reads between foreground work, using the
+			// same duty cycle as the serving expiry scan.
+			select {
+			case <-ctx.Done():
+			case <-clock.After(3 * clock.Now().Sub(batchStart)):
+			}
+			batchStart, batchBytes = clock.Now(), 0
+		}
+		if row {
+			rows++
+			if rows%16384 == 0 {
+				log.Printf("queue retention report: phase=verify-conversion elapsed=%s rows=%d bytes=%d", clock.Now().Sub(start), rows, bytes)
+			}
+		}
+	}, func(sequence uint64, seed *store.Tx) error {
+		if sequence > root.Sequence {
+			return store.ErrManifest
+		}
+		log.Printf("queue retention report: phase=conversion sequence=%d baseline=verified rows=%d bytes=%d", sequence, rows, bytes)
+		return m.reportRetentionRows(ctx, func(v *paged.View, next uint64) (uint64, error) {
+			if err := bindRetentionProof(v, retentionProofHeader{Pin: pin, Sequence: sequence}, v.Root().Sequence); err != nil {
+				return next, err
+			}
+			return scanRows(v, store.Jobs, next, func(row int64) (bool, error) {
+				return false, reportWitness(v, seed, row, witnesses)
+			})
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return witnesses, nil
+}
+
+func reportWitness(v *paged.View, seed *store.Tx, row int64, witnesses map[int64]string) error {
+	visible, err := store.VisibleJobRow(v, row)
+	if err != nil || !visible {
+		return err
+	}
+	id, err := deliveryColumn(v, store.Jobs, row, "id")
+	if err != nil {
+		return reportUnconfirmed(v, fmt.Sprintf("jobs/%d", row), err)
+	}
+	j, err := loadControl(v, id)
+	if err != nil {
+		return reportUnconfirmed(v, id, err)
+	}
+	if j.SpecRef != store.Column(store.Jobs, row, "data").Seq {
+		return nil
+	}
+	baseline, found, err := seed.ConversionJob(id)
+	if err != nil {
+		return reportUnconfirmed(v, id, err)
+	}
+	if !found {
+		return reportUnconfirmed(v, id, uncertainExpiry{"job missing from the verified conversion"})
+	}
+	if _, err := conversionBaseline(id, baseline).witness(v); err != nil {
+		return reportUnconfirmed(v, id, err)
+	}
+	witnesses[row] = id
+	log.Printf("queue retention report: root=%x outcome=mark id=%q row=%d", v.Root().Digest, id, row)
+	return nil
+}
+
+func reportUnconfirmed(v *paged.View, id string, err error) error {
+	if !isUncertainExpiry(err) {
+		return err
+	}
+	log.Printf("queue retention report: root=%x outcome=unconfirmed-marker id=%q reason=%q", v.Root().Digest, id, err)
+	return nil
+}
+
+// Match the serving expiry batch size and duty cycle. Each batch uses the
+// bulk reader, and waiting never holds that reader or a publishing lock.
+func (m *Member) reportRetentionRows(ctx context.Context, visit func(*paged.View, uint64) (uint64, error)) error {
+	clock := contract.SystemClock{}
+	var next uint64
+	for {
+		start := clock.Now()
+		err := m.bulkRead(ctx, func(v *paged.View) error {
+			n, err := visit(v, next)
+			if err == nil {
+				next = n
+			}
+			return err
+		})
+		stale := errors.Is(err, errExpiryBaseMoved)
+		if err != nil && !stale || err == nil && next == 0 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-clock.After(3 * clock.Now().Sub(start)):
+		}
+	}
+}

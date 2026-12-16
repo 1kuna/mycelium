@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -22,17 +23,18 @@ import (
 // leadership term through admission, publication and reply projection.
 type Member struct {
 	memberOwner
-	seal    *contract.TerminalSeal
-	exec    *executor
-	config  Config
-	clock   contract.Clock
-	cluster string
-	mu      sync.Mutex
-	opened  readiness
-	contact *Queue
-	sweep   sync.Mutex
-	demand  demandReader
-	planned time.Time // last ordered plan; ticks plan at most every memberPlanEvery
+	seal              *contract.TerminalSeal
+	exec              *executor
+	config            Config
+	clock             contract.Clock
+	cluster           string
+	mu                sync.Mutex
+	opened            readiness
+	contact           *Queue
+	sweep             sync.Mutex
+	demand            demandReader
+	retentionReported atomic.Bool
+	planned           time.Time // last ordered plan; ticks plan at most every memberPlanEvery
 }
 
 // Coalesce placement work independently of timer and loss checks.
@@ -145,7 +147,7 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if report, checkin := body.(contract.Checkin); checkin || req.Op == command.Complete || req.Op == command.Submit || req.Op == command.SubmitNotify {
 		stats := m.exec.data.Stats()
 		d := candidate.Timing
-		log.Printf("queue decision op=%d term=%d index=%d round=%d retry=%t duplicate=%t failed=%t elapsed=%s wait=%s prepare=%s agreement=%s apply=%s sync=%s concurrent_cleanup=%s live_bytes=%d pinned_bytes=%d readers=%d", req.Op, term, root.Index, report.Round, report.Retry, candidate.Duplicate, err != nil, m.clock.Now().Sub(start), d.Wait, d.Prepare, d.Agreement, d.Apply, d.Sync, d.Cleanup, root.Bytes, stats.PinnedBytes, stats.Readers)
+		log.Printf("queue decision op=%d term=%d index=%d round=%d retry=%t duplicate=%t failed=%t elapsed=%s wait=%s prepare=%s agreement=%s apply=%s sync=%s concurrent_cleanup=%s live_bytes=%d allocated_bytes=%d reusable_bytes=%d pinned_bytes=%d readers=%d", req.Op, term, root.Index, report.Round, report.Retry, candidate.Duplicate, err != nil, m.clock.Now().Sub(start), d.Wait, d.Prepare, d.Agreement, d.Apply, d.Sync, d.Cleanup, root.Bytes, stats.AllocatedBytes, stats.ReusableBytes, stats.PinnedBytes, stats.Readers)
 	}
 	if err != nil || project == nil {
 		return err

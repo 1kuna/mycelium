@@ -46,6 +46,9 @@ func (f *finishedJobs) expanded(v *paged.View, id string, load func() (*store.Jo
 	j, ok := f.views[id]
 	f.vmu.Unlock()
 	if ok {
+		if _, err := store.PagedData(v, store.Jobs, id); err != nil {
+			return nil, err
+		}
 		return j, nil
 	}
 	j, err := load()
@@ -139,6 +142,21 @@ func (f *finishedJobs) advanceBuilt(v *paged.View) error {
 		return nil
 	}
 	return f.st.advance(v)
+}
+
+// The fence removes all terminal membership at once. The pin's fence
+// also protects readers racing this cache update.
+func (f *finishedJobs) detach(rows []int64, parent string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.st == nil {
+		return
+	}
+	for _, row := range rows {
+		delete(f.st.done, row)
+		delete(f.st.live, row)
+	}
+	delete(f.st.families, parent)
 }
 
 // prime builds the index before the member serves. Built in the
@@ -334,6 +352,13 @@ func (f *finishedJobs) retained(v *paged.View, cutoff int64, visit func(row int6
 	}
 	f.mu.Unlock()
 	for _, row := range slices.Sorted(maps.Keys(kept)) {
+		visible, err := store.VisibleJobRow(v, row)
+		if err != nil {
+			return err
+		}
+		if !visible {
+			continue
+		}
 		if err := visit(row, kept[row]); err != nil && !errors.Is(err, paged.ErrMissing) {
 			return err
 		}

@@ -42,6 +42,27 @@ type terminalOwner struct {
 }
 
 func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
+	m, data, err := openReturned(ctx, id, root, seal, profile, dir, scratch, limits, config, alerts, install)
+	if err != nil {
+		return nil, nil, err
+	}
+	owner := m.memberOwner.(*terminalOwner)
+	if err := m.exec.prime(ctx, config.Clock); err != nil {
+		return nil, nil, errors.Join(err, m.Close(), data.Close())
+	}
+	if err := data.ReadDecision(ctx, m.exec.primeImportedRecipes); err != nil {
+		return nil, nil, errors.Join(err, m.Close(), data.Close())
+	}
+	if err := m.exec.primePlanner(ctx, seal.Term); err != nil {
+		return nil, nil, errors.Join(err, m.Close(), data.Close())
+	}
+	owner.collector.Go(func() { data.RunCollection(owner.ctx) })
+	return m, data, nil
+}
+
+// The signed retirement root and the physical writer binding must both
+// match before either startup or the offline upgrade can access a writer.
+func openReturned(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
 	if seal.Root != root.Digest || seal.Term != root.Term || seal.Index != root.Index || seal.Sequence != root.Sequence || hex.EncodeToString(root.Cluster[:]) != profile.Cluster || id == 0 || !seal.Valid(profile.SealKey, profile.Cluster, 1) || config.Clock == nil || alerts == nil || install == nil {
 		return nil, nil, shared.ErrInvalidBootstrap
 	}
@@ -67,21 +88,6 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 	m.contact = queueImage(Config{Clock: config.Clock})
 	m.contact.openedAt = config.Clock.Now()
 	m.demand = demandReader{clock: config.Clock, data: data, dir: scratch, cluster: profile.Cluster, generation: seal.Generation, barrier: m.transferBarrier}
-	if err := e.prime(ctx, config.Clock); err != nil {
-		stop()
-		return nil, nil, errors.Join(err, data.Close())
-	}
-	// A late worker settlement can name an imported attempt that has
-	// already left the live set. Warm its immutable recipe at open.
-	if err := data.ReadDecision(ctx, e.primeImportedRecipes); err != nil {
-		stop()
-		return nil, nil, errors.Join(err, data.Close())
-	}
-	if err := e.primePlanner(ctx, seal.Term); err != nil {
-		stop()
-		return nil, nil, errors.Join(err, data.Close())
-	}
-	owner.collector.Go(func() { data.RunCollection(ctx) })
 	return m, data, nil
 }
 
@@ -119,6 +125,29 @@ func (o *terminalOwner) Barrier(ctx context.Context, term uint64) (paged.Root, e
 }
 
 func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, _ bool, fence func() error) (candidate shared.Candidate, root paged.Root, err error) {
+	var expiryBase paged.Root
+	var expiry *jobExpiry
+	if in.Op == command.Prune && in.Event.Phase == pruneDetached {
+		if err := o.exec.ensureRetention(ctx); err != nil {
+			return shared.Candidate{}, o.exec.data.Current(), err
+		}
+		expiryBase, err = o.Barrier(ctx, term)
+		if err != nil {
+			return shared.Candidate{}, expiryBase, err
+		}
+		// Preparing a binding may stream both the project and submission.
+		// The writer only consumes the prepared result at its original root.
+		req := adminCommand{event: in.Event}
+		if err := req.prepareDetach(ctx, o.exec, expiryBase); err != nil {
+			return shared.Candidate{}, expiryBase, err
+		}
+		expiry = req.value.(*jobExpiry)
+		defer func() {
+			if err == nil {
+				expiry.logFindings()
+			}
+		}()
+	}
 	// Measure real elapsed time independently of the scheduling clock.
 	elapsed := contract.SystemClock{}
 	queued := elapsed.Now()
@@ -148,13 +177,16 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	if err != nil {
 		return shared.Candidate{}, base, err
 	}
+	if expiry != nil && base != expiryBase {
+		return shared.Candidate{}, base, errExpiryBaseMoved
+	}
 	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = base.Index, base.Term, base.Digest, base.Sequence
 	f.Index, f.Term, f.Verdict = base.Index+1, term, 1
 	if in.Op == command.Plan || in.Op == command.Tick || in.Op == command.Replicas {
 		f.Clock = o.clock.Now().UnixNano()
 	}
 	prepare := trace.StartRegion(ctx, "queue decision prepare")
-	x, prior, err := o.exec.begin(ctx, in, src, f, false)
+	x, prior, err := o.exec.beginPrepared(ctx, in, src, f, false, expiry)
 	prepare.End()
 	if err != nil {
 		return shared.Candidate{}, base, err
@@ -162,6 +194,13 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	if prior != nil {
 		raw, err := json.Marshal(prior)
 		return shared.Candidate{Duplicate: true, Result: raw}, base, err
+	}
+	if in.Op == command.Prune {
+		var result pruneResult
+		if result.emptyScan(x.request.value) {
+			raw, err := json.Marshal(result)
+			return shared.Candidate{Result: raw}, base, err
+		}
 	}
 	execute := trace.StartRegion(ctx, "queue decision execute")
 	final, err := x.finishPrivate(ctx)

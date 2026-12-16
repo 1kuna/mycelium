@@ -176,14 +176,31 @@ func planRows(v *paged.View, table string, fn func(*paged.View, int64) error) er
 }
 
 func planRowsAfter(v *paged.View, table string, after paged.Key, fn func(*paged.View, int64) error) error {
+	var fenced bool
+	if table == store.Jobs {
+		rows, err := store.ReadDetachingRows(v)
+		if err != nil {
+			return err
+		}
+		fenced = len(rows.Jobs) != 0
+	}
+
 	for {
 		var row int64
 		var more bool
-		err := v.ReadStep(func(step *paged.View) error {
+		next := func(step *paged.View) error {
 			var err error
 			row, more, err = store.NextRow(step, table, after)
 			return err
-		})
+		}
+		var err error
+		if fenced {
+			// A sparse fence can skip dozens of disjoint ranges. Each
+			// seek releases its connection before the next one.
+			err = next(v)
+		} else {
+			err = v.ReadStep(next)
+		}
 		if err != nil || !more {
 			return err
 		}

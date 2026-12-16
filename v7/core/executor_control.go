@@ -71,6 +71,22 @@ func columnOf(key paged.Key, table string) bool {
 	return key.Space == column.Space && key.Owner == column.Owner && key.Ordinal == column.Ordinal
 }
 
+func controlChange(key paged.Key) bool {
+	if retentionChange(key) {
+		return true
+	}
+	switch key.Space {
+	case paged.Column:
+		return columnOf(key, store.Machines) || columnOf(key, store.Usage) ||
+			columnOf(key, store.Policies) || columnOf(key, store.Settings) ||
+			columnOf(key, store.Observations)
+	case paged.Worker:
+		return key.Owner == workerSample || key.Owner == workerStaging
+	default:
+		return key == planKey
+	}
+}
+
 func (e *executor) primePlanner(ctx context.Context, term uint64) error {
 	return e.data.ReadDecision(ctx, func(v *paged.View) error {
 		p := &plannerState{

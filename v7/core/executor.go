@@ -30,6 +30,7 @@ type executor struct {
 	extensions      extensionRows
 	live            liveJobs
 	control         atomic.Pointer[plannerState]
+	retention       retentionImage
 	alerts          func(contract.View) []contract.Alert
 	install         orderedInstaller
 }
@@ -96,6 +97,10 @@ func putJSON(b *paged.Batch, k paged.Key, value any) error {
 // requires the same verified command from the pinned spool. The transport
 // digest covers even trailing JSON padding omitted from decoder scratch.
 func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f command.Facts, replay bool) (*execution, *decisionReceipt, error) {
+	return e.beginPrepared(ctx, in, src, f, replay, nil)
+}
+
+func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.Reader, f command.Facts, replay bool, detach *jobExpiry) (*execution, *decisionReceipt, error) {
 	base := e.data.Current()
 	if f.Verdict != 1 || f.Term == 0 || f.Term < base.Term ||
 		f.BaseRoot != base.Digest || f.BaseIndex != base.Index || f.BaseTerm != base.Term ||
@@ -254,7 +259,9 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		}
 	}
 	if a.op == command.Prune {
-		if err := a.preparePrune(ctx, e, base); err != nil {
+		if detach != nil {
+			a.value = detach
+		} else if err := a.preparePrune(ctx, e, base); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -431,20 +438,57 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 		return command.ErrIntegrity
 	}
 	var next *plannerState
+	var updateRetention func()
+	var changed []paged.Key
+	control := x.owner.control.Load()
+	retention, building := x.owner.retention.beginPublication()
+	published := false
+	defer func() { x.owner.retention.endPublication(changed, x.seal.Root, updateRetention, published) }()
+	expiry := x.request.op == command.Prune && x.request.event.Phase == pruneDetached
+	// Expiry cannot change the planning image's live jobs or attempts.
+	// Terminal membership belongs to the retention image and is removed
+	// by the fence, before the first physical cleanup edit.
+	if expiry && control != nil {
+		same := *control
+		same.index = x.seal.Root.Index
+		next = &same
+	}
+	var match func(paged.Key) bool
 	var prepare func(*paged.View, []paged.Key) error
-	if control := x.owner.control.Load(); control != nil {
+	detach, _ := x.request.value.(*jobExpiry)
+	fence := expiry && len(detach.family) != 0
+	if building || fence && retention != nil || !expiry && (control != nil || retention != nil) {
+		match = controlChange
+		if expiry || control == nil {
+			match = retentionChange
+		}
 		prepare = func(v *paged.View, keys []paged.Key) error {
+			if building {
+				changed = keys
+			}
 			var err error
-			next, err = control.advance(v, keys, x.facts.Term, false, x.request)
+			if !expiry && control != nil {
+				next, err = control.advance(v, keys, x.facts.Term, false, x.request)
+				if err != nil {
+					return err
+				}
+			}
+			if retention != nil && (!expiry || fence) {
+				updateRetention, err = retention.changes(v, keys)
+			}
 			return err
 		}
 	}
-	if err := x.owner.data.PublishWithChanges(ctx, x.binding, x.seal, prepare); err != nil {
+	if err := x.owner.data.PublishWithChanges(ctx, x.binding, x.seal, match, prepare); err != nil {
 		return err
+	}
+	if fence {
+		x.owner.finished.detach(detach.family, detach.root.ID)
 	}
 	if next != nil {
 		x.owner.control.Store(next)
 	}
+	published = true
 
 	if fold, ok := x.request.value.(*observationFold); ok && next == nil {
 		x.owner.foldObservationPrefix(x.binding, fold.rows)

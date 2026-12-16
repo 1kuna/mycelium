@@ -245,7 +245,7 @@ func (t *PagedTx) remove(table string, row int64, id any) error {
 // PruneRow removes history without appending a change about that history.
 func (t *PagedTx) PruneRow(table string, row int64) error {
 	switch table {
-	case "changes", CapacityMisses, Logs, Ledger, Observations, Jobs, Attempts:
+	case "changes", "receipts", CapacityMisses, Logs, Ledger, Observations, Jobs, Attempts, Submissions:
 		return t.dropRow(table, row)
 	}
 	return t.fail(paged.ErrBase)
@@ -297,15 +297,30 @@ func (t *PagedTx) scalar(table string, row int64, col int, value any) error {
 	return putColumn(t.b, table, row, col, c.Class, c.Bits, int64(len(c.Bytes)), bytes.NewReader(c.Bytes))
 }
 
+// DetachedJob reserves a job row while cleanup still owns dictionaries
+// addressed by that row. Reusing the highest row could alias a new job.
+func DetachedJob(row int64) paged.Key {
+	return paged.Key{Space: paged.Maintenance, Owner: math.MaxUint64, Seq: uint64(row)}
+}
+
 func (t *PagedTx) newRow(table string) (int64, error) {
 	last, err := t.b.View().Last(paged.Column, columnKey(table, 0, 0).Owner)
-	if err == io.EOF {
-		return 1, nil
-	}
-	if err != nil {
+	if err != nil && err != io.EOF {
 		return 0, err
 	}
-	n := int64(last.Seq ^ signBit)
+	var n int64
+	if err == nil {
+		n = int64(last.Seq ^ signBit)
+	}
+	if table == Jobs {
+		reserved, err := t.b.View().Last(paged.Maintenance, DetachedJob(0).Owner)
+		if err != nil && err != io.EOF {
+			return 0, err
+		}
+		if err == nil {
+			n = max(n, int64(reserved.Seq))
+		}
+	}
 	if n == math.MaxInt64 {
 		return 0, paged.ErrBase
 	}
@@ -549,17 +564,33 @@ func NextRow(v *paged.View, table string, after paged.Key) (int64, bool, error) 
 	if after == (paged.Key{}) {
 		after = first
 	}
-	r, err := v.Seek(after)
-	if err == io.EOF || err == nil && (r.Space != first.Space || r.Owner != first.Owner) {
-		return 0, false, nil
+	for r, err := v.Seek(after); ; r, err = v.Next(r.Key) {
+		if err == io.EOF || err == nil && (r.Space != first.Space || r.Owner != first.Owner) {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		if r.Ordinal != 0 {
+			return 0, false, paged.ErrCorrupt
+		}
+		row := int64(r.Seq ^ signBit)
+		if table != Jobs {
+			return row, true, nil
+		}
+		hidden, err := ReadDetachingRows(v)
+		if err != nil {
+			return 0, false, err
+		}
+		n, detached := slices.BinarySearch(hidden.Jobs, row)
+		if !detached {
+			return row, true, nil
+		}
+		for n+1 < len(hidden.Jobs) && hidden.Jobs[n+1] == hidden.Jobs[n]+1 {
+			n++
+		}
+		r.Key = AfterRow(table, hidden.Jobs[n])
 	}
-	if err != nil {
-		return 0, false, err
-	}
-	if r.Ordinal != 0 {
-		return 0, false, paged.ErrCorrupt
-	}
-	return int64(r.Seq ^ signBit), true, nil
 }
 
 func AfterRow(table string, row int64) paged.Key {
@@ -887,6 +918,30 @@ func DeclarationKey(owner uint64, name string) paged.Key {
 	return k
 }
 
+// SeedAttemptDeletion reads the receipt omitted from the original seed
+// control index. Use the file-free copy when present. Previous expiry
+// commands may already have removed it, leaving the source column.
+func SeedAttemptDeletion(v *paged.View, row int64) (*contract.DeletionReceipt, error) {
+	data := Column(Attempts, row, "data")
+	key := paged.Key{Space: paged.Attempt, Owner: data.Seq, Seq: 3}
+	found, err := v.Seek(key)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if found.Key == key {
+		data = key
+	}
+	var receipt *contract.DeletionReceipt
+	d := json.NewDecoder(v.Reader(data))
+	err = readEntries(d, func(field string, _ uint64) error {
+		if field == "deletion" {
+			return d.Decode(&receipt)
+		}
+		return skipJSON(d)
+	})
+	return receipt, err
+}
+
 // Skip a seed subtree token by token, including nested dictionaries.
 func skipJSON(d *json.Decoder) error {
 	depth := 0
@@ -1112,6 +1167,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 	}
 	d := json.NewDecoder(b.View().Reader(key))
 	var j PagedJob
+	var supersedes string
 	var a PagedAttempt
 	j.SpecRef = key.Seq
 	a.KeptRef = key.Seq
@@ -1191,6 +1247,8 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 		fields := map[string]json.RawMessage{}
 		err := readEntries(d, func(field string, _ uint64) error {
 			switch section + "." + field {
+			case "spec.supersedes":
+				return d.Decode(&supersedes)
 			case "jobs.spec":
 				return project("spec", &j.Spec)
 			case "jobs.pause":
@@ -1330,6 +1388,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 					j.Diagnostic = diag
 				} else {
 					j.OriginalDiagnostic = true
+
 				}
 				return nil
 			case "attempts.machine":
@@ -1418,7 +1477,11 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 			if err := seedProgress(ctx, tx, &j); err != nil {
 				return err
 			}
+
 			j.StartBuildWait = &BuildWait{}
+		}
+		if err := PutLinks(b, RowNumber(key), References(&j, supersedes)); err != nil {
+			return err
 		}
 		j.Spec = ControlSpec(j.Spec)
 		if err := j.projectLabels(b, key.Seq); err != nil {
@@ -1544,7 +1607,14 @@ func nextLive(v *paged.View, after paged.Key, table string, projection paged.Key
 	if !equal || r.Attribute != int64(slices.Index(storageClasses, "integer")) {
 		return r.Key, paged.Key{}, nil
 	}
-	key := columnKey(table, int64(r.Ordinal^signBit), 2)
+	row := int64(r.Ordinal ^ signBit)
+	if table == Jobs {
+		visible, err := VisibleJobRow(v, row)
+		if err != nil || !visible {
+			return r.Key, paged.Key{}, err
+		}
+	}
+	key := columnKey(table, row, 2)
 	projection.Owner = r.Ordinal
 	index, err := v.Seek(projection)
 	if err != nil && err != io.EOF {
