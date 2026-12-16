@@ -67,6 +67,7 @@ func (c *Cache) HoldRecovered(publicKeys ...string) func() {
 		}
 		c.mu.Lock()
 		c.recovered--
+		c.notifyUsersChanged()
 		c.mu.Unlock()
 	}
 }

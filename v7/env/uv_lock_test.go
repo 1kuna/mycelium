@@ -1,9 +1,11 @@
 package env
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,66 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 )
+
+func TestBackgroundUVGitLockWaitsForOtherBuild(t *testing.T) {
+	req := uvRecipe(t)
+	req.BackgroundRAM = 1 << 30
+	req.Recipe.Files["requirements.txt"] = []byte("fixture @ git+https://example.invalid/dependency.git\n")
+	root := t.TempDir()
+	cacheRoot := buildEnv(root, root)["UV_CACHE_DIR"]
+	lock := filepath.Join(cacheRoot, "git-v0", "locks", "5a2e97e69e7478ad")
+	if err := os.MkdirAll(filepath.Dir(lock), 0700); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := os.Create(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if err := localfs.TryLock(holder); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		var released, running atomic.Bool
+		var syncs atomic.Int32
+		req.BuildRunning = running.Store
+		runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+			if !slices.Contains(spec.Command, "sync") {
+				return nil
+			}
+			syncs.Add(1)
+			if !released.Load() {
+				output := spec.Logs.(*installerOutput)
+				fmt.Fprintf(output, "error: Git operation failed\n  Caused by: Timeout (300s) when waiting for lock on `https://example.invalid/dependency` at `%s`, is another uv process running? You can set `UV_LOCK_TIMEOUT` to increase the timeout.\n", lock)
+				return &buildStepExit{exit: contract.Exit{Code: 2}, tail: string(output.tail)}
+			}
+			return nil
+		}}
+		cache := New(root, nil, runner)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			act, err := cache.Prepare(ctx, req)
+			if err == nil {
+				cache.Release(act.Key)
+			}
+			result <- err
+		}()
+		time.Sleep(301 * time.Second)
+		synctest.Wait()
+		if syncs.Load() != 1 || running.Load() || len(result) != 0 {
+			t.Errorf("Git fetch contention ended preparation: syncs %d, running %v, results %d", syncs.Load(), running.Load(), len(result))
+		}
+		released.Store(true)
+		if err := holder.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; err != nil || syncs.Load() != 2 {
+			t.Fatalf("background preparation did not resume the same install: %v, syncs %d", err, syncs.Load())
+		}
+	})
+}
 
 func TestUVInstallerWaitsForHeldCacheLock(t *testing.T) {
 	root := t.TempDir()
