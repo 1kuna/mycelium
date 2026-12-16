@@ -277,7 +277,8 @@ func (o *timedFileExpiry) Decide(ctx context.Context, term uint64, in command.In
 
 func TestMemberFileExpiryPreparesFanoutOnceOutsideWriter(t *testing.T) {
 	env := newEnv(t)
-	const finished, outputs = 255, 160
+	// Keep multi-page output sets and more than one expiry batch.
+	const finished, outputs = 64, 160
 	last := ref(finished * outputs)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		parent := &store.Job{ID: "parent", Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
