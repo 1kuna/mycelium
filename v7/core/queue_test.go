@@ -2377,19 +2377,21 @@ func TestBlockedStatNeverBlocksCheckins(t *testing.T) {
 	e.submit(spec("x"))
 	r := e.start("m1", "s1")
 	e.blobs.add(ref(1))
+	block, entered := make(chan struct{}), make(chan struct{})
 	e.blobs.mu.Lock()
-	e.blobs.block = make(chan struct{})
+	e.blobs.block, e.blobs.statEntered = block, entered
 	e.blobs.mu.Unlock()
 	done := make(chan error, 1)
 	go func() { done <- e.complete("m1", "s1", r, true, "", contract.FileManifest{"o": ref(1)}) }()
-	for {
-		e.blobs.mu.Lock()
-		n := e.blobs.stats
-		e.blobs.mu.Unlock()
-		if n > 0 {
-			break
+	defer func() {
+		if block != nil {
+			close(block)
 		}
-		time.Sleep(time.Millisecond)
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("completion returned before Stat: %v", err)
 	}
 	checked := make(chan struct{})
 	go func() { e.checkin("m2", "t1"); close(checked) }()
@@ -2398,7 +2400,8 @@ func TestBlockedStatNeverBlocksCheckins(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a check-in waited behind a blocked Stat")
 	}
-	close(e.blobs.block)
+	close(block)
+	block = nil
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -2502,16 +2505,19 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 	}
 	// race runs write with condemnation landing during its byte check.
 	race := func(condemn bool, write func() error) error {
+		block, entered := make(chan struct{}), make(chan struct{})
 		e.blobs.mu.Lock()
-		e.blobs.block, e.blobs.stats = make(chan struct{}), 0
+		e.blobs.block, e.blobs.statEntered = block, entered
 		e.blobs.mu.Unlock()
 		done := make(chan error, 1)
 		go func() { done <- write() }()
-		for e.blobs.mu.Lock(); e.blobs.stats == 0; e.blobs.mu.Lock() {
-			e.blobs.mu.Unlock()
-			time.Sleep(time.Millisecond)
+		select {
+		case <-entered:
+		case err := <-done:
+			close(block)
+			t.Fatalf("write returned before Stat: %v", err)
 		}
-		block := e.blobs.block
+		e.blobs.mu.Lock()
 		e.blobs.block = nil
 		e.blobs.mu.Unlock()
 		if condemn {

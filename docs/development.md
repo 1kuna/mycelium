@@ -29,6 +29,12 @@ build cache under a filesystem lock. They trim allocated cache objects to
 15 GiB before each run and again on normal exit. The next startup trim covers
 objects left by an interrupted run.
 
+Local macOS runs of core, paged, shared, store, and worker each use one
+Go execution thread and wait for the same filesystem lock across checkouts.
+Replay and crash fixtures inherit their parent's lock. This applies to direct
+`go test` invocations and to gates. A dedicated CI runner with `CI=true` uses
+the regular Go scheduler and package parallelism.
+
 ### Lima gates VM disk
 
 For a native Linux gate in a checkout inside a running Lima VZ guest:
