@@ -104,10 +104,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Run the differential suite beside the rest of core. Its generated
-          # job schema cases take about half the time, so give them a runner.
+          # Keep the differential shards and split the remaining queue
+          # tests by their top-level names so new cases are covered.
           - name: core
             package: core
+            skip: &core-command-cases ^TestCommand
+          - name: core-commands
+            package: core
+            run: *core-command-cases
             skip: ^TestCommandDifferential$
           - name: core-differential
             package: core
