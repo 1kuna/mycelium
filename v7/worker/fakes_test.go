@@ -316,7 +316,8 @@ type fakeRunner struct {
 	adoptFrom int64
 	exited    func(contract.Custody) bool
 	// waiting: main hasn't begun when the tree starts (sidecars not ready)
-	waiting bool
+	waiting      bool
+	beforeRecord func()
 	// recorded, when set, is signalled once a start's custody is on disk;
 	// the start then waits for proceed.
 	recorded, proceed chan struct{}
@@ -331,6 +332,9 @@ func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	}
 	if s.Observe != nil {
 		s.Observe(p)
+	}
+	if r.beforeRecord != nil {
+		r.beforeRecord()
 	}
 	if s.Record != nil {
 		if err := s.Record(p.Custody()); err != nil {

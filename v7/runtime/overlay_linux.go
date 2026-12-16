@@ -66,8 +66,6 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, overlaySetupTimeout)
-	defer cancel()
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
