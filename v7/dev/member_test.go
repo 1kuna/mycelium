@@ -15,20 +15,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mycelium/v7/install"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-
+	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-
+	"mycelium/v7/install"
 	"mycelium/v7/internal/membertest"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
@@ -267,13 +266,38 @@ func TestInstalledQueueMembers(t *testing.T) {
 		manifest.Artifacts = append(manifest.Artifacts, install.Artifact{OS: target.OS, Arch: target.Arch,
 			File: "myce-" + target.OS + "-" + target.Arch, Size: int64(len(artifact)), SHA256: fmt.Sprintf("%x", sha256.Sum256(artifact))})
 	}
-	raw, err := json.Marshal(manifest)
-	check(err)
-	signed, err := json.Marshal(install.Signed{Manifest: raw, Signature: ed25519.Sign(signer, raw)})
-	check(err)
-	approval := install.Approval{Origin: publisher.URL, Key: pub, Signed: signed, Provision: true,
+	signManifest := func(manifest install.Manifest) []byte {
+		raw, err := json.Marshal(manifest)
+		check(err)
+		signed, err := json.Marshal(install.Signed{Manifest: raw, Signature: ed25519.Sign(signer, raw)})
+		check(err)
+		return signed
+	}
+	approval := install.Approval{Origin: publisher.URL, Key: pub, Signed: signManifest(manifest), Provision: true,
 		CACert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw}))}
 	leader := int(nodes[0].routes.member.Leader()) - 1
+	// Exercise the same guarded CLI used by the deploy driver against the
+	// existing API, both before and after the signed return to one writer.
+	const nextRelease = "v7.3.0"
+	manifest.Version = nextRelease
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	check(err)
+	dir := t.TempDir()
+	releaseFile, keyFile := filepath.Join(dir, "release.json"), filepath.Join(dir, "public.pem")
+	check(os.WriteFile(releaseFile, signManifest(manifest), 0600))
+	check(os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0600))
+	t.Setenv(contract.EnvJoin, "")
+	guardedApproval := func(queue string) (int, string) {
+		var stderr bytes.Buffer
+		code := install.Main([]string{"release", "approve", "--standalone-only",
+			"--release-manifest", releaseFile, "--release-key", keyFile, "--release-url", publisher.URL,
+			"--queue", queue, "--token", "test"}, io.Discard, &stderr)
+		return code, stderr.String()
+	}
+	if code, stderr := guardedApproval(clients[leader].Queue()); code == 0 || !strings.Contains(stderr, "mixed-version voter upgrade path") {
+		t.Fatalf("guarded approval on three voters: exit %d, %s", code, stderr)
+	}
+
 	approved := make(chan error, 1)
 	go func(c *client.Client) { approved <- c.Call(ctx, "POST", "/api/fleet/release", approval, nil) }(clients[leader])
 	for position := 0; position < 3; position++ {
@@ -366,6 +390,24 @@ func TestInstalledQueueMembers(t *testing.T) {
 			check(returned.Close())
 		}
 	})
+	opts := returned.cfg.API
+	_, opts.Fleet = install.Handlers(returned.Queue, "", "test", nil)
+	single := httptest.NewServer(returned.HandlerWith(opts))
+	defer single.Close()
+	before := returned.data.Current()
+	if code, stderr := guardedApproval(single.URL); code != 0 {
+		t.Fatalf("guarded approval after signed return: exit %d, %s", code, stderr)
+	}
+	if after := returned.data.Current(); after.Index != before.Index+1 {
+		t.Fatalf("approval should be the only write, advanced by %d positions", after.Index-before.Index)
+	}
+	approvedRelease, err := returned.Queue.Setting(t.Context(), contract.SettingRelease)
+	check(err)
+	var held install.Release
+	check(json.Unmarshal(approvedRelease, &held))
+	if held.Manifest.Version != nextRelease {
+		t.Fatalf("returned writer approved %q, expected %q", held.Manifest.Version, nextRelease)
+	}
 	report := contract.Checkin{Machine: "worker", Session: "first", Ledger: "ledger", LedgerComplete: true, Round: 4}
 	first, err := returned.Queue.Checkin(t.Context(), report)
 	check(err)

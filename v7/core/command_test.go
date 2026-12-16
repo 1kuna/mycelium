@@ -3292,6 +3292,23 @@ func TestContendedPlanReplay(t *testing.T) {
 	t.Logf("recompute=%v queued=%v checkin n=%d p50=%s p99=%s max=%s", redos, waits, len(reports), reports[49], reports[98], reports[99])
 }
 
+func TestReturnedDecisionTiming(t *testing.T) {
+	e := testExecutor(t, t.TempDir())
+	commandBase(t, e)
+	o := terminalOwner{clock: contract.SystemClock{}, exec: e, ctx: t.Context(), term: 2}
+	in, raw := captureAdmin(t, command.Request{Op: command.Checkin}, workerRound(1))
+	for _, duplicate := range []bool{false, true} {
+		src := io.NewSectionReader(bytes.NewReader(raw), 0, int64(len(raw)))
+		c, _, err := o.Decide(t.Context(), 2, in, src, workerChoices(e, 2), false, nil)
+		must(t, err)
+		d := c.Timing
+		t.Logf("duplicate=%t timing=%+v", c.Duplicate, d)
+		if c.Duplicate != duplicate || d.Prepare <= 0 || d.Wait <= 0 || d.Agreement != 0 || (d.Apply > 0) == duplicate || (!duplicate && d.Sync <= 0) {
+			t.Fatalf("incorrect returned-owner timing %+v", d)
+		}
+	}
+}
+
 func TestCommandRoundSnapshot(t *testing.T) {
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)

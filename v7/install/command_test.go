@@ -36,6 +36,9 @@ func TestCommandInstallRoutes(t *testing.T) {
 		}
 		json.NewEncoder(w).Encode(ping)
 	})
+	mux.HandleFunc(contract.RouteCheckin, func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"seal":{"cluster":"0123456789abcdef0123456789abcdef"}}`)
+	})
 	for route, want := range pending {
 		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
 			var original, spool bytes.Buffer
