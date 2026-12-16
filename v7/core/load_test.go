@@ -312,8 +312,7 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	}
 	const parents, pieces, finished = 80, 256, 240
 	s := spec("python", "piece.py")
-	// Keep the pieces queued while the synthetic workers check in. The test
-	// measures projecting and settling a partly finished fan-out under load.
+	// Keep the pieces queued while the worker checks in.
 	s.Needs.Tools = []string{"fixture-tool"}
 	_, err = db.Write(func(tx *store.Tx) error {
 		for i := range parents {
@@ -340,27 +339,98 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.open()
-	checkinsDuring(e, "view", func() error {
-		v, err := e.q.View(e.ctx)
-		for _, j := range v.Jobs {
-			if j.ID == "fan000" && j.Reason != fmt.Sprintf("%d/%d pieces accepted, %d queued", finished, pieces, pieces-finished) {
-				return fmt.Errorf("fan-out reason %q", j.Reason)
-			}
+	q := e.q
+	// Projection and cancellation staging run under the writer lock. Remove
+	// the history reader while exercising them so any row lookup fails.
+	withoutHistory := func(work func()) {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		db := q.db
+		q.db = nil
+		defer func() { q.db = db }()
+		work()
+	}
+	checkView := func(t *testing.T, v contract.View) {
+		t.Helper()
+		want := fmt.Sprintf("%d/%d pieces accepted, %d queued", finished, pieces, pieces-finished)
+		i := slices.IndexFunc(v.Jobs, func(j contract.Job) bool { return j.ID == "fan000" })
+		if i < 0 {
+			t.Error("fan-out missing from view")
+		} else if got := v.Jobs[i].Reason; got != want {
+			t.Errorf("fan-out reason %q, want %q", got, want)
 		}
-		return err
+	}
+	withoutHistory(func() {
+		v, _ := q.liveView(e.clock.Now(), 0)
+		checkView(t, v)
 	})
-	checkinsDuring(e, "piece finish", func() error {
-		for i := range parents {
-			for k := finished; k < pieces; k++ {
-				if _, err := e.q.Cancel(e.ctx, fmt.Sprintf("fan%03d-%03d", i, k)); err != nil {
-					return err
-				}
+	t.Run("check-in during view", func(t *testing.T) {
+		e.checkin("m0", "s")
+		// Stop the view in advisory work, between live projection and
+		// the retained read. A check-in must already have the queue free.
+		entered, resume := make(chan struct{}), make(chan struct{})
+		q.portAdvice = func(id string, advice []string) []string {
+			if id == "fan000" {
+				close(entered)
+				<-resume
 			}
+			return advice
 		}
-		return nil
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			v, err := q.View(e.ctx)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			checkView(t, v)
+		}()
+		defer func() {
+			close(resume)
+			<-done
+			q.portAdvice = nil
+		}()
+		select {
+		case <-entered:
+		case <-done:
+			t.Fatal("view did not reach fan-out advice")
+		}
+		if !q.mu.TryLock() {
+			t.Fatal("view held the queue lock during fan-out advice")
+		}
+		q.mu.Unlock()
+		reply, err := q.Checkin(e.ctx, contract.Checkin{Machine: "m0", Session: "s"})
+		if err != nil || reply.Period == 0 {
+			t.Fatalf("check-in during fan-out view: %+v, %v", reply, err)
+		}
 	})
-	j, err := e.q.Job(e.ctx, "fan000")
-	if err != nil || j.State != contract.StateFailed || !strings.HasPrefix(j.Reason, fmt.Sprintf("%d/%d pieces failed: p%03d,", pieces-finished, pieces, finished)) {
+	wantFailure := fmt.Sprintf("%d/%d pieces failed: p%03d,", pieces-finished, pieces, finished)
+	for i := range parents {
+		for k := finished; k < pieces; k++ {
+			id := fmt.Sprintf("fan%03d-%03d", i, k)
+			if i == 0 && k == pieces-1 {
+				withoutHistory(func() {
+					w, err := q.stage(func(w *txn) error {
+						q.cancel(w, w.job(id), cancelRequested)
+						return nil
+					})
+					must(t, err)
+					if w == nil {
+						t.Fatal("cancel staged no work")
+					}
+					j := w.jobs["fan000"]
+					if j == nil || j.State != contract.StateFailed || !strings.HasPrefix(j.Reason, wantFailure) {
+						t.Fatalf("staged fan-out settlement: %+v", j)
+					}
+				})
+			}
+			_, err := q.Cancel(e.ctx, id)
+			must(t, err)
+		}
+	}
+	j, err := q.Job(e.ctx, "fan000")
+	if err != nil || j.State != contract.StateFailed || !strings.HasPrefix(j.Reason, wantFailure) {
 		t.Fatalf("settled fan-out %+v: %v", j, err)
 	}
 }
