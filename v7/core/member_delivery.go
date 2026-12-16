@@ -93,8 +93,8 @@ type deliveryLane struct {
 // Only delivery readers take this lock.
 type deliveryIndex struct {
 	imported     sync.Map // immutable seed digest -> compact report JSON
-	pending      deliveryRows[int64]
-	replacements deliveryRows[replacement]
+	pending      indexedRows[int64]
+	replacements indexedRows[replacement]
 }
 
 type replacement struct {
@@ -102,20 +102,22 @@ type replacement struct {
 	finished *time.Time // nil while live
 }
 
-type deliveryRows[T any] struct {
+// indexedRows shares immutable selection results between readers of the
+// same table. A changed group is rebuilt from the caller's pinned generation.
+type indexedRows[T any] struct {
 	mu sync.Mutex
-	deliveryGroup[T]
-	groups map[int64]deliveryGroup[T]
+	rowGroup[T]
+	groups map[int64]rowGroup[T]
 }
 
-type deliveryGroup[T any] struct {
+type rowGroup[T any] struct {
 	stamp [2][32]byte
 	rows  []T
 }
 
 // Imported job control rows can live in JobSpec under the same encoded
 // row number. References from control to the original spec are immutable.
-func deliveryStamp(v *paged.View, table string, lo, hi int64) ([2][32]byte, bool, error) {
+func rowStamp(v *paged.View, table string, lo, hi int64) ([2][32]byte, bool, error) {
 	first := store.Column(table, lo, "data")
 	first.Ordinal = 0
 	last := store.AfterRow(table, hi)
@@ -131,8 +133,8 @@ func deliveryStamp(v *paged.View, table string, lo, hi int64) ([2][32]byte, bool
 
 // Recheck only changed groups when a job changes or a receiver acknowledges
 // delivery. Seek to the next occupied group to handle sparse row numbers.
-func (idx *deliveryRows[T]) read(v *paged.View, table string, selectRow func(*paged.View, int64) (T, bool, error)) ([]T, error) {
-	stamp, indexed, err := deliveryStamp(v, table, math.MinInt64, math.MaxInt64)
+func (idx *indexedRows[T]) read(v *paged.View, table string, selectRow func(*paged.View, int64) (T, bool, error)) ([]T, error) {
+	stamp, indexed, err := rowStamp(v, table, math.MinInt64, math.MaxInt64)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +143,7 @@ func (idx *deliveryRows[T]) read(v *paged.View, table string, selectRow func(*pa
 	if indexed && stamp == idx.stamp {
 		return idx.rows, nil
 	}
-	groups := map[int64]deliveryGroup[T]{}
+	groups := map[int64]rowGroup[T]{}
 	var rows []T
 	var after paged.Key
 	for {
@@ -155,13 +157,13 @@ func (idx *deliveryRows[T]) read(v *paged.View, table string, selectRow func(*pa
 		start := row &^ 63
 		end := start + 63
 		after = store.AfterRow(table, end)
-		part, _, err := deliveryStamp(v, table, start, end)
+		part, _, err := rowStamp(v, table, start, end)
 		if err != nil {
 			return nil, err
 		}
 		group, ok := idx.groups[start]
 		if !indexed || !ok || group.stamp != part {
-			group = deliveryGroup[T]{stamp: part}
+			group = rowGroup[T]{stamp: part}
 			for more && row <= end {
 				item, keep, err := selectRow(v, row)
 				if err != nil {

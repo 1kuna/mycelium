@@ -82,7 +82,14 @@ func (v *View) sql() statements {
 	if v.step != nil {
 		return v.step
 	}
-	return readDB{v.store.db, &v.store.pages}
+	return readDB{v.readPool(), &v.store.pages}
+}
+
+func (v *View) readPool() *sql.DB {
+	if v.reader != nil {
+		return v.reader
+	}
+	return v.store.db
 }
 
 const StepPages = 64
@@ -273,7 +280,7 @@ func (v View) ReadStep(fn func(*View) error) error {
 	if v.step != nil || v.seed != nil {
 		return ErrBase
 	}
-	tx, err := v.store.db.BeginTx(v.ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := v.readPool().BeginTx(v.ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}

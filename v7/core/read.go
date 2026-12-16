@@ -119,6 +119,12 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
 	}
 	if report := out.Portability; report != nil {
+		if q.statusPeaks != nil && work != "" {
+			learnedPeaks, observations, err = q.reportPeaks(work)
+			if err != nil {
+				return contract.Job{}, err
+			}
+		}
 		if work != "" {
 			report.HostPeak = max(report.HostPeak, learnedPeaks.RAM)
 			report.DevicePeak = max(report.DevicePeak, learnedPeaks.Card)

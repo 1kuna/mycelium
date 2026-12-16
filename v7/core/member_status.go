@@ -165,7 +165,7 @@ func (c *waitPlanCache) read(v *paged.View) (contract.Plan, error) {
 // Only terminal state is needed to tally finished pieces. A check-in
 // changing machine samples leaves both job ranges unchanged.
 func (c *waitPlanCache) finishedPieces(v *paged.View, parent *pagedJob) (accepted, error) {
-	stamp, indexed, err := deliveryStamp(v, store.Jobs, math.MinInt64, math.MaxInt64)
+	stamp, indexed, err := rowStamp(v, store.Jobs, math.MinInt64, math.MaxInt64)
 	if err != nil {
 		return accepted{}, err
 	}

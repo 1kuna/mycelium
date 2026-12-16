@@ -121,6 +121,7 @@ func (m *ReadMeter) Context(ctx context.Context) context.Context {
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
+	reader  *sql.DB
 	meter   *ReadMeter
 	cache   *leafCache
 	seed    *Batch
@@ -150,7 +151,12 @@ func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error
 	defer s.release(response, streamBytes)
 	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
 	defer cancel()
-	return s.pinned(ctx, fn)
+	return s.pinned(ctx, func(v *View) error {
+		if bulk {
+			v.reader = s.readers
+		}
+		return fn(v)
+	})
 }
 
 // ReadActivation is the exclusive owner's pre-service scan. It shares

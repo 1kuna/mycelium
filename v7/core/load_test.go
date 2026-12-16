@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -365,5 +366,76 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	j, err := e.q.Job(e.ctx, "fan000")
 	if err != nil || j.State != contract.StateFailed || !strings.HasPrefix(j.Reason, fmt.Sprintf("%d/%d pieces failed: p%03d,", pieces-finished, pieces, finished)) {
 		t.Fatalf("settled fan-out %+v: %v", j, err)
+	}
+}
+
+// An unrelated status request used to reconstruct every observation's
+// memory recipe, walking each historical file list on the writer connection.
+func TestLoadConcurrentStatus(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for i := range 9 {
+			id := fmt.Sprintf("history%d", i)
+			s := spec("work")
+			s.ExcludedMachines = []string{"worker"}
+			if i > 0 {
+				s.Files = contract.FileManifest{}
+				for k := range 128 {
+					s.Files[fmt.Sprint(k)] = ref(k + 1)
+				}
+			}
+			j := &store.Job{ID: id, Spec: s, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Revision: 1}
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+			if i > 0 {
+				o := contract.Observation{Job: id, At: t0, Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 1234, Clean: i == 1}}}
+				if _, err := tx.Append(store.Observations, o, t0.UnixNano()); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	checkinCommand(t, e, workerRound(1), 2)
+	m := readMember(t, env, e)
+	m.cluster = "test"
+	var reads, beats []time.Duration
+	var meter paged.ReadMeter
+	const concurrency = 20
+	for pass := range 2 {
+		start := make(chan struct{})
+		var group sync.WaitGroup
+		timings := make([]time.Duration, concurrency)
+		for i := range concurrency {
+			group.Go(func() {
+				<-start
+				begin := time.Now()
+				job, err := m.Job(meter.Context(t.Context()), "history0")
+				timings[i] = time.Since(begin)
+				if err != nil || job.ID != "history0" || job.Portability == nil || job.Portability.HostPeak < 1234 {
+					t.Errorf("job=%s portability=%+v err=%v", job.ID, job.Portability, err)
+				}
+			})
+		}
+		close(start)
+		for i := range 10 {
+			begin := time.Now()
+			_, err := m.Checkin(t.Context(), workerRound(uint64(2+pass*10+i)))
+			beats = append(beats, time.Since(begin))
+			if err != nil {
+				t.Error(err)
+			}
+		}
+		group.Wait()
+		reads = append(reads, timings...)
+	}
+	slices.Sort(reads)
+	slices.Sort(beats)
+	t.Logf("status p50=%s p99=%s checkin p50=%s p99=%s total status pages=%d", reads[len(reads)/2], reads[len(reads)-1], beats[len(beats)/2], beats[len(beats)-1], meter.Pages.Load())
+	if meter.Pages.Load() > int64(40*len(reads)) {
+		t.Fatal("status reconstructed unrelated observations")
 	}
 }

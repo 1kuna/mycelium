@@ -25,6 +25,7 @@ type executor struct {
 	finished     finishedJobs
 	waitPlan     waitPlanCache
 	deliveries   deliveryIndex
+	statusPeaks  indexedRows[contract.Observation]
 	extensions   extensionRows
 	live         liveJobs
 	alerts       func(contract.View) []contract.Alert

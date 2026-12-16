@@ -974,3 +974,35 @@ func TestWaitBuildCap(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusRecipe(t *testing.T) {
+	e, _, _ := migrateCommands(t, newEnv(t))
+	s := spec("./run")
+	s.Files = contract.FileManifest{"run": ref(1), ".myce-source.tar": ref(2), "input": ref(3)}
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "first"}, {Key: "second"}}}
+	result, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+	var id string
+	must(t, json.Unmarshal(result.Result, &id))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		parent, err := loadJob(v, id)
+		if err != nil {
+			return err
+		}
+		parent.Spec.Files = contract.FileManifest{}
+		if err := parent.streamFiles(v, func(name string, ref contract.FileRef) error { parent.Spec.Files[name] = ref; return nil }); err != nil {
+			return err
+		}
+		want := siblingRecipe(parent.Spec)
+		cache := map[string]contract.WorkKey{}
+		for _, child := range parent.Children {
+			got, err := statusRecipe(v, cache, child)
+			if err != nil || got != want {
+				t.Fatalf("recipe %s want %s: %v", got, want, err)
+			}
+		}
+		if len(cache) != 1 {
+			t.Fatalf("shared family recipes: %d", len(cache))
+		}
+		return nil
+	}))
+}
