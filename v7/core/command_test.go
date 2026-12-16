@@ -4278,7 +4278,7 @@ func TestCheckinLargeOffers(t *testing.T) {
 			e.q.cfg.Planner = plan.New()
 			c := workerRound(1)
 			c.ControlBytes = contract.ControlBytes
-			c.SetupPermits = 3
+			c.SetupPermits = count
 			_, err := e.q.Checkin(t.Context(), c)
 			must(t, err)
 			for i := range count {

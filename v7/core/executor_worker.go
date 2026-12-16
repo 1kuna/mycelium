@@ -209,16 +209,16 @@ type leaveRequest struct {
 	Now     bool   `json:"now"`
 }
 
-// A current evidence upload and the previous machine may each occupy the
-// full structured input allowance. Bind them in separate, metered reads.
-// Neither belongs in a continuation, and retries stop at the receipt
-// before selecting or touching either payload.
 type custodySpill struct {
 	log   []byte
 	chunk int
 	next  uint64
 }
 
+// A current evidence upload and the previous machine may each occupy the
+// full structured input allowance. Bind them in separate, metered reads.
+// Neither belongs in a continuation, and retries stop at the receipt
+// before selecting or touching either payload.
 type custodyBase struct {
 	spill           *custodySpill
 	packed          bytes.Buffer
