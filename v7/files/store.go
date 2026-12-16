@@ -256,7 +256,7 @@ func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileR
 	var hot os.FileInfo
 	f, err := os.Open(path)
 	if err == nil {
-		hot, err = verifyBlobFile(ctx, f, ref, nil)
+		hot, err = verifyBlobFile(ctx, f, ref, nil, nil)
 		err = errors.Join(err, f.Close())
 	}
 	corruptHot := errors.Is(err, ErrIntegrity) && hot != nil && hot.Mode().IsRegular()

@@ -33,7 +33,11 @@ type Member struct {
 	contact           *Queue
 	renewals          sync.Mutex
 	legacyProbes      sync.Map
+	legacySlotsOnce   sync.Once
+	legacySlots       chan struct{}
 	fileExpiry        sync.Mutex
+	fileReclaimOnce   sync.Once
+	fileReclaim       chan struct{}
 	resumeChecks      map[*resumeCheck]struct{}
 	demand            demandReader
 	retentionReported atomic.Bool

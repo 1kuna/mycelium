@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
@@ -63,7 +62,7 @@ func compareSweepEnvelope(t *testing.T) {
 	must(t, m.SetSetting(t.Context(), "sweep-test", []byte("true")))
 	beforeExpiry := r.data.Current().Index
 	// Exercise the serving writer and collector together under the
-	// fixture's disk cap. A full sweep publishes one generation per file.
+	// fixture's disk cap. A full sweep publishes bounded generations.
 	ctx, stop := context.WithCancel(t.Context())
 	var collector sync.WaitGroup
 	collector.Go(func() { r.data.RunCollection(ctx) })
@@ -72,8 +71,9 @@ func compareSweepEnvelope(t *testing.T) {
 		collector.Wait()
 	}()
 	must(t, m.ExpireFiles(ctx, before))
-	if turns := r.data.Current().Index - beforeExpiry; turns != fileCount {
-		t.Fatalf("expiry published %d decisions for %d files", turns, fileCount)
+	wantTurns := (pruneBatch + pruneDecision - 1) / pruneDecision * (fileCount / pruneBatch)
+	if turns := r.data.Current().Index - beforeExpiry; turns != uint64(wantTurns) {
+		t.Fatalf("expiry published %d decisions for %d files, want %d", turns, fileCount, wantTurns)
 	}
 	t.Logf("collection last measured %d bytes allocated", r.data.Stats().AllocatedBytes)
 	// Snapshot all cleanup obligations after the expiry turn. Physical
@@ -100,10 +100,10 @@ func compareSweepEnvelope(t *testing.T) {
 			if err != nil || found {
 				return fmt.Errorf("file %d still indexed: %t, %v", i, found, err)
 			}
-			event := command.Event{Op: command.FinishFileSweep, Ordinal: target.Ordinal, Revision: target.Revision, Digest: item.binding()}
-			a := adminCommand{event: event}
 			c := &paged.Cursor{Phase: 1}
-			done, err := store.EditPaged(b, next.Sequence, e.clock.Now().UnixNano(), c, a.finishSweep)
+			done, err := store.EditPaged(b, next.Sequence, e.clock.Now().UnixNano(), c, func(tx *store.PagedTx) (bool, error) {
+				return true, finishSweep(tx, target)
+			})
 			if err != nil || !done {
 				return fmt.Errorf("result %d: %v", i, err)
 			}

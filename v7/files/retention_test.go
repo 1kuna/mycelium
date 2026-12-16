@@ -178,13 +178,16 @@ func TestMirrorRetriesOnlyUnverifiedFiles(t *testing.T) {
 	const readyName, missingName = "generation-1/ready", "generation-1/missing"
 	ready := make([]byte, 128<<10)
 	missing := []byte("unavailable checkpoint data")
+	corrupt := bytes.Repeat([]byte{1}, len(missing))
 	readyRef, missingRef := refOf(ready), refOf(missing)
 	checkpoint := &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{readyName: readyRef, missingName: missingRef}}
 	view := contract.View{Jobs: []contract.Job{{ID: "job-1", State: contract.StateRunning, ResumeFiles: checkpoint}}}
 	dir := filepath.Join(nas, "checkpoints", "job-1")
 	readyPath := filepath.Join(dir, filepath.FromSlash(readyName))
 	marker := filepath.Join(dir, "checkpoint.json")
+	missingPath := filepath.Join(dir, filepath.FromSlash(missingName))
 	writeFile(t, readyPath, ready)
+	writeFile(t, missingPath, corrupt)
 	writeFile(t, marker, []byte("incomplete"))
 	if err := m.Pass(ctx, view); err == nil {
 		t.Fatal("mirror reported a complete repair with a missing file")
@@ -198,7 +201,7 @@ func TestMirrorRetriesOnlyUnverifiedFiles(t *testing.T) {
 			t.Fatal("mirror reported a complete repair with a missing file")
 		}
 		if budget.next != first {
-			t.Fatal("retry rehashed bytes from the verified NAS file")
+			t.Fatal("retry rehashed an unchanged healthy or corrupt NAS file")
 		}
 	}
 	if err := side.store.Put(ctx, bytes.NewReader(missing), missingRef); err != nil {
@@ -206,6 +209,9 @@ func TestMirrorRetriesOnlyUnverifiedFiles(t *testing.T) {
 	}
 	if err := m.Pass(ctx, view); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(missingPath); err != nil || !bytes.Equal(got, missing) {
+		t.Fatalf("corrupt NAS file was not repaired: %q, %v", got, err)
 	}
 	var complete contract.FileCheckpoint
 	raw, err := os.ReadFile(marker)

@@ -2,7 +2,6 @@ package core
 
 import (
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -46,21 +45,25 @@ func fileKey(owner uint64, sha string) paged.Key {
 	k.Space = paged.Maintenance
 	return k
 }
-func (item sweepItem) binding() [32]byte {
-	raw, _ := json.Marshal(item)
-	return sha256.Sum256(raw)
-}
 
 var errFileCustodyMoved = errors.New("file expiry custody changed")
 
 type fileExpiry struct {
 	Custody [32]byte
 	Cutoff  int64
-	Item    sweepItem
+	Items   []sweepItem
 }
 
 func (p fileExpiry) valid() bool {
-	return p.Cutoff != 0 && p.Item.File.FileRef.Valid() && p.Item.Generation != removedGeneration
+	if p.Cutoff == 0 || len(p.Items) == 0 || len(p.Items) > pruneDecision {
+		return false
+	}
+	for _, item := range p.Items {
+		if !item.File.FileRef.Valid() || item.Generation == removedGeneration {
+			return false
+		}
+	}
+	return true
 }
 
 // Only committed references can change the held set. Subtree digests bind
@@ -110,27 +113,31 @@ func (p fileExpiry) check(base *paged.View) error {
 	return err
 }
 
-func (p fileExpiry) apply(t *store.PagedTx, f command.Facts) (bool, error) {
-	item := p.Item
+func (p fileExpiry) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
+	if c.Ordinal == uint64(len(p.Items)) {
+		return true, nil
+	}
+	item := p.Items[c.Ordinal]
+	c.Ordinal++
 	sha := item.File.SHA256
 	pending, err := pendingLegacyReplacement(t.Batch().View(), sha)
 	if pending || err != nil {
-		return true, err
+		return false, err
 	}
 	var current store.File
 	found, err := pagedRow(t.Batch().View(), store.Files, sha, &current)
 	if err != nil || !found {
-		return true, err
+		return false, err
 	}
 	cutoff := min(p.Cutoff, time.Unix(0, f.Clock).Add(-DefaultFileRetention).UnixNano())
 	if !current.Seen.Before(time.Unix(0, cutoff)) {
-		return true, nil
+		return false, nil
 	}
 	generation, err := currentGeneration(t.Batch().View(), sha)
 	if err != nil || generation != item.Generation {
-		return true, err
+		return false, err
 	}
-	return true, expireFile(t, item, f.Sequence+1, 1)
+	return false, expireFile(t, item, f.Sequence+1, c.Ordinal)
 }
 
 func expireFile(t *store.PagedTx, item sweepItem, revision, ordinal uint64) error {
@@ -169,33 +176,51 @@ func removalCurrent(v *paged.View, target SweepTarget) (bool, error) {
 	return current == target, err
 }
 
-func (a *adminCommand) finishSweep(t *store.PagedTx) (bool, error) {
+type reclaimedFiles []SweepTarget
+
+func (r reclaimedFiles) valid() bool {
+	if len(r) == 0 || len(r) > pruneDecision {
+		return false
+	}
+	for _, target := range r {
+		if !target.Ref.Valid() || target.Generation == removedGeneration || target.Revision == 0 || target.Ordinal == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (r reclaimedFiles) apply(t *store.PagedTx, c *paged.Cursor) (bool, error) {
+	target := r[c.Ordinal]
+	c.Ordinal++
+	return c.Ordinal == uint64(len(r)), finishSweep(t, target)
+}
+
+func finishSweep(t *store.PagedTx, target SweepTarget) error {
 	b := t.Batch()
 	v := b.View()
-	r := a.event
-	key := SweepTarget{Revision: r.Revision, Ordinal: r.Ordinal}.key()
+	key := target.key()
 	var item sweepItem
 	err := readJSON(v, key, &item)
 	if errors.Is(err, paged.ErrMissing) {
-		return true, nil
+		return nil
 	}
 	if err != nil {
-		return false, err
+		return err
 	}
-	if r.Digest != item.binding() {
-		return false, command.ErrConflict
+	if item.target(target.Revision, target.Ordinal) != target {
+		return command.ErrConflict
 	}
-	target := item.target(r.Revision, r.Ordinal)
 	current, err := removalCurrent(v, target)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if current {
 		if err := b.Delete(fileKey(fileCleanup, target.Ref.SHA256)); err != nil {
-			return false, err
+			return err
 		}
 	}
-	return true, b.Delete(key)
+	return b.Delete(key)
 }
 
 func requireUnexpiredFile(v *paged.View, sha string) error {

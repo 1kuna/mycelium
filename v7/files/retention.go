@@ -99,8 +99,9 @@ type mirrorRepair struct {
 }
 
 type mirrorVerifiedFile struct {
-	ref  contract.FileRef
-	info os.FileInfo
+	ref     contract.FileRef
+	info    os.FileInfo
+	corrupt bool
 }
 
 // mirrorStuckAfter is how long a pass may move no byte before status calls
@@ -344,14 +345,15 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 				return ErrIntegrity
 			}
 			dest := filepath.Join(dir, filepath.FromSlash(name))
-			verified := repair.files[name]
-			info, err := m.repairFile(ctx, dest, ref, verified)
-			if err != nil {
+			result, err := m.repairFile(ctx, dest, ref, repair.files[name])
+			if result.info == nil {
 				delete(repair.files, name)
-				errs = append(errs, err)
-				continue
+			} else {
+				repair.files[name] = result
 			}
-			repair.files[name] = mirrorVerifiedFile{ref, info}
+			if err != nil {
+				errs = append(errs, err)
+			}
 		}
 		if err := errors.Join(errs...); err != nil {
 			return err
@@ -376,20 +378,27 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 	return nil
 }
 
-func (m *Mirror) repairFile(ctx context.Context, path string, ref contract.FileRef, verified mirrorVerifiedFile) (os.FileInfo, error) {
-	// Use metadata only after this pass sequence verified the exact inode.
+func (m *Mirror) repairFile(ctx context.Context, path string, ref contract.FileRef, verified mirrorVerifiedFile) (mirrorVerifiedFile, error) {
+	// A retry can reuse either hash verdict for the same inode. A corrupt
+	// copy still requires repair as soon as the source becomes available.
+	var checked mirrorVerifiedFile
 	info, err := os.Stat(path)
 	if err == nil && info.Mode().IsRegular() && info.Size() == ref.SizeBytes {
 		if verified.ref == ref && verified.info != nil && os.SameFile(info, verified.info) && info.ModTime().Equal(verified.info.ModTime()) {
-			return info, nil
-		}
-		if f, err := os.Open(path); err == nil {
+			if !verified.corrupt {
+				return verified, nil
+			}
+			checked = verified
+		} else if f, err := os.Open(path); err == nil {
 			opened, statErr := f.Stat()
 			if statErr == nil && os.SameFile(info, opened) {
 				found, err := hashContent(progressReader{m.budget.reader(ctx, f), m.moved})
 				closeErr := f.Close()
-				if err == nil && closeErr == nil && found == ref {
-					return opened, nil
+				if err == nil && closeErr == nil {
+					checked = mirrorVerifiedFile{ref: ref, info: opened, corrupt: found != ref}
+					if !checked.corrupt {
+						return checked, nil
+					}
 				}
 			} else {
 				f.Close()
@@ -398,13 +407,14 @@ func (m *Mirror) repairFile(ctx context.Context, path string, ref contract.FileR
 	}
 	r, err := m.b.Open(ctx, ref)
 	if err != nil {
-		return nil, err
+		return checked, err
 	}
 	err = copyVerified(progressReader{m.budget.reader(ctx, r), m.moved}, path, ref)
 	if err = errors.Join(err, r.Close()); err != nil {
-		return nil, err
+		return checked, err
 	}
-	return os.Stat(path)
+	current, err := os.Stat(path)
+	return mirrorVerifiedFile{ref: ref, info: current}, err
 }
 
 // progressReader marks progress on every read: io.Copy reads only after

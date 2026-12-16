@@ -123,12 +123,10 @@ scan:
 		if err != nil {
 			return err
 		}
-		// Scan in pages, but publish each independent expiry in its own
-		// writer turn. A page of candidates must not monopolize the writer.
 		expiry.Custody = custody
-		for _, item := range items {
-			expiry.Item = item
-			err = m.expireFileRequest(ctx, command.CondemnFiles, expiry, item.File.SHA256)
+		for batch := range slices.Chunk(items, pruneDecision) {
+			expiry.Items = batch
+			err = m.expireFileRequest(ctx, command.CondemnFiles, expiry, batch)
 			if errors.Is(err, errFileRenewalPending) || errors.Is(err, errFileCustodyMoved) {
 				continue scan
 			}
@@ -143,12 +141,28 @@ scan:
 	}
 }
 
+// FileReclaimWake reports newly committed physical cleanup obligations.
+func (m *Member) FileReclaimWake() <-chan struct{} { return m.fileReclaimSignal() }
+
+func (m *Member) fileReclaimSignal() chan struct{} {
+	m.fileReclaimOnce.Do(func() { m.fileReclaim = make(chan struct{}, 1) })
+	return m.fileReclaim
+}
+
 // ReclaimFiles visits each committed obligation once per pass. Failed
 // physical work stays durable; it cannot restore the expired generation
 // or prevent the queue from ordering another expiry.
 func (m *Member) ReclaimFiles(ctx context.Context, remove func(context.Context, SweepTarget) error) error {
-	term := m.LeaderTerm()
 	after := maintenanceKey(sweepItems, 0)
+	var batch reclaimedFiles
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		err := m.request(ctx, command.Request{Op: command.FinishFileSweep}, batch, 0, true, nil)
+		batch = batch[:0]
+		return err
+	}
 	var first error
 	for {
 		var target SweepTarget
@@ -171,10 +185,10 @@ func (m *Member) ReclaimFiles(ctx context.Context, remove func(context.Context, 
 			return err
 		})
 		if errors.Is(err, io.EOF) {
-			return first
+			return errors.Join(first, flush())
 		}
 		if err != nil {
-			return err
+			return errors.Join(first, err, flush())
 		}
 		if current {
 			if err := remove(ctx, target); err != nil {
@@ -187,9 +201,11 @@ func (m *Member) ReclaimFiles(ctx context.Context, remove func(context.Context, 
 				continue
 			}
 		}
-		event := command.Event{Op: command.FinishFileSweep, Revision: target.Revision, Ordinal: target.Ordinal, Digest: item.binding()}
-		if err := m.orderEvent(ctx, term, event, nil); err != nil {
-			return err
+		batch = append(batch, target)
+		if len(batch) == pruneDecision {
+			if err := flush(); err != nil {
+				return errors.Join(first, err)
+			}
 		}
 	}
 }

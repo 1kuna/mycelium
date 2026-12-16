@@ -326,10 +326,9 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	loop(&deliverErr, func() error {
 		return wrapLoop("delivery", api.Deliver(ctx, delivery, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
 	})
-	reclaim := make(chan struct{}, 1)
-	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx, reclaim)) })
+	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
 	if member, ok := delivery.(*core.Member); ok {
-		go n.reclaimFiles(ctx, member, reclaim)
+		go n.reclaimFiles(ctx, member)
 		if n.routes == nil {
 			go n.reconcileLegacyReplacements(ctx, member)
 		}
@@ -381,7 +380,7 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 }
 
 // sweep runs the retention sweep outside the queue lock.
-func (n *QueueNode) sweep(ctx context.Context, reclaim chan<- struct{}) error {
+func (n *QueueNode) sweep(ctx context.Context) error {
 	// A member scans the file inventory in an ordered decision. Give
 	// returning workers the first round before regular retention starts.
 	first := time.Duration(0)
@@ -400,18 +399,13 @@ func (n *QueueNode) sweep(ctx context.Context, reclaim chan<- struct{}) error {
 			if ctx.Err() == nil {
 				log.Printf("queue: file retention: %v", err)
 			}
-			continue
-		}
-		select {
-		case reclaim <- struct{}{}:
-		default:
 		}
 	}
 }
 
 // Physical cleanup is independent of logical expiry and the leader's
 // writer. The next pass retries durable obligations left by failed unlinks.
-func (n *QueueNode) reclaimFiles(ctx context.Context, member *core.Member, wake <-chan struct{}) {
+func (n *QueueNode) reclaimFiles(ctx context.Context, member *core.Member) {
 	for ctx.Err() == nil {
 		if err := member.ReclaimFiles(ctx, n.removeFenced); err != nil && ctx.Err() == nil {
 			log.Printf("queue: file reclaim: %v", err)
@@ -419,7 +413,8 @@ func (n *QueueNode) reclaimFiles(ctx context.Context, member *core.Member, wake 
 		select {
 		case <-ctx.Done():
 			return
-		case <-wake:
+		case <-member.FileReclaimWake():
+		case <-n.cfg.Clock.After(sweepEvery):
 		}
 	}
 }

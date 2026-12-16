@@ -180,11 +180,11 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		}
 		method, canonical, a.value = "condemn-files", expiry, expiry
 	case command.FinishFileSweep:
-		r := in.Event
-		if r.Revision == 0 || r.Ordinal == 0 || r.Phase != 0 || r.Attempt != 0 || r.Cutoff != 0 || r.Success != 0 || r.Digest == [32]byte{} {
+		var batch reclaimedFiles
+		if err := decode(&batch); err != nil || in.Epoch != 0 || !batch.valid() {
 			return nil, command.ErrFormat
 		}
-		method, canonical = "unlink", r
+		method, canonical, a.value = "unlink", batch, batch
 	case command.FileStored, command.FileReused:
 		var ref contract.FileRef
 		if err := decode(&ref); err != nil || !ref.Valid() {
@@ -679,11 +679,11 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.SettleLegacyReplacement:
 		return a.value.(legacyReplacementResult).apply(t, f)
 	case command.CondemnFiles:
-		return a.value.(fileExpiry).apply(t, f)
+		return a.value.(fileExpiry).apply(t, c, f)
 	case command.RenewFileRetention:
 		return a.value.(fileRenewalBatch).apply(v, t, c)
 	case command.FinishFileSweep:
-		return a.finishSweep(t)
+		return a.value.(reclaimedFiles).apply(t, c)
 	case command.RecordStoreRefusal:
 		m := a.value.(contract.CapacityMiss)
 		m.At = time.Unix(0, f.Clock).UTC()

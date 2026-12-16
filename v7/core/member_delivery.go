@@ -32,7 +32,8 @@ func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Eve
 	if err != nil {
 		return err
 	}
-	c, _, err := m.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
+	background := event.Op != command.Tick && event.Op != command.Plan && event.Op != command.LoseMachine
+	c, _, err := m.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, background, fence)
 	if err != nil || result == nil {
 		return err
 	}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -65,8 +66,8 @@ func applyExpiry(t *testing.T, r *executor, cutoff time.Time, f command.Facts) {
 			items, after, err = scanFileExpiry(v, after, cutoff, held)
 			return err
 		}))
-		for _, item := range items {
-			jobCommandAt(t, r, command.Request{Op: command.CondemnFiles}, fileExpiry{Custody: custody, Cutoff: cutoff.UnixNano(), Item: item}, f)
+		for batch := range slices.Chunk(items, pruneDecision) {
+			jobCommandAt(t, r, command.Request{Op: command.CondemnFiles}, fileExpiry{Custody: custody, Cutoff: cutoff.UnixNano(), Items: batch}, f)
 			next := testChoices(r)
 			f.Index, f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = next.Index, next.BaseIndex, next.BaseTerm, next.BaseRoot, next.Sequence
 		}
@@ -158,7 +159,7 @@ func TestCommandMachineControls(t *testing.T) {
 	}
 }
 
-func firstSweepItem(t *testing.T, e *executor) (target SweepTarget, event command.Event) {
+func firstSweepItem(t *testing.T, e *executor) (target SweepTarget) {
 	t.Helper()
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		record, err := v.Seek(maintenanceKey(sweepItems, 0))
@@ -170,10 +171,9 @@ func firstSweepItem(t *testing.T, e *executor) (target SweepTarget, event comman
 			return err
 		}
 		target = item.target(record.Seq, record.Ordinal)
-		event = command.Event{Op: command.FinishFileSweep, Revision: target.Revision, Ordinal: target.Ordinal, Digest: item.binding()}
 		return nil
 	}))
-	return target, event
+	return target
 }
 
 func TestCommandSweepCrash(t *testing.T) {
@@ -185,15 +185,15 @@ func TestCommandSweepCrash(t *testing.T) {
 	choices := func() command.Facts { f := testChoices(r); f.Clock = e.clock.Now().UnixNano(); return f }
 	before := e.clock.Now().Add(-DefaultFileRetention)
 	applyExpiry(t, r, before, choices())
-	first, event := firstSweepItem(t, r)
+	first := firstSweepItem(t, r)
 
 	// A restart between logical expiry and physical acknowledgement
 	// preserves the cleanup obligation without restoring the file index.
 	dir := r.scratch
 	must(t, r.data.Close())
 	r = testExecutor(t, dir)
-	retry, retryEvent := firstSweepItem(t, r)
-	if retry != first || retryEvent != event || retry.Ref != file {
+	retry := firstSweepItem(t, r)
+	if retry != first || retry.Ref != file {
 		t.Fatalf("restart changed the cleanup obligation: %+v", retry)
 	}
 	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
@@ -203,8 +203,9 @@ func TestCommandSweepCrash(t *testing.T) {
 		}
 		return err
 	}))
-	applyEvent(t, r, retryEvent, choices())
-	applyEvent(t, r, event, choices())
+	req := command.Request{Op: command.FinishFileSweep}
+	jobCommandAt(t, r, req, reclaimedFiles{retry}, choices())
+	jobCommandAt(t, r, req, reclaimedFiles{first}, choices())
 	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
 		found, err := removalCurrent(v, retry)
 		if found {
@@ -538,7 +539,7 @@ func TestCommandDelayedUnlink(t *testing.T) {
 	_, err := e.q.CondemnFiles(e.ctx, cutoff)
 	must(t, err)
 	applyExpiry(t, r, cutoff, choices())
-	target, event := firstSweepItem(t, r)
+	target := firstSweepItem(t, r)
 	if target.Generation != 0 || target.Ref != file {
 		t.Fatal("wrong incarnation")
 	}
@@ -551,7 +552,7 @@ func TestCommandDelayedUnlink(t *testing.T) {
 		}
 		return err
 	}))
-	applyEvent(t, r, event, choices())
+	jobCommandAt(t, r, command.Request{Op: command.FinishFileSweep}, reclaimedFiles{target}, choices())
 	must(t, e.q.FinishFileSweep(e.ctx, []contract.FileRef{file}))
 	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
 		if err := requireUnexpiredFile(v, file.SHA256); err != nil {

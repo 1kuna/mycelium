@@ -1024,6 +1024,13 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			if e.data.Current() != root {
 				t.Fatal("reload changed published root")
 			}
+			collectCtx, stopCollection := context.WithCancel(ctx)
+			var collector sync.WaitGroup
+			collector.Go(func() { e.data.RunCollection(collectCtx) })
+			defer func() {
+				stopCollection()
+				collector.Wait()
+			}()
 			id := derivedID(f.Seed, "job", 0)
 			normalized, err := prepare(s)
 			if err != nil {
@@ -1187,7 +1194,11 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 				}
 				jobCommand(t, e, req, body)
 				sequence := e.data.Current().Sequence
-				drainFileRenewals(t, e)
+				ready := renewalChoices(t, e)
+				clock := contract.NewFakeClock(time.Unix(0, ready.Clock))
+				owner := &terminalOwner{clock: clock, ctx: ctx, term: ready.Term, exec: e}
+				member := &Member{clock: clock, opened: readiness{ready.Term, ready.OpenedAt}, memberOwner: owner, exec: e}
+				must(t, member.renewFileRetention(ctx))
 				compare(e, sequence)
 				q.jobs = w.jobs
 			}

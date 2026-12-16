@@ -267,8 +267,10 @@ func (m *Member) readLegacyFileCustody(ctx context.Context) (legacyFileCustody, 
 	return snapshot, err
 }
 
-// ReconcileLegacyReplacements settles hot copies before starting any cold
-// work. Each unresolved digest may have one independent cold probe in flight.
+const legacyProbeSlots = 4
+
+// ReconcileLegacyReplacements settles hot copies before dispatching the
+// remaining digests to a bounded set of independent NAS probes.
 func (m *Member) ReconcileLegacyReplacements(ctx context.Context) error {
 	after := maintenanceKey(legacyReplacement, 0)
 	var cold []sweepItem
@@ -308,22 +310,50 @@ func (m *Member) ReconcileLegacyReplacements(ctx context.Context) error {
 			cold = append(cold, item)
 		}
 	}
-	for _, item := range cold {
-		sha := item.File.SHA256
-		started := m.clock.Now()
-		if _, busy := m.legacyProbes.LoadOrStore(sha, started); busy {
-			continue
+	m.legacySlotsOnce.Do(func() { m.legacySlots = make(chan struct{}, legacyProbeSlots) })
+	var pending sync.Mutex
+	take := func() (sweepItem, bool) {
+		pending.Lock()
+		defer pending.Unlock()
+		if len(cold) == 0 || ctx.Err() != nil {
+			return sweepItem{}, false
+		}
+		item := cold[0]
+		cold = cold[1:]
+		return item, true
+	}
+	for range min(len(cold), legacyProbeSlots) {
+		select {
+		case m.legacySlots <- struct{}{}:
+		default:
+			return first
 		}
 		go func() {
-			defer m.legacyProbes.Delete(sha)
-			log.Printf("queue: legacy file %s checking NAS since %s", sha, started.UTC().Format(time.RFC3339))
-			_, err := m.reconcileLegacyReplacement(ctx, item, true, custody)
-			if ctx.Err() == nil {
-				log.Printf("queue: legacy file %s NAS check ended after %s (error=%v)", sha, m.clock.Now().Sub(started), err)
+			defer func() { <-m.legacySlots }()
+			for {
+				item, ok := take()
+				if !ok {
+					return
+				}
+				m.probeLegacyReplacement(ctx, item, custody)
 			}
 		}()
 	}
 	return first
+}
+
+func (m *Member) probeLegacyReplacement(ctx context.Context, item sweepItem, custody func() (legacyFileCustody, error)) {
+	sha := item.File.SHA256
+	started := m.clock.Now()
+	if _, busy := m.legacyProbes.LoadOrStore(sha, started); busy {
+		return
+	}
+	defer m.legacyProbes.Delete(sha)
+	log.Printf("queue: legacy file %s checking NAS since %s", sha, started.UTC().Format(time.RFC3339))
+	_, err := m.reconcileLegacyReplacement(ctx, item, true, custody)
+	if ctx.Err() == nil {
+		log.Printf("queue: legacy file %s NAS check ended after %s (error=%v)", sha, m.clock.Now().Sub(started), err)
+	}
 }
 
 func (m *Member) reconcileLegacyReplacement(ctx context.Context, item sweepItem, allowCold bool, custody func() (legacyFileCustody, error)) (bool, error) {
@@ -357,6 +387,6 @@ func (m *Member) reconcileLegacyReplacement(ctx context.Context, item sweepItem,
 			return apiErr(503, contract.CodeFileReconciliationPending, "checkpoint or job file has no verified copy")
 		}
 		result.Custody = snapshot.digest
-		return m.expireFileRequest(ctx, command.SettleLegacyReplacement, result, sha)
+		return m.expireFileRequest(ctx, command.SettleLegacyReplacement, result, []sweepItem{item})
 	})
 }
