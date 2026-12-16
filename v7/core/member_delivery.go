@@ -215,17 +215,16 @@ func pendingCompletion(v *paged.View, row int64) (int64, bool, error) {
 // The immutable worker copy omits file dictionaries. Cache only report
 // fields by digest and decode a fresh copy for pointers escaping to callers.
 type deliveryReport struct {
-	Checkpoint          *store.Checkpoint  `json:"checkpoint,omitempty"`
-	Pause               *contract.JobPause `json:"pause,omitempty"`
-	PauseRevision       uint64             `json:"pause_revision,omitempty"`
-	Reason              string
-	NeedsYou            string               `json:"needs_you"`
-	Diagnostic          string               `json:"diagnostic_code"`
-	LastHold            *contract.Hold       `json:"last_hold"`
-	PieceHolds          []contract.PieceHold `json:"piece_holds"`
-	StartBuildWait      *store.BuildWait     `json:"start_build_wait"`
-	BuildPauseDeadlines map[string]time.Time `json:"build_pause_deadlines,omitempty"`
-	Spec                struct {
+	Checkpoint     *store.Checkpoint  `json:"checkpoint,omitempty"`
+	Pause          *contract.JobPause `json:"pause,omitempty"`
+	PauseRevision  uint64             `json:"pause_revision,omitempty"`
+	Reason         string
+	NeedsYou       string               `json:"needs_you"`
+	Diagnostic     string               `json:"diagnostic_code"`
+	LastHold       *contract.Hold       `json:"last_hold"`
+	PieceHolds     []contract.PieceHold `json:"piece_holds"`
+	StartBuildWait *store.BuildWait     `json:"start_build_wait"`
+	Spec           struct {
 		Logs            string     `json:"logs"`
 		Supersedes      string     `json:"supersedes"`
 		Deadline        *time.Time `json:"deadline"`

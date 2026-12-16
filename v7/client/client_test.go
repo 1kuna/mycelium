@@ -52,6 +52,47 @@ func TestReplicatedRoundRateLimit(t *testing.T) {
 	}
 }
 
+func TestCheckinReturnsControlBeforeRetry(t *testing.T) {
+	for _, round := range []uint64{0, 1} {
+		t.Run(fmt.Sprint(round), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			var calls, releases atomic.Uint64
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"queue_progress":{"releases":%d,"waiting":3}}`, releases.Add(1))
+			})
+			mux.HandleFunc(contract.RouteCheckin, func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				switch calls.Add(1) {
+				case 1:
+					<-r.Context().Done() // check-in wedged while other calls finish
+				case 2:
+					w.WriteHeader(http.StatusTooManyRequests)
+					fmt.Fprint(w, `{"code":"too_busy"}`)
+				default:
+					fmt.Fprint(w, `{}`)
+				}
+			})
+			c := testClient(t, mux)
+			report := contract.Checkin{Machine: "m", Session: "s", Round: round}
+			_, err := c.Checkin(ctx, report)
+			var api *contract.APIError
+			if !errors.As(err, &api) || api.Code != contract.CodeQueueStalled || calls.Load() != 1 {
+				t.Fatalf("blocked exchange was not reported: %v, %d calls", err, calls.Load())
+			}
+			report.Retry = round != 0
+			_, err = c.Checkin(ctx, report)
+			if !errors.As(err, &api) || api.Status != http.StatusTooManyRequests || calls.Load() != 2 {
+				t.Fatalf("refused exchange was not reported: %v, %d calls", err, calls.Load())
+			}
+			if _, err := c.Checkin(ctx, report); err != nil || calls.Load() != 3 {
+				t.Fatalf("next worker exchange did not recover: %v, %d calls", err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestFrozenCheckin(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc(contract.RouteCheckin, func(w http.ResponseWriter, r *http.Request) {

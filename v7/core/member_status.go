@@ -221,7 +221,7 @@ func (idx *deliveryIndex) waitJob(v *paged.View, id string) (*pagedJob, error) {
 		j.LastHold, j.PieceHolds = report.LastHold, report.PieceHolds
 		j.Checkpoint = report.Checkpoint
 		if j.StartBuildWait != nil {
-			j.StartBuildWait, j.BuildPauseDeadlines = report.StartBuildWait, report.BuildPauseDeadlines
+			j.StartBuildWait = report.StartBuildWait
 		}
 	}
 	return j, restoreReport(v, j)

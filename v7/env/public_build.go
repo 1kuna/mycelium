@@ -515,7 +515,7 @@ func (c *Cache) resolveRegistry(ctx context.Context, req contract.EnvRequest, lo
 	if err := os.WriteFile(filepath.Join(stage, "requirements.txt"), r.Files["requirements.txt"], 0600); err != nil {
 		return wheelPlan{}, err
 	}
-	run, err := c.wheelCommand(ctx, req, stage, buildEnv(stage, stage, req.BuildBudget), &marker{})
+	run, err := c.wheelCommand(ctx, req, stage, buildEnv(stage, stage), &marker{})
 	if err != nil {
 		return wheelPlan{}, err
 	}
@@ -544,7 +544,7 @@ func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, err
 		}
 	}
-	env := buildEnv(stage, stage, req.BuildBudget)
+	env := buildEnv(stage, stage)
 	env["UV_PYTHON_INSTALL_DIR"] = filepath.Join(image, "python")
 	prefix := filepath.Join(image, "venv")
 	python := filepath.Join(prefix, "bin", "python")

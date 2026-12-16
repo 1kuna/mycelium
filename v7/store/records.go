@@ -52,9 +52,8 @@ type Job struct {
 	PausedAt      *time.Time         `json:"paused_at,omitempty"` // when the current pause began
 
 	// StartWait pauses the relative production window for capacity or a build.
-	StartWait           *time.Time           `json:"start_wait,omitempty"`
-	StartBuildWait      *BuildWait           `json:"start_build_wait,omitempty"`
-	BuildPauseDeadlines map[string]time.Time `json:"build_pause_deadlines,omitempty"` // queue cutoff for each required recipe, across receipts
+	StartWait      *time.Time `json:"start_wait,omitempty"`
+	StartBuildWait *BuildWait `json:"start_build_wait,omitempty"`
 
 	// ReplacementRelease keeps a reclaim guarded after its attempt leaves the live ledger.
 	ReplacementRelease *ReplacementRelease `json:"replacement_release,omitempty"`
@@ -235,7 +234,6 @@ type Preparation struct {
 	DiskBytes     uint64      `json:"disk_bytes,omitempty"`
 	ID            string      `json:"id"`
 	Key           string      `json:"key"`
-	Deadline      time.Time   `json:"deadline"`                // fixed when the queue issues the receipt
 	ProgressUntil time.Time   `json:"progress_until,omitzero"` // end of the latest installer progress
 	Fault         *BuildFault `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
 	Ended         bool        `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
@@ -265,13 +263,10 @@ type BuildWait struct {
 }
 
 // BuildProgress is the last instant covered by this exact preparation
-// receipt. Expiry of either progress evidence or the recipe ends the wait.
+// receipt. Expiry of progress evidence ends the wait.
 func (j *Job) BuildProgress(p *Preparation) *time.Time {
 	if p == nil || j.StartBuildWait == nil || p.ID != j.StartBuildWait.Receipt {
 		return nil
-	}
-	if until, ok := j.BuildPauseDeadlines[p.Key]; ok && until.Before(p.ProgressUntil) {
-		return &until
 	}
 	return &p.ProgressUntil
 }
