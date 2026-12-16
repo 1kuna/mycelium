@@ -300,10 +300,12 @@ type EnvironmentView struct {
 }
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
-// custody record. The queue keys it by attempt number in the job reply.
+// custody record, or that the queue's grant and ledger records show nothing held.
+// For the latter, At is the recorded end of the grant.
 type DeletionReceipt struct {
 	Machine              string           `json:"machine"`
 	At                   time.Time        `json:"at"`
+	NothingHeld          bool             `json:"nothing_held,omitempty"`
 	Removed              []string         `json:"removed"`
 	Retained             []string         `json:"retained,omitempty"`              // verified package caches outside the attempt's custody
 	RetainedArtifacts    []string         `json:"retained_artifacts,omitempty"`    // cache identities, without worker paths

@@ -129,8 +129,8 @@ reporting progress on its preparation receipt.
 Waiting for a build slot, disk headroom or a retry
 consumes the window. `start_by` and `give_up_at` never pause.
 For a cold isolated Python build, `myce status` shows the bytes needed
-and the bytes available above the disk floor. A `build_disk_limit` failure
-can retry with a larger reservation learned by the worker.
+and the bytes available above the disk floor. When the worker records a larger reservation after `build_disk_limit`,
+the build can retry as soon as fresh disk evidence shows room for it.
 Infrastructure interruptions requeue it at most
 twice; its own failures don't retry. Other classes fail at the third
 infrastructure loss.

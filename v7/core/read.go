@@ -460,11 +460,25 @@ func (q queueView) history(out contract.Job, ck *store.Checkpoint, lastGranted i
 		if a.Ref.Attempt <= lastGranted && a.Machine != "" {
 			out.MemoryAttempts = append(out.MemoryAttempts, attemptMemory(a))
 		}
-		if a.Deletion != nil {
+		if a.Released && a.EndedAt != nil && a.Machine != "" && (a.ResultTransferred || a.Outcome != contract.OutcomeAccepted) {
+			if out.ReleasedAttempts == nil {
+				out.ReleasedAttempts = map[int]string{}
+			}
+			out.ReleasedAttempts[a.Ref.Attempt] = a.Machine
+		}
+		deletion := a.Deletion
+		if deletion == nil && ephemeral && a.Machine != "" && a.Released && a.EndedAt != nil &&
+			(a.Unsent || a.ReleaseSource == "custody_ledger" && !a.Reported && a.StartedAt == nil && !a.ResultTransferred) {
+			// Both proofs already survive replay: no offer, or a settled offer
+			// absent from the complete original launch ledger with no evidence
+			// of staging or execution. No worker removal report can follow.
+			deletion = &contract.DeletionReceipt{Machine: a.Machine, At: *a.EndedAt, NothingHeld: true, Verified: true, Removed: []string{}}
+		}
+		if deletion != nil {
 			if out.WorkerDataDeletions == nil {
 				out.WorkerDataDeletions = map[int]contract.DeletionReceipt{}
 			}
-			out.WorkerDataDeletions[a.Ref.Attempt] = *a.Deletion
+			out.WorkerDataDeletions[a.Ref.Attempt] = *deletion
 		} else if ephemeral && a.Machine != "" && a.EndedAt != nil {
 			// Released without proof yet: the host still owes the receipt.
 			if out.WorkerDataPending == nil {
