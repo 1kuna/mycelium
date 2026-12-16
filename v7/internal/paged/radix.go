@@ -116,20 +116,33 @@ func (v *View) RangeDigest(first, last Key) ([32]byte, bool, error) {
 	if v.gen.id >= 0 {
 		return [32]byte{}, false, nil
 	}
-	d := directory{v.ctx, v.sql(), v.gen.id, primary}
-	root, err := d.root()
+	var f frontier
+	err := v.visitRange(first, last, func(p pageRef) {
+		f.push(p.Low[:keyWidth], p.Hash)
+	}, func(data []byte) error {
+		f.push(data[:keyWidth], sha256.Sum256(data[:recordWidth]))
+		return nil
+	})
 	if err != nil {
 		return [32]byte{}, false, err
 	}
+	return f.sum(), true, nil
+}
+
+func (v *View) visitRange(first, last Key, subtree func(pageRef), record func([]byte) error) error {
+	d := directory{v.ctx, v.sql(), v.gen.id, primary}
+	root, err := d.root()
+	if err != nil {
+		return err
+	}
 	lo, hi := first.bytes(), last.bytes()
-	var f frontier
 	var visit func(pageRef) error
 	visit = func(p pageRef) error {
 		if p.ID == 0 || bytes.Compare(p.High[:keyWidth], lo) < 0 || bytes.Compare(p.Low[:keyWidth], hi) > 0 {
 			return nil
 		}
 		if bytes.Compare(p.Low[:keyWidth], lo) >= 0 && bytes.Compare(p.High[:keyWidth], hi) <= 0 {
-			f.push(p.Low[:keyWidth], p.Hash)
+			subtree(p)
 			return nil
 		}
 		node, err := d.readPage(p)
@@ -147,15 +160,14 @@ func (v *View) RangeDigest(first, last Key) ([32]byte, bool, error) {
 			}
 			key := data[:keyWidth]
 			if bytes.Compare(key, lo) >= 0 && bytes.Compare(key, hi) <= 0 {
-				f.push(key, sha256.Sum256(data[:recordWidth]))
+				if err := record(data); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
 	}
-	if err := visit(root); err != nil {
-		return [32]byte{}, false, err
-	}
-	return f.sum(), true, nil
+	return visit(root)
 }
 
 func (d directory) save(data []byte) error { return d.edit(data, false) }

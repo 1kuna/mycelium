@@ -247,8 +247,8 @@ func (p *retentionControl) candidate(row int64, cutoff time.Time, witnesses map[
 }
 
 func (p *retentionControl) family(row int64, cutoff time.Time, witnesses map[int64]string) ([]int64, error) {
-	ok, err := p.eligible(row, "", cutoff, witnesses)
-	if err != nil || !ok {
+	blocker, err := p.expiryBlocker(row, "", cutoff, witnesses)
+	if err != nil || blocker != "" {
 		return nil, err
 	}
 	root := p.jobs[row].job
@@ -262,7 +262,7 @@ func (p *retentionControl) family(row int64, cutoff time.Time, witnesses map[int
 		if !ok || seen[n] {
 			return nil, uncertainExpiry{fmt.Sprintf("missing or duplicate piece %q", id)}
 		}
-		if ok, err := p.eligible(n, root.ID, cutoff, witnesses); err != nil || !ok {
+		if blocker, err := p.expiryBlocker(n, root.ID, cutoff, witnesses); err != nil || blocker != "" {
 			if err != nil {
 				err = fmt.Errorf("piece %q: %w", id, err)
 			}

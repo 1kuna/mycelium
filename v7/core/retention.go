@@ -935,6 +935,14 @@ func expireLedgerStep(v *paged.View, t *store.PagedTx, row int64) error {
 	return t.PruneRow(store.Ledger, row)
 }
 
+func attemptCleanupKeys(id string) [3]paged.Key {
+	return [3]paged.Key{
+		workerKey(workerLog, id+"/combined"),
+		workerKey(workerLaunch, id),
+		workerKey(workerReceipt, completePrefix+id),
+	}
+}
+
 // expireAttemptStep removes one record of an attempt row: first its log
 // cursor, then, one key per step, the records a migrated attempt alone owns
 // (keyed by its source row), then the row.
@@ -945,12 +953,7 @@ func expireAttemptStep(v *paged.View, t *store.PagedTx, row int64) error {
 		return err
 	}
 	receiptID := completePrefix + id.String()
-	keys := []paged.Key{
-		workerKey(workerLog, id.String()+"/combined"),
-		workerKey(workerLaunch, id.String()),
-		workerKey(workerReceipt, receiptID),
-	}
-	for _, key := range keys {
+	for _, key := range attemptCleanupKeys(id.String()) {
 		found, err := v.Seek(key)
 		if err != nil && err != io.EOF {
 			return err

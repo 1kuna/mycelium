@@ -175,16 +175,34 @@ func TestIndexedGenerations(t *testing.T) {
 		}
 		lo, hi := key(leafCapacity+9), key(indexBatch-17)
 		var expected frontier
+		var expectedUsage Usage
 		for i := leafCapacity + 9; i <= indexBatch-17; i++ {
 			r, err := v.Seek(key(i))
 			if err != nil {
 				return err
 			}
 			expected.record(r)
+			expectedUsage.Add(Usage{Keys: 1, ValueBytes: r.Size})
 		}
 		digest, ok, err := v.RangeDigest(lo, hi)
 		if err != nil || !ok || digest != expected.sum() {
 			t.Fatalf("range differs from record walk: %x %v %v", digest, ok, err)
+		}
+		usage, err := v.RangeUsage(lo, hi)
+		if err != nil || usage != expectedUsage {
+			t.Fatalf("range usage: got %+v, want %+v, error %v", usage, expectedUsage, err)
+		}
+		all, err := v.PrefixUsage(Fact, 0, ^uint64(0))
+		if err != nil || all.Keys != v.Root().Count || all.ValueBytes != v.Root().Bytes {
+			t.Fatalf("whole range usage differs from root: %+v, %v", all, err)
+		}
+		unique, err := v.UniquePayloadBytes()
+		if err != nil || unique != 8 {
+			t.Fatalf("unique bytes=%d, want five original bytes plus three new bytes; error %v", unique, err)
+		}
+		size, allocated, free, err := v.PageUsage()
+		if err != nil || size <= 0 || allocated <= free || free < 0 {
+			t.Fatalf("invalid page usage: size=%d allocated=%d free=%d error=%v", size, allocated, free, err)
 		}
 		return v.Verify()
 	}); err != nil {

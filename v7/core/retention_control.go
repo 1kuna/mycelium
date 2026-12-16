@@ -399,62 +399,71 @@ func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), err
 	}, nil
 }
 
-func (p *retentionControl) eligible(row int64, parent string, cutoff time.Time, witnesses map[int64]string) (bool, error) {
+func (p *retentionControl) expiryBlocker(row int64, parent string, cutoff time.Time, witnesses map[int64]string) (string, error) {
 	fact, ok := p.jobs[row]
 	if !ok {
-		return false, uncertainExpiry{"missing family member"}
+		return "", uncertainExpiry{"missing family member"}
 	}
 	if fact.invalid != nil {
-		return false, fact.invalid
+		return "", fact.invalid
 	}
 	j := fact.job
-	if !pastJobRetention(&j.Job, cutoff) || j.FinishedAt.IsZero() || p.named[linkDigest(j.ID)] != 0 {
-		return false, nil
+	if !j.State.Terminal() {
+		return "not_terminal", nil
+	}
+	if j.FinishedAt == nil || j.FinishedAt.IsZero() {
+		return "other", nil
+	}
+	if !j.FinishedAt.Before(cutoff) {
+		return "finished_at_or_after_cutoff", nil
+	}
+	if p.named[linkDigest(j.ID)] != 0 {
+		return "live_reference", nil
 	}
 	if j.Parent != parent {
-		return false, uncertainExpiry{"family membership disagrees"}
+		return "", uncertainExpiry{"family membership disagrees"}
 	}
 	deliveries := p.completion[j.ID]
 	if len(deliveries) > 1 {
-		return false, uncertainExpiry{"duplicate completion receipt"}
+		return "", uncertainExpiry{"duplicate completion receipt"}
 	}
 	for _, receipt := range deliveries {
 		if receipt.err != nil {
-			return false, receipt.err
+			return "", receipt.err
 		}
 		if receipt.finished.IsZero() || receipt.finished.After(cutoff.Add(RecordRetention-contract.WebhookRetention)) {
-			return false, nil
+			return "attempts_or_receipts", nil
 		}
 	}
 	grants := make(map[int]bool)
 	for _, a := range p.byJob[j.ID] {
 		if a.err != nil {
-			return false, a.err
+			return "", a.err
 		}
 		if a.blocked || !a.safeAfter.IsZero() && !a.safeAfter.Before(cutoff) {
-			return false, nil
+			return "attempts_or_receipts", nil
 		}
 		if grants[a.number] {
-			return false, uncertainExpiry{"duplicate grant identity"}
+			return "", uncertainExpiry{"duplicate grant identity"}
 		}
 		grants[a.number] = true
 	}
 	if fact.imported {
 		if witnesses[row] == j.ID {
-			return true, nil
+			return "", nil
 		}
-		return true, fact.history
+		return "", fact.history
 	}
 	high := max(j.Attempt, j.LastGranted)
 	if len(grants) != high {
-		return false, uncertainExpiry{fmt.Sprintf("missing grant identities: found %d, expected %d", len(grants), high)}
+		return "", uncertainExpiry{fmt.Sprintf("missing grant identities: found %d, expected %d", len(grants), high)}
 	}
 	for n := range grants {
 		if n < 1 || n > high {
-			return false, uncertainExpiry{fmt.Sprintf("unexpected grant identity %d", n)}
+			return "", uncertainExpiry{fmt.Sprintf("unexpected grant identity %d", n)}
 		}
 	}
-	return true, fact.history
+	return "", fact.history
 }
 
 // Start tracking edits before taking the initial online snapshot. While it
