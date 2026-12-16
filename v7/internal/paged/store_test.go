@@ -416,7 +416,7 @@ func TestPagedAdmission(t *testing.T) {
 		if err := s.Read(waiting, func(*View) error { return nil }); errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("bulk quota: %v", err)
 		}
-		return s.read(ctx, false, func(*View) error { return nil })
+		return s.ReadControl(ctx, func(*View) error { return nil })
 	}
 	if err := read((poolSize - controlReserve) / streamBytes); err != nil {
 		t.Fatal(err)

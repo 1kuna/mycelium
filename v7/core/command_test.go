@@ -23,7 +23,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -44,6 +44,18 @@ import (
 	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
+
+// Tests use the stored result to compare execution and replay. Serving
+// callers read receipts after the writer turn in Member.request.
+func (x *execution) publish(ctx context.Context, in command.Input, committed command.Facts) error {
+	if err := x.commit(ctx, in, committed); err != nil {
+		return err
+	}
+	if x.receipt.Result != nil {
+		return nil
+	}
+	return x.owner.data.ReadControl(ctx, func(v *paged.View) error { return readJSON(v, x.key, &x.receipt) })
+}
 
 // Keep reads explicit too. A new authority method must make a deliberate
 // choice even if the old term-bound leader implements it immediately.
@@ -3374,9 +3386,8 @@ func decisionReplay(t *testing.T, serving bool) {
 	checkPools(t, e)
 }
 
-// Model a check-in arriving exactly when a stale plan gets its fair
-// turn. Its response includes the full recompute and publication. Keep the
-// same 100 alternating submits and check-ins as the isolated replay.
+// Measure replay over 100 alternating submissions and check-ins, with
+// periodic planning decisions and collection active.
 func TestContendedPlanReplay(t *testing.T) {
 	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
@@ -3388,8 +3399,6 @@ func TestContendedPlanReplay(t *testing.T) {
 	must(t, err)
 	var reports, redos, waits []time.Duration
 	for group := range 4 {
-		prepared, err := e.propose(ctx, in, workerChoices(e, 2), 2)
-		must(t, err)
 		for i := range 25 {
 			n := group*25 + i
 			s := spec("work")
@@ -3399,7 +3408,7 @@ func TestContendedPlanReplay(t *testing.T) {
 			c.Attempts = []contract.AttemptReport{{Ref: contract.AttemptRef{Job: "released", Attempt: 1}, Phase: contract.PhaseReleased}}
 			arrival := time.Now()
 			if i == 24 {
-				x, _, err := e.begin(prepared, in, bytes.NewReader(nil), workerChoices(e, 2), false)
+				x, _, err := e.begin(ctx, in, bytes.NewReader(nil), workerChoices(e, 2), false)
 				must(t, err)
 				redos = append(redos, time.Since(arrival))
 				f, err := x.finishPrivate(ctx)
@@ -4444,31 +4453,21 @@ func TestCheckinLargeOffers(t *testing.T) {
 	}
 }
 
-type roundWaitClock struct {
-	contract.SystemClock
-	calls            atomic.Int32
-	admitted, queued chan struct{}
+type admittedRoundInput struct {
+	io.ReaderAt
+	once  sync.Once
+	admit func()
 }
 
-func (c *roundWaitClock) Now() time.Time {
-	now := time.Now()
-	switch c.calls.Add(1) {
-	case 2:
-		// Start both callers after the large round owns the writer.
-		close(c.admitted)
-		<-c.queued
-		return time.Now()
-	case 4:
-		close(c.queued)
-	}
-	return now
+func (r *admittedRoundInput) ReadAt(p []byte, offset int64) (int, error) {
+	r.once.Do(r.admit)
+	return r.ReaderAt.ReadAt(p, offset)
 }
 
 func checkinRoundProgress(t *testing.T, e *executor, c contract.Checkin) {
 	t.Helper()
 	ctx := t.Context()
-	clock := &roundWaitClock{admitted: make(chan struct{}), queued: make(chan struct{})}
-	o := terminalOwner{clock: clock, exec: e, ctx: ctx, term: 2}
+	o := terminalOwner{clock: contract.SystemClock{}, exec: e, ctx: ctx, term: 2}
 	f := workerChoices(e, o.term)
 	other := workerRound(1)
 	other.Machine = "unrelated"
@@ -4488,13 +4487,29 @@ func checkinRoundProgress(t *testing.T, e *executor, c contract.Checkin) {
 		err       error
 	}
 	var results [3]chan result
+	admitted := make(chan struct{})
+	queued := make(chan struct{}, 2)
 	for i, input := range inputs {
 		if i == 1 {
-			<-clock.admitted
+			select {
+			case <-admitted:
+			case r := <-results[0]:
+				t.Fatalf("large round returned before reading its input: %v", r.err)
+			}
 		}
 		results[i] = make(chan result, 1)
 		go func() {
-			src := io.NewSectionReader(bytes.NewReader(input.raw), 0, int64(len(input.raw)))
+			var body io.ReaderAt = bytes.NewReader(input.raw)
+			if i == 0 {
+				body = &admittedRoundInput{ReaderAt: body, admit: func() {
+					close(admitted)
+					<-queued
+					<-queued
+				}}
+			} else {
+				queued <- struct{}{}
+			}
+			src := io.NewSectionReader(body, 0, int64(len(input.raw)))
 			candidate, root, err := o.Decide(ctx, 2, input.in, src, f, false, nil)
 			results[i] <- result{candidate, root, err}
 		}()

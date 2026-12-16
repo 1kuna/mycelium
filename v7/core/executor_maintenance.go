@@ -135,7 +135,7 @@ func (a *adminCommand) prepareTick(q *Queue, f command.Facts) error {
 		return err
 	}
 	a.value = s.output.Bytes()
-	a.planning = nil
+	a.planning.write = w
 	return nil
 }
 

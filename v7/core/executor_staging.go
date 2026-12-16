@@ -36,8 +36,12 @@ func readStagingPage(v *paged.View, version contract.WorkerVersion) (contract.St
 }
 
 func (a *adminCommand) checkStaging(v *paged.View) error {
+	read := func(version contract.WorkerVersion) (contract.StagingPage, error) { return readStagingPage(v, version) }
+	if a.control != nil {
+		read = a.control.stagingPage
+	}
 	if a.stagingRoot != nil {
-		_, err := readStagingPage(v, *a.stagingRoot)
+		_, err := read(*a.stagingRoot)
 		return err
 	}
 	p := a.stagingPage
@@ -46,7 +50,7 @@ func (a *adminCommand) checkStaging(v *paged.View) error {
 	}
 	var previous string
 	for i, child := range p.Children {
-		page, err := readStagingPage(v, child.Version)
+		page, err := read(child.Version)
 		if err != nil {
 			return err
 		}
@@ -59,9 +63,15 @@ func (a *adminCommand) checkStaging(v *paged.View) error {
 }
 
 func stagingSize(v *paged.View, version contract.WorkerVersion, key string) (uint64, error) {
+	return lookupStaging(version, key, func(version contract.WorkerVersion) (contract.StagingPage, error) {
+		return readStagingPage(v, version)
+	})
+}
+
+func lookupStaging(version contract.WorkerVersion, key string, read func(contract.WorkerVersion) (contract.StagingPage, error)) (uint64, error) {
 	hash := contract.StagingKey(key)
 	for depth := 0; depth <= contract.MaxStagingLevel; depth++ {
-		page, err := readStagingPage(v, version)
+		page, err := read(version)
 		if err != nil {
 			return 0, err
 		}
@@ -93,28 +103,33 @@ func stagingKeys(variants map[string][]contract.Variant) []string {
 }
 
 func materializeStaging(v *paged.View, q *Queue, variants map[string][]contract.Variant) error {
-	var keys []string
+	return applyStaging(q, stagingKeys(variants), func(root contract.WorkerVersion, key string) (uint64, error) {
+		var size uint64
+		err := v.ReadStep(func(step *paged.View) error {
+			var err error
+			size, err = stagingSize(step, root, key)
+			return err
+		})
+		return size, err
+	})
+}
+
+func applyStaging(q *Queue, keys []string, lookup func(contract.WorkerVersion, string) (uint64, error)) error {
 	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
 		m := q.machines[id]
 		if m.stagingRoot == nil {
 			continue
 		}
-		if keys == nil {
-			keys = stagingKeys(variants)
-		}
 		if m.buildStaging == nil {
 			m.buildStaging = map[string]uint64{}
 		}
 		for _, key := range keys {
-			err := v.ReadStep(func(step *paged.View) error {
-				size, err := stagingSize(step, *m.stagingRoot, key)
-				if err == nil && size != 0 {
-					m.buildStaging[key] = size
-				}
-				return err
-			})
+			size, err := lookup(*m.stagingRoot, key)
 			if err != nil {
 				return err
+			}
+			if size != 0 {
+				m.buildStaging[key] = size
 			}
 		}
 	}

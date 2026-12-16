@@ -1479,10 +1479,12 @@ func OutputKey(owner uint64, name string) paged.Key {
 // PagedAttempt keeps the retained dictionary immutable across stop orders.
 type PagedAttempt struct {
 	Attempt
-	MachineRow  int64  `json:"machine_row,omitempty"`
-	KeptFiles   uint64 `json:"kept_files,omitempty"`
-	KeptRef     uint64 `json:"kept_ref,omitempty"`
-	DeviceCount int    `json:"device_count,omitempty"`
+	MachineRow  int64            `json:"machine_row,omitempty"`
+	KeptFiles   uint64           `json:"kept_files,omitempty"`
+	KeptRef     uint64           `json:"kept_ref,omitempty"`
+	DeviceCount int              `json:"device_count,omitempty"`
+	WorkRecipe  contract.WorkKey `json:"work_recipe,omitempty"`
+	MemoryWork  contract.WorkKey `json:"memory_work,omitempty"`
 }
 
 // Walk only the indexed live bit. Seed controls are superseded by the

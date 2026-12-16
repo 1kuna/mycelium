@@ -241,10 +241,20 @@ func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
 // Observations dated after now are not facts yet and are left out. prior
 // is never modified.
 func Build(prior *State, obs []contract.Observation, now time.Time) contract.Estimator {
+	return build(prior, obs, func(o *contract.Observation) bool { return !o.At.After(now) })
+}
+
+// BuildCommitted learns from the observations visible at a committed root.
+// Their timestamps order samples within that root.
+func BuildCommitted(prior *State, obs []contract.Observation) contract.Estimator {
+	return build(prior, obs, nil)
+}
+
+func build(prior *State, obs []contract.Observation, include func(*contract.Observation) bool) contract.Estimator {
 	e := &estimator{State: prior.Clone()}
 	sorted := make([]*contract.Observation, 0, len(obs))
 	for i := range obs {
-		if !obs[i].At.After(now) {
+		if include == nil || include(&obs[i]) {
 			sorted = append(sorted, &obs[i])
 		}
 	}

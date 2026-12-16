@@ -25,40 +25,6 @@ func (m *Member) orderEvent(ctx context.Context, term uint64, event command.Even
 	return err
 }
 
-// A proposal is private to one caller. Followers and recovery reconstruct
-// the same edits from the ordered input. A later generation must prove
-// placement inputs unchanged before it can reuse a pass without custody changes.
-type proposalKey struct{}
-type proposal struct {
-	base  paged.Root
-	event command.Event
-	value any
-	plan  *planExecution
-}
-
-func (e *executor) propose(ctx context.Context, in command.Input, f command.Facts, term uint64) (context.Context, error) {
-	base := e.data.Current()
-	f.Term, f.Sequence = term, base.Sequence
-	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Index = base.Index, base.Term, base.Digest, base.Index+1
-	a := &adminCommand{op: in.Op, event: in.Event}
-	var err error
-	switch in.Op {
-	case command.Plan, command.Tick, command.HealthPass:
-		err = e.preparePlan(ctx, base, a, f, true)
-	case command.Prune:
-		err = a.preparePrune(ctx, e, base)
-	default:
-		return ctx, nil
-	}
-	if errors.Is(err, paged.ErrBase) && e.data.Current() != base {
-		return ctx, nil
-	}
-	if err != nil {
-		return ctx, err
-	}
-	return context.WithValue(ctx, proposalKey{}, proposal{base, in.Event, a.value, a.planning}), nil
-}
-
 func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error) (shared.Candidate, error) {
 	in, err := event.Input()
 	if err != nil {
@@ -68,11 +34,7 @@ func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Eve
 	if err != nil {
 		return shared.Candidate{}, err
 	}
-	prepared, err := m.exec.propose(ctx, in, f, term)
-	if err != nil {
-		return shared.Candidate{}, err
-	}
-	c, _, err := m.Decide(prepared, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
+	c, _, err := m.Decide(ctx, term, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, fence)
 	return c, err
 }
 

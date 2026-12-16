@@ -21,15 +21,17 @@ type executor struct {
 	data    *paged.Store
 	scratch string
 
-	observations atomic.Pointer[observationPrefix]
-	finished     finishedJobs
-	waitPlan     waitPlanCache
-	deliveries   deliveryIndex
-	statusPeaks  statusPeakIndex
-	extensions   extensionRows
-	live         liveJobs
-	alerts       func(contract.View) []contract.Alert
-	install      orderedInstaller
+	importedRecipes map[contract.AttemptRef]observationRecipes
+	observations    atomic.Pointer[observationPrefix]
+	finished        finishedJobs
+	waitPlan        waitPlanCache
+	deliveries      deliveryIndex
+	statusPeaks     statusPeakIndex
+	extensions      extensionRows
+	live            liveJobs
+	control         atomic.Pointer[plannerState]
+	alerts          func(contract.View) []contract.Alert
+	install         orderedInstaller
 }
 
 type orderedInstaller func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error)
@@ -103,16 +105,18 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if err := e.data.PrepareIndex(ctx); err != nil {
 		return nil, nil, err
 	}
-	// Advance the finished-job index from the committed base; the job walk
-	// below reads it instead of every finished row. Members build it in the
-	// background at open; until then the walk reads every row.
-	if err := e.data.ReadControl(ctx, func(v *paged.View) error {
-		if v.Root() != base {
-			return nil
+	// A timer decision can enter the custody cascade, which needs the
+	// finished-job index at this exact base. Placement with a control
+	// image has its own live rows and never enters that cascade.
+	if e.control.Load() == nil || in.Op != command.Plan {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return nil
+			}
+			return e.finished.advanceBuilt(v)
+		}); err != nil {
+			return nil, nil, err
 		}
-		return e.finished.advanceBuilt(v)
-	}); err != nil {
-		return nil, nil, err
 	}
 	data := &adminInput{in: in}
 	var body *io.SectionReader
@@ -155,7 +159,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	} else if in.Epoch != 0 {
-		err := e.data.Read(ctx, func(v *paged.View) error {
+		err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
 			}
@@ -205,6 +209,8 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		return nil, nil, err
 	}
 	a.finished, a.base = &e.finished, base.Index
+	a.importedRecipes = e.importedRecipes
+	a.control = e.control.Load()
 	keep := false
 	defer func() {
 		if !keep {
@@ -221,7 +227,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		return nil, nil, command.ErrIntegrity
 	}
 	if input, ok := a.value.(*submissionInput); ok {
-		if err := e.data.ReadControl(ctx, func(v *paged.View) error {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
 			}
@@ -235,7 +241,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		if e.install == nil {
 			return nil, nil, command.ErrFormat
 		}
-		if err := e.data.ReadControl(ctx, func(v *paged.View) error {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
 			}
@@ -247,20 +253,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	}
-	prepared, ok := ctx.Value(proposalKey{}).(proposal)
-	// A foreground decision can supersede speculative work. Recompute
-	// against the admitted root in this fair turn, as followers do. Rejoining
-	// the queue would let a continuous check-in stream starve maintenance.
-	useProposal := ok && !replay && prepared.event == in.Event && prepared.base == base
-	if ok && !replay && prepared.event == in.Event && !useProposal && in.Op == command.Plan && prepared.plan != nil && prepared.plan.validation != nil {
-		useProposal, err = prepared.plan.validation.matches(ctx, e, base, f)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	if useProposal {
-		a.planning, a.value = prepared.plan, prepared.value
-	} else if a.op == command.Prune {
+	if a.op == command.Prune {
 		if err := a.preparePrune(ctx, e, base); err != nil {
 			return nil, nil, err
 		}
@@ -271,8 +264,13 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 	}
-	if !useProposal && (in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass) {
-		if err := e.preparePlan(ctx, base, a, f, false); err != nil {
+	if in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass {
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			return e.preparePlan(v, a, f)
+		}); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -423,7 +421,7 @@ func (x *execution) checkpoint(s paged.Seal, done bool, err error) (command.Fact
 	return got, true, nil
 }
 
-func (x *execution) publish(ctx context.Context, input command.Input, committed command.Facts) error {
+func (x *execution) commit(ctx context.Context, input command.Input, committed command.Facts) error {
 	if x.seal.Steps == 0 {
 		return command.ErrFormat
 	}
@@ -432,12 +430,25 @@ func (x *execution) publish(ctx context.Context, input command.Input, committed 
 	if input != x.input || want != committed {
 		return command.ErrIntegrity
 	}
-	if err := x.owner.data.Publish(ctx, x.binding, x.seal); err != nil {
+	var next *plannerState
+	var prepare func(*paged.View, []paged.Key) error
+	if control := x.owner.control.Load(); control != nil {
+		prepare = func(v *paged.View, keys []paged.Key) error {
+			var err error
+			next, err = control.advance(v, keys, x.facts.Term, false, x.request)
+			return err
+		}
+	}
+	if err := x.owner.data.PublishWithChanges(ctx, x.binding, x.seal, prepare); err != nil {
 		return err
 	}
-
-	if x.receipt.Result != nil {
-		return nil
+	if next != nil {
+		x.owner.control.Store(next)
 	}
-	return x.owner.data.Read(ctx, func(v *paged.View) error { return readJSON(v, x.key, &x.receipt) })
+
+	if fold, ok := x.request.value.(*observationFold); ok && next == nil {
+		x.owner.foldObservationPrefix(x.binding, fold.rows)
+	}
+
+	return nil
 }

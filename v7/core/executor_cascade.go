@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -188,7 +189,7 @@ func (s *jobStep) indexLive() (handled, more bool, err error) {
 		return true, false, err
 	}
 	if !ok {
-		if s.Finished {
+		if s.Finished || s.req.control != nil {
 			return true, false, shared.ErrUnavailable
 		}
 		return false, false, nil
@@ -701,6 +702,12 @@ func (s *jobStep) resolve(j *pagedJob, validate bool) (string, error) {
 				}
 				s.DependencyRef = k.Seq
 			}
+			if s.req.control != nil {
+				if s.req.dependencies == nil {
+					s.req.dependencies = map[uint64]contract.FileManifest{}
+				}
+				s.req.dependencies[s.DependencyRef] = contract.FileManifest{}
+			}
 		}
 		done, err := s.selectNext(j, producer, source, validate)
 		if err != nil || !done {
@@ -1114,8 +1121,20 @@ func (s *jobStep) sideEffects(w *txn) error {
 			return err
 		}
 	}
-	for _, o := range w.obs {
-		o.Work = ""
+	for i, o := range w.obs {
+		known := s.req.observationRecipes(&o, s.grant, w.observed[i])
+		if known && s.grant.KeptRef == 0 {
+			if err := appendPaged(s.tx, store.Observations, o, o.At.UnixNano()); err != nil {
+				return err
+			}
+			continue
+		}
+		if !known {
+			if s.req.importedRecipes != nil {
+				return fmt.Errorf("attempt %v has no prepared observation recipes: %w", w.observed[i], paged.ErrCorrupt)
+			}
+			o.Work = ""
+		}
 		entry := pagedObservation{Observation: o, GrantRef: s.grant.KeptRef}
 		if s.grant.MachineRow != 0 {
 			entry.Inventory = true

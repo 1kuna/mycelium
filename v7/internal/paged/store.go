@@ -144,6 +144,10 @@ type Store struct {
 	writer         writerGate
 	cold           *sql.DB
 	readers        *sql.DB
+	controlReads   *sql.DB
+	decisionReads  *sql.DB
+	tickReads      *sql.DB
+	workerReads    *sql.DB
 	dirty          chan struct{}
 	workIndex      struct {
 		command [32]byte
@@ -218,7 +222,7 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	if filepath.VolumeName(abs) != "" {
 		path = "/" + path
 	}
-	// The writer and control reads share a private connection.
+	// The writer has its own connection.
 	// Long scans resume by index, so checkpoints can recycle the WAL.
 	// Allow a normal worker round to reuse the same WAL across its durable
 	// steps. Leave half the disk reserve for the transaction crossing the
@@ -251,13 +255,22 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	dsn.RawQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-8192)"
 	s.cold = quietsql.Open(dsn.String())
 	s.cold.SetMaxOpenConns(1)
-	// Pinned bulk readers only access committed generations. Bound the
-	// aggregate cache to the same 8 MiB as the writer. Each step releases
-	// its WAL snapshot before the caller can wait for another page.
-	dsn.RawQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-2048)&_pragma=mmap_size(0)"
-	s.readers = quietsql.Open(dsn.String())
-	s.readers.SetMaxOpenConns(4)
-	s.readers.SetMaxIdleConns(4)
+	// Committed reads have separate connection pools for serving
+	// projections, applying decisions, preparing ticks and replying to
+	// workers. Keep their aggregate cache within 8 MiB.
+	dsn.RawQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-744)&_pragma=mmap_size(0)"
+	openReadPool := func(n int) *sql.DB {
+		db := quietsql.Open(dsn.String())
+		db.SetMaxOpenConns(n)
+		db.SetMaxIdleConns(n)
+		return db
+	}
+	s.readers = openReadPool(4)
+	const controlConnections = controlReserve / streamBytes
+	s.controlReads = openReadPool(controlConnections)
+	s.decisionReads = openReadPool(1)
+	s.tickReads = openReadPool(1)
+	s.workerReads = openReadPool(1)
 	s.dir, err = os.Stat(abs)
 	if err == nil {
 		s.file, err = os.Lstat(filepath.Join(abs, "projection.db"))
@@ -344,8 +357,10 @@ func (s *Store) Close() error {
 	if s.cold != nil {
 		err = s.cold.Close()
 	}
-	if s.readers != nil {
-		err = errors.Join(err, s.readers.Close())
+	for _, reads := range []*sql.DB{s.readers, s.controlReads, s.decisionReads, s.tickReads, s.workerReads} {
+		if reads != nil {
+			err = errors.Join(err, reads.Close())
+		}
 	}
 	return errors.Join(err, s.db.Close(), s.lock.Close())
 }

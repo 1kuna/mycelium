@@ -26,7 +26,20 @@ type volume struct {
 
 type diskDemand struct {
 	state, cache uint64
-	shared       map[string]uint64
+	inputs       map[string]uint64 // immutable setup manifest
+	shared       map[string]uint64 // route-specific recipes and preparation
+}
+
+// eachShared visits the union with the maximum size for a shared key.
+func (d diskDemand) eachShared(visit func(string, uint64)) {
+	for key, size := range d.inputs {
+		visit(key, max(size, d.shared[key]))
+	}
+	for key, size := range d.shared {
+		if _, common := d.inputs[key]; !common {
+			visit(key, size)
+		}
+	}
 }
 
 func newDiskRoom(m *contract.MachineView) diskRoom {
@@ -97,15 +110,11 @@ func setupDemand(j *contract.JobView, v contract.Variant, m *contract.MachineVie
 		demand.state = j.SetupDisk.Copies
 		if privateInputs {
 			demand.state = contract.AddBytes(demand.state, j.SetupDisk.UnkeyedCache)
-		} else {
-			demand.cache = j.SetupDisk.UnkeyedCache
-		}
-		for key, size := range j.SetupDisk.Cache {
-			if privateInputs {
+			for _, size := range j.SetupDisk.Cache {
 				demand.state = contract.AddBytes(demand.state, size)
-			} else {
-				demand.share(key, size)
 			}
+		} else {
+			demand.cache, demand.inputs = j.SetupDisk.UnkeyedCache, j.SetupDisk.Cache
 		}
 	}
 	addRecipe := func(r *contract.EnvironmentRecipe) {
@@ -136,11 +145,11 @@ func (d diskRoom) additional(w diskDemand, id string) uint64 {
 	}
 	if id == d.cache {
 		n = contract.AddBytes(n, w.cache)
-		for key, size := range w.shared {
+		w.eachShared(func(key string, size uint64) {
 			if !d.cached[key] {
 				n = contract.AddBytes(n, size-min(size, d.shared[key]))
 			}
-		}
+		})
 	}
 	return n
 }
@@ -168,11 +177,11 @@ func (d diskRoom) charge(w diskDemand) diskRoom {
 		v.committed = contract.AddBytes(v.committed, d.additional(w, id))
 		d.space[id] = v
 	}
-	if len(w.shared) > 0 {
+	if len(w.shared)+len(w.inputs) > 0 {
 		d.shared = maps.Clone(d.shared)
-		for key, size := range w.shared {
+		w.eachShared(func(key string, size uint64) {
 			d.shared[key] = max(size, d.shared[key])
-		}
+		})
 	}
 	return d
 }
