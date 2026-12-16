@@ -61,8 +61,14 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	if m.Sample.DiskStale || m.Sample.DiskFull() {
 		return false
 	}
+	if retry, ok := j.DiskRetries[m.ID]; ok && retry.Waiting(m.Sample) {
+		return false
+	}
 	for _, variant := range j.Variants {
 		v := variant.ForInventory(m.Inventory)
+		if launchFailure(&j, m, v) != "" {
+			continue
+		}
 		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing != nil && missing.Key == recipe &&
 			d.m.volumes.fits(setupDemand(&j, v, m, nil, 0), false) {
 			return true
@@ -85,8 +91,14 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
 	r := grantRoute(m, j, &st)
 	v := *r.v
+	if detail := launchFailure(j.v, m.v, v); detail != "" {
+		return detail, false
+	}
 	if why := ruleOut(j.v, &v, m); why != "" {
 		return why, false
+	}
+	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
+		return retry.Reason, true
 	}
 	// Grants written before separate peaks were recorded still have
 	// their declared minimum, even though Expected holds the whole card.

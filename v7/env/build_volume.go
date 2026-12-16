@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
-	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
@@ -76,24 +75,32 @@ func mountedBuildVolume(stage, work string) (bool, error) {
 // The supervisor must have released the installer before cleanup. Leave
 // the stage in place if the mount could not be detached.
 func removeBuildStage(ctx context.Context, stage string) error {
-	if err := detachBuildVolume(context.WithoutCancel(ctx), stage); err != nil {
+	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
 		return err
 	}
 	return os.RemoveAll(stage)
 }
 
-func detachBuildVolume(ctx context.Context, stage string) error {
+func detachBuildVolume(ctx context.Context, stage string, detach func(context.Context, string) error) error {
 	work := filepath.Join(stage, "work")
 	mounted, err := mountedBuildVolume(stage, work)
 	if err != nil {
 		return err
 	}
+	if !mounted {
+		return nil
+	}
+	// Detach finishes before cleanup or publication can use the mount
+	// state. Cancellation may still stop publication after this returns.
+	if err := detach(context.WithoutCancel(ctx), work); err != nil {
+		return err
+	}
+	mounted, err = mountedBuildVolume(stage, work)
+	if err != nil {
+		return err
+	}
 	if mounted {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		if err := unmountBuildVolume(ctx, work); err != nil {
-			return err
-		}
+		return errors.New("isolated environment build volume is still mounted after detach")
 	}
 	return nil
 }
@@ -182,11 +189,9 @@ func (c *Cache) testBuildVolume(ctx context.Context, stage string, installer iso
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Once mounting starts, let the bounded mount operation finish before
-	// cleanup inspects it. Killing an attaching helper can race the mount.
-	mountCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-	volume, err := mountBuildVolume(mountCtx, stage, probeBytes, hold)
-	cancel()
+	// Once mounting starts, wait for the helper's actual result before
+	// cleanup inspects the mount. Killing an attaching helper can race it.
+	volume, err := mountBuildVolume(context.WithoutCancel(ctx), stage, probeBytes, hold)
 	if err != nil {
 		return err
 	}

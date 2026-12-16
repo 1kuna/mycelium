@@ -5,6 +5,7 @@ package runtime
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -805,27 +806,41 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 // awaitReady polls a sidecar's readiness URL until it answers 2xx, the
 // sidecar exits, the supervisor goes, or the authored timeout passes.
 func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) string {
-	client := &http.Client{Timeout: time.Second}
-	deadline := time.After(m.ReadyTimeout)
-	for {
-		resp, err := client.Get(m.Ready)
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode/100 == 2 {
-				return ""
+	ctx, cancel := context.WithTimeout(context.Background(), m.ReadyTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.Ready, nil)
+	if err != nil {
+		return "sidecar " + m.Name + " has an invalid readiness URL"
+	}
+	ready := make(chan struct{})
+	go func() {
+		for {
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				resp.Body.Close()
+				if resp.StatusCode/100 == 2 {
+					close(ready)
+					return
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
 			}
 		}
-		select {
-		case <-exited:
-			return "sidecar " + m.Name + " exited before it was ready"
-		case <-eof:
-			return "supervisor gone"
-		case <-terms:
-			return "attempt stopped before its sidecars were ready"
-		case <-deadline:
-			return fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
-		case <-time.After(100 * time.Millisecond):
-		}
+	}()
+	select {
+	case <-ready:
+		return ""
+	case <-exited:
+		return "sidecar " + m.Name + " exited before it was ready"
+	case <-eof:
+		return "supervisor gone"
+	case <-terms:
+		return "attempt stopped before its sidecars were ready"
+	case <-ctx.Done():
+		return fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
 	}
 }
 

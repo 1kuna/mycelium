@@ -215,11 +215,13 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 	recipe := req.Recipe.Key
 	var unlock func()
 	var err error
-	if req.CacheOnly {
+	// A required wheel or isolated image has no alternative while its
+	// recipe is locked. A cache-only probe for an optional view can move on.
+	if req.CacheOnly && !isImageRecipe(req.Recipe) {
 		var ok bool
 		unlock, ok = c.tryLockKey(recipe)
 		if !ok {
-			return marker{}, false, unavailableImage(req, "environment image cache key is busy")
+			return marker{}, false, viewUnavailable("environment image cache key is busy")
 		}
 	} else {
 		unlock, err = c.lockKeyContext(ctx, recipe)
@@ -482,12 +484,9 @@ func (c *Cache) wheelCommand(ctx context.Context, req contract.EnvRequest, stage
 		argv := append([]string{uv, "--no-config", "--no-progress"}, args...)
 		// Resolver and installer diagnostics can include URLs supplied in
 		// a rejected lock. Record the step names and typed results instead.
-		if req.BuildRunning != nil {
-			req.BuildRunning(true)
-			defer req.BuildRunning(false)
-		}
-		var output installerOutput
-		reading, err := c.exec(ctx, argv, stage, env, nil, nil, network, req, req.BackgroundRAM, &output, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
+		reading, output, err := runInstaller(ctx, req, stage, env, func(output *installerOutput) (contract.AttemptReading, error) {
+			return c.exec(ctx, argv, stage, env, nil, nil, network, req, req.BackgroundRAM, output, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
+		})
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		if ctx.Err() != nil && !IsInstallerExit(err) && !buildResourceRefusal(err) {

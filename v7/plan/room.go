@@ -328,7 +328,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 		r = p.reason(contract.ReasonMemoryReading, mv.ID, &by, "no current RAM reading")
 	case mv.AwaitingRAM:
 		by := p.soon(m)
-		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a RAM reading after a memory stop")
+		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a RAM reading to confirm available memory")
 		r.Clears, r.Next = "a new RAM reading arrives", "wait for the next memory reading"
 	case m.released:
 		by := p.soon(m)
