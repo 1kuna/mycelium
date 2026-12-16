@@ -239,6 +239,17 @@ func (p *pass) fitRoute(r *route) *route {
 	return r
 }
 
+// Retry a failed route after new worker evidence, not on another report of
+// the same session, software and execution environment.
+func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant) string {
+	key := contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))
+	failure := j.LaunchFailures[m.ID][key]
+	if failure.Session == m.Session && failure.Version == m.Version && failure.Fingerprint == m.Inventory.Fingerprint {
+		return failure.Detail
+	}
+	return ""
+}
+
 func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
 	r := p.routeTemplate(j, vi, m, v, e, true)
 	if !r.open() {
@@ -298,6 +309,11 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		if r.ruled = r.sizeDevices(); r.ruled != "" {
 			return r
 		}
+	}
+	if detail := launchFailure(j.v, m.v, *v); detail != "" {
+		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, detail)
+		r.block = &reason
+		return r
 	}
 	if until := j.v.EnvironmentHeadroomUntil[m.v.ID]; p.now.Before(until) {
 		detail := cmp.Or(j.v.RetryReasons[m.v.ID], "the worker could not prepare or launch the job")

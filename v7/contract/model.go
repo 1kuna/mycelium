@@ -661,6 +661,7 @@ type MachineView struct {
 	PreparationKey   string `json:",omitempty"`
 	PreparationBytes uint64 `json:",omitempty"`
 	ID               string
+	Session          string `json:"-"`
 	Version          string // the release the machine's worker last checked in with
 	Inventory        Inventory
 	Sample           Sample
@@ -713,6 +714,14 @@ type RunningAttempt struct {
 }
 
 // JobView is one schedulable job as the planner sees it.
+// LaunchFailure ties a failed launch to the worker evidence it ran against.
+type LaunchFailure struct {
+	Session     string `json:"session"`
+	Version     string `json:"version,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Detail      string `json:"detail"`
+}
+
 type JobView struct {
 	Entry     string `json:",omitempty"`
 	PortField string `json:",omitempty"`
@@ -763,8 +772,9 @@ type JobView struct {
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 
-	RetryReasons             map[string]string    `json:"-"` // public diagnosis for each worker retry delay
-	EnvironmentHeadroomUntil map[string]time.Time `json:"-"` // waits after preparation refused for headroom, by machine
+	LaunchFailures           map[string]map[string]LaunchFailure `json:"-"`
+	RetryReasons             map[string]string                   `json:"-"` // public diagnosis for each worker retry delay
+	EnvironmentHeadroomUntil map[string]time.Time                `json:"-"` // waits after preparation refused for headroom, by machine
 }
 
 type SetupDisk struct {

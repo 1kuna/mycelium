@@ -220,7 +220,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	silent := m.lost || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		ID: m.rec.ID, Version: m.rec.Version, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
+		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
@@ -251,7 +251,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
-		Extension: j.Spec.Extension, Variants: q.variants[j.ID]}
+		Extension: j.Spec.Extension, Variants: q.variants[j.ID], LaunchFailures: j.LaunchFailures}
 	s := j.Spec
 	v.Allowed, v.Excluded = q.allowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)

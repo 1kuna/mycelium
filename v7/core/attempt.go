@@ -154,6 +154,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
 	environmentWait := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentNotReady
+	lastLaunchStep := launchFailureStep(cause)
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
@@ -200,6 +201,24 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
+	case outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused && lastLaunchStep != "":
+		m := w.machine(a.Machine)
+		hold := contract.LaunchFailure{
+			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
+			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep,
+		}
+		j.Cause = cause
+		j.LaunchFailures = maps.Clone(j.LaunchFailures)
+		if j.LaunchFailures == nil {
+			j.LaunchFailures = make(map[string]map[string]contract.LaunchFailure)
+		}
+		routes := maps.Clone(j.LaunchFailures[a.Machine])
+		if routes == nil {
+			routes = make(map[string]contract.LaunchFailure)
+		}
+		routes[a.VariantKey] = hold
+		j.LaunchFailures[a.Machine] = routes
+		q.requeue(w, j, hold.Detail)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
 	case headroom || launchWait || environmentWait:
@@ -258,6 +277,22 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, caus
 		return
 	}
 	q.requeue(w, j, "environment build failed on "+machine+": "+finding)
+}
+
+func launchFailureStep(cause *contract.Cause) string {
+	if cause == nil {
+		return ""
+	}
+	switch cause.Code {
+	case "custody_unwritable":
+		return "received the launch grant"
+	case "attempt_dirs":
+		return "recorded attempt custody"
+	case "launch_failed":
+		return "prepared the attempt for launch"
+	default:
+		return ""
+	}
 }
 
 func recordRefusal(j *store.Job, machine string) {
