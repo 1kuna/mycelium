@@ -83,24 +83,15 @@ func (e Exit) ResourceError() error {
 	return nil
 }
 
-// DiskRetry records the space the worker reported beside a disk refusal.
-// The operation can stage on either worker volume, so keep their readings
-// separate. Other volumes cannot make a refused reservation eligible.
+// DiskRetry waits for fresh volume evidence after an allocation refusal.
+// Route admission then checks the reservation against current capacity.
 type DiskRetry struct {
-	At     time.Time         `json:"at"`
-	Room   map[string]uint64 `json:"room"`
-	Reason string            `json:"reason"`
+	At     time.Time `json:"at"`
+	Reason string    `json:"reason"`
 }
 
 func (s Sample) DiskRetry(reason string) DiskRetry {
-	retry := DiskRetry{At: cmp.Or(s.DiskAt, s.At), Room: make(map[string]uint64, len(s.Disk)), Reason: reason}
-	legacy := !s.HasVolumeLedger()
-	for _, v := range s.Disk {
-		if v.StateRoot || v.CacheRoot || legacy {
-			retry.Room[v.ID] = v.RoomBytes
-		}
-	}
-	return retry
+	return DiskRetry{At: cmp.Or(s.DiskAt, s.At), Reason: reason}
 }
 
 func (r DiskRetry) Waiting(sample Sample) bool {
@@ -108,38 +99,33 @@ func (r DiskRetry) Waiting(sample Sample) bool {
 		return true
 	}
 	legacy := !sample.HasVolumeLedger()
-	for _, v := range sample.Disk {
-		if (v.StateRoot || v.CacheRoot || legacy) && v.RoomBytes > r.Room[v.ID] {
+	for _, volume := range sample.Disk {
+		if (volume.StateRoot || volume.CacheRoot || legacy) && volume.RoomBytes > 0 {
 			return false
 		}
 	}
 	return true
 }
 
-// RAMRetry records the host RAM observed alongside an allocation refusal.
+// RAMRetry waits for fresh memory evidence after an allocation refusal.
+// Route admission then checks the grant against current usable memory.
 type RAMRetry struct {
-	At      time.Time `json:"at"`
-	Usable  uint64    `json:"usable"`
-	Blocked bool      `json:"blocked"`
-	Reason  string    `json:"reason"`
+	At     time.Time `json:"at"`
+	Reason string    `json:"reason"`
 }
 
 func (s Sample) RAMRetry(reason string) RAMRetry {
-	retry := RAMRetry{At: s.At, Blocked: true, Reason: reason}
-	for _, p := range s.Pools {
-		if p.Name == "ram" && p.CapacityBytes > 0 {
-			retry.Usable = min(p.Ceiling(), p.FreeBytes-min(p.FreeBytes, p.AdmissionReserve()))
-			retry.Blocked = p.BlocksStart()
-			break
-		}
-	}
-	return retry
+	return RAMRetry{At: s.At, Reason: reason}
 }
 
 func (r RAMRetry) Waiting(sample Sample) bool {
 	if sample.MemoryStale || !sample.At.After(r.At) {
 		return true
 	}
-	current := sample.RAMRetry("")
-	return current.Blocked || current.Usable == 0 || !r.Blocked && current.Usable <= r.Usable
+	for _, pool := range sample.Pools {
+		if pool.Name == "ram" && pool.CapacityBytes > 0 {
+			return pool.BlocksStart() || pool.Ceiling() == 0 || pool.FreeBytes <= pool.AdmissionReserve()
+		}
+	}
+	return true
 }

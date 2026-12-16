@@ -56,6 +56,47 @@ func TestWorkerRetryWait(t *testing.T) {
 	}
 }
 
+func TestPreparationRefusalRechecksCurrentFit(t *testing.T) {
+	for _, resource := range []string{"disk", "memory"} {
+		t.Run(resource, func(t *testing.T) {
+			m := node("a", 8, 32)
+			j := cpuJob("j", 2, 4)
+			j.Variants[0].MinScratch = 2 * gb
+			m.Sample.At, m.Sample.DiskAt = t0, t0
+			m.Sample.Disk[0].RoomBytes = 8 * gb
+			// Cleanup already restored the room when the refusal was reported.
+			switch resource {
+			case "disk":
+				j.DiskRetries = map[string]contract.DiskRetry{m.ID: m.Sample.DiskRetry("disk allocation refused")}
+			case "memory":
+				j.RAMRetries = map[string]contract.RAMRetry{m.ID: m.Sample.RAMRetry("memory allocation refused")}
+			}
+			if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) != nil {
+				t.Fatalf("replayed the sample paired with the refusal: %+v", p.Starts)
+			}
+
+			m.Sample.At, m.Sample.DiskAt = t0.Add(time.Second), t0.Add(time.Second)
+			s := snapshot([]contract.MachineView{m}, j)
+			s.Now = m.Sample.At
+			if p := planChecked(t, s); startOf(p, j.ID) == nil {
+				t.Fatalf("current evidence confirmed sufficient room: %+v", p.Reasons[j.ID])
+			}
+
+			// A fresh sample alone cannot authorize a launch that doesn't fit.
+			switch resource {
+			case "disk":
+				m.Sample.Disk[0].RoomBytes = gb
+			case "memory":
+				m.Sample.Pools[0].FreeBytes = gb
+			}
+			s.Machines[0] = m
+			if p := planChecked(t, s); startOf(p, j.ID) != nil {
+				t.Fatalf("fresh evidence could not fit the grant: %+v", p.Starts)
+			}
+		})
+	}
+}
+
 // #2843: a 71 GB build with 150 GB free above the floor is not refused.
 func TestLargeBuildIsNotRefused(t *testing.T) {
 	m := node("a", 8, 64)
@@ -281,7 +322,7 @@ func TestPreparationRetryUsesNewCacheVolumeRoom(t *testing.T) {
 	m.Sample.Disk = []contract.DiskVolume{{
 		ID: "cache", CacheRoot: true, StateRoot: true, RoomBytes: 8 * gib, LentBytes: 20 * gib,
 	}}
-	failedOn := m.Sample.BuildDiskReading()
+	failedOn := contract.BuildDiskWait{At: m.Sample.DiskAt}
 	m.Environments = map[string]contract.EnvironmentPreparation{"shared": {
 		State: contract.EnvironmentFailed, RetryDisk: &failedOn, Detail: "waiting for more space on the environment cache volume",
 	}}
@@ -294,9 +335,13 @@ func TestPreparationRetryUsesNewCacheVolumeRoom(t *testing.T) {
 	}
 	s.Now = t0.Add(time.Second)
 	s.Machines[0].Sample.DiskAt = s.Now
-	s.Machines[0].Sample.Disk[0].RoomBytes += gib
+	s.Machines[0].Sample.Disk[0].RoomBytes = 0
+	if p := planChecked(t, s); p.Prewarm[m.ID] != nil {
+		t.Fatalf("fresh evidence of a full volume should keep the build waiting: %+v", p)
+	}
+	s.Machines[0].Sample.Disk[0].RoomBytes = 8 * gib
 	if p := planChecked(t, s); p.Prewarm[m.ID] == nil {
-		t.Fatalf("fresh cache room should allow a build immediately: %+v", p)
+		t.Fatalf("fresh evidence of sufficient room should allow a build immediately: %+v", p)
 	}
 }
 

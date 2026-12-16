@@ -325,14 +325,14 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 	}
 	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
 		reason := p.reason(contract.ReasonDiskHeadroom, m.v.ID, nil, retry.Reason)
-		reason.Clears = "a fresh worker sample shows more disk room"
+		reason.Clears = "a fresh worker sample and current reservations confirm disk room"
 		reason.Next = "free room on the worker volume or wait for the sweep"
 		r.block = &reason
 		return r
 	}
 	if retry, ok := j.v.RAMRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
 		reason := p.reason(contract.ReasonMemoryHeadroom, m.v.ID, nil, retry.Reason)
-		reason.Clears = "a fresh worker sample shows more usable RAM or that memory pressure cleared"
+		reason.Clears = "a fresh worker sample and current reservations confirm usable RAM"
 		reason.Next = "free RAM on the worker or wait for its memory pressure to clear"
 		r.block = &reason
 		return r

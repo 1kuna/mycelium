@@ -443,27 +443,14 @@ type EnvironmentPreparation struct {
 	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
 }
 
-// BuildDiskWait records the cache-volume reading at an allocation refusal.
+// BuildDiskWait records when disk capacity was last measured before retry.
 type BuildDiskWait struct {
-	At   time.Time `json:"at"`
-	Room uint64    `json:"room"`
-}
-
-func (s Sample) BuildDiskReading() BuildDiskWait {
-	reading := BuildDiskWait{At: s.DiskAt}
-	for _, v := range s.Disk {
-		if v.CacheRoot {
-			reading.Room = v.RoomBytes
-			break
-		}
-	}
-	return reading
+	At time.Time `json:"at"`
 }
 
 func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) bool {
 	if p.RetryDisk != nil {
-		current := sample.BuildDiskReading()
-		return sample.DiskStale || !current.At.After(p.RetryDisk.At) || current.Room <= p.RetryDisk.Room
+		return sample.DiskStale || !sample.DiskAt.After(p.RetryDisk.At) || len(sample.Disk) == 0 || sample.DiskFull()
 	}
 	return p.Cause.BuildRepairDetail() != "" || p.RetryAt != nil && now.Before(*p.RetryAt)
 }
