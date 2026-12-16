@@ -382,8 +382,21 @@ func (s *jobStep) indexAttempt() error {
 // that releases job custody. Only the range owners cross the writer turn.
 func (s *jobStep) beginRenew(j *pagedJob, row int64) error {
 	s.RenewJob = row
+	manifest := paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}
+	if err := s.queueRenewal(manifest, j.PieceNumber); err != nil {
+		return err
+	}
+	if j.PieceNumber != 0 {
+		manifest.Seq = j.PieceNumber
+		if err := s.queueRenewal(manifest, j.PieceNumber); err != nil {
+			return err
+		}
+		manifest.Seq = 257 // shared input archives
+		if err := s.queueRenewal(manifest, j.PieceNumber); err != nil {
+			return err
+		}
+	}
 	for _, key := range [...]paged.Key{
-		{Space: paged.Manifest, Owner: j.ManifestOwner()},
 		{Space: paged.Checkpoint, Owner: j.CheckpointRef},
 		{Space: paged.Output, Owner: j.outputOwner()},
 		{Space: paged.Dependency, Owner: j.DependencyRef},

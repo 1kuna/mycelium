@@ -32,6 +32,7 @@ type Member struct {
 	opened            readiness
 	contact           *Queue
 	sweep             sync.Mutex
+	renewals          sync.Mutex
 	demand            demandReader
 	retentionReported atomic.Bool
 	planned           time.Time // last ordered plan; ticks plan at most every memberPlanEvery

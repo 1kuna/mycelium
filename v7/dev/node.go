@@ -311,6 +311,13 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 		return wrapLoop("delivery", api.Deliver(ctx, delivery, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
 	})
 	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
+	if member, ok := delivery.(*core.Member); ok {
+		joined.Add(1)
+		go func() {
+			defer joined.Done()
+			member.RunFileRetention(ctx)
+		}()
+	}
 	go n.pruneRecords(ctx)
 	if n.routes == nil || !n.routes.remoteStore() {
 		n.store.KeepCopies(ctx, n.host, n.Queue.OldestFiles)

@@ -39,6 +39,7 @@ const (
 	retentionEvidence
 	fileRenewals
 	fileRenewalJobs
+	sweepRenewals
 )
 
 func maintenanceKey(owner, n uint64) paged.Key {
@@ -240,6 +241,9 @@ func (a *adminCommand) finishSweep(t *store.PagedTx, c *paged.Cursor, revision u
 		if err := putJSON(b, fileKey(reuseRevision, sha), revision); err != nil {
 			return false, err
 		}
+	}
+	if err := settleSweepRenewal(v, t, item.File.FileRef, generation); err != nil {
+		return false, err
 	}
 	if err := b.Delete(fileKey(sweepFence, sha)); err != nil {
 		return false, err

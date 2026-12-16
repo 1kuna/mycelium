@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"time"
 
 	"mycelium/v7/contract"
@@ -25,7 +26,8 @@ type fileRenewal struct {
 
 func (r fileRenewal) contains(key paged.Key) bool {
 	return key.Space == r.After.Space && key.Owner == r.After.Owner &&
-		(key.Space != paged.Attempt || key.Seq == 0)
+		(key.Space != paged.Attempt || key.Seq == 0) &&
+		(key.Space != paged.Manifest || r.Piece == 0 || key.Seq == r.After.Seq)
 }
 
 func (s *jobStep) queueRenewal(after paged.Key, piece uint64) error {
@@ -136,19 +138,13 @@ func prepareFileRenewal(v *paged.View) (batch fileRenewalBatch, err error) {
 			return batch, err
 		}
 		renewal.After = record.Key
-		if record.Space == paged.Manifest && renewal.Piece != 0 {
-			switch record.Seq {
-			case renewal.Piece, 257: // the selected overlay and shared inputs
-			case 0:
-				shadow := paged.Key{Space: paged.Shadow, Owner: record.Owner, Seq: renewal.Piece, Ordinal: record.Ordinal}
-				found, err := v.Seek(shadow)
-				if err != nil && err != io.EOF {
-					return batch, err
-				}
-				if found.Key == shadow {
-					continue
-				}
-			default:
+		if record.Space == paged.Manifest && renewal.Piece != 0 && record.Seq == 0 {
+			shadow := paged.Key{Space: paged.Shadow, Owner: record.Owner, Seq: renewal.Piece, Ordinal: record.Ordinal}
+			found, err := v.Seek(shadow)
+			if err != nil && err != io.EOF {
+				return batch, err
+			}
+			if found.Key == shadow {
 				continue
 			}
 		}
@@ -184,22 +180,14 @@ func (b fileRenewalBatch) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor
 		if err := readJSON(v, key, &actual); err != nil {
 			return false, err
 		}
-		sweep, err := readSweep(v)
-		if err != nil {
-			return false, err
-		}
-		if actual != b.Before || sweep.Revision != 0 {
+		if actual != b.Before {
 			return false, command.ErrConflict
 		}
 	}
 	if c.Ordinal < uint64(len(b.Refs)) {
 		ref := b.Refs[c.Ordinal]
 		c.Ordinal++
-		generation, err := currentGeneration(v, ref.SHA256)
-		if err != nil || generation == removedGeneration {
-			return false, err
-		}
-		return false, renewFileIndex(v, t, ref, b.Before.Clock)
+		return false, renewRetainedFile(v, t, ref, b.Before.Clock)
 	}
 	if b.After == (paged.Key{}) {
 		pin := fileRenewalPin(b.Before.Job, b.Key.Seq)
@@ -233,10 +221,26 @@ func renewFileIndex(v *paged.View, t *store.PagedTx, ref contract.FileRef, clock
 	return writeRow(t, store.Files, ref.SHA256, store.File{FileRef: ref, Seen: now}, clock)
 }
 
+// RunFileRetention responds to committed work, including work left by a
+// previous leader. The idle wait holds neither a database pin nor a writer.
+func (m *Member) RunFileRetention(ctx context.Context) {
+	for ctx.Err() == nil {
+		index := m.exec.data.Current().Index
+		if err := m.renewFileRetention(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("queue: file retention renewal: %v", err)
+		}
+		if err := m.exec.data.AwaitIndex(ctx, index+1); err != nil {
+			return
+		}
+	}
+}
+
 func (m *Member) renewFileRetention(ctx context.Context) error {
+	m.renewals.Lock()
+	defer m.renewals.Unlock()
 	for {
 		var batch fileRenewalBatch
-		err := m.bulkRead(ctx, func(v *paged.View) error {
+		err := m.exec.data.Read(ctx, func(v *paged.View) error {
 			var err error
 			batch, err = prepareFileRenewal(v)
 			return err
@@ -248,4 +252,57 @@ func (m *Member) renewFileRetention(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+// A fenced generation belongs to an already ordered unlink. Keep its desired
+// timestamp with the fence without changing Seen before the unlink settles.
+type sweepRenewal struct {
+	Generation uint64
+	Clock      int64
+}
+
+func renewRetainedFile(v *paged.View, t *store.PagedTx, ref contract.FileRef, clock int64) error {
+	generation, err := currentGeneration(v, ref.SHA256)
+	if err != nil || generation == removedGeneration {
+		return err
+	}
+	var fenced string
+	err = readJSON(v, fileKey(sweepFence, ref.SHA256), &fenced)
+	if errors.Is(err, paged.ErrMissing) {
+		return renewFileIndex(v, t, ref, clock)
+	}
+	if err != nil {
+		return err
+	}
+	if fenced != ref.SHA256 {
+		return paged.ErrCorrupt
+	}
+	key := fileKey(sweepRenewals, ref.SHA256)
+	var prior sweepRenewal
+	err = readJSON(v, key, &prior)
+	if err == nil && prior.Generation == generation && prior.Clock >= clock {
+		return nil
+	}
+	if err != nil && !errors.Is(err, paged.ErrMissing) {
+		return err
+	}
+	return putJSON(t.Batch(), key, sweepRenewal{Generation: generation, Clock: clock})
+}
+
+func settleSweepRenewal(v *paged.View, t *store.PagedTx, ref contract.FileRef, generation uint64) error {
+	key := fileKey(sweepRenewals, ref.SHA256)
+	var renewal sweepRenewal
+	err := readJSON(v, key, &renewal)
+	if errors.Is(err, paged.ErrMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if generation != removedGeneration && renewal.Generation == generation {
+		if err := renewFileIndex(v, t, ref, renewal.Clock); err != nil {
+			return err
+		}
+	}
+	return t.Batch().Delete(key)
 }
