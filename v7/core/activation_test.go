@@ -1143,7 +1143,7 @@ func TestActivationLedgerPrefix(t *testing.T) {
 
 func TestActivationCutoverHistory(t *testing.T) {
 	dir := t.TempDir()
-	dump, db := filepath.Join(dir, "dump"), filepath.Join(dir, "queue.db")
+	dump, db := filepath.Join(dir, "dump"), filepath.Join(t.TempDir(), "queue.db")
 	var lines bytes.Buffer
 	enc := json.NewEncoder(&lines)
 	must(t, enc.Encode(map[string]any{"kind": "header", "release": "r6.77", "snapshot_at": t0}))
