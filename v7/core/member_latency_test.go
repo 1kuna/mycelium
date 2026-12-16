@@ -23,10 +23,12 @@ import (
 	"mycelium/v7/store"
 )
 
+const latencyRetainedJobs = 2000
+
 func latencyMember(t *testing.T, wideRetainedJobs int, setup ...func(*env)) *Member {
 	t.Helper()
 	env := newEnv(t)
-	const finished, live, manifestFiles = 2000, 64, 512
+	const finished, live, manifestFiles = latencyRetainedJobs, 64, 512
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		for i := range finished + live {
 			s := spec("python", "train.py", "--epochs", "10")
@@ -82,12 +84,17 @@ func latencyMember(t *testing.T, wideRetainedJobs int, setup ...func(*env)) *Mem
 
 type observedDecisions struct {
 	memberOwner
-	beforePlan    func(context.Context) error
-	beforeCheckin func()
-	plans         []shared.DecisionTiming
-	workerWait    []time.Duration
-	planPages     int64
-	timerSteps    uint64
+	beforePlan      func(context.Context) error
+	beforeCheckin   func()
+	plans           []shared.DecisionTiming
+	workerWait      []time.Duration
+	planPages       int64
+	planManifests   int64
+	planRecords     int64
+	manifestRecords int64
+	completion      shared.Candidate
+	renewPages      int64
+	timerSteps      uint64
 }
 
 func writerHold(t shared.DecisionTiming) time.Duration { return t.Prepare + t.Apply }
@@ -101,16 +108,22 @@ func (o *observedDecisions) Decide(ctx context.Context, term uint64, in command.
 	if in.Op == command.Checkin && o.beforeCheckin != nil {
 		o.beforeCheckin()
 	}
-	var meter paged.ReadMeter
+	meter := paged.ReadMeter{Space: paged.Manifest}
 	c, root, err := o.memberOwner.Decide(meter.Context(ctx), term, in, src, f, background, fence)
 	switch in.Op {
 	case command.Plan:
 		o.plans = append(o.plans, c.Timing)
 		o.planPages = max(o.planPages, meter.Pages.Load())
+		o.planManifests = max(o.planManifests, meter.SpacePages.Load())
+		o.planRecords = max(o.planRecords, meter.Records.Load())
+		o.manifestRecords = max(o.manifestRecords, meter.SpaceRecords.Load())
 	case command.Tick:
 		o.timerSteps = c.Facts.Steps
 	case command.Checkin:
 		o.workerWait = append(o.workerWait, c.Timing.Wait)
+	case command.Complete:
+		o.completion = c
+		o.renewPages = meter.SpacePages.Load()
 	}
 	return c, root, err
 }
@@ -202,8 +215,15 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 	p99 := writerHold(tail)
 	wait := timing.workerWait[len(timing.workerWait)-1]
 	t.Logf("%d plan writer turns p50 %v p99 %v (prepare %v, apply %v, sync %v) max %v, overlapping check-in waited %v, max plan read %d payload pages", n, writerHold(timing.plans[n/2]), p99, tail.Prepare, tail.Apply, tail.Sync, writerHold(timing.plans[n-1]), wait, timing.planPages)
+	t.Logf("max plan read %d directory records, including %d manifest records, and %d manifest pages", timing.planRecords, timing.manifestRecords, timing.planManifests)
 	if timing.planPages > 2 {
 		t.Fatalf("plan read %d payload pages, expected at most two for control state", timing.planPages)
+	}
+	if timing.planRecords >= latencyRetainedJobs {
+		t.Fatalf("plan read %d directory records with %d retained jobs", timing.planRecords, latencyRetainedJobs)
+	}
+	if timing.planManifests != 0 || timing.manifestRecords != 0 {
+		t.Fatalf("plan read %d input manifest pages and %d manifest directory records", timing.planManifests, timing.manifestRecords)
 	}
 }
 
@@ -437,6 +457,14 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 			e.blobs.add(file)
 			s.Files[fmt.Sprintf("inputs/%04d.csv", i)] = file
 		}
+		for i, piece := range []string{"a", "b"} {
+			file := ref(901 + i)
+			e.blobs.add(file)
+			s.Files[piecePrefix+piece+"/inputs/0000.csv"] = file
+		}
+		archive := ref(903)
+		e.blobs.add(archive)
+		s.SharedInputs = map[string]contract.SharedInput{"archive": {SHA256: archive.SHA256, SizeBytes: archive.SizeBytes}}
 		s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}, MaxConcurrency: 1}
 		j := e.submit(s)
 		runningRef = e.start("producer", "execution")
@@ -449,6 +477,7 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 			t.Fatalf("expected one queued sibling after starting %s", runningRef.Job)
 		}
 	})
+	piece := m.exec.control.Load().byID[runningRef.Job].job.Spec.Files["inputs/0000.csv"]
 	const peak = 2 << 30
 	var completedAt time.Time
 	timing := &observedDecisions{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
@@ -505,10 +534,24 @@ func TestMemberTickAndCustodyWithResponsePoolsHeld(t *testing.T) {
 			return fmt.Errorf("tick with a completion before admission: %w", err)
 		}
 		t.Logf("held bulk and reply pools: check-in %v, tick %v, plan writer %v and %d payload pages", checkinTime, time.Since(start), writerHold(timing.plans[len(timing.plans)-1]), timing.planPages)
+		t.Logf("large completion held the writer %v across %d steps and read %d input manifest pages", writerHold(timing.completion.Timing), timing.completion.Facts.Steps, timing.renewPages)
+		if timing.renewPages != 0 {
+			t.Fatalf("completion reread %d input manifest pages", timing.renewPages)
+		}
 		if timing.planPages > 96 {
 			t.Fatalf("plan read %d payload pages while admitted", timing.planPages)
 		}
 		return m.exec.data.ReadTick(ctx, func(v *paged.View) error {
+			for _, want := range []struct {
+				ref  contract.FileRef
+				seen time.Time
+			}{{ref(1), t0}, {ref(2), completedAt}, {piece, completedAt}, {ref(903), completedAt}} {
+				var f store.File
+				found, err := pagedRow(v, store.Files, want.ref.SHA256, &f)
+				if err != nil || !found || !f.Seen.Equal(want.seen) {
+					return fmt.Errorf("input %s seen at %v, want %v (found %t, error %v)", want.ref.SHA256, f.Seen, want.seen, found, err)
+				}
+			}
 			h, err := readPlan(v, 2)
 			if err != nil {
 				return err
