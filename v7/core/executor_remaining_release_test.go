@@ -58,6 +58,8 @@ func compareSweepEnvelope(t *testing.T) {
 	}
 	m := readMember(t, e, r)
 	must(t, r.data.StartServing(t.Context()))
+	// The first decision builds the packed index from the imported root
+	// with the serving WAL limit already in effect.
 	must(t, m.SetSetting(t.Context(), "sweep-test", []byte("true")))
 	beforeExpiry := r.data.Current().Index
 	// Exercise the serving writer and collector together under the

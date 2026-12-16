@@ -725,6 +725,7 @@ func (s *Store) Collect(ctx context.Context) error {
 		return busy("writer busy")
 	}
 	defer s.writer.Unlock()
+	stop := ctx
 	ctx = uninterrupted(ctx)
 	if !s.reserve(preparation, workBytes, false) {
 		return busy("preparation pool full")
@@ -759,11 +760,11 @@ func (s *Store) Collect(ctx context.Context) error {
 			return err
 		}
 		if hasIndex {
-			if err := s.removeIndex(ctx, id); err != nil {
+			if err := s.removeIndex(stop, id); err != nil {
 				return err
 			}
 		}
-		if err := s.remove(ctx, id, "DELETE FROM facts WHERE rowid IN (SELECT rowid FROM facts WHERE gen=? LIMIT 64)", "DELETE FROM generations WHERE id=?"); err != nil {
+		if err := s.remove(stop, id, "DELETE FROM facts WHERE rowid IN (SELECT rowid FROM facts WHERE gen=? LIMIT 64)", "DELETE FROM generations WHERE id=?"); err != nil {
 			return err
 		}
 	}
@@ -797,7 +798,7 @@ func (s *Store) Collect(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, "UPDATE objects SET bucket=NULL WHERE id=?", id); err != nil {
 			return err
 		}
-		if err := s.remove(ctx, id, "DELETE FROM pages WHERE rowid IN (SELECT rowid FROM pages WHERE object=? LIMIT 16)", "DELETE FROM objects WHERE id=?"); err != nil {
+		if err := s.remove(stop, id, "DELETE FROM pages WHERE rowid IN (SELECT rowid FROM pages WHERE object=? LIMIT 16)", "DELETE FROM objects WHERE id=?"); err != nil {
 			return err
 		}
 	}
@@ -807,13 +808,20 @@ func (s *Store) remove(ctx context.Context, id int64, children, parent string) e
 	if err := s.removeChildren(ctx, id, children); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, parent, id)
+	if err := s.awaitWAL(ctx); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(uninterrupted(ctx), parent, id)
 	return err
 }
 
 func (s *Store) removeChildren(ctx context.Context, id int64, children string) error {
+	write := uninterrupted(ctx)
 	for {
-		result, err := s.db.ExecContext(ctx, children, id)
+		if err := s.awaitWAL(ctx); err != nil {
+			return err
+		}
+		result, err := s.db.ExecContext(write, children, id)
 		if err != nil {
 			return err
 		}
