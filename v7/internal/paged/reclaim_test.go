@@ -51,7 +51,7 @@ func TestReclaimKeepsServingStoreBounded(t *testing.T) {
 		for {
 			select {
 			case <-s.dirty:
-				if err := s.collectCycle(ctx); err != nil {
+				if err := s.CollectCycle(ctx); err != nil {
 					t.Fatal(err)
 				}
 			default:
@@ -80,7 +80,7 @@ func TestReclaimKeepsServingStoreBounded(t *testing.T) {
 		}
 		defer cold.Close()
 		finished := make(chan error, 1)
-		go func() { finished <- s.collectCycle(ctx) }()
+		go func() { finished <- s.CollectCycle(ctx) }()
 		for n := 50; n < 100; n++ {
 			decide(n)
 		}
@@ -174,7 +174,7 @@ func TestReclaimBetweenPrivateSteps(t *testing.T) {
 				}
 			}
 			if done {
-				if err := s.collectCycle(ctx); err != nil {
+				if err := s.CollectCycle(ctx); err != nil {
 					t.Fatal(err)
 				}
 				if err := s.Publish(ctx, binding, seal); err != nil {

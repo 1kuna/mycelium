@@ -25,6 +25,50 @@ func seedReader(dir string) (*sql.DB, error) {
 	return sql.Open("sqlite", uri.String())
 }
 
+// RehearseCopy restores a closed SQLite backup into an empty scratch
+// directory through the logical snapshot protocol. The backup is only
+// read. A returned writer's physical identity never travels with the data.
+func RehearseCopy(ctx context.Context, dir, scratch string, limits Limits) (*Store, error) {
+	db, err := seedReader(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	var raw []byte
+	var g generation
+	if err := db.QueryRowContext(ctx, "SELECT gen, root FROM active WHERE singleton=1").Scan(&g.id, &raw); err != nil {
+		return nil, err
+	}
+	if n, err := binary.Decode(raw, binary.BigEndian, &g.Root); err != nil || n != len(raw) || g.Version != Format {
+		return nil, ErrCorrupt
+	}
+	dst, err := Open(scratch, g.Cluster, limits)
+	if err != nil {
+		return nil, err
+	}
+	if dst.Current().Index != 0 {
+		return nil, errors.Join(ErrBase, dst.Close())
+	}
+	source := &Store{db: db, cold: db, limits: limits}
+	v := &View{store: source, ctx: ctx, gen: g}
+	if g.id < 0 {
+		v.cache = new(leafCache)
+	}
+	reader, writer := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		err := v.snapshot(writer)
+		writer.CloseWithError(err)
+		done <- err
+	}()
+	err = dst.InstallCommitted(ctx, reader, g.Root)
+	reader.CloseWithError(err)
+	if err = errors.Join(err, <-done); err != nil {
+		return nil, errors.Join(err, dst.Close())
+	}
+	return dst, nil
+}
+
 // CopySeed makes a closed, self-contained image. Transport it before
 // asking for changes since its embedded sequence.
 func CopySeed(ctx context.Context, dir, dst string) error {

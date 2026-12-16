@@ -297,15 +297,30 @@ func (t *PagedTx) scalar(table string, row int64, col int, value any) error {
 	return putColumn(t.b, table, row, col, c.Class, c.Bits, int64(len(c.Bytes)), bytes.NewReader(c.Bytes))
 }
 
+// DetachedJob reserves a job row while cleanup still owns dictionaries
+// addressed by that row. Reusing the highest row could alias a new job.
+func DetachedJob(row int64) paged.Key {
+	return paged.Key{Space: paged.Maintenance, Owner: math.MaxUint64, Seq: uint64(row)}
+}
+
 func (t *PagedTx) newRow(table string) (int64, error) {
 	last, err := t.b.View().Last(paged.Column, columnKey(table, 0, 0).Owner)
-	if err == io.EOF {
-		return 1, nil
-	}
-	if err != nil {
+	if err != nil && err != io.EOF {
 		return 0, err
 	}
-	n := int64(last.Seq ^ signBit)
+	var n int64
+	if err == nil {
+		n = int64(last.Seq ^ signBit)
+	}
+	if table == Jobs {
+		reserved, err := t.b.View().Last(paged.Maintenance, DetachedJob(0).Owner)
+		if err != nil && err != io.EOF {
+			return 0, err
+		}
+		if err == nil {
+			n = max(n, int64(reserved.Seq))
+		}
+	}
 	if n == math.MaxInt64 {
 		return 0, paged.ErrBase
 	}
@@ -882,6 +897,30 @@ func DeclarationKey(owner uint64, name string) paged.Key {
 	k := OutputKey(owner, name)
 	k.Space = paged.Declaration
 	return k
+}
+
+// SeedAttemptDeletion reads the receipt omitted from the original seed
+// control index. Use the file-free copy when present. Previous expiry
+// commands may already have removed it, leaving the source column.
+func SeedAttemptDeletion(v *paged.View, row int64) (*contract.DeletionReceipt, error) {
+	data := Column(Attempts, row, "data")
+	key := paged.Key{Space: paged.Attempt, Owner: data.Seq, Seq: 3}
+	found, err := v.Seek(key)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if found.Key == key {
+		data = key
+	}
+	var receipt *contract.DeletionReceipt
+	d := json.NewDecoder(v.Reader(data))
+	err = readEntries(d, func(field string, _ uint64) error {
+		if field == "deletion" {
+			return d.Decode(&receipt)
+		}
+		return skipJSON(d)
+	})
+	return receipt, err
 }
 
 // Skip a seed subtree token by token, including nested dictionaries.

@@ -169,6 +169,16 @@ func TestMemberFailover(t *testing.T) {
 			}
 		}
 		must(t, leader.Complete(ctx, completion))
+		// Activate on the three-voter group. The successor can continue
+		// with the surviving quorum and the committed activation record.
+		must(t, leader.PruneRecords(ctx))
+		must(t, leader.read(ctx, func(v *paged.View) error {
+			active, err := detachedExpiryActive(v)
+			if err == nil && !active {
+				t.Fatalf("round %d lost expiry activation", round)
+			}
+			return err
+		}))
 		done, err := leader.Job(ctx, grant.Job[:len(grant.Job)-1])
 		must(t, err)
 		if done.ID != grant.Job || done.State != contract.StateSucceeded || done.Progress != 1 {

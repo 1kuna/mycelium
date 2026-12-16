@@ -702,6 +702,21 @@ func (s *jobStep) create() error {
 	if err := s.insert(j, note); err != nil {
 		return err
 	}
+	if active, err := detachedExpiryActive(s.v); err != nil {
+		return err
+	} else if active {
+		key, err := store.PagedData(s.v, store.Jobs, j.ID)
+		if err != nil {
+			return err
+		}
+		row := store.RowNumber(key)
+		if err := putJSON(s.tx.Batch(), waitKey(row), waitFields{Deadline: input.spec.Deadline, ExpectedMinutes: input.spec.ExpectedMinutes}); err != nil {
+			return err
+		}
+		if err := putLinks(s.tx.Batch(), row, references(&j, input.spec.Supersedes)); err != nil {
+			return err
+		}
+	}
 	s.Child++
 	if spec.FanOut == nil || s.Child > uint64(len(spec.FanOut.Pieces)) {
 		s.Phase = jobManifest
@@ -987,6 +1002,9 @@ func (s *jobStep) persist(j pagedJob, before jobVersion, note string, a *store.A
 	write := projectJob(s.now, store.PagedJob(j), before, note, a, pauseRef)
 	row := &write.row
 	if err := s.tx.PutJob(row); err != nil {
+		return err
+	}
+	if err := s.recordPayloads((*pagedJob)(row)); err != nil {
 		return err
 	}
 	if err := s.event(contract.Event{Kind: "job", Job: row.ID, Revision: row.Revision, State: row.State}); err != nil {
