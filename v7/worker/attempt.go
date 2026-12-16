@@ -844,6 +844,15 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	}
 	w.mu.Lock()
 	a.phase, a.cause, a.refusalLog = contract.PhaseRefused, cause, refusalLog
+	var miss *env.CacheMiss
+	if errors.As(err, &miss) {
+		// Withdraw the stale publication in the same check-in as its
+		// refusal. A full sample can advertise it again after publication.
+		ready := slices.Clone(w.diskReady)
+		w.diskReady = slices.DeleteFunc(ready, func(key string) bool { return key == miss.Key })
+		w.probeGeneration++
+		w.requestSample()
+	}
 	// Report the lost capability with the refusal so a replan cannot
 	// send this worker the same broken isolated build.
 	if cause.Code == contract.CauseIsolatedBuildUnavailable && a.launch.Variant.UsesIsolatedImages() {

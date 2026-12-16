@@ -322,6 +322,11 @@ func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause) {
 // Keep the deadline and public cause for each worker independently. The
 // job's most recent cause may belong to a different worker by the next pass.
 func deferWorker(j *store.Job, machine string, cause *contract.Cause, now time.Time) {
+	if cause.Code == contract.CauseEnvironmentNotReady && cause.DetailCode == contract.EnvironmentCacheMiss {
+		// The worker withdrew the publication. Normal readiness checks
+		// keep cache-only grants out until it is available again.
+		return
+	}
 	wait := map[string]time.Time{machine: now.Add(contract.EnvironmentRetryDelay)}
 	reasons := map[string]string{machine: cmp.Or(cause.Reason, causeText(cause))}
 	for id, until := range j.EnvironmentHeadroomUntil {

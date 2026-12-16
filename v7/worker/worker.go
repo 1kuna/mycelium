@@ -1149,7 +1149,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 				w.requestSample()
 			}
 		}
-		if full && (w.cfg.Cluster == "" || !s.MemoryStale) {
+		if full && probeGeneration == w.probeGeneration && (w.cfg.Cluster == "" || !s.MemoryStale) {
 			w.diskReady, w.diskCached = ready, cached
 		}
 		w.applyLocked(s, full, idle && generation == w.owners.generation)
