@@ -677,6 +677,31 @@ func TestActivationLedgerGrant(t *testing.T) {
 	}
 }
 
+func TestActivationMissingLiveSpecs(t *testing.T) {
+	env := newEnv(t)
+	ids := []string{env.submit(spec("first")).ID, env.submit(spec("second")).ID}
+	env.submit(spec("healthy"))
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		for _, id := range ids {
+			j, err := loadControl(b.View(), id)
+			if err != nil {
+				return err
+			}
+			if err := b.Delete(paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	refusePartial(t, e, ids...)
+}
+
 func TestActivationReaderFailures(t *testing.T) {
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {

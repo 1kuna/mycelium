@@ -222,10 +222,11 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 		return err
 	}
 	x.checkReferences(attempts, partial)
-	if err := x.readRecords(v, partial, now); err != nil {
-		return err
+	err = x.readRecords(v, partial, now)
+	if ctxErr := v.Context().Err(); ctxErr != nil {
+		return ctxErr
 	}
-	return partial.err()
+	return errors.Join(partial.err(), err)
 }
 
 // Old prune erased these ranges from their lowest key up. The immutable

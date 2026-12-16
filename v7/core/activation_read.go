@@ -46,9 +46,13 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 	// An activation owns its caches. It must never borrow a projection from
 	// a later root or leave an incomplete image in the serving executor.
 	e := new(executor)
-	q, _, _, err := e.planImage(v, command.Facts{Term: v.Root().Term, Clock: now.UnixNano()})
-	if err != nil {
-		return fmt.Errorf("activation plan image: %w", err)
+	q, _, _, planErr := e.planImage(v, command.Facts{Term: v.Root().Term, Clock: now.UnixNano()})
+	if planErr != nil {
+		// One unreadable live job stops the shared image. Keep its error
+		// fatal, but resolve each job directly from the pin so the operator
+		// still gets the complete list of damaged records.
+		planErr = fmt.Errorf("activation plan image: %w", planErr)
+		q = queueImage(Config{Clock: contract.NewFakeClock(now)})
 	}
 	q.cfg.Portability = environment.JobPortability
 	view := queueView{Queue: q, pin: v, finished: &e.finished, statusPeaks: &e.statusPeaks}
@@ -154,7 +158,7 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 			}
 		}
 	}
-	return v.Context().Err()
+	return planErr
 }
 
 func (q queueView) readLedgerPages(id string) error {
