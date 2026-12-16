@@ -344,6 +344,15 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		return r
 	}
 	r.missing = v.MissingBeforeGrant(j.v.Ephemeral, m.v, m.v.Ready)
+	if r.missing != nil {
+		if detail := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); detail != "" {
+			reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, detail)
+			reason.Clears = "the worker restarts or reports the requested environment ready"
+			reason.Next = "inspect the environment build log and restart the worker after repair"
+			r.block = &reason
+			return r
+		}
+	}
 	if v.Cards > 0 {
 		var off string
 		live := 0

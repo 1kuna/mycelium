@@ -144,7 +144,10 @@ func (q *Queue) settleBuilds(w *txn) {
 				if j.Spec.Logs != "none" {
 					w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
 				}
-				if !failure.BuildDiskReservationGrew() {
+				if detail := failure.BuildRepairDetail(); detail != "" {
+					w.job(jid).Cause = failure
+					w.note(jid, detail)
+				} else if !failure.BuildDiskReservationGrew() {
 					q.retryEnvironmentBuild(w, w.job(jid), id, failure)
 				}
 			case failure.Code == contract.CauseIsolatedBuildUnavailable:

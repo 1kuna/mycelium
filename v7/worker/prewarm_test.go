@@ -278,7 +278,14 @@ func TestPreparationInstallerEvidence(t *testing.T) {
 			checkin := h.w.checkin()
 			report := checkin.Environments[p.key]
 			want := contract.BuildDiagnosticReason(tc.code) + " (exit 1)"
-			if report.Cause == nil || report.Cause.DetailCode != tc.code || report.Cause.Reason != want || report.Detail != want {
+			wantDetail := want
+			if tc.code == contract.BuildDiagnosticInstaller {
+				wantDetail += ". Last completed step: started the installer"
+				if report.RetryAt != nil {
+					t.Fatalf("opaque failure still carries a timed retry: %+v", report)
+				}
+			}
+			if report.Cause == nil || report.Cause.DetailCode != tc.code || report.Cause.Reason != want || report.Detail != wantDetail {
 				t.Fatalf("expected only the fixed finding and numeric exit: %+v", report.Cause)
 			}
 			if !tc.logs || tc.output == "" {
