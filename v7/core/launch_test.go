@@ -110,6 +110,8 @@ func TestLaunchFailureBackoff(t *testing.T) {
 				losses, outcome := 1, contract.OutcomeHostFault
 				if code == contract.CauseDiskHeadroom || code == contract.CauseMemoryHeadroom || code == contract.CauseLaunchBusy {
 					losses, outcome = 0, contract.OutcomePlanned
+				} else if code == "launch_unavailable" {
+					losses = 0
 				}
 				got := e.job(j.ID)
 				if got.State != contract.StateQueued || got.InfrastructureRetries != losses || got.Losses != losses ||
@@ -208,6 +210,15 @@ func TestUpgradeKeepsExistingHeadroomDelay(t *testing.T) {
 }
 
 func TestLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T) {
+	for _, code := range []string{"launch_failed", "launch_unavailable"} {
+		t.Run(code, func(t *testing.T) {
+			testLaunchFaultWaitsForChangedWorkerEvidence(t, code)
+		})
+	}
+}
+
+func testLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T, code string) {
+	t.Helper()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -220,7 +231,7 @@ func TestLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T) {
 			t.Fatalf("missing grant %d on %s: %+v", attempt, machine, start)
 		}
 		e.checkin(machine, session, contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
-			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}})
+			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: code}})
 	}
 	e.checkin("m1", "s1")
 	refuse("m1", "s1", 1)
@@ -279,7 +290,7 @@ func TestRepeatedLaunchRefusalKeepsJobRunnable(t *testing.T) {
 			t.Fatalf("expected offer %d, got %+v", n, start)
 		}
 		refusal := contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
-			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launch_unavailable"}}
+			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed"}}
 		e.checkin("m1", "s1", refusal)
 		e.tick()
 		if retry := find(e.checkin("m1", "s1", refusal), contract.ActStart); retry != nil {
@@ -301,5 +312,71 @@ func TestRepeatedLaunchRefusalKeepsJobRunnable(t *testing.T) {
 	}
 	if got := e.job(j.ID); got.State != contract.StateSucceeded {
 		t.Fatalf("replacement did not succeed: %+v", got)
+	}
+}
+
+func TestRAMAllocationWaitsForRecovery(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	j := e.submit(spec("x"))
+	const free = 30 << 30
+	checkin := func(at time.Time, room uint64, stale, pressured bool, reports ...contract.AttemptReport) contract.CheckinReply {
+		inv := inventory
+		sample := contract.Sample{At: at, MemoryStale: stale, FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: room, Pressure: pressured}}}
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: sample, Attempts: reports})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+
+	refusedAt := e.clock.Now()
+	checkin(refusedAt, free, false, false)
+	e.tick()
+	first := find(checkin(refusedAt, free, false, false), contract.ActStart)
+	if first == nil {
+		t.Fatal("missing first offer")
+	}
+	cause := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the worker needs more RAM"}
+	checkin(refusedAt, free, false, false, contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause})
+	e.reopen()
+	e.clock.Advance(2 * time.Minute)
+
+	for _, sample := range []struct {
+		name             string
+		at               time.Time
+		room             uint64
+		stale, pressured bool
+	}{
+		{name: "unchanged beyond the old delay", at: e.clock.Now(), room: free},
+		{name: "old observation with room", at: refusedAt, room: free + 1<<29},
+		{name: "stale observation with room", at: e.clock.Now(), room: free + 1<<29, stale: true},
+		{name: "healthy bytes but OS pressure", at: e.clock.Now(), room: free + 1<<29, pressured: true},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			checkin(sample.at, sample.room, sample.stale, sample.pressured)
+			e.tick()
+			if retry := find(checkin(sample.at, sample.room, sample.stale, sample.pressured), contract.ActStart); retry != nil {
+				t.Fatalf("retried without fresh recovery evidence: %+v", retry.Ref)
+			}
+		})
+	}
+	checkin(e.clock.Now(), free, false, false)
+	e.tick()
+	got := e.job(j.ID)
+	if got.State != contract.StateQueued || got.InfrastructureRetries != 0 || got.Losses != 0 ||
+		got.Hold == nil || got.Hold.Code != contract.ReasonMemoryHeadroom || got.Hold.Scope != "m1" || got.Hold.Detail != cause.Reason {
+		t.Fatalf("expected a resource wait without a loss: state %s, retries %d, losses %d, hold %+v",
+			got.State, got.InfrastructureRetries, got.Losses, got.Hold)
+	}
+	e.clock.Advance(time.Second)
+	now := e.clock.Now()
+	checkin(now, free+1<<29, false, false)
+	e.tick()
+	retry := find(checkin(now, free+1<<29, false, false), contract.ActStart)
+	if retry == nil || retry.Ref.Job != j.ID {
+		t.Fatalf("new headroom did not retry the original job: %+v", retry)
 	}
 }
