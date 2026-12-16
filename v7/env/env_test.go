@@ -896,6 +896,25 @@ func TestOrdinaryBuildReportsNewerUVLock(t *testing.T) {
 	}
 }
 
+func TestSlowInstallerVersionPreservesLockFinding(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+			time.Sleep(5 * time.Second)
+			_, err := io.WriteString(spec.Logs, "uv 0.9.14\n")
+			return err
+		}}
+		cache := newCacheAt(dir, nil, runner, contract.SystemClock{})
+		lock := installerLock{tool: "uv", filename: "uv.lock", format: 1, rollingCutoffs: true}
+		_, err := cache.preflightInstaller(t.Context(), "uv", dir, nil, contract.EnvRequest{}, lock)
+		var finding *contract.CauseError
+		if !errors.As(err, &finding) || finding.Cause.DetailCode != contract.BuildDiagnosticLockVersion ||
+			!strings.Contains(finding.Cause.Reason, "0.9.14") {
+			t.Fatalf("slow installer version lost the lock finding: %v", err)
+		}
+	})
+}
+
 func TestPackageManagerLockPreflight(t *testing.T) {
 	for _, tc := range []struct {
 		tool, version, lock, data, want string
