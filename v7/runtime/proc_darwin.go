@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"encoding/hex"
+	"errors"
 	"os"
 	"slices"
 	"strconv"
@@ -11,6 +12,10 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+func processCapacityError(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EPROCLIM)
+}
 
 // Ask the kernel for this process's CodeDirectory hash. An upgrade can
 // replace the executable at its installed path while we are running.

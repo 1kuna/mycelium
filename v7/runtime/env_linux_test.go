@@ -18,12 +18,14 @@ func enforcers(*testing.T) map[string]contract.Runner {
 	out := map[string]contract.Runner{}
 	if m := sandboxMode(); m.enforcer == "bwrap" {
 		r := &Runner{cfg: Config{Slice: testSlice()}}
-		r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: m.tool} })
+		r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: m.tool}
+		r.inited = true
 		out["bwrap"] = r
 	}
 	if landlockABI() >= 1 {
 		r := &Runner{cfg: Config{}}
-		r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "landlock"} })
+		r.exe, r.host = exe, linuxHost{enforcer: "landlock"}
+		r.inited = true
 		out["landlock"] = r
 	}
 	return out

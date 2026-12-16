@@ -407,6 +407,71 @@ func TestCheckOnlyHostRefusalWaitsForHeadroom(t *testing.T) {
 	}
 }
 
+type processCapacityRunner struct {
+	*fakeRunner
+	calls     atomic.Int64
+	available atomic.Bool
+	cause     string
+}
+
+func (r *processCapacityRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	r.calls.Add(1)
+	if !r.available.Load() {
+		return nil, &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: r.cause,
+			Reason: "waiting for process capacity",
+		}}
+	}
+	return r.fakeRunner.Start(ctx, spec)
+}
+
+func TestLaunchWaitsForProcessCapacity(t *testing.T) {
+	testLaunchWaitsForSupervisor(t, contract.CauseProcessCapacity)
+}
+
+func TestLaunchWaitsForSupervisorAccess(t *testing.T) {
+	testLaunchWaitsForSupervisor(t, contract.CauseSupervisorAccess)
+}
+
+func testLaunchWaitsForSupervisor(t *testing.T, cause string) {
+	t.Helper()
+	h := newHarness(t)
+	runner := &processCapacityRunner{fakeRunner: h.runner, cause: cause}
+	h.w.cfg.Runner = runner
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(func() bool { return runner.calls.Load() >= 2 }, true)
+	h.clock.Advance(time.Hour)
+	h.until(func() bool { return runner.calls.Load() >= 3 }, true)
+	h.cycle()
+	report, ok := h.report(ref1)
+	if !ok || report.Phase != contract.PhaseStaging || report.Cause != nil {
+		t.Fatalf("capacity wait settled the old grant: %+v", report)
+	}
+	runner.available.Store(true)
+	h.until(h.phase(ref1, contract.PhaseRunning), true)
+	if runner.count() != 1 || runner.proc(0).Custody().Ref != ref1 {
+		t.Fatal("capacity recovery did not run exactly once on the original grant")
+	}
+}
+
+func TestLaunchCapacityWaitHonorsStartDeadline(t *testing.T) {
+	h := newHarness(t)
+	runner := &processCapacityRunner{fakeRunner: h.runner, cause: contract.CauseProcessCapacity}
+	h.w.cfg.Runner = runner
+	startBy := h.clock.Now().Add(time.Second)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.StartBy = &startBy
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	report, ok := h.report(ref1)
+	if !ok || report.Cause == nil || report.Cause.Code != startDeadlineExceeded.Cause.Code || runner.calls.Load() != 1 {
+		t.Fatalf("capacity wait ignored the owner deadline: %+v, start calls %d", report, runner.calls.Load())
+	}
+}
+
 func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 	disk := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDiskHeadroom, Reason: "the worker ran out of disk space during launch"}
 	for _, tc := range []struct {
@@ -438,6 +503,9 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				h.cycle()
 				report, _ := h.report(ref1)
 				cause = report.Cause
+				if tc.want == contract.CauseMemoryHeadroom && (report.RefusedRAM == nil || report.RefusedRAM.At.IsZero()) {
+					t.Fatalf("worker omitted the allocation-time RAM reading: %+v", report)
+				}
 				h.api.mu.Lock()
 				logs := strings.Join(h.api.logs, "")
 				h.api.mu.Unlock()
@@ -457,6 +525,9 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				h.runner.proc(0).exit(tc.exit)
 				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 				result, _ := h.api.result()
+				if tc.want == contract.CauseMemoryHeadroom && (result.RefusedRAM == nil || result.RefusedRAM.At.IsZero()) {
+					t.Fatalf("worker omitted the exit-time RAM reading: %+v", result)
+				}
 				if result.Outcome != contract.OutcomeHostFault || (result.StartedAt != nil) != tc.started {
 					t.Fatalf("host pressure charged to the command or wrong start time: %+v", result)
 				}
@@ -481,6 +552,27 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				t.Fatal("launch pressure did not request a fresh sample")
 			}
 		})
+	}
+}
+
+func TestDiskRefusalKeepsReadingAcrossRecovery(t *testing.T) {
+	h := newHarness(t)
+	refusedAt := h.clock.Now()
+	h.prober.set(func(s *contract.Sample) {
+		s.Disk = []contract.DiskVolume{{ID: "worker", StateRoot: true}}
+	})
+	h.w.cfg.Runner = failedInstaller{err: syscall.ENOSPC}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.clock.Advance(time.Second)
+	h.prober.set(func(s *contract.Sample) {
+		s.Disk = []contract.DiskVolume{{ID: "worker", StateRoot: true, RoomBytes: 12 << 30}}
+	})
+	h.cycle()
+	report, _ := h.report(ref1)
+	if disk := report.RefusedDisk; disk == nil || !disk.At.Equal(refusedAt) || len(disk.Room) != 1 || disk.Room["worker"] != 0 {
+		t.Fatalf("disk refusal used the recovered reading: %+v", disk)
 	}
 }
 

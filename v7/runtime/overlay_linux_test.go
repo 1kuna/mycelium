@@ -45,7 +45,7 @@ func testOverlayMountError(t *testing.T, shared bool) {
 		t.Fatal(err)
 	}
 	r := &Runner{exe: "/bin/true", host: linuxHost{enforcer: "bwrap", tool: tool}}
-	r.once.Do(func() {})
+	r.inited = true
 	view := contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(root, "view")}
 	err := r.PrepareOverlay(procenv.WithBackground(t.Context(), shared), &view, root, "unsandboxed")
 	var kernel unix.Utsname
@@ -185,7 +185,8 @@ func TestSandboxExitBeforeOverlayReadiness(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &Runner{}
-	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: tool} })
+	r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: tool}
+	r.inited = true
 	s := spec(t, "touch ran")
 	var logs logBuf
 	s.Logs = &logs
@@ -514,7 +515,7 @@ func TestProtectedCopyAttachmentCauseSurvivesFailedTeardown(t *testing.T) {
 	cleanupErr := errors.New("group teardown unconfirmed")
 	r := &Runner{cfg: Config{PrivateWheelCache: cache}, exe: exe,
 		host: failedTeardownHost{linuxHost{enforcer: "bwrap", tool: tool}, cleanupErr}}
-	r.once.Do(func() {})
+	r.inited = true
 	s := spec(t, "touch ran")
 	s.ImageCopies = []string{copy}
 	s.Record = func(contract.Custody) error {

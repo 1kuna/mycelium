@@ -19,7 +19,8 @@ type preparation struct {
 	diskWeight int
 	started    time.Time
 	ramAt      time.Time // evidence paired with the installer memory limit
-	running    bool      // inside the installer after disk admission and key acquisition
+	disk       contract.BuildDiskWait
+	running    bool // inside the installer after disk admission and key acquisition
 	ctx        context.Context
 	cancel     context.CancelCauseFunc
 	done       chan struct{}
@@ -109,7 +110,8 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, diskWeight: reply.PrepareDiskWeight,
-		started: w.clock.Now(), ramAt: w.sample.At, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+		started: w.clock.Now(), ramAt: w.sample.At, disk: w.sample.BuildDiskReading(),
+		ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
 	go w.buildEnvironment(ctx, p, *r, ram)
@@ -165,8 +167,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
 		case !buildFailed && headroom != nil && headroom.Code == contract.CauseDiskHeadroom:
-			reading := w.sample.BuildDiskReading()
-			report.RetryAt, report.RetryDisk = nil, &reading
+			report.RetryAt, report.RetryDisk = nil, &p.disk
 			report.Detail = "waiting for more space on the environment cache volume"
 			w.requestSample()
 		case !buildFailed && (pressureStoppedBuild || headroom != nil):

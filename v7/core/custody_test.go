@@ -298,7 +298,7 @@ func TestAttemptCustody(t *testing.T) {
 						outcome, cause = contract.OutcomeAccepted, nil
 						result = &contract.AttemptResult{Success: true, Released: true}
 					}
-					e.q.endAttempt(w, a, outcome, cause, result)
+					e.q.endAttempt(w, a, outcome, cause, result, nil)
 					w.extra = append(w.extra, func(tx *store.Tx) error {
 						if err := tx.Delete(store.Settings, custodyModelVersion); err != nil {
 							return err

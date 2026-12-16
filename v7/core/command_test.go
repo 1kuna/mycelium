@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	prng "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +27,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"modernc.org/sqlite"
 
 	"mycelium/v7/api"
 	"mycelium/v7/author"
@@ -1881,6 +1885,33 @@ func must(t *testing.T, err error) {
 	}
 }
 
+const differentialSourceDB = "command-differential.db"
+
+func init() {
+	sqlite.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, dsn string) error {
+		uri, err := url.Parse(dsn)
+		if err != nil || filepath.Base(uri.Path) != differentialSourceDB || uri.Query().Get("mode") != "rwc" {
+			return nil
+		}
+		// The standalone oracle commits sequentially to a disposable file.
+		// It still runs the real seed backup, conversion, and reopen paths.
+		ctx := context.Background()
+		rows, err := conn.QueryContext(ctx, "PRAGMA journal_mode=MEMORY", nil)
+		if err != nil {
+			return err
+		}
+		var mode [1]driver.Value
+		if err := errors.Join(rows.Next(mode[:]), rows.Close()); err != nil {
+			return err
+		}
+		if mode[0] != "memory" {
+			return fmt.Errorf("differential source journal is %v, want memory", mode[0])
+		}
+		_, err = conn.ExecContext(ctx, "PRAGMA synchronous=OFF", nil)
+		return err
+	})
+}
+
 // TestCommandDifferential runs the same operation on both sides of a real
 // migration. Compare the complete multiset of retained changes: even an
 // unexpected renewal of a file owned by another job is a difference.
@@ -1909,7 +1940,7 @@ func TestCommandDifferential(t *testing.T) {
 	run := func(name string, seed func(*testing.T, *env) trial) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
-			source := newEnv(t)
+			source := envFromDB(t, filepath.Join(t.TempDir(), differentialSourceDB))
 			// Only explicit Tick calls in the fixture can plan. Otherwise
 			// a background grant can overwrite a seeded dependency between
 			// its durable write and the matching in-memory installation.

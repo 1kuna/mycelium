@@ -245,6 +245,8 @@ const CauseSetupBusy = "setup_busy"
 
 type AttemptReport struct {
 	RefusedSequence uint64             `json:"refused_sequence,omitempty"` // reading that invalidated the reservation
+	RefusedDisk     *DiskRetry         `json:"refused_disk,omitempty"`     // volume reading at the disk refusal
+	RefusedRAM      *RAMRetry          `json:"refused_ram,omitempty"`      // RAM reading at the allocation refusal
 	Ref             AttemptRef         `json:"ref"`
 	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase           AttemptPhase       `json:"phase"`
@@ -562,6 +564,12 @@ const (
 	CauseDiskHeadroom   = "disk_headroom"
 	CauseMemoryHeadroom = "memory_headroom"
 	CauseLaunchBusy     = "launch_busy"
+	// CauseProcessCapacity is emitted only when creating the supervisor fails
+	// before it acquires custody. Retrying the allocation can prove recovery.
+	CauseProcessCapacity = "process_capacity"
+	// CauseSupervisorAccess reports a pre-custody execution failure for the
+	// installed supervisor. A successful start proves the facility recovered.
+	CauseSupervisorAccess = "supervisor_access"
 )
 
 // CauseEnvironmentBuildFailed is a setup failure without recipe-wide
@@ -733,6 +741,7 @@ type AttemptResult struct {
 	StartedAt       *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
 	StopKind        StopCause           `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading  `json:"memory_at_stop,omitempty"`
+	RefusedRAM      *RAMRetry           `json:"refused_ram,omitempty"`
 	PeakSamples     map[string]uint64   `json:"peak_samples,omitempty"`
 	MemoryStopAt    time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited
 	ExitCode        *int                `json:"exit_code,omitempty"`

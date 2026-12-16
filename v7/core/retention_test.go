@@ -1000,8 +1000,10 @@ func TestLegacyDeliveryChange(t *testing.T) {
 	specJob := spec("work")
 	const doneJobs, readBudget = 62, 256 << 10
 	outputs := contract.FileManifest{}
-	prefix := strings.Repeat("outputs/", 15)
-	for i := range 64 {
+	// Long paths make the finished jobs exceed the read budget with
+	// fewer indexed files per job.
+	prefix := strings.Repeat("outputs/", 136)
+	for i := range 8 {
 		outputs[fmt.Sprint(prefix, i)] = ref(i + 1)
 	}
 	wire, err := json.Marshal(outputs)

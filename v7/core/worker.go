@@ -664,7 +664,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			tail := r.RefusalLog[max(0, len(r.RefusalLog)-contract.PreparationLogTailLimit):]
 			w.log(store.LogRow{Job: a.Ref.Job, Attempt: a.Ref.Attempt, At: w.now, Raw: tail})
 		}
-		q.endAttempt(w, wa, outcome, r.Cause, nil)
+		q.endAttempt(w, wa, outcome, r.Cause, nil, &r)
 		q.afterRelease(w, a.Ref.Job)
 		d := releaseDirective(refusedPrivate(wa, r))
 		return &d, false
@@ -718,7 +718,7 @@ func (q *Queue) releaseAttempt(w *txn, a *store.Attempt, cause *contract.Cause) 
 	}
 	a.Released = true
 	q.settleExpiry(w, a)
-	q.endAttempt(w, a, q.stopOutcome(a), cause, nil)
+	q.endAttempt(w, a, q.stopOutcome(a), cause, nil, nil)
 	q.afterRelease(w, a.Ref.Job)
 }
 
@@ -1059,7 +1059,7 @@ func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, cause *contract.Cause) {
 	}
 	wa := w.attempt(store.AttemptID(a.Ref))
 	wa.Released = true
-	q.endAttempt(w, wa, contract.OutcomePlanned, cause, nil)
+	q.endAttempt(w, wa, contract.OutcomePlanned, cause, nil, nil)
 }
 
 func awaitingRAM(m *store.Machine, s contract.Sample) bool {
@@ -1168,7 +1168,7 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 		case outcome == "" || outcome == contract.OutcomeAccepted:
 			outcome = contract.OutcomeJobFault
 		}
-		q.endAttempt(w, a, outcome, r.Cause, &r)
+		q.endAttempt(w, a, outcome, r.Cause, &r, nil)
 		if a.Released {
 			q.afterRelease(w, j.ID)
 		}
@@ -1336,7 +1336,7 @@ func (q decision) sleep(n contract.SleepNotice) error {
 				if a.Unsent {
 					a.Released = true
 				}
-				q.endAttempt(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"}, nil)
+				q.endAttempt(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"}, nil, nil)
 			}
 		}
 		return nil

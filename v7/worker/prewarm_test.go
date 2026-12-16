@@ -351,7 +351,8 @@ func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
 				Disk:  []contract.DiskVolume{{ID: "cache", CacheRoot: true, RoomBytes: 0}}}
 			ctx, cancel := context.WithCancelCause(t.Context())
 			recipe := contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}}
-			p := &preparation{key: recipe.Key, id: "request", cancel: cancel, done: make(chan struct{})}
+			p := &preparation{key: recipe.Key, id: "request", disk: w.sample.BuildDiskReading(),
+				cancel: cancel, done: make(chan struct{})}
 			w.buildEnvironment(ctx, p, recipe, 1)
 			report := w.checkin().Environments[p.key]
 			if report.PrepareID != p.id || report.State != contract.EnvironmentFailed || report.Cause != nil ||
@@ -377,6 +378,51 @@ func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
 				t.Fatal("builder did not start on fresh headroom")
 			}
 		})
+	}
+}
+
+func TestPreparationDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	initial := h.clock.Now()
+	w.memoryAt = initial
+	w.sample = contract.Sample{DiskAt: initial, FreeCPUs: 8,
+		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 30 << 30}},
+		Disk:  []contract.DiskVolume{{ID: "cache", CacheRoot: true, RoomBytes: 1}}}
+	p := newProc(ref1, contract.AttemptDirs{}, h.ev)
+	p.exit(contract.Exit{Code: 125, DiskFull: true})
+	w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: installerWithReadingHook{
+		Process: p, afterExit: func() {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			h.clock.Advance(time.Second)
+			w.sample.DiskAt, w.memoryAt = h.clock.Now(), h.clock.Now()
+			w.sample.Disk[0].RoomBytes = 10 << 30
+		},
+	}})
+	recipe := contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}}
+	reply := contract.CheckinReply{Recipe: &recipe, PrepareKey: recipe.Key, PrepareID: "request"}
+	w.applyPreparation(reply)
+	w.mu.Lock()
+	active := w.preparation
+	w.mu.Unlock()
+	if active != nil {
+		<-active.done
+	}
+	w.mu.Lock()
+	reading := w.prepFailures[recipe.Key].RetryDisk
+	w.mu.Unlock()
+	if reading == nil || reading.At != initial || reading.Room != 1 {
+		t.Fatalf("disk refusal was paired with a later reading: %+v", reading)
+	}
+	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
+	w.cfg.Envs = builder
+	w.applyPreparation(reply)
+	defer w.stopPreparation()
+	select {
+	case <-builder.request:
+	case <-time.After(time.Second):
+		t.Fatal("already recovered disk reading did not authorize the next build")
 	}
 }
 

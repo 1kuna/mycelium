@@ -24,6 +24,22 @@ import (
 	"mycelium/v7/winaccount"
 )
 
+func TestWindowsProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing.T) {
+	for errno, code := range map[error]string{
+		windows.ERROR_MAX_THRDS_REACHED:   contract.CauseProcessCapacity,
+		windows.ERROR_NO_SYSTEM_RESOURCES: contract.CauseProcessCapacity,
+		windows.ERROR_FILE_NOT_FOUND:      contract.CauseSupervisorAccess,
+		windows.ERROR_ACCESS_DENIED:       contract.CauseSupervisorAccess,
+		windows.ERROR_LOGON_FAILURE:       launchUnavailable,
+	} {
+		err := processStartError(fmt.Errorf("start launcher: %w", errno))
+		var failure *contract.CauseError
+		if !errors.As(err, &failure) || failure.Cause.Code != code || !errors.Is(err, errno) {
+			t.Fatalf("process start error for %v = %v, want %s and original errno", errno, err, code)
+		}
+	}
+}
+
 func TestWindowsLaunchStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
