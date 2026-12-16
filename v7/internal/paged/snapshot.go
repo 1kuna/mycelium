@@ -149,14 +149,14 @@ func (v *View) snapshot(dst io.Writer) error {
 	var count, total int64
 	var logical frontier
 	for {
-		r, obj, err := v.store.next(v.ctx, v.gen.id, cursor)
+		r, obj, err := nextRecord(v.ctx, v.sql(), v.gen.id, cursor)
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return err
 		}
-		source, err := v.store.first(v.ctx, v.gen.id, obj)
+		source, err := firstKey(v.ctx, v.sql(), v.gen.id, obj)
 		if err != nil {
 			return err
 		}
@@ -184,10 +184,6 @@ func (v *View) snapshot(dst io.Writer) error {
 		return ErrCorrupt
 	}
 	return write(dst, h.Sum(nil))
-}
-
-func (s *Store) first(ctx context.Context, gen, obj int64) (Key, error) {
-	return firstKey(ctx, s.db, gen, obj)
 }
 
 func firstKey(ctx context.Context, db statements, gen, obj int64) (Key, error) {

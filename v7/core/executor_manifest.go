@@ -753,7 +753,6 @@ func restoreReport(v *paged.View, j *pagedJob) error {
 		j.Reason, j.PieceHolds = reason, holds
 	}
 	return nil
-
 }
 
 func familyReport(v *paged.View, ref uint64, total int) (string, []contract.PieceHold, error) {
@@ -789,11 +788,7 @@ func loadControl(v *paged.View, id string) (*pagedJob, error) {
 	if err != nil {
 		return nil, err
 	}
-	return controlAt(v, id, store.RowNumber(key))
-}
-
-func controlAt(v *paged.View, id string, row int64) (*pagedJob, error) {
-	key, err := store.LiveJobData(v, row)
+	key, err = store.LiveJobData(v, store.RowNumber(key))
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,80 +18,40 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
 
-// Use a consistent online backup, never a live member directory.
-// The restore is deliberately excluded from the activation measurement.
-func TestActivationCopy(t *testing.T) {
-	dir := os.Getenv("MYCE_PROJECTION_COPY")
-	if dir == "" {
-		t.Skip("requires an offline projection copy")
+func rehearseActivation(ctx context.Context, e *executor, out io.Writer) error {
+	if err := e.data.PrepareIndex(ctx); err != nil {
+		return err
 	}
-	measureCopy(t, dir)
-}
-
-func measureCopy(t *testing.T, dir string) {
-	scratch := t.TempDir()
-	limits := paged.Limits{DiskBytes: 1 << 40, SnapshotBytes: 256 << 30, PinnedBytes: 512 << 30, Lifetime: time.Hour}
-	data, err := paged.RehearseCopy(t.Context(), dir, scratch, limits)
-	must(t, err)
-	defer data.Close()
-	measureActivation(t, newCommandExecutor(data, scratch, nil, nil))
-}
-
-func measureActivation(t *testing.T, e *executor) {
-	ctx := t.Context()
-	must(t, e.data.PrepareIndex(ctx))
-	var live, finished int
 	owner := &terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: e.data.Current().Term, exec: e}
 	m := &Member{memberOwner: owner, exec: e, clock: owner.clock}
-	must(t, e.data.ReadActivation(ctx, func(v *paged.View) error {
+	if err := e.data.ReadActivation(ctx, func(v *paged.View) error {
 		if active, err := hasJobFacts(v); err != nil {
 			return err
 		} else if active {
-			t.Fatal("copy is already activated")
+			return errors.New("queue: copy already upgraded")
 		}
 		if err := readWorkerJSON(v, readinessKey, &m.opened); err != nil && !errors.Is(err, paged.ErrMissing) {
 			return err
 		}
 		return nil
-	}))
-	start := time.Now()
+	}); err != nil {
+		return err
+	}
+	start := owner.clock.Now()
 	err := m.activate(ctx, owner.term)
-	var partial partialRecords
-	if errors.As(err, &partial) {
-		t.Logf("legacy_partial=%d first=%v", len(partial), []string(partial[:min(5, len(partial))]))
-		t.FailNow()
+	fmt.Fprintf(out, "activation=%v\n", owner.clock.Now().Sub(start))
+	if err == nil {
+		fmt.Fprintln(out, "legacy_partial=0")
 	}
-	must(t, err)
-	t.Log("legacy_partial=0")
-	elapsed := time.Since(start)
-	must(t, e.data.ReadActivation(ctx, func(v *paged.View) error {
-		return planRows(v, store.Jobs, func(v *paged.View, row int64) error {
-			k, err := store.LiveJobData(v, row)
-			if err != nil {
-				return err
-			}
-			var j pagedJob
-			if err := readJSON(v, k, &j); err != nil {
-				return err
-			}
-			if j.State.Terminal() {
-				finished++
-			} else {
-				live++
-			}
-			return nil
-		})
-	}))
-	t.Logf("live=%d finished=%d", live, finished)
-	t.Logf("activation=%v rows_per_second=%.1f", elapsed, float64(live+finished)/elapsed.Seconds())
-	root := e.data.Current()
-	must(t, m.activate(ctx, owner.term))
-	if root != e.data.Current() {
-		t.Fatal("second activation wrote a decision")
-	}
+	return err
+}
+
+func measureActivation(t *testing.T, e *executor) {
+	must(t, rehearseActivation(t.Context(), e, t.Output()))
 }
 
 func TestActivationBackup(t *testing.T) {
@@ -100,7 +62,83 @@ func TestActivationBackup(t *testing.T) {
 	must(t, e.data.PrepareIndex(t.Context()))
 	copyDir := t.TempDir()
 	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(copyDir, "projection.db")))
-	measureCopy(t, copyDir)
+	must(t, RehearseUpgrade(t.Context(), copyDir, t.Output()))
+}
+
+func TestActivationClosedWAL(t *testing.T) {
+	env := newEnv(t)
+	env.submit(spec("backup"))
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	must(t, e.data.Close())
+	listing := func() []string {
+		names, err := filepath.Glob(filepath.Join(e.scratch, "*"))
+		must(t, err)
+		return names
+	}
+	before := listing()
+	must(t, RehearseUpgrade(t.Context(), e.scratch, t.Output()))
+	if after := listing(); !slices.Equal(before, after) {
+		t.Fatalf("backup directory changed: %v -> %v", before, after)
+	}
+	must(t, os.WriteFile(filepath.Join(e.scratch, "projection.db-wal"), []byte("uncheckpointed"), 0600))
+	if err := RehearseUpgrade(t.Context(), e.scratch, io.Discard); err == nil {
+		t.Fatal("ignored outstanding WAL")
+	}
+}
+
+func TestActivationMissingTargets(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"dependency", "replacement"} {
+			s := spec(id)
+			if id == "dependency" {
+				s.After = &contract.PieceDependency{Job: "missing"}
+			} else {
+				s.Supersedes = "missing"
+			}
+			if err := tx.PutJob(&store.Job{ID: id, Spec: s, State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	refusePartial(t, e, "dependency", "replacement")
+}
+
+func TestActivationDanglingReferences(t *testing.T) {
+	env := newEnv(t)
+	s := spec("family")
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	family := env.submit(s)
+	_, err := env.q.Cancel(t.Context(), family.ID)
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	// The old decision selects against the prior root. Both children still
+	// see their parent, even as that decision removes it.
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(time.Hour).UnixNano()}, workerChoices(e, 2))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		if _, err := loadControl(v, family.ID); !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expected missing parent: %v", err)
+		}
+		for _, id := range family.FanOut.Children {
+			if _, err := loadControl(v, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	copyDir := t.TempDir()
+	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(copyDir, "projection.db")))
+	err = RehearseUpgrade(t.Context(), copyDir, t.Output())
+	if !LegacyPartial(err) || !strings.Contains(err.Error(), "legacy_partial=2") {
+		t.Fatalf("backup preflight accepted dangling children: %v", err)
+	}
+	refusePartial(t, e, family.FanOut.Children...)
 }
 
 // An actual writer can introduce new payloads without changing a list
@@ -185,18 +223,14 @@ func drainExpired(t *testing.T, e *executor) {
 	}
 }
 
-func TestActivationCheckpoints(t *testing.T) {
+func TestFreshSeedCheckpoints(t *testing.T) {
 	env := newEnv(t)
 	env.submit(spec("worker"))
 	grant := env.start("m", "s")
 	e, _, _ := migrateCommands(t, env)
 	var owners []uint64
-	var verify func()
+	verify := observeAssets(t, e)
 	for generation := int64(1); generation <= 3; generation++ {
-		if generation == 3 {
-			indexJobLinks(t, e)
-			verify = observeAssets(t, e)
-		}
 		p := contract.CheckpointPublication{Ref: grant, Machine: "m", Session: "s", Checkpoint: contract.FileCheckpoint{Generation: generation, Files: contract.FileManifest{"state": ref(int(generation))}}, Marker: ref(4)}
 		got, _, err := workerCommand(t, e, command.PublishCheckpoint, p, 2)
 		must(t, err)
@@ -251,10 +285,8 @@ func TestActivationCancelled(t *testing.T) {
 			return err
 		}
 		row := store.RowNumber(key)
-		if _, err := readLinks(v, row); err != nil {
-			return err
-		}
-		return readJSON(v, store.JobWaitKey(row), new(store.JobWaitFields))
+		_, err = readLinks(v, row)
+		return err
 	}))
 }
 
@@ -369,16 +401,15 @@ func legacyProjection(t *testing.T, e *executor) {
 	}))
 }
 
-func refusePartial(t *testing.T, e *executor, id string) {
+func refusePartial(t *testing.T, e *executor, ids ...string) {
 	t.Helper()
 	ctx := t.Context()
 	before := e.data.Current()
-	owner := &terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: before.Term, exec: e}
-	m := &Member{memberOwner: owner, exec: e, clock: owner.clock}
-	err := m.activate(ctx, before.Term)
+	err := rehearseActivation(ctx, e, t.Output())
 	var partial partialRecords
-	if !errors.As(err, &partial) || len(partial) != 1 || partial[0] != id || !strings.Contains(err.Error(), "legacy_partial=1") {
-		t.Fatalf("expected refusal for %s: %v", id, err)
+	want := slices.Sorted(slices.Values(ids))
+	if !errors.As(err, &partial) || !slices.Equal(partial, want) || !strings.Contains(err.Error(), fmt.Sprintf("legacy_partial=%d", len(ids))) {
+		t.Fatalf("expected refusal for %v: %v", ids, err)
 	}
 	if e.data.Current() != before {
 		t.Fatal("refusal changed root")
@@ -494,6 +525,9 @@ func TestActivationServing(t *testing.T) {
 	legacyProjection(t, e)
 	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
 	refusePartial(t, e, "old")
+	if _, err := OpenMember(ctx, shared.MemberConfig{}, e.data, e.scratch, env.cfg, e.alerts, e.install); err == nil || !strings.Contains(err.Error(), "offline queue upgrade required") {
+		t.Fatalf("unactivated voter startup: %v", err)
+	}
 	root := e.data.Current()
 	must(t, e.data.RetireWriter(ctx, root))
 	must(t, e.data.Close())
@@ -505,27 +539,41 @@ func TestActivationServing(t *testing.T) {
 	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 256 << 20, Lifetime: time.Minute}
 	cfg := env.cfg
 	cfg.Clock = contract.SystemClock{}
-	m, data, err := OpenReturnedMember(ctx, 1, root, seal, profile, e.scratch, t.TempDir(), limits, cfg, e.alerts, e.install)
+	open := func() (*Member, *paged.Store, error) {
+		return OpenReturnedMember(ctx, 1, root, seal, profile, e.scratch, t.TempDir(), limits, cfg, e.alerts, e.install)
+	}
+	if _, _, err := open(); err == nil || !strings.Contains(err.Error(), "offline queue upgrade required") {
+		t.Fatalf("unactivated startup: %v", err)
+	}
+	upgrade := func() error {
+		return UpgradeReturnedMember(ctx, 1, root, seal, profile, e.scratch, t.TempDir(), limits, e.alerts, e.install, func(old []byte) ([]byte, error) { return nil, nil })
+	}
+	if err := upgrade(); err == nil || !strings.Contains(err.Error(), "legacy_partial=1 jobs=old") {
+		t.Fatalf("upgrade refusal: %v", err)
+	}
+	// Only the previous binary issues pruneJobs. Reproduce its next pass
+	// on the original physical writer, then repeat the upgrade after close.
+	old, data, err := openReturned(ctx, 1, root, seal, profile, e.scratch, t.TempDir(), limits, cfg, e.alerts, e.install)
 	must(t, err)
-	defer data.Close()
-	defer m.Close()
 	if data.Current() != root {
 		t.Fatal("refusal changed root")
 	}
-	checkAlert := func(want bool) {
-		view, err := m.View(ctx)
-		must(t, err)
-		found := false
-		for _, alert := range view.Alerts {
-			if alert.Code == "legacy_partial" && strings.Contains(alert.Text, "legacy_partial=1 jobs=old") {
-				found = true
-			}
-		}
-		if found != want {
-			t.Fatalf("alerts %+v", view.Alerts)
-		}
+	must(t, old.orderEvent(ctx, root.Term, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, nil))
+	drained := data.Current()
+	must(t, old.Close())
+	must(t, data.Close())
+	must(t, upgrade())
+	must(t, upgrade())
+	m, data, err := open()
+	must(t, err)
+	defer data.Close()
+	defer m.Close()
+	if data.Current().Index != drained.Index+1 {
+		t.Fatal("upgrade must publish exactly once")
 	}
-	checkAlert(true)
+	if err := upgrade(); err == nil {
+		t.Fatal("upgrade acquired a serving writer")
+	}
 	c := workerRound(1)
 	c.TerminalGeneration = seal.Generation
 	c.Sample.At = cfg.Clock.Now()
@@ -537,7 +585,6 @@ func TestActivationServing(t *testing.T) {
 	newJob, err := m.Submit(ctx, contract.SubmitRequest{Spec: spec("new")})
 	must(t, err)
 	must(t, m.PruneRecords(ctx))
-	checkAlert(false)
 	must(t, data.Read(ctx, func(v *paged.View) error {
 		if active, err := hasJobFacts(v); err != nil || !active {
 			t.Fatalf("missing activation: %v", err)

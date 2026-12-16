@@ -256,8 +256,16 @@ def convergence(cli, auth, version, expected, start, deadline, *, roster, artifa
 
 def save(path, value):
     tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(value, indent=2) + '\n')
+    with tmp.open('w') as out:
+        out.write(json.dumps(value, indent=2) + '\n')
+        out.flush()
+        os.fsync(out.fileno())
     tmp.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def deploy(cfg, timeout):
@@ -266,6 +274,29 @@ def deploy(cfg, timeout):
     with (root / 'deploy.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         return deploy_locked(cfg, timeout, root)
+
+
+def upgrade_queue(cfg, out, target):
+    spec = cfg['queue_upgrade']
+    artifact = spec['artifact']
+    version = target['version']
+    request = dict(previous=target['upgrade_from'], version=version,
+                   origin=target['publisher'] + '/' + version,
+                   signed=base64.b64encode((out / 'release.json').read_bytes()).decode(),
+                   digest=target['artifacts'][artifact])
+    script = Path(__file__).with_name('v7-queue-upgrade.py').read_text()
+    # On resume, fetch the exact qualified bytes from the immutable release.
+    binary = out / artifact
+    if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != request['digest']:
+        with binary.open('wb') as dst:
+            remote = cfg['publisher_dir'] + '/' + shlex.quote(version + '/' + artifact)
+            subprocess.run(shlex.split(cfg['publisher_sh']) + ['cat ' + remote], stdout=dst, check=True)
+    header = json.dumps(dict(config=spec, request=request)).encode() + b'\n'
+    result = subprocess.run(shlex.split(spec['shell']) + ['python3 -c ' + shlex.quote(script)],
+                            input=header + binary.read_bytes(), stdout=sys.stderr)
+    if result.returncode == 3:
+        raise ValueError('legacy partial records remain; previous queue restarted, retry after retention')
+    result.check_returncode()
 
 
 def deploy_locked(cfg, timeout, root):
@@ -327,30 +358,47 @@ def deploy_locked(cfg, timeout, root):
         save(intent, target)
         (ledger / 'pending.tar').unlink(missing_ok=True)
         t = mark('publish', t)
-        before = status(cli, auth)
-        if before is None:
-            raise ValueError(f'{version} published, approval stopped: restore queue authority and rerun')
-        running = before.get('queue_release')
-        if running not in (previous, version) and not set(covered(selection(running))) <= set(packages):
-            raise ValueError(f'queue runs {running}; the tests covered only changes since {previous}')
-        if before.get('hyphas') and not before.get('machines'):
-            raise ValueError('queue omitted machine freshness before approval')
-        expected = fresh_workers(before)
-        roster = target.setdefault('roster', {})
-        for name, row in machine_rows(before).items():
-            inv = row.get('inventory', {})
-            roster[name] = dict(version=row.get('version'), state=row.get('state'),
-                                inventory={k: inv[k] for k in ('binary_sha256', 'worker_service') if k in inv})
-        save(intent, target)
-        approve = [cli, 'release', 'approve', '--standalone-only', '--release-manifest', str(out / 'release.json'),
-                   '--release-key', str(out / 'public.pem'), '--release-url',
-                   cfg['publisher_url'].rstrip('/') + '/' + version, *auth]
-        if cfg.get('ca'):
-            approve += ['--release-ca', str(out / 'ca.pem')]
-        try:
-            run(*approve)
-        except subprocess.CalledProcessError as exc:
-            raise ValueError(f'{version} approval unconfirmed: check authority and rerun this commit') from exc
+        if 'upgrade_from' not in target:
+            before = status(cli, auth)
+            if before is None:
+                raise ValueError(f'{version} published, approval stopped: restore queue authority and rerun')
+            running = before.get('queue_release')
+            if running not in (previous, version) and not set(covered(selection(running))) <= set(packages):
+                raise ValueError(f'queue runs {running}; the tests covered only changes since {previous}')
+            if before.get('hyphas') and not before.get('machines'):
+                raise ValueError('queue omitted machine freshness before approval')
+            expected = fresh_workers(before)
+            roster = target.setdefault('roster', {})
+            for name, row in machine_rows(before).items():
+                inv = row.get('inventory', {})
+                roster[name] = dict(version=row.get('version'), state=row.get('state'),
+                                    inventory={k: inv[k] for k in ('binary_sha256', 'worker_service') if k in inv})
+            if 'queue_upgrade' in cfg and running != version:
+                if not running:
+                    raise ValueError('queue upgrade requires the current release identity')
+                target.update(upgrade_from=running, expected=sorted(expected),
+                              upgrade_config=hashlib.sha256(json.dumps(cfg['queue_upgrade'], sort_keys=True).encode()).hexdigest())
+            save(intent, target)
+        if 'upgrade_from' in target:
+            roster, expected = target['roster'], set(target['expected'])
+            if not target.get('upgraded'):
+                config_hash = hashlib.sha256(json.dumps(cfg.get('queue_upgrade'), sort_keys=True).encode()).hexdigest()
+                if config_hash != target['upgrade_config']:
+                    raise ValueError('restore the original queue upgrade configuration to resume')
+                upgrade_queue(cfg, out, target)
+                target['upgraded'] = True
+                save(intent, target)
+                t = mark('queue_upgrade', t)
+        else:
+            approve = [cli, 'release', 'approve', '--standalone-only', '--release-manifest', str(out / 'release.json'),
+                       '--release-key', str(out / 'public.pem'), '--release-url',
+                       cfg['publisher_url'].rstrip('/') + '/' + version, *auth]
+            if cfg.get('ca'):
+                approve += ['--release-ca', str(out / 'ca.pem')]
+            try:
+                run(*approve)
+            except subprocess.CalledProcessError as exc:
+                raise ValueError(f'{version} approval unconfirmed: check authority and rerun this commit') from exc
         approved = t = mark('approve', t)
 
         receipt = convergence(cli, auth, version, expected, start, approved + timeout,
@@ -370,12 +418,20 @@ def deploy_locked(cfg, timeout, root):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('config', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
+    p.add_argument('--rehearse-queue-upgrade', type=Path, metavar='COPY_DIR')
+    p.add_argument('config', nargs='?', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
     args = p.parse_args()
-    cfg = json.loads(args.config.read_text())
     os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='')
+    if args.rehearse_queue_upgrade:
+        if args.config:
+            p.error('rehearsal takes only an offline copy directory')
+        return subprocess.call(['go', 'run', './v7/cmd', 'queue', 'upgrade', '--dry-run',
+                                str(args.rehearse_queue_upgrade.resolve())])
+    if not args.config:
+        p.error('a deploy config is required')
+    cfg = json.loads(args.config.read_text())
     return deploy(cfg, args.timeout)
 
 

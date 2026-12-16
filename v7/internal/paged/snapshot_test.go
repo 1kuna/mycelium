@@ -157,7 +157,15 @@ func TestPagedCrash(t *testing.T) {
 		}
 		switch point {
 		case "snapshot":
-			trigger(`CREATE TEMP VIEW pages AS SELECT object,n,CASE WHEN n=1 THEN crash_now() ELSE data END AS data FROM main.pages`)
+			// TEMP views are connection-local. Save reads committed pages
+			// from the read-only pool, so use one connection and permit only
+			// the fixture's TEMP schema change before starting the snapshot.
+			s.readers.SetMaxOpenConns(1)
+			if _, err := s.readers.Exec(`PRAGMA query_only=OFF;
+ CREATE TEMP VIEW pages AS SELECT object,n,CASE WHEN n=1 THEN crash_now() ELSE data END AS data FROM main.pages;
+ PRAGMA query_only=ON;`); err != nil {
+				t.Fatal(err)
+			}
 			_, err := s.Save(t.Context(), dir)
 			t.Fatalf("missed snapshot crash: %v", err)
 		case "reclaim":

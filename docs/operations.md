@@ -359,6 +359,53 @@ and published bytes. If approval stops because the queue is down, restore
 queue authority first. A signature or digest refusal requires investigating
 the publisher and fixing forward. Keep the running service in charge.
 
+### First release with indexed expiry
+
+A returned queue with an older projection needs an exclusive upgrade before
+this release can serve. Keep the previous version running until the planned
+pause. Rehearse from this checkout with a consistent, closed SQLite backup
+named `projection.db` in a separate directory. Checkpoint the backup before
+rehearsal. A nonempty WAL or rollback journal stops the check.
+
+```sh
+python3 scripts/v7-deploy.py --rehearse-queue-upgrade COPY_DIR
+```
+
+The rehearsal opens the backup in immutable mode and runs the same
+inventory and reference checks as activation. It prints `preflight`, job
+and attempt counts, and rows per second. The service pause also includes
+stopping the service, publishing the index, approving the release and
+starting the new service. Only the exclusive writer publishes the index.
+Any `legacy_partial=N` above zero includes up to five job IDs.
+Leave the previous service running for another retention pass and repeat
+on a fresh copy. Investigate persistent IDs before proceeding.
+
+For this deployment add a private `queue_upgrade` object to the deploy
+config. Set `shell` to the queue host shell command, `member` and `binary`
+to absolute or `~/` paths on the queue host for the returned member directory
+and regular service executable, and `artifact` to its release filename. Supply `stop` and
+`start` as idempotent command argument arrays for the queue service alone.
+The shell needs Python 3 and permission to replace the service binary.
+Keep the existing publisher, signing key and CA through this release.
+
+Run the usual driver with that config. It stages and hashes the qualified
+binary before stopping the queue. Attempts continue while check-ins pause.
+The driver moves the old executable aside to fence restarts, verifies the
+signed retirement and physical binding, then publishes the complete index
+and marker in one decision. On a partial record it restores and starts the
+previous binary with the original projection. On success it records signed
+approval before installing and starting the new queue. Startup enables
+worker downloads and check-ins resume.
+
+After interruption rerun the same commit with the same ledger and config,
+including when the queue is down. An uncertain result leaves the service
+fenced until that retry. Never start the older binary after activation.
+Confirm convergence and retention progress, then remove `queue_upgrade`
+from the config for subsequent releases. Existing voter groups must first
+complete the signed return with the previous release.
+
+### Deploy configuration
+
 `DEPLOY_CONFIG` is a private JSON file. Never commit it:
 
 ```json

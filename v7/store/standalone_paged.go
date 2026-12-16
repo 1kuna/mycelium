@@ -1169,7 +1169,6 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 	}
 	d := json.NewDecoder(b.View().Reader(key))
 	var j PagedJob
-	var facts JobWaitFields
 	var supersedes string
 	var a PagedAttempt
 	j.SpecRef = key.Seq
@@ -1252,21 +1251,6 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 			switch section + "." + field {
 			case "spec.supersedes":
 				return d.Decode(&supersedes)
-			case "spec.deadline":
-				return d.Decode(&facts.Deadline)
-			case "spec.expected_minutes":
-				return d.Decode(&facts.ExpectedMinutes)
-			case "spec.logs":
-				var logs string
-				if err := d.Decode(&logs); err != nil {
-					return err
-				}
-				facts.NoLogs = logs == "none"
-				return nil
-			case "jobs.last_hold":
-				return d.Decode(&facts.LastHold)
-			case "jobs.piece_holds":
-				return d.Decode(&facts.PieceHolds)
 			case "jobs.spec":
 				return project("spec", &j.Spec)
 			case "jobs.pause":
@@ -1393,10 +1377,10 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				return skipJSON(d)
 			case "jobs.reason":
 				j.OriginalReason = true
-				return d.Decode(&facts.Reason)
+				return skipJSON(d)
 			case "jobs.needs_you":
 				j.OriginalNeeds = true
-				return d.Decode(&facts.NeedsYou)
+				return skipJSON(d)
 			case "jobs.diagnostic_code":
 				var diag string
 				if err := d.Decode(&diag); err != nil {
@@ -1406,7 +1390,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 					j.Diagnostic = diag
 				} else {
 					j.OriginalDiagnostic = true
-					facts.Diagnostic = diag
+
 				}
 				return nil
 			case "attempts.machine":
@@ -1495,10 +1479,10 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 			if err := seedProgress(ctx, tx, b, key, &j); err != nil {
 				return err
 			}
-			facts.StartBuildWait = j.StartBuildWait
+
 			j.StartBuildWait = &BuildWait{}
 		}
-		if err := PutJobFacts(b, RowNumber(key), References(&j, supersedes), facts); err != nil {
+		if err := PutLinks(b, RowNumber(key), References(&j, supersedes)); err != nil {
 			return err
 		}
 		j.Spec = ControlSpec(j.Spec)

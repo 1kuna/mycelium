@@ -383,6 +383,33 @@ func TestInstalledQueueMembers(t *testing.T) {
 		t.Fatal("retired voter reopened")
 	}
 	check(ReturnQueue(t.Context(), dirs[0], "commit", &vote, io.Discard))
+	// Complete the signed retirement and bind this physical writer.
+	initial, err := NewQueue(nodes[0].cfg)
+	check(err)
+	check(initial.Close())
+	// Offline approval uses the key held by the retired writer. Interrupt
+	// after activation by starting from an already indexed generation.
+	const offline = "v7.2.1"
+	manifest.Version = offline
+	upgrade := func() error {
+		raw, err := json.Marshal(map[string]any{"previous": release, "origin": publisher.URL + "/" + offline, "signed": signManifest(manifest)})
+		check(err)
+		return UpgradeQueue(t.Context(), dirs[0], offline, bytes.NewReader(raw))
+	}
+	if err := upgrade(); err == nil || !strings.Contains(err.Error(), "differs from signed release") {
+		t.Fatalf("wrong upgrade executable: %v", err)
+	}
+	execPath, err := os.Executable()
+	check(err)
+	binary, err := os.ReadFile(execPath)
+	check(err)
+	digest := fmt.Sprintf("%x", sha256.Sum256(binary))
+	for i := range manifest.Artifacts {
+		manifest.Artifacts[i].SHA256 = digest
+		manifest.Artifacts[i].Size = int64(len(binary))
+	}
+	check(upgrade())
+	check(upgrade())
 	returned, err := NewQueue(nodes[0].cfg)
 	check(err)
 	t.Cleanup(func() {
@@ -390,6 +417,13 @@ func TestInstalledQueueMembers(t *testing.T) {
 			check(returned.Close())
 		}
 	})
+	offlineSetting, err := returned.Queue.Setting(t.Context(), contract.SettingRelease)
+	check(err)
+	var staged install.Release
+	check(json.Unmarshal(offlineSetting, &staged))
+	if staged.Manifest.Version != offline || len(staged.Targets) != 0 {
+		t.Fatal("offline approval must withhold worker targets until startup")
+	}
 	opts := returned.cfg.API
 	_, opts.Fleet = install.Handlers(returned.Queue, "", "test", nil)
 	single := httptest.NewServer(returned.HandlerWith(opts))

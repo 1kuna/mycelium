@@ -66,13 +66,10 @@ func (b *Batch) sql() statements {
 	if b.seedIndex != nil {
 		return b.seedIndex
 	}
-	if b.seed != nil {
-		return b.seed
-	}
 	if b.step != nil {
 		return b.step
 	}
-	return b.store.db
+	return b.seed
 }
 
 func (v *View) sql() statements {

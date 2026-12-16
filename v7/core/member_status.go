@@ -35,14 +35,10 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 		}
 		m.mu.Lock()
 		contact := m.contact
-		alert := m.activationAlert
 		m.mu.Unlock()
 		q.heardFrom(contact)
 		q.mu.Lock()
 		out, err = q.view(q.clock.Now(), v.Root().Sequence)
-		if alert.Code != "" {
-			out.Alerts = append(out.Alerts, alert)
-		}
 		return err
 	})
 	return out, err
@@ -200,32 +196,34 @@ func (c *waitPlanCache) finishedPieces(v *paged.View, parent *pagedJob) (accepte
 }
 
 func (idx *deliveryIndex) waitJob(v *paged.View, id string) (*pagedJob, error) {
-	key, err := store.PagedData(v, store.Jobs, id)
+	j, err := loadControl(v, id)
 	if err != nil {
 		return nil, err
 	}
-	row := store.RowNumber(key)
-	j, err := controlAt(v, id, row)
+	report, err := idx.report(v, j)
 	if err != nil {
 		return nil, err
 	}
-	var fields store.JobWaitFields
-	indexed, err := hasJobFacts(v)
-	if err != nil {
-		return nil, err
+	j.Spec.Deadline, j.Spec.ExpectedMinutes, j.Spec.Logs = report.Spec.Deadline, report.Spec.ExpectedMinutes, report.Spec.Logs
+	if j.Pause != nil && report.Pause != nil && j.PauseRevision == report.PauseRevision {
+		j.Pause.Reason = report.Pause.Reason
 	}
-	// Imported start windows need the original per-recipe cap as
-	// well as the matching worker receipt from the current pin.
-	needsCap := j.SpecRef >= 1<<63 && !j.WorkerUpdated && j.StartBuildWait != nil
-	if indexed && !needsCap {
-		err = readJSON(v, store.JobWaitKey(row), &fields)
-	} else {
-		_, fields, err = idx.importedFacts(v, j)
+	if j.OriginalReason {
+		j.Reason = report.Reason
 	}
-	if err != nil {
-		return nil, err
+	if j.OriginalNeeds {
+		j.NeedsYou = report.NeedsYou
 	}
-	restoreWait(fields, j)
+	if j.OriginalDiagnostic {
+		j.Diagnostic = report.Diagnostic
+	}
+	if !j.WorkerUpdated && j.SpecRef >= 1<<63 {
+		j.LastHold, j.PieceHolds = report.LastHold, report.PieceHolds
+		j.Checkpoint = report.Checkpoint
+		if j.StartBuildWait != nil {
+			j.StartBuildWait, j.BuildPauseDeadlines = report.StartBuildWait, report.BuildPauseDeadlines
+		}
+	}
 	return j, restoreReport(v, j)
 }
 
@@ -275,7 +273,7 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 		}
 		if j.Attempt > 0 {
 			ref := contract.AttemptRef{Job: full, Attempt: j.Attempt}
-			a, ok, err := readCustodyAttempt(v, ref)
+			a, ok, err := readAttemptControl(v, ref)
 			if err != nil {
 				return contract.WaitReply{}, false, err
 			}

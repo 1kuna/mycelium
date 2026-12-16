@@ -2148,7 +2148,7 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 			t.Fatalf("requested a fourth build on %s: %+v", host, r)
 		}
 	}
-	if heads, _, err := e.q.CompletionHeads(e.ctx, e.clock.Now()); err != nil || len(heads) != 1 || heads[0].Job.ID != j.ID {
+	if heads, _, err := e.q.CompletionHeads(e.ctx, e.clock.Now()); err != nil || len(heads) != 1 || heads[0].Payload.JobID != j.ID {
 		t.Fatalf("expected a single completion obligation: %+v, %v", heads, err)
 	}
 }

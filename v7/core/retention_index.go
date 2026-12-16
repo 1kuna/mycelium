@@ -10,7 +10,6 @@ import (
 	"io"
 	"slices"
 	"strings"
-	"time"
 
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
@@ -51,32 +50,12 @@ func liveReferences(v *paged.View) (jobNames, error) {
 	return named, err
 }
 
-func restoreWait(w store.JobWaitFields, j *pagedJob) {
-	j.Spec.Deadline, j.Spec.ExpectedMinutes = w.Deadline, w.ExpectedMinutes
-	if w.NoLogs {
-		j.Spec.Logs = "none"
-	}
-	if j.OriginalReason {
-		j.Reason = w.Reason
-	}
-	if j.OriginalNeeds {
-		j.NeedsYou = w.NeedsYou
-	}
-	if j.OriginalDiagnostic {
-		j.Diagnostic = w.Diagnostic
-	}
-	if !j.WorkerUpdated && j.SpecRef >= 1<<63 {
-		j.LastHold, j.PieceHolds = w.LastHold, w.PieceHolds
-		if j.StartBuildWait != nil {
-			j.StartBuildWait = w.StartBuildWait
-		}
-	}
-}
-
 type activationRow struct {
-	row    int64
-	links  store.JobLinks
-	wait   string
+	id       string
+	children []string
+	row      int64
+	links    store.JobLinks
+
 	assets []paged.Key
 }
 
@@ -89,7 +68,48 @@ func (ids partialRecords) Error() string {
 }
 
 type activation struct {
-	rows []activationRow
+	live, finished, attempts int
+	rows                     []activationRow
+}
+
+// Validate the complete candidate index before writing its first key.
+// A reference may point forward in row order. The empty link is the
+// representation of an absent optional reference.
+func (x *activation) checkReferences(attempts map[string]int, partial jobNames) {
+	empty := sha256.Sum256(nil)
+	jobs := make(map[[sha256.Size]byte]bool, len(x.rows))
+	parents := map[string][sha256.Size]byte{}
+	for _, job := range x.rows {
+		digest := sha256.Sum256([]byte(job.id))
+		jobs[digest] = true
+		for _, child := range job.children {
+			if _, exists := parents[child]; exists {
+				partial[job.id] = true
+			}
+			parents[child] = digest
+		}
+	}
+	for _, job := range x.rows {
+		for _, target := range job.links {
+			if target != empty && !jobs[target] {
+				partial[job.id] = true
+			}
+		}
+		for _, child := range job.children {
+			if !jobs[sha256.Sum256([]byte(child))] {
+				partial[job.id] = true
+			}
+		}
+		parent, listed := parents[job.id]
+		if listed && parent != job.links[0] || !listed && job.links[0] != empty {
+			partial[job.id] = true
+		}
+	}
+	for id := range attempts {
+		if !jobs[sha256.Sum256([]byte(id))] {
+			partial[id] = true
+		}
+	}
 }
 
 func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base paged.Root) error {
@@ -102,93 +122,100 @@ func (a *adminCommand) prepareReferences(ctx context.Context, e *executor, base 
 		if active, err := hasJobFacts(v); err != nil || active {
 			return err
 		}
-		partial := map[string]bool{}
-		counts := map[string]int{}
-		err := planRows(v, store.Attempts, func(v *paged.View, row int64) error {
-			a, err := attemptRow(v, row)
-			if err != nil {
-				return err
-			}
-			counts[a.Ref.Job]++
-			if a.KeptRef != 0 {
-				for _, slot := range []uint64{1, 3} {
-					key := paged.Key{Space: paged.Attempt, Owner: a.KeptRef, Seq: slot}
-					found, err := v.Seek(key)
-					if err != nil && err != io.EOF {
-						return err
-					}
-					if found.Key != key {
-						partial[a.Ref.Job] = true
-					}
-				}
-			}
-			return nil
-		})
+		return x.scan(v)
+	})
+}
+
+func (x *activation) scan(v *paged.View) error {
+	partial := map[string]bool{}
+	counts := map[string]int{}
+	err := planRows(v, store.Attempts, func(v *paged.View, row int64) error {
+		a, err := attemptRow(v, row)
 		if err != nil {
 			return err
 		}
-		err = planRows(v, store.Jobs, func(v *paged.View, row int64) error {
-			key, err := store.LiveJobData(v, row)
-			if err != nil {
-				return err
-			}
-			var j pagedJob
-			if err := readJSON(v, key, &j); err != nil {
-				return err
-			}
-			if j.Spec.SubmissionKey != "" && j.Parent == "" {
-				binding, err := submissionRow(v, &j)
-				if err != nil {
-					return err
-				}
-				if binding == 0 {
-					partial[j.ID] = true
-				}
-			}
-			if max(j.Attempt, j.LastGranted) > counts[j.ID] {
-				partial[j.ID] = true
-			}
-			// Deleting slot 1 exposes the original column. A native inline
-			// job has no seed slots or embedded file dictionaries.
-			if j.SpecRef == 0 {
-				worker := paged.Key{Space: paged.JobSpec, Owner: store.Column(store.Jobs, row, "data").Seq, Seq: 2}
-				found, err := v.Seek(worker)
+		counts[a.Ref.Job]++
+		x.attempts++
+		if a.KeptRef != 0 {
+			for _, slot := range []uint64{1, 3} {
+				key := paged.Key{Space: paged.Attempt, Owner: a.KeptRef, Seq: slot}
+				found, err := v.Seek(key)
 				if err != nil && err != io.EOF {
 					return err
 				}
-				if found.Key == worker || len(j.Outputs) > 0 || len(j.Spec.Files) > 0 || len(j.Spec.SharedInputs) > 0 {
-					partial[j.ID] = true
-					return nil
+				if found.Key != key {
+					partial[a.Ref.Job] = true
 				}
 			}
-			links, fields, err := originalFacts(v, &j)
-			if errors.Is(err, paged.ErrMissing) {
-				partial[j.ID] = true
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			raw, err := json.Marshal(fields)
-			if err != nil {
-				return err
-			}
-			x.rows = append(x.rows, activationRow{row: row, assets: payloadRanges(&j, 0), links: links, wait: string(raw)})
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if len(partial) > 0 {
-			ids := make(partialRecords, 0, len(partial))
-			for id := range partial {
-				ids = append(ids, id)
-			}
-			slices.Sort(ids)
-			return ids
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	err = planRows(v, store.Jobs, func(v *paged.View, row int64) error {
+		key, err := store.LiveJobData(v, row)
+		if err != nil {
+			return err
+		}
+		var j pagedJob
+		if err := readJSON(v, key, &j); err != nil {
+			return err
+		}
+		if j.State.Terminal() {
+			x.finished++
+		} else {
+			x.live++
+		}
+		if j.Spec.SubmissionKey != "" && j.Parent == "" {
+			binding, err := submissionRow(v, &j)
+			if err != nil && !errors.Is(err, paged.ErrMissing) {
+				return err
+			}
+			if binding == 0 {
+				partial[j.ID] = true
+			}
+		}
+		if max(j.Attempt, j.LastGranted) > counts[j.ID] {
+			partial[j.ID] = true
+		}
+		// Deleting slot 1 exposes the original column. A native inline
+		// job has no seed slots or embedded file dictionaries.
+		if j.SpecRef == 0 {
+			worker := paged.Key{Space: paged.JobSpec, Owner: store.Column(store.Jobs, row, "data").Seq, Seq: 2}
+			found, err := v.Seek(worker)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if found.Key == worker || len(j.Outputs) > 0 || len(j.Spec.Files) > 0 || len(j.Spec.SharedInputs) > 0 {
+				partial[j.ID] = true
+				return nil
+			}
+		}
+		links, err := originalLinks(v, &j)
+		if errors.Is(err, paged.ErrMissing) {
+			partial[j.ID] = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		x.rows = append(x.rows, activationRow{id: j.ID, children: j.Children, row: row, assets: payloadRanges(&j, 0), links: links})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	x.checkReferences(counts, partial)
+	if len(partial) > 0 {
+		ids := make(partialRecords, 0, len(partial))
+		for id := range partial {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	return nil
 }
 
 // Old prune erased these ranges from their lowest key up. The immutable
@@ -209,20 +236,15 @@ func checkRange(v *paged.View, space paged.Space, owner uint64, want int) error 
 	return nil
 }
 
-// Existing voters can project the same immutable facts until their
-// next single-writer activation. The source may be a seed or a native spec.
-func originalFacts(v *paged.View, j *pagedJob) (store.JobLinks, store.JobWaitFields, error) {
+// Only the exclusive upgrade reads immutable source inventories.
+func originalLinks(v *paged.View, j *pagedJob) (store.JobLinks, error) {
 	type specFields struct {
-		Files           map[string]json.RawMessage
-		SharedInputs    map[string]struct{ SHA256, NAS string } `json:"shared_inputs"`
-		Logs            string                                  `json:"logs"`
-		Supersedes      string                                  `json:"supersedes"`
-		Deadline        *time.Time                              `json:"deadline"`
-		ExpectedMinutes float64                                 `json:"expected_minutes"`
+		Files        map[string]json.RawMessage
+		SharedInputs map[string]struct{ SHA256, NAS string } `json:"shared_inputs"`
+		Supersedes   string                                  `json:"supersedes"`
 	}
 	var err error
 	var source struct {
-		store.JobWaitFields
 		Outputs    map[string]json.RawMessage
 		Checkpoint struct {
 			Files  map[string]json.RawMessage
@@ -231,7 +253,7 @@ func originalFacts(v *paged.View, j *pagedJob) (store.JobLinks, store.JobWaitFie
 		Dependency struct{ Files map[string]json.RawMessage }
 		Spec       specFields `json:"spec"`
 	}
-	source.Spec = specFields{Logs: j.Spec.Logs, Supersedes: j.Spec.Supersedes, Deadline: j.Spec.Deadline, ExpectedMinutes: j.Spec.ExpectedMinutes}
+	source.Spec.Supersedes = j.Spec.Supersedes
 	if j.SpecRef != 0 {
 		k := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}
 		if j.SpecRef >= 1<<63 {
@@ -271,9 +293,7 @@ func originalFacts(v *paged.View, j *pagedJob) (store.JobLinks, store.JobWaitFie
 			err = readJSON(v, k, &source.Spec)
 		}
 	}
-	source.Deadline, source.ExpectedMinutes = source.Spec.Deadline, source.Spec.ExpectedMinutes
-	source.NoLogs = source.Spec.Logs == "none"
-	return store.References((*store.PagedJob)(j), source.Spec.Supersedes), source.JobWaitFields, err
+	return store.References((*store.PagedJob)(j), source.Spec.Supersedes), err
 }
 
 func (a *adminCommand) indexReferences(t *store.PagedTx, c *paged.Cursor, r *pruneResult, finish func() (bool, error)) (bool, error) {
@@ -282,14 +302,6 @@ func (a *adminCommand) indexReferences(t *store.PagedTx, c *paged.Cursor, r *pru
 	r.Removed = 0
 	if c.Ordinal < uint64(len(x.rows)) {
 		entry := x.rows[c.Ordinal]
-		if c.After.Space == 0 {
-			done, err := b.Compose(c, store.JobWaitKey(entry.row), paged.Part{Text: entry.wait})
-			if done {
-				c.After = store.JobWaitKey(entry.row)
-			}
-			return false, err
-		}
-		c.After = paged.Key{}
 		if err := store.PutLinks(b, entry.row, entry.links); err != nil {
 			return false, err
 		}

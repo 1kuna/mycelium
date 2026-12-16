@@ -551,7 +551,7 @@ type queueView struct {
 	*Queue
 	read        func(func(*store.Tx) error) error
 	finished    *finishedJobs // terminal job index of a pinned member view
-	statusPeaks *indexedRows[contract.Observation]
+	statusPeaks *statusPeakIndex
 }
 
 // decision uses the same policy with immediate standalone commits or

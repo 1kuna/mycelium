@@ -669,8 +669,7 @@ func (s *jobStep) insert(j pagedJob, note string) error {
 	if j.State.Terminal() {
 		spec = j.Spec
 	}
-	fields := store.JobWaitFields{NoLogs: spec.Logs == "none", Deadline: spec.Deadline, ExpectedMinutes: spec.ExpectedMinutes}
-	return store.PutJobFacts(s.tx.Batch(), store.RowNumber(key), store.References((*store.PagedJob)(&j), spec.Supersedes), fields)
+	return store.PutLinks(s.tx.Batch(), store.RowNumber(key), store.References((*store.PagedJob)(&j), spec.Supersedes))
 }
 
 func (s *jobStep) insertRow(j pagedJob, note string) error {

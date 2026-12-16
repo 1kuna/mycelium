@@ -3,7 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+
 	"encoding/json"
 	"errors"
 	"io"
@@ -193,12 +193,18 @@ func pendingCompletion(v *paged.View, row int64) (int64, bool, error) {
 	return row, !outcome.Delivered, err
 }
 
-// A pre-index seed has a worker copy without output, input, dependency
-// or checkpoint file lists. Cache the scalar fields by content so changed
-// control groups and restored snapshots can safely reuse them. Only seed
-// rows enter this cache. Decode a fresh copy for pointers escaping to callers.
-type importedReport struct {
-	store.JobWaitFields
+// The immutable worker copy omits file dictionaries. Cache only report
+// fields by digest and decode a fresh copy for pointers escaping to callers.
+type deliveryReport struct {
+	Checkpoint          *store.Checkpoint  `json:"checkpoint,omitempty"`
+	Pause               *contract.JobPause `json:"pause,omitempty"`
+	PauseRevision       uint64             `json:"pause_revision,omitempty"`
+	Reason              string
+	NeedsYou            string               `json:"needs_you"`
+	Diagnostic          string               `json:"diagnostic_code"`
+	LastHold            *contract.Hold       `json:"last_hold"`
+	PieceHolds          []contract.PieceHold `json:"piece_holds"`
+	StartBuildWait      *store.BuildWait     `json:"start_build_wait"`
 	BuildPauseDeadlines map[string]time.Time `json:"build_pause_deadlines,omitempty"`
 	Spec                struct {
 		Logs            string     `json:"logs"`
@@ -208,18 +214,25 @@ type importedReport struct {
 	}
 }
 
-func (idx *deliveryIndex) importedFacts(v *paged.View, j *pagedJob) (store.JobLinks, store.JobWaitFields, error) {
-	if j.SpecRef < 1<<63 {
-		return originalFacts(v, j)
+func (idx *deliveryIndex) report(v *paged.View, j *pagedJob) (deliveryReport, error) {
+	var report deliveryReport
+	key := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}
+	if j.SpecRef == 0 {
+		report.Spec.Logs, report.Spec.Supersedes = j.Spec.Logs, j.Spec.Supersedes
+		report.Spec.Deadline, report.Spec.ExpectedMinutes = j.Spec.Deadline, j.Spec.ExpectedMinutes
+		return report, nil
 	}
-	key := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef, Seq: 2}
+	if j.SpecRef < 1<<63 {
+		err := readJSON(v, key, &report.Spec)
+		return report, err
+	}
+	key.Seq = 2
 	found, err := v.Seek(key)
 	if err == io.EOF || err == nil && found.Key != key {
 		err = paged.ErrMissing
 	}
-	var report importedReport
 	if err != nil {
-		return store.JobLinks{}, report.JobWaitFields, err
+		return report, err
 	}
 	if raw, ok := idx.imported.Load(found.Digest); ok {
 		err = json.Unmarshal(raw.([]byte), &report)
@@ -230,29 +243,10 @@ func (idx *deliveryIndex) importedFacts(v *paged.View, j *pagedJob) (store.JobLi
 			idx.imported.Store(found.Digest, raw)
 		}
 	}
-	if err != nil {
-		return store.JobLinks{}, store.JobWaitFields{}, err
-	}
-	if !j.WorkerUpdated && j.StartBuildWait != nil {
-		j.BuildPauseDeadlines = report.BuildPauseDeadlines
-	}
-	report.Deadline, report.ExpectedMinutes = report.Spec.Deadline, report.Spec.ExpectedMinutes
-	report.NoLogs = report.Spec.Logs == "none"
-	return store.References((*store.PagedJob)(j), report.Spec.Supersedes), report.JobWaitFields, nil
+	return report, err
 }
 
 func (idx *deliveryIndex) replacementJob(v *paged.View, row int64) (replacement, bool, error) {
-	indexed, err := hasJobFacts(v)
-	if err != nil {
-		return replacement{}, false, err
-	}
-	var links store.JobLinks
-	if indexed {
-		links, err = readLinks(v, row)
-		if err != nil || links[2] == sha256.Sum256(nil) {
-			return replacement{}, false, err
-		}
-	}
 	key, err := store.LiveJobData(v, row)
 	if err != nil {
 		return replacement{}, false, err
@@ -261,21 +255,18 @@ func (idx *deliveryIndex) replacementJob(v *paged.View, row int64) (replacement,
 	if err := readJSON(v, key, &j); err != nil {
 		return replacement{}, false, err
 	}
-	if !indexed {
-		// An older voter can still have a terminal row left behind
-		// after its seed was removed. It can no longer replace a job.
-		links, _, err = idx.importedFacts(v, &j)
-		if errors.Is(err, paged.ErrMissing) && j.State.Terminal() {
-			return replacement{}, false, nil
-		}
-		if err != nil || links[2] == sha256.Sum256(nil) {
-			return replacement{}, false, err
-		}
+	report, err := idx.report(v, &j)
+	// Retention can remove the seed before its terminal control row.
+	if errors.Is(err, paged.ErrMissing) && j.State.Terminal() {
+		return replacement{}, false, nil
+	}
+	if err != nil || report.Spec.Supersedes == "" {
+		return replacement{}, false, err
 	}
 	if j.State.Terminal() && j.FinishedAt == nil {
 		return replacement{}, false, nil
 	}
-	r := replacement{id: string(links[2][:])}
+	r := replacement{id: report.Spec.Supersedes}
 	if j.State.Terminal() {
 		r.finished = j.FinishedAt
 	}
@@ -399,7 +390,7 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 					}
 				}
 			}
-			if superseded[linkDigest(d.id)] {
+			if superseded[d.id] {
 				return nil
 			}
 			if !countOnly {
@@ -483,7 +474,7 @@ func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []co
 						return err
 					}
 				}
-				heads = append(heads, contract.CompletionDelivery{Job: q.record(&j.Job), Outcome: d.outcome, Expires: d.created.Add(min(retention, contract.WebhookRetention))})
+				heads = append(heads, q.record(&j.Job).Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))))
 			}
 		}
 		return nil

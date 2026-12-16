@@ -7,12 +7,13 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 )
 
 // Open a separate WAL reader. Neither copying the initial file nor
 // sending a suffix holds the projection writer or the queue connection.
-func seedReader(dir string) (*sql.DB, error) {
+func seedReader(dir string, immutable bool) (*sql.DB, error) {
 	path, err := filepath.Abs(filepath.Join(dir, "projection.db"))
 	if err != nil {
 		return nil, err
@@ -22,57 +23,53 @@ func seedReader(dir string) (*sql.DB, error) {
 		path = "/" + path
 	}
 	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
+	if immutable {
+		// SQLite skips journal recovery for immutable files. Only a closed,
+		// self-contained backup can be rehearsed this way.
+		for _, suffix := range []string{"-wal", "-journal"} {
+			info, err := os.Stat(filepath.Join(dir, "projection.db"+suffix))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if info.Size() != 0 {
+				return nil, errors.New("queue: rehearsal requires a checkpointed backup")
+			}
+		}
+		uri.RawQuery += "&immutable=1"
+	}
 	return sql.Open("sqlite", uri.String())
 }
 
-// RehearseCopy restores a closed SQLite backup into an empty scratch
-// directory through the logical snapshot protocol. The backup is only
-// read. A returned writer's physical identity never travels with the data.
-func RehearseCopy(ctx context.Context, dir, scratch string, limits Limits) (*Store, error) {
-	db, err := seedReader(dir)
+// ReadBackup exposes only a view over the closed immutable projection.
+// No writer, directory lock, WAL or scratch copy is required.
+func ReadBackup(ctx context.Context, dir string, fn func(*View) error) error {
+	db, err := seedReader(dir, true)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer db.Close()
 	var raw []byte
 	var g generation
-	if err := db.QueryRowContext(ctx, "SELECT gen, root FROM active WHERE singleton=1").Scan(&g.id, &raw); err != nil {
-		return nil, err
+	if err := db.QueryRowContext(ctx, "SELECT gen,root FROM active JOIN generations ON id=gen WHERE singleton=1").Scan(&g.id, &raw); err != nil {
+		return err
 	}
-	if n, err := binary.Decode(raw, binary.BigEndian, &g.Root); err != nil || n != len(raw) || g.Version != Format {
-		return nil, ErrCorrupt
+	if n, err := binary.Decode(raw, binary.BigEndian, &g.Root); err != nil || n != len(raw) || g.Version != Format || g.Count < 0 || g.Bytes < 0 {
+		return ErrCorrupt
 	}
-	dst, err := Open(scratch, g.Cluster, limits)
-	if err != nil {
-		return nil, err
-	}
-	if dst.Current().Index != 0 {
-		return nil, errors.Join(ErrBase, dst.Close())
-	}
-	source := &Store{db: db, cold: db, limits: limits}
-	v := &View{store: source, ctx: ctx, gen: g}
+	v := &View{store: &Store{cold: db}, reader: db, ctx: ctx, gen: g}
 	if g.id < 0 {
 		v.cache = new(leafCache)
 	}
-	reader, writer := io.Pipe()
-	done := make(chan error, 1)
-	go func() {
-		err := v.snapshot(writer)
-		writer.CloseWithError(err)
-		done <- err
-	}()
-	err = dst.InstallCommitted(ctx, reader, g.Root)
-	reader.CloseWithError(err)
-	if err = errors.Join(err, <-done); err != nil {
-		return nil, errors.Join(err, dst.Close())
-	}
-	return dst, nil
+	return fn(v)
 }
 
 // CopySeed makes a closed, self-contained image. Transport it before
 // asking for changes since its embedded sequence.
 func CopySeed(ctx context.Context, dir, dst string) error {
-	db, err := seedReader(dir)
+	db, err := seedReader(dir, false)
 	if err != nil {
 		return err
 	}
@@ -85,7 +82,7 @@ func CopySeed(ctx context.Context, dir, dst string) error {
 // includes deletions and derived keys. A receiver can skip any number
 // of intermediate roots and validates the new root before committing.
 func SendSeed(ctx context.Context, dir string, base Root, out io.Writer) error {
-	db, err := seedReader(dir)
+	db, err := seedReader(dir, false)
 	if err != nil {
 		return err
 	}

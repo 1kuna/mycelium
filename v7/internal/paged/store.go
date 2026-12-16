@@ -429,8 +429,16 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 		return ErrBase
 	}
 	b := &Batch{store: s, ctx: ctx}
-	defer func() { b.err = ErrBase }()
-	if err := s.db.QueryRowContext(ctx, newGeneration).Scan(&b.id); err != nil {
+	if err := b.flushSeed(); err != nil {
+		return err
+	}
+	defer func() {
+		b.err = ErrBase
+		if b.seed != nil {
+			b.seed.Rollback()
+		}
+	}()
+	if err := b.seed.QueryRowContext(ctx, newGeneration).Scan(&b.id); err != nil {
 		return err
 	}
 	if clone {
@@ -444,8 +452,11 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 	if b.err != nil {
 		return b.err
 	}
+	if err := b.commitSeed(); err != nil {
+		return err
+	}
 	g := generation{id: b.id, Root: Root{Cluster: base.Cluster, Version: Format, Position: next}}
-	if err := s.measure(ctx, &g); err != nil {
+	if err := s.measure(ctx, s.db, &g); err != nil {
 		return err
 	}
 	if snapshot != nil && *snapshot != g.Root {
@@ -507,16 +518,11 @@ func (b *Batch) clone(from int64) error {
 	if from < 0 {
 		var after Key
 		for {
-			tx, err := b.store.db.BeginTx(b.ctx, nil)
-			if err != nil {
+			done, err := unpack(b.ctx, b.seed, from, b.id, &after)
+			if err != nil || done {
 				return err
 			}
-			done, err := unpack(b.ctx, tx, from, b.id, &after)
-			if err != nil {
-				tx.Rollback()
-				return err
-			}
-			if err := tx.Commit(); err != nil || done {
+			if err := b.flushSeed(); err != nil {
 				return err
 			}
 		}
@@ -532,13 +538,16 @@ func (b *Batch) clone(from int64) error {
 		if err != nil || n < batchSize {
 			return err
 		}
+		if err := b.flushSeed(); err != nil {
+			return err
+		}
 		if err := b.sql().QueryRowContext(b.ctx, "SELECT k FROM facts WHERE gen=? ORDER BY k DESC LIMIT 1", b.id).Scan(&after); err != nil {
 			return err
 		}
 	}
 }
 
-func (s *Store) measure(ctx context.Context, g *generation) error {
+func (s *Store) measure(ctx context.Context, db statements, g *generation) error {
 	var h frontier
 	left := s.limits.SnapshotBytes - int64(len(magic)+binary.Size(g.Root)+sha256.Size)
 	if left < 0 {
@@ -547,7 +556,7 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 	recordSize := int64(binary.Size(snapshotRecord{}))
 	var key Key
 	for {
-		row, object, err := s.next(ctx, g.id, key)
+		row, object, err := nextRecord(ctx, db, g.id, key)
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -559,7 +568,7 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 		}
 		// Count every reference, but only the first occurrence carries
 		// inline bytes. A published root must always fit a snapshot.
-		source, err := s.first(ctx, g.id, object)
+		source, err := firstKey(ctx, db, g.id, object)
 		if err != nil {
 			return err
 		}
@@ -582,6 +591,22 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 	return nil
 }
 
+func (b *Batch) reserveStaging(pages int64) error {
+	if b.step != nil {
+		return nil
+	}
+	if b.seed == nil {
+		return b.fail(ErrBase)
+	}
+	if b.remaining < pages {
+		if err := b.flushSeed(); err != nil {
+			return b.fail(err)
+		}
+	}
+	b.remaining -= pages
+	return nil
+}
+
 // Put streams exactly size bytes. A step reserves both transfers before
 // touching an input stream. Bytes already materialized by the command
 // (including values read via View) only need an output reservation.
@@ -589,14 +614,8 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 	if b.err != nil {
 		return b.err
 	}
-	if b.seed != nil {
-		pages := max(1, (size+PageSize-1)/PageSize)
-		if b.remaining < pages {
-			if err := b.flushSeed(); err != nil {
-				return b.fail(err)
-			}
-		}
-		b.remaining -= pages
+	if err := b.reserveStaging(max(1, (size+PageSize-1)/PageSize)); err != nil {
+		return err
 	}
 	if size < 0 || !valid(k, attr) || k.Space == Work && size > PageSize {
 		return b.fail(ErrCorrupt)
@@ -731,6 +750,9 @@ func (b *Batch) Link(k Key, attr int64, source Key) error {
 	if b.err != nil {
 		return b.err
 	}
+	if err := b.reserveStaging(1); err != nil {
+		return err
+	}
 	if !valid(k, attr) {
 		return b.fail(ErrCorrupt)
 	}
@@ -750,6 +772,9 @@ func (b *Batch) Link(k Key, attr int64, source Key) error {
 func (b *Batch) Delete(k Key) error {
 	if b.err != nil {
 		return b.err
+	}
+	if err := b.reserveStaging(1); err != nil {
+		return err
 	}
 	if b.step != nil {
 		if err := b.step.effect(b, k, true); err != nil {

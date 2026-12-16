@@ -20,14 +20,14 @@ import (
 type receiver struct {
 	url    string
 	mu     sync.Mutex
-	got    []webhookEvent
+	got    []contract.CompletionWebhook
 	status int
 }
 
 func newReceiver(t *testing.T) *receiver {
 	r := &receiver{status: 200}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		var e webhookEvent
+		var e contract.CompletionWebhook
 		_ = json.NewDecoder(req.Body).Decode(&e)
 		r.mu.Lock()
 		r.got = append(r.got, e)
@@ -40,10 +40,10 @@ func newReceiver(t *testing.T) *receiver {
 	return r
 }
 
-func (r *receiver) events() []webhookEvent {
+func (r *receiver) events() []contract.CompletionWebhook {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]webhookEvent(nil), r.got...)
+	return append([]contract.CompletionWebhook(nil), r.got...)
 }
 
 func (r *receiver) setStatus(s int) {
@@ -217,7 +217,7 @@ func TestEachCompletionIsRecordedBeforeTheNext(t *testing.T) {
 	var order []string // job ID of each POST
 	slow, release := make(chan struct{}), make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		var e webhookEvent
+		var e contract.CompletionWebhook
 		_ = json.NewDecoder(req.Body).Decode(&e)
 		mu.Lock()
 		order = append(order, e.JobID)
@@ -404,7 +404,7 @@ func TestDestinations(t *testing.T) {
 	}
 	// A public HTTPS URL that resolves to a private address is refused when
 	// it connects, not only when it is written.
-	event := webhookEvent{ID: "job-completion/a", Event: contract.EventCompleted, JobID: "a", State: "succeeded"}
+	event := contract.CompletionWebhook{ID: "job-completion/a", Event: contract.EventCompleted, JobID: "a", State: "succeeded"}
 	if failure := parseAllow(nil).post(t.Context(), "https://127.0.0.1:1/x", event); failure != "receiver_destination_denied" {
 		t.Errorf("loopback over https without an allowance: %q", failure)
 	}
@@ -415,9 +415,9 @@ func TestWebhookSenderRejectsIncompleteEvents(t *testing.T) {
 	d := parseAllow([]string{"127.0.0.0/8", "::1"})
 	unencodable := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, payload := range []any{
-		webhookEvent{ID: "job-completion/a", Event: contract.EventCompleted, State: "succeeded"},
-		webhookEvent{ID: "job-completion/a", Event: contract.EventCompleted, JobID: "a", State: "running"},
-		webhookEvent{ID: "job-completion/a", Event: contract.EventCompleted, JobID: "a", State: "succeeded", FinishedAt: &unencodable},
+		contract.CompletionWebhook{ID: "job-completion/a", Event: contract.EventCompleted, State: "succeeded"},
+		contract.CompletionWebhook{ID: "job-completion/a", Event: contract.EventCompleted, JobID: "a", State: "running"},
+		contract.CompletionWebhook{ID: "job-completion/a", Event: contract.EventCompleted, JobID: "a", State: "succeeded", FinishedAt: &unencodable},
 		contract.SubmissionWebhook{Event: contract.EventSubmitted, JobID: "a"},
 	} {
 		if failure := d.post(t.Context(), rcv.url, payload); failure != "webhook_payload_invalid" {

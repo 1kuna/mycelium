@@ -263,15 +263,8 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 	next = earliest(next, retry)
 	hooks := map[receiverKey]webhook{}
 	for _, completion := range completions {
-		job := completion.Job
-		key := receiverKey{job.Spec.Project, job.CompletionTarget}
-		event := webhookEvent{ID: "job-completion/" + job.ID, Event: contract.EventCompleted, JobID: job.ID,
-			State: string(job.State), FinishedAt: job.FinishedAt, ResultReference: job.OutputRefs}
-		if job.State == contract.StateFailed {
-			event.Hold, event.PieceHolds = job.Hold, job.PieceHolds
-			event.DiagnosticCode, event.Reason, event.Next = job.DiagnosticCode, job.Reason, job.FailureAction()
-		}
-		hooks[key] = webhook{receiverKey: key, id: job.ID, payload: event, expires: completion.Expires, outcome: completion.Outcome}
+		key := receiverKey{completion.Project, completion.ReceiverName}
+		hooks[key] = webhook{receiverKey: key, id: completion.Payload.JobID, payload: completion.Payload, expires: completion.Expires, outcome: completion.Outcome}
 	}
 	for _, sub := range submissions {
 		p := sub.Payload

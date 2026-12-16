@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -738,40 +739,51 @@ func readMember(t *testing.T, env *env, e *executor) *Member {
 	return &Member{opened: readiness{2, workerChoices(e, 2).OpenedAt}, memberOwner: owner, clock: env.clock, config: env.cfg, exec: e}
 }
 
-// Legacy replicated projections keep serving until the exclusive owner
-// activates. Compare the same pinned job before and after removing the
-// new seed facts, including the receiver and failure advice.
 func TestLegacyJobReads(t *testing.T) {
 	env := newEnv(t)
 	s := spec("done")
 	s.Logs = "none"
 	s.ExpectedMinutes = 17
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
-		return tx.PutJob(&store.Job{ID: "failed", Spec: s, Attempt: 1, Notify: "finish", State: contract.StateFailed, Queued: t0, FinishedAt: tptr(t0), Revision: 3, Reason: "stopped"})
+		if err := tx.PutJob(&store.Job{ID: "paused", State: contract.StatePaused, Spec: s, Queued: t0, Revision: 2, PauseRevision: 2, Pause: &contract.JobPause{Reason: "held"}}); err != nil {
+			return err
+		}
+		return tx.PutJob(&store.Job{ID: "failed", Spec: s, Attempt: 1, Notify: "finish", State: contract.StateFailed, Queued: t0, FinishedAt: tptr(t0), Revision: 3, Reason: "stopped", Diagnostic: "infrastructure_retries_exhausted", Checkpoint: &store.Checkpoint{Generation: 3, Files: contract.FileManifest{"saved": ref(1)}}})
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
 	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
 	read := func() {
 		m := readMember(t, env, e)
-		reply, err := m.Wait(t.Context(), contract.WaitRequest{IDs: []string{"failed"}})
+		reply, err := m.Wait(t.Context(), contract.WaitRequest{IDs: []string{"failed", "paused"}})
 		must(t, err)
-		if len(reply.Jobs) != 1 || reply.Jobs[0].Reason != "stopped" || reply.Jobs[0].Spec.ExpectedMinutes != 17 {
+		if len(reply.Jobs) != 2 || reply.Jobs[1].Hold == nil || reply.Jobs[1].Hold.Detail != "held" || reply.Jobs[0].Reason != "stopped" || reply.Jobs[0].Spec.ExpectedMinutes != 17 {
 			t.Fatalf("reply: %+v", reply)
 		}
+		job, err := m.Job(t.Context(), "failed")
+		must(t, err)
+		if job.ResumeFiles == nil || job.ResumeFiles.Generation != 3 || job.ResumeFiles.Files["saved"] != ref(1) || len(job.Spec.Run.Command) == 0 {
+			t.Fatalf("job lost checkpoint or command: %+v", job)
+		}
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			j, err := e.deliveries.waitJob(v, "failed")
+			if err != nil {
+				return err
+			}
+			if j.Checkpoint == nil || j.Checkpoint.Generation != 3 {
+				t.Fatalf("completion checkpoint: %+v", j.Checkpoint)
+			}
+			return nil
+		}))
 		heads, _, err := m.CompletionHeads(t.Context(), t0)
 		must(t, err)
-		if len(heads) != 1 || heads[0].Job.CompletionTarget != "finish" || heads[0].Job.Spec.Logs != "none" {
+		if len(heads) != 1 || heads[0].ReceiverName != "finish" || heads[0].Payload.JobID != "failed" || heads[0].Payload.Reason != "stopped" || !strings.Contains(heads[0].Payload.Next, "retained checkpoint") {
 			t.Fatalf("delivery: %+v", heads)
 		}
 	}
 	read()
-	legacyProjection(t, e)
 	e = planCopy(t, e)
 	read()
-	if err := readMember(t, env, e).PruneRecords(t.Context()); err != errSingleWriter {
-		t.Fatalf("unactivated expiry: %v", err)
-	}
 }
 
 func TestPartialDelivery(t *testing.T) {
@@ -803,7 +815,6 @@ func TestPartialDelivery(t *testing.T) {
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
-	legacyProjection(t, e)
 	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		j, err := loadControl(v, "expired")
@@ -816,21 +827,76 @@ func TestPartialDelivery(t *testing.T) {
 		return nil
 	}))
 	m := readMember(t, env, e)
-	refusePartial(t, e, "expired")
 	var meter paged.ReadMeter
 	heads, _, err := m.CompletionHeads(meter.Context(t.Context()), t0)
 	must(t, err)
 	if meter.Pages.Load() > 32 {
 		t.Fatalf("delivery read input manifests: %d pages", meter.Pages.Load())
 	}
-	if len(heads) == 2 && heads[0].Job.ID == "failed" {
+	if len(heads) == 2 && heads[0].Payload.JobID == "failed" {
 		heads[0], heads[1] = heads[1], heads[0]
 	}
-	if len(heads) != 2 || heads[1].Job.ID != "failed" || strings.Contains(heads[1].Job.FailureAction(), "myce logs") || heads[0].Job.ID != "pending" || heads[0].Job.CompletionTarget != "done" || heads[0].Job.OutputRefs["out"] != ref(2) {
+	if len(heads) != 2 || heads[1].Payload.JobID != "failed" || strings.Contains(heads[1].Payload.Next, "myce logs") || heads[0].Payload.JobID != "pending" || heads[0].ReceiverName != "done" || heads[0].Payload.ResultReference["out"] != ref(2) {
 		t.Fatalf("heads: %+v", heads)
 	}
 	_, err = m.View(t.Context())
 	must(t, err)
+}
+
+type waitSubscription struct {
+	memberOwner
+	beforeSubscribe func()
+}
+
+func (o waitSubscription) Leadership(term uint64) (context.Context, error) {
+	o.beforeSubscribe()
+	return o.memberOwner.Leadership(term)
+}
+
+func TestWaitWithBusyWriter(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "queued", State: contract.StateQueued, Spec: spec("work"), Queued: t0, WaitingSince: t0, Revision: 3})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	checkinCommand(t, e, workerRound(1), 2)
+	m := readMember(t, env, e)
+	// Commit revision four between the initial read and event replay.
+	// Keep the next private transaction open through the wake-up and reread.
+	m.memberOwner = waitSubscription{m.memberOwner, func() {
+		jobCommandAt(t, e, command.Request{Op: command.Cancel, First: "queued"}, nil, workerChoices(e, 2))
+		base := e.data.Current()
+		binding := paged.Binding{Base: base, Next: paged.Position{Index: base.Index + 1, Term: base.Term, Sequence: base.Sequence + 1}, Command: [32]byte{1}}
+		entered, release := make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := e.data.AdvanceIndexed(t.Context(), binding, 0, func(*paged.Batch, *paged.Cursor) (bool, error) {
+				close(entered)
+				<-release
+				return false, context.Canceled
+			})
+			done <- err
+		}()
+		select {
+		case <-entered:
+			t.Cleanup(func() {
+				close(release)
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Errorf("writer: %v", err)
+				}
+			})
+		case err := <-done:
+			t.Fatalf("writer exited early: %v", err)
+		}
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	reply, err := m.Wait(ctx, contract.WaitRequest{IDs: []string{"queued"}, After: map[string]uint64{"queued": 3}, Seconds: 30})
+	must(t, err)
+	if len(reply.Jobs) != 1 || reply.Jobs[0].Revision != 4 || reply.Jobs[0].State != contract.StateCancelled {
+		t.Fatal(reply)
+	}
 }
 
 func TestWaitPieces(t *testing.T) {
@@ -861,7 +927,7 @@ func TestWaitPieces(t *testing.T) {
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
-	indexJobLinks(t, e)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneEvents}, workerChoices(e, 2))
 	m := readMember(t, env, e)
 	for round := range 2 {
 		var meter paged.ReadMeter
@@ -907,7 +973,6 @@ func TestLegacyDeliveryChange(t *testing.T) {
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
 
-	legacyProjection(t, e)
 	e = planCopy(t, e)
 	must(t, e.data.PrepareIndex(t.Context()))
 	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneEvents}, workerChoices(e, 2))
@@ -919,7 +984,7 @@ func TestLegacyDeliveryChange(t *testing.T) {
 		var meter paged.ReadMeter
 		heads, _, err := m.CompletionHeads(meter.Context(t.Context()), t0)
 		must(t, err)
-		if len(heads) != 1 || heads[0].Job.ID != "pending" {
+		if len(heads) != 1 || heads[0].Payload.JobID != "pending" {
 			t.Fatalf("delivery: %+v", heads)
 		}
 		t.Logf("pass=%d pages=%d bytes=%d", pass, meter.Pages.Load(), meter.Bytes.Load())
@@ -949,13 +1014,9 @@ func TestWaitBuildCap(t *testing.T) {
 	env.clock.Advance(20 * time.Minute)
 	e, _, _ := migrateCommands(t, env)
 	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneEvents}, workerChoices(e, 2))
-	for _, mode := range []string{"seed", "legacy", "activated"} {
-		if mode == "legacy" {
-			legacyProjection(t, e)
+	for _, mode := range []string{"seed", "restored"} {
+		if mode == "restored" {
 			e = planCopy(t, e)
-		}
-		if mode == "activated" {
-			indexJobLinks(t, e)
 		}
 		m := readMember(t, env, e)
 		reply, err := m.Wait(t.Context(), contract.WaitRequest{IDs: []string{"build", "old"}})
@@ -1005,4 +1066,74 @@ func TestStatusRecipe(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+func TestWaitDuringAttemptExpiry(t *testing.T) {
+	env := newEnv(t)
+	old := t0.Add(-2 * RecordRetention)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.PutJob(&store.Job{ID: "failed", State: contract.StateFailed, Spec: spec("task"), Attempt: 3, Revision: 3, Queued: old, FinishedAt: &old}); err != nil {
+			return err
+		}
+		for n := 1; n <= 3; n++ {
+			if err := tx.PutAttempt(&store.Attempt{Ref: contract.AttemptRef{Job: "failed", Attempt: n}, StartedAt: &old, EndedAt: &old, Released: true}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		_, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: "failed", Attempt: 3})
+		if ok || !errors.Is(err, paged.ErrMissing) {
+			t.Fatalf("expected interrupted source deletion: %v %v", ok, err)
+		}
+		return nil
+	}))
+	reply, err := readMember(t, env, e).Wait(t.Context(), contract.WaitRequest{IDs: []string{"failed"}})
+	must(t, err)
+	if len(reply.Jobs) != 1 || reply.Jobs[0].Revision != 3 || reply.Jobs[0].State != contract.StateFailed || reply.Jobs[0].StartedAt != nil {
+		t.Fatal(reply)
+	}
+}
+
+func TestStatusPeakExpiry(t *testing.T) {
+	env := newEnv(t)
+	old := t0.Add(-2 * RecordRetention)
+	s := spec("work")
+	s.ExcludedMachines = []string{"worker"}
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"source", "target"} {
+			at := t0
+			if id == "source" {
+				at = old
+			}
+			if err := tx.PutJob(&store.Job{ID: id, Spec: s, State: contract.StateSucceeded, Queued: at, FinishedAt: &at, Revision: 1}); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Append(store.Observations, contract.Observation{Job: "source", At: t0, Peaks: map[string]contract.PoolPeak{"ram": {Clean: true, Bytes: 1234}}}, t0.UnixNano())
+		return err
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	checkinCommand(t, e, workerRound(1), 2)
+	peak := func(e *executor) int64 {
+		job, err := readMember(t, env, e).Job(t.Context(), "target")
+		must(t, err)
+		if job.Portability == nil {
+			t.Fatal("missing portability")
+		}
+		return int64(job.Portability.HostPeak)
+	}
+	if peak(e) != 1234 {
+		t.Fatal("missing original peak")
+	}
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+	warm, cold := peak(e), peak(planCopy(t, e))
+	if warm != cold || cold != 0 {
+		t.Fatalf("peak after deleting source: warm=%d cold=%d", warm, cold)
+	}
 }

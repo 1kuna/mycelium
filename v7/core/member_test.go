@@ -375,7 +375,7 @@ func testMemberDelivery(t *testing.T, ctx context.Context, m *Member, id string)
 	must(t, err)
 	completions, _, err := m.CompletionHeads(ctx, m.clock.Now())
 	must(t, err)
-	if len(completions) != 1 || completions[0].Job.ID != id {
+	if len(completions) != 1 || completions[0].Payload.JobID != id {
 		t.Fatal("completion head missing")
 	}
 	result = contract.WebhookOutcome{Fence: completions[0].Outcome.Fence, Delivered: true}

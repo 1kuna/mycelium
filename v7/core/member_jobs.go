@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
+	"sync"
 
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
@@ -158,6 +160,41 @@ func (e *executor) jobAt(v *paged.View, q queueView, id string) (contract.Job, e
 	return q.readJob(j, nil)
 }
 
+// Observations without a sibling key read their source job, parent,
+// spec, files and project label. Keep one selection index per immutable
+// set of recipe inputs. Older pins retain their own index during a swap.
+type statusPeakIndex struct {
+	mu      sync.Mutex
+	sources [4][32]byte
+	rows    *indexedRows[contract.Observation]
+}
+
+func (cache *statusPeakIndex) forPin(v *paged.View) (*indexedRows[contract.Observation], error) {
+	jobs, indexed, err := rowStamp(v, store.Jobs, math.MinInt64, math.MaxInt64)
+	if err != nil {
+		return nil, err
+	}
+	if !indexed {
+		return new(indexedRows[contract.Observation]), nil
+	}
+	sources := [4][32]byte{jobs[0], jobs[1]}
+	for i, space := range []paged.Space{paged.Manifest, paged.Target} {
+		first := paged.Key{Space: space}
+		last := paged.Key{Space: space, Owner: math.MaxUint64, Seq: math.MaxUint64, Ordinal: math.MaxUint64}
+		sources[i+2], _, err = v.RangeDigest(first, last)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.rows == nil || cache.sources != sources {
+		cache.sources = sources
+		cache.rows = new(indexedRows[contract.Observation])
+	}
+	return cache.rows, nil
+}
+
 // Detailed status only needs clean sibling peaks for portability advice.
 // Rebuild the affected observation groups once, without reconstructing
 // inventory, attempts or memory recipes used exclusively by placement.
@@ -169,7 +206,11 @@ func (q queueView) reportPeaks(work contract.WorkKey) (learn.PoolPeaks, []contra
 		return learn.PoolPeaks{}, nil, err
 	}
 	recipes := map[string]contract.WorkKey{}
-	rows, err := q.statusPeaks.read(q.pin, store.Observations, func(v *paged.View, row int64) (contract.Observation, bool, error) {
+	index, err := q.statusPeaks.forPin(q.pin)
+	if err != nil {
+		return learn.PoolPeaks{}, nil, err
+	}
+	rows, err := index.read(q.pin, store.Observations, func(v *paged.View, row int64) (contract.Observation, bool, error) {
 		var o contract.Observation
 		if err := readJSON(v, store.Column(store.Observations, row, "data"), &o); err != nil {
 			return o, false, err

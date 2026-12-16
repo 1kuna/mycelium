@@ -16,23 +16,7 @@ import (
 // Replace builds a fresh index from a verified seed. Reuse the object
 // store so old pins and interrupted conversion can coexist with staging.
 func (s *Store) Replace(ctx context.Context, base Root, next Position, fn func(*Batch) error) error {
-	return s.stage(ctx, base, next, nil, false, func(b *Batch) error {
-		if err := b.flushSeed(); err != nil {
-			return err
-		}
-		defer func() {
-			if b.seed != nil {
-				b.seed.Rollback()
-			}
-		}()
-		if err := fn(b); err != nil {
-			return err
-		}
-		if b.err != nil {
-			return b.err
-		}
-		return b.commitSeed()
-	})
+	return s.stage(ctx, base, next, nil, false, fn)
 }
 
 func (b *Batch) commitSeed() error {
@@ -45,7 +29,7 @@ func (b *Batch) commitSeed() error {
 	return nil
 }
 
-// Seed conversion writes only an unpublished generation. Group small
+// Staging writes only an unpublished generation. Group small
 // objects into bounded durable transactions instead of syncing every
 // object, page, digest and reference individually.
 func (b *Batch) flushSeed() error {
@@ -142,7 +126,7 @@ func (v *View) Verify() error {
 		return ErrBase
 	}
 	g := generation{id: v.gen.id, Root: Root{Cluster: v.gen.Cluster, Version: v.gen.Version, Position: v.gen.Position}}
-	if err := v.store.measure(v.ctx, &g); err != nil {
+	if err := v.store.measure(v.ctx, v.sql(), &g); err != nil {
 		return err
 	}
 	if g.Root != v.Root() {
@@ -150,14 +134,14 @@ func (v *View) Verify() error {
 	}
 	var cursor Key
 	for {
-		r, object, err := v.store.next(v.ctx, v.gen.id, cursor)
+		r, object, err := nextRecord(v.ctx, v.sql(), v.gen.id, cursor)
 		if err == io.EOF {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		first, err := v.store.first(v.ctx, v.gen.id, object)
+		first, err := firstKey(v.ctx, v.sql(), v.gen.id, object)
 		if err != nil {
 			return err
 		}

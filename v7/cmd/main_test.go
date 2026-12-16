@@ -56,3 +56,15 @@ func TestQueueCheckStorageExcludesHostsBeforeProbing(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueUpgradeDryRun(t *testing.T) {
+	dir := t.TempDir()
+	var out bytes.Buffer
+	if code := run([]string{"queue", "upgrade", "--dry-run", dir}, nil, &out, &out); code == 0 {
+		t.Fatal("accepted missing backup")
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("rehearsal wrote to source: %v %v", files, err)
+	}
+}

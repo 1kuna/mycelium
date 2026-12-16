@@ -120,21 +120,6 @@ func (d destinations) client(u *url.URL) *http.Client {
 // webhookTimeout bounds how long a receiver can hold its delivery lane.
 const webhookTimeout = 10 * time.Second
 
-// webhookEvent is the completion payload.
-type webhookEvent struct {
-	Hold            *contract.Hold        `json:"hold,omitempty"`
-	PieceHolds      []contract.PieceHold  `json:"piece_holds,omitempty"`
-	ID              string                `json:"delivery_id"`
-	Event           string                `json:"event"`
-	JobID           string                `json:"job_id"`
-	State           string                `json:"status"`
-	FinishedAt      *time.Time            `json:"finished_at,omitempty"`
-	ResultReference contract.FileManifest `json:"result_reference"`
-	DiagnosticCode  string                `json:"diagnostic_code,omitempty"`
-	Reason          string                `json:"reason,omitempty"`
-	Next            string                `json:"next,omitempty"`
-}
-
 // post delivers one event and returns "" or a public failure code. The
 // receiver URL never appears in what it returns.
 func (d destinations) post(ctx context.Context, receiver string, payload any) string {
@@ -171,7 +156,7 @@ func (d destinations) post(ctx context.Context, receiver string, payload any) st
 
 func validWebhook(payload any) bool {
 	switch e := payload.(type) {
-	case webhookEvent:
+	case contract.CompletionWebhook:
 		return e.ID != "" && e.JobID != "" && e.Event == contract.EventCompleted && contract.JobState(e.State).Terminal()
 	case contract.SubmissionWebhook:
 		return e.ID != "" && e.JobID != "" && e.Event == contract.EventSubmitted
