@@ -100,3 +100,17 @@ func TestShardsLeavePinnedRoute(t *testing.T) {
 		t.Fatalf("expected a shard exchange to place both jobs: %+v", p.Starts)
 	}
 }
+
+func TestPlacementPreservesHostRoomForNextRank(t *testing.T) {
+	m := node("host", 4, 16)
+	portable := cpuJob("portable", 4, 2)
+	portable.Priority = "urgent"
+	light := portable.Variants[0]
+	light.CPUCores = 1
+	portable.Variants = append(portable.Variants, light)
+	next := cpuJob("next", 1, 2)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, portable, next))
+	if st := startOf(p, portable.ID); st == nil || st.Variant != 1 || startOf(p, next.ID) == nil {
+		t.Fatalf("spending all cores on a portable job hid a concurrent start: %+v", p.Starts)
+	}
+}

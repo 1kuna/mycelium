@@ -71,9 +71,8 @@ type Config struct {
 	Version string
 	Bound   func() // optional notification after the queue accepts the session
 
-	BinarySHA256    string
-	WorkerService   string
-	ActivateService func(context.Context) error
+	BinarySHA256  string
+	WorkerService string
 
 	// Upgrade replaces this binary with the release a check-in names. When it
 	// returns nil, Run calls Restart, or returns ErrUpgraded if Restart is nil.
@@ -167,7 +166,6 @@ type worker struct {
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	prefetchJob       string            // the waiting job whose inputs this worker last began staging
 	prefetchStop      context.CancelFunc
-	retiredCaches     []contract.RetiredCache
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
 	memoryAt          time.Time // when the last memory reading finished on this clock
@@ -184,7 +182,6 @@ type worker struct {
 	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	upgraded          bool
-	serviceRestart    bool
 	// startMu is held across Runner.Start; reexec, set under it once the
 	// binary is replaced, keeps any further start from beginning.
 	startMu     sync.Mutex
@@ -265,9 +262,6 @@ func (w *worker) run(ctx context.Context) error {
 	signals := w.cfg.Prober.Signals()
 	for {
 		w.cycle(ctx)
-		if w.serviceRestart {
-			return nil
-		}
 		if w.upgraded {
 			if w.cfg.Restart != nil {
 				w.stopPreparation()
@@ -351,9 +345,6 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			return
 		case <-next:
 			w.repairDarwinAccounts()
-			if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("worker: retired r6.77 caches: %v", err)
-			}
 			if err := w.cfg.Stager.PruneStaging(); err != nil && ctx.Err() == nil {
 				log.Printf("worker: abandoned staging: %v", err)
 			}
@@ -922,19 +913,7 @@ func (w *worker) cycle(ctx context.Context) {
 	w.upgrade(ctx, reply.Release)
 	w.mu.Lock()
 	w.left = reply.Leaving && len(w.attempts) == 0
-	idle := len(w.attempts) == 0 && w.preparation == nil && len(w.buildCleanup) == 0
 	w.mu.Unlock()
-
-	// Only this loop accepts launches. Check after applying this reply and
-	// hold the custody lock until the manager has queued our restart.
-	if activate := w.cfg.ActivateService; activate != nil && idle && ready && !reply.Leaving &&
-		!w.upgraded && !c.Retry && len(w.legacyReleases) == 0 && w.ledgerComplete() {
-		if err := activate(ctx); err != nil {
-			log.Printf("worker: pending service change: %v", err)
-		} else {
-			w.serviceRestart = true
-		}
-	}
 }
 
 // requestDisk runs after the queue has supplied current cache custody. A
@@ -1477,7 +1456,6 @@ func (w *worker) checkin() contract.Checkin {
 			c.Sample.DarwinRepair = w.darwinRepair
 		}
 	}
-	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	// A memory-only update never renews the disk reading. That reading is
 	// stale once a full sample failed to replace it, or one in flight has
 	// missed its period, as the memory rule below judges a missed reading.
@@ -1496,7 +1474,15 @@ func (w *worker) checkin() contract.Checkin {
 			if c.Environments == nil {
 				c.Environments = map[string]contract.EnvironmentPreparation{}
 			}
-			cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop and exit to finish"}
+			cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop request to return"}
+			if pending := a.cleanupPending; pending != nil {
+				if returned, err := pending.StopResult(); err != nil {
+					cause.DetailCode = contract.BuildCleanupStopFailed
+					cause.Reason = "the isolated installer stop request failed and the process has not confirmed exit"
+				} else if returned {
+					cause.Reason = "the isolated installer stop request returned; waiting for process exit"
+				}
+			}
 			key := a.ref.Job
 			if recipe := a.launch.Variant.Environment; recipe != nil {
 				key = recipe.Key

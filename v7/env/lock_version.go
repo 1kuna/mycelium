@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"golang.org/x/mod/semver"
@@ -35,6 +36,45 @@ type installerLock struct {
 	rollingCutoffs bool
 }
 
+// Reject syntax errors independently of the worker's uv version. A
+// syntactically valid lock may still require a newer worker tool.
+func validateUVLock(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	var lock map[string]any
+	err := toml.Unmarshal(data, &lock)
+	if err == nil {
+		return nil
+	}
+	var decode *toml.DecodeError
+	location := ""
+	if errors.As(err, &decode) {
+		line, column := decode.Position()
+		location = fmt.Sprintf(" at line %d, column %d", line, column)
+	}
+	return invalidRecipe(invalid("job_environment_invalid", "uv.lock has invalid TOML"+location+"; regenerate the lock"))
+}
+
+var uvLockParseRejection = regexp.MustCompile("(?m)^error: Failed to parse `uv\\.lock`[ \t]*\r?$" +
+	"(?:\n[ \t]+Caused by: TOML parse error at line ([0-9]+), column ([0-9]+)[ \t]*\r?$)?")
+
+func rejectedUVLock(output []byte, err error) error {
+	rejection := uvLockParseRejection.FindSubmatch(output)
+	if rejection == nil {
+		return nil
+	}
+	reason := "uv rejected the contents of uv.lock"
+	if rejection[1] != nil {
+		line, lineErr := strconv.ParseUint(string(rejection[1]), 10, 32)
+		column, columnErr := strconv.ParseUint(string(rejection[2]), 10, 32)
+		if lineErr == nil && columnErr == nil {
+			reason += fmt.Sprintf(" at line %d, column %d", line, column)
+		}
+	}
+	return errors.Join(invalidRecipe(invalid("job_environment_invalid", reason+"; regenerate the lock")), err)
+}
+
 func readInstallerLock(recipe contract.EnvironmentRecipe, tool string) installerLock {
 	switch tool {
 	case "uv":
@@ -42,6 +82,7 @@ func readInstallerLock(recipe contract.EnvironmentRecipe, tool string) installer
 		if len(data) == 0 {
 			break
 		}
+		l := installerLock{tool: tool, filename: "uv.lock"}
 		var lock struct {
 			Version uint64
 			Options struct {
@@ -49,9 +90,9 @@ func readInstallerLock(recipe contract.EnvironmentRecipe, tool string) installer
 			}
 		}
 		if toml.Unmarshal(data, &lock) != nil {
-			break
+			return l // uv supplies the semantic error and source position
 		}
-		l := installerLock{tool: tool, filename: "uv.lock", format: lock.Version}
+		l.format = lock.Version
 		for _, value := range lock.Options.ExcludeNewerPackage {
 			if table, ok := value.(map[string]any); ok && table["timestamp"] != nil && table["span"] != nil {
 				l.rollingCutoffs = true
@@ -123,8 +164,6 @@ var packageManagerVersion = regexp.MustCompile(`^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1
 // installer. Only a numeric release from this probe can appear in a cause.
 func (c *Cache) installerVersion(ctx context.Context, argv0, dir string, environ map[string]string, req contract.EnvRequest, tool string) (version string, upstream bool) {
 	var output installerOutput
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
 	_, err := c.exec(ctx, []string{argv0, "--version"}, dir, environ, nil, nil, false, req, req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
 	if err != nil {
 		return "", false

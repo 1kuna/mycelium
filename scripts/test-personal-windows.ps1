@@ -12,11 +12,25 @@ $worker = Join-Path $install 'myce.exe'
 function Install-Msi([string] $Action, [string] $Path, [string] $Phase) {
     $Path = (Resolve-Path -LiteralPath $Path).ProviderPath
     $log = Join-Path $env:RUNNER_TEMP "mycelium-$Phase.log"
-    $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
+    Write-Host "MSI $Phase starting"
+    # Wait for the installer transaction's exit code. Start-Process -Wait
+    # on Windows also waits for descendants, even after the caller exits.
+    $process = Start-Process msiexec.exe -PassThru -ArgumentList @(
         $Action, "`"$Path`"", '/quiet', '/norestart', '/l*v', "`"$log`"")
-    if ($process.ExitCode -ne 0) {
-        Get-Content -LiteralPath $log -Tail 80
-        throw "MSI $Phase exited $($process.ExitCode)"
+    try {
+        if (!$process.WaitForExit(90000)) {
+            Stop-Process -InputObject $process -Force -ErrorAction SilentlyContinue
+            throw "MSI $Phase did not exit within 90 seconds"
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "MSI $Phase exited $($process.ExitCode)"
+        }
+        Write-Host "MSI $Phase completed"
+    } catch {
+        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 80 | Write-Host }
+        throw
+    } finally {
+        $process.Dispose()
     }
 }
 
@@ -40,6 +54,7 @@ function Assert-Install([string] $Version) {
 $wix = Join-Path ${env:ProgramFiles(x86)} 'WiX Toolset v3.14\bin'
 if ($env:WIX) { $wix = Join-Path $env:WIX 'bin' }
 $source = Join-Path $env:RUNNER_TEMP 'mycelium-msi.wxs'
+Write-Host 'Inspecting the built MSI finish page'
 & (Join-Path $wix 'dark.exe') -nologo (Resolve-Path -LiteralPath $Msi).ProviderPath -o $source | Out-Null
 function Msi-Nodes([string] $XPath) { @(Select-Xml -LiteralPath $source -XPath $XPath | ForEach-Object Node) }
 function Msi-Property([string] $Name) {
@@ -110,11 +125,12 @@ if ((Get-Content -LiteralPath $keep) -ne 'user file' -or
     throw 'Upgrade modified an unrelated file or startup entry'
 }
 # What Finish launches starts and stays up.
+Write-Host 'Checking installed app launch'
 $app = Start-Process -FilePath (Join-Path $install 'Mycelium.exe') -PassThru
 Start-Sleep -Seconds 5
 if ($app.HasExited) { throw "The installed app exited at launch with $($app.ExitCode)" }
 $app | Stop-Process -Force
-$app.WaitForExit()
+if (!$app.WaitForExit(10000)) { throw 'The installed app did not stop within 10 seconds' }
 Install-Msi '/x' $Msi 'uninstall'
 if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) { throw 'Uninstall left the native runner account' }
 if (Test-Path -LiteralPath $key) { throw 'Uninstall left the native runner credentials' }

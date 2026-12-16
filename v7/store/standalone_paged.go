@@ -815,9 +815,11 @@ func (j *PagedJob) Restore(source Job) {
 			j.Opening = source.Opening
 		}
 		j.Refused, j.EnvironmentHeadroomUntil, j.RetryReasons = source.Refused, source.EnvironmentHeadroomUntil, source.RetryReasons
+		j.LaunchFailures = source.LaunchFailures
 		j.ReplacementRelease = source.ReplacementRelease
 		j.LastHold, j.PieceHolds, j.Outputs = source.LastHold, source.PieceHolds, source.Outputs
 		j.Checkpoint, j.Cause = source.Checkpoint, source.Cause
+		j.DiskRetries = source.DiskRetries
 	}
 	j.Fingerprint, j.Notify = source.Fingerprint, source.Notify
 	if !j.WorkerUpdated && j.StartBuildWait != nil {

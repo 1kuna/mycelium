@@ -16,28 +16,31 @@ import (
 
 type stalledBuildStep struct {
 	contract.Process
-	done chan contract.Exit
+	done    chan contract.Exit
+	stopErr error
 }
 
 func (p stalledBuildStep) Done() <-chan contract.Exit { return p.done }
-func (p stalledBuildStep) Kill() error                { return nil }
+func (p stalledBuildStep) Kill() error                { return p.stopErr }
 
 type stalledBuildRunner struct {
 	contract.Runner
-	done chan contract.Exit
+	done    chan contract.Exit
+	stopErr error
 }
 
 func (r stalledBuildRunner) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	if err := spec.Record(contract.Custody{Dirs: spec.Dirs}); err != nil {
 		return nil, err
 	}
-	return stalledBuildStep{done: r.done}, nil
+	return stalledBuildStep{done: r.done, stopErr: r.stopErr}, nil
 }
 
 func TestWorkerBuildCancellationDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()
-		runner := stalledBuildRunner{done: make(chan contract.Exit, 1)}
+		stopErr := errors.New("installer stop failed")
+		runner := stalledBuildRunner{done: make(chan contract.Exit, 1), stopErr: stopErr}
 		c := newCacheAt(root, nil, runner, nil)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -47,6 +50,9 @@ func TestWorkerBuildCancellationDeadline(t *testing.T) {
 		var pending *BuildCleanupPending
 		if time.Since(start) != 2*time.Second || !errors.Is(err, context.Canceled) || !errors.As(err, &pending) || pending.Settled() {
 			t.Fatalf("cancellation after %s: %v", time.Since(start), err)
+		}
+		if returned, err := pending.StopResult(); !returned || !errors.Is(err, stopErr) {
+			t.Fatalf("pending cleanup lost its stop result: returned=%t error=%v", returned, err)
 		}
 		runner.done <- contract.Exit{Signaled: true}
 		if !pending.Settled() {

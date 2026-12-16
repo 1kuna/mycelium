@@ -185,9 +185,9 @@ Workers keep environments in `--environment-cache` (default
 disk down to the floor, and a build that needs room evicts environments no
 attempt is using right now, those nobody needs first and those production
 needs last. A production-qualified extension (a registered version whose work
-a project approved for production) counts as needed by production. The
-retired `--environment-cache-bytes` is accepted and ignored for one release. Placement prefers machines where the environment (and
-model) is already ready, and estimates build time from measured builds. Idle
+a project approved for production) counts as needed by production.
+Placement prefers machines where the environment and model are already
+ready, and estimates build time from measured builds. Idle
 workers build environments for waiting jobs ahead of time.
 
 A verified image (a wheel image or an isolated build, with its own Python)

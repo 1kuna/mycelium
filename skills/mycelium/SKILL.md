@@ -105,7 +105,7 @@ Test a restore before declaring `resumable`. A resume stays on the target that w
 
 ## 6. Wait
 
-With `--notify TARGET`, hand back the IDs and let completion wake the project once all pieces settle. Deduplicate by `delivery_id`. If `give_up_at` expires, the saved holds describe the previous wait. Follow the completion’s top-level `next` for recovery. Once all blockers clear, resubmit with a new key, a fresh time window and `--supersedes JOB_ID`. For interactive work use `myce wait JOB_ID`, which exits 1 on failure or cancellation. A failed or lost wait never cancels the job; only Ctrl-C during `myce extension check` cancels its check job.
+With `--notify TARGET`, hand back the IDs and let completion wake the project once all pieces settle. Deduplicate by `delivery_id`. If `give_up_at` expires, the saved holds describe the previous wait. Follow the completion’s top-level `next` for recovery. Once all blockers clear, resubmit with a new key, a fresh time window and `--supersedes JOB_ID`. For interactive work use `myce wait JOB_ID`, which exits 1 on failure or cancellation. A failed or lost wait never cancels the job; only Ctrl-C during `myce extension check` cancels its check job. Repeat an unconfirmed extension check with the same digest, host, platform, device, timeout and reservation choice to recover its queued or retained job.
 
 ## 7. Read why a job waits or stopped
 
@@ -117,6 +117,7 @@ Wait, attached runs, log followers, Python waits, extension checks and health sh
 - **Queued** work is alive: keep its ID and key, resubmit nothing, and follow `hold.next` for `consumer` holds. For `mycelium`, wait for automatic action by `deadline`. Send `operator` holds to the operator with the job ID. Repeated macOS account repair failures need investigation and have no forecast.
 - **Upstream failure or cancellation** before launch: follow the job’s top-level `next` to recover the producer’s outputs if the work is still needed.
 - **Environment build failed** before the first attempt? Read the finding and installer exit in `myce status JOB_ID`, then the installer output in `myce logs JOB_ID` if logging is enabled.
+  If status says `uv.lock` has invalid TOML, regenerate the lock and resubmit.
 - **Extension qualification failed** during launch? Read the failing attempt’s check output with `myce logs JOB_ID` if logging is enabled.
 - **Failed** work: do the `next:` line `myce status JOB_ID` prints. A launch refused for a cause in your job (save, input, lock, working folder) fails it. With logging enabled, the log ends `mycelium: launch refused (CODE): ERROR`.
 
@@ -128,6 +129,6 @@ Fetch within 72 hours with `myce result JOB_ID --out DIR`. The queue forgets a f
 
 [Pause, resume or cancel](references/control.md) · [Ephemeral data, progress and checks](references/execution.md)
 
-Keep the fleet credential private. Use `python3 scripts/v7-deploy.py DEPLOY_CONFIG` from the signing Mac for busy fleet upgrades. Retry from the same commit and ledger. Check fresh binary and service reports separately in `myce status --sections machines`. Pending managed service changes wait for idle custody. [Join, leave and upgrade](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#install-and-upgrade)
+Keep the fleet credential private. Use `python3 scripts/v7-deploy.py DEPLOY_CONFIG` from the signing Mac for busy fleet upgrades. Retry from the same commit and ledger. Check fresh binary and service reports separately in `myce status --sections machines`. The generated Linux worker unit gains I/O delegation during binary takeover, including on busy hosts. [Join, leave and upgrade](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#install-and-upgrade)
 
 On Windows, install the x64 MSI with WSL2 available and leave **Launch Mycelium** ticked on the finish page. Enter the 12-character code from `myce invite --app` (single use, 15 minutes). The app finds the fleet on the local network; off that network, use `myce invite --app --queue HOST` for a code ending in `@HOST:PORT`. Keep the suggested **Storage drive** or select another, then click **Join fleet** and watch each step. Enrollment starts **Off**. Click **Turn On** to take work. [Personal worker setup](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#4-add-each-other-machine)

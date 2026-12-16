@@ -138,6 +138,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
 	environmentWait := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentNotReady
+	lastLaunchStep := launchFailureStep(cause)
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
@@ -184,18 +185,38 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
+	case outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused && lastLaunchStep != "":
+		m := w.machine(a.Machine)
+		hold := contract.LaunchFailure{
+			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
+			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep,
+		}
+		j.Cause = cause
+		j.LaunchFailures = maps.Clone(j.LaunchFailures)
+		if j.LaunchFailures == nil {
+			j.LaunchFailures = make(map[string]map[string]contract.LaunchFailure)
+		}
+		routes := maps.Clone(j.LaunchFailures[a.Machine])
+		if routes == nil {
+			routes = make(map[string]contract.LaunchFailure)
+		}
+		routes[a.VariantKey] = hold
+		j.LaunchFailures[a.Machine] = routes
+		q.requeue(w, j, hold.Detail)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
 	case headroom || launchWait || environmentWait:
 		j.Cause = cause
-		if w.replicated() && a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
+		if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
 			// Only retiring a live grant earns an immediate pass. Alternating
 			// readings may invalidate its replacement too. Let the regular
 			// scheduler handle that case until the next busy heartbeat.
-			if !w.now.Before(j.LastRAMRetry.Add(busyPeriod)) {
+			if w.replicated() && !w.now.Before(j.LastRAMRetry.Add(busyPeriod)) {
 				j.LastRAMRetry = w.now
 				w.replanRAM = a.Machine
 			}
+		} else if headroom && cause.Code == contract.CauseDiskHeadroom {
+			w.waitForDisk(j, a.Machine, cause)
 		} else {
 			deferWorker(j, a.Machine, cause, w.now)
 		}
@@ -236,6 +257,22 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, caus
 	q.requeue(w, j, "environment build failed on "+machine+": "+finding)
 }
 
+func launchFailureStep(cause *contract.Cause) string {
+	if cause == nil {
+		return ""
+	}
+	switch cause.Code {
+	case "custody_unwritable":
+		return "received the launch grant"
+	case "attempt_dirs":
+		return "recorded attempt custody"
+	case "launch_failed":
+		return "prepared the attempt for launch"
+	default:
+		return ""
+	}
+}
+
 func recordRefusal(j *store.Job, machine string) {
 	refused := maps.Clone(j.Refused)
 	if refused == nil {
@@ -243,6 +280,20 @@ func recordRefusal(j *store.Job, machine string) {
 	}
 	refused[machine]++
 	j.Refused = refused
+}
+
+func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause) {
+	sample := w.checkinEvidence
+	if w.reportFence != machine {
+		if m := w.q.machines[machine]; m != nil {
+			sample = m.sample
+		}
+	}
+	j.DiskRetries = maps.Clone(j.DiskRetries)
+	if j.DiskRetries == nil {
+		j.DiskRetries = make(map[string]contract.DiskRetry)
+	}
+	j.DiskRetries[machine] = sample.DiskRetry(cmp.Or(cause.Reason, causeText(cause)))
 }
 
 // Keep the deadline and public cause for each worker independently. The
@@ -266,18 +317,22 @@ func (q *Queue) fenceMemoryStop(w *txn, a *store.Attempt, stoppedAt time.Time) {
 		(a.Cause == nil || a.Cause.Code != contract.CauseMemoryOverExpected) {
 		return
 	}
-	m := q.machines[a.Machine]
+	q.fenceMemoryReading(w, a.Machine, stoppedAt)
+}
+
+func (q *Queue) fenceMemoryReading(w *txn, machine string, stoppedAt time.Time) {
+	m := q.machines[machine]
 	if m == nil {
 		return
 	}
 	at := stoppedAt
-	for _, sampleAt := range []time.Time{m.sample.At, w.checkinSampleAt} {
+	for _, sampleAt := range []time.Time{m.sample.At, w.checkinEvidence.At} {
 		if sampleAt.After(at) {
 			at = sampleAt
 		}
 	}
 	if at.After(m.rec.MemoryStopAt) {
-		w.machine(a.Machine).MemoryStopAt = at
+		w.machine(machine).MemoryStopAt = at
 	}
 }
 

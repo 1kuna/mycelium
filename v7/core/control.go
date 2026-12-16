@@ -545,31 +545,34 @@ func (q *Queue) readHostState(machine string) (contract.HostState, error) {
 	return q.hostState(machine), nil
 }
 
-// The worker reports elapsed time so queue and worker clocks need not agree.
-// Escalate even between check-ins. Only a new report can release the RAM.
-func (m *machine) buildCleanupHold(now time.Time) *contract.BuildCleanupHold {
-	for _, report := range m.environments {
+// Cleanup remains with the worker until there is a reported stop failure.
+// Only a new report can release the RAM.
+func (m *machine) buildCleanupHold() *contract.BuildCleanupHold {
+	var pending *contract.BuildCleanupHold
+	for _, key := range slices.Sorted(maps.Keys(m.environments)) {
+		report := m.environments[key]
 		if report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup {
 			continue
 		}
-		by := m.lastSeen.Add(5*time.Minute - report.CleanupElapsed)
 		hold := &contract.BuildCleanupHold{Cause: *report.Cause, ReservedBytes: max(m.buildRAM, report.CleanupRAM)}
-		if now.Before(by) {
-			hold.Owner, hold.By = contract.OwnerMycelium, &by
-		} else {
+		if report.Cause.DetailCode == contract.BuildCleanupStopFailed {
 			hold.Owner = contract.OwnerOperator
-			hold.Next = "Drain the host and inspect worker logs for the stalled installer. Confirm cleanup before resuming."
+			hold.Next = "Drain the host and inspect the failed installer stop in worker logs. Confirm cleanup before resuming."
+			return hold
 		}
-		return hold
+		if pending == nil {
+			hold.Owner = contract.OwnerMycelium
+			pending = hold
+		}
 	}
-	return nil
+	return pending
 }
 
 func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
 	s := contract.HostState{Machine: id, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
-	s.BuildCleanup = m.buildCleanupHold(now)
+	s.BuildCleanup = m.buildCleanupHold()
 	for _, key := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[key]
 		if a.Machine == id {

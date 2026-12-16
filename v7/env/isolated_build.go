@@ -444,10 +444,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	m := marker{Key: r.Key, RecipeKey: RecipeKey(r), Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
 		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
 	run := func(args ...string) error {
-		if req.BuildRunning != nil {
-			req.BuildRunning(true)
-			defer req.BuildRunning(false)
-		}
 		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
@@ -591,7 +587,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := localfs.CopyDiskTree(ctx, publish, os.DirFS(image), relocated, allocatePublication); err != nil {
 		return marker{}, err
 	}
-	if err := detachBuildVolume(ctx, stage); err != nil {
+	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
 		if canceled := ctx.Err(); canceled != nil {
 			return marker{}, canceled
 		}
@@ -659,21 +655,26 @@ func (source isolatedUVSource) stage(ctx context.Context, volume string) (string
 }
 
 func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string, argv []string, environ map[string]string, req contract.EnvRequest, lock installerLock) (contract.AttemptReading, error) {
-	var output installerOutput
-	tmp := environ["TMPDIR"]
-	spec := contract.ProcessSpec{
-		// A delayed kill must keep targeting the old build's cgroup even
-		// if another launch later uses the same stage.
-		Ref:     contract.AttemptRef{Job: "env-" + rand.Text()},
-		Dirs:    contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
-		Workdir: work, Command: argv, Env: environ, ReadRoots: []string{uv},
-		IsolatedBuild: true, Network: true, OOMScoreAdj: req.OOMScoreAdj,
-		Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output, DiskWeight: req.DiskWeight,
+	var uvRoot string
+	if argv[0] == uv {
+		uvRoot = stage
 	}
-	if req.PrepareStep != nil {
-		defer req.PrepareStep(&spec)()
-	}
-	reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
+	reading, output, err := runInstaller(ctx, req, uvRoot, environ, func(output *installerOutput) (contract.AttemptReading, error) {
+		tmp := environ["TMPDIR"]
+		spec := contract.ProcessSpec{
+			// A delayed kill must keep targeting the old build's cgroup even
+			// if another launch later uses the same stage.
+			Ref:     contract.AttemptRef{Job: "env-" + rand.Text()},
+			Dirs:    contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
+			Workdir: work, Command: argv, Env: environ, ReadRoots: []string{uv},
+			IsolatedBuild: true, Network: true, OOMScoreAdj: req.OOMScoreAdj,
+			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: output, DiskWeight: req.DiskWeight,
+		}
+		if req.PrepareStep != nil {
+			defer req.PrepareStep(&spec)()
+		}
+		return c.runStep(ctx, spec, filepath.Join(stage, stepFile))
+	})
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return reading, err
 	}

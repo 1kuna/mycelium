@@ -1,13 +1,177 @@
 package plan
 
-import "slices"
+import (
+	"mycelium/v7/contract"
+	"slices"
+)
 
 // Compare the work that can start after either placement. The first rank
 // that can start in only one replay decides. Counting lost routes equates
 // one blocked urgent job with one blocked low job and misses contention
 // between jobs which can individually fit on the same remaining machine.
 func (p *pass) compareFill(a, b *route) int {
+	if p.shadowRoom == nil {
+		p.indexShadow()
+	}
+	order, _ := p.placementTie(a, b)
+	switch {
+	case order < 0 && p.greedyFillsPrefix(a), order > 0 && p.greedyFillsPrefix(b):
+		return 0
+	}
+	p.greedyFillsPrefix(a)
+	p.greedyFillsPrefix(b)
 	return slices.Compare(p.fillAfter(b, true), p.fillAfter(a, true))
+}
+
+// Starting each available rank up to the bound on concurrent starts
+// proves optimal fill. Use the bound before choosing any route because
+// charges can consume several slots' worth of capacity at once.
+func (p *pass) greedyFillsPrefix(first *route) bool {
+	if first.greedy != nil {
+		return *first.greedy
+	}
+	upper := p.shadowPermits() - 1
+	charged := []*route{first}
+	p.chargeStart(first, first.devices)
+	defer func() { p.undoShadow(charged) }()
+	complete := true
+	bits := make([]uint8, len(p.order))
+	for _, j := range p.order[first.j.position+1:] {
+		if len(charged)-1 == upper {
+			break
+		}
+		if len(j.shadow) == 0 || p.limit(j) != "" {
+			continue
+		}
+		routes := p.immediateRoutes(j, false)
+		r, _ := p.pick(routes, p.placementTie)
+		if r == nil {
+			complete = false
+			break
+		}
+		bits[j.position] = 1
+		p.chargeStart(r, r.devices)
+		charged = append(charged, r)
+	}
+	if complete {
+		first.fill = bits
+	}
+	first.greedy = &complete
+	return complete
+}
+
+type shadowRoom struct {
+	hostOnly bool
+	cards    map[*device]shadowCard
+	minCores float64
+	minRAM   int64
+}
+
+type shadowCard struct {
+	shared, whole *route // least demand of either sharing mode
+}
+
+// Index the resource shapes available to the whole ready queue. A bound
+// may count room for jobs already considered or ignore host limits, but
+// cannot skip a rank that still has a route. In particular, unused setup
+// permits cannot start GPU jobs after the last compatible card fills.
+func (p *pass) indexShadow() {
+	p.shadowRoom = make(map[*machine]*shadowRoom, len(p.machines))
+	for _, j := range p.order {
+		if !j.v.Ready || j.v.Reason != nil {
+			continue
+		}
+		for _, m := range p.machines {
+			if m.block != nil {
+				continue
+			}
+			for vi := range j.v.Variants {
+				r := p.routeTemplate(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m), false)
+				if !r.open() || r.missing != nil {
+					continue
+				}
+				r.prepare = !contract.Prepared(*r.v, m.v.Ready)
+				j.shadow = append(j.shadow, r)
+				room := p.shadowRoom[m]
+				if room == nil {
+					room = &shadowRoom{minCores: r.cores, minRAM: r.host}
+					p.shadowRoom[m] = room
+				}
+				room.minCores = min(room.minCores, r.cores)
+				room.minRAM = min(room.minRAM, r.host)
+				if r.width == 0 {
+					room.hostOnly = true
+					continue
+				}
+				if room.hostOnly {
+					continue
+				}
+				if room.cards == nil {
+					room.cards = map[*device]shadowCard{}
+				}
+				for _, d := range r.cands {
+					card := room.cards[d]
+					best := &card.shared
+					if r.wholeDev {
+						best = &card.whole
+					}
+					if *best == nil || r.cardPeak(d.pool) < (*best).cardPeak(d.pool) {
+						*best = r
+					}
+					room.cards[d] = card
+				}
+			}
+		}
+	}
+}
+
+func (p *pass) shadowPermits() int {
+	permits := 0
+	for m, room := range p.shadowRoom {
+		if m.setupFree <= 0 {
+			continue
+		}
+		permits += room.permits(m)
+	}
+	return permits
+}
+
+func (room *shadowRoom) permits(m *machine) int {
+	permits := m.setupFree
+	if room.minCores > 0 {
+		permits = int(min(float64(permits), max(0, (m.cpu+1e-9)/room.minCores)))
+	}
+	if room.minRAM > 0 {
+		permits = min(permits, int(max(0, m.slack("ram", nil))/room.minRAM))
+	}
+	if room.hostOnly || permits == 0 {
+		return permits
+	}
+	var possible int64
+	for d, card := range room.cards {
+		switch {
+		case card.shared != nil && m.cardFree(d, card.shared, nil):
+			need := card.shared.cardPeak(d.pool)
+			if d.d.Unified || d.pool == nil || need == 0 {
+				return permits
+			}
+			possible += min(int64(permits), m.slack(d.d.ID, nil)/need)
+		case card.whole != nil && m.cardFree(d, card.whole, nil):
+			possible++
+		}
+		if possible >= int64(permits) {
+			return permits
+		}
+	}
+	return int(possible)
+}
+
+func (p *pass) undoShadow(charged []*route) {
+	for i := len(charged) - 1; i >= 0; i-- {
+		r := charged[i]
+		p.unhold(r, r.m.holders[len(r.m.holders)-1])
+		r.m.setupFree++
+	}
 }
 
 // The shadow pass prefers the route that leaves the next affected rank a
@@ -34,35 +198,26 @@ func (p *pass) fillAfter(first *route, allocate bool) []uint8 {
 	p.chargeStart(first, first.devices)
 	bits := make([]uint8, len(p.order))
 	*score = bits
-	permits := 0
-	for _, m := range p.machines {
-		if m.block == nil {
-			permits += max(0, m.setupFree)
-		}
-	}
-	for i, j := range p.order {
+	permits := p.shadowPermits()
+	for _, j := range p.order[first.j.position+1:] {
 		if permits == 0 {
 			break
 		}
-		if j.rank.compare(first.j.rank) <= 0 || !j.v.Ready || j.v.Reason != nil || p.limit(j) != "" {
+		if len(j.shadow) == 0 || p.limit(j) != "" {
 			continue
 		}
 		routes := p.immediateRoutes(j, !allocate)
 		if len(routes) != 0 {
-			bits[i] = 1
+			bits[j.position] = 1
 			if allocate {
 				r, _ := p.pick(routes, p.availabilityTie)
 				p.chargeStart(r, r.devices)
 				charged = append(charged, r)
-				permits--
+				permits = p.shadowPermits()
 			}
 		}
 	}
-	for i := len(charged) - 1; i >= 0; i-- {
-		r := charged[i]
-		p.unhold(r, r.m.holders[len(r.m.holders)-1])
-		r.m.setupFree++
-	}
+	p.undoShadow(charged)
 	return *score
 }
 
@@ -75,18 +230,19 @@ func (p *pass) immediateRoutes(j *job, firstFit bool) []*route {
 		defer func() { j.yield = nil }()
 	}
 	var routes []*route
-	for _, m := range p.machines {
-		if m.block != nil || m.setupFree < 1 {
+	for _, base := range j.shadow {
+		if base.m.setupFree < 1 {
 			continue
 		}
-		for vi := range j.v.Variants {
-			r := p.routeNow(j, vi, m)
-			if r.startable() {
-				if firstFit {
-					return []*route{r}
-				}
-				routes = append(routes, p.startOptions(r)...)
+		probe := *base
+		if len(probe.cands) > 1 && len(probe.m.fences) > 0 {
+			probe.cands = probe.m.uncontestedFirst(j, slices.Clone(probe.cands))
+		}
+		if r := p.fitRoute(&probe); r.startable() {
+			if firstFit {
+				return []*route{r}
 			}
+			routes = append(routes, p.startOptions(r)...)
 		}
 	}
 	return gateShared(preferIsolatedRoutes(routes))

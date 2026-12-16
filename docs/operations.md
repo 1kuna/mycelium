@@ -513,8 +513,8 @@ Weights take effect only where the device has a proportional controller.
 Use `io.cost` with latency targets; the default `io.cost` settings (no
 latency target) and BFQ both made synced writes slower under a saturating
 job on Dec 15. The worker unit delegates `io` (`Delegate=memory cpu io`);
-earlier managed units pick up this change [when idle](#rolling-fleet-upgrades). Without the controller,
-attempts run unweighted. Enabling `io.cost` is a root change for the whole
+earlier managed units pick up this change during [binary takeover](#apply-worker-io-delegation).
+Without the controller, attempts run unweighted. Enabling `io.cost` is a root change for the whole
 host, made on purpose and kept across reboots with a udev rule. For an
 NVMe disk:
 
@@ -786,13 +786,6 @@ sweep. A worker on the same host and volume also receives the upload's disk
 demand at check-in. Queue files keep the configured retention window, 72 hours
 by default. A failed unlink stays indexed so the next sweep can retry it.
 
-After an r6.77 cutover, the v7 worker takes the old worker's state lock before
-retiring the four standard cache directories for models, compiled code, files,
-and environments and downloads. Each successful removal records its
-allocated bytes in the worker log and in `sample.retired_caches` in
-`myce status --json --sections machines`. Shared blocks can make the change in
-free space smaller than the reported allocation.
-
 The checkpoint publisher retries removing superseded generation directories
 after acknowledging a newer generation. If the worker loses the exit,
 cannot adopt the process tree, or receives no result acknowledgement, it
@@ -945,15 +938,35 @@ Read `machines[].inventory.binary_sha256` and `worker_service` in
 a report as current. Older workers have unknown service status until they
 report from the new binary.
 
-A pending `Delegate=memory cpu -> Delegate=memory cpu io` change on a
-generated Linux unit waits for a verified idle check-in. The worker holds
-custody through the decision, writes only its unit, reloads systemd and
-queues its own restart. A new service invocation confirms activation.
-If continuous demand leaves no opening, check production coverage on
-other machines and record existing maintenance. On an enabled host use
-`myce host off --wait HOST` to let current work finish. Wait for a fresh
-report showing `current` and run `myce host on HOST` only for a drain you
-created. For a local override, compare the unit with the
+### Apply worker I/O delegation
+
+On the worker host, as the worker account, check that its user manager
+has the `io` controller.
+
+```sh
+manager="user@$(id -u).service"
+group=$(systemctl show -p ControlGroup --value "$manager")
+cat "/sys/fs/cgroup$group/cgroup.controllers"
+```
+
+If `io` is absent, enable accounting on that manager from the system
+scope, then re-execute the user manager so it discovers the controller.
+Running services on that manager, including a colocated queue and worker,
+and their attempts keep their PIDs and cgroups.
+
+```sh
+sudo systemctl set-property "$manager" IOAccounting=yes
+systemctl --user daemon-reexec
+```
+
+Deploy the signed release with [the hotfix driver](#deploy-a-v7-hotfix).
+On binary takeover, the worker applies the pending
+`Delegate=memory cpu -> Delegate=memory cpu io` change to the generated
+unit, reloads systemd and enables the controller for its existing cgroups.
+It restores each adopted attempt's disk weight from the launch it already
+holds in custody. Check the fresh machine's `worker_service` for `current`
+and inspect its live attempt cgroup's `io.weight` on a kernel with
+proportional I/O support. For a local override, compare the unit with the
 [generated configuration](../v7/install/install.go) and reconcile it during
 authorized maintenance. Verify the installed consumer skill if it changed.
 
@@ -1060,8 +1073,9 @@ v7 has no rollback to an earlier release. Recover with a
 [v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
 state. r6.77 can't read v7 state, and the cutover's
 [finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
-state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). Restore a backup
-only as one complete generation, below.
+state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). The installer
+refuses an existing pre-v7 configuration before writing any files. Restore a
+backup only as one complete generation, below.
 
 ### Preserve one complete generation
 
@@ -1323,10 +1337,7 @@ projects:
 
 Each worker's storage reservation governs its admission (see
 [the worker storage reservation](#v7-worker-storage-reservation)). The queue
-file store keeps the disk floor (about 40 GiB free, MY-58) as its limit. Installed
-services may still pass the retired `--file-store-bytes`,
-`--file-store-production-reserve`, `--environment-cache-bytes` and
-`--file-cache-bytes` for one release; they are ignored.
+file store keeps the disk floor (about 40 GiB free, MY-58) as its limit.
 
 Inspect checkpoint evidence with `myce status JOB_ID --history`.
 

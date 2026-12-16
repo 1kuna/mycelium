@@ -35,6 +35,7 @@ import (
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/plan"
 	"mycelium/v7/shared"
 	"mycelium/v7/store"
@@ -321,6 +322,27 @@ func testExecutor(t *testing.T, dir string) *executor {
 	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 256 << 20, Lifetime: time.Minute}
 	return executorWithLimits(t, dir, limits)
 }
+
+// forkProjection copies a committed fixture for independent commands. Tests
+// that exercise snapshot installation still use Save and Install.
+func forkProjection(t *testing.T, source *executor) *executor {
+	t.Helper()
+	dir := t.TempDir()
+	copyFixtureDB(t, filepath.Join(source.scratch, "projection.db"), filepath.Join(dir, "projection.db"))
+	fork := testExecutor(t, dir)
+	if fork.data.Current() != source.data.Current() {
+		t.Fatal("projection fixture fork changed the published root")
+	}
+	return fork
+}
+
+func copyFixtureDB(t *testing.T, source, dest string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", source)
+	must(t, err)
+	_, err = db.ExecContext(t.Context(), "VACUUM INTO ?", dest)
+	must(t, errors.Join(err, db.Close()))
+}
 func executorWithLimits(t *testing.T, dir string, limits paged.Limits) *executor {
 	t.Helper()
 	s, err := paged.Open(dir, [16]byte{1}, limits)
@@ -536,6 +558,7 @@ func TestCommandExecutorReplay(t *testing.T) {
 	}
 	child := exec.CommandContext(t.Context(), exe, "-test.run=^TestCommandExecutorReplay$", "-test.v")
 	child.Env = append(os.Environ(), "MYCE_EXECUTOR_FIXTURE="+dir, "TZ=Pacific/Honolulu", "GOMAXPROCS=1", "GODEBUG=cpu.all=off,cryptocustomrand=1")
+	testhost.InheritSlot(child)
 	out, err := child.CombinedOutput()
 	if err != nil {
 		t.Fatalf("replay %v: %s", err, out)
@@ -3111,46 +3134,42 @@ func TestCommandDifferential(t *testing.T) {
 		}
 		walk(typ, typ.Name(), func(root reflect.Value, fill func(reflect.Value)) { fill(root) })
 		t.Logf("%s: %d oversized field paths", typ.Name(), len(fields))
-		for start := 0; start < len(fields); start += 7 {
-			group := fields[start:min(start+7, len(fields))]
-			run(fmt.Sprintf("schema-%s-%03d", typ.Name(), start), func(t *testing.T, e *env) trial {
-				inflate := func(record any) {
-					for _, field := range group {
-						t.Log(field.path)
-						field.fill(reflect.ValueOf(record).Elem())
-					}
+		run("schema-"+typ.Name()+"-all", func(t *testing.T, e *env) trial {
+			inflate := func(record any) {
+				for _, field := range fields {
+					t.Log(field.path)
+					field.fill(reflect.ValueOf(record).Elem())
 				}
-				id := e.submit(spec("schema")).ID
-				if typ == reflect.TypeFor[store.Job]() {
-					j := e.stored(id)
-					inflate(&j)
-					if shared := j.Spec.SharedInputs["member"]; shared.SHA256 != "" {
-						// Keep oversized metadata on the NAS input even when
-						// field batching separates NAS and SHA256. An uploaded
-						// archive uses its SHA256 as a file-store identity.
-						if shared.NAS == "" {
-							shared.NAS = "archive"
-						}
+			}
+			id := e.submit(spec("schema")).ID
+			if typ == reflect.TypeFor[store.Job]() {
+				j := e.stored(id)
+				inflate(&j)
+				if shared := j.Spec.SharedInputs["member"]; shared.SHA256 != "" {
+					// An uploaded archive uses its SHA256 as a file-store
+					// identity. Keep oversized metadata on a NAS input.
+					if shared.NAS == "" {
+						shared.NAS = "archive"
 						j.Spec.SharedInputs["member"] = shared
-						local := ref(81)
-						j.Spec.SharedInputs["uploaded"] = contract.SharedInput{SHA256: local.SHA256, SizeBytes: local.SizeBytes}
 					}
-					seedJob(t, e, j)
-				} else {
-					attempt := store.AttemptID(e.start("worker", "session"))
-					e.q.mu.Lock()
-					a := *e.q.attempts[attempt]
-					e.q.mu.Unlock()
-					a.Machine = "disconnected"
-					inflate(&a)
-					must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
-					e.q.mu.Lock()
-					e.q.attempts[attempt] = &a
-					e.q.mu.Unlock()
+					local := ref(81)
+					j.Spec.SharedInputs["uploaded"] = contract.SharedInput{SHA256: local.SHA256, SizeBytes: local.SizeBytes}
 				}
-				return sequence(t, e, id, typ == reflect.TypeFor[store.Attempt]())
-			})
-		}
+				seedJob(t, e, j)
+			} else {
+				attempt := store.AttemptID(e.start("worker", "session"))
+				e.q.mu.Lock()
+				a := *e.q.attempts[attempt]
+				e.q.mu.Unlock()
+				a.Machine = "disconnected"
+				inflate(&a)
+				must(t, e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }))
+				e.q.mu.Lock()
+				e.q.attempts[attempt] = &a
+				e.q.mu.Unlock()
+			}
+			return sequence(t, e, id, typ == reflect.TypeFor[store.Attempt]())
+		})
 	}
 }
 
@@ -4161,7 +4180,9 @@ func TestCommandStagedLaunch(t *testing.T) {
 	c.Sample.MemoryStale = false
 	// A fresh shortage retires the grant. Fork the staged state so the
 	// successor and cancellation checks still exercise a live version.
-	fork := planCopy(t, replica)
+	// Copy at the SQLite layer so setup doesn't stream and reinstall the
+	// same 32 MiB manifest through the snapshot protocol.
+	fork := forkProjection(t, replica)
 	report := c
 	report.Round++
 	report.Sample.Sequence++
@@ -4306,7 +4327,7 @@ func TestCheckinLargeOffers(t *testing.T) {
 			}
 			e.tick()
 			r, _, _ := migrateCommands(t, e)
-			checkinRoundProgress(t, planCopy(t, r), c)
+			checkinRoundProgress(t, forkProjection(t, r), c)
 			if count == 2 {
 				in, wire := captureAdmin(t, command.Request{Op: command.Checkin}, c)
 				blocked, _, err := r.begin(t.Context(), in, bytes.NewReader(wire), workerChoices(r, 2), false)
