@@ -879,6 +879,31 @@ func TestPackageManagerLockPreflight(t *testing.T) {
 	}
 }
 
+func TestOrdinaryBuildReportsSemanticUVLockRejection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake installer uses sh")
+	}
+	const output = "error: Failed to parse `uv.lock`\n  Caused by: TOML parse error at line 4, column 11\n  |\n4 | package = true\n  |           ^^^^\ninvalid type: boolean `true`, expected a sequence\n"
+	bin := t.TempDir()
+	mustWrite(t, filepath.Join(bin, "uv"), []byte("#!/bin/sh\ncat >&2 <<'EOF'\n"+output+"EOF\nexit 2\n"), 0700)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cache, runner, _ := newCache(t)
+	recipe := contract.EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{
+		"uv.lock":        []byte("version = 1\nrevision = 3\nrequires-python = \">=3.9\"\npackage = true\n"),
+		"pyproject.toml": []byte("[project]\nname = \"fixture\"\nversion = \"1.0\"\nrequires-python = \">=3.9\"\n"),
+	}}
+	_, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe, BackgroundRAM: 1 << 30})
+	var typed *contract.CauseError
+	if !errors.As(err, &typed) || typed.Cause.LaunchFaultCode() != "job_environment_invalid" ||
+		typed.Cause.Reason != "uv rejected the contents of uv.lock at line 4, column 11; regenerate the lock" ||
+		len(runner.started()) != 1 {
+		t.Fatalf("semantic rejection did not settle the install once: %v (%+v)", err, typed)
+	}
+	if _, tail := InstallerEvidence(err); tail != output {
+		t.Fatalf("lost private installer evidence: %q", tail)
+	}
+}
+
 func TestNPM6LockRejectionDiagnostic(t *testing.T) {
 	lock := readInstallerLock(contract.EnvironmentRecipe{Files: map[string][]byte{
 		"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{"node_modules/fixture-dependency":{"version":"1.0.0"}}}`),
