@@ -126,7 +126,7 @@ Wait, attached runs, log followers, Python waits, extension checks and health sh
 
 ## 8. Results
 
-Fetch within 72 hours with `myce result JOB_ID --out DIR`. The queue forgets a finished job 7 days after it ends; `myce status`, `myce logs` and keyed repeats no longer find it. Mycelium verifies size and SHA-256. Check the content for your task. [Results](references/results.md)
+Fetch within 72 hours with `myce result JOB_ID --out DIR`. The queue can expire a finished family after 7 days, once release is confirmed and retention for its receipts has elapsed. After expiry, `myce status`, `myce logs` and keyed repeats no longer find it. Mycelium verifies size and SHA-256. Check the content for your task. [Results](references/results.md)
 
 [Pause, resume or cancel](references/control.md) · [Ephemeral data, progress and checks](references/execution.md)
 

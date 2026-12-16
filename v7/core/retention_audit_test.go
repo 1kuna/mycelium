@@ -2,7 +2,6 @@ package core
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,8 +53,12 @@ func TestRetentionAuditClosedWAL(t *testing.T) {
 		t.Fatalf("backup directory changed: %v -> %v", before, after)
 	}
 	must(t, os.WriteFile(filepath.Join(e.scratch, "projection.db-wal"), []byte("uncheckpointed"), 0600))
-	if err := RehearseUpgrade(t.Context(), e.scratch, io.Discard); err == nil {
+	var interrupted bytes.Buffer
+	if err := RehearseUpgrade(t.Context(), e.scratch, &interrupted); err == nil {
 		t.Fatal("ignored outstanding WAL")
+	}
+	if report := interrupted.String(); !strings.HasPrefix(report, "status=incomplete root=") || strings.Contains(report, "status=complete") {
+		t.Fatalf("failed audit should leave an incomplete report: %s", report)
 	}
 }
 
@@ -419,7 +422,7 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 	t.Cleanup(func() { j.Close() })
 	historyDir := t.TempDir()
 	seedPath := filepath.Join(historyDir, "seed.db")
-	_, err = j.BackupSeed(ctx, memberfs.Paths{Queue: seedPath})
+	_, err = j.BackupSeed(ctx, memberfs.Paths{Queue: seedPath, Log: filepath.Join(historyDir, "log.db")})
 	must(t, err)
 	seed, err := store.OpenSeed(seedPath)
 	must(t, err)
@@ -431,7 +434,11 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 	manifest := func() store.Manifest {
 		return store.Manifest{Cluster: cluster, Membership: []byte("test-voter"), Inventory: strings.NewReader("test-inventory")}
 	}
+	later := env.submit(spec("during conversion"))
+	_, err = env.q.Cancel(ctx, later.ID)
+	must(t, err)
 	must(t, j.FinishSeed(ctx, seed, e.data, manifest()))
+	root = e.data.Current()
 	log, err := os.OpenRoot(t.TempDir())
 	must(t, err)
 	defer log.Close()
@@ -440,11 +447,7 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 	})
 	must(t, err)
 	must(t, seed.Close())
-	db, err := sql.Open("sqlite", env.cfg.DB)
-	must(t, err)
-	_, err = db.ExecContext(ctx, "VACUUM INTO ?", filepath.Join(historyDir, "queue.db"))
-	must(t, err)
-	must(t, db.Close())
+	copyFixtureDB(t, env.cfg.DB, filepath.Join(historyDir, "queue.db"))
 
 	pin, err := store.SeedPin(seedPath)
 	must(t, err)
@@ -453,6 +456,9 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 		baseline, found, err := tx.ConversionJob(job.ID)
 		if err != nil || !found || !slices.Equal(baseline.Attempts, []string{store.AttemptID(grant)}) || len(baseline.Ledger) == 0 || sequence != root.Sequence {
 			t.Fatalf("invalid conversion history: seq=%d found=%t baseline=%+v err=%v", sequence, found, baseline, err)
+		}
+		if _, found, err := tx.ConversionJob(later.ID); err != nil || !found {
+			t.Fatalf("sealed seed omitted final journal tail: found=%t err=%v", found, err)
 		}
 		verified = true
 		return nil
