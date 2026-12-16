@@ -19,6 +19,13 @@ import (
 	"mycelium/v7/env"
 )
 
+type preservation struct {
+	Path      string    `json:"path"`
+	Reason    string    `json:"reason"`
+	At        time.Time `json:"at"`
+	Escalated bool      `json:"escalated,omitempty"`
+}
+
 func (w *worker) preserveAttempt(root, reason string) error {
 	dir := filepath.Join(w.cfg.Node.StateRoot, "preserved")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -28,22 +35,67 @@ func (w *worker) preserveAttempt(root, reason string) error {
 	if _, err := os.Stat(path); err == nil {
 		return nil
 	}
-	data, err := json.Marshal(struct {
-		Path   string    `json:"path"`
-		Reason string    `json:"reason"`
-		At     time.Time `json:"at"`
-	}{root, reason, w.clock.Now().UTC()})
+	data, err := json.Marshal(preservation{Path: root, Reason: reason, At: w.clock.Now().UTC()})
 	if err != nil {
 		return err
 	}
 	log.Printf("worker: preserved %s: %s", root, reason)
-	return writeAtomic(path, data)
+	if err := writeAtomic(path, data); err != nil {
+		return err
+	}
+	select {
+	case w.diskWake <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
-// reclaimPreserved removes a kept attempt folder once its job is no longer
-// live at the queue: the job ended, or its record expired. A folder is kept
-// only while the queue might still settle that attempt's exit or result;
-// nothing reads it after that.
+type preservedAttempts struct{ stateRoot string }
+
+func (p preservedAttempts) receipts(visit func(string, contract.AttemptRef, preservation)) {
+	dir := filepath.Join(p.stateRoot, "preserved")
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || !launchCopyAttemptName(name) {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		var kept preservation
+		data, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(data, &kept) != nil || kept.Path != filepath.Join(attemptsDir(p.stateRoot), name) {
+			continue
+		}
+		i := strings.LastIndexByte(name, '-')
+		n, _ := strconv.Atoi(name[i+1:]) // validated by launchCopyAttemptName
+		visit(path, contract.AttemptRef{Job: name[:i], Attempt: n}, kept)
+	}
+}
+
+// Preserved data counts against the lending budget. A sweep can make room
+// around it, but only custody reconciliation can authorize removing it.
+func (p preservedAttempts) Entries() []contract.CacheEntry {
+	var entries []contract.CacheEntry
+	p.receipts(func(_ string, _ contract.AttemptRef, kept preservation) {
+		var bytes uint64
+		_ = filepath.Walk(kept.Path, func(_ string, info fs.FileInfo, err error) error {
+			if err == nil && info.Mode().IsRegular() {
+				bytes = contract.AddBytes(bytes, uint64(info.Size()))
+			}
+			return nil
+		})
+		entries = append(entries, contract.CacheEntry{Key: "preserved-attempt:" + filepath.Base(kept.Path), Volume: p.stateRoot, Bytes: bytes, InUse: true})
+	})
+	return entries
+}
+
+func (p preservedAttempts) Remove(context.Context, string) error {
+	return errors.New("preserved attempt requires queue release")
+}
+
+// reclaimPreserved needs a release for this attempt, even if another copy
+// of the job is still live. Retention can forget a job only after custody
+// clears. An unresolved release needs operator evidence, not an age limit.
 func (w *worker) reclaimPreserved(ctx context.Context) {
 	jobs, ok := w.cfg.API.(interface {
 		Job(context.Context, string, string) (contract.Job, error)
@@ -51,44 +103,52 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 	if !ok {
 		return
 	}
-	dir := filepath.Join(w.cfg.Node.StateRoot, "preserved")
-	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		receipt := filepath.Join(dir, e.Name())
-		var kept struct {
-			Path string `json:"path"`
-		}
-		data, err := os.ReadFile(receipt)
-		if err != nil || json.Unmarshal(data, &kept) != nil {
-			continue
-		}
-		name := filepath.Base(kept.Path)
-		i := strings.LastIndex(name, "-")
-		if i <= 0 || name+".json" != e.Name() || kept.Path != filepath.Join(attemptsDir(w.cfg.Node.StateRoot), name) {
-			continue
-		}
+	preservedAttempts{w.cfg.Node.StateRoot}.receipts(func(receipt string, ref contract.AttemptRef, kept preservation) {
 		w.mu.Lock()
-		held := false
-		for _, a := range w.attempts {
-			held = held || a.dirs.Root == kept.Path
-		}
+		held := w.attempts[ref] != nil || w.reclaiming[ref]
 		w.mu.Unlock()
 		if held {
-			continue
+			return
 		}
-		job, err := jobs.Job(ctx, name[:i], "status")
+		job, err := jobs.Job(ctx, ref.Job, "status")
 		var api *contract.APIError
-		expired := errors.As(err, &api) && api.Status == http.StatusNotFound
-		if err != nil && !expired || err == nil && !job.State.Terminal() {
-			continue
+		expired := errors.As(err, &api) && api.Status == http.StatusNotFound && api.Code == contract.CodeJobUnknown
+		if !expired && (err != nil || job.ID != ref.Job) {
+			return
 		}
-		if n, perr := strconv.Atoi(name[i+1:]); err == nil && perr == nil && job.Spec.WorkerData == contract.WorkerDataEphemeral {
+		if !expired && job.ReleasedAttempts[ref.Attempt] != w.cfg.Node.Host {
+			if !kept.Escalated && (job.Attempt > ref.Attempt || job.State.Terminal()) {
+				kept.Escalated = true
+				data, err := json.Marshal(kept)
+				if err == nil {
+					err = writeAtomic(receipt, data)
+				}
+				if err != nil {
+					log.Printf("worker: %v: record custody escalation: %v", ref, err)
+				} else {
+					log.Printf("worker: %v: retained attempt needs operator reconciliation: %s; queue has no exact settlement and release for this machine", ref, kept.Reason)
+				}
+			}
+			return
+		}
+		// The read can overlap the arrival of a directive. Check local
+		// custody again and keep the attempt fenced throughout deletion.
+		w.mu.Lock()
+		if w.attempts[ref] != nil || w.reclaiming[ref] {
+			w.mu.Unlock()
+			return
+		}
+		w.reclaiming[ref] = true
+		defer func() {
+			w.mu.Lock()
+			delete(w.reclaiming, ref)
+			w.mu.Unlock()
+		}()
+		if job.Spec.WorkerData == contract.WorkerDataEphemeral {
 			// An ephemeral attempt's folder ends with a receipt like any
 			// other: the queue shows it pending until one arrives.
-			ref := contract.AttemptRef{Job: name[:i], Attempt: n}
-			a := w.newAttempt(contract.Launch{Ref: ref}, record{Ref: ref, Session: w.session, Dirs: attemptDirs(w.cfg.Node.StateRoot, name), PrivateData: true})
+			a := w.newAttempt(contract.Launch{Ref: ref}, record{Ref: ref, Session: w.session, Dirs: attemptDirs(w.cfg.Node.StateRoot, filepath.Base(kept.Path)), PrivateData: true})
 			a.phase, a.cleaning, a.settled = contract.PhaseExited, true, true
-			w.mu.Lock()
 			w.attempts[ref] = a
 			w.mu.Unlock()
 			w.finishDeletion(a)
@@ -98,16 +158,17 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 			if deleted {
 				os.Remove(receipt)
 			}
-			continue
+			return
 		}
+		w.mu.Unlock()
 		if err := w.removeReleasedTree(kept.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Printf("worker: reclaim preserved %s: %v", kept.Path, err)
-			continue
+			return
 		}
 		if err := os.Remove(receipt); err == nil {
 			log.Printf("worker: reclaimed preserved %s", kept.Path)
 		}
-	}
+	})
 }
 
 // finishDeletion keeps a crash-recoverable record with just the attempt
