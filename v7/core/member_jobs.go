@@ -405,9 +405,26 @@ func readResumeInput(v *paged.View, id string, request contract.ResumeJobRequest
 	if err != nil {
 		return input, nil, err
 	}
-	job, err := expandJob(v, row, true)
+	required, err := resumeRequiredFiles(v, row)
 	if err != nil {
 		return input, nil, err
+	}
+	input.ExpiryRevision, err = readFileExpiryRevision(v)
+	if err != nil {
+		return input, nil, err
+	}
+	for sha := range required {
+		if err := checkRecoveryFile(v, sha); err != nil {
+			return input, nil, err
+		}
+	}
+	return input, required, nil
+}
+
+func resumeRequiredFiles(v *paged.View, row *pagedJob) (map[string]contract.FileRef, error) {
+	job, err := expandJob(v, row, true)
+	if err != nil {
+		return nil, err
 	}
 	required := map[string]contract.FileRef{}
 	add := func(file contract.FileRef) {
@@ -420,7 +437,7 @@ func readResumeInput(v *paged.View, id string, request contract.ResumeJobRequest
 		add(file)
 		return nil
 	}); err != nil {
-		return input, nil, err
+		return nil, err
 	}
 	manifests := []contract.FileManifest{stored(job.Spec), job.Checkpoint.Files}
 	if job.Dependency != nil {
@@ -431,16 +448,7 @@ func readResumeInput(v *paged.View, id string, request contract.ResumeJobRequest
 			add(file)
 		}
 	}
-	input.ExpiryRevision, err = readFileExpiryRevision(v)
-	if err != nil {
-		return input, nil, err
-	}
-	for sha := range required {
-		if err := checkRecoveryFile(v, sha); err != nil {
-			return input, nil, err
-		}
-	}
-	return input, required, nil
+	return required, nil
 }
 
 func (m *Member) verifyResume(ctx context.Context, id string, request contract.ResumeJobRequest) (string, resumeInput, map[string]contract.FileRef, error) {

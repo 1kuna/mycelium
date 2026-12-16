@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -107,7 +108,7 @@ func (u legacySweepUpgrade) valid() bool {
 	return true
 }
 
-func (u legacySweepUpgrade) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
+func (u legacySweepUpgrade) apply(t *store.PagedTx, c *paged.Cursor, _ command.Facts) (bool, error) {
 	b := t.Batch()
 	header := maintenanceKey(legacySweepHeader, 0)
 	if c.Phase == 1 {
@@ -154,11 +155,10 @@ func (u legacySweepUpgrade) apply(t *store.PagedTx, c *paged.Cursor, f command.F
 		if generation != mark.Generation {
 			return false, command.ErrConflict
 		}
-		if item.Generation != generation {
-			item.Generation = generation
-			return false, putJSON(b, fileKey(legacyReplacement, sha), item)
-		}
-		return false, expireFile(t, item, f.Sequence+1, c.Ordinal)
+		// A legacy marker does not prove either absence or lack of
+		// custody, even when the old generation is still current.
+		item.Generation = generation
+		return false, putJSON(b, fileKey(legacyReplacement, sha), item)
 	}
 	if c.Ordinal-u.Sweep.Total < u.Sweep.Pending {
 		c.Ordinal++
@@ -171,6 +171,7 @@ type legacyReplacementResult struct {
 	SHA        string
 	Generation uint64
 	Present    bool
+	Custody    [32]byte
 }
 
 func pendingLegacyReplacement(v *paged.View, sha string) (bool, error) {
@@ -204,6 +205,13 @@ func (r legacyReplacementResult) apply(t *store.PagedTx, f command.Facts) (bool,
 	if r.Present {
 		return true, b.Delete(key)
 	}
+	digest, err := fileCustodyDigest(b.View())
+	if err != nil {
+		return false, err
+	}
+	if digest != r.Custody {
+		return false, errFileCustodyMoved
+	}
 	// Both copies are already absent. Record logical expiry without
 	// creating a physical deletion that could race a fresh upload.
 	if err := replaceGeneration(b, r.SHA, removedGeneration); err != nil {
@@ -219,12 +227,55 @@ type legacyReplacementStore interface {
 	RestoreLegacyReplacement(context.Context, contract.FileRef, bool, func() (bool, error), func(bool) error) (bool, error)
 }
 
+type legacyFileCustody struct {
+	digest [32]byte
+	held   map[string]bool
+}
+
+// Legacy sweep selection could race a reopen. Include both current custody
+// and every retained checkpoint that can still be used to reopen a failed job.
+func (m *Member) readLegacyFileCustody(ctx context.Context) (legacyFileCustody, error) {
+	var snapshot legacyFileCustody
+	err := m.bulkRead(ctx, func(v *paged.View) error {
+		var err error
+		snapshot.digest, err = fileCustodyDigest(v)
+		if err != nil {
+			return err
+		}
+		snapshot.held, err = readFileCustody(v)
+		if err != nil {
+			return err
+		}
+		return planRows(v, store.Jobs, func(v *paged.View, n int64) error {
+			var row pagedJob
+			if err := readJSON(v, store.Column(store.Jobs, n, "data"), &row); err != nil {
+				return err
+			}
+			if !recoverableCheckpoint(&row.Job) {
+				return nil
+			}
+			files, err := resumeRequiredFiles(v, &row)
+			if err != nil {
+				return err
+			}
+			for sha := range files {
+				snapshot.held[sha] = true
+			}
+			return nil
+		})
+	})
+	return snapshot, err
+}
+
 // ReconcileLegacyReplacements settles hot copies before starting any cold
 // work. Each unresolved digest may have one independent cold probe in flight.
 func (m *Member) ReconcileLegacyReplacements(ctx context.Context) error {
 	after := maintenanceKey(legacyReplacement, 0)
 	var cold []sweepItem
 	var first error
+	custody := sync.OnceValues(func() (legacyFileCustody, error) {
+		return m.readLegacyFileCustody(ctx)
+	})
 	for ctx.Err() == nil {
 		var item sweepItem
 		err := m.read(ctx, func(v *paged.View) error {
@@ -249,7 +300,7 @@ func (m *Member) ReconcileLegacyReplacements(ctx context.Context) error {
 			log.Printf("queue: legacy file %s still checking NAS since %s", sha, started.(time.Time).UTC().Format(time.RFC3339))
 			continue
 		}
-		needsCold, err := m.reconcileLegacyReplacement(ctx, item, false)
+		needsCold, err := m.reconcileLegacyReplacement(ctx, item, false, custody)
 		if err != nil && first == nil {
 			first = err
 		}
@@ -266,7 +317,7 @@ func (m *Member) ReconcileLegacyReplacements(ctx context.Context) error {
 		go func() {
 			defer m.legacyProbes.Delete(sha)
 			log.Printf("queue: legacy file %s checking NAS since %s", sha, started.UTC().Format(time.RFC3339))
-			_, err := m.reconcileLegacyReplacement(ctx, item, true)
+			_, err := m.reconcileLegacyReplacement(ctx, item, true, custody)
 			if ctx.Err() == nil {
 				log.Printf("queue: legacy file %s NAS check ended after %s (error=%v)", sha, m.clock.Now().Sub(started), err)
 			}
@@ -275,7 +326,7 @@ func (m *Member) ReconcileLegacyReplacements(ctx context.Context) error {
 	return first
 }
 
-func (m *Member) reconcileLegacyReplacement(ctx context.Context, item sweepItem, allowCold bool) (bool, error) {
+func (m *Member) reconcileLegacyReplacement(ctx context.Context, item sweepItem, allowCold bool, custody func() (legacyFileCustody, error)) (bool, error) {
 	blobs, ok := m.config.Blobs.(legacyReplacementStore)
 	if !ok {
 		return false, errors.New("cannot reconcile legacy expiry without its blob store")
@@ -298,6 +349,14 @@ func (m *Member) reconcileLegacyReplacement(ctx context.Context, item sweepItem,
 		if present {
 			return m.request(ctx, command.Request{Op: command.SettleLegacyReplacement}, result, 0, true, nil)
 		}
+		snapshot, err := custody()
+		if err != nil {
+			return err
+		}
+		if snapshot.held[sha] {
+			return apiErr(503, contract.CodeFileReconciliationPending, "checkpoint or job file has no verified copy")
+		}
+		result.Custody = snapshot.digest
 		return m.expireFileRequest(ctx, command.SettleLegacyReplacement, result, []sweepItem{item})
 	})
 }

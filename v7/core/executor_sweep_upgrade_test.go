@@ -31,10 +31,26 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	lost := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(lostBytes))), SizeBytes: int64(len(lostBytes))}
 	coldBytes := "second replacement survived on cold storage"
 	coldRef := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(coldBytes))), SizeBytes: int64(len(coldBytes))}
-	refs := []contract.FileRef{ref(1), ref(2), ref(3), replacement, lost, coldRef}
+	checkpointBytes := "checkpoint of the job reopened during the old sweep"
+	checkpoint := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(checkpointBytes))), SizeBytes: int64(len(checkpointBytes))}
+	missingCheckpoint := ref(1)
+	refs := []contract.FileRef{missingCheckpoint, checkpoint, ref(3), replacement, lost, coldRef}
 	for _, file := range refs {
 		must(t, env.q.FileStored(ctx, file))
 	}
+	// This is the old resume result: a queued, reopened job with the
+	// same checkpoint generation the old sweep selected while it was failed.
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.PutJob(&store.Job{ID: "reopened", Spec: spec("checkpoint"), State: contract.StateQueued,
+			Queued: t0, WaitingSince: t0, PauseRevision: 1, Revision: 2,
+			Checkpoint: &store.Checkpoint{Generation: 1, Marker: checkpoint}}); err != nil {
+			return err
+		}
+		return tx.PutJob(&store.Job{ID: "recoverable", Spec: spec("checkpoint"), State: contract.StateFailed,
+			Queued: t0, FinishedAt: tptr(t0), Revision: 1, Diagnostic: "infrastructure_retries_exhausted",
+			Checkpoint: &store.Checkpoint{Generation: 1, Marker: missingCheckpoint}})
+	})
+	must(t, err)
 	e, _, _ := migrateCommands(t, env)
 	must(t, e.data.PrepareIndex(ctx))
 	base := e.data.Current()
@@ -75,8 +91,8 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	// An old unlink can install its local marker before the NAS operation
 	// or the acknowledgement. The second marker has no acknowledgement. The
 	// fourth file has been re-uploaded, leaving an item at ordinal zero.
-	must(t, blobs.RemoveGuarded(ctx, ref(1), func() (bool, error) { return true, nil }))
-	must(t, blobs.RemoveGuarded(ctx, ref(2), func() (bool, error) { return true, nil }))
+	must(t, blobs.RemoveGuarded(ctx, missingCheckpoint, func() (bool, error) { return true, nil }))
+	must(t, blobs.RemoveGuarded(ctx, checkpoint, func() (bool, error) { return true, nil }))
 	must(t, blobs.Put(ctx, strings.NewReader(bytes), replacement))
 	jobCommandAt(t, e, command.Request{Op: command.FileStored}, replacement, workerChoices(e, 2))
 	must(t, blobs.Put(ctx, strings.NewReader(lostBytes), lost))
@@ -135,10 +151,18 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 		must(t, m.SetSetting(ctx, "available", []byte("true")))
 	}
 	checkServing()
-	missingNAS := stalledLegacyRestore{Store: blobs, done: make(chan legacyProbeResult, 2)}
+	_, indexed, err := m.IndexedFile(checkpoint.SHA256)
+	must(t, err)
+	if !indexed {
+		t.Fatal("conversion expired the reopened job's checkpoint")
+	}
+	must(t, m.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
+		return fmt.Errorf("conversion authorized physical deletion of %s", target.Ref.SHA256)
+	}))
+	missingNAS := stalledLegacyRestore{Store: blobs, done: make(chan legacyProbeResult, 4)}
 	m.config.Blobs = missingNAS
 	must(t, m.ReconcileLegacyReplacements(ctx))
-	for range 2 {
+	for range 4 {
 		if err := waitLegacyProbe(t, missingNAS.done).err; !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("missing NAS should leave a visible error: %v", err)
 		}
@@ -159,11 +183,13 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	m = readMember(t, env, e)
 	m.seal = &contract.TerminalSeal{}
 	blobs.WithColdTier(cold, "", 0, m, env.clock, nil)
-	coldPath := filepath.Join(cold, "blobs", coldRef.SHA256[:2], coldRef.SHA256)
-	must(t, os.MkdirAll(filepath.Dir(coldPath), 0o700))
-	must(t, os.WriteFile(coldPath, []byte(coldBytes), 0o600))
+	for file, contents := range map[contract.FileRef]string{checkpoint: checkpointBytes, coldRef: coldBytes} {
+		coldPath := filepath.Join(cold, "blobs", file.SHA256[:2], file.SHA256)
+		must(t, os.MkdirAll(filepath.Dir(coldPath), 0o700))
+		must(t, os.WriteFile(coldPath, []byte(contents), 0o600))
+	}
 	stalled := stalledLegacyRestore{Store: blobs, blocked: lost, entered: make(chan struct{}),
-		release: make(chan struct{}), done: make(chan legacyProbeResult, 2)}
+		release: make(chan struct{}), done: make(chan legacyProbeResult, 4)}
 	m.config.Blobs = stalled
 	// The configured replacement probe is blocked from the moment this
 	// startup begins. Only the later maintenance pass should enter it.
@@ -182,39 +208,48 @@ func TestMemberUpgradesUnfinishedFileSweep(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing replacement did not enter the stalled NAS probe")
 	}
-	result := waitLegacyProbe(t, stalled.done)
-	must(t, result.err)
-	if result.ref != coldRef {
-		t.Fatalf("wrong reconciliation completed while NAS lookup stalled: %+v", result.ref)
+	settled := map[contract.FileRef]bool{}
+	for range 3 {
+		result := waitLegacyProbe(t, stalled.done)
+		if result.ref == missingCheckpoint {
+			if code(result.err) != contract.CodeFileReconciliationPending {
+				t.Fatalf("the absent checkpoint of the recoverable job should stay quarantined: %v", result.err)
+			}
+			continue
+		}
+		must(t, result.err)
+		settled[result.ref] = true
+	}
+	if !settled[coldRef] || !settled[checkpoint] {
+		t.Fatalf("independent cold copies did not settle: %+v", settled)
 	}
 	checkServing()
-	got, err = blobs.Open(ctx, coldRef)
+	got, err = blobs.Open(ctx, checkpoint)
+	must(t, err)
+	data, err = io.ReadAll(got)
 	must(t, err)
 	must(t, got.Close())
+	if string(data) != checkpointBytes {
+		t.Fatalf("reopened job's checkpoint read %q", data)
+	}
 	close(stalled.release)
 	must(t, waitLegacyProbe(t, stalled.done).err)
-
-	var reclaimed []SweepTarget
 	must(t, m.ReclaimFiles(ctx, func(_ context.Context, target SweepTarget) error {
-		reclaimed = append(reclaimed, target)
-		return nil
+		return fmt.Errorf("legacy verification authorized physical deletion of %s", target.Ref.SHA256)
 	}))
-	if len(reclaimed) != 2 || reclaimed[0].Ref != ref(1) || reclaimed[1].Ref != ref(2) {
-		t.Fatalf("wrong reclamation obligations: %+v", reclaimed)
-	}
-	for _, target := range reclaimed {
-		if target.Ordinal == 0 {
-			t.Fatalf("unbound reclamation obligation: %+v", target)
+	for _, ref := range refs {
+		expired, err := m.FileExpired(ctx, ref.SHA256)
+		if ref == missingCheckpoint {
+			if code(err) != contract.CodeFileReconciliationPending {
+				t.Fatalf("recoverable checkpoint status: %v", err)
+			}
+		} else {
+			must(t, err)
 		}
-	}
-	for n, ref := range refs {
-		digest := ref.SHA256
-		expired, err := m.FileExpired(ctx, digest)
+		_, indexed, err := m.IndexedFile(ref.SHA256)
 		must(t, err)
-		_, indexed, err := m.IndexedFile(digest)
-		must(t, err)
-		if expired != (n < 2 || n == 4) || indexed == expired {
-			t.Fatalf("file %d expired=%t indexed=%t", n, expired, indexed)
+		if expired != (ref == lost) || indexed == expired {
+			t.Fatalf("file %s expired=%t indexed=%t", ref.SHA256, expired, indexed)
 		}
 	}
 }

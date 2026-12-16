@@ -1,9 +1,11 @@
 package files
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -163,6 +165,52 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatal("an expired job's mirror stayed")
+	}
+}
+
+func TestMirrorRetriesOnlyUnverifiedFiles(t *testing.T) {
+	ctx := t.Context()
+	side := newQueueSide(t)
+	nas := t.TempDir()
+	clock := advancingCopyClock{contract.NewFakeClock(time.Now())}
+	budget := NewNASCopyBudget(1<<20, clock)
+	m := NewMirror(side.store, nas, clock, budget)
+	const readyName, missingName = "generation-1/ready", "generation-1/missing"
+	ready := make([]byte, 128<<10)
+	missing := []byte("unavailable checkpoint data")
+	readyRef, missingRef := refOf(ready), refOf(missing)
+	checkpoint := &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{readyName: readyRef, missingName: missingRef}}
+	view := contract.View{Jobs: []contract.Job{{ID: "job-1", State: contract.StateRunning, ResumeFiles: checkpoint}}}
+	dir := filepath.Join(nas, "checkpoints", "job-1")
+	readyPath := filepath.Join(dir, filepath.FromSlash(readyName))
+	marker := filepath.Join(dir, "checkpoint.json")
+	writeFile(t, readyPath, ready)
+	writeFile(t, marker, []byte("incomplete"))
+	if err := m.Pass(ctx, view); err == nil {
+		t.Fatal("mirror reported a complete repair with a missing file")
+	}
+	first := budget.next
+	if first.IsZero() {
+		t.Fatal("mirror did not meter verification of the surviving NAS file")
+	}
+	for range 3 {
+		if err := m.Pass(ctx, view); err == nil {
+			t.Fatal("mirror reported a complete repair with a missing file")
+		}
+		if budget.next != first {
+			t.Fatal("retry rehashed bytes from the verified NAS file")
+		}
+	}
+	if err := side.store.Put(ctx, bytes.NewReader(missing), missingRef); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Pass(ctx, view); err != nil {
+		t.Fatal(err)
+	}
+	var complete contract.FileCheckpoint
+	raw, err := os.ReadFile(marker)
+	if err != nil || json.Unmarshal(raw, &complete) != nil || !maps.Equal(complete.Files, checkpoint.Files) {
+		t.Fatalf("completed marker = %s, %v", raw, err)
 	}
 }
 
