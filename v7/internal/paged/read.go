@@ -270,7 +270,9 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	}
 	err := fn(v)
 	// A dropped reader fails on whichever page fetch comes next.
-	if cause := context.Cause(ctx); errors.Is(cause, ErrBusy) {
+	// database/sql can finish automatic rollback before a pinned step
+	// observes cancellation. Report the cause only for that race.
+	if cause := context.Cause(ctx); errors.Is(cause, ErrBusy) || cause != nil && err == sql.ErrTxDone {
 		return cause
 	}
 	if err != nil {

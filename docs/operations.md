@@ -836,13 +836,6 @@ sweep. A worker on the same host and volume also receives the upload's disk
 demand at check-in. Queue files keep the configured retention window, 72 hours
 by default. A failed unlink stays indexed so the next sweep can retry it.
 
-After an r6.77 cutover, the v7 worker takes the old worker's state lock before
-retiring the four standard cache directories for models, compiled code, files,
-and environments and downloads. Each successful removal records its
-allocated bytes in the worker log and in `sample.retired_caches` in
-`myce status --json --sections machines`. Shared blocks can make the change in
-free space smaller than the reported allocation.
-
 The checkpoint publisher retries removing superseded generation directories
 after acknowledging a newer generation. If the worker loses the exit,
 cannot adopt the process tree, or receives no result acknowledgement, it

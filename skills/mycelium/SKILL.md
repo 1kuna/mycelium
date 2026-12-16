@@ -78,6 +78,13 @@ A machine that cannot take your job points to a gap in the job. After submitting
 
 For a long wait, `myce health --project PROJECT` shows the oldest ready job and each protected opening. Check how many holders still count against it. A command can finish while cleanup still holds resources. A new check-in deadline alone shows no progress.
 
+Fleet-wide `myce health` shows the remaining room on each idle device and CPU
+pool after planned starts. Read the first feasible job or the ranked obstacles,
+including untested backends, measured shortages, dependencies and protected
+starts. A scheduling mistake names a feasible job the planner omitted. A
+listed change is an isolated fit check for that job. For machine-readable
+output, use `myce health --json` or `myce status --sections idle --json`.
+
 ## 4. Declare GPU and memory needs
 
 Declare what the job truly needs; Mycelium matches it to machines. When only one machine fits, add variants or a shardable split if the job can use them, or shrink it only when the smaller job gives acceptable results.
@@ -110,6 +117,7 @@ Wait, attached runs, log followers, Python waits, extension checks and health sh
 - **Queued** work is alive: keep its ID and key, resubmit nothing, and follow `hold.next` for `consumer` holds. For `mycelium`, wait for automatic action by `deadline`. Send `operator` holds to the operator with the job ID. Repeated macOS account repair failures need investigation and have no forecast.
 - **Upstream failure or cancellation** before launch: follow the job’s top-level `next` to recover the producer’s outputs if the work is still needed.
 - **Environment build failed** before the first attempt? Read the finding and installer exit in `myce status JOB_ID`, then the installer output in `myce logs JOB_ID` if logging is enabled.
+  If status says `uv.lock` has invalid TOML, regenerate the lock and resubmit.
 - **Extension qualification failed** during launch? Read the failing attempt’s check output with `myce logs JOB_ID` if logging is enabled.
 - **Failed** work: do the `next:` line `myce status JOB_ID` prints. A launch refused for a cause in your job (save, input, lock, working folder) fails it. With logging enabled, the log ends `mycelium: launch refused (CODE): ERROR`.
 

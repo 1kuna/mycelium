@@ -167,7 +167,6 @@ type worker struct {
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	prefetchJob       string            // the waiting job whose inputs this worker last began staging
 	prefetchStop      context.CancelFunc
-	retiredCaches     []contract.RetiredCache
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
 	memoryAt          time.Time // when the last memory reading finished on this clock
@@ -351,9 +350,6 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			return
 		case <-next:
 			w.repairDarwinAccounts()
-			if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("worker: retired r6.77 caches: %v", err)
-			}
 			if err := w.cfg.Stager.PruneStaging(); err != nil && ctx.Err() == nil {
 				log.Printf("worker: abandoned staging: %v", err)
 			}
@@ -1477,7 +1473,6 @@ func (w *worker) checkin() contract.Checkin {
 			c.Sample.DarwinRepair = w.darwinRepair
 		}
 	}
-	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	// A memory-only update never renews the disk reading. That reading is
 	// stale once a full sample failed to replace it, or one in flight has
 	// missed its period, as the memory rule below judges a missed reading.
@@ -1496,7 +1491,15 @@ func (w *worker) checkin() contract.Checkin {
 			if c.Environments == nil {
 				c.Environments = map[string]contract.EnvironmentPreparation{}
 			}
-			cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop and exit to finish"}
+			cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop request to return"}
+			if pending := a.cleanupPending; pending != nil {
+				if returned, err := pending.StopResult(); err != nil {
+					cause.DetailCode = contract.BuildCleanupStopFailed
+					cause.Reason = "the isolated installer stop request failed and the process has not confirmed exit"
+				} else if returned {
+					cause.Reason = "the isolated installer stop request returned; waiting for process exit"
+				}
+			}
 			key := a.ref.Job
 			if recipe := a.launch.Variant.Environment; recipe != nil {
 				key = recipe.Key

@@ -26,6 +26,9 @@ func (e *executor) prepareCommand(ctx context.Context, in command.Input, src *io
 		receipt, err := json.Marshal(prior)
 		return shared.Candidate{Duplicate: true, Result: receipt}, err
 	}
+	if in.Op == command.Checkin {
+		x.request.custodyBase.spillAllowed = func() error { return shared.RequireCheckinSpill(ctx) }
+	}
 	f, err := x.finishPrivate(ctx)
 	if err != nil {
 		return shared.Candidate{}, err

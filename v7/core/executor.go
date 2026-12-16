@@ -251,7 +251,13 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	// A foreground decision can supersede speculative work. Recompute
 	// against the admitted root in this fair turn, as followers do. Rejoining
 	// the queue would let a continuous check-in stream starve maintenance.
-	useProposal := ok && !replay && prepared.base == base && prepared.event == in.Event
+	useProposal := ok && !replay && prepared.event == in.Event && prepared.base == base
+	if ok && !replay && prepared.event == in.Event && !useProposal && in.Op == command.Plan && prepared.plan != nil && prepared.plan.validation != nil {
+		useProposal, err = prepared.plan.validation.matches(ctx, e, base, f)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	if useProposal {
 		a.planning, a.value = prepared.plan, prepared.value
 	} else if a.op == command.Prune {
@@ -266,7 +272,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		}
 	}
 	if !useProposal && (in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass) {
-		if err := e.preparePlan(ctx, base, a, f); err != nil {
+		if err := e.preparePlan(ctx, base, a, f, false); err != nil {
 			return nil, nil, err
 		}
 	}

@@ -30,7 +30,6 @@ func (p *pass) place(j *job) {
 		p.out.Reasons[id] = p.reason(contract.ReasonCantRunAnywhere, "", nil, detail)
 		return
 	}
-	p.blockedHere(j, routes)
 	only := onlyCapableMachine(routes)
 	routes = preferIsolatedRoutes(routes)
 	open := gateShared(routes)
@@ -187,31 +186,6 @@ func ruledEverywhere(routes []*route) (string, bool) {
 	}
 	slices.Sort(why)
 	return strings.Join(why, "; "), true
-}
-
-// blockedHere records, for each machine where every route is withheld,
-// the nearest of those blocks: the idle-slot ledger names it.
-func (p *pass) blockedHere(j *job, routes []*route) {
-	for _, m := range p.machines {
-		var near *contract.Reason
-		for _, r := range routes {
-			if r.m != m || r.ruled != "" {
-				continue
-			}
-			if r.block == nil {
-				near = nil
-				break
-			}
-			if near == nil || nearer(*r.block, *near) {
-				near = r.block
-			}
-		}
-		if near != nil {
-			j.here[m.v.ID] = *near
-		} else {
-			delete(j.here, m.v.ID)
-		}
-	}
 }
 
 // gateShared keeps a shared interactive host for work no ordinary host can

@@ -24,8 +24,8 @@ func (m *Member) orderEvent(ctx context.Context, term uint64, event command.Even
 }
 
 // A proposal is private to one caller. Followers and recovery reconstruct
-// the same edits from the ordered input. Any change to the base, including
-// a check-in changing capacity, invalidates the entire proposal.
+// the same edits from the ordered input. A later generation must prove
+// placement inputs unchanged before it can reuse a pass without custody changes.
 type proposalKey struct{}
 type proposal struct {
 	base  paged.Root
@@ -42,7 +42,7 @@ func (e *executor) propose(ctx context.Context, in command.Input, f command.Fact
 	var err error
 	switch in.Op {
 	case command.Plan, command.Tick, command.HealthPass:
-		err = e.preparePlan(ctx, base, a, f)
+		err = e.preparePlan(ctx, base, a, f, true)
 	case command.Prune:
 		err = a.preparePrune(ctx, e, base)
 	default:

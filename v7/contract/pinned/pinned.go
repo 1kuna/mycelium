@@ -1,7 +1,6 @@
 // Package pinned checks consumer replies against published schemas. The
-// versioned copies under schemas and examples preserve the r6.10 and r6.77
-// contracts byte for byte. Current job replies use the public job-v2 schema;
-// the unchanged reply kinds still use their pinned schemas.
+// error and file-store schemas and the example replies retain their r6.77
+// versions. The other current reply schemas come from docs/schemas.
 package pinned
 
 import (
@@ -78,7 +77,7 @@ var compiled = sync.OnceValues(func() (map[Kind]map[string]*validate.Schema, err
 	if err := load(files, "schemas/*.json"); err != nil {
 		return nil, err
 	}
-	if err := load(schemas.JobReplies, "*.schema.json"); err != nil {
+	if err := load(schemas.Replies, "*.schema.json"); err != nil {
 		return nil, err
 	}
 	return out, nil

@@ -91,7 +91,8 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 		p.replay(j, pl, starts, stopsFor[j.v.ID], fences[j.v.ID], fail)
 	}
 	p.out.Reasons = maps.Clone(pl.Reasons)
-	if want := p.idle(p.advise()); !slices.Equal(want, pl.Idle) {
+	want, _ := p.idle(p.advise())
+	if !slices.Equal(want, pl.Idle) {
 		fail("idle slots %v, want %v", pl.Idle, want)
 	}
 	return errs
@@ -114,13 +115,12 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 	if _, all := ruledEverywhere(routes); all != (rsn.Code == contract.ReasonCantRunAnywhere) && !started {
 		fail("job %s: cant_run_anywhere is %v but every machine ruling it out is %v", id, rsn.Code == contract.ReasonCantRunAnywhere, all)
 	}
-	p.blockedHere(j, routes)
 	routes = preferIsolatedRoutes(routes)
 	open := gateShared(routes)
 	if started {
 		var r *route
 		for _, x := range open {
-			if x.m.v.ID == st.Machine && x.vi == st.Variant {
+			if x.m.v.ID == st.Machine && x.vi == st.Variant && slices.Equal(x.devices, st.Devices) {
 				r = x
 			}
 		}

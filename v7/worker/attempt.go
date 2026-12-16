@@ -67,11 +67,12 @@ type attempt struct {
 	progress        *contract.ProgressReport
 	checkpoint      *contract.FileCheckpoint
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
-	settled         bool      // the queue has the result
-	discard         bool      // the queue explicitly released a refused or abandoned grant
-	cleaning        bool      // end has begun: nothing reads the attempt's files any more
-	letGo           bool      // stale, slept or released while held: clean, then forget
-	keepReport      bool      // report "released" until a check-in acknowledges it
+	cleanupPending  *env.BuildCleanupPending
+	settled         bool // the queue has the result
+	discard         bool // the queue explicitly released a refused or abandoned grant
+	cleaning        bool // end has begun: nothing reads the attempt's files any more
+	letGo           bool // stale, slept or released while held: clean, then forget
+	keepReport      bool // report "released" until a check-in acknowledges it
 	releaseOnce     sync.Once
 	recoveredHold   func() // environment hold while an unadopted tree may still exist
 }
@@ -373,7 +374,7 @@ func (w *worker) preparePrivately(a *attempt, req contract.EnvRequest, reason st
 // Shutdown leaves the installer journal for the successor to settle.
 func (w *worker) waitPrivateInstaller(a *attempt, pending *env.BuildCleanupPending) {
 	w.mu.Lock()
-	a.cleanupSince = w.clock.Now()
+	a.cleanupSince, a.cleanupPending = w.clock.Now(), pending
 	w.mu.Unlock()
 	w.poke()
 	select {
@@ -381,13 +382,14 @@ func (w *worker) waitPrivateInstaller(a *attempt, pending *env.BuildCleanupPendi
 		return
 	case <-pending.KillReturned:
 	}
+	w.poke()
 	select {
 	case <-w.ctx.Done():
 		return
 	case <-pending.Exited:
 	}
 	w.mu.Lock()
-	a.cleanupSince = time.Time{}
+	a.cleanupSince, a.cleanupPending = time.Time{}, nil
 	w.mu.Unlock()
 	w.poke()
 }

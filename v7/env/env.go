@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"maps"
 	"math"
 	"os"
@@ -192,8 +193,6 @@ func (c *Cache) isolatedBuildPrerequisite(checkStaging bool) *contract.CauseErro
 	return nil
 }
 
-const buildProbeDeadlineReason = "isolated build probe did not finish before its deadline"
-
 // A runner across a process boundary can return just the public cause,
 // without the underlying system error.
 func preparationHeadroom(err error) *contract.Cause {
@@ -206,28 +205,8 @@ func preparationHeadroom(err error) *contract.Cause {
 }
 
 // IsolatedBuildStatus returns nil when the runtime and staging storage passed.
+// The worker runs this off the check-in path while the qualification is pending.
 func (c *Cache) IsolatedBuildStatus(ctx context.Context) *contract.Cause {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	done := make(chan *contract.Cause, 1)
-	go func() { done <- c.isolatedBuildStatus(ctx) }()
-	select {
-	case reason := <-done:
-		return reason
-	case <-ctx.Done():
-		// Let the background work finish detaching its mount on shutdown.
-		// Leave a stage that cannot be cleaned in time for the next probe.
-		cleanup := time.NewTimer(40 * time.Second) // allow settling a mount and its bounded detach
-		defer cleanup.Stop()
-		select {
-		case <-done:
-		case <-cleanup.C:
-		}
-		return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: buildProbeDeadlineReason}
-	}
-}
-
-func (c *Cache) isolatedBuildStatus(ctx context.Context) *contract.Cause {
 	if failure := c.isolatedBuildPrerequisite(true); failure != nil {
 		return &failure.Cause
 	}
@@ -236,8 +215,8 @@ func (c *Cache) isolatedBuildStatus(ctx context.Context) *contract.Cause {
 
 func probeFailure(ctx context.Context, err error) *contract.Cause {
 	if err != nil {
-		if err == ctx.Err() {
-			return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: buildProbeDeadlineReason}
+		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
+			return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: "isolated build probe was canceled before qualification finished"}
 		}
 		if cause := preparationHeadroom(err); cause != nil {
 			return cause
@@ -961,6 +940,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	custom := len(r.Build) > 0
 	npm := r.LockedNPM()
 	uv := r.LockFile != "" && (r.Backend == "" || r.Backend == "uv")
+	if uv {
+		if err := validateUVLock(r.Files["uv.lock"]); err != nil {
+			return marker{}, err
+		}
+	}
 	if err := c.settle(ctx, dir, custom, logs); err != nil {
 		return marker{}, err
 	}
@@ -1256,10 +1240,21 @@ var errBuildStepStillRunning = errors.New("isolated build did not stop before th
 type BuildCleanupPending struct {
 	KillReturned <-chan struct{}
 	Exited       <-chan contract.Exit
+	stopErr      error // published by KillReturned
 }
 
 func (*BuildCleanupPending) Error() string { return errBuildStepStillRunning.Error() }
 func (*BuildCleanupPending) Unwrap() error { return errBuildStepStillRunning }
+
+// StopResult reports whether the stop request returned and whether it failed.
+func (p *BuildCleanupPending) StopResult() (bool, error) {
+	select {
+	case <-p.KillReturned:
+		return true, p.stopErr
+	default:
+		return false, nil
+	}
+}
 
 // Settled consumes the exit receipt once. Discard this hold on success.
 func (p *BuildCleanupPending) Settled() bool {
@@ -1278,8 +1273,14 @@ func (p *BuildCleanupPending) Settled() bool {
 
 func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract.Exit) (contract.Exit, error) {
 	killReturned := make(chan struct{})
-	go func() { _ = p.Kill(); close(killReturned) }()
 	pending := &BuildCleanupPending{KillReturned: killReturned, Exited: done}
+	go func() {
+		pending.stopErr = p.Kill()
+		if pending.stopErr != nil {
+			log.Printf("worker: isolated installer stop: %v", pending.stopErr)
+		}
+		close(killReturned)
+	}()
 	select {
 	case <-killReturned:
 	case <-ctx.Done():

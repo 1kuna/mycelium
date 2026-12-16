@@ -13,38 +13,39 @@ import (
 
 // route is one way a job can run: one variant on one machine.
 type route struct {
-	lossKnown     bool
-	losses        int
+	fill          []uint8
+	available     []uint8
 	residentBlock bool
 
-	writes      diskDemand
-	j           *job
-	m           *machine
-	vi          int
-	v           *contract.Variant
-	est         contract.Estimate
-	host        int64           // E on RAM
-	guestRAM    string          // an additional limit inside the same physical RAM
-	card        int64           // minimum free bytes per discrete card
-	grant       *contract.Start // delivery preserves the chosen devices and charges
-	width       int             // number of devices selected on this host
-	cores       float64
-	jobSlot     bool
-	scratch     int64
-	diskBlocked bool
-	wholeDev    bool
-	wholeHost   bool
-	cands       []*device // cards it may use, in ID order
-	ruled       string    // the machine can never run this variant: why
-	block       *contract.Reason
-	devices     []string // its cards now, or at its earliest start
-	fits        bool
-	fence       *fence // a higher-ranked head's fence refuses it
-	start       time.Time
-	known       bool // start is known
-	prepare     bool
-	missing     *contract.EnvironmentRecipe // shared GPU recipe to build before a grant
-	backfill    bool                        // admitted as movable backfill behind a fence
+	writes         diskDemand
+	j              *job
+	m              *machine
+	vi             int
+	v              *contract.Variant
+	est            contract.Estimate
+	host           int64           // E on RAM
+	guestRAM       string          // an additional limit inside the same physical RAM
+	card           int64           // minimum free bytes per discrete card
+	grant          *contract.Start // delivery preserves the chosen devices and charges
+	width          int             // number of devices selected on this host
+	cores          float64
+	jobSlot        bool
+	scratch        int64
+	diskBlocked    bool
+	staticShortage bool
+	wholeDev       bool
+	wholeHost      bool
+	cands          []*device // cards it may use, in ID order
+	ruled          string    // the machine can never run this variant: why
+	block          *contract.Reason
+	devices        []string // its cards now, or at its earliest start
+	fits           bool
+	fence          *fence // a higher-ranked head's fence refuses it
+	start          time.Time
+	known          bool // start is known
+	prepare        bool
+	missing        *contract.EnvironmentRecipe // shared GPU recipe to build before a grant
+	backfill       bool                        // admitted as movable backfill behind a fence
 }
 
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
@@ -169,7 +170,33 @@ func (p *pass) placementRoutes(j *job) []*route {
 			} else if r.open() && !r.fits {
 				p.forecast(r)
 			}
-			out = append(out, r)
+			out = append(out, p.startOptions(r)...)
+		}
+	}
+	return out
+}
+
+// Swapping a card out of the selected set can leave a pinned job its
+// only route. Compare exchanges without enumerating every shard set.
+func (p *pass) startOptions(r *route) []*route {
+	out := []*route{r}
+	if r.width == 0 || !r.startable() {
+		return out
+	}
+	for _, d := range r.cands {
+		if slices.Contains(r.devices, d.d.ID) || !r.m.cardFree(d, r, nil) {
+			continue
+		}
+		for i := range r.devices {
+			on := *r
+			on.devices = slices.Clone(r.devices)
+			on.devices[i] = d.d.ID
+			slices.Sort(on.devices)
+			check := p.checkFences(&on, p.now)
+			if check.refused == nil {
+				on.backfill = check.backfill
+				out = append(out, &on)
+			}
 		}
 	}
 	return out
@@ -233,6 +260,7 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.ruled = "storage reservation too small"
 	}
 	if r.ruled != "" {
+		r.staticShortage = true
 		return r
 	}
 	// A temporary block must not hide a permanent device mismatch.
@@ -411,9 +439,9 @@ func (r *route) sizeDevices() string {
 			return why + "; this host has one unified GPU"
 		case !v.Shardable:
 			if w, _ := contract.DeviceWidth(capacities, total, true); w > 0 {
-				return why + "; the command does not support sharding; set needs.gpu.shardable: true if it can shard, or lower device memory"
+				return why + "; the command does not support sharding; set needs.gpu.shardable: true if it can shard"
 			}
-			return why + "; the command does not support sharding; lower device memory or add a larger target"
+			return why + "; the command does not support sharding; add a larger target"
 		case r.j.v.PinDevice != "":
 			return why + "; the job pins one card"
 		default:
@@ -638,7 +666,7 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 		if unified && v.Cards > 0 {
 			scope = "combined RAM because one " + v.Target.Platform + " card uses unified RAM"
 		}
-		findings = append(findings, fmt.Sprintf("needs %s %s, exceeds %s after reserve; lower the declared memory or add a larger target",
+		findings = append(findings, fmt.Sprintf("needs %s %s, exceeds %s after reserve; add a larger target",
 			gib(clampBytes(host)), scope, gib(clampBytes(ram))))
 	}
 	if float64(max(v.MinCPUCores, v.CPUCores)) > cpuCapacity(mv) {
@@ -745,6 +773,16 @@ func clearlyBetter(a, b cost) bool {
 // best takes the routes no other route is clearly better than, and breaks
 // the tie by today's order. why says what decided it.
 func (p *pass) best(rs []*route) (*route, string) {
+	return p.pick(rs, p.tieKey)
+}
+
+func (p *pass) pick(rs []*route, tie func(a, b *route) (int, string)) (*route, string) {
+	if len(rs) == 0 {
+		return nil, ""
+	}
+	if len(rs) == 1 {
+		return rs[0], "only route"
+	}
 	costs := make([]cost, len(rs))
 	leastRefusals := math.MaxInt
 	for i, r := range rs {
@@ -768,20 +806,20 @@ func (p *pass) best(rs []*route) (*route, string) {
 			dominated++
 			continue
 		}
-		if b == nil || p.tie(r, b) < 0 {
+		if b == nil {
+			b = r
+		} else if c, _ := tie(r, b); c < 0 {
 			b = r
 		}
 	}
 	switch {
-	case len(rs) == 1:
-		return b, "only route"
 	case dominated == len(rs)-1:
 		return b, "expected first to an accepted result"
 	}
 	why := "tie"
 	for _, r := range rs {
-		if r != b {
-			if c, name := p.tieKey(b, r); c < 0 && name != "" {
+		if r != b && r.j.v.Refused[r.m.v.ID] == leastRefusals {
+			if c, name := tie(b, r); c < 0 && name != "" {
 				why = "tie: " + name
 				break
 			}
@@ -795,23 +833,23 @@ func (p *pass) tie(a, b *route) int {
 	return c
 }
 
-// tieKey is today's order (spec §2.4 item 4), after starting now beats
-// waiting: avoid fenced room, fewer jobs losing their last fit, least
-// scarce machine (MY-18), CPU work off card machines, fewer cards (pack
-// onto one card before sharding), a warm input cache, an existing
-// environment, the smaller machine, pack occupied/tighter-fit machines
-// before empty ones, then the machine ID and the variant order.
 func (p *pass) tieKey(a, b *route) (int, string) {
+	if a.startable() && b.startable() && a.backfill == b.backfill {
+		if c := p.compareFill(a, b); c != 0 {
+			return c, "starts more work in rank order"
+		}
+	}
+	return p.placementTie(a, b)
+}
+
+// Preserve scarce machines, pack onto one card, and prefer warm routes
+// when equivalent placements leave the same work startable.
+func (p *pass) placementTie(a, b *route) (int, string) {
 	if c := compareBool(!a.startable(), !b.startable()); c != 0 {
 		return c, "starts now"
 	}
 	if c := compareBool(a.backfill, b.backfill); c != 0 {
 		return c, "avoids fenced room"
-	}
-	if a.startable() && b.startable() {
-		if c := cmp.Compare(p.losses(a), p.losses(b)); c != 0 {
-			return c, "fewer jobs lose their last fit"
-		}
 	}
 	if c := cmp.Compare(a.m.scarcity, b.m.scarcity); c != 0 {
 		return c, "least scarce machine"
