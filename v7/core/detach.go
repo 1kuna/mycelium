@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"time"
@@ -16,8 +17,8 @@ import (
 type detachedJob struct {
 	ID      string
 	Ranges  []paged.Key
-	row     int64  // encoded in the cursor key
-	binding string // used only in the detaching transaction
+	row     int64 // encoded in the cursor key
+	binding int64 // used only in the detaching transaction
 }
 
 // Each immutable payload belongs to a row or to the decision that
@@ -71,7 +72,7 @@ func (s *jobStep) recordPayloads(j *pagedJob) error {
 	if len(ranges) == 0 {
 		return nil
 	}
-	active, err := detachedExpiryActive(s.v)
+	active, err := hasJobFacts(s.v)
 	if err != nil || !active {
 		return err
 	}
@@ -89,34 +90,47 @@ var jobSpaces = []paged.Space{paged.Family, paged.Piece, paged.History, paged.Jo
 func detachRecord(v *paged.View, j *pagedJob, row int64) (detachedJob, error) {
 	d := detachedJob{ID: j.ID, row: row, Ranges: payloadRanges(j, 0)}
 	owner := store.Column(store.Jobs, row, "data").Seq
-	// Row-based keys remain reserved by the cursor, including a seed
-	// already missing its immutable spec. Delivery rows have a separate
+	// Row-based keys remain reserved by the cursor. Delivery rows have a separate
 	// allocator and lifetime, even if their row number happens to match.
 	for _, space := range jobSpaces {
 		d.Ranges = append(d.Ranges, paged.Key{Space: space, Owner: owner})
 	}
-	if j.Spec.SubmissionKey != "" {
-		project := j.Spec.Project
-		if j.ProjectRef != 0 {
-			if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &project); err != nil {
-				return d, err
-			}
-		}
-		key := store.SubmissionID(project, j.Spec.SubmissionKey)
-		var sub store.Submission
-		found, err := pagedRow(v, store.Submissions, key, &sub)
-		if err != nil {
-			return d, err
-		}
-		if found && sub.Job == j.ID {
-			d.binding = key
-		}
-	}
-	return d, nil
+	var err error
+	d.binding, err = submissionRow(v, j)
+	return d, err
 }
 
-func detachedExpiryActive(v *paged.View) (bool, error) {
-	key := maintenanceKey(detachedExpiryVersion, 0)
+// Resolve and compare the entire key on the pinned base. In the decision
+// only the verified row number is needed, even for multi-page project IDs.
+func submissionRow(v *paged.View, j *pagedJob) (int64, error) {
+	if j.Spec.SubmissionKey == "" {
+		return 0, nil
+	}
+	project := j.Spec.Project
+	if j.ProjectRef != 0 {
+		if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &project); err != nil {
+			return 0, err
+		}
+	}
+	key, err := store.PagedData(v, store.Submissions, store.SubmissionID(project, j.Spec.SubmissionKey))
+	if errors.Is(err, paged.ErrMissing) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var sub struct{ Job string }
+	if err := readJSON(v, key, &sub); err != nil {
+		return 0, err
+	}
+	if sub.Job != j.ID {
+		return 0, nil
+	}
+	return store.RowNumber(key), nil
+}
+
+func hasJobFacts(v *paged.View) (bool, error) {
+	key := store.JobLinksKey(0)
 	found, err := v.Seek(key)
 	if err == io.EOF {
 		return false, nil
@@ -129,7 +143,7 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 		if v.Root() != base {
 			return paged.ErrBase
 		}
-		if active, err := detachedExpiryActive(v); err != nil {
+		if active, err := hasJobFacts(v); err != nil {
 			return err
 		} else if !active {
 			return paged.ErrBase
@@ -219,8 +233,8 @@ func retireRow(t *store.PagedTx, d detachedJob) error {
 	if err := t.Batch().Delete(store.JobLinksKey(d.row)); err != nil {
 		return err
 	}
-	if d.binding != "" {
-		if err := t.Expire(store.Submissions, d.binding); err != nil {
+	if d.binding != 0 {
+		if err := t.PruneRow(store.Submissions, d.binding); err != nil {
 			return err
 		}
 	}

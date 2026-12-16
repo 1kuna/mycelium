@@ -145,7 +145,7 @@ func TestDetachedSharedInput(t *testing.T) {
 	t.Run("imported", func(t *testing.T) { checkDetachedSharedInput(t, true) })
 }
 
-func checkDetachedSharedInput(t *testing.T, imported bool) {
+func checkDetachedSharedInput(t *testing.T, imported bool) (*executor, command.Event) {
 	e := newEnv(t)
 	protected := e.submit(spec("protected"))
 	expired := e.submit(spec("expired"))
@@ -212,6 +212,7 @@ func checkDetachedSharedInput(t *testing.T, imported bool) {
 		}
 		return nil
 	}))
+	return r, a.event
 }
 
 // The executor may replace or clear a pointer before the job expires.
@@ -361,6 +362,9 @@ func TestDetachedRecovery(t *testing.T) {
 		return out
 	}
 	prune(pruneObservations, 0)
+	clean := r
+	r = planCopy(t, clean)
+	legacyProjection(t, r)
 	if prune(pruneJobs, 0).Next == 0 {
 		t.Fatal("expected interrupted previous-release deletion")
 	}
@@ -378,20 +382,9 @@ func TestDetachedRecovery(t *testing.T) {
 		}
 		return nil
 	}))
-	indexJobLinks(t, r)
-	// Check in before even the first cleanup command. This restored attempt
-	// used to send the worker down the missing source-slot path.
-	report := workerRound(1)
-	broken := ran
-	broken.Attempt += 2
-	report.Attempts = []contract.AttemptReport{{Ref: broken, Phase: contract.PhaseReleased}}
-	checkinCommand(t, r, report, term)
-	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
-		if _, ok, err := readCustodyAttempt(v, broken); err != nil || ok {
-			t.Fatalf("partially deleted attempt visible after activation: %v", err)
-		}
-		return nil
-	}))
+	refusePartial(t, r, old.ID)
+	must(t, r.data.Close())
+	r = clean
 	var next uint64
 	interruptions := 0
 	for {
@@ -413,7 +406,7 @@ func TestDetachedRecovery(t *testing.T) {
 		}
 		jobCommandAt(t, r, command.Request{Op: command.Cancel, First: family.ID}, nil, choices())
 		must(t, r.data.Read(e.ctx, func(v *paged.View) error {
-			if active, err := detachedExpiryActive(v); err != nil || !active {
+			if active, err := hasJobFacts(v); err != nil || !active {
 				t.Fatalf("lost activation: %v", err)
 			}
 			if err := v.Verify(); err != nil {
@@ -771,30 +764,14 @@ func TestLegacyJobReads(t *testing.T) {
 		if len(heads) != 1 || heads[0].Job.CompletionTarget != "finish" || heads[0].Job.Spec.Logs != "none" {
 			t.Fatalf("delivery: %+v", heads)
 		}
-		if err := m.PruneRecords(t.Context()); err != errSingleWriter {
-			t.Fatalf("unactivated expiry: %v", err)
-		}
 	}
 	read()
-	base := e.data.Current()
-	next := base.Position
-	next.Index++
-	next.Sequence++
-	must(t, e.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
-		k, err := store.PagedData(b.View(), store.Jobs, "failed")
-		if err != nil {
-			return err
-		}
-		row := store.RowNumber(k)
-		for _, key := range []paged.Key{store.JobLinksKey(0), store.JobLinksKey(row), store.JobWaitKey(row)} {
-			if err := b.Delete(key); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
+	legacyProjection(t, e)
 	e = planCopy(t, e)
 	read()
+	if err := readMember(t, env, e).PruneRecords(t.Context()); err != errSingleWriter {
+		t.Fatalf("unactivated expiry: %v", err)
+	}
 }
 
 func TestPartialDelivery(t *testing.T) {
@@ -814,6 +791,9 @@ func TestPartialDelivery(t *testing.T) {
 		if err := tx.PutJob(&store.Job{ID: "failed", Spec: failed, State: contract.StateFailed, Attempt: 1, Queued: t0, FinishedAt: tptr(t0), Notify: "failed", Revision: 2}); err != nil {
 			return err
 		}
+		if err := tx.PutAttempt(&store.Attempt{Ref: contract.AttemptRef{Job: "failed", Attempt: 1}, Released: true, EndedAt: tptr(t0)}); err != nil {
+			return err
+		}
 		fresh := spec("fresh")
 		fresh.Files = contract.FileManifest{}
 		for i := range 256 {
@@ -823,6 +803,7 @@ func TestPartialDelivery(t *testing.T) {
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
 	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		j, err := loadControl(v, "expired")
@@ -835,7 +816,7 @@ func TestPartialDelivery(t *testing.T) {
 		return nil
 	}))
 	m := readMember(t, env, e)
-	must(t, m.activate(t.Context(), 2))
+	refusePartial(t, e, "expired")
 	var meter paged.ReadMeter
 	heads, _, err := m.CompletionHeads(meter.Context(t.Context()), t0)
 	must(t, err)
@@ -900,4 +881,128 @@ func TestWaitPieces(t *testing.T) {
 	if detail.Reason != "31/33 pieces accepted, 1 paused, 1 cancelled" {
 		t.Fatalf("detail: %q", detail.Reason)
 	}
+}
+
+func TestLegacyDeliveryChange(t *testing.T) {
+	env := newEnv(t)
+	specJob := spec("work")
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.PutJob(&store.Job{ID: "unrelated", Spec: specJob, State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}); err != nil {
+			return err
+		}
+		outputs := contract.FileManifest{}
+		for i := range 256 {
+			outputs[fmt.Sprint(i)] = ref(i + 1)
+		}
+		for i := range 62 {
+			if err := tx.PutJob(&store.Job{ID: fmt.Sprintf("done%02d", i), Spec: specJob, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Outputs: outputs, Revision: 2}); err != nil {
+				return err
+			}
+		}
+		if err := tx.PutJob(&store.Job{ID: "pending", Spec: specJob, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Notify: "done", Revision: 2}); err != nil {
+			return err
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+
+	legacyProjection(t, e)
+	e = planCopy(t, e)
+	must(t, e.data.PrepareIndex(t.Context()))
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneEvents}, workerChoices(e, 2))
+	m := readMember(t, env, e)
+	for pass := range 3 {
+		if pass == 2 {
+			jobCommandAt(t, e, command.Request{Op: command.Reprioritize, First: "unrelated"}, contract.PriorityRequest{Project: specJob.Project, Priority: "urgent"}, workerChoices(e, 2))
+		}
+		var meter paged.ReadMeter
+		heads, _, err := m.CompletionHeads(meter.Context(t.Context()), t0)
+		must(t, err)
+		if len(heads) != 1 || heads[0].Job.ID != "pending" {
+			t.Fatalf("delivery: %+v", heads)
+		}
+		t.Logf("pass=%d pages=%d bytes=%d", pass, meter.Pages.Load(), meter.Bytes.Load())
+		if pass == 1 && meter.Pages.Load() > 16 {
+			t.Errorf("warm delivery reread group")
+		}
+		if meter.Bytes.Load() > 256<<10 {
+			t.Errorf("delivery read unrelated payloads")
+		}
+	}
+}
+
+func TestWaitBuildCap(t *testing.T) {
+	env := newEnv(t)
+	s := spec("build")
+	s.Class = "production"
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"build", "old"} {
+			j := &store.Job{ID: id, State: contract.StateQueued, Spec: s, StartWait: tptr(t0), StartBy: tptr(t0.Add(time.Hour)), StartBuildWait: &store.BuildWait{Machine: "builder", Receipt: id}, BuildPauseDeadlines: map[string]time.Time{"recipe": t0.Add(10 * time.Minute)}, Queued: t0, WaitingSince: t0, Revision: 1}
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+		}
+		return tx.PutMachine(&store.Machine{ID: "builder", Preparation: &store.Preparation{ID: "build", Key: "recipe", ProgressUntil: t0.Add(15 * time.Minute)}})
+	})
+	must(t, err)
+	env.clock.Advance(20 * time.Minute)
+	e, _, _ := migrateCommands(t, env)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneEvents}, workerChoices(e, 2))
+	for _, mode := range []string{"seed", "legacy", "activated"} {
+		if mode == "legacy" {
+			legacyProjection(t, e)
+			e = planCopy(t, e)
+		}
+		if mode == "activated" {
+			indexJobLinks(t, e)
+		}
+		m := readMember(t, env, e)
+		reply, err := m.Wait(t.Context(), contract.WaitRequest{IDs: []string{"build", "old"}})
+		must(t, err)
+		if len(reply.Jobs) != 2 {
+			t.Fatal(reply)
+		}
+		for _, job := range reply.Jobs {
+			want := t0.Add(time.Hour)
+			if job.ID == "build" {
+				want = want.Add(10 * time.Minute)
+			}
+			if job.Spec.StartBy == nil || !job.Spec.StartBy.Equal(want) {
+				t.Errorf("%s %s start_by=%v want %v", mode, job.ID, job.Spec.StartBy, want)
+			}
+		}
+	}
+}
+
+func TestStatusRecipe(t *testing.T) {
+	e, _, _ := migrateCommands(t, newEnv(t))
+	s := spec("./run")
+	s.Files = contract.FileManifest{"run": ref(1), ".myce-source.tar": ref(2), "input": ref(3)}
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "first"}, {Key: "second"}}}
+	result, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+	var id string
+	must(t, json.Unmarshal(result.Result, &id))
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		parent, err := loadJob(v, id)
+		if err != nil {
+			return err
+		}
+		parent.Spec.Files = contract.FileManifest{}
+		if err := parent.streamFiles(v, func(name string, ref contract.FileRef) error { parent.Spec.Files[name] = ref; return nil }); err != nil {
+			return err
+		}
+		want := siblingRecipe(parent.Spec)
+		cache := map[string]contract.WorkKey{}
+		for _, child := range parent.Children {
+			got, err := statusRecipe(v, cache, child)
+			if err != nil || got != want {
+				t.Fatalf("recipe %s want %s: %v", got, want, err)
+			}
+		}
+		if len(cache) != 1 {
+			t.Fatalf("shared family recipes: %d", len(cache))
+		}
+		return nil
+	}))
 }

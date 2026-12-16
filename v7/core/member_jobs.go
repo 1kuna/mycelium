@@ -11,6 +11,7 @@ import (
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/learn"
 	"mycelium/v7/store"
 )
 
@@ -132,9 +133,7 @@ func (m *Member) jobAt(v *paged.View, id string) (contract.Job, error) {
 // jobs' extensions, so a finished job's own registration is read here; its
 // status names the extension it ran exactly as it did while running (#2050).
 func (e *executor) jobAt(v *paged.View, q queueView, id string) (contract.Job, error) {
-	if err := e.readObservations(v, q.Queue); err != nil {
-		return contract.Job{}, err
-	}
+	q.statusPeaks = &e.statusPeaks
 	j, err := q.find(id)
 	if err != nil {
 		return contract.Job{}, err
@@ -157,6 +156,89 @@ func (e *executor) jobAt(v *paged.View, q queueView, id string) (contract.Job, e
 	}
 	q.mu.Lock()
 	return q.readJob(j, nil)
+}
+
+// Detailed status only needs clean sibling peaks for portability advice.
+// Rebuild the affected observation groups once, without reconstructing
+// inventory, attempts or memory recipes used exclusively by placement.
+func (q queueView) reportPeaks(work contract.WorkKey) (learn.PoolPeaks, []contract.Observation, error) {
+	var learned struct {
+		CleanPeaks map[contract.WorkKey]learn.PoolPeaks `json:"clean_peaks"`
+	}
+	if _, err := pagedRow(q.pin, store.Settings, learnedSetting, &learned); err != nil {
+		return learn.PoolPeaks{}, nil, err
+	}
+	recipes := map[string]contract.WorkKey{}
+	rows, err := q.statusPeaks.read(q.pin, store.Observations, func(v *paged.View, row int64) (contract.Observation, bool, error) {
+		var o contract.Observation
+		if err := readJSON(v, store.Column(store.Observations, row, "data"), &o); err != nil {
+			return o, false, err
+		}
+		if !o.Peaks["ram"].Clean && !o.Peaks["card"].Clean {
+			return o, false, nil
+		}
+		if !isWorkRecipe(o.Work) && o.Job != "" {
+			var err error
+			o.Work, err = statusRecipe(v, recipes, o.Job)
+			if errors.Is(err, paged.ErrMissing) {
+				return o, false, nil
+			}
+			if err != nil {
+				return o, false, err
+			}
+		}
+		return contract.Observation{Work: o.Work, Peaks: o.Peaks}, true, nil
+	})
+	return learned.CleanPeaks[work], rows, err
+}
+
+// Every piece uses its parent's sibling recipe. Keep just its digest
+// across observations. A seed already holds the original files in the
+// source cell. Native specs keep the input dictionary separately.
+func statusRecipe(v *paged.View, recipes map[string]contract.WorkKey, id string) (contract.WorkKey, error) {
+	if work, ok := recipes[id]; ok {
+		return work, nil
+	}
+	j, err := loadControl(v, id)
+	if err != nil {
+		return "", err
+	}
+	if j.Parent != "" {
+		id = j.Parent
+		if work, ok := recipes[id]; ok {
+			return work, nil
+		}
+		j, err = loadControl(v, id)
+		if err != nil {
+			return "", err
+		}
+	}
+	key := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}
+	spec := j.Spec
+	switch {
+	case j.SpecRef >= 1<<63:
+		var source struct{ Spec contract.Spec }
+		if err := readJSON(v, key, &source); err != nil {
+			return "", err
+		}
+		spec = source.Spec
+	case j.SpecRef != 0:
+		spec = contract.Spec{}
+		if err := readJSON(v, key, &spec); err != nil {
+			return "", err
+		}
+		j.Spec = spec
+		spec.Files, err = planManifests{}.files(v, j)
+		if err != nil {
+			return "", err
+		}
+	case j.ProjectRef != 0:
+		if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &spec.Project); err != nil {
+			return "", err
+		}
+	}
+	recipes[id] = siblingRecipe(spec)
+	return recipes[id], nil
 }
 
 func (m *Member) Job(ctx context.Context, id string) (out contract.Job, err error) {

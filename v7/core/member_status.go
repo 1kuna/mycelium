@@ -35,10 +35,14 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 		}
 		m.mu.Lock()
 		contact := m.contact
+		alert := m.activationAlert
 		m.mu.Unlock()
 		q.heardFrom(contact)
 		q.mu.Lock()
 		out, err = q.view(q.clock.Now(), v.Root().Sequence)
+		if alert.Code != "" {
+			out.Alerts = append(out.Alerts, alert)
+		}
 		return err
 	})
 	return out, err
@@ -161,7 +165,7 @@ func (c *waitPlanCache) read(v *paged.View) (contract.Plan, error) {
 // Only terminal state is needed to tally finished pieces. A check-in
 // changing machine samples leaves both job ranges unchanged.
 func (c *waitPlanCache) finishedPieces(v *paged.View, parent *pagedJob) (accepted, error) {
-	stamp, indexed, err := deliveryStamp(v, store.Jobs, math.MinInt64, math.MaxInt64)
+	stamp, indexed, err := rowStamp(v, store.Jobs, math.MinInt64, math.MaxInt64)
 	if err != nil {
 		return accepted{}, err
 	}
@@ -195,7 +199,7 @@ func (c *waitPlanCache) finishedPieces(v *paged.View, parent *pagedJob) (accepte
 	return tally, nil
 }
 
-func waitJob(v *paged.View, id string) (*pagedJob, error) {
+func (idx *deliveryIndex) waitJob(v *paged.View, id string) (*pagedJob, error) {
 	key, err := store.PagedData(v, store.Jobs, id)
 	if err != nil {
 		return nil, err
@@ -210,10 +214,13 @@ func waitJob(v *paged.View, id string) (*pagedJob, error) {
 	if err != nil {
 		return nil, err
 	}
-	if indexed {
+	// Imported start windows need the original per-recipe cap as
+	// well as the matching worker receipt from the current pin.
+	needsCap := j.SpecRef >= 1<<63 && !j.WorkerUpdated && j.StartBuildWait != nil
+	if indexed && !needsCap {
 		err = readJSON(v, store.JobWaitKey(row), &fields)
 	} else {
-		_, fields, err = originalFacts(v, j)
+		_, fields, err = idx.importedFacts(v, j)
 	}
 	if err != nil {
 		return nil, err
@@ -235,7 +242,7 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 			return contract.WaitReply{}, false, err
 		}
 		ids[i] = full
-		j, err := waitJob(v, full)
+		j, err := m.exec.deliveries.waitJob(v, full)
 		if err != nil {
 			return contract.WaitReply{}, false, err
 		}
@@ -259,7 +266,7 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 				if q.pieces[full].done[child] {
 					continue
 				}
-				c, err := waitJob(v, child)
+				c, err := m.exec.deliveries.waitJob(v, child)
 				if err != nil {
 					return contract.WaitReply{}, false, err
 				}

@@ -33,7 +33,7 @@ const (
 	sweepFence
 	fileVersion
 	reuseRevision
-	detachedExpiryVersion
+	_
 	_ // store.JobReferences
 	jobAssets
 )

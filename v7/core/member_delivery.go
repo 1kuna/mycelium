@@ -92,8 +92,9 @@ type deliveryLane struct {
 // receiver changes, retry deadlines and term fences are evaluated on every pass.
 // Only delivery readers take this lock.
 type deliveryIndex struct {
-	pending      deliveryRows[int64]
-	replacements deliveryRows[replacement]
+	imported     sync.Map // immutable seed digest -> compact report JSON
+	pending      indexedRows[int64]
+	replacements indexedRows[replacement]
 }
 
 type replacement struct {
@@ -101,20 +102,22 @@ type replacement struct {
 	finished *time.Time // nil while live
 }
 
-type deliveryRows[T any] struct {
+// indexedRows shares immutable selection results between readers of the
+// same table. A changed group is rebuilt from the caller's pinned generation.
+type indexedRows[T any] struct {
 	mu sync.Mutex
-	deliveryGroup[T]
-	groups map[int64]deliveryGroup[T]
+	rowGroup[T]
+	groups map[int64]rowGroup[T]
 }
 
-type deliveryGroup[T any] struct {
+type rowGroup[T any] struct {
 	stamp [2][32]byte
 	rows  []T
 }
 
 // Imported job control rows can live in JobSpec under the same encoded
 // row number. References from control to the original spec are immutable.
-func deliveryStamp(v *paged.View, table string, lo, hi int64) ([2][32]byte, bool, error) {
+func rowStamp(v *paged.View, table string, lo, hi int64) ([2][32]byte, bool, error) {
 	first := store.Column(table, lo, "data")
 	first.Ordinal = 0
 	last := store.AfterRow(table, hi)
@@ -130,8 +133,8 @@ func deliveryStamp(v *paged.View, table string, lo, hi int64) ([2][32]byte, bool
 
 // Recheck only changed groups when a job changes or a receiver acknowledges
 // delivery. Seek to the next occupied group to handle sparse row numbers.
-func (idx *deliveryRows[T]) read(v *paged.View, table string, selectRow func(*paged.View, int64) (T, bool, error)) ([]T, error) {
-	stamp, indexed, err := deliveryStamp(v, table, math.MinInt64, math.MaxInt64)
+func (idx *indexedRows[T]) read(v *paged.View, table string, selectRow func(*paged.View, int64) (T, bool, error)) ([]T, error) {
+	stamp, indexed, err := rowStamp(v, table, math.MinInt64, math.MaxInt64)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +143,7 @@ func (idx *deliveryRows[T]) read(v *paged.View, table string, selectRow func(*pa
 	if indexed && stamp == idx.stamp {
 		return idx.rows, nil
 	}
-	groups := map[int64]deliveryGroup[T]{}
+	groups := map[int64]rowGroup[T]{}
 	var rows []T
 	var after paged.Key
 	for {
@@ -154,13 +157,13 @@ func (idx *deliveryRows[T]) read(v *paged.View, table string, selectRow func(*pa
 		start := row &^ 63
 		end := start + 63
 		after = store.AfterRow(table, end)
-		part, _, err := deliveryStamp(v, table, start, end)
+		part, _, err := rowStamp(v, table, start, end)
 		if err != nil {
 			return nil, err
 		}
 		group, ok := idx.groups[start]
 		if !indexed || !ok || group.stamp != part {
-			group = deliveryGroup[T]{stamp: part}
+			group = rowGroup[T]{stamp: part}
 			for more && row <= end {
 				item, keep, err := selectRow(v, row)
 				if err != nil {
@@ -190,7 +193,55 @@ func pendingCompletion(v *paged.View, row int64) (int64, bool, error) {
 	return row, !outcome.Delivered, err
 }
 
-func replacementJob(v *paged.View, row int64) (replacement, bool, error) {
+// A pre-index seed has a worker copy without output, input, dependency
+// or checkpoint file lists. Cache the scalar fields by content so changed
+// control groups and restored snapshots can safely reuse them. Only seed
+// rows enter this cache. Decode a fresh copy for pointers escaping to callers.
+type importedReport struct {
+	store.JobWaitFields
+	BuildPauseDeadlines map[string]time.Time `json:"build_pause_deadlines,omitempty"`
+	Spec                struct {
+		Logs            string     `json:"logs"`
+		Supersedes      string     `json:"supersedes"`
+		Deadline        *time.Time `json:"deadline"`
+		ExpectedMinutes float64    `json:"expected_minutes"`
+	}
+}
+
+func (idx *deliveryIndex) importedFacts(v *paged.View, j *pagedJob) (store.JobLinks, store.JobWaitFields, error) {
+	if j.SpecRef < 1<<63 {
+		return originalFacts(v, j)
+	}
+	key := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef, Seq: 2}
+	found, err := v.Seek(key)
+	if err == io.EOF || err == nil && found.Key != key {
+		err = paged.ErrMissing
+	}
+	var report importedReport
+	if err != nil {
+		return store.JobLinks{}, report.JobWaitFields, err
+	}
+	if raw, ok := idx.imported.Load(found.Digest); ok {
+		err = json.Unmarshal(raw.([]byte), &report)
+	} else if err = readJSON(v, key, &report); err == nil {
+		var raw []byte
+		raw, err = json.Marshal(report)
+		if err == nil {
+			idx.imported.Store(found.Digest, raw)
+		}
+	}
+	if err != nil {
+		return store.JobLinks{}, store.JobWaitFields{}, err
+	}
+	if !j.WorkerUpdated && j.StartBuildWait != nil {
+		j.BuildPauseDeadlines = report.BuildPauseDeadlines
+	}
+	report.Deadline, report.ExpectedMinutes = report.Spec.Deadline, report.Spec.ExpectedMinutes
+	report.NoLogs = report.Spec.Logs == "none"
+	return store.References((*store.PagedJob)(j), report.Spec.Supersedes), report.JobWaitFields, nil
+}
+
+func (idx *deliveryIndex) replacementJob(v *paged.View, row int64) (replacement, bool, error) {
 	indexed, err := hasJobFacts(v)
 	if err != nil {
 		return replacement{}, false, err
@@ -213,7 +264,7 @@ func replacementJob(v *paged.View, row int64) (replacement, bool, error) {
 	if !indexed {
 		// An older voter can still have a terminal row left behind
 		// after its seed was removed. It can no longer replace a job.
-		links, _, err = originalFacts(v, &j)
+		links, _, err = idx.importedFacts(v, &j)
 		if errors.Is(err, paged.ErrMissing) && j.State.Terminal() {
 			return replacement{}, false, nil
 		}
@@ -332,7 +383,7 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 			}
 		} else {
 			if superseded == nil {
-				links, err := s.index.replacements.read(v, store.Jobs, replacementJob)
+				links, err := s.index.replacements.read(v, store.Jobs, s.index.replacementJob)
 				if err != nil {
 					return err
 				}
@@ -414,7 +465,7 @@ func (m *Member) CompletionHeads(ctx context.Context, now time.Time) (heads []co
 		}
 		for _, lane := range scan.lanes {
 			if d := lane.head; d != nil {
-				j, err := waitJob(v, d.id)
+				j, err := m.exec.deliveries.waitJob(v, d.id)
 				if err != nil {
 					return err
 				}
