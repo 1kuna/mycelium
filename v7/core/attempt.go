@@ -72,7 +72,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				launchWait, outcome = true, contract.OutcomePlanned
 			case contract.CauseDarwinPlainJobIsolation:
 				launchWait = a.Phase == contract.PhaseRefused && a.StartedAt == nil
-			case "launch_unavailable", "launcher_failed", "supervisor_failed":
+			case "launcher_failed", "supervisor_failed":
 				launchRetry = true
 			}
 		}
@@ -201,7 +201,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
-	case outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused && lastLaunchStep != "":
+	case outcome == contract.OutcomeHostFault && a.StartedAt == nil && lastLaunchStep != "":
 		m := w.machine(a.Machine)
 		hold := contract.LaunchFailure{
 			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
@@ -233,6 +233,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 		} else if headroom && cause.Code == contract.CauseDiskHeadroom {
 			w.waitForDisk(j, a.Machine, cause)
+		} else if headroom && cause.Code == contract.CauseMemoryHeadroom {
+			w.waitForRAM(j, a.Machine, cause)
 		} else {
 			deferWorker(j, a.Machine, cause, w.now)
 		}
@@ -288,7 +290,7 @@ func launchFailureStep(cause *contract.Cause) string {
 		return "received the launch grant"
 	case "attempt_dirs":
 		return "recorded attempt custody"
-	case "launch_failed":
+	case "launch_failed", "launch_unavailable":
 		return "prepared the attempt for launch"
 	default:
 		return ""
@@ -304,18 +306,30 @@ func recordRefusal(j *store.Job, machine string) {
 	j.Refused = refused
 }
 
-func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause) {
-	sample := w.checkinEvidence
-	if w.reportFence != machine {
-		if m := w.q.machines[machine]; m != nil {
-			sample = m.sample
-		}
+func (w *txn) refusalSample(machine string) contract.Sample {
+	if w.reportFence == machine {
+		return w.checkinEvidence
 	}
+	if m := w.q.machines[machine]; m != nil {
+		return m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB)
+	}
+	return contract.Sample{}
+}
+
+func (w *txn) waitForRAM(j *store.Job, machine string, cause *contract.Cause) {
+	j.RAMRetries = maps.Clone(j.RAMRetries)
+	if j.RAMRetries == nil {
+		j.RAMRetries = make(map[string]contract.RAMRetry)
+	}
+	j.RAMRetries[machine] = w.refusalSample(machine).RAMRetry(cmp.Or(cause.Reason, causeText(cause)))
+}
+
+func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause) {
 	j.DiskRetries = maps.Clone(j.DiskRetries)
 	if j.DiskRetries == nil {
 		j.DiskRetries = make(map[string]contract.DiskRetry)
 	}
-	j.DiskRetries[machine] = sample.DiskRetry(cmp.Or(cause.Reason, causeText(cause)))
+	j.DiskRetries[machine] = w.refusalSample(machine).DiskRetry(cmp.Or(cause.Reason, causeText(cause)))
 }
 
 // Keep the deadline and public cause for each worker independently. The

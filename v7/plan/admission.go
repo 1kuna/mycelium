@@ -98,7 +98,7 @@ func (p *pass) admit(a admission, commit bool) verdict {
 				result.deficit = "waiting for a builder core"
 			}
 		}
-		if m.v.Environments[a.key].State != contract.EnvironmentBuilding && m.v.BuildRAM == 0 && !m.builderRoom() {
+		if m.v.Environments[a.key].State != contract.EnvironmentBuilding && m.v.BuildRAM == 0 && !m.builderRoom(a.key) {
 			result.deficit = "waiting for builder memory"
 		}
 	}
