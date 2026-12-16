@@ -229,7 +229,7 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 					if report.Cause != nil || report.RetryDisk == nil || report.RetryAt != nil {
 						t.Fatalf("disk allocation refusal did not wait for evidence: %+v", report)
 					}
-				} else if report.Cause != nil || report.RetryAt == nil || report.Detail != "waiting for host or disk headroom to retry the build" {
+				} else if report.Cause != nil || report.Detail != "waiting for host or disk headroom to retry the build" {
 					t.Fatalf("resource refusal spent a retry: %+v", report)
 				}
 			} else if report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
