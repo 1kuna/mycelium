@@ -871,11 +871,9 @@ func TestColdWheelImageJournalsOnlyTheBuildBeforeLaunchFallback(t *testing.T) {
 		return ""
 	}
 	req.CacheOnly = true
-	unlock := cache.public.lockKey(req.Recipe.Key)
 	_, err := cache.public.preparePublic(t.Context(), req)
-	unlock()
 	if err == nil || len(events) != 0 {
-		t.Fatalf("busy image lock produced events %v and error %v", events, err)
+		t.Fatalf("missing cache-only image produced events %v and error %v", events, err)
 	}
 	req.CacheOnly, buildError = false, installerError
 	if _, err := cache.public.preparePublic(t.Context(), req); !errors.Is(err, installerError) ||
@@ -892,6 +890,32 @@ func TestColdWheelImageJournalsOnlyTheBuildBeforeLaunchFallback(t *testing.T) {
 	if err != nil || !slices.Equal(artifacts, []string{"environment:sha256:" + act.Key}) {
 		t.Fatalf("published image retention evidence = %v, %v", artifacts, err)
 	}
+	synctest.Test(t, func(t *testing.T) {
+		req := contract.EnvRequest{Recipe: req.Recipe, CacheOnly: true}
+		// Open the published cache in the bubble so the key gate belongs
+		// to the same scheduler as the waiter.
+		warmCache := newCacheAt(cache.public.root, nil, nil, contract.SystemClock{})
+		unlock := warmCache.lockKey(req.Recipe.Key)
+		result := make(chan error, 1)
+		go func() {
+			warm, err := warmCache.preparePublic(t.Context(), req)
+			if err == nil {
+				warmCache.Release(warm.Key)
+			}
+			result <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			unlock()
+			t.Fatalf("required cache-only image returned before lock release: %v", err)
+		default:
+		}
+		unlock()
+		if err := <-result; err != nil {
+			t.Fatalf("required image unavailable after lock release: %v", err)
+		}
+	})
 }
 
 func TestAttemptOnlyWheelBuildSkipsSharedImages(t *testing.T) {

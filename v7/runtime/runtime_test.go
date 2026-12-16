@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1032,6 +1033,48 @@ func TestSidecarExitingEarlyFailsAttempt(t *testing.T) {
 	s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", "exit 1"}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
 	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 125 {
 		t.Fatalf("exit %+v", e)
+	}
+}
+
+func TestSidecarSlowReadinessResponse(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) != 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		time.Sleep(1100 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}
+	if cause := awaitReady(m, nil, nil, nil); cause != "" {
+		t.Fatal(cause)
+	}
+}
+
+func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
+	started, canceled := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(canceled)
+	}))
+	defer server.Close()
+	terms := make(chan struct{})
+	result := make(chan string, 1)
+	go func() {
+		result <- awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, nil, nil, terms)
+	}()
+	<-started
+	close(terms)
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stopping the attempt did not cancel its readiness request")
+	}
+	if cause := <-result; cause != "attempt stopped before its sidecars were ready" {
+		t.Fatal(cause)
 	}
 }
 

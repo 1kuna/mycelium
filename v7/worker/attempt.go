@@ -810,7 +810,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if pressure != nil {
 		cause = pressure
 	}
-	if !cause.ReservationSuperseded() {
+	if cause.Code == contract.CauseDiskHeadroom {
+		w.requestSample()
+	} else if !cause.ReservationSuperseded() {
 		w.refreshAfterLaunchFault(cause)
 	}
 	if err != nil {

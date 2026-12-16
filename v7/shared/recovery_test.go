@@ -25,6 +25,8 @@ import (
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"modernc.org/sqlite"
+
+	"mycelium/v7/internal/testhost"
 )
 
 var barrierID atomic.Uint64
@@ -275,6 +277,7 @@ func TestInterruptedReseed(t *testing.T) {
 	path := filepath.Join(dir, "raft.db")
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestInterruptedReseed$")
 	cmd.Env = append(os.Environ(), "MYCE_TEST_RESEED="+path)
+	testhost.InheritSlot(cmd)
 	output, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != crash {
@@ -358,6 +361,7 @@ func TestBootstrapSyncCrash(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "raft.db")
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBootstrapSyncCrash$")
 		cmd.Env = append(os.Environ(), "MYCE_TEST_LOG_SYNC="+path, fmt.Sprintf("MYCE_TEST_LOG_STEP=%d", step))
+		testhost.InheritSlot(cmd)
 		out, err := cmd.CombinedOutput()
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) || exit.ExitCode() != crash {
@@ -377,6 +381,7 @@ func TestBootstrapSyncCrash(t *testing.T) {
 			// just after it unlinks the abandoned witness.
 			retry := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBootstrapSyncCrash$")
 			retry.Env = append(os.Environ(), "MYCE_TEST_LOG_SYNC="+path, "MYCE_TEST_LOG_STEP=cleanup")
+			testhost.InheritSlot(retry)
 			out, err := retry.CombinedOutput()
 			if !errors.As(err, &exit) || exit.ExitCode() != crash {
 				t.Fatalf("missed recovery unlink: %v %s", err, out)
@@ -1022,6 +1027,7 @@ func TestBootstrapBeforeAttribute(t *testing.T) {
 	path := filepath.Join(dir, "raft.db")
 	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBootstrapBeforeAttribute$")
 	child.Env = append(os.Environ(), "MYCE_BEFORE_ATTRIBUTE="+path)
+	testhost.InheritSlot(child)
 	output, err := child.CombinedOutput()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != crash {

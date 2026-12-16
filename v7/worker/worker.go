@@ -71,9 +71,8 @@ type Config struct {
 	Version string
 	Bound   func() // optional notification after the queue accepts the session
 
-	BinarySHA256    string
-	WorkerService   string
-	ActivateService func(context.Context) error
+	BinarySHA256  string
+	WorkerService string
 
 	// Upgrade replaces this binary with the release a check-in names. When it
 	// returns nil, Run calls Restart, or returns ErrUpgraded if Restart is nil.
@@ -183,7 +182,6 @@ type worker struct {
 	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	upgraded          bool
-	serviceRestart    bool
 	// startMu is held across Runner.Start; reexec, set under it once the
 	// binary is replaced, keeps any further start from beginning.
 	startMu     sync.Mutex
@@ -264,9 +262,6 @@ func (w *worker) run(ctx context.Context) error {
 	signals := w.cfg.Prober.Signals()
 	for {
 		w.cycle(ctx)
-		if w.serviceRestart {
-			return nil
-		}
 		if w.upgraded {
 			if w.cfg.Restart != nil {
 				w.stopPreparation()
@@ -918,19 +913,7 @@ func (w *worker) cycle(ctx context.Context) {
 	w.upgrade(ctx, reply.Release)
 	w.mu.Lock()
 	w.left = reply.Leaving && len(w.attempts) == 0
-	idle := len(w.attempts) == 0 && w.preparation == nil && len(w.buildCleanup) == 0
 	w.mu.Unlock()
-
-	// Only this loop accepts launches. Check after applying this reply and
-	// hold the custody lock until the manager has queued our restart.
-	if activate := w.cfg.ActivateService; activate != nil && idle && ready && !reply.Leaving &&
-		!w.upgraded && !c.Retry && len(w.legacyReleases) == 0 && w.ledgerComplete() {
-		if err := activate(ctx); err != nil {
-			log.Printf("worker: pending service change: %v", err)
-		} else {
-			w.serviceRestart = true
-		}
-	}
 }
 
 // requestDisk runs after the queue has supplied current cache custody. A

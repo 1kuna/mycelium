@@ -206,7 +206,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		vars = append(vars, key+"="+value)
 	}
 	slices.Sort(vars)
-	output, err := sendWindowsLaunch(ctx, listener, windowsLaunch{
+	output, err := sendWindowsLaunch(ctx, proc.Process, listener, windowsLaunch{
 		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer,
 	})
 	if err != nil {

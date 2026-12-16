@@ -109,6 +109,11 @@ stops changing. Mycelium doesn't predict completion.
 
 ## Extension checks
 
+Use `myce extension check --static FOLDER` to validate a recipe and
+`myce extension add FOLDER` to register it. `myce extension list` reads
+the queue registry. For a worker's cached qualification, add
+`--gpu PLATFORM` and, when needed, `--environment-cache DIR`.
+
 `myce extension check --gpu PLATFORM --device N --digest SHA256 NAME@VERSION`
 runs an exact-digest check on the worker. From elsewhere, submit the useful
 job with `extension: NAME@VERSION` and `extension_digest`; the queue checks the
