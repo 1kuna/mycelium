@@ -429,6 +429,10 @@ func TestLaunchWaitsForProcessCapacity(t *testing.T) {
 	testLaunchWaitsForSupervisor(t, contract.CauseProcessCapacity)
 }
 
+func TestLaunchWaitsForDescriptorCapacity(t *testing.T) {
+	testLaunchWaitsForSupervisor(t, contract.CauseDescriptorCapacity)
+}
+
 func TestLaunchWaitsForSupervisorAccess(t *testing.T) {
 	testLaunchWaitsForSupervisor(t, contract.CauseSupervisorAccess)
 }

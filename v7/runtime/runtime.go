@@ -140,6 +140,10 @@ func supervisorAccessError(err error) bool {
 	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EACCES)
 }
 
+func descriptorCapacityError(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)
+}
+
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if err := r.init(); err != nil {
 		return nil, launchError(err, launchUnavailable)
@@ -243,32 +247,10 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		// installer output and the public exit cause.
 		cmd.Stderr = os.Stderr
 	}
-	out, err := cmd.StdoutPipe()
+	out, hold, exitR, err := startSupervisorCommand(cmd, mounts, leases, os.Pipe)
 	if err != nil {
 		g.close()
 		return nil, err
-	}
-	// The supervisor waits for durable custody before allowing any payload
-	// to run. Attach environment mounts first so setup can refuse safely.
-	hold, err := cmd.StdinPipe()
-	if err != nil {
-		g.close()
-		return nil, err
-	}
-	// The supervisor sends this process the exit on its own pipe, so a disk
-	// too full for its record file never hides the command's exit from us.
-	exitR, exitW, err := os.Pipe()
-	if err != nil {
-		g.close()
-		return nil, err
-	}
-	cmd.ExtraFiles = append(append([]*os.File{exitW}, mounts...), leases...)
-	err = cmd.Start()
-	exitW.Close()
-	if err != nil {
-		exitR.Close()
-		g.close()
-		return nil, processStartError(fmt.Errorf("runtime: start supervisor: %w", err))
 	}
 	for _, mount := range mounts {
 		_ = mount.Close()
@@ -276,6 +258,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
+		defer out.Close()
 		relay(out, s.Logs)
 	}()
 	abort := func(err error) (contract.Process, error) {
@@ -329,16 +312,53 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}); err != nil {
 		return abort(fmt.Errorf("runtime: authorize supervisor: %w", err))
 	}
-	// For a disposable attempt Cmd.Wait owns the write end until exit.
+	// A disposable attempt keeps the write end until exit.
 	// A crash closes it in the kernel, even if no cleanup code runs.
 	if !r.cfg.Disposable {
 		hold.Close()
 	}
 	go proc.watch(func() error {
-		<-relayed // Wait closes the pipe: read it to the end first
+		if r.cfg.Disposable {
+			defer hold.Close()
+		}
+		<-relayed
 		return cmd.Wait()
 	})
 	return proc, nil
+}
+
+// The supervisor receives the authorization on stdin and sends the exit on
+// a separate pipe. Own all ends until Start so a partial allocation can be
+// unwound immediately, without waiting for the file finalizers to free capacity.
+func startSupervisorCommand(cmd *exec.Cmd, mounts, leases []*os.File, openPipe func() (*os.File, *os.File, error)) (out, hold, exit *os.File, err error) {
+	var pipes [3][2]*os.File
+	for i := range pipes {
+		r, w, err := openPipe()
+		if err != nil {
+			for _, earlier := range pipes[:i] {
+				earlier[0].Close()
+				earlier[1].Close()
+			}
+			return nil, nil, nil, supervisorDescriptorError(err)
+		}
+		pipes[i] = [2]*os.File{r, w}
+	}
+	out, stdout := pipes[0][0], pipes[0][1]
+	stdin, hold := pipes[1][0], pipes[1][1]
+	exit, exitChild := pipes[2][0], pipes[2][1]
+	cmd.Stdout, cmd.Stdin = stdout, stdin
+	cmd.ExtraFiles = append(append([]*os.File{exitChild}, mounts...), leases...)
+	err = cmd.Start()
+	stdout.Close()
+	stdin.Close()
+	exitChild.Close()
+	if err != nil {
+		out.Close()
+		hold.Close()
+		exit.Close()
+		return nil, nil, nil, processStartError(fmt.Errorf("runtime: start supervisor: %w", err))
+	}
+	return out, hold, exit, nil
 }
 
 // OverlayViewsIdle checks for mount creators or supervisors in the handoff

@@ -28,6 +28,7 @@ func TestWindowsProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing
 	for errno, code := range map[error]string{
 		windows.ERROR_MAX_THRDS_REACHED:   contract.CauseProcessCapacity,
 		windows.ERROR_NO_SYSTEM_RESOURCES: contract.CauseProcessCapacity,
+		windows.ERROR_TOO_MANY_OPEN_FILES: contract.CauseDescriptorCapacity,
 		windows.ERROR_FILE_NOT_FOUND:      contract.CauseSupervisorAccess,
 		windows.ERROR_ACCESS_DENIED:       contract.CauseSupervisorAccess,
 		windows.ERROR_LOGON_FAILURE:       launchUnavailable,
