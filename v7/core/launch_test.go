@@ -370,3 +370,55 @@ func TestRAMAllocationWaitsForRecovery(t *testing.T) {
 		t.Fatalf("new headroom did not retry the original job: %+v", retry)
 	}
 }
+
+func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"},
+			CPUCores: 1, Environment: &contract.EnvironmentRecipe{Key: "image", Backend: "uv", LockFile: "pylock.toml"}}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.WheelImages = true
+	c := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Ready: []string{"image"},
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}}
+	check := func() contract.CheckinReply {
+		t.Helper()
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	check()
+	j := e.submit(spec("x"))
+	e.tick()
+	first := find(check(), contract.ActStart)
+	if first == nil {
+		t.Fatal("verified image route did not start")
+	}
+	const reason = "the worker could not verify access to the protected environment copy"
+	inv.WheelImages, inv.WheelImageViewFailure = false, reason
+	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady,
+		DetailCode: contract.EnvironmentViewWithdrawn, Reason: reason}
+	c.Attempts = []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause}}
+	check()
+	e.tick()
+	if retry := find(check(), contract.ActStart); retry != nil {
+		t.Fatalf("granted a protected environment after capability withdrawal: %+v", retry)
+	}
+	got := e.job(j.ID)
+	if got.State != contract.StateQueued || got.ExecutionCause == nil || *got.ExecutionCause != *cause || got.Losses != 0 {
+		t.Fatalf("capability withdrawal lost the job or its reason: %+v", got)
+	}
+	inv.WheelImages, inv.WheelImageViewFailure = true, ""
+	c.Attempts = nil
+	check()
+	e.tick()
+	retry := find(check(), contract.ActStart)
+	if retry == nil || retry.Ref.Job != j.ID {
+		t.Fatalf("fresh proof should make the route eligible without waiting: %+v", retry)
+	}
+}

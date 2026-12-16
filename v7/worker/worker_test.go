@@ -3482,6 +3482,9 @@ func TestLaunchRetriesLateViewFailureWithCopy(t *testing.T) {
 					t.Fatalf("start refusal cause = %+v, want %s", r.Cause, want)
 				}
 				if want == contract.CauseEnvironmentNotReady {
+					if r.Cause.DetailCode != contract.EnvironmentViewWithdrawn {
+						t.Fatalf("missing evidence of the withdrawn capability: %+v", r.Cause)
+					}
 					h.w.mu.Lock()
 					inv := h.w.inventory
 					h.w.mu.Unlock()

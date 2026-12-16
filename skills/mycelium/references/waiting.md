@@ -131,6 +131,8 @@ background build pauses it while the worker is running its installer and
 reporting progress on its preparation receipt.
 Waiting for a build slot, disk headroom, an installer lock or a retry
 consumes the window. `start_by` and `give_up_at` never pause.
+When a worker withdraws verified wheel-image support after a launch refusal,
+protected image grants wait for the worker to prove that capability again.
 After an attempt reports a disk allocation refusal, that worker waits for a
 fresh reading that shows more disk room. Other workers can still pick up the job.
 For a cold isolated Python build, `myce status` shows the bytes needed

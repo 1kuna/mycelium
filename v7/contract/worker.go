@@ -531,6 +531,8 @@ const BuildCleanupStopFailed = "installer_stop_failed"
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 
+const EnvironmentViewWithdrawn = "wheel_image_view_withdrawn"
+
 const (
 	CauseDiskHeadroom   = "disk_headroom"
 	CauseMemoryHeadroom = "memory_headroom"
