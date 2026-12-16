@@ -3250,8 +3250,12 @@ func TestHostProfilePreparation(t *testing.T) {
 	report.Cause = &contract.Cause{Code: contract.CauseBuildCleanup,
 		Class: "host", Operation: "environment", DetailCode: contract.BuildCleanupStopFailed}
 	req.Environments["isolated"] = report
+	req.Environments["attempt/other/1"] = contract.EnvironmentPreparation{
+		State: contract.EnvironmentBuilding, CleanupRAM: 1 << 30,
+		Cause: &contract.Cause{Code: contract.CauseBuildCleanup, Class: "host", Operation: "environment"},
+	}
 	check()
-	if h := hold(); h == nil || h.Owner != contract.OwnerOperator || h.Next == "" || h.ReservedBytes != grant {
+	if h := hold(); h == nil || h.Owner != contract.OwnerOperator || h.Next == "" || h.ReservedBytes != grant+1<<30 {
 		t.Fatalf("missing escalation after a proven stop failure: %+v", h)
 	}
 	req.Environments, req.BuildRAM = nil, 0

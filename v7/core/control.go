@@ -549,21 +549,24 @@ func (q *Queue) readHostState(machine string) (contract.HostState, error) {
 // Only a new report can release the RAM.
 func (m *machine) buildCleanupHold() *contract.BuildCleanupHold {
 	var pending *contract.BuildCleanupHold
+	reserved := m.buildRAM
 	for _, key := range slices.Sorted(maps.Keys(m.environments)) {
 		report := m.environments[key]
 		if report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup {
 			continue
 		}
-		hold := &contract.BuildCleanupHold{Cause: *report.Cause, ReservedBytes: max(m.buildRAM, report.CleanupRAM)}
+		reserved += report.CleanupRAM
+		hold := &contract.BuildCleanupHold{Cause: *report.Cause, Owner: contract.OwnerMycelium}
 		if report.Cause.DetailCode == contract.BuildCleanupStopFailed {
 			hold.Owner = contract.OwnerOperator
 			hold.Next = "Drain the host and inspect the failed installer stop in worker logs. Confirm cleanup before resuming."
-			return hold
 		}
-		if pending == nil {
-			hold.Owner = contract.OwnerMycelium
+		if pending == nil || pending.Owner != contract.OwnerOperator && hold.Owner == contract.OwnerOperator {
 			pending = hold
 		}
+	}
+	if pending != nil {
+		pending.ReservedBytes = reserved
 	}
 	return pending
 }

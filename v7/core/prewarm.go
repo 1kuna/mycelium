@@ -162,6 +162,9 @@ func (q *Queue) settleBuilds(w *txn) {
 // A registration can protect cached files without reserving a builder.
 func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live map[string]string) {
 	for key, report := range c.Environments {
+		if report.Cause != nil && report.Cause.Code == contract.CauseBuildCleanup {
+			continue
+		}
 		if _, needed := live[key]; needed {
 			continue
 		}

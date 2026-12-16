@@ -19,6 +19,42 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestCgroupKillReportsBlockedDrain(t *testing.T) {
+	for _, state := range []string{"D", "R"} {
+		t.Run(state, func(t *testing.T) {
+			g := &cgroupGroup{path: t.TempDir()}
+			events := filepath.Join(g.path, "cgroup.events")
+			write := func(path, content string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(events, "populated 1\n")
+			write(filepath.Join(g.path, "cgroup.threads"), "42\n")
+			var scans int
+			err := g.waitKilled(func(tid int) ([]string, error) {
+				if tid != 42 {
+					t.Fatalf("unexpected cgroup thread %d", tid)
+				}
+				scans++
+				if scans == 3 {
+					write(events, "populated 0\n")
+				}
+				fields := make([]string, 20)
+				fields[0], fields[19] = state, "123"
+				return fields, nil
+			})
+			if state == "D" && (!errors.Is(err, errDrainBlocked) || scans != 2) {
+				t.Fatalf("unchanged blocked threads: %d scans, error %v", scans, err)
+			}
+			if state == "R" && (err != nil || scans != 3) {
+				t.Fatalf("runnable thread should reach actual exit: %d scans, error %v", scans, err)
+			}
+		})
+	}
+}
+
 func TestDRMMemoryCountsClientsPerCard(t *testing.T) {
 	proc := t.TempDir()
 	for _, dir := range []string{"fd", "fdinfo"} {

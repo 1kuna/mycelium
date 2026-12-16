@@ -24,6 +24,36 @@ type preparation struct {
 	done       chan struct{}
 }
 
+type preparationCleanup struct {
+	id      string
+	ram     uint64
+	since   time.Time
+	pending *env.BuildCleanupPending
+}
+
+func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key string, pending *env.BuildCleanupPending, elapsed time.Duration, ram uint64) map[string]contract.EnvironmentPreparation {
+	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup,
+		Reason: "waiting for the isolated installer stop request to return"}
+	if pending != nil {
+		if returned, err := pending.StopResult(); err != nil {
+			cause.DetailCode = contract.BuildCleanupStopFailed
+			cause.Reason = "the isolated installer stop did not clear the process tree"
+			var failure *contract.CauseError
+			if errors.As(err, &failure) && failure.Cause.Code == "custody_unresolved" && failure.Cause.Reason != "" {
+				cause.Reason = failure.Cause.Reason
+			}
+		} else if returned {
+			cause.Reason = "the isolated installer stop request returned; waiting for process exit"
+		}
+	}
+	if reports == nil {
+		reports = make(map[string]contract.EnvironmentPreparation)
+	}
+	reports[key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, Cause: cause,
+		Detail: cause.Reason, CleanupElapsed: elapsed, CleanupRAM: ram}
+	return reports
+}
+
 // Count custody, including pre-start records recovered before the first
 // check-in. A canceled setup holds its slot until its installer exits.
 func (w *worker) setupFreeLocked() int {
@@ -56,7 +86,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	r := reply.Recipe
-	if w.noRetainedData || r == nil || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
+	if w.noRetainedData || r == nil || len(w.buildCleanup) > 0 || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
 		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
@@ -105,10 +135,10 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	w.mu.Lock()
 	var pending *env.BuildCleanupPending
 	if errors.As(err, &pending) {
-		w.buildCleanup = append(w.buildCleanup, pending)
+		w.buildCleanup = append(w.buildCleanup, preparationCleanup{p.id, ram, w.clock.Now(), pending})
 	}
 	w.preparation = nil
-	if cancellation := context.Cause(ctx); err != nil && !errors.Is(cancellation, context.Canceled) {
+	if cancellation := context.Cause(ctx); err != nil && pending == nil && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
 		// Keep a completed failure when cancellation or cleanup races with it.
 		buildFailed := failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode != "" || env.IsInstallerExit(err)
@@ -173,6 +203,17 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		reported = report.Cause
 	}
 	w.mu.Unlock()
+	if pending != nil {
+		// Publish a stop failure promptly. Check-in retains the reservation
+		// until both the stop and exit receipts have arrived.
+		go func() {
+			select {
+			case <-w.ctx.Done():
+			case <-pending.KillReturned:
+				w.poke()
+			}
+		}()
+	}
 	if reported != nil {
 		log.Printf("worker: environment %.12q: %s: %s; error: %.1024q", p.key, reported.DetailCode, reported.Reason, environmentErrorText(err))
 	}
