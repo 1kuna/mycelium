@@ -769,6 +769,7 @@ type JobView struct {
 	Ephemeral   bool       // job-owned data must stay under its attempt's private root
 
 	DiskRetries map[string]DiskRetry `json:"-"`
+	RAMRetries  map[string]RAMRetry  `json:"-"`
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 

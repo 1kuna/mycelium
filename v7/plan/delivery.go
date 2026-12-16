@@ -64,6 +64,9 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	if retry, ok := j.DiskRetries[m.ID]; ok && retry.Waiting(m.Sample) {
 		return false
 	}
+	if retry, ok := j.RAMRetries[m.ID]; ok && retry.Waiting(m.Sample) {
+		return false
+	}
 	for _, variant := range j.Variants {
 		v := variant.ForInventory(m.Inventory)
 		if launchFailure(&j, m, v) != "" {
@@ -99,6 +102,9 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	}
 	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
 		return retry.Reason, true
+	}
+	if retry, ok := j.v.RAMRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
+		return retry.Reason, false
 	}
 	// Grants written before separate peaks were recorded still have
 	// their declared minimum, even though Expected holds the whole card.
