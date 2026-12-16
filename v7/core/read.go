@@ -119,6 +119,12 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
 	}
 	if report := out.Portability; report != nil {
+		if q.statusPeaks != nil && work != "" {
+			learnedPeaks, observations, err = q.reportPeaks(work)
+			if err != nil {
+				return contract.Job{}, err
+			}
+		}
 		if work != "" {
 			report.HostPeak = max(report.HostPeak, learnedPeaks.RAM)
 			report.DevicePeak = max(report.DevicePeak, learnedPeaks.Card)
@@ -388,7 +394,7 @@ func (q *Queue) pieceStatus(j *store.Job) (string, []string, []contract.PieceHol
 	}
 	var advice []string
 	for _, id := range j.Children {
-		if c := q.jobs[id]; c != nil {
+		if c := q.jobs[id]; c != nil && !tally.done[id] {
 			counts[c.State]++
 			if state, ok := q.plan.Environments[id]; ok && c.State == contract.StateQueued {
 				environments[state.State]++
@@ -403,7 +409,7 @@ func (q *Queue) pieceStatus(j *store.Job) (string, []string, []contract.PieceHol
 			}
 		}
 	}
-	text := fmt.Sprintf("%d/%d pieces accepted", tally.n, len(j.Children))
+	text := fmt.Sprintf("%d/%d pieces accepted", counts[contract.StateSucceeded], len(j.Children))
 	for _, state := range []contract.JobState{contract.StateRunning, contract.StateQueued, contract.StateStopping, contract.StatePaused, contract.StateCancelled, contract.StateFailed} {
 		if n := counts[state]; n > 0 {
 			text += fmt.Sprintf(", %d %s", n, state)
