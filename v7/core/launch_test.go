@@ -210,7 +210,7 @@ func TestUpgradeKeepsExistingHeadroomDelay(t *testing.T) {
 }
 
 func TestLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T) {
-	for _, code := range []string{"launch_failed", "launch_unavailable"} {
+	for _, code := range []string{"launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation} {
 		t.Run(code, func(t *testing.T) {
 			testLaunchFaultWaitsForChangedWorkerEvidence(t, code)
 		})

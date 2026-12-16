@@ -54,8 +54,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			switch cause.Code {
 			case contract.CauseLaunchBusy:
 				launchWait, outcome = true, contract.OutcomePlanned
-			case contract.CauseDarwinPlainJobIsolation:
-				launchWait = a.Phase == contract.PhaseRefused && a.StartedAt == nil
 			case "launcher_failed", "supervisor_failed":
 				launchRetry = true
 			}
@@ -268,7 +266,7 @@ func launchFailureStep(cause *contract.Cause) string {
 		return "received the launch grant"
 	case "attempt_dirs":
 		return "recorded attempt custody"
-	case "launch_failed", "launch_unavailable":
+	case "launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation:
 		return "prepared the attempt for launch"
 	default:
 		return ""
