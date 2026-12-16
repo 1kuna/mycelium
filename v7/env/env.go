@@ -1243,9 +1243,7 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	case <-ctx.Done():
 		canceled = ctx.Err()
 		if spec.IsolatedBuild {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			exit, err = stopBuildStep(stopCtx, p, done)
+			exit, err = stopBuildStep(context.WithoutCancel(ctx), p, done)
 			if err != nil {
 				return contract.AttemptReading{}, errors.Join(ctx.Err(), err)
 			}
@@ -1275,9 +1273,9 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	return reading, nil
 }
 
-var errBuildStepStillRunning = errors.New("isolated build did not stop before the cleanup deadline")
+var errBuildStepStillRunning = errors.New("isolated build cleanup is still pending")
 
-// BuildCleanupPending preserves evidence after the bounded stop returns.
+// BuildCleanupPending preserves custody when a stop fails or its caller leaves.
 // Both the kill and the process tree must finish before releasing a grant.
 type BuildCleanupPending struct {
 	KillReturned <-chan struct{}
@@ -1327,6 +1325,16 @@ func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract
 	case <-killReturned:
 	case <-ctx.Done():
 		return contract.Exit{}, errors.Join(ctx.Err(), pending)
+	}
+	// A recorded exit can arrive while Kill is returning, even when
+	// the stop itself failed. Keep that verdict when it is available.
+	select {
+	case exit := <-done:
+		return exit, nil
+	default:
+	}
+	if pending.stopErr != nil {
+		return contract.Exit{}, pending
 	}
 	select {
 	case exit := <-done:

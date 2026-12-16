@@ -36,7 +36,7 @@ func (r stalledBuildRunner) Start(_ context.Context, spec contract.ProcessSpec) 
 	return stalledBuildStep{done: r.done, stopErr: r.stopErr}, nil
 }
 
-func TestWorkerBuildCancellationDeadline(t *testing.T) {
+func TestWorkerBuildCancellationReportsFailedStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()
 		stopErr := errors.New("installer stop failed")
@@ -48,7 +48,7 @@ func TestWorkerBuildCancellationDeadline(t *testing.T) {
 		req := contract.EnvRequest{BuildRunning: func(bool) {}, BackgroundRAM: 1 << 30}
 		_, err := c.runIsolatedBuildStep(ctx, root, root, "uv", []string{"uv"}, nil, req, installerLock{})
 		var pending *BuildCleanupPending
-		if time.Since(start) != 2*time.Second || !errors.Is(err, context.Canceled) || !errors.As(err, &pending) || pending.Settled() {
+		if time.Since(start) != 0 || !errors.Is(err, context.Canceled) || !errors.As(err, &pending) || pending.Settled() {
 			t.Fatalf("cancellation after %s: %v", time.Since(start), err)
 		}
 		if returned, err := pending.StopResult(); !returned || !errors.Is(err, stopErr) {
@@ -64,7 +64,7 @@ func TestWorkerBuildCancellationDeadline(t *testing.T) {
 func TestCanceledIsolatedStepPreservesUnsettledCustody(t *testing.T) {
 	root := t.TempDir()
 	custody := filepath.Join(root, stepFile)
-	c := newCacheAt(root, nil, stalledBuildRunner{}, nil)
+	c := newCacheAt(root, nil, stalledBuildRunner{stopErr: errors.New("installer stop failed")}, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	ended := make(chan error, 1)
@@ -83,6 +83,40 @@ func TestCanceledIsolatedStepPreservesUnsettledCustody(t *testing.T) {
 	if _, err := os.Stat(custody); err != nil {
 		t.Fatalf("the still-running build lost custody: %v", err)
 	}
+}
+
+func TestCanceledIsolatedStepWaitsForSlowExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		custody := filepath.Join(root, stepFile)
+		runner := stalledBuildRunner{done: make(chan contract.Exit, 1)}
+		c := newCacheAt(root, nil, runner, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		ended := make(chan error, 1)
+		go func() {
+			_, err := c.runStep(ctx, contract.ProcessSpec{IsolatedBuild: true, Dirs: contract.AttemptDirs{Root: root}}, custody)
+			ended <- err
+		}()
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		select {
+		case err := <-ended:
+			t.Fatalf("the exit is pending after a successful stop: %v", err)
+		default:
+		}
+		if _, err := os.Stat(custody); err != nil {
+			t.Fatalf("the unsettled build lost custody: %v", err)
+		}
+		runner.done <- contract.Exit{Signaled: true}
+		var pending *BuildCleanupPending
+		if err := <-ended; !errors.Is(err, context.Canceled) || errors.As(err, &pending) {
+			t.Fatalf("the recorded exit should settle canceled setup: %v", err)
+		}
+		if _, err := os.Stat(custody); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("settled custody remains: %v", err)
+		}
+	})
 }
 
 type exitingInstallerRunner struct {
