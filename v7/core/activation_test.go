@@ -711,6 +711,51 @@ func TestActivationMissingLiveSpecs(t *testing.T) {
 	refusePartial(t, e, ids...)
 }
 
+func TestActivationCompletionQueue(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"first", "second", "third", "fourth"} {
+			j := &store.Job{ID: id, Spec: spec("run"), Notify: "done", State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Revision: 1}
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	next.Sequence++
+	must(t, e.data.Update(t.Context(), base, next, func(b *paged.Batch) error {
+		// Only the second candidate has a missing worker copy. The first
+		// would win the lane. Two later outcomes have lost their targets.
+		j, err := loadControl(b.View(), "second")
+		if err != nil {
+			return err
+		}
+		if err := b.Delete(paged.Key{Space: paged.JobSpec, Owner: j.SpecRef, Seq: 2}); err != nil {
+			return err
+		}
+		for _, n := range []int64{3, 4} {
+			if err := b.Delete(store.Column(store.CompletionDeliveries, n, "target")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	err = e.data.ReadActivation(t.Context(), func(v *paged.View) error {
+		return new(activation).scan(v, t0)
+	})
+	var partial partialRecords
+	if !errors.As(err, &partial) || !slices.Equal(partial, partialRecords{"fourth", "second", "third"}) ||
+		!strings.Contains(err.Error(), "second=CompletionHeads") {
+		t.Fatalf("incomplete delivery diagnostics: %v", err)
+	}
+}
+
 func TestActivationReaderFailures(t *testing.T) {
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {

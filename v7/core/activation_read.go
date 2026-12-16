@@ -126,36 +126,43 @@ func (x *activation) readRecords(v *paged.View, failures activationFailures, now
 	if _, _, err := view.reportPeaks(""); err != nil {
 		return fmt.Errorf("activation peaks: %w", err)
 	}
-	if err := planRows(v, store.SubmissionDeliveries, func(v *paged.View, n int64) error {
-		id, err := deliveryColumn(v, store.SubmissionDeliveries, n, "id")
-		if err != nil {
-			return err
-		}
-		if _, err := store.ReadSubmission(v, n); err != nil {
-			failures.add(id, "SubmissionOutcome")
-		}
-		for _, key := range []paged.Key{store.DeliveryTarget(n), store.DeliveryPrefix(n)} {
-			if err := v.Copy(key, io.Discard); err != nil {
-				failures.add(id, "SubmissionOutcome")
-			}
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
 	for _, table := range []string{store.SubmissionDeliveries, store.CompletionDeliveries} {
 		scan := deliveryScan{index: &e.deliveries}
-		if err := scan.scan(v, table, now, q.resultRetention(), false); err != nil {
-			return fmt.Errorf("activation %s: %w", table, err)
-		}
-		if table == store.CompletionDeliveries {
-			for _, lane := range scan.lanes {
-				if d := lane.head; d != nil {
-					if _, err := e.deliveries.completion(v, view, d, q.resultRetention()); err != nil {
-						failures.add(d.id, "CompletionHeads")
+		retention := q.resultRetention()
+		read := scan.reader(table, now, retention, false, func(d *deliveryCandidate) {
+			if table == store.CompletionDeliveries {
+				if _, err := e.deliveries.completion(v, view, d, retention); err != nil {
+					failures.add(d.id, "CompletionHeads")
+				}
+			}
+		})
+		// Walk the table directly so a broken row cannot stop index
+		// construction before the remaining obligations are checked.
+		if err := planRows(v, table, func(v *paged.View, n int64) error {
+			id, err := deliveryColumn(v, table, n, "id")
+			if err != nil {
+				return err
+			}
+			if err := read(v, n); err != nil {
+				if table == store.CompletionDeliveries {
+					failures.add(id, "CompletionHeads")
+				} else {
+					failures.add(id, "SubmissionHeads")
+				}
+			}
+			if table == store.SubmissionDeliveries {
+				if _, err := store.ReadSubmission(v, n); err != nil {
+					failures.add(id, "SubmissionOutcome")
+				}
+				for _, key := range []paged.Key{store.DeliveryTarget(n), store.DeliveryPrefix(n)} {
+					if err := v.Copy(key, io.Discard); err != nil {
+						failures.add(id, "SubmissionOutcome")
 					}
 				}
 			}
+			return v.Context().Err()
+		}); err != nil {
+			return fmt.Errorf("activation %s: %w", table, err)
 		}
 	}
 	return planErr

@@ -333,11 +333,12 @@ func deliveryColumn(v *paged.View, table string, n int64, col string) (string, e
 	return b.String(), err
 }
 
-func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retention time.Duration, countOnly bool) error {
-	s.lanes = map[string]*deliveryLane{}
+// reader resolves each candidate before retry scheduling and lane selection.
+// Offline validation uses the same reader with a different consumer.
+func (s *deliveryScan) reader(table string, now time.Time, retention time.Duration, countOnly bool, accept func(*deliveryCandidate)) func(*paged.View, int64) error {
 	submission := table == store.SubmissionDeliveries
 	var superseded map[string]bool
-	visit := func(v *paged.View, n int64) error {
+	return func(v *paged.View, n int64) error {
 		raw, err := deliveryColumn(v, table, n, "data")
 		if err != nil {
 			return err
@@ -430,11 +431,18 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 			s.failed++
 		}
 		if !countOnly {
-			s.consider(d, now)
+			accept(d)
 		}
 		return nil
 	}
-	if submission {
+}
+
+func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retention time.Duration, countOnly bool) error {
+	s.lanes = map[string]*deliveryLane{}
+	visit := s.reader(table, now, retention, countOnly, func(d *deliveryCandidate) {
+		s.consider(d, now)
+	})
+	if table == store.SubmissionDeliveries {
 		return planRows(v, table, visit)
 	}
 	pending, err := s.index.pending.read(v, table, pendingCompletion)
