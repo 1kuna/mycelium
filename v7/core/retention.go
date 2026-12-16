@@ -48,7 +48,16 @@ const (
 // live job still names (its parent, the job it supersedes, the job its
 // pieces wait on) stay, and pieces go only after their parent.
 func expiredJob(j *store.Job, cutoff time.Time, named func(string) bool, parentKept bool) bool {
-	return j.State.Terminal() && j.FinishedAt != nil && j.FinishedAt.Before(cutoff) && !named(j.ID) && !parentKept
+	return pastJobRetention(j, cutoff) && !named(j.ID) && !parentKept
+}
+
+func pastJobRetention(j *store.Job, cutoff time.Time) bool {
+	return j.State.Terminal() && j.FinishedAt != nil && j.FinishedAt.Before(cutoff)
+}
+
+func expiredObservation(v *paged.View, row int64, cutoff int64) (bool, error) {
+	at, err := readInt(v, store.Observations, row, "at")
+	return at < cutoff, err
 }
 
 // expiredAttempt reports whether an attempt's records may go: its release
@@ -488,8 +497,8 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 		var batch []contract.Observation
 		var err error
 		fold.next, err = scanRows(v, store.Observations, a.event.Ordinal, func(n int64) (bool, error) {
-			at, err := readInt(v, store.Observations, n, "at")
-			if err != nil || at >= a.event.Cutoff {
+			expired, err := expiredObservation(v, n, a.event.Cutoff)
+			if err != nil || !expired {
 				return false, err
 			}
 			o, err := readObservation(v, v, n)
@@ -578,7 +587,7 @@ func (a *adminCommand) prune(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case pruneMisses:
 		return pruneHead(v, t, c, store.CapacityMisses, f.Clock-int64(contract.CapacityWindow), finish)
 	case pruneCompletions:
-		return pruneCompletionRows(v, t, c, time.Unix(0, f.Clock).Add(-contract.WebhookRetention), finish)
+		return pruneCompletionRows(v, t, c, time.Unix(0, f.Clock), finish)
 	case pruneObservations:
 		return a.pruneObservations(t, c, &r, finish)
 	case pruneReferences:
@@ -663,10 +672,34 @@ func (a *adminCommand) pruneHistory(v *paged.View, t *store.PagedTx, c *paged.Cu
 	return finish()
 }
 
-// pruneCompletionRows removes completion deliveries of jobs that finished
-// before cutoff. Rows are created when a job finishes; a reopened job's
-// row has no finish and is passed over.
-func pruneCompletionRows(v *paged.View, t *store.PagedTx, c *paged.Cursor, cutoff time.Time, finish func() (bool, error)) (bool, error) {
+// A submission obligation ends on settlement. A completion receipt
+// prevents redelivery across reopen and re-finish, so only its current
+// finish time can start the retention clock.
+func expiredSubmission(d contract.SubmissionDelivery, now time.Time) bool {
+	return d.Outcome.Settled() || !now.Before(d.Payload.Expires())
+}
+
+type completionRetention uint8
+
+const (
+	completionReopened completionRetention = iota
+	completionRetained
+	completionExpired
+)
+
+func completionAge(v *paged.View, row int64, now time.Time) (completionRetention, error) {
+	finished, err := deliveryColumn(v, store.CompletionDeliveries, row, "finished")
+	if err != nil || finished == "" {
+		return completionReopened, err
+	}
+	at, err := time.Parse(time.RFC3339Nano, finished+"Z")
+	if err != nil || at.After(now.Add(-contract.WebhookRetention)) {
+		return completionRetained, err
+	}
+	return completionExpired, nil
+}
+
+func pruneCompletionRows(v *paged.View, t *store.PagedTx, c *paged.Cursor, now time.Time, finish func() (bool, error)) (bool, error) {
 	if c.Ordinal == pruneDecision {
 		return finish()
 	}
@@ -677,21 +710,18 @@ func pruneCompletionRows(v *paged.View, t *store.PagedTx, c *paged.Cursor, cutof
 	if !more {
 		return finish()
 	}
-	var id, finished bytes.Buffer
-	if err := store.CopyColumn(v, store.CompletionDeliveries, n, "finished", &finished); err != nil {
-		return false, err
-	}
-	if finished.Len() == 0 {
-		c.After = store.AfterRow(store.CompletionDeliveries, n)
-		return false, nil
-	}
-	at, err := time.Parse(time.RFC3339Nano, finished.String()+"Z")
+	age, err := completionAge(v, n, now)
 	if err != nil {
 		return false, err
 	}
-	if at.After(cutoff) {
+	switch age {
+	case completionReopened:
+		c.After = store.AfterRow(store.CompletionDeliveries, n)
+		return false, nil
+	case completionRetained:
 		return finish()
 	}
+	var id bytes.Buffer
 	if err := store.CopyColumn(v, store.CompletionDeliveries, n, "id", &id); err != nil {
 		return false, err
 	}

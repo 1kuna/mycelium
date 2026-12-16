@@ -1018,3 +1018,118 @@ func TestActivationCleanupInputs(t *testing.T) {
 	}
 	refusePartial(t, e, "expired", "demand", "demand/1/1/0", "demand/1/2/0")
 }
+
+func TestActivationCompletionReceipts(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"deadline", "reopened", "recent"} {
+			finished := t0.Add(-time.Hour)
+			if id != "recent" {
+				finished = t0.Add(-contract.WebhookRetention)
+			}
+			j := &store.Job{ID: id, Spec: spec("task"), Notify: "done", State: contract.StateFailed, Queued: finished, FinishedAt: &finished, Revision: 1}
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+			if err := tx.RecordCompletion(id, contract.WebhookOutcome{Delivered: true}); err != nil {
+				return err
+			}
+			if id == "reopened" {
+				j.State, j.FinishedAt, j.WaitingSince = contract.StateQueued, nil, t0
+				j.Revision++
+				if err := tx.PutJob(j); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	activationEdit(t, e, func(b *paged.Batch) error { return putJSON(b, demandClock, t0.UnixNano()) })
+	dir := t.TempDir()
+	must(t, paged.CopySeed(t.Context(), e.scratch, filepath.Join(dir, "projection.db")))
+	var report strings.Builder
+	must(t, RehearseUpgrade(t.Context(), dir, &report))
+	if !strings.Contains(report.String(), "would_delete=1 ids="+store.CompletionDeliveries+"/deadline") {
+		t.Fatal(report.String())
+	}
+	check := func(e *executor) {
+		t.Helper()
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			for _, id := range []string{"deadline", "reopened", "recent"} {
+				var outcome contract.WebhookOutcome
+				ok, err := pagedRow(v, store.CompletionDeliveries, id, &outcome)
+				if err != nil || ok != (id != "deadline") || ok && !outcome.Delivered {
+					t.Fatalf("%s receipt present=%t outcome=%+v err=%v", id, ok, outcome, err)
+				}
+			}
+			return nil
+		}))
+	}
+	live := planCopy(t, e)
+	choices := workerChoices(live, 2)
+	choices.Clock = t0.UnixNano()
+	choices.Arrival = choices.Clock
+	applyEvent(t, live, command.Event{Op: command.Prune, Phase: pruneCompletions}, choices)
+	check(live)
+	measureActivation(t, e)
+	check(e)
+	jobCommandAt(t, e, command.Request{Op: command.Cancel, First: "reopened"}, nil, workerChoices(e, 2))
+	check(e)
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		j, err := loadControl(v, "reopened")
+		if err != nil {
+			return err
+		}
+		if j.State != contract.StateCancelled || j.FinishedAt == nil {
+			t.Fatal("reopened job did not finish")
+		}
+		key, err := store.PagedData(v, store.CompletionDeliveries, j.ID)
+		if err != nil {
+			return err
+		}
+		row := store.RowNumber(key)
+		age, err := completionAge(v, row, j.FinishedAt.Add(contract.WebhookRetention-time.Nanosecond))
+		if err != nil || age != completionRetained {
+			t.Fatal("receipt lost its new window", age, err)
+		}
+		age, err = completionAge(v, row, j.FinishedAt.Add(contract.WebhookRetention))
+		if err != nil || age != completionExpired {
+			t.Fatal("receipt survived its deadline", age, err)
+		}
+		return nil
+	}))
+	heads, _, err := readMember(t, env, e).CompletionHeads(t.Context(), t0.Add(time.Minute))
+	must(t, err)
+	if len(heads) != 0 {
+		t.Fatalf("sent a completion twice: %+v", heads)
+	}
+}
+
+func TestActivationLedgerPrefix(t *testing.T) {
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		j := &store.Job{ID: "suffix", Spec: spec("task"), State: contract.StateCancelled, Queued: t0, FinishedAt: tptr(t0.Add(time.Minute)), Revision: 2}
+		if err := tx.PutJob(j); err != nil {
+			return err
+		}
+		for i := range pruneDecision + 1 {
+			if err := tx.Ledger(j.ID, contract.LedgerEntry{At: t0.Add(time.Duration(i) * time.Second)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	legacyProjection(t, e)
+	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneJobs, Cutoff: t0.Add(time.Hour).UnixNano()}, workerChoices(e, 2))
+	page, err := readMember(t, env, e).Ledger(t.Context(), "suffix", 0, -1, 100)
+	must(t, err)
+	if page.Complete || len(page.Entries) != 1 {
+		t.Fatalf("expected surviving suffix: %+v", page)
+	}
+	refusePartial(t, e, "suffix")
+}

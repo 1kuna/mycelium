@@ -388,7 +388,7 @@ func (s *deliveryScan) reader(table string, now time.Time, retention time.Durati
 			if s.oldest == nil || d.created.Before(s.oldest.Payload.SubmittedAt) {
 				s.oldest = &d.submission
 			}
-			if !recv.MatchesSubmission(d.submission.Payload.Class) || !now.Before(d.submission.Payload.Expires()) {
+			if !recv.MatchesSubmission(d.submission.Payload.Class) || expiredSubmission(d.submission, now) {
 				return nil
 			}
 		} else {

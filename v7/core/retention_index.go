@@ -205,7 +205,7 @@ func (x *activation) scan(v *paged.View, now time.Time) error {
 		if err != nil || id == "" || id != j.ID {
 			return paged.ErrCorrupt
 		}
-		if !j.State.Terminal() || j.FinishedAt == nil || j.FinishedAt.IsZero() || !j.FinishedAt.Before(cutoff) {
+		if !pastJobRetention(&j.Job, cutoff) || j.FinishedAt.IsZero() {
 			keep[j.ID] = true
 		}
 		if j.State.Terminal() {

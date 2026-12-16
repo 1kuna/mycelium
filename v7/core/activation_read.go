@@ -211,8 +211,16 @@ func (q queueView) readLedgerPages(id string) error {
 	after, high := 0, -1
 	for {
 		page, err := q.ledger(id, j.Queued, after, high, 1000)
-		if err != nil || !page.HasMore {
+		if err != nil {
 			return err
+		}
+		// A seed may have no ledger at all. A surviving suffix whose
+		// first entry no longer covers queueing cannot prove closure.
+		if page.HighWater != 0 && !page.Complete {
+			return paged.ErrMissing
+		}
+		if !page.HasMore {
+			return nil
 		}
 		after, high = page.Next, page.HighWater
 	}
@@ -383,7 +391,11 @@ func (x *activation) observations(v *paged.View, failures activationFailures, ke
 			failures.add(o.Job, "Observation")
 			return nil
 		}
-		if !observation.At.IsZero() && observation.At.Before(cutoff) {
+		expired, err := expiredObservation(v, n, cutoff.UnixNano())
+		if err != nil {
+			return err
+		}
+		if expired && !observation.At.IsZero() {
 			batch = append(batch, observation)
 			x.expiry.fold.rows = append(x.expiry.fold.rows, n)
 			return nil

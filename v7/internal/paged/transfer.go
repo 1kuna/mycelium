@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+
+	"mycelium/v7/localfs"
 )
 
 // Open a separate WAL reader. Neither copying the initial file nor
@@ -44,8 +47,20 @@ func seedReader(dir string, immutable bool) (*sql.DB, error) {
 }
 
 // ReadBackup exposes only a view over the closed immutable projection.
-// No writer, directory lock, WAL or scratch copy is required.
+// A checkpointed WAL can be empty while the writer still owns the
+// projection. Hold its existing lock through the last immutable read.
+// A standalone backup contains only projection.db. Never create sidecars.
 func ReadBackup(ctx context.Context, dir string, fn func(*View) error) error {
+	path := filepath.Join(dir, "projection.lock")
+	lock, err := os.Open(path)
+	if err == nil {
+		defer lock.Close()
+		if err := localfs.TrySharedLock(lock); err != nil {
+			return fmt.Errorf("queue: rehearsal requires a stopped projection: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	db, err := seedReader(dir, true)
 	if err != nil {
 		return err
@@ -63,7 +78,15 @@ func ReadBackup(ctx context.Context, dir string, fn func(*View) error) error {
 	if g.id < 0 {
 		v.cache = new(leafCache)
 	}
-	return v.readSnapshot(fn)
+	err = v.readSnapshot(fn)
+	if lock == nil {
+		// Opening a bare copy as a store creates a persistent lock file.
+		// Discard the result if that happened during rehearsal.
+		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+			return errors.New("queue: projection lock changed during rehearsal")
+		}
+	}
+	return err
 }
 
 // CopySeed makes a closed, self-contained image. Transport it before

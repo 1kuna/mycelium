@@ -991,3 +991,33 @@ func TestPagedBulkReaderPool(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReadBackupExcludesWriter(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir)
+	var busy, frames, done int
+	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &done); err != nil || busy != 0 || frames != 0 {
+		t.Fatal("checkpoint", busy, frames, err)
+	}
+	err := ReadBackup(t.Context(), dir, func(*View) error {
+		t.Fatal("read a live projection with empty WAL")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "stopped projection") {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = ReadBackup(t.Context(), dir, func(*View) error {
+		if writer, err := Open(dir, cluster, limits); err == nil {
+			writer.Close()
+			t.Fatal("writer entered during rehearsal")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open(t, dir)
+}

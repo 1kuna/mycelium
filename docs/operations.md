@@ -371,22 +371,28 @@ rehearsal. A nonempty WAL or rollback journal stops the check.
 python3 scripts/v7-deploy.py --rehearse-queue-upgrade COPY_DIR
 ```
 
-Rehearsal opens the backup in immutable mode. Both paths use the last
-committed decision time on the inspected root as `as_of`. A seed without
+Rehearsal opens the backup in immutable mode. In a projection directory
+it holds the existing service lock throughout the scan, even with an empty
+WAL. Both paths use the last committed decision time on the inspected root
+as `as_of`. A seed without
 a decision uses the Unix epoch and retains its history. The report lists
 `would_delete` with IDs, `legacy_partial` with IDs and failing readers,
 `preflight`, row counts and rows per second. A newer root gets its own check.
 
-The upgrade finishes expired deletions, folds old observations into the
-learning state and clears settled or expired webhook obligations. Active
+The upgrade finishes expired deletions and folds old observations into the
+learning state. Submission obligations expire on settlement or at their
+deadline. Completion receipts stay for 72 hours after finish, including
+successful deliveries. Reopening a job clears the finish time and its next
+finish starts a fresh window with the original outcome. Active
 custody, recent deletion receipts and retained references protect the
 whole family. A missing attempt also blocks publication because the last
 receipt may be newer than the job. Check again after the previous service
 finishes pruning that family. The upgrade removes a stranded submission
 binding only after checking its identity and confirming its owner is absent
 from both the job inventory and ID index, or expires in the same decision.
-Any unreadable retained record blocks publication. Inspect
-the reported records before retrying. Budget minutes on a busy disk.
+An unreadable retained record or a surviving ledger that starts after the
+job was queued blocks publication. Older imports can lack a ledger entirely.
+Inspect the reported records before retrying. Budget minutes on a busy disk.
 The reported preflight time excludes publication and service transitions. The upgrade runs
 at the normal service priority.
 

@@ -118,28 +118,20 @@ func (x *activation) classify(v *paged.View, keep map[string]bool, attempts map[
 // Delivery control, target and prefix were vulnerable to legacy job-row
 // collisions. The obligation itself carries its identity and expiry.
 func expiredObligation(v *paged.View, table string, row int64, id string, now time.Time) (bool, error) {
-	key := store.Column(table, row, "data")
-	if table == store.SubmissionDeliveries {
+	switch table {
+	case store.SubmissionDeliveries:
 		var d contract.SubmissionDelivery
-		if err := readJSON(v, key, &d); err != nil {
+		if err := readJSON(v, store.Column(table, row, "data"), &d); err != nil {
 			return false, err
 		}
 		if d.Payload.ID != id || d.Payload.SubmittedAt.IsZero() {
 			return false, paged.ErrCorrupt
 		}
-		return d.Outcome.Settled() || !now.Before(d.Payload.Expires()), nil
+		return expiredSubmission(d, now), nil
+	case store.CompletionDeliveries:
+		age, err := completionAge(v, row, now)
+		return age == completionExpired, err
+	default:
+		return false, paged.ErrCorrupt
 	}
-	var outcome contract.WebhookOutcome
-	if err := readJSON(v, key, &outcome); err != nil {
-		return false, err
-	}
-	if outcome.Settled() {
-		return true, nil
-	}
-	finished, err := deliveryColumn(v, table, row, "finished")
-	if err != nil || finished == "" {
-		return false, err
-	}
-	at, err := time.Parse(time.RFC3339Nano, finished+"Z")
-	return !now.Before(at.Add(contract.WebhookRetention)), err
 }
