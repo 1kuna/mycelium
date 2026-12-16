@@ -110,6 +110,54 @@ func (d directory) find(key []byte, next bool) (leaf, error) {
 	return leaf{}, io.EOF
 }
 
+// RangeDigest folds complete immutable subtrees and reads only the two
+// boundary paths. Unindexed seeds have no subtree summaries.
+func (v *View) RangeDigest(first, last Key) ([32]byte, bool, error) {
+	if v.gen.id >= 0 {
+		return [32]byte{}, false, nil
+	}
+	d := directory{v.ctx, v.sql(), v.gen.id, primary}
+	root, err := d.root()
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	lo, hi := first.bytes(), last.bytes()
+	var f frontier
+	var visit func(pageRef) error
+	visit = func(p pageRef) error {
+		if p.ID == 0 || bytes.Compare(p.High[:keyWidth], lo) < 0 || bytes.Compare(p.Low[:keyWidth], hi) > 0 {
+			return nil
+		}
+		if bytes.Compare(p.Low[:keyWidth], lo) >= 0 && bytes.Compare(p.High[:keyWidth], hi) <= 0 {
+			f.push(p.Low[:keyWidth], p.Hash)
+			return nil
+		}
+		node, err := d.readPage(p)
+		if err != nil {
+			return err
+		}
+		for _, child := range node.children {
+			if err := visit(child); err != nil {
+				return err
+			}
+		}
+		for data := node.data; len(data) > 0; data = data[primary.width():] {
+			if len(data) < primary.width() {
+				return ErrCorrupt
+			}
+			key := data[:keyWidth]
+			if bytes.Compare(key, lo) >= 0 && bytes.Compare(key, hi) <= 0 {
+				f.push(key, sha256.Sum256(data[:recordWidth]))
+			}
+		}
+		return nil
+	}
+	if err := visit(root); err != nil {
+		return [32]byte{}, false, err
+	}
+	return f.sum(), true, nil
+}
+
 func (d directory) save(data []byte) error { return d.edit(data, false) }
 
 func (d directory) edit(data []byte, remove bool) error {

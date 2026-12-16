@@ -130,6 +130,19 @@ func TestIndexedGenerations(t *testing.T) {
 		if err != nil || last.Key != key(0) {
 			t.Fatal("wrong predecessor", last, err)
 		}
+		lo, hi := key(leafCapacity+9), key(indexBatch-17)
+		var expected frontier
+		for i := leafCapacity + 9; i <= indexBatch-17; i++ {
+			r, err := v.Seek(key(i))
+			if err != nil {
+				return err
+			}
+			expected.record(r)
+		}
+		digest, ok, err := v.RangeDigest(lo, hi)
+		if err != nil || !ok || digest != expected.sum() {
+			t.Fatalf("range differs from record walk: %x %v %v", digest, ok, err)
+		}
 		return v.Verify()
 	}); err != nil {
 		t.Fatal(err)

@@ -881,3 +881,41 @@ func TestPagedCancelledWritersKeepStoreWritable(t *testing.T) {
 	}
 	update(t, s, func(b *Batch) error { return put(b, Key{Space: Fact, Owner: 1 << 40}, "final") })
 }
+
+func TestPagedBulkReaderPool(t *testing.T) {
+	s := open(t, t.TempDir())
+	k := Key{Space: Fact, Owner: 1}
+	update(t, s, func(b *Batch) error { return put(b, k, "committed") })
+	// Occupy the writer and one read connection. Both direct and bounded
+	// reads must still complete against the committed generation.
+	ctx, cancel := context.WithTimeout(t.Context(), limits.Lifetime)
+	defer cancel()
+	writer, err := s.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	first, err := s.readers.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	read := func(v *View) error {
+		var got bytes.Buffer
+		if err := v.Copy(k, &got); err != nil {
+			return err
+		}
+		if got.String() != "committed" {
+			return ErrCorrupt
+		}
+		return nil
+	}
+	if err := s.Read(ctx, func(v *View) error {
+		if err := read(v); err != nil {
+			return err
+		}
+		return v.ReadStep(read)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

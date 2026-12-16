@@ -2,12 +2,16 @@ package core
 
 import (
 	"context"
+	"io"
 	"math"
+	"slices"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
+	"mycelium/v7/store"
 )
 
 // viewBuild admits one full view build at a time, before any paged pin, so
@@ -122,6 +126,187 @@ func (m *Member) Events(ctx context.Context, after uint64) (<-chan contract.Even
 	return out, nil
 }
 
+// Only wait readers share this cache. A new published plan is decoded
+// once, even when many long polls wake together.
+type waitPlanCache struct {
+	mu       sync.Mutex
+	term     uint64
+	digest   [32]byte
+	plan     contract.Plan
+	jobs     [2][32]byte
+	families map[string]accepted
+}
+
+func (c *waitPlanCache) read(v *paged.View) (contract.Plan, error) {
+	r, err := v.Seek(planKey)
+	if err == io.EOF || err == nil && r.Key != planKey {
+		return contract.Plan{}, nil
+	}
+	if err != nil {
+		return contract.Plan{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	term := v.Root().Term
+	if c.term != term || c.digest != r.Digest {
+		h, err := readPlan(v, term)
+		if err != nil {
+			return contract.Plan{}, err
+		}
+		c.term, c.digest, c.plan = term, r.Digest, h.Plan
+	}
+	return c.plan, nil
+}
+
+// Only terminal state is needed to tally finished pieces. A check-in
+// changing machine samples leaves both job ranges unchanged.
+func (c *waitPlanCache) finishedPieces(v *paged.View, parent *pagedJob) (accepted, error) {
+	stamp, indexed, err := rowStamp(v, store.Jobs, math.MinInt64, math.MaxInt64)
+	if err != nil {
+		return accepted{}, err
+	}
+	c.mu.Lock()
+	if indexed && stamp == c.jobs {
+		if tally, ok := c.families[parent.ID]; ok {
+			c.mu.Unlock()
+			return tally, nil
+		}
+	}
+	c.mu.Unlock()
+	tally := newAccepted()
+	for _, id := range parent.Children {
+		child, err := loadControl(v, id)
+		if err != nil {
+			return accepted{}, err
+		}
+		if child.State.Terminal() {
+			tally.count(&child.Job)
+		}
+	}
+	if indexed {
+		c.mu.Lock()
+		if stamp != c.jobs || c.families == nil {
+			c.jobs = stamp
+			c.families = map[string]accepted{}
+		}
+		c.families[parent.ID] = tally
+		c.mu.Unlock()
+	}
+	return tally, nil
+}
+
+func (idx *deliveryIndex) waitJob(v *paged.View, id string) (*pagedJob, error) {
+	j, err := loadControl(v, id)
+	if err != nil {
+		return nil, err
+	}
+	report, err := idx.report(v, j)
+	if err != nil {
+		return nil, err
+	}
+	j.Spec.Deadline, j.Spec.ExpectedMinutes, j.Spec.Logs = report.Spec.Deadline, report.Spec.ExpectedMinutes, report.Spec.Logs
+	if j.Pause != nil && report.Pause != nil && j.PauseRevision == report.PauseRevision {
+		j.Pause.Reason = report.Pause.Reason
+	}
+	if j.OriginalReason {
+		j.Reason = report.Reason
+	}
+	if j.OriginalNeeds {
+		j.NeedsYou = report.NeedsYou
+	}
+	if j.OriginalDiagnostic {
+		j.Diagnostic = report.Diagnostic
+	}
+	if !j.WorkerUpdated && j.SpecRef >= 1<<63 {
+		j.LastHold, j.PieceHolds = report.LastHold, report.PieceHolds
+		if j.StartBuildWait != nil {
+			j.StartBuildWait, j.BuildPauseDeadlines = report.StartBuildWait, report.BuildPauseDeadlines
+		}
+	}
+	return j, restoreReport(v, j)
+}
+
+// Resolve only the requested families. The plan supplies explanations,
+// while state, custody and build progress come from the same pin.
+func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitReply, bool, error) {
+	q := queueView{Queue: queueImage(m.config), pin: v}
+	q.clock = contract.NewFakeClock(m.clock.Now())
+	ids := slices.Clone(r.IDs)
+	var havePlan bool
+	for i, id := range ids {
+		full, err := resolveJob(v, id)
+		if err != nil {
+			return contract.WaitReply{}, false, err
+		}
+		ids[i] = full
+		j, err := m.exec.deliveries.waitJob(v, full)
+		if err != nil {
+			return contract.WaitReply{}, false, err
+		}
+		q.jobs[full] = &j.Job
+		if !j.State.Terminal() {
+			if !havePlan {
+				q.plan, err = m.exec.waitPlan.read(v)
+				if err != nil {
+					return contract.WaitReply{}, false, err
+				}
+				havePlan = true
+			}
+			if len(j.Children) > 0 {
+				tally, err := m.exec.waitPlan.finishedPieces(v, j)
+				if err != nil {
+					return contract.WaitReply{}, false, err
+				}
+				q.pieces[full] = tally
+			}
+			for _, child := range j.Children {
+				if q.pieces[full].done[child] {
+					continue
+				}
+				c, err := m.exec.deliveries.waitJob(v, child)
+				if err != nil {
+					return contract.WaitReply{}, false, err
+				}
+				q.jobs[child] = &c.Job
+			}
+		}
+		if j.Attempt > 0 {
+			ref := contract.AttemptRef{Job: full, Attempt: j.Attempt}
+			a, ok, err := readAttemptControl(v, ref)
+			if err != nil {
+				return contract.WaitReply{}, false, err
+			}
+			if ok && a.Live() {
+				q.attempts[store.AttemptID(ref)] = &a.Attempt
+			}
+		}
+		if build := j.StartBuildWait; build != nil {
+			worker := new(machine)
+			ok, err := readWorkerRow(v, store.Machines, build.Machine, &worker.rec)
+			if err != nil {
+				return contract.WaitReply{}, false, err
+			}
+			if ok {
+				q.machines[build.Machine] = worker
+			}
+		}
+	}
+	// Reply holds and advice can escape to callers. Keep their pointers
+	// independent of the immutable plan shared by other waiters.
+	reasons := q.plan.Reasons
+	q.plan.Reasons = make(map[string]contract.Reason, len(q.jobs))
+	for id := range q.jobs {
+		if reason, ok := reasons[id]; ok {
+			reason.VariantAdvice = slices.Clone(reason.VariantAdvice)
+			if reason.By != nil {
+				reason.By = tptr(*reason.By)
+			}
+			q.plan.Reasons[id] = reason
+		}
+	}
+	return q.waitStates(ids, r.After)
+}
+
 func (m *Member) Wait(ctx context.Context, r contract.WaitRequest) (contract.WaitReply, error) {
 	if err := validateWait(r); err != nil {
 		return contract.WaitReply{}, err
@@ -134,12 +319,9 @@ func (m *Member) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wai
 		if term != v.Root().Term {
 			return shared.ErrUnavailable
 		}
-		q, err := m.projection(v)
-		if err != nil {
-			return err
-		}
+		var err error
 		seq = v.Root().Sequence
-		reply, moved, err = q.waitStates(r.IDs, r.After)
+		reply, moved, err = m.waitAt(v, r)
 		return err
 	}
 	if err := m.bulkRead(ctx, read); err != nil || moved || r.Seconds <= 0 {

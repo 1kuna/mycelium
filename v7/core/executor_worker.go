@@ -733,6 +733,24 @@ func (s *custodyStep) scanFleet() error {
 // A migrated row may own an arbitrarily large kept-file dictionary.
 // Use its indexed control and the same file-free source as the live walk.
 func readCustodyAttempt(v *paged.View, ref contract.AttemptRef) (store.PagedAttempt, bool, error) {
+	a, ok, err := readAttemptControl(v, ref)
+	if err != nil || !ok {
+		return a, ok, err
+	}
+	if a.KeptRef != 0 {
+		if err := restoreAttempt(v, &a, 3); err != nil {
+			return a, false, err
+		}
+		if a.Ref != ref {
+			return a, false, paged.ErrCorrupt
+		}
+	}
+	return a, true, nil
+}
+
+// The control record owns release and start time even while retention
+// removes the immutable source used for full custody reconciliation.
+func readAttemptControl(v *paged.View, ref contract.AttemptRef) (store.PagedAttempt, bool, error) {
 	var a store.PagedAttempt
 	// A detached attempt may still own storage, but no longer has
 	// custody. Never restore its partially reclaimed source slots.
@@ -748,21 +766,9 @@ func readCustodyAttempt(v *paged.View, ref contract.AttemptRef) (store.PagedAtte
 	if err != nil {
 		return a, false, err
 	}
-	index := paged.Key{Space: paged.Attempt, Owner: data.Seq}
-	found, err := v.Seek(index)
-	if err != nil && err != io.EOF {
+	a, err = attemptRow(v, store.RowNumber(data))
+	if err != nil {
 		return a, false, err
-	}
-	if found.Key == index {
-		data = index
-	}
-	if err := readWorkerJSON(v, data, &a); err != nil {
-		return a, false, err
-	}
-	if a.KeptRef != 0 {
-		if err := restoreAttempt(v, &a, 3); err != nil {
-			return a, false, err
-		}
 	}
 	if a.Ref != ref {
 		return a, false, paged.ErrCorrupt
