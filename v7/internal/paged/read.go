@@ -137,7 +137,7 @@ func (s *Store) Read(ctx context.Context, fn func(*View) error) error {
 	return s.read(ctx, true, fn)
 }
 
-// ReadControl keeps short decision reads admissible while bulk slots are full.
+// ReadControl reserves buffer space and connections for short control reads.
 func (s *Store) ReadControl(ctx context.Context, fn func(*View) error) error {
 	return s.read(ctx, false, fn)
 }
@@ -150,7 +150,11 @@ func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error
 	defer s.release(response, streamBytes)
 	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
 	defer cancel()
-	return s.pinned(ctx, fn)
+	readers := s.readers
+	if !bulk {
+		readers = s.controlReads
+	}
+	return s.pinned(ctx, readers, fn)
 }
 
 // pin is one generation that readers still hold. Generations share their
@@ -192,7 +196,7 @@ func (s *Store) account() {
 // A reader of the head holds nothing the head does not, so admission never
 // depends on other readers. A reader left on an old generation is the one
 // holding disk: publish drops it once that no longer fits.
-func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
+func (s *Store) pinned(ctx context.Context, readers *sql.DB, fn func(*View) error) error {
 	s.mu.Lock()
 	g := s.head
 	changed := s.changed
@@ -239,7 +243,7 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	meter, _ := ctx.Value(readMeterKey{}).(*ReadMeter)
 	// Every pin refers to a committed generation, including subscriptions
 	// and command inputs that enter here without going through Read.
-	v := &View{store: s, reader: s.readers, ctx: ctx, gen: g, changed: changed, meter: meter}
+	v := &View{store: s, reader: readers, ctx: ctx, gen: g, changed: changed, meter: meter}
 	if g.id < 0 {
 		v.cache = new(leafCache)
 	}
@@ -270,7 +274,7 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 		if err := s.admit(ctx, true); err != nil {
 			return after, err
 		}
-		err := s.pinned(ctx, func(v *View) error {
+		err := s.pinned(ctx, s.readers, func(v *View) error {
 			for {
 				row, err := v.Next(after)
 				if err == io.EOF || err == nil && (row.Space != Event || row.Owner != after.Owner) {

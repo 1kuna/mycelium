@@ -37,7 +37,23 @@ type proposal struct {
 }
 
 func (e *executor) propose(ctx context.Context, in command.Input, f command.Facts, term uint64) (context.Context, error) {
+	switch in.Op {
+	case command.Plan, command.Tick, command.HealthPass, command.Prune:
+	default:
+		return ctx, nil
+	}
 	base := e.data.Current()
+	prepared, err := e.eventProposal(ctx, in, f, term, base)
+	if errors.Is(err, paged.ErrBase) && e.data.Current() != base {
+		return ctx, nil
+	}
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, proposalKey{}, prepared), nil
+}
+
+func (e *executor) eventProposal(ctx context.Context, in command.Input, f command.Facts, term uint64, base paged.Root) (proposal, error) {
 	f.Term, f.Sequence = term, base.Sequence
 	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Index = base.Index, base.Term, base.Digest, base.Index+1
 	a := &adminCommand{op: in.Op, event: in.Event}
@@ -47,16 +63,8 @@ func (e *executor) propose(ctx context.Context, in command.Input, f command.Fact
 		err = e.preparePlan(ctx, base, a, f, true)
 	case command.Prune:
 		err = a.preparePrune(ctx, e, base)
-	default:
-		return ctx, nil
 	}
-	if errors.Is(err, paged.ErrBase) && e.data.Current() != base {
-		return ctx, nil
-	}
-	if err != nil {
-		return ctx, err
-	}
-	return context.WithValue(ctx, proposalKey{}, proposal{base, in.Event, a.value, a.planning}), nil
+	return proposal{base, in.Event, a.value, a.planning}, err
 }
 
 func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error) (shared.Candidate, error) {

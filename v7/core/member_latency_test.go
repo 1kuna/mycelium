@@ -1,0 +1,210 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
+	"mycelium/v7/store"
+)
+
+func latencyMember(t *testing.T) *Member {
+	t.Helper()
+	env := newEnv(t)
+	const finished, live = 2000, 64
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for i := range finished + live {
+			s := spec("python", "train.py", "--epochs", "10")
+			s.Files = contract.FileManifest{"data.csv": ref(i + 1)}
+			s.Needs.Tools = []string{"fixture-tool"}
+			j := &store.Job{ID: fmt.Sprintf("work%06d", i), Spec: s, State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
+			if i < finished {
+				j.State, j.FinishedAt, j.Attempt = contract.StateSucceeded, tptr(t0), 1
+				at := t0
+				if i == 0 {
+					at = at.Add(-8 * 24 * time.Hour)
+					j.FinishedAt = &at
+				}
+				if err := tx.Observe(contract.Observation{Job: j.ID, At: at, Run: time.Minute,
+					Outcome: contract.OutcomeAccepted, Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 2 << 30, Clean: true}}}); err != nil {
+					return err
+				}
+			}
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	must(t, e.data.PrepareIndex(t.Context()))
+	must(t, e.prime(t.Context(), env.clock))
+	m := readMember(t, env, e)
+	m.cluster = "test"
+	m.memberOwner.(*terminalOwner).clock = contract.SystemClock{}
+	m.contact = queueImage(Config{Clock: env.clock})
+	_, err = m.Checkin(t.Context(), workerRound(1))
+	must(t, err)
+	return m
+}
+
+type interveningCheckin struct {
+	memberOwner
+	beforePlan func(context.Context) error
+	planTime   time.Duration
+	planPages  int64
+}
+
+func (o *interveningCheckin) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if in.Op != command.Plan {
+		return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
+	}
+	if err := o.beforePlan(ctx); err != nil {
+		return shared.Candidate{}, paged.Root{}, err
+	}
+	var meter paged.ReadMeter
+	owner := o.memberOwner.(*terminalOwner)
+	clock := &turnReadClock{owner: owner, meter: &meter}
+	owner.clock = clock
+	defer func() { owner.clock = contract.SystemClock{} }()
+	c, root, err := owner.Decide(meter.Context(ctx), term, in, src, f, background, fence)
+	o.planTime = c.Timing.Prepare + c.Timing.Apply
+	o.planPages = clock.pages
+	return c, root, err
+}
+
+// Count payload reads only between admission and release, regardless of
+// machine speed or how often an obsolete proposal is rebuilt off-lock.
+type turnReadClock struct {
+	contract.SystemClock
+	owner *terminalOwner
+	meter *paged.ReadMeter
+	first int64
+	pages int64
+	held  bool
+}
+
+func (c *turnReadClock) Now() time.Time {
+	if c.owner.mu.TryLock() {
+		c.owner.mu.Unlock()
+		c.held = false
+	} else if pages := c.meter.Pages.Load(); !c.held {
+		c.first, c.held = pages, true
+	} else {
+		c.pages = pages - c.first
+	}
+	return c.SystemClock.Now()
+}
+
+func TestMemberTickSupersededPlanLeavesWriterFree(t *testing.T) {
+	m := latencyMember(t)
+	timing := &interveningCheckin{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {
+		// The first inventory adds a placement candidate, invalidating a
+		// plan that was prepared before it arrived.
+		report := workerRound(1)
+		report.Machine = "worker-2"
+		if _, err := m.Checkin(ctx, report); err != nil {
+			return err
+		}
+		// Folding an expired observation invalidates the cached prefix,
+		// forcing the superseded pass to reload the retained observations.
+		return m.orderEvent(ctx, 2, command.Event{Op: command.Prune, Phase: pruneObservations, Cutoff: t0.Add(-7 * 24 * time.Hour).UnixNano()}, nil)
+	}}
+	m.memberOwner = timing
+	start := time.Now()
+	must(t, m.Tick(t.Context()))
+	t.Logf("tick %v, plan writer turn %v, %d payload pages read inside turn", time.Since(start), timing.planTime, timing.planPages)
+	if timing.planTime <= 0 || timing.planPages > 64 {
+		t.Fatal("planning rebuilt the image inside the writer turn")
+	}
+	must(t, m.exec.data.Read(t.Context(), func(v *paged.View) error {
+		h, err := readPlan(v, 2)
+		if err == nil && (h.Observations != 2000 || h.Plan.At.IsZero()) {
+			t.Fatalf("incomplete plan after superseded proposal: %d observations at %v", h.Observations, h.Plan.At)
+		}
+		return err
+	}))
+}
+
+func TestMemberCheckinWithOpenReaderSnapshots(t *testing.T) {
+	m := latencyMember(t)
+	t.Run("external WAL snapshot", func(t *testing.T) {
+		dsn := url.URL{Scheme: "file", Path: filepath.Join(m.exec.scratch, "projection.db"), RawQuery: "mode=ro"}
+		db, err := sql.Open("sqlite", dsn.String())
+		must(t, err)
+		defer db.Close()
+		tx, err := db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+		must(t, err)
+		defer tx.Rollback()
+		var before, after int64
+		must(t, tx.QueryRow("SELECT gen FROM active").Scan(&before))
+		checkinWithReader(t, m, 2)
+		must(t, tx.QueryRow("SELECT gen FROM active").Scan(&after))
+		if before != after {
+			t.Fatal("the reader lost its original snapshot")
+		}
+	})
+	t.Run("all bulk read connections pinned", func(t *testing.T) {
+		const readers = 4 // occupy every connection in the bulk pool
+		entered, done, release := make(chan struct{}, readers), make(chan error, readers), make(chan struct{})
+		for range readers {
+			go func() {
+				done <- m.exec.data.Read(t.Context(), func(v *paged.View) error {
+					return v.ReadStep(func(step *paged.View) error {
+						if _, err := step.Next(paged.Key{}); err != nil {
+							return err
+						}
+						entered <- struct{}{}
+						<-release
+						return nil
+					})
+				})
+			}()
+		}
+		defer func() {
+			close(release)
+			for range readers {
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+		readyBy := time.After(5 * time.Second)
+		for range readers {
+			select {
+			case <-entered:
+			case <-readyBy:
+				t.Fatal("bulk readers did not establish snapshots")
+			}
+		}
+		checkinWithReader(t, m, 3)
+	})
+}
+
+func checkinWithReader(t *testing.T, m *Member, round uint64) {
+	t.Helper()
+	before := m.exec.data.Current()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := m.Checkin(ctx, workerRound(round))
+	t.Logf("check-in with snapshot still open: %v (%v)", time.Since(start), err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("check-in waited for the reader to release its connection")
+	}
+	must(t, err)
+	if m.exec.data.Current().Index != before.Index+1 {
+		t.Fatal("check-in did not commit")
+	}
+}

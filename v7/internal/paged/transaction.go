@@ -284,10 +284,10 @@ func (s *Store) recordStep(work *stepTx) {
 
 // InputStep materializes a bounded input of a command against its exact
 // base. Like the command spool, these inputs are reconstructed on restart.
-// A read-only step shares the writer's page and statement limits and never
-// carries a database cursor across an admission boundary.
+// A read-only step uses a control connection and the writer's page and
+// statement limits.
 func (s *Store) InputStep(ctx context.Context, base Root, fn func(*View) error) error {
-	return s.pinned(ctx, func(v *View) error {
+	return s.pinned(ctx, s.controlReads, func(v *View) error {
 		if v.Root() != base {
 			return ErrBase
 		}

@@ -99,10 +99,14 @@ func readPlan(v *paged.View, term uint64) (planHistory, error) {
 	return h, nil
 }
 
-// Every logical read revisits the same pinned generation. Idle worker
-// downloads cannot consume the control reservation or change this view.
+// Every logical read revisits the same pinned generation. Speculative
+// passes compete for bulk capacity outside the writer turn.
 func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCommand, f command.Facts, speculative bool) error {
-	return e.data.ReadControl(ctx, func(v *paged.View) error {
+	read := e.data.ReadControl
+	if speculative {
+		read = e.data.Read
+	}
+	return read(ctx, func(v *paged.View) error {
 		if v.Root() != base {
 			return paged.ErrBase
 		}
