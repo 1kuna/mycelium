@@ -910,6 +910,12 @@ func TestPagedBulkReaderPool(t *testing.T) {
 		}
 		return nil
 	}
+	if err := s.InputStep(ctx, s.Current(), read); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReadControl(ctx, read); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Read(ctx, func(v *View) error {
 		if err := read(v); err != nil {
 			return err
