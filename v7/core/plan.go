@@ -227,7 +227,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		SetupPermits:      m.setupPermits,
 		PreparationHeld:   m.preparing,
 		Prewarm:           m.prewarm,
-		BuildCleanup:      m.buildCleanupHold(now),
+		BuildCleanup:      m.buildCleanupHold(),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
 	if p := m.rec.Preparation; p != nil && m.preparing {

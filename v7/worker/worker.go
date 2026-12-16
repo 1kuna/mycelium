@@ -1491,7 +1491,15 @@ func (w *worker) checkin() contract.Checkin {
 			if c.Environments == nil {
 				c.Environments = map[string]contract.EnvironmentPreparation{}
 			}
-			cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop and exit to finish"}
+			cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop request to return"}
+			if pending := a.cleanupPending; pending != nil {
+				if returned, err := pending.StopResult(); err != nil {
+					cause.DetailCode = contract.BuildCleanupStopFailed
+					cause.Reason = "the isolated installer stop request failed and the process has not confirmed exit"
+				} else if returned {
+					cause.Reason = "the isolated installer stop request returned; waiting for process exit"
+				}
+			}
 			key := a.ref.Job
 			if recipe := a.launch.Variant.Environment; recipe != nil {
 				key = recipe.Key
