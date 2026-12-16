@@ -72,7 +72,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				launchWait, outcome = true, contract.OutcomePlanned
 			case contract.CauseDarwinPlainJobIsolation:
 				launchWait = a.Phase == contract.PhaseRefused && a.StartedAt == nil
-			case "launch_unavailable", "launcher_failed", "supervisor_failed":
+			case "launcher_failed", "supervisor_failed":
 				launchRetry = true
 			}
 		}
@@ -201,7 +201,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
-	case outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused && lastLaunchStep != "":
+	case outcome == contract.OutcomeHostFault && a.StartedAt == nil && lastLaunchStep != "":
 		m := w.machine(a.Machine)
 		hold := contract.LaunchFailure{
 			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
@@ -288,7 +288,7 @@ func launchFailureStep(cause *contract.Cause) string {
 		return "received the launch grant"
 	case "attempt_dirs":
 		return "recorded attempt custody"
-	case "launch_failed":
+	case "launch_failed", "launch_unavailable":
 		return "prepared the attempt for launch"
 	default:
 		return ""
