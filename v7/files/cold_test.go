@@ -1043,30 +1043,44 @@ func TestOrderedExpiryRemainsGoneDuringColdReclaim(t *testing.T) {
 }
 
 func TestRestoreLegacyReplacementFromCold(t *testing.T) {
-	s, cold, index, _ := coldFixture(t)
-	const contents = "replacement in cold storage"
-	ref := putHot(t, s, index, contents)
-	// The replacement survived on the cold tier. The old unlink had
-	// already marked and deleted the hot file when the NAS call failed.
-	path := blobPath(cold.path, ref.SHA256)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
+	for _, hot := range []string{"missing hot", "corrupt hot"} {
+		t.Run(hot, func(t *testing.T) {
+			s, cold, index, _ := coldFixture(t)
+			const contents = "replacement in cold storage"
+			ref := putHot(t, s, index, contents)
+			// The replacement survived on the cold tier. The old unlink had
+			// already marked and deleted the hot file when the NAS call failed.
+			path := blobPath(cold.path, ref.SHA256)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, path, []byte(contents))
+			if err := s.expireLocal(ref); err != nil {
+				t.Fatal(err)
+			}
+			if hot == "corrupt hot" {
+				writeFile(t, s.blobPath(ref.SHA256), []byte(strings.Repeat("X", len(contents))))
+				needsCold, err := s.RestoreLegacyReplacement(t.Context(), ref, false, func() (bool, error) { return true, nil }, func(bool) error {
+					t.Fatal("settled corrupt hot bytes without checking cold storage")
+					return nil
+				})
+				if err != nil || !needsCold {
+					t.Fatalf("corrupt hot copy should defer to the cold probe: %t, %v", needsCold, err)
+				}
+			}
+			cold.restoring.Store(true)
+			writeFile(t, path+".expired", nil)
+			var restored bool
+			_, err := s.RestoreLegacyReplacement(t.Context(), ref, true, func() (bool, error) { return true, nil }, func(present bool) error {
+				restored = present
+				return nil
+			})
+			if err != nil || !restored {
+				t.Fatalf("restored cold replacement = %t, %v", restored, err)
+			}
+			readBlob(t, s, ref, contents)
+		})
 	}
-	writeFile(t, path, []byte(contents))
-	if err := s.expireLocal(ref); err != nil {
-		t.Fatal(err)
-	}
-	cold.restoring.Store(true)
-	writeFile(t, path+".expired", nil)
-	var restored bool
-	_, err := s.RestoreLegacyReplacement(t.Context(), ref, true, func() (bool, error) { return true, nil }, func(present bool) error {
-		restored = present
-		return nil
-	})
-	if err != nil || !restored {
-		t.Fatalf("restored cold replacement = %t, %v", restored, err)
-	}
-	readBlob(t, s, ref, contents)
 }
 
 func TestLegacyReplacementProbeDoesNotBlockUpload(t *testing.T) {

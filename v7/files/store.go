@@ -259,11 +259,12 @@ func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileR
 		hot, err = verifyBlobFile(ctx, f, ref, nil)
 		err = errors.Join(err, f.Close())
 	}
-	if err != nil && !missing(err) {
+	corruptHot := errors.Is(err, ErrIntegrity) && hot != nil && hot.Mode().IsRegular()
+	if err != nil && !missing(err) && (!corruptHot || s.cold == nil) {
 		return false, err
 	}
 	var cold bool
-	probedCold := hot == nil && s.cold != nil
+	probedCold := (hot == nil || corruptHot) && s.cold != nil
 	if probedCold {
 		if !allowCold {
 			return true, nil
@@ -271,6 +272,9 @@ func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileR
 		cold, err = s.cold.restoreReplacement(ctx, ref)
 		if err != nil {
 			return false, err
+		}
+		if corruptHot && !cold {
+			return false, ErrIntegrity
 		}
 	}
 	release, err := s.lockPublication(ctx, sha)
@@ -291,6 +295,10 @@ func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileR
 		// that exact inode on the next pass before making it readable.
 		if hot == nil || !os.SameFile(hot, now) || !hot.ModTime().Equal(now.ModTime()) || hot.Size() != now.Size() {
 			err = unavailable()
+		} else if corruptHot {
+			// The verified cold copy can serve reads once this exact
+			// corrupt inode stops shadowing it.
+			err = s.local.removeStored(sha)
 		} else {
 			present = true
 		}
