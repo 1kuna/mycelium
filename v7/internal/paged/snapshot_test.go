@@ -2,6 +2,7 @@ package paged
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql/driver"
 	"encoding/binary"
@@ -137,6 +138,58 @@ func TestPagedSnapshot(t *testing.T) {
 		t.Fatalf("unreclaimed objects: %d", n)
 	}
 	checkReleased(t, dst)
+}
+
+func TestCompactTailDeletesAndReplaces(t *testing.T) {
+	ctx := t.Context()
+	source := open(t, t.TempDir())
+	key := func(i int) Key { return Key{Space: Fact, Owner: uint64(i * 17)} }
+	update(t, source, func(b *Batch) error {
+		for i := 1; i < 600; i++ {
+			if err := put(b, key(i), "shared"); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	var backup bytes.Buffer
+	if err := source.WriteBackup(ctx, func(_ context.Context, _ Root, snapshot func(io.Writer) error) error {
+		return snapshot(&backup)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seal := source.Current()
+	shadow, err := OpenCompact(t.TempDir(), cluster, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shadow.Close()
+	if err := shadow.RestoreWriter(ctx, &backup, seal, seal); err != nil {
+		t.Fatal(err)
+	}
+	update(t, source, func(b *Batch) error {
+		for i := 1; i < 600; i += 13 {
+			if err := b.Delete(key(i)); err != nil {
+				return err
+			}
+		}
+		return put(b, key(403), "replacement")
+	})
+	update(t, source, func(b *Batch) error { return put(b, key(600), "new edge") })
+	if err := source.PrepareIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.catchUpCompact(ctx, shadow, seal); err != nil {
+		t.Fatal(err)
+	}
+	if shadow.Current() != source.Current() {
+		t.Fatal("compact tail published a different root")
+	}
+	if err := shadow.Read(ctx, func(v *View) error { return v.Verify() }); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, shadow, key(403), "replacement")
+	checkValue(t, shadow, key(600), "new edge")
 }
 
 // Crash inside SQLite statements, including after the switch writes its

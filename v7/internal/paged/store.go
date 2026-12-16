@@ -35,6 +35,7 @@ const (
 	streamBytes    = 1 << 20
 	controlReserve = 4 * streamBytes
 	workBytes      = 2 << 20
+	walReserve     = 16 << 20
 )
 
 var (
@@ -169,13 +170,14 @@ type Store struct {
 	// written counts the value bytes that published generations added
 	// since open. staged holds the same count for private generations
 	// begun by this process, until one of them is published.
-	written int64
-	staged  map[int64]int64
-	reclaim reclaim // only collection advances the traversal
-	pages   pageCache
-	stats   Stats
-	closed  bool
-	freed   chan struct{} // closed when a read slot frees
+	written  int64
+	staged   map[int64]int64
+	reclaim  reclaim // only collection advances the traversal
+	pages    pageCache
+	stats    Stats
+	closed   bool
+	trimFree bool
+	freed    chan struct{} // closed when a read slot frees
 
 	// Only used to select intern candidates. Equality always checks bytes.
 	bucket func([32]byte) [32]byte
@@ -199,11 +201,16 @@ INSERT INTO generations VALUES(1);`
 // Open owns a dedicated projection directory. The process lock makes
 // in-memory reader pins authoritative until the last handle closes.
 func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
-	return openStore(dir, cluster, limits, nil)
+	return openStore(dir, cluster, limits, nil, false)
 }
 
-func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store, error) {
-	const walReserve = 16 << 20
+// OpenCompact creates an empty, isolated projection with incremental
+// auto-vacuum enabled before SQLite allocates the first schema page.
+func OpenCompact(dir string, cluster [16]byte, limits Limits) (*Store, error) {
+	return openStore(dir, cluster, limits, nil, true)
+}
+
+func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact bool) (*Store, error) {
 	if cluster == [16]byte{} || limits.DiskBytes <= walReserve || limits.SnapshotBytes <= 0 ||
 		limits.SnapshotBytes >= (limits.DiskBytes-walReserve)/2 || limits.PinnedBytes <= 0 || limits.Lifetime <= 0 {
 		return nil, ErrBase
@@ -235,11 +242,17 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", pages)}
 	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
 	if err == nil {
+		if compact {
+			return nil, errors.Join(ErrBase, lock.Close())
+		}
 		if err := checkRole(abs, dsn, before, seal); err != nil {
 			return nil, errors.Join(err, lock.Close())
 		}
 	} else if !os.IsNotExist(err) || seal != nil {
 		return nil, errors.Join(err, lock.Close())
+	}
+	if compact {
+		dsn.RawQuery = "mode=rwc&_pragma=auto_vacuum(INCREMENTAL)&" + strings.TrimPrefix(dsn.RawQuery, "mode=rwc&")
 	}
 	db := quietsql.Open(dsn.String())
 	db.SetMaxOpenConns(1)
@@ -248,7 +261,7 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 		changed: make(chan struct{}), dirty: make(chan struct{}, 1),
 		bucket: func(d [32]byte) [32]byte { return d },
 	}
-	if err := s.load(cluster, pages); err != nil {
+	if err := s.load(cluster, pages, compact); err != nil {
 		s.Close()
 		return nil, err
 	}
@@ -284,7 +297,15 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	return s, nil
 }
 
-func (s *Store) load(cluster [16]byte, pages int64) error {
+func (s *Store) load(cluster [16]byte, pages int64, compact bool) error {
+	var vacuum int
+	if err := s.db.QueryRow("PRAGMA auto_vacuum").Scan(&vacuum); err != nil {
+		return err
+	}
+	if compact && vacuum != 2 {
+		return ErrBase
+	}
+	s.trimFree = vacuum == 2
 	var actual int64
 	if err := s.db.QueryRow("PRAGMA max_page_count").Scan(&actual); err != nil {
 		return err
@@ -338,7 +359,11 @@ func (s *Store) load(cluster [16]byte, pages int64) error {
 	return nil
 }
 
-func (s *Store) Close() error {
+func (s *Store) Close() error { return s.close(false) }
+
+// A staged exchange closes SQLite before moving either directory. Keep
+// both process locks until the exchange has finished.
+func (s *Store) close(keepLock bool) error {
 	if !s.writer.TryLock() {
 		return busy("writer busy")
 	}
@@ -364,7 +389,11 @@ func (s *Store) Close() error {
 			err = errors.Join(err, reads.Close())
 		}
 	}
-	return errors.Join(err, s.db.Close(), s.lock.Close())
+	err = errors.Join(err, s.db.Close())
+	if !keepLock {
+		err = errors.Join(err, s.lock.Close())
+	}
+	return err
 }
 
 // synchronous sets whether the next commits sync the WAL. A step's
@@ -394,6 +423,7 @@ func (s *Store) Current() Root {
 type Batch struct {
 	seedIndex    *stepTx
 	seedSequence uint64
+	compact      bool
 	origin       Key
 	seed         *sql.Tx
 	remaining    int64

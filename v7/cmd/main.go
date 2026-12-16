@@ -71,6 +71,24 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return roleExit(stderr, errors.New("usage: myce queue return stage|vote|commit MEMBER_DIR"))
 			}
 			return roleExit(stderr, dev.ReturnQueue(context.Background(), args[3], args[2], stdin, stdout))
+		case len(args) > 1 && args[0] == "queue" && args[1] == "restore-backup":
+			if len(args) != 4 || !filepath.IsAbs(args[2]) || !filepath.IsAbs(args[3]) {
+				return roleExit(stderr, errors.New("usage: myce queue restore-backup BACKUP MEMBER_DIR"))
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return roleExit(stderr, dev.RestoreQueueBackup(ctx, args[2], args[3], stdout))
+		case len(args) > 1 && args[0] == "queue" && args[1] == "compact":
+			if len(args) != 5 || !filepath.IsAbs(args[2]) || !filepath.IsAbs(args[3]) {
+				return roleExit(stderr, errors.New("usage: myce queue compact MEMBER_DIR PREPARED_MEMBER_DIR CATCH_UP_BUDGET"))
+			}
+			pause, err := time.ParseDuration(args[4])
+			if err != nil {
+				return roleExit(stderr, err)
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return roleExit(stderr, dev.CompactQueue(ctx, args[2], args[3], pause, stdout))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-storage":
 			inventory := len(args) == 3 && args[2] == "--inventory"
 			if len(args) != 2 && !inventory {

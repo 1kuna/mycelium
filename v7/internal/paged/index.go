@@ -285,6 +285,9 @@ func (b *Batch) indexEdit(k Key, attr, object int64) error {
 	if _, err := b.sql().ExecContext(b.ctx, "UPDATE indexed SET payload=payload+? WHERE gen=?", delta, b.id); err != nil {
 		return err
 	}
+	if b.compact {
+		return nil // The shadow installs only an independently verified root.
+	}
 	if b.seed != nil {
 		_, err := b.seed.Exec("INSERT OR REPLACE INTO seed_edits VALUES(?,?)", k.bytes(), b.seedSequence)
 		return err

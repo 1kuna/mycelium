@@ -39,6 +39,13 @@ type returnRecord struct {
 	Seal contract.TerminalSeal
 }
 
+func (r returnRecord) valid(file memberConfig) bool {
+	return file.StoreMember == file.Identity.Member && r.Seal.Generation == file.Identity.Generation &&
+		r.Seal.Valid(file.SealKey, file.Identity.Cluster, 1) && r.Seal.Root == r.Root.Digest &&
+		r.Seal.Index == r.Root.Index && r.Seal.Term == r.Root.Term && r.Seal.Sequence == r.Root.Sequence &&
+		r.Root.Cluster == file.Seed.Cluster && r.Root.FollowsWriterSeal(r.Root)
+}
+
 type memberAddress struct {
 	Member                      uint64
 	Listen, Address, APIAddress string
@@ -80,7 +87,7 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 			return nil, shared.ErrUnavailable
 		}
 		projection := filepath.Join(dir, "projection")
-		if !record.Seal.Valid(file.SealKey, file.Identity.Cluster, 1) || record.Seal.Root != record.Root.Digest || record.Seal.Index != record.Root.Index || record.Seal.Term != record.Root.Term || record.Seal.Sequence != record.Root.Sequence {
+		if !record.valid(file) {
 			return nil, shared.ErrInvalidBootstrap
 		}
 		// The signed receipt fences replicated startup before changing the
@@ -101,6 +108,7 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 			return nil, err
 		}
 		n.data = data
+		n.backup = &queueBackup{data: data, seal: record.Root, clock: config.Clock, dir: filepath.Dir(config.DB)}
 		return m, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err

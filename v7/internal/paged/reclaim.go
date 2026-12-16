@@ -126,6 +126,11 @@ func (s *Store) CollectCycle(ctx context.Context) error {
 			return err
 		}
 		if s.reclaim.phase == dropGenerations && !s.reclaim.dropPending {
+			if s.trimFree {
+				if err := s.trimCompact(ctx); err != nil {
+					return err
+				}
+			}
 			var allocated, reusable int64
 			if err := s.cold.QueryRowContext(ctx, "SELECT page_count*page_size,freelist_count*page_size FROM pragma_page_count,pragma_page_size,pragma_freelist_count").Scan(&allocated, &reusable); err != nil {
 				return err
@@ -137,6 +142,40 @@ func (s *Store) CollectCycle(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
+}
+
+// Restored projections have SQLite pointer maps. Return their surplus
+// reusable pages a single relocation per writer turn at a time. Keep
+// the writer's WAL reserve worth of pages available for the next burst.
+func (s *Store) trimCompact(ctx context.Context) error {
+	var previous int64
+	for ctx.Err() == nil && !s.writer.waiting.Load() {
+		var free int64
+		if err := s.cold.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&free); err != nil {
+			return err
+		}
+		if free <= walReserve/4096 || previous != 0 && free >= previous {
+			return nil
+		}
+		previous = free
+		if err := s.trimCompactPage(ctx); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *Store) trimCompactPage(ctx context.Context) error {
+	s.writer.turn.Lock()
+	defer s.writer.turn.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.synchronous(false); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, "PRAGMA incremental_vacuum(1)")
+	return errors.Join(err, s.synchronous(true))
 }
 
 func (s *Store) reclaimPiece(ctx context.Context) (err error) {
