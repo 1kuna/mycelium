@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -304,8 +305,8 @@ func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cach
 		if publicArtifactURL(req.URL.String(), true) == nil {
 			return fmt.Errorf("%w: public wheel download redirected outside the HTTPS allowlist", contract.ErrPublicEnvironment)
 		}
-		if len(via) >= 10 {
-			return fmt.Errorf("%w: public wheel download exceeded the redirect limit", contract.ErrPublicEnvironmentBuild)
+		if slices.ContainsFunc(via, func(previous *http.Request) bool { return previous.URL.String() == req.URL.String() }) {
+			return fmt.Errorf("%w: public wheel download returned to an earlier URL before delivering the wheel", contract.ErrPublicEnvironmentBuild)
 		}
 		req.Header.Del("Referer") // signed asset URLs can appear in the redirect chain
 		return nil
