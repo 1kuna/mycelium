@@ -277,6 +277,15 @@ func TestMirrorRecoversMissingRootAfterMountCheck(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(root, file)); err != nil || string(data) != "state" {
 		t.Fatalf("same generation on a replacement checkpoint directory = %q, %v", data, err)
 	}
+	if err := os.RemoveAll(filepath.Join(checkpoints, job.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Pass(ctx, view); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, file)); err != nil || string(data) != "state" {
+		t.Fatalf("same generation after removing only the job directory = %q, %v", data, err)
+	}
 }
 
 func TestMirrorWritesStayOnVerifiedDirectoryAfterSwap(t *testing.T) {
