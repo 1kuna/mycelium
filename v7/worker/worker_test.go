@@ -4142,7 +4142,6 @@ variants:
 			w.cfg.Envs = stalledEnvs{entered: entered}
 			w.sample.FreeCPUs = 2
 			w.sample.Pools = []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}
-			w.memoryAt = h.clock.Now()
 			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: "request", Needed: map[string]string{key: "experiment"}})
 			select {
 			case <-entered:

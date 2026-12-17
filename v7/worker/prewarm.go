@@ -97,11 +97,13 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	if w.prepFailures[r.Key].WaitingToRetry(w.clock.Now(), w.sample) {
 		return
 	}
-	if w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period {
-		// Recheck the receipt with the queue once the sampler replaces
-		// the old reading. A delayed reply can outlive its evidence.
+	if w.memoryStaleLocked() {
+		// Recheck the receipt after the sampler completes a paired reading.
+		// A delayed reply can arrive while the worker replaces its evidence.
 		w.refreshRAM = true
-		w.requestSample()
+		if w.memoryProbes == 0 {
+			w.requestSample()
+		}
 		return
 	}
 	ram := w.preparationRAM(w.sample)

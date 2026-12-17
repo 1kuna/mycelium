@@ -167,12 +167,14 @@ type worker struct {
 	prefetchStop      context.CancelFunc
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
-	memoryAt          time.Time // when the last memory reading finished on this clock
-	diskFailed        bool      // the last full sample failed, so the disk reading predates it
-	reportFreshMemory bool      // the last check-in carried an old memory reading
-	probeGeneration   uint64    // changes invalidate a probe in flight
-	unpaired          int       // launches awaiting a measurable supervisor
-	refreshRAM        bool      // send the first reading taken after a reservation refusal
+	memoryProbes      int    // a read in progress can supersede the last sample
+	memoryFailed      bool   // the last read did not produce paired evidence
+	memoryGeneration  uint64 // custody paired with the published memory sample
+	diskFailed        bool   // the last full sample failed, so the disk reading predates it
+	reportFreshMemory bool   // the last check-in carried an old memory reading
+	probeGeneration   uint64 // changes invalidate a probe in flight
+	unpaired          int    // launches awaiting a measurable supervisor
+	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
 	period            time.Duration
 	custodyProofs     bool   // learned from a successful queue check-in
@@ -1120,6 +1122,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	inv, retain := w.inventory, !w.noRetainedData
 	var ready, cached []string
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
+	w.memoryProbes++
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
 	var read []attemptFiles
@@ -1137,6 +1140,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	}
 	w.mu.Unlock()
 	apply := func(s contract.Sample) {
+		w.memoryProbes--
 		if steps != nil {
 			s.Attempts = slices.Clone(s.Attempts)
 			for i, r := range s.Attempts {
@@ -1161,6 +1165,10 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	if !full {
 		s, err := w.cfg.Prober.Memory(ctx, procs)
 		if err != nil {
+			w.mu.Lock()
+			w.memoryProbes--
+			w.memoryFailed = true
+			w.mu.Unlock()
 			log.Printf("worker: memory reading: %v", err)
 			return
 		}
@@ -1181,6 +1189,8 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	s, err := w.cfg.Prober.Sample(ctx, procs)
 	if err != nil {
 		w.mu.Lock()
+		w.memoryProbes--
+		w.memoryFailed = true
 		w.diskFailed = true
 		w.mu.Unlock()
 		log.Printf("worker: sample: %v", err)
@@ -1221,9 +1231,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 // rule (on a full sample) and the memory rule.
 func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	paired := w.cfg.Cluster == "" || !s.MemoryStale
-	if paired {
-		w.memoryAt = w.clock.Now()
-	}
+	w.memoryFailed = !paired
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
 	hasRAM := false
 	for i := range s.Pools {
@@ -1265,6 +1273,7 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 		}
 	}
 	if paired {
+		w.memoryGeneration = w.probeGeneration
 		if w.cfg.Cluster != "" {
 			s.Sequence = w.sample.Sequence + 1
 		}
@@ -1484,7 +1493,7 @@ func (w *worker) checkin() contract.Checkin {
 	// for a device probe to finish. Local admission still checks volume
 	// room before staging or reserving bytes for a build.
 	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed
-	c.Sample.MemoryStale = w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period
+	c.Sample.MemoryStale = w.memoryStaleLocked()
 	w.reportFreshMemory = c.Sample.MemoryStale
 	if !w.sentInv {
 		inv := w.inventory
@@ -1501,6 +1510,10 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })
 	return c
+}
+
+func (w *worker) memoryStaleLocked() bool {
+	return w.refreshRAM || w.memoryFailed || w.memoryProbes != 0 || w.memoryGeneration != w.probeGeneration || w.unpaired != 0
 }
 
 // answerTools reports which requested tools were checked and which were found.
