@@ -1,6 +1,7 @@
 package dev
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -60,7 +61,7 @@ func RestoreQueueBackup(ctx context.Context, backup, member string, out io.Write
 		return err
 	}
 	fmt.Fprintf(out, "Restoring queue snapshot at sequence %d (%d logical bytes).\n", head.Sequence, head.Bytes)
-	err = s.RestoreWriter(ctx, in, head, record.Root)
+	err = s.RestoreWriter(ctx, bufio.NewReaderSize(in, paged.PageSize), head, record.Root)
 	if err := errors.Join(err, s.Close()); err != nil {
 		return err
 	}

@@ -164,8 +164,14 @@ func TestCompactTailDeletesAndReplaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer shadow.Close()
+	commits := 0
+	shadow.SeedCheckpoint = func() { commits++ }
 	if err := shadow.RestoreWriter(ctx, &backup, seal, seal); err != nil {
 		t.Fatal(err)
+	}
+	// One small value and its links each use one slot in a bounded write batch.
+	if want := (599 + StepPages - 1) / StepPages; commits != want {
+		t.Fatalf("restore committed %d write batches for 599 records, want %d", commits, want)
 	}
 	update(t, source, func(b *Batch) error {
 		for i := 1; i < 600; i += 13 {

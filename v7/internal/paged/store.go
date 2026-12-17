@@ -137,7 +137,7 @@ type Limits struct {
 }
 
 type Store struct {
-	// SeedCheckpoint observes disk use at each durable conversion boundary.
+	// SeedCheckpoint observes disk use at each durable bulk write boundary.
 	SeedCheckpoint func()
 	// ObserveBind records successful key writes in ownership tests.
 	ObserveBind   func(Key)
@@ -642,17 +642,11 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 	if b.err != nil {
 		return b.err
 	}
-	if b.seed != nil {
-		pages := max(1, (size+PageSize-1)/PageSize)
-		if b.remaining < pages {
-			if err := b.flushSeed(); err != nil {
-				return b.fail(err)
-			}
-		}
-		b.remaining -= pages
-	}
 	if size < 0 || !valid(k, attr) || k.Space == Work && size > PageSize {
 		return b.fail(ErrCorrupt)
+	}
+	if err := b.reserveSeedPages(1 + max(0, size-1)/PageSize); err != nil {
+		return err
 	}
 	if !b.store.reserve(ingress, workBytes, false) {
 		return b.fail(busy("ingress pool full"))

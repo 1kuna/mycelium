@@ -285,7 +285,7 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 	if root.Count < 0 || root.Bytes < 0 {
 		return ErrCorrupt
 	}
-	return s.stageBeforePublish(ctx, base, root.Position, &root, false, func(b *Batch) error {
+	decode := func(b *Batch) error {
 		var previous Key
 		left := root.Bytes
 		var logical frontier
@@ -308,6 +308,9 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 				if !row.Source.less(row.Key) {
 					return ErrCorrupt
 				}
+				if err := b.reserveSeedPages(1); err != nil {
+					return err
+				}
 				if err := b.Link(row.Key, row.Attribute, row.Source); err != nil {
 					return err
 				}
@@ -320,6 +323,9 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 			return ErrCorrupt
 		}
 		return trailer(src, [32]byte(h.Sum(nil)))
+	}
+	return s.stageBeforePublish(ctx, base, root.Position, &root, false, func(b *Batch) error {
+		return b.writeBatches(decode)
 	}, commitLog)
 }
 
