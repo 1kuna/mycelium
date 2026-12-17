@@ -275,7 +275,13 @@ func (w *worker) awaitRelease(a *attempt) {
 
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
-func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
+func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ contract.Activation, err error) {
+	defer func() {
+		var pending *env.BuildCleanupPending
+		if errors.As(err, &pending) {
+			w.waitInstallerExit(a, pending)
+		}
+	}()
 	shared := w.sharedHost(a)
 	req.SharedHost = shared
 	if shared || w.cfg.Cluster != "" {
@@ -292,12 +298,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 	}
 	if a.launch.NoRetainedData {
 		req.AttemptOnly = true
-		act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
-		var pending *env.BuildCleanupPending
-		if errors.As(err, &pending) {
-			w.waitPrivateInstaller(a, pending)
-		}
-		return act, err
+		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
 	req.ViewFailed = func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) }
 	req.RecordReusedImageView = func(key string) error {
@@ -328,13 +329,14 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		}
 		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
-	if req.Extension != nil || req.Check || req.Recipe.LockFile == "" {
-		if req.PrivateRoot == "" {
-			return w.cfg.Envs.Prepare(a.launchCtx, req)
+	reason := "the worker data policy uses an ordinary environment"
+	switch {
+	case req.Extension != nil || req.Check || req.Recipe.LockFile == "":
+		reason = ""
+		if req.PrivateRoot != "" {
+			reason = privateInstallReason(a.launch.Variant)
 		}
-		return w.preparePrivately(a, req, privateInstallReason(a.launch.Variant))
-	}
-	if a.rec.PrivateData && !req.ForceImageCopy {
+	case a.rec.PrivateData && !req.ForceImageCopy:
 		view := req
 		view.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
 		if err := removeAttemptTree(view.ViewRoot); err != nil {
@@ -363,24 +365,13 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		if a.launchCtx.Err() != nil {
 			return contract.Activation{}, a.launchCtx.Err()
 		}
-		reason := env.WheelImageReason(err)
+		reason = env.WheelImageReason(err)
 		if reason == "" {
 			return contract.Activation{}, err
 		}
-		return w.preparePrivately(a, req, reason)
 	}
-	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
-	act.ViewReason = "the worker data policy uses an ordinary environment"
-	return act, err
-}
-
-// preparePrivately runs the ordinary installer for a reason status reports.
-// An attempt-owned install names it while it runs, not only afterwards.
-func (w *worker) preparePrivately(a *attempt, req contract.EnvRequest, reason string) (contract.Activation, error) {
-	if reason == "" {
-		return w.cfg.Envs.Prepare(a.launchCtx, req)
-	}
-	if req.PrivateRoot != "" {
+	// An attempt-owned install reports the reason while it runs.
+	if req.PrivateRoot != "" && reason != "" {
 		w.lockRecord(a)
 		a.rec.EnvironmentView = &contract.EnvironmentView{Reason: reason}
 		err := w.writeRecordLocked(a, a.rec)
@@ -391,13 +382,15 @@ func (w *worker) preparePrivately(a *attempt, req contract.EnvRequest, reason st
 		w.poke()
 	}
 	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
-	act.ViewReason = reason
+	if reason != "" {
+		act.ViewReason = reason
+	}
 	return act, err
 }
 
 // Keep the attempt and its reservation through a delayed installer stop.
 // Shutdown leaves the installer journal for the successor to settle.
-func (w *worker) waitPrivateInstaller(a *attempt, pending *env.BuildCleanupPending) {
+func (w *worker) waitInstallerExit(a *attempt, pending *env.BuildCleanupPending) {
 	w.mu.Lock()
 	a.cleanupSince, a.cleanupPending = w.clock.Now(), pending
 	w.mu.Unlock()

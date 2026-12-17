@@ -369,11 +369,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	backing := filepath.Join(stage, buildVolumeBacking)
 	var hold contract.DiskReservation
 	if c.sweep != nil {
-		write := ctx
-		if !req.AttemptOnly {
-			write = files.WithWriteContent(ctx, "env/"+r.Key)
-		}
-		hold, err = c.sweep.Reserve(write,
+		hold, err = c.sweep.Reserve(c.buildWrite(ctx, r.Key, req.AttemptOnly),
 			contract.DiskWrite{Path: backing, Bytes: staging},
 			contract.DiskWrite{Path: publish, Bytes: staging})
 		if err != nil {
@@ -560,20 +556,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, syscall.ENOSPC
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
-		return marker{}, err
-	}
 	if err := os.Mkdir(publish, 0777); err != nil {
 		return marker{}, err
 	}
 	m.Build = time.Since(start)
-	data, err := json.Marshal(m)
-	if err != nil {
-		return marker{}, err
-	}
-	if err := os.WriteFile(filepath.Join(publish, markerFile), data, 0600); err != nil {
-		return marker{}, err
-	}
 	// Convert only file payloads to physical space. The remaining hold
 	// covers filesystem metadata, including recursive publication ACLs.
 	var allocatePublication func(int64, func() (bool, error)) (bool, error)
@@ -591,13 +577,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
-	if err := ctx.Err(); err != nil {
-		return marker{}, err
-	}
-	if err := c.shareFiles(ctx, publish, r.Key, logs); err != nil {
-		return marker{}, err
-	}
-	if err := c.publishEnvironment(ctx, publish, func() error { return os.Rename(publish, dst) }); err != nil {
+	if err := c.publishImageTree(ctx, publish, m, logs); err != nil {
 		return marker{}, err
 	}
 	// Keep learned headroom for transient installer files on future rebuilds.
@@ -668,11 +648,7 @@ func (source isolatedUVSource) stage(ctx context.Context, volume string) (string
 }
 
 func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string, argv []string, environ map[string]string, req contract.EnvRequest, lock installerLock) (contract.AttemptReading, error) {
-	var uvRoot string
-	if argv[0] == uv {
-		uvRoot = stage
-	}
-	reading, output, err := runInstaller(ctx, req, uvRoot, environ, func(output *installerOutput, environ map[string]string) (contract.AttemptReading, error) {
+	reading, output, err := runInstaller(ctx, req, argv[0] == uv, "", environ, func(output *installerOutput, environ map[string]string) (contract.AttemptReading, error) {
 		tmp := environ["TMPDIR"]
 		spec := contract.ProcessSpec{
 			// A delayed kill must keep targeting the old build's cgroup even

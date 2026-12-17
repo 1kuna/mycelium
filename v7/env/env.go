@@ -306,6 +306,14 @@ func readMarker(dir string) (marker, error) {
 	return m, err
 }
 
+// Attempt-owned installers use the same disk admission without adding
+// their working trees to retention.
+func (c *Cache) privateCache(root string) *Cache {
+	private := newCacheAt(root, nil, c.run, c.clock)
+	private.sweep, private.measurements = c.sweep, c
+	return private
+}
+
 // An attempt owns all its package managers, image scopes, extension files
 // and checks. Use the host disk budget without registering any of these
 // directories for eviction. Only size observations and pinned worker tools
@@ -369,13 +377,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		// A cold image can replace a cold shared install after its usual admission.
 	}
 	if r.PrivateRoot != "" && !image && !imageSidecar {
-		// Reuse the worker's sweep without registering attempt-owned
-		// files as evictable cache entries.
-		private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
-		private.sweep, private.measurements = c.sweep, c
+		c = c.privateCache(r.PrivateRoot)
 		r.PrivateRoot = ""
 		r.Recipe.PublicPackages = false
-		return private.Prepare(ctx, r)
 	}
 	logs := r.Logs
 	if logs == nil {
@@ -463,7 +467,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 			r.ViewRoot = "" // ordinary recipes retry through their regular installer
 		}
 		if r.PrivateRoot != "" {
-			private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
+			private := c.privateCache(r.PrivateRoot)
 			r.CacheOnly = false
 			r.ViewRoot = ""
 			recipe.PublicPackages = false
@@ -775,8 +779,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		if m, err := readMarker(dir); err == nil && m.matches(r) && !m.needsWheelCheck() {
 			c.inUse[r.Key]++
 			files.Read(c.sweep, r.Key, 0, m.Bytes)
-			now := time.Now()
-			_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
+			c.touch(r.Key)
 			act := activation(dir, m)
 			act.ViewReason = viewReason
 			return act, nil
@@ -804,8 +807,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	}()
 
 	if m.matches(r) {
-		now := time.Now()
-		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
+		c.touch(r.Key)
 		if req.BackgroundRAM == 0 {
 			files.Read(c.sweep, r.Key, 0, m.Bytes) // its build time is its cost (marker)
 		}
@@ -844,16 +846,11 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			return contract.Activation{}, viewErr
 		}
 	}
-	var hold contract.DiskReservation
-	if c.sweep != nil {
-		write := ctx
-		if c.measurements == nil && !req.AttemptOnly && req.PrivateRoot == "" {
-			write = files.WithWriteContent(ctx, "env/"+r.Key)
-		}
-		hold, err = c.sweep.Need(write, c.root, need)
-		if err != nil {
-			return contract.Activation{}, err
-		}
+	hold, err := c.reserveBuild(c.buildWrite(ctx, r.Key, req.AttemptOnly), need)
+	if err != nil {
+		return contract.Activation{}, err
+	}
+	if hold != nil {
 		defer hold.Release()
 	}
 	m, err = c.build(ctx, r, req, logs, hold)
@@ -866,6 +863,32 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	act := activation(dir, m)
 	act.ViewReason = viewReason
 	return act, nil
+}
+
+func (c *Cache) hold(key string) {
+	c.mu.Lock()
+	c.inUse[key]++
+	c.mu.Unlock()
+	c.touch(key)
+}
+
+func (c *Cache) touch(key string) {
+	now := c.clock.Now()
+	_ = os.Chtimes(filepath.Join(c.envDir(key), markerFile), now, now)
+}
+
+func (c *Cache) buildWrite(ctx context.Context, key string, attemptOnly bool) context.Context {
+	if !attemptOnly && c.measurements == nil {
+		return files.WithWriteContent(ctx, "env/"+key)
+	}
+	return ctx
+}
+
+func (c *Cache) reserveBuild(ctx context.Context, bytes uint64) (contract.DiskReservation, error) {
+	if c.sweep == nil {
+		return nil, nil
+	}
+	return c.sweep.Need(ctx, c.root, bytes)
 }
 
 func (c *Cache) measuredBytes(key string) uint64 {
@@ -1051,11 +1074,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			return marker{}, err
 		}
 		fmt.Fprintf(logs, "environment %s: running build step\n", short(r.Key))
-		var uvRoot string
-		if tool == "uv" {
-			uvRoot = c.root
+		var lockRoot string
+		if tool == "uv" && !req.AttemptOnly && req.PrivateRoot == "" && c.measurements == nil {
+			lockRoot = c.root
 		}
-		reading, output, err := runInstaller(ctx, req, uvRoot, stepEnv, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
+		reading, output, err := runInstaller(ctx, req, tool == "uv", lockRoot, stepEnv, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
 			return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
 		})
 		if err != nil {
@@ -1102,9 +1125,9 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		if err := ctx.Err(); err != nil {
 			return marker{}, err
 		}
-		if c.sweep != nil {
-			// The installer is done. Use physical free space for the
-			// final floor check instead of charging its entire write twice.
+		if hold != nil {
+			// Speculative preparation must leave the floor free after the
+			// installer exits. Its writes are now charged as physical space.
 			hold.Finish()
 			if err := files.CheckHeadroom(ctx, c.sweep, c.root, 0); err != nil {
 				return marker{}, err
@@ -1129,17 +1152,12 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 // when the folder is about to start over. A step whose tree is gone needs
 // nothing.
 func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Writer) error {
-	path := filepath.Join(dir, stepFile)
-	b, err := os.ReadFile(path)
+	cust, err := readBuildCustody(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
-	}
-	var cust contract.Custody
-	if err := json.Unmarshal(b, &cust); err != nil || cust.Dirs.Root != dir {
-		return errors.New("environment build custody is unreadable or names another directory")
 	}
 	// An older worker may have left raw installer output in its spool.
 	if p, err := c.run.Adopt(ctx, cust, nil, 0); err == nil && p != nil {
@@ -1155,10 +1173,10 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 				return ctx.Err()
 			}
 		}
-	} else if !c.buildInactive(dir) {
+	} else if inspect, ok := c.run.(interface{ Exited(contract.Custody) bool }); !ok || !inspect.Exited(cust) {
 		return errors.New("environment build may still be running")
 	}
-	return os.Remove(path)
+	return os.Remove(filepath.Join(dir, stepFile))
 }
 
 func short(key string) string { return key[:min(12, len(key))] }

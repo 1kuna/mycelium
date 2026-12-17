@@ -211,9 +211,48 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	if slices.Contains(c.Ready(contract.Inventory{}), key) {
 		t.Fatal("relocated cache was advertised ready")
 	}
-	act, err := c.Prepare(t.Context(), warm)
-	if err != nil {
-		t.Fatal(err, req.Logs)
+	// Hold the prewarm at the installer so the foreground can ask for
+	// the same recipe while its cache key is owned.
+	installing, resume := make(chan struct{}), make(chan struct{})
+	resumeBuild := sync.OnceFunc(func() { close(resume) })
+	defer resumeBuild()
+	firstStep := sync.OnceFunc(func() {
+		close(installing)
+		<-resume
+	})
+	warm.BuildRunning = func(running bool) {
+		if running {
+			firstStep()
+		}
+	}
+	type prepared struct {
+		act contract.Activation
+		err error
+	}
+	prewarmed, launched := make(chan prepared, 1), make(chan prepared, 1)
+	go func() {
+		act, err := c.Prepare(t.Context(), warm)
+		prewarmed <- prepared{act, err}
+	}()
+	select {
+	case <-installing:
+	case result := <-prewarmed:
+		t.Fatalf("prewarm stopped before installing: %v", result.err)
+	}
+	waitCtx, stopWait := context.WithCancel(t.Context())
+	stopWait()
+	if _, err := c.Prepare(waitCtx, req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled consumer of a busy recipe: %v", err)
+	}
+	go func() {
+		act, err := c.Prepare(t.Context(), req)
+		launched <- prepared{act, err}
+	}()
+	resumeBuild()
+	cold, foreground := <-prewarmed, <-launched
+	act := cold.act
+	if cold.err != nil || foreground.err != nil || foreground.act.Dir != act.Dir {
+		t.Fatalf("prewarm and launch did not share an install: %v, %v", cold.err, foreground.err)
 	}
 	if _, err := os.Stat(filepath.Join(act.Dir, "venv", "bin", "python")); err != nil || !strings.HasPrefix(act.Env["PATH"], filepath.Join(act.Dir, "venv", "bin")) {
 		t.Fatalf("activation %+v: %v", act, err)
@@ -231,10 +270,20 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	}
 	builds := len(r.started())
 	c.Release(act.Key)
-	if again, err := c.Prepare(t.Context(), launch); err != nil || again.Dir != act.Dir || len(r.started()) != builds {
-		t.Fatalf("present environment rebuilt: %v", err)
+	if err := c.Remove(t.Context(), act.Key); err == nil {
+		t.Fatal("released the foreground consumer's hold with the prewarm")
 	}
-	c.Release(act.Key)
+	c.Release(foreground.act.Key)
+
+	restarted := newCacheWithClock(c.root, nil, r, contract.SystemClock{})
+	again, err := restarted.Prepare(t.Context(), launch)
+	if err != nil || again.Dir != act.Dir || len(r.started()) != builds {
+		t.Fatalf("published environment rebuilt after restart: %v", err)
+	}
+	if got := run(t, src, filepath.Join(again.Dir, "venv", "bin", "fixture")); got != "42" {
+		t.Fatalf("warm entry point after restart = %q, want 42", got)
+	}
+	restarted.Release(again.Key)
 	if !slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
 		t.Fatal("built environment not ready")
 	}
@@ -1018,7 +1067,7 @@ func (s *privateWrites) Need(_ context.Context, root string, bytes uint64) (cont
 }
 
 func TestPrivateInstallerUsesWorkerSweep(t *testing.T) {
-	for _, mode := range []string{"refused", "installed", "broken", "cancelled"} {
+	for _, mode := range []string{"refused", "installed", "mixed image extension", "broken", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -1030,6 +1079,9 @@ func TestPrivateInstallerUsesWorkerSweep(t *testing.T) {
 				r.Files = nil
 			}
 			req := contract.EnvRequest{Recipe: r, PrivateRoot: root}
+			if mode == "mixed image extension" {
+				req.SidecarRecipes = []contract.EnvironmentRecipe{{ImageKey: "isolated-sidecar"}}
+			}
 			if mode == "cancelled" {
 				req.BackgroundRAM = 1
 			}
@@ -1041,7 +1093,7 @@ func TestPrivateInstallerUsesWorkerSweep(t *testing.T) {
 				if !errors.Is(err, os.ErrPermission) {
 					t.Fatalf("refusal: %v", err)
 				}
-			case "installed":
+			case "installed", "mixed image extension":
 				if err != nil || act.Key != r.Key {
 					t.Fatalf("install: %v %v", act.Key, err)
 				}

@@ -172,16 +172,18 @@ func (c *Cache) buildInactive(dir string) bool {
 	return stepExited(dir, inspect)
 }
 
-func stepExited(dir string, inspect interface{ Exited(contract.Custody) bool }) bool {
-	b, err := os.ReadFile(filepath.Join(dir, stepFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		return true
-	}
+func readBuildCustody(dir string) (contract.Custody, error) {
 	var custody contract.Custody
-	if err != nil || json.Unmarshal(b, &custody) != nil || custody.Dirs.Root != dir {
-		return false
+	b, err := os.ReadFile(filepath.Join(dir, stepFile))
+	if err == nil && (json.Unmarshal(b, &custody) != nil || custody.Dirs.Root != dir) {
+		err = errors.New("environment build custody is unreadable or names another directory")
 	}
-	return inspect != nil && inspect.Exited(custody)
+	return custody, err
+}
+
+func stepExited(dir string, inspect interface{ Exited(contract.Custody) bool }) bool {
+	custody, err := readBuildCustody(dir)
+	return errors.Is(err, fs.ErrNotExist) || err == nil && inspect != nil && inspect.Exited(custody)
 }
 
 // PreparationExited verifies that a preparation step can no longer use its directory.

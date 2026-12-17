@@ -191,7 +191,7 @@ wheels = [
 			// A restored selection must not replace an image still serving
 			// another attempt. Its original verified wheel is cached too.
 			runner.plan = firstPlan
-			cache.public.holdPublic(firstKey)
+			cache.public.hold(firstKey)
 			restored, err := cache.Prepare(t.Context(), req)
 			cache.public.Release(firstKey)
 			if err != nil || restored.Key != firstKey || retained != firstKey {

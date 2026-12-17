@@ -1,23 +1,23 @@
 package env
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
-	"mycelium/v7/files"
 )
 
 const publicBuilds = "builds"
@@ -26,7 +26,13 @@ const wheelPlanFile = "pylock.toml"
 type wheelPlan struct {
 	document map[string]any
 	packages []map[string]any
+	wheels   []plannedWheel
 	owners   map[string]string // candidate digest to distribution and version
+}
+
+type plannedWheel struct {
+	artifact map[string]any
+	wheel    directWheel
 }
 
 func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
@@ -42,7 +48,7 @@ func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
 	if err := toml.Unmarshal(data, &raw); err != nil || raw.Version != "1.0" || raw.Creator != "uv" {
 		return wheelPlan{}, badPlan
 	}
-	owners := make(map[string]string)
+	plan := wheelPlan{packages: raw.Packages, owners: make(map[string]string)}
 	for _, pkg := range raw.Packages {
 		name, _ := pkg["name"].(string)
 		version, _ := pkg["version"].(string)
@@ -78,7 +84,9 @@ func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
 			if wheel.size > 0 && !authored {
 				return wheelPlan{}, noWheel
 			}
-			owners[wheel.digest] = id
+			// reportedWheel validated the artifact and its digest.
+			plan.wheels = append(plan.wheels, plannedWheel{candidate.(map[string]any), wheel})
+			plan.owners[wheel.digest] = id
 		}
 	}
 	doc := map[string]any{"lock-version": raw.Version, "created-by": raw.Creator, "packages": raw.Packages}
@@ -88,7 +96,8 @@ func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
 	if len(raw.Envs) != 0 {
 		doc["environments"] = raw.Envs
 	}
-	return wheelPlan{document: doc, packages: raw.Packages, owners: owners}, nil
+	plan.document = doc
+	return plan, nil
 }
 
 // uv can report several compatible wheels for a native package. Only
@@ -136,16 +145,9 @@ func reportedWheel(candidate any) (directWheel, error) {
 }
 
 func (p wheelPlan) rewrite(add func(directWheel) string) ([]byte, error) {
-	for _, pkg := range p.packages {
-		for _, candidate := range wheelCandidates(pkg) {
-			wheel, err := reportedWheel(candidate)
-			if err != nil {
-				return nil, err
-			}
-			artifact := candidate.(map[string]any)
-			artifact["url"] = add(wheel)
-			delete(artifact, "size")
-		}
+	for _, item := range p.wheels {
+		item.artifact["url"] = add(item.wheel)
+		delete(item.artifact, "size")
 	}
 	return toml.Marshal(p.document)
 }
@@ -274,7 +276,7 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 	// the same kind may already have built and published it.
 	if resolved.document == nil {
 		if m, ok := c.fetchImage(ctx, req, logs); ok {
-			c.holdPublic(m.Key)
+			c.hold(m.Key)
 			return m, false, nil
 		}
 	}
@@ -283,24 +285,17 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 		if err != nil {
 			return marker{}, false, err
 		}
-		c.holdPublic(m.Key)
+		c.hold(m.Key)
 		return m, false, nil
 	}
 	// Peer images reserve their archive and destination in installImage.
 	// Charge a local build only once that is the work we are about to do.
-	if c.sweep != nil {
-		write := ctx
-		if !req.AttemptOnly {
-			write = files.WithWriteContent(ctx, "env/"+recipe)
-		}
-		bytes := max(c.measuredBytes(recipe), req.Recipe.StagingEstimate)
-		if bytes == 0 {
-			bytes = req.Recipe.BuildDisk(nil)
-		}
-		hold, err := c.sweep.Need(write, c.root, bytes)
-		if err != nil {
-			return marker{}, false, err
-		}
+	bytes := cmp.Or(max(c.measuredBytes(recipe), req.Recipe.StagingEstimate), req.Recipe.BuildDisk(nil))
+	hold, err := c.reserveBuild(c.buildWrite(ctx, recipe, req.AttemptOnly), bytes)
+	if err != nil {
+		return marker{}, false, err
+	}
+	if hold != nil {
 		defer hold.Release()
 	}
 	m, reused, err := c.buildPublic(ctx, req, logs, resolved)
@@ -351,16 +346,8 @@ func (c *Cache) holdReadyImage(r contract.EnvironmentRecipe, key string, install
 	if key != r.Key && !slices.Equal(m.WheelDigests, installed) {
 		return marker{}, false, viewUnavailable("the image's wheel digests do not match the registry")
 	}
-	c.holdPublic(key)
+	c.hold(key)
 	return m, true, nil
-}
-
-func (c *Cache) holdPublic(key string) {
-	now := c.clock.Now()
-	_ = os.Chtimes(filepath.Join(c.envDir(key), markerFile), now, now)
-	c.mu.Lock()
-	c.inUse[key]++
-	c.mu.Unlock()
 }
 
 func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs io.Writer, resolved wheelPlan) (m marker, reused bool, err error) {
@@ -404,12 +391,19 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 			return marker{}, false, publicStep("could not retain selected wheels", err, ctx)
 		}
 	}
-	m, err = c.publishPublic(ctx, stage, m, start, logs)
-	if err != nil {
+	image := filepath.Join(stage, "image")
+	if err := normalizeImageLinks(ctx, image); err != nil {
+		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
+	}
+	if err := relocatePython(ctx, image, image, c.envDir(m.Key), overwrite); err != nil {
+		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
+	}
+	m.Build, m.Bytes = time.Since(start), treeBytes(image)
+	if err := c.publishImageTree(ctx, image, m, logs); err != nil {
 		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
 	}
 	c.recordBytes(recipe, m.Bytes)
-	c.holdPublic(m.Key)
+	c.hold(m.Key)
 	return m, false, nil
 }
 
@@ -488,7 +482,7 @@ func (c *Cache) wheelCommand(ctx context.Context, req contract.EnvRequest, stage
 		argv := append([]string{uv, "--no-config", "--no-progress"}, args...)
 		// Resolver and installer diagnostics can include URLs supplied in
 		// a rejected lock. Record the step names and typed results instead.
-		reading, output, err := runInstaller(ctx, req, stage, env, func(output *installerOutput, env map[string]string) (contract.AttemptReading, error) {
+		reading, output, err := runInstaller(ctx, req, true, "", env, func(output *installerOutput, env map[string]string) (contract.AttemptReading, error) {
 			return c.exec(ctx, argv, stage, env, nil, nil, network, req, req.BackgroundRAM, output, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
 		})
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
@@ -652,38 +646,31 @@ func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs
 	return m, nil
 }
 
-func (c *Cache) publishPublic(ctx context.Context, stage string, m marker, start time.Time, logs io.Writer) (marker, error) {
-	image := filepath.Join(stage, "image")
-	if err := normalizeImageLinks(ctx, image); err != nil {
-		return marker{}, err
+// All verified images become visible through the same protected rename.
+func (c *Cache) publishImageTree(ctx context.Context, image string, m marker, logs io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if err := relocatePython(ctx, image, image, c.envDir(m.Key), overwrite); err != nil {
-		return marker{}, err
-	}
-	if err := context.Cause(ctx); err != nil {
-		return marker{}, err
-	}
-	m.Build = time.Since(start)
 	if err := c.shareFiles(ctx, image, m.Key, logs); err != nil {
-		return marker{}, err
+		return err
 	}
-	m.Bytes = treeBytes(image)
-	markerBytes, err := json.Marshal(m)
+	data, err := json.Marshal(m)
 	if err != nil {
-		return marker{}, err
+		return err
 	}
-	if err := writeFile(filepath.Join(image, markerFile), markerBytes); err != nil {
-		return marker{}, err
+	f, err := os.OpenFile(filepath.Join(image, markerFile), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
 	}
-	if err := os.MkdirAll(filepath.Join(c.root, envsDir), 0700); err != nil {
-		return marker{}, err
+	_, err = f.Write(data)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
 	}
-	if err := c.publishEnvironment(ctx, image, func() error {
-		return os.Rename(image, c.envDir(m.Key))
-	}); err != nil {
-		return marker{}, err
+	dst := c.envDir(m.Key)
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		return err
 	}
-	return m, nil
+	return c.publishEnvironment(ctx, image, func() error { return os.Rename(image, dst) })
 }
 
 func publicStep(message string, err error, ctx context.Context) error {
@@ -697,56 +684,42 @@ func publicStep(message string, err error, ctx context.Context) error {
 }
 
 // uv compile reports the selected artifact but does not enforce the input's
-// pins. Check the original grammar in a discarded target, with the broker
-// serving direct URL pins and a local wheelhouse serving registry pins.
+// pins. Check them against the wheelhouse with a clean interpreter. uv 0.9.27
+// reads hashes from HTTP URL fragments, but ignores them for file URLs.
 func verifyRequirementPins(stage string, raw []byte, server *wheelServer, run func(bool, ...string) error, python string) error {
-	wheelhouse := filepath.Join(stage, "wheelhouse")
-	if err := os.Mkdir(wheelhouse, 0700); err != nil {
-		return err
-	}
-	pins, links, err := server.requirementWheelhouse(wheelhouse, string(raw))
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(stage, "pins.txt"), []byte(pins), 0600); err != nil {
-		return err
-	}
-	args := []string{"pip", "sync", "--python", python, "--no-index", "--no-build", "--require-hashes"}
-	for _, dir := range links {
-		args = append(args, "--find-links", dir)
-	}
-	return run(true, append(args, "--target", filepath.Join(stage, "pin-check"), "pins.txt")...)
-}
-
-func (w *wheelServer) requirementWheelhouse(wheelhouse, pins string) (string, []string, error) {
-	completed := w.completed()
-	paths := make([]string, 0, len(completed))
-	for path, entry := range completed {
-		if entry.file != nil {
-			paths = append(paths, path)
-		}
-	}
-	sort.Slice(paths, func(i, j int) bool {
-		return len(completed[paths[i]].wheel.source) > len(completed[paths[j]].wheel.source)
+	wheels := server.completed()
+	paths := slices.SortedFunc(maps.Keys(wheels), func(a, b string) int {
+		return cmp.Compare(len(wheels[b].wheel.source), len(wheels[a].wheel.source))
 	})
-	var links []string
+	pins := string(raw)
+	args := []string{"pip", "sync", "--python", python, "--no-index", "--no-build", "--require-hashes"}
 	resolved := make(map[string]string)
 	for _, path := range paths {
-		entry := completed[path]
-		dir := filepath.Join(wheelhouse, entry.wheel.digest)
+		entry := wheels[path]
+		if entry.file == nil {
+			continue
+		}
+		dir := filepath.Join(stage, "wheelhouse", entry.wheel.digest)
 		if err := os.MkdirAll(dir, 0700); err != nil {
-			return "", nil, err
+			return err
 		}
-		name := filepath.Join(dir, entry.wheel.filename)
-		if err := os.Link(entry.file.Name(), name); err != nil && !errors.Is(err, fs.ErrExist) {
-			return "", nil, err
+		if err := os.Link(entry.file.Name(), filepath.Join(dir, entry.wheel.filename)); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
 		}
-		pins = strings.ReplaceAll(pins, entry.wheel.source, w.origin()+path)
-		links = append(links, dir)
+		pins = strings.ReplaceAll(pins, entry.wheel.source, server.origin()+path)
+		args = append(args, "--find-links", dir)
 		distribution, _, _ := strings.Cut(entry.wheel.filename, "-")
 		resolved[normalizedPackage(distribution)] = entry.wheel.digest
 	}
-	return completeRegistryPins(pins, resolved), links, nil
+	direct := pins != string(raw)
+	if !direct {
+		args = append(args, "--offline")
+	}
+	pins = completeRegistryPins(pins, resolved)
+	if err := os.WriteFile(filepath.Join(stage, "pins.txt"), []byte(pins), 0600); err != nil {
+		return err
+	}
+	return run(direct, append(args, "--target", filepath.Join(stage, "pin-check"), "pins.txt")...)
 }
 
 func completeRegistryPins(pins string, resolved map[string]string) string {
@@ -777,11 +750,6 @@ func normalizedPackage(name string) string {
 }
 
 func (c *Cache) cleanPublicBuild(ctx context.Context, dir string) error {
-	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
 	if err := c.settle(ctx, dir, true, io.Discard); err != nil {
 		return err
 	}

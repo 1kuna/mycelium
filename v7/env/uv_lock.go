@@ -37,9 +37,9 @@ func failedUVRegistryRequest(output []byte) bool {
 	return uvRequestFailure.Match(output) && uvRegistryOutage.Match(output) || uvRegistryConnectRefused.Match(output)
 }
 
-// Keep the same installer step through a proven lock wait or registry outage.
-// Waiting time does not count as installer progress.
-func runInstaller(ctx context.Context, req contract.EnvRequest, uvRoot string, env map[string]string, run func(*installerOutput, map[string]string) (contract.AttemptReading, error)) (contract.AttemptReading, installerOutput, error) {
+// Keep the same uv operation through a proven registry outage or shared
+// cache lock wait. Waiting time does not count as installer progress.
+func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, lockRoot string, env map[string]string, run func(*installerOutput, map[string]string) (contract.AttemptReading, error)) (contract.AttemptReading, installerOutput, error) {
 	var output installerOutput
 	var attemptStarted time.Time
 	execute := func() (contract.AttemptReading, error) {
@@ -52,7 +52,7 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uvRoot string, e
 		return run(&output, env)
 	}
 	reading, err := execute()
-	if uvRoot == "" {
+	if !uv {
 		return reading, output, err
 	}
 	released := map[string]bool{}
@@ -103,15 +103,18 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uvRoot string, e
 			case <-timer.C:
 			}
 		} else {
+			if lockRoot == "" {
+				break // this installer owns its cache
+			}
 			match := uvLockTimeout.FindSubmatch(output.tail)
 			if match == nil {
 				break
 			}
-			name := uvLockName(uvRoot, string(match[1]), env)
+			name := uvLockName(lockRoot, string(match[1]), env)
 			if name == "" {
 				break
 			}
-			available, waited := waitForUVLock(ctx, uvRoot, name)
+			available, waited := waitForUVLock(ctx, lockRoot, name)
 			if ctx.Err() != nil && waited {
 				return reading, output, context.Cause(ctx)
 			}
