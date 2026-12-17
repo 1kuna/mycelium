@@ -582,6 +582,9 @@ const (
 	// CauseDescriptorCapacity reports a failed descriptor allocation before
 	// the supervisor starts. Retrying the allocation can prove recovery.
 	CauseDescriptorCapacity = "descriptor_capacity"
+	// CauseSupervisorExecutableBusy reports an OS sharing conflict opening
+	// the trusted supervisor for execution, before it acquires custody.
+	CauseSupervisorExecutableBusy = "supervisor_executable_busy"
 )
 
 // CauseEnvironmentBuildFailed is a setup failure without recipe-wide

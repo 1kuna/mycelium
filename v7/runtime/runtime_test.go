@@ -896,10 +896,11 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 
 func TestProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing.T) {
 	for errno, code := range map[syscall.Errno]string{
-		syscall.EAGAIN: contract.CauseProcessCapacity,
-		syscall.EMFILE: contract.CauseDescriptorCapacity,
-		syscall.ENFILE: contract.CauseDescriptorCapacity,
-		syscall.ENOENT: launchUnavailable,
+		syscall.EAGAIN:  contract.CauseProcessCapacity,
+		syscall.EMFILE:  contract.CauseDescriptorCapacity,
+		syscall.ENFILE:  contract.CauseDescriptorCapacity,
+		syscall.ETXTBSY: contract.CauseSupervisorExecutableBusy,
+		syscall.ENOENT:  launchUnavailable,
 	} {
 		err := processStartError(&os.PathError{Op: "fork/exec", Path: "supervisor", Err: errno})
 		var failure *contract.CauseError

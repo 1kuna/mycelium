@@ -433,6 +433,10 @@ func TestLaunchWaitsForDescriptorCapacity(t *testing.T) {
 	testLaunchWaitsForSupervisor(t, contract.CauseDescriptorCapacity)
 }
 
+func TestLaunchWaitsForSupervisorExecutable(t *testing.T) {
+	testLaunchWaitsForSupervisor(t, contract.CauseSupervisorExecutableBusy)
+}
+
 func testLaunchWaitsForSupervisor(t *testing.T, cause string) {
 	t.Helper()
 	h := newHarness(t)
