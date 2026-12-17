@@ -3036,7 +3036,13 @@ func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
 	}
 	helperReady.Store(true)
 	h.w, h.ctx = restarted, ctx
-	h.until(h.phase(ref1, contract.PhaseReleased), true)
+	h.until(func() bool {
+		// The fake queue acknowledges release in the reporting round, so
+		// the worker can already have retired its in-memory attempt.
+		return slices.ContainsFunc(h.api.last().Attempts, func(a contract.AttemptReport) bool {
+			return a.Ref == ref1 && a.Phase == contract.PhaseReleased
+		})
+	}, true)
 	if _, err := os.Lstat(dirs.Root); !os.IsNotExist(err) {
 		t.Fatalf("attempt tree after release: %v", err)
 	}
