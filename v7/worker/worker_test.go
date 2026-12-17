@@ -907,13 +907,15 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 
 func TestCheckpointStopReclaimsInactiveSave(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		allowance time.Duration
-		wireGrace time.Duration
-		measured  time.Duration
-		partial   bool
+		name            string
+		allowance       time.Duration
+		wireGrace       time.Duration
+		measured        time.Duration
+		partial         bool
+		malformedMarker bool
 	}{
 		{name: "ignored TERM while still training", allowance: contract.FirstSaveGrace},
+		{name: "malformed checkpoint marker", allowance: contract.FirstSaveGrace, malformedMarker: true},
 		{name: "partial save stops advancing", allowance: 45 * time.Second, wireGrace: 45 * time.Second, measured: 40 * time.Second, partial: true},
 		{name: "local stop uses measured save time", allowance: time.Minute, measured: 30 * time.Second, partial: true},
 	} {
@@ -939,7 +941,8 @@ func TestCheckpointStopReclaimsInactiveSave(t *testing.T) {
 				checkpoint := h.runner.spec(0).Dirs.Checkpoint
 				var old marker
 				old.Myce.Generation = 3
-				writeJSONFile(t, filepath.Join(checkpoint, contract.CheckpointMarker), old)
+				markerPath := filepath.Join(checkpoint, contract.CheckpointMarker)
+				writeJSONFile(t, markerPath, old)
 
 				h.api.push(contract.CheckinReply{Directives: []contract.Directive{{
 					Ref: ref1, Action: contract.ActStop, Save: true, Grace: tc.wireGrace, Cause: contract.StopPause,
@@ -957,6 +960,12 @@ func TestCheckpointStopReclaimsInactiveSave(t *testing.T) {
 						t.Fatal(err)
 					}
 					if err := os.WriteFile(filepath.Join(dir, "model.pt"), []byte("partial"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else if tc.malformedMarker {
+					// Leave a truncated marker for the scans at halfway and
+					// just before the original deadline.
+					if err := os.WriteFile(markerPath, []byte("{"), 0o600); err != nil {
 						t.Fatal(err)
 					}
 				} else {
@@ -988,8 +997,14 @@ func TestCheckpointStopReclaimsInactiveSave(t *testing.T) {
 				if r, _ := h.report(ref1); r.Phase != contract.PhaseSaving {
 					t.Fatalf("capacity released before exact exit: %s", r.Phase)
 				}
+				if _, ok := h.api.result(); ok {
+					t.Fatal("completion reported before exact exit")
+				}
 				release()
 				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+				if result, _ := h.api.result(); !result.Released {
+					t.Fatal("completion did not confirm release after exact exit")
+				}
 			})
 		})
 	}
