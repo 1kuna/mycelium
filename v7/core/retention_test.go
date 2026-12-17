@@ -841,7 +841,9 @@ func TestDetachedRebind(t *testing.T) {
 // Keep the input and the retained window constant while the cumulative
 // number of admissions grows. Verify both logical records and SQLite reuse.
 func TestDetachedSpace(t *testing.T) {
-	r, _, _ := migrateCommands(t, newEnv(t))
+	env := newEnv(t)
+	r, _, _ := migrateCommands(t, env)
+	m := readMember(t, env, r)
 	now := t0
 	choices := func() command.Facts {
 		f := workerChoices(r, 2)
@@ -899,9 +901,21 @@ func TestDetachedSpace(t *testing.T) {
 		if start == nil || start.Ref != offers[0].Ref {
 			t.Fatal("staged offer did not start")
 		}
+		var orphan uint64
+		for gen := int64(1); gen <= 2; gen++ {
+			_, _, err := workerCommandAt(t, r, command.PublishCheckpoint, contract.CheckpointPublication{
+				Ref: start.Ref, Machine: report.Machine, Session: report.Session, Marker: ref(12),
+				Checkpoint: contract.FileCheckpoint{Generation: gen, Files: contract.FileManifest{"resume": ref(13)}},
+			}, choices())
+			must(t, err)
+			if gen == 1 {
+				orphan = r.data.Current().Sequence
+			}
+		}
 		code := 0
 		_, _, err := workerCommandAt(t, r, command.Complete, contract.AttemptResult{Ref: start.Ref, Machine: report.Machine, Session: report.Session, Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute}, choices())
 		must(t, err)
+		drainFileRenewals(t, r)
 		verify()
 		for _, phase := range []uint64{pruneEvents, pruneObservations, pruneDetached} {
 			event := command.Event{Op: command.Prune, Phase: phase, Cutoff: now.Add(-RecordRetention).UnixNano()}
@@ -919,7 +933,16 @@ func TestDetachedSpace(t *testing.T) {
 				}
 			}
 		}
+		must(t, m.reclaimCheckpointPayloads(t.Context(), 2))
 		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			checkpoint := paged.Key{Space: paged.Checkpoint, Owner: orphan}
+			if files, err := readFileRange(v, checkpoint); err != nil || len(files) != 0 {
+				t.Fatalf("cycle %d retained %d unreachable checkpoint files: %v", cycle, len(files), err)
+			}
+			kept, err := loadJob(v, start.Ref.Job)
+			if err != nil || kept.Checkpoint == nil || kept.Checkpoint.Generation != 2 || kept.Checkpoint.Files["resume"] != ref(13) {
+				t.Fatalf("cycle %d lost the accepted checkpoint: %v", cycle, err)
+			}
 			for _, ref := range []contract.AttemptRef{start.Ref, prior} {
 				if ref.Job == "" {
 					continue

@@ -150,6 +150,12 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		}
 		if in.Op == command.Prune {
 			want.Phase, want.Ordinal = in.Event.Phase, in.Event.Ordinal
+			if want.Phase == pruneCheckpointPayloads {
+				want.Digest = in.Event.Digest
+				if want.Ordinal == 0 || want.Cutoff != 0 || want.Digest == [32]byte{} {
+					return nil, command.ErrFormat
+				}
+			}
 		}
 		if in.Event != want || in.Op == command.Prune && !validPrunePhase(want.Phase) {
 			return nil, command.ErrFormat
