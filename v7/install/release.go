@@ -532,14 +532,16 @@ func approveCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if !(provisioned && f.NArg() == 1 || f.NArg() == 0 && *manifest != "" && *keyFile != "" && *origin != "") {
 		return errors.New("usage: myce release approve VERSION, or with --release-manifest, --release-key and --release-url")
 	}
-	c, err := a.client()
-	if err != nil {
-		return err
-	}
+	var c *client.Client
+	var err error
 	ap := Approval{Origin: strings.TrimRight(*origin, "/"), AllowDowngrade: *force, Provision: !provisioned}
 	if provisioned {
 		// The queue's approved release names the publisher key, CA and the
 		// directory beside which every version is published.
+		c, err = a.client()
+		if err != nil {
+			return err
+		}
 		var cur Release
 		if err := c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &cur); err != nil {
 			return err
@@ -568,15 +570,22 @@ func approveCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			ap.CACert = string(ca)
 		}
 	}
-	m, err := Verify(ap.Signed, ap.Key)
+	release, err := Approve(ap, Release{}, false)
 	if err != nil {
 		return err
 	}
+	m := release.Manifest
 	if provisioned && m.Version != f.Arg(0) {
 		return fmt.Errorf("%s/release.json is signed for %s", ap.Origin, m.Version)
 	}
 	if *verifyOnly {
 		return json.NewEncoder(stdout).Encode(map[string]string{"verified_version": m.Version, "origin": ap.Origin})
+	}
+	if c == nil {
+		c, err = a.client()
+		if err != nil {
+			return err
+		}
 	}
 	if *standaloneOnly {
 		if err := requireSingleQueueWriter(ctx, c); err != nil {

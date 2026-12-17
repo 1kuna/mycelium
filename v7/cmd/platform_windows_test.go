@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -17,6 +18,19 @@ import (
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
 )
+
+func TestWindowsServiceOnlyRequiresSupportedServiceManager(t *testing.T) {
+	for _, args := range [][]string{
+		{"install", "worker", "--service-only"},
+		{"install", "worker", "--service-only", "--dry-run"},
+	} {
+		var out, errOut bytes.Buffer
+		code := run(args, strings.NewReader(""), &out, &errOut)
+		if code != 1 || out.Len() != 0 || !strings.Contains(errOut.String(), "only Linux systemd user units and macOS launchd are supported") {
+			t.Fatalf("%v exit %d, stdout %q, stderr %q", args, code, &out, &errOut)
+		}
+	}
+}
 
 func TestWindowsPlainCommands(t *testing.T) {
 	c, _ := startWindowsTrial(t, nil)
