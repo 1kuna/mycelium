@@ -245,6 +245,10 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 		cause.Cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
 		t.Errorf("expected an isolated capability failure: %v (%+v)", err, cause)
 	}
+	refused := &contract.CauseError{Cause: contract.Cause{Code: contract.CauseDiskHeadroom}}
+	if got := installerFailure("fixture", refused, installerOutput{}, installerLock{}, nil); got != refused {
+		t.Fatalf("installer setup changed a typed disk refusal into a build verdict: %v", got)
+	}
 }
 
 func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {

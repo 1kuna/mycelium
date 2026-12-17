@@ -241,7 +241,7 @@ type probeAdmission struct {
 
 func (s *probeAdmission) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
 	s.writes = append(s.writes, writes...)
-	if len(s.writes) == 2 {
+	if len(s.writes) == 1 {
 		return nil, &contract.CauseError{
 			Cause: contract.Cause{Operation: "disk", Class: "storage_full", Code: contract.CauseDiskHeadroom},
 			Err:   files.ErrNoRoom,
@@ -255,9 +255,8 @@ func TestIsolatedBuildProbePreservesInstallerReservationRefusal(t *testing.T) {
 	sweep := &probeAdmission{}
 	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	err := c.probeBuildVolume(t.Context())
-	if len(sweep.writes) != 2 || !sweep.writes[0].NoEvict || !sweep.writes[1].NoEvict ||
-		!strings.Contains(sweep.writes[1].Path, "/tools/uv-") {
-		t.Fatalf("expected probe and installer reservations, got %+v, err %v", sweep.writes, err)
+	if len(sweep.writes) != 1 || !sweep.writes[0].NoEvict || !strings.Contains(sweep.writes[0].Path, "/tools/uv-") {
+		t.Fatalf("expected only the refused installer reservation, got %+v, err %v", sweep.writes, err)
 	}
 	if cause := preparationHeadroom(err); !errors.Is(err, files.ErrNoRoom) || cause == nil || cause.Code != contract.CauseDiskHeadroom {
 		t.Fatalf("installer reservation classified as %+v, err %v", cause, err)
@@ -620,13 +619,11 @@ func TestStageIsolatedUVRejectsForgedCacheReceipt(t *testing.T) {
 }
 
 func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
 	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil, nil).(*Cache)
+	sweep := &probeAdmission{}
+	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
 	fetching := make(chan error, 1)
 	fetchTool = func(ctx context.Context, _ string) (io.ReadCloser, error) {
@@ -645,6 +642,9 @@ func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
 	case err := <-fetching:
 		if !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("installer download held a staging directory: %v", err)
+		}
+		if len(sweep.writes) != 0 {
+			t.Errorf("installer download held disk room: %+v", sweep.writes)
 		}
 	case reason := <-result:
 		t.Fatalf("probe exited before fetching the installer: %s", reason)

@@ -166,6 +166,21 @@ func (s *sweeper) Register(e contract.Evictable) {
 // entry nobody is using went.
 var ErrNoRoom = errors.New("not enough room in the storage reservation")
 
+// ReservationRoom returns the room left for the refused write after counting
+// other writers, or the caller's reading for errors outside the sweeper.
+func ReservationRoom(err error, fallback uint64) uint64 {
+	var refusal *noWriteRoom
+	if errors.As(err, &refusal) {
+		return refusal.room
+	}
+	return fallback
+}
+
+type noWriteRoom struct{ room uint64 }
+
+func (*noWriteRoom) Error() string { return ErrNoRoom.Error() }
+func (*noWriteRoom) Unwrap() error { return ErrNoRoom }
+
 // Need reserves bytes on the volume for writes without an exclusive target.
 func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) (contract.DiskReservation, error) {
 	return s.reserve(ctx, volume, &diskReservation{receipt: contract.PendingWrite{Remaining: bytes}})
@@ -342,6 +357,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 	if reserve != nil {
 		bytes = reserve.receipt.Remaining
 	}
+	refusal := noWriteRoom{}
 	// fits also reports whether the reservation, not this volume's free
 	// space, is what is short.
 	fits := func() (bool, bool, error) {
@@ -362,7 +378,9 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 			}
 		}
 		room, _, over := s.roomLocked(dev, free, total)
-		if mode == sweepAll || over || contract.AddBytes(s.pendingLocked(dev), bytes) > room ||
+		pending := s.pendingLocked(dev)
+		refusal.room = room - min(room, pending)
+		if mode == sweepAll || over || pending > room || bytes > refusal.room ||
 			mode == sweepTrim && s.lent == 0 && free < headroom(total) {
 			return false, s.shortOfBudgetLocked(dev, bytes), nil
 		}
@@ -400,7 +418,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 		return dev, err
 	}
 	if reserve != nil && reserve.noEvict {
-		return dev, fail("disk", "storage_full", "", ErrNoRoom)
+		return dev, fail("disk", "storage_full", "", &refusal)
 	}
 	devices := map[string]uint64{}
 	onDevice := func(e contract.CacheEntry) bool {
@@ -492,9 +510,6 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 			return dev, err
 		}
 	}
-	if mode == sweepAhead {
-		return dev, fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
-	}
 	if mode == sweepWrite {
 		for _, c := range held {
 			if err := ctx.Err(); err != nil {
@@ -505,7 +520,9 @@ func (s *sweeper) sweep(ctx context.Context, volume string, mode sweepMode, rese
 				return dev, err
 			}
 		}
-		return dev, fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
+	}
+	if reserve != nil {
+		return dev, fail("disk", "storage_full", "", errors.Join(&refusal, errors.Join(failed...)))
 	}
 	return dev, errors.Join(failed...)
 }

@@ -283,8 +283,9 @@ func TestPreparationRetryUsesNewCacheVolumeRoom(t *testing.T) {
 	m.Prewarm = true
 	m.Sample.DiskAt = t0
 	m.Sample.Disk = []contract.DiskVolume{{
-		ID: "cache", CacheRoot: true, StateRoot: true, RoomBytes: 8 * gib, LentBytes: 20 * gib,
-	}}
+		ID: "cache", CacheRoot: true, RoomBytes: 8 * gib, LentBytes: 20 * gib,
+		Writes: []contract.PendingWrite{{ID: 1, Peak: gib, Remaining: gib}},
+	}, {ID: "state", StateRoot: true, RoomBytes: 8 * gib, LentBytes: 20 * gib}}
 	failedOn := m.Sample.BuildDiskReading()
 	m.Environments = map[string]contract.EnvironmentPreparation{"shared": {
 		State: contract.EnvironmentFailed, RetryDisk: &failedOn, Detail: "waiting for more space on the environment cache volume",
@@ -298,7 +299,11 @@ func TestPreparationRetryUsesNewCacheVolumeRoom(t *testing.T) {
 	}
 	s.Now = t0.Add(time.Second)
 	s.Machines[0].Sample.DiskAt = s.Now
-	s.Machines[0].Sample.Disk[0].RoomBytes += gib
+	s.Machines[0].Sample.Disk[1].RoomBytes += gib
+	if p := planChecked(t, s); p.Prewarm[m.ID] != nil {
+		t.Fatalf("room on the state volume did not clear the cache refusal: %+v", p)
+	}
+	s.Machines[0].Sample.Disk[0].Writes = nil
 	if p := planChecked(t, s); p.Prewarm[m.ID] == nil {
 		t.Fatalf("fresh cache room should allow a build immediately: %+v", p)
 	}

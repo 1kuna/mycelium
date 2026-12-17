@@ -124,6 +124,13 @@ func (c *Cache) probeBuildVolume(ctx context.Context) error {
 	if err := c.project.cleanPublicBuild(ctx, stage); err != nil {
 		return err
 	}
+	installer, err := c.project.isolatedUV(ctx, true)
+	if err != nil {
+		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
+			return canceled
+		}
+		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
+	}
 	// Inventory is proved before the queue sends its protected keys. A
 	// startup probe has no authority to reclaim space from the cache.
 	budget, err := localfs.NewWriteBudget(c.project.root)
@@ -144,21 +151,9 @@ func (c *Cache) probeBuildVolume(ctx context.Context) error {
 		Path: filepath.Join(stage, buildVolumeBacking), Bytes: budget.Bytes, NoEvict: true,
 	})
 	if err != nil {
-		if errors.Is(err, files.ErrNoRoom) {
-			err = syscall.ENOSPC
-		}
 		return buildVolumeError("probe disk headroom", err)
 	}
 	defer hold.Release()
-	// Resolve and verify the download before opening a mount. A network
-	// wait or cancellation then holds no mounted probe volume.
-	installer, err := c.project.isolatedUV(ctx, true)
-	if err != nil {
-		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
-			return canceled
-		}
-		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
-	}
 	if c.DevVolumeProbe != nil {
 		// Keep the reservation through the helper's detach. The helper
 		// allocates the backing file on this same worker volume.

@@ -77,7 +77,7 @@ func logInstallerFailure(key string, err error, output installerOutput) {
 }
 
 func buildResourceRefusal(err error) bool {
-	return contract.HeadroomCode(err) != ""
+	return preparationHeadroom(err) != nil
 }
 
 func installerFailure(key string, err error, output installerOutput, lock installerLock, version func() string) error {

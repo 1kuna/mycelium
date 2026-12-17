@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"log"
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/files"
 )
 
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
@@ -20,6 +22,7 @@ type preparation struct {
 	started      time.Time
 	ramAt        time.Time // evidence paired with the installer memory limit
 	disk         contract.BuildDiskWait
+	boundedDisk  bool
 	running      bool // inside the installer after disk admission and key acquisition
 	registryWait bool
 	ctx          context.Context
@@ -107,13 +110,13 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
-	if ram == 0 || w.sample.FreeCPUs < 1 || w.sample.DiskFull() ||
+	if ram == 0 || w.sample.FreeCPUs < 1 ||
 		w.prepFailures[r.Key].WaitingForBuildRAM(w.sample, ram) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, diskWeight: reply.PrepareDiskWeight,
-		started: w.clock.Now(), ramAt: w.sample.At, disk: w.sample.BuildDiskReading(),
+		started: w.clock.Now(), ramAt: w.sample.At, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
@@ -177,7 +180,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
 		case !buildFailed && headroom != nil && headroom.Code == contract.CauseDiskHeadroom:
-			report.RetryAt, report.RetryDisk = nil, &p.disk
+			reading := p.disk
+			reading.Room = files.ReservationRoom(err, reading.Room)
+			report.RetryAt, report.RetryDisk = nil, &reading
 			report.Detail = "waiting for more space on the environment cache volume"
 			w.requestSample()
 		case !buildFailed && (pressureStoppedBuild || headroom != nil):
@@ -279,7 +284,15 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 // checkPreparation yields only the builder when resources get tight.
 // The caller holds w.mu.
 func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
-	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s) == 0 || s.DiskFull()) {
+	p := w.preparation
+	if p == nil {
+		return
+	}
+	// Ordinary installers can outgrow their estimate. Isolated installers
+	// write into backing allocated by the sweeper before they run.
+	if hasRAM && w.preparationRAM(s) == 0 || !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
+		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
+	}) {
 		p.cancel(errPreparationPressure)
 	}
 }

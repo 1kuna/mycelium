@@ -393,7 +393,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) || c.Sample.HasVolumeLedger() && !slices.Equal(m.cached, c.Cached) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
-		!sameEnvironments(m.environments, c.Environments) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
+		!sameEnvironments(m.environments, c.Environments, m.sample, c.Sample) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
 		(m.buildStaging == nil) != (c.BuildStaging == nil) {
 		q.kickLocked()
 	}
@@ -470,13 +470,14 @@ func (q *Queue) missingLedger(c contract.Checkin, reports map[string]contract.At
 	return known
 }
 
-func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
+func sameEnvironments(a, b map[string]contract.EnvironmentPreparation, previous, current contract.Sample) bool {
 	return maps.EqualFunc(a, b, func(x, y contract.EnvironmentPreparation) bool {
-		if !reflect.DeepEqual(x.RetryRAM, y.RetryRAM) {
+		if !reflect.DeepEqual(x.RetryRAM, y.RetryRAM) || !reflect.DeepEqual(x.RetryDisk, y.RetryDisk) {
 			return false
 		}
 		return x.State == y.State && x.Detail == y.Detail && x.PrepareID == y.PrepareID &&
-			reflect.DeepEqual(x.RetryAt, y.RetryAt) && reflect.DeepEqual(x.RetryDisk, y.RetryDisk) && reflect.DeepEqual(x.BuildElapsed, y.BuildElapsed)
+			reflect.DeepEqual(x.RetryAt, y.RetryAt) && reflect.DeepEqual(x.BuildElapsed, y.BuildElapsed) &&
+			(x.RetryDisk == nil || x.RetryDisk.Waiting(previous) == x.RetryDisk.Waiting(current))
 	})
 }
 
@@ -803,7 +804,7 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.DiskStale != b.DiskStale || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || a.DiskFull() != b.DiskFull() || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.DiskStale != b.DiskStale || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
@@ -820,7 +821,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 		fits := func(v contract.DiskVolume) bool {
 			return v.RoomBytes >= scratch
 		}
-		if !slices.Equal(x.Writes, y.Writes) || x.WritesUnpaired != y.WritesUnpaired || x.StateRoot != y.StateRoot || x.CacheRoot != y.CacheRoot || x.ID != y.ID || x.LentBytes != y.LentBytes || x.TotalBytes != y.TotalBytes ||
+		if !slices.Equal(x.Writes, y.Writes) || x.WritesUnpaired != y.WritesUnpaired || x.StateRoot != y.StateRoot || x.CacheRoot != y.CacheRoot || x.ID != y.ID || x.LentBytes != y.LentBytes || x.TotalBytes != y.TotalBytes || (x.RoomBytes == 0) != (y.RoomBytes == 0) ||
 			x.FreeBytes>>30 != y.FreeBytes>>30 || scratch > 0 && x.FreeBytes != y.FreeBytes || fits(x) != fits(y) {
 			return true
 		}

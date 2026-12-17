@@ -35,6 +35,8 @@ func (p blockedBuildProbe) IsolatedBuildStatus(ctx context.Context) *contract.Ca
 
 func TestIsolatedBuildProbeDoesNotBlockWorkerStartup(t *testing.T) {
 	h := newHarness(t)
+	h.stop()
+	h.w.wg.Wait()
 	probe := blockedBuildProbe{entered: make(chan struct{}), release: make(chan struct{})}
 	h.envs = probe
 	w, err := newWorker(h.config())
@@ -58,13 +60,19 @@ func TestIsolatedBuildProbeDoesNotBlockWorkerStartup(t *testing.T) {
 	if inv := w.checkin().Inventory; inv == nil || !strings.Contains(inv.IsolatedEnvironmentBuilds, "pending") {
 		t.Fatalf("expected pending isolation in the first inventory: %v", inv)
 	}
+	h.w, h.ctx = w, ctx
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	close(probe.release)
-	select {
-	case <-w.wake:
-	case <-time.After(time.Second):
-		t.Fatal("probe result did not wake check-in")
-	}
+	h.until(func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.isolatesBuilds
+	}, false)
 	w.setWheelViewsProven(true)
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(h.phase(ref1, contract.PhaseExited), false)
 	if inv := w.checkin().Inventory; inv == nil || inv.IsolatedEnvironmentBuilds != "ready" {
 		t.Fatalf("expected ready after the probe and wheel views passed: %v", inv)
 	}
@@ -729,12 +737,13 @@ func TestSetupBurstSharesPrewarmPermit(t *testing.T) {
 			if len(entered) != 0 {
 				t.Fatal("more than one foreground setup entered")
 			}
-			w.apply(contract.CheckinReply{Directives: []contract.Directive{{Ref: live, Action: contract.ActStop, Cause: contract.StopCancel}}})
-			h.until(func() bool { return h.freeSetups() == 1 }, false)
+			h.clock.Advance(6 * time.Minute)
 			w.stopPreparation()
-			if h.freeSetups() != 2 {
-				t.Fatal("cancellation kept a permit")
+			if !h.phase(live, contract.PhasePreparing)() && !h.phase(live, contract.PhaseStaging)() || h.freeSetups() != 1 {
+				t.Fatal("ending optional preparation affected the foreground setup")
 			}
+			w.apply(contract.CheckinReply{Directives: []contract.Directive{{Ref: live, Action: contract.ActStop, Cause: contract.StopCancel}}})
+			h.until(func() bool { return h.freeSetups() == 2 }, false)
 		})
 	}
 }
@@ -745,6 +754,10 @@ func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	h.w.cfg.Envs = stalledEnvs{entered: entered}
 	h.w.sample.FreeCPUs = 2
 	h.w.sample.Pools = []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}
+	h.w.sample.Disk = []contract.DiskVolume{
+		{StateRoot: true, TotalBytes: 200 << 30, FreeBytes: 39 << 30},
+		{CacheRoot: true, TotalBytes: 200 << 30, FreeBytes: 50 << 30, RoomBytes: 10 << 30},
+	}
 	recipe := &contract.EnvironmentRecipe{Key: "experiment"}
 	h.w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"})
 	t.Cleanup(h.w.stopPreparation)
@@ -755,6 +768,7 @@ func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	}
 	h.w.mu.Lock()
 	done := h.w.preparation.done
+	h.w.checkPreparation(h.w.sample, true)
 	h.w.mu.Unlock()
 	h.clock.Advance(2*time.Hour + time.Second)
 	report := h.w.checkin().Environments[recipe.Key]
@@ -768,7 +782,12 @@ func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	if canceled {
 		t.Fatal("slow build was canceled")
 	}
-	h.w.applyPreparation(contract.CheckinReply{PrepareKey: "production"})
+	h.w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{recipe.Key: "prior"}})
+	if report := h.w.checkin().Environments[recipe.Key]; report.BuildElapsed == nil {
+		t.Fatalf("a withdrawal for a different receipt interrupted live preparation: %+v", report)
+	}
+	h.api.push(contract.CheckinReply{ReleasePreparations: map[string]string{recipe.Key: "request"}})
+	h.cycle()
 	select {
 	case <-done:
 	case <-time.After(time.Second):

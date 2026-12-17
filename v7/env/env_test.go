@@ -1082,6 +1082,7 @@ func TestIsolatedBuildProbeUsesItsCallerContext(t *testing.T) {
 	if reason := buildVolumeDependencyProblem(); reason != "" {
 		t.Skip(reason)
 	}
+	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
 	sweep := &probeReservation{}
 	c := NewWithProjectWheels(t.TempDir(), sweep, probeRunner{}, nil, nil).(*Cache)
 	ctx := t.Context()

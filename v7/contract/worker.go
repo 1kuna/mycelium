@@ -480,14 +480,22 @@ type BuildDiskWait struct {
 }
 
 func (s Sample) BuildDiskReading() BuildDiskWait {
-	reading := BuildDiskWait{At: s.DiskAt}
+	reading := BuildDiskWait{At: cmp.Or(s.DiskAt, s.At)}
 	for _, v := range s.Disk {
 		if v.CacheRoot {
 			reading.Room = v.RoomBytes
+			for _, write := range v.Writes {
+				reading.Room -= min(reading.Room, write.Remaining)
+			}
 			break
 		}
 	}
 	return reading
+}
+
+func (r *BuildDiskWait) Waiting(sample Sample) bool {
+	current := sample.BuildDiskReading()
+	return sample.DiskStale || !current.At.After(r.At) || current.Room <= r.Room
 }
 
 func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) bool {
@@ -500,8 +508,7 @@ func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) boo
 		}
 	}
 	if p.RetryDisk != nil {
-		current := sample.BuildDiskReading()
-		return sample.DiskStale || !current.At.After(p.RetryDisk.At) || current.Room <= p.RetryDisk.Room
+		return p.RetryDisk.Waiting(sample)
 	}
 	return p.Cause.BuildRepairDetail() != "" || p.RetryAt != nil && now.Before(*p.RetryAt)
 }

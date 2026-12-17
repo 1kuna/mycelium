@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -425,8 +426,14 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			}))
 			defer server.Close()
 			root := t.TempDir()
+			dev, err := device(root)
+			if err != nil {
+				t.Fatal(err)
+			}
 			sweep := NewSweeper(0).(*sweeper)
-			sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 3*mib, 1000 * gib, nil }
+			sweep.disk = func(string) (uint64, uint64, error) {
+				return 40*gib + 3*mib, 1000 * gib, nil
+			}
 			stager := NewStager(root, "", nil, sweep, WithHub(server.URL, "", server.Client()))
 			stager.hub.idle = 250 * time.Millisecond
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -444,15 +451,21 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			case err := <-result:
 				t.Fatalf("download did not reach body: %v", err)
 			}
-			if err := CheckHeadroom(ctx, sweep, root, 2*mib); err == nil {
-				t.Fatal("concurrent build spent the snapshot hold")
+			sweep.spaceMu.Lock()
+			pending := sweep.pendingLocked(dev)
+			sweep.spaceMu.Unlock()
+			want := 3*mib - pending
+			if _, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib}); !errors.Is(err, ErrNoRoom) || ReservationRoom(err, 2*mib) != want {
+				t.Fatalf("expected %d bytes left during the snapshot, got %d: %v", want, ReservationRoom(err, 2*mib), err)
 			}
 			if err := <-result; err == nil || ctx.Err() != nil {
 				t.Fatalf("stalled transfer did not cancel independently: %v", err)
 			}
-			if err := CheckHeadroom(ctx, sweep, root, 2*mib); err != nil {
+			hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib})
+			if err != nil {
 				t.Fatalf("build could not retry after cancellation: %v", err)
 			}
+			hold.Release()
 		})
 	}
 }
