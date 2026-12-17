@@ -180,8 +180,9 @@ var errWaitTimeout = errors.New("wait timed out; jobs continue")
 func wait(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "wait")
 	timeout := f.Duration("timeout", 0, "maximum wait (jobs continue)")
+	summary := f.Bool("summary", false, "print counts and any failures once all jobs finish")
 	f.Usage = func() {
-		fmt.Fprintln(s.err, "Usage: myce wait JOB_ID [JOB_ID...] [--timeout DURATION]")
+		fmt.Fprintln(s.err, "Usage: myce wait JOB_ID [JOB_ID...] [--summary] [--timeout DURATION]")
 		fmt.Fprintln(s.err, "Exit codes: 0 succeeded, 1 failed or cancelled, 2 usage or API error, 3 timeout, 4 interrupted.")
 		f.PrintDefaults()
 	}
@@ -199,11 +200,27 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		ctx, cancel = context.WithTimeoutCause(ctx, *timeout, errWaitTimeout)
 		defer cancel()
 	}
+	if *summary {
+		a.err = io.Discard
+	}
 	c, err := a.client()
 	if err != nil {
 		return &exitError{2, err}
 	}
+	var succeeded int
+	failures := map[string]string{}
 	failed, err := waitJobs(ctx, c, f.Args(), func(w contract.WaitState, changed bool) error {
+		if *summary {
+			switch w.State {
+			case contract.StateSucceeded:
+				succeeded++
+			case contract.StateFailed, contract.StateCancelled:
+				reason := clauses(". ", displayState(w.State), oneLine(w.Reason))
+				next := cmpOr(oneLine(w.Next), "check myce status "+w.ID)
+				failures[w.ID] = fmt.Sprintf("%s %s; next: %s", w.ID, reason, next)
+			}
+			return nil
+		}
 		if !changed {
 			return nil
 		}
@@ -224,7 +241,20 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		return fail(4, "wait interrupted; jobs continue")
 	case err != nil:
 		return &exitError{2, fmt.Errorf("wait: %w", err)}
-	case failed:
+	}
+	if *summary {
+		if _, err := fmt.Fprintf(s.out, "%d succeeded, %d failed or cancelled\n", succeeded, len(failures)); err != nil {
+			return &exitError{2, err}
+		}
+		if failed {
+			lines := make([]string, 0, len(failures))
+			for _, id := range slices.Sorted(maps.Keys(failures)) {
+				lines = append(lines, failures[id])
+			}
+			return fail(1, "%s", strings.Join(lines, "\n"))
+		}
+	}
+	if failed {
 		return fail(1, "one or more jobs failed or were cancelled")
 	}
 	return nil
