@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -327,8 +329,13 @@ func (m *Mirror) passView(ctx context.Context, v contract.View, reader checkpoin
 		if since.IsZero() {
 			since = m.clock.Now()
 		}
+		var detail strings.Builder
+		fmt.Fprintf(&detail, "Checkpoint mirroring is waiting for NAS space. %s.", hold.Error())
+		for _, job := range hold.space.HeldJobs {
+			fmt.Fprintf(&detail, " Job %s needs %d bytes.", job.Job, job.RequiredBytes)
+		}
 		m.floorHold = contract.Alert{Code: contract.AlertCheckpointMirrorHeldByFloor, Owner: contract.OwnerOperator,
-			Since: since, Text: "Checkpoint mirroring is waiting for NAS space. " + hold.Error() + ".", VolumeFloor: &hold.space}
+			Since: since, Text: detail.String(), VolumeFloor: &hold.space}
 		return errors.Join(hold, err)
 	}
 	m.floorHold = contract.Alert{}
@@ -360,7 +367,7 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 		id, dir       string
 		cp, published contract.FileCheckpoint
 	}
-	var pending []pendingMirror
+	var pending, retries []pendingMirror
 	var failures []error
 	// Reclaim expired mirrors and abandoned writes before admitting any
 	// new copies. Keep the previous publication until its successor lands.
@@ -392,11 +399,21 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 			continue
 		}
 		if cp.Generation >= published.Generation {
-			pending = append(pending, pendingMirror{j.ID, dir, *cp, published})
+			item := pendingMirror{j.ID, dir, *cp, published}
+			m.mu.Lock()
+			_, failed := m.failures[j.ID]
+			m.mu.Unlock()
+			if failed {
+				retries = append(retries, item)
+			} else {
+				pending = append(pending, item)
+			}
 		}
 	}
 	var hold *nasFloorError
-	for _, item := range pending {
+	var heldJobs []contract.CheckpointMirrorHold
+	// Give jobs without an outstanding failure first use of reclaimed space.
+	for _, item := range append(pending, retries...) {
 		if err := ctx.Err(); err != nil {
 			failures = append(failures, err)
 			break
@@ -418,6 +435,7 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 		err := m.mirror(ctx, root, item.dir, item.id, *cp, item.published)
 		m.moved()
 		if refused, ok := err.(*nasFloorError); ok {
+			heldJobs = append(heldJobs, contract.CheckpointMirrorHold{Job: item.id, RequiredBytes: refused.required})
 			if hold == nil || refused.atFloor() {
 				hold = refused
 			}
@@ -430,6 +448,9 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 			m.recordFailure(item.id, err)
 		}
 		failures = append(failures, err)
+	}
+	if hold != nil {
+		hold.space.HeldJobs = heldJobs
 	}
 	return hold, errors.Join(failures...)
 }
@@ -506,7 +527,7 @@ func (m *Mirror) mirror(ctx context.Context, root *os.Root, dir, job string, cp,
 // Reserve the checkpoint as a unit so a held generation leaves its share
 // of the headroom available to other jobs. Count only files we must write,
 // plus the replacement marker, while the published generation stays intact.
-func (m *Mirror) copyGeneration(ctx context.Context, root *os.Root, dir, job string, cp contract.FileCheckpoint) error {
+func (m *Mirror) copyGeneration(ctx context.Context, root *os.Root, dir, job string, cp contract.FileCheckpoint) (err error) {
 	data, err := json.Marshal(cp)
 	if err != nil {
 		return err
@@ -548,6 +569,13 @@ func (m *Mirror) copyGeneration(ctx context.Context, root *os.Root, dir, job str
 		}
 		defer release()
 	}
+	// Give the next job back any space this attempt consumed. Keep the
+	// reservation until cleanup ends, even on cancellation.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, discardUnpublishedGeneration(root, dir, cp.Generation))
+		}
+	}()
 	for _, name := range copies {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -562,6 +590,22 @@ func (m *Mirror) copyGeneration(ctx context.Context, root *os.Root, dir, job str
 		_, err := tmp.Write(data)
 		return err
 	})
+}
+
+func discardUnpublishedGeneration(root *os.Root, dir string, generation int64) error {
+	data, err := root.ReadFile(filepath.Join(dir, "checkpoint.json"))
+	if err == nil {
+		var published contract.FileCheckpoint
+		// A marker rename may have succeeded even if syncing its directory
+		// failed. Preserve the published generation and any unknown copy.
+		if json.Unmarshal(data, &published) != nil || published.Generation <= 0 || published.Generation >= generation {
+			return nil
+		}
+	} else if !missing(err) {
+		return err
+	}
+	name := contract.CheckpointGenerationDir + strconv.FormatInt(generation, 10)
+	return root.RemoveAll(filepath.Join(dir, name))
 }
 
 func (m *Mirror) verifyMirrorFile(ctx context.Context, root *os.Root, path string, ref contract.FileRef, verified mirrorVerifiedFile) mirrorVerifiedFile {

@@ -15,7 +15,8 @@ type nasSpace struct {
 }
 
 type nasFloorError struct {
-	space contract.VolumeFloor
+	space    contract.VolumeFloor
+	required uint64
 }
 
 func (e *nasFloorError) Error() string {
@@ -50,7 +51,7 @@ func (s *nasSpace) reserve(size, floor uint64, disk func() (uint64, uint64, erro
 		}
 		if free < need || s.reserved > free-need || size > free-need-s.reserved {
 			s.mu.Unlock()
-			return nil, &nasFloorError{space: contract.VolumeFloor{FreeBytes: free, FloorBytes: need}}
+			return nil, &nasFloorError{space: contract.VolumeFloor{FreeBytes: free, FloorBytes: need}, required: size}
 		}
 		s.reserved += size
 		s.mu.Unlock()

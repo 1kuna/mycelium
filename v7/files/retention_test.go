@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -170,7 +172,8 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 	alerts := m.Alerts(m.clock.Now())
 	wantSpace := contract.VolumeFloor{FreeBytes: free, FloorBytes: m.floor}
 	if len(alerts) != 1 || alerts[0].Code != contract.AlertCheckpointMirrorHeldByFloor ||
-		alerts[0].VolumeFloor == nil || *alerts[0].VolumeFloor != wantSpace {
+		alerts[0].VolumeFloor == nil || alerts[0].VolumeFloor.FreeBytes != wantSpace.FreeBytes ||
+		alerts[0].VolumeFloor.FloorBytes != wantSpace.FloorBytes {
 		t.Fatalf("mirror floor status = %+v, want %+v", alerts, wantSpace)
 	}
 	if data, err := os.ReadFile(marker); err != nil || !bytes.Equal(data, prior) {
@@ -456,8 +459,9 @@ func TestMirrorCopiesSmallerCheckpointAfterOversizedOne(t *testing.T) {
 	m.floor = 1024
 	m.disk = func(*os.Root) (uint64, uint64, error) { return 2048, 4096, nil }
 	big := checkpointMirrorJob(t, side.store, "big", string(bytes.Repeat([]byte{'b'}, 2048)))
+	bigger := checkpointMirrorJob(t, side.store, "bigger", strings.Repeat("c", 3000))
 	small := checkpointMirrorJob(t, side.store, "small", "fits")
-	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{big, small}}); !errors.Is(err, ErrNoRoom) {
+	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{big, bigger, small}}); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("pass = %v, want oversized checkpoint to wait", err)
 	}
 	if _, err := os.Stat(filepath.Join(nas, "checkpoints", big.ID, "checkpoint.json")); !os.IsNotExist(err) {
@@ -466,6 +470,25 @@ func TestMirrorCopiesSmallerCheckpointAfterOversizedOne(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(nas, "checkpoints", small.ID, "checkpoint.json")); err != nil {
 		t.Fatalf("checkpoint that fits was blocked: %v", err)
 	}
+	alerts := m.Alerts(m.clock.Now())
+	if len(alerts) != 1 || alerts[0].VolumeFloor == nil || len(alerts[0].VolumeFloor.HeldJobs) != 2 {
+		t.Fatalf("wanted both held jobs in one floor alert, got %+v", alerts)
+	}
+	for i, job := range []contract.Job{big, bigger} {
+		marker, err := json.Marshal(job.ResumeFiles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := job.ResumeFiles.Files["generation-1/state.bin"]
+		want := contract.CheckpointMirrorHold{Job: job.ID, RequiredBytes: uint64(file.SizeBytes) + uint64(len(marker))}
+		if got := alerts[0].VolumeFloor.HeldJobs[i]; got != want {
+			t.Errorf("held job = %+v, want %+v", got, want)
+		}
+		if text := fmt.Sprintf("Job %s needs %d bytes.", want.Job, want.RequiredBytes); !strings.Contains(alerts[0].Text, text) {
+			t.Errorf("alert %q omits %q", alerts[0].Text, text)
+		}
+	}
+
 }
 
 func TestMirrorDoesNotStrandSpaceWithAnIncompleteGeneration(t *testing.T) {
@@ -534,6 +557,103 @@ func TestMirrorDoesNotStrandSpaceWithAnIncompleteGeneration(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type mirrorBlobOpener struct {
+	contract.Blobs
+	open func(context.Context, contract.FileRef) (io.ReadCloser, error)
+}
+
+func (b mirrorBlobOpener) Open(ctx context.Context, ref contract.FileRef) (io.ReadCloser, error) {
+	return b.open(ctx, ref)
+}
+
+func TestMirrorReclaimsFailedGenerationBeforeTryingNextJob(t *testing.T) {
+	side := newQueueSide(t)
+	nas := t.TempDir()
+	big := checkpointMirrorJob(t, side.store, "big", strings.Repeat("a", 900))
+	sibling := checkpointMirrorJob(t, side.store, "sibling", strings.Repeat("b", 900))
+	big.ResumeFiles = &contract.FileCheckpoint{Generation: 2, Files: contract.FileManifest{
+		"generation-2/state.bin": big.ResumeFiles.Files["generation-1/state.bin"],
+		"generation-2/sibling":   sibling.ResumeFiles.Files["generation-1/state.bin"],
+	}}
+	small := checkpointMirrorJob(t, side.store, "small", strings.Repeat("c", 1400))
+	next := checkpointMirrorJob(t, side.store, "next", strings.Repeat("d", 1400))
+
+	jobDir := filepath.Join(nas, "checkpoints", big.ID)
+	bigDir := filepath.Join(jobDir, "generation-2")
+	const previous = "published checkpoint"
+	previousFile := filepath.Join(jobDir, "generation-1", "state.bin")
+	marker := filepath.Join(jobDir, "checkpoint.json")
+	published, err := json.Marshal(contract.FileCheckpoint{Generation: 1,
+		Files: contract.FileManifest{"generation-1/state.bin": refOf([]byte(previous))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, previousFile, []byte(previous))
+	writeFile(t, marker, published)
+	sourceFailure := errors.New("injected checkpoint source failure")
+	var opened []contract.FileRef
+	bigOpens := 0
+	opener := mirrorBlobOpener{Blobs: side.store, open: func(ctx context.Context, ref contract.FileRef) (io.ReadCloser, error) {
+		opened = append(opened, ref)
+		if ref.SizeBytes == 900 {
+			bigOpens++
+			if bigOpens == 2 {
+				entries, err := os.ReadDir(bigDir)
+				if err != nil || len(entries) != 1 {
+					t.Fatalf("failure did not interrupt a partially copied generation: %v, %v", entries, err)
+				}
+				return nil, sourceFailure
+			}
+		}
+		return side.store.Open(ctx, ref)
+	}}
+	m := NewMirror(opener, nas, contract.SystemClock{}, nil)
+	m.floor = 1024
+	const headroom = 2200
+	m.disk = func(*os.Root) (uint64, uint64, error) {
+		free := m.floor + headroom + uint64(len(published)+len(previous))
+		err := filepath.WalkDir(nas, func(_ string, entry os.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			info, err := entry.Info()
+			if err == nil {
+				free -= uint64(info.Size())
+			}
+			return err
+		})
+		return free, m.floor + headroom, err
+	}
+
+	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{big, small}}); !errors.Is(err, sourceFailure) {
+		t.Fatalf("expected a source failure, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(nas, "checkpoints", small.ID, "checkpoint.json")); err != nil {
+		t.Fatalf("failed generation blocked smaller checkpoint: %v", err)
+	}
+	if _, err := os.Stat(bigDir); !os.IsNotExist(err) {
+		t.Fatalf("failed generation left partial copies: %v", err)
+	}
+	if got, err := os.ReadFile(marker); err != nil || !bytes.Equal(got, published) {
+		t.Fatalf("failed copy replaced the published marker: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(previousFile); err != nil || string(got) != previous {
+		t.Fatalf("failed copy replaced the published checkpoint: %q, %v", got, err)
+	}
+
+	opened = nil
+	small.State, small.FilesExpired = contract.StateSucceeded, true
+	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{big, small, next}}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("failed job should wait behind the next job: %v", err)
+	}
+	if len(opened) != 1 || opened[0] != next.ResumeFiles.Files["generation-1/state.bin"] {
+		t.Fatalf("an attempted job got first claim ahead of the new job: %v", opened)
+	}
+	if _, err := os.Stat(filepath.Join(nas, "checkpoints", next.ID, "checkpoint.json")); err != nil {
+		t.Fatalf("new checkpoint was not published: %v", err)
 	}
 }
 
