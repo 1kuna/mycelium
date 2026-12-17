@@ -98,8 +98,11 @@ func (m *rehearsalMember) executeFixture(ctx context.Context, in command.Input, 
 }
 
 func (m *rehearsalMember) stage(ctx context.Context, b paged.Binding, input *io.SectionReader, steps uint64) (paged.Seal, error) {
+	if err := m.data.PrepareIndex(ctx); err != nil {
+		return paged.Seal{}, err
+	}
 	for {
-		seal, done, err := m.data.Step(ctx, b, steps, func(batch *paged.Batch, c *paged.Cursor) (bool, error) {
+		seal, done, err := m.data.StepIndexed(ctx, b, steps, func(batch *paged.Batch, c *paged.Cursor) (bool, error) {
 			return true, batch.Put(paged.Key{Space: paged.Receipt, Seq: b.Next.Sequence}, 0, input.Size(), input)
 		})
 		if err != nil || done {

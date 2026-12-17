@@ -39,6 +39,13 @@ func update(t *testing.T, s *Store, fn func(*Batch) error) {
 	}
 }
 
+func prepareIndex(t *testing.T, s *Store) {
+	t.Helper()
+	if err := s.PrepareIndex(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func put(b *Batch, k Key, text string) error {
 	return b.Put(k, 0, int64(len(text)), strings.NewReader(text))
 }
@@ -600,6 +607,7 @@ func TestPagedPrivateStep(t *testing.T) {
 		ctx := t.Context()
 		key := Key{Space: Fact, Owner: 1}
 		update(t, s, func(b *Batch) error { return put(b, key, "original") })
+		prepareIndex(t, s)
 		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("stream"))}
 		src := io.NewSectionReader(strings.NewReader("payload"), 0, 7)
 		run := func(b *Batch, c *Cursor) (bool, error) {
@@ -610,10 +618,10 @@ func TestPagedPrivateStep(t *testing.T) {
 			}
 			return true, b.Put(key, 0, 7, src)
 		}
-		if _, _, err := s.Step(ctx, binding, 0, run); err != nil {
+		if _, _, err := s.StepIndexed(ctx, binding, 0, run); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := s.Step(ctx, binding, 0, run); !errors.Is(err, ErrBusy) || s.Current() != binding.Base {
+		if _, _, err := s.StepIndexed(ctx, binding, 0, run); !errors.Is(err, ErrBusy) || s.Current() != binding.Base {
 			t.Fatalf("unreserved input: %v", err)
 		}
 		if n, err := src.Seek(0, io.SeekCurrent); err != nil || n != 0 {
@@ -625,6 +633,7 @@ func TestPagedPrivateStep(t *testing.T) {
 		ctx := t.Context()
 		key := Key{Space: Fact, Owner: 1}
 		update(t, s, func(b *Batch) error { return put(b, key, "one") })
+		prepareIndex(t, s)
 		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("mixed"))}
 		run := func(extra bool) func(*Batch, *Cursor) (bool, error) {
 			return func(b *Batch, c *Cursor) (bool, error) {
@@ -652,13 +661,13 @@ func TestPagedPrivateStep(t *testing.T) {
 				return true, nil
 			}
 		}
-		if _, _, err := s.Step(ctx, binding, 0, run(true)); err != nil {
+		if _, _, err := s.StepIndexed(ctx, binding, 0, run(true)); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := s.Step(ctx, binding, 0, run(true)); !errors.Is(err, ErrBusy) || s.Current() != binding.Base {
+		if _, _, err := s.StepIndexed(ctx, binding, 0, run(true)); !errors.Is(err, ErrBusy) || s.Current() != binding.Base {
 			t.Fatalf("over-budget step published: %v", err)
 		}
-		if seal, _, err := s.Step(ctx, binding, 0, run(false)); err != nil || seal.Steps != 2 {
+		if seal, _, err := s.StepIndexed(ctx, binding, 0, run(false)); err != nil || seal.Steps != 2 {
 			t.Fatalf("retry: %+v %v", seal, err)
 		}
 		if stats := s.Stats(); stats.StepReads != 32 || stats.StepWrites != 32 {
@@ -694,12 +703,13 @@ func TestPagedPrivateStep(t *testing.T) {
 		src, out := Key{Space: Column, Owner: 1}, Key{Space: Fragment, Owner: 2}
 		value := strings.Repeat("x", 65*PageSize+17)
 		update(t, s, func(b *Batch) error { return put(b, src, value) })
+		prepareIndex(t, s)
 		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("compose"))}
 		run := func(b *Batch, c *Cursor) (bool, error) {
 			return b.Compose(c, out, Part{Text: "prefix"}, Part{Key: src}, Part{Text: "suffix"})
 		}
 		for {
-			seal, done, err := s.Step(ctx, binding, 0, run)
+			seal, done, err := s.StepIndexed(ctx, binding, 0, run)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -730,6 +740,7 @@ func TestPagedPrivateStep(t *testing.T) {
 			}
 			return put(b, other, prefix+`","name":"after!"}`)
 		})
+		prepareIndex(t, s)
 		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("rebind"))}
 		run := func(b *Batch, c *Cursor) (bool, error) {
 			if c.Scan.Offset != 0 {
@@ -741,7 +752,7 @@ func TestPagedPrivateStep(t *testing.T) {
 			return done, err
 		}
 		for step := range 3 {
-			_, _, err := s.Step(t.Context(), binding, 0, run)
+			_, _, err := s.StepIndexed(t.Context(), binding, 0, run)
 			if step < 2 && err != nil || step == 2 && !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("step %d: %v", step, err)
 			}
@@ -754,6 +765,7 @@ func TestPagedPrivateStep(t *testing.T) {
 		key := Key{Space: Column, Owner: 1}
 		data := `{"large":"` + strings.Repeat("x", 65*PageSize) + `","name":"match"}`
 		update(t, s, func(b *Batch) error { return put(b, key, data) })
+		prepareIndex(t, s)
 		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("scan"))}
 		var offset int64
 		run := func(b *Batch, c *Cursor) (bool, error) {
@@ -790,7 +802,7 @@ func TestPagedPrivateStep(t *testing.T) {
 			return true, put(b, key, "matched")
 		}
 		for {
-			seal, done, err := s.Step(ctx, binding, 0, run)
+			seal, done, err := s.StepIndexed(ctx, binding, 0, run)
 			if err != nil || s.Current() != binding.Base {
 				t.Fatalf("private scan: %v", err)
 			}
@@ -812,6 +824,7 @@ func TestPagedPrivateStep(t *testing.T) {
 	s := open(t, dir)
 	key := Key{Space: Fact, Owner: 1}
 	update(t, s, func(b *Batch) error { return put(b, key, "original") })
+	prepareIndex(t, s)
 	base := s.Current()
 	binding := Binding{Base: base, Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("request"))}
 	advance := func(b *Batch, c *Cursor) (bool, error) {
@@ -819,11 +832,11 @@ func TestPagedPrivateStep(t *testing.T) {
 		return true, put(b, key, "replaced")
 	}
 	ctx := t.Context()
-	if seal, done, err := s.Step(ctx, binding, 0, advance); err != nil || done || seal.Steps != 1 {
+	if seal, done, err := s.StepIndexed(ctx, binding, 0, advance); err != nil || done || seal.Steps != 1 {
 		t.Fatalf("clone: %+v %v", seal, err)
 	}
 	interrupted := errors.New("interrupted")
-	if _, _, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+	if _, _, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
 		if _, err := advance(b, c); err != nil {
 			return false, err
 		}
@@ -838,12 +851,12 @@ func TestPagedPrivateStep(t *testing.T) {
 	if err := s.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+	if _, _, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
 		return false, b.Put(key, 0, 64*PageSize+1, pattern(0))
 	}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("over-budget step: %v", err)
 	}
-	partial, done, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+	partial, done, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
 		var got bytes.Buffer
 		if err := b.View().Copy(key, &got); err != nil {
 			return false, err
@@ -859,16 +872,21 @@ func TestPagedPrivateStep(t *testing.T) {
 	if err := s.Publish(ctx, binding, partial); err == nil {
 		t.Fatal("published unfinished work")
 	}
-	if _, err := s.db.Exec("UPDATE pages SET data=? WHERE object=(SELECT object FROM facts JOIN private_work USING(gen) WHERE k=?)", []byte("corrupt!"), key.bytes()); err != nil {
+	digest := sha256.Sum256([]byte("replaced"))
+	res, err := s.db.Exec("UPDATE pages SET data=? WHERE object=(SELECT id FROM objects WHERE digest=?)", []byte("corrupt!"), digest[:])
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Step(ctx, binding, 0, advance); !errors.Is(err, ErrCorrupt) {
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("corrupted %d private pages: %v", n, err)
+	}
+	if _, _, err := s.StepIndexed(ctx, binding, 0, advance); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("accepted corrupt private value: %v", err)
 	}
 	if _, err := s.db.Exec("UPDATE private_work SET state=zeroblob(length(state))"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Step(ctx, binding, 0, advance); !errors.Is(err, ErrCorrupt) {
+	if _, _, err := s.StepIndexed(ctx, binding, 0, advance); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("accepted corrupt checkpoint: %v", err)
 	}
 	checkValue(t, s, key, "original")
@@ -881,9 +899,7 @@ func TestBarrierResolvesInterruptedPreparation(t *testing.T) {
 	dir := t.TempDir()
 	s := open(t, dir)
 	update(t, s, func(*Batch) error { return nil })
-	if err := s.PrepareIndex(ctx); err != nil {
-		t.Fatal(err)
-	}
+	prepareIndex(t, s)
 	key := Key{Space: Fact, Owner: 1}
 	prepare := func(term uint64, value string) (Binding, Seal) {
 		t.Helper()
@@ -947,12 +963,13 @@ func TestConfirmedRecovery(t *testing.T) {
 	s := open(t, dir)
 	key := Key{Space: Fact, Owner: 1}
 	update(t, s, func(b *Batch) error { return put(b, key, "old") })
+	prepareIndex(t, s)
 	base := s.Current()
 	stage := func(term uint64, value string) (Binding, Seal) {
 		t.Helper()
 		binding := Binding{Base: base, Next: Position{2, term, 2}, Command: sha256.Sum256([]byte(value))}
 		for {
-			seal, done, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) { return true, put(b, key, value) })
+			seal, done, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) { return true, put(b, key, value) })
 			if err != nil {
 				t.Fatal(err)
 			}

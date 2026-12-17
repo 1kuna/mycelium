@@ -223,7 +223,7 @@ type checkpoint struct {
 	Cursor             Cursor
 	After              Key
 	Remaining          int64
-	Hash               frontier
+	_                  frontier // preserve the persisted checkpoint width
 	Seal               Seal
 }
 
@@ -245,9 +245,7 @@ func readCheckpoint(tx *sql.Tx, b Binding) (checkpoint, error) {
 	return c, nil
 }
 
-// Only test-constructed executors create private_work. Existing standalone
-// projections and snapshots need no schema upgrade.
-func (s *Store) startStep(tx *sql.Tx, b Binding, indexed bool) (checkpoint, error) {
+func (s *Store) startStep(tx *sql.Tx, b Binding) (checkpoint, error) {
 	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS private_work(
 		command BLOB PRIMARY KEY, gen INTEGER UNIQUE, base INTEGER NOT NULL, state BLOB NOT NULL, building INTEGER NOT NULL);
  CREATE TRIGGER IF NOT EXISTS resolve_covered AFTER UPDATE OF gen ON active
@@ -262,11 +260,7 @@ func (s *Store) startStep(tx *sql.Tx, b Binding, indexed bool) (checkpoint, erro
 	c.BaseID = s.head.id
 	c.Seal.Root = Root{Cluster: b.Base.Cluster, Version: b.Base.Version, Position: b.Next}
 	c.Remaining = s.limits.SnapshotBytes - int64(len(magic)+binary.Size(c.Seal.Root)+sha256.Size)
-	query := newGeneration
-	if indexed {
-		query = "INSERT INTO generations(id) SELECT min(0,coalesce(min(id),0))-1 FROM generations RETURNING id"
-	}
-	err = tx.QueryRow(query).Scan(&c.Generation)
+	err = tx.QueryRow("INSERT INTO generations(id) SELECT min(0,coalesce(min(id),0))-1 FROM generations RETURNING id").Scan(&c.Generation)
 	return c, err
 }
 
@@ -324,26 +318,21 @@ func (pin *View) ReadStep(fn func(*View) error) error {
 	return nil
 }
 
-// Step persists exactly one continuation with all its edits. A nonzero
-// expected count is a hard replay deadline. Neither a completed step nor
-// a sealed result changes the root visible to readers.
-func (s *Store) Step(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error)) (Seal, bool, error) {
-	return s.step(ctx, b, expected, run, false, 1)
-}
-
-// StepIndexed uses the packed directory prepared before opening service.
+// StepIndexed persists exactly one continuation and its edits. A nonzero
+// expected count is a hard replay deadline. Private steps and seals leave
+// the root visible to readers unchanged.
 func (s *Store) StepIndexed(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error)) (Seal, bool, error) {
-	return s.step(ctx, b, expected, run, true, 1)
+	return s.step(ctx, b, expected, run, 1)
 }
 
 // AdvanceIndexed shares a durable checkpoint across a bounded group of
 // logical steps. Crash recovery repeats only the uncommitted group. Each
 // step still has its own page and statement budget and replay ordinal.
 func (s *Store) AdvanceIndexed(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error)) (Seal, bool, error) {
-	return s.step(ctx, b, expected, run, true, 32)
+	return s.step(ctx, b, expected, run, 32)
 }
 
-func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error), indexed bool, limit int) (_ Seal, _ bool, err error) {
+func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error), limit int) (_ Seal, _ bool, err error) {
 	if !s.writer.TryLock() {
 		return Seal{}, false, busy("writer busy")
 	}
@@ -371,11 +360,11 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 		return Seal{}, false, err
 	}
 	defer tx.Rollback()
-	c, err := s.startStep(tx, b, indexed)
+	c, err := s.startStep(tx, b)
 	if err != nil {
 		return Seal{}, false, err
 	}
-	if c.BaseID != s.head.id || indexed != (c.Generation < 0) {
+	if c.BaseID != s.head.id || c.Generation >= 0 {
 		return Seal{}, false, ErrBase
 	}
 	if c.Phase == sealed {
@@ -387,14 +376,11 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 	if expected != 0 && c.Seal.Steps >= expected {
 		return Seal{}, false, ErrCorrupt
 	}
-	var cache *leafCache
-	if indexed {
-		if s.workIndex.command != b.Command || s.workIndex.gen != c.Generation || s.workIndex.steps != c.Seal.Steps {
-			s.workIndex.pages = new(leafCache)
-		}
-		cache = s.workIndex.pages
-		s.workIndex.pages = nil // failed steps discard all speculative replacements
+	if s.workIndex.command != b.Command || s.workIndex.gen != c.Generation || s.workIndex.steps != c.Seal.Steps {
+		s.workIndex.pages = new(leafCache)
 	}
+	cache := s.workIndex.pages
+	s.workIndex.pages = nil // failed steps discard all speculative replacements
 	fresh := c.Seal.Steps == 0
 	var done bool
 	var pages, wrote int64
@@ -405,26 +391,18 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 		}
 		work := newStep(tx, &s.pages)
 		work.frozenPages = s.reclaim.pageLimit
-		if indexed {
-			// A packed edit can replace the primary leaf and both ownership
-			// leaves, including splits. Each walk has at most two nodes per
-			// key byte. Allow three walks plus path copies per logical page.
-			work.operations = 1024 * StepPages
-			work.cache = cache
-		}
+		// A packed edit can replace the primary leaf and both ownership
+		// leaves, including splits. Each walk has at most two nodes per
+		// key byte. Allow three walks plus path copies per logical page.
+		work.operations = 1024 * StepPages
+		work.cache = cache
 		work.effects = c.Seal.Effects
 
 		switch c.Phase {
 		case copyIndex:
-			if indexed {
-				err = c.cloneDirectory(tx)
-			} else {
-				err = c.clone(ctx, tx)
-			}
+			err = c.cloneDirectory(tx)
 		case execute:
-			if indexed {
-				work.radix = &radix
-			}
+			work.radix = &radix
 			batch := &Batch{store: s, ctx: ctx, id: c.Generation, step: work}
 			before := c.Cursor
 			var done bool
@@ -438,10 +416,7 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 					return Seal{}, false, ErrCorrupt
 				}
 				c.Cursor = Cursor{}
-				c.Phase = measureRoot
-				if indexed {
-					c.Phase = verifyChanges
-				}
+				c.Phase = verifyChanges
 			} else if err == nil && before == c.Cursor {
 				err = ErrCorrupt
 			}
@@ -450,11 +425,7 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 		case verifyChanges:
 			err = c.verifyEdits(ctx, work)
 		case measureRoot:
-			if indexed {
-				err = c.hashIndex(ctx, work)
-			} else {
-				err = c.measure(ctx, work)
-			}
+			err = c.hashIndex(ctx, work)
 		default:
 			err = ErrCorrupt
 		}
@@ -490,7 +461,7 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 	if err := tx.Commit(); err != nil {
 		return Seal{}, false, err
 	}
-	if indexed && !done {
+	if !done {
 		s.workIndex.command, s.workIndex.gen, s.workIndex.steps, s.workIndex.pages = b.Command, c.Generation, c.Seal.Steps, cache
 	}
 	s.mu.Lock()
@@ -499,97 +470,6 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 	}
 	s.mu.Unlock()
 	return c.Seal, done, nil
-}
-
-func (c *checkpoint) clone(ctx context.Context, tx *sql.Tx) error {
-	if c.BaseID < 0 {
-		done, err := unpack(ctx, tx, c.BaseID, c.Generation, &c.After)
-		if done {
-			c.After = Key{}
-			c.Phase = execute
-		}
-		return err
-	}
-	res, err := tx.Exec(`INSERT INTO facts SELECT ?,k,attr,object FROM facts
-		WHERE gen=? AND k>? ORDER BY k LIMIT ?`, c.Generation, c.BaseID, c.After.bytes(), batchSize)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n < batchSize {
-		c.After = Key{}
-		c.Phase = execute
-		return nil
-	}
-	var key []byte
-	if err := tx.QueryRow("SELECT k FROM facts WHERE gen=? ORDER BY k DESC LIMIT 1", c.Generation).Scan(&key); err != nil {
-		return err
-	}
-	_, err = binary.Decode(key, binary.BigEndian, &c.After)
-	return err
-}
-
-// Match Store.measure's canonical order and snapshot accounting. Rehash
-// each newly written value once from its durable pages before sealing.
-func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
-	root := &c.Seal.Root
-	for range batchSize {
-		r, id, err := nextRecord(ctx, work, c.Generation, c.After)
-		if err == io.EOF {
-			root.Digest = c.Hash.sum()
-			c.Phase = sealed
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		first, err := firstKey(ctx, work, c.Generation, id)
-		if err != nil {
-			return err
-		}
-		if first == r.Key {
-			// Physical object IDs can be recycled during collection. Only
-			// a reference in the pinned base proves this value predates us.
-			var inherited bool
-			if c.BaseID < 0 {
-				_, err := firstKey(ctx, work, c.BaseID, id)
-				if err != nil && err != io.EOF {
-					return err
-				}
-				inherited = err == nil
-			} else if err := work.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM facts WHERE gen=? AND object=?)", c.BaseID, id).Scan(&inherited); err != nil {
-				return err
-			}
-			if !inherited {
-				if work.pages == 0 {
-					break
-				}
-				v := View{ctx: ctx, gen: generation{id: c.Generation}, step: work}
-				if err := v.copyValue(r.Key, io.Discard, &c.Cursor.Scan.ValueScan); err != nil {
-					return err
-				}
-				if c.Cursor.Scan.Offset != 0 {
-					break
-				}
-			}
-			if r.Size > c.Remaining {
-				return busy("snapshot space exhausted")
-			}
-			c.Remaining -= r.Size
-		}
-		c.Remaining -= int64(binary.Size(snapshotRecord{}))
-		if r.Size > math.MaxInt64-root.Bytes {
-			return ErrCorrupt
-		}
-		root.Bytes += r.Size
-		root.Count++
-		c.Hash.record(r)
-		c.After = r.Key
-	}
-	return nil
 }
 
 // Publish compares the independent commitment with the durable seal and

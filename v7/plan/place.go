@@ -3,6 +3,7 @@ package plan
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -315,19 +316,10 @@ func (p *pass) installFence(f *fence) {
 
 func outFences(m *machine, f *fence) []contract.Fence {
 	var out []contract.Fence
-	for _, name := range sortedKeys(f.need) {
+	for _, name := range slices.Sorted(maps.Keys(f.need)) {
 		out = append(out, contract.Fence{Machine: m.v.ID, Pool: name, Bytes: uint64(f.need[name]), Head: f.head.v.ID, Until: f.until})
 	}
 	return append(out, contract.Fence{Machine: m.v.ID, Pool: "cpu", Cores: f.cores, Head: f.head.v.ID, Until: f.until})
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
 }
 
 // short names what a head waits for on its route.

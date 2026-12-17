@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -411,15 +412,6 @@ func (d *healthDelivery) run(ctx context.Context, changed <-chan struct{}) {
 	}
 }
 
-func mapKeys[V any](m map[string]V) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
-}
-
 // ---- health alerts ------------------------------------------------------
 
 type healthEvent struct {
@@ -435,7 +427,7 @@ func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
 			delete(d.due, key)
 		}
 	}
-	for _, key := range mapKeys(d.health) {
+	for _, key := range slices.Sorted(maps.Keys(d.health)) {
 		rec := d.health[key]
 		if !rec.Ready(d.clock.Now(), d.due[key]) {
 			continue
