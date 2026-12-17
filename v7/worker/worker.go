@@ -1474,7 +1474,6 @@ func (w *worker) checkin() contract.Checkin {
 		SetupPermits:       permits,
 		Prewarm:            retain,
 		PrewarmReceipts:    true,
-		CooperativeSave:    true,
 		SupportsSharedHost: true,
 		PublicEnvironments: retain,
 		BuildStaging:       buildStaging,
@@ -1674,9 +1673,16 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
 			}
 		case contract.ActKill:
-			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
+			if a == nil {
+				continue
 			}
+			// An older queue can escalate an existing save order on its
+			// own clock. Once this worker has accepted the save, its timer
+			// owns that escalation. A separate cancellation still wins.
+			if a.stop != nil && a.stop.save && a.stop.cause == d.Cause && d.Cause != contract.StopCancel {
+				continue
+			}
+			w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
 		case contract.ActRelease:
 			if a != nil {
 				a.discard = a.phase == contract.PhaseRefused || d.ResultAbandoned

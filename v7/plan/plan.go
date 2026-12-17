@@ -157,8 +157,7 @@ func (p *pass) grace(a *contract.RunningAttempt, jv *contract.JobView) time.Dura
 			return save + p.allowance(a.Machine)
 		}
 	}
-	// Saved with the stop order so an older worker gets its original deadline.
-	return contract.LegacyFirstSaveGrace
+	return contract.FirstSaveGrace
 }
 
 // allowance is a machine's measured check-in allowance: the bound on a wait

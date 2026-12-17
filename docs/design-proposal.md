@@ -382,13 +382,13 @@ Every planned interruption takes the same path: owner return, sleep, leave,
 preemption, scarce-host yield, shared-host pressure, upgrade drains and explicit
 critical maintenance.
 
-- A saving job receives SIGTERM. File growth, bytes hashed and completed
-  generations keep the save alive. A complete observation pair with no progress
-  across the worker's control window can end the attempt. Its measured save time,
-  when available, extends that window. A job can supply `checkpoint_grace` as
-  an overall limit after SIGTERM. XPU attempts stay cooperative. The worker
-  publishes the final save after confirmed exit, and the next machine resumes
-  from the newest accepted save.
+- A saving job receives SIGTERM. The worker gives it the measured save allowance
+  or the existing 15 minutes for a first save. New checkpoint bytes, hashing,
+  or a published generation renew that allowance. The worker can end an inactive
+  save at expiry. A job can supply `checkpoint_grace` as a hard cap from SIGTERM.
+  XPU attempts stay cooperative. The queue uses its release forecast for placement,
+  and capacity stays held until exact exit. The worker publishes the final save
+  after exit, and the next machine resumes from the newest accepted save.
 - A non-saving job stopped to make room gets one control window after SIGTERM
   to exit. The worker measures that window from when it signals the job.
 - The job keeps its ID and key and spends no infrastructure retry or loss. Higher

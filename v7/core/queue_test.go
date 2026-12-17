@@ -727,7 +727,7 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 	}
 }
 
-func TestFirstSaveDirectiveDuringRollingUpgrade(t *testing.T) {
+func TestFirstSaveDirectiveKeepsLegacyAllowance(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()
@@ -764,21 +764,6 @@ func TestFirstSaveDirectiveDuringRollingUpgrade(t *testing.T) {
 		}
 	}
 
-	// The receiving check-in must advertise the change, including when
-	// reconciling an already committed stop.
-	reply, err := e.q.Checkin(e.ctx, contract.Checkin{
-		Machine: "m1", Session: "s1", CooperativeSave: true, Attempts: []contract.AttemptReport{report},
-		Sample: contract.Sample{At: e.clock.Now()},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d := find(reply, contract.ActStop); d == nil || !d.Save || d.Grace != 0 {
-		t.Fatalf("cooperative stop = %+v, want no wire deadline", d)
-	}
-	if d := find(e.checkin("m1", "s1", report), contract.ActStop); d == nil || d.Grace != 15*time.Minute {
-		t.Fatalf("legacy stop following a cooperative check-in = %+v", d)
-	}
 }
 
 func TestInfrastructureLossHistoryKeepsJobRunnable(t *testing.T) {
