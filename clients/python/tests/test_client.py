@@ -136,7 +136,7 @@ class FileTransferTimeoutTests(unittest.TestCase):
 
         start = time.monotonic()
         with patch.object(http.client.HTTPConnection, "connect", small_send_buffer):
-            with client._file_request("PATCH", "/upload", body, size=len(body)) as response:
+            with client._file_request("PATCH", "/upload", body) as response:
                 self.assertEqual(response.status, 204)
         self.assertGreater(time.monotonic() - start, client._transfer_idle)
         self.assertEqual(received, [hashlib.sha256(body).hexdigest()])

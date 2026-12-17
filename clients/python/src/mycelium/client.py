@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
-import io
 from collections import deque
 from importlib.metadata import PackageNotFoundError, version
 import tempfile
@@ -32,7 +31,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from .adaptive import RECOVERY_PERIOD, Backoff, Pace, retry_after
-from .transfer import EndpointConnectError, file_opener
+from .transfer import EndpointConnectError, UploadTiming, queue_opener
 
 try:
     CLIENT_VERSION = version("mycelium-client")
@@ -563,12 +562,12 @@ class Client:
                 self._clock.sleep(delay)
 
     def _open_endpoints(self, request: Request, *, timeout: float | None,
-                        opener: Any = None, replay_safe: bool = False) -> Any:
-        opener = opener or self._urlopen
+                        replay_safe: bool = False) -> Any:
+        opener = self._urlopen
+        if opener is urlopen and (len(self._origins) > 1 or getattr(request, "_mycelium_file_transfer", False)):
+            opener = queue_opener()
         if len(self._origins) == 1:
             return opener(request, timeout=timeout)
-        if opener is urlopen:
-            opener = file_opener()  # Never forward fleet credentials via redirects.
         preferred = self._preferred
         end = None if timeout is None else time.monotonic() + timeout
         for offset in range(len(self._origins)):
@@ -597,16 +596,14 @@ class Client:
                     raise
                 if isinstance(error, HTTPError):
                     error.close()
-                if isinstance(request.data, io.BytesIO):
-                    request.data.seek(0)
             else:
                 self._preferred = index
                 return response
 
     def _open_request(self, request: Request, *, timeout: float | None,
-                      opener: Any = None, replay_safe: bool = False) -> Any:
+                      replay_safe: bool = False) -> Any:
         try:
-            return self._open_endpoints(request, timeout=timeout, opener=opener,
+            return self._open_endpoints(request, timeout=timeout,
                                         replay_safe=replay_safe or request.method in {"GET", "HEAD"})
         except HTTPError as error:
             with error:
@@ -924,80 +921,65 @@ class Client:
                 print(str(detached), file=sys.stderr)
                 raise detached from None
 
-    def _file_request(self, method, path, data=None, headers=None, size=0, *,
-                      timing=None, deadline=None, retry=True, headers_timeout=None):
-        end = deadline if deadline is not None else (None if self.transfer_timeout is None else self._clock.monotonic() + self.transfer_timeout)
-        def attempt(remaining: float | None) -> Any:
-            started = self._clock.monotonic()
-            try:
-                if timing is None:
-                    if headers_timeout is not None:
-                        return self._file_request_once(method, path, data, headers, size, remaining,
-                                                       headers_timeout=headers_timeout)
-                    return self._file_request_once(method, path, data, headers, size, remaining)
-                response = self._file_request_once(method, path, data, headers, size, remaining, timing)
-            except TransferStalledError:
-                if timing is not None:
-                    timing.abandoned()  # Not a service sample: it never answered.
-                raise
-            except REQUEST_ERRORS as error:
-                if timing is not None and isinstance(error, APIError):
-                    timing.observe(self._clock.monotonic() - started, getattr(error, "retry_after", 0))
-                raise
+    def _file_request(self, method, path, data=None, headers=None, *,
+                      timing=None, deadline=None, headers_timeout=None):
+        remaining = None if deadline is None else deadline - self._clock.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise TransferStalledError("file transfer owner timeout")
+        started = self._clock.monotonic()
+        try:
+            response = self._file_request_once(method, path, data, headers, remaining, timing,
+                                               headers_timeout=headers_timeout)
+        except TransferStalledError:
+            if timing is not None:
+                timing.abandoned()  # Not a service sample: it never answered.
+            raise
+        except APIError as error:
+            if timing is not None:
+                timing.observe(self._clock.monotonic() - started, error.retry_after)
+            raise
+        if timing is not None:
             now = self._clock.monotonic()
             timing.observe(now - started, retry_after(response.headers.get("Retry-After"), self._clock.time()))
             if method == "PATCH":
                 timing.accepted(now)
-            return response
-        return self._request(attempt, policy="read" if retry and method in {"GET", "HEAD"} else "none",
-                             end=end, expired=lambda: TransferStalledError("file transfer owner timeout"))
+        return response
 
-    def _file_request_once(self, method: str, path: str, data: bytes | _UploadBody | None = None,
-                           headers: Mapping[str, str] | None = None, size: int = 0,
-                           owner_timeout=None, timing=None, *, headers_timeout=None):
-        """size is the blob the queue may verify before replying; 0 when none."""
-        budget = self._transfer_idle
+    def _file_request_once(self, method: str, path: str, data: bytes | _UploadBody | None,
+                           headers: Mapping[str, str] | None, owner_timeout, timing, *, headers_timeout):
         headers = dict(headers or {})
         if method == "PATCH" and timing is not None:
             headers["X-Myce-Upload-Finalizing"] = "1"
             headers["X-Myce-Upload-Progress"] = f"{timing.window() / 4:.6f}s"
         if isinstance(data, bytes):
             headers["Content-Length"] = str(len(data))
-            data = io.BytesIO(data)
-        # http.client reads the stream a block at a time. The transfer
-        # connection also sends partial blocks separately.
         request = Request(self.url + path, data=data,
                           method=method, headers={"Authorization": "Bearer " + self.token, **headers})
         request._mycelium_file_transfer = True
         request._mycelium_upload_timing = timing if method == "PATCH" else None
+        request._mycelium_transfer_idle = self._transfer_idle
+        now = time.monotonic()
         if owner_timeout is not None:
-            request._mycelium_transfer_deadline = time.monotonic() + owner_timeout
-            budget = owner_timeout if budget is None else min(budget, owner_timeout)
+            request._mycelium_transfer_deadline = now + owner_timeout
         if headers_timeout is not None:
-            request._mycelium_header_deadline = time.monotonic() + headers_timeout
-            budget = headers_timeout if budget is None else min(budget, headers_timeout)
-        opener = self._urlopen
-        if opener is urlopen:
-            from .transfer import file_opener
-            opener = file_opener()
+            request._mycelium_header_deadline = now + headers_timeout
+        budget = min((limit for limit in (self._transfer_idle, owner_timeout, headers_timeout)
+                      if limit is not None), default=None)
         try:
-            response = self._open_request(request, timeout=budget, opener=opener)
-        except (TimeoutError, socket.timeout):
-            raise TransferStalledError("file transfer made no network progress") from None
-        except URLError as error:
-            if isinstance(error.reason, (TimeoutError, socket.timeout)):
+            return self._open_request(request, timeout=budget)
+        except (TimeoutError, URLError) as error:
+            cause = error.reason if isinstance(error, URLError) else error
+            if isinstance(cause, TimeoutError):
                 raise TransferStalledError("file transfer made no network progress") from None
             raise
-        return response
 
     def upload_file(self, source: str | Path, *, project: str = "", class_: str = "") -> dict[str, Any]:
         """Upload a job input, eligible for retention if never submitted."""
-        from .transfer import UploadTiming
         timing = UploadTiming()
         last_body_read = 0.0
         end = None if self.transfer_timeout is None else self._clock.monotonic() + self.transfer_timeout
         def request(*args, **kwargs):
-            return self._file_request(*args, **kwargs, timing=timing, deadline=end, retry=False)
+            return self._file_request(*args, **kwargs, timing=timing, deadline=end)
         source = Path(source)
         digest = hashlib.sha256()
         size = 0
@@ -1012,7 +994,7 @@ class Client:
             claim = self._call("POST", "/api/files/input-claims", {"project": project, "class": class_, "file": ref})
             headers["X-Myce-Input-Claim"] = claim["id"]
         def verified_blob():
-            with request("HEAD", "/api/files/blobs/" + ref["sha256"], headers=headers, size=size) as response:
+            with request("HEAD", "/api/files/blobs/" + ref["sha256"], headers=headers) as response:
                 if (response.headers.get("Content-Length") != str(size) or
                         response.headers.get("ETag") != '"' + ref["sha256"] + '"'):
                     raise ValueError("stored file identity mismatch")
@@ -1024,7 +1006,7 @@ class Client:
             except APIError as error:
                 if error.status not in (404, 410):
                     raise
-            with request("POST", "/api/files/uploads/", b"", size=size, headers={
+            with request("POST", "/api/files/uploads/", b"", headers={
                     **headers, "Upload-Length": str(size),
                     "Upload-Metadata": "sha256 " + base64.b64encode(ref["sha256"].encode()).decode()
                     + ",purpose " + base64.b64encode(b"job-input").decode()}):
@@ -1055,7 +1037,7 @@ class Client:
             body = _UploadBody(read, length, body_progress)
             with request("PATCH", endpoint, body, {
                     **headers, "Content-Type": "application/offset+octet-stream",
-                    "Content-Length": str(length), "Upload-Offset": str(offset)}, size) as response:
+                    "Content-Length": str(length), "Upload-Offset": str(offset)}) as response:
                 if body.remaining or int(response.headers["Upload-Offset"]) != size:
                     raise ValueError("invalid upload acknowledgement")
                 if response.headers.get("X-Myce-Verified-Upload") == ref["sha256"]:
@@ -1171,8 +1153,8 @@ class Client:
                     path = "/api/files/blobs/" + sha
                     headers = {"Range": f"bytes={received}-"} if received else None
                     try:
-                        response = self._file_request("GET", path, headers=headers, size=size,
-                                                      deadline=end, retry=False, headers_timeout=remaining)
+                        response = self._file_request("GET", path, headers=headers,
+                                                      deadline=end, headers_timeout=remaining)
                     except TransferStalledError as error:
                         raise TimeoutError(str(error)) from error
                     with response:
