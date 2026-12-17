@@ -337,7 +337,7 @@ func (s *asyncStorage) arm() {
 }
 
 func openAsync(ctx context.Context, cfg Config, disk *logStore, m *preparedMember, send func(pb.Message) error) (*asyncStorage, error) {
-	if cfg.Clock == nil || cfg.Transport == nil || cfg.LocalTimeout <= 0 || cfg.CommitTimeout <= 0 || send == nil || disk.segments == nil || m.files != disk.segments || m.replay == nil {
+	if cfg.Clock == nil || cfg.Disconnect == nil || cfg.LocalTimeout <= 0 || cfg.CommitTimeout <= 0 || send == nil || disk.segments == nil || m.files != disk.segments || m.replay == nil {
 		return nil, ErrInvalidBootstrap
 	}
 	if err := disk.recoverApplied(ctx, m.data); err != nil {

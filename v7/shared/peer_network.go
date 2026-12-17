@@ -172,13 +172,4 @@ func (n *peerNetwork) reply(id transferID, ack confirmation) error {
 	return w.reply(ack)
 }
 
-// Only the boot probe uses Node's legacy transport signature. Lack of
-// admission leaves the voter fenced until its next successful probe.
-func (n *peerNetwork) Send(to uint64, data []byte) {
-	var m pb.Message
-	if len(data) <= maxAppendFrame && m.Unmarshal(data) == nil && m.Term == 0 && m.To == to {
-		n.send(m)
-	}
-}
-
-func (n *peerNetwork) Disconnect() { n.cancel() }
+func (n *peerNetwork) disconnect() { n.cancel() }

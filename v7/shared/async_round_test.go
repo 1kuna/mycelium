@@ -79,15 +79,16 @@ func (m *rehearsalMember) program() CommandProgram {
 // All Raft calls happen on the test owner. The disk and execution workers
 // are real. Deliver messages and release completions only at named edges.
 type asyncPair struct {
-	t           *testing.T
-	ctx         context.Context
-	a, b        *asyncDriver
-	left, right *rehearsalMember
-	queue       []pb.Message
-	prepare     chan pb.Entry
-	ack         chan confirmation
-	clock       *contract.FakeClock
-	holdApply   bool
+	t            *testing.T
+	ctx          context.Context
+	a, b         *asyncDriver
+	left, right  *rehearsalMember
+	queue        []pb.Message
+	prepare      chan pb.Entry
+	ack          chan confirmation
+	clock        *contract.FakeClock
+	holdApply    uint64
+	disconnected map[uint64]chan struct{}
 }
 
 func (g *asyncPair) check(err error) {
@@ -98,19 +99,35 @@ func (g *asyncPair) check(err error) {
 }
 
 func newAsyncPair(t *testing.T) *asyncPair {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	t.Cleanup(cancel)
-	g := &asyncPair{t: t, ctx: ctx, clock: contract.NewFakeClock(time.Unix(100, 0)), prepare: make(chan pb.Entry, 1), ack: make(chan confirmation, 1)}
-	g.left, g.right = newRehearsalMember(t, 1), newRehearsalMember(t, 2)
-	g.a, g.b = g.start(g.left), g.start(g.right)
-	g.b.owner.connect(1, [16]byte{1}, [16]byte{2})
-	g.check(g.a.owner.raw.Campaign())
-	g.until(func() bool { return g.a.leader(2) && g.b.applied.Index == 2 })
+	t.Helper()
+	g := newAsyncPairFrom(t, newRehearsalMember(t, 1), newRehearsalMember(t, 2))
+	g.elect()
 	return g
 }
 
+func newAsyncPairFrom(t *testing.T, left, right *rehearsalMember) *asyncPair {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	g := &asyncPair{t: t, ctx: ctx, left: left, right: right, clock: contract.NewFakeClock(time.Unix(100, 0)),
+		prepare: make(chan pb.Entry, 1), ack: make(chan confirmation, 1), disconnected: make(map[uint64]chan struct{})}
+	g.a, g.b = g.start(left), g.start(right)
+	return g
+}
+
+func (g *asyncPair) elect() {
+	g.check(g.a.tick())
+	g.check(g.b.tick())
+	g.until(func() bool { return !g.a.bootState.rejoining && !g.b.bootState.rejoining })
+	g.b.owner.connect(g.left.member, [16]byte{1}, [16]byte{2})
+	g.check(g.a.owner.raw.Campaign())
+	g.until(func() bool { return g.a.leader(2) && g.b.applied.Index == 2 })
+}
+
 func (g *asyncPair) start(m *rehearsalMember) *asyncDriver {
-	cfg := Config{Clock: g.clock, Transport: &link{closed: make(chan struct{})}, ReplicaID: testReplicaID(m.member), LocalTimeout: time.Second, CommitTimeout: 2 * time.Second}
+	disconnected := make(chan struct{})
+	g.disconnected[m.member] = disconnected
+	cfg := Config{Clock: g.clock, Disconnect: func() { close(disconnected) }, ReplicaID: testReplicaID(m.member), LocalTimeout: time.Second, CommitTimeout: 2 * time.Second}
 	d, err := newAsyncDriver(g.ctx, cfg, m.log, m.program(), testWindow(), func(msg pb.Message) error {
 		if msg.To == g.left.member || msg.To == g.right.member {
 			g.queue = append(g.queue, msg)
@@ -130,7 +147,6 @@ func (g *asyncPair) start(m *rehearsalMember) *asyncDriver {
 			d.shutdown()
 		}
 	})
-	d.bootState.rejoining = false
 	return d
 }
 
@@ -158,9 +174,12 @@ func (g *asyncPair) until(stop func() bool) {
 		if a.owner.raw.HasReady() || b.owner.raw.HasReady() {
 			continue
 		}
-		apply := b.applyLane.done
-		if g.holdApply {
-			apply = nil
+		leftApply, rightApply := a.applyLane.done, b.applyLane.done
+		switch g.holdApply {
+		case g.left.member:
+			leftApply = nil
+		case g.right.member:
+			rightApply = nil
 		}
 		select {
 		case <-g.ctx.Done():
@@ -169,9 +188,9 @@ func (g *asyncPair) until(stop func() bool) {
 			g.check(a.complete(r))
 		case r := <-b.appendLane.done:
 			g.check(b.complete(r))
-		case r := <-a.applyLane.done:
+		case r := <-leftApply:
 			g.check(a.complete(r))
-		case r := <-apply:
+		case r := <-rightApply:
 			g.check(b.complete(r))
 		case r := <-a.work:
 			g.check(a.prepared(r))
@@ -308,7 +327,7 @@ func TestAsyncStagingWithdrawal(t *testing.T) {
 				t.Fatal("lost storage error", err)
 			}
 			select {
-			case <-failed.progress.cfg.Transport.(*link).closed:
+			case <-g.disconnected[g.left.member]:
 			default:
 				t.Fatal("failed leader still connected")
 			}
@@ -319,6 +338,8 @@ func TestAsyncStagingWithdrawal(t *testing.T) {
 			g.left, g.right = g.right, newRehearsalMember(t, 3)
 			g.a, g.b = g.b, g.start(g.right)
 			g.b.owner.connect(2, [16]byte{1}, [16]byte{2})
+			g.check(g.b.tick())
+			g.until(func() bool { return !g.b.bootState.rejoining })
 			for range 20 {
 				g.clock.Advance(100 * time.Millisecond)
 				g.check(g.a.tick())
@@ -364,6 +385,309 @@ func TestAsyncReadIndexContext(t *testing.T) {
 	}
 }
 
+func TestAsyncReadIndexWaitsForLocalApply(t *testing.T) {
+	g := newAsyncPair(t)
+	g.holdApply = g.left.member
+	// Commit an empty barrier with no waiting caller, and hold the
+	// owner's acknowledgment of local apply while a read arrives.
+	g.check(g.a.owner.raw.Propose(nil))
+	g.until(func() bool { return g.a.durable == 3 })
+	read := g.call(g.ctx)
+	read.src = nil
+	g.check(g.a.admit(read))
+	g.until(func() bool { return g.a.readIndex == 3 })
+	if g.a.applied.Index != 2 || len(read.done) != 0 {
+		t.Fatal("read completed before acknowledging local apply")
+	}
+	g.holdApply = 0
+	g.until(func() bool { return len(read.done) != 0 })
+	reply := <-read.done
+	if reply.err != nil || reply.root.Index != 3 || reply.root != g.left.data.Current() {
+		t.Fatalf("read did not complete at the applied barrier: %+v", reply)
+	}
+}
+
+func TestAsyncMinorityFencesRetry(t *testing.T) {
+	g := newAsyncPair(t)
+	first := g.call(g.ctx)
+	g.check(g.a.admit(first))
+	g.until(func() bool { return len(first.done) > 0 && g.b.applied.Index == 3 })
+	committed := <-first.done
+	g.check(committed.err)
+
+	// Cut the leader off from both other voters. Even a locally available
+	// duplicate outcome must wait for a fresh quorum.
+	g.a.program.Prepare = func(_ context.Context, in command.Input, _ *io.SectionReader, _ command.Facts) (Candidate, error) {
+		if in != first.input || g.left.data.Current() != committed.root {
+			return Candidate{}, command.ErrIntegrity
+		}
+		return Candidate{Duplicate: true}, nil
+	}
+	ctx, cancel := context.WithCancel(g.ctx)
+	defer cancel()
+	retry := g.call(ctx)
+	g.check(g.a.admit(retry))
+	g.check(g.a.ready(g.a.read, nil))
+	if len(g.queue) == 0 {
+		t.Fatal("retry did not ask for a fresh ReadIndex")
+	}
+	g.queue = nil
+	g.check(g.a.advance())
+	if g.a.work != nil || len(retry.done) != 0 || g.a.owner.log.last != 3 || !g.a.leader(2) {
+		t.Fatal("isolated leader prepared or answered a retry")
+	}
+	cancel()
+	g.check(g.a.advance())
+	if err := (<-retry.done).err; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+
+	retry = g.call(g.ctx)
+	g.check(g.a.admit(retry))
+	g.until(func() bool { return len(retry.done) != 0 })
+	reply := <-retry.done
+	if reply.err != nil || !reply.candidate.Duplicate || reply.root != committed.root || g.a.owner.log.last != 3 {
+		t.Fatalf("quorum retry changed the committed outcome: %+v", reply)
+	}
+}
+
+func TestAsyncMinorityCannotCommit(t *testing.T) {
+	for _, name := range []string{"cancelled caller", "persistent append loss"} {
+		t.Run(name, func(t *testing.T) {
+			g := newAsyncPair(t)
+			ctx, cancel := context.WithCancel(g.ctx)
+			defer cancel()
+			c := g.call(ctx)
+			g.check(g.a.admit(c))
+			g.until(func() bool { return len(g.ack) > 0 })
+			// The other voter validated the proposed effects before the partition.
+			// Only the local disk and a learner can acknowledge the Raft append.
+			g.check(g.a.confirm(g.right.member, <-g.ack))
+			g.check(g.a.ready(g.a.read, nil))
+			select {
+			case result := <-g.a.appendLane.done:
+				g.check(g.a.complete(result))
+			case <-g.ctx.Done():
+				t.Fatal(g.ctx.Err())
+			}
+			if g.a.owner.log.last != 3 {
+				t.Fatal("partition did not leave a durable local proposal")
+			}
+			learnerAck := pb.Message{Type: pb.MsgAppResp, From: 4, To: 1, Term: 2, Index: 3}
+			g.check(g.a.receive(g.ctx, peerEvent{from: learnerAck.From, message: learnerAck}))
+			g.check(g.a.ready(g.a.read, nil))
+			g.check(g.a.advance())
+			if g.a.owner.raw.BasicStatus().Commit != 2 || g.a.applied.Index != 2 || len(c.done) != 0 {
+				t.Fatal("leader and learner formed a write quorum")
+			}
+
+			if name == "cancelled caller" {
+				cancel()
+				g.check(g.a.advance())
+				if g.a.owner.pending == nil || len(c.done) != 0 {
+					t.Fatal("caller cancellation released the ordered command")
+				}
+				// Once a voter persists the append, the cancelled caller's
+				// original command still commits.
+				g.until(func() bool { return len(c.done) > 0 })
+				reply := <-c.done
+				if reply.err != nil || reply.root.Index != 3 || reply.root.Sequence != 1 {
+					t.Fatalf("ordered command did not settle: %+v", reply)
+				}
+				return
+			}
+
+			// Drop append traffic and let the other voter keep answering
+			// heartbeats. Contact alone cannot renew the commit deadline.
+			const elapsed = time.Millisecond
+			g.clock.Advance(elapsed)
+			g.check(g.a.tick())
+			g.check(g.a.ready(g.a.read, nil))
+			for _, msg := range g.queue {
+				if msg.Type == pb.MsgHeartbeat && msg.To == g.right.member {
+					g.check(g.b.receive(g.ctx, peerEvent{from: msg.From, message: msg}))
+				}
+			}
+			g.queue = nil
+			g.check(g.b.ready(g.b.read, nil))
+			if len(g.queue) != 1 || g.queue[0].Type != pb.MsgHeartbeatResp {
+				t.Fatalf("missing live heartbeat response: %v", g.queue)
+			}
+			msg := g.queue[0]
+			g.check(g.a.receive(g.ctx, peerEvent{from: msg.From, message: msg}))
+			g.clock.Advance(g.a.progress.cfg.CommitTimeout - elapsed)
+			select {
+			case <-g.disconnected[g.left.member]:
+			case <-g.ctx.Done():
+				t.Fatal("heartbeats kept a leader connected after its commit deadline")
+			}
+			if len(c.done) != 0 || g.a.applied.Index != 2 {
+				t.Fatal("uncommitted command published")
+			}
+		})
+	}
+}
+
+func TestAsyncSuccessorKeepsUnacknowledgedAppend(t *testing.T) {
+	g := newAsyncPair(t)
+	c := g.call(g.ctx)
+	g.check(g.a.admit(c))
+	g.until(func() bool { return g.b.owner.log.last == 3 })
+	if g.a.durable != 2 || g.b.durable != 2 || len(c.done) != 0 {
+		t.Fatal("missed the boundary between majority persistence and commit")
+	}
+	// Lose the follower's durable append response with the old leader.
+	old := g.a
+	old.shutdown()
+	close(old.done)
+	if err := (<-c.done).err; !errors.Is(err, ErrWithdrawn) {
+		t.Fatalf("old leader answered before commit: %v", err)
+	}
+	g.queue = nil
+	g.left, g.right = g.right, newRehearsalMember(t, 3)
+	g.a, g.b = g.b, g.start(g.right)
+	g.b.owner.connect(g.left.member, [16]byte{1}, [16]byte{2})
+	g.check(g.b.tick())
+	g.until(func() bool { return !g.b.bootState.rejoining })
+	// Supply the command body to the successor's new follower as the
+	// bulk lane would. An ordinary Raft append still has to order it.
+	entries, err := g.a.owner.log.Entries(3, 4, 0)
+	g.check(err)
+	entry := entries[0]
+	pin, err := g.left.files.pin(entry.Data)
+	g.check(err)
+	body, err := io.ReadAll(pin.file)
+	g.check(pin.Close())
+	g.check(err)
+	staged := g.right.transfer(t, g.left.member, entry, body, 3)
+	g.check(g.b.owner.staged(staged.transfer, staged))
+	for range 20 {
+		g.clock.Advance(100 * time.Millisecond)
+		g.check(g.a.tick())
+		if g.a.owner.raw.BasicStatus().RaftState == raft.StatePreCandidate {
+			break
+		}
+	}
+	g.until(func() bool { return g.a.leader(3) && g.b.applied.Index == 4 })
+	if g.a.applied.Sequence != 1 || g.left.data.Current() != g.right.data.Current() {
+		t.Fatal("successor lost or repeated the unacknowledged command")
+	}
+}
+
+func TestAsyncProbeReplyMustBeFresh(t *testing.T) {
+	g := newAsyncPairFrom(t, newRehearsalMember(t, 1), newRehearsalMember(t, 2))
+	probe := func() pb.Message {
+		t.Helper()
+		g.queue = nil
+		g.check(g.a.tick())
+		if len(g.queue) != 1 || g.queue[0].Size() != maxAppendFrame {
+			t.Fatal("missing full-sized recovery probe")
+		}
+		msg := g.queue[0]
+		g.queue = nil
+		g.check(g.b.receive(g.ctx, peerEvent{from: msg.From, message: msg}))
+		if len(g.queue) != 1 || g.queue[0].Type != pb.MsgAppResp {
+			t.Fatal("missing voter probe response")
+		}
+		return g.queue[0]
+	}
+	receive := func(msg pb.Message) {
+		t.Helper()
+		g.check(g.a.receive(g.ctx, peerEvent{from: msg.From, message: msg}))
+	}
+	reject := func(msg pb.Message, reason string) {
+		t.Helper()
+		receive(msg)
+		if !g.a.bootState.rejoining {
+			t.Fatalf("%s probe released the boot fence", reason)
+		}
+	}
+	first := probe()
+	g.clock.Advance(g.a.progress.cfg.CommitTimeout)
+	reject(first, "expired")
+	second := probe()
+	reject(first, "superseded")
+	old := g.a
+	old.shutdown()
+	close(old.done)
+	g.left.reopen(t)
+	g.a = g.start(g.left)
+	fresh := probe()
+	reject(second, "previous boot")
+	receive(fresh)
+	if g.a.bootState.rejoining || g.a.bootState.incarnation != 2 {
+		t.Fatal("fresh response failed to release the restarted voter")
+	}
+}
+
+func TestAsyncRestartReplaysOnlyCommittedSuffix(t *testing.T) {
+	for _, published := range []bool{false, true} {
+		name := "before publication"
+		if published {
+			name = "after publication"
+		}
+		t.Run(name, func(t *testing.T) {
+			left := newRehearsalMember(t, 1)
+			entry, body := left.prepare(t, 2, "true")
+			left.receive(t, 1, entry, body, 2)
+			if err := left.log.persist(raft.Ready{
+				Entries:   []pb.Entry{entry, {Index: entry.Index + 1, Term: entry.Term}},
+				HardState: pb.HardState{Term: entry.Term, Commit: entry.Index},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if published {
+				if err := left.applyCommitted(t.Context(), entry); err != nil {
+					t.Fatal(err)
+				}
+			}
+			left.reopen(t)
+			g := newAsyncPairFrom(t, left, newRehearsalMember(t, 2))
+			if !published {
+				g.check(g.a.tick())
+				if len(g.queue) != 0 {
+					t.Fatal("boot sent a probe before replaying its committed suffix")
+				}
+			}
+			g.until(func() bool { return g.a.applied.Index == entry.Index })
+			_, facts, err := command.Inspect(entry.Data)
+			g.check(err)
+			if left.data.Current().Digest != facts.ResultRoot || g.a.applied.Sequence != 1 || g.a.applied != left.data.Current().Position ||
+				g.a.owner.log.last != entry.Index+1 || g.a.owner.raw.BasicStatus().Commit != entry.Index {
+				t.Fatalf("restart at wrong boundary: applied=%+v durable=%d tail=%d", g.a.applied, g.a.durable, g.a.owner.log.last)
+			}
+		})
+	}
+}
+
+func TestAsyncRejectsMismatchedLog(t *testing.T) {
+	for _, name := range []string{"short log", "different term"} {
+		t.Run(name, func(t *testing.T) {
+			m := newRehearsalMember(t, 1)
+			base := m.data.Current()
+			if err := m.data.Update(t.Context(), base, paged.Position{Index: 2, Term: 2}, func(*paged.Batch) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if name == "different term" {
+				if err := m.log.persist(raft.Ready{Entries: []pb.Entry{{Index: 2, Term: 3}},
+					HardState: pb.HardState{Term: 3, Commit: 2}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := Config{ReplicaID: testReplicaID(1), Clock: contract.NewFakeClock(time.Unix(100, 0)),
+				Disconnect: func() {}, LocalTimeout: time.Second, CommitTimeout: 2 * time.Second}
+			d, err := newAsyncDriver(t.Context(), cfg, m.log, m.program(), testWindow(),
+				func(pb.Message) error { return nil }, func(uint64, pb.Entry) error { return nil }, func(transferID, confirmation) error { return nil })
+			if d != nil {
+				d.shutdown()
+			}
+			if !errors.Is(err, paged.ErrBase) {
+				t.Fatalf("mismatched log returned %v", err)
+			}
+		})
+	}
+}
+
 func TestAsyncSnapshot(t *testing.T) {
 	g := newAsyncPair(t)
 	c := g.call(g.ctx)
@@ -381,7 +705,7 @@ func TestAsyncSnapshot(t *testing.T) {
 		t.Fatal("lost checkpoint")
 	}
 	learner := newRehearsalMember(t, 4)
-	cfg := Config{Clock: g.clock, Transport: &link{closed: make(chan struct{})}, ReplicaID: testReplicaID(4), LocalTimeout: time.Second, CommitTimeout: 2 * time.Second}
+	cfg := Config{Clock: g.clock, Disconnect: func() {}, ReplicaID: testReplicaID(4), LocalTimeout: time.Second, CommitTimeout: 2 * time.Second}
 	var replies []pb.Message
 	d, err := newAsyncDriver(g.ctx, cfg, learner.log, learner.program(), testWindow(), func(m pb.Message) error { replies = append(replies, m); return nil }, g.a.preparePeer, g.b.replyPeer)
 	g.check(err)
@@ -432,7 +756,7 @@ func TestAsyncReplayWindow(t *testing.T) {
 }
 func TestAsyncPrepareDuringApply(t *testing.T) {
 	g := newAsyncPair(t)
-	g.holdApply = true
+	g.holdApply = g.right.member
 	first := g.call(g.ctx)
 	g.check(g.a.admit(first))
 	g.until(func() bool { return len(first.done) > 0 && len(g.b.applyLane.pending) > 0 })
@@ -443,7 +767,7 @@ func TestAsyncPrepareDuringApply(t *testing.T) {
 	if g.b.applied.Index != 2 || g.b.validation != nil {
 		t.Fatal("validation raced prior apply")
 	}
-	g.holdApply = false
+	g.holdApply = 0
 	g.until(func() bool { return len(second.done) > 0 && g.b.applied.Index == 4 })
 	g.check((<-second.done).err)
 	if g.left.data.Current() != g.right.data.Current() || g.a.applied.Sequence != 2 {

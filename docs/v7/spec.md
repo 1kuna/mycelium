@@ -762,7 +762,6 @@ v7/cli        <- contract, client, author  myce commands
 v7/install    <- contract, client          install, join, invite, service units, release
 v7/dev        <- every package             myce dev
 v7/cmd        <- every package             main wiring (integration owner)
-v7/cutover    <- contract, store           r6.77 import and the replay adapter
 v7/shared     <- contract, store           embedded Raft, peer transport and snapshots (P10)
 ```
 
@@ -1478,7 +1477,7 @@ before switching the live queue. The r6.77 import below is historical.
 
 ### 6.1 One-time import of live state
 
-The importer never re-implements r6.77's storage codec (split fields,
+The [retired importer](https://github.com/1kuna/mycelium/tree/4c51102d6/v7/cutover) never re-implemented r6.77's storage codec (split fields,
 compressed job records, normalized-state markers). Instead:
 
 1. **Export with r6.77's own code.** `v7/cutover/export_overlay.go.txt` is a
@@ -1608,6 +1607,8 @@ foreground restart that keeps custody; no process left behind) become
 `v7/scenario/worker_test.go` over `myce dev`.
 
 ### 7.3 Production replay against r6.77
+
+This section records the cutover replay design. The adapter lives in the [retired importer history](https://github.com/1kuna/mycelium/tree/4c51102d6/v7/cutover).
 
 The [r6.77 release replay](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/development.md#queue-scenarios-and-release-replay) opened a private SQLite backup in the
 deployed and candidate builds by overlaying a test into each. For v7 the
