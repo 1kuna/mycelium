@@ -1948,7 +1948,7 @@ func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 				!strings.Contains(got.Hold.Detail, cmp.Or(cause.Reason, cause.Code)) || e.lastObs().Outcome != contract.OutcomePlanned {
 				t.Fatalf("after restart: cause %+v, hold %+v, observation %s", got.ExecutionCause, got.Hold, e.lastObs().Outcome)
 			}
-			e.clock.Advance(contract.EnvironmentRetryDelay)
+			e.clock.Advance(time.Minute)
 			e.checkin("m1", "s1")
 			e.tick()
 			if retry := find(e.checkin("m1", "s1"), contract.ActStart); retry != nil {
