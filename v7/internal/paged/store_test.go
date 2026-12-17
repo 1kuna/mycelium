@@ -861,18 +861,67 @@ func TestPagedPrivateStep(t *testing.T) {
 }
 func TestBarrierResolvesInterruptedPreparation(t *testing.T) {
 	ctx := t.Context()
-	s := open(t, t.TempDir())
+	dir := t.TempDir()
+	s := open(t, dir)
 	update(t, s, func(*Batch) error { return nil })
-	binding := Binding{Base: s.Current(), Next: Position{2, 2, 2}, Command: sha256.Sum256([]byte("unfinished"))}
-	if _, done, err := s.Step(ctx, binding, 0, func(*Batch, *Cursor) (bool, error) { return true, nil }); err != nil || done {
-		t.Fatalf("initial step %v %v", done, err)
-	}
-	if err := s.Update(ctx, binding.Base, Position{2, 3, 1}, func(*Batch) error { return nil }); err != nil {
+	if err := s.PrepareIndex(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if scalar(t, s, "SELECT count(*) FROM private_work") != 0 {
-		t.Fatal("barrier retained interrupted preparation")
+	key := Key{Space: Fact, Owner: 1}
+	prepare := func(term uint64, value string) (Binding, Seal) {
+		t.Helper()
+		base := s.Current()
+		binding := Binding{Base: base, Next: Position{base.Index + 1, term, base.Sequence + 1}, Command: sha256.Sum256([]byte(value))}
+		for {
+			seal, done, err := s.StepIndexed(ctx, binding, 0, func(b *Batch, _ *Cursor) (bool, error) {
+				return true, put(b, key, value)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done {
+				return binding, seal
+			}
+		}
 	}
+	committed, seal := prepare(2, "committed")
+	if err := s.Publish(ctx, committed, seal); err != nil {
+		t.Fatal(err)
+	}
+	abandoned, seal := prepare(2, "abandoned")
+	if err := s.Confirm(ctx, abandoned, seal); err != nil {
+		t.Fatal(err)
+	}
+	base := abandoned.Base
+	unfinished := Binding{Base: base, Next: Position{base.Index + 1, 2, base.Sequence + 1}, Command: sha256.Sum256([]byte("unfinished"))}
+	if _, done, err := s.StepIndexed(ctx, unfinished, 0, func(*Batch, *Cursor) (bool, error) { return true, nil }); err != nil || done {
+		t.Fatalf("initial step %v %v", done, err)
+	}
+	gen := scalar(t, s, "SELECT gen FROM active")
+	want := base
+	want.Position = Position{base.Index + 1, 3, base.Sequence}
+	if err := s.ApplyBarrier(ctx, base, want.Position); err != nil {
+		t.Fatal(err)
+	}
+	if s.Current() != want || gen >= 0 || scalar(t, s, "SELECT gen FROM active") != gen {
+		t.Fatal("barrier changed the indexed generation or published the wrong root")
+	}
+	if scalar(t, s, "SELECT count(*) FROM private_work") != 0 || scalar(t, s, "SELECT count(*) FROM confirmations") != 0 {
+		t.Fatal("barrier retained private work or confirmations for the previous position")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open(t, dir)
+	if s.Current() != want {
+		t.Fatal("barrier root did not survive reopen")
+	}
+	checkValue(t, s, key, "committed")
+	successor, seal := prepare(3, "successor")
+	if err := s.Publish(ctx, successor, seal); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, s, key, "successor")
 }
 
 func TestConfirmedRecovery(t *testing.T) {

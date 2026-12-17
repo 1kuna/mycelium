@@ -105,7 +105,10 @@ jobs:
         include:
           - name: core
             packages: ./v7/core
-            skip: ^TestCommand
+            skip: ^Test(Command|Member)
+          - name: core-members
+            packages: ./v7/core
+            run: ^TestMember
           - name: core-commands
             packages: ./v7/core
             run: ^TestCommand
