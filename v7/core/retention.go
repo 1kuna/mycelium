@@ -318,13 +318,13 @@ const (
 	pruneCheckpointPayloads // reclaim unreachable checkpoint payloads
 )
 
-// pruneOrder folds observations before their jobs go, so recipe recovery
-// still finds the job.
 func validPrunePhase(phase uint64) bool {
 	return phase == pruneCheckpointPayloads || slices.Contains(pruneOrder[:], phase)
 }
 
-var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneObservations, pruneDetached}
+// Fold observations while their recipes are still readable. Retire families
+// before draining the independent journal and capacity history.
+var pruneOrder = [...]uint64{pruneObservations, pruneDetached, pruneEvents, pruneMisses}
 
 // pruneResult is a Prune decision's reply. For phases that walk their
 // table, Next is the row to resume from; the pass ends when it is zero.
@@ -368,6 +368,11 @@ func (m *Member) PruneRecords(ctx context.Context) (err error) {
 	// A job must not age into eligibility after the fold has passed its
 	// observations. Keep one cutoff through the whole pass.
 	for _, phase := range pruneOrder {
+		if phase == pruneEvents {
+			status.State = "pruning_history"
+			status.UnscannedJobs = 0
+			m.publishRetentionStatus(status)
+		}
 		var next uint64
 		for {
 			event := command.Event{Op: command.Prune, Phase: phase, Ordinal: next}

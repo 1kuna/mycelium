@@ -348,7 +348,7 @@ type expiryOverlapOwner struct {
 }
 
 func (o expiryOverlapOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
-	if in.Op == command.Prune && in.Event.Phase == pruneDetached {
+	if in.Op == command.Prune {
 		if publish := o.overlap(in.Event); publish != nil {
 			publish()
 		}
@@ -370,8 +370,15 @@ func TestExpiryAdvancesPastOverlappingPublications(t *testing.T) {
 	}))
 	var round uint64
 	owner := m.memberOwner
+	journal := false
 	m.memberOwner = expiryOverlapOwner{memberOwner: owner, overlap: func(event command.Event) func() {
-		if event.Ordinal > last {
+		if event.Phase == pruneEvents {
+			journal = true
+			if status := m.RecordRetentionHealth(); status.State != "pruning_history" || status.FamiliesDetached != 1 {
+				t.Fatalf("journal pruning began before independent family retirement: %+v", status)
+			}
+		}
+		if event.Phase != pruneDetached || event.Ordinal > last {
 			return nil
 		}
 		return func() {
@@ -386,8 +393,8 @@ func TestExpiryAdvancesPastOverlappingPublications(t *testing.T) {
 		}
 	}}
 	must(t, m.PruneRecords(t.Context()))
-	if round != 2 {
-		t.Fatalf("overlapping check-ins = %d", round)
+	if round != 2 || !journal {
+		t.Fatalf("overlapping check-ins = %d, journal reached = %t", round, journal)
 	}
 	check := func(contestedPresent bool) {
 		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
