@@ -130,35 +130,22 @@ func writeAtomic(path string, data []byte) error {
 }
 
 func writeAtomicAt(path string, data []byte, mtime time.Time, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".myce-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if mode != 0600 {
-		if err := tmp.Chmod(mode); err != nil {
-			tmp.Close()
+	return localfs.PublishTemp(path, ".myce-*.tmp", func(tmp *os.File) error {
+		if _, err := tmp.Write(data); err != nil {
 			return err
 		}
-	}
-	if !mtime.IsZero() {
-		if err := os.Chtimes(tmp.Name(), mtime, mtime); err != nil {
-			tmp.Close()
-			return err
+		if mode != 0600 {
+			if err := tmp.Chmod(mode); err != nil {
+				return err
+			}
 		}
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return localfs.RenameDurable(tmp.Name(), path)
+		if !mtime.IsZero() {
+			if err := os.Chtimes(tmp.Name(), mtime, mtime); err != nil {
+				return err
+			}
+		}
+		return tmp.Sync()
+	}, localfs.RenameDurable)
 }
 
 // hashFile returns the identity of the bytes at path.
@@ -197,19 +184,9 @@ func copyVerified(src io.Reader, dest string, ref contract.FileRef) error {
 // copyVerifiedFile requires an existing parent. In particular, a write to a
 // shared store cannot recreate its directories on a bare mountpoint.
 func copyVerifiedFile(src io.Reader, dest string, ref contract.FileRef) error {
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".myce-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	err = writeVerified(src, tmp, ref)
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), dest)
+	return localfs.PublishTemp(dest, ".myce-*.tmp", func(tmp *os.File) error {
+		return writeVerified(src, tmp, ref)
+	}, os.Rename)
 }
 
 func writeVerified(src io.Reader, tmp *os.File, ref contract.FileRef) error {

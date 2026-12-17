@@ -481,16 +481,10 @@ func writeJSON(p string, v any) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(p), ".receipt-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(append(b, '\n'))
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	return localfs.RenameDurable(f.Name(), p)
+	return localfs.PublishTemp(p, ".receipt-", func(f *os.File) error {
+		_, err := f.Write(append(b, '\n'))
+		return errors.Join(err, f.Sync())
+	}, localfs.RenameDurable)
 }
 
 // RecordJob persists queue acceptance before reclaiming the frozen files.

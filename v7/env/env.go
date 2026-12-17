@@ -36,6 +36,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -961,11 +962,10 @@ func (c *Cache) recordBytes(key string, n uint64) error {
 }
 
 func writeFile(p string, b []byte) error {
-	tmp := p + ".tmp-" + rand.Text()
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
+	return localfs.PublishTemp(p, filepath.Base(p)+".tmp-", func(tmp *os.File) error {
+		_, err := tmp.Write(b)
 		return err
-	}
-	return os.Rename(tmp, p)
+	}, os.Rename)
 }
 
 // build installs into the path jobs will run from and publishes only the

@@ -30,6 +30,7 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // IdentityPath is where a queue keeps its joining identity, in its state
@@ -532,16 +533,10 @@ func writeFile(path string, data []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".myce-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if err = errors.Join(err, tmp.Chmod(mode), tmp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return localfs.PublishTemp(path, ".myce-*", func(tmp *os.File) error {
+		_, err := tmp.Write(data)
+		return errors.Join(err, tmp.Chmod(mode))
+	}, os.Rename)
 }
 
 func writeJSON(path string, v any) error {

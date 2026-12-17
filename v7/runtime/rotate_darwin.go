@@ -460,17 +460,10 @@ func writeDarwinRotationStatus(status contract.DarwinJobRetirement) error {
 }
 
 func commitDarwinPoolFile(path string, data []byte, mode os.FileMode) error {
-	parent := filepath.Dir(path)
-	f, err := os.CreateTemp(parent, ".job-pool-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, writeErr := f.Write(data)
-	if err := errors.Join(writeErr, f.Chmod(mode), f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	return localfs.RenameDurable(f.Name(), path)
+	return localfs.PublishTemp(path, ".job-pool-*", func(f *os.File) error {
+		_, err := f.Write(data)
+		return errors.Join(err, f.Chmod(mode), f.Sync())
+	}, localfs.RenameDurable)
 }
 
 // Two scheduler-denied names per slot let the replacement be staged while
