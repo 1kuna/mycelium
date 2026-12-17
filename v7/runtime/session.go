@@ -3,9 +3,7 @@
 package runtime
 
 import (
-	"context"
 	"errors"
-	"fmt"
 	"runtime"
 	"strconv"
 	"sync"
@@ -218,16 +216,13 @@ func (g *sessionGroup) thaw(background bool) error {
 	return errors.Join(first, g.signal(syscall.SIGCONT, pids))
 }
 
-// A new generation can race every scan. Bound the caller's wait even if
-// a scan itself stalls. Keep one drain running until it proves the session
-// empty, so a timeout never abandons a stopped supervisor and its children.
-const sessionKillTimeout = 2 * time.Second
-
 type sessionDrain struct {
 	done chan struct{}
 	err  error
 }
 
+// A new generation can race every scan. Share one drain and return its
+// result once the session is empty or a scan or signal fails.
 func (g *sessionGroup) kill() error {
 	g.killMu.Lock()
 	d := g.drain
@@ -243,12 +238,8 @@ func (g *sessionGroup) kill() error {
 		}()
 	}
 	g.killMu.Unlock()
-	select {
-	case <-d.done:
-		return d.err
-	case <-time.After(sessionKillTimeout):
-		return fmt.Errorf("runtime: could not confirm session teardown within %s: %w", sessionKillTimeout, context.DeadlineExceeded)
-	}
+	<-d.done
+	return d.err
 }
 
 func (g *sessionGroup) killMembers() error {
