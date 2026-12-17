@@ -4196,9 +4196,8 @@ variants:
 	}
 }
 
-// A disk reading stays current while memory-only updates follow it, however
-// late the check-in goes out. It goes stale only when a full sample hangs
-// past its period or fails.
+// Memory updates and slow full probes leave the last paired disk evidence
+// intact. A failed full probe invalidates it until a new sample is published.
 func TestDiskFreshnessIndependentOfMemory(t *testing.T) {
 	h := newHarness(t)
 	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true}}
@@ -4218,8 +4217,8 @@ func TestDiskFreshnessIndependentOfMemory(t *testing.T) {
 	go func() { h.w.observe(h.ctx, true); close(done) }()
 	<-entered
 	h.clock.Advance(2 * h.w.period)
-	if !h.w.checkin().Sample.DiskStale {
-		t.Fatal("a hung full sample left the old disk reading current")
+	if got := h.w.checkin().Sample; got.DiskStale || !got.DiskAt.Equal(first.DiskAt) {
+		t.Fatalf("the in-flight sample changed completed disk evidence: %+v", got)
 	}
 	close(gate)
 	<-done

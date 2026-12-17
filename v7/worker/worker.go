@@ -169,7 +169,6 @@ type worker struct {
 	repairAccounts    []contract.AttemptRef
 	memoryAt          time.Time // when the last memory reading finished on this clock
 	diskFailed        bool      // the last full sample failed, so the disk reading predates it
-	fullSince         time.Time // when the full sample in flight began; zero when none is
 	reportFreshMemory bool      // the last check-in carried an old memory reading
 	probeGeneration   uint64    // changes invalidate a probe in flight
 	unpaired          int       // launches awaiting a measurable supervisor
@@ -1179,14 +1178,11 @@ func (w *worker) observe(ctx context.Context, full bool) {
 			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
 		}
 	}
-	w.mu.Lock()
-	w.fullSince = w.clock.Now()
-	w.mu.Unlock()
 	s, err := w.cfg.Prober.Sample(ctx, procs)
-	w.mu.Lock()
-	w.diskFailed, w.fullSince = err != nil, time.Time{}
-	w.mu.Unlock()
 	if err != nil {
+		w.mu.Lock()
+		w.diskFailed = true
+		w.mu.Unlock()
 		log.Printf("worker: sample: %v", err)
 		return
 	}
@@ -1274,6 +1270,7 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 		}
 		if full {
 			w.sample = s
+			w.diskFailed = false
 		} else {
 			w.sample.Sequence = s.Sequence
 			w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
@@ -1483,11 +1480,10 @@ func (w *worker) checkin() contract.Checkin {
 			c.Sample.DarwinRepair = w.darwinRepair
 		}
 	}
-	// A memory-only update never renews the disk reading. That reading is
-	// stale once a full sample failed to replace it, or one in flight has
-	// missed its period, as the memory rule below judges a missed reading.
-	hung := !w.fullSince.IsZero() && w.clock.Now().Sub(w.fullSince) > w.period
-	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed || hung
+	// Only a paired full sample renews disk evidence. It can take time
+	// for a device probe to finish. Local admission still checks volume
+	// room before staging or reserving bytes for a build.
+	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed
 	c.Sample.MemoryStale = w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period
 	w.reportFreshMemory = c.Sample.MemoryStale
 	if !w.sentInv {
