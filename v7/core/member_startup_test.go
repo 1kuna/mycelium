@@ -71,7 +71,7 @@ func TestReturnedMemberServesBeforeReadingHistory(t *testing.T) {
 			env := newEnv(t)
 			var opening paged.ReadMeter
 			start := time.Now()
-			m, data, err := OpenReturnedMember(opening.Context(ctx), 1, root, seal, profile, dir, t.TempDir(), limits, env.cfg, api.Alerts, func(_ command.Op, _ []byte, _ command.Facts, _ func(string, any) (bool, error)) (string, any, json.RawMessage, error) {
+			m, data, err := OpenReturnedMember(opening.Context(ctx), store.ReplicaID{Member: 1}, root, seal, profile, dir, t.TempDir(), limits, env.cfg, api.Alerts, func(_ command.Op, _ []byte, _ command.Facts, _ func(string, any) (bool, error)) (string, any, json.RawMessage, error) {
 				return "", nil, nil, nil
 			})
 			must(t, err)

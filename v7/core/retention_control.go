@@ -20,6 +20,7 @@ import (
 // The writer owns this part of the control image. Prepare the changed facts
 // from the sealed root and install them only after publication succeeds.
 type retentionControl struct {
+	reports    deliveryIndex // converted specs, warmed off the writer
 	jobs       map[int64]retentionJob
 	byID       map[string]int64
 	children   map[string]int
@@ -106,9 +107,6 @@ func readRetentionJob(v *paged.View, row int64, reports *deliveryIndex) (retenti
 	if fact.live {
 		fact.links, err = readLinks(v, row)
 		if errors.Is(err, paged.ErrMissing) && fact.invalid == nil {
-			if reports == nil {
-				reports = new(deliveryIndex)
-			}
 			report, err := reports.report(v, j)
 			if err != nil {
 				return fact, err
@@ -257,10 +255,9 @@ var retentionTables = [...]string{store.Jobs, store.Attempts, store.CompletionDe
 // retentionControlAt builds an unshared image whose facts all come from v.
 func retentionControlAt(v *paged.View) (*retentionControl, error) {
 	p := newRetentionControl()
-	var reports deliveryIndex
 	for _, table := range retentionTables {
 		if err := planRows(v, table, func(v *paged.View, row int64) error {
-			return p.loadRow(v, table, row, &reports)
+			return p.loadRow(v, table, row)
 		}); err != nil {
 			return nil, err
 		}
@@ -282,7 +279,7 @@ func (e *executor) loadRetentionControl(ctx context.Context) (*retentionControl,
 						return err
 					}
 					after = store.AfterRow(table, row)
-					if err := p.loadRow(v, table, row, nil); err != nil {
+					if err := p.loadRow(v, table, row); err != nil {
 						return err
 					}
 				}
@@ -295,10 +292,10 @@ func (e *executor) loadRetentionControl(ctx context.Context) (*retentionControl,
 	return p, nil
 }
 
-func (p *retentionControl) loadRow(v *paged.View, table string, row int64, reports *deliveryIndex) error {
+func (p *retentionControl) loadRow(v *paged.View, table string, row int64) error {
 	switch table {
 	case store.Jobs:
-		fact, err := readRetentionJob(v, row, reports)
+		fact, err := readRetentionJob(v, row, &p.reports)
 		p.setJob(row, fact)
 		return err
 	case store.Attempts:
@@ -359,7 +356,7 @@ func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), err
 		delete(jobs, row)
 	}
 	for row := range jobs {
-		fact, err := readRetentionJob(v, row, nil)
+		fact, err := readRetentionJob(v, row, &p.reports)
 		if err != nil {
 			return nil, err
 		}
@@ -495,6 +492,15 @@ func (s *retentionImage) familyAt(root paged.Root, row int64, cutoff time.Time, 
 		return nil, nil, errExpiryBaseMoved
 	}
 	return p.candidate(row, cutoff, witnesses)
+}
+
+func (s *retentionImage) jobCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if image := s.image.Load(); image != nil {
+		return len(image.jobs)
+	}
+	return 0
 }
 
 func (s *retentionImage) beginPublication() (*retentionControl, bool) {

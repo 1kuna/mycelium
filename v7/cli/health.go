@@ -94,6 +94,14 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
 			w.SubmissionRetrying, w.CompletionRetrying)
 	}
+	if r := report.RecordRetention; r != nil {
+		fmt.Fprintf(&text, "Record retention %s, %d families detached, %d jobs left to scan, %d families deferred",
+			r.State, r.FamiliesDetached, r.UnscannedJobs, r.FamiliesDeferred)
+		if r.ConversionUnverified {
+			fmt.Fprint(&text, ", conversion history awaiting verification")
+		}
+		fmt.Fprintln(&text, ".")
+	}
 	if b := report.QueueBackup; b != nil {
 		fmt.Fprintf(&text, "Queue backup %s", b.State)
 		if !b.SnapshotAt.IsZero() {

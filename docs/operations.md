@@ -358,15 +358,19 @@ the publisher and fixing forward. Keep the running service in charge.
 
 ### Diagnose queue retention on a copy
 
-Queue releases use normal online approval. This release runs record
-retention in report-only mode. Eligibility and seed witnesses use one
-pinned projection root. The report builds a private control image without
-refreshing it during publication. The queue service log entries prefixed
-`queue retention report:` give the cutoff, roots, verified conversion
-sequence, eligible family IDs and sizes, retained families and reasons, and
-the job IDs and rows that would receive conversion evidence. The final entry
-gives totals and indicates whether conversion verification completed.
-Keep the log private. Record retention publishes no decisions in this release.
+The queue retires finished records after seven days once releases, receipts
+and live references permit it. A pass folds learning before atomically
+detaching families. The writer gives foreground traffic preference. While
+requests are in flight, retention waits for their progress between
+publications. A restart resumes physical cleanup from the committed cursor.
+Finished files keep their separate 72-hour lifetime.
+
+`myce health` reports the pass state, jobs left to scan, and families detached
+or deferred. The queue verifies converted history against the fenced source
+and sealed seed and records matching evidence in bounded decisions. Keep
+both databases with the queue. If verification is refused, history without
+a witness stays readable and the health report shows the verification gap.
+Keep detailed queue logs private.
 
 Run the serving-reader diagnostic against an isolated, consistent SQLite
 backup named `projection.db`. A nonempty WAL or rollback journal stops the
@@ -386,19 +390,6 @@ the sealed sequence. It reports gaps without modifying either copy.
 
 ```sh
 myce queue upgrade --dry-run COPY_DIR HISTORY_DIR
-```
-
-To retain verified conversion evidence in the running queue, add an absolute
-output path for a proof file. The audit publishes the private file after
-checking the sealed baseline against the copy. Publish the finished file
-by atomic rename as `retention-proof.jsonl` in the serving member's private
-directory after an enablement release. The importer checks the live seed
-pin, attempt identities and ledger prefix outside the writer, then records
-confirmed evidence in bounded decisions. Import progress survives a restart. At
-expiry the regular age, custody, references and receipt rules still apply.
-
-```sh
-myce queue upgrade --dry-run COPY_DIR HISTORY_DIR PROOF_FILE
 ```
 
 The deploy driver also supports explicit offline approval for a returned
@@ -1202,8 +1193,13 @@ logs give the cause of a refusal. An unavailable mount or exhausted pin
 budget can delay the next successful backup.
 
 Keep the queue's independently preserved `member.json` and signed
-`retired.json` with the private configuration inventory below. Preserve
-referenced file-store bytes separately. To drill recovery, copy those two
+`retired.json` with the private configuration inventory below. The member
+identity includes the conversion manifest and sealed sequence. Preserve
+referenced file-store bytes separately. An image published after converted
+history verification finishes includes the committed expiry witnesses. For an
+earlier image, also preserve the fenced source `queue.db` and final `seed.db`
+in the disaster recovery set. Restore those copies beside the returned queue
+and in its member directory, respectively, to verify converted history. To drill recovery, copy those two
 receipts into an isolated member directory and run
 `myce queue restore-backup BACKUP_FILE MEMBER_DIR` with absolute paths. The
 command verifies the image and binds the rebuilt database to its new physical

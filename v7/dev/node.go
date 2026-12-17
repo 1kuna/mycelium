@@ -234,6 +234,7 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	}
 	if member, ok := n.Queue.(*core.Member); ok {
 		o.WorkerTransfer = member
+		o.RecordRetention = member.RecordRetentionHealth
 		o.Cluster = n.cluster
 	}
 	h := api.Handler(n.health(), n.Blobs, o)
@@ -345,7 +346,11 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 			member.RunFileRetention(ctx)
 		}()
 	}
-	go n.pruneRecords(ctx)
+	joined.Add(1)
+	go func() {
+		defer joined.Done()
+		n.pruneRecords(ctx)
+	}()
 	if n.routes == nil || !n.routes.remoteStore() {
 		n.store.KeepCopies(ctx, n.host, n.Queue.OldestFiles)
 	}

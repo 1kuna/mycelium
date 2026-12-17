@@ -215,6 +215,7 @@ func (a *adminCommand) prepareDetach(ctx context.Context, e *executor, base page
 func (x *jobExpiry) selectFamily(v *paged.View, start uint64, candidate func(int64) (*pagedJob, []int64, error)) error {
 	var err error
 	x.next, err = scanRows(v, store.Jobs, start, func(row int64) (bool, error) {
+		x.examined++
 		root, family, err := candidate(row)
 		if err != nil {
 			if root == nil {
@@ -230,6 +231,9 @@ func (x *jobExpiry) selectFamily(v *paged.View, start uint64, candidate func(int
 		// drain while allowing unrelated families to advance.
 		for _, member := range family {
 			pinned, err := jobHasFileRenewal(v, member)
+			if pinned {
+				x.pinned++
+			}
 			if err != nil || pinned {
 				return false, err
 			}

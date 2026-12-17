@@ -18,6 +18,7 @@ import (
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
+	"mycelium/v7/store"
 )
 
 // The terminal owner publishes through the same executor and projection as
@@ -129,12 +130,13 @@ func (w *decisionWriter) release() {
 	w.handoff()
 }
 
-func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
-	m, data, err := openReturned(ctx, id, root, seal, profile, dir, scratch, limits, config, alerts, install)
+func OpenReturnedMember(ctx context.Context, id store.ReplicaID, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
+	m, data, err := openReturned(ctx, id.Member, root, seal, profile, dir, scratch, limits, config, alerts, install)
 	if err != nil {
 		return nil, nil, err
 	}
 	owner := m.memberOwner.(*terminalOwner)
+	m.exec.retentionSource = id
 	m.exec.returned = true
 	m.exec.startupEdits = make(map[paged.Key]bool)
 	owner.collector.Go(func() { data.RunCollection(owner.ctx) })
@@ -291,29 +293,6 @@ func (o *terminalOwner) Barrier(ctx context.Context, term uint64) (paged.Root, e
 }
 
 func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (candidate shared.Candidate, root paged.Root, err error) {
-	var expiryBase paged.Root
-	var expiry *jobExpiry
-	if in.Op == command.Prune && in.Event.Phase == pruneDetached {
-		if err := o.exec.ensureRetention(ctx); err != nil {
-			return shared.Candidate{}, o.exec.data.Current(), err
-		}
-		expiryBase, err = o.Barrier(ctx, term)
-		if err != nil {
-			return shared.Candidate{}, expiryBase, err
-		}
-		// Preparing a binding may stream both the project and submission.
-		// The writer only consumes the prepared result at its original root.
-		req := adminCommand{event: in.Event}
-		if err := req.prepareDetach(ctx, o.exec, expiryBase); err != nil {
-			return shared.Candidate{}, expiryBase, err
-		}
-		expiry = req.value.(*jobExpiry)
-		defer func() {
-			if err == nil {
-				expiry.logFindings()
-			}
-		}()
-	}
 	// Measure real elapsed time independently of the scheduling clock.
 	elapsed := contract.SystemClock{}
 	queued := elapsed.Now()
@@ -350,8 +329,9 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	if err != nil {
 		return shared.Candidate{}, base, err
 	}
-	if expiry != nil && base != expiryBase {
-		return shared.Candidate{}, base, expiryScanMoved{expiry.next}
+	prune, err := prunePreparation(ctx, base)
+	if err != nil {
+		return shared.Candidate{}, base, err
 	}
 	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = base.Index, base.Term, base.Digest, base.Sequence
 	f.Index, f.Term, f.Verdict = base.Index+1, term, 1
@@ -359,7 +339,7 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 		f.Clock = o.clock.Now().UnixNano()
 	}
 	prepare := trace.StartRegion(ctx, "queue decision prepare")
-	x, prior, err := o.exec.beginPrepared(ctx, in, src, f, false, expiry)
+	x, prior, err := o.exec.beginPrepared(ctx, in, src, f, false, prune)
 	prepare.End()
 	if err != nil {
 		return shared.Candidate{}, base, err

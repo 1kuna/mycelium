@@ -103,7 +103,7 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 		} else if !errors.Is(err, paged.ErrBase) {
 			return nil, err
 		}
-		m, data, err := core.OpenReturnedMember(ctx, file.Identity.Member, record.Root, record.Seal, *n.cluster, projection, dir, file.Limits, config, api.Alerts, install.OrderedSetting)
+		m, data, err := core.OpenReturnedMember(ctx, file.Identity, record.Root, record.Seal, *n.cluster, projection, dir, file.Limits, config, api.Alerts, install.OrderedSetting)
 		if err != nil {
 			return nil, err
 		}

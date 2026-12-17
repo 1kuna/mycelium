@@ -996,22 +996,6 @@ func readMember(t *testing.T, env *env, e *executor) *Member {
 	return &Member{opened: readiness{2, workerChoices(e, 2).OpenedAt}, memberOwner: owner, clock: env.clock, config: env.cfg, exec: e}
 }
 
-type retentionClock struct {
-	*contract.FakeClock
-	yield func(time.Duration)
-}
-
-func (c retentionClock) Now() time.Time {
-	c.Advance(time.Millisecond)
-	return c.FakeClock.Now()
-}
-
-func (c retentionClock) After(d time.Duration) <-chan time.Time {
-	c.yield(d)
-	c.Advance(d)
-	return c.FakeClock.After(0)
-}
-
 func TestPruneReadOnlyBatches(t *testing.T) {
 	env := newEnv(t)
 	for i := range 3 * pruneDecision {
@@ -1025,34 +1009,18 @@ func TestPruneReadOnlyBatches(t *testing.T) {
 	must(t, e.ensureRetention(t.Context()))
 	m := readMember(t, env, e)
 	m.cluster = "test"
+	before := e.data.Current()
 	var meter paged.ReadMeter
-	var yields int
-	var before uint64
-	var startBytes int64
-	m.clock = retentionClock{env.clock, func(d time.Duration) {
-		yields++
-		if d < 3*time.Millisecond {
-			t.Fatalf("batch %d skipped its disk yield: %v", yields, d)
+	for next := uint64(0); ; {
+		var r pruneResult
+		must(t, m.decideEvent(meter.Context(t.Context()), 2,
+			command.Event{Op: command.Prune, Phase: pruneDetached, Ordinal: next, Cutoff: t0.Add(-RecordRetention).UnixNano()}, nil, &r))
+		if next = r.Next; next == 0 {
+			break
 		}
-		// After the last head phase, check in while retention has
-		// yielded. The observation and job scans have no work to commit.
-		if yields == 2 {
-			c := workerRound(1)
-			c.Sample.At = env.clock.Now()
-			_, err := m.Checkin(t.Context(), c)
-			must(t, err)
-			before = e.data.Current().Index
-			startBytes = meter.Bytes.Load()
-		}
-	}}
-	must(t, m.pruneRecords(meter.Context(t.Context())))
-	// The control image owns finish timestamps, so the empty scan
-	// needs no job value reads after the check-in.
-	if copied := meter.Bytes.Load() - startBytes; copied != 0 {
-		t.Fatalf("copied %d logical bytes during read-only scans", copied)
 	}
-	if yields < len(pruneOrder)+2 || before == 0 || e.data.Current().Index != before {
-		t.Fatalf("empty scans took writer turns or skipped yields: yields=%d index=%d -> %d", yields, before, e.data.Current().Index)
+	if meter.Bytes.Load() != 0 || e.data.Current() != before {
+		t.Fatalf("read-only scans copied %d bytes or advanced the root", meter.Bytes.Load())
 	}
 }
 
@@ -1478,7 +1446,7 @@ func TestPruneSubmissionOwnership(t *testing.T) {
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
 	m := readMember(t, env, e)
-	must(t, m.pruneRecords(t.Context()))
+	must(t, m.PruneRecords(t.Context()))
 	heads, _, _, err := m.SubmissionHeads(t.Context(), t0)
 	must(t, err)
 	if len(heads) != 1 || heads[0].Outcome.Fence.Row != 1 {

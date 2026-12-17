@@ -181,7 +181,7 @@ func TestMemberFailover(t *testing.T) {
 			}
 		}
 		must(t, leader.Complete(ctx, completion))
-		must(t, leader.pruneRecords(ctx))
+		must(t, leader.PruneRecords(ctx))
 		done, err := leader.Job(ctx, grant.Job[:len(grant.Job)-1])
 		must(t, err)
 		if done.ID != grant.Job || done.State != contract.StateSucceeded || done.Progress != checkpoint.Generation {
