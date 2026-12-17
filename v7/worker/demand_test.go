@@ -34,6 +34,30 @@ func demandFixture(t *testing.T, n int) (contract.DemandManifest, []contract.Dem
 	return m, pages
 }
 
+func TestDemandDownloadStartsLargeManifest(t *testing.T) {
+	dir := t.TempDir()
+	m, pages := demandFixture(t, 2)
+	// The remaining pages are fetched lazily. The first page is identical
+	// to a small manifest and the full size fits the declared page count.
+	m.Bytes = 128<<20 + 1
+	m.Pages = m.Bytes/int64(contract.DemandPageLimit) + 2
+	next := int64(0)
+	w := &worker{cfg: Config{Node: contract.NodeConfig{StateRoot: dir}, FetchDemand: func(_ context.Context, _ contract.DemandVersion, n int64) (contract.DemandReply, error) {
+		if n != next {
+			t.Fatalf("requested page %d, want %d", n, next)
+		}
+		if n == int64(len(pages)) {
+			return contract.DemandReply{}, context.Canceled
+		}
+		next++
+		return contract.DemandReply{Manifest: m, Page: &pages[n]}, nil
+	}}}
+	defer w.closeDemand()
+	if err := w.downloadDemand(t.Context(), m.Version); !errors.Is(err, context.Canceled) || w.demandProof() != nil {
+		t.Fatalf("large manifest did not continue by verified pages: %v", err)
+	}
+}
+
 func TestDemandDownload(t *testing.T) {
 	dir := t.TempDir()
 	m, pages := demandFixture(t, 3)
