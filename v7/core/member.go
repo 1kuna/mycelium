@@ -415,7 +415,7 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 		switch r := body.(type) {
 		case contract.AttemptResult:
 			id := completePrefix + store.AttemptID(r.Ref)
-			prior, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil)
+			prior, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil, m.clock.Now())
 			if err != nil {
 				return err
 			}

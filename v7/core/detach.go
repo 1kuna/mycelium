@@ -17,6 +17,11 @@ import (
 // Only a moved root should retry a prepared expiry turn.
 var errExpiryBaseMoved = fmt.Errorf("expiry preparation root moved: %w", paged.ErrBase)
 
+type expiryScanMoved struct{ next uint64 }
+
+func (expiryScanMoved) Error() string { return errExpiryBaseMoved.Error() }
+func (expiryScanMoved) Unwrap() error { return errExpiryBaseMoved }
+
 // Each detached job owns one durable cursor. The first remaining key of
 // each range is its offset. Losing a reply, leader or in-memory scan never
 // requires loading a value already removed by an earlier decision.
@@ -236,6 +241,9 @@ func (x *jobExpiry) selectFamily(v *paged.View, start uint64, candidate func(int
 		x.root, x.family = d, family
 		return true, nil
 	})
+	if errors.Is(err, errExpiryBaseMoved) {
+		return expiryScanMoved{x.next}
+	}
 	return err
 }
 

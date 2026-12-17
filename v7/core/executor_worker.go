@@ -76,7 +76,7 @@ func workerSelector(op command.Op, body []byte) ([]byte, *roundFence, error) {
 	return []byte(checkinPrefix + r.Machine), &r, nil
 }
 
-func workerPrior(v *paged.View, key paged.Key, id []byte, next *roundFence) (decisionReceipt, error) {
+func workerPrior(v *paged.View, key paged.Key, id []byte, next *roundFence, now time.Time) (decisionReceipt, error) {
 	var receipt decisionReceipt
 	err := readWorkerJSON(v, key, &receipt)
 	if errors.Is(err, paged.ErrMissing) {
@@ -115,7 +115,19 @@ func workerPrior(v *paged.View, key paged.Key, id []byte, next *roundFence) (dec
 			return decisionReceipt{}, paged.ErrCorrupt
 		}
 		if _, err := store.PagedData(v, store.Jobs, attempt[:end]); errors.Is(err, paged.ErrMissing) {
-			return decisionReceipt{}, nil
+			// An attempt undergoing detached cleanup still has its control
+			// record until its completion receipt has been removed. Legacy
+			// pruning could remove the attempt first, leaving the receipt
+			// as the only proof of the accepted command.
+			key, err := store.PagedData(v, store.Attempts, attempt)
+			if err == nil {
+				a, err := attemptRow(v, store.RowNumber(key))
+				if err != nil || expiredAttempt(&a.Attempt, now.Add(-RecordRetention)) {
+					return decisionReceipt{}, err
+				}
+			} else if !errors.Is(err, paged.ErrMissing) {
+				return decisionReceipt{}, err
+			}
 		} else if err != nil {
 			return decisionReceipt{}, err
 		}

@@ -925,7 +925,7 @@ func TestDetachedSpace(t *testing.T) {
 					continue
 				}
 				id := completePrefix + store.AttemptID(ref)
-				receipt, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil)
+				receipt, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil, now)
 				if err != nil || (receipt.Sequence != 0) != (ref == start.Ref) {
 					t.Fatalf("completion receipt %v: %d, %v", ref, receipt.Sequence, err)
 				}

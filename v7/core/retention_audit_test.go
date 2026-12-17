@@ -202,16 +202,21 @@ func longBindingFixture(t *testing.T) (*env, *executor) {
 	s.Project = strings.Repeat("a", 2<<20)
 	s.SubmissionKey = "bound"
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
-		for _, id := range []string{"large", "later"} {
+		for _, id := range []string{"large", "large-next", "later"} {
 			jobSpec := s
 			if id == "later" {
 				jobSpec = spec("later")
+			} else if id == "large-next" {
+				jobSpec.SubmissionKey = "bound-next"
 			}
 			if err := tx.PutJob(&store.Job{ID: id, Spec: jobSpec, State: contract.StateCancelled, FinishedAt: tptr(t0), Queued: t0, Revision: 1}); err != nil {
 				return err
 			}
 		}
-		return tx.PutSubmission(&store.Submission{Project: s.Project, Key: s.SubmissionKey, Job: "large"})
+		if err := tx.PutSubmission(&store.Submission{Project: s.Project, Key: s.SubmissionKey, Job: "large"}); err != nil {
+			return err
+		}
+		return tx.PutSubmission(&store.Submission{Project: s.Project, Key: "bound-next", Job: "large-next"})
 	})
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
@@ -327,6 +332,73 @@ func TestDetachedLongBindingLeavesWriterFree(t *testing.T) {
 	}))
 }
 
+type expiryOverlapOwner struct {
+	memberOwner
+	overlap func(command.Event) func()
+}
+
+func (o expiryOverlapOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if in.Op == command.Prune && in.Event.Phase == pruneDetached {
+		if publish := o.overlap(in.Event); publish != nil {
+			var meter paged.ReadMeter
+			ctx = expiryPinContext{Context: meter.Context(ctx), meter: &meter, onPin: sync.OnceFunc(publish)}
+		}
+	}
+	return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
+}
+
+func TestExpiryAdvancesPastOverlappingPublications(t *testing.T) {
+	env, e := longBindingFixture(t)
+	env.clock.Advance(RecordRetention + time.Hour)
+	must(t, e.ensureRetention(t.Context()))
+	m := readMember(t, env, e)
+	m.cluster = "test"
+	m.clock = retentionClock{env.clock, func(time.Duration) {}}
+	var last uint64
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		key, err := store.PagedData(v, store.Jobs, "large-next")
+		last = uint64(store.RowNumber(key))
+		return err
+	}))
+	var round uint64
+	owner := m.memberOwner
+	m.memberOwner = expiryOverlapOwner{memberOwner: owner, overlap: func(event command.Event) func() {
+		if event.Ordinal > last {
+			return nil
+		}
+		return func() {
+			round++
+			if round > 2 {
+				t.Fatal("expiry retried a contested scan position")
+			}
+			c := workerRound(round)
+			c.Sample.At = env.clock.Now()
+			_, err := m.Checkin(t.Context(), c)
+			must(t, err)
+		}
+	}}
+	must(t, m.pruneRecords(t.Context()))
+	if round != 2 {
+		t.Fatalf("overlapping check-ins = %d", round)
+	}
+	check := func(contestedPresent bool) {
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			for _, id := range []string{"large", "large-next", "later"} {
+				_, err := loadControl(v, id)
+				want := contestedPresent && id != "later"
+				if (want && err != nil) || (!want && !errors.Is(err, paged.ErrMissing)) {
+					t.Fatalf("job %q, expected present=%t: %v", id, want, err)
+				}
+			}
+			return nil
+		}))
+	}
+	check(true)
+	m.memberOwner = owner
+	must(t, m.pruneRecords(t.Context()))
+	check(false)
+}
+
 func TestDetachedPreUpgradeInlineJob(t *testing.T) {
 	env := newEnv(t)
 	e, _, _ := migrateCommands(t, env)
@@ -388,6 +460,120 @@ func TestDetachedPreUpgradeInlineJob(t *testing.T) {
 		}
 		return v.Verify()
 	}))
+}
+
+func TestExpiryRequiresInlineCreationLedger(t *testing.T) {
+	for _, state := range []string{"marked", "legacy-intact", "legacy-pruned"} {
+		t.Run(state, func(t *testing.T) {
+			env := newEnv(t)
+			producer := spec("producer")
+			producer.Outputs = map[string]string{"out": "out"}
+			upstream := env.submit(producer)
+			run := env.start("m", "s")
+			if run.Job != upstream.ID {
+				t.Fatal(run)
+			}
+			must(t, env.complete("m", "s", run, false, contract.OutcomeJobFault, nil))
+			e, _, _ := migrateCommands(t, env)
+			consumer := spec("consumer")
+			consumer.After = &contract.PieceDependency{Job: upstream.ID, Outputs: map[string]string{"in": "out"}}
+			got, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, consumer, workerChoices(e, 2))
+			var id string
+			must(t, json.Unmarshal(got.Result, &id))
+			editRetentionFixture(t, e, func(b *paged.Batch) error {
+				v := b.View()
+				job, err := loadControl(v, id)
+				if err != nil {
+					return err
+				}
+				if job.SpecRef != 0 || job.State != contract.StateFailed || job.FinishedAt == nil || !job.FinishedAt.Equal(job.Queued) {
+					t.Fatalf("expected an inline job queued and failed in one decision, got spec=%d state=%s queued=%v finished=%v",
+						job.SpecRef, job.State, job.Queued, job.FinishedAt)
+				}
+				key, err := store.PagedData(v, store.Jobs, id)
+				if err != nil {
+					return err
+				}
+				if state == "marked" {
+					return nil
+				}
+				if err := b.Delete(store.JobLinksKey(store.RowNumber(key))); err != nil {
+					return err
+				}
+				if state == "legacy-pruned" {
+					return nil
+				}
+				first, err := firstRow(v, store.Ledger, "job", id)
+				if err != nil {
+					return err
+				}
+				// Reconstruct the pre-index history with both transitions
+				// at the same decision time. The pruned case above retains
+				// only the terminal entry published by the current executor.
+				var failure contract.LedgerEntry
+				if err := readJSON(v, store.Column(store.Ledger, first, "data"), &failure); err != nil {
+					return err
+				}
+				_, err = store.EditPaged(b, v.Root().Sequence+1, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
+					creation := contract.LedgerEntry{At: job.Queued, Kind: "state", State: string(contract.StateQueued)}
+					return true, errors.Join(tx.PruneRow(store.Ledger, first),
+						tx.Ledger((*store.PagedJob)(job), creation, 0), tx.Ledger((*store.PagedJob)(job), failure, 0))
+				})
+				return err
+			})
+			drainExpired(t, e)
+			must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+				_, err := loadControl(v, id)
+				pruned := state == "legacy-pruned"
+				if (pruned && err != nil) || (!pruned && !errors.Is(err, paged.ErrMissing)) {
+					t.Fatalf("job after expiry (creation entry pruned=%t): %v", pruned, err)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestCompletionRetryWithOrphanReceipt(t *testing.T) {
+	env := newEnv(t)
+	s := spec("accepted")
+	s.Outputs = map[string]string{"out": "out"}
+	env.submit(s)
+	attempt := env.start("m", "s")
+	out := ref(7)
+	env.blobs.add(out)
+	e, _, _ := migrateCommands(t, env)
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	m := readMember(t, env, e)
+	code := 0
+	result := contract.AttemptResult{Ref: attempt, Machine: "m", Session: "s", Success: true, ExitCode: &code,
+		Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute, Outputs: contract.FileManifest{"out": out}}
+	must(t, m.Complete(t.Context(), result))
+	editRetentionFixture(t, e, func(b *paged.Batch) error {
+		_, err := store.EditPaged(b, b.View().Root().Sequence+1, env.clock.Now().UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
+			for table, id := range map[string]string{store.Jobs: attempt.Job, store.Attempts: store.AttemptID(attempt)} {
+				key, err := store.PagedData(b.View(), table, id)
+				if err != nil {
+					return false, err
+				}
+				if err := tx.PruneRow(table, store.RowNumber(key)); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
+		})
+		return err
+	})
+	env.blobs.expire(out)
+	before := e.data.Current()
+	must(t, m.Complete(t.Context(), result))
+	if e.data.Current() != before {
+		t.Fatal("completion retry changed the projection")
+	}
+	result.Run++
+	if err := m.Complete(t.Context(), result); !errors.Is(err, command.ErrConflict) {
+		t.Fatalf("different completion digest returned %v", err)
+	}
 }
 
 func editRetentionFixture(t *testing.T, e *executor, edit func(*paged.Batch) error) {

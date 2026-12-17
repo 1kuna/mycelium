@@ -351,7 +351,7 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 		return shared.Candidate{}, base, err
 	}
 	if expiry != nil && base != expiryBase {
-		return shared.Candidate{}, base, errExpiryBaseMoved
+		return shared.Candidate{}, base, expiryScanMoved{expiry.next}
 	}
 	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = base.Index, base.Term, base.Digest, base.Sequence
 	f.Index, f.Term, f.Verdict = base.Index+1, term, 1
