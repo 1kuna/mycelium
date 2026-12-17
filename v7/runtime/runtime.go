@@ -139,6 +139,10 @@ func descriptorCapacityError(err error) bool {
 	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)
 }
 
+func executableSharingError(err error) bool {
+	return errors.Is(err, syscall.ETXTBSY)
+}
+
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if err := r.init(); err != nil {
 		return nil, launchError(err, launchUnavailable)

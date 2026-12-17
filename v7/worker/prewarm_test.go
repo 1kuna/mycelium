@@ -345,7 +345,6 @@ func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
 			}
 			h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
 			w := h.w
-			w.memoryAt = h.clock.Now()
 			w.sample = contract.Sample{DiskAt: h.clock.Now(), FreeCPUs: 8,
 				Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 30 << 30}},
 				Disk:  []contract.DiskVolume{{ID: "cache", CacheRoot: true, RoomBytes: 0}}}
@@ -385,7 +384,6 @@ func TestPreparationDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
 	initial := h.clock.Now()
-	w.memoryAt = initial
 	w.sample = contract.Sample{DiskAt: initial, FreeCPUs: 8,
 		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 30 << 30}},
 		Disk:  []contract.DiskVolume{{ID: "cache", CacheRoot: true, RoomBytes: 1}}}
@@ -396,7 +394,7 @@ func TestPreparationDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			h.clock.Advance(time.Second)
-			w.sample.DiskAt, w.memoryAt = h.clock.Now(), h.clock.Now()
+			w.sample.DiskAt = h.clock.Now()
 			w.sample.Disk[0].RoomBytes = 10 << 30
 		},
 	}})
@@ -430,7 +428,6 @@ func TestPreparationInstallerOOMWaitsForHeadroom(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
 	initial := h.clock.Now()
-	w.memoryAt = initial
 	w.sample = contract.Sample{At: initial, FreeCPUs: 8,
 		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 8 << 30}}}
 	p := newProc(ref1, contract.AttemptDirs{}, h.ev)
@@ -442,7 +439,7 @@ func TestPreparationInstallerOOMWaitsForHeadroom(t *testing.T) {
 			// The sampler already observed the additional room before the
 			// installer reported the OOM at its original cap.
 			h.clock.Advance(time.Second)
-			w.sample.At, w.memoryAt = h.clock.Now(), h.clock.Now()
+			w.sample.At = h.clock.Now()
 			w.sample.Pools[0].FreeBytes = 10 << 30
 		},
 	}})
@@ -576,7 +573,6 @@ func TestSharedProfileRetiresOutstandingPreparation(t *testing.T) {
 	w := h.w
 	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
 	w.cfg.Envs = builder
-	w.memoryAt = h.clock.Now()
 	w.sample = contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 30 << 30}}}
 	reply := contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "env"}, PrepareKey: "env", Needed: map[string]string{"env": "production"}}
 	w.applyPreparation(reply)
@@ -619,7 +615,6 @@ func TestPreparationCleanupHold(t *testing.T) {
 			w := h.w
 			killed, exit := make(chan struct{}), make(chan contract.Exit, 1)
 			w.cfg.Envs = cleanupBuilder{pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exit}}
-			w.memoryAt = h.clock.Now()
 			w.sample = contract.Sample{FreeCPUs: 2, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}}
 			recipe := &contract.EnvironmentRecipe{Key: "env"}
 			reportKey := "preparation/build"
@@ -750,7 +745,6 @@ func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	h.w.cfg.Envs = stalledEnvs{entered: entered}
 	h.w.sample.FreeCPUs = 2
 	h.w.sample.Pools = []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}
-	h.w.memoryAt = h.clock.Now()
 	recipe := &contract.EnvironmentRecipe{Key: "experiment"}
 	h.w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"})
 	t.Cleanup(h.w.stopPreparation)
@@ -797,7 +791,6 @@ func TestPreparationResumesWhenPressureClears(t *testing.T) {
 	w.cfg.Envs = stalledEnvs{entered: entered}
 	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 2,
 		Pools: []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}}
-	w.memoryAt = h.clock.Now()
 	w.applyPreparation(reply)
 	defer w.stopPreparation()
 	select {
@@ -826,7 +819,7 @@ func TestPreparationResumesWhenPressureClears(t *testing.T) {
 		t.Fatal("started a build while RAM was still exhausted")
 	}
 	h.clock.Advance(time.Second)
-	w.sample.At, w.memoryAt = h.clock.Now(), h.clock.Now()
+	w.sample.At = h.clock.Now()
 	w.sample.Pools[0].FreeBytes = 4 << 30
 	w.applyPreparation(reply)
 	select {
@@ -843,30 +836,43 @@ func TestDelayedPreparationRefreshesMemoryAndKeepsReceipt(t *testing.T) {
 	w.cfg.Envs = stalledEnvs{entered: entered}
 	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 2,
 		Pools: []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}}
-	w.memoryAt = h.clock.Now()
 	recipe := &contract.EnvironmentRecipe{Key: "experiment"}
 	reply := contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"}
 	t.Cleanup(w.stopPreparation)
 
 	h.clock.Advance(w.period + time.Second)
+	if w.checkin().Sample.MemoryStale {
+		t.Fatal("elapsed check-in periods invalidated otherwise paired evidence")
+	}
+	gate, probing, done := make(chan struct{}), make(chan struct{}, 1), make(chan struct{})
+	fresh := w.sample
+	h.prober.set(func(s *contract.Sample) { *s = fresh })
+	h.prober.mu.Lock()
+	h.prober.gate, h.prober.entered = gate, probing
+	h.prober.mu.Unlock()
+	go func() {
+		w.observe(h.ctx, false)
+		close(done)
+	}()
+	<-probing
+	t.Cleanup(func() {
+		h.stop()
+		<-done
+	})
 	w.applyPreparation(reply)
 	if w.preparation != nil || !w.refreshRAM {
 		t.Fatal("the delayed reply used an old memory reading")
 	}
-	select {
-	case <-w.sampleWake:
-	default:
-		t.Fatal("the delayed reply did not request a new reading")
+	checkin := w.checkin()
+	if !checkin.Sample.MemoryStale {
+		t.Fatal("the check-in offered RAM while the probe was replacing it")
 	}
-	if report := w.checkin().Environments[recipe.Key]; report.Cause != nil || report.RetryAt != nil {
+	if report := checkin.Environments[recipe.Key]; report.Cause != nil || report.RetryAt != nil {
 		t.Fatalf("the delayed reply recorded a preparation failure: %+v", report)
 	}
 
-	w.mu.Lock()
-	fresh := w.sample
-	fresh.At = h.clock.Now()
-	w.applyLocked(fresh, true, true)
-	w.mu.Unlock()
+	close(gate)
+	<-done
 	if w.checkin().Sample.MemoryStale {
 		t.Fatal("the new reading did not become available for check-in")
 	}

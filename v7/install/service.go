@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -11,8 +12,35 @@ import (
 	"slices"
 	"strings"
 
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
+
+func workerUnitCmd(ctx context.Context, l Layout, dry bool, stdout io.Writer) error {
+	if !dry {
+		unlock, err := (Setup{Layout: l}).lockWorkerInstall()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	n, err := client.ReadInstalled(l.Config())
+	if err != nil {
+		return err
+	}
+	s := Setup{Layout: l, Node: n, priorSlice: n.Slice}
+	if dry {
+		_, err := io.WriteString(stdout, s.UnitText())
+		return err
+	}
+	if err := s.checkWorkerIdle(ctx); err != nil {
+		return err
+	}
+	if _, err := os.Stat(l.Binary()); err != nil {
+		return err
+	}
+	return s.applyUnit(ctx)
+}
 
 // WorkerService reconciles the supported live change before the runner adopts
 // attempts or starts new ones. Local unit overrides stay in operator custody.

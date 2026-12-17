@@ -433,6 +433,10 @@ func TestLaunchWaitsForDescriptorCapacity(t *testing.T) {
 	testLaunchWaitsForSupervisor(t, contract.CauseDescriptorCapacity)
 }
 
+func TestLaunchWaitsForSupervisorExecutable(t *testing.T) {
+	testLaunchWaitsForSupervisor(t, contract.CauseSupervisorExecutableBusy)
+}
+
 func testLaunchWaitsForSupervisor(t *testing.T, cause string) {
 	t.Helper()
 	h := newHarness(t)
@@ -3032,7 +3036,13 @@ func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
 	}
 	helperReady.Store(true)
 	h.w, h.ctx = restarted, ctx
-	h.until(h.phase(ref1, contract.PhaseReleased), true)
+	h.until(func() bool {
+		// The fake queue acknowledges release in the reporting round, so
+		// the worker can already have retired its in-memory attempt.
+		return slices.ContainsFunc(h.api.last().Attempts, func(a contract.AttemptReport) bool {
+			return a.Ref == ref1 && a.Phase == contract.PhaseReleased
+		})
+	}, true)
 	if _, err := os.Lstat(dirs.Root); !os.IsNotExist(err) {
 		t.Fatalf("attempt tree after release: %v", err)
 	}
@@ -4138,7 +4148,6 @@ variants:
 			w.cfg.Envs = stalledEnvs{entered: entered}
 			w.sample.FreeCPUs = 2
 			w.sample.Pools = []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}
-			w.memoryAt = h.clock.Now()
 			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: "request", Needed: map[string]string{key: "experiment"}})
 			select {
 			case <-entered:
@@ -4196,9 +4205,8 @@ variants:
 	}
 }
 
-// A disk reading stays current while memory-only updates follow it, however
-// late the check-in goes out. It goes stale only when a full sample hangs
-// past its period or fails.
+// Memory updates and slow full probes leave the last paired disk evidence
+// intact. A failed full probe invalidates it until a new sample is published.
 func TestDiskFreshnessIndependentOfMemory(t *testing.T) {
 	h := newHarness(t)
 	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true}}
@@ -4218,8 +4226,8 @@ func TestDiskFreshnessIndependentOfMemory(t *testing.T) {
 	go func() { h.w.observe(h.ctx, true); close(done) }()
 	<-entered
 	h.clock.Advance(2 * h.w.period)
-	if !h.w.checkin().Sample.DiskStale {
-		t.Fatal("a hung full sample left the old disk reading current")
+	if got := h.w.checkin().Sample; got.DiskStale || !got.DiskAt.Equal(first.DiskAt) {
+		t.Fatalf("the in-flight sample changed completed disk evidence: %+v", got)
 	}
 	close(gate)
 	<-done

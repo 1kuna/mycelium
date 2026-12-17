@@ -159,6 +159,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	f := flag.NewFlagSet("install "+role, flag.ContinueOnError)
 	f.SetOutput(stderr)
 	dry := f.Bool("dry-run", false, "check and print the plan without changing anything")
+	serviceOnly := f.Bool("service-only", false, "apply only the installed worker's generated service unit")
 	root := f.String("root", "", "install under this directory instead of / (tests and previews)")
 	queue := f.String("queue", os.Getenv(contract.EnvQueue), "queue address")
 	n := contract.NodeConfig{Roles: []string{role}, Role: "node", FileRetention: 72 * time.Hour}
@@ -196,6 +197,20 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	l, err := localLayout(*root, role)
 	if err != nil {
 		return err
+	}
+	if *serviceOnly {
+		var other []string
+		f.Visit(func(flag *flag.Flag) {
+			switch flag.Name {
+			case "service-only", "dry-run", "root":
+			default:
+				other = append(other, "--"+flag.Name)
+			}
+		})
+		if role != "worker" || len(other) != 0 {
+			return errors.New("usage: myce install worker --service-only [--dry-run]")
+		}
+		return workerUnitCmd(ctx, l, *dry, stdout)
 	}
 	prev, err := readPrevious(l.Config())
 	if err != nil {
@@ -483,6 +498,10 @@ func (s Setup) Apply(ctx context.Context) error {
 	if err := writeJSON(s.Config(), s.Node); err != nil {
 		return err
 	}
+	return s.applyUnit(ctx)
+}
+
+func (s Setup) applyUnit(ctx context.Context) error {
 	if err := writeFile(s.Unit(), []byte(s.UnitText()), 0o644); err != nil {
 		return err
 	}

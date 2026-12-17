@@ -100,7 +100,7 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 	defer tmp.Close()
 	h := sha256.New()
 	var have int64
-	r := request{method: http.MethodGet, path: path, replay: true, stream: true, header: http.Header{}}
+	r := request{method: http.MethodGet, path: path, replay: true, header: http.Header{}}
 	err = c.exchange(ctx, r, func(resp *http.Response) error {
 		if have > 0 {
 			want := fmt.Sprintf("bytes %d-%d/%d", have, ref.SizeBytes-1, ref.SizeBytes)

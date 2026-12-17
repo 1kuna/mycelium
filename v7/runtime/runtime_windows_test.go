@@ -30,6 +30,7 @@ func TestWindowsProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing
 		windows.ERROR_MAX_THRDS_REACHED:   contract.CauseProcessCapacity,
 		windows.ERROR_NO_SYSTEM_RESOURCES: contract.CauseProcessCapacity,
 		windows.ERROR_TOO_MANY_OPEN_FILES: contract.CauseDescriptorCapacity,
+		windows.ERROR_SHARING_VIOLATION:   contract.CauseSupervisorExecutableBusy,
 		windows.ERROR_LOGON_FAILURE:       launchUnavailable,
 	} {
 		err := processStartError(fmt.Errorf("start launcher: %w", errno))

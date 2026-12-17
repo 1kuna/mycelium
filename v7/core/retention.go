@@ -312,15 +312,16 @@ const (
 	_                        // retired live-row expiry
 	pruneObservations        // observations, folded into learnedSetting
 
-	_             // retired live-row expiry
-	_             // retired offline activation
-	pruneDetached // atomically detach whole families, then drain their records
+	_                       // retired live-row expiry
+	_                       // retired offline activation
+	pruneDetached           // atomically detach whole families, then drain their records
+	pruneCheckpointPayloads // reclaim unreachable checkpoint payloads
 )
 
 // pruneOrder folds observations before their jobs go, so recipe recovery
 // still finds the job.
 func validPrunePhase(phase uint64) bool {
-	return slices.Contains(pruneOrder[:], phase)
+	return phase == pruneCheckpointPayloads || slices.Contains(pruneOrder[:], phase)
 }
 
 var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneObservations, pruneDetached}
@@ -385,7 +386,7 @@ func (m *Member) pruneRecords(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
+	return m.reclaimCheckpointPayloads(ctx, term)
 }
 
 func (r *pruneResult) emptyScan(value any) bool {
@@ -460,6 +461,18 @@ func scanRows(v *paged.View, table string, start uint64, visit func(int64) (bool
 func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged.Root) error {
 	if a.event.Phase == pruneDetached {
 		return a.prepareDetach(ctx, e, base)
+	}
+	if a.event.Phase == pruneCheckpointPayloads {
+		return e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			digest, err := checkpointCustodyDigest(v)
+			if err == nil && digest != a.event.Digest {
+				return errCheckpointCustodyMoved
+			}
+			return err
+		})
 	}
 	if a.event.Phase != pruneObservations {
 		return nil
@@ -542,6 +555,8 @@ func (a *adminCommand) prune(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.pruneObservations(t, c, &r, finish)
 	case pruneDetached:
 		return a.detach(v, t, c, &r, finish)
+	case pruneCheckpointPayloads:
+		return a.pruneCheckpointPayloads(v, t, c, &r, finish)
 	}
 	return false, command.ErrFormat
 }

@@ -798,8 +798,12 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 			untrack()
 		}
 		var failure *contract.CauseError
-		if proc != nil || !errors.As(err, &failure) ||
-			failure.Cause.Code != contract.CauseProcessCapacity && failure.Cause.Code != contract.CauseDescriptorCapacity {
+		if proc != nil || !errors.As(err, &failure) {
+			return proc, nil, err
+		}
+		switch failure.Cause.Code {
+		case contract.CauseProcessCapacity, contract.CauseDescriptorCapacity, contract.CauseSupervisorExecutableBusy:
+		default:
 			return proc, nil, err
 		}
 		w.mu.Lock()

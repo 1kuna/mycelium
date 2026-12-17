@@ -24,6 +24,12 @@ type peerWriter struct {
 	control, appends, validation, snapshots chan peerPacket
 	closed                                  atomic.Bool
 	term                                    atomic.Uint64
+	sending                                 atomic.Pointer[peerBulkSend]
+}
+
+type peerBulkSend struct {
+	term   uint64
+	cancel context.CancelFunc
 }
 
 func newPeerWriter(id peerIdentity, limits peerLimits, sockets *peerSockets, files *segments) *peerWriter {
@@ -57,14 +63,16 @@ func (w *peerWriter) enqueue(m pb.Message, prepare bool, ack *confirmation) erro
 	if m.Type != pb.MsgPreVote && m.Type != pb.MsgPreVoteResp {
 		for term := w.term.Load(); m.Term > term; term = w.term.Load() {
 			if w.term.CompareAndSwap(term, m.Term) {
+				if sending := w.sending.Load(); sending != nil && sending.term < m.Term {
+					sending.cancel()
+					return ErrUnavailable
+				}
 				break
 			}
 		}
 	}
 	if lane == controlPeer {
 		p.deadline = time.Now().Add(w.limits.progress)
-	} else {
-		p.deadline = time.Now().Add(w.limits.transfer)
 	}
 	p.context = bytes.Clone(p.context)
 	// Entry bytes and recovery probes are immutable and remain reachable
@@ -120,7 +128,7 @@ func (w *peerWriter) next(ctx context.Context, lane peerLane) (peerPacket, error
 	}
 }
 
-func (w *peerWriter) write(ctx context.Context, lane peerLane) error {
+func (w *peerWriter) write(ctx context.Context, lane peerLane, disconnect context.CancelFunc) error {
 	stream := peerStream{conn: w.sockets.control, limits: w.limits}
 	if lane == bulkPeer {
 		stream.conn = w.sockets.bulk
@@ -134,9 +142,6 @@ func (w *peerWriter) write(ctx context.Context, lane peerLane) error {
 		if ctx.Err() != nil || w.closed.Load() {
 			return ErrUnavailable
 		}
-		if lane == bulkPeer && p.header.Term != 0 && p.header.Term < w.term.Load() {
-			return ErrUnavailable
-		}
 		if lane == controlPeer {
 			if err := stream.conn.SetWriteDeadline(p.deadline); err != nil {
 				return err
@@ -146,7 +151,15 @@ func (w *peerWriter) write(ctx context.Context, lane peerLane) error {
 			}
 			continue
 		}
-		if err := stream.send(ctx, w.files, p); err != nil {
+		if p.header.Term != 0 {
+			w.sending.Store(&peerBulkSend{term: p.header.Term, cancel: disconnect})
+			if p.header.Term < w.term.Load() {
+				return ErrUnavailable
+			}
+		}
+		err = stream.send(ctx, w.files, p)
+		w.sending.Store(nil)
+		if err != nil {
 			return err
 		}
 	}
@@ -165,7 +178,9 @@ func (w *peerWriter) run(ctx context.Context) error {
 		w.sockets.control.Read(data[:])
 		cancel()
 	}()
-	err := w.sockets.run(ctx, w.write)
+	err := w.sockets.run(ctx, func(ctx context.Context, lane peerLane) error {
+		return w.write(ctx, lane, cancel)
+	})
 	<-done
 	return err
 }
@@ -231,7 +246,7 @@ func (r *peerReader) read(ctx context.Context, lane peerLane) error {
 		stream.buffer = make([]byte, maxAppendFrame)
 	}
 	for {
-		// An idle bulk lane is normal. Its first byte starts the fixed budget.
+		// An idle bulk lane is normal. Its first byte starts the frame deadline.
 		if err := stream.conn.SetDeadline(time.Time{}); err != nil {
 			return err
 		}
@@ -239,8 +254,7 @@ func (r *peerReader) read(ctx context.Context, lane peerLane) error {
 		if _, err := io.ReadFull(stream.conn, first[:]); err != nil {
 			return err
 		}
-		stream.deadline = time.Now().Add(r.limits.transfer)
-		if err := stream.renew(); err != nil {
+		if err := stream.renew(0); err != nil {
 			return err
 		}
 		event, err := readPeerFrame(io.MultiReader(bytes.NewReader(first[:]), stream.conn), lane, r.id.remote, r.id.local)

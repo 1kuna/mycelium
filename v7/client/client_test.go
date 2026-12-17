@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -182,7 +184,7 @@ func TestQueueStalledOnlyWhenProgressStops(t *testing.T) {
 }
 
 // A live queue that stops committing trips the progress watch. Wait must
-// keep the same revisions through recovery, even past a normal call's limit.
+// keep the same revisions through recovery.
 func TestWaitRecoversAfterStall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -211,7 +213,7 @@ func TestWaitRecoversAfterStall(t *testing.T) {
 	})
 	c := testClient(t, mux)
 	var notice bytes.Buffer
-	c.retryOutput, c.retryWindow = &notice, time.Millisecond
+	c.retryOutput = &notice
 	reply, err := c.Wait(ctx, contract.WaitRequest{IDs: []string{"job"}, After: map[string]uint64{"job": 7}})
 	if err != nil || len(reply.Jobs) != 1 || reply.Jobs[0].State != contract.StateSucceeded || reply.Jobs[0].Revision != 8 {
 		t.Fatalf("wait after stall: %+v, %v", reply, err)
@@ -252,29 +254,20 @@ func TestWaitHTTPFailures(t *testing.T) {
 	}
 }
 
-func TestUnreachableQueueHonorsRetryWindow(t *testing.T) {
+func TestUnreachableQueueHonorsCallerDeadline(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	url := srv.URL
 	srv.Close()
 	c, _ := New(Config{Queue: url})
 	c.period = 10 * time.Millisecond
-	c.retryWindow = 80 * time.Millisecond
-	started := time.Now()
-	_, err := c.Job(t.Context(), "x", "")
-	if err == nil || !strings.Contains(err.Error(), "queue still unavailable after 80ms of retries") {
-		t.Fatalf("got %v", err)
-	}
-	if elapsed := time.Since(started); elapsed < c.retryWindow || elapsed > time.Second {
-		t.Fatalf("retry took %s", elapsed)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*c.retryWindow)
+	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
 	defer cancel()
-	if _, err := c.Wait(ctx, contract.WaitRequest{IDs: []string{"x"}}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("wait should stop at the caller's deadline: %v", err)
+	if _, err := c.Job(ctx, "x", ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("read should stop at the caller's deadline: %v", err)
 	}
 }
 
-func TestInterruptedDownloadHonorsRetryWindow(t *testing.T) {
+func TestInterruptedDownloadHonorsCallerDeadline(t *testing.T) {
 	for _, status := range []int{502, 503, 504} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			var calls atomic.Int64
@@ -291,20 +284,18 @@ func TestInterruptedDownloadHonorsRetryWindow(t *testing.T) {
 				w.Write([]byte("abc"))
 			}))
 			var notice bytes.Buffer
-			c.retryOutput, c.retryWindow = &notice, 100*time.Millisecond
+			c.retryOutput = &notice
 			dir := t.TempDir()
 			dest := filepath.Join(dir, "result")
 			if err := os.WriteFile(dest, []byte("previous"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			started := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
 			ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
-			err := c.Get(t.Context(), ref, dest)
-			if err == nil || !strings.Contains(err.Error(), "queue still unavailable after 100ms of retries") || calls.Load() < 2 {
+			err := c.Get(ctx, ref, dest)
+			if !errors.Is(err, context.DeadlineExceeded) || calls.Load() < 2 {
 				t.Fatalf("download error = %v after %d calls", err, calls.Load())
-			}
-			if elapsed := time.Since(started); elapsed < c.retryWindow || elapsed > time.Second {
-				t.Fatalf("retry took %s", elapsed)
 			}
 			got, err := os.ReadFile(dest)
 			entries, dirErr := os.ReadDir(dir)
@@ -318,38 +309,54 @@ func TestInterruptedDownloadHonorsRetryWindow(t *testing.T) {
 	}
 }
 
-func TestRecoveredDownloadCanFinishAfterRetryWindow(t *testing.T) {
-	var calls atomic.Int64
-	body := []byte("abcdef")
-	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/ping" {
-			fmt.Fprint(w, "{}")
-			return
+type recoveryTransport func(*http.Request) (*http.Response, error)
+
+func (f recoveryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestInterruptedDownloadRecoversAfterLongQueueRestart(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		started := time.Now()
+		firstDownload := true
+		transport := recoveryTransport(func(req *http.Request) (*http.Response, error) {
+			resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
+			body := "{}"
+			switch {
+			case req.URL.Path == "/api/ping":
+			case firstDownload:
+				firstDownload = false
+				resp.ContentLength = 6
+				resp.Body = io.NopCloser(io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(io.ErrUnexpectedEOF)))
+				return resp, nil
+			case time.Since(started) <= 2*time.Minute:
+				resp.StatusCode = http.StatusServiceUnavailable
+			default:
+				if got := req.Header.Get("Range"); got != "bytes=3-" {
+					t.Errorf("resume range: %q", got)
+				}
+				resp.StatusCode = http.StatusPartialContent
+				resp.Header.Set("Content-Range", "bytes 3-5/6")
+				resp.ContentLength = 3
+				body = "def"
+			}
+			resp.Body = io.NopCloser(strings.NewReader(body))
+			return resp, nil
+		})
+		c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if calls.Add(1) == 1 {
-			w.Header().Set("Content-Length", "6")
-			w.Write(body[:3])
-			return
+		dest := filepath.Join(dir, "recovered")
+		ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
+		if err := c.Get(ctx, ref, dest); err != nil {
+			t.Fatal(err)
 		}
-		w.Header().Set("Content-Length", "3")
-		w.Header().Set("Content-Range", "bytes 3-5/6")
-		w.WriteHeader(http.StatusPartialContent)
-		w.(http.Flusher).Flush()
-		select {
-		case <-r.Context().Done():
-		case <-time.After(150 * time.Millisecond):
-			w.Write(body[3:])
+		if got, err := os.ReadFile(dest); err != nil || string(got) != "abcdef" {
+			t.Fatalf("download = %q, %v", got, err)
 		}
-	}))
-	c.retryWindow = 100 * time.Millisecond
-	dest := filepath.Join(t.TempDir(), "result")
-	ref := contract.FileRef{SizeBytes: int64(len(body)), SHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
-	if err := c.Get(t.Context(), ref, dest); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, body) {
-		t.Fatalf("download = %q, %v", got, err)
-	}
+	})
 }
 
 // A keyed submit whose reply is lost is replayed; the queue answers the

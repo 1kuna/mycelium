@@ -5,6 +5,7 @@ package install
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -72,6 +73,36 @@ func TestInstallWorkerRequiresIdleInstallation(t *testing.T) {
 				}
 			} else if err != nil || unitErr != nil || !slices.Equal(serviceCalls, []string{"daemon-reload", "enable", "start"}) {
 				t.Fatalf("idle install returned %v, service calls %v, unit stat %v", err, serviceCalls, unitErr)
+			}
+
+			// Changing only the unit uses the same guard. Even an idle
+			// change must leave the installed binary and credentials alone.
+			s.Node.Slice = tc.priorSlice
+			if err := writeJSON(s.Config(), s.Node); err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{s.Binary(): "installed executable", s.Credentials(): "installed authority", s.Unit(): "old unit"}
+			for path, data := range files {
+				if err := writeFile(path, []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			serviceCalls = nil
+			err = workerUnitCmd(t.Context(), s.Layout, false, io.Discard)
+			if tc.busy {
+				if !errors.Is(err, errWorkerBusy) || len(serviceCalls) != 0 {
+					t.Fatalf("busy service apply returned %v, service calls %v", err, serviceCalls)
+				}
+			} else {
+				if err != nil || !slices.Equal(serviceCalls, []string{"daemon-reload", "enable", "start"}) {
+					t.Fatalf("idle service apply returned %v, service calls %v", err, serviceCalls)
+				}
+				files[s.Unit()] = s.UnitText()
+			}
+			for path, want := range files {
+				if got, err := os.ReadFile(path); err != nil || string(got) != want {
+					t.Fatalf("service apply changed %s unexpectedly: %v", filepath.Base(path), err)
+				}
 			}
 		})
 	}

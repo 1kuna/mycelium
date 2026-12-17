@@ -45,7 +45,7 @@ func (r *registryRunner) Start(ctx context.Context, spec contract.ProcessSpec) (
 		return nil, err
 	}
 	p := &scriptedProc{done: make(chan contract.Exit, 1)}
-	p.end(0)
+	p.end(contract.Exit{})
 	return p, nil
 }
 

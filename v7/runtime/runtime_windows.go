@@ -65,6 +65,10 @@ func descriptorCapacityError(err error) bool {
 	return errors.Is(err, windows.ERROR_TOO_MANY_OPEN_FILES)
 }
 
+func executableSharingError(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+}
+
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if s.IsolatedBuild {
 		return nil, errors.New("runtime: isolated environment builds are unavailable on Windows")

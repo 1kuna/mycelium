@@ -86,6 +86,11 @@ func TestCommandInstallRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := []string{"--release-manifest", release, "--release-key", public, "--release-url", "https://releases.example/v7.0.0", "--standalone-only"}
+	var verified bytes.Buffer
+	verify := append(append([]string{}, args...), "--verify-only", "--config", filepath.Join(dir, "missing.json"))
+	if err := approveCmd(ctx, verify, &verified, io.Discard); err != nil || !strings.Contains(verified.String(), "v7.0.0") {
+		t.Fatalf("offline verification: %q, %v", &verified, err)
+	}
 	if err := approveCmd(ctx, args, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "mixed-version voter upgrade path") {
 		t.Fatalf("replicated queue approval: %v", err)
 	}

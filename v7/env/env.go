@@ -1237,14 +1237,14 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	case exit = <-done:
 	case <-ctx.Done():
 		canceled = ctx.Err()
-		if spec.IsolatedBuild {
-			exit, err = stopBuildStep(context.WithoutCancel(ctx), p, done)
-			if err != nil {
+		exit, err = stopBuildStep(context.WithoutCancel(ctx), p, done)
+		if err != nil {
+			if spec.IsolatedBuild {
 				return contract.AttemptReading{}, errors.Join(ctx.Err(), err)
 			}
-		} else {
-			_ = p.Kill()
-			<-done
+			// Ordinary setup owns directories and reservations in its call
+			// stack. Keep them until the process exits, even if Kill failed.
+			exit = <-done
 		}
 	}
 	if custody != "" {
@@ -1312,7 +1312,7 @@ func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract
 	go func() {
 		pending.stopErr = p.Kill()
 		if pending.stopErr != nil {
-			log.Printf("worker: isolated installer stop: %v", pending.stopErr)
+			log.Printf("worker: environment step stop: %v", pending.stopErr)
 		}
 		close(killReturned)
 	}()

@@ -55,7 +55,6 @@ type Client struct {
 	retryMu        sync.Mutex
 	storageWarning sync.Once
 	period         time.Duration // transport recovery period (RFC 6298's one second)
-	retryWindow    time.Duration
 }
 
 // New builds a client from explicit values, filling empty ones from the
@@ -92,7 +91,7 @@ func build(c Config, pin string) (*Client, error) {
 	if c.RetryOutput == nil {
 		c.RetryOutput = os.Stderr
 	}
-	return &Client{base: u, token: c.Token, hc: hc, retryOutput: c.RetryOutput, period: time.Second, retryWindow: 2 * time.Minute}, nil
+	return &Client{base: u, token: c.Token, hc: hc, retryOutput: c.RetryOutput, period: time.Second}, nil
 }
 
 // FromInstalled builds the client this machine's installation uses. An
@@ -246,7 +245,6 @@ type request struct {
 	header        http.Header
 	replay        bool
 	singleAttempt bool
-	stream        bool
 	hold          time.Duration
 }
 
@@ -293,19 +291,15 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 // requests are resent after an ambiguous failure. A 429 is a refusal and
 // can be retried even for writes.
 func (c *Client) exchange(ctx context.Context, r request, read func(*http.Response) error) error {
-	recovery := ctx
 	delay := c.period
-	var last error
+	reported := false
 	for {
-		err := c.recoveryAttempt(ctx, recovery, r, read)
+		err := c.watchedAttempt(ctx, r, read)
 		if err == nil {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
-		}
-		if recovery.Err() != nil {
-			return retryExhausted(r, c.retryWindow, last)
 		}
 		var api *contract.APIError
 		var retryAfter time.Duration
@@ -319,12 +313,10 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		if !rateLimited && (!r.replay || !r.queueUnavailable(err)) {
 			return err
 		}
-		if !rateLimited && last == nil {
+		if !rateLimited && !reported {
+			reported = true
 			notice := "myce: queue stalled or unreachable, still waiting for job status"
 			if !r.isWait() {
-				var cancel context.CancelFunc
-				recovery, cancel = context.WithTimeout(ctx, c.retryWindow)
-				defer cancel()
 				notice = "myce: queue appears to be restarting; retrying"
 			}
 			c.retryMu.Lock()
@@ -335,38 +327,14 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		if rateLimited {
 			pause = max(c.period, retryAfter)
 		} else {
-			last = err
 			delay = min(10*time.Second, 2*delay)
 		}
 		select {
-		case <-recovery.Done():
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return retryExhausted(r, c.retryWindow, last)
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-time.After(pause):
 		}
 	}
-}
-
-func (c *Client) recoveryAttempt(ctx, recovery context.Context, r request, read func(*http.Response) error) error {
-	if !r.stream {
-		return c.watchedAttempt(recovery, r, read)
-	}
-	// Once the queue has sent headers, a healthy stream can take longer
-	// than the reconnect window. A further failure still uses that window.
-	stream, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(recovery, cancel)
-	defer stop()
-	return c.watchedAttempt(stream, r, func(resp *http.Response) error {
-		stop()
-		return read(resp)
-	})
-}
-
-func retryExhausted(r request, window time.Duration, cause error) error {
-	return fmt.Errorf("%s %s: queue still unavailable after %s of retries: %w", r.method, r.path, window, cause)
 }
 
 func (r request) queueUnavailable(err error) bool {
