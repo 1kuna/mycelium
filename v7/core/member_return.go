@@ -1,6 +1,7 @@
 package core
 
 import (
+	"container/list"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -48,73 +49,80 @@ const returnedControlBurst = 8
 
 type decisionWriter struct {
 	mu         sync.Mutex
-	changed    chan struct{}
 	active     bool
-	foreground int
-	background int
+	foreground list.List
+	background list.List
 	controls   int
 }
 
 func (w *decisionWriter) acquire(ctx context.Context, background bool) error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	waiters := &w.background
-	if !background {
-		waiters = &w.foreground
-	}
-	(*waiters)++
-	defer func() {
-		(*waiters)--
-		if !w.active {
-			w.signal()
-		}
-	}()
-	for w.active || w.otherLaneFirst(background) {
-		if w.changed == nil {
-			w.changed = make(chan struct{})
-		}
-		changed := w.changed
-		w.mu.Unlock()
-		select {
-		case <-ctx.Done():
-		case <-changed:
-		}
-		w.mu.Lock()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
 	if err := ctx.Err(); err != nil {
+		w.mu.Unlock()
 		return err
 	}
+	if !w.active {
+		w.admit(background)
+		w.mu.Unlock()
+		return nil
+	}
+	queue := &w.foreground
+	if background {
+		queue = &w.background
+	}
+	ready := make(chan struct{})
+	entry := queue.PushBack(ready)
+	w.mu.Unlock()
+
+	select {
+	case <-ready:
+		if err := ctx.Err(); err != nil {
+			w.release()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		w.mu.Lock()
+		select {
+		case <-ready:
+			w.handoff()
+		default:
+			queue.Remove(entry)
+		}
+		w.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (w *decisionWriter) admit(background bool) {
 	w.active = true
 	if background {
 		w.controls = 0
 	} else {
 		w.controls = min(w.controls+1, returnedControlBurst)
 	}
-	return nil
 }
 
-func (w *decisionWriter) otherLaneFirst(background bool) bool {
+// Hand the turn directly to a queued caller. A busy submitter can
+// otherwise reenter while a check-in is still waking from the last turn.
+func (w *decisionWriter) handoff() {
+	queue := &w.foreground
+	background := w.background.Len() != 0 && (w.foreground.Len() == 0 || w.controls >= returnedControlBurst)
 	if background {
-		return w.foreground != 0 && w.controls < returnedControlBurst
+		queue = &w.background
 	}
-	return w.background != 0 && w.controls >= returnedControlBurst
-}
-
-func (w *decisionWriter) signal() {
-	if w.changed != nil {
-		close(w.changed)
-		w.changed = nil
+	if next := queue.Front(); next != nil {
+		w.admit(background)
+		close(queue.Remove(next).(chan struct{}))
+	} else {
+		w.active = false
 	}
 }
 
 func (w *decisionWriter) release() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.active = false
-	w.signal()
+	w.handoff()
 }
 
 func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
@@ -234,6 +242,11 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 		return shared.Candidate{}, o.exec.data.Current(), err
 	}
 	defer o.writer.release()
+	defer func() {
+		if err == nil {
+			o.exec.data.CaptureReply(ctx)
+		}
+	}()
 	admitted := elapsed.Now()
 	initialSync := o.exec.data.Stats().Sync
 	var applying time.Time

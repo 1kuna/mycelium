@@ -87,6 +87,11 @@ func controlChange(key paged.Key) bool {
 	}
 }
 
+func (e *executor) planner() *plannerState {
+	state, _ := e.data.CurrentProjection().(*plannerState)
+	return state
+}
+
 func (e *executor) primePlanner(ctx context.Context, term uint64) error {
 	return e.data.ReadDecision(ctx, func(v *paged.View) error {
 		p := &plannerState{
@@ -132,10 +137,10 @@ func (e *executor) primePlanner(ctx context.Context, term uint64) error {
 			keys[record.Key] = true
 		}
 		next, err := p.advance(v, slices.Collect(maps.Keys(keys)), term, true, nil)
-		if err == nil {
-			e.control.Store(next)
+		if err != nil {
+			return err
 		}
-		return err
+		return e.data.PrimeProjection(v.Root(), next)
 	})
 }
 
