@@ -137,7 +137,7 @@ type Limits struct {
 }
 
 type Store struct {
-	// SeedCheckpoint observes disk use at each durable conversion boundary.
+	// SeedCheckpoint observes disk use at each durable bulk write boundary.
 	SeedCheckpoint func()
 	// ObserveBind records successful key writes in ownership tests.
 	ObserveBind   func(Key)
@@ -238,9 +238,15 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact 
 	// steps. Leave half the disk reserve for the transaction crossing the
 	// checkpoint threshold, including its frame headers.
 	pages := (limits.DiskBytes - walReserve - 2*limits.SnapshotBytes) / 4096
+	writerCacheKiB := 8 << 10
+	if compact {
+		// A restore builds an isolated file. Keep its dirty data and index
+		// pages together until the bulk transaction commits.
+		writerCacheKiB = 128 << 10
+	}
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"+
-		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(1024)"+
-		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", pages)}
+		"&_pragma=cache_size(-%d)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(1024)"+
+		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", writerCacheKiB, pages)}
 	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
 	if err == nil {
 		if compact {
@@ -434,6 +440,7 @@ type Batch struct {
 	compact      bool
 	origin       Key
 	seed         *sql.Tx
+	batchUnit    int64
 	remaining    int64
 	step         *stepTx
 	store        *Store
@@ -642,17 +649,11 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 	if b.err != nil {
 		return b.err
 	}
-	if b.seed != nil {
-		pages := max(1, (size+PageSize-1)/PageSize)
-		if b.remaining < pages {
-			if err := b.flushSeed(); err != nil {
-				return b.fail(err)
-			}
-		}
-		b.remaining -= pages
-	}
 	if size < 0 || !valid(k, attr) || k.Space == Work && size > PageSize {
 		return b.fail(ErrCorrupt)
+	}
+	if err := b.reserveBatch(size); err != nil {
+		return err
 	}
 	if !b.store.reserve(ingress, workBytes, false) {
 		return b.fail(busy("ingress pool full"))

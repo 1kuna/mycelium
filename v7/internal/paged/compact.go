@@ -66,7 +66,7 @@ func (s *Store) applyCompactTail(target, source *View) error {
 	if err := c.cloneDirectory(tx); err != nil {
 		return err
 	}
-	b := &Batch{store: s, id: c.Generation, ctx: ctx, seed: tx, remaining: math.MaxInt64, compact: true}
+	b := &Batch{store: s, id: c.Generation, ctx: ctx, seed: tx, compact: true}
 	b.seedIndex = &stepTx{Tx: tx, shared: &s.pages, operations: math.MaxInt64, radix: &radixBatch{gen: c.Generation}}
 	if err := changes.each(ctx, func(old, next Record) error {
 		if next == (Record{}) {
