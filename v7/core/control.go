@@ -11,9 +11,6 @@ import (
 	"mycelium/v7/store"
 )
 
-// firstSaveGrace bounds a saving job's stop before its first measured save.
-const firstSaveGrace = 15 * time.Minute
-
 // Cancel cancels a job by ID or unique prefix. It is idempotent.
 func (q *Queue) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
 	q.mu.Lock()
@@ -330,8 +327,8 @@ func (q *Queue) resumePiece(w *txn, j *store.Job, id string) {
 	}
 }
 
-// grace is a stop's bound: the measured save time plus one control window,
-// or 15 minutes before the first measured save.
+// grace forecasts a stop from the next control window and any measured
+// save time. Exact release is reported by the worker.
 func (q *Queue) grace(j *store.Job, machine string) time.Duration {
 	if !j.Spec.Resumable {
 		return q.window(machine)
@@ -339,7 +336,7 @@ func (q *Queue) grace(j *store.Job, machine string) time.Duration {
 	if c := j.Checkpoint; c != nil && c.SaveSeconds > 0 {
 		return time.Duration(c.SaveSeconds*float64(time.Second)) + q.window(machine)
 	}
-	return firstSaveGrace
+	return q.window(machine)
 }
 
 // Leave stops new work on a machine at once and moves its running work.

@@ -16,10 +16,6 @@ import (
 	"mycelium/v7/contract"
 )
 
-// firstSave is a saving job's stop grace before its first measured save
-// (spec §2.5).
-const firstSave = 15 * time.Minute
-
 type planner struct{}
 
 // New returns the planner.
@@ -146,8 +142,7 @@ func (p *pass) releaseBy(a *contract.RunningAttempt, jv *contract.JobView, allow
 }
 
 // grace is the planned stop allowance. Work that does not save gets one
-// control window to exit. Saving adds its measured save time, or uses the
-// first-save allowance before any measurement.
+// control window to exit. Saving adds its measured save time when known.
 func (p *pass) grace(a *contract.RunningAttempt, jv *contract.JobView) time.Duration {
 	// A draining replica stops accepting work on SIGTERM. Allow its last
 	// bounded request to complete before the ordinary exit allowance.
@@ -162,7 +157,7 @@ func (p *pass) grace(a *contract.RunningAttempt, jv *contract.JobView) time.Dura
 			return save + p.allowance(a.Machine)
 		}
 	}
-	return firstSave
+	return p.allowance(a.Machine)
 }
 
 // allowance is a machine's measured check-in allowance: the bound on a wait

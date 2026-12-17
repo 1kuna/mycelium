@@ -106,13 +106,11 @@ evidence.
    `now < release_by`. Set that deadline once from the stop's start, its
    shutdown grace and one measured check-in allowance for the release report.
    A queue order includes one further allowance to reach the worker.
-   Shutdown grace is the measured save time plus one control window when a
-   save is requested, or the existing 15-minute first-save
-   allowance before a measurement. The fallback covers a large first save
-   and time to reach a safe point. A stop without a save gets one control
-   window to exit, including cooperative drains with no save. Immediately
-   authorized stops still execute at once. A control window is the
-   machine's measured check-in allowance, fixed at the stop.
+   The initial forecast uses one control window and any measured save duration.
+   Each new checkpoint progress observation renews the release forecast for a
+   control window. A stop without a save gets one control window to exit,
+   including cooperative drains with no save. Immediately authorized stops
+   still execute at once.
    Once overdue or custody is uncertain, keep the entire charge out of the
    forecast. Report an overdue holder as still occupying room, with no new
    release time. This prevents rolling waits and can cost an extra move if

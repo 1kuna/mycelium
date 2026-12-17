@@ -30,6 +30,7 @@ type spec struct {
 	CheckpointPolicy    string                   `json:"checkpoint_policy,omitempty" yaml:"-"`
 	AuthoringOrigin     string                   `json:"authoring_origin,omitempty" yaml:"-"`
 	WallTime            string                   `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
+	CheckpointGrace     string                   `json:"checkpoint_grace,omitempty" yaml:"checkpoint_grace,omitempty"`
 	RequirementReasons  map[string]string        `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 	Isolation           string                   `json:"isolation,omitempty" yaml:"isolation,omitempty"`
 	Reason              string                   `json:"reason,omitempty" yaml:"reason,omitempty"`
@@ -93,6 +94,7 @@ type advanced struct {
 	Isolation           string               `json:"isolation,omitempty" yaml:"isolation,omitempty"`
 	Reason              string               `json:"reason,omitempty" yaml:"reason,omitempty"`
 	WallTime            string               `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
+	CheckpointGrace     string               `json:"checkpoint_grace,omitempty" yaml:"checkpoint_grace,omitempty"`
 	GiveUpAt            *time.Time           `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
 	ExpectedMinutes     float64              `json:"expected_minutes,omitempty" yaml:"expected_minutes,omitempty"`
 	StartBy             *time.Time           `json:"start_by,omitempty" yaml:"start_by,omitempty"`

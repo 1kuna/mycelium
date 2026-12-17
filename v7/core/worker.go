@@ -616,14 +616,28 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		if localStop {
 			wa.WorkerStopAt = w.now
 			if r.Phase == contract.PhaseSaving && r.StopKind != contract.StopMemory {
-				wa.WorkerStopGrace = firstSaveGrace
+				wa.WorkerStopGrace = q.window(wa.Machine)
 				if j := w.jobOr(a.Ref.Job); j != nil && j.Checkpoint != nil && j.Checkpoint.SaveSeconds > 0 {
-					wa.WorkerStopGrace = time.Duration(2 * j.Checkpoint.SaveSeconds * float64(time.Second))
+					wa.WorkerStopGrace += time.Duration(j.Checkpoint.SaveSeconds * float64(time.Second))
 				}
 			}
 			wa.ReleaseBy = w.now.Add(wa.WorkerStopGrace + q.window(wa.Machine))
 		}
 		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
+		a = wa
+	}
+	if r.Phase == contract.PhaseSaving && r.Stopping && r.SaveProgress.Advanced(a.WorkerSaveProgress) {
+		wa := w.attempt(id)
+		wa.WorkerSaveProgress = a.WorkerSaveProgress.Merge(r.SaveProgress)
+		window := q.window(a.Machine)
+		if by := w.now.Add(window); by.After(wa.ReleaseBy) {
+			wa.ReleaseBy = by
+		}
+		if until := wa.ReleaseBy.Add(window); wa.Replacement != nil && until.After(wa.Replacement.Until) {
+			replacement := *wa.Replacement
+			replacement.Until = until
+			wa.Replacement = &replacement
+		}
 		a = wa
 	}
 	if r.EnvironmentView != nil && (a.EnvironmentView == nil || *a.EnvironmentView != *r.EnvironmentView) {
@@ -1422,6 +1436,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if s.MemoryLimitGB != nil {
 		l.MemoryLimit = uint64(*s.MemoryLimitGB * (1 << 30))
 	}
+	l.CheckpointGrace, _ = time.ParseDuration(s.CheckpointGrace)
 	if d, err := time.ParseDuration(s.WallTime); err == nil {
 		l.WallTime = d
 	}

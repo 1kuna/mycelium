@@ -763,7 +763,7 @@ func validate(s contract.Spec) error {
 	if s.AllowCPUFallback && (extension || s.Needs.MinDeviceMemoryGB > 0 || s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0) {
 		findings = append(findings, fieldErr("job_placement_invalid", "allow_cpu_fallback", "allow_cpu_fallback applies to plain commands without a device minimum or device pin"))
 	}
-	for _, v := range []struct{ field, text string }{{"wall_time", s.WallTime}, {"start_window", s.StartWindow}} {
+	for _, v := range []struct{ field, text string }{{"wall_time", s.WallTime}, {"checkpoint_grace", s.CheckpointGrace}, {"start_window", s.StartWindow}} {
 		field, text := v.field, v.text
 		if text == "" {
 			continue

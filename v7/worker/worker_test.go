@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -753,38 +754,100 @@ func TestStopWithSavePublishesFinalAfterExit(t *testing.T) {
 	}
 }
 
-// A saving job that doesn't exit within its grace is killed; an XPU attempt
-// is cooperative and isn't.
-func TestKillAfterGrace(t *testing.T) {
-	for _, xpu := range []bool{false, true} {
-		h := newHarness(t)
-		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) {
-			if xpu {
-				l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
-			}
-		})}})
-		h.cycle()
-		h.until(h.phase(ref1, contract.PhaseRunning), false)
-		h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: 10 * time.Second, Cause: contract.StopLeave}}})
-		h.cycle()
-		h.clock.Advance(9 * time.Second)
-		p := h.runner.proc(0)
-		if _, killed, _, _ := p.state(); killed != 0 {
-			t.Fatal("killed inside the grace")
-		}
-		h.clock.Advance(time.Second)
-		if xpu {
-			time.Sleep(20 * time.Millisecond)
-			if _, killed, _, _ := p.state(); killed != 0 {
-				t.Fatal("XPU attempt killed")
-			}
-			continue
-		}
-		h.until(func() bool { _, k, _, _ := p.state(); return k == 1 }, false)
-		h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-		if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned {
-			t.Fatalf("result: %+v", res)
-		}
+func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		progress bool
+		cap      time.Duration
+		xpu      bool
+	}{
+		{name: "41 GiB save keeps progressing", progress: true},
+		{name: "save never starts"},
+		{name: "author cap expires during progress", progress: true, cap: 10 * time.Second},
+		{name: "XPU stays cooperative", cap: 10 * time.Second, xpu: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) {
+					l.CheckpointGrace = test.cap
+					if test.xpu {
+						l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
+					}
+				})}})
+				h.cycle()
+				h.until(h.phase(ref1, contract.PhaseRunning), false)
+				p := h.runner.proc(0)
+				hold := make(chan struct{})
+				released := sync.OnceFunc(func() { close(hold) })
+				defer released()
+				p.mu.Lock()
+				p.killHold = hold
+				p.mu.Unlock()
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopPreempt}}})
+				h.cycle()
+				synctest.Wait()
+
+				if test.progress {
+					dir := filepath.Join(h.runner.spec(0).Dirs.Checkpoint, "generation-1")
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					path := filepath.Join(dir, "model.pt")
+					if err := os.WriteFile(path, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					// Model writes over longer than the removed 15-minute limit.
+					period := h.w.currentPeriod()
+					steps := int((16 * time.Minute) / period)
+					if test.cap > 0 {
+						steps = int(test.cap / period)
+					}
+					for i := 1; i <= steps; i++ {
+						if i <= steps/2 {
+							if err := os.Truncate(path, int64(i)*(41<<30)/int64(steps/2)); err != nil {
+								t.Fatal(err)
+							}
+						} else {
+							// File size is constant once writes end. Hashing is
+							// separately measurable during final publication.
+							writeJSONFile(t, filepath.Join(filepath.Dir(dir), ".myce-checkpoint-progress.json"), map[string]int64{
+								"generation": 1, "hashed": int64(i-steps/2) * (41 << 30) / int64(steps-steps/2),
+							})
+						}
+						h.clock.Advance(period)
+						synctest.Wait()
+						if _, killed, _, _ := p.state(); killed != 0 && i < steps {
+							t.Fatalf("killed with advancing bytes at step %d", i)
+						}
+					}
+				} else {
+					h.clock.Advance(max(test.cap, contract.SilentPeriods*h.w.currentPeriod()))
+					synctest.Wait()
+				}
+
+				term, killed, _, _ := p.state()
+				if test.xpu || test.progress && test.cap == 0 {
+					if term != 1 || killed != 0 {
+						t.Fatalf("cooperative save: TERM=%d KILL=%d", term, killed)
+					}
+					p.exit(contract.Exit{Code: 0})
+				} else {
+					if term != 1 || killed != 1 {
+						t.Fatalf("reclaim: TERM=%d KILL=%d", term, killed)
+					}
+					h.cycle()
+					if r, _ := h.report(ref1); r.Phase != contract.PhaseSaving {
+						t.Fatalf("capacity released before exact exit: %s", r.Phase)
+					}
+				}
+				released()
+				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+				if result, _ := h.api.result(); result.Outcome != contract.OutcomePlanned {
+					t.Fatalf("result: %+v", result)
+				}
+			})
+		})
 	}
 }
 

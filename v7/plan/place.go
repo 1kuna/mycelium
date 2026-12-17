@@ -605,7 +605,7 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 func (p *pass) moveCost(j *contract.JobView, machine string) time.Duration {
 	save := p.saveTime(j, machine)
 	if save == contract.Unknown {
-		save = firstSave
+		save = p.allowance(machine)
 	}
 	setup := contract.Unknown
 	for k, e := range j.Estimates {

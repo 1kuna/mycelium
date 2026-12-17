@@ -328,11 +328,12 @@ One move path for owner return, sleep, leave, preemption, rank, scarce-host
 yield, shared-host pressure, memory stops, upgrade drains and explicit
 maintenance:
 
-- A saving job gets SIGTERM, is asked to save and exit, and has its measured
-  save time plus one control window (15 minutes before its first measured
-  save). Then the tree is killed and the job resumes from its last accepted
-  save. XPU attempts are cooperative and not killed. The worker publishes the
-  final save after the process exits.
+- A saving job gets SIGTERM and is asked to save and exit. The worker keeps
+  grace while checkpoint bytes, hashing or the published generation advance.
+  A successful pair of observations across the control window, extended by any
+  longer measured save time, can establish a stall. The job can provide a
+  `checkpoint_grace` cap. XPU attempts stay cooperative and the worker
+  publishes the final save after exact exit.
 - A non-saving job stopped to make room gets one control window after
   SIGTERM to exit before the worker can kill it.
 - The job keeps its ID and key and spends no retry. A completion seen before

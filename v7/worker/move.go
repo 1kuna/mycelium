@@ -13,35 +13,20 @@ import (
 // rank, scarce-host yield, shared-host pressure, memory stops, upgrade
 // drains and maintenance all stop an attempt here, and a tree the queue
 // let go (stale, released, slept) ends through the same stopTreeLocked. A saving job gets
-// SIGTERM and its save grace. Other planned moves can also allow time to
-// exit after SIGTERM. The worker kills the tree at the end of its grace
+// SIGTERM and can continue while its checkpoint advances. Other planned
+// moves can also allow time to exit after SIGTERM. The worker can kill a tree
 // except on XPU, where it waits for cooperative exit. The job keeps its ID
 // and key and spends no retry: the queue reads that from the planned outcome.
-
-// firstSaveWindow is the grace before a job's first measured save. A first
-// save has no timing evidence: at 100 MB/s a 41 GiB save takes about seven
-// minutes, and reaching a safe point can take as long again (#2653). Then
-// the tree is killed and the last accepted save stays the resume point.
-const firstSaveWindow = 15 * time.Minute
 
 type stopReq struct {
 	cause        contract.StopCause
 	save         bool          // ask a saving job to save and exit
 	kill         bool          // kill the tree now
-	grace        time.Duration // time to exit after SIGTERM; zero uses saveGrace only if saving
+	grace        time.Duration // time to exit after SIGTERM for a non-saving stop
 	wall         bool          // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
 	reason       string // a memory stop's pool, footprint, E, free and reserve
 	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
-}
-
-// saveGrace is the measured save time plus one control window, the time to
-// reach the job's next safe point, which the measured save also bounds.
-func saveGrace(l *contract.Launch) time.Duration {
-	if l.SaveTime <= 0 {
-		return firstSaveWindow
-	}
-	return 2 * l.SaveTime
 }
 
 // outcome attributes an attempt that ended after a stop. Cancellation wins
@@ -102,8 +87,8 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 }
 
 // stopTreeLocked is the one way the worker ends a running tree, for a stop
-// the queue ordered and for a tree it let go: SIGTERM, then a kill after
-// the grace (at once without one). An XPU tree is cooperative: a kernel
+// the queue ordered and for a tree it let go. A saving tree can exit
+// cooperatively while its checkpoint advances. On XPU, a kernel
 // has no safe point we can prove, and a kill while one runs can wedge the
 // driver, so it gets SIGTERM and is waited for, even on a kill request.
 func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
@@ -127,10 +112,14 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		return
 	}
 	grace := r.grace
-	if r.save && grace <= 0 {
-		grace = saveGrace(&a.launch)
+	if r.save {
+		grace = a.launch.CheckpointGrace
+		go w.watchSaving(a)
 	}
 	if grace <= 0 {
+		if r.save {
+			return
+		}
 		w.killTreeLocked(a)
 		return
 	}
@@ -153,6 +142,42 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		case <-cancelled: // let go: abandonLocked ended the tree
 		}
 	}()
+}
+
+// watchSaving uses two successful observations separated by the normal
+// control window. A known save duration also allows the payload to reach
+// its safe point and flush. Only the worker that holds the exact tree acts.
+func (w *worker) watchSaving(a *attempt) {
+	var last contract.SaveProgress
+	var progressAt time.Time
+	for {
+		next, err := readSaveProgress(a.dirs.Checkpoint, a.exited)
+		now := w.clock.Now()
+		w.mu.Lock()
+		if !a.live() || a.phase != contract.PhaseSaving {
+			w.mu.Unlock()
+			return
+		}
+		period := w.period
+		quiet := max(a.launch.SaveTime, contract.SilentPeriods*period)
+		if err != nil {
+			// The next complete observation starts a new pair.
+			progressAt = time.Time{}
+		} else if progressAt.IsZero() {
+			last, progressAt = last.Merge(next), now
+		} else if next.Advanced(last) {
+			last, progressAt = last.Merge(next), now
+			a.saveProgress = last
+		} else if now.Sub(progressAt) >= quiet {
+			w.killTreeLocked(a)
+		}
+		w.mu.Unlock()
+		select {
+		case <-w.clock.After(period):
+		case <-a.exited:
+			return
+		}
+	}
 }
 
 // releaseLocked: the queue settled the attempt. Clean it and report it

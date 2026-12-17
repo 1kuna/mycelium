@@ -253,6 +253,7 @@ type AttemptReport struct {
 	Ref             AttemptRef         `json:"ref"`
 	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase           AttemptPhase       `json:"phase"`
+	SaveProgress    SaveProgress       `json:"save_progress,omitzero"` // advancing checkpoint observations on this stop
 	StopKind        StopCause          `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading `json:"memory_at_stop,omitempty"`
 	Stopping        bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
@@ -266,6 +267,29 @@ type AttemptReport struct {
 	EnvironmentView *EnvironmentView   `json:"environment_view,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
+}
+
+// SaveProgress pairs the last published generation with work on its successor.
+type SaveProgress struct {
+	Generation int64  `json:"generation"`
+	Written    uint64 `json:"written"`
+	Hashed     uint64 `json:"hashed"`
+}
+
+func (p SaveProgress) Advanced(prior SaveProgress) bool {
+	return p.Generation > prior.Generation || p.Generation == prior.Generation &&
+		(p.Written > prior.Written || p.Hashed > prior.Hashed)
+}
+
+func (p SaveProgress) Merge(next SaveProgress) SaveProgress {
+	switch {
+	case next.Generation > p.Generation:
+		return next
+	case next.Generation == p.Generation:
+		p.Written = max(p.Written, next.Written)
+		p.Hashed = max(p.Hashed, next.Hashed)
+	}
+	return p
 }
 
 // ProgressReport is a valid MYCE_PROGRESS_FILE as the worker read it
@@ -654,7 +678,7 @@ type DirectiveAction string
 
 const (
 	ActStart   DirectiveAction = "start"
-	ActStop    DirectiveAction = "stop"    // save and exit when Save, else terminate; Grace bounds it
+	ActStop    DirectiveAction = "stop"    // save and exit when Save, else terminate with Grace
 	ActKill    DirectiveAction = "kill"    // now, any tier (memory R4 or cancel after grace)
 	ActRelease DirectiveAction = "release" // queue accepted the result; clean up and forget
 )
@@ -723,7 +747,8 @@ type Launch struct {
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
 	WallTime         time.Duration            `json:"wall_time,omitempty"`
-	Inputs           FileManifest             `json:"inputs,omitempty"` // uploaded and dependency files, by destination
+	CheckpointGrace  time.Duration            `json:"checkpoint_grace,omitempty"` // owner-supplied cap on a cooperative checkpoint stop
+	Inputs           FileManifest             `json:"inputs,omitempty"`           // uploaded and dependency files, by destination
 	SharedInputs     map[string]SharedInput   `json:"shared_inputs,omitempty"`
 	Models           map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
 	Source           *FileRef                 `json:"source,omitempty"` // frozen source bundle (prepare_source)

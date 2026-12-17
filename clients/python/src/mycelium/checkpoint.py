@@ -319,6 +319,8 @@ class Checkpoint:
 
     def _publish_files(self, directory: Path, generation: int, started: float) -> None:
         files = {}
+        hashed = 0
+        reported_at = started
 
         def fail(error: OSError) -> None:
             raise error
@@ -342,6 +344,12 @@ class Checkpoint:
                     for chunk in iter(lambda: stream.read(1 << 20), b""):
                         digest.update(chunk)
                         size += len(chunk)
+                        hashed += len(chunk)
+                        now = time.monotonic()
+                        if now - reported_at >= 1:
+                            data = json.dumps({"generation": generation, "hashed": hashed}).encode("utf-8")
+                            _atomic_local(self.directory / ".myce-checkpoint-progress.json", data)
+                            reported_at = now
                     os.fsync(stream.fileno())
                     after = os.fstat(stream.fileno())
                     if size != before.st_size or size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:

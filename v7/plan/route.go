@@ -100,13 +100,13 @@ func (r *route) endsBy(start, until time.Time) bool {
 	return ok && !end.After(until)
 }
 
-// upper uses the worker's time limit plus known setup and save time. A
-// statistical run-time estimate helps choose a route but cannot bound it.
+// upper uses an authored wall time and known setup. A resumable job
+// may make checkpoint progress beyond its execution window.
 func (r *route) upper(start time.Time) (time.Time, bool) {
-	if r.est.Setup == contract.Unknown || r.prepare || r.j.v.WallTime <= 0 {
+	if r.est.Setup == contract.Unknown || r.prepare || r.j.v.WallTime <= 0 || r.j.v.Resumable {
 		return time.Time{}, false
 	}
-	return start.Add(r.est.Setup).Add(wallLimit(r.j.v, r.est)), true
+	return start.Add(r.est.Setup).Add(r.j.v.WallTime), true
 }
 
 func wallLimit(j *contract.JobView, e contract.Estimate) time.Duration {
@@ -114,8 +114,8 @@ func wallLimit(j *contract.JobView, e contract.Estimate) time.Duration {
 		return j.WallTime
 	}
 	save := e.SaveTime
-	if save <= 0 {
-		save = firstSave
+	if save == contract.Unknown {
+		save = 0
 	}
 	if j.WallTime > math.MaxInt64-save {
 		return math.MaxInt64

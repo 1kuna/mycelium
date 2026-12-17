@@ -68,6 +68,7 @@ type attempt struct {
 	frozenAt        time.Time
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
+	saveProgress    contract.SaveProgress
 	checkpoint      *contract.FileCheckpoint
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending
@@ -107,6 +108,7 @@ func (a *attempt) report() contract.AttemptReport {
 	}
 	if a.stop != nil {
 		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
+		r.SaveProgress = a.saveProgress
 	}
 	if a.phase == contract.PhaseRefused && a.cause.ReservationSuperseded() {
 		r.RefusedSequence = a.refusedSequence
