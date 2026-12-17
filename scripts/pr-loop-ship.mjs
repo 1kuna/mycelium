@@ -7,7 +7,7 @@ const rules = [
     /^internal\/myce\/(?:cancellation|engine|memory_.*(?:queue|stop)|preempt|priority_preemption|queue|schedule|shared_queue|worker)/,
   ]],
   ["customer work and recovery", [
-    /^v7\/(?:cutover|files|store|localfs)\//,
+    /^v7\/(?:files|store|localfs)\//,
     /^v7\/(?:env\/(?:env|retention)|contract\/paths)\.go$/,
     /^v7\/(?:api\/(?:deliver|destinations)|client\/files|install\/personal[^/]*)\./,
     /^clients\/python\/src\/mycelium\/checkpoint\./,
@@ -24,8 +24,7 @@ const rules = [
 
 export function reviewReasons(paths, labels = []) {
   const production = paths.filter(path =>
-    !/\.(?:md|txt)$|(?:^|\/)(?:tests?|testdata|fixtures)\/|(?:\.test\.|_test\.|\/test_)/i.test(path) ||
-    /^v7\/cutover\/.*\.go\.txt$/.test(path));
+    !/\.(?:md|txt)$|(?:^|\/)(?:tests?|testdata|fixtures)\/|(?:\.test\.|_test\.|\/test_)/i.test(path));
   const reasons = rules.filter(([, patterns]) => production.some(path => patterns.some(pattern => pattern.test(path))))
     .map(([reason]) => reason);
   if (labels.includes("risk:review")) reasons.push("risk:review label");

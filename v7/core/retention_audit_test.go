@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/cutover"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/paged"
@@ -633,19 +632,21 @@ func editRetentionFixture(t *testing.T, e *executor, edit func(*paged.Batch) err
 	must(t, e.data.Update(t.Context(), base, next, edit))
 }
 
-func TestDetachedCutoverHistory(t *testing.T) {
-	dir := t.TempDir()
-	dump, db := filepath.Join(dir, "dump"), filepath.Join(t.TempDir(), "queue.db")
-	var lines bytes.Buffer
-	enc := json.NewEncoder(&lines)
-	must(t, enc.Encode(map[string]any{"kind": "header", "release": "r6.77", "snapshot_at": t0}))
-	for _, id := range []string{"cancelled", "unstarted", "before-seed"} {
-		must(t, enc.Encode(map[string]any{"kind": "job", "id": id, "state": "queued", "queued": t0.Add(-time.Hour), "attempt": 1, "spec": spec("task")}))
-	}
-	must(t, os.WriteFile(dump, lines.Bytes(), 0600))
-	_, err := cutover.Import(dump, db, contract.NewFakeClock(t0))
+func TestDetachedImportedHistory(t *testing.T) {
+	env := newEnv(t)
+	// A cutover job already has a v7 row, but no creation ledger entry.
+	queued := t0.Add(-time.Hour)
+	jobSpec := spec("task")
+	err := env.q.write(func(tx *store.Tx) error {
+		for _, id := range []string{"cancelled", "unstarted", "before-seed"} {
+			if err := tx.PutJob(&store.Job{ID: id, Spec: jobSpec, Fingerprint: store.Fingerprint(jobSpec),
+				State: contract.StateQueued, Revision: 1, Attempt: 1, Queued: queued, WaitingSince: queued}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	must(t, err)
-	env := envFromDB(t, db)
 	_, err = env.q.Cancel(t.Context(), "before-seed")
 	must(t, err)
 	e, _, _ := migrateCommands(t, env)
