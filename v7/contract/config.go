@@ -46,25 +46,5 @@ type NodeConfig struct {
 // root without it stops startup with legacy_state_present (MY-03).
 const StateFormat = "v7"
 
-// ImportMarker is where the cutover import leaves its evidence for the
-// database at db.
-func ImportMarker(db string) string { return db + ".imported" }
-
-// ImportEvidence is written last by the cutover import (docs/v7/spec.md
-// §6.1), after the import committed, every file it holds was copied into the
-// store beside db and verified, and every cutover check passed (counts match
-// r6.77's export, no production blocker). It names the database's exact
-// bytes and every copied file, so only that accepted import, with its files
-// still in place, passes; install replaces an r6.77 queue only onto such a
-// database.
-type ImportEvidence struct {
-	Release  string    `json:"release"`
-	Snapshot time.Time `json:"snapshot_at"`
-	DBSHA256 string    `json:"db_sha256"`
-	DBSize   int64     `json:"db_size_bytes"`
-	Files    []FileRef `json:"files"`         // every file the import holds that was copied and verified
-	Missing  int       `json:"missing_files"` // references the r6.77 store lacked (in the report)
-}
-
 // FileStoreConfigName is the optional queue file-store configuration beside the database.
 const FileStoreConfigName = "file-store.json"

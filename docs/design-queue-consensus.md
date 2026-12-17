@@ -508,10 +508,8 @@ whose body is incomplete. No independent file service participates.
 
 ### Keep elections ahead of bulk traffic
 
-The current [transport interface](../v7/shared/node.go) has only test
-links and a rehearsal implementation. Build the
-[production transport](https://github.com/1kuna/mycelium/issues/1176#issuecomment-7658075231)
-with independent, mutually authenticated connections per peer and lane.
+The [peer network](../v7/shared/peer_network.go) uses independent, mutually
+authenticated connections per peer and lane.
 
 - **Control** carries heartbeats and responses, ReadIndex contexts, votes,
   pre-votes, leadership transfer and append acknowledgements. Give both
