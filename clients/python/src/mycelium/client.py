@@ -5,6 +5,7 @@ import base64
 import hashlib
 import http.client
 import io
+from collections import deque
 from importlib.metadata import PackageNotFoundError, version
 import tempfile
 import re
@@ -38,6 +39,7 @@ try:
 except PackageNotFoundError:
     CLIENT_VERSION = "development"
 USER_AGENT = "mycelium-python/" + CLIENT_VERSION
+_WAIT_BATCH_SIZE = 256  # batch-v1 wire width
 
 TERMINAL = {"succeeded", "failed", "cancelled"}
 # Labels the client's own readers send; any other mapping is labelled python.
@@ -1370,18 +1372,16 @@ class Client:
         return self.wait_many(job_id, timeout=timeout)
 
     def wait_many(self, job_ids, *, timeout: float | None = None) -> list[dict[str, Any]]:
-        """Wait in one batch, returning full terminal Jobs in input order.
+        """Wait for all named jobs, returning full terminal Jobs in input order.
 
         Both supported releases provide scalar deadline metadata through the
         batch endpoint. Fetch full Jobs only when they reach a terminal state.
-        At most 256 distinct IDs fit the batch-v1 protocol. No jobs are cancelled.
+        Rotate through batch-v1 requests. No jobs are cancelled.
         """
         ids = list(job_ids)
         if any(not isinstance(job_id, str) or not job_id for job_id in ids):
             raise ValueError("job IDs must be nonempty strings")
         pending = dict.fromkeys(ids)
-        if len(pending) > 256:
-            raise ValueError("wait accepts at most 256 distinct job IDs")
         jobs, results, notices = {}, {}, {}
         owner_end = None if timeout is None or timeout == math.inf else self._clock.monotonic() + timeout
         end = owner_end
@@ -1413,13 +1413,23 @@ class Client:
                 raise timed_out()
             return remaining
 
+        unvisited = deque()
         while pending:
+            if not unvisited:
+                unvisited.extend(pending)
+            batch = []
+            while unvisited and len(batch) < _WAIT_BATCH_SIZE:
+                key = unvisited.popleft()
+                if key in pending:
+                    batch.append(key)
+            if not batch:
+                continue
             remaining = remaining_budget()
-            seconds = math.ceil(min(20, remaining))
+            batches = 1 + (len(pending) - 1) // _WAIT_BATCH_SIZE
+            seconds = math.ceil(min(max(1, 20 // batches), remaining))
             started = self._clock.monotonic()
             failure = None
             try:
-                batch = list(pending)
                 after = {key: jobs[key]["revision"] for key in batch if key in jobs}
                 # Allow a transport recovery period for transit beyond the hold.
                 transport_timeout = max(self.timeout or 0, seconds + RECOVERY_PERIOD)

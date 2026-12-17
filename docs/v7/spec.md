@@ -514,7 +514,7 @@ less on stderr, never different stdout.
 | `myce spec check [--resolve] [--smoke] [--package-cache DIR] [--inspect-nas] [--files-from DIR] [--entry NAME] [--platform P] [--json] FILE [-- CMD]` | offline check; `--resolve` asks the queue (read-only); `--smoke` stages and runs locally, offline | 0/1 |
 | `myce portability [--adapter PATH] [--entry NAME] [--extension NAME@VER] [--project P] [--json]` | read-only advice | 0/1 |
 | `myce status [JOB] [--json] [--history] [--sections LIST]` | default: state, one sentence, next action | 0/1 |
-| `myce wait JOB... [--timeout D]` | up to 256 jobs | 0 when all succeeded, 1 otherwise |
+| `myce wait JOB... [--timeout D]` | follows every named job in batches | 0 when all succeeded, 1 otherwise |
 | `myce result JOB --out DIR [--attempt N]` | verifies size and SHA-256 | 0; nonzero with the code on stderr (`result_expired`, ...) |
 | `myce logs JOB [--follow]` | | |
 | `myce pause JOB --reason TEXT [--until RFC3339] [--yield --project P [--confirm-restart]]`, `myce resume JOB` | | |

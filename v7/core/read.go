@@ -22,8 +22,6 @@ import (
 	"mycelium/v7/store"
 )
 
-const maxWaitIDs = 256
-
 // find resolves a job ID or unique prefix. The caller holds q.mu.
 func (q queueView) find(id string) (*store.Job, error) {
 	if id == "" {
@@ -752,7 +750,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 }
 
 func validateWait(r contract.WaitRequest) error {
-	if len(r.IDs) == 0 || len(r.IDs) > maxWaitIDs {
+	if len(r.IDs) == 0 || len(r.IDs) > contract.WaitBatchSize {
 		return fieldErr(contract.CodeRequestInvalid, "ids", "wait takes 1 to 256 job IDs")
 	}
 	return nil

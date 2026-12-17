@@ -7,7 +7,7 @@ A field your queue doesn't return is unknown, not false.
 
 The [bound orchestrator thread](../t3-binding.md) gets one completion wake
 per submitted job; a job with pieces wakes it once, after its pieces settle.
-For interactive use, `myce wait JOB_A JOB_B` follows up to 256 jobs, and
+For interactive use, `myce wait JOB_A JOB_B` follows the named jobs, and
 Python uses `client.wait(id)` or `client.wait_many([...])`. Waits back off
 through queue stalls, transport timeouts and restarts until a reply or the
 wait deadline. Keep the job running through a retry notice. `myce wait` exits
