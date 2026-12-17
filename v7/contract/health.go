@@ -120,15 +120,16 @@ type CapacityMiss struct {
 }
 
 type HealthReport struct {
-	OldestReady *ReadyWait         `json:"oldest_ready,omitempty"`
-	Openings    []OpeningProgress  `json:"openings,omitempty"`
-	Waiting     []WaitState        `json:"waiting,omitempty"`
-	From        time.Time          `json:"from"`
-	Now         time.Time          `json:"now"`
-	Project     string             `json:"project,omitempty"`
-	Machines    []MachineHealth    `json:"machines"`
-	Webhooks    *WebhookFailures   `json:"webhooks,omitempty"`
-	QueueBackup *QueueBackupHealth `json:"queue_backup,omitempty"`
+	OldestReady      *ReadyWait         `json:"oldest_ready,omitempty"`
+	Openings         []OpeningProgress  `json:"openings,omitempty"`
+	Waiting          []WaitState        `json:"waiting,omitempty"`
+	From             time.Time          `json:"from"`
+	Now              time.Time          `json:"now"`
+	Project          string             `json:"project,omitempty"`
+	Machines         []MachineHealth    `json:"machines"`
+	Webhooks         *WebhookFailures   `json:"webhooks,omitempty"`
+	QueueBackup      *QueueBackupHealth `json:"queue_backup,omitempty"`
+	CheckpointMirror []Alert            `json:"checkpoint_mirror,omitempty"`
 }
 
 type QueueBackupHealth struct {

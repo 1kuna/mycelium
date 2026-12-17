@@ -131,6 +131,12 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	}
 	projects := map[string]string{}
 	if project == "" {
+		for _, alert := range v.Alerts {
+			switch alert.Code {
+			case contract.AlertCheckpointMirrorStuck, contract.AlertCheckpointMirrorFailing, contract.AlertCheckpointMirrorHeldByFloor:
+				out.CheckpointMirror = append(out.CheckpointMirror, alert)
+			}
+		}
 		for _, m := range v.Machines {
 			machine(m.ID)
 		}

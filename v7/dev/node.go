@@ -212,7 +212,13 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		}
 	}
 	if cfg.NASRoot != "" {
-		n.mirror = files.NewMirror(blobs, cfg.NASRoot, cfg.Clock, budget)
+		checkpoints := files.NewMirror(blobs, cfg.NASRoot, cfg.Clock, budget)
+		if mount := cfg.FileStore.Mount; mount != "" {
+			if rel, err := filepath.Rel(mount, cfg.NASRoot); err == nil && filepath.IsLocal(rel) {
+				n.cold.GuardMirror(checkpoints)
+			}
+		}
+		n.mirror = checkpoints
 	}
 	n.Handler = n.HandlerWith(cfg.API)
 	return n, nil

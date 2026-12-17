@@ -106,6 +106,15 @@ func Device(path string) (uint64, error) {
 	return uint64(serial), err
 }
 
+// FileDevice identifies the filesystem of an open file or directory.
+func FileDevice(file *os.File) (uint64, error) {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info); err != nil {
+		return 0, err
+	}
+	return uint64(info.VolumeSerialNumber), nil
+}
+
 // VolumeUsage measures the local volume by the GUID of the held handle.
 func VolumeUsage(file *os.File) (id string, free, total uint64, err error) {
 	const volumeNameGUID = 1

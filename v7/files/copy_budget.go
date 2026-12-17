@@ -19,7 +19,7 @@ type NASCopyBudget struct {
 	chunk int
 }
 
-// NewNASCopyBudget returns a shared budget, or nil when pacing is disabled.
+// NewNASCopyBudget paces background copies. A nonpositive rate disables pacing.
 func NewNASCopyBudget(bytesPerSecond int64, clock contract.Clock) *NASCopyBudget {
 	if bytesPerSecond <= 0 {
 		return nil

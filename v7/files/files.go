@@ -202,6 +202,17 @@ func copyVerifiedFile(src io.Reader, dest string, ref contract.FileRef) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
+	err = writeVerified(src, tmp, ref)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dest)
+}
+
+func writeVerified(src io.Reader, tmp *os.File, ref contract.FileRef) error {
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(drainingFile{newDrain(tmp, 0)}, h), io.LimitReader(src, ref.SizeBytes))
 	if err == nil && n == ref.SizeBytes {
@@ -215,16 +226,13 @@ func copyVerifiedFile(src io.Reader, dest string, ref contract.FileRef) error {
 			err = readErr
 		}
 	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
 	if err != nil {
 		return err
 	}
 	if n != ref.SizeBytes || hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
 		return ErrIntegrity
 	}
-	return os.Rename(tmp.Name(), dest)
+	return nil
 }
 
 // randomName is a collision-free temporary name component.

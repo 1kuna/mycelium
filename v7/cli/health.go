@@ -107,6 +107,9 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		}
 		fmt.Fprintln(&text, ".")
 	}
+	for _, alert := range report.CheckpointMirror {
+		fmt.Fprintln(&text, alert.Text)
+	}
 	if w := report.OldestReady; w != nil {
 		fmt.Fprintf(&text, "Oldest ready job %s has waited %s.\n", w.ID, report.Now.Sub(w.Since).Round(time.Second))
 	}
