@@ -71,6 +71,7 @@ func TestInstalledQueueMembers(t *testing.T) {
 	}
 	var bases [3]string
 	var nodes [3]*QueueNode
+	var servers [3]*httptest.Server
 	var clients [3]*client.Client
 	var done [3]chan error
 	var shutdown [3]context.CancelFunc
@@ -215,6 +216,7 @@ func TestInstalledQueueMembers(t *testing.T) {
 			public.Store(&handler)
 		}
 		server := httptest.NewServer(handler)
+		servers[i] = server
 		t.Cleanup(server.Close)
 		clients[i], err = client.New(client.Config{Queue: server.URL, Token: "test"})
 		check(err)
@@ -230,7 +232,9 @@ func TestInstalledQueueMembers(t *testing.T) {
 		start(i)
 	}
 	stopServices := func() {
-		cancel()
+		for _, stop := range shutdown {
+			stop()
+		}
 		for i, result := range done {
 			done[i] = nil
 			if result == nil {
@@ -380,7 +384,7 @@ func TestInstalledQueueMembers(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	confirmed := false
+	var successor *QueueNode
 	for i, node := range nodes {
 		if node.routes.member.LeaderTerm() != 0 {
 			restart, err := node.routes.release.Converge(ctx, node.Queue)
@@ -395,7 +399,7 @@ func TestInstalledQueueMembers(t *testing.T) {
 			}
 			_, err = clients[i].Cancel(ctx, retry.ID)
 			check(err)
-			confirmed = true
+			successor = node
 			value, err := node.Queue.Setting(ctx, contract.SettingRelease)
 			check(err)
 			var held install.Release
@@ -406,20 +410,25 @@ func TestInstalledQueueMembers(t *testing.T) {
 			break
 		}
 	}
-	if !confirmed {
+	if successor == nil {
 		t.Fatal("no elected leader")
 	}
 	if workers != nil {
 		workers.finish(ctx, release)
 	}
-	stopServices()
-	var at uint64
-	for _, node := range nodes {
-		at = max(at, node.data.Current().Index)
+	// Join request handlers and background services while Raft can still
+	// commit resolutions for proposals whose callers were canceled.
+	front.Close()
+	for _, server := range servers {
+		server.Close()
 	}
+	stopServices()
+	member := successor.routes.member
+	root, err := member.Barrier(ctx, member.LeaderTerm())
+	check(err)
 	var dirs []string
 	for _, node := range nodes {
-		check(node.data.AwaitIndex(t.Context(), at))
+		check(node.data.AwaitIndex(ctx, root.Index))
 		dirs = append(dirs, filepath.Join(filepath.Dir(node.cfg.DB), "member"))
 	}
 	for _, node := range nodes {
