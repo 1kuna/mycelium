@@ -304,12 +304,29 @@ func TestPagedDropsReaderBehindWrites(t *testing.T) {
 	key := Key{Space: Fact, Owner: 1}
 	update(t, s, func(b *Batch) error { return b.Put(key, 0, length, pattern('x')) })
 	s.limits.PinnedBytes = 2 * length
+	replyCtx, reply := WithReplyRead(ctx, false)
+	defer reply.Close()
+	s.CaptureReply(replyCtx)
 	err := s.Read(ctx, func(v *View) error {
 		for i := range 2 {
 			update(t, s, func(b *Batch) error { return b.Put(key, 0, length, pattern('y'+byte(i))) })
+			if i == 1 {
+				if cause := context.Cause(v.Context()); !errors.Is(cause, ErrBusy) {
+					t.Errorf("publication left stale reader context usable: %v", cause)
+				}
+				if stats := s.Stats(); stats.PinnedBytes != 0 || stats.Current[response] != streamBytes {
+					t.Errorf("drop must release the pin and retain the active read buffer: %+v", stats)
+				}
+			}
 			if err := s.Read(ctx, func(v *View) error { return v.Copy(key, io.Discard) }); err != nil {
 				return fmt.Errorf("head reader %d: %w", i, err)
 			}
+		}
+		if err := reply.Read(ctx, func(*View) error {
+			t.Error("dropped reply entered its read callback")
+			return nil
+		}); !errors.Is(err, ErrBusy) {
+			t.Errorf("read started after its pin was dropped: %v", err)
 		}
 		return v.Copy(key, io.Discard)
 	})

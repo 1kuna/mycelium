@@ -230,8 +230,24 @@ type pin struct {
 	order   uint64 // publication order
 	mark    int64  // bytes written when this generation was published
 	readers int
-	ctx     context.Context
-	drop    context.CancelCauseFunc
+	cause   error
+	active  map[context.Context]context.CancelCauseFunc
+}
+
+// The caller holds s.mu. Cancel before releasing the publication lock so
+// a reader cannot fetch another page after its generation loses protection.
+func (p *pin) drop(cause error) {
+	if p.cause != nil {
+		return
+	}
+	if cause == nil {
+		cause = context.Canceled
+	}
+	p.cause = cause
+	for _, cancel := range p.active {
+		cancel(cause)
+	}
+	p.active = nil
 }
 
 func (s *Store) oldest() *pin {
@@ -267,8 +283,7 @@ func (s *Store) pinHead() (*pin, generation, <-chan struct{}, func()) {
 	changed := s.changed
 	p := s.pins[g.id]
 	if p == nil {
-		p = &pin{generation: g, order: s.order, mark: s.headMark}
-		p.ctx, p.drop = context.WithCancelCause(context.Background())
+		p = &pin{generation: g, order: s.order, mark: s.headMark, active: make(map[context.Context]context.CancelCauseFunc)}
 		s.pins[g.id] = p
 	}
 	p.readers++
@@ -373,11 +388,18 @@ func (s *Store) readPin(ctx context.Context, readers *sql.DB, p *pin, g generati
 	// reservation remains charged until the consumer actually returns.
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	stopDrop := context.AfterFunc(p.ctx, func() { cancel(context.Cause(p.ctx)) })
-	defer stopDrop()
-	if cause := context.Cause(p.ctx); cause != nil {
+	s.mu.Lock()
+	if cause := p.cause; cause != nil {
 		cancel(cause)
+	} else {
+		p.active[ctx] = cancel
 	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(p.active, ctx)
+		s.mu.Unlock()
+	}()
 	stop := context.AfterFunc(ctx, unpin)
 	defer stop()
 	defer unpin()
