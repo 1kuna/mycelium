@@ -121,6 +121,9 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if term == 0 {
 		return shared.ErrUnavailable
 	}
+	if resume, ok := body.(resumeInput); ok && resume.term != term {
+		return shared.ErrUnavailable
+	}
 
 	if submit, ok := body.(contract.SubmitRequest); ok {
 		raw, err := json.Marshal(submit.Spec)
