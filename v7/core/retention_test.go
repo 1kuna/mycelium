@@ -139,6 +139,130 @@ func TestDetachedSharedInput(t *testing.T) {
 	t.Run("imported", func(t *testing.T) { checkDetachedSharedInput(t, true) })
 }
 
+func TestDetachedNativeFamilyPayloads(t *testing.T) {
+	env := newEnv(t)
+	e, _, _ := migrateCommands(t, env)
+	now := t0
+	choices := func() command.Facts {
+		f := workerChoices(e, 2)
+		f.Clock, f.Arrival = now.UnixNano(), now.UnixNano()
+		return f
+	}
+	submit := func(s contract.Spec) string {
+		got, _ := jobCommandAt(t, e, command.Request{Op: command.Submit}, s, choices())
+		var id string
+		must(t, json.Unmarshal(got.Result, &id))
+		return id
+	}
+	s := spec("split")
+	s.SubmissionKey = "native-family"
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "one"}}}
+	s.Files = contract.FileManifest{"shared": ref(7), piecePrefix + "one/shared": ref(8)}
+	s.SharedInputs = map[string]contract.SharedInput{"data": {NAS: "archive", Manifest: contract.FileManifest{"input": ref(6)}}}
+	s.Outputs = map[string]string{"out": "out"}
+	parent := submit(s)
+	round := workerRound(1)
+	round.ControlBytes, round.SetupPermits = contract.ControlBytes, 1
+	check := func() contract.CheckinReply {
+		round.Sample.At = now
+		got, root, err := workerCommandAt(t, e, command.Checkin, round, choices())
+		must(t, err)
+		var reply contract.CheckinReply
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			var err error
+			reply, err = got.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: 2}, root)
+			return err
+		}))
+		round.Round++
+		round.Sample.Sequence++
+		return reply
+	}
+	check()
+	applyEvent(t, e, command.Event{Op: command.Plan}, choices())
+	round.Staged = check().Offers
+	if len(round.Staged) != 1 {
+		t.Fatalf("expected one staged piece, got %d", len(round.Staged))
+	}
+	start := find(check(), contract.ActStart)
+	if start == nil {
+		t.Fatal("piece did not start")
+	}
+	code := 0
+	out := ref(9)
+	_, _, err := workerCommandAt(t, e, command.Complete, contract.AttemptResult{
+		Ref: start.Ref, Machine: round.Machine, Session: round.Session, Released: true,
+		Success: true, ExitCode: &code, Outcome: contract.OutcomeAccepted, Outputs: contract.FileManifest{"out": out},
+	}, choices())
+	must(t, err)
+	drainFileRenewals(t, e)
+	consumerSpec := spec("consume")
+	consumerSpec.After = &contract.PieceDependency{Job: parent, Outputs: map[string]string{"input": "one/out"}}
+	consumer := submit(consumerSpec)
+	otherSpec := spec("other")
+	otherSpec.Files = contract.FileManifest{"distinct": ref(10)}
+	other := submit(otherSpec)
+
+	var ranges []paged.Key
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		p, err := loadJob(v, parent)
+		if err != nil {
+			return err
+		}
+		child, err := loadJob(v, start.Ref.Job)
+		if err != nil {
+			return err
+		}
+		if p.State != contract.StateSucceeded || p.SpecRef == 0 || child.SpecRef != p.SpecRef ||
+			p.OutputRef != p.SpecRef || p.Outputs["one/out"] != out || child.Outputs["out"] != out {
+			t.Fatal("missing native family spec or accepted outputs")
+		}
+		ranges = []paged.Key{
+			{Space: paged.JobSpec, Owner: p.SpecRef}, {Space: paged.Manifest, Owner: p.SpecRef},
+			{Space: paged.SharedInput, Owner: p.SpecRef},
+			{Space: paged.Shadow, Owner: p.SpecRef}, {Space: paged.LaunchFiles, Owner: p.SpecRef},
+			{Space: paged.Output, Owner: p.OutputRef}, {Space: paged.Name, Owner: p.OutputRef},
+			{Space: paged.Output, Owner: child.OutputRef}, {Space: paged.Name, Owner: child.OutputRef},
+		}
+		return nil
+	}))
+	checkRanges := func(present bool) {
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			for _, key := range ranges {
+				entry, err := v.Seek(key)
+				if err != nil && err != io.EOF {
+					return err
+				}
+				if found := entry.Space == key.Space && entry.Owner == key.Owner; found != present {
+					t.Errorf("range %v present=%t, wanted %t", key, found, present)
+				}
+			}
+			live, err := loadJob(v, other)
+			if err != nil {
+				return err
+			}
+			count := 0
+			err = live.streamFiles(v, func(name string, got contract.FileRef) error {
+				if name != "distinct" || got != ref(10) {
+					t.Fatalf("unrelated retained input %q: %v", name, got)
+				}
+				count++
+				return nil
+			})
+			if count != 1 {
+				t.Errorf("unrelated retained manifest contains %d files, want 1", count)
+			}
+			return err
+		}))
+	}
+	now = now.Add(RecordRetention + time.Hour)
+	drainExpired(t, e)
+	checkRanges(true)
+	jobCommandAt(t, e, command.Request{Op: command.Cancel, First: consumer}, nil, choices())
+	drainFileRenewals(t, e)
+	drainExpired(t, e)
+	checkRanges(false)
+}
+
 func checkDetachedSharedInput(t *testing.T, imported bool) (*executor, command.Event) {
 	e := newEnv(t)
 	protected := e.submit(spec("protected"))
