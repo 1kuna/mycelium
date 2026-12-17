@@ -401,6 +401,7 @@ type fakeProber struct {
 	clock contract.Clock
 	pause time.Duration
 	sig   chan contract.HostSignal
+	inv   *contract.Inventory
 
 	mu          sync.Mutex
 	sample      contract.Sample
@@ -410,6 +411,9 @@ type fakeProber struct {
 }
 
 func (p *fakeProber) Inventory(context.Context) (contract.Inventory, error) {
+	if p.inv != nil {
+		return *p.inv, nil
+	}
 	return contract.Inventory{
 		Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}},
 		LogicalCPUs: 8,
@@ -632,18 +636,27 @@ type harness struct {
 }
 
 func newHarness(t *testing.T) *harness {
+	h := makeHarness(t)
+	h.boot()
+	return h
+}
+
+func makeHarness(t *testing.T) *harness {
 	h := &harness{t: t, root: t.TempDir(), clock: contract.NewFakeClock(time.Unix(1_000_000, 0)), ev: &events{}}
 	h.api = &fakeAPI{ev: h.ev, stale: map[contract.AttemptRef]bool{}}
 	h.runner = &fakeRunner{ev: h.ev, adopt: map[contract.AttemptRef]*fakeProc{}}
 	h.prober = &fakeProber{clock: h.clock}
 	h.xfer = &fakeTransfer{blobs: map[string][]byte{}}
-	h.boot()
 	return h
 }
 
 // boot starts a worker process over the harness's state root.
 func (h *harness) boot() {
-	w, err := newWorker(h.config())
+	h.bootWith(h.config())
+}
+
+func (h *harness) bootWith(cfg Config) {
+	w, err := newWorker(cfg)
 	if err != nil {
 		h.t.Fatal(err)
 	}
