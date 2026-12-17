@@ -265,19 +265,6 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, false, err
 		}
 	}
-	// Attempt-local installs and explicit wheel images have no ordinary
-	// shared disk admission. Reserve before journaling and downloading.
-	if c.sweep != nil && !req.Recipe.IsolatedImage() && (req.Recipe.LockedWheels() || req.PrivateRoot != "") {
-		write := ctx
-		if !req.AttemptOnly {
-			write = files.WithWriteContent(ctx, "env/"+recipe)
-		}
-		hold, err := c.sweep.Need(write, c.root, c.measuredBytes(recipe))
-		if err != nil {
-			return marker{}, false, err
-		}
-		defer hold.Release()
-	}
 	if resolved.document == nil {
 		if err := c.startPublicImage(ctx, req, recipe); err != nil {
 			return marker{}, false, err
@@ -298,6 +285,23 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 		}
 		c.holdPublic(m.Key)
 		return m, false, nil
+	}
+	// Peer images reserve their archive and destination in installImage.
+	// Charge a local build only once that is the work we are about to do.
+	if c.sweep != nil {
+		write := ctx
+		if !req.AttemptOnly {
+			write = files.WithWriteContent(ctx, "env/"+recipe)
+		}
+		bytes := max(c.measuredBytes(recipe), req.Recipe.StagingEstimate)
+		if bytes == 0 {
+			bytes = req.Recipe.BuildDisk(nil)
+		}
+		hold, err := c.sweep.Need(write, c.root, bytes)
+		if err != nil {
+			return marker{}, false, err
+		}
+		defer hold.Release()
 	}
 	m, reused, err := c.buildPublic(ctx, req, logs, resolved)
 	if err == nil && resolved.document != nil {
