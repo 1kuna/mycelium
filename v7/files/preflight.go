@@ -3,7 +3,9 @@ package files
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path"
+	"slices"
 
 	"mycelium/v7/contract"
 )
@@ -14,7 +16,7 @@ import (
 func CheckInputs(root string) func(context.Context, contract.Spec) []error {
 	return func(ctx context.Context, s contract.Spec) []error {
 		var findings []error
-		for _, name := range sortedKeys(s.SharedInputs) {
+		for _, name := range slices.Sorted(maps.Keys(s.SharedInputs)) {
 			if ctx.Err() != nil {
 				return append(findings, ctx.Err())
 			}
@@ -51,7 +53,7 @@ func CheckInputs(root string) func(context.Context, contract.Spec) []error {
 			ref := contract.FileRef{SHA256: in.SHA256, SizeBytes: in.SizeBytes}
 			switch {
 			case len(in.Manifest) > 0:
-				for _, member := range sortedKeys(in.Manifest) {
+				for _, member := range slices.Sorted(maps.Keys(in.Manifest)) {
 					if !cleanName(member) {
 						report("input_invalid", fmt.Sprintf("manifest member %q needs a clean relative path", member))
 						continue
@@ -75,7 +77,7 @@ func CheckInputs(root string) func(context.Context, contract.Spec) []error {
 				}
 			}
 		}
-		for _, name := range sortedKeys(s.ModelSnapshots) {
+		for _, name := range slices.Sorted(maps.Keys(s.ModelSnapshots)) {
 			m := s.ModelSnapshots[name]
 			if err := validateModel(m); err != nil {
 				cause, _ := CauseOf(err)

@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -127,7 +128,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 			findings = append(findings, nameInput(fmt.Sprintf("source bundle %s", l.Source.SHA256), err))
 		}
 	}
-	for _, dest := range sortedKeys(l.Inputs) {
+	for _, dest := range slices.Sorted(maps.Keys(l.Inputs)) {
 		ref := l.Inputs[dest]
 		n, err := s.stageFile(ctx, ref, dir, dest)
 		out.Bytes += n
@@ -136,7 +137,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 			continue
 		}
 	}
-	for _, name := range sortedKeys(l.SharedInputs) {
+	for _, name := range slices.Sorted(maps.Keys(l.SharedInputs)) {
 		in := l.SharedInputs[name]
 		path, n, err := s.shared(ctx, in, dir)
 		out.Bytes += n
@@ -146,7 +147,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		}
 		out.Env[contract.EnvInputPrefix+strings.ToUpper(name)] = path
 	}
-	for _, name := range sortedKeys(l.Models) {
+	for _, name := range slices.Sorted(maps.Keys(l.Models)) {
 		model := l.Models[name]
 		path, n, err := s.model(ctx, model, dir)
 		out.Bytes += n
@@ -261,15 +262,6 @@ func nameInput(subject string, err error) error {
 	}
 	cause.Reason = subject
 	return &contract.CauseError{Cause: cause, Err: err}
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 // ---- Shared inputs ----------------------------------------------------------
@@ -449,7 +441,7 @@ func (s *Stager) readManifest(rel string, ref contract.FileRef, unpacked int64) 
 func (s *Stager) copyTree(rel string, m contract.FileManifest, dest string) (uint64, error) {
 	var n uint64
 	var findings []error
-	for _, name := range sortedKeys(m) {
+	for _, name := range slices.Sorted(maps.Keys(m)) {
 		ref := m[name]
 		if !cleanName(name) || !validRef(ref) {
 			findings = append(findings, nameInput(fmt.Sprintf("manifest member %q", name),
@@ -613,7 +605,7 @@ func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
 		_, _, err := s.file(ctx, *l.Source, dir, s.fromQueue(ctx, *l.Source))
 		errs = append(errs, err)
 	}
-	for _, dest := range sortedKeys(l.Inputs) {
+	for _, dest := range slices.Sorted(maps.Keys(l.Inputs)) {
 		ref := l.Inputs[dest]
 		if !validRef(ref) {
 			continue
@@ -621,11 +613,11 @@ func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
 		_, _, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
 		errs = append(errs, err)
 	}
-	for _, name := range sortedKeys(l.SharedInputs) {
+	for _, name := range slices.Sorted(maps.Keys(l.SharedInputs)) {
 		_, _, err := s.shared(ctx, l.SharedInputs[name], dir)
 		errs = append(errs, err)
 	}
-	for _, name := range sortedKeys(l.Models) {
+	for _, name := range slices.Sorted(maps.Keys(l.Models)) {
 		_, _, err := s.model(ctx, l.Models[name], dir)
 		errs = append(errs, err)
 	}

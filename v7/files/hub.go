@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -149,7 +151,7 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string
 		total += uint64(max(size, 0))
 	}
 	var missing []string
-	for _, name := range sortedKeys(want) {
+	for _, name := range slices.Sorted(maps.Keys(want)) {
 		if want[name] {
 			missing = append(missing, fmt.Sprintf("%q", name))
 		}

@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -343,7 +345,7 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 	cp := *l.Resume
 	prefix := contract.CheckpointGenerationDir + strconv.FormatInt(cp.Generation, 10) + "/"
 	var findings []error
-	for _, name := range sortedKeys(cp.Files) {
+	for _, name := range slices.Sorted(maps.Keys(cp.Files)) {
 		ref := cp.Files[name]
 		subject := fmt.Sprintf("checkpoint generation %d, file %q (%s)", cp.Generation, name, ref.SHA256)
 		if !strings.HasPrefix(name, prefix) || !cleanName(name) || !validRef(ref) {

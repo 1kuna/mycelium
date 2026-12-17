@@ -1651,16 +1651,16 @@ func TestCommandMigratedJobs(t *testing.T) {
 				})
 			}
 		}
-		if _, _, err := e.data.Step(ctx, x.binding, 0, run(63)); err != nil {
+		if _, _, err := e.data.StepIndexed(ctx, x.binding, 0, run(63)); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := e.data.Step(ctx, x.binding, 0, run(62)); err != nil {
+		if _, _, err := e.data.StepIndexed(ctx, x.binding, 0, run(62)); err != nil {
 			t.Fatal(err)
 		}
 		if st := e.data.Stats(); st.StepReads != 63 || st.StepWrites != 1 {
 			t.Fatalf("archive accounting: %+v", st)
 		}
-		if _, _, err := e.data.Step(ctx, x.binding, 0, run(63)); !errors.Is(err, paged.ErrBusy) || e.data.Current() != x.binding.Base {
+		if _, _, err := e.data.StepIndexed(ctx, x.binding, 0, run(63)); !errors.Is(err, paged.ErrBusy) || e.data.Current() != x.binding.Base {
 			t.Fatalf("archive exceeded the step budget: %v", err)
 		}
 	})
