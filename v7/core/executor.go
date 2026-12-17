@@ -31,7 +31,6 @@ type executor struct {
 	statusPeaks     statusPeakIndex
 	extensions      extensionRows
 	live            liveJobs
-	control         atomic.Pointer[plannerState]
 	retention       retentionImage
 	alerts          func(contract.View) []contract.Alert
 	install         orderedInstaller
@@ -115,7 +114,7 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 	// A timer decision can enter the custody cascade, which needs the
 	// finished-job index at this exact base. Placement with a control
 	// image has its own live rows and never enters that cascade.
-	if e.control.Load() == nil || in.Op != command.Plan {
+	if e.planner() == nil || in.Op != command.Plan {
 		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return nil
@@ -220,7 +219,7 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 		a.importedRecipes = *recipes
 	}
 	a.importedRecipesPending = e.returned && a.importedRecipes == nil
-	a.control = e.control.Load()
+	a.control = e.planner()
 	keep := false
 	defer func() {
 		if !keep {
@@ -465,7 +464,7 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	var next *plannerState
 	var updateRetention func()
 	var changed []paged.Key
-	control := x.owner.control.Load()
+	control := x.owner.planner()
 	opening := x.owner.startupEdits != nil
 	retention, building := x.owner.retention.beginPublication()
 	published := false
@@ -505,7 +504,7 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 			return err
 		}
 	}
-	if err := x.owner.data.PublishWithChanges(ctx, x.binding, x.seal, match, prepare); err != nil {
+	if err := x.owner.data.PublishWithChanges(ctx, x.binding, x.seal, match, prepare, func() any { return next }); err != nil {
 		return err
 	}
 	if fence {
@@ -515,9 +514,6 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 		for _, key := range changed {
 			x.owner.startupEdits[key] = true
 		}
-	}
-	if next != nil {
-		x.owner.control.Store(next)
 	}
 	published = true
 

@@ -26,31 +26,34 @@ func (m marker) needsWheelCheck() bool {
 	return !m.WheelRecordsChecked && (m.Backend == "" || m.Backend == "uv") && m.Activation["VIRTUAL_ENV"] != ""
 }
 
-// checkCachedWheels migrates a previously published uv environment under
-// its key lock. Only an unreferenced, invalid tree can be evicted.
-func (c *Cache) checkCachedWheels(ctx context.Context, key string, logs io.Writer) error {
+// readCheckedWheels reads the publication under its key lock and verifies
+// legacy uv markers once. An unreferenced, invalid tree can be evicted.
+func (c *Cache) readCheckedWheels(ctx context.Context, key string, logs io.Writer) (marker, error) {
 	dir := c.envDir(key)
 	m, err := readMarker(dir)
-	if err != nil || m.Key != key || !m.needsWheelCheck() {
-		return nil
+	if err != nil || m.Key != key {
+		return marker{}, nil
+	}
+	if !m.needsWheelCheck() {
+		return m, nil
 	}
 	if err := checkWheelRecords(ctx, dir, m); err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return marker{}, ctx.Err()
 		}
 		log.Printf("worker: environment %q: cached wheel verification: %.1024q", short(key), err.Error())
 		if removeErr := c.removeEnvironment(key); removeErr != nil {
-			return fmt.Errorf("environment %s has invalid wheel records: %w", short(key), errors.Join(err, removeErr))
+			return marker{}, fmt.Errorf("environment %s has invalid wheel records: %w", short(key), errors.Join(err, removeErr))
 		}
 		fmt.Fprintf(logs, "environment %s: evicted incomplete wheel install\n", short(key))
-		return nil
+		return marker{}, nil
 	}
 	m.WheelRecordsChecked = true
 	b, err := json.Marshal(m)
 	if err != nil {
-		return err
+		return marker{}, err
 	}
-	return writeFile(filepath.Join(dir, markerFile), b)
+	return m, writeFile(filepath.Join(dir, markerFile), b)
 }
 
 func (c *Cache) checkCachedEnvironments(ctx context.Context, logs io.Writer) error {
@@ -70,7 +73,8 @@ func (c *Cache) checkCachedEnvironments(ctx context.Context, logs io.Writer) err
 			continue
 		}
 		if unlock, ok := c.tryLockKey(d.Name()); ok {
-			failures = errors.Join(failures, c.checkCachedWheels(ctx, d.Name(), logs))
+			_, err := c.readCheckedWheels(ctx, d.Name(), logs)
+			failures = errors.Join(failures, err)
 			unlock()
 		}
 	}

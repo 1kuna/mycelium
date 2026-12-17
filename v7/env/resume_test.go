@@ -209,7 +209,7 @@ func TestCachedWheelEvictionKeepsPathsOutOfJobLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	if err := c.checkCachedWheels(t.Context(), key, &logs); err != nil {
+	if _, err := c.readCheckedWheels(t.Context(), key, &logs); err != nil {
 		t.Fatal(err)
 	}
 	if got := logs.String(); got != "environment fixture: evicted incomplete wheel install\n" {

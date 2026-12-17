@@ -280,6 +280,17 @@ old reader. No permanent second writer or live shadow grants.
 | 5. Give jobs their place | Replay the proposed order, then switch submit, reprioritize, planning, preemption, health and skill together. Delete project-weight priority and independent displacement rules. | An urgent job overtakes low work across projects. Disjoint work continues. Replay real snapshots and swaps with no rank, memory or production violations and at least today's fill (MY-71). Verify full interactive grace. |
 | 6. Unify preparation and failure handling | Route warm and cold setup through the same resource accounting. Remove duplicated checks on unchanged immutable content and retire each arbitrary failure rule in #3437 as its evidence-based replacement lands. | Slow valid build, full volume, changed driver, broken lock, delayed sample and interrupted upload each take the intended path. Other work uses the free GPU. One actionable wake for a terminal error. |
 
+The projection's WAL still uses SQLite automatic passive checkpointing.
+A released SQL snapshot lets a serving commit backfill and recycle
+frames. Application generation pins normally span separate bounded SQL
+read steps, so retaining an application generation does not by itself
+hold a long SQL snapshot. The 1,024-frame checkpoint trigger, 8 MiB journal size target after reset
+and 16 MiB disk reserve guide normal sizing. A held SQL snapshot can prevent recycling, and a background
+checkpointer can keep up in frames without catching the tip under sustained
+commits. A hard bound at the writer would need backpressure or a change in
+where durable writes land. Mandatory sync still depends on device latency,
+and WAL size remains conditional on checkpoint progress.
+
 Use focused laptop regressions on each change, the release batch suite
 and required independent review for custody, data and concurrency.
 Verify the shipped revision against normal CLI and worker entry points.

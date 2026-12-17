@@ -79,7 +79,7 @@ func TestReturnedMemberServesBeforeReadingHistory(t *testing.T) {
 			server := httptest.NewServer(api.Handler(m, env.blobs, api.Options{Token: "fixture"}))
 			defer server.Close()
 			t.Logf("listener open after %v, %d pages and %d records read before listen with %d retained jobs", time.Since(start), opening.Pages.Load(), opening.Records.Load(), retained)
-			if m.exec.control.Load() != nil || opening.Records.Load() > 4 || opening.Pages.Load() > 1 {
+			if m.exec.planner() != nil || opening.Records.Load() > 4 || opening.Pages.Load() > 1 {
 				t.Fatal("queue read retained history before opening its listener")
 			}
 			c, err := client.New(client.Config{Queue: server.URL, Token: "fixture", HTTP: server.Client()})
@@ -99,7 +99,7 @@ func TestReturnedMemberServesBeforeReadingHistory(t *testing.T) {
 			later, err := c.Submit(ctx, spec("python", "concurrent.py"), "")
 			must(t, err)
 			must(t, owner.publishPlanner(projection))
-			state := m.exec.control.Load()
+			state := m.exec.planner()
 			if state.index != data.Current().Index || state.byID[job.ID] == nil || state.byID[later.ID] == nil || len(state.hosts) != 1 || len(state.obs) != retained {
 				t.Fatalf("startup catch-up lost an accepted change or retained observation")
 			}
