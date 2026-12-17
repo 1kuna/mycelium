@@ -1384,16 +1384,6 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	j.Starts++
 	j.Refused = maps.Clone(j.Refused)
 	delete(j.Refused, a.Machine)
-	if routes := j.LaunchFailures[a.Machine]; q.retryTransientLaunch() && legacyLaunchBusy(routes[a.VariantKey]) {
-		j.LaunchFailures = maps.Clone(j.LaunchFailures)
-		routes = maps.Clone(routes)
-		delete(routes, a.VariantKey)
-		if len(routes) == 0 {
-			delete(j.LaunchFailures, a.Machine)
-		} else {
-			j.LaunchFailures[a.Machine] = routes
-		}
-	}
 	if _, held := j.DiskRetries[a.Machine]; held {
 		j.DiskRetries = maps.Clone(j.DiskRetries)
 		delete(j.DiskRetries, a.Machine)

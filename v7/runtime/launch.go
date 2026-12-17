@@ -97,7 +97,7 @@ func launchCause(code string) *contract.Cause {
 	case contract.CauseMemoryHeadroom:
 		c.Reason = "the worker ran out of memory during launch"
 	case contract.CauseLaunchBusy:
-		c.Reason = contract.LaunchBusyReason
+		c.Reason = "the worker could not acquire a file or process resource during launch"
 	case launchUnavailable:
 		c.Reason = "the worker's required launch or isolation facility is unavailable"
 	default:

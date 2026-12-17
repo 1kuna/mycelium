@@ -434,6 +434,7 @@ type custodyInputRow struct {
 }
 
 type custodyEffects struct {
+	returned     bool
 	peerAttempts map[string]*store.Attempt
 	forget       string
 	slots        []peerSlot
@@ -1084,7 +1085,6 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 
 func (s *custodyStep) decide() error {
 	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
-	q.returned = s.req.returned
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
 	q.plan, q.buildTiers = s.req.custodyBase.plan, s.req.custodyBase.buildTiers
 	jobs := map[string]pagedJob{}
@@ -1115,7 +1115,7 @@ func (s *custodyStep) decide() error {
 			q.machines[id] = m
 		}
 	}
-	effects := custodyEffects{seed: s.f.Seed, slots: s.slots, peerAttempts: s.peerAttempts}
+	effects := custodyEffects{returned: s.req.returned, seed: s.f.Seed, slots: s.slots, peerAttempts: s.peerAttempts}
 	var write *txn
 	d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
 		var err error

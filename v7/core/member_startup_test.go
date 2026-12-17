@@ -15,14 +15,13 @@ import (
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
 
 func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
-	for _, scenario := range []string{"sole route", "eligible peer", "legacy hold"} {
+	for _, scenario := range []string{"sole route", "eligible peer"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			e := newEnv(t)
@@ -39,25 +38,6 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			report := workerRound(1)
 			report.ControlBytes, report.Version, report.TerminalGeneration = contract.ControlBytes, version, "returned-launch-fixture"
 			report.Sample.Sequence = report.Round
-			var jobID string
-			if scenario == "legacy hold" {
-				jobID = "legacy-launch"
-				s := spec("train")
-				variants, err := environment.Variants(s, nil)
-				must(t, err)
-				key := contract.VariantKeyOn(variants[0], inventory.KindFor(variants[0].Target))
-				writer, err := store.OpenPagedStandalone(ctx, dir, limits, root, paged.Format)
-				must(t, err)
-				must(t, writer.Write(ctx, t0.UnixNano(), func(tx *store.PagedTx) error {
-					return tx.PutJob(&store.PagedJob{Job: store.Job{ID: jobID, Spec: s, State: contract.StateQueued, Queued: t0, Revision: 1, Attempt: 1,
-						LaunchFailures: map[string]map[string]contract.LaunchFailure{report.Machine: {key: {
-							Session: report.Session, Version: version, Fingerprint: report.Inventory.Fingerprint,
-							Detail: contract.LaunchBusyReason + ". Last completed step: requested the process launch",
-						}}},
-					}})
-				}))
-				must(t, writer.Close())
-			}
 			pub, key, err := ed25519.GenerateKey(rand.Reader)
 			must(t, err)
 			profile := contract.QueueCluster{Cluster: hex.EncodeToString(clusterID[:]), SealKey: pub}
@@ -91,6 +71,9 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			send(report)
 			report.Inventory = nil
 			must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+			job, err := m.Submit(ctx, contract.SubmitRequest{Spec: spec("train")})
+			must(t, err)
+			jobID := job.ID
 			planNext := func() {
 				t.Helper()
 				e.clock.Advance(memberPlanEvery)
@@ -117,27 +100,7 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 				}
 				return d.Ref
 			}
-			if jobID == "" {
-				job, err := m.Submit(ctx, contract.SubmitRequest{Spec: spec("train")})
-				must(t, err)
-				jobID = job.ID
-			}
 			must(t, m.Tick(ctx))
-			if scenario == "legacy hold" {
-				ref := start(&report)
-				if ref.Job != jobID || ref.Attempt != 2 {
-					t.Fatalf("old busy hold kept the sole route blocked: %+v", ref)
-				}
-				next(&report, running(ref))
-				must(t, m.read(ctx, func(v *paged.View) error {
-					job, err := loadControl(v, jobID)
-					if err == nil && len(job.LaunchFailures) != 0 {
-						t.Fatalf("successful launch left the old transient hold: %+v", job.LaunchFailures)
-					}
-					return err
-				}))
-				return
-			}
 			first := start(&report)
 			peer := workerRound(1)
 			peer.TerminalGeneration, peer.Version, peer.ControlBytes = generation.Generation, version, contract.ControlBytes
@@ -147,7 +110,7 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 				send(peer)
 				peer.Inventory = nil
 			}
-			cause := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseLaunchBusy, Reason: contract.LaunchBusyReason + ": too many open files"}
+			cause := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseLaunchBusy, Reason: "the worker could not acquire a file or process resource during launch: too many open files"}
 			exited := contract.AttemptReport{Ref: first, Phase: contract.PhaseExited}
 			next(&report, exited)
 			must(t, m.Complete(ctx, contract.AttemptResult{Ref: first, Machine: report.Machine, Session: report.Session,
@@ -187,7 +150,7 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			finished := e.clock.Now()
 			must(t, m.Complete(ctx, contract.AttemptResult{Ref: second, Machine: candidate.Machine, Session: candidate.Session,
 				Success: true, Outcome: contract.OutcomeAccepted, Released: true, StartedAt: &finished}))
-			job, err := m.Job(ctx, jobID)
+			job, err = m.Job(ctx, jobID)
 			must(t, err)
 			if job.State != contract.StateSucceeded || job.Starts != 1 || job.InfrastructureRetries != 0 {
 				t.Fatalf("unexpected completion: %+v", job)

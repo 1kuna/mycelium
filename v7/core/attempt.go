@@ -188,7 +188,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
-	case a.StartedAt == nil && launchWait && q.retryTransientLaunch():
+	// Voters keep replaying the original decision until a separate activation.
+	case a.StartedAt == nil && launchWait && (w.custody == nil || w.custody.returned):
 		j.Cause = cause
 		recordRefusal(j, a.Machine)
 		detail := cmp.Or(cause.Reason, causeText(cause))
