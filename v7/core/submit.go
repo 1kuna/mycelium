@@ -777,8 +777,13 @@ func validate(s contract.Spec) error {
 		findings = append(findings, fieldErr(contract.CodeRequestInvalid, "memory_limit_gb", "memory_limit_gb must be positive"))
 	}
 	if f := s.FanOut; f != nil {
-		if len(f.Pieces) == 0 || len(f.Pieces) > 256 || f.MaxConcurrency < 0 || f.MaxConcurrency > 256 {
+		// The persisted demand membership encodes the parent and up to
+		// 256 pieces. Concurrency can never exceed the pieces available.
+		if len(f.Pieces) == 0 || len(f.Pieces) > 256 {
 			findings = append(findings, fieldErr(contract.CodeRequestInvalid, "pieces", "pieces takes 1 to 256 pieces"))
+		}
+		if f.MaxConcurrency < 0 {
+			findings = append(findings, fieldErr(contract.CodeRequestInvalid, "max_concurrency", "max_concurrency must be nonnegative"))
 		}
 		seen := map[string]bool{}
 		for _, p := range f.Pieces {
