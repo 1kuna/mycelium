@@ -1191,3 +1191,46 @@ func (e *executor) planDemand(v *paged.View) (map[string]string, error) {
 	// Keep the sealed checkpoint for retries of this exact command.
 	return out, nil
 }
+
+func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
+	ctx := t.Context()
+	r := testExecutor(t, t.TempDir())
+	commandBase(t, r)
+	s := spec("train")
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{
+		{Key: "base"}, {Key: "same"}, {Key: "args", Args: []string{"--smaller"}}, {Key: "overlay"}, {Key: "again"},
+	}}
+	s.Files = contract.FileManifest{"input": ref(1), piecePrefix + "overlay/input": ref(2)}
+	f := workerChoices(r, 2)
+	got, _ := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, f)
+	var parent string
+	must(t, json.Unmarshal(got.Result, &parent))
+
+	must(t, r.data.ReadDecision(ctx, func(v *paged.View) error {
+		q, _, _, err := r.planImage(v, f)
+		if err != nil {
+			return err
+		}
+		projected, err := loadPlanner(v, f.Term)
+		if err != nil {
+			return err
+		}
+		family := q.jobs[parent]
+		if family == nil || len(family.Children) != len(s.FanOut.Pieces) {
+			t.Fatal("missing fan-out")
+		}
+		for i, id := range family.Children {
+			piece := s.FanOut.Pieces[i]
+			want := pieceSpec(family.Spec, piece)
+			want.Files = pieceFiles(s.Files, piece.Key)
+			expected := memoryRecipe(want)
+			if got := q.jobs[id].MemoryRecipe; got != expected {
+				t.Errorf("replay recipe for %s = %s, want %s", piece.Key, got, expected)
+			}
+			if got := projected.byID[id].job.MemoryRecipe; got != expected {
+				t.Errorf("projected recipe for %s = %s, want %s", piece.Key, got, expected)
+			}
+		}
+		return nil
+	}))
+}
