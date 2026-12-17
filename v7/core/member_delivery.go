@@ -540,6 +540,13 @@ func (m *Member) RecordSubmissionDelivery(ctx context.Context, id string, r cont
 // per attempted hook. The network call holds no pin or queue lock.
 func (m *Member) DeliverHealth(ctx context.Context, send func(context.Context, contract.HealthDelivery) error) (time.Time, error) {
 	term := m.LeaderTerm()
+	// Warm the disposable selection on a bulk reader before acquiring the
+	// decision writer. Replay can build it directly from its own base.
+	if err := m.exec.data.Read(ctx, func(v *paged.View) error {
+		return m.exec.health.Each(v, func(paged.Key) error { return nil })
+	}); err != nil {
+		return time.Time{}, err
+	}
 	if err := m.orderEvent(ctx, term, command.Event{Op: command.HealthPass}, nil); err != nil {
 		return time.Time{}, err
 	}
@@ -563,7 +570,7 @@ func (m *Member) DeliverHealth(ctx context.Context, send func(context.Context, c
 	}
 	var next time.Time
 	err := m.read(ctx, func(v *paged.View) error {
-		return eachHealth(v, func(row healthRow) error {
+		return m.exec.eachHealth(v, func(row healthRow) error {
 			if !row.Due.IsZero() && (next.IsZero() || row.Due.Before(next)) {
 				next = row.Due
 			}

@@ -108,7 +108,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 		return a.prepareTick(q, f)
 	}
 	if a.op == command.HealthPass {
-		return a.prepareHealth(v, q, e.alerts, f)
+		return e.prepareHealth(a, v, q, e.alerts, f)
 	}
 	if a.control == nil {
 		observations, err := e.readObservations(v, q, true)

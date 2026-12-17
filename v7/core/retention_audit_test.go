@@ -951,6 +951,18 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 		t.Fatalf("mismatched source seal published evidence: %v", err)
 	}
 	restored.retentionSource = identity
+	alert := contract.Alert{Code: "fixture_alert", Machine: "fixture", Since: env.clock.Now()}
+	restored.alerts = func(contract.View) []contract.Alert { return []contract.Alert{alert} }
+	must(t, restored.ensureRetention(ctx))
+	var opened contract.HealthDelivery
+	_, err = m.DeliverHealth(ctx, func(_ context.Context, row contract.HealthDelivery) error {
+		opened = row
+		return nil
+	})
+	must(t, err)
+	if opened.ID == "" {
+		t.Fatal("health obligation was not opened before history import")
+	}
 	must(t, m.confirmRetentionHistory(ctx))
 
 	// After confirmation, the committed witnesses travel with every backup.
@@ -969,6 +981,16 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 	status := m.RecordRetentionHealth()
 	if status.FamiliesDetached != 1 || status.FamiliesDeferred != 1 || status.ConversionUnverified {
 		t.Fatalf("retention progress: %+v", status)
+	}
+	e.alerts = func(contract.View) []contract.Alert { return nil }
+	var closed contract.HealthDelivery
+	_, err = m.DeliverHealth(ctx, func(_ context.Context, row contract.HealthDelivery) error {
+		closed = row
+		return nil
+	})
+	must(t, err)
+	if closed.ID != opened.ID || !closed.Closing {
+		t.Fatalf("expiry or backup lost open health obligation: %+v", closed)
 	}
 	imported := e.data.Current()
 	must(t, m.confirmRetentionHistory(ctx))

@@ -378,7 +378,7 @@ func TestCommandHealthDifferential(t *testing.T) {
 			check := func() {
 				got := map[string]contract.HealthDelivery{}
 				must(t, r.data.Read(e.ctx, func(v *paged.View) error {
-					return eachHealth(v, func(h healthRow) error {
+					return r.eachHealth(v, func(h healthRow) error {
 						got[h.Key] = h.HealthDelivery
 						if h.ID == "legacy" && !h.Due.Equal(e.clock.Now().Add(5*time.Second)) {
 							t.Fatalf("wrong deadline %v", h.Due)
