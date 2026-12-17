@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
 
 	"mycelium/v7/localfs"
@@ -66,6 +67,7 @@ func (r *Runner) CopyBuildPublication(ctx context.Context, weight int, dest, sou
 		return err
 	}
 	cmd := exec.CommandContext(ctx, r.exe, buildPublicationArg)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	fd, err := r.configureBuildIO(cmd, weight)
 	if err != nil {
 		return err
@@ -84,6 +86,10 @@ func (r *Runner) CopyBuildPublication(ctx context.Context, weight int, dest, sou
 	}
 	defer out.Close()
 	cmd.Stderr = os.Stderr
+	// Linux ties the death signal to the thread that created the child.
+	// Keep that thread alive until the copier has closed its source files.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := cmd.Start(); err != nil {
 		return err
 	}
