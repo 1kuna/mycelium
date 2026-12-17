@@ -16,7 +16,7 @@ wait deadline. Keep the job running through a retry notice. `myce wait` exits
 with the same IDs.
 
 Other reads, keyed submissions and idempotent cancellations retry a queue
-restart for up to two minutes. Results resume from the received offset and
+restart until the caller cancels or its deadline expires. Results resume from the received offset and
 verify size and SHA-256 before publication. Reuse the same submission key
 after an unconfirmed submit.
 
