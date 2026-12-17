@@ -79,33 +79,6 @@ func (p *progress) check(now time.Time) bool {
 	return false
 }
 
-func (p *progress) begin() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := p.cfg.Clock.Now()
-	if p.check(now) {
-		return ErrWithdrawn
-	}
-	p.local = now
-	return nil
-}
-
-func (p *progress) end() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.local = time.Time{}
-}
-
-func (p *progress) proposed(index uint64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.pending == 0 {
-		p.pending = index
-		// Count the whole turn including proposal admission or election.
-		p.commit = p.local.Add(p.cfg.CommitTimeout)
-	}
-}
-
 func (p *progress) committed(index uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

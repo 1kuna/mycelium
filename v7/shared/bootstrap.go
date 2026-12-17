@@ -45,9 +45,6 @@ func withBootstrapLock(root *os.Root, name string, sync func(*os.File) error, pu
 	if err := stage.recover(sync); err != nil {
 		return err
 	}
-	if publish == nil {
-		return nil
-	}
 	return publish(stage)
 }
 

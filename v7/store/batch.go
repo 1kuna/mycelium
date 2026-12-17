@@ -178,28 +178,17 @@ func (b *writeBatch) decode(data []byte) error {
 }
 
 // ApplyBatch installs an ordered decision on a standalone writer or seed.
-// Bound replicas require an indexed ApplyEntry instead.
 func (d *DB) ApplyBatch(data []byte) (Receipt, error) {
 	if d.role == replica {
-		return Receipt{}, errors.New("store: replica requires a committed log position")
+		return Receipt{}, errSeedBound
 	}
-	return d.apply(data, nil)
-}
-
-func (d *DB) apply(data []byte, p *Position) (Receipt, error) {
-	barrier := p != nil && len(data) == 0
 	var b writeBatch
-	if !barrier {
-		if err := b.decode(data); err != nil {
-			return Receipt{}, err
-		}
-		if p != nil && b.JournalOnly {
-			return Receipt{}, errors.New("store: migration record in Raft log")
-		}
+	if err := b.decode(data); err != nil {
+		return Receipt{}, err
 	}
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
-	if !barrier && b.Base != d.seq {
+	if b.Base != d.seq {
 		return Receipt{}, fmt.Errorf("store: batch base %d, have %d", b.Base, d.seq)
 	}
 	tx, err := d.w.Begin()
@@ -215,24 +204,14 @@ func (d *DB) apply(data []byte, p *Position) (Receipt, error) {
 			return Receipt{}, err
 		}
 	}
-	c := Commit{Seq: d.seq}
-	if !barrier {
-		c, err = d.install(tx, &b, data)
-		if err != nil {
-			return Receipt{}, err
-		}
-	}
-	if p != nil {
-		if err := p.advance(tx, d.seq, c.Seq); err != nil {
-			return Receipt{}, err
-		}
+	c, err := d.install(tx, &b, data)
+	if err != nil {
+		return Receipt{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return Receipt{}, err
 	}
-	if !barrier {
-		d.publish(c, false)
-	}
+	d.publish(c, false)
 	return b.Receipt, nil
 }
 

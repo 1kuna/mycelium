@@ -301,6 +301,12 @@ func TestInstalledQueueMembers(t *testing.T) {
 	approval := install.Approval{Origin: publisher.URL, Key: pub, Signed: signManifest(manifest), Provision: true,
 		CACert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw}))}
 	leader := int(nodes[0].routes.member.Leader()) - 1
+	retrySpec := contract.Spec{Name: "submission retry", Project: "fixture", SubmissionKey: "release-retry",
+		AllowedMachines: []string{"worker"}, Isolation: "sandboxed",
+		Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, HostMemoryGB: 0.125},
+		Run:   contract.RunSpec{Command: []string{"true"}}}
+	beforeRestart, err := clients[leader].Submit(ctx, retrySpec, "")
+	check(err)
 	// Exercise the same guarded CLI used by the deploy driver against the
 	// existing API, both before and after the signed return to one writer.
 	const nextRelease = "v7.3.0"
@@ -379,13 +385,20 @@ func TestInstalledQueueMembers(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	var successor *QueueNode
-	for _, node := range nodes {
+	for i, node := range nodes {
 		if node.routes.member.LeaderTerm() != 0 {
 			restart, err := node.routes.release.Converge(ctx, node.Queue)
 			check(err)
 			if restart {
 				t.Fatal("extra restart")
 			}
+			retry, err := clients[i].Submit(ctx, retrySpec, "")
+			check(err)
+			if retry.ID != beforeRestart.ID {
+				t.Fatalf("submission retry across leader restart returned %q, want %q", retry.ID, beforeRestart.ID)
+			}
+			_, err = clients[i].Cancel(ctx, retry.ID)
+			check(err)
 			successor = node
 			value, err := node.Queue.Setting(ctx, contract.SettingRelease)
 			check(err)

@@ -59,15 +59,20 @@ func (m *rehearsalMember) reopen(t *testing.T) {
 
 func newRehearsalMember(t *testing.T, id uint64) *rehearsalMember {
 	t.Helper()
-	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
+	path := filepath.Join(t.TempDir(), "raft.db")
+	if err := bootstrapLog(logPaths(path), testReplicaID(id), pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}); err != nil {
+		t.Fatal(err)
+	}
+	return openRehearsalMember(t, path, id)
+}
+
+func openRehearsalMember(t *testing.T, path string, id uint64) *rehearsalMember {
+	t.Helper()
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &rehearsalMember{root: root, member: id, projection: t.TempDir(), path: filepath.Join(dir, "raft.db"), preparedMember: &preparedMember{}}
-	if err := bootstrapLog(logPaths(m.path), testReplicaID(id), pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}); err != nil {
-		t.Fatal(err)
-	}
+	m := &rehearsalMember{root: root, member: id, projection: t.TempDir(), path: path, preparedMember: &preparedMember{}}
 	m.reopen(t)
 	m.replay = m.executeFixture
 	t.Cleanup(func() {
