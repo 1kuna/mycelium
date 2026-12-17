@@ -263,6 +263,29 @@ unhealthy rollout, preserve custody and follow the operator's recovery
 procedure. Keep one runtime and fix forward. Agent-facing commands and
 the embedded skill can switch together.
 
+## What the release review caught
+
+At `4c51102d6` the new first-save rule could interrupt a healthy save
+before its first visible write. An older worker could read the same
+instruction as a hard deadline. A transient launch refusal could leave
+the only eligible machine excluded until its session or software changed.
+All three passed the checks for their individual changes.
+
+For each decision, trace one job from submission through recovery. Ask
+who knows the fact, who acts on it, and what code can now be deleted.
+
+| Decision | Owner and simplification | Sequence to prove |
+| --- | --- | --- |
+| Can work start here? | The planner charges a start and reverses a preview. A caller should never have to restore a forgotten permit. Delivery rechecks against fresh facts. | Try a placement, reject it to protect earlier work, then offer the next job. Compare every remaining resource and grant with a run that skipped the rejected offer. |
+| Can a build use this disk? | The worker measures the volume and enforces the reservation at write time. The planner accounts for promised bytes once. Remove independent guesses about recovery. | Fill the cache volume, free space on a different volume, then free the cache. Withdraw an optional build during recovery and verify the foreground job can start. |
+| Did launch fail? | The worker reports whether a process could own the attempt. Once absence is certain, a transient refusal can influence route preference without permanently excluding it. | Refuse a start, try another executable, then recover on the original machine without restarting. Repeat with an alternative machine and with a lost launch reply. Only one process may own the attempt. |
+| Can a save be stopped? | The queue knows whether another job needs the room. The worker knows about the running process and its files. A quiet interval alone establishes neither failure nor exit. | Delay the first write, hash, flush, and finish while another job waits. Repeat across worker versions and a lost reply. Verify the saved result and the exact release before reuse. |
+
+Measure the reduction by listing the decisions, stored fields and code
+paths removed, alongside the net production code change. Keep the tests
+that demonstrate each promise through the public entry point. A shared
+helper that leaves every caller making its own decision buys little.
+
 ## Ship in this order
 
 Each row is independently releasable. Keep the current authority and data
