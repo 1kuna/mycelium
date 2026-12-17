@@ -17,6 +17,7 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
 
@@ -442,6 +443,54 @@ func TestMemberResumeRefusesSameSizeCorruptCheckpoint(t *testing.T) {
 	must(t, err)
 	if job.State != contract.StateQueued {
 		t.Fatalf("the repaired checkpoint left the job %s", job.State)
+	}
+}
+
+func TestMemberResumeCannotAdvanceProofAcrossLeadershipTerms(t *testing.T) {
+	m, input, _ := resumeExpiryFixture(t, false)
+	ctx := t.Context()
+	owner := m.memberOwner.(*terminalOwner)
+	condemn := func(leader *Member, ref contract.FileRef) error {
+		before := m.clock.Now().Add(-DefaultFileRetention)
+		expiry := fileExpiry{Cutoff: before.UnixNano()}
+		must(t, leader.bulkRead(ctx, func(v *paged.View) error {
+			var err error
+			expiry.Custody, err = fileCustodyDigest(v)
+			if err != nil {
+				return err
+			}
+			items, _, err := scanFileExpiry(v, paged.Key{}, before, nil)
+			for _, item := range items {
+				if item.File.FileRef == ref {
+					expiry.Items = append(expiry.Items, item)
+				}
+			}
+			return err
+		}))
+		if len(expiry.Items) != 1 {
+			t.Fatalf("expiry did not select %s", ref.SHA256)
+		}
+		return leader.expireFileRequest(ctx, command.CondemnFiles, expiry, expiry.Items)
+	}
+	checked := false
+	m.config.Blobs = expiryOnStat{Blobs: m.config.Blobs, expire: func() error {
+		if checked {
+			return nil
+		}
+		checked = true
+		other := &Member{memberOwner: &terminalOwner{clock: m.clock, ctx: ctx, term: 3, exec: m.exec}, clock: m.clock, exec: m.exec}
+		owner.term = 0
+		must(t, other.SetSetting(ctx, "leader", []byte("3")))
+		must(t, condemn(other, input))
+		owner.term = 4
+		must(t, m.SetSetting(ctx, "leader", []byte("4")))
+		return condemn(m, ref(3))
+	}}
+	if _, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{}); !errors.Is(err, shared.ErrUnavailable) {
+		t.Fatalf("resume using a proof from the old leader term returned %v", err)
+	}
+	if _, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{}); code(err) != contract.CodeResultExpired {
+		t.Fatalf("resume with a fresh proof admitted the expired input: %v", err)
 	}
 }
 
