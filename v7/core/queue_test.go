@@ -1756,7 +1756,9 @@ func TestGiveUpUpstreamAndMixedPieceHolds(t *testing.T) {
 
 func TestFanOutHealthMatchesStatusAndWaitWhileOnePieceRuns(t *testing.T) {
 	e := newEnv(t)
-	parent := e.submit(fanOutSpec())
+	s := fanOutSpec()
+	s.FanOut.MaxConcurrency = 1000
+	parent := e.submit(s)
 	e.start("m1", "s1")
 	e.tick()
 	srv := httptest.NewServer(api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}))

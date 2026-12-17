@@ -204,8 +204,10 @@ space, shrink the input or ask the host operator to free disk.
 
 ## Pieces and stages
 
-`pieces:` (1–256, unique lowercase keys) runs one command per item; each
-piece's `args` follow the base command and its `inputs` reach only that piece.
+`pieces:` runs one command per item. The queue stores up to 256 pieces per
+family. Use unique lowercase keys. A piece's `args` follow the base command
+and its `inputs` reach only that piece. A `max_concurrency` above the piece
+count allows the whole family to run as capacity permits.
 Pieces run in parallel across every machine that fits, and a failed piece
 doesn't stop the others. `after:` starts a stage when its parent's outputs are
 accepted, and receives them by digest; cancelling a parent cancels its
