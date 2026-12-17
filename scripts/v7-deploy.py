@@ -268,12 +268,12 @@ def save(path, value):
         os.close(directory)
 
 
-def deploy(cfg, timeout):
+def deploy(cfg, timeout, *, prepare_only=False):
     root = Path(cfg.get('ledger', Path.home() / '.local/state/mycelium/deploys')).expanduser()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / 'deploy.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return deploy_locked(cfg, timeout, root)
+        return deploy_locked(cfg, timeout, root, prepare_only=prepare_only)
 
 
 def upgrade_queue(cfg, out, target):
@@ -301,7 +301,7 @@ def run_queue_step(spec, request, binary):
     result.check_returncode()
 
 
-def deploy_locked(cfg, timeout, root):
+def deploy_locked(cfg, timeout, root, *, prepare_only):
     start = time.monotonic()
     phases = {}
 
@@ -352,6 +352,11 @@ def deploy_locked(cfg, timeout, root):
         if clean_commit() != commit:
             raise ValueError('checkout changed during release checks')
         publish(cfg, out, version, ledger, target)
+        release_flags = ['--release-manifest', str(out / 'release.json'),
+                         '--release-key', str(out / 'public.pem'), '--release-url', publisher + '/' + version]
+        if cfg.get('ca'):
+            release_flags += ['--release-ca', str(out / 'ca.pem')]
+        run(cli, 'release', 'approve', '--verify-only', *release_flags)
         manifest = json.loads((out / 'release.json').read_text())['manifest']
         if (manifest['version'] != version or
                 {a['file']: a['sha256'] for a in manifest['artifacts']} != target['artifacts']):
@@ -360,6 +365,9 @@ def deploy_locked(cfg, timeout, root):
         save(intent, target)
         (ledger / 'pending.tar').unlink(missing_ok=True)
         t = mark('publish', t)
+        if prepare_only:
+            print(json.dumps(dict(version=version, commit=commit, packages=packages, log=str(log))))
+            return 0
         if 'upgrade_from' not in target:
             before = status(cli, auth)
             if before is None:
@@ -369,8 +377,9 @@ def deploy_locked(cfg, timeout, root):
                 raise ValueError(f'queue runs {running}; the tests covered only changes since {previous}')
             if before.get('hyphas') and not before.get('machines'):
                 raise ValueError('queue omitted machine freshness before approval')
-            expected = fresh_workers(before)
             roster = target.setdefault('roster', {})
+            expected = set(target.get('expected', [])) | fresh_workers(before)
+            target['expected'] = sorted(expected)
             for name, row in machine_rows(before).items():
                 inv = row.get('inventory', {})
                 roster[name] = dict(version=row.get('version'), state=row.get('state'),
@@ -378,7 +387,7 @@ def deploy_locked(cfg, timeout, root):
             if 'queue_upgrade' in cfg and running != version:
                 if not running:
                     raise ValueError('queue upgrade requires the current release identity')
-                target.update(upgrade_from=running, expected=sorted(expected),
+                target.update(upgrade_from=running,
                               upgrade_config=hashlib.sha256(json.dumps(cfg['queue_upgrade'], sort_keys=True).encode()).hexdigest())
             save(intent, target)
         if 'upgrade_from' in target:
@@ -392,13 +401,8 @@ def deploy_locked(cfg, timeout, root):
                 save(intent, target)
                 t = mark('queue_upgrade', t)
         else:
-            approve = [cli, 'release', 'approve', '--standalone-only', '--release-manifest', str(out / 'release.json'),
-                       '--release-key', str(out / 'public.pem'), '--release-url',
-                       cfg['publisher_url'].rstrip('/') + '/' + version, *auth]
-            if cfg.get('ca'):
-                approve += ['--release-ca', str(out / 'ca.pem')]
             try:
-                run(*approve)
+                run(cli, 'release', 'approve', '--standalone-only', *release_flags, *auth)
             except subprocess.CalledProcessError as exc:
                 raise ValueError(f'{version} approval unconfirmed: check authority and rerun this commit') from exc
         approved = t = mark('approve', t)
@@ -421,20 +425,22 @@ def deploy_locked(cfg, timeout, root):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--rehearse-queue-upgrade', type=Path, metavar='COPY_DIR')
+    p.add_argument('--prepare-only', action='store_true',
+                   help='qualify and publish the signed release without contacting the queue')
     p.add_argument('config', nargs='?', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
     args = p.parse_args()
     os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='')
     if args.rehearse_queue_upgrade:
-        if args.config:
+        if args.config or args.prepare_only:
             p.error('rehearsal takes only an offline copy directory')
         return subprocess.call(['go', 'run', './v7/cmd', 'queue', 'upgrade', '--dry-run',
                                 str(args.rehearse_queue_upgrade.resolve())])
     if not args.config:
         p.error('a deploy config is required')
     cfg = json.loads(args.config.read_text())
-    return deploy(cfg, args.timeout)
+    return deploy(cfg, args.timeout, prepare_only=args.prepare_only)
 
 
 if __name__ == '__main__':

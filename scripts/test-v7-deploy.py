@@ -45,10 +45,13 @@ class ReleaseTests(unittest.TestCase):
 
             lost = subprocess.CalledProcessError(1, ["approve"])
             approve = Mock(side_effect=[lost, "ok", "ok"])
+            def run(*args):
+                if "--verify-only" not in args:
+                    return approve(*args)
             with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", build=build, sign=DEFAULT,
                                 check_release=Mock(return_value=[]), publish=fake_publish,
                                 selection=Mock(return_value=dict(darwin=[],linux={},windows=[])),
-                                status=status, run=approve), \
+                                status=status, run=run), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, "approval unconfirmed"):
                     deploy.deploy(cfg, 1)
@@ -161,7 +164,9 @@ subprocess.run = run
                 receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
                 with patch.object(deploy, 'convergence', return_value=receipt):
                     self.assertEqual(deploy.deploy(cfg, 1), 0)
-                calls['run'].assert_called_once()
+                self.assertEqual(calls['run'].call_count, 2)
+                self.assertIn('--verify-only', calls['run'].call_args_list[0].args)
+                self.assertIn('--standalone-only', calls['run'].call_args_list[1].args)
                 calls['upgrade_queue'].assert_not_called()
 
     def test_resume_upgrade_without_queue(self):
@@ -176,7 +181,7 @@ subprocess.run = run
             with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT, sign=DEFAULT,
                                 running_release=lambda _: 'old', check_release=Mock(return_value=[]),
                                 publish=fake_publish, status=status, upgrade_queue=upgrade,
-                                convergence=convergence, run=Mock(side_effect=AssertionError)), \
+                                convergence=convergence, run=Mock()), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 # Lose the directory sync after replacement. The queue must
                 # still be serving and a retry must sync the saved intent.
@@ -326,7 +331,7 @@ esac
             with self.subTest(running=running), tempfile.TemporaryDirectory() as tmp:
                 mac = Mock()
                 mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
-                tool = Mock(side_effect=[json.dumps(tested), *extra, RuntimeError("approved")])
+                tool = Mock(side_effect=[json.dumps(tested), "verified", *extra, RuntimeError("approved")])
                 fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, publish=fake_publish,
                                       clean_commit=Mock(return_value="commit"), run=tool,
                                       running_release=Mock(return_value="old"),
@@ -339,6 +344,23 @@ esac
                     else:
                         with self.assertRaisesRegex(ValueError, "covered only changes since old"):
                             deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
+
+    def test_prepare_publishes_and_verifies_without_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mac = Mock()
+            mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
+            unavailable = Mock(side_effect=AssertionError("contacted queue"))
+            verifier = Mock()
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda: "commit", build=DEFAULT,
+                                sign=DEFAULT, check_release=Mock(return_value=[]), publish=fake_publish,
+                                status=unavailable, run=verifier), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(deploy.deploy(dict(ledger=tmp, publisher_url="https://example.test"),
+                                               1, prepare_only=True), 0)
+            verifier.assert_called_once()
+            self.assertIn("--verify-only", verifier.call_args.args)
+            intent = json.loads((Path(tmp) / "commit.json").read_text())
+            self.assertTrue(intent["published"])
+            self.assertNotIn("roster", intent)
 
     def test_ci_evidence_requires_matching_commit_and_passing_jobs(self):
         jobs = ["linux-release", "windows-commands"]

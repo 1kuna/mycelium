@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,7 +36,9 @@ import (
 )
 
 func TestInstalledQueueMembers(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	const release = "v7.2.0"
+	workers := buildReleaseWorkers(t, release)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	check := func(err error) {
 		t.Helper()
@@ -71,8 +74,16 @@ func TestInstalledQueueMembers(t *testing.T) {
 	var clients [3]*client.Client
 	var done [3]chan error
 	var shutdown [3]context.CancelFunc
+	var public atomic.Pointer[http.Handler]
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if h := public.Load(); h != nil {
+			(*h).ServeHTTP(w, req)
+		} else {
+			http.Error(w, "voter restarting", http.StatusServiceUnavailable)
+		}
+	}))
+	defer front.Close()
 	restarts := make(chan int, 3)
-	const release = "v7.2.0"
 	var versions [3]string
 	for i, cert := range certs {
 		base := owner
@@ -197,8 +208,13 @@ func TestInstalledQueueMembers(t *testing.T) {
 		self := &install.Self{Running: versions[i], Exe: exe, Restart: func() { restarts <- i }}
 		node.ConfigureRelease(self)
 		opts := node.cfg.API
+		opts.Release = versions[i]
 		_, opts.Fleet = install.Handlers(node.Queue, "", "test", self)
-		server := httptest.NewServer(node.HandlerWith(opts))
+		handler := node.HandlerWith(opts)
+		if i == 0 {
+			public.Store(&handler)
+		}
+		server := httptest.NewServer(handler)
 		t.Cleanup(server.Close)
 		clients[i], err = client.New(client.Config{Queue: server.URL, Token: "test"})
 		check(err)
@@ -259,6 +275,11 @@ func TestInstalledQueueMembers(t *testing.T) {
 	// Approve through the public endpoint. Replace and reopen each actual
 	// voter on the same storage and sockets, with the leader last.
 	artifact := []byte("signed queue binary")
+	if workers != nil {
+		workers.start(ctx, front.URL)
+		artifact, err = os.ReadFile(workers.next)
+		check(err)
+	}
 	publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(artifact) }))
 	defer publisher.Close()
 	manifest := install.Manifest{Version: release, WorkerProtocol: contract.WorkerProtocol}
@@ -299,7 +320,13 @@ func TestInstalledQueueMembers(t *testing.T) {
 	}
 
 	approved := make(chan error, 1)
-	go func(c *client.Client) { approved <- c.Call(ctx, "POST", "/api/fleet/release", approval, nil) }(clients[leader])
+	if workers == nil {
+		go func(c *client.Client) { approved <- c.Call(ctx, "POST", "/api/fleet/release", approval, nil) }(clients[leader])
+	} else {
+		workers.approval = approval
+		workers.rejectBadSignature(ctx)
+		go func() { approved <- workers.approveWithoutReply(ctx) }()
+	}
 	for position := 0; position < 3; position++ {
 		select {
 		case i := <-restarts:
@@ -308,6 +335,9 @@ func TestInstalledQueueMembers(t *testing.T) {
 			}
 			if position == 2 && approved != nil {
 				check(<-approved)
+			}
+			if i == 0 {
+				public.Store(nil)
 			}
 			installed, err := os.ReadFile(filepath.Join(bases[i], "myce"))
 			check(err)
@@ -322,6 +352,11 @@ func TestInstalledQueueMembers(t *testing.T) {
 			}
 			check(nodes[i].Close())
 			nodes[i].data = nil
+			if i != leader {
+				// A read barrier must succeed with this follower stopped.
+				_, err := clients[leader].Status(ctx, "sections=machines")
+				check(err)
+			}
 			versions[i] = release
 			start(i)
 		case err := <-approved:
@@ -360,6 +395,9 @@ func TestInstalledQueueMembers(t *testing.T) {
 	}
 	if !confirmed {
 		t.Fatal("no elected leader")
+	}
+	if workers != nil {
+		workers.finish(ctx, release)
 	}
 	stopServices()
 	var at uint64

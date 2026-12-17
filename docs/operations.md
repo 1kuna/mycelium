@@ -97,12 +97,9 @@ Install takes only what it can't measure:
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 | `--config PATH` | An existing installation outside the default place. |
 
-An existing installation keeps its saved settings. To reinstall a worker, run
-`myce leave` and wait for the service and job trees to exit. If the installer
-reports `worker_install_busy`, let the active work finish before retrying.
-Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update workers while
-jobs run. If an install fails partway, fix the cause and rerun it. Settings an
-older installer saved as options, such as a cache size, still reach the service.
+Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update installed
+binaries while jobs run. If an initial install fails partway, fix the cause
+and rerun it. Existing installations keep their saved settings.
 
 ### Retire shared-wait registrations
 
@@ -192,9 +189,7 @@ without a NAS can take regular jobs and use the queue's file store. The line has
 without one it refuses with `release_unavailable` rather than hand a ticket to
 an unverified binary. It prints the queue address this machine uses. If that is
 loopback (a local shared-queue member) or the new machine can't reach it, pass
-`--queue HTTPS_JOINING_ORIGIN`. Pasting a new line on a previously joined
-machine reinstalls the worker once it and its jobs have exited. It keeps its
-saved identity when the custody ledger survives. For upgrades, use
+`--queue HTTPS_JOINING_ORIGIN`. For workers already in the fleet, use
 [release approval](#rolling-fleet-upgrades).
 
 **Personal Mac app.** Run `myce invite --app` on a fleet machine. It prints a
@@ -335,8 +330,10 @@ Running attempts keep running. The command performs these steps in order.
    run a release whose changes the tests covered.
 4. Publishes the qualified binaries under the recorded version. The
    publisher signs the manifest with its own key and moves the release into
-   place atomically. The driver checks the returned artifact hashes against
-   the original build. Keep the private deploy ledger across retries.
+   place atomically. The driver verifies the signature and checks the returned
+   artifact hashes against the original build. Use `--prepare-only` to stop
+   here, even while the queue is down. Keep the private deploy ledger and rerun
+   the same commit without `--prepare-only` to approve the published target.
 5. Approves one signed target on a single-writer queue. A queue returned from
    three voters proves the return with its signed retirement record. The driver
    stops before approval on a replicated queue until the mixed-version voter
@@ -1009,6 +1006,14 @@ Read `machines[].inventory.binary_sha256` and `worker_service` in
 `myce status --sections machines`. Check `fresh` and `silent` before treating
 a report as current. Older workers have unknown service status until they
 report from the new binary.
+
+For a unit that needs a stopped worker, use
+`myce install worker --service-only --dry-run` to print the generated unit
+and compare it with the installed unit on that machine. Arrange a maintenance
+window, use `myce leave`, and wait for the worker and all job trees to exit.
+Then run `myce install worker --service-only` to apply the generated unit
+and load it. If the command reports `worker_install_busy`, the unit stays
+pending. Binary convergence continues independently.
 
 ### Apply worker I/O delegation
 
