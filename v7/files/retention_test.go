@@ -212,7 +212,7 @@ func TestMirrorRecoversMissingRootAfterMountCheck(t *testing.T) {
 	if err := side.store.Put(ctx, bytesReader("state"), ref); err != nil {
 		t.Fatal(err)
 	}
-	mount := t.TempDir()
+	mount := filepath.Clean(t.TempDir()) // a TMPDIR ending in a slash leaves "//" in the raw name
 	root := filepath.Join(mount, "recovered", "mirror")
 	m := NewMirror(side.store, root, contract.SystemClock{}, nil)
 	(&ColdTier{mount: mount, floor: 1}).GuardMirror(m)
