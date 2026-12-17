@@ -9,7 +9,6 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
-	"mycelium/v7/store"
 )
 
 // During a rolling upgrade an older stager reports only the storage class.
@@ -132,7 +131,7 @@ func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 
 // A launch can fail before the worker takes custody (refusal) or after
 // (exit). The same host condition must lead to the same retry decision.
-func TestLaunchFailureBackoff(t *testing.T) {
+func TestLaunchFailureDecision(t *testing.T) {
 	for _, via := range []string{"refusal", "exit"} {
 		for _, code := range []string{"launch_busy", "launch_unavailable", "launcher_failed", "supervisor_failed", contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
 			t.Run(via+"/"+code, func(t *testing.T) {
@@ -164,11 +163,12 @@ func TestLaunchFailureBackoff(t *testing.T) {
 				if retry := find(e.checkin("m1", "s1"), contract.ActStart); retry != nil {
 					t.Fatalf("immediate reoffer after restart: %+v", retry.Ref)
 				}
-				losses, outcome := 1, contract.OutcomeHostFault
-				if code == contract.CauseDiskHeadroom || code == contract.CauseMemoryHeadroom || code == contract.CauseLaunchBusy {
-					losses, outcome = 0, contract.OutcomePlanned
-				} else if code == "launch_unavailable" {
-					losses = 0
+				losses, outcome := 0, contract.OutcomeHostFault
+				switch code {
+				case contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom, contract.CauseLaunchBusy:
+					outcome = contract.OutcomePlanned
+				case "launcher_failed", "supervisor_failed":
+					losses = 1
 				}
 				got := e.job(j.ID)
 				if got.State != contract.StateQueued || got.InfrastructureRetries != losses || got.Losses != losses ||
@@ -179,7 +179,7 @@ func TestLaunchFailureBackoff(t *testing.T) {
 				e.tick()
 				retry := find(e.checkin("m2", "s2"), contract.ActStart)
 				if retry == nil || retry.Ref.Job != j.ID {
-					t.Fatal("backoff blocked a healthy peer")
+					t.Fatal("a launch refusal blocked a healthy peer")
 				}
 				e.clock.Advance(time.Second)
 				second := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDiskHeadroom, Reason: "worker disk is full"}
@@ -237,37 +237,8 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 	}
 }
 
-func TestUpgradeKeepsExistingHeadroomDelay(t *testing.T) {
-	e := newEnv(t)
-	e.cfg.Planner = plan.New()
-	// The old row has a deadline alone, without per-worker reasons.
-	j := e.stored(e.submit(spec("x")).ID)
-	j.EnvironmentHeadroomUntil = map[string]time.Time{"m1": t0.Add(contract.EnvironmentRetryDelay)}
-	if err := e.q.write(func(tx *store.Tx) error { return tx.PutJob(&j) }); err != nil {
-		t.Fatal(err)
-	}
-	e.reopen()
-	e.checkin("m1", "s1")
-	e.tick()
-	if first := find(e.checkin("m1", "s1"), contract.ActStart); first != nil {
-		t.Fatal("upgrade dropped the existing wait")
-	}
-	e.clock.Advance(contract.EnvironmentRetryDelay)
-	e.checkin("m1", "s1")
-	e.tick()
-	first := find(e.checkin("m1", "s1"), contract.ActStart)
-	if first == nil || first.Ref.Job != j.ID {
-		t.Fatal("upgrade stranded the delayed job")
-	}
-	cause := &contract.Cause{Operation: "launch", Class: "job", Code: "command_not_started", Reason: "missing command"}
-	e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause})
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != cause.Code || got.Losses != 0 {
-		t.Fatalf("command error settled as %s (%s), losses %d", got.State, got.DiagnosticCode, got.Losses)
-	}
-}
-
 func TestLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T) {
-	for _, code := range []string{"launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation} {
+	for _, code := range []string{"launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation, "launcher_failed", "supervisor_failed", contract.CauseLaunchBusy} {
 		t.Run(code, func(t *testing.T) {
 			testLaunchFaultWaitsForChangedWorkerEvidence(t, code)
 		})
@@ -307,7 +278,7 @@ func testLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T, code string) {
 	}
 	got := e.job(j.ID)
 	if got.State != contract.StateQueued || got.Hold == nil || got.Hold.Code != contract.ReasonLaunchFailure ||
-		got.Hold.Owner != contract.OwnerOperator || !strings.Contains(got.Hold.Detail, "prepared the attempt") {
+		got.Hold.Owner != contract.OwnerOperator || !strings.Contains(got.Hold.Detail, "Last completed step") {
 		t.Fatalf("missing operator diagnosis after restart: %+v", got.Hold)
 	}
 
@@ -325,46 +296,6 @@ func testLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T, code string) {
 		t.Fatalf("unexpected replacement after the worker restarted: %+v", ref)
 	}
 	if err := e.complete("m1", "s3", ref, true, contract.OutcomeAccepted, nil); err != nil {
-		t.Fatal(err)
-	}
-	if got := e.job(j.ID); got.State != contract.StateSucceeded {
-		t.Fatalf("replacement did not succeed: %+v", got)
-	}
-}
-
-func TestRepeatedLaunchRefusalKeepsJobRunnable(t *testing.T) {
-	e := newEnv(t)
-	e.cfg.Planner = plan.New()
-	e.reopen()
-	s := spec("x")
-	s.Class = "production"
-	j := e.submit(s)
-	for n := 1; n <= 3; n++ {
-		e.checkin("m1", "s1")
-		e.tick()
-		start := find(e.checkin("m1", "s1"), contract.ActStart)
-		if start == nil || start.Ref.Attempt != n {
-			t.Fatalf("expected offer %d, got %+v", n, start)
-		}
-		refusal := contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
-			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed"}}
-		e.checkin("m1", "s1", refusal)
-		e.tick()
-		if retry := find(e.checkin("m1", "s1", refusal), contract.ActStart); retry != nil {
-			t.Fatalf("refusal loop on attempt %d", n)
-		}
-		e.clock.Advance(contract.EnvironmentRetryDelay)
-	}
-	e.reopen()
-	if got := e.job(j.ID); got.State.Terminal() ||
-		got.Losses != 3 || got.InfrastructureRetries != 3 || got.Starts != 0 {
-		t.Fatalf("unexpected state %s (%s), losses %d, retries %d, starts %d", got.State, got.DiagnosticCode, got.Losses, got.InfrastructureRetries, got.Starts)
-	}
-	r := e.start("m1", "s1")
-	if r.Job != j.ID || r.Attempt != 4 {
-		t.Fatalf("unexpected replacement: %+v", r)
-	}
-	if err := e.complete("m1", "s1", r, true, contract.OutcomeAccepted, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.job(j.ID); got.State != contract.StateSucceeded {

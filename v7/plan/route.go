@@ -321,14 +321,6 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
-	if until := j.v.EnvironmentHeadroomUntil[m.v.ID]; p.now.Before(until) {
-		detail := cmp.Or(j.v.RetryReasons[m.v.ID], "the worker could not prepare or launch the job")
-		reason := p.reason(contract.ReasonRetrying, m.v.ID, &until, detail)
-		reason.Clears = "the worker's retry delay expires"
-		reason.Next = "Mycelium retries automatically on an eligible worker"
-		r.block = &reason
-		return r
-	}
 	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
 		reason := p.reason(contract.ReasonDiskHeadroom, m.v.ID, nil, retry.Reason)
 		reason.Clears = "a fresh worker sample shows more disk room"

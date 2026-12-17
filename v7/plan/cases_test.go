@@ -30,32 +30,6 @@ func TestFailedRouteRunsElsewhereThenReturns(t *testing.T) {
 	}
 }
 
-func TestWorkerRetryWait(t *testing.T) {
-	a, b := node("a", 8, 32), node("b", 8, 32)
-	j := cpuJob("retry", 2, 4)
-	until := t0.Add(contract.EnvironmentRetryDelay)
-	j.EnvironmentHeadroomUntil = map[string]time.Time{a.ID: until}
-	s := snapshot([]contract.MachineView{a, b}, j)
-	if st := startOf(planChecked(t, s), j.ID); st == nil || st.Machine != b.ID {
-		t.Fatalf("worker delay blocked an eligible peer: %+v", st)
-	}
-
-	s.Jobs[0].EnvironmentHeadroomUntil[b.ID] = until.Add(time.Minute)
-	for _, recipe := range []*contract.EnvironmentRecipe{nil, {Key: "env"}} {
-		s.Jobs[0].Variants[0].Environment = recipe
-		p := planChecked(t, s)
-		r := p.Reasons[j.ID]
-		if len(p.Starts) != 0 || r.Code != contract.ReasonRetrying || r.Machine != a.ID || r.By == nil || !r.By.Equal(until) ||
-			!strings.Contains(r.Clears, "retry delay") || !strings.Contains(r.Next, "automatically") {
-			t.Fatalf("want automatic retry on the first eligible worker, got %+v", r)
-		}
-	}
-	s.Now = until
-	if st := startOf(planChecked(t, s), j.ID); st == nil || st.Machine != a.ID || !st.Prepare {
-		t.Fatalf("expected preparation to resume at the deadline: %+v", st)
-	}
-}
-
 // #2843: a 71 GB build with 150 GB free above the floor is not refused.
 func TestLargeBuildIsNotRefused(t *testing.T) {
 	m := node("a", 8, 64)
@@ -768,7 +742,7 @@ func TestScarceHostYield(t *testing.T) {
 		t.Errorf("yield prevented concurrent starts: %+v", p.Starts)
 	}
 	blocked := j
-	blocked.EnvironmentHeadroomUntil = map[string]time.Time{free.ID: t0.Add(time.Minute)}
+	blocked.RAMRetries = map[string]contract.RAMRetry{free.ID: free.Sample.RAMRetry("allocation refused")}
 	p = planChecked(t, snapshot([]contract.MachineView{free, cpu}, requeued, other, blocked))
 	if st := startOf(p, portable.ID); st == nil || st.Machine != free.ID {
 		t.Errorf("a retry held usable room: %+v", p.Starts)
@@ -781,7 +755,7 @@ func TestScarceHostYield(t *testing.T) {
 	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != portable.ID || p.Stops[0].Cause != contract.StopYield {
 		t.Errorf("the only large card stayed blocked: stops %+v, reason %+v", p.Stops, p.Reasons[j.ID])
 	}
-	j.EnvironmentHeadroomUntil = map[string]time.Time{small.ID: t0.Add(time.Minute)}
+	j.RAMRetries = map[string]contract.RAMRetry{small.ID: small.Sample.RAMRetry("allocation refused")}
 	p = planChecked(t, snapshot([]contract.MachineView{gpu, small}, portable, j))
 	if len(p.Stops) != 1 || p.Stops[0].Cause != contract.StopYield {
 		t.Errorf("a retry made the undersized card look capable: %+v", p.Reasons[j.ID])

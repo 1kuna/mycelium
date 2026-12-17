@@ -934,7 +934,6 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 			v.Group, v.GroupLimit = j.Parent, j.Opening.GroupLimit
 		}
 		setDisk(&v, j)
-		v.EnvironmentHeadroomUntil = j.EnvironmentHeadroomUntil
 		v.Ephemeral = j.Spec.WorkerData == contract.WorkerDataEphemeral
 		index[id] = len(jobs)
 		jobs = append(jobs, v)

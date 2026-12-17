@@ -305,7 +305,6 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.Work = q.work(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.Logs = s.Logs != "none"
-	v.EnvironmentHeadroomUntil, v.RetryReasons = j.EnvironmentHeadroomUntil, j.RetryReasons
 	v.YieldTo = j.YieldTo
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"

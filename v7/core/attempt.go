@@ -43,7 +43,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	// Refusals and exits describe the same worker conditions. Staging,
 	// preparation and launch all use the same headroom codes.
-	var headroom, launchWait, launchRetry bool
+	var headroom, launchWait bool
 	qualificationRefusal := outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused &&
 		cause != nil && cause.Code == contract.CauseQualificationFailed
 	if outcome == contract.OutcomeHostFault && cause != nil {
@@ -55,13 +55,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			outcome = contract.OutcomePlanned
 		} else if pressure := cause.Headroom(nil); pressure != nil {
 			headroom, cause, outcome = true, pressure, contract.OutcomePlanned
-		} else if cause.Operation == "launch" && cause.Class == "host" {
-			switch cause.Code {
-			case contract.CauseLaunchBusy:
-				launchWait, outcome = true, contract.OutcomePlanned
-			case "launcher_failed", "supervisor_failed":
-				launchRetry = true
-			}
+		} else if cause.Operation == "launch" && cause.Class == "host" && cause.Code == contract.CauseLaunchBusy {
+			launchWait, outcome = true, contract.OutcomePlanned
 		}
 	}
 	ended := w.now
@@ -143,6 +138,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
 	environmentWait := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentNotReady
 	lastLaunchStep := launchFailureStep(cause)
+	holdEnvironment := environmentWait && cause.DetailCode != contract.EnvironmentCacheMiss && !w.viewWithdrawn(a.Machine, cause)
+	if holdEnvironment {
+		lastLaunchStep = "requested the attempt environment"
+	}
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
@@ -189,13 +188,17 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
-	case outcome == contract.OutcomeHostFault && a.StartedAt == nil && lastLaunchStep != "":
+	case a.StartedAt == nil && lastLaunchStep != "" && (outcome == contract.OutcomeHostFault || launchWait || holdEnvironment):
 		m := w.machine(a.Machine)
 		hold := contract.LaunchFailure{
 			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
 			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep,
 		}
 		j.Cause = cause
+		if cause.Code == "launcher_failed" || cause.Code == "supervisor_failed" {
+			recordLoss(j)
+			recordRefusal(j, a.Machine)
+		}
 		j.LaunchFailures = maps.Clone(j.LaunchFailures)
 		if j.LaunchFailures == nil {
 			j.LaunchFailures = make(map[string]map[string]contract.LaunchFailure)
@@ -237,17 +240,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				refusedRAM = res.RefusedRAM
 			}
 			w.waitForRAM(j, a.Machine, cause, refusedRAM)
-		} else if !environmentWait || !w.viewWithdrawn(a.Machine, cause) {
-			deferWorker(j, a.Machine, cause, w.now)
 		}
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
-	case outcome == contract.OutcomeHostFault && (launchRetry || a.StartedAt != nil):
+	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
 		j.Cause = cause
 		recordLoss(j)
-		if launchRetry {
-			recordRefusal(j, a.Machine)
-			deferWorker(j, a.Machine, cause, w.now)
-		}
 		q.requeue(w, j, "lost: "+causeText(cause))
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
 		j.State, j.Reason = contract.StatePaused, j.Pause.Reason
@@ -288,6 +285,8 @@ func launchFailureStep(cause *contract.Cause) string {
 		return "recorded attempt custody"
 	case "launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation:
 		return "prepared the attempt for launch"
+	case contract.CauseLaunchBusy, "launcher_failed", "supervisor_failed":
+		return "requested the process launch"
 	default:
 		return ""
 	}
@@ -350,25 +349,6 @@ func (w *txn) waitForDisk(j *store.Job, machine string, cause *contract.Cause, r
 	retry := *refused
 	retry.Reason = reason
 	j.DiskRetries[machine] = retry
-}
-
-// Keep the deadline and public cause for each worker independently. The
-// job's most recent cause may belong to a different worker by the next pass.
-func deferWorker(j *store.Job, machine string, cause *contract.Cause, now time.Time) {
-	if cause.Code == contract.CauseEnvironmentNotReady && cause.DetailCode == contract.EnvironmentCacheMiss {
-		// The worker withdrew the publication. Normal readiness checks
-		// keep cache-only grants out until it is available again.
-		return
-	}
-	wait := map[string]time.Time{machine: now.Add(contract.EnvironmentRetryDelay)}
-	reasons := map[string]string{machine: cmp.Or(cause.Reason, causeText(cause))}
-	for id, until := range j.EnvironmentHeadroomUntil {
-		if id != machine && until.After(now) {
-			wait[id] = until
-			reasons[id] = j.RetryReasons[id]
-		}
-	}
-	j.EnvironmentHeadroomUntil, j.RetryReasons = wait, reasons
 }
 
 // fenceMemoryStop requires RAM observed after the stopped tree exited.
