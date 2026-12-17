@@ -97,10 +97,8 @@ func (inv Inventory) RetainsData(interactiveReserveGB uint64) bool {
 	return inv.StorageRole != NoRetainedData && inv.Role != "interactive" && interactiveReserveGB == 0
 }
 
-const DarwinRepairInterval = time.Hour
-
-// DarwinRepair is the result of scheduled maintenance for the currently
-// withheld accounts. Only operation codes leave the worker.
+// DarwinRepair is the result of local repair for the currently withheld
+// accounts. Only operation codes leave the worker.
 type DarwinRepair struct {
 	Operation string    `json:"operation,omitempty"`
 	Repeated  bool      `json:"repeated,omitempty"`
