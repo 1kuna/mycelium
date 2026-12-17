@@ -23,3 +23,5 @@ An owner pause survives worker loss and replacement. After an infrastructure
 failure before the command started, `myce status JOB_ID` can offer a resume;
 `myce resume` or `client.resume()` with the same ID reuses the retained
 checkpoint, which the queue keeps until you resume or cancel.
+If resume reports `checkpoint_integrity_failed`, the job remains stopped.
+Restore the named digest from a verified copy, then retry the same resume.

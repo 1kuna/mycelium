@@ -393,7 +393,12 @@ func (r resumeInput) check(v *paged.View, id string) error {
 	return err
 }
 
-func readResumeInput(v *paged.View, id string, request contract.ResumeJobRequest) (resumeInput, map[string]contract.FileRef, error) {
+type resumeFile struct {
+	ref        contract.FileRef
+	checkpoint bool
+}
+
+func readResumeInput(v *paged.View, id string, request contract.ResumeJobRequest) (resumeInput, map[string]resumeFile, error) {
 	input := resumeInput{ResumeJobRequest: request}
 	row, err := loadControl(v, id)
 	if err != nil || !recoverableCheckpoint(&row.Job) || row.PauseRevision != request.IfRevision {
@@ -423,40 +428,43 @@ func readResumeInput(v *paged.View, id string, request contract.ResumeJobRequest
 	return input, required, nil
 }
 
-func resumeRequiredFiles(v *paged.View, row *pagedJob) (map[string]contract.FileRef, error) {
+func resumeRequiredFiles(v *paged.View, row *pagedJob) (map[string]resumeFile, error) {
 	job, err := expandJob(v, row, true)
 	if err != nil {
 		return nil, err
 	}
-	required := map[string]contract.FileRef{}
-	add := func(file contract.FileRef) {
+	required := map[string]resumeFile{}
+	add := func(file contract.FileRef, checkpoint bool) {
 		if file.SHA256 != "" {
-			required[file.SHA256] = file
+			required[file.SHA256] = resumeFile{file, checkpoint || required[file.SHA256].checkpoint}
 		}
 	}
-	add(job.Checkpoint.Marker)
 	if err := job.streamFiles(v, func(_ string, file contract.FileRef) error {
-		add(file)
+		add(file, false)
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-	manifests := []contract.FileManifest{stored(job.Spec), job.Checkpoint.Files}
+	manifests := []contract.FileManifest{stored(job.Spec)}
 	if job.Dependency != nil {
 		manifests = append(manifests, job.Dependency.Files)
 	}
 	for _, manifest := range manifests {
 		for _, file := range manifest {
-			add(file)
+			add(file, false)
 		}
+	}
+	add(job.Checkpoint.Marker, true)
+	for _, file := range job.Checkpoint.Files {
+		add(file, true)
 	}
 	return required, nil
 }
 
-func (m *Member) verifyResume(ctx context.Context, id string, request contract.ResumeJobRequest) (string, resumeInput, map[string]contract.FileRef, error) {
+func (m *Member) verifyResume(ctx context.Context, id string, request contract.ResumeJobRequest) (string, resumeInput, map[string]resumeFile, error) {
 	var full string
 	var input resumeInput
-	var required map[string]contract.FileRef
+	var required map[string]resumeFile
 	err := m.bulkRead(ctx, func(v *paged.View) error {
 		var err error
 		full, err = resolveJob(v, id)
@@ -472,7 +480,12 @@ func (m *Member) verifyResume(ctx context.Context, id string, request contract.R
 		return "", input, nil, apiErr(410, contract.CodeResultExpired, "files required to resume this job are unavailable")
 	}
 	for _, sha := range slices.Sorted(maps.Keys(required)) {
-		present, err := m.config.Blobs.Stat(ctx, required[sha])
+		file := required[sha]
+		check := m.config.Blobs.Stat
+		if file.checkpoint {
+			check = m.config.Blobs.VerifyCheckpoint
+		}
+		present, err := check(ctx, file.ref)
 		if err != nil {
 			return "", input, nil, err
 		}

@@ -125,7 +125,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	if cfg.StorageTrial != nil {
 		openStore = cfg.StorageTrial.OpenStore
 	}
-	blobs, err := openStore(root, floor, files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
+	blobs, err := openStore(root, floor, files.WithPeerToken(cfg.API.Token), files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
 		if _, err := n.publishFile(ctx, fileCall{Method: "refusal", Machine: host, Stage: stage, Remedy: remedy, Bytes: bytes}); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}

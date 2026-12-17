@@ -3,14 +3,18 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
@@ -301,6 +305,14 @@ func (b expiryOnStat) Stat(ctx context.Context, ref contract.FileRef) (bool, err
 	return true, b.expire()
 }
 
+func (b expiryOnStat) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (bool, error) {
+	present, err := b.Blobs.VerifyCheckpoint(ctx, ref)
+	if err != nil || !present {
+		return present, err
+	}
+	return true, b.expire()
+}
+
 func resumeExpiryFixture(t *testing.T, recentMarker bool) (*Member, contract.FileRef, contract.FileRef) {
 	t.Helper()
 	env := newEnv(t)
@@ -392,6 +404,45 @@ func TestMemberResumeIgnoresUnrelatedExpiry(t *testing.T) {
 	must(t, err)
 	if !expired {
 		t.Fatal("fixture did not expire the unrelated upload")
+	}
+}
+
+func TestMemberResumeRefusesSameSizeCorruptCheckpoint(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	data := []byte("saved state")
+	checkpoint := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), SizeBytes: int64(len(data))}
+	root := t.TempDir()
+	blobs, err := files.OpenStore(root, 1)
+	must(t, err)
+	must(t, blobs.Put(ctx, bytes.NewReader(data), checkpoint))
+	_, err = env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "recoverable", Spec: spec("checkpoint"), State: contract.StateFailed,
+			Diagnostic: "infrastructure_retries_exhausted", FinishedAt: tptr(t0), Queued: t0, Revision: 1,
+			Checkpoint: &store.Checkpoint{Generation: 1, Files: contract.FileManifest{"state.bin": checkpoint}}})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	m := readMember(t, env, e)
+	m.config.Blobs = blobs
+	must(t, m.SetSetting(ctx, "checkpoint-integrity-test", []byte("true")))
+	path := filepath.Join(root, "blobs", checkpoint.SHA256[:2], checkpoint.SHA256)
+	bad := bytes.Clone(data)
+	bad[0] ^= 1
+	must(t, os.WriteFile(path, bad, 0600))
+	if _, err := m.Resume(ctx, "recoverable", contract.ResumeJobRequest{}); code(err) != contract.CodeCheckpointIntegrityFailed {
+		t.Fatalf("same-size corrupt checkpoint returned %v", err)
+	}
+	job, err := m.Job(ctx, "recoverable")
+	must(t, err)
+	if job.State != contract.StateFailed {
+		t.Fatalf("corruption advanced the job to %s", job.State)
+	}
+	must(t, os.WriteFile(path, data, 0600))
+	job, err = m.Resume(ctx, "recoverable", contract.ResumeJobRequest{})
+	must(t, err)
+	if job.State != contract.StateQueued {
+		t.Fatalf("the repaired checkpoint left the job %s", job.State)
 	}
 }
 
