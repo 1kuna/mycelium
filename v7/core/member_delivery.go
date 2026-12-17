@@ -23,10 +23,29 @@ func (m *Member) orderEvent(ctx context.Context, term uint64, event command.Even
 	return m.decideEvent(ctx, term, event, fence, nil)
 }
 
+type preparedPrune struct {
+	base  paged.Root
+	value any
+}
+
+func prunePreparation(ctx context.Context, base paged.Root) (any, error) {
+	p, _ := ctx.Value(preparedPrune{}).(preparedPrune)
+	if p.value == nil || p.base == base {
+		return p.value, nil
+	}
+	if expiry, ok := p.value.(*jobExpiry); ok {
+		return nil, expiryScanMoved{expiry.next}
+	}
+	return nil, errExpiryBaseMoved
+}
+
 func (m *Member) decideEvent(ctx context.Context, term uint64, event command.Event, fence func() error, result *pruneResult) error {
 	in, err := event.Input()
 	if err != nil {
 		return err
+	}
+	if result != nil {
+		ctx = context.WithValue(ctx, pruneReplyKey{}, result)
 	}
 	f, err := m.choices(term, 0)
 	if err != nil {

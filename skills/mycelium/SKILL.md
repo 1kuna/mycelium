@@ -26,7 +26,9 @@ myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import
 ```
 
 On a terminal queue, health also reports the age and sequence of the latest
-published queue backup and any current backup refusal.
+published queue backup and any current backup refusal. The record-retention
+section reports the seven-day cutoff, the last pass, jobs still to scan in the
+current pass, and how many families retired or were deferred.
 
 Smoke runs a plain entry offline with its frozen lock. For cached dependencies, add `--package-cache DIR` before the adapter path. [Prepare the cache](references/portability.md#smoke-test-the-frozen-source)
 

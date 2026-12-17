@@ -23,25 +23,26 @@ import (
 // leadership term through admission, publication and reply projection.
 type Member struct {
 	memberOwner
-	seal              *contract.TerminalSeal
-	exec              *executor
-	config            Config
-	clock             contract.Clock
-	cluster           string
-	mu                sync.Mutex
-	opened            readiness
-	contact           *Queue
-	renewals          sync.Mutex
-	legacyProbes      sync.Map
-	legacySlotsOnce   sync.Once
-	legacySlots       chan struct{}
-	fileExpiry        sync.Mutex
-	fileReclaimOnce   sync.Once
-	fileReclaim       chan struct{}
-	resumeChecks      map[*resumeCheck]struct{}
-	demand            demandReader
-	retentionReported atomic.Bool
-	planned           time.Time // last ordered plan; ticks plan at most every memberPlanEvery
+	seal            *contract.TerminalSeal
+	exec            *executor
+	config          Config
+	clock           contract.Clock
+	cluster         string
+	mu              sync.Mutex
+	opened          readiness
+	contact         *Queue
+	renewals        sync.Mutex
+	legacyProbes    sync.Map
+	legacySlotsOnce sync.Once
+	legacySlots     chan struct{}
+	fileExpiry      sync.Mutex
+	fileReclaimOnce sync.Once
+	fileReclaim     chan struct{}
+	resumeChecks    map[*resumeCheck]struct{}
+	demand          demandReader
+	retentionPass   sync.Mutex
+	retentionStatus atomic.Pointer[contract.RecordRetentionHealth]
+	planned         time.Time // last ordered plan; ticks plan at most every memberPlanEvery
 }
 
 // Coalesce placement work independently of timer and loss checks.
@@ -114,6 +115,44 @@ func (m *Member) choices(term uint64, arrival int64) (command.Facts, error) {
 	f := command.Facts{Canonicalizer: 1, OpenedAt: m.opened.OpenedAt, Clock: now, Arrival: arrival}
 	rand.Read(f.Seed[:])
 	return f, nil
+}
+
+type pruneReplyKey struct{}
+
+// Decide prepares read-heavy retention work before admission to either writer.
+func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, facts command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
+	if in.Op != command.Prune || in.Event.Phase != pruneDetached && in.Event.Phase != pruneObservations {
+		return m.memberOwner.Decide(ctx, term, in, src, facts, background, fence)
+	}
+	if in.Event.Phase == pruneDetached {
+		if err := m.exec.ensureRetention(ctx); err != nil {
+			return shared.Candidate{}, m.exec.data.Current(), err
+		}
+	}
+	base, err := m.Barrier(ctx, term)
+	if err != nil {
+		return shared.Candidate{}, base, err
+	}
+	a := adminCommand{event: in.Event}
+	err = a.preparePrune(ctx, m.exec, base)
+	if job, ok := a.value.(*jobExpiry); ok {
+		if reply, ok := ctx.Value(pruneReplyKey{}).(*pruneResult); ok {
+			reply.batch = job
+		}
+		if err == nil {
+			job.logFindings()
+		}
+	}
+	if err != nil {
+		return shared.Candidate{}, base, err
+	}
+	var empty pruneResult
+	if empty.emptyScan(a.value) {
+		raw, err := json.Marshal(empty)
+		return shared.Candidate{Result: raw}, base, err
+	}
+	ctx = context.WithValue(ctx, preparedPrune{}, preparedPrune{base, a.value})
+	return m.memberOwner.Decide(ctx, term, in, src, facts, background, fence)
 }
 
 func (m *Member) request(ctx context.Context, req command.Request, body any, arrival int64, background bool, project func(*paged.View, decisionReceipt, *paged.Root) error) error {

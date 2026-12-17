@@ -331,17 +331,42 @@ var pruneOrder = [...]uint64{pruneEvents, pruneMisses, pruneObservations, pruneD
 type pruneResult struct {
 	Removed uint64 `json:"removed"`
 	Next    uint64 `json:"next,omitempty"`
+	batch   *jobExpiry
 }
 
-// pruneRecords runs one retention pass as ordered decisions.
-func (m *Member) pruneRecords(ctx context.Context) error {
-	if err := m.importRetentionProof(ctx); err != nil && ctx.Err() == nil {
-		log.Printf("queue retention: import conversion proof: %v", err)
+// PruneRecords runs one retention pass as background decisions. The writer
+// gives queued foreground work priority, and expiry uses idle turns directly.
+func (m *Member) PruneRecords(ctx context.Context) (err error) {
+	m.retentionPass.Lock()
+	defer m.retentionPass.Unlock()
+	now := m.clock.Now()
+	status := contract.RecordRetentionHealth{State: "verifying", Cutoff: now.Add(-RecordRetention)}
+	m.publishRetentionStatus(status)
+	defer func() {
+		if err != nil {
+			status.State = "deferred"
+			log.Printf("queue retention: pass deferred: %v", err)
+		} else {
+			status.State = "idle"
+			status.UnscannedJobs = 0
+		}
+		status.LastPass = m.clock.Now()
+		m.publishRetentionStatus(status)
+	}()
+	if proofErr := m.confirmRetentionHistory(ctx); proofErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Native families can expire independently. Converted history still
+		// requires the existing durable witness for every candidate.
+		status.ConversionUnverified = true
+		log.Printf("queue retention: conversion history unavailable: %v", proofErr)
 	}
+	status.State = "retiring"
+	m.publishRetentionStatus(status)
 	term := m.LeaderTerm()
 	// A job must not age into eligibility after the fold has passed its
 	// observations. Keep one cutoff through the whole pass.
-	now := m.clock.Now()
 	for _, phase := range pruneOrder {
 		var next uint64
 		for {
@@ -353,20 +378,26 @@ func (m *Member) pruneRecords(ctx context.Context) error {
 				event.Cutoff = now.Add(-RecordRetention).UnixNano()
 			}
 			var r pruneResult
-			start := m.clock.Now()
 			err := m.decideEvent(ctx, term, event, nil, &r)
 			stale := errors.Is(err, errExpiryBaseMoved)
 			if err != nil && !stale {
 				return err
 			}
-			took := m.clock.Now().Sub(start)
-			// Give foreground decisions and other disk users three parts
-			// of wall time per part spent preparing and ordering a batch.
-			// Include read-only scans and transitions between phases.
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-m.clock.After(3 * took):
+			if phase == pruneDetached {
+				if x := r.batch; x != nil {
+					status.JobsExamined += x.examined
+					status.UnscannedJobs = max(0, m.exec.retention.jobCount()-status.JobsExamined+status.JobsDetached)
+					status.FamiliesDeferred += len(x.findings) + x.pinned
+					if len(x.family) != 0 {
+						if stale {
+							status.FamiliesDeferred++
+						} else {
+							status.FamiliesDetached++
+							status.JobsDetached += len(x.family)
+						}
+					}
+				}
+				m.publishRetentionStatus(status)
 			}
 			if stale {
 				var scan expiryScanMoved
@@ -424,6 +455,8 @@ type jobNames map[string]bool
 // page budget, so steps only delete.
 type jobExpiry struct {
 	findings []retainedFamily
+	examined int
+	pinned   int
 	family   []int64
 	retire   store.DetachingRows
 	rows     []detachedJob
@@ -477,9 +510,9 @@ func (a *adminCommand) preparePrune(ctx context.Context, e *executor, base paged
 	if a.event.Phase != pruneObservations {
 		return nil
 	}
-	return e.data.ReadDecision(ctx, func(v *paged.View) error {
+	return e.data.Read(ctx, func(v *paged.View) error {
 		if v.Root() != base {
-			return paged.ErrBase
+			return errExpiryBaseMoved
 		}
 		fold := &observationFold{}
 		a.value = fold

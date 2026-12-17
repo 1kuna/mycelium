@@ -120,16 +120,30 @@ type CapacityMiss struct {
 }
 
 type HealthReport struct {
-	OldestReady      *ReadyWait         `json:"oldest_ready,omitempty"`
-	Openings         []OpeningProgress  `json:"openings,omitempty"`
-	Waiting          []WaitState        `json:"waiting,omitempty"`
-	From             time.Time          `json:"from"`
-	Now              time.Time          `json:"now"`
-	Project          string             `json:"project,omitempty"`
-	Machines         []MachineHealth    `json:"machines"`
-	Webhooks         *WebhookFailures   `json:"webhooks,omitempty"`
-	QueueBackup      *QueueBackupHealth `json:"queue_backup,omitempty"`
-	CheckpointMirror []Alert            `json:"checkpoint_mirror,omitempty"`
+	OldestReady      *ReadyWait             `json:"oldest_ready,omitempty"`
+	Openings         []OpeningProgress      `json:"openings,omitempty"`
+	Waiting          []WaitState            `json:"waiting,omitempty"`
+	From             time.Time              `json:"from"`
+	Now              time.Time              `json:"now"`
+	Project          string                 `json:"project,omitempty"`
+	Machines         []MachineHealth        `json:"machines"`
+	Webhooks         *WebhookFailures       `json:"webhooks,omitempty"`
+	RecordRetention  *RecordRetentionHealth `json:"record_retention,omitempty"`
+	QueueBackup      *QueueBackupHealth     `json:"queue_backup,omitempty"`
+	CheckpointMirror []Alert                `json:"checkpoint_mirror,omitempty"`
+}
+
+// RecordRetentionHealth describes the current or most recent retention pass.
+type RecordRetentionHealth struct {
+	State                string    `json:"state"`
+	Cutoff               time.Time `json:"cutoff,omitzero"`
+	LastPass             time.Time `json:"last_pass,omitzero"`
+	JobsExamined         int       `json:"jobs_examined"`
+	UnscannedJobs        int       `json:"unscanned_jobs"`
+	JobsDetached         int       `json:"jobs_detached"`
+	FamiliesDetached     int       `json:"families_detached"`
+	FamiliesDeferred     int       `json:"families_deferred"`
+	ConversionUnverified bool      `json:"conversion_unverified,omitempty"`
 }
 
 type QueueBackupHealth struct {

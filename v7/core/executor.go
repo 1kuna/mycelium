@@ -102,7 +102,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	return e.beginPrepared(ctx, in, src, f, replay, nil)
 }
 
-func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.Reader, f command.Facts, replay bool, detach *jobExpiry) (*execution, *decisionReceipt, error) {
+func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.Reader, f command.Facts, replay bool, prune any) (*execution, *decisionReceipt, error) {
 	base := e.data.Current()
 	if f.Verdict != 1 || f.Term == 0 || f.Term < base.Term ||
 		f.BaseRoot != base.Digest || f.BaseIndex != base.Index || f.BaseTerm != base.Term ||
@@ -264,8 +264,8 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 		}
 	}
 	if a.op == command.Prune {
-		if detach != nil {
-			a.value = detach
+		if prune != nil {
+			a.value = prune
 		} else if err := a.preparePrune(ctx, e, base); err != nil {
 			return nil, nil, err
 		}

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -11,7 +10,6 @@ import (
 	"io"
 	"log"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 
@@ -20,8 +18,6 @@ import (
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
-
-const retentionProofFile = "retention-proof.jsonl"
 
 type conversionEvidence struct {
 	ID          string
@@ -108,9 +104,11 @@ type retentionProofHeader struct {
 }
 
 type retentionImport struct {
-	Proof  retentionProofHeader
-	Offset int64
-	Rows   []retentionWitness
+	Proof    retentionProofHeader
+	Offset   int64
+	AfterRow int64 `json:",omitempty"`
+	Complete bool  `json:",omitempty"`
+	Rows     []retentionWitness
 }
 
 type retentionWitness struct {
@@ -125,7 +123,8 @@ func historyEvidenceChange(key paged.Key) bool {
 }
 
 func (b retentionImport) valid() bool {
-	if b.Proof.Pin == "" || b.Proof.Root == [32]byte{} || b.Offset <= 0 || len(b.Rows) > pruneDecision {
+	if b.Proof.Pin == "" || b.Proof.Root == [32]byte{} || b.Offset < 0 || b.AfterRow < 0 ||
+		(b.Offset == 0 && b.AfterRow == 0 && !b.Complete) || (b.Offset != 0 && (b.AfterRow != 0 || b.Complete)) || len(b.Rows) > pruneDecision {
 		return false
 	}
 	for _, row := range b.Rows {
@@ -154,7 +153,8 @@ func (b retentionImport) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 		}
 	}
 	if c.Ordinal == uint64(len(b.Rows)) {
-		return true, putJSON(t.Batch(), maintenanceKey(retentionEvidence, 0), retentionImport{Proof: b.Proof, Offset: b.Offset})
+		b.Rows = nil
+		return true, putJSON(t.Batch(), maintenanceKey(retentionEvidence, 0), b)
 	}
 	row := b.Rows[c.Ordinal]
 	c.Ordinal++
@@ -203,99 +203,96 @@ func (e conversionEvidence) witness(v *paged.View) (retentionWitness, error) {
 	return retentionWitness{ID: e.ID, Row: store.RowNumber(key)}, nil
 }
 
-// importRetentionProof reads an operator-published file in the private member
-// directory. Each decision records its next file offset with the evidence.
-func (m *Member) importRetentionProof(ctx context.Context) error {
-	file, err := os.Open(filepath.Join(m.exec.scratch, retentionProofFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	read := bufio.NewReaderSize(file, 4096)
-	var batch retentionImport
-	header, err := read.ReadSlice('\n')
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(header, &batch.Proof); err != nil {
-		return err
-	}
-	batch.Offset = int64(len(header))
-	err = m.read(ctx, func(v *paged.View) error {
-		if err := bindRetentionProof(v, batch.Proof, v.Root().Sequence); err != nil {
+// Verify conversion once, then bind checked job identities in bounded ordered
+// batches. A restart resumes the committed row cursor on the same sealed seed.
+func (m *Member) confirmRetentionHistory(ctx context.Context) error {
+	var prior retentionImport
+	var root paged.Root
+	var pin string
+	err := m.read(ctx, func(v *paged.View) error {
+		root = v.Root()
+		marker := store.SeedExpiryKey()
+		record, err := v.Seek(marker)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
-		var prior retentionImport
-		err := readJSON(v, maintenanceKey(retentionEvidence, 0), &prior)
-		if err != nil && !errors.Is(err, paged.ErrMissing) {
+		if record.Key == marker {
+			return nil
+		}
+		pin, err = v.ConversionPin()
+		if err != nil || pin == "" {
 			return err
 		}
-		if prior.Proof == batch.Proof {
-			batch.Offset = max(batch.Offset, prior.Offset)
+		err = readJSON(v, maintenanceKey(retentionEvidence, 0), &prior)
+		if errors.Is(err, paged.ErrMissing) {
+			return nil
+		}
+		return err
+	})
+	if err != nil || pin == "" || prior.Proof.Pin == pin && prior.Complete {
+		return err
+	}
+	seedPath := filepath.Join(m.exec.scratch, "seed.db")
+	return store.ConversionHistoryFiles(ctx, m.config.DB, seedPath, fmt.Sprintf("%x", root.Cluster), pin, func(int64, bool) {}, func(sequence uint64, seed *store.Tx) error {
+		batch := retentionImport{Proof: retentionProofHeader{Pin: pin, Root: root.Digest, Sequence: sequence}}
+		if prior.Proof.Pin == pin && prior.Proof.Sequence == sequence && prior.Offset == 0 {
+			batch = prior
+		}
+		for !batch.Complete {
+			err := m.bulkRead(ctx, func(v *paged.View) error {
+				if err := bindRetentionProof(v, batch.Proof, v.Root().Sequence); err != nil {
+					return err
+				}
+				return batch.confirmRows(v, seed)
+			})
+			if err != nil {
+				return err
+			}
+			if err := m.request(ctx, command.Request{Op: command.ImportJobHistory}, batch, 0, true, nil); err != nil {
+				return err
+			}
+			batch.Rows = batch.Rows[:0]
 		}
 		return nil
 	})
+}
+
+func (b *retentionImport) confirmRows(v *paged.View, seed *store.Tx) error {
+	for range pruneDecision {
+		row, more, err := store.NextRow(v, store.Jobs, store.AfterRow(store.Jobs, b.AfterRow))
+		if err != nil || !more {
+			b.Complete = !more && err == nil
+			return err
+		}
+		b.AfterRow = row
+		id, err := deliveryColumn(v, store.Jobs, row, "id")
+		if err != nil {
+			return err
+		}
+		if err := b.confirmJob(v, seed, row, id); isUncertainExpiry(err) {
+			log.Printf("queue retention: unconfirmed conversion evidence id=%q reason=%q", id, err)
+		} else if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *retentionImport) confirmJob(v *paged.View, seed *store.Tx, row int64, id string) error {
+	j, err := loadControl(v, id)
+	if err != nil || j.SpecRef != store.Column(store.Jobs, row, "data").Seq {
+		return err
+	}
+	baseline, found, err := seed.ConversionJob(id)
 	if err != nil {
 		return err
 	}
-	if _, err := file.Seek(batch.Offset, io.SeekStart); err != nil {
-		return err
+	if !found {
+		return uncertainExpiry{"job missing from the verified conversion"}
 	}
-	read.Reset(file)
-	var scanned int
-	var examined, confirmed int
-	for {
-		line, err := read.ReadSlice('\n')
-		if err != nil && err != io.EOF {
-			return err
-		}
-		if err == io.EOF && len(line) != 0 {
-			return io.ErrUnexpectedEOF
-		}
-		if err == nil {
-			var row conversionEvidence
-			if err := json.Unmarshal(line, &row); err != nil {
-				return err
-			}
-			if row.ID == "" || len(row.ID) > store.MaxIdentityBytes || row.AttemptHigh < 0 || row.LedgerHigh < 0 {
-				return command.ErrFormat
-			}
-			err := m.bulkRead(ctx, func(v *paged.View) error {
-				witness, err := row.witness(v)
-				if err == nil {
-					batch.Rows = append(batch.Rows, witness)
-				}
-				return err
-			})
-			var uncertain uncertainExpiry
-			if errors.As(err, &uncertain) || errors.Is(err, paged.ErrMissing) || errors.Is(err, paged.ErrCorrupt) {
-				log.Printf("queue retention: unconfirmed conversion evidence for job id=%q reason=%q", row.ID, err)
-			} else if err != nil {
-				return err
-			}
-			scanned++
-			batch.Offset += int64(len(line))
-		}
-		if scanned == pruneDecision || err == io.EOF {
-			if scanned != 0 {
-				req := command.Request{Op: command.ImportJobHistory}
-				if err := m.request(ctx, req, batch, 0, true, nil); err != nil {
-					return err
-				}
-				examined += scanned
-				confirmed += len(batch.Rows)
-				batch.Rows = batch.Rows[:0]
-				scanned = 0
-			}
-			if err == io.EOF {
-				if examined != 0 {
-					log.Printf("queue retention: conversion proof applied examined=%d confirmed=%d", examined, confirmed)
-				}
-				return nil
-			}
-		}
+	witness, err := conversionBaseline(id, baseline).witness(v)
+	if err == nil {
+		b.Rows = append(b.Rows, witness)
 	}
+	return err
 }

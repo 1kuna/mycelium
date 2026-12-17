@@ -35,6 +35,10 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	report := healthOf(v, project)
 	report.Webhooks = webhooks
+	if s.o.RecordRetention != nil {
+		state := s.o.RecordRetention()
+		report.RecordRetention = &state
+	}
 	if s.o.QueueBackup != nil {
 		state := s.o.QueueBackup()
 		report.QueueBackup = &state

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -302,6 +301,17 @@ func TestDetachedLongBindingLeavesWriterFree(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("check-in waited for expiry preparation")
 	}
+	submitted := make(chan error, 1)
+	go func() {
+		_, err := m.Submit(ctx, contract.SubmitRequest{Spec: spec("during-expiry")})
+		submitted <- err
+	}()
+	select {
+	case err := <-submitted:
+		must(t, err)
+	case <-ctx.Done():
+		t.Fatal("submit waited for expiry preparation")
+	}
 	unblock()
 	select {
 	case err := <-finished:
@@ -340,8 +350,7 @@ type expiryOverlapOwner struct {
 func (o expiryOverlapOwner) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, f command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
 	if in.Op == command.Prune && in.Event.Phase == pruneDetached {
 		if publish := o.overlap(in.Event); publish != nil {
-			var meter paged.ReadMeter
-			ctx = expiryPinContext{Context: meter.Context(ctx), meter: &meter, onPin: sync.OnceFunc(publish)}
+			publish()
 		}
 	}
 	return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
@@ -353,7 +362,6 @@ func TestExpiryAdvancesPastOverlappingPublications(t *testing.T) {
 	must(t, e.ensureRetention(t.Context()))
 	m := readMember(t, env, e)
 	m.cluster = "test"
-	m.clock = retentionClock{env.clock, func(time.Duration) {}}
 	var last uint64
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		key, err := store.PagedData(v, store.Jobs, "large-next")
@@ -377,7 +385,7 @@ func TestExpiryAdvancesPastOverlappingPublications(t *testing.T) {
 			must(t, err)
 		}
 	}}
-	must(t, m.pruneRecords(t.Context()))
+	must(t, m.PruneRecords(t.Context()))
 	if round != 2 {
 		t.Fatalf("overlapping check-ins = %d", round)
 	}
@@ -395,7 +403,7 @@ func TestExpiryAdvancesPastOverlappingPublications(t *testing.T) {
 	}
 	check(true)
 	m.memberOwner = owner
-	must(t, m.pruneRecords(t.Context()))
+	must(t, m.PruneRecords(t.Context()))
 	check(false)
 }
 
@@ -848,22 +856,10 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 		t.Fatal("conversion was not verified")
 	}
 
-	clean := t.TempDir()
-	must(t, paged.CopySeed(ctx, e.scratch, filepath.Join(clean, "projection.db")))
-	proof := filepath.Join(e.scratch, retentionProofFile)
-	must(t, RehearseUpgrade(ctx, clean, io.Discard, historyDir, proof))
-	good, err := os.ReadFile(proof)
-	must(t, err)
-	must(t, os.WriteFile(proof, bytes.Replace(good, []byte(pin), []byte("wrong-pin"), 1), 0600))
-	// Move the fixture into its serving term so the member can take a read barrier.
+	// Use the same member and sealed source paths the serving pass opens.
 	jobCommandAt(t, e, command.Request{Op: command.SetSetting, First: "serving"}, true, workerChoices(e, 2))
 	m := readMember(t, env, e)
-	before := e.data.Current()
-	if err := m.importRetentionProof(ctx); !errors.Is(err, store.ErrManifest) || e.data.Current() != before {
-		t.Fatalf("mismatched proof changed the queue: %v", err)
-	}
-	must(t, os.WriteFile(proof, good, 0600))
-	const payloadBytes = 2 * paged.PageSize
+	m.config.DB = filepath.Join(historyDir, "queue.db")
 	editRetentionFixture(t, e, func(b *paged.Batch) error {
 		if err := b.Delete(store.SeedExpiryKey()); err != nil {
 			return err
@@ -877,21 +873,7 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 				return err
 			}
 		}
-		key, err := store.PagedData(b.View(), store.Jobs, later.ID)
-		if err != nil {
-			return err
-		}
-		owned := paged.Key{Space: paged.Output, Owner: key.Seq}
-		if err := b.Put(owned, 0, payloadBytes, strings.NewReader(strings.Repeat("a", payloadBytes))); err != nil {
-			return err
-		}
-		// An owned prefix can appear in the registry and the migrated row's
-		// implicit ranges. The report should count the payload only once.
-		asset := maintenanceKey(jobAssets, uint64(store.RowNumber(key)))
-		if err := putJSON(b, asset, []paged.Key{owned}); err != nil {
-			return err
-		}
-		_, err = store.EditPaged(b, b.View().Root().Sequence+1, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
+		_, err := store.EditPaged(b, b.View().Root().Sequence+1, t0.UnixNano(), new(paged.Cursor), func(tx *store.PagedTx) (bool, error) {
 			row, err := store.PagedData(b.View(), store.Attempts, store.AttemptID(grant))
 			if err != nil {
 				return false, err
@@ -909,53 +891,21 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 			t.Fatalf("missing %q: %s", fragment, &report)
 		}
 	}
-	// Exercise the serving maintenance entry, including the live seal and
-	// seed paths. The eligible imported job needs its hypothetical marker,
-	// while the older proof must not excuse the other job's missing grant.
+	// The locked source matches the projection's sealed conversion, but one
+	// converted job has subsequently lost its grant. Expire only its intact
+	// neighbor, then ensure a second pass doesn't reimport conversion facts.
 	jobCommandAt(t, e, command.Request{Op: command.SetSetting, First: "serving"}, true, workerChoices(e, 2))
-	before = e.data.Current()
-	m.config.DB = filepath.Join(historyDir, "queue.db")
 	env.clock.Advance(RecordRetention + time.Hour)
-	var servingReport bytes.Buffer
-	func() {
-		previous := log.Writer()
-		log.SetOutput(&servingReport)
-		defer log.SetOutput(previous)
-		must(t, m.PruneRecords(ctx))
-		must(t, m.PruneRecords(ctx))
-	}()
-	if e.data.Current() != before {
-		t.Fatal("report-only retention published a queue decision")
+	must(t, m.PruneRecords(ctx))
+	status := m.RecordRetentionHealth()
+	if status.FamiliesDetached != 1 || status.FamiliesDeferred != 1 || status.ConversionUnverified {
+		t.Fatalf("retention progress: %+v", status)
 	}
-	for _, fragment := range []string{
-		fmt.Sprintf("outcome=mark id=%q", later.ID),
-		fmt.Sprintf("outcome=detach id=%q", later.ID),
-		fmt.Sprintf("outcome=unconfirmed-marker id=%q", job.ID),
-		fmt.Sprintf("outcome=retain id=%q", job.ID),
-		"eligible=1 ambiguous=1 markers=1 conversion_complete=true",
-		"phase=projection kind=jobs keys=",
-		"phase=projection kind=files keys=",
-		"phase=projection scope=sqlite_current page_size=",
-		"phase=exclusions reason=other families=1 members=1 blocking_members=1",
-		"phase=finish-age age=7d_to_14d families=2",
-	} {
-		if strings.Count(servingReport.String(), fragment) != 1 {
-			t.Fatalf("expected one %q in serving report: %s", fragment, &servingReport)
-		}
-	}
-	_, usage, found := strings.Cut(servingReport.String(), fmt.Sprintf("outcome=detach id=%q members=1 ", later.ID))
-	var rows, indexes, owned int64
-	if n, err := fmt.Sscanf(usage, "row_bytes=%d index_bytes=%d owned_payload_bytes=%d", &rows, &indexes, &owned); !found || err != nil || n != 3 ||
-		rows <= 0 || indexes <= 0 || owned < payloadBytes || owned >= 2*payloadBytes {
-		t.Fatalf("invalid family usage: row=%d index=%d owned=%d error=%v", rows, indexes, owned, err)
-	}
-	must(t, m.importRetentionProof(ctx))
 	imported := e.data.Current()
-	must(t, m.importRetentionProof(ctx))
+	must(t, m.confirmRetentionHistory(ctx))
 	if e.data.Current() != imported {
 		t.Fatal("retry published conversion evidence twice")
 	}
-	drainExpired(t, e)
 	must(t, e.data.Read(ctx, func(v *paged.View) error {
 		if _, err := loadJob(v, job.ID); err != nil {
 			t.Fatalf("proof for an older snapshot expired an ambiguous job: %v", err)
@@ -977,7 +927,7 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 	}
 }
 
-func TestRetentionReportLeavesMigratedFamilyPauseWriterFree(t *testing.T) {
+func TestRetentionLeavesMigratedFamilyPauseWriterFree(t *testing.T) {
 	ctx := t.Context()
 	env := newEnv(t)
 	s := fanOutSpec()
@@ -1053,8 +1003,8 @@ func TestRetentionReportLeavesMigratedFamilyPauseWriterFree(t *testing.T) {
 	if candidate.Timing.Apply >= time.Second || meter.Bytes.Load() >= manifestBytes {
 		t.Fatalf("pause publication held the writer for %s and read %d bytes with a %d-byte manifest", candidate.Timing.Apply, meter.Bytes.Load(), manifestBytes)
 	}
-	if e.retention.image.Load() != nil {
-		t.Fatal("report installed its private image for publication refresh")
+	if e.retention.image.Load() == nil {
+		t.Fatal("serving retention did not install its control image")
 	}
 	must(t, e.data.Read(ctx, func(v *paged.View) error {
 		for _, id := range append([]string{parent.ID}, parent.FanOut.Children...) {
