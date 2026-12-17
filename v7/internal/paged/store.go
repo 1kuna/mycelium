@@ -238,9 +238,15 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root, compact 
 	// steps. Leave half the disk reserve for the transaction crossing the
 	// checkpoint threshold, including its frame headers.
 	pages := (limits.DiskBytes - walReserve - 2*limits.SnapshotBytes) / 4096
+	writerCacheKiB := 8 << 10
+	if compact {
+		// A restore builds an isolated file. Keep its dirty data and index
+		// pages together until the bulk transaction commits.
+		writerCacheKiB = 128 << 10
+	}
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"+
-		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(1024)"+
-		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", pages)}
+		"&_pragma=cache_size(-%d)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(1024)"+
+		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", writerCacheKiB, pages)}
 	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
 	if err == nil {
 		if compact {
