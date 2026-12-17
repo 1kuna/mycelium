@@ -10,10 +10,6 @@ import (
 	"mycelium/v7/contract"
 )
 
-// maxWaitIDs is the batch-v1 wait protocol's ceiling, which the Python
-// client and the CLI both enforce.
-const maxWaitIDs = 256
-
 // wait is POST /api/wait. It reads the jobs at once and answers as soon as
 // any job's revision passes the caller's after value; otherwise it sleeps
 // until a committed job change (from Queue.Events) or the caller's seconds
@@ -24,7 +20,7 @@ func (s *server) wait(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	if len(req.IDs) == 0 || len(req.IDs) > maxWaitIDs {
+	if len(req.IDs) == 0 || len(req.IDs) > contract.WaitBatchSize {
 		fail(w, refusal(http.StatusRequestEntityTooLarge, "wait_capacity_exceeded"))
 		return
 	}

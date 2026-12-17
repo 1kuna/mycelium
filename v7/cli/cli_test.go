@@ -120,7 +120,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
 		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stdout: "job4cccc succeeded\njob5dddd failed\n", stderr: "one or more jobs failed", code: 1},
 		{name: "wait unknown", args: []string{"wait", "missing", "--timeout", "2s"}, stderr: contract.CodeJobUnknown, code: 2},
-		{name: "wait usage", args: []string{"wait"}, stderr: "wait takes 1 to 256 job IDs", code: 2},
+		{name: "wait usage", args: []string{"wait"}, stderr: "wait requires at least one job ID", code: 2},
 		{name: "result", args: []string{"result", "job4", "--out", filepath.Join(dir, "res")}, setup: func(f *fakeAPI) {
 			f.jobs["job4cccc"].OutputRefs = contract.FileManifest{"sub/a.txt": f.put("A")}
 		}, checkFile: [2]string{filepath.Join(dir, "res", "sub", "a.txt"), "A"}},
@@ -416,6 +416,45 @@ func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {
 		if !strings.Contains(text, h.Summary()) || strings.Contains(text, h.Next) || strings.Count(text, "--supersedes "+j.ID) != 1 {
 			t.Errorf("%v: %s", args, text)
 		}
+	}
+}
+
+func TestWaitAcrossProtocolBatches(t *testing.T) {
+	ids := make([]string, 257)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("job-%04d", i)
+	}
+	polls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req contract.WaitRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		polls++
+		want := ids[:256]
+		if polls == 2 {
+			want = ids[256:]
+		}
+		if !slices.Equal(req.IDs, want) {
+			t.Errorf("poll %d requested %d IDs, want %d in order", polls, len(req.IDs), len(want))
+		}
+		rows := make([]contract.WaitState, 0, len(req.IDs))
+		for _, id := range req.IDs {
+			state, revision := contract.StateSucceeded, uint64(2)
+			if polls == 1 {
+				state, revision = contract.StateRunning, 1
+			}
+			if polls == 3 && req.After[id] != 1 {
+				t.Errorf("poll lost revision for %s", id)
+			}
+			rows = append(rows, contract.WaitState{ID: id, State: state, Revision: revision})
+		}
+		send(w, contract.WaitReply{Jobs: rows})
+	}))
+	defer server.Close()
+	out, diagnostic, code := runCLI(t, server.URL, "", append([]string{"wait"}, ids...)...)
+	if code != 0 || polls != 3 || strings.Count(out, " succeeded") != len(ids) {
+		t.Fatalf("exit %d, polls %d, successes %d: %.160s", code, polls, strings.Count(out, " succeeded"), diagnostic)
 	}
 }
 

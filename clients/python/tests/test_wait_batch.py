@@ -102,6 +102,29 @@ class BatchWaitTests(unittest.TestCase):
                 self.assertEqual(clock.sleeps, [])
                 self.assertEqual(len(batches), 6)
 
+    def test_wait_visits_second_protocol_batch_while_first_is_running(self):
+        ids = [f"job-{n:04}" for n in range(257)]
+        client = Client(token="fixture")
+        client._clock = Clock()
+        batches = []
+
+        def respond(request, **kwargs):
+            if request.selector == "/api/wait":
+                body = json.loads(request.data)
+                batches.append(body)
+                expected = ids[256:] if len(batches) == 2 else ids[:256]
+                self.assertEqual(body["ids"], expected)
+                self.assertEqual(body["after"], dict.fromkeys(expected, 1) if len(batches) == 3 else {})
+                state = "running" if len(batches) == 1 else "succeeded"
+                return Reply({"jobs": [{"id": key, "state": state, "revision": len(batches)} for key in expected]})
+            key = request.selector.split("/api/jobs/")[1].split("?")[0]
+            return Reply({"id": key, "state": "succeeded"})
+
+        client._urlopen = respond
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual([row["id"] for row in client.wait_many(ids)], ids)
+        self.assertEqual(len(batches), 3)
+
     def test_completed_job_deadline_does_not_bound_peer(self):
         client = Client(token="fixture")
         client._clock = Clock()

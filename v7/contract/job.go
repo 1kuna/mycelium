@@ -383,7 +383,10 @@ type SubmitRequest struct {
 	QueueReplicas bool // commit the replica set for normal ranked placement
 }
 
-// WaitRequest is POST /api/wait: up to 256 IDs, long-polled up to Seconds.
+// WaitBatchSize is the batch-v1 wire width. Waiters rotate through batches.
+const WaitBatchSize = 256
+
+// WaitRequest is one POST /api/wait batch, long-polled up to Seconds.
 // After maps an ID to the revision the caller already saw.
 type WaitRequest struct {
 	IDs     []string          `json:"ids"`

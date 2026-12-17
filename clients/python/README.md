@@ -139,7 +139,7 @@ client.download_results(job["id"], "accepted")  # verified {name: path}
 - `client.status()` returns the compact view; `sections=`, `jobs="all"`,
   `project=` and `before=` page and filter it. `client.get(id)`,
   `client.list(project=...)` and `client.ledger(id)` read jobs.
-- `client.wait_many([a, b])` waits for up to 256 jobs in one call and returns
+- `client.wait_many([a, b])` waits for every named job and returns
   them in input order. Both wait methods retry queue stalls, transport
   timeouts and restarts until completion or the wait or job deadline.
   A timeout leaves the jobs running. Resume with the same IDs.

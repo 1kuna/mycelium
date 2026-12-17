@@ -191,8 +191,8 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		}
 		return &exitError{2, err}
 	}
-	if f.NArg() == 0 || f.NArg() > 256 || isSet(f, "timeout") && *timeout <= 0 {
-		return fail(2, "wait takes 1 to 256 job IDs and any explicit timeout must be positive")
+	if f.NArg() == 0 || isSet(f, "timeout") && *timeout <= 0 {
+		return fail(2, "wait requires at least one job ID and any explicit timeout must be positive")
 	}
 	if *timeout > 0 {
 		var cancel context.CancelFunc
@@ -238,15 +238,26 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, observe func(
 		pending[id] = 0
 	}
 	shown, ended := map[string]string{}, map[string]bool{}
+	var last string
 	for len(pending) > 0 {
 		ids := slices.Sorted(maps.Keys(pending))
+		batches := 1 + (len(ids)-1)/contract.WaitBatchSize
+		start, found := slices.BinarySearch(ids, last)
+		if found {
+			start++
+		}
+		if start == len(ids) {
+			start = 0
+		}
+		ids = ids[start:min(len(ids), start+contract.WaitBatchSize)]
+		last = ids[len(ids)-1]
 		after := map[string]uint64{}
 		for _, id := range ids {
 			if pending[id] != 0 {
 				after[id] = pending[id]
 			}
 		}
-		reply, err := c.Wait(ctx, contract.WaitRequest{IDs: ids, After: after, Seconds: client.WaitSeconds})
+		reply, err := c.Wait(ctx, contract.WaitRequest{IDs: ids, After: after, Seconds: max(1, client.WaitSeconds/batches)})
 		if err != nil {
 			return failed, err
 		}
