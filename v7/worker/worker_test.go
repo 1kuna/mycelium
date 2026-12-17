@@ -1018,7 +1018,7 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 		{name: "pause"},
 		{name: "leave", cap: "20m"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		run := func(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
 			q, err := core.Open(core.Config{
@@ -1075,6 +1075,8 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 			}
 			h.until(h.phase(ref, contract.PhaseSaving), false)
 			graceStarted := h.clock.Now()
+			// Let the save watcher establish its baseline before the first write.
+			synctest.Wait()
 			dir := filepath.Join(h.runner.spec(0).Dirs.Checkpoint, "generation-1")
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				t.Fatal(err)
@@ -1089,6 +1091,8 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 					t.Fatal(err)
 				}
 				h.clock.Advance(time.Minute)
+				// Advancing the clock wakes the watcher but does not wait for it.
+				synctest.Wait()
 				h.cycle()
 				if err := q.Tick(h.ctx); err != nil {
 					t.Fatal(err)
@@ -1097,15 +1101,30 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 				w.mu.Lock()
 				a := w.attempts[ref]
 				saving := a != nil && a.phase == contract.PhaseSaving && !a.killing
+				var written uint64
+				if a != nil {
+					written = a.saveProgress.Written
+				}
 				w.mu.Unlock()
 				if !saving {
 					t.Fatalf("worker stopped saving at minute %d", minute)
 				}
+				if want := uint64(minute) << 20; written != want {
+					t.Fatalf("minute %d: observed %d checkpoint bytes, want %d", minute, written, want)
+				}
 			}
 
 			if tc.cap != "" {
-				h.clock.Advance(graceStarted.Add(20 * time.Minute).Sub(h.clock.Now()))
-				h.until(func() bool { _, killed, _, _ := p.state(); return killed == 1 }, false)
+				h.clock.Advance(graceStarted.Add(20*time.Minute - time.Nanosecond).Sub(h.clock.Now()))
+				synctest.Wait()
+				if _, killed, _, _ := p.state(); killed != 0 {
+					t.Fatalf("worker killed the save before the owner cap: KILL=%d", killed)
+				}
+				h.clock.Advance(time.Nanosecond)
+				synctest.Wait()
+				if _, killed, _, _ := p.state(); killed != 1 {
+					t.Fatalf("worker did not enforce the owner cap: KILL=%d", killed)
+				}
 			}
 			h.cycle()
 			held, err := q.HostState(h.ctx, machine)
@@ -1121,7 +1140,8 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 			if err != nil || slices.Contains(held.Running, ref) {
 				t.Fatalf("queue still holds released attempt: %+v, %v", held, err)
 			}
-		})
+		}
+		t.Run(tc.name, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 
