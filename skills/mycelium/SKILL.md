@@ -83,9 +83,9 @@ For a long wait, `myce health --project PROJECT` shows the oldest ready job and 
 
 Fleet-wide `myce health` shows the remaining room on each idle device and CPU
 pool after planned starts. Read the first feasible job or the ranked obstacles,
-including untested backends, missing memory readings, measured shortages,
-dependencies and protected starts. A scheduling mistake names a feasible job
-the planner omitted. A listed change is an isolated fit check for that job. For machine-readable
+including untested backends, measured shortages, dependencies and protected
+starts. A scheduling mistake names a feasible job the planner omitted. A
+listed change is an isolated fit check for that job. For machine-readable
 output, use `myce health --json` or `myce status --sections idle --json`.
 
 ## 4. Declare GPU and memory needs

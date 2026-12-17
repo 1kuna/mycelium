@@ -87,24 +87,6 @@ func TestReplicaRoomReportsMissingReading(t *testing.T) {
 	}
 }
 
-func TestIdleDeviceReportsMissingMemoryReading(t *testing.T) {
-	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
-	m.Sample.Pools = m.Sample.Pools[:2]
-	holder := cardJob("holder", "xpu", 1, 1, 4, 24)
-	run(&m, &holder, t0.Add(-time.Minute), "xpu:0")
-	waiting := cardJob("waiting", "xpu", 1, 1, 4, 16)
-	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, waiting))
-	i := slices.IndexFunc(p.DeviceFits, func(d contract.DeviceFit) bool { return d.Slot == "xpu:1" })
-	if i < 0 {
-		t.Fatal("idle card with missing telemetry is absent")
-	}
-	card := p.DeviceFits[i]
-	if card.Job != "" || card.Change != nil || len(card.Obstacles) != 1 ||
-		card.Obstacles[0].Job != waiting.ID || card.Obstacles[0].Code != contract.ReasonMemoryReading {
-		t.Fatalf("unmeasured card: %+v", card)
-	}
-}
-
 func TestReplicaRoomUsesWholeShardSet(t *testing.T) {
 	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
 	j := cardJob("replica", "xpu", 1, 1, 4, 40)

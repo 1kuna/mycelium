@@ -29,7 +29,7 @@ func (p *pass) idle(opportunities map[*machine]map[string]contract.IdleSlot) ([]
 		}
 		slots := []idleSlot{slot("cpu", nil, m.cpu > 0)}
 		for _, d := range m.devices {
-			if d.off != "" || d.d.Platform == "cpu" {
+			if d.off != "" || d.d.Platform == "cpu" || !d.d.Unified && d.pool == nil {
 				continue
 			}
 			used := slices.ContainsFunc(m.holders, func(h *holder) bool { return slices.Contains(h.devices, d.d.ID) })
@@ -148,8 +148,6 @@ func (p *pass) inspectFit(s *idleSlot, r *route, physical bool) {
 		}
 	case p.limit(j) != "":
 		kind, code, detail = contract.DeviceConstraint, contract.ReasonProjectLimit, p.limit(j)
-	case unmeasuredDevice(s.device, r):
-		kind, code, detail = contract.DeviceConstraint, contract.ReasonMemoryReading, "this device needs a current memory reading"
 	case !physical:
 		kind, code, detail = contract.DeviceShortage, contract.ReasonWaitingForRoom, short(r)
 		if s.device != nil {
@@ -179,15 +177,6 @@ func (p *pass) inspectFit(s *idleSlot, r *route, physical bool) {
 		legitimate := kind != contract.DeviceDefect && (reason.Owner != contract.OwnerMycelium || reason.By != nil && reason.By.After(p.now))
 		s.ledger = contract.IdleSlot{Machine: s.report.Machine, Slot: s.report.Slot, Job: j.v.ID, Code: code, Legitimate: legitimate}
 	}
-}
-
-// An unmeasured card is visible in inventory but excluded from route fit.
-func unmeasuredDevice(d *device, r *route) bool {
-	if d == nil || d.d.Unified || d.pool != nil || d.d.MemoryBytes < uint64(r.card) {
-		return false
-	}
-	lane, _ := r.m.v.Inventory.Lane(r.v.Target)
-	return lane.DeviceFor(*r.v, *d.d, r.j.v.PinDevice)
 }
 
 func (s *idleSlot) addObstacle(j *job, kind, code, detail string) {
