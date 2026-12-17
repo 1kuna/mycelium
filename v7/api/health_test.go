@@ -121,3 +121,16 @@ func TestHealthAndIdleStatusUsePublishedDeviceFit(t *testing.T) {
 		t.Fatalf("project health exposed fleet device diagnoses: %+v", scoped.Machines)
 	}
 }
+
+func TestCheckpointMirrorFloorInHealthAndStatus(t *testing.T) {
+	floor := &contract.VolumeFloor{FreeBytes: 0, FloorBytes: 500 << 30}
+	hold := contract.Alert{Code: contract.AlertCheckpointMirrorHeldByFloor, Owner: contract.OwnerOperator, VolumeFloor: floor}
+	view := contract.View{Alerts: []contract.Alert{hold}}
+	health, status := healthOf(view, ""), Status(view, nil)
+	for name, alerts := range map[string][]contract.Alert{"health": health.CheckpointMirror, "status": status.Alerts} {
+		if len(alerts) != 1 || alerts[0].Code != hold.Code ||
+			alerts[0].VolumeFloor == nil || *alerts[0].VolumeFloor != *floor {
+			t.Errorf("%s alerts = %+v, want hold with %+v", name, alerts, floor)
+		}
+	}
+}

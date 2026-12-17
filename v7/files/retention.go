@@ -89,10 +89,11 @@ type Mirror struct {
 	done   map[string]int64               // job -> generation known mirrored; under pass
 	repair map[string]mirrorRepair        // partial verification by job; under pass
 
-	mu       sync.Mutex // the health below; never held across NAS I/O
-	running  bool       // a pass is under way
-	progress time.Time  // the running pass started, or last read a byte
-	failing  time.Time  // the first pass of the current failing run; zero once a pass succeeds
+	mu        sync.Mutex     // the health below; never held across NAS I/O
+	running   bool           // a pass is under way
+	progress  time.Time      // the running pass started, or last read a byte
+	failing   time.Time      // the first pass of the current failing run; zero once a pass succeeds
+	floorHold contract.Alert // latest space sample during a floor hold
 }
 
 type mirrorRepair struct {
@@ -131,16 +132,23 @@ func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock, budget *N
 func (m *Mirror) GuardVolume(mount string, floor uint64) {
 	m.floor = floor
 	m.disk = func() (uint64, uint64, error) {
-		root, err := os.OpenRoot(m.root)
-		if err != nil {
-			return 0, 0, err
-		}
-		defer root.Close()
-		if err := checkVolume(root, m.root, mount); err != nil {
-			return 0, 0, err
-		}
-		return coldUsage(root)
+		return mirrorVolumeUsage(m.root, mount, checkVolume)
 	}
+}
+
+// Probe the existing parent when the share has lost the mirror directory.
+// The writer creates the missing directory after it has reserved space.
+func mirrorVolumeUsage(path, mount string, check func(*os.Root, string, string) error) (uint64, uint64, error) {
+	parent := existing(path)
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer root.Close()
+	if err := check(root, parent, mount); err != nil {
+		return 0, 0, err
+	}
+	return coldUsage(root)
 }
 
 // Run mirrors at start, after each committed job change, and mirrorRetry
@@ -160,6 +168,7 @@ func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
 		}
 		log.Printf("queue: checkpoint mirror: %v", err)
 		m.mu.Lock()
+		m.floorHold = contract.Alert{}
 		if m.failing.IsZero() {
 			m.failing = m.clock.Now()
 		}
@@ -189,10 +198,12 @@ func (m *Mirror) watch(ctx context.Context, q contract.Queue, reader checkpointR
 	fresh := true
 	for {
 		var retry <-chan time.Time
+		var hold *nasFloorError
 		if !fresh {
 			retry = m.clock.After(mirrorRetry)
 		} else if err := m.passView(ctx, v, reader); err != nil && ctx.Err() == nil {
 			log.Printf("queue: checkpoint mirror: %v", err)
+			errors.As(err, &hold)
 			retry = m.clock.After(mirrorRetry)
 		}
 		for changed := false; !changed; {
@@ -211,7 +222,7 @@ func (m *Mirror) watch(ctx context.Context, q contract.Queue, reader checkpointR
 					}
 					return errors.New("checkpoint event stream ended")
 				}
-				changed = e.Kind == "job"
+				changed = hold == nil && e.Kind == "job"
 			}
 		}
 		for drained := false; !drained; { // one pass for a burst of changes
@@ -241,12 +252,15 @@ func (m *Mirror) Alerts(now time.Time) []contract.Alert {
 	defer m.mu.Unlock()
 	var out []contract.Alert
 	if m.running && now.Sub(m.progress) >= mirrorStuckAfter {
-		out = append(out, contract.Alert{Code: "checkpoint_mirror_stuck", Owner: contract.OwnerOperator, Since: m.progress,
+		out = append(out, contract.Alert{Code: contract.AlertCheckpointMirrorStuck, Owner: contract.OwnerOperator, Since: m.progress,
 			Text: "the NAS checkpoint mirror has moved nothing since " + m.progress.UTC().Format(time.RFC3339) +
 				"; the queue's own copy serves every resume, and the mirror retries once the NAS answers"})
 	}
+	if m.floorHold.VolumeFloor != nil {
+		out = append(out, m.floorHold)
+	}
 	if !m.failing.IsZero() {
-		out = append(out, contract.Alert{Code: "checkpoint_mirror_failing", Owner: contract.OwnerOperator, Since: m.failing,
+		out = append(out, contract.Alert{Code: contract.AlertCheckpointMirrorFailing, Owner: contract.OwnerOperator, Since: m.failing,
 			Text: "Checkpoint mirroring is failing; the queue's own copy serves every resume, and the mirror retries every minute"})
 	}
 	return out
@@ -275,17 +289,30 @@ func (m *Mirror) passView(ctx context.Context, v contract.View, reader checkpoin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.running = false
+	var hold *nasFloorError
 	switch {
-	case err == nil:
+	case errors.As(err, &hold):
+		since := m.floorHold.Since
+		if since.IsZero() {
+			since = m.clock.Now()
+		}
+		m.floorHold = contract.Alert{Code: contract.AlertCheckpointMirrorHeldByFloor, Owner: contract.OwnerOperator,
+			Since: since, Text: "Checkpoint mirroring is held by the volume floor. " + hold.Error() + ".", VolumeFloor: &hold.space}
 		m.failing = time.Time{}
-	case m.failing.IsZero() && ctx.Err() == nil:
-		m.failing = m.clock.Now()
+	default:
+		m.floorHold = contract.Alert{}
+		if err == nil {
+			m.failing = time.Time{}
+		} else if m.failing.IsZero() && ctx.Err() == nil {
+			m.failing = m.clock.Now()
+		}
 	}
 	return err
 }
 
 func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpointReader) error {
 	var errs []error
+	var hold *nasFloorError
 	for _, j := range v.Jobs {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -301,6 +328,9 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 			delete(m.done, j.ID)
 			delete(m.repair, j.ID)
 			continue
+		}
+		if hold != nil {
+			continue // keep processing expiry, which can release space
 		}
 		cp := j.ResumeFiles
 		if cp == nil || cp.Generation <= m.done[j.ID] {
@@ -320,6 +350,7 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 		}
 		if err := m.mirror(ctx, dir, j.ID, *cp); err != nil {
 			errs = append(errs, err)
+			errors.As(err, &hold)
 		}
 		m.moved()
 	}
@@ -372,6 +403,10 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 			}
 			if err != nil {
 				errs = append(errs, err)
+				var hold *nasFloorError
+				if errors.As(err, &hold) {
+					break
+				}
 			}
 		}
 		if err := errors.Join(errs...); err != nil {

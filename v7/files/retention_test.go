@@ -166,6 +166,12 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 	if !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("mirror at the shared floor: %v", err)
 	}
+	alerts := m.Alerts(m.clock.Now())
+	wantSpace := contract.VolumeFloor{FreeBytes: free, FloorBytes: m.floor}
+	if len(alerts) != 1 || alerts[0].Code != contract.AlertCheckpointMirrorHeldByFloor ||
+		alerts[0].VolumeFloor == nil || *alerts[0].VolumeFloor != wantSpace {
+		t.Fatalf("mirror floor status = %+v, want %+v", alerts, wantSpace)
+	}
 	if data, err := os.ReadFile(marker); err != nil || !bytes.Equal(data, prior) {
 		t.Fatalf("previous mirror marker changed: %q, %v", data, err)
 	}
@@ -192,6 +198,49 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatal("an expired job's mirror stayed")
+	}
+}
+
+func TestMirrorRecoversMissingRootAfterMountCheck(t *testing.T) {
+	ctx := t.Context()
+	side := newQueueSide(t)
+	ref := refOf([]byte("state"))
+	if err := side.store.Put(ctx, bytesReader("state"), ref); err != nil {
+		t.Fatal(err)
+	}
+	mount := t.TempDir()
+	root := filepath.Join(mount, "recovered", "mirror")
+	m := NewMirror(side.store, root, contract.SystemClock{}, nil)
+	m.floor = 1
+	wrongMount := errors.New("wrong mount")
+	mounted := false
+	m.disk = func() (uint64, uint64, error) {
+		return mirrorVolumeUsage(root, mount, func(_ *os.Root, path, configured string) error {
+			if configured != mount || (path != mount && path != root) {
+				t.Fatalf("probed path %q on mount %q", path, configured)
+			}
+			if !mounted {
+				return wrongMount
+			}
+			return nil
+		})
+	}
+	job := contract.Job{ID: "job-1", State: contract.StateRunning,
+		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": ref}}}
+	view := contract.View{Jobs: []contract.Job{job}}
+
+	if err := m.Pass(ctx, view); !errors.Is(err, wrongMount) {
+		t.Fatalf("pass on wrong mount: %v", err)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("mirror root created on wrong mount: %v", err)
+	}
+	mounted = true
+	if err := m.Pass(ctx, view); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "checkpoints", job.ID, "generation-1", "state.bin")); err != nil || string(data) != "state" {
+		t.Fatalf("recovered mirror file = %q, %v", data, err)
 	}
 }
 
@@ -314,6 +363,36 @@ func (q *refusingQueue) View(ctx context.Context) (contract.View, error) {
 
 func (q *refusingQueue) Events(context.Context, uint64) (contract.EventStream, error) {
 	return contract.EventStream{Events: q.events}, nil
+}
+
+func TestMirrorFloorIgnoresJobEventsUntilRetry(t *testing.T) {
+	ctx := t.Context()
+	clock := contract.NewFakeClock(time.Now())
+	m := NewMirror(nil, t.TempDir(), clock, nil)
+	m.floor = 1024
+	probes := 0
+	m.disk = func() (uint64, uint64, error) {
+		probes++
+		return 512, 4096, nil
+	}
+	view := contract.View{Jobs: []contract.Job{
+		{ID: "one", State: contract.StateRunning, ResumeFiles: &contract.FileCheckpoint{Generation: 1,
+			Files: contract.FileManifest{"generation-1/one": refOf([]byte("one")), "generation-1/two": refOf([]byte("two"))}}},
+		{ID: "two", State: contract.StateRunning, ResumeFiles: &contract.FileCheckpoint{Generation: 1,
+			Files: contract.FileManifest{"generation-1/one": refOf([]byte("three"))}}},
+	}}
+	events := make(chan contract.Event, 4)
+	for range cap(events) {
+		events <- contract.Event{Kind: "job"}
+	}
+	close(events)
+	queue := &refusingQueue{viewQueue: viewQueue{v: view}, events: events}
+	if err := m.watch(ctx, queue, nil); err == nil {
+		t.Fatal("a closed event stream should end the subscription")
+	}
+	if probes != 1 {
+		t.Fatalf("floor sampled %d times across missing files and job events, want 1", probes)
+	}
 }
 
 // On Dec 14 a refused read ended the mirror, which took the queue down.

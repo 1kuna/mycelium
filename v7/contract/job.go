@@ -548,12 +548,24 @@ type CompactLocal struct {
 	Host  string `json:"host,omitempty"`
 }
 
+const (
+	AlertCheckpointMirrorStuck       = "checkpoint_mirror_stuck"
+	AlertCheckpointMirrorFailing     = "checkpoint_mirror_failing"
+	AlertCheckpointMirrorHeldByFloor = "checkpoint_mirror_held_by_floor"
+)
+
+type VolumeFloor struct {
+	FreeBytes  uint64 `json:"free_bytes"`
+	FloorBytes uint64 `json:"floor_bytes"`
+}
+
 type Alert struct {
-	Code    string    `json:"code"`
-	Owner   Owner     `json:"owner"`
-	Machine string    `json:"machine,omitempty"`
-	Since   time.Time `json:"since"`
-	Text    string    `json:"text"`
+	Code        string       `json:"code"`
+	Owner       Owner        `json:"owner"`
+	Machine     string       `json:"machine,omitempty"`
+	Since       time.Time    `json:"since"`
+	Text        string       `json:"text"`
+	VolumeFloor *VolumeFloor `json:"volume_floor,omitempty"`
 }
 
 // APIError is every error body: {"error": text, "code": code, "field"?}.

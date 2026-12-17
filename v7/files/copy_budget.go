@@ -2,6 +2,7 @@ package files
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -33,6 +34,16 @@ func NewNASCopyBudget(bytesPerSecond int64, clock contract.Clock) *NASCopyBudget
 	}
 }
 
+type nasFloorError struct {
+	space contract.VolumeFloor
+}
+
+func (e *nasFloorError) Error() string {
+	return fmt.Sprintf("NAS space hold (%d free bytes, %d floor bytes)", e.space.FreeBytes, e.space.FloorBytes)
+}
+
+func (e *nasFloorError) Unwrap() error { return ErrNoRoom }
+
 // reserve accounts for each temporary file until it is published or removed.
 // If a reservation ended during the free-space sample, take a fresh sample
 // before admitting another write. Other NAS clients can still consume space.
@@ -60,7 +71,7 @@ func (b *NASCopyBudget) reserve(size, floor uint64, disk func() (uint64, uint64,
 		}
 		if free < need || b.reserved > free-need || size > free-need-b.reserved {
 			b.spaceMu.Unlock()
-			return nil, ErrNoRoom
+			return nil, &nasFloorError{space: contract.VolumeFloor{FreeBytes: free, FloorBytes: need}}
 		}
 		b.reserved += size
 		b.spaceMu.Unlock()
