@@ -38,6 +38,7 @@ type plannerState struct {
 	obs              map[int64]contract.Observation
 	estimate         contract.Estimator
 	observationCount int
+	staging          stagingPages
 }
 
 // These inputs depend on the job and its mounted files, not the clock or
@@ -75,7 +76,7 @@ func controlChange(key paged.Key) bool {
 			columnOf(key, store.Policies) || columnOf(key, store.Settings) ||
 			columnOf(key, store.Observations)
 	case paged.Worker:
-		return key.Owner == workerSample
+		return key.Owner == workerSample || key.Owner == workerStaging
 	default:
 		return key == planKey
 	}
@@ -169,6 +170,8 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 	jobs, attempts, hosts, usage := map[int64]bool{}, map[int64]bool{}, map[int64]bool{}, map[int64]bool{}
 	samples := map[paged.Key]bool{}
 	var policy, history, learned, obs bool
+	priorStaging := p.staging
+	var reloadStaging bool
 	var changedObservations []int64
 	for _, key := range keys {
 		switch {
@@ -183,6 +186,10 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 			hosts[store.RowNumber(key)] = true
 		case key.Space == paged.Worker && key.Owner == workerSample:
 			samples[key] = true
+		case key.Space == paged.Worker && key.Owner == workerStaging:
+			if _, retained := priorStaging[key]; retained {
+				reloadStaging, priorStaging = true, nil
+			}
 		case columnOf(key, store.Usage):
 			usage[store.RowNumber(key)] = true
 		case columnOf(key, store.Policies):
@@ -313,6 +320,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 			}
 		}
 		next.keys = slices.Sorted(maps.Keys(keys))
+		reloadStaging = reloadStaging || !slices.Equal(next.keys, p.keys)
 	}
 	if len(samples) > 0 {
 		for row, m := range p.hosts {
@@ -321,6 +329,10 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 			}
 		}
 	}
+	var incoming *custodyBase
+	if request != nil && request.op == command.Checkin {
+		incoming = request.custodyBase
+	}
 	if len(hosts) > 0 {
 		next.hosts = make(map[int64]*machine, len(p.hosts)+len(hosts))
 		maps.Copy(next.hosts, p.hosts)
@@ -328,13 +340,14 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 			m := new(machine)
 			err := readWorkerJSON(v, store.Column(store.Machines, row, "data"), &m.rec)
 			if errors.Is(err, paged.ErrMissing) {
+				reloadStaging = reloadStaging || stagingVersion(p.hosts[row]).Digest != ""
 				delete(next.hosts, row)
 				continue
 			}
 			if err != nil {
 				return nil, err
 			}
-			if err := m.restoreSample(v, term, true); err != nil {
+			if err := m.restoreSampleFrom(v, term, true, incoming); err != nil {
 				return nil, err
 			}
 			if m.round == 0 {
@@ -346,6 +359,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 					}
 				}
 			}
+			reloadStaging = reloadStaging || stagingVersion(m) != stagingVersion(p.hosts[row])
 			next.hosts[row] = m
 		}
 	}
@@ -368,6 +382,11 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 			}
 			u.project = project.String()
 			next.usage[row] = u
+		}
+	}
+	if cold == nil && reloadStaging {
+		if err := next.loadStaging(v, priorStaging); err != nil {
+			return nil, err
 		}
 	}
 	return &next, nil

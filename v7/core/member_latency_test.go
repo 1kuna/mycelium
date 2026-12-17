@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
@@ -82,12 +84,19 @@ func latencyMember(t *testing.T, finished, wideRetainedJobs int, setup ...func(*
 	return m
 }
 
+type observedWorkerRead struct {
+	pages, workerPages int64
+	steps              uint64
+	hold               time.Duration
+}
+
 type observedDecisions struct {
 	memberOwner
 	beforePlan      func(context.Context) error
 	beforeCheckin   func()
 	plans           []shared.DecisionTiming
 	workerWait      []time.Duration
+	workerReads     []observedWorkerRead
 	planPages       int64
 	planManifests   int64
 	planRecords     int64
@@ -109,6 +118,9 @@ func (o *observedDecisions) Decide(ctx context.Context, term uint64, in command.
 		o.beforeCheckin()
 	}
 	meter := paged.ReadMeter{Space: paged.Manifest}
+	if in.Op == command.Checkin {
+		meter.Space = paged.Worker
+	}
 	c, root, err := o.memberOwner.Decide(meter.Context(ctx), term, in, src, f, background, fence)
 	switch in.Op {
 	case command.Plan:
@@ -121,6 +133,7 @@ func (o *observedDecisions) Decide(ctx context.Context, term uint64, in command.
 		o.timerSteps = c.Facts.Steps
 	case command.Checkin:
 		o.workerWait = append(o.workerWait, c.Timing.Wait)
+		o.workerReads = append(o.workerReads, observedWorkerRead{meter.Pages.Load(), meter.SpacePages.Load(), c.Facts.Steps, writerHold(c.Timing)})
 	case command.Complete:
 		o.completion = c
 		o.renewPages = meter.SpacePages.Load()
@@ -156,6 +169,14 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("piece-%02d", i)})
 		}
 		e.submit(s)
+		e.q.cfg.Register, e.q.cfg.Variants = environment.Register, environment.Variants
+		for i := 1; i <= 3; i++ {
+			_, err := e.q.AddExtension(e.ctx, demandBundle(i))
+			must(t, err)
+			build := spec()
+			build.Extension = fmt.Sprintf("shared@%d", i)
+			e.submit(build)
+		}
 	})
 	ctx := t.Context()
 	owner := m.memberOwner.(*terminalOwner)
@@ -165,7 +186,29 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 	report.Sample.At, report.Sample.DiskAt = t0, t0
 	report.Sample.Disk[0].LentBytes, report.Sample.Disk[0].RoomBytes = 60<<30, 10<<30
 	report.Inventory.Tools, report.Inventory.ToolsAsked = []string{"fixture-tool"}, []string{"fixture-tool"}
-	_, err := m.Checkin(ctx, report)
+	keys := m.exec.planner().keys
+	if len(keys) < 3 {
+		t.Fatalf("expected several active staging keys, got %v", keys)
+	}
+	sizes := make(map[string]uint64, 300+len(keys))
+	for i := range 300 {
+		sizes[fmt.Sprintf("old-recipe-%d", i)] = uint64(i+1) << 20
+	}
+	for i, key := range keys {
+		sizes[key] = uint64(i+1) << 20
+	}
+	root, err := contract.PublishStaging(sizes, func(raw []byte) (contract.WorkerVersion, error) {
+		return m.PublishEvidence(ctx, raw)
+	})
+	must(t, err)
+	bulk := report.DetachEvidence()
+	bulk.StagingRoot = &root
+	raw, err := json.Marshal(bulk)
+	must(t, err)
+	evidence, err := m.PublishEvidence(ctx, raw)
+	must(t, err)
+	report.Evidence = &evidence
+	_, err = m.Checkin(ctx, report)
 	must(t, err)
 	const turns = 301
 	hold := func() error {
@@ -216,6 +259,10 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 	wait := timing.workerWait[len(timing.workerWait)-1]
 	t.Logf("%d plan writer turns p50 %v p99 %v (prepare %v, apply %v, sync %v) max %v, overlapping check-in waited %v, max plan read %d payload pages", n, writerHold(timing.plans[n/2]), p99, tail.Prepare, tail.Apply, tail.Sync, writerHold(timing.plans[n-1]), wait, timing.planPages)
 	t.Logf("max plan read %d directory records, including %d manifest records, and %d manifest pages", timing.planRecords, timing.manifestRecords, timing.planManifests)
+	for i, read := range timing.workerReads {
+		t.Logf("%d staging keys, evidence check-in %d: %d public pages, %d Worker pages including private, %d steps, %v writer hold",
+			len(keys), i+1, read.pages, read.workerPages, read.steps, read.hold)
+	}
 	if timing.planPages > 2 {
 		t.Fatalf("plan read %d payload pages, expected at most two for control state", timing.planPages)
 	}

@@ -114,11 +114,11 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 	if a.op == command.Plan {
 		q.buildTiers = state.tiers
 	}
-	if err := materializeStagingKeys(v, q, state.keys); err != nil {
+	if err := materializeStagingKeys(v, q, state.keys, state.staging); err != nil {
 		return err
 	}
 	if a.op == command.Replicas {
-		if err := p.admit(v, q, a.value.(*submissionInput), f); err != nil {
+		if err := p.admit(v, q, a.value.(*submissionInput), f, state.staging); err != nil {
 			return err
 		}
 	} else {
@@ -511,7 +511,7 @@ func planFiles(v *paged.View, owner, piece uint64, visit func(store.ManifestFile
 	}
 }
 
-func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f command.Facts) error {
+func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f command.Facts, staging stagingPages) error {
 	spec := input.spec
 	if err := validateReplicas(spec, input.preflight); err != nil {
 		p.refusal = err
@@ -558,7 +558,7 @@ func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f
 		p.refusal = err
 		return nil
 	}
-	if err := materializeStagingKeys(v, q, stagingKeys(map[string][]contract.Variant{"": variants})); err != nil {
+	if err := materializeStagingKeys(v, q, stagingKeys(map[string][]contract.Variant{"": variants}), staging); err != nil {
 		return err
 	}
 	id := func(n int) string { return derivedID(f.Seed, "job", uint64(n)) }

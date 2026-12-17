@@ -59,6 +59,46 @@ func (a *adminCommand) checkStaging(v *paged.View) error {
 	return nil
 }
 
+// Pages are immutable and keyed by both the committed digest and size.
+type stagingPages map[paged.Key]verifiedStaging
+
+type verifiedStaging struct {
+	version contract.WorkerVersion
+	page    contract.StagingPage
+}
+
+type stagingRead struct {
+	prior, used stagingPages
+	retain      bool
+}
+
+func (r *stagingRead) page(v *paged.View, version contract.WorkerVersion) (contract.StagingPage, error) {
+	key := workerKey(workerStaging, version.Digest)
+	if entry, ok := r.used[key]; ok && entry.version == version {
+		return entry.page, nil
+	}
+	entry, ok := r.prior[key]
+	hit := ok && entry.version == version
+	if hit && !r.retain {
+		return entry.page, nil
+	}
+	if !hit {
+		err := v.ReadStep(func(view *paged.View) error {
+			page, err := readStagingPage(view, version)
+			entry = verifiedStaging{version, page}
+			return err
+		})
+		if err != nil {
+			return entry.page, err
+		}
+	}
+	if r.used == nil {
+		r.used = make(stagingPages)
+	}
+	r.used[key] = entry
+	return entry.page, nil
+}
+
 func stagingSize(v *paged.View, version contract.WorkerVersion, key string) (uint64, error) {
 	return lookupStaging(version, key, func(version contract.WorkerVersion) (contract.StagingPage, error) {
 		return readStagingPage(v, version)
@@ -100,40 +140,61 @@ func stagingKeys(variants map[string][]contract.Variant) []string {
 }
 
 func materializeStaging(v *paged.View, q *Queue, variants map[string][]contract.Variant) error {
-	return materializeStagingKeys(v, q, stagingKeys(variants))
+	return materializeStagingKeys(v, q, stagingKeys(variants), nil)
 }
 
-func materializeStagingKeys(v *paged.View, q *Queue, keys []string) error {
-	return applyStaging(q, keys, func(root contract.WorkerVersion, key string) (uint64, error) {
-		var size uint64
-		err := v.ReadStep(func(step *paged.View) error {
-			var err error
-			size, err = stagingSize(step, root, key)
-			return err
-		})
-		return size, err
-	})
-}
-
-func applyStaging(q *Queue, keys []string, lookup func(contract.WorkerVersion, string) (uint64, error)) error {
+func materializeStagingKeys(v *paged.View, q *Queue, keys []string, prior stagingPages) error {
+	read := stagingRead{prior: prior}
 	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
 		m := q.machines[id]
 		if m.stagingRoot == nil {
 			continue
 		}
-		if m.buildStaging == nil {
-			m.buildStaging = map[string]uint64{}
-		}
 		for _, key := range keys {
-			size, err := lookup(*m.stagingRoot, key)
+			size, err := lookupStaging(*m.stagingRoot, key, func(version contract.WorkerVersion) (contract.StagingPage, error) {
+				return read.page(v, version)
+			})
 			if err != nil {
 				return err
 			}
 			if size != 0 {
+				if m.buildStaging == nil {
+					m.buildStaging = map[string]uint64{}
+				}
 				m.buildStaging[key] = size
 			}
 		}
 	}
+	return nil
+}
+
+func stagingVersion(m *machine) (v contract.WorkerVersion) {
+	if m != nil && m.stagingRoot != nil {
+		v = *m.stagingRoot
+	}
+	return v
+}
+
+// Keep only pages reachable through recipe keys on the current workers.
+// A sealed page edit invalidates prior content before it can be reused.
+func (p *plannerState) loadStaging(v *paged.View, prior stagingPages) error {
+	read := stagingRead{prior: prior, retain: true}
+	seen := map[contract.WorkerVersion]bool{}
+	for _, row := range slices.Sorted(maps.Keys(p.hosts)) {
+		root := stagingVersion(p.hosts[row])
+		if root.Digest == "" || seen[root] || len(p.keys) == 0 {
+			continue
+		}
+		seen[root] = true
+		for _, key := range p.keys {
+			if _, err := lookupStaging(root, key, func(version contract.WorkerVersion) (contract.StagingPage, error) {
+				return read.page(v, version)
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	p.staging = read.used
 	return nil
 }
 
