@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -133,7 +134,7 @@ func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 // (exit). The same host condition must lead to the same retry decision.
 func TestLaunchFailureDecision(t *testing.T) {
 	for _, via := range []string{"refusal", "exit"} {
-		for _, code := range []string{"launch_busy", "launch_unavailable", "launcher_failed", "supervisor_failed", contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
+		for _, code := range []string{"launch_unavailable", "launcher_failed", "supervisor_failed", contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
 			t.Run(via+"/"+code, func(t *testing.T) {
 				e := newEnv(t)
 				e.cfg.Planner = plan.New()
@@ -165,7 +166,7 @@ func TestLaunchFailureDecision(t *testing.T) {
 				}
 				losses, outcome := 0, contract.OutcomeHostFault
 				switch code {
-				case contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom, contract.CauseLaunchBusy:
+				case contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom:
 					outcome = contract.OutcomePlanned
 				case "launcher_failed", "supervisor_failed":
 					losses = 1
@@ -238,7 +239,7 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 }
 
 func TestLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T) {
-	for _, code := range []string{"launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation, "launcher_failed", "supervisor_failed", contract.CauseLaunchBusy} {
+	for _, code := range []string{"launch_failed", "launch_unavailable", contract.CauseDarwinPlainJobIsolation, "launcher_failed", "supervisor_failed"} {
 		t.Run(code, func(t *testing.T) {
 			testLaunchFaultWaitsForChangedWorkerEvidence(t, code)
 		})
@@ -300,6 +301,54 @@ func testLaunchFaultWaitsForChangedWorkerEvidence(t *testing.T, code string) {
 	}
 	if got := e.job(j.ID); got.State != contract.StateSucceeded {
 		t.Fatalf("replacement did not succeed: %+v", got)
+	}
+}
+
+func TestLaunchBusyRetriesThroughPlacement(t *testing.T) {
+	for _, peer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("peer=%t", peer), func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.reopen()
+			j := e.submit(spec("x"))
+			e.checkin("m1", "s1")
+			e.tick()
+			first := find(e.checkin("m1", "s1"), contract.ActStart)
+			if first == nil {
+				t.Fatal("missing first launch")
+			}
+			cause := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseLaunchBusy,
+				Reason: "the worker could not acquire a file or process resource during launch: too many open files"}
+			if peer {
+				e.checkin("m2", "s2")
+			}
+			if peer {
+				e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause})
+			} else {
+				must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: first.Ref, Machine: "m1", Session: "s1",
+					Released: true, Outcome: contract.OutcomeHostFault, Cause: cause}))
+			}
+			machine, session := "m1", "s1"
+			if peer {
+				machine, session = "m2", "s2"
+				e.checkin(machine, session)
+			}
+			next := e.start(machine, session)
+			if next.Job != j.ID || next.Attempt != 2 {
+				t.Fatalf("unexpected next launch on %s: %+v", machine, next)
+			}
+			must(t, e.complete(machine, session, next, true, contract.OutcomeAccepted, nil))
+			if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Losses != 0 || got.InfrastructureRetries != 0 {
+				t.Fatalf("unexpected result after retry: %+v", got)
+			}
+			misses, err := e.q.CapacityHistory(e.clock.Now().Add(-time.Hour), e.clock.Now())
+			must(t, err)
+			if !slices.ContainsFunc(misses, func(m contract.CapacityMiss) bool {
+				return m.Cause == contract.CauseLaunchBusy && m.Machine == "m1" && m.Refusal == cause.Reason
+			}) {
+				t.Fatalf("missing launch refusal diagnosis: %+v", misses)
+			}
+		})
 	}
 }
 

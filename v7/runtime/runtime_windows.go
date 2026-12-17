@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -406,7 +408,14 @@ func windowsStartCause(status *os.File) *contract.Cause {
 	if err != nil {
 		return nil
 	}
-	return launchCause(string(code))
+	resource, raw, _ := strings.Cut(string(code), "\n")
+	cause := launchCause(resource)
+	if cause != nil && raw != "" {
+		if errno, err := strconv.ParseUint(raw, 10, 32); err == nil {
+			annotateLaunchBusy(cause, syscall.Errno(errno))
+		}
+	}
+	return cause
 }
 
 func (p *windowsProcess) watch(process windows.Handle, output io.ReadCloser, status *os.File, logs io.Writer) {

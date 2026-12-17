@@ -26,11 +26,13 @@ func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 		{At: t0.Add(-25 * time.Hour), Machine: "m1", Job: "expired", Cause: "storage_floor"},
 		{At: t0.Add(-time.Hour), Machine: "m1", Cause: "storage_floor", Refusal: "preflight"},
 		{At: t0.Add(-time.Hour), Machine: "m1", Cause: "storage_floor", Refusal: "upload"},
+		{At: t0.Add(-time.Hour), Machine: "m1", Cause: contract.CauseLaunchBusy, Refusal: "too many open files"},
+		{At: t0.Add(-time.Minute), Machine: "m1", Cause: contract.CauseLaunchBusy, Refusal: "too many open files"},
 	}
 	out := healthOf(v, "")
 	m := out.Machines[0]
 	if m.ID != "m1" || m.Idle.Defect != 3 || m.Idle.Opportunity != 3 || m.Missed["storage_floor"] != 3 ||
-		m.Refusals["preflight"] != 1 || m.Refusals["upload"] != 1 ||
+		m.Refusals["preflight"] != 1 || m.Refusals["upload"] != 1 || len(m.Refusals) != 2 || m.LaunchRefusals["too many open files"] != 2 ||
 		!slices.ContainsFunc(m.Actions, func(a contract.HealthAction) bool { return a.Cause == "storage_floor" && a.Bytes == 30 && a.Jobs == 2 }) {
 		t.Fatalf("unexpected health %+v", m)
 	}

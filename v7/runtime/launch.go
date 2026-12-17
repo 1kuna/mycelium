@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"syscall"
 
 	"mycelium/v7/contract"
 )
@@ -26,9 +27,25 @@ func launchError(err error, facility string) error {
 		return err
 	}
 	if cause := launchCause(cmp.Or(launchResource(err), facility)); cause != nil {
+		annotateLaunchBusy(cause, launchErrno(err))
 		return &contract.CauseError{Cause: *cause, Err: err}
 	}
 	return err
+}
+
+func launchErrno(err error) syscall.Errno {
+	var errno syscall.Errno
+	if busyResource(err) {
+		errors.As(err, &errno)
+	}
+	return errno
+}
+
+// Include the kernel error without forwarding paths, arguments or logs.
+func annotateLaunchBusy(cause *contract.Cause, errno syscall.Errno) {
+	if cause.Code == contract.CauseLaunchBusy && errno != 0 && busyResource(errno) {
+		cause.Reason += ": " + errno.Error()
+	}
 }
 
 func processStartError(err error) error {

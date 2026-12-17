@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,6 +19,156 @@ import (
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
+
+func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
+	for _, scenario := range []string{"sole route", "eligible peer"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			e := newEnv(t)
+			dir := t.TempDir()
+			clusterID := [16]byte{42}
+			limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}
+			seed, err := paged.Open(dir, clusterID, limits)
+			must(t, err)
+			must(t, seed.Update(ctx, seed.Current(), paged.Position{Index: 1, Term: 1}, func(*paged.Batch) error { return nil }))
+			root := seed.Current()
+			must(t, seed.RetireWriter(ctx, root))
+			must(t, seed.Close())
+			const version = "same-release"
+			report := workerRound(1)
+			report.ControlBytes, report.Version, report.TerminalGeneration = contract.ControlBytes, version, "returned-launch-fixture"
+			report.Sample.Sequence = report.Round
+			pub, key, err := ed25519.GenerateKey(rand.Reader)
+			must(t, err)
+			profile := contract.QueueCluster{Cluster: hex.EncodeToString(clusterID[:]), SealKey: pub}
+			generation := contract.TerminalGeneration{Cluster: profile.Cluster, Generation: report.TerminalGeneration, Term: root.Term, Index: root.Index, Sequence: root.Sequence, Root: root.Digest}
+			seal := contract.TerminalSeal{TerminalGeneration: generation, Signature: ed25519.Sign(key, generation.SigningBytes())}
+			m, data, err := OpenReturnedMember(ctx, store.ReplicaID{Member: 1}, root, seal, profile, dir, t.TempDir(), limits, e.cfg, api.Alerts,
+				func(_ command.Op, _ []byte, _ command.Facts, _ func(string, any) (bool, error)) (string, any, json.RawMessage, error) {
+					return "", nil, nil, nil
+				})
+			must(t, err)
+			defer func() { must(t, m.Close()); must(t, data.Close()) }()
+
+			send := func(c contract.Checkin) contract.CheckinReply {
+				t.Helper()
+				reply, err := m.Checkin(ctx, c)
+				must(t, err)
+				if reply.Binding == nil || reply.Binding.Generation != generation.Generation {
+					t.Fatalf("missing returned binding: %+v", reply)
+				}
+				return reply
+			}
+			next := func(c *contract.Checkin, attempts ...contract.AttemptReport) contract.CheckinReply {
+				t.Helper()
+				c.Round++
+				c.Sample.At, c.Sample.Sequence = e.clock.Now(), c.Round
+				c.Attempts = attempts
+				return send(*c)
+			}
+			// Complete the real startup projection synchronously, then let
+			// the normal member tick order each plan.
+			send(report)
+			report.Inventory = nil
+			must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+			job, err := m.Submit(ctx, contract.SubmitRequest{Spec: spec("train")})
+			must(t, err)
+			jobID := job.ID
+			planNext := func() {
+				t.Helper()
+				e.clock.Advance(memberPlanEvery)
+				must(t, m.Tick(ctx))
+			}
+			start := func(c *contract.Checkin, attempts ...contract.AttemptReport) contract.AttemptRef {
+				t.Helper()
+				offer := next(c, attempts...)
+				if len(offer.Offers) != 1 {
+					view, err := m.View(ctx)
+					must(t, err)
+					t.Fatalf("expected one launch offer on %s: %+v (plan: %+v)", c.Machine, offer, view.Plan.Reasons[jobID])
+				}
+				var body bytes.Buffer
+				must(t, m.FetchLaunch(ctx, contract.LaunchRequest{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, Version: offer.Offers[0]}, &body))
+				if contract.VersionOf(body.Bytes()) != (contract.WorkerVersion{Digest: offer.Offers[0].Digest, Bytes: offer.Offers[0].Bytes}) {
+					t.Fatal("launch bytes do not match the staged offer")
+				}
+				c.Staged = offer.Offers
+				d := find(next(c, attempts...), contract.ActStart)
+				c.Staged = nil
+				if d == nil || d.Permit == nil {
+					t.Fatal("missing bound start permit")
+				}
+				return d.Ref
+			}
+			must(t, m.Tick(ctx))
+			first := start(&report)
+			peer := workerRound(1)
+			peer.TerminalGeneration, peer.Version, peer.ControlBytes = generation.Generation, version, contract.ControlBytes
+			peer.Machine, peer.Session, peer.Ledger, peer.Sample.At = "peer", "peer-session", "peer-ledger", e.clock.Now()
+			peer.Sample.Sequence = peer.Round
+			if scenario == "eligible peer" {
+				send(peer)
+				peer.Inventory = nil
+			}
+			cause := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseLaunchBusy, Reason: "the worker could not acquire a file or process resource during launch: too many open files"}
+			exited := contract.AttemptReport{Ref: first, Phase: contract.PhaseExited}
+			next(&report, exited)
+			must(t, m.Complete(ctx, contract.AttemptResult{Ref: first, Machine: report.Machine, Session: report.Session,
+				Outcome: contract.OutcomeHostFault, Cause: cause}))
+			planNext()
+			pending := next(&report, exited)
+			if len(pending.Offers) != 0 || find(pending, contract.ActStart) != nil {
+				t.Fatal("replacement offered before proving exact release")
+			}
+			if scenario == "eligible peer" {
+				if reply := next(&peer); len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
+					t.Fatal("peer offered a replacement before exact release")
+				}
+			}
+			released := contract.AttemptReport{Ref: first, Phase: contract.PhaseReleased}
+			ack := next(&report, released)
+			retry := report
+			retry.Retry = true
+			replayed := send(retry)
+			if !slices.Equal(ack.ReleaseAcks, []contract.AttemptRef{first}) ||
+				!slices.Equal(replayed.ReleaseAcks, ack.ReleaseAcks) || !replayed.Binding.Replayed ||
+				len(replayed.Offers) != 0 || find(replayed, contract.ActStart) != nil {
+				t.Fatalf("lost release reply changed custody: original %+v, replay %+v", ack, replayed)
+			}
+			planNext()
+			candidate := &report
+			if scenario == "eligible peer" {
+				candidate = &peer
+				if reply := next(&report); len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
+					t.Fatal("returned queue preferred the worker that refused")
+				}
+			}
+			second := start(candidate)
+			if second.Job != jobID || second.Attempt != first.Attempt+1 {
+				t.Fatalf("unexpected retry on %s: %+v", candidate.Machine, second)
+			}
+			finished := e.clock.Now()
+			must(t, m.Complete(ctx, contract.AttemptResult{Ref: second, Machine: candidate.Machine, Session: candidate.Session,
+				Success: true, Outcome: contract.OutcomeAccepted, Released: true, StartedAt: &finished}))
+			job, err = m.Job(ctx, jobID)
+			must(t, err)
+			if job.State != contract.StateSucceeded || job.Starts != 1 || job.InfrastructureRetries != 0 {
+				t.Fatalf("unexpected completion: %+v", job)
+			}
+			history, err := m.CapacityHistory(t0, e.clock.Now())
+			must(t, err)
+			count := 0
+			for _, row := range history {
+				if row.Machine == report.Machine && row.Job == jobID && row.Cause == contract.CauseLaunchBusy && row.Refusal == cause.Reason {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("expected one worker launch diagnosis, got %d", count)
+			}
+		})
+	}
+}
 
 func TestReturnedMemberServesBeforeReadingHistory(t *testing.T) {
 	for _, retained := range []int{1, latencyRetainedJobs} {

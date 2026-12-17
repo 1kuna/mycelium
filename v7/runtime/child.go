@@ -130,14 +130,15 @@ func readPlan(path string) (*plan, error) {
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
 // JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
-	Eval     *evalProof `json:"eval,omitempty"`
-	Ready    bool       `json:"ready,omitempty"`
-	Started  *time.Time `json:"started,omitempty"`
-	Code     int        `json:"code"`
-	Signaled bool       `json:"signaled,omitempty"`
-	Cause    string     `json:"cause,omitempty"` // private diagnostic for the supervisor
-	Fault    string     `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
-	Resource string     `json:"resource,omitempty"`
+	Eval     *evalProof    `json:"eval,omitempty"`
+	Ready    bool          `json:"ready,omitempty"`
+	Started  *time.Time    `json:"started,omitempty"`
+	Code     int           `json:"code"`
+	Signaled bool          `json:"signaled,omitempty"`
+	Cause    string        `json:"cause,omitempty"` // private diagnostic for the supervisor
+	Fault    string        `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
+	Resource string        `json:"resource,omitempty"`
+	Errno    syscall.Errno `json:"errno,omitempty"`
 }
 
 // Public faults (contract.Exit.Cause).
@@ -226,7 +227,8 @@ func supervise(path string, disposable bool) int {
 	fault := func(err error) int {
 		fmt.Fprintf(os.Stderr, "mycelium runtime: supervisor setup: %.1024q\n", err.Error())
 		resource := launchResource(err)
-		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, Resource: resource, DiskFull: resource == contract.CauseDiskHeadroom})
+		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, Resource: resource,
+			DiskFull: resource == contract.CauseDiskHeadroom, Errno: launchErrno(err)})
 	}
 	// Nothing of the job runs before the worker has recorded this tree's
 	// custody: without it a restarted worker could not adopt or end it.
@@ -472,6 +474,7 @@ func supervise(path string, disposable bool) int {
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
 		rec.Resource, rec.DiskFull = st.Resource, st.Resource == contract.CauseDiskHeadroom
+		rec.Errno = st.Errno
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
 		if !ready && len(p.Policy.ImageCopies) > 0 {
@@ -728,7 +731,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			// it reads a new launcher's status and ignores Resource.
 			fault = faultLauncher
 		}
-		return report(launchStatus{Code: 125, Cause: err.Error(), Fault: fault, Resource: resource})
+		return report(launchStatus{Code: 125, Cause: err.Error(), Fault: fault, Resource: resource, Errno: launchErrno(err)})
 	}
 
 	for _, m := range p.Members[:len(p.Members)-1] {

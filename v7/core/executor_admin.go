@@ -54,6 +54,7 @@ func (a *adminInput) retryID() []byte {
 }
 
 type adminCommand struct {
+	returned               bool
 	importedRecipes        map[contract.AttemptRef]observationRecipes
 	importedRecipesPending bool
 

@@ -175,6 +175,13 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			continue
 		}
 		m := machine(miss.Machine)
+		if miss.Cause == contract.CauseLaunchBusy {
+			if m.row.LaunchRefusals == nil {
+				m.row.LaunchRefusals = map[string]int{}
+			}
+			m.row.LaunchRefusals[miss.Refusal]++
+			continue
+		}
 		if miss.Job != "" {
 			m.miss(miss.Cause, miss.Job)
 		}
