@@ -37,14 +37,26 @@ func TestPlannerReplay(t *testing.T) {
 		if err := readJSON(v, planKey, &history); err != nil && !errors.Is(err, paged.ErrMissing) {
 			return err
 		}
-		now, term := history.Plan.At, history.Term
-		if now.IsZero() {
-			now, term = at, v.Root().Term
-			if now.IsZero() {
-				return errors.New("projection has no plan; set MYCE_PLANNER_REPLAY_AT to the capture time")
-			}
+		var ready readiness
+		if err := readJSON(v, readinessKey, &ready); err != nil && !errors.Is(err, paged.ErrMissing) {
+			return err
 		}
-		f := command.Facts{Term: term, Clock: now.UnixNano()}
+		var clock int64
+		if err := readJSON(v, demandClock, &clock); err != nil && !errors.Is(err, paged.ErrMissing) {
+			return err
+		}
+		now := history.Plan.At
+		if clock != 0 {
+			now = time.Unix(0, clock).UTC()
+		}
+		if now.IsZero() {
+			now = at
+		}
+		if now.IsZero() {
+			return errors.New("projection has no decision clock; set MYCE_PLANNER_REPLAY_AT to the capture time")
+		}
+		term := max(v.Root().Term, ready.Term, history.Term)
+		f := command.Facts{Term: term, Clock: now.UnixNano(), OpenedAt: ready.OpenedAt}
 		e := new(executor)
 		q, _, _, err := e.planImage(v, f)
 		if err != nil {
@@ -98,6 +110,12 @@ func TestPlannerReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Logf("time %s, machines %d, jobs %d, queued %d, starts %d, stops %d, previously published starts %d",
-		snapshot.Now.UTC().Format(time.RFC3339), len(snapshot.Machines), len(snapshot.Jobs), len(p.Ranked), len(p.Starts), len(p.Stops), recorded)
+	fresh := 0
+	for _, m := range snapshot.Machines {
+		if m.Fresh {
+			fresh++
+		}
+	}
+	t.Logf("time %s, fresh machines %d/%d, jobs %d, queued %d, starts %d, stops %d, previously published starts %d",
+		snapshot.Now.UTC().Format(time.RFC3339), fresh, len(snapshot.Machines), len(snapshot.Jobs), len(p.Ranked), len(p.Starts), len(p.Stops), recorded)
 }

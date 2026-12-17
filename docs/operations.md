@@ -1149,9 +1149,10 @@ Use an existing closed copy of `projection.db` from an upgrade rehearsal or
 a restored terminal backup. Keep it in an owner-only directory on the
 analysis machine. The replay reader refuses a projection with an active
 writer lock or an uncheckpointed journal. It opens the copy read-only,
-reconstructs the input with the serving readers and evaluates at the last
-plan or worker receipt time, whichever is later. For a root captured before
-its first plan, supply the capture time as `MYCE_PLANNER_REPLAY_AT` in RFC 3339.
+reconstructs the input with the serving readers and evaluates at the saved
+decision clock or worker receipt time, whichever is later. For a converted
+root without a saved clock, supply the capture time as
+`MYCE_PLANNER_REPLAY_AT` in RFC 3339.
 
 ```sh
 umask 077
