@@ -213,7 +213,14 @@ func (s *custodyStep) readStaging() error {
 			return err
 		}
 		keys := stagingKeys(q.variants)
-		s.c.Ordinal, s.c.Change = 0, uint64(len(keys))
+		s.c.Ordinal = 0
+		// Quorum commands retain the historical staging continuation.
+		// A returned writer has no voters or command-log replay.
+		if s.req.returned {
+			s.StagingCount = uint64(len(keys))
+		} else {
+			s.c.Change = uint64(len(keys))
+		}
 		var i uint64
 		for chunk := range slices.Chunk(keys, perPage) {
 			if err := putJSON(s.tx.Batch(), custodyPage(custodyStaging, i), chunk); err != nil {
@@ -224,8 +231,12 @@ func (s *custodyStep) readStaging() error {
 		s.c.Phase = custodyStagingValues
 		return nil
 	}
-	if s.c.Ordinal >= s.c.Change {
-		s.c.Ordinal, s.c.Change = 0, 0
+	count := s.c.Change
+	if s.req.returned {
+		count = s.StagingCount
+	}
+	if s.c.Ordinal >= count {
+		s.c.Ordinal, s.c.Change, s.StagingCount = 0, 0, 0
 		s.c.Phase = custodyDecide
 		return nil
 	}

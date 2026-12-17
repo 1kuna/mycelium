@@ -178,6 +178,7 @@ func TestMemberTickControlTurnLatency(t *testing.T) {
 			e.submit(build)
 		}
 	})
+	m.exec.returned = true
 	ctx := t.Context()
 	owner := m.memberOwner.(*terminalOwner)
 	timing := &observedDecisions{memberOwner: owner}

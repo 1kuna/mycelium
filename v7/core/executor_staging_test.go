@@ -1,6 +1,10 @@
 package core
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +14,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -195,5 +200,173 @@ func TestStagingCheckinReplayResumesPreparation(t *testing.T) {
 	must(t, r.primePlanner(t.Context(), 3))
 	if len(r.planner().staging) != 0 {
 		t.Fatal("new term retained staging pages from an old worker sample")
+	}
+}
+
+func TestReturnedCheckinMeasuresStaging(t *testing.T) {
+	ctx := t.Context()
+	source := demandOracle(t)
+	source.q.cfg.Planner = plan.New()
+	s := spec("run")
+	s.Environment = contract.Environment{LockFile: "requirements.txt", Python: "3.12", Files: map[string][]byte{"requirements.txt": []byte("# fixture")}}
+	job := source.submit(s)
+	recipe := source.q.variants[job.ID][0].Environment
+	e, j, _ := migrateCommands(t, source)
+	must(t, j.Close())
+	report := diskHeartbeat(1)
+	report.ControlBytes = contract.ControlBytes
+	report.Sample.Disk[0].LentBytes = 80 << 30
+	report.Sample.Disk[0].RoomBytes = 8 << 30
+	report.Sample.At = time.Unix(0, workerChoices(e, 2).Arrival).UTC()
+	report.Sample.DiskAt = report.Sample.At
+	checkinCommand(t, e, report, 2)
+	initial := replayPlan(t, e, 2)
+	if len(initial.Starts) != 1 || initial.Starts[0].Job != job.ID {
+		t.Fatalf("want unsent grant: %+v", initial)
+	}
+	report.Round++
+	report.Sample.Sequence = report.Round
+	bulk := report.DetachEvidence()
+	upload := stagingUploader(t, e)
+	putEvidence := func(size uint64) contract.WorkerVersion {
+		root, err := contract.PublishStaging(map[string]uint64{recipe.Key: size}, upload)
+		must(t, err)
+		bulk.StagingRoot = &root
+		raw, err := json.Marshal(bulk)
+		must(t, err)
+		version, err := upload(raw)
+		must(t, err)
+		return version
+	}
+	large, small := putEvidence(20<<30), putEvidence(1<<30)
+	report.Evidence = &large
+
+	for _, tc := range []struct {
+		name             string
+		warm, fits, stop bool
+	}{
+		{name: "cold"},
+		{name: "warm", warm: true},
+		{name: "fits-cold", fits: true},
+		{name: "fits-warm", warm: true, fits: true},
+		{name: "legacy-checkpoint", stop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := planCopy(t, e)
+			base, path := r.data.Current(), r.scratch
+			must(t, r.data.RetireWriter(ctx, base))
+			must(t, r.data.Close())
+			pub, key, err := ed25519.GenerateKey(rand.Reader)
+			must(t, err)
+			profile := contract.QueueCluster{Cluster: hex.EncodeToString(base.Cluster[:]), SealKey: pub}
+			g := contract.TerminalGeneration{Cluster: profile.Cluster, Generation: "staging-custody", Term: base.Term, Index: base.Index, Sequence: base.Sequence, Root: base.Digest}
+			seal := contract.TerminalSeal{TerminalGeneration: g, Signature: ed25519.Sign(key, g.SigningBytes())}
+			limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 256 << 20, Lifetime: time.Minute}
+			open := func() (*Member, *paged.Store) {
+				m, data, err := OpenReturnedMember(ctx, store.ReplicaID{Member: 1}, base, seal, profile, path, t.TempDir(), limits, source.cfg, r.alerts, r.install)
+				must(t, err)
+				if tc.warm {
+					must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+				}
+				return m, data
+			}
+			f := workerChoices(r, 2)
+			source.clock.Advance(time.Unix(0, f.Arrival).Sub(source.clock.Now()))
+			m, data := open()
+			defer func() { must(t, m.Close()); must(t, data.Close()) }()
+			c := report
+			c.TerminalGeneration = g.Generation
+			if tc.fits {
+				c.Evidence = &small
+			}
+			c.Sample.At, c.Sample.DiskAt = source.clock.Now(), source.clock.Now()
+			nextRound := func() {
+				c.Round++
+				source.clock.Advance(time.Second)
+				c.Sample.Sequence, c.Sample.At, c.Sample.DiskAt = c.Round, source.clock.Now(), source.clock.Now()
+			}
+			if tc.stop {
+				in, raw := captureAdmin(t, command.Request{Op: command.Checkin}, c)
+				interruptLegacyStaging(t, m.exec, in, raw, f)
+				must(t, m.Close())
+				must(t, data.Close())
+				m, data = open()
+				checkLegacyStagingCheckpoint(t, m.exec, in, raw, f)
+				c.Retry = true
+				reply, err := m.Checkin(ctx, c)
+				must(t, err)
+				if reply.Binding.Replayed || len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
+					t.Fatal("retry reused an unpublished offer")
+				}
+				c.Retry = false
+				nextRound()
+			}
+			reply, err := m.Checkin(ctx, c)
+			must(t, err)
+			if !tc.fits {
+				status, err := m.Job(ctx, job.ID)
+				must(t, err)
+				if len(reply.Offers) != 0 || status.State != contract.StateQueued {
+					t.Fatalf("20 GiB peak with 8 GiB room: state=%s offers=%d", status.State, len(reply.Offers))
+				}
+				return
+			}
+			if len(reply.Offers) != 1 {
+				t.Fatalf("1 GiB peak with 8 GiB room: offers=%d", len(reply.Offers))
+			}
+			c.Staged = reply.Offers
+			nextRound()
+			reply, err = m.Checkin(ctx, c)
+			must(t, err)
+			start := find(reply, contract.ActStart)
+			if start == nil || start.Ref != c.Staged[0].Ref {
+				t.Fatal("staged offer did not get its original launch permit")
+			}
+		})
+	}
+}
+
+func interruptLegacyStaging(t *testing.T, e *executor, in command.Input, raw []byte, f command.Facts) {
+	t.Helper()
+	x, _, err := e.begin(t.Context(), in, bytes.NewReader(raw), f, false)
+	must(t, err)
+	defer x.request.close()
+	// The pre-upgrade cold returned writer prepared the same keys as a
+	// quorum writer. EditPaged replaced its count with the edit ordinal.
+	x.request.returned = false
+	saved := false
+	for !saved {
+		_, done, err := e.data.StepIndexed(t.Context(), x.binding, 0, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
+			done, err := x.run(b, c)
+			saved = c.Phase == custodyStagingValues
+			return done, err
+		})
+		must(t, err)
+		if done || e.data.Current() != x.binding.Base {
+			t.Fatal("published the interrupted check-in")
+		}
+	}
+}
+
+func checkLegacyStagingCheckpoint(t *testing.T, e *executor, in command.Input, raw []byte, f command.Facts) {
+	t.Helper()
+	x, _, err := e.begin(t.Context(), in, bytes.NewReader(raw), f, false)
+	must(t, err)
+	defer x.request.close()
+	_, done, err := e.data.StepIndexed(t.Context(), x.binding, 0, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
+		var progress custodyProgress
+		must(t, c.LoadProgram(&progress))
+		if c.Phase != custodyStagingValues || progress.StagingCount != 0 {
+			t.Fatal("expected the old staging-values cursor with a zero count")
+		}
+		done, err := x.run(b, c)
+		if c.Phase != custodyDecide {
+			t.Fatal("old continuation did not retain its staging behavior")
+		}
+		return done, err
+	})
+	must(t, err)
+	if done || e.data.Current() != x.binding.Base {
+		t.Fatal("published the old private check-in")
 	}
 }

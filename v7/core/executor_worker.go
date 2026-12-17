@@ -403,6 +403,8 @@ type custodyProgress struct {
 	Offset                   uint32
 	Graph                    jobProgress
 	LimitedOffer             bool
+	// Appended to the fixed-width program. Older checkpoints have zero here.
+	StagingCount uint64
 }
 
 // peerSlot carries only the fields needed to order project slots. An
