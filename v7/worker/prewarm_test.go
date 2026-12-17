@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -73,8 +74,13 @@ func TestIsolatedBuildProbeDoesNotBlockWorkerStartup(t *testing.T) {
 	w.setWheelViewsProven(true)
 	h.runner.proc(0).exit(contract.Exit{Code: 0})
 	h.until(h.phase(ref1, contract.PhaseExited), false)
-	if inv := w.checkin().Inventory; inv == nil || inv.IsolatedEnvironmentBuilds != "ready" {
-		t.Fatalf("expected ready after the probe and wheel views passed: %v", inv)
+	h.cycle()
+	h.api.mu.Lock()
+	defer h.api.mu.Unlock()
+	if !slices.ContainsFunc(h.api.checkins, func(c contract.Checkin) bool {
+		return c.Session == w.session && c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == "ready"
+	}) {
+		t.Fatal("worker never sent ready inventory after the probe and wheel views passed")
 	}
 }
 
