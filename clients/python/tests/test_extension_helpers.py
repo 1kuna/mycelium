@@ -26,15 +26,15 @@ class ExtensionClientTests(unittest.TestCase):
         client = Client(token="fixture")
         calls = []
         digest = hashlib.sha256(b"data").hexdigest()
-        def request(method, endpoint, data=None, headers=None, size=0, **_):
+        def request(method, endpoint, data=None, headers=None, **_):
             self.assertEqual(headers["X-Myce-Input-Claim"], "issued")
             calls.append(method)
             if method == "HEAD" and "/blobs/" in endpoint and calls.count("HEAD") <= 2:
                 raise APIError(404, "missing")
             if method == "PATCH":
-                self.assertEqual(data.read(size), b"data")
+                self.assertEqual(data.read(int(headers["Content-Length"])), b"data")
             response = io.BytesIO()
-            response.headers = {"Upload-Offset": str(size if method == "PATCH" else 0), "Upload-Length": "4",
+            response.headers = {"Upload-Offset": headers["Content-Length"] if method == "PATCH" else "0", "Upload-Length": "4",
                                 "Content-Length": "4", "ETag": '"' + digest + '"'}
             if method == "PATCH":
                 response.headers["X-Myce-Verified-Upload"] = digest
@@ -56,14 +56,14 @@ class ExtensionClientTests(unittest.TestCase):
         upload = "/api/files/uploads/" + sha
         calls = []
 
-        def request(method, endpoint, data=None, headers=None, size=0, **_):
+        def request(method, endpoint, data=None, headers=None, **_):
             calls.append((method, endpoint))
             if method == "POST":
                 self.assertIn("purpose am9iLWlucHV0", headers["Upload-Metadata"])
             if (method, endpoint) == ("HEAD", blob) and calls.count(("HEAD", blob)) <= 2:
                 raise APIError(410, '{"code":"result_expired","error":"expired"}')
             if method == "PATCH":
-                self.assertEqual(data.read(size), body)
+                self.assertEqual(data.read(int(headers["Content-Length"])), body)
             response = io.BytesIO()
             response.headers = {"Upload-Offset": str(len(body) if method == "PATCH" else 0),
                                 "Upload-Length": str(len(body)), "Content-Length": str(len(body)), "ETag": '"' + sha + '"'}
@@ -90,7 +90,7 @@ class ExtensionClientTests(unittest.TestCase):
                     failures = 0
                     probe_failed = False
 
-                    def request(method, endpoint, data=None, headers=None, size=0, **kwargs):
+                    def request(method, endpoint, data=None, headers=None, **kwargs):
                         nonlocal failures, published, probe_failed
                         self.assertEqual(kwargs["deadline"], 2)
                         calls.append((method, endpoint))
@@ -115,7 +115,7 @@ class ExtensionClientTests(unittest.TestCase):
                                 published = outcome not in ("pending", "absent")
                                 raise APIError(404, '{"code":"file_upload_not_found","error":"missing"}')
                         if method == "PATCH":
-                            self.assertEqual(data.read(size), b"data")
+                            self.assertEqual(data.read(int(headers["Content-Length"])), b"data")
                             published = True
                         return reply
 
@@ -151,7 +151,7 @@ class ExtensionClientTests(unittest.TestCase):
                 published = False
                 sent = []
 
-                def request(method, endpoint, data=None, headers=None, size=0, **_):
+                def request(method, endpoint, data=None, headers=None, **_):
                     nonlocal published
                     reply = io.BytesIO()
                     reply.headers = {"Content-Length": "4", "ETag": '"' + digest + '"',
@@ -164,7 +164,7 @@ class ExtensionClientTests(unittest.TestCase):
                         # opened source before its PATCH body is captured.
                         source.write_bytes(changed)
                     elif method == "PATCH":
-                        sent.append(data.read(size))
+                        sent.append(data.read(int(headers["Content-Length"])))
                         self.assertEqual(sent[-1], changed[:4])
                         # Another uploader completes the original bytes. A fresh
                         # rehash after the 404 must not hide what this one sent.
