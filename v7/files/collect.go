@@ -1,7 +1,6 @@
 package files
 
 import (
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -9,16 +8,9 @@ import (
 	"sort"
 	"strings"
 
-	"mycelium/v7/confine"
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/launch"
 )
-
-// inputsRecord lists the input names the stager placed in a work folder, so
-// folder and glob outputs never return the job's own inputs.
-const inputsRecord = ".myce-inputs.json"
-
-// inputsLimit bounds the record's read: it holds names only, and the job
-// can rewrite it.
-const inputsLimit = 64 << 20
 
 // Collect lists the files dir's outputs declare, as sorted result names
 // (clean slash paths under dir), checking the output contract: an output key is one file ("a.json"),
@@ -27,8 +19,8 @@ const inputsLimit = 64 << 20
 // folder or an unmatched glob fails. The caller opens each name beneath dir
 // through package confine; the job can still change the folder after this
 // listing.
-func Collect(dir string, outputs map[string]string) ([]string, error) {
-	if len(outputs) == 0 {
+func Collect(dir string, prepared contract.Launch) ([]string, error) {
+	if len(prepared.Outputs) == 0 {
 		return nil, nil
 	}
 	root, err := os.OpenRoot(dir)
@@ -36,26 +28,64 @@ func Collect(dir string, outputs map[string]string) ([]string, error) {
 		return nil, fail("output_contract", "missing", "", err)
 	}
 	defer root.Close()
-	inputs := map[string]bool{}
-	if data, err := confine.ReadFile(dir, inputsRecord, inputsLimit); err == nil {
-		var names []string
-		if json.Unmarshal(data, &names) == nil {
-			for _, n := range names {
-				inputs[n] = true
-			}
-		}
-	}
-	decls := make([]string, 0, len(outputs))
-	for d := range outputs {
-		decls = append(decls, d)
+	decls := make([]string, 0, len(prepared.Outputs))
+	for decl := range prepared.Outputs {
+		decls = append(decls, decl)
 	}
 	sort.Strings(decls)
 	found := map[string]bool{}
-	for _, decl := range decls {
-		if err := collectOne(root, decl, inputs, found); err != nil {
-			return nil, err
+	pending := map[string]bool{}
+	groups := make([][]string, len(decls))
+	var scanErr error
+	for i, decl := range decls {
+		if scanErr = collectOne(root, decl, found, func(name string) {
+			groups[i] = append(groups[i], name)
+			pending[name] = true
+		}); scanErr != nil {
+			groups = groups[:i]
+			break
 		}
 	}
+	// The launch records the files staged as inputs, including merged
+	// piece overrides. Keep only names that matched output declarations.
+	if len(pending) > 0 {
+		for name := range prepared.Inputs {
+			delete(pending, name)
+		}
+		if prepared.Pin != nil {
+			file, err := os.Open(prepared.InputFile)
+			if err != nil {
+				return nil, fail("outputs", "host", "output_input_manifest", err)
+			}
+			defer file.Close()
+			if _, err := launch.Read(file, *prepared.Pin, func(name string, _ contract.FileRef) error {
+				if name != contract.SourceBundle {
+					delete(pending, name)
+				}
+				return nil
+			}); err != nil {
+				return nil, fail("outputs", "host", "output_input_manifest", err)
+			}
+		}
+	}
+	for i, names := range groups {
+		if names == nil {
+			continue // explicit file
+		}
+		any := false
+		for _, name := range names {
+			if pending[name] {
+				found[name], any = true, true
+			}
+		}
+		if !any {
+			return nil, noOutputMatch(strings.HasSuffix(decls[i], "/"))
+		}
+	}
+	if scanErr != nil {
+		return nil, scanErr
+	}
+
 	out := make([]string, 0, len(found))
 	for name := range found {
 		out = append(out, name)
@@ -64,7 +94,7 @@ func Collect(dir string, outputs map[string]string) ([]string, error) {
 	return out, nil
 }
 
-func collectOne(root *os.Root, decl string, inputs, found map[string]bool) error {
+func collectOne(root *os.Root, decl string, found map[string]bool, candidate func(string)) error {
 	base, folder := strings.CutSuffix(decl, "/")
 	if !cleanName(base) || workerOwned(base) {
 		return fail("output_contract", "invalid_name", "", errors.New("output names are clean relative paths"))
@@ -115,8 +145,9 @@ func collectOne(root *os.Root, decl string, inputs, found map[string]bool) error
 				return fail("output_contract", "not_regular", "", errors.New("an output folder holds a special file"))
 			}
 			name = path.Clean(name)
-			if !inputs[name] && !workerOwned(name) {
-				found[name], any = true, true
+			if !workerOwned(name) {
+				candidate(name)
+				any = true
 			}
 			return nil
 		})
@@ -128,11 +159,14 @@ func collectOne(root *os.Root, decl string, inputs, found map[string]bool) error
 		}
 	}
 	if !any {
-		class := "unmatched_glob"
-		if folder {
-			class = "empty_folder"
-		}
-		return fail("output_contract", class, "", errors.New("an output folder or glob matched no files"))
+		return noOutputMatch(folder)
 	}
 	return nil
+}
+
+func noOutputMatch(folder bool) error {
+	if folder {
+		return fail("output_contract", "empty_folder", "", errors.New("an output folder is empty"))
+	}
+	return fail("output_contract", "unmatched_glob", "", errors.New("an output glob matched no files"))
 }

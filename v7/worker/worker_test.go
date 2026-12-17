@@ -2796,8 +2796,8 @@ func TestJobSymlinksNeverLeadAWorkerReadOutside(t *testing.T) {
 			h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
 				return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
 			}
-			h.collect = func(dir string, outputs map[string]string) ([]string, error) {
-				names, err := files.Collect(dir, outputs)
+			h.collect = func(dir string, launch contract.Launch) ([]string, error) {
+				names, err := files.Collect(dir, launch)
 				// The job's race: the listed folder becomes a symlink.
 				os.RemoveAll(filepath.Join(dir, "logs"))
 				os.Symlink(outside, filepath.Join(dir, "logs"))

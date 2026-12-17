@@ -4,6 +4,8 @@ import (
 	"os"
 	"reflect"
 	"testing"
+
+	"mycelium/v7/contract"
 )
 
 func TestCollectOutputContract(t *testing.T) {
@@ -27,7 +29,7 @@ func TestCollectOutputContract(t *testing.T) {
 		{"inputs and worker files are not outputs", func(d string) {
 			writeFile(t, d+"/data.csv", []byte("input"))
 			writeFile(t, d+"/made.csv", []byte("output"))
-			writeFile(t, d+"/"+inputsRecord, []byte(`["data.csv"]`))
+			writeFile(t, d+"/.myce-inputs.json", []byte(`["made.csv"]`))
 		}, map[string]string{"*": ""}, []string{"made.csv"}, ""},
 		{"missing file", func(string) {}, map[string]string{"absent.json": ""}, nil, "missing"},
 		{"symlink file", func(d string) {
@@ -46,7 +48,11 @@ func TestCollectOutputContract(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
 			c.setup(dir)
-			got, err := Collect(dir, c.outputs)
+			l := contract.Launch{Outputs: c.outputs}
+			if c.name == "inputs and worker files are not outputs" {
+				l.Inputs = contract.FileManifest{"data.csv": {}}
+			}
+			got, err := Collect(dir, l)
 			if c.class != "" {
 				if cause := causeCode(t, err); cause.Class != c.class || cause.Operation != "output_contract" {
 					t.Fatalf("cause %+v, want %s", cause, c.class)

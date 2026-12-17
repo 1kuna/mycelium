@@ -1327,8 +1327,11 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cau
 	if len(a.launch.Outputs) == 0 {
 		return nil, nil, nil
 	}
-	names, err := w.cfg.Collect(a.dirs.Work, a.launch.Outputs)
+	names, err := w.cfg.Collect(a.dirs.Work, a.launch)
 	if err != nil {
+		if cause, ok := files.CauseOf(err); ok && cause.Class == "host" {
+			return nil, &cause, err
+		}
 		return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
 	}
 	out := contract.FileManifest{}

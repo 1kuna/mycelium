@@ -1,7 +1,6 @@
 package files
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -128,7 +127,6 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 			findings = append(findings, nameInput(fmt.Sprintf("source bundle %s", l.Source.SHA256), err))
 		}
 	}
-	var names []string
 	for _, dest := range sortedKeys(l.Inputs) {
 		ref := l.Inputs[dest]
 		n, err := s.stageFile(ctx, ref, dir, dest)
@@ -136,13 +134,6 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		if err != nil {
 			findings = append(findings, nameInput(fmt.Sprintf("input %q (%s)", dest, ref.SHA256), err))
 			continue
-		}
-		names = append(names, dest)
-	}
-	if len(names) > 0 && len(findings) == 0 {
-		data, _ := json.Marshal(names)
-		if err := writeAtomic(filepath.Join(dir, inputsRecord), data); err != nil {
-			findings = append(findings, err)
 		}
 	}
 	for _, name := range sortedKeys(l.SharedInputs) {
@@ -169,8 +160,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 }
 
 // Verify the entire launch and locate the optional source before writing
-// any work file. Merge inputs on a second pass, streaming the same input
-// names record consumed by Collect without retaining the dictionary.
+// any work file. Merge inputs on a second pass without retaining the dictionary.
 func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (uint64, error) {
 	if l.Pin.Ref != l.Ref || len(l.Inputs) != 0 || l.Source != nil {
 		return 0, launch.ErrInvalid
@@ -197,15 +187,6 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (u
 			return total, nameInput(fmt.Sprintf("source bundle %s", source.SHA256), err)
 		}
 	}
-	record, err := os.CreateTemp(dir, ".myce-inputs-*")
-	if err != nil {
-		return total, err
-	}
-	defer os.Remove(record.Name())
-	defer record.Close()
-	names := bufio.NewWriter(record)
-	names.WriteByte('[')
-	first := true
 	_, err = launch.Read(pin, *l.Pin, func(dest string, ref contract.FileRef) error {
 		if dest == contract.SourceBundle {
 			return nil
@@ -215,25 +196,9 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (u
 		if err != nil {
 			return nameInput(fmt.Sprintf("input %q (%s)", dest, ref.SHA256), err)
 		}
-		if !first {
-			names.WriteByte(',')
-		}
-		first = false
-		raw, err := json.Marshal(dest)
-		if err != nil {
-			return err
-		}
-		_, err = names.Write(raw)
-		return err
+		return nil
 	})
-	if err != nil || first {
-		return total, err
-	}
-	names.WriteByte(']')
-	if err := errors.Join(names.Flush(), record.Close()); err != nil {
-		return total, err
-	}
-	return total, os.Rename(record.Name(), filepath.Join(dir, inputsRecord))
+	return total, err
 }
 
 func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir string) (uint64, error) {
