@@ -41,14 +41,13 @@ func extension(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "extension "+args[0])
 	envCache := f.String("environment-cache", "", "the worker's environment cache, for list --gpu (default: installed worker cache)")
 	reserve := f.Bool("reserve", false, "hold the target device for the check alone (GPU checks)")
-	lifetime := f.Duration("max-lifetime", 24*time.Hour, "reservation backstop, at most 24h")
 	static := f.Bool("static", false, "validate folder without executing or qualifying")
 	hostID := f.String("host", "", "the host to check on (default: this machine's installed worker)")
 	digest := f.String("digest", "", "require exact extension SHA-256")
 	local := f.Bool("local", false, "validate locally without registering with the queue")
 	platform := f.String("gpu", "", "qualification platform: cpu, cuda, xpu, metal or fake")
 	device := f.String("device", "", "same selector as join --device")
-	timeout := f.Duration("timeout", 10*time.Minute, "check execution time limit per command (excludes waiting to start)")
+	timeout := f.Duration("timeout", 0, "optional check execution deadline (excludes waiting to start)")
 	if err := parseMixed(f, args[1:]); err != nil {
 		return err
 	}
@@ -71,9 +70,6 @@ func extension(ctx context.Context, s stdio, args []string) error {
 			}
 			fmt.Fprintf(s.out, "PASS static %s@%s %s (not qualified)\n", e.Name, e.Version, e.Digest)
 			return nil
-		}
-		if *reserve && (*lifetime <= 0 || *lifetime > 24*time.Hour) {
-			return errors.New("--reserve requires a runtime check and --max-lifetime in (0, 24h]")
 		}
 		return extensionCheck(ctx, s, a, checkRequest{selector: f.Arg(0), args: f.NArg(), digest: *digest, host: *hostID,
 			platform: *platform, device: *device, timeout: *timeout, reserve: *reserve})
@@ -230,8 +226,11 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 	if r.platform == "" || r.platform != "cpu" && r.device == "" {
 		return errors.New("runtime check requires --gpu and (for GPUs) --device on an installed worker")
 	}
-	if r.args != 1 || r.timeout <= 0 {
-		return errors.New("check requires --gpu, positive --timeout and name@version")
+	if r.args != 1 {
+		return errors.New("check requires name@version")
+	}
+	if r.timeout < 0 {
+		return errors.New("--timeout must be a positive duration when setting a deadline")
 	}
 	if r.reserve && r.platform == "cpu" {
 		return errors.New("--reserve holds a device; a CPU check shares its host")
@@ -252,7 +251,7 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		return err
 	}
 	if e.Name+"@"+e.Version != r.selector {
-		return errors.New("check requires --gpu, positive --timeout and name@version")
+		return errors.New("check requires name@version")
 	}
 	if r.digest != "" && e.Digest != r.digest {
 		return errors.New("FAIL: digest mismatch")
@@ -260,13 +259,18 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 	id := deviceID(r.platform, r.device)
 	spec := contract.Spec{Name: "extension-check", Project: checkProject, RequireTarget: true,
 		Extension: r.selector, ExtensionDigest: e.Digest, AllowedMachines: []string{r.host},
-		Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{r.platform}}}, WallTime: r.timeout.String(),
+		Needs:           contract.ResourceNeeds{Platform: contract.Platform{Required: []string{r.platform}}},
 		ExclusiveDevice: r.reserve}
 	if r.platform != "cpu" {
 		spec.Needs.GPU = &contract.GPUSelection{Devices: []string{id}}
 		spec.RequirementReasons = map[string]string{"device": "architecture: extension check on this device"}
 	}
-	spec.ExtensionCheck, _ = json.Marshal(map[string]string{"work": "extension:" + e.Name, "timeout": r.timeout.String()})
+	check := map[string]string{"work": "extension:" + e.Name}
+	if r.timeout > 0 {
+		spec.WallTime = r.timeout.String()
+		check["timeout"] = spec.WallTime
+	}
+	spec.ExtensionCheck, _ = json.Marshal(check)
 	// Hash the resolved check spec so equivalent CLI invocations replay
 	// the same job. The extension digest also identifies its bundled baseline.
 	identity, err := json.Marshal(spec)

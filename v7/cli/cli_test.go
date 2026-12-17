@@ -385,17 +385,22 @@ func TestExtensionCheckReplaysAfterLostReply(t *testing.T) {
 			t.Fatalf("exit %d: %s %s", code, out, diagnostic)
 		}
 	}
-	run("--timeout", "600s", "--digest", strings.Repeat("a", 64))
+	run("--digest", strings.Repeat("a", 64))
 	f.mu.Lock()
-	if len(f.jobs) != 1 || f.jobs[jobID].State != contract.StateSucceeded {
-		t.Errorf("retry left %d jobs and did not finish the original %s", len(f.jobs), jobID)
+	if len(f.jobs) != 1 || f.jobs[jobID].State != contract.StateSucceeded || f.jobs[jobID].Spec.WallTime != "" {
+		t.Errorf("retry left %d jobs and original job %+v", len(f.jobs), f.jobs[jobID])
 	}
 	f.mu.Unlock()
-	run("--timeout", "601s")
+	run("--timeout", "25h")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.jobs) != 2 {
 		t.Fatalf("changed timeout left %d jobs, want 2", len(f.jobs))
+	}
+	for id, j := range f.jobs {
+		if id != jobID && j.Spec.WallTime != (25*time.Hour).String() {
+			t.Fatalf("authored timeout was changed: %q", j.Spec.WallTime)
+		}
 	}
 }
 
