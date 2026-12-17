@@ -262,7 +262,8 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		t.Fatal("eviction took a source still held by an attempt")
 	}
 	writeFile(t, work+"/data/out.csv", []byte("result"))
-	out, err := Collect(work, map[string]string{"data/": ""})
+	launch.Outputs = map[string]string{"data/": ""}
+	out, err := Collect(work, launch)
 	if err != nil || len(out) != 1 || out[0] != "data/out.csv" {
 		t.Fatalf("collected %v %v", out, err)
 	}
@@ -303,7 +304,8 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 			}
 		}
 		writeFile(t, filepath.Join(dir, "data/out.csv"), []byte("result"))
-		if got, err := Collect(dir, map[string]string{"data/": ""}); err != nil || len(got) != 1 || got[0] != "data/out.csv" {
+		l.Outputs = map[string]string{"data/": ""}
+		if got, err := Collect(dir, l); err != nil || len(got) != 1 || got[0] != "data/out.csv" {
 			t.Fatalf("inputs escaped into outputs: %v %v", got, err)
 		}
 		data[len(data)-2] ^= 1

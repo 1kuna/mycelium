@@ -61,9 +61,9 @@ type Config struct {
 	Stager          contract.Stager
 	Transfer        contract.Transfer
 	Sweeper         contract.Sweeper
-	DiskTrim        <-chan os.Signal                                              // local operator request to reclaim all idle cache
-	Storage         func() (float64, error)                                       // the installed storage reservation in GB, reread each disk pass
-	Collect         func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
+	DiskTrim        <-chan os.Signal                                           // local operator request to reclaim all idle cache
+	Storage         func() (float64, error)                                    // the installed storage reservation in GB, reread each disk pass
+	Collect         func(dir string, launch contract.Launch) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
 	Publish func(ref contract.AttemptRef, dir, session string) Publisher

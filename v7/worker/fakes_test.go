@@ -627,8 +627,8 @@ type harness struct {
 	stager  fakeStager
 	envs    contract.Environments
 	environ []string
-	publish func(ref contract.AttemptRef, dir, session string) Publisher  // nil: fakePublisher
-	collect func(dir string, outputs map[string]string) ([]string, error) // nil: files.Collect
+	publish func(ref contract.AttemptRef, dir, session string) Publisher // nil: fakePublisher
+	collect func(dir string, launch contract.Launch) ([]string, error)   // nil: files.Collect
 }
 
 func newHarness(t *testing.T) *harness {
