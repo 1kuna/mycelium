@@ -165,7 +165,7 @@ func (p *pass) grace(a *contract.RunningAttempt, jv *contract.JobView) time.Dura
 			return save + p.allowance(a.Machine)
 		}
 	}
-	return p.allowance(a.Machine)
+	return contract.FirstSaveGrace
 }
 
 // allowance is a machine's measured check-in allowance: the bound on a wait

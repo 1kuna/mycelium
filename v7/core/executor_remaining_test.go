@@ -580,6 +580,88 @@ func TestCommandDelayedUnlink(t *testing.T) {
 	}
 }
 
+func TestCommandTickKeepsSavingStopsCooperative(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause contract.StopCause
+	}{
+		{name: "pause", cause: contract.StopPause},
+		{name: "leave", cause: contract.StopLeave},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("train")
+			s.Resumable, s.CheckpointPolicy = true, "local_files"
+			j := e.submit(s)
+			c := workerRound(1)
+			ref := e.start(c.Machine, c.Session)
+			report := running(ref)
+			c.Attempts = []contract.AttemptReport{report}
+			r, _, _ := migrateCommands(t, e)
+			now := t0.Add(time.Second)
+			facts := func() command.Facts {
+				f := workerChoices(r, 2)
+				f.Clock, f.Arrival = now.UnixNano(), now.UnixNano()
+				return f
+			}
+			checkin := func() contract.CheckinReply {
+				t.Helper()
+				c.Round++
+				c.Sample.At = now
+				c.Attempts[0] = report
+				receipt, root, err := workerCommandAt(t, r, command.Checkin, c, facts())
+				must(t, err)
+				var reply contract.CheckinReply
+				must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+					var err error
+					reply, err = receipt.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: 2}, root)
+					return err
+				}))
+				return reply
+			}
+			checkin()
+			switch tc.cause {
+			case contract.StopPause:
+				jobCommandAt(t, r, command.Request{Op: command.Pause, First: j.ID}, contract.PauseJobRequest{
+					Reason: "hold", Yield: true, Project: "p", IfAttempt: &ref.Attempt,
+				}, facts())
+			case contract.StopLeave:
+				jobCommandAt(t, r, command.Request{Op: command.Leave, First: c.Machine}, map[string]bool{"now": true}, facts())
+			}
+			assertSaveStop := func(reply contract.CheckinReply) {
+				t.Helper()
+				if kill := find(reply, contract.ActKill); kill != nil {
+					t.Fatalf("queue escalated a save to a kill: %+v", kill)
+				}
+				if d := find(reply, contract.ActStop); d == nil || !d.Save || d.Grace != contract.FirstSaveGrace || d.Cause != tc.cause {
+					t.Fatalf("expected cooperative save directive, got %+v", d)
+				}
+			}
+			assertSaveStop(checkin())
+			report.Phase, report.Stopping = contract.PhaseSaving, true
+			for minute := uint64(1); minute <= 19; minute++ {
+				now = now.Add(time.Minute)
+				report.SaveProgress.Written = minute << 30
+				assertSaveStop(checkin())
+			}
+			applyEvent(t, r, command.Event{Op: command.Tick}, facts())
+			assertSaveStop(checkin())
+
+			// An explicit cancellation still supersedes a save and can
+			// escalate through the ordinary non-saving stop path.
+			jobCommandAt(t, r, command.Request{Op: command.Cancel, First: j.ID}, nil, facts())
+			if d := find(checkin(), contract.ActStop); d == nil || d.Save || d.Cause != contract.StopCancel {
+				t.Fatalf("expected cancellation, got %+v", d)
+			}
+			now = now.Add(5 * time.Minute)
+			applyEvent(t, r, command.Event{Op: command.Tick}, facts())
+			if d := find(checkin(), contract.ActKill); d == nil || d.Cause != contract.StopCancel {
+				t.Fatalf("expected cancelled attempt to escalate, got %+v", d)
+			}
+		})
+	}
+}
+
 func TestCommandClockedJobs(t *testing.T) {
 	e := newEnv(t)
 	deadline := t0.Add(time.Minute)

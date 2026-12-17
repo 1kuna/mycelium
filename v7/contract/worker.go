@@ -269,6 +269,9 @@ type AttemptReport struct {
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
 }
 
+// FirstSaveGrace is the existing allowance for a save with no measured duration.
+const FirstSaveGrace = 15 * time.Minute
+
 // SaveProgress pairs the last published generation with work on its successor.
 type SaveProgress struct {
 	Generation int64  `json:"generation"`
