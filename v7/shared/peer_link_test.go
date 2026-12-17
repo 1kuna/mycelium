@@ -7,8 +7,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"os"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -16,6 +18,43 @@ import (
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/membertest"
 )
+
+func TestPeerTransferContinuesPastTwoMinutes(t *testing.T) {
+	body := bytes.Repeat([]byte{0x6b}, 160<<10)
+	src, err := os.CreateTemp(t.TempDir(), "segment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if _, err := src.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		begin := time.Now()
+		left, right := net.Pipe()
+		defer left.Close()
+		defer right.Close()
+		limits := peerLimits{progress: time.Second, bytesPerSecond: 1 << 10, snapshotBytes: int64(len(body))}
+		send := peerStream{conn: left, limits: limits, buffer: make([]byte, maxAppendFrame)}
+		receive := peerStream{conn: right, limits: limits, buffer: make([]byte, maxAppendFrame)}
+		sent := make(chan error, 1)
+		go func() { sent <- send.sendFile(t.Context(), src, uint64(len(body))) }()
+		got := make([]byte, len(body))
+		err := receive.receiveFile(uint64(len(body)), func(offset uint64, part []byte) error {
+			copy(got[offset:], part)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-sent; err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(begin) <= 2*time.Minute || !bytes.Equal(got, body) {
+			t.Fatal("paced transfer did not deliver all bytes past two minutes")
+		}
+	})
+}
 
 func peerIdentities(t *testing.T) (peerIdentity, peerIdentity) {
 	cluster := [16]byte{1}
@@ -174,7 +213,7 @@ func TestPeerBulkCreditIsolation(t *testing.T) {
 	a, b := peerIdentities(t)
 	out, in, err := lanePair(t, a, b, g.a.boot)
 	g.check(err)
-	limits := peerLimits{progress: 3 * time.Second, transfer: 8 * time.Second, bytesPerSecond: 64 << 20, snapshotBytes: 128 << 20}
+	limits := peerLimits{progress: 3 * time.Second, bytesPerSecond: 64 << 20, snapshotBytes: 128 << 20}
 	entry, data := g.left.prepare(t, g.a.applied.Term, "true")
 	g.left.receive(t, 2, entry, data, entry.Term)
 	w := newPeerWriter(a, limits, out, g.left.files)
@@ -208,7 +247,7 @@ func TestPeerBulkCreditIsolation(t *testing.T) {
 			t.Fatal("control traffic reordered")
 		}
 	}
-	stream := peerStream{conn: in.bulk, limits: limits, deadline: time.Now().Add(3 * time.Second), buffer: make([]byte, maxAppendFrame)}
+	stream := peerStream{conn: in.bulk, limits: limits, buffer: make([]byte, maxAppendFrame)}
 	event.boot, event.connection = in.boot, in.connection
 	g.check(stream.receive(ctx, g.right.files, b.cluster, &event))
 	if event.pin == nil || event.pin.transfer.Connection != in.connection {
@@ -234,7 +273,7 @@ func TestPeerDecision(t *testing.T) {
 	left, right := listen(), listen()
 	ctx, cancel := context.WithCancel(g.ctx)
 	defer cancel()
-	limits := peerLimits{progress: time.Second, transfer: 5 * time.Second, bytesPerSecond: 64 << 20, snapshotBytes: 128 << 20}
+	limits := peerLimits{progress: time.Second, bytesPerSecond: 64 << 20, snapshotBytes: 128 << 20}
 	attach := func(d *asyncDriver, id peerIdentity, in, out *net.TCPListener) *peerNetwork {
 		endpoint := peerEndpoint{id.remote, id.peer, in, out.Addr().String()}
 		n, err := newPeerNetwork(ctx, id.cluster, id.local, id.certificate, []peerEndpoint{endpoint}, limits)

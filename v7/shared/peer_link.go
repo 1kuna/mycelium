@@ -63,8 +63,6 @@ func (w *peerWriter) enqueue(m pb.Message, prepare bool, ack *confirmation) erro
 	}
 	if lane == controlPeer {
 		p.deadline = time.Now().Add(w.limits.progress)
-	} else {
-		p.deadline = time.Now().Add(w.limits.transfer)
 	}
 	p.context = bytes.Clone(p.context)
 	// Entry bytes and recovery probes are immutable and remain reachable
@@ -231,7 +229,7 @@ func (r *peerReader) read(ctx context.Context, lane peerLane) error {
 		stream.buffer = make([]byte, maxAppendFrame)
 	}
 	for {
-		// An idle bulk lane is normal. Its first byte starts the fixed budget.
+		// An idle bulk lane is normal. Its first byte starts the frame deadline.
 		if err := stream.conn.SetDeadline(time.Time{}); err != nil {
 			return err
 		}
@@ -239,8 +237,7 @@ func (r *peerReader) read(ctx context.Context, lane peerLane) error {
 		if _, err := io.ReadFull(stream.conn, first[:]); err != nil {
 			return err
 		}
-		stream.deadline = time.Now().Add(r.limits.transfer)
-		if err := stream.renew(); err != nil {
+		if err := stream.renew(0); err != nil {
 			return err
 		}
 		event, err := readPeerFrame(io.MultiReader(bytes.NewReader(first[:]), stream.conn), lane, r.id.remote, r.id.local)
