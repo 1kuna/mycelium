@@ -2,9 +2,7 @@ package files
 
 import (
 	"context"
-	"fmt"
 	"io"
-	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -19,76 +17,22 @@ type NASCopyBudget struct {
 	next  time.Time // protected by gate
 	rate  int64
 	chunk int
-
-	spaceMu  sync.Mutex
-	reserved uint64 // promised space on the configured cold volume
-	released uint64 // changes whenever a reservation ends
 }
 
-// NewNASCopyBudget coordinates copies sharing a NAS. A nonpositive rate
-// disables pacing while leaving space admission active.
+// NewNASCopyBudget paces background copies. A nonpositive rate disables pacing.
 func NewNASCopyBudget(bytesPerSecond int64, clock contract.Clock) *NASCopyBudget {
+	if bytesPerSecond <= 0 {
+		return nil
+	}
 	return &NASCopyBudget{
 		clock: clock, gate: make(chan struct{}, 1), rate: bytesPerSecond,
 		chunk: int(max(1, min(64<<10, bytesPerSecond/100))),
 	}
 }
 
-type nasFloorError struct {
-	space contract.VolumeFloor
-}
-
-func (e *nasFloorError) Error() string {
-	return fmt.Sprintf("NAS space hold (%d free bytes, %d floor bytes)", e.space.FreeBytes, e.space.FloorBytes)
-}
-
-func (e *nasFloorError) atFloor() bool { return e.space.FreeBytes <= e.space.FloorBytes }
-
-func (e *nasFloorError) Unwrap() error { return ErrNoRoom }
-
-// reserve accounts for each temporary file until it is published or removed.
-// If a reservation ended during the free-space sample, take a fresh sample
-// before admitting another write. Other NAS clients can still consume space.
-func (b *NASCopyBudget) reserve(size, floor uint64, disk func() (uint64, uint64, error)) (func(), error) {
-	if b == nil {
-		b = new(NASCopyBudget)
-	}
-	for {
-		b.spaceMu.Lock()
-		released := b.released
-		b.spaceMu.Unlock()
-
-		free, total, err := disk()
-		if err != nil {
-			return nil, err
-		}
-		need := floor
-		if need == 0 {
-			need = Floor(total)
-		}
-		b.spaceMu.Lock()
-		if b.released != released {
-			b.spaceMu.Unlock()
-			continue
-		}
-		if free < need || b.reserved > free-need || size > free-need-b.reserved {
-			b.spaceMu.Unlock()
-			return nil, &nasFloorError{space: contract.VolumeFloor{FreeBytes: free, FloorBytes: need}}
-		}
-		b.reserved += size
-		b.spaceMu.Unlock()
-		return func() {
-			b.spaceMu.Lock()
-			b.reserved -= size
-			b.released++
-			b.spaceMu.Unlock()
-		}, nil
-	}
-}
-
 func (b *NASCopyBudget) reader(ctx context.Context, src io.Reader) io.Reader {
 	r := contextReader{ctx, src}
-	if b == nil || b.rate <= 0 {
+	if b == nil {
 		return r
 	}
 	return budgetReader{budget: b, src: r}
@@ -100,7 +44,7 @@ func (b *NASCopyBudget) PaceWrite(ctx context.Context, dst io.Writer, p []byte) 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if b == nil || b.rate <= 0 {
+	if b == nil {
 		return dst.Write(p)
 	}
 	var written int

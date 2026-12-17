@@ -36,6 +36,7 @@ type ColdTier struct {
 	index       ColdIndex
 	clock       contract.Clock
 	budget      *NASCopyBudget
+	space       nasSpace
 	pending     map[string]coldCopy
 	mutations   sync.Map      // digests undergoing expiry or final demotion mutations
 	reclaimed   chan struct{} // wake upload recovery when a hot name is freed
@@ -104,7 +105,12 @@ func checkVolume(root *os.Root, path, mountPath string) error {
 		if err != nil || mount == parent {
 			return unavailable()
 		}
-		dest, err := localfs.Device(path)
+		dir, err := root.Open(".")
+		if err != nil {
+			return err
+		}
+		dest, err := localfs.FileDevice(dir)
+		dir.Close()
 		if err != nil || dest != mount {
 			return unavailable()
 		}
@@ -383,7 +389,7 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	if err := root.Remove(tmp); err != nil && !missing(err) {
 		return nil, err
 	}
-	release, err := c.budget.reserve(uint64(ref.SizeBytes), c.floor, func() (uint64, uint64, error) {
+	release, err := c.space.reserve(uint64(ref.SizeBytes), c.floor, func() (uint64, uint64, error) {
 		return c.disk(root)
 	})
 	if err != nil {

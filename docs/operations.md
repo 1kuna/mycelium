@@ -720,9 +720,11 @@ admission still uses the queue host's volume floor. On the same mount, the
 checkpoint mirror and cold tier share this floor. Each checks space for its
 temporary file before starting a copy. On a guarded mount the mirror resolves
 writes through the verified directory handle. An oversized file waits while
-other files that fit can still copy. At the floor, expiry cleanup can still
-run and the mirror waits for its minute retry before copying again. Health
-and status report the hold with the sampled free and floor bytes. The queue
+other files that fit can still copy. The mirror removes expired copies and
+superseded partial generations before checking space, then waits for its
+minute retry if the volume is at the floor. Health and status report the
+hold with the sampled free and floor bytes alongside any outstanding
+mirror failure. The queue
 keeps serving resumes from its accepted store. Other NAS writers can still
 consume free space.
 

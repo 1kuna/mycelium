@@ -14,7 +14,3 @@ func openColdRead(root *os.Root, path string, direct bool) (*os.File, []byte, fu
 	f, err := root.Open(path)
 	return f, nil, func() {}, err
 }
-
-func coldUsage(root *os.Root) (free, total uint64, err error) {
-	return usage(root.Name())
-}

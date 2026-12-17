@@ -215,7 +215,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		checkpoints := files.NewMirror(blobs, cfg.NASRoot, cfg.Clock, budget)
 		if mount := cfg.FileStore.Mount; mount != "" {
 			if rel, err := filepath.Rel(mount, cfg.NASRoot); err == nil && filepath.IsLocal(rel) {
-				checkpoints.GuardVolume(mount, cfg.FileStore.MinFreeBytes)
+				n.cold.GuardMirror(checkpoints)
 			}
 		}
 		n.mirror = checkpoints

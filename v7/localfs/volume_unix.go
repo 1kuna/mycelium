@@ -45,7 +45,20 @@ func Device(path string) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return uint64(info.Sys().(*syscall.Stat_t).Dev), nil
+	return device(info), nil
+}
+
+// FileDevice identifies the filesystem of an open file or directory.
+func FileDevice(file *os.File) (uint64, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return device(info), nil
+}
+
+func device(info os.FileInfo) uint64 {
+	return uint64(info.Sys().(*syscall.Stat_t).Dev)
 }
 
 // hasAllocatedBlocks verifies physical blocks instead of the logical length.
