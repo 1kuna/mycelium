@@ -198,6 +198,25 @@ func (s *Store) reclaimPiece(ctx context.Context) (err error) {
 		}
 		return err
 	}
+	// Scan immutable identifiers and skip marked rows before taking the
+	// writer. The boundary rows prevent concurrent inserts into this
+	// range. Objects interned since marking are rechecked under the turn.
+	var ids []int64
+	var through int64
+	if r.phase == sweepPages || r.phase == sweepObjects {
+		table, limit, marked := "index_pages", r.pageLimit, r.pages
+		if r.phase == sweepObjects {
+			table, limit, marked = "objects", r.objectLimit, r.objects
+		}
+		ids, through, err = r.candidates(ctx, s.cold, table, limit, marked)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 && through != r.after {
+			r.after = through
+			return nil
+		}
+	}
 	s.writer.turn.Lock()
 	defer s.writer.turn.Unlock()
 	ctx = uninterrupted(ctx)
@@ -224,9 +243,9 @@ func (s *Store) reclaimPiece(ctx context.Context) (err error) {
 	case dropGenerations:
 		err = s.dropGenerations(ctx, tx)
 	case sweepPages:
-		err = s.sweepPages(tx)
+		err = s.sweepPages(tx, ids, through)
 	case sweepObjects:
-		err = s.sweepObjects(tx)
+		err = s.sweepObjects(tx, ids, through)
 	}
 	if err != nil {
 		return err
@@ -371,55 +390,48 @@ func (r *reclaim) mark(ctx context.Context, tx *sql.DB) error {
 	return nil
 }
 
-// rows returns the next identifiers below the boundary in one table.
-func (r *reclaim) rows(tx *sql.Tx, table string, limit int64) ([]int64, error) {
-	rows, err := tx.Query("SELECT id FROM "+table+" WHERE id>? AND id<? ORDER BY id LIMIT ?", r.after, limit, reclaimWork)
+// candidates reads one batch of identifiers below the mark boundary.
+// Marked rows need no write transaction.
+func (r *reclaim) candidates(ctx context.Context, db *sql.DB, table string, limit int64, marked bitset) ([]int64, int64, error) {
+	rows, err := db.QueryContext(ctx, "SELECT id FROM "+table+" WHERE id>? AND id<? ORDER BY id LIMIT ?", r.after, limit, reclaimWork)
 	if err != nil {
-		return nil, err
+		return nil, r.after, err
 	}
 	defer rows.Close()
 	var ids []int64
+	through := r.after
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+		if err := rows.Scan(&through); err != nil {
+			return nil, r.after, err
 		}
-		ids = append(ids, id)
+		if !marked.has(through) {
+			ids = append(ids, through)
+		}
 	}
-	return ids, rows.Err()
+	return ids, through, rows.Err()
 }
 
-func (s *Store) sweepPages(tx *sql.Tx) error {
+func (s *Store) sweepPages(tx *sql.Tx, ids []int64, through int64) error {
 	r := &s.reclaim
-	ids, err := r.rows(tx, "index_pages", r.pageLimit)
-	if err != nil {
-		return err
-	}
 	for i, id := range ids {
 		if i > 0 && s.writer.waiting.Load() {
 			return nil
-		}
-		r.after = id
-		if r.pages.has(id) {
-			continue
 		}
 		if _, err := tx.Exec("DELETE FROM index_pages WHERE id=?", id); err != nil {
 			return err
 		}
 		s.pages.drop(id)
+		r.after = id
 	}
+	r.after = through
 	if len(ids) == 0 {
 		r.phase, r.after = sweepObjects, 0
 	}
 	return nil
 }
 
-func (s *Store) sweepObjects(tx *sql.Tx) error {
+func (s *Store) sweepObjects(tx *sql.Tx, ids []int64, through int64) error {
 	r := &s.reclaim
-	ids, err := r.rows(tx, "objects", r.objectLimit)
-	if err != nil {
-		return err
-	}
 	// A legacy generation names its values in facts, and a private one
 	// may still be writing a value that no key names yet.
 	named := "SELECT EXISTS(SELECT 1 FROM facts WHERE object=?1)"
@@ -438,7 +450,7 @@ func (s *Store) sweepObjects(tx *sql.Tx) error {
 		if work <= 0 {
 			return nil // never delete a value's row without its pages
 		}
-		if r.objects.has(id) || r.reused.has(id) {
+		if r.reused.has(id) {
 			r.after = id
 			continue
 		}
@@ -470,6 +482,7 @@ func (s *Store) sweepObjects(tx *sql.Tx) error {
 		}
 		r.after = id
 	}
+	r.after = through
 	if len(ids) == 0 {
 		// Smaller numbers may be reused from here on.
 		if _, err := tx.Exec("DELETE FROM index_pages WHERE id=? AND owner=0", r.pageLimit); err != nil {
