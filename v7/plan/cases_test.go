@@ -117,9 +117,13 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	run(&m, &sib, t0.Add(-time.Minute), "cuda:0")
 	j := cardJob("j", "cuda", 1, 4, 16, 20)
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env-cuda"}
-	p := planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
+	ready := cardJob("ready", "cuda", 1, 4, 16, 20)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, sib, j, ready))
 	if st := startOf(p, "j"); st != nil || len(p.Fences) != 0 || len(p.Stops) != 0 || p.Prewarm["a"] != j.Variants[0].Environment {
 		t.Fatalf("build must prepare without taking device room: %+v", p)
+	}
+	if st := startOf(p, ready.ID); st == nil || !slices.Equal(st.Devices, []string{"cuda:1"}) {
+		t.Fatalf("ready work could not start on the free GPU during preparation: %+v", p)
 	}
 }
 
