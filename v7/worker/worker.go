@@ -116,6 +116,7 @@ func Run(ctx context.Context, cfg Config) error {
 
 type worker struct {
 	stopLogs          context.CancelFunc // ends sendLogs
+	stopBuildProbe    func()             // cancels and joins the isolated volume probe
 	cfg               Config
 	clock             contract.Clock
 	session           string
@@ -265,8 +266,13 @@ func (w *worker) run(ctx context.Context) error {
 	for {
 		w.cycle(ctx)
 		if w.upgraded {
+			w.stopPreparation()
+			// Re-exec skips defers. Let the probe finish its mount and
+			// release the staging volume before replacing the worker.
+			if w.stopBuildProbe != nil {
+				w.stopBuildProbe()
+			}
 			if w.cfg.Restart != nil {
-				w.stopPreparation()
 				return w.cfg.Restart()
 			}
 			return ErrUpgraded
@@ -586,11 +592,17 @@ func (w *worker) start(ctx context.Context) error {
 		w.wg.Go(func() { w.wheelViewLoop(logs) })
 	}
 	if probesBuilds {
-		w.wg.Add(1)
-		go func() {
-			defer w.wg.Done()
-			for logs.Err() == nil {
-				failure := buildProbe.IsolatedBuildStatus(logs)
+		probeCtx, cancel := context.WithCancel(logs)
+		done := make(chan struct{})
+		w.stopBuildProbe = func() {
+			cancel()
+			<-done
+		}
+		w.wg.Go(func() {
+			defer cancel()
+			defer close(done)
+			for probeCtx.Err() == nil {
+				failure := buildProbe.IsolatedBuildStatus(probeCtx)
 				var retry <-chan time.Time
 				if failure != nil && failure.Headroom(nil) != nil {
 					retry = w.clock.After(w.currentPeriod())
@@ -610,12 +622,12 @@ func (w *worker) start(ctx context.Context) error {
 					return
 				}
 				select {
-				case <-logs.Done():
+				case <-probeCtx.Done():
 					return
 				case <-retry:
 				}
 			}
-		}()
+		})
 	}
 	return nil
 }

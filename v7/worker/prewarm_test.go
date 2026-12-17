@@ -22,6 +22,7 @@ import (
 type blockedBuildProbe struct {
 	fakeEnvs
 	entered, release chan struct{}
+	cleanup          func()
 }
 
 func (p blockedBuildProbe) IsolatedBuildStatus(ctx context.Context) *contract.Cause {
@@ -30,6 +31,9 @@ func (p blockedBuildProbe) IsolatedBuildStatus(ctx context.Context) *contract.Ca
 	case <-p.release:
 		return nil
 	case <-ctx.Done():
+		if p.cleanup != nil {
+			p.cleanup()
+		}
 		return &contract.Cause{Reason: ctx.Err().Error()}
 	}
 }

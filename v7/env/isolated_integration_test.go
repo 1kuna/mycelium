@@ -381,12 +381,43 @@ func TestIsolatedBuildProbeWaitsForSlowMount(t *testing.T) {
 	}
 }
 
+type cancelProbeBacking struct {
+	fakeDiskReservation
+	cancel context.CancelFunc
+}
+
+func (r cancelProbeBacking) Allocate(_ string, _ uint64, allocate func() (bool, error)) (bool, error) {
+	ok, err := allocate()
+	r.cancel()
+	return ok, err
+}
+
+func TestIsolatedBuildProbeCleansUpWhenCanceledBeforeAttach(t *testing.T) {
+	requireBuildVolume(t)
+	stage := filepath.Join(t.TempDir(), "stage")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := Cache{}
+	// Cancel after the backing file is allocated, just before the mount.
+	// Cancellation must reach the caller only after mounting and detaching.
+	err := c.testBuildVolume(ctx, stage, isolatedUVSource{}, cancelProbeBacking{cancel: cancel})
+	if err != context.Canceled {
+		t.Fatalf("probe did not finish the mount and report cancellation: %v", err)
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe stage remains after cancellation: %v", err)
+	}
+}
+
 func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\necho 'uv fixture'\n")
 	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	if reason := c.IsolatedBuildStatus(t.Context()); reason == nil || reason.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
 		t.Fatalf("wanted a sandbox refusal in inventory, got %+v", reason)
+	}
+	if _, err := os.Stat(filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe stage remains after sandbox launch failure: %v", err)
 	}
 }
 

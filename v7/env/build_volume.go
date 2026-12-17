@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
@@ -97,7 +98,22 @@ func detachBuildVolume(ctx context.Context, stage string, detach func(context.Co
 	}
 	// Detach finishes before cleanup or publication can use the mount
 	// state. Cancellation may still stop publication after this returns.
-	if err := detach(context.WithoutCancel(ctx), work); err != nil {
+	ctx = context.WithoutCancel(ctx)
+	err = detach(ctx, work)
+	// macOS can briefly report a busy volume after the installer exits.
+	// Retry only a normal detach and leave the stage intact on failure.
+	for range 4 {
+		if !errors.Is(err, syscall.EBUSY) {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+		mounted, checkErr := mountedBuildVolume(stage, work)
+		if checkErr != nil || !mounted {
+			return checkErr
+		}
+		err = detach(ctx, work)
+	}
+	if err != nil {
 		return err
 	}
 	mounted, err = mountedBuildVolume(stage, work)
