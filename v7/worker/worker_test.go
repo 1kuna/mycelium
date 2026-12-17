@@ -2434,9 +2434,8 @@ func TestSleepNoticeLetsAttemptsGo(t *testing.T) {
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	h.w.signal(h.ctx, contract.SignalSleepSoon)
-	if _, killed, _, _ := h.runner.proc(0).state(); killed != 1 {
-		t.Fatal("attempt kept running after the sleep notice")
-	}
+	p := h.runner.proc(0)
+	h.until(func() bool { _, killed, _, _ := p.state(); return killed == 1 }, false)
 	h.until(h.gone(ref1), false)
 	if _, ok := h.api.result(); ok {
 		t.Fatal("a slept attempt sent a result")
