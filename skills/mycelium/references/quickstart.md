@@ -11,9 +11,8 @@ myce run --wait -- sh -c 'echo "hello from $(uname -sm)"'
 
 The command runs with the worker's installed tools in an empty directory.
 The CLI streams its logs and returns its exit code, even with `MYCE_NOTIFY`
-set. To get a job ID and a [completion wake](../t3-binding.md), use
-`myce run --project PROJECT -- COMMAND ARGS` with the receiver registered in
-that project and named in `MYCE_NOTIFY`.
+set. Use `myce run --id-only -- COMMAND ARGS` to save an ID for a
+[single wait on several jobs](../t3-binding.md#wait-once-for-a-set-of-jobs).
 
 ## Fetch a verified file
 

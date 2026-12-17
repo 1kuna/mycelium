@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -67,6 +68,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline class)")
 	name := f.String("name", "", "job name (default: command basename)")
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
+	idOnly := f.Bool("id-only", false, "print only the accepted job ID, ignore MYCE_NOTIFY and return")
 	waitFlag := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
@@ -98,8 +100,14 @@ func run(ctx context.Context, s stdio, args []string) error {
 		inputs[dest] = local
 	}
 	waiting := *waitFlag || *outDir != ""
-	if waiting && !isSet(f, "notify") {
+	if (waiting || *idOnly) && !isSet(f, "notify") {
 		*target = ""
+	}
+	if *idOnly && (waiting || *target != "") {
+		return fail(exitUsage, "--id-only cannot be combined with --wait, --out or a completion receiver")
+	}
+	if *idOnly {
+		a.err = io.Discard
 	}
 	if waiting && (*detach || *target != "") {
 		return fail(exitUsage, "--wait and --out require an attached run without --notify")
@@ -119,7 +127,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			}
 		}
 		o.Platform, o.Args, o.Inputs = explicit(f, "platform", platform), f.Args(), inputs
-		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, *target, waiting, *outDir)
+		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, *target, waiting, *idOnly, *outDir)
 	}
 	switch {
 	case isSet(f, "platform"):
@@ -164,8 +172,10 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
 	}
-	_ = printPortability(s.err, job.Portability)
-	if *detach || *target != "" {
+	if !*idOnly {
+		_ = printPortability(s.err, job.Portability)
+	}
+	if *idOnly || *detach || *target != "" {
 		_, err = fmt.Fprintln(s.out, job.ID)
 		return err
 	}
@@ -191,7 +201,7 @@ type receipt struct {
 }
 
 // runEntry uploads an entry's local files, submits with the frozen key, records the receipt, and prints it or follows the job.
-func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, target string, waiting bool, out string) error {
+func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, target string, waiting, idOnly bool, out string) error {
 	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
 	if err != nil {
 		return err
@@ -220,11 +230,17 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
-		if err := author.RecordJob(sub.Receipt, job); err != nil {
-			return err
-		}
+		err = author.RecordJob(sub.Receipt, job)
 	}
 	unlock()
+	if idOnly {
+		// Return the accepted ID even if updating the local receipt failed.
+		_, outputErr := fmt.Fprintln(s.out, job.ID)
+		return errors.Join(err, outputErr)
+	}
+	if err != nil {
+		return err
+	}
 	_ = printPortability(s.err, job.Portability)
 	if !waiting {
 		if err := printJSON(s.out, r); err != nil {

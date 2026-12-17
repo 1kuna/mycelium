@@ -171,6 +171,12 @@ submits. See the [fresh-project journey](../skills/mycelium/setup-project.md#try
 
 ## Completion notification
 
+To submit a batch without inherited completion receivers, use
+`myce run --id-only --entry NAME` or `myce run --id-only -- CMD` for each new
+job. Keep the IDs and use one `myce wait --summary ID1 ID2 ...` for final
+counts and failure details. Waiting and keyed replays preserve an existing
+job's receiver binding.
+
 A project
 registers its receiver once, then submits with
 `myce run --entry NAME --notify TARGET` (or `MYCE_NOTIFY`) and keeps the

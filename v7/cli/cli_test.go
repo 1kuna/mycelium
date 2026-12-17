@@ -77,6 +77,9 @@ func TestCLIGolden(t *testing.T) {
 			f.finish = func(j *contract.Job) { j.State, j.ExitCode = contract.StateFailed, ptr(3) }
 		}, stdout: "", stderr: "failed", code: 3},
 		{name: "run detach", args: []string{"run", "--detach", "--", "true"}, stdout: jobID + "\n"},
+		{name: "run ID only inline", args: []string{"run", "--id-only", "--", "true"}, stdout: jobID + "\n"},
+		{name: "run ID only rejects explicit notify", args: []string{"run", "--id-only", "--notify", "orch-1", "--", "true"}, stderr: "cannot be combined", code: 64},
+		{name: "run ID only rejects out", args: []string{"run", "--id-only", "--out", "o", "--entry", "report"}, stderr: "cannot be combined", code: 64},
 		{name: "run notify", args: []string{"run", "--notify", "orch-1", "--", "true"}, stdout: jobID + "\n"},
 		{name: "run out output", args: []string{"run", "--out", filepath.Join(dir, "o"), "--output", "r.txt", "--", "sh", "-c", "echo hi > r.txt"},
 			setup: func(f *fakeAPI) { f.finish = succeed(f, map[string]string{"r.txt": "hi\n"}) }, stdout: "hi\n", stderr: "outputs verified: 1 file(s)",
@@ -111,6 +114,8 @@ func TestCLIGolden(t *testing.T) {
 		}, stdout: "attention: 0 running, 0 waiting, 0 paused; 0 of 0 hyphae available; job j1 queued: needs a lock.\nnext: fix uv.lock\n"},
 		{name: "status json adds local", args: []string{"status", "--json"}, stdout: `~"local":{"queue":"http://`},
 		{name: "status job running", args: []string{"status", "job2"}, stdout: "job2aaaa running · attempt 2 on m1. running now\n"},
+		{name: "wait summary deduplicates successes and reports failures", args: []string{"wait", "job4", done.ID, failed.ID, "--summary"},
+			stdout: "1 succeeded, 1 failed or cancelled\n", stderr: failed.ID + " failed; next: check myce status " + failed.ID + "\n", code: 1},
 		{name: "status job held", args: []string{"status", "job3"}, stdout: "job3bbbb queued. waiting for 24 GB on a card\n"},
 		{name: "status job json", args: []string{"status", "job2", "--json"}, stdout: `~"machine":"m1"`},
 		{name: "status job history", args: []string{"status", "job2", "--history"}, stdout: `~"reason":"newest entry"`},
@@ -240,7 +245,7 @@ func TestConcurrentReceipts(t *testing.T) {
 		var out, stderr bytes.Buffer
 		s := stdio{strings.NewReader(""), &out, &stderr}
 		a := &authority{queue: srv.URL, token: token, err: &stderr}
-		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, "", false, "")
+		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, "", false, false, "")
 		var r receipt
 		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
 			t.Errorf("key %s: %v, %s %s", key, err, out.String(), stderr.String())
@@ -672,11 +677,21 @@ cp uv.lock pyproject.toml "$UV_CACHE_DIR"
 	}
 }
 
-func TestEntryRunWritesReceipt(t *testing.T) {
+func TestEntryRunIDOnlyWritesReceiptWithoutInheritedReceiver(t *testing.T) {
 	f, url := newFake(t)
 	t.Chdir(project(t))
-	if _, stderr, code := runCLI(t, url, "", "run", "--entry", "report", "--priority", "urgent"); code != 0 {
-		t.Fatalf("exit %d: %s", code, stderr)
+	t.Setenv(contract.EnvQueue, url)
+	t.Setenv(contract.EnvToken, token)
+	t.Setenv("MYCE_NOTIFY", "receiver")
+	var out, stderr bytes.Buffer
+	code := Main([]string{"run", "--id-only", "--entry", "report", "--priority", "urgent"}, strings.NewReader(""), &out, &stderr)
+	if code != 0 || out.String() != jobID+"\n" || stderr.Len() != 0 {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), stderr.String())
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Contains(f.requests, "POST /api/jobs") || slices.Contains(f.requests, "POST /api/jobs/notify") {
+		t.Fatalf("unexpected submit request: %v", f.requests)
 	}
 	path := onlyReceipt(t)
 	entries, err := os.ReadDir(filepath.Dir(path))

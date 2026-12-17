@@ -5,14 +5,19 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
 ## Ways to submit
 
 - **Adapter entry** (the default for project work). From the project root
-  use `myce run` for the default or sole entry, or `myce run --entry NAME`.
+  use `myce run --wait` for the default or sole entry, or
+  `myce run --wait --entry NAME`.
   Add `--out DIR` to wait and fetch declared outputs. To pass arguments to the
-  entry, use `myce run --entry NAME -- ARGS`.
+  entry, use `myce run --wait --entry NAME -- ARGS`.
 - **One-off:** `myce run --wait -- CMD` runs an installed command; `--out DIR
   --output NAME` returns its files. Use `--output NAME` by itself to keep a file
   for `myce result` later. `--gpu cuda|xpu|metal` asks for an accelerator.
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
   you build in code, including exact specs with `extension` and `extension_digest`.
+
+`myce run --id-only` prints the accepted ID for either an entry or an inline
+command and suppresses the inherited completion receiver for new jobs.
+Save the IDs and wait once with `myce wait --summary ID1 ID2 ...`.
 
 For a completion wake, pass `--notify TARGET` (or set `MYCE_NOTIFY`) to
 `myce run` or `myce submit`. For an inline command, use `--project PROJECT`
