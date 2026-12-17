@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"sync/atomic"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -156,7 +157,7 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 		err = e.data.Ingress(func() error {
 			return e.data.InputStep(ctx, base, func(v *paged.View) error {
 				var err error
-				prior, err = workerPrior(v, key, id, round)
+				prior, err = workerPrior(v, key, id, round, time.Unix(0, f.Clock))
 				return err
 			})
 		})

@@ -112,10 +112,16 @@ func expiryHistory(v *paged.View, j *pagedJob, row int64, attempts map[int]bool)
 			return uncertainExpiry{fmt.Sprintf("unexpected grant identity %d", number)}
 		}
 	}
-	return creationHistory(v, j)
+	return nativeExpiryHistory(v, j, row)
 }
 
-func creationHistory(v *paged.View, j *pagedJob) error {
+func nativeExpiryHistory(v *paged.View, j *pagedJob, row int64) error {
+	// Compact native links were introduced with atomic expiry and are
+	// written only at creation. A same-decision failure can publish only
+	// its terminal ledger entry, even when its history is intact.
+	if _, err := readLinks(v, row); !errors.Is(err, paged.ErrMissing) {
+		return err
+	}
 	first, err := firstRow(v, store.Ledger, "job", j.ID)
 	if err != nil {
 		return err
@@ -127,7 +133,8 @@ func creationHistory(v *paged.View, j *pagedJob) error {
 	if err := readJSON(v, store.Column(store.Ledger, first, "data"), &entry); err != nil {
 		return err
 	}
-	if !entry.At.Equal(j.Queued) || entry.Kind != "state" {
+	if !entry.At.Equal(j.Queued) || entry.Kind != "state" ||
+		entry.State != string(contract.StateQueued) || entry.Attempt != 0 {
 		return uncertainExpiry{"missing creation ledger prefix"}
 	}
 	return nil

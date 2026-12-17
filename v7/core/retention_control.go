@@ -124,7 +124,7 @@ func readRetentionJob(v *paged.View, row int64, reports *deliveryIndex) (retenti
 	if fact.imported {
 		fact.history = expiryHistory(v, j, row, nil)
 	} else {
-		fact.history = creationHistory(v, j)
+		fact.history = nativeExpiryHistory(v, j, row)
 	}
 	return fact, nil
 }
