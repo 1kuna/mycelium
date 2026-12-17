@@ -903,14 +903,16 @@ func TestNonSavingPreemptionHonorsGrace(t *testing.T) {
 }
 
 func TestUnknownDirectiveAction(t *testing.T) {
+	const grace = 10 * time.Second
 	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) {
+		l.CheckpointGrace, l.SaveTime = grace, time.Minute
+	})}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	p := h.runner.proc(0)
 
-	const grace = 10 * time.Second
-	d := contract.Directive{Ref: ref1, Action: "future_action", Save: true, Grace: grace, Cause: contract.StopPreempt}
+	d := contract.Directive{Ref: ref1, Action: "future_action", Save: true, Cause: contract.StopPreempt}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}})
 	h.cycle()
 	if term, kill, _, _ := p.state(); term != 0 || kill != 0 {
