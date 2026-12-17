@@ -191,6 +191,8 @@ func (n *QueueNode) handleFile(ctx context.Context, in fileCall) (out fileResult
 		switch in.Method {
 		case "stat":
 			out.Found, err = n.Blobs.Stat(ctx, in.Ref)
+		case "verify-checkpoint":
+			out.Found, err = n.Blobs.VerifyCheckpoint(ctx, in.Ref)
 		case "remove":
 			if in.Ref != in.Target.Ref {
 				return out, shared.ErrUnavailable
@@ -272,6 +274,11 @@ type remoteBlobs struct {
 
 func (b remoteBlobs) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 	result, err := b.routes.call(ctx, b.routes.storage, fileCall{Method: "stat", Ref: ref})
+	return result.Found, err
+}
+
+func (b remoteBlobs) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (bool, error) {
+	result, err := b.routes.call(ctx, b.routes.storage, fileCall{Method: "verify-checkpoint", Ref: ref})
 	return result.Found, err
 }
 

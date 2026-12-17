@@ -139,6 +139,9 @@ func (b *fakeBlobs) Stat(ctx context.Context, ref contract.FileRef) (bool, error
 	defer b.mu.Unlock()
 	return b.have[ref.SHA256], nil
 }
+func (b *fakeBlobs) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (bool, error) {
+	return b.Stat(ctx, ref)
+}
 func (b *fakeBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
 	return nil, errors.New("not used")
 }
