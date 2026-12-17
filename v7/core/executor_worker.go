@@ -1366,6 +1366,9 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 		// New grants bind both recipes while placement has the immutable
 		// job inputs. The custody projection only needs those identities.
 		if !s.req.observationRecipes(&o, grants[store.AttemptID(w.observed[i])], w.observed[i]) && jobs[o.Job].SpecRef != 0 {
+			if s.req.importedRecipesPending {
+				return importedRecipesPending()
+			}
 			if s.req.importedRecipes != nil {
 				return fmt.Errorf("attempt %v has no prepared observation recipes: %w", w.observed[i], paged.ErrCorrupt)
 			}

@@ -138,7 +138,9 @@ func (m *Member) jobAt(v *paged.View, id string) (contract.Job, error) {
 // jobs' extensions, so a finished job's own registration is read here; its
 // status names the extension it ran exactly as it did while running (#2050).
 func (e *executor) jobAt(v *paged.View, q queueView, id string) (contract.Job, error) {
-	q.statusPeaks = &e.statusPeaks
+	if !e.returned || v.Projection() != nil {
+		q.statusPeaks = &e.statusPeaks
+	}
 	j, err := q.find(id)
 	if err != nil {
 		return contract.Job{}, err

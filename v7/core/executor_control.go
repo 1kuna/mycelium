@@ -94,54 +94,58 @@ func (e *executor) planner() *plannerState {
 
 func (e *executor) primePlanner(ctx context.Context, term uint64) error {
 	return e.data.ReadDecision(ctx, func(v *paged.View) error {
-		p := &plannerState{
-			jobs: map[int64]*liveJob{}, attempts: map[int64]store.PagedAttempt{},
-			hosts: map[int64]*machine{}, usage: map[int64]projectUse{},
-			obs: map[int64]contract.Observation{}, staging: map[paged.Key]stagingControl{},
+		state, err := loadPlanner(v, term)
+		if err != nil {
+			return err
 		}
-		keys := map[paged.Key]bool{planKey: true, store.Column(store.Policies, 0, "data"): true, store.Column(store.Settings, 0, "data"): true}
-		for _, table := range []string{store.Machines, store.Usage, store.Observations} {
-			if err := planRows(v, table, func(_ *paged.View, row int64) error {
-				keys[store.Column(table, row, "data")] = true
-				return nil
-			}); err != nil {
-				return err
-			}
+		return e.data.PrimeProjection(v.Root(), state)
+	})
+}
+
+func loadPlanner(v *paged.View, term uint64) (*plannerState, error) {
+	p := &plannerState{
+		jobs: map[int64]*liveJob{}, attempts: map[int64]store.PagedAttempt{},
+		hosts: map[int64]*machine{}, usage: map[int64]projectUse{},
+		obs: map[int64]contract.Observation{}, staging: map[paged.Key]stagingControl{},
+	}
+	keys := map[paged.Key]bool{planKey: true, store.Column(store.Policies, 0, "data"): true, store.Column(store.Settings, 0, "data"): true}
+	for _, table := range []string{store.Machines, store.Usage, store.Observations} {
+		if err := planRows(v, table, func(_ *paged.View, row int64) error {
+			keys[store.Column(table, row, "data")] = true
+			return nil
+		}); err != nil {
+			return nil, err
 		}
-		for _, scan := range []func(*paged.View, paged.Key) (paged.Key, paged.Key, error){store.NextLiveJob, store.NextLiveAttempt} {
-			for after := (paged.Key{}); ; {
-				next, data, err := scan(v, after)
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					return err
-				}
-				after = next
-				if data != (paged.Key{}) {
-					keys[data] = true
-				}
-			}
-		}
-		first := paged.Key{Space: paged.Worker, Owner: workerStaging}
-		for record, err := v.Seek(first); ; record, err = v.Next(record.Key) {
+	}
+	for _, scan := range []func(*paged.View, paged.Key) (paged.Key, paged.Key, error){store.NextLiveJob, store.NextLiveAttempt} {
+		for after := (paged.Key{}); ; {
+			next, data, err := scan(v, after)
 			if err == io.EOF {
 				break
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
-			if record.Space != first.Space || record.Owner != first.Owner {
-				break
+			after = next
+			if data != (paged.Key{}) {
+				keys[data] = true
 			}
-			keys[record.Key] = true
 		}
-		next, err := p.advance(v, slices.Collect(maps.Keys(keys)), term, true, nil)
+	}
+	first := paged.Key{Space: paged.Worker, Owner: workerStaging}
+	for record, err := v.Seek(first); ; record, err = v.Next(record.Key) {
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		return e.data.PrimeProjection(v.Root(), next)
-	})
+		if record.Space != first.Space || record.Owner != first.Owner {
+			break
+		}
+		keys[record.Key] = true
+	}
+	return p.advance(v, slices.Collect(maps.Keys(keys)), term, true, nil)
 }
 
 func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, opening bool, request *adminCommand) (*plannerState, error) {
