@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"maps"
 	"runtime/trace"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,6 +37,7 @@ type terminalOwner struct {
 	clock     contract.Clock
 	writer    decisionWriter
 	collector sync.WaitGroup
+	start     sync.Once
 	exec      *executor
 	ctx       context.Context
 	stop      context.CancelFunc
@@ -123,17 +127,89 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 		return nil, nil, err
 	}
 	owner := m.memberOwner.(*terminalOwner)
-	if err := m.exec.prime(ctx, config.Clock); err != nil {
-		return nil, nil, errors.Join(err, m.Close(), data.Close())
-	}
-	if err := data.ReadDecision(ctx, m.exec.primeImportedRecipes); err != nil {
-		return nil, nil, errors.Join(err, m.Close(), data.Close())
-	}
-	if err := m.exec.primePlanner(ctx, seal.Term); err != nil {
-		return nil, nil, errors.Join(err, m.Close(), data.Close())
-	}
+	m.exec.returned = true
+	m.exec.startupEdits = make(map[paged.Key]bool)
 	owner.collector.Go(func() { data.RunCollection(owner.ctx) })
 	return m, data, nil
+}
+
+// StartServing begins rebuilding disposable state after the listener has
+// opened. Check-ins and submits already have access to ordered storage.
+func (m *Member) StartServing() {
+	owner, ok := m.memberOwner.(*terminalOwner)
+	if !ok || !m.exec.returned {
+		return
+	}
+	owner.start.Do(func() {
+		owner.collector.Go(func() {
+			for owner.ctx.Err() == nil {
+				if err := owner.restoreProjections(); err == nil {
+					return
+				} else if owner.ctx.Err() == nil {
+					log.Printf("queue: startup projection rebuild: %v", err)
+				}
+				select {
+				case <-owner.ctx.Done():
+				case <-owner.clock.After(time.Second):
+				}
+			}
+		})
+	})
+}
+
+func (o *terminalOwner) restoreProjections() error {
+	p, err := o.loadProjections()
+	if err != nil {
+		return err
+	}
+	return o.publishPlanner(p)
+}
+
+func (o *terminalOwner) loadProjections() (*plannerState, error) {
+	e := o.exec
+	if e.importedRecipes.Load() == nil {
+		if err := e.data.ReadTick(o.ctx, e.primeImportedRecipes); err != nil {
+			return nil, err
+		}
+	}
+	if err := e.data.ReadTick(o.ctx, e.finished.refresh); err != nil {
+		return nil, err
+	}
+	var p *plannerState
+	err := e.data.ReadTick(o.ctx, func(v *paged.View) error {
+		var err error
+		p, err = loadPlanner(v, o.term)
+		return err
+	})
+	return p, err
+}
+
+func (o *terminalOwner) publishPlanner(p *plannerState) error {
+	e := o.exec
+	for {
+		if err := o.writer.acquire(o.ctx, true); err != nil {
+			return err
+		}
+		if len(e.startupEdits) == 0 {
+			p.index = e.data.Current().Index
+			e.control.Store(p)
+			e.startupEdits = nil
+			o.writer.release()
+			return nil
+		}
+		pending := e.startupEdits
+		e.startupEdits = make(map[paged.Key]bool)
+		o.writer.release()
+		if err := e.data.ReadTick(o.ctx, func(v *paged.View) error {
+			var err error
+			p, err = p.advance(v, slices.Collect(maps.Keys(pending)), o.term, true, nil)
+			return err
+		}); err != nil {
+			// The next build reads a new complete snapshot, which already
+			// includes the edits we drained before this read failed.
+			return err
+		}
+	}
 }
 
 // The signed retirement root and the physical writer binding must both
@@ -185,6 +261,7 @@ func (o *terminalOwner) FirstLeader() <-chan struct{}       { return o.ready }
 func (o *terminalOwner) Done() <-chan struct{}              { return o.ctx.Done() }
 func (o *terminalOwner) Close() error {
 	o.stop()
+	o.start.Do(func() {})
 	o.collector.Wait()
 	if err := o.writer.acquire(context.Background(), false); err != nil {
 		return err

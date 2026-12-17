@@ -279,6 +279,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		<-done
 		return err
 	}
+	m.StartServing()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	failed := make(chan error, 1)
@@ -491,7 +492,7 @@ func (n *QueueNode) Close() error {
 }
 
 func (n *QueueNode) StartServing() {
-	if q, ok := n.Queue.(*core.Queue); ok {
+	if q, ok := n.Queue.(interface{ StartServing() }); ok {
 		q.StartServing()
 	}
 }

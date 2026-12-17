@@ -264,6 +264,9 @@ func restoreMachineRound(v *paged.View, host *machine) error {
 }
 
 func (m *Member) Tick(ctx context.Context) error {
+	if m.exec.returned && m.exec.control.Load() == nil {
+		return nil // placement awaits a complete opening projection
+	}
 	term := m.LeaderTerm()
 	_, err := m.choices(term, 0)
 	if err != nil {

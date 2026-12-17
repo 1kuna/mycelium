@@ -1096,6 +1096,9 @@ func (s *jobStep) sideEffects(w *txn) error {
 			continue
 		}
 		if !known {
+			if s.req.importedRecipesPending {
+				return importedRecipesPending()
+			}
 			if s.req.importedRecipes != nil {
 				return fmt.Errorf("attempt %v has no prepared observation recipes: %w", w.observed[i], paged.ErrCorrupt)
 			}

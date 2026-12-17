@@ -21,7 +21,9 @@ type executor struct {
 	data    *paged.Store
 	scratch string
 
-	importedRecipes map[contract.AttemptRef]observationRecipes
+	importedRecipes atomic.Pointer[map[contract.AttemptRef]observationRecipes]
+	returned        bool
+	startupEdits    map[paged.Key]bool // held by the returned member's writer
 	observations    atomic.Pointer[observationPrefix]
 	finished        finishedJobs
 	waitPlan        waitPlanCache
@@ -214,7 +216,10 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 		return nil, nil, err
 	}
 	a.finished, a.base = &e.finished, base.Index
-	a.importedRecipes = e.importedRecipes
+	if recipes := e.importedRecipes.Load(); recipes != nil {
+		a.importedRecipes = *recipes
+	}
+	a.importedRecipesPending = e.returned && a.importedRecipes == nil
 	a.control = e.control.Load()
 	keep := false
 	defer func() {
@@ -461,6 +466,7 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	var updateRetention func()
 	var changed []paged.Key
 	control := x.owner.control.Load()
+	opening := x.owner.startupEdits != nil
 	retention, building := x.owner.retention.beginPublication()
 	published := false
 	defer func() { x.owner.retention.endPublication(changed, x.seal.Root, updateRetention, published) }()
@@ -477,13 +483,13 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	var prepare func(*paged.View, []paged.Key) error
 	detach, _ := x.request.value.(*jobExpiry)
 	fence := expiry && len(detach.family) != 0
-	if building || fence && retention != nil || !expiry && (control != nil || retention != nil) {
+	if opening || building || fence && retention != nil || !expiry && (control != nil || retention != nil) {
 		match = controlChange
-		if expiry || control == nil {
+		if !opening && (expiry || control == nil) {
 			match = retentionChange
 		}
 		prepare = func(v *paged.View, keys []paged.Key) error {
-			if building {
+			if building || opening {
 				changed = keys
 			}
 			var err error
@@ -504,6 +510,11 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	}
 	if fence {
 		x.owner.finished.detach(detach.family, detach.root.ID)
+	}
+	if opening {
+		for _, key := range changed {
+			x.owner.startupEdits[key] = true
+		}
 	}
 	if next != nil {
 		x.owner.control.Store(next)

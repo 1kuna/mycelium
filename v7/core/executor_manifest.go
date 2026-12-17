@@ -1341,37 +1341,48 @@ func readObservationRecipes(v *paged.View, job string) (observationRecipes, erro
 }
 
 func (e *executor) primeImportedRecipes(v *paged.View) error {
-	e.importedRecipes = map[contract.AttemptRef]observationRecipes{}
+	imported := map[contract.AttemptRef]observationRecipes{}
 	byJob := map[string]observationRecipes{}
-	return planRows(v, store.Attempts, func(pin *paged.View, row int64) error {
-		key := store.Column(store.Attempts, row, "data")
-		index := paged.Key{Space: paged.Attempt, Owner: key.Seq}
-		rec, err := pin.Seek(index)
-		if err != nil && err != io.EOF {
+	var after paged.Key
+	for {
+		var key paged.Key
+		err := v.ReadStep(func(step *paged.View) error {
+			var err error
+			after, key, err = store.NextLiveAttempt(step, after)
+			return err
+		})
+		if err == io.EOF {
+			e.importedRecipes.Store(&imported)
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		if rec.Key == index {
-			key = index
+		if key == (paged.Key{}) {
+			continue
 		}
 		var a store.PagedAttempt
-		if err := readWorkerJSON(pin, key, &a); err != nil {
+		if err := readWorkerJSON(v, key, &a); err != nil {
 			return err
 		}
 		if a.WorkRecipe != "" {
-			return nil
+			continue
 		}
 		recipes, ok := byJob[a.Ref.Job]
 		if !ok {
 			recipes, err = readObservationRecipes(v, a.Ref.Job)
 			if errors.Is(err, paged.ErrMissing) {
-				return nil
+				continue
 			}
 			if err != nil {
 				return err
 			}
 			byJob[a.Ref.Job] = recipes
 		}
-		e.importedRecipes[a.Ref] = recipes
-		return nil
-	})
+		imported[a.Ref] = recipes
+	}
+}
+
+func importedRecipesPending() error {
+	return apiErr(503, "queue_initializing", "the queue is restoring the recipe for this imported attempt; retry the report")
 }
