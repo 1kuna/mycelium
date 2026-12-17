@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 func TestRetentionRemovesOldUnreferencedAndKeepsLiveInputs(t *testing.T) {
@@ -500,6 +501,120 @@ func TestMirrorCopiesSmallerCheckpointAfterOversizedOne(t *testing.T) {
 
 }
 
+func TestMirrorReservesDestinationAllocationUnits(t *testing.T) {
+	side := newQueueSide(t)
+	nas := t.TempDir()
+	m := NewMirror(side.store, nas, contract.SystemClock{}, nil)
+	const block = 4096
+	m.floor = 1024
+	m.allocation = func(*os.Root) (uint64, error) { return block, nil }
+	free := m.floor + block
+	m.disk = func(*os.Root) (uint64, uint64, error) { return free, 10 * block, nil }
+	job := checkpointMirrorJob(t, side.store, "small", "x")
+	view := contract.View{Jobs: []contract.Job{job}}
+	if err := m.Pass(t.Context(), view); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("one allocation block admitted a marker and payload: %v", err)
+	}
+	marker := filepath.Join(nas, "checkpoints", job.ID, "checkpoint.json")
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("unadmitted marker: %v", err)
+	}
+	alert := m.Alerts(m.clock.Now())[0].VolumeFloor
+	if alert.RequiredBytes != 2*block {
+		t.Fatalf("required allocation = %d, want %d", alert.RequiredBytes, 2*block)
+	}
+	free += block
+	if err := m.Pass(t.Context(), view); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMirrorRefusesConcurrentDestinationOwner(t *testing.T) {
+	side := newQueueSide(t)
+	nas := t.TempDir()
+	other := NewMirror(side.store, nas, contract.SystemClock{}, nil)
+	job := checkpointMirrorJob(t, side.store, "job", "payload")
+	expired := job
+	expired.State, expired.FilesExpired = contract.StateSucceeded, true
+	opener := mirrorBlobOpener{Blobs: side.store, open: func(ctx context.Context, ref contract.FileRef) (io.ReadCloser, error) {
+		if err := other.Pass(ctx, contract.View{Jobs: []contract.Job{expired}}); !localfs.LockBusy(err) {
+			t.Fatalf("competing destination owner was not refused: %v", err)
+		}
+		return side.store.Open(ctx, ref)
+	}}
+	first := NewMirror(opener, nas, contract.SystemClock{}, nil)
+	view := contract.View{Jobs: []contract.Job{job}}
+	if err := first.Pass(t.Context(), view); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Pass(t.Context(), view); err != nil {
+		t.Fatalf("another owner could not recover after the pass: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(nas, "checkpoints", job.ID, "generation-1", "state.bin"))
+	if err != nil || string(data) != "payload" {
+		t.Fatalf("published data = %q, %v", data, err)
+	}
+}
+
+func TestMirrorPrunesLegacyMarkerTempsWithoutDeletingPublishedPayload(t *testing.T) {
+	side := newQueueSide(t)
+	nas := t.TempDir()
+	job := checkpointMirrorJob(t, side.store, "job", "payload")
+	const payload = ".myce-0123456789abcdef.tmp"
+	job.ResumeFiles.Files = contract.FileManifest{payload: job.ResumeFiles.Files["generation-1/state.bin"]}
+	dir := filepath.Join(nas, "checkpoints", job.ID)
+	marker, err := json.Marshal(job.ResumeFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "checkpoint.json"), marker)
+	writeFile(t, filepath.Join(dir, payload), []byte("payload"))
+	temp := filepath.Join(dir, ".myce-fedcba9876543210.tmp")
+	writeFile(t, temp, []byte("abandoned marker"))
+	m := NewMirror(side.store, nas, contract.SystemClock{}, nil)
+	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{job}}); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, payload)); err != nil || string(data) != "payload" {
+		t.Fatalf("published file = %q, %v", data, err)
+	}
+	if _, err := os.Stat(temp); !os.IsNotExist(err) {
+		t.Fatalf("abandoned marker remained: %v", err)
+	}
+}
+
+func TestMirrorBoundsFloorAlert(t *testing.T) {
+	side := newQueueSide(t)
+	m := NewMirror(side.store, t.TempDir(), contract.SystemClock{}, nil)
+	m.floor = 1024
+	m.disk = func(*os.Root) (uint64, uint64, error) { return 1025, 4096, nil }
+	job := checkpointMirrorJob(t, side.store, "held", "xx")
+	var view contract.View
+	for i := range 1000 {
+		job.ID = fmt.Sprintf("job-%04d", i)
+		view.Jobs = append(view.Jobs, job)
+	}
+	if err := m.Pass(t.Context(), view); !errors.Is(err, ErrNoRoom) {
+		t.Fatal(err)
+	}
+	marker, err := json.Marshal(job.ResumeFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alerts := m.Alerts(m.clock.Now())
+	if len(alerts) != 1 || alerts[0].VolumeFloor == nil {
+		t.Fatalf("floor alerts = %+v", alerts)
+	}
+	a := alerts[0]
+	if a.VolumeFloor.HeldCount != 1000 || a.VolumeFloor.RequiredBytes != 1000*uint64(len(marker)+2) ||
+		len(a.VolumeFloor.HeldJobs) != 3 || a.VolumeFloor.HeldJobs[0].Job != "job-0000" || len(a.Text) > 512 {
+		t.Fatalf("floor summary = %+v, %q", a.VolumeFloor, a.Text)
+	}
+}
+
 func TestMirrorDoesNotStrandSpaceWithAnIncompleteGeneration(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -521,7 +636,7 @@ func TestMirrorDoesNotStrandSpaceWithAnIncompleteGeneration(t *testing.T) {
 
 			bigJobDir := filepath.Join(nas, "checkpoints", big.ID)
 			bigDir := filepath.Join(bigJobDir, "generation-1")
-			stagedMarker := filepath.Join(bigJobDir, ".myce-123456789.tmp")
+			stagedMarker := filepath.Join(bigJobDir, ".myce-1234567890abcdef.tmp")
 			if tc.interrupted {
 				writeFile(t, filepath.Join(bigDir, "state.bin"), bytes.Repeat([]byte("a"), 900))
 				writeFile(t, stagedMarker, bytes.Repeat([]byte("x"), 100))
@@ -589,6 +704,8 @@ func TestMirrorReclaimsFailedGenerationBeforeTryingNextJob(t *testing.T) {
 	}}
 	small := checkpointMirrorJob(t, side.store, "small", strings.Repeat("c", 1400))
 	next := checkpointMirrorJob(t, side.store, "next", strings.Repeat("d", 1400))
+	big.Queued = time.Unix(1, 0)
+	next.Queued = time.Unix(2, 0)
 
 	jobDir := filepath.Join(nas, "checkpoints", big.ID)
 	bigDir := filepath.Join(jobDir, "generation-2")
@@ -655,14 +772,57 @@ func TestMirrorReclaimsFailedGenerationBeforeTryingNextJob(t *testing.T) {
 
 	opened = nil
 	small.State, small.FilesExpired = contract.StateSucceeded, true
-	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{big, small, next}}); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("failed job should wait behind the next job: %v", err)
+	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{next, big, small}}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("fresh job should wait for enough space after the retry: %v", err)
 	}
-	if len(opened) != 1 || opened[0] != next.ResumeFiles.Files["generation-1/state.bin"] {
-		t.Fatalf("an attempted job got first claim ahead of the new job: %v", opened)
+	if len(opened) != 2 || opened[0].SizeBytes != 900 || opened[1].SizeBytes != 900 {
+		t.Fatalf("new job took space from the recovered older job: %v", opened)
 	}
-	if _, err := os.Stat(filepath.Join(nas, "checkpoints", next.ID, "checkpoint.json")); err != nil {
-		t.Fatalf("new checkpoint was not published: %v", err)
+	if _, err := os.Stat(filepath.Join(bigDir, "state.bin")); err != nil {
+		t.Fatalf("recovered checkpoint was not published: %v", err)
+	}
+}
+
+func TestMirrorReclaimsNewPartialDespiteCorruptMarker(t *testing.T) {
+	side := newQueueSide(t)
+	nas := t.TempDir()
+	job := checkpointMirrorJob(t, side.store, "job", "first")
+	second := checkpointMirrorJob(t, side.store, "second", "second")
+	job.ResumeFiles = &contract.FileCheckpoint{Generation: 2, Files: contract.FileManifest{
+		"generation-2/first":  job.ResumeFiles.Files["generation-1/state.bin"],
+		"generation-2/second": second.ResumeFiles.Files["generation-1/state.bin"],
+	}}
+	dir := filepath.Join(nas, "checkpoints", job.ID)
+	old := filepath.Join(dir, "generation-1", "state.bin")
+	writeFile(t, old, []byte("old copy"))
+	marker := filepath.Join(dir, "checkpoint.json")
+	writeFile(t, marker, []byte("corrupt"))
+	sourceFailure := errors.New("checkpoint interrupted during copy")
+	opens := 0
+	opener := mirrorBlobOpener{Blobs: side.store, open: func(ctx context.Context, ref contract.FileRef) (io.ReadCloser, error) {
+		opens++
+		if opens == 2 {
+			if files, err := os.ReadDir(filepath.Join(dir, "generation-2")); err != nil || len(files) != 1 {
+				t.Fatalf("failure missed partial copy: %v, %v", files, err)
+			}
+			return nil, sourceFailure
+		}
+		return side.store.Open(ctx, ref)
+	}}
+	m := NewMirror(opener, nas, contract.SystemClock{}, nil)
+	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{job}}); !errors.Is(err, sourceFailure) {
+		t.Fatalf("partial pass returned %v", err)
+	}
+	for name := range job.ResumeFiles.Files {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(name))); !os.IsNotExist(err) {
+			t.Fatalf("partial copy retained %s: %v", name, err)
+		}
+	}
+	if data, err := os.ReadFile(old); err != nil || string(data) != "old copy" {
+		t.Fatalf("older unknown copy = %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "corrupt" {
+		t.Fatalf("corrupt marker after interrupted copy = %q, %v", data, err)
 	}
 }
 

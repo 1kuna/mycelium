@@ -555,9 +555,11 @@ const (
 )
 
 type VolumeFloor struct {
-	FreeBytes  uint64                 `json:"free_bytes"`
-	FloorBytes uint64                 `json:"floor_bytes"`
-	HeldJobs   []CheckpointMirrorHold `json:"held_jobs,omitempty"`
+	FreeBytes     uint64                 `json:"free_bytes"`
+	FloorBytes    uint64                 `json:"floor_bytes"`
+	HeldCount     uint64                 `json:"held_count,omitempty"`
+	RequiredBytes uint64                 `json:"required_bytes,omitempty"`
+	HeldJobs      []CheckpointMirrorHold `json:"held_jobs,omitempty"`
 }
 
 type CheckpointMirrorHold struct {
