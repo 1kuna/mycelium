@@ -148,15 +148,25 @@ if ($Phase -in 'All', 'Upgrade') {
     # What Finish launches starts and stays up.
     Write-Host 'Checking installed app launch'
     $app = Start-Process -FilePath (Join-Path $install 'Mycelium.exe') -PassThru
-    Start-Sleep -Seconds 5
-    if ($app.HasExited) { throw "The installed app exited at launch with $($app.ExitCode)" }
-    $app | Stop-Process -Force
-    if (!$app.WaitForExit(10000)) { throw 'The installed app did not stop within 10 seconds' }
+    try {
+        Start-Sleep -Seconds 5
+        if ($app.HasExited) { throw "The installed app exited at launch with $($app.ExitCode)" }
+    } finally {
+        # The fresh tray starts a myce discovery process. End that fixture
+        # along with its tray so it cannot hold the executable across MSI removal.
+        if (!$app.HasExited) { $app.Kill($true) }
+        if (!$app.WaitForExit(10000)) { throw 'The installed app did not stop within 10 seconds' }
+        $app.Dispose()
+    }
 }
 
 if ($Phase -in 'All', 'Uninstall') {
     $fixture = Get-Content -LiteralPath $fixturePath -Raw | ConvertFrom-Json
+    if (Get-Process -Name myce -ErrorAction SilentlyContinue | Where-Object Path -eq $worker) {
+        throw 'The installed worker from the app launch is still running before MSI removal.'
+    }
     Install-Msi '/x' $Msi 'uninstall'
+    Write-Host 'Checking the removed runner account, binaries, shortcut, and retained worker data'
     if (Get-LocalUser -Name $fixture.User -ErrorAction SilentlyContinue) { throw 'Uninstall left the native runner account' }
     if (Test-Path -LiteralPath $key) { throw 'Uninstall left the native runner credentials' }
     if (Test-Path -LiteralPath $install) { throw 'The uninstall left the installed binaries' }
@@ -164,6 +174,7 @@ if ($Phase -in 'All', 'Uninstall') {
         throw 'The uninstall left a Start menu shortcut'
     }
     if ((Get-Content -LiteralPath $marker) -ne 'retained worker data') { throw 'Worker data was modified' }
+    Write-Host 'Checking the installer signature status'
     if ((Get-AuthenticodeSignature -FilePath $Msi).Status -ne 'NotSigned') {
         throw 'Expected the unsigned release build'
     }
