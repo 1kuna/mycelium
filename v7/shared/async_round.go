@@ -251,6 +251,9 @@ func (r *asyncRound) finish(err error) error {
 		}
 	}
 	c := r.call
+	if err == nil {
+		r.program.Data.CaptureReply(c.ctx)
+	}
 	if !c.queued.IsZero() {
 		stats := r.program.Data.Stats()
 		timing := &reply.candidate.Timing
