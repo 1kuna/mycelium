@@ -328,12 +328,14 @@ One move path for owner return, sleep, leave, preemption, rank, scarce-host
 yield, shared-host pressure, memory stops, upgrade drains and explicit
 maintenance:
 
-- A saving job gets SIGTERM and is asked to save and exit. The worker keeps
-  grace while checkpoint bytes, hashing or the published generation advance.
-  A successful pair of observations across the control window, extended by any
-  longer measured save time, can establish a stall. The job can provide a
-  `checkpoint_grace` cap. XPU attempts stay cooperative and the worker
-  publishes the final save after exact exit.
+- A saving job gets SIGTERM. The worker gives it the measured save allowance or
+  the existing 15-minute first-save allowance. New checkpoint bytes, hashing, or
+  a published generation renew that allowance. The first complete observation
+  establishes a baseline for later activity. The worker can end
+  the save when its allowance expires without new checkpoint activity. It also
+  enforces an explicit job `checkpoint_grace` cap from SIGTERM. XPU attempts stay
+  cooperative. The queue uses the forecast for placement while the worker holds
+  custody through exact exit and then publishes the final save.
 - A non-saving job stopped to make room gets one control window after
   SIGTERM to exit before the worker can kill it.
 - The job keeps its ID and key and spends no retry. A completion seen before
@@ -1184,8 +1186,8 @@ Launch path: stage inputs → prepare the environment (and check, when asked)
 → build the job environment (§3.6 and the secret rules) → `Runner.Start` the
 command and sidecars (readiness, ports) → stream logs in batches → on exit
 collect outputs, upload, `Complete` → on `release`, clean. The move path
-(§2.5): stop with save and the measured grace, kill after grace (XPU
-cooperative), final checkpoint publication after exit, owner freeze and thaw
+(§2.5): cooperative stop with save, enforce an explicit checkpoint cap
+where safe, publish the final checkpoint after exact exit, owner freeze and thaw
 (MY-65, MY-72), the sleep notice, leave. The worker stops started attempts whose
 complete reading is over their RAM E when RAM is at or below its reserve.
 OS pressure holds new starts. Wall time. On recovery, reconcile durable
@@ -1231,7 +1233,8 @@ environment assembly.
 **Acceptance.** With fake Runner, Prober, Envs and Stager and an in-process
 WorkerAPI fake: a lost check-in reply re-delivers `start` and the attempt runs
 once; `refused` is reported with a cause; a stop with save publishes the
-final generation after exit and releases; kill after grace; owner returns →
+final generation after exit and releases; an explicit checkpoint cap can end
+a save with release still awaiting exact exit; owner returns →
 frozen within one sample, owner leaves → thawed; a saving job under owner
 presence thaws at background priority, saves and moves; a restart adopts a
 live attempt and reports `previous_session`; a stale directive kills and

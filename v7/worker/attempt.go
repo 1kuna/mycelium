@@ -69,6 +69,7 @@ type attempt struct {
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
 	saveProgress    contract.SaveProgress
+	saveAdvancedAt  time.Time
 	checkpoint      *contract.FileCheckpoint
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending

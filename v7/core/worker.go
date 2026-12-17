@@ -721,7 +721,9 @@ func releaseDirective(a *store.Attempt) contract.Directive {
 
 func stopDirective(a *store.Attempt) *contract.Directive {
 	if s := a.Stop; s != nil {
-		if s.Kill {
+		// A saving order can carry a kill flag persisted by an older queue's
+		// timer. The worker still owns that stop.
+		if s.Kill && !s.Save {
 			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}
 		}
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}

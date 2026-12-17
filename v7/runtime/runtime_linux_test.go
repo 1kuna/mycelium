@@ -169,7 +169,8 @@ func TestBusyExecutableIsAHostFailure(t *testing.T) {
 				t.Helper()
 				exit := waitExitOf(t, p, 10*time.Second)
 				c := exit.Cause
-				if c == nil || c.Class != "host" || c.Code != "launch_busy" || c.Reason == "" || strings.Contains(c.Reason, path) {
+				if c == nil || c.Class != "host" || c.Code != "launch_busy" ||
+					!strings.Contains(c.Reason, syscall.ETXTBSY.Error()) || strings.Contains(c.Reason, path) {
 					t.Fatalf("busy %s: %+v", role, c)
 				}
 				if got := output.String(); got != "mycelium: "+c.Code+": "+c.Reason+"\n" {

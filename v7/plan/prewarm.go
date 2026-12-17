@@ -76,7 +76,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 		if p.out.Prewarm[m.ID] == nil {
 			p.out.Prewarm[m.ID] = r.missing
 		}
-		p.admit(builder(r.m, r.missing.Key, r.preparationDisk()), true)
+		p.admitPreparation(r.m, r.missing.Key, r.preparationDisk(), true)
 		if p.out.Prewarm[m.ID].Key == r.missing.Key {
 			p.out.PrewarmJobs[m.ID] = append(p.out.PrewarmJobs[m.ID], j.v.ID)
 			demand := addDemand(p.out.PrewarmDemand[m.ID], j.v, r.v.MinScratch)
@@ -118,7 +118,7 @@ func (p *pass) canPrepare(r *route) bool {
 	if state.State == contract.EnvironmentBuilding {
 		return true
 	}
-	if p.admit(builder(m, r.missing.Key, r.preparationDisk()), false).deficit != "" {
+	if p.admitPreparation(m, r.missing.Key, r.preparationDisk(), false) != "" {
 		return false
 	}
 	if active := contract.OtherPreparation(m.v.Environments, r.missing.Key); active != "" {

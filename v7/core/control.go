@@ -327,8 +327,8 @@ func (q *Queue) resumePiece(w *txn, j *store.Job, id string) {
 	}
 }
 
-// grace forecasts a stop from the next control window and any measured
-// save time. Exact release is reported by the worker.
+// grace is the stop allowance sent to the worker and used to forecast
+// release. Exact release still comes from the worker.
 func (q *Queue) grace(j *store.Job, machine string) time.Duration {
 	if !j.Spec.Resumable {
 		return q.window(machine)
@@ -336,7 +336,7 @@ func (q *Queue) grace(j *store.Job, machine string) time.Duration {
 	if c := j.Checkpoint; c != nil && c.SaveSeconds > 0 {
 		return time.Duration(c.SaveSeconds*float64(time.Second)) + q.window(machine)
 	}
-	return q.window(machine)
+	return contract.FirstSaveGrace
 }
 
 // Leave stops new work on a machine at once and moves its running work.

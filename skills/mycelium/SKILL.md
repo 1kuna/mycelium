@@ -44,14 +44,15 @@ Ordinary jobs use `normal`. Use `--priority urgent` when the result is urgent an
 
 For an existing adapter, follow the [checkpoint recipe](references/execution.md#checkpoints). In a fresh project without an adapter, use `myce init --resumable --entry train -- python train.py`.
 
-A move or interruption restarts work from the last accepted save, or from scratch. Restore before working and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop. Checkpoint writes and hashing that keep advancing retain their save grace. Set `checkpoint_grace` only when the job needs an explicit time cap after SIGTERM.
+A move or interruption restarts work from the last accepted save, or from scratch. Restore before working and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop. New checkpoint writes and hashing extend the save allowance. The worker can end an inactive save after its allowance expires and keeps custody through exact exit. Set `checkpoint_grace` only when the job needs a hard time cap after SIGTERM. XPU saves remain cooperative.
 
 Test a restore before declaring `resumable`. A resume stays on the target that wrote the save unless you declare tested `resume_compatibility`, so test restores across targets to keep every machine open. The Python helper's single-file PyTorch save can resume on any eligible target. A realistic `advanced.wall_time` lets the job backfill room held for higher-ranked work.
 
 ## Handle a wait or failure
 
-- **Failed.** Follow `next` in the completion event or `myce status JOB_ID`, then use `myce logs JOB_ID` for details. Fix all reported causes before resubmitting. Attached runs return the command's failure code when available. `myce wait` exits 1 for failure or cancellation.
+- **Failed.** Follow `next` in the completion event or `myce status JOB_ID`, then use `myce logs JOB_ID` for details. An owner-fixable launch refusal fails the job, and the log ends with `mycelium: launch refused (CODE): ERROR` when logging is enabled. Fix all reported causes before resubmitting. Attached runs return the command's failure code when available. `myce wait` exits 1 for failure or cancellation.
 - **Queued.** Keep the ID and key. Refresh `myce status JOB_ID` before reporting a delay. Read `hold.next` and `hold.owner` in `--json`. Act on consumer holds, send operator holds to the operator and let Mycelium clear its own holds.
+- **Worker launch busy.** The job stays queued. Mycelium prefers another eligible worker and can retry a sole eligible route on a normal placement pass. Operators can see worker launch refusals in `myce health`.
 - **Paused.** Follow the status reason before using `myce resume JOB_ID`. An interrupted wait leaves the job running.
 
 [Holds and failure recovery](references/waiting.md) · [Pause, resume or cancel](references/control.md) · [Execution and ephemeral data](references/execution.md)

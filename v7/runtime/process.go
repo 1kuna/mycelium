@@ -49,15 +49,16 @@ type group interface {
 // the worker that started the tree, and written over the record file it
 // reserved (pending until then) for one that adopts it.
 type exitRecord struct {
-	Pending  bool       `json:"pending,omitempty"`
-	Code     int        `json:"code"`
-	Signaled bool       `json:"signaled,omitempty"`
-	DiskFull bool       `json:"disk_full,omitempty"`
-	Resource string     `json:"resource,omitempty"`
-	Cause    string     `json:"cause,omitempty"`
-	Fault    string     `json:"fault,omitempty"`
-	Started  *time.Time `json:"started,omitempty"` // when main began, if it did
-	At       time.Time  `json:"at"`
+	Pending  bool          `json:"pending,omitempty"`
+	Code     int           `json:"code"`
+	Signaled bool          `json:"signaled,omitempty"`
+	DiskFull bool          `json:"disk_full,omitempty"`
+	Resource string        `json:"resource,omitempty"`
+	Errno    syscall.Errno `json:"errno,omitempty"`
+	Cause    string        `json:"cause,omitempty"`
+	Fault    string        `json:"fault,omitempty"`
+	Started  *time.Time    `json:"started,omitempty"` // when main began, if it did
+	At       time.Time     `json:"at"`
 }
 
 // cause is the public cause of a fault the supervisor recorded.
@@ -66,6 +67,7 @@ func (r exitRecord) cause() *contract.Cause {
 		r.Resource = contract.CauseDiskHeadroom
 	}
 	if cause := launchCause(r.Resource); cause != nil {
+		annotateLaunchBusy(cause, r.Errno)
 		return cause
 	}
 	switch r.Fault {

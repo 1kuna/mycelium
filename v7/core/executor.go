@@ -218,6 +218,7 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 		return nil, nil, err
 	}
 	a.finished, a.base = &e.finished, base.Index
+	a.returned = e.returned
 	if recipes := e.importedRecipes.Load(); recipes != nil {
 		a.importedRecipes = *recipes
 	}

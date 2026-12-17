@@ -16,32 +16,37 @@ import (
 // storage reservation (#3372), its cards, the attempts holding it, and the
 // fences heads keep on it.
 type machine struct {
-	volumes   diskRoom
-	live      map[contract.AttemptRef]*holder
-	v         *contract.MachineView
-	pools     map[string]*pool
-	cpu       float64
-	jobSlots  int
-	disk      int64 // smallest room in the storage reservation over its volumes
-	diskCeil  int64 // smallest reservation over its volumes
-	devices   []*device
-	holders   []*holder // known ends first, earliest first; unknown ends last
-	borrower  holder    // scratch room charged while checking a fence
-	fences    []*fence
-	block     *contract.Reason // the whole machine is withheld from new work
-	scarcity  int
-	started   int // this pass's starts here, numbering their holders
-	cards     bool
-	unified   bool
-	startHeld bool
-	atReserve bool
-	released  bool // sample still includes RAM from a released attempt
+	machineRoom
+	live         map[contract.AttemptRef]*holder
+	v            *contract.MachineView
+	pools        map[string]*pool
+	diskCeil     int64 // smallest reservation over its volumes
+	devices      []*device
+	borrower     holder // scratch room charged while checking a fence
+	fences       []*fence
+	block        *contract.Reason // the whole machine is withheld from new work
+	scarcity     int
+	started      int // this pass's starts here, numbering their holders
+	cards        bool
+	unified      bool
+	startHeld    bool
+	atReserve    bool
+	released     bool // sample still includes RAM from a released attempt
+	overdueStops bool
+}
 
+// The scalar balances and disk commitments can be restored together.
+// Disk charges copy their maps. Pool balances are debited in place.
+type machineRoom struct {
+	volumes         diskRoom
+	cpu             float64
+	jobSlots        int
+	disk            int64     // smallest room in the storage reservation over its volumes
+	holders         []*holder // known ends first, earliest first; unknown ends last
 	setupFree       int
 	preparationHeld bool
 	preparationKey  string
 	preparationDisk int64
-	overdueStops    bool
 }
 
 type pool struct {
@@ -59,7 +64,6 @@ type device struct {
 // holder is an attempt that withholds room: a live attempt or one of this
 // pass's starts.
 type holder struct {
-	priorDisk diskRoom
 	job       *job // nil when the attempt's job is not in the snapshot
 	a         *contract.RunningAttempt
 	tier      int
@@ -643,16 +647,9 @@ func (p *pass) earliest(r *route) (time.Time, []string, gone, bool) {
 	return time.Time{}, nil, nil, false
 }
 
-// Starts, virtual openings and first offers spend the same resources.
-func (p *pass) chargeStart(r *route, cards []string) *holder {
-	r.m.setupFree--
-	h := &holder{}
-	p.hold(r, cards, h)
-	return h
-}
-
 func (p *pass) take(r *route, cards []string) *holder {
-	h := p.chargeStart(r, cards)
+	h := &holder{}
+	p.hold(r, cards, h, true)
 	p.trackStart(r, h)
 	return h
 }
@@ -672,10 +669,26 @@ func (p *pass) trackStart(r *route, h *holder) {
 	r.j.started = r
 }
 
-// Starts and fence probes charge the same machine and concurrency slots.
-// Probes reuse the machine's scratch holder and undo the charge in place.
-func (p *pass) hold(r *route, cards []string, h *holder) {
+type placement struct {
+	m     *machine
+	h     *holder
+	prior machineRoom
+}
+
+// Real and simulated placements spend the same room. Forecasts use
+// the same charge without a setup permit. A peer can hold slots alone.
+func (p *pass) hold(r *route, cards []string, h *holder, setup bool) placement {
 	m := r.m
+	charge := placement{m: m, h: h}
+	p.countRunning(r.j.v, 1)
+	if m == nil {
+		h.job = r.j
+		return charge
+	}
+	charge.prior = m.machineRoom
+	if setup {
+		m.setupFree--
+	}
 	charges := h.commit
 	if charges == nil {
 		charges = map[string]int64{}
@@ -684,9 +697,7 @@ func (p *pass) hold(r *route, cards []string, h *holder) {
 	r.charge(charges, cards)
 	*h = holder{job: r.j, tier: r.j.rank.tier, commit: charges, ramHold: r.host, cores: r.cores, devices: cards,
 		wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: m.started + 1, jobSlot: r.jobSlot}
-	p.countRunning(r.j.v, 1)
 	if m.volumes.space != nil {
-		h.priorDisk = m.volumes
 		m.volumes = m.volumes.charge(r.writes)
 	} else {
 		m.disk -= r.scratch
@@ -701,26 +712,22 @@ func (p *pass) hold(r *route, cards []string, h *holder) {
 		m.jobSlots--
 	}
 	m.holders = append(m.holders, h)
+	return charge
 }
 
-func (p *pass) unhold(r *route, h *holder) {
-	m := r.m
-	p.countRunning(r.j.v, -1)
-	if m.volumes.space != nil {
-		m.volumes = h.priorDisk
-	} else {
-		m.disk += r.scratch
-	}
-	for name, n := range h.commit {
-		if pl := m.pools[name]; pl != nil {
-			pl.slack += n
+func (p *pass) restore(spent ...placement) {
+	for i := len(spent) - 1; i >= 0; i-- {
+		c := &spent[i]
+		p.countRunning(c.h.job.v, -1)
+		if c.m != nil {
+			for name, n := range c.h.commit {
+				if pl := c.m.pools[name]; pl != nil {
+					pl.slack += n
+				}
+			}
+			c.m.machineRoom = c.prior
 		}
 	}
-	m.cpu += h.cores
-	if h.jobSlot {
-		m.jobSlots++
-	}
-	m.holders = m.holders[:len(m.holders)-1]
 }
 
 // release is the set of hs whose release beside what g already marks makes

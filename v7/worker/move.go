@@ -22,7 +22,7 @@ type stopReq struct {
 	cause        contract.StopCause
 	save         bool          // ask a saving job to save and exit
 	kill         bool          // kill the tree now
-	grace        time.Duration // time to exit after SIGTERM for a non-saving stop
+	grace        time.Duration // stop allowance from SIGTERM or the last observed save progress
 	wall         bool          // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
 	reason       string // a memory stop's pool, footprint, E, free and reserve
@@ -112,64 +112,89 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		return
 	}
 	grace := r.grace
+	var saveCap time.Time
+	now := w.clock.Now()
 	if r.save {
-		grace = a.launch.CheckpointGrace
+		if grace <= 0 {
+			grace = contract.FirstSaveGrace
+			if a.launch.SaveTime > 0 {
+				grace = 2 * a.launch.SaveTime
+			}
+		}
+		if a.launch.CheckpointGrace > 0 {
+			saveCap = now.Add(a.launch.CheckpointGrace)
+		}
 		go w.watchSaving(a)
 	}
 	if grace <= 0 {
-		if r.save {
-			return
-		}
 		w.killTreeLocked(a)
 		return
 	}
-	due := w.clock.After(grace) // registered now, so a clock advance can't miss it
+	due := w.clock.After(stopDeadline(now.Add(grace), saveCap).Sub(now))
 	cancelled := a.ctx.Done()
 	if w.cfg.Disposable {
-		// Session cancellation starts teardown. Only the actual exit
-		// retires its grace timer, even when the command ignores TERM.
+		// Session cancellation starts teardown. Only exact exit retires
+		// the stop timer, even when the command ignores TERM.
 		cancelled = nil
 	}
 	go func() {
-		select {
-		case <-due:
-			w.mu.Lock()
-			if a.live() {
+		for {
+			select {
+			case <-due:
+				w.mu.Lock()
+				if !a.live() || a.killing {
+					w.mu.Unlock()
+					return
+				}
+				if r.save && !a.saveAdvancedAt.IsZero() {
+					next := stopDeadline(a.saveAdvancedAt.Add(grace), saveCap)
+					if wait := next.Sub(w.clock.Now()); wait > 0 {
+						due = w.clock.After(wait)
+						w.mu.Unlock()
+						continue
+					}
+				}
 				w.killTreeLocked(a)
+				w.mu.Unlock()
+				return
+			case <-a.exited:
+				return
+			case <-cancelled: // let go: abandonLocked ended the tree
+				return
 			}
-			w.mu.Unlock()
-		case <-a.exited:
-		case <-cancelled: // let go: abandonLocked ended the tree
 		}
 	}()
 }
 
-// watchSaving uses two successful observations separated by the normal
-// control window. A known save duration also allows the payload to reach
-// its safe point and flush. Only the worker that holds the exact tree acts.
+// stopDeadline applies an explicit job cap to the save's current deadline.
+func stopDeadline(deadline, cap time.Time) time.Time {
+	if !cap.IsZero() && cap.Before(deadline) {
+		return cap
+	}
+	return deadline
+}
+
+// watchSaving uses the first complete sample as a baseline. Existing files
+// and markers, failed reads, and training activity do not renew the save's
+// allowance. The stop timer can act independently of a blocked file read.
 func (w *worker) watchSaving(a *attempt) {
 	var last contract.SaveProgress
-	var progressAt time.Time
+	haveBaseline := false
 	for {
 		next, err := readSaveProgress(a.dirs.Checkpoint, a.exited)
-		now := w.clock.Now()
 		w.mu.Lock()
-		if !a.live() || a.phase != contract.PhaseSaving {
+		if !a.live() || a.killing || a.phase != contract.PhaseSaving {
 			w.mu.Unlock()
 			return
 		}
 		period := w.period
-		quiet := max(a.launch.SaveTime, contract.SilentPeriods*period)
-		if err != nil {
-			// The next complete observation starts a new pair.
-			progressAt = time.Time{}
-		} else if progressAt.IsZero() {
-			last, progressAt = last.Merge(next), now
-		} else if next.Advanced(last) {
-			last, progressAt = last.Merge(next), now
-			a.saveProgress = last
-		} else if now.Sub(progressAt) >= quiet {
-			w.killTreeLocked(a)
+		if err == nil {
+			advanced := haveBaseline && next.Advanced(last)
+			last, haveBaseline = last.Merge(next), true
+			if advanced {
+				a.saveProgress = last
+				a.saveAdvancedAt = w.clock.Now()
+			}
 		}
 		w.mu.Unlock()
 		select {

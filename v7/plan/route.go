@@ -228,13 +228,15 @@ func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e con
 	return p.fitRoute(p.eligibleRoute(j, vi, m, v, e))
 }
 
+// Keep physical fit available even at a project or group limit. A
+// recorded release can give that route a protected opening.
 func (p *pass) fitRoute(r *route) *route {
 	if !r.open() {
 		return r
 	}
-	if result := p.admit(admission{m: r.m, start: r}, false); result.fits {
-		r.fits, r.devices, r.start, r.known = true, result.cards, p.now, true
-		r.fence, r.backfill = p.fenceOf(r, nil, result.conflict)
+	if cards, fits := r.m.fit(r, nil); fits {
+		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
+		r.fence, r.backfill = p.fenceOf(r, nil)
 	}
 	return r
 }
@@ -256,16 +258,10 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 		return r
 	}
 	r.cands = m.uncontestedFirst(j, r.cands)
-	if !r.diskFits() {
-		r.diskBlocked = true
+	if deficit := r.startDeficit(); deficit != "" {
+		r.diskBlocked = deficit == diskDeficit
 		by := p.soon(m)
-		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, diskDeficit)
-		r.block = &b
-		return r
-	}
-	if r.missing == nil && m.setupFree <= 0 {
-		by := p.soon(m)
-		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "waiting for a setup permit")
+		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, deficit)
 		r.block = &b
 		return r
 	}
@@ -423,7 +419,7 @@ func (p *pass) forecast(r *route) {
 		}
 		r.devices, g = cards, nonInteractive
 	}
-	r.fence, r.backfill = p.fenceOf(r, g, nil)
+	r.fence, r.backfill = p.fenceOf(r, g)
 }
 
 // custodyBlock names the reservations a route needs released by their
@@ -504,15 +500,10 @@ func (r *route) sizeDevices() string {
 
 // Try another fitting card set only if the cards caused the refusal or
 // made movable backfill necessary. Prefer a clean start (MY-70).
-func (p *pass) fenceOf(r *route, g gone, conflict *fence) (*fence, bool) {
+func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	m := r.m
 	start := r.startOr(p.soon(m))
-	var first fenceCheck
-	if conflict != nil {
-		first = openingRefusal(r, conflict)
-	} else {
-		first = p.forecastFences(r, start)
-	}
+	first := p.checkFences(r, start)
 	if !first.tryCards || r.width == 0 {
 		return first.refused, first.backfill
 	}
@@ -548,27 +539,20 @@ type fenceCheck struct {
 	tryCards bool
 }
 
-func openingRefusal(r *route, f *fence) fenceCheck {
-	return fenceCheck{refused: f, tryCards: r.width > 0 && f.r.m == r.m && f.r.width > 0}
-}
-
+// The selected cards already fit the route, now or after forecast
+// releases. Only a live start can compete with the opening prefix.
 func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
-	if len(p.claims) > 0 {
-		fixed := pinnedRoute(r, r.devices)
-		if result := p.admit(admission{m: r.m, start: fixed}, false); result.conflict != nil {
-			return openingRefusal(r, result.conflict)
-		}
-	}
-	return p.forecastFences(r, start)
-}
-
-func (p *pass) forecastFences(r *route, start time.Time) fenceCheck {
 	m, yield := r.m, r.j.yield
-	if len(m.fences) == 0 && yield == nil {
+	openings := r.fits && len(p.claims) > 0 && p.limit(r.j) == ""
+	if !openings && len(m.fences) == 0 && yield == nil {
 		return fenceCheck{}
 	}
-	p.hold(r, r.devices, &m.borrower)
-	defer p.unhold(r, &m.borrower)
+	defer p.restore(p.hold(r, r.devices, &m.borrower, openings))
+	if openings {
+		if f := p.withOpenings(nil); f != nil {
+			return fenceCheck{refused: f, tryCards: r.width > 0 && f.r.m == m && f.r.width > 0}
+		}
+	}
 	if yield != nil && p.limit(yield.head) != "" {
 		return fenceCheck{refused: yield}
 	}

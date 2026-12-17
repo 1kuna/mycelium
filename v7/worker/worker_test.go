@@ -758,11 +758,14 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		progress bool
+		wait     bool
+		hashOnly bool
 		cap      time.Duration
 		xpu      bool
 	}{
 		{name: "41 GiB save keeps progressing", progress: true},
-		{name: "save never starts"},
+		{name: "wait for safe point before writing", wait: true},
+		{name: "older helper hashes without a progress file", hashOnly: true},
 		{name: "author cap expires during progress", progress: true, cap: 10 * time.Second},
 		{name: "XPU stays cooperative", cap: 10 * time.Second, xpu: true},
 	} {
@@ -780,15 +783,57 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 				p := h.runner.proc(0)
 				hold := make(chan struct{})
 				released := sync.OnceFunc(func() { close(hold) })
-				defer released()
+				defer func() {
+					released()
+					p.exit(contract.Exit{})
+					synctest.Wait()
+				}()
 				p.mu.Lock()
 				p.killHold = hold
 				p.mu.Unlock()
-				h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopPreempt}}})
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{{
+					Ref: ref1, Action: contract.ActStop, Save: true, Grace: contract.FirstSaveGrace, Cause: contract.StopPause,
+				}}})
 				h.cycle()
 				synctest.Wait()
 
-				if test.progress {
+				if test.wait || test.hashOnly {
+					dir := filepath.Join(h.runner.spec(0).Dirs.Checkpoint, "generation-1")
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					path := filepath.Join(dir, "model.pt")
+					if test.hashOnly {
+						if err := os.WriteFile(path, nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Truncate(path, 41<<30); err != nil {
+							t.Fatal(err)
+						}
+					}
+					period := h.w.currentPeriod()
+					for i := 1; i <= 6; i++ {
+						if test.hashOnly {
+							h.prober.set(func(s *contract.Sample) {
+								s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: float64(i), Clean: true}}
+							})
+						}
+						h.clock.Advance(period)
+						synctest.Wait()
+						h.cycle()
+						if report, _ := h.report(ref1); report.Phase != contract.PhaseSaving {
+							t.Fatalf("custody lost before save finished: %s", report.Phase)
+						}
+						if _, killed, _, _ := p.state(); killed != 0 {
+							t.Fatal("save killed without a checkpoint file update")
+						}
+					}
+					if test.wait {
+						if err := os.WriteFile(path, []byte("checkpoint"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else if test.progress {
 					dir := filepath.Join(h.runner.spec(0).Dirs.Checkpoint, "generation-1")
 					if err := os.MkdirAll(dir, 0o700); err != nil {
 						t.Fatal(err)
@@ -797,7 +842,7 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 					if err := os.WriteFile(path, nil, 0o600); err != nil {
 						t.Fatal(err)
 					}
-					// Model writes over longer than the removed 15-minute limit.
+					// Model writes and hashing past the original first-save allowance.
 					period := h.w.currentPeriod()
 					steps := int((16 * time.Minute) / period)
 					if test.cap > 0 {
@@ -822,12 +867,21 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 						}
 					}
 				} else {
-					h.clock.Advance(max(test.cap, contract.SilentPeriods*h.w.currentPeriod()))
+					h.clock.Advance(test.cap)
 					synctest.Wait()
 				}
 
+				if test.progress && test.cap == 0 {
+					// A legacy queue's timer can escalate this pause after the
+					// original grace even though the save is making progress.
+					h.api.push(contract.CheckinReply{Directives: []contract.Directive{{
+						Ref: ref1, Action: contract.ActKill, Cause: contract.StopPause,
+					}}})
+					h.cycle()
+					synctest.Wait()
+				}
 				term, killed, _, _ := p.state()
-				if test.xpu || test.progress && test.cap == 0 {
+				if test.xpu || test.cap == 0 {
 					if term != 1 || killed != 0 {
 						t.Fatalf("cooperative save: TERM=%d KILL=%d", term, killed)
 					}
@@ -847,6 +901,211 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 					t.Fatalf("result: %+v", result)
 				}
 			})
+		})
+	}
+}
+
+func TestCheckpointStopReclaimsInactiveSave(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		allowance time.Duration
+		wireGrace time.Duration
+		measured  time.Duration
+		partial   bool
+	}{
+		{name: "ignored TERM while still training", allowance: contract.FirstSaveGrace},
+		{name: "partial save stops advancing", allowance: 45 * time.Second, wireGrace: 45 * time.Second, measured: 40 * time.Second, partial: true},
+		{name: "local stop uses measured save time", allowance: time.Minute, measured: 30 * time.Second, partial: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{
+					start(ref1, resumable, func(l *contract.Launch) { l.SaveTime = tc.measured }),
+				}})
+				h.cycle()
+				h.until(h.phase(ref1, contract.PhaseRunning), false)
+				p := h.runner.proc(0)
+				hold := make(chan struct{})
+				release := sync.OnceFunc(func() { close(hold) })
+				defer func() {
+					release()
+					p.exit(contract.Exit{})
+					synctest.Wait()
+				}()
+				p.mu.Lock()
+				p.killHold = hold
+				p.mu.Unlock()
+				checkpoint := h.runner.spec(0).Dirs.Checkpoint
+				var old marker
+				old.Myce.Generation = 3
+				writeJSONFile(t, filepath.Join(checkpoint, contract.CheckpointMarker), old)
+
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{{
+					Ref: ref1, Action: contract.ActStop, Save: true, Grace: tc.wireGrace, Cause: contract.StopPause,
+				}}})
+				h.cycle()
+				synctest.Wait()
+				h.cycle()
+				if r, _ := h.report(ref1); r.SaveProgress != (contract.SaveProgress{}) {
+					t.Fatalf("pre-existing marker counted as save activity: %+v", r.SaveProgress)
+				}
+
+				if tc.partial {
+					dir := filepath.Join(checkpoint, "generation-4")
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "model.pt"), []byte("partial"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					h.prober.set(func(s *contract.Sample) {
+						s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: 60, Clean: true}}
+					})
+				}
+				h.clock.Advance(tc.allowance / 2)
+				synctest.Wait()
+				h.cycle()
+				if r, _ := h.report(ref1); tc.partial && r.SaveProgress.Written == 0 {
+					t.Fatal("missing evidence of the partial save")
+				}
+				beforeDeadline := tc.allowance/2 - time.Nanosecond
+				if tc.partial {
+					beforeDeadline += tc.allowance / 2
+				}
+				h.clock.Advance(beforeDeadline)
+				synctest.Wait()
+				if term, killed, _, _ := p.state(); term != 1 || killed != 0 {
+					t.Fatalf("save killed before its allowance expired: TERM=%d KILL=%d", term, killed)
+				}
+				h.clock.Advance(time.Nanosecond)
+				synctest.Wait()
+				if _, killed, _, _ := p.state(); killed != 1 {
+					t.Fatalf("inactive save kept capacity after its allowance: KILL=%d", killed)
+				}
+				h.cycle()
+				if r, _ := h.report(ref1); r.Phase != contract.PhaseSaving {
+					t.Fatalf("capacity released before exact exit: %s", r.Phase)
+				}
+				release()
+				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			})
+		})
+	}
+}
+
+func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cap  string
+	}{
+		{name: "pause"},
+		{name: "leave", cap: "20m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			w := h.w
+			q, err := core.Open(core.Config{
+				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+				Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				h.stop()
+				w.wg.Wait()
+				q.Close()
+			})
+			w.cfg.API = q
+			h.prober.set(func(s *contract.Sample) {
+				s.FreeCPUs = 8
+				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}
+			})
+			h.cycle()
+			j, err := q.Submit(h.ctx, contract.SubmitRequest{Spec: contract.Spec{
+				Name: "train", Project: "fixture", Run: contract.RunSpec{Command: []string{"train"}},
+				Resumable: true, CheckpointPolicy: "local_files", CheckpointGrace: tc.cap,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			machine := w.cfg.Node.Host
+			ref := contract.AttemptRef{Job: j.ID, Attempt: 1}
+			if err := q.Tick(h.ctx); err != nil {
+				t.Fatal(err)
+			}
+			h.until(h.phase(ref, contract.PhaseRunning), false)
+			h.cycle()
+
+			p := h.runner.proc(0)
+			hold := make(chan struct{})
+			release := sync.OnceFunc(func() { close(hold) })
+			defer p.exit(contract.Exit{})
+			defer release()
+			p.mu.Lock()
+			p.killHold = hold
+			p.mu.Unlock()
+			switch tc.name {
+			case "pause":
+				_, err = q.Pause(h.ctx, j.ID, contract.PauseJobRequest{
+					Reason: "hold", Yield: true, Project: "fixture", IfAttempt: &ref.Attempt,
+				})
+			case "leave":
+				_, err = q.Leave(h.ctx, machine, false)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.until(h.phase(ref, contract.PhaseSaving), false)
+			graceStarted := h.clock.Now()
+			dir := filepath.Join(h.runner.spec(0).Dirs.Checkpoint, "generation-1")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "model.pt")
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Keep checking in and writing past the queue's 15-minute forecast.
+			for minute := int64(1); minute <= 19; minute++ {
+				if err := os.Truncate(path, minute<<20); err != nil {
+					t.Fatal(err)
+				}
+				h.clock.Advance(time.Minute)
+				h.cycle()
+				if err := q.Tick(h.ctx); err != nil {
+					t.Fatal(err)
+				}
+				h.cycle()
+				w.mu.Lock()
+				a := w.attempts[ref]
+				saving := a != nil && a.phase == contract.PhaseSaving && !a.killing
+				w.mu.Unlock()
+				if !saving {
+					t.Fatalf("worker stopped saving at minute %d", minute)
+				}
+			}
+
+			if tc.cap != "" {
+				h.clock.Advance(graceStarted.Add(20 * time.Minute).Sub(h.clock.Now()))
+				h.until(func() bool { _, killed, _, _ := p.state(); return killed == 1 }, false)
+			}
+			h.cycle()
+			held, err := q.HostState(h.ctx, machine)
+			if err != nil || !slices.Contains(held.Running, ref) {
+				t.Fatalf("queue lost custody before exact exit: %+v, %v", held, err)
+			}
+			if tc.cap == "" {
+				p.exit(contract.Exit{})
+			}
+			release()
+			h.until(h.gone(ref), false)
+			held, err = q.HostState(h.ctx, machine)
+			if err != nil || slices.Contains(held.Running, ref) {
+				t.Fatalf("queue still holds released attempt: %+v, %v", held, err)
+			}
 		})
 	}
 }

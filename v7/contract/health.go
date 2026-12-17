@@ -176,14 +176,15 @@ type WebhookFailures struct {
 }
 
 type MachineHealth struct {
-	ID          string              `json:"id"`
-	Idle        IdleHours           `json:"idle_slot_hours"`
-	Missed      map[string]int      `json:"missed_jobs"`
-	Refusals    map[string]int      `json:"storage_refusals"`
-	Actions     []HealthAction      `json:"actions"`
-	Devices     []DeviceFit         `json:"idle_devices,omitempty"`
-	Processes   []ProcessMemory     `json:"local_processes,omitempty"`
-	BlockedJobs map[string][]string `json:"blocked_jobs,omitempty"` // for project health, by cause
+	ID             string              `json:"id"`
+	Idle           IdleHours           `json:"idle_slot_hours"`
+	Missed         map[string]int      `json:"missed_jobs"`
+	Refusals       map[string]int      `json:"storage_refusals"`
+	LaunchRefusals map[string]int      `json:"launch_refusals,omitempty"`
+	Actions        []HealthAction      `json:"actions"`
+	Devices        []DeviceFit         `json:"idle_devices,omitempty"`
+	Processes      []ProcessMemory     `json:"local_processes,omitempty"`
+	BlockedJobs    map[string][]string `json:"blocked_jobs,omitempty"` // for project health, by cause
 
 	Environments map[string]int `json:"waiting_job_environments,omitempty"`
 }

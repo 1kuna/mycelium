@@ -42,7 +42,7 @@ func (d *Delivery) ReservePeer(st contract.Start) {
 		return
 	}
 	r := grantRoute(m, j, &st)
-	d.p.chargeStart(r, st.Devices)
+	d.p.hold(r, st.Devices, &holder{}, true)
 }
 
 func grantRoute(m *machine, j *job, st *contract.Start) *route {
@@ -85,7 +85,7 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64) bool {
 	d.restoreOpenings(ids)
 	defer func() { d.p.claims = nil }()
-	return d.p.admit(builder(d.m, key, disk), true).deficit == ""
+	return d.p.admitPreparation(d.m, key, disk, true) == ""
 }
 
 // Check charges only feasible first offers. The queue withdraws a refused
@@ -124,9 +124,9 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 		return "execution lane changed", false
 	}
 	d.restoreOpenings(st.AfterOpenings)
-	result := d.p.admit(admission{m: m, start: r}, true)
+	deficit = d.p.admitStart(r)
 	d.p.claims = nil
-	return result.deficit, result.deficit == diskDeficit
+	return deficit, deficit == diskDeficit
 }
 
 // Resends already own their room. Recheck their pool readings without

@@ -434,6 +434,7 @@ type custodyInputRow struct {
 }
 
 type custodyEffects struct {
+	returned     bool
 	peerAttempts map[string]*store.Attempt
 	forget       string
 	slots        []peerSlot
@@ -1114,7 +1115,7 @@ func (s *custodyStep) decide() error {
 			q.machines[id] = m
 		}
 	}
-	effects := custodyEffects{seed: s.f.Seed, slots: s.slots, peerAttempts: s.peerAttempts}
+	effects := custodyEffects{returned: s.req.returned, seed: s.f.Seed, slots: s.slots, peerAttempts: s.peerAttempts}
 	var write *txn
 	d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
 		var err error
