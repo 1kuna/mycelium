@@ -320,11 +320,11 @@ func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, publi
 	if m.Key != r.Key || !m.WheelRecordsChecked || m.IsolatedBuild != r.IsolatedImage() || !m.IsolatedBuild && !m.Public {
 		return marker{}, errors.New("published marker does not describe this recipe's image")
 	}
-	if c.sweep != nil {
-		hold, err := c.sweep.Need(ctx, c.root, uint64(published.Archive.SizeBytes)+m.Bytes)
-		if err != nil {
-			return marker{}, err
-		}
+	hold, err := c.reserveBuild(ctx, uint64(published.Archive.SizeBytes)+m.Bytes)
+	if err != nil {
+		return marker{}, err
+	}
+	if hold != nil {
 		defer hold.Release()
 	}
 	stage := filepath.Join(c.root, publicBuilds, r.Key)
@@ -360,20 +360,7 @@ func (c *Cache) installImage(ctx context.Context, req contract.EnvRequest, publi
 		return marker{}, err
 	}
 	m.Bytes = treeBytes(image)
-	if err := c.shareFiles(ctx, image, r.Key, logs); err != nil {
-		return marker{}, err
-	}
-	b, err := json.Marshal(m)
-	if err != nil {
-		return marker{}, err
-	}
-	if err := writeFile(filepath.Join(image, markerFile), b); err != nil {
-		return marker{}, err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
-		return marker{}, err
-	}
-	if err := c.publishEnvironment(ctx, image, func() error { return os.Rename(image, dst) }); err != nil {
+	if err := c.publishImageTree(ctx, image, m, logs); err != nil {
 		return marker{}, err
 	}
 	c.recordBytes(r.Key, m.Bytes)
@@ -392,7 +379,7 @@ func (c *Cache) offerImage(r contract.EnvironmentRecipe, m marker) {
 	default:
 		return // another offer is running; a later use asks again
 	}
-	c.holdPublic(m.Key)
+	c.hold(m.Key)
 	go func() {
 		defer func() { <-c.shareSlot }()
 		defer c.Release(m.Key)
@@ -422,11 +409,11 @@ func (c *Cache) offer(ctx context.Context, r contract.EnvironmentRecipe, m marke
 
 func (c *Cache) publishImage(ctx context.Context, r contract.EnvironmentRecipe, m marker) (_ contract.FileRef, _ string, err error) {
 	dir := c.envDir(m.Key)
-	if c.sweep != nil {
-		hold, err := c.sweep.Need(ctx, c.root, m.Bytes)
-		if err != nil {
-			return contract.FileRef{}, "", err
-		}
+	hold, err := c.reserveBuild(ctx, m.Bytes)
+	if err != nil {
+		return contract.FileRef{}, "", err
+	}
+	if hold != nil {
 		defer hold.Release()
 	}
 	if err := os.MkdirAll(filepath.Join(c.root, sharesDir), 0700); err != nil {

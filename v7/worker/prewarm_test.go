@@ -627,8 +627,8 @@ func (b cleanupBuilder) Prepare(ctx context.Context, _ contract.EnvRequest) (con
 }
 
 func TestPreparationCleanupHold(t *testing.T) {
-	for _, shared := range []bool{false, true} {
-		t.Run(fmt.Sprintf("shared=%v", shared), func(t *testing.T) {
+	for _, mode := range []string{"prewarm", "attempt-only", "retained"} {
+		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
 			killed, exit := make(chan struct{}), make(chan contract.Exit, 1)
@@ -638,15 +638,15 @@ func TestPreparationCleanupHold(t *testing.T) {
 			reportKey := "preparation/build"
 			reserved := w.preparationRAM(w.sample)
 			var grant uint64
-			if shared {
+			if mode != "prewarm" {
 				reportKey, reserved, grant = "attempt/job-1/1", 0, 1<<30
-				h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				h.api.push(contract.CheckinReply{NoRetainedData: mode == "attempt-only", Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 					l.Variant.Environment = recipe
 					l.InteractiveReserveGB = 8
 				})}})
 				h.cycle()
 				h.until(h.phase(ref1, contract.PhasePreparing), false)
-				h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop}}})
+				h.api.push(contract.CheckinReply{NoRetainedData: mode == "attempt-only", Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop}}})
 				h.cycle()
 				h.until(func() bool { return w.checkin().BuildCleanup }, false)
 			} else {
@@ -657,7 +657,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 			c := w.checkin()
 			report, occupied := c.Environments[reportKey]
 			if h.freeSetups() != 1 || !c.BuildCleanup || !occupied || c.BuildRAM != reserved {
-				t.Fatalf("cleanup or duplicate reservation: %+v, shared=%v", c, shared)
+				t.Fatalf("cleanup or duplicate reservation: %+v, mode=%s", c, mode)
 			}
 			if report.CleanupRAM != grant || report.CleanupElapsed != 6*time.Minute || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup {
 				t.Fatalf("missing cleanup hold: %+v", c)
@@ -667,7 +667,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				t.Fatal("released before kill returned")
 			}
 			close(killed)
-			if shared {
+			if mode != "prewarm" {
 				h.until(h.phase(ref1, contract.PhaseReleased), false)
 			}
 			if c := w.checkin(); h.freeSetups() != 2 || c.BuildCleanup || c.BuildRAM != 0 || len(c.Environments) != 0 {

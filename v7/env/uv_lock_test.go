@@ -189,7 +189,7 @@ func TestUVRegistryWaitHonorsCancellation(t *testing.T) {
 		result := make(chan error, 1)
 		var starts atomic.Int32
 		go func() {
-			_, _, err := runInstaller(ctx, req, "uv", nil, func(output *installerOutput, _ map[string]string) (contract.AttemptReading, error) {
+			_, _, err := runInstaller(ctx, req, true, "", nil, func(output *installerOutput, _ map[string]string) (contract.AttemptReading, error) {
 				starts.Add(1)
 				fmt.Fprint(output, uvUnavailableFixture)
 				return contract.AttemptReading{}, &buildStepExit{exit: contract.Exit{Code: 1}, tail: uvUnavailableFixture}
@@ -240,7 +240,7 @@ func TestUVInstallerWaitsForHeldCacheLock(t *testing.T) {
 		req := contract.EnvRequest{BuildRunning: running.Store}
 		result := make(chan error, 1)
 		go func() {
-			_, _, err := runInstaller(t.Context(), req, root, map[string]string{"UV_CACHE_DIR": root},
+			_, _, err := runInstaller(t.Context(), req, true, root, map[string]string{"UV_CACHE_DIR": root},
 				func(output *installerOutput, _ map[string]string) (contract.AttemptReading, error) {
 					starts.Add(1)
 					select {
@@ -276,7 +276,7 @@ func TestUVInstallerKeepsRepeatedUnverifiedLockFinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	starts := 0
-	_, output, err := runInstaller(t.Context(), contract.EnvRequest{}, root, map[string]string{"UV_CACHE_DIR": root},
+	_, output, err := runInstaller(t.Context(), contract.EnvRequest{}, true, root, map[string]string{"UV_CACHE_DIR": root},
 		func(output *installerOutput, _ map[string]string) (contract.AttemptReading, error) {
 			starts++
 			return contract.AttemptReading{}, uvLockExit(output, path)
@@ -302,7 +302,7 @@ func TestUVInstallerRejectsLockOutsideOwnedDirectories(t *testing.T) {
 	}
 	for _, name := range []string{path, link} {
 		starts := 0
-		_, _, err := runInstaller(t.Context(), contract.EnvRequest{}, root, map[string]string{"UV_CACHE_DIR": root},
+		_, _, err := runInstaller(t.Context(), contract.EnvRequest{}, true, root, map[string]string{"UV_CACHE_DIR": root},
 			func(output *installerOutput, _ map[string]string) (contract.AttemptReading, error) {
 				starts++
 				return contract.AttemptReading{}, uvLockExit(output, name)

@@ -420,8 +420,8 @@ func TestPublicRequirementPinsUseUV(t *testing.T) {
 		valid      bool
 	}{
 		{"direct pin", "fixture @ " + source + "#sha256=" + digest, true},
+		{"different direct hash", "fixture @ " + source + " --hash=sha256:" + strings.Repeat("0", 64), false},
 		{"registry pin", "fixture==1.0 --hash=sha256:" + digest, true},
-		{"different hash", "fixture @ " + source + " --hash=sha256:" + strings.Repeat("0", 64), false},
 		{"broker supplies missing hash", "fixture==1.0", true},
 		{"different version", "fixture==2.0", false},
 		{"unresolved registry pin", "missing==1.0", false},
@@ -432,7 +432,11 @@ func TestPublicRequirementPinsUseUV(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stage := t.TempDir()
-			uvRun := func(_ bool, args ...string) error {
+			uvRun := func(network bool, args ...string) error {
+				direct := strings.Contains(tt.line, " @ ")
+				if network != direct || slices.Contains(args, "--offline") == direct {
+					t.Fatal("only direct URL pin verification needs the local broker")
+				}
 				cmd := exec.CommandContext(t.Context(), uv, append([]string{"--no-config"}, args...)...)
 				cmd.Dir = stage
 				cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "UV_CACHE_DIR=" + filepath.Join(stage, "uv-cache")}
