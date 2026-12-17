@@ -463,6 +463,39 @@ func (s *Store) Update(ctx context.Context, base Root, next Position, fn func(*B
 	return s.stage(ctx, base, next, nil, true, fn)
 }
 
+// ApplyBarrier advances the log position over the same immutable records.
+func (s *Store) ApplyBarrier(ctx context.Context, base Root, next Position) error {
+	if !s.writer.TryLock() {
+		return busy("writer busy")
+	}
+	defer s.writer.Unlock()
+	s.mu.Lock()
+	old := s.head
+	s.mu.Unlock()
+	if old.Root != base || next.Index <= base.Index || next.Index-base.Index != 1 ||
+		next.Term == 0 || next.Term < base.Term || next.Sequence != base.Sequence {
+		return ErrBase
+	}
+	root := base
+	root.Position = next
+	raw, _ := binary.Append(nil, binary.BigEndian, root)
+	previous, _ := binary.Append(nil, binary.BigEndian, base)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Include gen in the update so resolve_covered releases private work
+	// and confirmations for the old position in the same commit.
+	res, err := s.db.Exec("UPDATE active SET gen=gen,root=? WHERE singleton=1 AND gen=? AND root=?", raw, old.id, previous)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(ErrBase, err)
+	}
+	s.publish(generation{id: old.id, Root: root}, 0)
+	return nil
+}
+
 func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *Root, clone bool, fn func(*Batch) error) error {
 	return s.stageBeforePublish(ctx, base, next, snapshot, clone, fn, nil)
 }

@@ -114,6 +114,7 @@ func (s *logStore) applyMetadata(ctx context.Context, data *paged.Store, entry p
 		if len(entry.Data) != 0 {
 			return paged.ErrBase
 		}
+		return data.ApplyBarrier(ctx, base, next)
 	case pb.EntryConfChangeV2:
 		var change pb.ConfChangeV2
 		if err := change.Unmarshal(entry.Data); err != nil {
@@ -132,18 +133,12 @@ func (s *logStore) applyMetadata(ctx context.Context, data *paged.Store, entry p
 		return paged.ErrBase
 	}
 	if err := data.Update(ctx, base, next, func(b *paged.Batch) error {
-		if raw == nil {
-			return nil
-		}
 		return b.Put(membershipKey, 0, int64(len(raw)), bytes.NewReader(raw))
 	}); err != nil {
 		return err
 	}
 	s.conf = conf
-	if raw != nil {
-		return s.bindMembership(data.Current())
-	}
-	return nil
+	return s.bindMembership(data.Current())
 }
 
 func (s *logStore) bindMembership(root paged.Root) error {
