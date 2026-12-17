@@ -674,7 +674,7 @@ ctypes.CDLL(None).pthread_exit(None)
 
 // Force exactly one successor between each /proc listing and SIGSTOP. At
 // most one process can fork, and it only does so at the test's request.
-func TestKillBoundsPerpetualForks(t *testing.T) {
+func TestKillWaitsForForkingSessionToDrain(t *testing.T) {
 	s := spec(t, `exec perl -e '
 		while (1) {
 			open F, ">ready" or die $!; close F;
@@ -727,23 +727,27 @@ func TestKillBoundsPerpetualForks(t *testing.T) {
 	g.mu.Unlock()
 
 	result := make(chan error, 1)
-	timer := time.NewTimer(3 * time.Second)
+	timer := time.NewTimer(2200 * time.Millisecond)
 	defer timer.Stop()
 	go func() { result <- p.Kill() }()
 	select {
 	case err := <-result:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("Kill while successors are still being born returned %v", err)
-		}
-		select {
-		case <-p.finished:
-			t.Error("reported a completed attempt with a live successor")
-		default:
-		}
+		close(stop)
+		t.Fatalf("Kill returned while the session could still fork: %v", err)
+	case <-p.finished:
+		close(stop)
+		t.Fatal("reported a completed attempt with a live successor")
 	case <-timer.C:
-		t.Error("Kill did not return within the teardown bound")
 	}
 	close(stop)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Kill did not return after the session stopped forking")
+	}
 	waitExitOf(t, p, 10*time.Second)
 	if generations < 2 {
 		t.Errorf("only %d generations forked", generations)

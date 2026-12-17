@@ -85,7 +85,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 				a.stop.reading = r.reading
 			}
 			if a.proc != nil && !a.xpu {
-				killTree(a)
+				w.killTreeLocked(a)
 			}
 		}
 		return
@@ -117,7 +117,7 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		a.phase = contract.PhaseRunning
 	}
 	if r.kill && !a.xpu {
-		killTree(a)
+		w.killTreeLocked(a)
 		return
 	}
 	if err := a.proc.Terminate(); err != nil {
@@ -131,7 +131,7 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		grace = saveGrace(&a.launch)
 	}
 	if grace <= 0 {
-		killTree(a)
+		w.killTreeLocked(a)
 		return
 	}
 	due := w.clock.After(grace) // registered now, so a clock advance can't miss it
@@ -146,7 +146,7 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		case <-due:
 			w.mu.Lock()
 			if a.live() {
-				killTree(a)
+				w.killTreeLocked(a)
 			}
 			w.mu.Unlock()
 		case <-a.exited:
@@ -182,10 +182,22 @@ func (w *worker) abandonLocked(a *attempt, keepReport bool) {
 	}
 }
 
-func killTree(a *attempt) {
-	if err := a.proc.Kill(); err != nil {
-		log.Printf("worker: %v: kill: %v", a.ref, err)
+func (w *worker) killTreeLocked(a *attempt) {
+	if a.killing {
+		return
 	}
+	a.killing = true
+	proc := a.proc
+	// A session drain can wait for a process-table scan or a departing
+	// child. The normal exit path keeps custody while check-in continues.
+	go func() {
+		if err := proc.Kill(); err != nil {
+			log.Printf("worker: %v: kill: %v", a.ref, err)
+			w.mu.Lock()
+			a.killing = false
+			w.mu.Unlock()
+		}
+	}()
 }
 
 // ownerRule applies MY-65 and MY-72 to one sample. A personal machine its

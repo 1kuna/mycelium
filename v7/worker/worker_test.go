@@ -1915,6 +1915,9 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 			h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}, CustodyProofs: xpu})
 			h.cycle()
 			p := h.runner.proc(0)
+			if !xpu {
+				h.until(func() bool { _, killed, _, _ := p.state(); return killed == 1 }, false)
+			}
 			term, killed, _, _ := p.state()
 			if !xpu && killed != 1 {
 				t.Fatal("stale tree not killed")

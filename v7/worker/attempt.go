@@ -64,6 +64,7 @@ type attempt struct {
 	refusedDisk     *contract.DiskRetry
 	refusedRAM      *contract.RAMRetry
 	stop            *stopReq
+	killing         bool // a stop has an outstanding drain
 	frozenAt        time.Time
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
