@@ -229,7 +229,10 @@ func verifyPrefix(ctx context.Context, db *sql.DB, c downloadCursor) error {
 
 func (w *worker) acceptPage(ctx context.Context, db *sql.DB, c *downloadCursor, version contract.DemandVersion, r contract.DemandReply) error {
 	m := r.Manifest
-	if m.Version != version || m.Pages < 0 || m.Bytes < 0 || m.Bytes > 128<<20 || m.Pages > m.Bytes || m.Pages == 0 && r.Page != nil {
+	// The manifest total is an integrity claim. Admit the actual pages
+	// under the frame and scratch database bounds as they arrive.
+	if m.Version != version || m.Pages < 0 || m.Bytes < 0 || m.Pages > m.Bytes ||
+		m.Pages == 0 && r.Page != nil || m.Bytes > 0 && (m.Bytes-1)/contract.DemandPageLimit >= m.Pages {
 		return contract.ErrStale
 	}
 	first := c.Page == 0
@@ -254,7 +257,7 @@ func (w *worker) acceptPage(ctx context.Context, db *sql.DB, c *downloadCursor, 
 			return contract.ErrStale
 		}
 		raw, err := json.Marshal(p)
-		if err != nil || len(raw) > contract.DemandPageLimit || p.Checksum != p.Digest(c.Digest) {
+		if err != nil || len(raw) > contract.DemandPageLimit || int64(len(raw)) > m.Bytes-c.Bytes || p.Checksum != p.Digest(c.Digest) {
 			return contract.ErrStale
 		}
 		for _, entry := range p.Entries {
@@ -272,9 +275,6 @@ func (w *worker) acceptPage(ctx context.Context, db *sql.DB, c *downloadCursor, 
 		c.Page++
 		c.Bytes += int64(len(raw))
 		c.Digest = p.Checksum
-	}
-	if c.Bytes > m.Bytes {
-		return contract.ErrStale
 	}
 	if c.Page < m.Pages {
 		raw, err := json.Marshal(c)
