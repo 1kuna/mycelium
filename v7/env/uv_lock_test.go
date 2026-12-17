@@ -98,6 +98,45 @@ func TestUVRegistryWaitsForRecovery(t *testing.T) {
 	}
 }
 
+func TestUVRegistryTimeoutAllowsSlowIndex(t *testing.T) {
+	for _, backgroundRAM := range []uint64{0, 1 << 30} {
+		t.Run(fmt.Sprint(backgroundRAM), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const failure = "error: Request failed after 1 retry\n" +
+					"  Caused by: Failed to fetch: `https://example.invalid/simple/fixture/`\n" +
+					"  Caused by: error sending request for url (https://example.invalid/simple/fixture/)\n" +
+					"  Caused by: operation timed out\n"
+				req := uvRecipe(t)
+				req.BackgroundRAM = backgroundRAM
+				var runs int
+				runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+					if !slices.Contains(spec.Command, "sync") {
+						return nil
+					}
+					runs++
+					if runs == 1 {
+						time.Sleep(2 * time.Second) // two 1-second reads from uv
+						fmt.Fprint(spec.Logs, failure)
+						return &buildStepExit{exit: contract.Exit{Code: 1}, tail: failure}
+					}
+					if spec.Env["UV_HTTP_TIMEOUT"] != "3" {
+						t.Errorf("retry read window %q does not cover the slow index", spec.Env["UV_HTTP_TIMEOUT"])
+					}
+					return nil
+				}}
+				cache := New(t.TempDir(), nil, runner)
+				act, err := cache.Prepare(t.Context(), req)
+				if err == nil {
+					cache.Release(act.Key)
+				}
+				if err != nil || runs != 2 {
+					t.Fatalf("slow index ended the build: %v, syncs %d", err, runs)
+				}
+			})
+		})
+	}
+}
+
 func testUVRegistryWaitsForRecovery(t *testing.T, output string, backgroundRAM uint64) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
@@ -150,7 +189,7 @@ func TestUVRegistryWaitHonorsCancellation(t *testing.T) {
 		result := make(chan error, 1)
 		var starts atomic.Int32
 		go func() {
-			_, _, err := runInstaller(ctx, req, "uv", nil, func(output *installerOutput) (contract.AttemptReading, error) {
+			_, _, err := runInstaller(ctx, req, "uv", nil, func(output *installerOutput, _ map[string]string) (contract.AttemptReading, error) {
 				starts.Add(1)
 				fmt.Fprint(output, uvUnavailableFixture)
 				return contract.AttemptReading{}, &buildStepExit{exit: contract.Exit{Code: 1}, tail: uvUnavailableFixture}
@@ -202,7 +241,7 @@ func TestUVInstallerWaitsForHeldCacheLock(t *testing.T) {
 		result := make(chan error, 1)
 		go func() {
 			_, _, err := runInstaller(t.Context(), req, root, map[string]string{"UV_CACHE_DIR": root},
-				func(output *installerOutput) (contract.AttemptReading, error) {
+				func(output *installerOutput, _ map[string]string) (contract.AttemptReading, error) {
 					starts.Add(1)
 					select {
 					case <-released:
@@ -238,7 +277,7 @@ func TestUVInstallerKeepsRepeatedUnverifiedLockFinding(t *testing.T) {
 	}
 	starts := 0
 	_, output, err := runInstaller(t.Context(), contract.EnvRequest{}, root, map[string]string{"UV_CACHE_DIR": root},
-		func(output *installerOutput) (contract.AttemptReading, error) {
+		func(output *installerOutput, _ map[string]string) (contract.AttemptReading, error) {
 			starts++
 			return contract.AttemptReading{}, uvLockExit(output, path)
 		})
@@ -264,7 +303,7 @@ func TestUVInstallerRejectsLockOutsideOwnedDirectories(t *testing.T) {
 	for _, name := range []string{path, link} {
 		starts := 0
 		_, _, err := runInstaller(t.Context(), contract.EnvRequest{}, root, map[string]string{"UV_CACHE_DIR": root},
-			func(output *installerOutput) (contract.AttemptReading, error) {
+			func(output *installerOutput, _ map[string]string) (contract.AttemptReading, error) {
 				starts++
 				return contract.AttemptReading{}, uvLockExit(output, name)
 			})

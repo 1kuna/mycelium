@@ -672,7 +672,7 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 	if argv[0] == uv {
 		uvRoot = stage
 	}
-	reading, output, err := runInstaller(ctx, req, uvRoot, environ, func(output *installerOutput) (contract.AttemptReading, error) {
+	reading, output, err := runInstaller(ctx, req, uvRoot, environ, func(output *installerOutput, environ map[string]string) (contract.AttemptReading, error) {
 		tmp := environ["TMPDIR"]
 		spec := contract.ProcessSpec{
 			// A delayed kill must keep targeting the old build's cgroup even
