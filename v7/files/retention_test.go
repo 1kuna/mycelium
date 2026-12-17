@@ -489,7 +489,7 @@ func TestMirrorDoesNotStrandSpaceWithAnIncompleteGeneration(t *testing.T) {
 
 			bigJobDir := filepath.Join(nas, "checkpoints", big.ID)
 			bigDir := filepath.Join(bigJobDir, "generation-1")
-			stagedMarker := filepath.Join(bigJobDir, ".myce-checkpoint-ab012345cd6789ef.tmp")
+			stagedMarker := filepath.Join(bigJobDir, ".myce-123456789.tmp")
 			if tc.interrupted {
 				writeFile(t, filepath.Join(bigDir, "state.bin"), bytes.Repeat([]byte("a"), 900))
 				writeFile(t, stagedMarker, bytes.Repeat([]byte("x"), 100))

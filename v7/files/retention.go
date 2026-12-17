@@ -451,9 +451,6 @@ func prepareMirror(root *os.Root, dir string, generation int64) (published contr
 	return published, pruneMirror(root, dir, generation, published.Generation)
 }
 
-// A separate prefix identifies temporary markers left by interrupted copies.
-const mirrorMarkerTempPrefix = ".myce-checkpoint-"
-
 func pruneMirror(root *os.Root, dir string, generation, published int64) error {
 	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(dir))
 	if missing(err) {
@@ -464,7 +461,9 @@ func pruneMirror(root *os.Root, dir string, generation, published int64) error {
 	}
 	for _, e := range entries {
 		name := filepath.Join(dir, e.Name())
-		if strings.HasPrefix(e.Name(), mirrorMarkerTempPrefix) && strings.HasSuffix(e.Name(), ".tmp") {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), ".myce-") && strings.HasSuffix(e.Name(), ".tmp") {
+			// Marker temporaries live here. Payload temporaries live in the
+			// generation directory and are removed along with it.
 			if err := root.Remove(name); err != nil && !missing(err) {
 				return err
 			}
@@ -612,11 +611,7 @@ func writeMirrorFile(root *os.Root, path string, durable bool, write func(*os.Fi
 		return err
 	}
 	defer parent.Close()
-	prefix := ".myce-"
-	if durable {
-		prefix = mirrorMarkerTempPrefix
-	}
-	name := prefix + randomName() + ".tmp"
+	name := ".myce-" + randomName() + ".tmp"
 	tmp, err := parent.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
