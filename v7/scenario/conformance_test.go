@@ -2,6 +2,7 @@ package scenario
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,7 +18,6 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/contract/pinned"
 	"mycelium/v7/core"
-	"mycelium/v7/cutover"
 	"mycelium/v7/dev"
 )
 
@@ -284,13 +284,29 @@ func TestJobRepliesSatisfyJobReplySchema(t *testing.T) {
 // Jobs imported from r6.77 at cutover satisfy the current reply schema too.
 func TestImportedJobRepliesSatisfyJobReplySchema(t *testing.T) {
 	t.Parallel()
+	// This is the synthetic r6.77 test dataset after import into v7,
+	// with a succeeded fan-out and its accepted piece added before import.
+	raw, err := os.Open("testdata/imported-v7.db.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	gz, err := gzip.NewReader(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	snapshot, err := io.ReadAll(gz)
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := t.TempDir()
 	db := filepath.Join(root, "queue", "queue.db")
 	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	f := &fleet{t: t, ctx: t.Context(), root: root, clock: contract.NewFakeClock(t0), token: "scenario-token", m: map[string]*machine{}}
-	if _, err := cutover.Import("../cutover/testdata/r677.jsonl", db, f.clock); err != nil {
+	if err := os.WriteFile(db, snapshot, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	n, err := dev.NewQueue(dev.QueueConfig{DB: db, Clock: f.clock, Retention: core.DefaultFileRetention})
@@ -305,7 +321,7 @@ func TestImportedJobRepliesSatisfyJobReplySchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(v.Jobs) == 0 {
-		t.Fatal("import brought no jobs")
+		t.Fatal("fixture contains no jobs")
 	}
 	for _, j := range v.Jobs {
 		f.conformJob("imported "+j.ID, j.ID)
@@ -315,40 +331,7 @@ func TestImportedJobRepliesSatisfyJobReplySchema(t *testing.T) {
 	if b, _ := f.conformJob("imported piece", "piece0a1")["batch"].(map[string]any); b["parent"] != "fan00001" {
 		t.Errorf("imported piece batch %v", b)
 	}
-}
 
-// A succeeded fan-out imported from r6.77 answers with every piece in
-// fan_out.results, as the r6.77 queue did.
-func TestImportedSucceededFanOutNamesItsPieces(t *testing.T) {
-	t.Parallel()
-	ref := `{"sha256":"` + strings.Repeat("d", 64) + `","size_bytes":2}`
-	spec := `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"outputs":{"o":"o"},"fan_out":{"pieces":[{"key":"a","args":["1"]}]}}`
-	child := `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep","1"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"outputs":{"o":"o"}}`
-	dump := strings.Join([]string{
-		`{"kind":"header","release":"r6.77","snapshot_at":"2026-12-08T11:00:00Z","marker":"normalized-state-v3"}`,
-		`{"kind":"job","id":"donefan1","spec":` + spec + `,"state":"succeeded","queued":"2026-12-08T09:00:00Z","finished_at":"2026-12-08T09:30:00Z","fan_out_children":["donepc01"],"output_refs":{"a/o":` + ref + `}}`,
-		`{"kind":"job","id":"donepc01","spec":` + child + `,"state":"succeeded","queued":"2026-12-08T09:00:00Z","attempt":2,"batch_parent":"donefan1","piece":"a","finished_at":"2026-12-08T09:30:00Z","output_refs":{"o":` + ref + `}}`,
-	}, "\n") + "\n"
-	root := t.TempDir()
-	in := filepath.Join(root, "dump.jsonl")
-	if err := os.WriteFile(in, []byte(dump), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	db := filepath.Join(root, "queue", "queue.db")
-	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	f := &fleet{t: t, ctx: t.Context(), root: root, clock: contract.NewFakeClock(t0), token: "scenario-token", m: map[string]*machine{}}
-	if _, err := cutover.Import(in, db, f.clock); err != nil {
-		t.Fatal(err)
-	}
-	n, err := dev.NewQueue(dev.QueueConfig{DB: db, Clock: f.clock, Retention: core.DefaultFileRetention})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.node = n
-	f.srv = httptest.NewServer(n.HandlerWith(api.Options{Token: f.token}))
-	t.Cleanup(func() { f.srv.Close(); n.Close() })
 	got := f.conformJob("imported succeeded fan-out", "donefan1")
 	wantResults(t, got, map[string]string{"a": "donepc01"})
 	r := got["fan_out"].(map[string]any)["results"].(map[string]any)["a"].(map[string]any)

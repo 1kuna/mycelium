@@ -18,6 +18,26 @@ import (
 	"mycelium/v7/store"
 )
 
+// Raft messages and bulk chunks share the peer frame size. The decision
+// budget also bounds the encoded history fetched by the Raft owner.
+const (
+	maxAppendFrame   = 1 << 20
+	maxDecisionBytes = 4 << 20
+)
+
+var (
+	ErrUnavailable   = errors.New("shared: no ready leader for that term")
+	ErrWithdrawn     = errors.New("shared: member withdrawn")
+	ErrFrameTooLarge = errors.New("shared: oversized peer frame")
+)
+
+type Config struct {
+	store.ReplicaID
+	Clock                       contract.Clock
+	Disconnect                  func()
+	LocalTimeout, CommitTimeout time.Duration
+}
+
 type Peer struct {
 	Member          uint64
 	Certificate     *x509.Certificate
@@ -114,7 +134,7 @@ func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram
 		ctx = context.WithValue(ctx, checkinSpillCapability{}, network.checkinSpillReady)
 		return prepare(ctx, in, src, f)
 	}
-	conf := Config{ReplicaID: cfg.ReplicaID, Clock: cfg.Clock, Transport: network, LocalTimeout: cfg.LocalTimeout, CommitTimeout: cfg.CommitTimeout}
+	conf := Config{ReplicaID: cfg.ReplicaID, Clock: cfg.Clock, Disconnect: network.disconnect, LocalTimeout: cfg.LocalTimeout, CommitTimeout: cfg.CommitTimeout}
 	d, err := newAsyncDriver(ctx, conf, disk, program, window, network.send, network.prepare, network.reply)
 	if err != nil {
 		return nil, err

@@ -430,13 +430,9 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 	if err != nil {
 		return nil, err
 	}
-	if j.SpecRef != 0 {
-		j.Spec.Files, err = manifests.files(v, j)
-		if err != nil {
-			return nil, err
-		}
+	if err := manifests.mount(v, j); err != nil {
+		return nil, err
 	}
-	j.MemoryRecipe = memoryRecipe(j.Spec)
 	if j.Parent == "" {
 		j.WorkRecipe = siblingRecipe(j.Spec)
 	}

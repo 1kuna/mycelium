@@ -40,8 +40,7 @@ func (id ReplicaID) Validate() error {
 
 func (id ReplicaID) Valid() bool { return id.Validate() == nil }
 
-// Position is local to a queue copy. Barriers advance it without consuming
-// a queue sequence. The sequence beside it binds both cursors on recovery.
+// Position records the last applied index and term on a bound queue copy. The sequence beside it binds both cursors on recovery.
 type Position struct {
 	Index, Term uint64
 }
@@ -280,25 +279,4 @@ func OpenReplicaAt(root *os.Root, name string, id ReplicaID, clock contract.Cloc
 		return nil, Position{}, err
 	}
 	return d, p, nil
-}
-
-// ApplyEntry installs exactly one committed normal entry. Empty entries
-// advance the local position only and return a zero receipt.
-func (d *DB) ApplyEntry(p Position, data []byte) (Receipt, error) {
-	if d.role != replica || p.Index <= 1 || p.Term == 0 {
-		return Receipt{}, errors.New("store: invalid replica or log position")
-	}
-	return d.apply(data, &p)
-}
-
-func (p Position) advance(tx *sql.Tx, base, seq uint64) error {
-	result, err := tx.Exec(`UPDATE raft_applied SET idx=?,term=?,seq=?
-		WHERE id=1 AND idx=? AND term<=? AND seq=?`, p.Index, p.Term, seq, p.Index-1, p.Term, base)
-	if err != nil {
-		return err
-	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return errors.New("store: noncontiguous replica apply")
-	}
-	return nil
 }

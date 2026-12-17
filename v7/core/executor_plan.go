@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -507,18 +508,13 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 				j.Spec = cached.job.Spec
 				j.MemoryRecipe, j.WorkRecipe = cached.job.MemoryRecipe, cached.job.WorkRecipe
 				hit = true
-			} else if j.SpecRef != 0 {
-				files, err := manifests.files(v, j)
-				if err != nil {
-					return err
-				}
-				j.Spec.Files = files
+			} else if err := manifests.mount(v, j); err != nil {
+				return err
 			}
 			if hit {
 				c := *j
 				cached = &liveJob{digest: digest, job: &c, variants: cached.variants, refusal: cached.refusal}
 			} else {
-				j.MemoryRecipe = memoryRecipe(j.Spec)
 				if j.Parent == "" {
 					j.WorkRecipe = siblingRecipe(j.Spec)
 				}
@@ -576,18 +572,55 @@ func (p *planExecution) include(v *paged.View, q *Queue, j *pagedJob, cached *li
 
 // Read the common manifest once per family. Most pieces share it
 // unchanged. Only allocate an overlay for pieces with overrides.
-type planManifests map[uint64]contract.FileManifest
+type planManifests map[uint64]*planManifest
+
+type planManifest struct {
+	files  contract.FileManifest
+	source uint64
+	spec   contract.Spec
+	recipe contract.WorkKey
+}
+
+func (cache planManifests) mount(v *paged.View, j *pagedJob) error {
+	var base *planManifest
+	if j.SpecRef != 0 {
+		files, shared, err := cache.load(v, j)
+		if err != nil {
+			return err
+		}
+		j.Spec.Files, base = files, shared
+	}
+	if base == nil {
+		j.MemoryRecipe = memoryRecipe(j.Spec)
+		return nil
+	}
+	// The source and the unchanged base manifest are immutable. Compare
+	// the expanded spec without its files, since piece arguments can differ.
+	spec := j.Spec
+	spec.Files = nil
+	if j.SpecRef != base.source || !reflect.DeepEqual(spec, base.spec) {
+		base.source, base.spec, base.recipe = j.SpecRef, spec, memoryRecipe(j.Spec)
+	}
+	j.MemoryRecipe = base.recipe
+	return nil
+}
 
 func (cache planManifests) files(v *paged.View, j *pagedJob) (contract.FileManifest, error) {
+	files, _, err := cache.load(v, j)
+	return files, err
+}
+
+func (cache planManifests) load(v *paged.View, j *pagedJob) (contract.FileManifest, *planManifest, error) {
 	owner := j.ManifestOwner()
-	files, ok := cache[owner]
-	if !ok {
-		files = contract.FileManifest{}
-		if err := planFiles(v, owner, 0, func(f store.ManifestFile) { files[f.Name] = f.Ref }); err != nil {
-			return nil, err
+	base := cache[owner]
+	if base == nil {
+		base = &planManifest{files: contract.FileManifest{}}
+		if err := planFiles(v, owner, 0, func(f store.ManifestFile) { base.files[f.Name] = f.Ref }); err != nil {
+			return nil, nil, err
 		}
-		cache[owner] = files
+		cache[owner] = base
 	}
+	files := base.files
 	copied := false
 	overlay := func(piece uint64, prefix string) error {
 		return planFiles(v, owner, piece, func(f store.ManifestFile) {
@@ -600,16 +633,19 @@ func (cache planManifests) files(v *paged.View, j *pagedJob) (contract.FileManif
 	}
 	if j.PieceNumber != 0 {
 		if err := overlay(j.PieceNumber, ""); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	} else if j.Spec.FanOut != nil {
 		for i, piece := range j.Spec.FanOut.Pieces {
 			if err := overlay(uint64(i+1), piecePrefix+piece.Key+"/"); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
-	return files, nil
+	if copied {
+		base = nil
+	}
+	return files, base, nil
 }
 
 func planFiles(v *paged.View, owner, piece uint64, visit func(store.ManifestFile)) error {
