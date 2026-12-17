@@ -31,13 +31,12 @@ func (p *pass) greedyFillsPrefix(first *route) bool {
 		return *first.greedy
 	}
 	upper := p.shadowPermits() - 1
-	charged := []*route{first}
-	p.chargeStart(first, first.devices)
-	defer func() { p.undoShadow(charged) }()
+	spent := []placement{p.hold(first, first.devices, &holder{}, true)}
+	defer func() { p.restore(spent...) }()
 	complete := true
 	bits := make([]uint8, len(p.order))
 	for _, j := range p.order[first.j.position+1:] {
-		if len(charged)-1 == upper {
+		if len(spent)-1 == upper {
 			break
 		}
 		if len(j.shadow) == 0 || p.limit(j) != "" {
@@ -50,8 +49,7 @@ func (p *pass) greedyFillsPrefix(first *route) bool {
 			break
 		}
 		bits[j.position] = 1
-		p.chargeStart(r, r.devices)
-		charged = append(charged, r)
+		spent = append(spent, p.hold(r, r.devices, &holder{}, true))
 	}
 	if complete {
 		first.fill = bits
@@ -166,14 +164,6 @@ func (room *shadowRoom) permits(m *machine) int {
 	return int(possible)
 }
 
-func (p *pass) undoShadow(charged []*route) {
-	for i := len(charged) - 1; i >= 0; i-- {
-		r := charged[i]
-		p.unhold(r, r.m.holders[len(r.m.holders)-1])
-		r.m.setupFree++
-	}
-}
-
 // The shadow pass prefers the route that leaves the next affected rank a
 // legal start. Unlike a shadow pass that just picks by machine ID, this
 // can see that the remaining portable job should leave a contested route.
@@ -194,8 +184,8 @@ func (p *pass) fillAfter(first *route, allocate bool) []uint8 {
 	if *score != nil {
 		return *score
 	}
-	charged := []*route{first}
-	p.chargeStart(first, first.devices)
+	spent := []placement{p.hold(first, first.devices, &holder{}, true)}
+	defer func() { p.restore(spent...) }()
 	bits := make([]uint8, len(p.order))
 	*score = bits
 	permits := p.shadowPermits()
@@ -211,13 +201,11 @@ func (p *pass) fillAfter(first *route, allocate bool) []uint8 {
 			bits[j.position] = 1
 			if allocate {
 				r, _ := p.pick(routes, p.availabilityTie)
-				p.chargeStart(r, r.devices)
-				charged = append(charged, r)
+				spent = append(spent, p.hold(r, r.devices, &holder{}, true))
 				permits = p.shadowPermits()
 			}
 		}
 	}
-	p.undoShadow(charged)
 	return *score
 }
 
@@ -231,7 +219,7 @@ func (p *pass) immediateRoutes(j *job, firstFit bool) []*route {
 	}
 	var routes []*route
 	for _, base := range j.shadow {
-		if base.m.setupFree < 1 {
+		if base.startDeficit() != "" {
 			continue
 		}
 		probe := *base

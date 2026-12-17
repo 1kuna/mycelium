@@ -73,16 +73,13 @@ func (p *pass) fitsOpening(r *route, refs []contract.AttemptRef) ([]string, bool
 			group--
 		}
 	}
-	if limit, ok := p.s.Policy.Limits[r.j.v.Project]; ok && project >= limit {
-		return nil, false
-	}
-	if r.j.v.GroupLimit > 0 && group >= r.j.v.GroupLimit {
+	if p.slotLimit(r.j, project, group) != "" {
 		return nil, false
 	}
 	if r.m == nil {
 		return nil, true // a peer competes only for the shared concurrency slots
 	}
-	if !r.diskFits() || r.m.setupFree < 1 {
+	if r.startDeficit() != "" {
 		return nil, false
 	}
 	return r.m.fit(r, func(h *holder) bool {
@@ -94,33 +91,18 @@ func (p *pass) fitsOpening(r *route, refs []contract.AttemptRef) ([]string, bool
 // charges the same pools, cards and slots as a grant. Scratch and setup
 // permits are charged until the temporary placements are unwound.
 func (p *pass) withOpenings(visit func()) *fence {
-	var conflict *fence
-	held := 0
+	var spent []placement
+	defer func() { p.restore(spent...) }()
 	for _, f := range p.claims {
 		if _, ok := p.fitsOpening(f.r, f.opening.Releases); !ok {
-			conflict = f
-			break
+			return f
 		}
-		if f.r.m == nil {
-			p.countRunning(f.head.v, 1)
-		} else {
-			p.chargeStart(f.r, f.opening.Devices)
-		}
-		held++
+		spent = append(spent, p.hold(f.r, f.opening.Devices, &holder{}, true))
 	}
-	if conflict == nil && visit != nil {
+	if visit != nil {
 		visit()
 	}
-	for i := held - 1; i >= 0; i-- {
-		r := p.claims[i].r
-		if r.m == nil {
-			p.countRunning(r.j.v, -1)
-		} else {
-			p.unhold(r, r.m.holders[len(r.m.holders)-1])
-			r.m.setupFree++
-		}
-	}
-	return conflict
+	return nil
 }
 
 func pinnedRoute(r *route, ids []string) *route {
@@ -142,7 +124,7 @@ func (p *pass) chooseOpening(j *job, routes []*route) (*route, *contract.Opening
 	var choices []*route
 	candidates := map[*route]*contract.Opening{}
 	for _, r := range routes {
-		if !r.open() || r.prepare || r.missing != nil || r.fence != nil || r.m.setupFree < 1 || !r.diskFits() {
+		if !r.open() || r.prepare || r.missing != nil || r.fence != nil {
 			continue
 		}
 		if old != nil && old.Machine == r.m.v.ID && old.Variant == r.vi && old.Cores == r.cores &&

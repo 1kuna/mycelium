@@ -105,9 +105,17 @@ func newPass(s *contract.Snapshot) *pass {
 }
 
 func (p *pass) countRunning(j *contract.JobView, delta int) {
-	p.running[j.Project] += delta
+	countSlot(p.running, j.Project, delta)
 	if j.Group != "" {
-		p.group[j.Group] += delta
+		countSlot(p.group, j.Group, delta)
+	}
+}
+
+func countSlot(slots map[string]int, id string, delta int) {
+	if count := slots[id] + delta; count != 0 {
+		slots[id] = count
+	} else {
+		delete(slots, id)
 	}
 }
 

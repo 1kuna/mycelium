@@ -163,10 +163,14 @@ func (p *pass) place(j *job) {
 }
 
 func (p *pass) limit(j *job) string {
-	if limit, ok := p.s.Policy.Limits[j.v.Project]; ok && p.running[j.v.Project] >= limit {
+	return p.slotLimit(j, p.running[j.v.Project], p.group[j.v.Group])
+}
+
+func (p *pass) slotLimit(j *job, project, group int) string {
+	if limit, ok := p.s.Policy.Limits[j.v.Project]; ok && project >= limit {
 		return fmt.Sprintf("%d running", limit)
 	}
-	if limit := j.v.GroupLimit; limit > 0 && p.group[j.v.Group] >= limit {
+	if limit := j.v.GroupLimit; limit > 0 && group >= limit {
 		return fmt.Sprintf("fan-out max_concurrency %d", limit)
 	}
 	return ""
@@ -303,7 +307,7 @@ func (p *pass) installFence(f *fence) {
 	if r.j.v.Replica && r.missing != nil {
 		// Each preparing copy needs its own opening now. Forecast fences
 		// alone can promise the same card to several successive waiters.
-		p.hold(r, r.devices, &holder{})
+		p.hold(r, r.devices, &holder{}, false)
 		return
 	}
 	r.m.fences = append(r.m.fences, f)
@@ -479,7 +483,7 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 		// copy must fit concurrently. Charge its cards, RAM, cores and limits
 		// in this preview only. Actual starts still require measured release.
 		h := &holder{}
-		p.hold(r, cards, h)
+		p.hold(r, cards, h, false)
 		p.trackStart(r, h)
 		p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, r.m.v.ID, &by, "")
 	} else {
