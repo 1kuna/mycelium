@@ -165,6 +165,10 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		for _, stage := range slices.Sorted(maps.Keys(m.Refusals)) {
 			fmt.Fprintf(&text, "  %d storage-floor refusals at %s in this window.\n", m.Refusals[stage], stage)
 		}
+		for _, reason := range slices.Sorted(maps.Keys(m.LaunchRefusals)) {
+			n := m.LaunchRefusals[reason]
+			fmt.Fprintf(&text, "  %d launch %s in this window (%s).\n", n, plural(n, "refusal"), reason)
+		}
 		if len(m.Processes) > 0 {
 			fmt.Fprintln(&text, "  Review the local programs using the most resident memory before closing any:")
 			for _, p := range m.Processes {
