@@ -3,6 +3,7 @@ package env
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -52,7 +53,7 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uvRoot string, e
 		}
 	}()
 	for IsInstallerExit(err) {
-		outage := req.BackgroundRAM > 0 && failedUVRegistryRequest(output.tail)
+		outage := failedUVRegistryRequest(output.tail)
 		if ctx.Err() != nil {
 			if outage {
 				return reading, output, context.Cause(ctx)
@@ -61,6 +62,9 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uvRoot string, e
 		}
 		if outage != registryWait && req.BuildRegistryWait != nil {
 			req.BuildRegistryWait(outage)
+		}
+		if outage && !registryWait && req.Logs != nil {
+			io.WriteString(req.Logs, "mycelium: waiting for the package registry to recover\n")
 		}
 		registryWait = outage
 		if registryWait {

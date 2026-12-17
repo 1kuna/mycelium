@@ -80,10 +80,16 @@ const uvUnavailableFixture = "  × Failed to download `fixture==1.0`\n" +
 	"  ╰─▶ HTTP status server error (503 Service Unavailable) for url\n" +
 	"      (https://files.pythonhosted.org/fixture.whl)\n"
 
-func TestBackgroundUVRegistryWaitsForRecovery(t *testing.T) {
+func TestUVRegistryWaitsForRecovery(t *testing.T) {
+	t.Run("foreground", func(t *testing.T) { testUVRegistryWaitsForRecovery(t, 0) })
+	t.Run("background", func(t *testing.T) { testUVRegistryWaitsForRecovery(t, 1<<30) })
+}
+
+func testUVRegistryWaitsForRecovery(t *testing.T, backgroundRAM uint64) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		req := uvRecipe(t)
-		req.BackgroundRAM = 1 << 30
+		req.BackgroundRAM = backgroundRAM
 		var recovered, waiting atomic.Bool
 		var syncs atomic.Int32
 		req.BuildRegistryWait = waiting.Store
@@ -122,12 +128,12 @@ func TestBackgroundUVRegistryWaitsForRecovery(t *testing.T) {
 	})
 }
 
-func TestBackgroundUVRegistryWaitHonorsCancellation(t *testing.T) {
+func TestUVRegistryWaitHonorsCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		waiting := make(chan bool, 2)
-		req := contract.EnvRequest{BackgroundRAM: 1, BuildRegistryWait: func(wait bool) { waiting <- wait }}
+		req := contract.EnvRequest{BuildRegistryWait: func(wait bool) { waiting <- wait }}
 		result := make(chan error, 1)
 		var starts atomic.Int32
 		go func() {
