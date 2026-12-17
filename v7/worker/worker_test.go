@@ -786,7 +786,11 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 				p := h.runner.proc(0)
 				hold := make(chan struct{})
 				released := sync.OnceFunc(func() { close(hold) })
-				defer released()
+				defer func() {
+					released()
+					p.exit(contract.Exit{})
+					synctest.Wait()
+				}()
 				p.mu.Lock()
 				p.killHold = hold
 				p.mu.Unlock()
