@@ -209,6 +209,10 @@ func (w *worker) life(a *attempt) {
 
 func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 	if res != nil {
+		var receipt string
+		if p, ok := a.proc.(interface{ ExitReceipt() string }); ok {
+			receipt = p.ExitReceipt()
+		}
 		if !w.retryCustody(a, func() error {
 			w.lockRecord(a)
 			defer w.mu.Unlock()
@@ -216,19 +220,29 @@ func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 				return nil
 			}
 			rec := a.rec
-			rec.Result = res
+			rec.Result, rec.ExitReceipt = res, receipt
 			if err := w.writeRecordLocked(a, rec); err != nil {
-				if w.cfg.Cluster != "" {
+				if w.cfg.Cluster != "" || receipt != "" {
 					return err
 				}
 				log.Printf("worker: %v: custody record: %v", a.ref, err)
 			}
-			a.rec.Result = res
+			a.rec.Result, a.rec.ExitReceipt = res, receipt
 			return nil
 		}) {
 			return
 		}
 		w.deliver(a, *res)
+		w.mu.Lock()
+		receipt = a.rec.ExitReceipt
+		w.mu.Unlock()
+		if runner, ok := w.cfg.Runner.(interface {
+			AcknowledgeExit(context.Context, string) error
+		}); ok && receipt != "" {
+			if !w.retryCustody(a, func() error { return runner.AcknowledgeExit(w.ctx, receipt) }) {
+				return
+			}
+		}
 	}
 	if w.ctx.Err() != nil {
 		return
