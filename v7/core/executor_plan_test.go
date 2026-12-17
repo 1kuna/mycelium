@@ -241,7 +241,7 @@ func TestCommandPlanning(t *testing.T) {
 				t.Fatalf("expected one setup permit, got %d starts", len(got.Starts))
 			}
 			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
-				live, err := r.planDemand(v, f.Clock)
+				live, err := r.planDemand(v)
 				if err != nil {
 					return err
 				}
@@ -749,7 +749,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			clock := workerChoices(r, 2).Clock
 			e.clock.Advance(time.Unix(0, clock).Sub(e.clock.Now()))
 			must(t, r.data.ReadControl(t.Context(), func(v *paged.View) error {
-				live, err := r.planDemand(v, clock)
+				live, err := r.planDemand(v)
 				if err != nil {
 					return err
 				}
@@ -988,9 +988,8 @@ func TestCommandPlanningResume(t *testing.T) {
 	e.submit(s)
 	r, j, _ := migrateCommands(t, e)
 	must(t, j.Close())
-	clock := workerChoices(r, 2).Clock
 	must(t, r.data.ReadControl(t.Context(), func(v *paged.View) error {
-		version, err := planVersion(v, clock)
+		version, err := planVersion(v)
 		if err != nil {
 			return err
 		}
@@ -998,7 +997,7 @@ func TestCommandPlanningResume(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		b := demandBuild{db: db, view: v, clock: clock, liveOnly: true}
+		b := demandBuild{db: db, view: v, liveOnly: true}
 		c := demandCursor{After: paged.Key{Space: paged.Demand}}
 		c.Manifest.Version = version
 		c.Manifest.Digest = contract.DemandDigest(version)
@@ -1011,7 +1010,7 @@ func TestCommandPlanningResume(t *testing.T) {
 		return db.Close()
 	}))
 	must(t, r.data.ReadControl(t.Context(), func(v *paged.View) error {
-		live, err := r.planDemand(v, clock)
+		live, err := r.planDemand(v)
 		if err != nil {
 			return err
 		}
@@ -1135,21 +1134,19 @@ func TestCommandCheckinAsksQueuedTools(t *testing.T) {
 }
 
 // Exercise the paged demand reducer independently of placement.
-func planVersion(v *paged.View, clock int64) (contract.DemandVersion, error) {
-	version, err := demandVersion(v, v.Root().Cluster, clock)
+func planVersion(v *paged.View) (contract.DemandVersion, error) {
+	version, err := currentDemand(v)
 	if err != nil {
 		return version, err
 	}
-	// The worker version coalesces equivalent expiry windows. The private
-	// planner cursor belongs to exactly one generation and decision time.
-	version.Root = contract.VersionOf([]byte(fmt.Sprintf("%x/%d/%s", v.Root().Digest, clock, version.Root))).Digest
+	// The private planner cursor belongs to exactly one generation.
+	version.Root = contract.VersionOf([]byte(fmt.Sprintf("%x/%s", v.Root().Digest, version.Root))).Digest
 	return version, nil
 }
 
-// Keep the reducer's checkpoint across an interrupted preparation. Its
-// identity also distinguishes clocks inside the same expiry interval.
-func (e *executor) planDemand(v *paged.View, clock int64) (map[string]string, error) {
-	version, err := planVersion(v, clock)
+// Keep the reducer's checkpoint across an interrupted preparation.
+func (e *executor) planDemand(v *paged.View) (map[string]string, error) {
+	version, err := planVersion(v)
 	if err != nil {
 		return nil, err
 	}
@@ -1159,7 +1156,7 @@ func (e *executor) planDemand(v *paged.View, clock int64) (map[string]string, er
 		return nil, err
 	}
 	defer db.Close()
-	b := demandBuild{db: db, view: v, clock: clock, liveOnly: true}
+	b := demandBuild{db: db, view: v, liveOnly: true}
 	_, err = b.run(version)
 	if errors.Is(err, contract.ErrStale) {
 		// Reclaim the previous incomplete run before starting a new base.
