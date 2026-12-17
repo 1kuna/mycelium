@@ -105,6 +105,7 @@ func (f *releaseWorkers) worker(ctx context.Context, name string, setup bool) *e
 		f.write(l.Unit(), []byte((install.Setup{Layout: l}).UnitText()+"<!-- local change -->\n"), 0600)
 	}
 	cmd := exec.CommandContext(ctx, l.Binary(), "join", "--config", l.Config())
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.Env = append(os.Environ(), "HOME="+home, "MYCE_JOIN=", "MYCE_TOKEN=", "MYCE_QUEUE=")
 	log, err := os.Create(filepath.Join(home, "worker.log"))
 	f.check(err)
@@ -113,7 +114,7 @@ func (f *releaseWorkers) worker(ctx context.Context, name string, setup bool) *e
 	f.check(log.Close())
 	f.t.Cleanup(func() {
 		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
+			_ = cmd.Process.Signal(os.Interrupt)
 			_ = cmd.Wait()
 		}
 		if f.t.Failed() {
@@ -278,7 +279,7 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 		m.Inventory.WorkerService != pendingTestUnit {
 		f.t.Fatalf("offline worker lost its last observed state: %+v", m)
 	}
-	f.worker(ctx, "away", false)
+	away := f.worker(ctx, "away", false)
 	f.eventually(ctx, "returning worker converges", func() bool { return current("away") })
 	f.write(filepath.Join(f.workDir(), "finish"), nil, 0600)
 	f.eventually(ctx, "attempt completes and releases", func() bool {
@@ -297,4 +298,8 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 		f.t.Fatalf("result came from another process: before=%q result=%q", f.pid, data)
 	}
 	f.t.Logf("busy worker PID %d, original job PID %s, and one accepted attempt and result", f.busy.Process.Pid, strings.TrimSpace(string(f.pid)))
+	for _, worker := range []*exec.Cmd{away, f.busy} {
+		f.check(worker.Process.Signal(os.Interrupt))
+		f.check(worker.Wait())
+	}
 }
