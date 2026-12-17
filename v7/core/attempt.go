@@ -138,6 +138,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
 	environmentWait := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentNotReady
 	lastLaunchStep := launchFailureStep(cause)
+	var launchControl uint64
+	if launchWait && cause.DetailCode == contract.LaunchControl && refusal != nil {
+		launchControl = refusal.RefusedSequence
+	}
+	// Standalone activates after the queue is upgraded. Replicated writers
+	// keep producing the previous decisions until all voters have the reader.
+	probeLaunch := launchWait && launchControl == 0 && w.custody == nil
 	holdEnvironment := environmentWait && cause.DetailCode != contract.EnvironmentCacheMiss && !w.viewWithdrawn(a.Machine, cause)
 	if holdEnvironment {
 		lastLaunchStep = "requested the attempt environment"
@@ -188,11 +195,18 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
+	case a.StartedAt == nil && probeLaunch:
+		j.Cause = cause
+		recordRefusal(j, a.Machine)
+		detail := cmp.Or(cause.Reason, causeText(cause))
+		w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID,
+			Cause: contract.CauseLaunchBusy, Refusal: detail})
+		q.requeue(w, j, detail)
 	case a.StartedAt == nil && lastLaunchStep != "" && (outcome == contract.OutcomeHostFault || launchWait || holdEnvironment):
 		m := w.machine(a.Machine)
 		hold := contract.LaunchFailure{
 			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
-			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep,
+			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep, LaunchControl: launchControl,
 		}
 		j.Cause = cause
 		if cause.Code == "launcher_failed" || cause.Code == "supervisor_failed" {

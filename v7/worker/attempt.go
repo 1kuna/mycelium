@@ -110,7 +110,7 @@ func (a *attempt) report() contract.AttemptReport {
 		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
 		r.SaveProgress = a.saveProgress
 	}
-	if a.phase == contract.PhaseRefused && a.cause.ReservationSuperseded() {
+	if a.phase == contract.PhaseRefused {
 		r.RefusedSequence = a.refusedSequence
 	}
 	r.PrivateData = a.rec.PrivateData
@@ -958,6 +958,15 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	w.mu.Lock()
 	a.phase, a.cause, a.refusalLog, a.refusedDisk = contract.PhaseRefused, cause, refusalLog, refusedDisk
 	a.refusedRAM = refusedRAM
+	// Replicated queues need every voter to understand the new fields
+	// before workers activate this evidence.
+	if w.cfg.Cluster == "" && cause.Code == contract.CauseLaunchBusy && cause.DetailCode == contract.LaunchControl {
+		if _, ok := w.cfg.Runner.(interface{ CheckLaunchControl() error }); ok {
+			w.probeGeneration++
+			a.refusedSequence = w.probeGeneration + 1
+			w.requestSample()
+		}
+	}
 	var miss *env.CacheMiss
 	if errors.As(err, &miss) {
 		// Withdraw the stale publication in the same check-in as its

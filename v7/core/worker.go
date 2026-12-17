@@ -391,6 +391,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	preparing := reply.Recipe != nil || c.BuildCleanup || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != ""
 	if changed || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
+		m.sample.LaunchControl != c.Sample.LaunchControl ||
 		!slices.Equal(m.ready, c.Ready) || c.Sample.HasVolumeLedger() && !slices.Equal(m.cached, c.Cached) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
 		!sameEnvironments(m.environments, c.Environments) || !maps.Equal(m.buildStaging, c.BuildStaging) ||

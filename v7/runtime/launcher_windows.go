@@ -259,6 +259,9 @@ func runWindowsCommand(cmd *exec.Cmd, status windows.Handle, start func(*exec.Cm
 	err := start(cmd)
 	if status != 0 { // an older worker supplies only the log pipe
 		if code := launchResource(err); code != "" {
+			if errno := launchErrno(err); errno != 0 {
+				code += "\n" + strconv.FormatUint(uint64(errno), 10)
+			}
 			var written uint32
 			_ = windows.WriteFile(status, []byte(code), &written, nil)
 		}

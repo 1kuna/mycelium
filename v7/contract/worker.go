@@ -600,6 +600,8 @@ const (
 	CauseDiskHeadroom   = "disk_headroom"
 	CauseMemoryHeadroom = "memory_headroom"
 	CauseLaunchBusy     = "launch_busy"
+	// LaunchControl identifies the worker's own process-control check.
+	LaunchControl = "process_control"
 	// CauseProcessCapacity is emitted only when creating the supervisor fails
 	// before it acquires custody. Retrying the allocation can prove recovery.
 	CauseProcessCapacity = "process_capacity"

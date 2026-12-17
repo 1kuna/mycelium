@@ -291,6 +291,9 @@ type Sample struct {
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
 	FreeCPUs       float64         `json:"free_cpus"`
+	// LaunchControl proves that the worker's process-control check succeeded
+	// after the numbered refusal in this session.
+	LaunchControl uint64 `json:"launch_control,omitempty"`
 
 	// One entry per macOS job account withheld for cleanup or repair. A
 	// zero ref is a withheld account with no known attempt.
@@ -715,10 +718,11 @@ type RunningAttempt struct {
 // JobView is one schedulable job as the planner sees it.
 // LaunchFailure ties a failed launch to the worker evidence it ran against.
 type LaunchFailure struct {
-	Session     string `json:"session"`
-	Version     string `json:"version,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	Detail      string `json:"detail"`
+	Session       string `json:"session"`
+	Version       string `json:"version,omitempty"`
+	Fingerprint   string `json:"fingerprint,omitempty"`
+	Detail        string `json:"detail"`
+	LaunchControl uint64 `json:"launch_control,omitempty"`
 }
 
 type JobView struct {

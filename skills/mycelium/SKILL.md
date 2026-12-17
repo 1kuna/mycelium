@@ -127,6 +127,7 @@ Wait, attached runs, log followers, Python waits, extension checks and health sh
 - **Extension qualification failed** during launch? Read the failing attempt’s check output with `myce logs JOB_ID` if logging is enabled.
 - **A plain macOS job grant overlaps protected worker storage.** The affected route waits for new worker evidence. Correct the worker’s storage layout and restart the worker to make the route eligible again.
 - **Failed** work: do the `next:` line `myce status JOB_ID` prints. A launch refused for a cause in your job (save, input, lock, working folder) fails it. With logging enabled, the log ends `mycelium: launch refused (CODE): ERROR`.
+- **Worker launch busy**: Mycelium keeps the job queued and prefers another eligible worker. A sole eligible route can retry on a normal placement pass. The operator can see worker launch refusals in `myce health`.
 
 [Holds and failures](references/waiting.md)
 
