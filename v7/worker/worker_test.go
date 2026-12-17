@@ -2939,21 +2939,22 @@ func TestDarwinAccountRepairReportsSafeFaultUntilRecovery(t *testing.T) {
 		synctest.Wait()
 		h.cycle()
 		first := h.api.last().Sample.DarwinRepair
-		if first.Operation != "delete" || first.Repeated || !first.RetryAt.Equal(h.clock.Now().Add(time.Hour)) {
+		if first.Operation != "delete" || first.Repeated || !first.RetryAt.Equal(h.clock.Now().Add(h.w.currentPeriod())) {
 			t.Fatalf("first deletion failure: %+v", first)
 		}
-		h.clock.Advance(time.Hour)
+		h.clock.Advance(first.RetryAt.Sub(h.clock.Now()))
 		synctest.Wait()
 		h.cycle()
-		if got := h.api.last().Sample.DarwinRepair; got.Operation != "delete" || !got.Repeated {
-			t.Fatalf("missing evidence of recurrence: %+v", got)
+		repeated := h.api.last().Sample.DarwinRepair
+		if repeated.Operation != "delete" || !repeated.Repeated {
+			t.Fatalf("missing evidence of recurrence: %+v", repeated)
 		}
 		runner.err = nil
-		h.clock.Advance(time.Hour)
+		h.clock.Advance(repeated.RetryAt.Sub(h.clock.Now()))
 		synctest.Wait()
 		h.cycle()
-		if inv := h.api.last().Sample.DarwinRepair; inv != (contract.DarwinRepair{}) {
-			t.Fatalf("repaired account still reported a fault: %+v", inv)
+		if got := h.api.last().Sample; got.DarwinRepair != (contract.DarwinRepair{}) || len(got.DarwinJobsUnavailable) != 0 {
+			t.Fatalf("repaired account still withheld: %+v, %+v", got.DarwinRepair, got.DarwinJobsUnavailable)
 		}
 	})
 }

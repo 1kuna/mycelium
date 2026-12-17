@@ -1674,7 +1674,7 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	if startOf(p, b.ID) != nil || startOf(p, sandboxed.ID) == nil {
 		t.Fatalf("a quarantined account should hold only the plain job: %+v", p.Starts)
 	}
-	if reason := p.Reasons[b.ID]; reason.Owner != contract.OwnerMycelium || !reason.By.Equal(t0.Add(time.Hour)) || len(p.Capacity) != 0 {
+	if reason := p.Reasons[b.ID]; reason.Owner != contract.OwnerMycelium || !reason.By.Equal(t0.Add(m.Allowance)) || len(p.Capacity) != 0 {
 		t.Fatalf("withheld without evidence: %+v, %+v", reason, p.Capacity)
 	}
 	retry := t0.Add(37 * time.Minute)

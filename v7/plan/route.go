@@ -160,7 +160,7 @@ func (p *pass) placementRoutes(j *job) []*route {
 				(r.block == nil || r.block.Code == contract.ReasonWaitingForRoom) {
 				by := m.v.Sample.DarwinRepair.RetryAt
 				if by.IsZero() {
-					by = p.now.Add(contract.DarwinRepairInterval)
+					by = p.now.Add(m.v.Allowance) // await the worker's first repair report
 				}
 				b := p.reason(contract.ReasonDarwinRepair, m.v.ID, &by, m.v.DarwinCleanupDetail())
 				if next := m.v.DarwinCleanupNext(); next != "" {

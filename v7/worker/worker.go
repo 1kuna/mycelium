@@ -139,6 +139,7 @@ type worker struct {
 	wake       chan struct{}
 	sampleWake chan struct{} // a host signal: sample now
 	diskWake   chan struct{} // an accepted check-in found disk pressure
+	repairWake chan struct{} // account inspection found withheld capacity
 	logWake    chan struct{} // a check-in got through: send the next log chunks
 	// bound closes when a check-in from this session has got through, so the
 	// queue holds this machine's attempts under it: the first one rebinds
@@ -220,6 +221,7 @@ func newWorker(cfg Config) (*worker, error) {
 		wake:        make(chan struct{}, 1),
 		sampleWake:  make(chan struct{}, 1),
 		diskWake:    make(chan struct{}, 1),
+		repairWake:  make(chan struct{}, 1),
 		logWake:     make(chan struct{}, 1),
 		bound:       make(chan struct{}),
 		launchReady: make(chan struct{}),
@@ -287,13 +289,14 @@ func (w *worker) run(ctx context.Context) error {
 	}
 }
 
-func (w *worker) repairDarwinAccounts() {
+func (w *worker) repairDarwinAccounts() time.Duration {
+	started := w.clock.Now()
 	accounts, ok := w.cfg.Runner.(interface {
 		RepairDarwinJobSlots() error
 		DarwinJobSlots() (int, []contract.AttemptRef)
 	})
 	if !ok {
-		return
+		return 0
 	}
 	var operation string
 	if err := accounts.RepairDarwinJobSlots(); err != nil {
@@ -328,6 +331,15 @@ func (w *worker) repairDarwinAccounts() {
 	defer w.mu.Unlock()
 	w.darwinRepair = contract.DarwinRepair{Operation: operation, Repeated: repeated}
 	w.repairAccounts = slices.Clone(withheld)
+	if len(withheld) == 0 {
+		return 0
+	}
+	// Directory Service offers no recovery notification for a failed
+	// deletion. Retry the same repair at the cost of the last pass, at
+	// most once per check-in for fast failures.
+	pace := max(w.period, w.clock.Now().Sub(started))
+	w.darwinRepair.RetryAt = w.clock.Now().Add(pace)
+	return pace
 }
 
 // A full reservation and new demand wake the same sweep used by staging.
@@ -338,13 +350,28 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		return
 	}
 	next := w.clock.After(0)
+	var repair <-chan time.Time
 	for ctx.Err() == nil {
 		var trim, all bool
 		select {
 		case <-ctx.Done():
 			return
+		case <-w.repairWake:
+			if repair == nil {
+				repair = w.clock.After(0)
+			}
+			continue
+		case <-repair:
+			repair = nil
+			if pace := w.repairDarwinAccounts(); pace > 0 {
+				repair = w.clock.After(pace)
+			}
+			w.poke()
+			continue
 		case <-next:
-			w.repairDarwinAccounts()
+			if repair == nil {
+				repair = w.clock.After(0)
+			}
 			if err := w.cfg.Stager.PruneStaging(); err != nil && ctx.Err() == nil {
 				log.Printf("worker: abandoned staging: %v", err)
 			}
@@ -360,10 +387,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 					}
 				}
 			}
-			next = w.clock.After(contract.DarwinRepairInterval)
-			w.mu.Lock()
-			w.darwinRepair.RetryAt = w.clock.Now().Add(contract.DarwinRepairInterval)
-			w.mu.Unlock()
+			next = w.clock.After(time.Hour)
 			trim = true
 		case <-w.cfg.DiskTrim:
 			w.reclaimPreserved(ctx)
@@ -1487,6 +1511,11 @@ func (w *worker) checkin() contract.Checkin {
 		c.Sample.DarwinRepair.RetryAt = w.darwinRepair.RetryAt
 		if slices.Equal(unavailable, w.repairAccounts) {
 			c.Sample.DarwinRepair = w.darwinRepair
+		} else {
+			select {
+			case w.repairWake <- struct{}{}:
+			default:
+			}
 		}
 	}
 	// Only a paired full sample renews disk evidence. It can take time
