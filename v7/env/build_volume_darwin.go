@@ -2,6 +2,7 @@ package env
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,10 @@ func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, ho
 
 func unmountBuildVolume(ctx context.Context, work string) error {
 	if err := procenv.CommandContext(ctx, hdiutil, "detach", "-quiet", work).Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == int(syscall.EBUSY) {
+			err = syscall.EBUSY
+		}
 		return buildVolumeError("detach backing file", err)
 	}
 	return nil

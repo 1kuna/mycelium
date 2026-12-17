@@ -105,7 +105,7 @@ func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	}
 }
 
-func TestIsolatedBuildVolumeWaitsForSlowDetach(t *testing.T) {
+func TestIsolatedBuildVolumeWaitsForBusyDetach(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
 	work, err := (&Cache{}).mountBuildVolume(t.Context(), stage, probeBytes, nil, 0)
@@ -119,8 +119,25 @@ func TestIsolatedBuildVolumeWaitsForSlowDetach(t *testing.T) {
 	}
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
+		err := detachBuildVolume(ctx, stage, func(context.Context, string) error {
+			return syscall.EBUSY
+		})
+		if !errors.Is(err, syscall.EBUSY) {
+			t.Fatalf("persistent busy detach returned %v", err)
+		}
+		if mounted, err := mountedBuildVolume(stage, work); err != nil || !mounted {
+			t.Fatalf("busy stage did not stay mounted: mounted %v, err %v", mounted, err)
+		}
+		calls := 0
 		if err := detachBuildVolume(ctx, stage, func(ctx context.Context, path string) error {
-			cancel()
+			calls++
+			if calls == 1 {
+				cancel()
+				return buildVolumeError("detach backing file", syscall.EBUSY)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("detach retried with a canceled context: %v", ctx.Err())
+			}
 			time.Sleep(31 * time.Second)
 			return unmountBuildVolume(ctx, path)
 		}); err != nil {

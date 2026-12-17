@@ -1821,29 +1821,59 @@ func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
 }
 
 func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
-	h := newHarness(t)
-	h.stop()
-	h.w.wg.Wait()
-	cfg := h.config()
-	cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
-	restart := errors.New("restart reached")
-	cfg.Restart = func() error {
-		if lock, err := lockCustody(cfg.Node.StateRoot); err == nil {
-			lock.Close()
-			t.Error("another worker took custody before re-exec")
+	synctest.Test(t, func(t *testing.T) {
+		h := makeHarness(t)
+		cfg := h.config()
+		entered, canceled, release, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		releaseCleanup := sync.OnceFunc(func() { close(release) })
+		cfg.Envs = blockedBuildProbe{entered: entered, cleanup: func() {
+			close(canceled)
+			<-release
+			close(cleaned)
+		}}
+		cfg.Upgrade = func(ctx context.Context, _ contract.ReleaseTarget) error {
+			select {
+			case <-entered:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
-		return restart
-	}
-	w, err := newWorker(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(func() { cancel(); w.wg.Wait() })
-	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
-	if err := w.run(ctx); !errors.Is(err, restart) {
-		t.Fatalf("worker returned before restart: %v", err)
-	}
+		restart := errors.New("restart reached")
+		cfg.Restart = func() error {
+			select {
+			case <-cleaned:
+			default:
+				t.Error("re-exec ran before the build probe released its volume")
+			}
+			if lock, err := lockCustody(cfg.Node.StateRoot); err == nil {
+				lock.Close()
+				t.Error("another worker took custody before re-exec")
+			}
+			return restart
+		}
+		w, err := newWorker(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		t.Cleanup(func() { cancel(); releaseCleanup(); w.wg.Wait() })
+		h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+		done := make(chan error, 1)
+		go func() { done <- w.run(ctx) }()
+		select {
+		case <-canceled:
+			synctest.Wait()
+			releaseCleanup()
+		case err := <-done:
+			t.Fatalf("worker returned before canceling the probe: %v", err)
+		case <-ctx.Done():
+			t.Fatal("upgrade did not cancel the probe")
+		}
+		if err := <-done; !errors.Is(err, restart) {
+			t.Fatalf("worker returned before restart: %v", err)
+		}
+	})
 }
 
 func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
