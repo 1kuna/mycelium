@@ -23,6 +23,10 @@ type snapshotRecord struct {
 	Source Key // earlier key holding identical bytes, or zero for inline
 }
 
+// A snapshot can contain millions of tiny records and links. Budget at
+// least 1 KiB per record while keeping the 4 MiB payload budget.
+const snapshotBatchUnit = 1 << 10
+
 type snapshotFile struct {
 	io.Writer
 	left int64
@@ -308,7 +312,7 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 				if !row.Source.less(row.Key) {
 					return ErrCorrupt
 				}
-				if err := b.reserveSeedPages(1); err != nil {
+				if err := b.reserveBatch(0); err != nil {
 					return err
 				}
 				if err := b.Link(row.Key, row.Attribute, row.Source); err != nil {
@@ -325,7 +329,7 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, comm
 		return trailer(src, [32]byte(h.Sum(nil)))
 	}
 	return s.stageBeforePublish(ctx, base, root.Position, &root, false, func(b *Batch) error {
-		return b.writeBatches(decode)
+		return b.writeBatches(snapshotBatchUnit, decode)
 	}, commitLog)
 }
 

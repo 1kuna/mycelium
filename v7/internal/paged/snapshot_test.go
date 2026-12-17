@@ -170,7 +170,8 @@ func TestCompactTailDeletesAndReplaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	// One small value and its links each use one slot in a bounded write batch.
-	if want := (599 + StepPages - 1) / StepPages; commits != want {
+	const batchRecords = StepPages * PageSize / snapshotBatchUnit
+	if want := (599 + batchRecords - 1) / batchRecords; commits != want {
 		t.Fatalf("restore committed %d write batches for 599 records, want %d", commits, want)
 	}
 	update(t, source, func(b *Batch) error {

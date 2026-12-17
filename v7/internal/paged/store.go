@@ -434,6 +434,7 @@ type Batch struct {
 	compact      bool
 	origin       Key
 	seed         *sql.Tx
+	batchUnit    int64
 	remaining    int64
 	step         *stepTx
 	store        *Store
@@ -645,7 +646,7 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 	if size < 0 || !valid(k, attr) || k.Space == Work && size > PageSize {
 		return b.fail(ErrCorrupt)
 	}
-	if err := b.reserveSeedPages(1 + max(0, size-1)/PageSize); err != nil {
+	if err := b.reserveBatch(size); err != nil {
 		return err
 	}
 	if !b.store.reserve(ingress, workBytes, false) {

@@ -17,11 +17,12 @@ import (
 // store so old pins and interrupted conversion can coexist with staging.
 func (s *Store) Replace(ctx context.Context, base Root, next Position, fn func(*Batch) error) error {
 	return s.stage(ctx, base, next, nil, false, func(b *Batch) error {
-		return b.writeBatches(fn)
+		return b.writeBatches(PageSize, fn)
 	})
 }
 
-func (b *Batch) writeBatches(fn func(*Batch) error) error {
+func (b *Batch) writeBatches(unit int64, fn func(*Batch) error) error {
+	b.batchUnit = unit
 	if err := b.flushSeed(); err != nil {
 		return err
 	}
@@ -49,9 +50,8 @@ func (b *Batch) commitSeed() error {
 	return nil
 }
 
-// Seed conversion and snapshot install write only unpublished generations. Group small
-// objects into bounded durable transactions instead of syncing every
-// object, page, digest and reference individually.
+// Seed conversion and snapshot install write unpublished generations. A
+// durable transaction groups objects, payload pages, digests and references.
 func (b *Batch) flushSeed() error {
 	if b.seed != nil {
 		if err := b.commitSeed(); err != nil {
@@ -60,20 +60,26 @@ func (b *Batch) flushSeed() error {
 	}
 	var err error
 	b.seed, err = b.store.db.BeginTx(b.ctx, nil)
-	b.remaining = StepPages
+	b.remaining = StepPages * PageSize / b.batchUnit
 	return err
 }
 
-func (b *Batch) reserveSeedPages(pages int64) error {
+func (b *Batch) reserveBatch(size int64) error {
 	if b.seed == nil {
 		return nil
 	}
-	if b.remaining < pages {
+	unit := b.batchUnit
+	if unit == 0 {
+		// An atomic catch-up uses its caller's transaction throughout.
+		return nil
+	}
+	units := 1 + max(0, size-1)/unit
+	if b.remaining < units && b.remaining != StepPages*PageSize/unit {
 		if err := b.flushSeed(); err != nil {
 			return b.fail(err)
 		}
 	}
-	b.remaining -= pages
+	b.remaining -= units
 	return nil
 }
 
