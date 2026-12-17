@@ -122,15 +122,7 @@ type logStore struct {
 	last       uint64
 }
 
-func openLogAt(root *os.Root, name string, id store.ReplicaID) (*logStore, error) {
-	return openHistory(root, name, id, false)
-}
-
 func openCommandLog(root *os.Root, name string, id store.ReplicaID) (*logStore, error) {
-	return openHistory(root, name, id, true)
-}
-
-func openHistory(root *os.Root, name string, id store.ReplicaID, commands bool) (*logStore, error) {
 	if err := id.Validate(); err != nil {
 		return nil, errors.Join(ErrInvalidBootstrap, err)
 	}
@@ -146,13 +138,11 @@ func openHistory(root *os.Root, name string, id store.ReplicaID, commands bool) 
 	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='entry_kinds')").Scan(&segmented); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
-	if segmented && !commands || !segmented && commands && s.last != Genesis {
+	if !segmented && s.last != Genesis {
 		return nil, errors.Join(ErrInvalidBootstrap, db.Close())
 	}
-	if commands {
-		if err := s.enableSegments(root); err != nil {
-			return nil, errors.Join(err, db.Close())
-		}
+	if err := s.enableSegments(root); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 	return s, nil
 }
@@ -231,11 +221,7 @@ func (s *logStore) Entries(lo, hi, maxSize uint64) ([]pb.Entry, error) {
 	if hi > s.last+1 || hi < lo {
 		return nil, raft.ErrUnavailable
 	}
-	query := "SELECT idx,term,data,0 FROM entries WHERE idx>=? AND idx<? ORDER BY idx"
-	if s.segments != nil {
-		query = "SELECT idx,term,data,coalesce(kind,0) FROM entries LEFT JOIN entry_kinds USING(idx) WHERE idx>=? AND idx<? ORDER BY idx"
-	}
-	rows, err := s.db.Query(query, lo, hi)
+	rows, err := s.db.Query("SELECT idx,term,data,coalesce(kind,0) FROM entries LEFT JOIN entry_kinds USING(idx) WHERE idx>=? AND idx<? ORDER BY idx", lo, hi)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +325,7 @@ func (s *logStore) persist(rd raft.Ready) error {
 	if len(rd.Entries) == 0 && raft.IsEmptyHardState(rd.HardState) {
 		return nil
 	}
-	if s.segments != nil && len(rd.Entries) != 0 {
+	if len(rd.Entries) != 0 {
 		if rd.Entries[0].Index <= s.hard.Commit || rd.Entries[0].Index > s.last+1 {
 			return command.ErrIntegrity
 		}
@@ -389,13 +375,13 @@ func (s *logStore) persist(rd raft.Ready) error {
 		}
 		last = first - 1
 		for _, e := range rd.Entries {
-			if e.Index != last+1 || e.Term == 0 || (e.Type != pb.EntryNormal && (s.segments == nil || e.Type != pb.EntryConfChangeV2)) {
+			if e.Index != last+1 || e.Term == 0 || e.Type != pb.EntryNormal && e.Type != pb.EntryConfChangeV2 {
 				return errors.New("shared: invalid or unsupported log entry")
 			}
 			if _, err := tx.Exec("INSERT INTO entries VALUES(?,?,?)", e.Index, e.Term, e.Data); err != nil {
 				return err
 			}
-			if s.segments != nil && e.Type == pb.EntryNormal && len(e.Data) > 0 {
+			if e.Type == pb.EntryNormal && len(e.Data) > 0 {
 				name := segmentName(e.Data)
 				if _, err := tx.Exec("INSERT INTO bodies VALUES(?,?)", e.Index, name); err != nil {
 					return err
@@ -415,7 +401,7 @@ func (s *logStore) persist(rd raft.Ready) error {
 			hard.Term == s.hard.Term && s.hard.Vote != 0 && hard.Vote != s.hard.Vote {
 			return errors.New("shared: invalid hard state")
 		}
-		if s.segments != nil && hard.Commit > s.hard.Commit {
+		if hard.Commit > s.hard.Commit {
 			if err := resolveStaging(tx, hard.Commit); err != nil {
 				return err
 			}

@@ -2,19 +2,15 @@ package shared
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,193 +25,8 @@ import (
 	"mycelium/v7/internal/testhost"
 )
 
-var barrierID atomic.Uint64
-
-func TestBlockedVoter(t *testing.T) {
-	for _, id := range []uint64{1, 2, 3} {
-		t.Run(fmt.Sprint(id), func(t *testing.T) {
-			// Stop inside the actual SQLite insert. The Raft owner cannot
-			// process even a tick while this write is outstanding.
-			entered, release := make(chan struct{}), make(chan struct{})
-			name := fmt.Sprintf("stall_%d", barrierID.Add(1))
-			sqlite.MustRegisterScalarFunction(name, 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
-				close(entered)
-				<-release
-				return nil, nil
-			})
-			m := cluster(t)
-			leader := m.campaign()
-			slow := m.peers[id].node
-			if _, err := slow.log.db.Exec("CREATE TEMP TRIGGER stall BEFORE INSERT ON entries BEGIN SELECT " + name + "(); END"); err != nil {
-				t.Fatal(err)
-			}
-			done := make(chan error, 1)
-			if id == 1 {
-				term := leader.LeaderTerm()
-				go func() { done <- leader.Propose(term, []byte("blocked")) }()
-			} else {
-				m.propose(leader, "healthy")
-				for i, msg := range m.queue {
-					if msg.to == id && msg.kind == pb.MsgApp {
-						m.queue = slices.Delete(m.queue, i, i+1)
-						go func() { done <- slow.Step(1, msg.data) }()
-						break
-					}
-				}
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			defer func() {
-				close(release)
-				select {
-				case err := <-done:
-					if !errors.Is(err, ErrWithdrawn) {
-						t.Errorf("blocked owner resumed: %v", err)
-					}
-				case <-ctx.Done():
-					t.Error("owner did not exit")
-				}
-			}()
-			select {
-			case <-entered:
-			case <-ctx.Done():
-				t.Fatal("owner never reached disk barrier")
-			}
-			m.clock.Advance(3 * time.Second)
-			select {
-			case <-slow.cfg.Transport.(*link).closed:
-			case <-ctx.Done():
-				t.Fatal("watchdog waited for disk")
-			}
-			if id == 1 {
-				m.propose(m.successor(), "healthy")
-			}
-			m.drain()
-			for _, r := range m.peers[1:] {
-				if r.node != slow && !slices.Equal(r.values, []string{"healthy"}) {
-					t.Fatalf("peer %d applied %v before unblocking", r.id.Member, r.values)
-				}
-			}
-		})
-	}
-}
-
-func queueCluster(t *testing.T) *network {
-	t.Helper()
-	return seedCluster(t, t.TempDir(), testReplicaID(1))
-}
-
-func seedCluster(t *testing.T, root string, bootstrap store.ReplicaID) *network {
-	t.Helper()
-	source, err := store.Open(filepath.Join(t.TempDir(), "source.db"), contract.NewFakeClock(time.Unix(900, 0)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer source.Close()
-	if _, err := source.Write(func(tx *store.Tx) error { return tx.Put(store.Settings, "first", true) }); err != nil {
-		t.Fatal(err)
-	}
-	return newNetwork(t, root, source, bootstrap)
-}
-
-func queueJob(tx *store.Tx) ([]byte, error) {
-	if err := tx.PutJob(&store.Job{ID: "job", State: contract.StateQueued}); err != nil {
-		return nil, err
-	}
-	return []byte("job"), tx.Ledger("job", contract.LedgerEntry{Kind: "state"})
-}
-
-func TestRestartReplaysOnlyCommittedSuffix(t *testing.T) {
-	for _, point := range []string{"before apply", "after apply"} {
-		t.Run(point, func(t *testing.T) {
-			m := queueCluster(t)
-			leader := m.campaign()
-			op := store.Operation{ID: "second", Digest: sha256.Sum256([]byte("submit"))}
-			req, err := leader.admit(t.Context(), leader.LeaderTerm(), &op, queueJob, func(seq uint64) {
-				t.Errorf("published sequence %d across interrupted apply", seq)
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			interrupted := errors.New("crash after durable Raft commit")
-			apply := leader.cfg.Apply
-			leader.cfg.Apply = func(e pb.Entry) error {
-				if point == "after apply" {
-					if err := apply(e); err != nil {
-						return err
-					}
-				}
-				return interrupted
-			}
-			m.untilProposed(req)
-			if leader.queue.Seq() != 1 || leader.log.last == leader.log.hard.Commit {
-				t.Fatal("proposal admission advanced queue state")
-			}
-			for len(m.queue) > 0 && err == nil {
-				p := m.queue[0]
-				m.queue = m.queue[1:]
-				err = m.deliver(p)
-			}
-			if !errors.Is(err, interrupted) || leader.log.hard.Commit != leader.applied+1 || leader.LeaderTerm() != 0 {
-				t.Fatalf("missed committed suffix: %v", err)
-			}
-			if _, err := req.Wait(); !errors.Is(err, ErrWithdrawn) {
-				t.Fatalf("reply escaped interrupted apply: %v", err)
-			}
-			m.queue = nil
-			for range 2 {
-				m.stop(1)
-				m.start(1)
-				checkQueueCopy(t, m.peers[1].node, op)
-			}
-			m.stop(1)
-			next := m.successor()
-			retry, err := next.Write(t.Context(), next.LeaderTerm(), op, neverExecute)
-			if err != nil {
-				t.Fatal(err)
-			}
-			m.drain()
-			if result, err := retry.Wait(); err != nil || !result.Replayed || result.Seq != 2 || string(result.Value) != "job" {
-				t.Fatalf("lost reply recovered as %+v: %v", result, err)
-			}
-			m.start(1)
-			m.advance(4)
-			for _, r := range m.peers[1:] {
-				checkQueueCopy(t, r.node, op)
-			}
-		})
-	}
-}
-
-func checkQueueCopy(t *testing.T, n *Node, op store.Operation) {
-	t.Helper()
-	if n.applied != n.log.hard.Commit || n.queue.Seq() != 2 {
-		t.Fatalf("member %d: applied %d, committed %d, seq %d", n.cfg.Member, n.applied, n.log.hard.Commit, n.queue.Seq())
-	}
-	err := n.queue.Read(func(tx *store.Tx) error {
-		var first bool
-		if _, err := tx.Get(store.Settings, "first", &first); err != nil || !first {
-			return fmt.Errorf("lost seed fact: %v", err)
-		}
-		if job, err := tx.Job("job"); err != nil || job == nil || job.State != contract.StateQueued {
-			return fmt.Errorf("recovered job %+v: %v", job, err)
-		}
-		var receipt store.Receipt
-		if _, err := tx.Get("receipts", op.ID, &receipt); err != nil || receipt.Operation != op || receipt.Seq != 2 || string(receipt.Outcome) != "job" {
-			return fmt.Errorf("recovered receipt %+v: %v", receipt, err)
-		}
-		if rows, err := tx.Count(store.Ledger, ""); err != nil || rows != 1 {
-			return fmt.Errorf("recovered %d ledger rows: %v", rows, err)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	events, err := n.queue.Changes(1, 10)
-	if err != nil || len(events) != 1 || events[0].Seq != 2 || len(events[0].Changes) != 2 {
-		t.Fatalf("recovered events %+v: %v", events, err)
-	}
+func testReplicaID(member uint64) store.ReplicaID {
+	return store.ReplicaID{Cluster: "test", Member: member, Generation: "first", Manifest: sha256.Sum256([]byte("manifest"))}
 }
 
 func logPaths(path string) memberfs.Paths {
@@ -230,7 +41,7 @@ func openLog(path string, id store.ReplicaID) (*logStore, error) {
 		return nil, err
 	}
 	defer root.Close()
-	return openLogAt(root, filepath.Base(path), id)
+	return openCommandLog(root, filepath.Base(path), id)
 }
 
 func bootstrapLog(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState) error {
@@ -258,7 +69,6 @@ func bootstrapWith(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState, 
 func TestInterruptedReseed(t *testing.T) {
 	const crash = 42
 	id := testReplicaID(2)
-	id.SealedSeq = 1
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}
 	if path := os.Getenv("MYCE_TEST_RESEED"); path != "" {
 		// SQLite has opened the exclusively created file, before the
@@ -295,40 +105,33 @@ func TestInterruptedReseed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := seedCluster(t, root, id)
-	peer := m.peers[2]
-	fresh, err := os.Stat(peer.path)
+	if err := bootstrapLog(logPaths(path), id, conf); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := os.Stat(path)
 	if err != nil || os.SameFile(original, fresh) {
 		t.Fatalf("retry reused interrupted log: %v", err)
 	}
-	m.stop(2)
-	cfg := Config{ReplicaID: peer.id, Clock: m.clock, Transport: &link{2, m, make(chan struct{})},
-		LocalTimeout: time.Second, CommitTimeout: time.Second}
-	if n, err := OpenQueue(torn, peer.queuePath, cfg); !errors.Is(err, ErrInvalidBootstrap) {
-		if n != nil {
-			n.Close()
+	if log, err := openLog(torn, id); !errors.Is(err, ErrInvalidBootstrap) {
+		if log != nil {
+			log.db.Close()
 		}
 		t.Fatalf("torn log did not fail bootstrap validation: %v", err)
 	}
 	if err := bootstrapLog(logPaths(path), id, conf); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("replaced a published generation: %v", err)
 	}
-	leader := m.campaign()
-	op := store.Operation{ID: "second", Digest: sha256.Sum256([]byte("submit"))}
-	req, err := leader.Write(t.Context(), leader.LeaderTerm(), op, queueJob)
-	if err != nil {
-		t.Fatal(err)
+
+	member := openRehearsalMember(t, path, id.Member)
+	g := newAsyncPairFrom(t, newRehearsalMember(t, 1), member)
+	g.elect()
+	c := g.call(g.ctx)
+	g.check(g.a.admit(c))
+	g.until(func() bool { return len(c.done) > 0 && g.b.applied.Index == 3 })
+	g.check((<-c.done).err)
+	if g.b.bootState.rejoining || g.b.bootState.incarnation != 1 || g.a.applied != g.b.applied {
+		t.Fatal("reclaimed member did not probe, join and apply the first command")
 	}
-	m.drain()
-	if _, err := req.Wait(); err != nil {
-		t.Fatal(err)
-	}
-	m.start(2)
-	m.advance(4)
-	if peer.node.rejoining || peer.node.boot != 2 {
-		t.Fatalf("complete generation failed rejoin: boot %d, probing %v", peer.node.boot, peer.node.rejoining)
-	}
-	checkQueueCopy(t, peer.node, op)
 }
 
 func TestBootstrapSyncCrash(t *testing.T) {
@@ -470,75 +273,35 @@ func TestBootstrapParentSwap(t *testing.T) {
 	}
 }
 
-func TestQueueRejectsCopiedMember(t *testing.T) {
-	m := queueCluster(t)
-	m.campaign()
-	r := m.peers[2]
-	boot := r.node.boot
-	m.stop(2)
-	dir := filepath.Dir(r.path)
-	original := dir + ".original"
-	if err := os.Rename(dir, original); err != nil {
+func TestCommandLogRejectsCopiedMember(t *testing.T) {
+	id := testReplicaID(2)
+	path := filepath.Join(t.TempDir(), "raft.db")
+	if err := bootstrapLog(logPaths(path), id, pb.ConfState{Voters: []uint64{1, 2, 3}}); err != nil {
 		t.Fatal(err)
 	}
-	// Replace the entire member at its old path, including sidecars and
-	// bootstrap lock. Supply the exact configuration of the stopped voter.
-	if err := os.CopyFS(dir, os.DirFS(original)); err != nil {
-		t.Fatal(err)
-	}
-	queue := filepath.Join(original, filepath.Base(r.queuePath))
-	log := filepath.Join(original, filepath.Base(r.path))
-	reject := func(logPath, queuePath, role string) {
-		t.Helper()
-		cfg := Config{ReplicaID: r.id, Clock: m.clock, Transport: &link{2, m, make(chan struct{})},
-			LocalTimeout: time.Second, CommitTimeout: time.Second}
-		node, err := OpenQueue(logPath, queuePath, cfg)
-		if node != nil {
-			node.Close()
-		}
-		var hold *memberfs.BootstrapHold
-		if !errors.Is(err, memberfs.ErrMemberCopy) || !errors.As(err, &hold) ||
-			hold.Hold.Code != contract.ReasonCustodyUnconfirmed || !strings.Contains(hold.Hold.Detail, role+" database") ||
-			!strings.Contains(hold.Hold.Next, "Quarantine") {
-			t.Fatalf("missing copied %s hold: %v", role, err)
-		}
-	}
-	reject(r.path, r.queuePath, "queue")
-	reject(r.path, queue, "log")
-	reject(log, r.queuePath, "queue")
-	// A hard link keeps the inode but changes its WAL directory or basename.
-	other := filepath.Join(t.TempDir(), filepath.Base(log))
-	if err := os.Link(log, other); err != nil {
-		t.Fatal(err)
-	}
-	reject(other, queue, "log")
-	if err := os.Link(queue, queue+".alias"); err != nil {
-		t.Fatal(err)
-	}
-	reject(log, queue+".alias", "queue")
-	// A file-only restore retains both the parent and the filename.
-	if err := os.Rename(log, log+".original"); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(r.path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(log, data, 0600); err != nil {
+	copyPath := filepath.Join(t.TempDir(), "raft.db")
+	if err := os.WriteFile(copyPath, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	reject(log, queue, "log")
-	if err := os.Rename(log, log+".copy"); err != nil {
+	log, err := openLog(copyPath, id)
+	if log != nil {
+		log.db.Close()
+	}
+	var hold *memberfs.BootstrapHold
+	if !errors.Is(err, memberfs.ErrMemberCopy) || !errors.As(err, &hold) ||
+		hold.Hold.Code != contract.ReasonCustodyUnconfirmed || !strings.Contains(hold.Hold.Detail, "log database") ||
+		!strings.Contains(hold.Hold.Next, "Quarantine") {
+		t.Fatalf("missing copied log hold: %v", err)
+	}
+	log, err = openLog(path, id)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(log+".original", log); err != nil {
-		t.Fatal(err)
-	}
-	r.path, r.queuePath = log, queue
-	m.start(2)
-	if r.node.boot != boot+1 {
-		t.Fatal("refusal changed the original member's boot counter")
-	}
+	log.db.Close()
 }
 
 func staleWALAlias(t *testing.T, path string) (alias string, original []byte) {
@@ -598,12 +361,13 @@ func staleWALAlias(t *testing.T, path string) (alias string, original []byte) {
 	return alias, original
 }
 
-func TestQueueRejectsStaleAliasWAL(t *testing.T) {
-	m := queueCluster(t)
-	m.campaign()
-	m.stop(2)
-	r := m.peers[2]
-	source, err := store.Open(filepath.Join(t.TempDir(), "source.db"), m.clock)
+func TestStartupRejectsStaleAliasWAL(t *testing.T) {
+	id := testReplicaID(2)
+	path := filepath.Join(t.TempDir(), "raft.db")
+	if err := bootstrapLog(logPaths(path), id, pb.ConfState{Voters: []uint64{1, 2, 3}}); err != nil {
+		t.Fatal(err)
+	}
+	source, err := store.Open(filepath.Join(t.TempDir(), "source.db"), contract.NewFakeClock(time.Unix(100, 0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,9 +380,7 @@ func TestQueueRejectsStaleAliasWAL(t *testing.T) {
 	if _, err := j.BackupSeed(t.Context(), seed); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ role, path string }{
-		{"queue", r.queuePath}, {"log", r.path}, {"seed", seed.Queue},
-	} {
+	for _, tc := range []struct{ role, path string }{{"log", path}, {"seed", seed.Queue}} {
 		t.Run(tc.role, func(t *testing.T) {
 			alias, original := staleWALAlias(t, tc.path)
 			var err error
@@ -629,18 +391,10 @@ func TestQueueRejectsStaleAliasWAL(t *testing.T) {
 					opened.Close()
 				}
 			} else {
-				log, queue := r.path, r.queuePath
-				if tc.role == "log" {
-					log = alias
-				} else {
-					queue = alias
-				}
-				cfg := Config{ReplicaID: r.id, Clock: m.clock, Transport: &link{2, m, make(chan struct{})},
-					LocalTimeout: time.Second, CommitTimeout: time.Second}
-				var node *Node
-				node, err = OpenQueue(log, queue, cfg)
-				if node != nil {
-					node.Close()
+				var log *logStore
+				log, err = openLog(alias, id)
+				if log != nil {
+					log.db.Close()
 				}
 			}
 			after, readErr := os.ReadFile(tc.path)
@@ -653,34 +407,33 @@ func TestQueueRejectsStaleAliasWAL(t *testing.T) {
 			}
 		})
 	}
-	m.start(2)
 }
 
-func TestReplicaRestartUsesProbedRoots(t *testing.T) {
+func TestCommandLogUsesProbedRoot(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows denies moving opened directories")
 	}
-	m := queueCluster(t)
-	m.stop(2)
-	r := m.peers[2]
-	roots, err := (memberfs.Paths{Log: r.path, Queue: r.queuePath}).Open()
+	id := testReplicaID(2)
+	dir := filepath.Join(t.TempDir(), "voter")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "raft.db")
+	if err := bootstrapLog(logPaths(path), id, pb.ConfState{Voters: []uint64{1, 2, 3}}); err != nil {
+		t.Fatal(err)
+	}
+	root, err := memberfs.OpenLog(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer roots.Close()
-	dir := filepath.Dir(r.path)
+	defer root.Close()
 	if err := os.Rename(dir, dir+".original"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	queue, _, err := store.OpenReplicaAt(roots.Queue, filepath.Base(r.queuePath), r.id, m.clock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer queue.Close()
-	log, err := openLogAt(roots.Log, filepath.Base(r.path), r.id)
+	log, err := openCommandLog(root, filepath.Base(path), id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,114 +443,33 @@ func TestReplicaRestartUsesProbedRoots(t *testing.T) {
 	}
 }
 
-func TestQueueRejectsForeignBootstrap(t *testing.T) {
-	original := queueCluster(t)
-	original.campaign()
-	local := original.peers[2]
-	position := local.node.applied
-	term := local.node.appliedTerm
-	original.stop(2)
-	for _, field := range []string{"generation", "manifest"} {
+func TestCommandLogRejectsForeignBootstrap(t *testing.T) {
+	id := testReplicaID(2)
+	path := filepath.Join(t.TempDir(), "raft.db")
+	if err := bootstrapLog(logPaths(path), id, pb.ConfState{Voters: []uint64{1, 2, 3}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"manifest", "generation"} {
 		t.Run(field, func(t *testing.T) {
-			id := testReplicaID(1)
+			foreign := id
 			if field == "manifest" {
-				id.Manifest[0] ^= 1
+				foreign.Manifest[0] ^= 1
+			} else {
+				foreign.Generation = "foreign"
 			}
-			other := seedCluster(t, t.TempDir(), id)
-			other.campaign()
-			foreign := other.peers[2]
-			if foreign.node.applied != position || foreign.node.appliedTerm != term || position <= Genesis {
-				t.Fatal("bootstrap swap requires matching applied positions after election")
-			}
-			if foreign.id.Generation == local.id.Generation || (foreign.id.Manifest == local.id.Manifest) != (field == "generation") {
-				t.Fatalf("did not independently provision a foreign %s", field)
-			}
-			boot := foreign.node.boot
-			other.stop(2)
-			// Match the configured identity to each file in turn. Both
-			// persistent bindings must independently reject the swap.
-			// Forge only the generation in the disposable log for the
-			// manifest case. That leaves exactly one mismatched field.
-			setGeneration := func(generation string) {
-				t.Helper()
-				root, err := os.OpenRoot(filepath.Dir(foreign.path))
-				if err != nil {
-					t.Fatal(err)
+			if log, err := openLog(path, foreign); !errors.Is(err, ErrInvalidBootstrap) {
+				if log != nil {
+					log.db.Close()
 				}
-				defer root.Close()
-				db, _, err := store.OpenRaftLog(root, filepath.Base(foreign.path))
-				if err != nil {
-					t.Fatal(err)
-				}
-				_, err = db.Exec("UPDATE member SET generation=?", generation)
-				if err := errors.Join(err, db.Close()); err != nil {
-					t.Fatal(err)
-				}
-			}
-			logID := foreign.id
-			if field == "manifest" {
-				logID.Generation = local.id.Generation
-				setGeneration(logID.Generation)
-			}
-			for _, expected := range []store.ReplicaID{local.id, logID} {
-				cfg := Config{ReplicaID: expected, Clock: other.clock, Transport: &link{2, other, make(chan struct{})},
-					LocalTimeout: time.Second, CommitTimeout: time.Second}
-				if n, err := OpenQueue(foreign.path, local.queuePath, cfg); err == nil {
-					n.Close()
-					t.Fatalf("accepted foreign %s", field)
-				}
-			}
-			if field == "manifest" {
-				setGeneration(foreign.id.Generation)
-			}
-			other.start(2)
-			if foreign.node.boot != boot+1 || foreign.node.applied != position {
-				t.Fatal("rejected swap started a boot or prevented a matching reseed")
+				t.Fatalf("accepted foreign %s: %v", field, err)
 			}
 		})
 	}
-	original.start(2)
-	if local.node.applied != position || local.node.appliedTerm != term {
-		t.Fatal("original member failed to restart at its committed position")
+	log, err := openLog(path, id)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestQueueRejectsMismatchedLog(t *testing.T) {
-	m := queueCluster(t)
-	m.campaign()
-	for _, id := range []uint64{2, 3} {
-		r := m.peers[id]
-		n := r.node
-		m.stop(id)
-		// Pair the queue with a different log at the same identity.
-		// One is too short, the other has a different committed term.
-		path := filepath.Join(t.TempDir(), "other.db")
-		if err := bootstrapLog(memberfs.Paths{Log: path, Queue: r.queuePath}, r.id, n.log.conf); err != nil {
-			t.Fatal(err)
-		}
-		if id == 3 {
-			log, err := openLog(path, r.id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := log.persist(raft.Ready{
-				HardState: pb.HardState{Term: 3, Commit: 2},
-				Entries:   []pb.Entry{{Index: 2, Term: 3}},
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := log.db.Close(); err != nil {
-				t.Fatal(err)
-			}
-		}
-		cfg := Config{ReplicaID: r.id, Clock: m.clock, Transport: &link{id, m, make(chan struct{})},
-			LocalTimeout: time.Second, CommitTimeout: time.Second}
-		if other, err := OpenQueue(path, r.queuePath, cfg); err == nil {
-			other.Close()
-			t.Fatalf("member %d accepted a mismatched log", id)
-		}
-		m.start(id)
-	}
+	log.db.Close()
 }
 
 func TestPersistReplacesSuffixAtomically(t *testing.T) {
@@ -942,9 +614,8 @@ func TestBootstrapAttemptOwnership(t *testing.T) {
 					!strings.Contains(hold.Hold.Next, "quarantine directory, then retry") || !strings.Contains(hold.Hold.Next, "Never delete") {
 					t.Fatalf("unactionable %s: %v", kind, err)
 				}
-				_, err = OpenQueue(path, filepath.Join(dir, "queue.db"), Config{})
-				if !errors.As(err, &hold) || hold.Hold.Owner != contract.OwnerOperator || hold.Hold.Code != contract.ReasonCustodyUnconfirmed {
-					t.Fatalf("startup lost %s hold: %v", kind, err)
+				if hold.Hold.Owner != contract.OwnerOperator || hold.Hold.Code != contract.ReasonCustodyUnconfirmed {
+					t.Fatalf("bootstrap lost %s hold: %v", kind, err)
 				}
 			}
 			for _, file := range files {

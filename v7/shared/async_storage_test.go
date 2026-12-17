@@ -13,7 +13,7 @@ import (
 func TestAsyncStorageOrder(t *testing.T) {
 	m := newRehearsalMember(t, 2)
 	clock := contract.NewFakeClock(time.Unix(100, 0))
-	cfg := Config{Clock: clock, Transport: &link{closed: make(chan struct{})}, ReplicaID: testReplicaID(2), LocalTimeout: time.Second, CommitTimeout: 2 * time.Second}
+	cfg := Config{Clock: clock, Disconnect: func() {}, ReplicaID: testReplicaID(2), LocalTimeout: time.Second, CommitTimeout: 2 * time.Second}
 	var sent []pb.Message
 	s, err := openAsync(t.Context(), cfg, m.log, m.preparedMember, func(msg pb.Message) error { sent = append(sent, msg); return nil })
 	if err != nil {

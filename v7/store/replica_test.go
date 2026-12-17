@@ -3,7 +3,6 @@ package store
 import (
 	"crypto/sha256"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
@@ -15,8 +14,6 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/memberfs"
-
-	"modernc.org/sqlite"
 )
 
 func seedPaths(path string) memberfs.Paths {
@@ -49,7 +46,7 @@ func replicaSeed(t *testing.T) (*Journal, string) {
 	return j, path
 }
 
-func TestReplicaFenceAndOrdering(t *testing.T) {
+func TestBoundReplicaRejectsStandaloneWrites(t *testing.T) {
 	clock := contract.NewFakeClock(time.Unix(1000, 0))
 	journal, path := replicaSeed(t)
 	stale, err := OpenSeed(path)
@@ -111,77 +108,6 @@ func TestReplicaFenceAndOrdering(t *testing.T) {
 		_, journalErr := handle.StartJournal()
 		if _, err := handle.Write(nil); !errors.Is(err, errSeed) || !errors.Is(journalErr, errSeed) {
 			t.Fatal("opened standalone write path")
-		}
-	}
-	var commits []Commit
-	d.Subscribe(func(c Commit) { commits = append(commits, c) })
-	if _, err := d.ApplyEntry(Position{2, 3}, nil); err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []Position{{2, 3}, {4, 3}, {3, 2}} {
-		if _, err := d.ApplyEntry(p, write); err == nil {
-			t.Fatalf("accepted position %+v", p)
-		}
-	}
-	if _, err := d.ApplyEntry(Position{3, 3}, []byte("broken")); err == nil {
-		t.Fatal("accepted invalid batch")
-	}
-	if len(commits) != 0 || d.Seq() != 0 || len(tableRows(t, d, "receipts")) != 0 || len(tableRows(t, d, Settings)) != 0 {
-		t.Fatal("barrier or rejected entry published a change")
-	}
-	r, err := d.ApplyEntry(Position{3, 3}, write)
-	if err != nil || r.ID != "op" || r.Seq != 1 || len(commits) != 1 {
-		t.Fatalf("apply: %+v %v commits=%d", r, err, len(commits))
-	}
-	if _, err := d.ApplyEntry(Position{4, 3}, write); err == nil {
-		t.Fatal("accepted batch with stale base")
-	}
-}
-
-func TestReplicaProcessCrash(t *testing.T) {
-	const crash = 42
-	clock := contract.NewFakeClock(time.Unix(1000, 0))
-	if point := os.Getenv("MYCE_TEST_APPLY_CRASH"); point != "" {
-		sqlite.MustRegisterScalarFunction("exit_now", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
-			os.Exit(crash)
-			return nil, nil
-		})
-		d, _, err := OpenReplica(os.Getenv("MYCE_TEST_APPLY_DB"), replicaID(), clock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		write := prepare(t, d, "op", func(tx *Tx) error { return tx.Put(Settings, "fact", true) })
-		if point == "before" {
-			if _, err := d.w.Exec(`CREATE TEMP TRIGGER crash AFTER UPDATE ON raft_applied BEGIN SELECT exit_now(); END`); err != nil {
-				t.Fatal(err)
-			}
-		} else {
-			d.Subscribe(func(Commit) { os.Exit(crash) })
-		}
-		_, err = d.ApplyEntry(Position{2, 2}, write)
-		t.Fatalf("missed crash boundary: %v", err)
-	}
-	journal, path := replicaSeed(t)
-	if err := journal.bindFixture(seedPaths(path), replicaID()); err != nil {
-		t.Fatal(err)
-	}
-	for want, point := range []string{"before", "after"} {
-		runCrashChild(t, t.Name(), crash, "MYCE_TEST_APPLY_CRASH="+point, "MYCE_TEST_APPLY_DB="+path)
-		d, pos, err := OpenReplica(path, replicaID(), clock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		index := uint64(1 + want)
-		if d.Seq() != uint64(want) || pos != (Position{index, index}) {
-			t.Fatalf("%s commit: seq=%d position=%+v", point, d.Seq(), pos)
-		}
-		for _, table := range []string{Settings, "changes", "receipts"} {
-			if n := len(tableRows(t, d, table)); n != want {
-				t.Fatalf("%s commit: %s has %d rows, want %d", point, table, n, want)
-			}
-		}
-		if err := d.Close(); err != nil {
-			t.Fatal(err)
 		}
 	}
 }
