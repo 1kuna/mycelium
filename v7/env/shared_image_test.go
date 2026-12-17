@@ -126,6 +126,8 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 		t.Fatalf("builder kept %v for peers; published %s", *share.adopted, published.Archive.SHA256)
 	}
 
+	admission := &sweeper{}
+	peer.public.sweep = admission
 	logs := &bytes.Buffer{}
 	act, err := peer.public.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe, Logs: logs})
 	if err != nil {
@@ -134,6 +136,14 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	defer peer.public.Release(act.Key)
 	if len(run.starts) != 0 {
 		t.Fatalf("peer ran installer steps %v", run.starts)
+	}
+	var publishedMarker marker
+	if err := json.Unmarshal(published.Marker, &publishedMarker); err != nil {
+		t.Fatal(err)
+	}
+	wantBytes := uint64(published.Archive.SizeBytes) + publishedMarker.Bytes
+	if len(admission.needs) != 1 || admission.needs[0] != wantBytes {
+		t.Fatalf("peer reserved %v, want %d bytes for its archive and tree", admission.needs, wantBytes)
 	}
 	if !strings.Contains(logs.String(), "fetched verified image") {
 		t.Fatalf("logs = %s", logs)

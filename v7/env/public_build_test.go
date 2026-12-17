@@ -630,13 +630,16 @@ func TestColdPublicViewUsesOrdinaryDiskAdmission(t *testing.T) {
 			cache := newCacheWithClock(t.TempDir(), need, runner, contract.SystemClock{})
 			runner.install = func(s contract.ProcessSpec) error {
 				if strings.HasPrefix(s.Workdir, filepath.Join(cache.public.root, publicBuilds)+string(os.PathSeparator)) {
+					if !slices.Equal(need.needs, []uint64{123}) {
+						t.Errorf("public installer disk admission = %v, want [123]", need.needs)
+					}
 					return errors.New("public installer refused the recipe")
 				}
 				return nil
 			}
 			req.RecordPublicEnvironment = func(string) error {
-				if scope != "shared-cold" || !slices.Equal(need.needs, []uint64{123}) {
-					t.Errorf("unexpected public build in %s with disk admission %v", scope, need.needs)
+				if scope != "shared-cold" {
+					t.Errorf("unexpected public build in %s", scope)
 				}
 				return nil
 			}

@@ -16,6 +16,7 @@ import (
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
+	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
 
@@ -356,6 +357,7 @@ type resumeInput struct {
 	contract.ResumeJobRequest
 	JobDigest      [32]byte `json:"job_digest,omitempty"`
 	ExpiryRevision uint64   `json:"expiry_revision,omitempty"`
+	term           uint64   // leadership that verified the bytes and tracked overlapping expiry
 }
 
 var errResumeExpiryMoved = errors.New("file expiry advanced during resume verification")
@@ -518,6 +520,10 @@ func (m *Member) expireFileRequest(ctx context.Context, op command.Op, body any,
 }
 
 func (m *Member) resumeVerified(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
+	term := m.LeaderTerm()
+	if term == 0 {
+		return contract.Job{}, shared.ErrUnavailable
+	}
 	check := &resumeCheck{touched: map[string]bool{}}
 	m.fileExpiry.Lock()
 	if m.resumeChecks == nil {
@@ -532,6 +538,10 @@ func (m *Member) resumeVerified(ctx context.Context, id string, r contract.Resum
 	if err != nil {
 		return contract.Job{}, err
 	}
+	if m.LeaderTerm() != term {
+		return contract.Job{}, shared.ErrUnavailable
+	}
+	input.term = term
 	if input.JobDigest != [32]byte{} && len(check.touched) != 0 {
 		for sha := range check.touched {
 			if _, used := required[sha]; used {

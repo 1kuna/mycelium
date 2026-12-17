@@ -596,13 +596,13 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 // switches the entire generation in one transaction. The caller supplies
 // an ordered decision, never the result of a partial step.
 func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
-	return s.PublishWithChanges(ctx, b, want, nil, nil)
+	return s.PublishWithChanges(ctx, b, want, nil, nil, nil)
 }
 
 // PublishWithChanges lets the owner prepare an in-memory projection from
 // the sealed generation before making it current. Install the prepared
 // projection only after PublishWithChanges succeeds.
-func (s *Store) PublishWithChanges(ctx context.Context, b Binding, want Seal, match func(Key) bool, prepare func(*View, []Key) error) error {
+func (s *Store) PublishWithChanges(ctx context.Context, b Binding, want Seal, match func(Key) bool, prepare func(*View, []Key) error, projection func() any) error {
 	if !s.writer.TryLock() {
 		return busy("writer busy")
 	}
@@ -681,7 +681,11 @@ func (s *Store) PublishWithChanges(ctx context.Context, b Binding, want Seal, ma
 	if !known {
 		added = want.Root.Bytes
 	}
-	s.publish(generation{id: c.Generation, Root: want.Root}, added)
+	g := generation{id: c.Generation, Root: want.Root}
+	if projection != nil {
+		g.projection = projection()
+	}
+	s.publish(g, added)
 	return nil
 }
 

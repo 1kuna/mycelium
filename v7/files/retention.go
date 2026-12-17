@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -210,14 +211,31 @@ func (m *Mirror) watch(ctx context.Context, q contract.Queue, reader checkpointR
 	for {
 		var retry <-chan time.Time
 		var hold *nasFloorError
+		changed := false
+		checkChanges := func() bool {
+			for {
+				select {
+				case e, ok := <-events.Events:
+					if !ok {
+						return true // let the subscription loop report the closure
+					}
+					if e.Kind == "job" {
+						changed = true
+						return true
+					}
+				default:
+					return false
+				}
+			}
+		}
 		if !fresh {
 			retry = m.clock.After(mirrorRetry)
-		} else if err := m.passView(ctx, v, reader); err != nil && ctx.Err() == nil {
+		} else if err := m.passView(ctx, v, reader, checkChanges); err != nil && ctx.Err() == nil {
 			log.Printf("queue: checkpoint mirror: %v", err)
 			errors.As(err, &hold)
 			retry = m.clock.After(mirrorRetry)
 		}
-		for changed := false; !changed; {
+		for !changed {
 			select {
 			case <-ctx.Done():
 				return nil
@@ -311,16 +329,16 @@ func (m *Mirror) moved() {
 // folder of a job whose retained files expired. It reads the store and
 // writes the NAS, so it runs beside the queue, never under its lock.
 func (m *Mirror) Pass(ctx context.Context, v contract.View) error {
-	return m.passView(ctx, v, nil)
+	return m.passView(ctx, v, nil, nil)
 }
 
-func (m *Mirror) passView(ctx context.Context, v contract.View, reader checkpointReader) error {
+func (m *Mirror) passView(ctx context.Context, v contract.View, reader checkpointReader, changed func() bool) error {
 	m.pass.Lock()
 	defer m.pass.Unlock()
 	m.mu.Lock()
 	m.running, m.progress = true, m.clock.Now()
 	m.mu.Unlock()
-	hold, err := m.passLocked(ctx, v, reader)
+	hold, err := m.passLocked(ctx, v, reader, changed)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.running = false
@@ -342,7 +360,7 @@ func (m *Mirror) passView(ctx context.Context, v contract.View, reader checkpoin
 	return err
 }
 
-func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpointReader) (*nasFloorError, error) {
+func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpointReader, changed func() bool) (*nasFloorError, error) {
 	root, checkpoints, err := m.openDestination()
 	if err != nil {
 		m.checkpoints = nil
@@ -367,7 +385,7 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 		id, dir       string
 		cp, published contract.FileCheckpoint
 	}
-	var pending, retries []pendingMirror
+	var pending, retries, publishedChecks []pendingMirror
 	var failures []error
 	// Reclaim expired mirrors and abandoned writes before admitting any
 	// new copies. Keep the previous publication until its successor lands.
@@ -388,9 +406,19 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 			continue
 		}
 		cp := j.ResumeFiles
-		if cp == nil || cp.Generation <= m.done[j.ID] {
+		if cp == nil {
 			delete(m.repair, j.ID)
 			continue
+		}
+		if cp.Generation <= m.done[j.ID] {
+			_, err := root.Stat(filepath.Join(dir, "checkpoint.json"))
+			if !missing(err) {
+				failures = append(failures, err)
+				m.recordFailure(j.ID, err)
+				continue
+			}
+			delete(m.done, j.ID)
+			delete(m.repair, j.ID)
 		}
 		published, err := prepareMirror(root, dir, cp.Generation)
 		if err != nil {
@@ -403,7 +431,9 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 			m.mu.Lock()
 			_, failed := m.failures[j.ID]
 			m.mu.Unlock()
-			if failed {
+			if cp.Generation == published.Generation {
+				publishedChecks = append(publishedChecks, item)
+			} else if failed {
 				retries = append(retries, item)
 			} else {
 				pending = append(pending, item)
@@ -412,8 +442,13 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 	}
 	var hold *nasFloorError
 	var heldJobs []contract.CheckpointMirrorHold
-	// Give jobs without an outstanding failure first use of reclaimed space.
-	for _, item := range append(pending, retries...) {
+	// Publish newly accepted generations before rechecking a generation
+	// already on disk. Give new jobs first use of reclaimed space.
+	for i, item := range slices.Concat(pending, retries, publishedChecks) {
+		// Finish one recheck per pass even under continuous arrivals.
+		if i > len(pending)+len(retries) && changed != nil && changed() {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			failures = append(failures, err)
 			break

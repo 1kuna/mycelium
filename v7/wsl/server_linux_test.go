@@ -2,12 +2,14 @@ package wsl
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/rpc"
 	"net/rpc/jsonrpc"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -91,8 +93,9 @@ func connectBridge(t *testing.T, server *rpc.Server) guestCall {
 
 type guestRunner struct {
 	contract.Runner
-	call            guestCall
-	stopAfterCommit context.CancelFunc
+	call          guestCall
+	stopAfterWait context.CancelFunc
+	collected     context.CancelFunc
 }
 
 func (r guestRunner) Start(ctx context.Context, local contract.ProcessSpec) (contract.Process, error) {
@@ -103,10 +106,14 @@ func (r guestRunner) Start(ctx context.Context, local contract.ProcessSpec) (con
 	if err != nil {
 		return nil, err
 	}
-	if r.stopAfterCommit != nil {
-		r.stopAfterCommit()
+	if r.stopAfterWait != nil {
+		p := newProcess(ctx, r.call, contract.SystemClock{}, "attempt", c)
+		p.watch(nil, 0)
+		r.stopAfterWait()
 	}
-	return &testProcess{custody: c}, nil // worker exits without collecting the guest result
+	// The worker stops after the watch has observed the refusal but before
+	// the worker's attempt goroutine can journal it.
+	return &testProcess{custody: c}, nil
 }
 
 func (r guestRunner) Adopt(ctx context.Context, c contract.Custody, _ io.Writer, _ int64) (contract.Process, error) {
@@ -116,25 +123,32 @@ func (r guestRunner) Adopt(ctx context.Context, c contract.Custody, _ io.Writer,
 	if err := r.call(ctx, "Adopt", Resume{"restart", guest}, new(bool)); err != nil {
 		return nil, err
 	}
-	var exit contract.Exit
-	if err := r.call(ctx, "Wait", "restart", &exit); err != nil {
-		return nil, err
-	}
-	p := &testProcess{custody: c, done: make(chan contract.Exit, 1)}
-	p.done <- exit
+	p := newProcess(ctx, r.call, contract.SystemClock{}, "restart", c)
+	p.watch(nil, 0)
 	return p, nil
+}
+
+func (r guestRunner) AcknowledgeExit(ctx context.Context, id string) error {
+	err := r.call(ctx, "Forget", id, new(bool))
+	if err == nil && r.collected != nil {
+		r.collected()
+	}
+	return err
 }
 
 type settlement struct {
 	contract.Queue
-	released chan contract.AttemptReport
-	settled  context.CancelFunc
+	released  chan contract.AttemptReport
+	completed chan contract.AttemptResult
 }
 
 func (s settlement) Complete(ctx context.Context, res contract.AttemptResult) error {
 	err := s.Queue.Complete(ctx, res)
-	if err == nil && s.settled != nil {
-		s.settled()
+	if err == nil && s.completed != nil {
+		select {
+		case s.completed <- res:
+		case <-ctx.Done():
+		}
 	}
 	return err
 }
@@ -293,7 +307,7 @@ func TestGuestReservationDuringPrepare(t *testing.T) {
 			defer cancel()
 			server := &testRunner{}
 			api := &guestAdmission{paired: make(chan struct{}), cancel: cancel}
-			runner := preparingGuest{guestRunner: guestRunner{call: bridge(t, server), stopAfterCommit: cancel}, paired: api.paired, ctx: ctx}
+			runner := preparingGuest{guestRunner: guestRunner{call: bridge(t, server), stopAfterWait: cancel}, paired: api.paired, ctx: ctx}
 			sweep := files.NewSweeper(0)
 			transfer := files.NewTransfer("", "", nil)
 			cache := t.TempDir()
@@ -416,7 +430,7 @@ func TestWorkerRestartBeforeGuestFailureCollection(t *testing.T) {
 	cfg := dev.WorkerConfig{
 		Node:  contract.NodeConfig{Host: "worker", StateRoot: filepath.Join(root, "state"), CacheRoot: filepath.Join(root, "cache")},
 		Clock: clock, Prober: probe.Fake(4, 8, nil), Transfer: files.NewTransfer("", "", nil),
-		API: node.Queue, Runner: guestRunner{call: connectBridge(t, server), stopAfterCommit: stop},
+		API: node.Queue, Runner: guestRunner{call: connectBridge(t, server), stopAfterWait: stop},
 		Bound: func() {
 			if err := node.Queue.Tick(ctx); err != nil {
 				t.Error(err)
@@ -428,15 +442,43 @@ func TestWorkerRestartBeforeGuestFailureCollection(t *testing.T) {
 	}
 	restarted, settled := context.WithCancel(ctx)
 	defer settled()
-	cfg.API = settlement{Queue: node.Queue, settled: settled}
-	cfg.Runner = guestRunner{call: connectBridge(t, server)}
+	restartCall := connectBridge(t, server)
+	checkJournal := func(ctx context.Context, method string, in, out any) error {
+		if method == "Forget" {
+			data, err := os.ReadFile(filepath.Join(cfg.Node.StateRoot, "custody", job.ID+"-1.json"))
+			if err != nil {
+				return err
+			}
+			var journal struct {
+				Result      *contract.AttemptResult `json:"result"`
+				ExitReceipt string                  `json:"exit_receipt"`
+			}
+			if err := json.Unmarshal(data, &journal); err != nil {
+				return err
+			}
+			if journal.ExitReceipt != in || journal.Result == nil || journal.Result.Cause == nil || *journal.Result.Cause != want {
+				return errors.New("bridge collection preceded the exact durable refusal")
+			}
+		}
+		return restartCall(ctx, method, in, out)
+	}
+	completed := make(chan contract.AttemptResult, 1)
+	cfg.API = settlement{Queue: node.Queue, completed: completed}
+	cfg.Runner = guestRunner{call: checkJournal, collected: settled}
 	cfg.Bound = nil
 	if err := dev.RunWorker(restarted, cfg); err != nil {
 		t.Fatal(err)
 	}
-	got, err := node.Queue.Job(ctx, job.ID)
-	if err != nil || got.ExecutionCause == nil || *got.ExecutionCause != want || got.Losses != 0 || got.State != contract.StateQueued {
-		t.Fatalf("settlement after restart: %s, cause %+v, losses %d, err %v", got.State, got.ExecutionCause, got.Losses, err)
+	select {
+	case res := <-completed:
+		if res.Ref.Job != job.ID || res.Cause == nil || *res.Cause != want || res.StartedAt != nil {
+			t.Fatalf("settlement after restart: %+v, cause %+v", res, res.Cause)
+		}
+	default:
+		t.Fatal("the queue did not settle the recovered refusal")
+	}
+	if err := restartCall(ctx, "Wait", "restart", new(contract.Exit)); err == nil {
+		t.Fatal("the guest retained the journaled refusal")
 	}
 }
 

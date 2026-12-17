@@ -49,8 +49,9 @@ type record struct {
 	Deletion              *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
 	// LogBase is the log spool's length when the tree started: what came
 	// before (environment preparation) is not in the supervisor's log.
-	LogBase int64                   `json:"log_base,omitempty"`
-	Result  *contract.AttemptResult `json:"result,omitempty"` // set once settled, before delivery
+	LogBase     int64                   `json:"log_base,omitempty"`
+	Result      *contract.AttemptResult `json:"result,omitempty"`       // set once settled, before delivery
+	ExitReceipt string                  `json:"exit_receipt,omitempty"` // runtime record to collect after journaling Result
 }
 
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }

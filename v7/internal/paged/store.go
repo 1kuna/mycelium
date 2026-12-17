@@ -126,6 +126,7 @@ type Root struct {
 type generation struct {
 	id int64
 	Root
+	projection any
 }
 
 type Limits struct {
@@ -410,6 +411,13 @@ func (s *Store) synchronous(full bool) error {
 	}
 	_, err := s.db.Exec("PRAGMA synchronous=" + mode)
 	return err
+}
+
+// CurrentProjection exposes the immutable in-memory projection of the head.
+func (s *Store) CurrentProjection() any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.head.projection
 }
 
 func (s *Store) Current() Root {

@@ -831,10 +831,7 @@ func controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecut
 }
 
 func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
-	if control := e.control.Load(); control != nil {
-		if control.index != v.Root().Index {
-			return nil, nil, planHistory{}, paged.ErrBase
-		}
+	if control, _ := v.Projection().(*plannerState); control != nil {
 		q, p, h := controlPlanImage(control, f)
 		return q, p, h, nil
 	}
