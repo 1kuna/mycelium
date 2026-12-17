@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -763,6 +764,11 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 	if err != nil {
 		return err
 	}
+	// SQLite and database/sql each allocate a copy of every blob. On a
+	// single Go execution thread this loop can outpace concurrent GC.
+	// Give it a turn after each read reservation's worth of data, once
+	// SQLite has released the row.
+	yield := v.step == nil && v.seed == nil && end-offset > streamBytes && runtime.GOMAXPROCS(0) == 1
 	for offset < end {
 		var page []byte
 		err := v.sql().QueryRowContext(v.ctx, "SELECT data FROM pages WHERE object=? AND n=?", id, offset/PageSize).Scan(&page)
@@ -786,6 +792,9 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 			return err
 		}
 		offset += int64(len(page))
+		if yield && offset < end && offset%streamBytes == 0 {
+			runtime.Gosched()
+		}
 	}
 	if partial != nil {
 		if offset < r.Size {
