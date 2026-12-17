@@ -314,3 +314,51 @@ func TestSmokeRunsTheFrozenEntryOffline(t *testing.T) {
 		t.Fatal("smoke reached the network")
 	}
 }
+
+func TestConcurrentFreezeReconcilesKey(t *testing.T) {
+	t.Chdir(project(t, "synth", true))
+	type result struct {
+		sub     contract.Submission
+		release func()
+		err     error
+	}
+	start, results := make(chan struct{}), make(chan result, 2)
+	for range 2 {
+		go func() {
+			<-start
+			sub, release, err := LockEntry(t.Context(), "", "", contract.Overrides{Key: "shared"})
+			results <- result{sub, release, err}
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	for _, got := range []result{first, second} {
+		if got.release != nil {
+			t.Cleanup(got.release)
+		}
+		if got.err != nil {
+			t.Error(got.err)
+		}
+	}
+	if t.Failed() {
+		return
+	}
+	if first.sub.Receipt != second.sub.Receipt || first.sub.Source != second.sub.Source {
+		t.Fatal("concurrent freezes published different staging for the same key")
+	}
+	if err := RecordJob(first.sub.Receipt, contract.Job{ID: "shared-job", State: contract.StateQueued}); err != nil {
+		t.Fatal(err)
+	}
+	first.release()
+	if _, err := os.Stat(second.sub.Source); err != nil {
+		t.Fatal(err)
+	}
+	second.release()
+	if _, err := os.Stat(first.sub.Source); !os.IsNotExist(err) {
+		t.Fatalf("acknowledged staging still exists: %v", err)
+	}
+	stages, err := filepath.Glob(filepath.Join(".mycelium", "receipts", ".freeze-*"))
+	if err != nil || len(stages) != 0 {
+		t.Fatalf("unpublished freezes remain: %v %v", stages, err)
+	}
+}
