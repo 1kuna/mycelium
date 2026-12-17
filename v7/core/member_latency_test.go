@@ -72,7 +72,7 @@ func latencyMember(t *testing.T, finished, wideRetainedJobs int, setup ...func(*
 	build := time.Now()
 	must(t, e.primePlanner(ctx, 2))
 	ready := time.Now()
-	state := e.control.Load()
+	state := e.planner()
 	t.Logf("startup priming %v after seed conversion, including %v for the control image (%d live job rows, %d observations)", ready.Sub(start), ready.Sub(build), len(state.jobs), len(state.obs))
 	m := readMember(t, env, e)
 	m.cluster = "test"
@@ -297,7 +297,7 @@ func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
 		Checkpoint: contract.FileCheckpoint{Generation: 1, Files: checkpoint},
 	})
 	must(t, err)
-	entry := x.control.Load().byID[job.ID]
+	entry := x.planner().byID[job.ID]
 	if !ack.Accepted || entry == nil || entry.job.Checkpoint == nil || !maps.Equal(entry.job.Checkpoint.Files, checkpoint) {
 		t.Fatal("control image lost the accepted checkpoint files")
 	}
@@ -306,13 +306,13 @@ func TestMemberPublishesMountedManifestsFromDecision(t *testing.T) {
 		Ref: attempt, Machine: "worker", Session: "first", ExitCode: &code,
 		Outcome: contract.OutcomeAccepted, Success: true, Released: true, Outputs: outputs,
 	}))
-	entry = x.control.Load().byID[dependent.ID]
+	entry = x.planner().byID[dependent.ID]
 	if entry == nil || entry.job.Dependency == nil || !maps.Equal(entry.job.Dependency.Files, inputs) {
 		t.Fatal("control image lost the resolved dependency files")
 	}
 	late, err := m.Submit(ctx, contract.SubmitRequest{Spec: consumer})
 	must(t, err)
-	entry = x.control.Load().byID[late.ID]
+	entry = x.planner().byID[late.ID]
 	if entry == nil || entry.job.Dependency == nil || !maps.Equal(entry.job.Dependency.Files, inputs) {
 		t.Fatal("control image lost the dependency files for a late submission")
 	}
@@ -493,7 +493,7 @@ func completionWithResponsePoolsHeld(t *testing.T, inputs int) uint64 {
 			t.Fatalf("expected one queued sibling after starting %s", runningRef.Job)
 		}
 	})
-	piece := m.exec.control.Load().byID[runningRef.Job].job.Spec.Files["inputs/0000.csv"]
+	piece := m.exec.planner().byID[runningRef.Job].job.Spec.Files["inputs/0000.csv"]
 	const peak = 2 << 30
 	var completedAt time.Time
 	timing := &observedDecisions{memberOwner: m.memberOwner, beforePlan: func(ctx context.Context) error {

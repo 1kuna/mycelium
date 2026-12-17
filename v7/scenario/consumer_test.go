@@ -452,7 +452,7 @@ func TestCompletionWebhook(t *testing.T) {
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
 	deliveries := f.completionReceiver()
-	finish := func(key string) string {
+	finish := func(key string, exitCode int) string {
 		t.Helper()
 		s := keyed(command("notified"), key)
 		s.Project = "proj"
@@ -461,18 +461,22 @@ func TestCompletionWebhook(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.until("it runs", m.runsAny(j.ID))
-		if err := m.exit(j.ID, 0, nil); err != nil {
+		if err := m.exit(j.ID, exitCode, nil); err != nil {
 			t.Fatal(err)
 		}
 		return j.ID
 	}
 
 	stop := f.startDelivery()
-	id := finish("hook-1")
+	id := finish("hook-1", 23)
 	event := nextCompletion(t, deliveries)
 	stop() // flush the acknowledgement to disk before reopening the queue
-	if event["delivery_id"] != "job-completion/"+id || event["status"] != "succeeded" || event["job_id"] != id {
+	if event["delivery_id"] != "job-completion/"+id || event["status"] != "failed" || event["job_id"] != id {
 		t.Fatalf("delivery %v", event)
+	}
+	if event["diagnostic_code"] != "command_failed" || event["reason"] != "the command exited with code 23" ||
+		event["next"] != "read myce logs "+id+", fix the reported cause and resubmit" {
+		t.Fatalf("failure delivery did not identify the error and next action: %v", event)
 	}
 	for _, field := range []string{"key", "submission_key"} {
 		if _, exists := event[field]; exists {
@@ -484,11 +488,11 @@ func TestCompletionWebhook(t *testing.T) {
 	f.wait(5 * time.Second)
 	// The same receiver sees its oldest pending completion first. A second
 	// job proves that the restarted sender actually ran a delivery pass.
-	next := finish("hook-2")
+	next := finish("hook-2", 0)
 	stop = f.startDelivery()
 	event = nextCompletion(t, deliveries)
 	stop()
-	if event["delivery_id"] != "job-completion/"+next || len(deliveries) != 0 {
+	if event["delivery_id"] != "job-completion/"+next || event["status"] != "succeeded" || len(deliveries) != 0 {
 		t.Fatalf("expected only the new completion after restart, got %v and %d more", event, len(deliveries))
 	}
 }
