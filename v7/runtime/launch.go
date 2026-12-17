@@ -41,6 +41,12 @@ func processStartError(err error) error {
 			Reason: "waiting for the operating system to make room for a new process",
 		}, Err: err}
 	}
+	if executableSharingError(err) {
+		return &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: contract.CauseSupervisorExecutableBusy,
+			Reason: "waiting for the operating system to release the supervisor executable",
+		}, Err: err}
+	}
 	return launchError(err, launchUnavailable)
 }
 

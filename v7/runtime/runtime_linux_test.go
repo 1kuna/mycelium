@@ -19,6 +19,35 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestSupervisorExecutableRecoversAfterWriterCloses(t *testing.T) {
+	body, err := os.ReadFile("/bin/true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(t.TempDir(), "supervisor")
+	if err := os.WriteFile(exe, body, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := os.OpenFile(exe, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	cmd := exec.CommandContext(t.Context(), exe)
+	_, _, _, err = startSupervisorCommand(cmd, nil, nil, os.Pipe)
+	var failure *contract.CauseError
+	if cmd.Process != nil || !errors.Is(err, syscall.ETXTBSY) || !errors.As(err, &failure) ||
+		failure.Cause.Code != contract.CauseSupervisorExecutableBusy {
+		t.Fatalf("expected a pre-custody sharing conflict: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.CommandContext(t.Context(), exe).Run(); err != nil {
+		t.Fatalf("execute after the writer released the file: %v", err)
+	}
+}
+
 func TestCgroupKillReportsBlockedDrain(t *testing.T) {
 	for _, state := range []string{"D", "R"} {
 		t.Run(state, func(t *testing.T) {
