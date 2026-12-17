@@ -215,14 +215,31 @@ func (m *Mirror) watch(ctx context.Context, q contract.Queue, reader checkpointR
 	for {
 		var retry <-chan time.Time
 		var hold *nasFloorError
+		changed := false
+		checkChanges := func() bool {
+			for {
+				select {
+				case e, ok := <-events.Events:
+					if !ok {
+						return true // let the subscription loop report the closure
+					}
+					if e.Kind == "job" {
+						changed = true
+						return true
+					}
+				default:
+					return false
+				}
+			}
+		}
 		if !fresh {
 			retry = m.clock.After(mirrorRetry)
-		} else if err := m.passView(ctx, v, reader); err != nil && ctx.Err() == nil {
+		} else if err := m.passView(ctx, v, reader, checkChanges); err != nil && ctx.Err() == nil {
 			log.Printf("queue: checkpoint mirror: %v", err)
 			errors.As(err, &hold)
 			retry = m.clock.After(mirrorRetry)
 		}
-		for changed := false; !changed; {
+		for !changed {
 			select {
 			case <-ctx.Done():
 				return nil
@@ -316,16 +333,16 @@ func (m *Mirror) moved() {
 // folder of a job whose retained files expired. It reads the store and
 // writes the NAS, so it runs beside the queue, never under its lock.
 func (m *Mirror) Pass(ctx context.Context, v contract.View) error {
-	return m.passView(ctx, v, nil)
+	return m.passView(ctx, v, nil, nil)
 }
 
-func (m *Mirror) passView(ctx context.Context, v contract.View, reader checkpointReader) error {
+func (m *Mirror) passView(ctx context.Context, v contract.View, reader checkpointReader, changed func() bool) error {
 	m.pass.Lock()
 	defer m.pass.Unlock()
 	m.mu.Lock()
 	m.running, m.progress = true, m.clock.Now()
 	m.mu.Unlock()
-	hold, err := m.passLocked(ctx, v, reader)
+	hold, err := m.passLocked(ctx, v, reader, changed)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.running = false
@@ -348,7 +365,7 @@ func (m *Mirror) passView(ctx context.Context, v contract.View, reader checkpoin
 	return err
 }
 
-func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpointReader) (*nasFloorError, error) {
+func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpointReader, changed func() bool) (*nasFloorError, error) {
 	root, checkpoints, err := m.openDestination()
 	if err != nil {
 		m.checkpoints = nil
@@ -398,7 +415,7 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 		queued        time.Time
 	}
 	now := m.clock.Now()
-	var pending []pendingMirror
+	var pending, publishedChecks []pendingMirror
 	var failures []error
 	// Reclaim expired mirrors and abandoned writes before admitting any
 	// new copies. Keep the previous publication until its successor lands.
@@ -440,25 +457,36 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 			continue
 		}
 		if cp.Generation >= published.Generation {
+			m.mu.Lock()
+			failedAt := m.failures[j.ID]
+			m.mu.Unlock()
 			queued := j.Queued
 			if queued.IsZero() {
-				m.mu.Lock()
-				queued = m.failures[j.ID]
-				m.mu.Unlock()
+				queued = failedAt
 				if queued.IsZero() {
 					queued = now
 				}
 			}
-			pending = append(pending, pendingMirror{j.ID, dir, *cp, published, queued})
+			item := pendingMirror{j.ID, dir, *cp, published, queued}
+			if cp.Generation == published.Generation && failedAt.IsZero() {
+				publishedChecks = append(publishedChecks, item)
+			} else {
+				pending = append(pending, item)
+			}
 		}
 	}
 	var hold *nasFloorError
 	var heldJobs []contract.CheckpointMirrorHold
 	var heldCount, required uint64
 	const sampleSize = 3
-	// Established work keeps its place when new jobs arrive between retries.
+	// New copies and known repairs go before routine rechecks. Within
+	// that group, established work keeps its place during turnover.
 	slices.SortStableFunc(pending, func(a, b pendingMirror) int { return a.queued.Compare(b.queued) })
-	for _, item := range pending {
+	for i, item := range slices.Concat(pending, publishedChecks) {
+		// Finish one recheck per pass even under continuous arrivals.
+		if i > len(pending) && changed != nil && changed() {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			failures = append(failures, err)
 			break

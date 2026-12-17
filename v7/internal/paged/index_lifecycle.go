@@ -13,6 +13,12 @@ import (
 // An interrupted build has no indexed row. Rebuild only that unpublished
 // side index. Positive generations keep their original facts for replay.
 func (s *Store) PrepareIndex(ctx context.Context) error {
+	s.mu.Lock()
+	indexed := s.head.id < 0
+	s.mu.Unlock()
+	if indexed {
+		return nil
+	}
 	if !s.writer.TryLock() {
 		return busy("writer busy")
 	}

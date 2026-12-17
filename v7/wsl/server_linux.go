@@ -334,7 +334,14 @@ func (b *Server) Wait(id string, exit *contract.Exit) error {
 
 func (b *Server) Forget(id string, _ *bool) error {
 	b.mu.Lock()
-	delete(b.processes, id)
+	if p := b.processes[id]; p != nil {
+		custody := p.Custody()
+		for name, other := range b.processes {
+			if other.Custody() == custody {
+				delete(b.processes, name)
+			}
+		}
+	}
 	if d := b.decisions[id]; d != nil && d.failed != nil {
 		delete(b.decisions, id)
 	}

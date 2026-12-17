@@ -787,7 +787,8 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		return contract.Activation{}, err
 	}
 	defer unlock()
-	if err := c.checkCachedWheels(ctx, r.Key, logs); err != nil {
+	m, err := c.readCheckedWheels(ctx, r.Key, logs)
+	if err != nil {
 		return contract.Activation{}, err
 	}
 	c.mu.Lock()
@@ -801,7 +802,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 	}()
 
-	if m, err := readMarker(dir); err == nil && m.matches(r) {
+	if m.matches(r) {
 		now := time.Now()
 		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
 		if req.BackgroundRAM == 0 {
@@ -827,15 +828,9 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	if need == 0 {
 		need = r.BuildDisk(nil)
 	}
-	if req.ViewRoot != "" && c.public != nil {
-		if c.sweep != nil {
-			if err := files.CheckHeadroom(ctx, c.sweep, c.root, need); err != nil {
-				return contract.Activation{}, err
-			}
-		}
-	}
 	if req.ViewRoot != "" {
 		req.Recipe.Key = publicRecipeKey(r)
+		req.Recipe.StagingEstimate = need
 		act, viewErr := c.public.preparePublic(ctx, req)
 		if viewErr == nil {
 			c.mu.Lock()
@@ -860,7 +855,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 		defer hold.Release()
 	}
-	m, err := c.build(ctx, r, req, logs, hold)
+	m, err = c.build(ctx, r, req, logs, hold)
 	if err != nil {
 		return contract.Activation{ViewReason: viewReason}, err
 	}
