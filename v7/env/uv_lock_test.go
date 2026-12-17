@@ -80,12 +80,25 @@ const uvUnavailableFixture = "  × Failed to download `fixture==1.0`\n" +
 	"  ╰─▶ HTTP status server error (503 Service Unavailable) for url\n" +
 	"      (https://files.pythonhosted.org/fixture.whl)\n"
 
+const uvConnectRefusedFixture = "error: Failed to fetch: `https://example.invalid/simple/fixture/`\n" +
+	"  Caused by: error sending request for url (https://example.invalid/simple/fixture/)\n" +
+	"  Caused by: client error (Connect)\n" +
+	"  Caused by: tcp connect error\n" +
+	"  Caused by: Connection refused (os error 61)\n"
+
 func TestUVRegistryWaitsForRecovery(t *testing.T) {
-	t.Run("foreground", func(t *testing.T) { testUVRegistryWaitsForRecovery(t, 0) })
-	t.Run("background", func(t *testing.T) { testUVRegistryWaitsForRecovery(t, 1<<30) })
+	for _, fixture := range []struct{ name, output string }{
+		{"service unavailable", uvUnavailableFixture},
+		{"connection refused", uvConnectRefusedFixture},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			t.Run("foreground", func(t *testing.T) { testUVRegistryWaitsForRecovery(t, fixture.output, 0) })
+			t.Run("background", func(t *testing.T) { testUVRegistryWaitsForRecovery(t, fixture.output, 1<<30) })
+		})
+	}
 }
 
-func testUVRegistryWaitsForRecovery(t *testing.T, backgroundRAM uint64) {
+func testUVRegistryWaitsForRecovery(t *testing.T, output string, backgroundRAM uint64) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		req := uvRecipe(t)
@@ -101,8 +114,8 @@ func testUVRegistryWaitsForRecovery(t *testing.T, backgroundRAM uint64) {
 			if recovered.Load() {
 				return nil
 			}
-			fmt.Fprint(spec.Logs, uvUnavailableFixture)
-			return &buildStepExit{exit: contract.Exit{Code: 1}, tail: uvUnavailableFixture}
+			fmt.Fprint(spec.Logs, output)
+			return &buildStepExit{exit: contract.Exit{Code: 1}, tail: output}
 		}}
 		cache := New(t.TempDir(), nil, runner)
 		ctx, cancel := context.WithCancel(t.Context())

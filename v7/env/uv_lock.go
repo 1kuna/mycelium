@@ -22,9 +22,14 @@ var uvLockTimeout = regexp.MustCompile("Timeout \\([0-9]+s\\) when waiting for l
 // and a branch marker when it adds a package name to a download error.
 var uvRegistryOutage = regexp.MustCompile(`(?m)^[ \t]*(?:Caused by:|[├╰]─▶) HTTP status server error \((?:500|502|503|504) [^)\r\n]+\) for url(?:[ \t(]|\r?$)`)
 var uvRequestFailure = regexp.MustCompile(`(?m)^(?:error: Request failed after [0-9]+ retries\r?$|  × Failed to download )`)
+var uvRegistryConnectRefused = regexp.MustCompile("(?m)^error: Failed to fetch: `https?://[^`\\r\\n]+`\\r?\\n" +
+	`[ \t]+Caused by: error sending request for url \(https?://[^\r\n]+\)\r?\n` +
+	`[ \t]+Caused by: client error \(Connect\)\r?\n` +
+	`[ \t]+Caused by: tcp connect error\r?\n` +
+	`[ \t]+Caused by: Connection refused \(os error [0-9]+\)\r?$`)
 
 func failedUVRegistryRequest(output []byte) bool {
-	return uvRequestFailure.Match(output) && uvRegistryOutage.Match(output)
+	return uvRequestFailure.Match(output) && uvRegistryOutage.Match(output) || uvRegistryConnectRefused.Match(output)
 }
 
 // Keep the same installer step through a proven lock wait or registry outage.
