@@ -11,14 +11,14 @@ Give Mycelium a command and its real requirements. Mycelium chooses the machine,
 
 | Work | Command |
 | --- | --- |
-| One-off using tools already on the workers | `myce run -- COMMAND ARGS` |
+| One-off using tools already on the workers | `myce run --wait -- COMMAND ARGS` |
 | Existing project, from its root | `myce run` for its default or sole entry, or `myce run --entry NAME` to select an entry or pass it arguments |
 | Project or script without an entry | [Create one with `myce init`](setup-project.md#try-a-fresh-project-on-a-laptop) |
 
 A one-off runs in an empty job directory and is CPU-only by default. Use an entry for project files or dependencies. Entries normally send committed Git `HEAD` with the project's lock and output declarations. [Runnable examples](references/quickstart.md) · [Inputs, arguments and pieces](references/submit.md)
 
-- **Get the answer now.** An inline command streams logs by default. Use `myce run --out DIR` (add `--entry NAME` if needed) to wait and fetch a project's declared outputs. For inline files, declare each with `--output NAME` and add `--out DIR`. Use `--wait` for entry logs without downloads. An explicit `--wait` or `--out` takes precedence over the inherited completion receiver.
-- **Let completion wake the project.** Use the registered receiver in `MYCE_NOTIFY`, or pass `--notify TARGET` if it isn't set. Keep the job ID and hand it back. For a one-off file, pass `--output NAME` to keep it for retrieval on completion. [Receiver setup and wake payload](t3-binding.md)
+- **Get the answer now.** Without a receiver, an inline command streams logs by default. If `MYCE_NOTIFY` is set, pass `--wait` to stream logs and return the command's exit code. Use `myce run --out DIR` (add `--entry NAME` if needed) to wait and fetch a project's declared outputs. For inline files, add `--output NAME` for each file. Both `--wait` and `--out` override the inherited receiver.
+- **Let completion wake the project.** Use `MYCE_NOTIFY`, or pass `--notify TARGET` if it isn't set. Entries use the adapter's project. For inline commands, use `myce run --project PROJECT -- COMMAND ARGS` so the queue looks up the receiver in that project. Inline commands otherwise use the `default` project. Add `--output NAME` to keep a file for retrieval on completion. Keep the job ID and hand it back. [Receiver setup and wake payload](t3-binding.md)
 - **Fetch on completion.** Run `myce result JOB_ID --out DIR` on success, within 72 hours by default. Mycelium checks each file's size and SHA-256. Check the content for the task. Use `myce wait JOB_ID` for a submitted job when you need to wait in the shell. [Results and retention](references/results.md)
 - **Recover an interrupted submission.** Keep the job ID and key. Repeat the same command with the same key and receiver if the reply was lost. Entries derive a key from the work and adopt the same job on repeat. For a deliberate rerun of identical work use a new `--key`. [Submission identity](references/submit.md#source-and-keys)
 
@@ -40,7 +40,7 @@ Size inference from the nearest measured job with comparable model, precision, c
 
 Ordinary jobs use `normal`. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services. [Classes and preemption](references/waiting.md#classes-and-preemption)
 
-## 5. Save progress
+## Save progress
 
 For an existing adapter, follow the [checkpoint recipe](references/execution.md#checkpoints). In a fresh project without an adapter, use `myce init --resumable --entry train -- python train.py`.
 

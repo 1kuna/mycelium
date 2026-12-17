@@ -5,7 +5,7 @@ with `myce run --entry NAME`.
 
 | Need | Use |
 | --- | --- |
-| One installed command | `myce run -- CMD` |
+| One installed command | `myce run --wait -- CMD` |
 | Reusable project work | `myce init`, then `myce run --out DIR` |
 | A spec built in code | `myce submit job.yaml` or Python `client.submit(spec)` ([jobs](jobs.md)) |
 | A retired profile | [Move it to an entry](#move-profiles-to-entries) |
@@ -178,7 +178,10 @@ returned job ID. The queue posts the terminal event and retries receiver
 failures with the same `delivery_id`. See the
 [T3 binding guide](../skills/mycelium/t3-binding.md). Fetch verified outputs
 with `myce result JOB_ID --out DIR`.
-For a one-off command, use `--output NAME` to make a file available to
+An entry uses the adapter's project. For a one-off command, use
+`myce run --project PROJECT -- CMD` to look up the receiver in its registered
+project. Without `--project`, inline commands use `default`.
+Use `--output NAME` to make a file available to
 `myce result`. When you need to wait in the current shell, `myce run --wait`
 or `myce run --out DIR` takes precedence over the inherited `MYCE_NOTIFY`.
 

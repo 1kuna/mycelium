@@ -26,7 +26,12 @@ name if they need to pass it explicitly.
 ```sh
 myce run                 # default or sole entry, with MYCE_NOTIFY set
 myce run --entry NAME    # choose an entry when needed
+myce run --project PROJECT -- COMMAND ARGS
 ```
+
+Entries use the adapter's project. Inline commands use `default` unless
+you pass `--project PROJECT`, even when run from a project checkout. Use the
+project where the receiver is registered.
 
 If `MYCE_NOTIFY` is unset, use `--notify ORCHESTRATOR_TARGET`. For inline
 commands, put it before `--`, along with any `--output NAME` to fetch later.
