@@ -96,27 +96,32 @@ func (s *peerSockets) close() {
 // Establish the control lane first. Its TLS exporter binds the second
 // connection to this exact handshake, including across same-boot redials.
 // Both sides acknowledge the binding before either socket admits frames.
-func (id peerIdentity) pair(ctx context.Context, server bool, boot [16]byte, open func(context.Context, peerLane) (net.Conn, error)) (*peerSockets, error) {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return nil, ErrUnavailable
+func (id peerIdentity) pair(ctx context.Context, progress time.Duration, server bool, boot [16]byte, open func(context.Context, peerLane) (net.Conn, error)) (_ *peerSockets, err error) {
+	var cancel context.CancelFunc
+	if !server {
+		ctx, cancel = context.WithTimeout(ctx, progress)
+		defer cancel()
 	}
 	s := &peerSockets{boot: boot}
+	defer func() {
+		if err != nil {
+			s.close()
+		}
+	}()
 	for _, lane := range []peerLane{controlPeer, bulkPeer} {
 		cfg, err := id.tlsConfig(lane, server)
 		if err != nil {
-			s.close()
 			return nil, err
 		}
 		raw, err := open(ctx, lane)
 		if err != nil {
-			s.close()
 			return nil, err
 		}
-		if err := raw.SetDeadline(deadline); err != nil {
-			raw.Close()
-			s.close()
-			return nil, err
+		// Idle accept is interruptible by closing the listener. Its progress
+		// budget starts on the first accepted socket and covers both handshakes.
+		if server && lane == controlPeer {
+			ctx, cancel = context.WithTimeout(ctx, progress)
+			defer cancel()
 		}
 		var conn *tls.Conn
 		if server {
@@ -129,25 +134,25 @@ func (id peerIdentity) pair(ctx context.Context, server bool, boot [16]byte, ope
 		} else {
 			s.bulk = conn
 		}
+		deadline, _ := ctx.Deadline()
+		if err := conn.SetDeadline(deadline); err != nil {
+			return nil, err
+		}
 		if err := conn.HandshakeContext(ctx); err != nil {
-			s.close()
 			return nil, err
 		}
 		if lane == controlPeer {
 			state := conn.ConnectionState()
 			key, err := state.ExportKeyingMaterial("myce-raft-pair", id.cluster[:], 16)
 			if err != nil {
-				s.close()
 				return nil, err
 			}
 			copy(s.connection[:], key)
 		}
 		if err := s.bind(conn, server, lane, id); err != nil {
-			s.close()
 			return nil, err
 		}
 		if err := conn.SetDeadline(time.Time{}); err != nil {
-			s.close()
 			return nil, err
 		}
 	}

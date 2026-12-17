@@ -139,7 +139,7 @@ func (w *peerWriter) write(ctx context.Context, lane peerLane, disconnect contex
 		if err != nil {
 			return err
 		}
-		if ctx.Err() != nil || w.closed.Load() {
+		if ctx.Err() != nil {
 			return ErrUnavailable
 		}
 		if lane == controlPeer {
@@ -165,45 +165,35 @@ func (w *peerWriter) write(ctx context.Context, lane peerLane, disconnect contex
 	}
 }
 
-func (w *peerWriter) run(ctx context.Context) error {
+func (w *peerWriter) run(ctx context.Context) {
 	defer w.closed.Store(true)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// A receiver can close an idle connection after losing either
-	// lane. Notice the close even if no new message is being sent.
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		var data [1]byte
-		w.sockets.control.Read(data[:])
-		cancel()
-	}()
-	err := w.sockets.run(ctx, func(ctx context.Context, lane peerLane) error {
-		return w.write(ctx, lane, cancel)
-	})
-	<-done
-	return err
+	w.sockets.run(ctx, w.write, true)
 }
 
-// The first failed lane cancels both without involving the Raft owner.
-func (s *peerSockets) run(ctx context.Context, run func(context.Context, peerLane) error) error {
+// Any failed lane cancels the connection. Closing the sockets on context
+// cancellation also interrupts a stalled credit read or write.
+func (s *peerSockets) run(ctx context.Context, run func(context.Context, peerLane, context.CancelFunc) error, watchIdle bool) {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	closeSockets := sync.OnceFunc(s.close)
+	defer closeSockets()
+	stop := context.AfterFunc(ctx, closeSockets)
+	defer stop()
 	var wg sync.WaitGroup
-	failed := make(chan error, 2)
-	for _, lane := range []peerLane{controlPeer, bulkPeer} {
-		wg.Go(func() { failed <- run(ctx, lane) })
+	if watchIdle {
+		// Notice the receiver closing an idle pair before the next send.
+		wg.Go(func() {
+			defer cancel()
+			var data [1]byte
+			s.control.Read(data[:])
+		})
 	}
-	var err error
-	select {
-	case err = <-failed:
-	case <-ctx.Done():
-		err = ctx.Err()
-	}
+	wg.Go(func() {
+		defer cancel()
+		run(ctx, controlPeer, cancel)
+	})
+	run(ctx, bulkPeer, cancel)
 	cancel()
-	s.close()
 	wg.Wait()
-	return err
 }
 
 type peerReader struct {
@@ -213,7 +203,7 @@ type peerReader struct {
 	driver  *asyncDriver
 }
 
-func (r *peerReader) run(ctx context.Context) error {
+func (r *peerReader) run(ctx context.Context) {
 	s := r.sockets
 	ready := make(chan struct{})
 	event := peerEvent{from: r.id.remote, connected: true, boot: s.boot, connection: s.connection, accepted: ready}
@@ -221,23 +211,22 @@ func (r *peerReader) run(ctx context.Context) error {
 	case r.driver.control <- event:
 	case <-ctx.Done():
 		s.close()
-		return ctx.Err()
+		return
 	}
 	select {
 	case <-ready:
 	case <-ctx.Done():
 		s.close()
-		return ctx.Err()
+		return
 	}
-	err := s.run(ctx, r.read)
+	s.run(ctx, r.read, false)
 	select {
 	case r.driver.control <- peerEvent{from: r.id.remote, connection: s.connection, disconnected: true}:
 	case <-ctx.Done():
 	}
-	return err
 }
 
-func (r *peerReader) read(ctx context.Context, lane peerLane) error {
+func (r *peerReader) read(ctx context.Context, lane peerLane, _ context.CancelFunc) error {
 	queue := r.driver.control
 	stream := peerStream{conn: r.sockets.control, limits: r.limits}
 	if lane == bulkPeer {

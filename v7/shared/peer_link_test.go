@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"slices"
@@ -77,13 +78,13 @@ func lanePair(t *testing.T, a, b peerIdentity, boot [16]byte) (*peerSockets, *pe
 	}
 	accepted := make(chan result, 1)
 	go func() {
-		s, err := b.pair(ctx, true, [16]byte{}, func(context.Context, peerLane) (net.Conn, error) {
+		s, err := b.pair(ctx, time.Second, true, [16]byte{}, func(context.Context, peerLane) (net.Conn, error) {
 			return listener.Accept()
 		})
 		accepted <- result{s, err}
 	}()
 	var dialer net.Dialer
-	out, err := a.pair(ctx, false, boot, func(ctx context.Context, lane peerLane) (net.Conn, error) {
+	out, err := a.pair(ctx, time.Second, false, boot, func(ctx context.Context, lane peerLane) (net.Conn, error) {
 		return dialer.DialContext(ctx, "tcp", listener.Addr().String())
 	})
 	if err != nil {
@@ -124,6 +125,99 @@ func TestPeerTLSBinding(t *testing.T) {
 	bad.cluster[0]++
 	if _, err := bad.tlsConfig(controlPeer, true); err == nil {
 		t.Fatal("accepted foreign cluster")
+	}
+}
+
+func peerListener(t *testing.T) *net.TCPListener {
+	t.Helper()
+	l, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	return l
+}
+
+type peerAcceptContext struct {
+	context.Context
+	accepting chan struct{}
+}
+
+func (c peerAcceptContext) Deadline() (time.Time, bool) {
+	select {
+	case c.accepting <- struct{}{}:
+	default:
+	}
+	return c.Context.Deadline()
+}
+
+func TestPeerListenerLifetime(t *testing.T) {
+	for _, name := range []string{"idle", "partial pair"} {
+		t.Run(name, func(t *testing.T) {
+			a, b := peerIdentities(t)
+			listener := peerListener(t)
+			address := listener.Addr().String()
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			limits := peerLimits{progress: 500 * time.Millisecond, bytesPerSecond: 1, snapshotBytes: 1}
+			// Wait for the server to enter its first accept path before
+			// testing cancellation. A cancellation before start is weaker.
+			waiting := peerAcceptContext{ctx, make(chan struct{}, 1)}
+			n, err := newPeerNetwork(waiting, b.cluster, b.local, b.certificate, []peerEndpoint{{a.local, a.certificate.Leaf, listener, address}}, limits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := &asyncDriver{asyncRound: &asyncRound{}, control: make(chan peerEvent, 1)}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				n.connect(d, n.routes[a.local], true)
+			}()
+			select {
+			case <-waiting.accepting:
+			case <-ctx.Done():
+				t.Fatal("listener did not start accepting")
+			}
+			if name == "partial pair" {
+				var boot [16]byte
+				binary.BigEndian.PutUint64(boot[:8], a.local)
+				boot[15] = 1
+				var dialer net.Dialer
+				var control net.Conn
+				var withheldBulk bool
+				_, err := a.pair(ctx, 3*time.Second, false, boot, func(ctx context.Context, lane peerLane) (net.Conn, error) {
+					if lane == controlPeer {
+						conn, err := dialer.DialContext(ctx, "tcp", address)
+						control = conn
+						return conn, err
+					}
+					withheldBulk = true
+					// Withhold the bulk socket and wait for the server to
+					// close the authenticated control socket on timeout.
+					deadline, _ := ctx.Deadline()
+					if err := control.SetReadDeadline(deadline); err != nil {
+						return nil, err
+					}
+					var buf [1]byte
+					if _, err := control.Read(buf[:]); err != nil {
+						return nil, err
+					}
+					return nil, errors.New("unexpected data on the unpaired control socket")
+				})
+				if !withheldBulk || !errors.Is(err, io.EOF) || len(d.control) != 0 {
+					t.Fatalf("partial pair was not discarded: %v", err)
+				}
+			}
+			n.disconnect()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("listener did not stop on shutdown")
+			}
+			if err := listener.SetDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("listener remained open: %v", err)
+			}
+		})
 	}
 }
 
@@ -218,8 +312,11 @@ func TestPeerBulkCreditIsolation(t *testing.T) {
 	g.left.receive(t, 2, entry, data, entry.Term)
 	w := newPeerWriter(a, limits, out, g.left.files)
 	ctx, cancel := context.WithCancel(g.ctx)
-	done := make(chan error, 1)
-	go func() { done <- w.run(ctx) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.run(ctx)
+	}()
 	defer func() { cancel(); <-done }()
 	g.check(w.prepare(entry))
 	// Stop at the first uncredited byte. Exercise real TLS reads while the
@@ -264,13 +361,7 @@ func TestPeerBulkCreditIsolation(t *testing.T) {
 func TestPeerDecision(t *testing.T) {
 	g := newAsyncPair(t)
 	a, b := peerIdentities(t)
-	listen := func() *net.TCPListener {
-		listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		g.check(err)
-		t.Cleanup(func() { listener.Close() })
-		return listener
-	}
-	left, right := listen(), listen()
+	left, right := peerListener(t), peerListener(t)
 	ctx, cancel := context.WithCancel(g.ctx)
 	defer cancel()
 	limits := peerLimits{progress: time.Second, bytesPerSecond: 64 << 20, snapshotBytes: 128 << 20}
@@ -295,15 +386,15 @@ func TestPeerDecision(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	// The server's binding acknowledgement precedes the dialer's return.
-	// Send a real control heartbeat once each outgoing writer is installed.
-	for _, n := range []*peerNetwork{first, second} {
-		for _, route := range n.routes {
-			select {
-			case <-route.ready:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
+	// The server publishes its connection event before the client may
+	// have installed its writer.
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for !first.checkinSpillReady() || !second.checkinSpillReady() {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		}
 	}
 	calls := []*decisionCall{g.call(ctx), g.call(ctx)}
