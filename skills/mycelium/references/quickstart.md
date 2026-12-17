@@ -10,7 +10,8 @@ myce run -- sh -c 'echo "hello from $(uname -sm)"'
 ```
 
 The command runs with the worker's installed tools in an empty directory.
-The CLI streams its logs and returns its exit code.
+The CLI streams its logs and returns its exit code. With a registered
+`MYCE_NOTIFY` it returns a job ID and sends a [completion wake](../t3-binding.md).
 
 ## Fetch a verified file
 
@@ -47,7 +48,7 @@ receipts before committing and running it.
 ```sh
 printf 'accepted/\n.mycelium/receipts/\n' >> .gitignore
 git add .gitignore .mycelium/adapter.yaml && git commit -qm "Run hello on Mycelium"
-myce run --entry hello --wait --out accepted
+myce run --out accepted
 ```
 
 ## Run the same entry from Python

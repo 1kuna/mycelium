@@ -1,6 +1,6 @@
 # Results
 
-Detail for "Results" in [the guide](../SKILL.md#8-results).
+Detail for "Results" in [the guide](../SKILL.md#submit-and-get-the-result).
 
 `myce result JOB_ID --out DIR` downloads accepted outputs and verifies each
 file's size and SHA-256; then apply your project's own check. Failed jobs have
@@ -39,3 +39,7 @@ Finished jobs' files are kept 72 hours by default, then return
 `result_expired`. Download what you need in that window. For large outputs,
 write to your project's own storage inside the job and return a small
 path/size/SHA-256 receipt.
+
+The queue can expire a finished job family after seven days, once release
+is confirmed and receipt retention has elapsed. After expiry, status, logs
+and keyed repeats can no longer find it.

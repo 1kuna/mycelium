@@ -176,8 +176,15 @@ func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
 	t.Setenv(contract.EnvJoin, "/nonexistent/ambient-joining-file") // must not reach the child
 	t.Chdir(t.TempDir())
 	var out, errOut bytes.Buffer
-	code := Session(context.Background(), []string{"--", "sh", "-c", `myce run --out o --output r.txt -- sh -c "echo hi > r.txt" && cat o/r.txt`}, strings.NewReader(""), &out, &errOut)
-	want := "Mycelium dev: temporary local queue · 2 fake workers · stops when the command exits\nhi\n"
+	code := Session(t.Context(), []string{"--", "sh", "-ec", `
+MYCE_NOTIFY=unregistered myce run --out o --output r.txt -- sh -c "echo hi > r.txt"
+cat o/r.txt
+job=$(myce run --detach --output r.txt -- sh -c "echo later > r.txt")
+myce wait "$job" --timeout 30s >/dev/null
+myce result "$job" --out detached
+cat detached/r.txt
+`}, strings.NewReader(""), &out, &errOut)
+	want := "Mycelium dev: temporary local queue · 2 fake workers · stops when the command exits\nhi\nlater\n"
 	if code != 0 || out.String() != want {
 		t.Fatalf("exit %d\nstdout %q\nstderr %s", code, out.String(), errOut.String())
 	}

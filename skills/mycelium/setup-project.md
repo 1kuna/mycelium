@@ -30,25 +30,25 @@ git init -q
 myce init --entry report --output output/ -- sh report.sh
 printf 'accepted/\n.mycelium/receipts/\n' >> .gitignore
 git add . && git commit -qm "Run report on Mycelium"
-myce run --entry report --out accepted
+myce run --out accepted
 cat accepted/output/result.txt accepted/output/nested/receipt.txt
 ```
 
 Expect `FRESH PROJECT` and `done`. Repeating the run adopts the same job.
 Exit the shell to remove the dev queue.
 
-## Existing project
+## Migrate a retired profile
 
 1. With the old CLI and profile, replay unconfirmed submissions using their
    original keys. Then move commands, inputs and checks to adapter entries.
    Conversion changes the default key. Reusing an old key exits 65. Submit
    generated adapters with `myce run --adapter FILE --entry ENTRY`.
-2. Run `myce run --entry NAME --wait --out DIR` and check its results.
+2. Run `myce run --entry NAME --out DIR` and check its results.
 3. Switch callers to that command or Python `client.run_entry`.
 4. Pick the entry's [class](references/waiting.md#classes-and-preemption).
 
 Keep accepted keys and receipts to avoid duplicate work. List explicit
-production targets with [accepted output parity](SKILL.md#1-make-the-job-portable)
+production targets with [accepted output parity](SKILL.md#make-the-job-portable)
 (MY-19, MY-51).
 
 ## Install the agent skill
