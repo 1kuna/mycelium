@@ -69,7 +69,7 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	}
 	for _, variant := range j.Variants {
 		v := variant.ForInventory(m.Inventory)
-		if launchFailure(&j, m, v).Detail != "" {
+		if launchFailure(&j, m, v) != "" {
 			continue
 		}
 		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing != nil && missing.Key == recipe &&
@@ -94,7 +94,7 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
 	r := grantRoute(m, j, &st)
 	v := *r.v
-	if detail := launchFailure(j.v, m.v, v).Detail; detail != "" {
+	if detail := launchFailure(j.v, m.v, v); detail != "" {
 		return detail, false
 	}
 	if why := ruleOut(j.v, &v, m); why != "" {

@@ -251,7 +251,10 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
-		Extension: j.Spec.Extension, Variants: q.variants[j.ID], LaunchFailures: j.LaunchFailures}
+		Extension: j.Spec.Extension, Variants: q.variants[j.ID], LaunchFailures: j.LaunchFailures, Refused: j.Refused}
+	if q.retryTransientLaunch() && len(j.LaunchFailures) > 0 {
+		q.relaxLegacyLaunchFailures(&v)
+	}
 	s := j.Spec
 	v.Allowed, v.Excluded = q.allowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
@@ -274,6 +277,49 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		v.ReplicaDrain = time.Duration(j.Spec.ReplicaDrainSeconds) * time.Second
 	}
 	return v
+}
+
+// The previous writer stored only the public text. Recognize its exact
+// launch_busy message and keep it as a preference for the same worker
+// identity. Other holds still require their original clearing evidence.
+func (q *Queue) relaxLegacyLaunchFailures(v *contract.JobView) {
+	var failures map[string]map[string]contract.LaunchFailure
+	for machine, routes := range v.LaunchFailures {
+		m := q.machines[machine]
+		if m == nil {
+			continue
+		}
+		var remaining map[string]contract.LaunchFailure
+		for variant, hold := range routes {
+			if hold.Session != m.rec.Session || hold.Version != m.rec.Version || hold.Fingerprint != m.rec.Inventory.Fingerprint ||
+				!legacyLaunchBusy(hold) {
+				continue
+			}
+			if remaining == nil {
+				remaining = maps.Clone(routes)
+			}
+			delete(remaining, variant)
+		}
+		if remaining != nil {
+			if failures == nil {
+				failures = maps.Clone(v.LaunchFailures)
+				v.Refused = maps.Clone(v.Refused)
+				if v.Refused == nil {
+					v.Refused = map[string]int{}
+				}
+			}
+			failures[machine] = remaining
+			v.Refused[machine] = max(v.Refused[machine], 1)
+		}
+	}
+	if failures != nil {
+		v.LaunchFailures = failures
+	}
+}
+
+func legacyLaunchBusy(hold contract.LaunchFailure) bool {
+	const step = ". Last completed step: requested the process launch"
+	return hold.Detail == contract.LaunchBusyReason+step || hold.Detail == "launch host launch_busy"+step
 }
 
 // jobView is one job as the planner sees it.
@@ -303,7 +349,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.StartBy = q.startBy(j, q.clock.Now())
 	v.GiveUpAt = s.GiveUpAt
 	v.Work = q.work(j)
-	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
+	v.Resumable, v.Preemptible = s.Resumable, s.Preemptible
 	v.Logs = s.Logs != "none"
 	v.YieldTo = j.YieldTo
 	v.Running = running

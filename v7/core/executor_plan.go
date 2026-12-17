@@ -833,9 +833,11 @@ func controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecut
 func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
 	if control, _ := v.Projection().(*plannerState); control != nil {
 		q, p, h := controlPlanImage(control, f)
+		q.returned = e.returned
 		return q, p, h, nil
 	}
 	q := newPlanQueue(f)
+	q.returned = e.returned
 	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
 	h, err := readPlan(v, f.Term)
 	if err != nil {

@@ -138,17 +138,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
 	environmentWait := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentNotReady
 	lastLaunchStep := launchFailureStep(cause)
-	var launchControl uint64
-	if launchWait && cause.DetailCode == contract.LaunchControl && refusal != nil && w.custody == nil {
-		launchControl = refusal.RefusedSequence
-	}
-	// Standalone activates after the queue is upgraded. Replicated writers
-	// keep producing the previous decisions until all voters have the reader.
-	probeLaunch := launchWait && launchControl == 0 && w.custody == nil
-	if launchWait && a.StartedAt == nil && w.custody == nil {
-		w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID, Cause: contract.CauseLaunchBusy,
-			Refusal: cmp.Or(cause.Reason, causeText(cause))})
-	}
 	holdEnvironment := environmentWait && cause.DetailCode != contract.EnvironmentCacheMiss && !w.viewWithdrawn(a.Machine, cause)
 	if holdEnvironment {
 		lastLaunchStep = "requested the attempt environment"
@@ -199,15 +188,17 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
-	case a.StartedAt == nil && probeLaunch:
+	case a.StartedAt == nil && launchWait && q.retryTransientLaunch():
 		j.Cause = cause
 		recordRefusal(j, a.Machine)
-		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
+		detail := cmp.Or(cause.Reason, causeText(cause))
+		w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID, Cause: contract.CauseLaunchBusy, Refusal: detail})
+		q.requeue(w, j, detail)
 	case a.StartedAt == nil && lastLaunchStep != "" && (outcome == contract.OutcomeHostFault || launchWait || holdEnvironment):
 		m := w.machine(a.Machine)
 		hold := contract.LaunchFailure{
 			Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint,
-			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep, LaunchControl: launchControl,
+			Detail: cmp.Or(cause.Reason, causeText(cause)) + ". Last completed step: " + lastLaunchStep,
 		}
 		j.Cause = cause
 		if cause.Code == "launcher_failed" || cause.Code == "supervisor_failed" {

@@ -411,7 +411,6 @@ func TestCheckOnlyHostRefusalWaitsForHeadroom(t *testing.T) {
 type processCapacityRunner struct {
 	*fakeRunner
 	cause     string
-	detail    string
 	calls     atomic.Int64
 	available atomic.Bool
 }
@@ -421,48 +420,10 @@ func (r *processCapacityRunner) Start(ctx context.Context, spec contract.Process
 	if !r.available.Load() {
 		return nil, &contract.CauseError{Cause: contract.Cause{
 			Operation: "launch", Class: "host", Code: r.cause,
-			Reason: "waiting for supervisor capacity", DetailCode: r.detail,
+			Reason: "waiting for supervisor capacity",
 		}}
 	}
 	return r.fakeRunner.Start(ctx, spec)
-}
-
-type launchControlRunner struct{ *processCapacityRunner }
-
-func (r *launchControlRunner) CheckLaunchControl() error {
-	if !r.available.Load() {
-		return syscall.EMFILE
-	}
-	return nil
-}
-
-func TestLaunchControlRecoveryInCheckin(t *testing.T) {
-	h := newHarness(t)
-	runner := &launchControlRunner{&processCapacityRunner{fakeRunner: h.runner,
-		cause: contract.CauseLaunchBusy, detail: contract.LaunchControl}}
-	h.w.cfg.Runner = runner
-	runner.available.Store(true)
-	h.cycle()
-	old := h.api.last().Sample.LaunchControl
-	if old == 0 {
-		t.Fatal("missing healthy launch control sample")
-	}
-
-	runner.available.Store(false)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRefused), false)
-	h.cycle()
-	report, ok := h.report(ref1)
-	if !ok || report.RefusedSequence <= old || h.api.last().Sample.LaunchControl != 0 {
-		t.Fatalf("refusal accepted old launch control proof: %+v", report)
-	}
-
-	runner.available.Store(true)
-	h.cycle()
-	if proof := h.api.last().Sample.LaunchControl; proof < report.RefusedSequence {
-		t.Fatalf("recovered launch control proof %d predates refusal %d", proof, report.RefusedSequence)
-	}
 }
 
 func TestLaunchWaitsForProcessCapacity(t *testing.T) {

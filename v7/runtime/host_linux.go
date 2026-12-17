@@ -117,16 +117,7 @@ func (h linuxHost) checkControl() error {
 
 func (h linuxHost) admit(p *plan) error {
 	if err := h.checkControl(); err != nil {
-		fault := fmt.Errorf("runtime: pidfd process control: %w", err)
-		if launchResource(err) != contract.CauseLaunchBusy {
-			return fault
-		}
-		cause := contract.Cause{
-			Operation: "launch", Class: "host", Code: contract.CauseLaunchBusy,
-			DetailCode: contract.LaunchControl, Reason: "the worker could not acquire a process-control handle",
-		}
-		annotateLaunchBusy(&cause, launchErrno(err))
-		return &contract.CauseError{Cause: cause, Err: fault}
+		return fmt.Errorf("runtime: pidfd process control: %w", err)
 	}
 	switch {
 	case p.Policy.IsolatedBuild && h.enforcer != "bwrap":
@@ -162,9 +153,6 @@ func (h linuxHost) admit(p *plan) error {
 	}
 	return nil
 }
-
-// CheckLaunchControl runs the same process-control check used by admission.
-func (*Runner) CheckLaunchControl() error { return checkPidfd() }
 
 func (h linuxHost) renumbers(sandbox bool) bool { return sandbox && h.enforcer == "bwrap" }
 

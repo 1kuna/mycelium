@@ -1084,6 +1084,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 
 func (s *custodyStep) decide() error {
 	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
+	q.returned = s.req.returned
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
 	q.plan, q.buildTiers = s.req.custodyBase.plan, s.req.custodyBase.buildTiers
 	jobs := map[string]pagedJob{}
@@ -1170,9 +1171,6 @@ func (s *custodyStep) decide() error {
 		if report.Retry {
 			report.Sample.MemoryStale = true
 		}
-		// Reader first. Keep this additive evidence out of replicated
-		// placement rows until all voters can replay the write.
-		report.Sample.LaunchControl = 0
 		small := q.diskReport(report)
 		report = s.req.custodyBase.report
 		if s.req.custodyBase.stagingRoot != nil {

@@ -241,16 +241,13 @@ func (p *pass) fitRoute(r *route) *route {
 
 // Retry a failed route after new worker evidence, not on another report of
 // the same session, software and execution environment.
-func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant) contract.LaunchFailure {
+func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant) string {
 	key := contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))
 	failure := j.LaunchFailures[m.ID][key]
 	if failure.Session == m.Session && failure.Version == m.Version && failure.Fingerprint == m.Inventory.Fingerprint {
-		if failure.LaunchControl != 0 && m.Sample.LaunchControl >= failure.LaunchControl {
-			return contract.LaunchFailure{}
-		}
-		return failure
+		return failure.Detail
 	}
-	return contract.LaunchFailure{}
+	return ""
 }
 
 func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
@@ -319,12 +316,8 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
-	if failure := launchFailure(j.v, m.v, *v); failure.Detail != "" {
-		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, failure.Detail)
-		if failure.LaunchControl != 0 {
-			reason.Clears = "the worker verifies that it can acquire a process-control handle"
-			reason.Next = "check worker logs if process-control capacity stays unavailable"
-		}
+	if detail := launchFailure(j.v, m.v, *v); detail != "" {
+		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, detail)
 		r.block = &reason
 		return r
 	}

@@ -391,7 +391,6 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	preparing := reply.Recipe != nil || c.BuildCleanup || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != ""
 	if changed || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
-		m.sample.LaunchControl != c.Sample.LaunchControl ||
 		!slices.Equal(m.ready, c.Ready) || c.Sample.HasVolumeLedger() && !slices.Equal(m.cached, c.Cached) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
 		!sameEnvironments(m.environments, c.Environments) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
@@ -1385,6 +1384,16 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	j.Starts++
 	j.Refused = maps.Clone(j.Refused)
 	delete(j.Refused, a.Machine)
+	if routes := j.LaunchFailures[a.Machine]; q.retryTransientLaunch() && legacyLaunchBusy(routes[a.VariantKey]) {
+		j.LaunchFailures = maps.Clone(j.LaunchFailures)
+		routes = maps.Clone(routes)
+		delete(routes, a.VariantKey)
+		if len(routes) == 0 {
+			delete(j.LaunchFailures, a.Machine)
+		} else {
+			j.LaunchFailures[a.Machine] = routes
+		}
+	}
 	if _, held := j.DiskRetries[a.Machine]; held {
 		j.DiskRetries = maps.Clone(j.DiskRetries)
 		delete(j.DiskRetries, a.Machine)

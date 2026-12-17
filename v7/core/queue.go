@@ -59,6 +59,7 @@ type Queue struct {
 	buildTiers map[string]int // current competing recipes on a private check-in image
 	cfg        Config
 	db         *store.DB
+	returned   bool // sealed single writer, with the paged executor
 	clock      contract.Clock
 
 	mu           queueLock
@@ -108,6 +109,10 @@ type Queue struct {
 	subs     map[*subscriber]bool // nil once the queue closes
 	retained retainedJobs
 }
+
+// Voters must keep replaying the original decisions until a separate
+// activation is committed by upgraded readers.
+func (q *Queue) retryTransientLaunch() bool { return q.db != nil || q.returned }
 
 // A standalone decision owns the writer from staging through publication.
 // During I/O, only check-ins may inspect the still-committed state. Hand

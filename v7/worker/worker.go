@@ -1163,14 +1163,6 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 	}
 	w.mu.Unlock()
-	var launchControl uint64
-	// Workers send the added placement evidence to standalone queues first.
-	// Voters need the reader everywhere before the replicated path activates.
-	if full && w.cfg.Cluster == "" {
-		if check, ok := w.cfg.Runner.(interface{ CheckLaunchControl() error }); ok && check.CheckLaunchControl() == nil {
-			launchControl = probeGeneration + 1
-		}
-	}
 	apply := func(s contract.Sample) {
 		w.memoryProbes--
 		if steps != nil {
@@ -1191,12 +1183,6 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		if full && probeGeneration == w.probeGeneration && (w.cfg.Cluster == "" || !s.MemoryStale) {
 			w.diskReady, w.diskCached = ready, cached
-		}
-		if full {
-			s.LaunchControl = launchControl
-			if s.LaunchControl != w.sample.LaunchControl {
-				w.poke()
-			}
 		}
 		w.applyLocked(s, full, idle && generation == w.owners.generation)
 	}
