@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log"
 	"maps"
 	"os"
@@ -79,15 +80,19 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 // holds no lock any other work takes while it waits on the NAS, and says
 // in status when it stops making progress or keeps failing.
 type Mirror struct {
-	b      contract.Blobs
-	root   string
-	clock  contract.Clock
-	budget *NASCopyBudget
-	floor  uint64
-	disk   func() (uint64, uint64, error) // nil when the mirror has no configured volume guard
-	pass   sync.Mutex                     // one pass at a time; held across NAS I/O
-	done   map[string]int64               // job -> generation known mirrored; under pass
-	repair map[string]mirrorRepair        // partial verification by job; under pass
+	b          contract.Blobs
+	root       string
+	mount      string
+	clock      contract.Clock
+	budget     *NASCopyBudget
+	floor      uint64
+	checkMount func(*os.Root, string, string) error
+	disk       func(*os.Root) (uint64, uint64, error) // nil without a space guard
+
+	pass        sync.Mutex  // one pass at a time; held across NAS I/O
+	checkpoints os.FileInfo // identity under which done and repair were observed
+	done        map[string]int64
+	repair      map[string]mirrorRepair
 
 	mu        sync.Mutex     // the health below; never held across NAS I/O
 	running   bool           // a pass is under way
@@ -130,25 +135,57 @@ func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock, budget *N
 // GuardVolume applies the cold-tier floor to a mirror on the same mount.
 // Call before starting the mirror.
 func (m *Mirror) GuardVolume(mount string, floor uint64) {
-	m.floor = floor
-	m.disk = func() (uint64, uint64, error) {
-		return mirrorVolumeUsage(m.root, mount, checkVolume)
+	m.mount, m.floor = mount, floor
+	m.checkMount, m.disk = checkVolume, coldUsage
+}
+
+// Keep the verified ancestor open across the entire pass, including when
+// the configured mirror directory is missing and must be created there.
+func (m *Mirror) openDestination() (*os.Root, string, error) {
+	parent := existing(m.root)
+	relative, err := filepath.Rel(parent, filepath.Join(m.root, "checkpoints"))
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return nil, "", err
+	}
+	if m.checkMount != nil {
+		if err := m.checkMount(root, parent, m.mount); err != nil {
+			root.Close()
+			return nil, "", err
+		}
+	}
+	return root, relative, nil
+}
+
+type mirrorErrors struct {
+	hold     *nasFloorError
+	failures []error
+}
+
+func (e *mirrorErrors) record(err error) {
+	switch err := err.(type) {
+	case nil:
+	case *nasFloorError:
+		if e.hold == nil || err.atFloor() {
+			e.hold = err
+		}
+	case interface{ Unwrap() []error }:
+		for _, item := range err.Unwrap() {
+			e.record(item)
+		}
+	default:
+		e.failures = append(e.failures, err)
 	}
 }
 
-// Probe the existing parent when the share has lost the mirror directory.
-// The writer creates the missing directory after it has reserved space.
-func mirrorVolumeUsage(path, mount string, check func(*os.Root, string, string) error) (uint64, uint64, error) {
-	parent := existing(path)
-	root, err := os.OpenRoot(parent)
-	if err != nil {
-		return 0, 0, err
+func (e mirrorErrors) err() error {
+	if e.hold == nil {
+		return errors.Join(e.failures...)
 	}
-	defer root.Close()
-	if err := check(root, parent, mount); err != nil {
-		return 0, 0, err
-	}
-	return coldUsage(root)
+	return errors.Join(e.hold, errors.Join(e.failures...))
 }
 
 // Run mirrors at start, after each committed job change, and mirrorRetry
@@ -168,7 +205,6 @@ func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
 		}
 		log.Printf("queue: checkpoint mirror: %v", err)
 		m.mu.Lock()
-		m.floorHold = contract.Alert{}
 		if m.failing.IsZero() {
 			m.failing = m.clock.Now()
 		}
@@ -222,7 +258,7 @@ func (m *Mirror) watch(ctx context.Context, q contract.Queue, reader checkpointR
 					}
 					return errors.New("checkpoint event stream ended")
 				}
-				changed = hold == nil && e.Kind == "job"
+				changed = (hold == nil || !hold.atFloor()) && e.Kind == "job"
 			}
 		}
 		for drained := false; !drained; { // one pass for a burst of changes
@@ -285,51 +321,63 @@ func (m *Mirror) passView(ctx context.Context, v contract.View, reader checkpoin
 	m.mu.Lock()
 	m.running, m.progress = true, m.clock.Now()
 	m.mu.Unlock()
-	err := m.passLocked(ctx, v, reader)
+	result := m.passLocked(ctx, v, reader)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.running = false
-	var hold *nasFloorError
-	switch {
-	case errors.As(err, &hold):
+	if hold := result.hold; hold != nil {
 		since := m.floorHold.Since
 		if since.IsZero() {
 			since = m.clock.Now()
 		}
 		m.floorHold = contract.Alert{Code: contract.AlertCheckpointMirrorHeldByFloor, Owner: contract.OwnerOperator,
-			Since: since, Text: "Checkpoint mirroring is held by the volume floor. " + hold.Error() + ".", VolumeFloor: &hold.space}
-		m.failing = time.Time{}
-	default:
+			Since: since, Text: "Checkpoint mirroring is waiting for NAS space. " + hold.Error() + ".", VolumeFloor: &hold.space}
+	} else {
 		m.floorHold = contract.Alert{}
-		if err == nil {
-			m.failing = time.Time{}
-		} else if m.failing.IsZero() && ctx.Err() == nil {
-			m.failing = m.clock.Now()
-		}
 	}
-	return err
+	if len(result.failures) == 0 {
+		m.failing = time.Time{}
+	} else if m.failing.IsZero() && ctx.Err() == nil {
+		m.failing = m.clock.Now()
+	}
+	return result.err()
 }
 
-func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpointReader) error {
-	var errs []error
-	var hold *nasFloorError
+func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpointReader) (result mirrorErrors) {
+	root, checkpoints, err := m.openDestination()
+	if err != nil {
+		m.checkpoints = nil
+		result.record(err)
+		return result
+	}
+	defer root.Close()
+	info, err := root.Stat(checkpoints)
+	if err != nil && !missing(err) {
+		m.checkpoints = nil
+		result.record(err)
+		return result
+	}
+	if info == nil || m.checkpoints == nil || !os.SameFile(info, m.checkpoints) {
+		clear(m.done)
+		clear(m.repair)
+	}
+	m.checkpoints = info
 	for _, j := range v.Jobs {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			result.record(ctx.Err())
+			return result
 		}
-		dir := filepath.Join(m.root, "checkpoints", j.ID)
+		dir := filepath.Join(checkpoints, j.ID)
 		if !cleanName(j.ID) || strings.Contains(j.ID, "/") {
 			continue
 		}
 		if j.State.Terminal() && j.FilesExpired {
-			if err := os.RemoveAll(dir); err != nil {
-				errs = append(errs, err)
-			}
+			result.record(root.RemoveAll(dir))
 			delete(m.done, j.ID)
 			delete(m.repair, j.ID)
 			continue
 		}
-		if hold != nil {
+		if result.hold != nil && result.hold.atFloor() {
 			continue // keep processing expiry, which can release space
 		}
 		cp := j.ResumeFiles
@@ -341,28 +389,25 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 			var err error
 			cp, err = reader.CheckpointForMirror(ctx, j.ID, cp.Generation)
 			if err != nil {
-				errs = append(errs, err)
+				result.record(err)
 				continue
 			}
 			if cp == nil {
 				continue
 			}
 		}
-		if err := m.mirror(ctx, dir, j.ID, *cp); err != nil {
-			errs = append(errs, err)
-			errors.As(err, &hold)
-		}
+		result.record(m.mirror(ctx, root, dir, j.ID, *cp))
 		m.moved()
 	}
-	return errors.Join(errs...)
+	return result
 }
 
-func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCheckpoint) error {
+func (m *Mirror) mirror(ctx context.Context, root *os.Root, dir, job string, cp contract.FileCheckpoint) error {
 	marker := filepath.Join(dir, "checkpoint.json")
 	var matching bool
 	if m.done[job] == 0 {
 		var prior contract.FileCheckpoint
-		if data, err := os.ReadFile(marker); err == nil && json.Unmarshal(data, &prior) == nil {
+		if data, err := root.ReadFile(marker); err == nil && json.Unmarshal(data, &prior) == nil {
 			if cp.Generation < prior.Generation {
 				return nil
 			}
@@ -374,7 +419,7 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 			if !cleanName(name) {
 				return ErrIntegrity
 			}
-			if info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(name))); err != nil || info.Size() != ref.SizeBytes {
+			if info, err := root.Stat(filepath.Join(dir, filepath.FromSlash(name))); err != nil || info.Size() != ref.SizeBytes {
 				matching = false
 				break
 			}
@@ -395,7 +440,7 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 				return ErrIntegrity
 			}
 			dest := filepath.Join(dir, filepath.FromSlash(name))
-			result, err := m.repairFile(ctx, dest, ref, repair.files[name])
+			result, err := m.repairFile(ctx, root, dest, ref, repair.files[name])
 			if result.info == nil {
 				delete(repair.files, name)
 			} else {
@@ -404,7 +449,7 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 			if err != nil {
 				errs = append(errs, err)
 				var hold *nasFloorError
-				if errors.As(err, &hold) {
+				if errors.As(err, &hold) && hold.atFloor() {
 					break
 				}
 			}
@@ -414,43 +459,43 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 		}
 		data, _ := json.Marshal(cp)
 		if m.disk != nil {
-			release, err := m.budget.reserve(uint64(len(data)), m.floor, m.disk)
+			release, err := m.budget.reserve(uint64(len(data)), m.floor, func() (uint64, uint64, error) { return m.disk(root) })
 			if err != nil {
 				return err
 			}
 			defer release()
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := writeMirrorFile(root, marker, true, func(tmp *os.File) error {
+			_, err := tmp.Write(data)
 			return err
-		}
-		if err := writeAtomic(marker, data); err != nil {
+		}); err != nil {
 			return err
 		}
 	}
 	m.done[job] = cp.Generation
 	delete(m.repair, job)
 	keep := contract.CheckpointGenerationDir + strconv.FormatInt(cp.Generation, 10)
-	entries, _ := os.ReadDir(dir)
+	entries, _ := fs.ReadDir(root.FS(), filepath.ToSlash(dir))
 	for _, e := range entries {
 		if e.IsDir() && strings.HasPrefix(e.Name(), contract.CheckpointGenerationDir) && e.Name() != keep {
-			os.RemoveAll(filepath.Join(dir, e.Name()))
+			root.RemoveAll(filepath.Join(dir, e.Name()))
 		}
 	}
 	return nil
 }
 
-func (m *Mirror) repairFile(ctx context.Context, path string, ref contract.FileRef, verified mirrorVerifiedFile) (mirrorVerifiedFile, error) {
+func (m *Mirror) repairFile(ctx context.Context, root *os.Root, path string, ref contract.FileRef, verified mirrorVerifiedFile) (mirrorVerifiedFile, error) {
 	// A retry can reuse either hash verdict for the same inode. A corrupt
 	// copy still requires repair as soon as the source becomes available.
 	var checked mirrorVerifiedFile
-	info, err := os.Stat(path)
+	info, err := root.Stat(path)
 	if err == nil && info.Mode().IsRegular() && info.Size() == ref.SizeBytes {
 		if verified.ref == ref && verified.info != nil && os.SameFile(info, verified.info) && info.ModTime().Equal(verified.info.ModTime()) {
 			if !verified.corrupt {
 				return verified, nil
 			}
 			checked = verified
-		} else if f, err := os.Open(path); err == nil {
+		} else if f, err := root.Open(path); err == nil {
 			opened, statErr := f.Stat()
 			if statErr == nil && os.SameFile(info, opened) {
 				found, err := hashContent(progressReader{m.budget.reader(ctx, f), m.moved})
@@ -467,7 +512,7 @@ func (m *Mirror) repairFile(ctx context.Context, path string, ref contract.FileR
 		}
 	}
 	if m.disk != nil {
-		release, err := m.budget.reserve(uint64(ref.SizeBytes), m.floor, m.disk)
+		release, err := m.budget.reserve(uint64(ref.SizeBytes), m.floor, func() (uint64, uint64, error) { return m.disk(root) })
 		if err != nil {
 			return checked, err
 		}
@@ -477,12 +522,48 @@ func (m *Mirror) repairFile(ctx context.Context, path string, ref contract.FileR
 	if err != nil {
 		return checked, err
 	}
-	err = copyVerified(progressReader{m.budget.reader(ctx, r), m.moved}, path, ref)
+	err = writeMirrorFile(root, path, false, func(tmp *os.File) error {
+		return writeVerified(progressReader{m.budget.reader(ctx, r), m.moved}, tmp, ref)
+	})
 	if err = errors.Join(err, r.Close()); err != nil {
 		return checked, err
 	}
-	current, err := os.Stat(path)
+	current, err := root.Stat(path)
 	return mirrorVerifiedFile{ref: ref, info: current}, err
+}
+
+// The temporary file, publication, and directory sync use the same held
+// destination directory. Detaching the share cannot redirect any of them.
+func writeMirrorFile(root *os.Root, path string, durable bool, write func(*os.File) error) error {
+	dir := filepath.Dir(path)
+	if err := root.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	parent, err := root.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	name := ".myce-" + randomName() + ".tmp"
+	tmp, err := parent.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer parent.Remove(name)
+	err = write(tmp)
+	if err == nil && durable {
+		err = tmp.Sync()
+	}
+	if err := errors.Join(err, tmp.Close()); err != nil {
+		return err
+	}
+	if err := parent.Rename(name, filepath.Base(path)); err != nil {
+		return err
+	}
+	if durable {
+		return syncDirectory(parent, ".")
+	}
+	return nil
 }
 
 // progressReader marks progress on every read: io.Copy reads only after

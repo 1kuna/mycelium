@@ -141,7 +141,7 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 	m := NewMirror(side.store, nas, contract.SystemClock{}, budget)
 	free := uint64(4096)
 	m.floor = 1024
-	m.disk = func() (uint64, uint64, error) { return free, 4096, nil }
+	m.disk = func(*os.Root) (uint64, uint64, error) { return free, 4096, nil }
 	job := contract.Job{ID: "job-1", State: contract.StateRunning,
 		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": put("one")}}}
 	if err := m.Pass(ctx, contract.View{Jobs: []contract.Job{job}}); err != nil {
@@ -157,7 +157,7 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 
 	// A concurrent cold copy has reserved all but two of the bytes above
 	// the floor. Leave the previous mirror intact and retry on recovery.
-	release, err := budget.reserve(free-m.floor-2, m.floor, m.disk)
+	release, err := budget.reserve(free-m.floor-2, m.floor, func() (uint64, uint64, error) { return m.disk(nil) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,19 +211,17 @@ func TestMirrorRecoversMissingRootAfterMountCheck(t *testing.T) {
 	mount := t.TempDir()
 	root := filepath.Join(mount, "recovered", "mirror")
 	m := NewMirror(side.store, root, contract.SystemClock{}, nil)
-	m.floor = 1
+	m.GuardVolume(mount, 1)
 	wrongMount := errors.New("wrong mount")
 	mounted := false
-	m.disk = func() (uint64, uint64, error) {
-		return mirrorVolumeUsage(root, mount, func(_ *os.Root, path, configured string) error {
-			if configured != mount || (path != mount && path != root) {
-				t.Fatalf("probed path %q on mount %q", path, configured)
-			}
-			if !mounted {
-				return wrongMount
-			}
-			return nil
-		})
+	m.checkMount = func(_ *os.Root, path, configured string) error {
+		if configured != mount || (path != mount && path != filepath.Dir(root) && path != root) {
+			t.Fatalf("probed path %q on mount %q", path, configured)
+		}
+		if !mounted {
+			return wrongMount
+		}
+		return nil
 	}
 	job := contract.Job{ID: "job-1", State: contract.StateRunning,
 		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": ref}}}
@@ -239,8 +237,160 @@ func TestMirrorRecoversMissingRootAfterMountCheck(t *testing.T) {
 	if err := m.Pass(ctx, view); err != nil {
 		t.Fatal(err)
 	}
-	if data, err := os.ReadFile(filepath.Join(root, "checkpoints", job.ID, "generation-1", "state.bin")); err != nil || string(data) != "state" {
+	file := filepath.Join("checkpoints", job.ID, "generation-1", "state.bin")
+	if data, err := os.ReadFile(filepath.Join(root, file)); err != nil || string(data) != "state" {
 		t.Fatalf("recovered mirror file = %q, %v", data, err)
+	}
+	if err := m.Pass(ctx, view); err != nil {
+		t.Fatal(err)
+	}
+	if m.done[job.ID] != 1 || m.checkpoints == nil {
+		t.Fatal("expected the completed generation to be cached")
+	}
+
+	if err := os.Rename(root, filepath.Join(mount, "detached")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Pass(ctx, view); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, file)); err != nil || string(data) != "state" {
+		t.Fatalf("same generation after the mirror root disappeared = %q, %v", data, err)
+	}
+	if err := m.Pass(ctx, view); err != nil {
+		t.Fatal(err)
+	}
+	checkpoints := filepath.Join(root, "checkpoints")
+	if err := os.Rename(checkpoints, filepath.Join(mount, "old-checkpoints")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(checkpoints, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Pass(ctx, view); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, file)); err != nil || string(data) != "state" {
+		t.Fatalf("same generation on a replacement checkpoint directory = %q, %v", data, err)
+	}
+}
+
+func TestMirrorWritesStayOnVerifiedDirectoryAfterSwap(t *testing.T) {
+	ctx := t.Context()
+	side := newQueueSide(t)
+	mount := t.TempDir()
+	nas, detached := filepath.Join(mount, "mounted"), filepath.Join(mount, "detached")
+	if err := os.Mkdir(nas, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := NewMirror(side.store, nas, contract.SystemClock{}, nil)
+	m.GuardVolume(nas, 1)
+	checked := false
+	m.checkMount = func(root *os.Root, path, mount string) error {
+		checked = true
+		return checkVolume(root, path, "") // verify the actual handle, using a plain test directory
+	}
+	swapped := false
+	m.disk = func(root *os.Root) (uint64, uint64, error) {
+		if !checked {
+			t.Fatal("space sampled before mount verification")
+		}
+		if !swapped {
+			if err := os.Rename(nas, detached); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(nas, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			swapped = true
+		}
+		return coldUsage(root)
+	}
+	job := checkpointMirrorJob(t, side.store, "job", "state")
+	if err := m.Pass(ctx, contract.View{Jobs: []contract.Job{job}}); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(nas); err != nil || len(entries) != 0 {
+		t.Fatalf("replacement path was used: %v, %v", entries, err)
+	}
+	oldJob := filepath.Join(detached, "checkpoints", job.ID)
+	if data, err := os.ReadFile(filepath.Join(oldJob, "generation-1", "state.bin")); err != nil || string(data) != "state" {
+		t.Fatalf("verified directory got %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(oldJob, "checkpoint.json")); err != nil {
+		t.Fatalf("marker was not published on the verified directory: %v", err)
+	}
+}
+
+func checkpointMirrorJob(t *testing.T, store *Store, job, data string) contract.Job {
+	t.Helper()
+	ref := refOf([]byte(data))
+	if err := store.Put(t.Context(), bytesReader(data), ref); err != nil {
+		t.Fatal(err)
+	}
+	return contract.Job{ID: job, State: contract.StateRunning,
+		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": ref}}}
+}
+
+func TestMirrorFloorHoldDoesNotHideSourceFailure(t *testing.T) {
+	side := newQueueSide(t)
+	m := NewMirror(side.store, t.TempDir(), contract.SystemClock{}, nil)
+	m.floor = 1024
+	probes := 0
+	m.disk = func(*os.Root) (uint64, uint64, error) {
+		probes++
+		if probes == 1 {
+			return 4096, 4096, nil
+		}
+		return 512, 4096, nil
+	}
+	held := checkpointMirrorJob(t, side.store, "held", "state")
+	unavailable := contract.Job{ID: "unavailable", State: contract.StateRunning,
+		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": refOf([]byte("absent"))}}}
+	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{unavailable, held}}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("pass = %v, want floor hold", err)
+	}
+	alerts := m.Alerts(m.clock.Now())
+	if len(alerts) != 2 || alerts[0].Code != contract.AlertCheckpointMirrorHeldByFloor ||
+		alerts[1].Code != contract.AlertCheckpointMirrorFailing {
+		t.Fatalf("expected independent hold and error, got %+v", alerts)
+	}
+}
+
+func TestMirrorCopiesSmallerCheckpointAfterOversizedOne(t *testing.T) {
+	side := newQueueSide(t)
+	nas := t.TempDir()
+	m := NewMirror(side.store, nas, contract.SystemClock{}, nil)
+	m.floor = 1024
+	m.disk = func(*os.Root) (uint64, uint64, error) { return 2048, 4096, nil }
+	big := checkpointMirrorJob(t, side.store, "big", string(bytes.Repeat([]byte{'b'}, 2048)))
+	small := checkpointMirrorJob(t, side.store, "small", "fits")
+	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{big, small}}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("pass = %v, want oversized checkpoint to wait", err)
+	}
+	if _, err := os.Stat(filepath.Join(nas, "checkpoints", big.ID, "checkpoint.json")); !os.IsNotExist(err) {
+		t.Fatalf("oversized checkpoint marker = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(nas, "checkpoints", small.ID, "checkpoint.json")); err != nil {
+		t.Fatalf("checkpoint that fits was blocked: %v", err)
+	}
+}
+
+func TestMirrorExpiryStillRunsDuringFloorHold(t *testing.T) {
+	side := newQueueSide(t)
+	nas := t.TempDir()
+	m := NewMirror(side.store, nas, contract.SystemClock{}, nil)
+	held := checkpointMirrorJob(t, side.store, "held", "state")
+	expired := contract.Job{ID: "expired", State: contract.StateSucceeded, FilesExpired: true}
+	expiredDir := filepath.Join(nas, "checkpoints", expired.ID)
+	writeFile(t, filepath.Join(expiredDir, "checkpoint.json"), []byte("old mirror marker"))
+	m.floor = 1024
+	m.disk = func(*os.Root) (uint64, uint64, error) { return 512, 4096, nil }
+	if err := m.Pass(t.Context(), contract.View{Jobs: []contract.Job{held, expired}}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("pass = %v, want floor hold", err)
+	}
+	if _, err := os.Stat(expiredDir); !os.IsNotExist(err) {
+		t.Fatalf("expired mirror left behind during a hold: %v", err)
 	}
 }
 
@@ -371,7 +521,7 @@ func TestMirrorFloorIgnoresJobEventsUntilRetry(t *testing.T) {
 	m := NewMirror(nil, t.TempDir(), clock, nil)
 	m.floor = 1024
 	probes := 0
-	m.disk = func() (uint64, uint64, error) {
+	m.disk = func(*os.Root) (uint64, uint64, error) {
 		probes++
 		return 512, 4096, nil
 	}
@@ -392,6 +542,73 @@ func TestMirrorFloorIgnoresJobEventsUntilRetry(t *testing.T) {
 	}
 	if probes != 1 {
 		t.Fatalf("floor sampled %d times across missing files and job events, want 1", probes)
+	}
+}
+
+type mirrorRetryClock struct {
+	*contract.FakeClock
+	armed chan time.Duration
+}
+
+func (c mirrorRetryClock) After(delay time.Duration) <-chan time.Time {
+	timer := c.FakeClock.After(delay)
+	c.armed <- delay
+	return timer
+}
+
+func TestMirrorRetriesFloorHoldWhenSpaceReturns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	side := newQueueSide(t)
+	nas := t.TempDir()
+	clock := mirrorRetryClock{FakeClock: contract.NewFakeClock(time.Now()), armed: make(chan time.Duration, 2)}
+	m := NewMirror(side.store, nas, clock, nil)
+	m.floor = 1024
+	markerProbe := make(chan struct{})
+	probes := 0
+	m.disk = func(*os.Root) (uint64, uint64, error) {
+		probes++
+		switch probes {
+		case 1:
+			return 512, 4096, nil
+		case 3:
+			close(markerProbe)
+		}
+		return 4096, 4096, nil
+	}
+	job := checkpointMirrorJob(t, side.store, "job", "state")
+	view := contract.View{Jobs: []contract.Job{job}}
+	done := make(chan error, 1)
+	go func() { done <- m.Run(ctx, viewQueue{v: view}) }()
+
+	select {
+	case delay := <-clock.armed:
+		if delay != mirrorRetry {
+			t.Fatalf("retry delay = %v", delay)
+		}
+	case <-ctx.Done():
+		t.Fatal("retry timer was not armed")
+	}
+	if alerts := m.Alerts(clock.Now()); len(alerts) != 1 || alerts[0].Code != contract.AlertCheckpointMirrorHeldByFloor {
+		t.Fatalf("before timer: %+v", alerts)
+	}
+	clock.Advance(mirrorRetry)
+	select {
+	case <-markerProbe:
+	case <-ctx.Done():
+		t.Fatal("mirror did not retry after space returned without a job event")
+	}
+	m.pass.Lock()
+	m.pass.Unlock()
+	if alerts := m.Alerts(clock.Now()); len(alerts) != 0 {
+		t.Fatalf("after recovered pass: %+v", alerts)
+	}
+	if _, err := os.Stat(filepath.Join(nas, "checkpoints", job.ID, "checkpoint.json")); err != nil {
+		t.Fatalf("marker was not published on timer recovery: %v", err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

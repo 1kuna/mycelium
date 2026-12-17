@@ -42,6 +42,8 @@ func (e *nasFloorError) Error() string {
 	return fmt.Sprintf("NAS space hold (%d free bytes, %d floor bytes)", e.space.FreeBytes, e.space.FloorBytes)
 }
 
+func (e *nasFloorError) atFloor() bool { return e.space.FreeBytes <= e.space.FloorBytes }
+
 func (e *nasFloorError) Unwrap() error { return ErrNoRoom }
 
 // reserve accounts for each temporary file until it is published or removed.
