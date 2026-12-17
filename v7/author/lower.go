@@ -22,7 +22,7 @@ func (s spec) contract() contract.Spec {
 			Python: s.Environment.Python, Platforms: s.Environment.Platforms, Files: s.Environment.Files},
 		Targets: targets(s.Targets), Extension: s.Extension, ExtensionDigest: s.ExtensionDigest,
 		Files: s.Files.contract(), Inputs: s.Inputs, Outputs: s.Outputs, Deadline: s.Deadline, Logs: s.Logs,
-		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Preemptible: s.Preemptible, WallTime: s.WallTime,
+		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Preemptible: s.Preemptible, WallTime: s.WallTime, CheckpointGrace: s.CheckpointGrace,
 		GiveUpAt: s.GiveUpAt, StartBy: s.StartBy, StartWindow: s.StartWindow, ExpectedMinutes: s.ExpectedMinutes,
 		Isolation: s.Isolation, Reason: s.Reason, RequirementReasons: s.RequirementReasons, RequireTarget: s.RequireTarget,
 		AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, SizeHint: contract.SizeHint(s.SizeHint),

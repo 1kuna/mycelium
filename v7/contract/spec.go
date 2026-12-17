@@ -56,6 +56,7 @@ type Spec struct {
 	ResumeCompatibility *ResumeCompatibility `json:"resume_compatibility,omitempty" yaml:"resume_compatibility,omitempty"`
 	Preemptible         bool                 `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
 	WallTime            string               `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
+	CheckpointGrace     string               `json:"checkpoint_grace,omitempty" yaml:"checkpoint_grace,omitempty"`
 	GiveUpAt            *time.Time           `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
 	StartBy             *time.Time           `json:"start_by,omitempty" yaml:"start_by,omitempty"`
 	StartWindow         string               `json:"start_window,omitempty" yaml:"start_window,omitempty"`
@@ -112,7 +113,7 @@ func (s Spec) public() Spec {
 
 // SpecOmitted is every spec path a reply never carries (public), sorted.
 var SpecOmitted = []string{
-	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_policy", "diagnostics", "disk", "environment",
+	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
 	"prepare_source", "profile_memory", "reason", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
@@ -323,6 +324,7 @@ type Advanced struct {
 	Isolation           string               `json:"isolation,omitempty" yaml:"isolation,omitempty"`
 	Reason              string               `json:"reason,omitempty" yaml:"reason,omitempty"`
 	WallTime            string               `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
+	CheckpointGrace     string               `json:"checkpoint_grace,omitempty" yaml:"checkpoint_grace,omitempty"`
 	GiveUpAt            *time.Time           `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
 	ExpectedMinutes     float64              `json:"expected_minutes,omitempty" yaml:"expected_minutes,omitempty"`
 	StartBy             *time.Time           `json:"start_by,omitempty" yaml:"start_by,omitempty"`

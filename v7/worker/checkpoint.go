@@ -2,6 +2,9 @@ package worker
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -70,6 +73,72 @@ func localCheckpoint(dir string) *contract.FileCheckpoint {
 		return nil
 	}
 	return &contract.FileCheckpoint{Generation: m.Myce.Generation, Files: m.Myce.Files}
+}
+
+// The published marker identifies the next generation. Take only regular
+// file sizes from that generation and the helper's byte count during hashing.
+func readSaveProgress(dir string, exited <-chan struct{}) (contract.SaveProgress, error) {
+	var saved marker
+	if err := readSmallJSON(dir, contract.CheckpointMarker, &saved); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return contract.SaveProgress{}, err
+	}
+	p := contract.SaveProgress{Generation: saved.Myce.Generation}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return p, err
+	}
+	defer root.Close()
+	generation := fmt.Sprintf("generation-%d", p.Generation+1)
+	info, err := root.Lstat(generation)
+	if errors.Is(err, os.ErrNotExist) {
+		return p, nil
+	}
+	if err != nil {
+		return p, err
+	}
+	if !info.IsDir() {
+		return p, nil
+	}
+	err = fs.WalkDir(root.FS(), generation, func(name string, entry fs.DirEntry, err error) error {
+		select {
+		case <-exited:
+			return fs.SkipAll
+		default:
+		}
+		if err != nil {
+			if name == generation && errors.Is(err, os.ErrNotExist) {
+				return fs.SkipAll
+			}
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			// The payload can rename an intermediate file during the scan.
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		p.Written += uint64(info.Size())
+		return nil
+	})
+	var scan struct {
+		Generation int64  `json:"generation"`
+		Hashed     uint64 `json:"hashed"`
+	}
+	if readSmallJSON(dir, ".myce-checkpoint-progress.json", &scan) == nil && scan.Generation == p.Generation+1 {
+		p.Hashed = min(scan.Hashed, p.Written)
+	}
+	// A simultaneous marker publication is advancement. Keep a distinct
+	// sample for the new generation's writes.
+	var published marker
+	if readSmallJSON(dir, contract.CheckpointMarker, &published) == nil && published.Myce.Generation > p.Generation {
+		return contract.SaveProgress{Generation: published.Myce.Generation}, nil
+	}
+	return p, err
 }
 
 // progressUnit is r6.77's rule for a progress file's unit.

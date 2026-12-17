@@ -237,7 +237,8 @@ type fakeProc struct {
 	background bool
 	thaws      int
 	started    time.Time
-	verified   bool // runtime has checked the live process identity
+	killHold   <-chan struct{} // test can withhold exact exit after a kill
+	verified   bool            // runtime has checked the live process identity
 }
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
@@ -266,7 +267,11 @@ func (p *fakeProc) Terminate() error {
 func (p *fakeProc) Kill() error {
 	p.mu.Lock()
 	p.killed++
+	hold := p.killHold
 	p.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
 	p.exit(contract.Exit{Code: -1, Signaled: true})
 	return nil
 }

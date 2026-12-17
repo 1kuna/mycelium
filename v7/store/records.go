@@ -173,7 +173,10 @@ type Attempt struct {
 	WorkerStop        contract.StopCause           `json:"worker_stop,omitempty"`
 	WorkerStopAt      time.Time                    `json:"worker_stop_at,omitzero"` // first queue observation of a worker-local stop
 	WorkerStopGrace   time.Duration                `json:"worker_stop_grace,omitempty"`
-	Replacement       *ReplacementStop             `json:"replacement,omitempty"` // placement hold survives changes to Stop
+
+	WorkerSaveProgress contract.SaveProgress `json:"worker_save_progress,omitzero"`
+
+	Replacement *ReplacementStop `json:"replacement,omitempty"` // placement hold survives changes to Stop
 }
 
 // Live reports whether the attempt may still hold its machine.
