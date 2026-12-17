@@ -176,6 +176,10 @@ type placementSample struct {
 }
 
 func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error {
+	return m.restoreSampleFrom(v, term, planning, nil)
+}
+
+func (m *machine) restoreSampleFrom(v *paged.View, term uint64, planning bool, incoming *custodyBase) error {
 	var row placementSample
 	read := func(step *paged.View) error { return readWorkerJSON(step, workerKey(workerSample, m.rec.ID), &row) }
 	var err error
@@ -202,7 +206,12 @@ func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error
 	// readings. Its bulk readiness and cache lists serve planning only.
 	// A new heartbeat brings its own bound inventory.
 	if planning && c.Evidence != nil {
-		if err := v.ReadStep(func(step *paged.View) error { return attachInventory(step, &c, &m.stagingRoot) }); err != nil {
+		if incoming != nil && incoming.report.Evidence != nil && *incoming.report.Evidence == *c.Evidence {
+			m.stagingRoot = incoming.stagingRoot
+			if err := c.AttachEvidence(incoming.evidence); err != nil {
+				return err
+			}
+		} else if err := v.ReadStep(func(step *paged.View) error { return attachInventory(step, &c, &m.stagingRoot) }); err != nil {
 			return err
 		}
 	}
@@ -245,6 +254,7 @@ type custodyBase struct {
 	previous        *store.Machine
 	report          contract.Checkin
 	stagingRoot     *contract.WorkerVersion
+	evidence        contract.WorkerEvidence
 }
 
 func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root paged.Root, f command.Facts) error {
@@ -260,7 +270,15 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 	case contract.Checkin:
 		b.machine, b.report = r.Machine, r
 		if r.Evidence != nil {
-			err := data.InputStep(ctx, root, func(v *paged.View) error { return attachInventory(v, &b.report, &b.stagingRoot) })
+			err := data.InputStep(ctx, root, func(v *paged.View) error {
+				var err error
+				b.evidence, err = readWorkerEvidence(v, *r.Evidence)
+				if err != nil {
+					return err
+				}
+				b.stagingRoot = b.evidence.StagingRoot
+				return b.report.AttachEvidence(b.evidence)
+			})
 			if err != nil {
 				return err
 			}
@@ -385,6 +403,8 @@ type custodyProgress struct {
 	Offset                   uint32
 	Graph                    jobProgress
 	LimitedOffer             bool
+	// Appended to the fixed-width program. Older checkpoints have zero here.
+	StagingCount uint64
 }
 
 // peerSlot carries only the fields needed to order project slots. An
@@ -676,20 +696,25 @@ func attachInventory(v *paged.View, c *contract.Checkin, root **contract.WorkerV
 	if c.Evidence == nil {
 		return nil
 	}
-	version := *c.Evidence
-	key := workerKey(workerEvidence, version.Digest)
-	row, err := v.Seek(key)
-	if err != nil || row.Key != key || row.Size != version.Bytes || hex.EncodeToString(row.Digest[:]) != version.Digest {
-		return command.ErrConflict
-	}
-	var bulk contract.WorkerEvidence
-	if err := readWorkerJSON(v, key, &bulk); err != nil {
+	bulk, err := readWorkerEvidence(v, *c.Evidence)
+	if err != nil {
 		return err
 	}
 	if root != nil {
 		*root = bulk.StagingRoot
 	}
 	return c.AttachEvidence(bulk)
+}
+
+func readWorkerEvidence(v *paged.View, version contract.WorkerVersion) (contract.WorkerEvidence, error) {
+	var bulk contract.WorkerEvidence
+	key := workerKey(workerEvidence, version.Digest)
+	row, err := v.Seek(key)
+	if err != nil || row.Key != key || row.Size != version.Bytes || hex.EncodeToString(row.Digest[:]) != version.Digest {
+		return bulk, command.ErrConflict
+	}
+	err = readWorkerJSON(v, key, &bulk)
+	return bulk, err
 }
 
 func (s *custodyStep) scan() error {
@@ -956,7 +981,7 @@ func (s *custodyStep) scanExtension() error {
 	keys := s.req.custodyBase.extensions
 	if s.Preparation >= uint64(len(keys)) {
 		s.c.Phase = custodyDecide
-		if s.req.custodyBase.stagingRoot != nil && s.req.control == nil {
+		if s.req.custodyBase.stagingRoot != nil {
 			s.c.Phase = custodyStagingKeys
 		}
 		return nil
@@ -1091,24 +1116,6 @@ func (s *custodyStep) decide() error {
 	grants := map[string]store.PagedAttempt{}
 	if err := s.image(q, jobs, grants); err != nil {
 		return err
-	}
-	if control := s.req.control; control != nil && s.req.custodyBase.stagingRoot != nil {
-		keys := map[string]bool{}
-		for id := range q.variants {
-			for _, key := range control.byID[id].staging {
-				keys[key] = true
-			}
-		}
-		s.sizes = make(map[string]uint64, len(keys))
-		for key := range keys {
-			size, err := control.stagingSize(*s.req.custodyBase.stagingRoot, key)
-			if err != nil {
-				return err
-			}
-			if size > 0 {
-				s.sizes[key] = size
-			}
-		}
 	}
 	for id, m := range s.req.custodyBase.openingMachines {
 		if id != s.machine {

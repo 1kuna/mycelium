@@ -743,6 +743,9 @@ func TestCommandPrewarmPriority(t *testing.T) {
 				return local, checkinCommand(t, r, wire, 2)
 			}
 			local, _ := check()
+			if root != nil {
+				must(t, r.primePlanner(t.Context(), 2))
+			}
 			if local.Needed[active] != "production" {
 				t.Fatal("registration missing")
 			}
@@ -1219,8 +1222,18 @@ func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
 		if family == nil || len(family.Children) != len(s.FanOut.Pieces) {
 			t.Fatal("missing fan-out")
 		}
+		baseInputs := projected.byID[family.Children[0]].inputs
 		for i, id := range family.Children {
 			piece := s.FanOut.Pieces[i]
+			entry := projected.byID[id]
+			inputs := mountedInputs(&entry.job.Job)
+			if !slices.Equal(entry.inputs.keys, inputs.keys) || entry.inputs.disk != inputs.disk ||
+				!maps.Equal(entry.inputs.setup.Cache, inputs.setup.Cache) || entry.inputs.setup.Copies != inputs.setup.Copies {
+				t.Fatalf("mounted inputs changed for %s", piece.Key)
+			}
+			if shared := entry.inputs.setup == baseInputs.setup; shared != (piece.Key != "overlay") {
+				t.Fatalf("mounted disk sharing for %s = %t", piece.Key, shared)
+			}
 			want := pieceSpec(family.Spec, piece)
 			want.Files = pieceFiles(s.Files, piece.Key)
 			expected := memoryRecipe(want)

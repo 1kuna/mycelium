@@ -14,15 +14,14 @@ import (
 // are immutable, and decisions copy a job before changing it, so images
 // share entries as the standalone queue shares its in-memory jobs.
 type liveJobs struct {
-	mu      sync.Mutex
-	jobs    map[int64]*liveJob
-	stamp   jobStamp
-	ordered []*liveJob
-	index   uint64
-	exts    map[string]*contract.Extension // content-addressed
+	mu    sync.Mutex
+	jobs  map[int64]*liveJob
+	stamp jobStamp
+	index uint64
 }
 
 type liveJob struct {
+	row       int64
 	digest    [32]byte
 	job       *pagedJob
 	variants  []contract.Variant
@@ -31,21 +30,20 @@ type liveJob struct {
 	mappings  []string
 	extension *contract.Extension
 	inputs    plannerInputs
+	memory    contract.WorkKey
 	original  *store.Job
 }
 
 // livePass is one image's use of the cache. It keeps the entries it saw
 // and, if its view is current, replaces the cache with them.
 type livePass struct {
-	c       *liveJobs
-	index   uint64
-	seen    map[int64]*liveJob
-	stamp   jobStamp
-	ordered []*liveJob
+	c     *liveJobs
+	index uint64
+	stamp jobStamp
 }
 
 func (c *liveJobs) pass(index uint64) *livePass {
-	return &livePass{c: c, index: index, seen: map[int64]*liveJob{}}
+	return &livePass{c: c, index: index}
 }
 
 // Job controls live in native columns or migrated spec projections.
@@ -56,7 +54,7 @@ type jobStamp struct {
 	valid          bool
 }
 
-func (p *livePass) unchanged(v *paged.View) ([]*liveJob, bool, error) {
+func (p *livePass) unchanged(v *paged.View) (map[int64]*liveJob, bool, error) {
 	first := store.Column(store.Jobs, 0, "data")
 	first.Seq, first.Ordinal = 0, 0
 	last := first
@@ -72,7 +70,7 @@ func (p *livePass) unchanged(v *paged.View) ([]*liveJob, bool, error) {
 	p.stamp = jobStamp{columns, specs, true}
 	p.c.mu.Lock()
 	defer p.c.mu.Unlock()
-	return p.c.ordered, p.c.stamp == p.stamp, nil
+	return p.c.jobs, p.c.stamp == p.stamp, nil
 }
 
 // Imported control rows move from JobSpec to their ordinary column on
@@ -90,36 +88,10 @@ func (p *livePass) get(row int64) *liveJob {
 	return p.c.jobs[row]
 }
 
-func (p *livePass) keep(row int64, j *liveJob) {
-	p.seen[row] = j
-	p.ordered = append(p.ordered, j)
-}
-
-func (p *livePass) finish() {
+func (p *livePass) finish(jobs map[int64]*liveJob) {
 	p.c.mu.Lock()
 	defer p.c.mu.Unlock()
 	if p.index >= p.c.index {
-		p.c.jobs, p.c.index = p.seen, p.index
-		p.c.stamp, p.c.ordered = p.stamp, p.ordered
+		p.c.jobs, p.c.index, p.c.stamp = jobs, p.index, p.stamp
 	}
-}
-
-func (p *livePass) extension(v *paged.View, digest string) (*contract.Extension, error) {
-	p.c.mu.Lock()
-	x, ok := p.c.exts[digest]
-	p.c.mu.Unlock()
-	if ok {
-		return x, nil
-	}
-	x, err := demandExtension(v, digest)
-	if err != nil {
-		return nil, err
-	}
-	p.c.mu.Lock()
-	if p.c.exts == nil {
-		p.c.exts = map[string]*contract.Extension{}
-	}
-	p.c.exts[digest] = x
-	p.c.mu.Unlock()
-	return x, nil
 }

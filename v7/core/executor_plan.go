@@ -60,8 +60,6 @@ func (h *planHistory) remember(plan contract.Plan) {
 // The empty trigger and an immediate submission use the same immutable
 // input. Only the former replaces the last published scheduling pass.
 type planExecution struct {
-	live                               *livePass // expanded live jobs shared across images
-	finished                           *finishedJobs
 	write                              *txn
 	jobs, attempts, machines, projects []string
 	rows                               map[string]*pagedJob
@@ -99,10 +97,12 @@ func readPlan(v *paged.View, term uint64) (planHistory, error) {
 
 // Every logical read revisits the same pinned generation.
 func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) error {
-	q, p, h, err := e.planImage(v, f)
+	placement := a.op == command.Plan || a.op == command.Replicas
+	state, err := e.plannerAt(v, f.Term, placement)
 	if err != nil {
 		return err
 	}
+	q, p, h := controlPlanImage(state, f)
 	a.planning = p
 	if a.op == command.Tick {
 		return a.prepareTick(q, f)
@@ -110,27 +110,15 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 	if a.op == command.HealthPass {
 		return e.prepareHealth(a, v, q, e.alerts, f)
 	}
-	if a.control == nil {
-		observations, err := e.readObservations(v, q, true)
-		if err != nil {
-			return err
-		}
-		h.Observations = int(q.learned.Folded) + len(q.obs)
-		q.estimator = observations.estimate(q)
-		if err := materializeStaging(v, q, q.variants); err != nil {
-			return err
-		}
-	} else {
-		h.Observations = int(a.control.learned.Folded) + len(a.control.obs)
-		if a.op == command.Plan {
-			q.buildTiers = a.control.tiers
-		}
-		if err := applyStaging(q, a.control.keys, a.control.stagingSize); err != nil {
-			return err
-		}
+	h.Observations = state.observationCount
+	if a.op == command.Plan {
+		q.buildTiers = state.tiers
+	}
+	if err := materializeStagingKeys(v, q, state.keys, state.staging); err != nil {
+		return err
 	}
 	if a.op == command.Replicas {
-		if err := p.admit(v, q, a.value.(*submissionInput), f, a.control); err != nil {
+		if err := p.admit(v, q, a.value.(*submissionInput), f, state.staging); err != nil {
 			return err
 		}
 	} else {
@@ -415,161 +403,6 @@ func readObservationRow(v, pin *paged.View, n int64, loadHistorical bool) (contr
 	return o.Observation, nil
 }
 
-func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
-	if err := readPolicy(v, q); err != nil {
-		return err
-	}
-	if err := readPlanMachines(v, q.machines, f.Term); err != nil {
-		return err
-	}
-	if err := p.readGrants(v, q); err != nil {
-		return err
-	}
-	previous, match, err := p.live.unchanged(v)
-	if err != nil {
-		return err
-	}
-	if match {
-		for _, cached := range previous {
-			j := *cached.job
-			if err := p.include(v, q, &j, cached, true); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	var after paged.Key
-	manifests := planManifests{}
-	// A replacement may reuse any expired tail row. Only an exact index
-	// can stand in for the pinned generation's live lookup.
-	var rows []int64
-	indexed := false
-	if p.finished != nil {
-		indexed, _ = p.finished.at(v.Root().Index, func(st *finishedState) error {
-			rows = slices.Sorted(maps.Keys(st.live))
-			return nil
-		})
-	}
-	for {
-		var data paged.Key
-		if indexed {
-			if len(rows) == 0 {
-				break
-			}
-			row := rows[0]
-			rows = rows[1:]
-			var err error
-			if data, err = store.LiveJobData(v, row); err != nil {
-				return err
-			}
-		} else {
-			next, key, err := store.NextLiveJob(v, after)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			after, data = next, key
-			if data == (paged.Key{}) {
-				continue
-			}
-		}
-		digest, err := store.DataDigest(v, data)
-		if err != nil {
-			return err
-		}
-		number := liveJobRow(data)
-		cached := p.live.get(number)
-		hit := cached != nil && cached.digest == digest
-		var j *pagedJob
-		if hit {
-			if indexed && cached.job.State.Terminal() {
-				continue
-			}
-			c := *cached.job
-			j = &c
-		} else {
-			var row pagedJob
-			if err := readJSON(v, data, &row); err != nil {
-				return err
-			}
-			if indexed && row.State.Terminal() {
-				// A row the index still holds live finished without an event.
-				continue
-			}
-			if j, err = expandJob(v, &row, true); err != nil {
-				return err
-			}
-			// A custody edit can change a family control row without
-			// changing the manifest or compiled placement inputs.
-			if row.SpecRef != 0 && cached != nil && cached.job.ID == row.ID && cached.job.SpecRef == row.SpecRef &&
-				cached.job.ManifestOwner() == row.ManifestOwner() && cached.job.PieceNumber == row.PieceNumber {
-				j.Spec = cached.job.Spec
-				j.MemoryRecipe, j.WorkRecipe = cached.job.MemoryRecipe, cached.job.WorkRecipe
-				hit = true
-			} else if err := manifests.mount(v, j); err != nil {
-				return err
-			}
-			if hit {
-				c := *j
-				cached = &liveJob{digest: digest, job: &c, variants: cached.variants, refusal: cached.refusal}
-			} else {
-				if j.Parent == "" {
-					j.WorkRecipe = siblingRecipe(j.Spec)
-				}
-				c := *j
-				cached = &liveJob{digest: digest, job: &c}
-			}
-		}
-		p.live.keep(number, cached)
-		if err := p.include(v, q, j, cached, hit); err != nil {
-			return err
-		}
-	}
-	p.live.finish()
-	return nil
-}
-
-func (p *planExecution) include(v *paged.View, q *Queue, j *pagedJob, cached *liveJob, hit bool) error {
-	if j.PlannedStops > 0 && j.Attempt > 0 {
-		a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
-		if err != nil {
-			return err
-		}
-		if ok {
-			j.YieldTo = yieldedTo(&a.Attempt)
-		}
-	}
-	if digest := j.Spec.ExtensionDigest; digest != "" && q.exts[digest].Digest == "" {
-		ext, err := p.live.extension(v, digest)
-		if err != nil {
-			return err
-		}
-		q.exts[digest] = *ext
-	}
-	if _, ok := q.usage[j.Spec.Project]; !ok {
-		var use store.Use
-		if _, err := readWorkerRow(v, store.Usage, j.Spec.Project, &use); err != nil {
-			return err
-		}
-		q.usage[j.Spec.Project] = use
-	}
-	p.rows[j.ID] = j
-	q.jobs[j.ID] = &j.Job
-	if hit {
-		q.variants[j.ID] = cached.variants
-		delete(q.specRefusals, j.ID)
-		if cached.refusal != nil {
-			q.specRefusals[j.ID] = cached.refusal
-		}
-	} else {
-		q.compile(j.ID, j.Spec)
-		cached.variants, cached.refusal = q.variants[j.ID], q.specRefusals[j.ID]
-	}
-	return nil
-}
-
 // Read the common manifest once per family. Most pieces share it
 // unchanged. Only allocate an overlay for pieces with overrides.
 type planManifests map[uint64]*planManifest
@@ -579,30 +412,47 @@ type planManifest struct {
 	source uint64
 	spec   contract.Spec
 	recipe contract.WorkKey
+	inputs *plannerInputs
 }
 
-func (cache planManifests) mount(v *paged.View, j *pagedJob) error {
+func (cache planManifests) mount(v *paged.View, j *pagedJob) (*planManifest, error) {
 	var base *planManifest
 	if j.SpecRef != 0 {
 		files, shared, err := cache.load(v, j)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		j.Spec.Files, base = files, shared
 	}
 	if base == nil {
 		j.MemoryRecipe = memoryRecipe(j.Spec)
-		return nil
+		return nil, nil
 	}
 	// The source and the unchanged base manifest are immutable. Compare
 	// the expanded spec without its files, since piece arguments can differ.
 	spec := j.Spec
 	spec.Files = nil
+	if j.SpecRef != base.source {
+		base.inputs = nil
+	}
 	if j.SpecRef != base.source || !reflect.DeepEqual(spec, base.spec) {
 		base.source, base.spec, base.recipe = j.SpecRef, spec, memoryRecipe(j.Spec)
 	}
 	j.MemoryRecipe = base.recipe
-	return nil
+	return base, nil
+}
+
+// Native pieces with the same source and unoverlaid files vary only their
+// arguments. Share the disk demand and input keys until a job has a mount.
+func (base *planManifest) inputsFor(j *pagedJob) plannerInputs {
+	if base == nil || j.SpecRef >= 1<<63 || j.Dependency != nil || j.Checkpoint != nil {
+		return mountedInputs(&j.Job)
+	}
+	if base.inputs == nil {
+		inputs := mountedInputs(&j.Job)
+		base.inputs = &inputs
+	}
+	return *base.inputs
 }
 
 func (cache planManifests) files(v *paged.View, j *pagedJob) (contract.FileManifest, error) {
@@ -661,7 +511,7 @@ func planFiles(v *paged.View, owner, piece uint64, visit func(store.ManifestFile
 	}
 }
 
-func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f command.Facts, control *plannerState) error {
+func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f command.Facts, staging stagingPages) error {
 	spec := input.spec
 	if err := validateReplicas(spec, input.preflight); err != nil {
 		p.refusal = err
@@ -708,12 +558,7 @@ func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f
 		p.refusal = err
 		return nil
 	}
-	replicaVariants := map[string][]contract.Variant{"": variants}
-	if control == nil {
-		if err := materializeStaging(v, q, replicaVariants); err != nil {
-			return err
-		}
-	} else if err := applyStaging(q, stagingKeys(replicaVariants), control.stagingSize); err != nil {
+	if err := materializeStagingKeys(v, q, stagingKeys(map[string][]contract.Variant{"": variants}), staging); err != nil {
 		return err
 	}
 	id := func(n int) string { return derivedID(f.Seed, "job", uint64(n)) }
@@ -866,20 +711,29 @@ func controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecut
 	return q, p, h
 }
 
-func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
-	if control, _ := v.Projection().(*plannerState); control != nil {
-		q, p, h := controlPlanImage(control, f)
-		return q, p, h, nil
+func (e *executor) plannerAt(v *paged.View, term uint64, placement bool) (*plannerState, error) {
+	if state, _ := v.Projection().(*plannerState); state != nil && state.term == term {
+		return state, nil
 	}
-	q := newPlanQueue(f)
-	p := &planExecution{live: e.live.pass(v.Root().Index), finished: &e.finished, rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
-	h, err := readPlan(v, f.Term)
+	state, err := loadPlannerBase(v, term, e.live.pass(v.Root().Index))
+	if err != nil || !placement {
+		return state, err
+	}
+	var q Queue
+	observations, err := e.readObservations(v, &q, true)
 	if err != nil {
-		return nil, nil, h, err
+		return nil, err
 	}
-	if err := p.image(v, q, f); err != nil {
-		return nil, nil, h, err
+	state.observationCount = int(q.learned.Folded) + len(q.obs)
+	state.estimate = observations.estimate(&q)
+	return state, nil
+}
+
+func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
+	state, err := e.plannerAt(v, f.Term, false)
+	if err != nil {
+		return nil, nil, planHistory{}, err
 	}
-	loadPlanHistory(q, h)
+	q, p, h := controlPlanImage(state, f)
 	return q, p, h, nil
 }
