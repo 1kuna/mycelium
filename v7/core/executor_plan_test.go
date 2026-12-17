@@ -1223,7 +1223,7 @@ func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
 			piece := s.FanOut.Pieces[i]
 			want := pieceSpec(family.Spec, piece)
 			want.Files = pieceFiles(s.Files, piece.Key)
-			expected := memoryRecipe(want)
+			expected := legacyMemoryRecipe(want)
 			if got := q.jobs[id].MemoryRecipe; got != expected {
 				t.Errorf("replay recipe for %s = %s, want %s", piece.Key, got, expected)
 			}

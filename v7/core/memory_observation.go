@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -84,6 +85,17 @@ func isWorkRecipe(k contract.WorkKey) bool {
 // memoryRecipe identifies the actual execution and frozen inputs of a job
 // or piece. Scheduling metadata and first-run size hints leave it unchanged.
 func memoryRecipe(s contract.Spec) contract.WorkKey {
+	return (&recipeManifest{}).key(s)
+}
+
+// A planner walk keeps one encoded base manifest. The first recipe is
+// memoized by its normalized bytes, so identical shards also skip hashing.
+type recipeManifest struct {
+	files, firstHead, firstTail []byte
+	firstKey                    contract.WorkKey
+}
+
+func (m *recipeManifest) key(s contract.Spec) contract.WorkKey {
 	run, execution := s.Run, s.Execution
 	if execution != nil {
 		run = contract.RunSpec{}
@@ -96,21 +108,47 @@ func memoryRecipe(s contract.Spec) contract.WorkKey {
 	run.Sidecars = memorySidecars(run.Sidecars)
 	environment := s.Environment
 	environment.Platforms = nil // the target already scopes memory evidence
-	return recipeKey(struct {
-		Project      string
-		Run          contract.RunSpec
-		Execution    *contract.ExecutionSpec
-		Environment  contract.Environment
-		Extension    string
-		Checking     bool
-		Args         []string
-		Files        contract.FileManifest
+	// Preserve the original JSON object byte for byte. Marshal both
+	// sides of Files as ordinary structs so encoding/json still owns
+	// field ordering, escaping and the distinction between null and {}.
+	head, headErr := json.Marshal(struct {
+		Project     string
+		Run         contract.RunSpec
+		Execution   *contract.ExecutionSpec
+		Environment contract.Environment
+		Extension   string
+		Checking    bool
+		Args        []string
+	}{s.Project, run, execution, environment, s.ExtensionDigest, len(s.ExtensionCheck) > 0, s.Args})
+	tail, tailErr := json.Marshal(struct {
 		SharedInputs map[string]contract.SharedInput
 		Models       map[string]contract.ModelSnapshot
 		MemoryLimit  *float64
 		Isolation    string
-	}{s.Project, run, execution, environment, s.ExtensionDigest, len(s.ExtensionCheck) > 0,
-		s.Args, s.Files, s.SharedInputs, s.ModelSnapshots, s.MemoryLimitGB, s.Isolation})
+	}{s.SharedInputs, s.ModelSnapshots, s.MemoryLimitGB, s.Isolation})
+	if headErr != nil || tailErr != nil {
+		// Historically json.Marshal's nil result was hashed on error.
+		return recipeKeyFromSum(sha256.Sum256(nil))
+	}
+	if m.firstKey != "" && bytes.Equal(head, m.firstHead) && bytes.Equal(tail, m.firstTail) {
+		return m.firstKey
+	}
+	if m.files == nil {
+		m.files, _ = json.Marshal(s.Files)
+	}
+	hash := sha256.New()
+	hash.Write(head[:len(head)-1])
+	hash.Write([]byte(`,"Files":`))
+	hash.Write(m.files)
+	hash.Write([]byte(","))
+	hash.Write(tail[1:])
+	var sum [sha256.Size]byte
+	hash.Sum(sum[:0])
+	key := recipeKeyFromSum(sum)
+	if m.firstKey == "" {
+		m.firstHead, m.firstTail, m.firstKey = head, tail, key
+	}
+	return key
 }
 
 func memorySidecars(sidecars []contract.Sidecar) []contract.Sidecar {
@@ -123,7 +161,10 @@ func memorySidecars(sidecars []contract.Sidecar) []contract.Sidecar {
 
 func recipeKey(recipe any) contract.WorkKey {
 	data, _ := json.Marshal(recipe)
-	sum := sha256.Sum256(data)
+	return recipeKeyFromSum(sha256.Sum256(data))
+}
+
+func recipeKeyFromSum(sum [sha256.Size]byte) contract.WorkKey {
 	return contract.WorkKey("recipe:" + hex.EncodeToString(sum[:]))
 }
 

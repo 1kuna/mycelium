@@ -250,8 +250,8 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 		if request != nil {
 			mounted = p.mountedManifests(v.Root().Sequence, request)
 		}
-		for row := range jobs {
-			entry, err := readPlannerJob(v, row, p.jobs[row], manifests, mounted)
+		for _, row := range slices.Sorted(maps.Keys(jobs)) {
+			entry, err := readPlannerJob(v, row, p.jobs[row], &manifests, mounted)
 			if err != nil {
 				return nil, err
 			}
@@ -390,7 +390,7 @@ func (p *plannerState) mountedManifests(sequence uint64, request *adminCommand) 
 	}
 }
 
-func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planManifests, mounted readManifest) (*liveJob, error) {
+func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests *planManifests, mounted readManifest) (*liveJob, error) {
 	key, err := store.LiveJobData(v, row)
 	if err != nil {
 		return nil, err

@@ -79,7 +79,7 @@ func (q queueView) pinnedJob(id string) (*store.Job, error) {
 		return nil, err
 	}
 	if j.SpecRef != 0 {
-		j.Spec.Files, err = planManifests{}.files(q.pin, j)
+		j.Spec.Files, err = (&planManifests{}).files(q.pin, j)
 		if err != nil {
 			return nil, err
 		}
@@ -280,7 +280,7 @@ func statusRecipe(v *paged.View, recipes map[string]contract.WorkKey, id string)
 			return "", err
 		}
 		j.Spec = spec
-		spec.Files, err = planManifests{}.files(v, j)
+		spec.Files, err = (&planManifests{}).files(v, j)
 		if err != nil {
 			return "", err
 		}
