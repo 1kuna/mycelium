@@ -115,7 +115,10 @@ the queue registry. For a worker's cached qualification, add
 `--gpu PLATFORM` and, when needed, `--environment-cache DIR`.
 
 `myce extension check --gpu PLATFORM --device N --digest SHA256 NAME@VERSION`
-runs an exact-digest check on the worker. From elsewhere, submit the useful
+runs an exact-digest check on the worker. Use `--timeout DURATION` to set an
+execution deadline. By default the check runs until it exits or is cancelled.
+`--reserve` gives a GPU check exclusive use of its device for the attempt.
+From elsewhere, submit the useful
 job with `extension: NAME@VERSION` and `extension_digest`; the queue checks the
 target first. A failed check runs once per machine: the job then moves to
 another machine or waits as `cant_run_anywhere` naming the failed check. Fix
