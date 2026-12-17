@@ -383,17 +383,13 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	if err := root.Remove(tmp); err != nil && !missing(err) {
 		return nil, err
 	}
-	free, total, err := c.disk(root)
+	release, err := c.budget.reserve(uint64(ref.SizeBytes), c.floor, func() (uint64, uint64, error) {
+		return c.disk(root)
+	})
 	if err != nil {
 		return nil, err
 	}
-	floor := c.floor
-	if floor == 0 {
-		floor = Floor(total)
-	}
-	if free < floor || free-floor < uint64(ref.SizeBytes) {
-		return nil, ErrNoRoom
-	}
+	defer release()
 	if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}

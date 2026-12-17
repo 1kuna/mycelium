@@ -716,7 +716,11 @@ the queue database with the private paths:
 Without a mount, the queue uses local storage only, in `root` when specified
 or beside the database. A zero `min_free_bytes` uses the configured volume's
 normal floor. For a cold tier this setting applies to the share. Local
-admission still uses the queue host's volume floor.
+admission still uses the queue host's volume floor. On the same mount, the
+checkpoint mirror and cold tier share this floor. Each checks space for its
+temporary file before starting a copy. At the floor, the mirror retries when
+space returns and the queue keeps serving resumes from its accepted store.
+Other NAS writers can still consume free space.
 
 Set `nas_copy_bytes_per_second` in the same file to pace background NAS
 copies. One budget covers cold-tier preparation, checkpoint mirroring and

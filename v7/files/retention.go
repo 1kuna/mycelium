@@ -83,9 +83,11 @@ type Mirror struct {
 	root   string
 	clock  contract.Clock
 	budget *NASCopyBudget
-	pass   sync.Mutex              // one pass at a time; held across NAS I/O
-	done   map[string]int64        // job -> generation known mirrored; under pass
-	repair map[string]mirrorRepair // partial verification by job; under pass
+	floor  uint64
+	disk   func() (uint64, uint64, error) // nil when the mirror has no configured volume guard
+	pass   sync.Mutex                     // one pass at a time; held across NAS I/O
+	done   map[string]int64               // job -> generation known mirrored; under pass
+	repair map[string]mirrorRepair        // partial verification by job; under pass
 
 	mu       sync.Mutex // the health below; never held across NAS I/O
 	running  bool       // a pass is under way
@@ -122,6 +124,23 @@ type checkpointReader interface {
 // NewMirror mirrors into nasRoot.
 func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock, budget *NASCopyBudget) *Mirror {
 	return &Mirror{b: b, root: nasRoot, clock: clock, budget: budget, done: map[string]int64{}, repair: map[string]mirrorRepair{}}
+}
+
+// GuardVolume applies the cold-tier floor to a mirror on the same mount.
+// Call before starting the mirror.
+func (m *Mirror) GuardVolume(mount string, floor uint64) {
+	m.floor = floor
+	m.disk = func() (uint64, uint64, error) {
+		root, err := os.OpenRoot(m.root)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer root.Close()
+		if err := checkVolume(root, m.root, mount); err != nil {
+			return 0, 0, err
+		}
+		return coldUsage(root)
+	}
 }
 
 // Run mirrors at start, after each committed job change, and mirrorRetry
@@ -358,10 +377,17 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 		if err := errors.Join(errs...); err != nil {
 			return err
 		}
+		data, _ := json.Marshal(cp)
+		if m.disk != nil {
+			release, err := m.budget.reserve(uint64(len(data)), m.floor, m.disk)
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
-		data, _ := json.Marshal(cp)
 		if err := writeAtomic(marker, data); err != nil {
 			return err
 		}
@@ -404,6 +430,13 @@ func (m *Mirror) repairFile(ctx context.Context, path string, ref contract.FileR
 				f.Close()
 			}
 		}
+	}
+	if m.disk != nil {
+		release, err := m.budget.reserve(uint64(ref.SizeBytes), m.floor, m.disk)
+		if err != nil {
+			return checked, err
+		}
+		defer release()
 	}
 	r, err := m.b.Open(ctx, ref)
 	if err != nil {

@@ -137,17 +137,44 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 		}
 		return ref
 	}
-	m := NewMirror(side.store, nas, contract.SystemClock{}, nil)
+	budget := NewNASCopyBudget(0, contract.SystemClock{})
+	m := NewMirror(side.store, nas, contract.SystemClock{}, budget)
+	free := uint64(4096)
+	m.floor = 1024
+	m.disk = func() (uint64, uint64, error) { return free, 4096, nil }
 	job := contract.Job{ID: "job-1", State: contract.StateRunning,
 		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": put("one")}}}
 	if err := m.Pass(ctx, contract.View{Jobs: []contract.Job{job}}); err != nil {
 		t.Fatal(err)
 	}
 	job.ResumeFiles = &contract.FileCheckpoint{Generation: 2, Files: contract.FileManifest{"generation-2/state.bin": put("two")}}
+	root := filepath.Join(nas, "checkpoints", "job-1")
+	marker := filepath.Join(root, "checkpoint.json")
+	prior, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A concurrent cold copy has reserved all but two of the bytes above
+	// the floor. Leave the previous mirror intact and retry on recovery.
+	release, err := budget.reserve(free-m.floor-2, m.floor, m.disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = m.Pass(ctx, contract.View{Jobs: []contract.Job{job}})
+	release()
+	if !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("mirror at the shared floor: %v", err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || !bytes.Equal(data, prior) {
+		t.Fatalf("previous mirror marker changed: %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "generation-2")); !os.IsNotExist(err) {
+		t.Fatalf("write started without space: %v", err)
+	}
 	if err := m.Pass(ctx, contract.View{Jobs: []contract.Job{job}}); err != nil {
 		t.Fatal(err)
 	}
-	root := filepath.Join(nas, "checkpoints", "job-1")
 	if got, _ := os.ReadFile(filepath.Join(root, "generation-2", "state.bin")); string(got) != "two" {
 		t.Fatalf("mirrored %q", got)
 	}
