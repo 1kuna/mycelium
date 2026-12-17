@@ -897,12 +897,44 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 func TestProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing.T) {
 	for errno, code := range map[syscall.Errno]string{
 		syscall.EAGAIN: contract.CauseProcessCapacity,
+		syscall.EMFILE: contract.CauseDescriptorCapacity,
+		syscall.ENFILE: contract.CauseDescriptorCapacity,
 		syscall.ENOENT: launchUnavailable,
 	} {
 		err := processStartError(&os.PathError{Op: "fork/exec", Path: "supervisor", Err: errno})
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || failure.Cause.Code != code || !errors.Is(err, errno) {
 			t.Fatalf("process start error for %v = %v, want %s and original errno", errno, err, code)
+		}
+	}
+}
+
+func TestSupervisorPipeExhaustionReleasesPartialAllocation(t *testing.T) {
+	var opened []*os.File
+	openPipe := func() (*os.File, *os.File, error) {
+		if len(opened) == 4 {
+			return nil, nil, syscall.EMFILE
+		}
+		r, w, err := os.Pipe()
+		if err == nil {
+			opened = append(opened, r, w)
+		}
+		return r, w, err
+	}
+	cmd := &exec.Cmd{}
+	out, hold, exit, err := startSupervisorCommand(cmd, nil, nil, openPipe)
+	var failure *contract.CauseError
+	if out != nil || hold != nil || exit != nil || cmd.Process != nil || !errors.Is(err, syscall.EMFILE) ||
+		!errors.As(err, &failure) || failure.Cause.Code != contract.CauseDescriptorCapacity {
+		t.Fatalf("partial pipe allocation was not a pre-start descriptor wait: %v", err)
+	}
+	if len(opened) != 4 {
+		t.Fatalf("opened %d file handles before exhaustion, want 4", len(opened))
+	}
+	for _, f := range opened {
+		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+			f.Close()
+			t.Errorf("partially allocated file handle remained open: %v", err)
 		}
 	}
 }
