@@ -488,7 +488,7 @@ func (c *Cache) wheelCommand(ctx context.Context, req contract.EnvRequest, stage
 		argv := append([]string{uv, "--no-config", "--no-progress"}, args...)
 		// Resolver and installer diagnostics can include URLs supplied in
 		// a rejected lock. Record the step names and typed results instead.
-		reading, output, err := runInstaller(ctx, req, stage, env, func(output *installerOutput) (contract.AttemptReading, error) {
+		reading, output, err := runInstaller(ctx, req, stage, env, func(output *installerOutput, env map[string]string) (contract.AttemptReading, error) {
 			return c.exec(ctx, argv, stage, env, nil, nil, network, req, req.BackgroundRAM, output, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
 		})
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])

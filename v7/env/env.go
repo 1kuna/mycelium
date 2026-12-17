@@ -1055,7 +1055,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		if tool == "uv" {
 			uvRoot = c.root
 		}
-		reading, output, err := runInstaller(ctx, req, uvRoot, stepEnv, func(output *installerOutput) (contract.AttemptReading, error) {
+		reading, output, err := runInstaller(ctx, req, uvRoot, stepEnv, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
 			return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
 		})
 		if err != nil {
