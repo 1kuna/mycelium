@@ -339,7 +339,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 				reply.Stale = append(reply.Stale, r.Ref)
 				continue
 			}
-			if d, stale := q.reconcile(w, a, r); stale {
+			if d, stale := q.reconcile(w, a, r, c.CooperativeSave); stale {
 				reply.Stale = append(reply.Stale, r.Ref)
 			} else if d != nil {
 				reply.Directives = append(reply.Directives, *d)
@@ -571,7 +571,7 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 // reconcile applies one reported attempt that this session holds. It
 // returns the directive for it, or stale when the queue no longer owns a
 // process that may still run.
-func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*contract.Directive, bool) {
+func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport, cooperativeSave bool) (*contract.Directive, bool) {
 	id := store.AttemptID(a.Ref)
 	alive := r.Phase != contract.PhaseExited && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused
 	if a.ExpiredAt != nil && a.EndedAt == nil {
@@ -581,10 +581,10 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			case contract.PhaseRecovering:
 				return nil, false // the worker cannot yet signal the tree
 			case contract.PhaseRunning, contract.PhaseFrozen, contract.PhaseSaving:
-				return stopDirective(a), false // still awaiting proof or a later offer
+				return stopDirective(a, cooperativeSave), false // still awaiting proof or a later offer
 			case contract.PhaseStaging, contract.PhasePreparing:
 				if a.Stop != nil {
-					return stopDirective(a), false
+					return stopDirective(a, cooperativeSave), false
 				}
 			}
 		}
@@ -701,7 +701,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		d := releaseDirective(wa)
 		return &d, false
 	}
-	return stopDirective(a), false
+	return stopDirective(a, cooperativeSave), false
 }
 
 // refusedPrivate: a refused attempt carries no result, so once released
@@ -719,12 +719,16 @@ func releaseDirective(a *store.Attempt) contract.Directive {
 		ResultAbandoned: !a.ResultTransferred && a.Outcome != contract.OutcomeAccepted}
 }
 
-func stopDirective(a *store.Attempt) *contract.Directive {
+func stopDirective(a *store.Attempt, cooperativeSave bool) *contract.Directive {
 	if s := a.Stop; s != nil {
 		if s.Kill {
 			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}
 		}
-		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}
+		grace := s.Grace
+		if s.Save && cooperativeSave {
+			grace = 0
+		}
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: grace, Cause: s.Cause}
 	}
 	return nil
 }

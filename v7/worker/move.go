@@ -144,32 +144,19 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 	}()
 }
 
-// watchSaving uses two successful observations separated by the normal
-// control window. A known save duration also allows the payload to reach
-// its safe point and flush. Only the worker that holds the exact tree acts.
+// watchSaving reports checkpoint progress. A quiet sample cannot distinguish
+// a stuck handler from a safe-point wait, hashing, or a disk flush.
 func (w *worker) watchSaving(a *attempt) {
-	var last contract.SaveProgress
-	var progressAt time.Time
 	for {
 		next, err := readSaveProgress(a.dirs.Checkpoint, a.exited)
-		now := w.clock.Now()
 		w.mu.Lock()
 		if !a.live() || a.phase != contract.PhaseSaving {
 			w.mu.Unlock()
 			return
 		}
 		period := w.period
-		quiet := max(a.launch.SaveTime, contract.SilentPeriods*period)
-		if err != nil {
-			// The next complete observation starts a new pair.
-			progressAt = time.Time{}
-		} else if progressAt.IsZero() {
-			last, progressAt = last.Merge(next), now
-		} else if next.Advanced(last) {
-			last, progressAt = last.Merge(next), now
-			a.saveProgress = last
-		} else if now.Sub(progressAt) >= quiet {
-			w.killTreeLocked(a)
+		if err == nil {
+			a.saveProgress = a.saveProgress.Merge(next)
 		}
 		w.mu.Unlock()
 		select {

@@ -727,6 +727,60 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 	}
 }
 
+func TestFirstSaveDirectiveDuringRollingUpgrade(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	s := spec("train")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	j := e.submit(s)
+	ref := e.start("m1", "s1")
+	one := 1
+	if _, err := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "owner", Yield: true, Project: "p", IfAttempt: &one}); err != nil {
+		t.Fatal(err)
+	}
+
+	d := find(e.checkin("m1", "s1", running(ref)), contract.ActStop)
+	// The 35a20f3ec worker arms any positive Grace as a hard deadline.
+	if d == nil || !d.Save || d.Grace != 15*time.Minute {
+		t.Fatalf("legacy stop = %+v, want the original first-save deadline", d)
+	}
+	kill := e.clock.After(d.Grace)
+	window := e.q.window("m1")
+	report := running(ref)
+	report.Phase, report.Stopping = contract.PhaseSaving, true
+	// A legacy worker does not report checkpoint bytes, so the queue sees
+	// only the saving phase while it writes.
+	for range 4 {
+		e.clock.Advance(window)
+		d = find(e.checkin("m1", "s1", report), contract.ActStop)
+		if d == nil || !d.Save || d.Grace != 15*time.Minute {
+			t.Fatalf("legacy stop during the save = %+v", d)
+		}
+		select {
+		case <-kill:
+			t.Fatal("legacy worker would kill an active first save")
+		default:
+		}
+	}
+
+	// The receiving check-in must advertise the change, including when
+	// reconciling an already committed stop.
+	reply, err := e.q.Checkin(e.ctx, contract.Checkin{
+		Machine: "m1", Session: "s1", CooperativeSave: true, Attempts: []contract.AttemptReport{report},
+		Sample: contract.Sample{At: e.clock.Now()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := find(reply, contract.ActStop); d == nil || !d.Save || d.Grace != 0 {
+		t.Fatalf("cooperative stop = %+v, want no wire deadline", d)
+	}
+	if d := find(e.checkin("m1", "s1", report), contract.ActStop); d == nil || d.Grace != 15*time.Minute {
+		t.Fatalf("legacy stop following a cooperative check-in = %+v", d)
+	}
+}
+
 func TestInfrastructureLossHistoryKeepsJobRunnable(t *testing.T) {
 	for _, class := range []string{"production", "experiment"} {
 		t.Run(class, func(t *testing.T) {

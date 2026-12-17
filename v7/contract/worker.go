@@ -67,8 +67,9 @@ type Checkin struct {
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
 	SetupPermits       int                               `json:"setup_permits,omitempty"`
-	Prewarm            bool                              `json:"prewarm,omitempty"`       // understands GPU environment preparation
-	BuildCleanup       bool                              `json:"build_cleanup,omitempty"` // waiting for an isolated installer to exit
+	Prewarm            bool                              `json:"prewarm,omitempty"`          // understands GPU environment preparation
+	BuildCleanup       bool                              `json:"build_cleanup,omitempty"`    // waiting for an isolated installer to exit
+	CooperativeSave    bool                              `json:"cooperative_save,omitempty"` // accepts a save stop without a wire deadline
 	SupportsSharedHost bool                              `json:"supports_shared_host,omitempty"`
 	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // active shared builder's reservation
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
@@ -268,6 +269,9 @@ type AttemptReport struct {
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
 }
+
+// LegacyFirstSaveGrace preserves the stop deadline understood by older workers.
+const LegacyFirstSaveGrace = 15 * time.Minute
 
 // SaveProgress pairs the last published generation with work on its successor.
 type SaveProgress struct {

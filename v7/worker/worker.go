@@ -1474,6 +1474,7 @@ func (w *worker) checkin() contract.Checkin {
 		SetupPermits:       permits,
 		Prewarm:            retain,
 		PrewarmReceipts:    true,
+		CooperativeSave:    true,
 		SupportsSharedHost: true,
 		PublicEnvironments: retain,
 		BuildStaging:       buildStaging,

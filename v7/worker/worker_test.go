@@ -758,11 +758,14 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		progress bool
+		wait     bool
+		hashOnly bool
 		cap      time.Duration
 		xpu      bool
 	}{
 		{name: "41 GiB save keeps progressing", progress: true},
-		{name: "save never starts"},
+		{name: "wait for safe point before writing", wait: true},
+		{name: "older helper hashes without a progress file", hashOnly: true},
 		{name: "author cap expires during progress", progress: true, cap: 10 * time.Second},
 		{name: "XPU stays cooperative", cap: 10 * time.Second, xpu: true},
 	} {
@@ -776,6 +779,9 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 					}
 				})}})
 				h.cycle()
+				if !h.api.last().CooperativeSave {
+					t.Fatal("worker did not advertise cooperative saves")
+				}
 				h.until(h.phase(ref1, contract.PhaseRunning), false)
 				p := h.runner.proc(0)
 				hold := make(chan struct{})
@@ -788,7 +794,43 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 				h.cycle()
 				synctest.Wait()
 
-				if test.progress {
+				if test.wait || test.hashOnly {
+					dir := filepath.Join(h.runner.spec(0).Dirs.Checkpoint, "generation-1")
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					path := filepath.Join(dir, "model.pt")
+					if test.hashOnly {
+						if err := os.WriteFile(path, nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Truncate(path, 41<<30); err != nil {
+							t.Fatal(err)
+						}
+					}
+					period := h.w.currentPeriod()
+					for i := 1; i <= 6; i++ {
+						if test.hashOnly {
+							h.prober.set(func(s *contract.Sample) {
+								s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: float64(i), Clean: true}}
+							})
+						}
+						h.clock.Advance(period)
+						synctest.Wait()
+						h.cycle()
+						if report, _ := h.report(ref1); report.Phase != contract.PhaseSaving {
+							t.Fatalf("custody lost before save finished: %s", report.Phase)
+						}
+						if _, killed, _, _ := p.state(); killed != 0 {
+							t.Fatal("save killed without a checkpoint file update")
+						}
+					}
+					if test.wait {
+						if err := os.WriteFile(path, []byte("checkpoint"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else if test.progress {
 					dir := filepath.Join(h.runner.spec(0).Dirs.Checkpoint, "generation-1")
 					if err := os.MkdirAll(dir, 0o700); err != nil {
 						t.Fatal(err)
@@ -822,12 +864,12 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 						}
 					}
 				} else {
-					h.clock.Advance(max(test.cap, contract.SilentPeriods*h.w.currentPeriod()))
+					h.clock.Advance(test.cap)
 					synctest.Wait()
 				}
 
 				term, killed, _, _ := p.state()
-				if test.xpu || test.progress && test.cap == 0 {
+				if test.xpu || test.cap == 0 {
 					if term != 1 || killed != 0 {
 						t.Fatalf("cooperative save: TERM=%d KILL=%d", term, killed)
 					}

@@ -627,6 +627,12 @@ func TestPriorityAcrossProjectsAndDevices(t *testing.T) {
 	if p := planChecked(t, s); len(p.Stops) != 1 || p.Stops[0].Grace != time.Minute+m.Allowance {
 		t.Fatalf("lost interactive grace: %+v", p.Stops)
 	}
+	s.Jobs[0].ReplicaDrain = 0
+	s.Jobs[0].Resumable = true
+	s.Machines[0].Running[0].Resumable = true
+	if p := planChecked(t, s); len(p.Stops) != 1 || !p.Stops[0].Save || p.Stops[0].Grace != 15*time.Minute {
+		t.Fatalf("first-save preemption lost its legacy grace: %+v", p.Stops)
+	}
 }
 
 // Enumerate every two-job assignment independently of route scoring.
