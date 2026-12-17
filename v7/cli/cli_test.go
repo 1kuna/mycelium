@@ -81,8 +81,9 @@ func TestCLIGolden(t *testing.T) {
 		{name: "run out output", args: []string{"run", "--out", filepath.Join(dir, "o"), "--output", "r.txt", "--", "sh", "-c", "echo hi > r.txt"},
 			setup: func(f *fakeAPI) { f.finish = succeed(f, map[string]string{"r.txt": "hi\n"}) }, stdout: "hi\n", stderr: "outputs verified: 1 file(s)",
 			checkFile: [2]string{filepath.Join(dir, "o", "r.txt"), "hi\n"}},
-		{name: "run out without output", args: []string{"run", "--out", "o", "--", "true"}, stderr: "--out and --output go together", code: 64},
+		{name: "run out without output", args: []string{"run", "--out", "o", "--", "true"}, stderr: "--out requires --output", code: 64},
 		{name: "run wait detach", args: []string{"run", "--wait", "--detach", "--", "true"}, stderr: "require an attached run", code: 64},
+		{name: "run wait explicit notify", args: []string{"run", "--wait", "--notify", "orch-1", "--", "true"}, stderr: "require an attached run", code: 64},
 		{name: "run bad notify", args: []string{"run", "--notify", "no spaces", "--", "true"}, stderr: "registered target name", code: 64},
 		{name: "run bad gpu", args: []string{"run", "--gpu", "tpu", "--", "true"}, stderr: "gpu must be cuda, xpu or metal", code: 1},
 		{name: "run entry refuses gpu", args: []string{"run", "--entry", "e", "--gpu", "cuda"}, stderr: "--gpu is not supported with an adapter entry", code: 1},
@@ -596,7 +597,7 @@ func TestInit(t *testing.T) {
 	_, url := newFake(t)
 	t.Chdir(t.TempDir())
 	stdout, stderr, code := runCLI(t, url, "", "init", "--entry", "hello", "--output", "result.txt", "--", "sh", "x")
-	want := "Created .mycelium/adapter.yaml: entry hello runs sh x.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd .mycelium/receipts/ and accepted/ to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --entry hello --out accepted\n"
+	want := "Created .mycelium/adapter.yaml: entry hello runs sh x.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd .mycelium/receipts/ and accepted/ to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --out accepted\n"
 	if code != 0 || stdout != want {
 		t.Fatalf("exit %d stdout %q stderr %q", code, stdout, stderr)
 	}

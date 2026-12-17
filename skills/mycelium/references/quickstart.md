@@ -6,11 +6,14 @@ examples without fleet credentials, start a shell with `myce dev -- sh`.
 ## Run one command
 
 ```sh
-myce run -- sh -c 'echo "hello from $(uname -sm)"'
+myce run --wait -- sh -c 'echo "hello from $(uname -sm)"'
 ```
 
 The command runs with the worker's installed tools in an empty directory.
-The CLI streams its logs and returns its exit code.
+The CLI streams its logs and returns its exit code, even with `MYCE_NOTIFY`
+set. To get a job ID and a [completion wake](../t3-binding.md), use
+`myce run --project PROJECT -- COMMAND ARGS` with the receiver registered in
+that project and named in `MYCE_NOTIFY`.
 
 ## Fetch a verified file
 
@@ -47,7 +50,7 @@ receipts before committing and running it.
 ```sh
 printf 'accepted/\n.mycelium/receipts/\n' >> .gitignore
 git add .gitignore .mycelium/adapter.yaml && git commit -qm "Run hello on Mycelium"
-myce run --entry hello --wait --out accepted
+myce run --out accepted
 ```
 
 ## Run the same entry from Python

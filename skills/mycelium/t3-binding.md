@@ -1,6 +1,7 @@
 # Completion wakes
 
-Submit with `--notify` and hand back the job IDs. Workers leave observation to the orchestrator.
+Submit with the project's registered receiver and hand back the job IDs.
+Workers leave observation to the orchestrator.
 
 ## Register the receiver (orchestrator, once)
 
@@ -16,15 +17,27 @@ Registration stores the URL without sending a test wake. Use public HTTPS.
 Private receivers need the operator's `--notify-allow`. Repeat registration
 to rotate the URL and retry outstanding notifications.
 
+Set `MYCE_NOTIFY=ORCHESTRATOR_TARGET` in the project's agent environment
+so each submission uses the registered receiver. Give agents the receiver
+name if they need to pass it explicitly.
+
 ## Submit (workers)
 
 ```sh
-myce run --entry NAME --notify ORCHESTRATOR_TARGET
-myce submit --notify ORCHESTRATOR_TARGET job.yaml
+myce run                 # default or sole entry, with MYCE_NOTIFY set
+myce run --entry NAME    # choose an entry when needed
+myce run --project PROJECT -- COMMAND ARGS
 ```
 
+Entries use the adapter's project. Inline commands use `default` unless
+you pass `--project PROJECT`, even when run from a project checkout. Use the
+project where the receiver is registered.
+
+If `MYCE_NOTIFY` is unset, use `--notify ORCHESTRATOR_TARGET`. For inline
+commands, put it before `--`, along with any `--output NAME` to fetch later.
 Use `myce submit` for a job file with both `extension` and `extension_digest`.
-For inline commands, put `--notify ORCHESTRATOR_TARGET` before `--`.
+An explicit `myce run --wait` or `myce run --out DIR` runs attached and
+ignores the inherited `MYCE_NOTIFY`.
 In Python, pass `notify="ORCHESTRATOR_TARGET"` to `client.submit(...)` or
 `client.run_entry(..., wait=False)`.
 

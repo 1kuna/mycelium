@@ -37,7 +37,7 @@ const SourceBundle = ".myce-source.tar"
 var targetPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
 func notifyFlag(f *flag.FlagSet) *string {
-	return f.String("notify", os.Getenv("MYCE_NOTIFY"), "completion webhook target registered for this project")
+	return f.String("notify", os.Getenv("MYCE_NOTIFY"), "completion receiver registered for this project (defaults to MYCE_NOTIFY)")
 }
 
 func checkNotify(target string) error {
@@ -70,7 +70,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	waitFlag := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
-	f.Func("output", "inline command output NAME to return with --out (repeatable)", func(v string) error {
+	f.Func("output", "inline command output NAME to keep for myce result or --out (repeatable)", func(v string) error {
 		outputs = append(outputs, v)
 		return nil
 	})
@@ -98,6 +98,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 		inputs[dest] = local
 	}
 	waiting := *waitFlag || *outDir != ""
+	if waiting && !isSet(f, "notify") {
+		*target = ""
+	}
 	if waiting && (*detach || *target != "") {
 		return fail(exitUsage, "--wait and --out require an attached run without --notify")
 	}
@@ -123,8 +126,8 @@ func run(ctx context.Context, s stdio, args []string) error {
 		return errors.New("--platform requires an adapter entry")
 	case len(inputs) > 0:
 		return errors.New("--input requires an adapter entry")
-	case (*outDir == "") != (len(outputs) == 0):
-		return fail(exitUsage, "--out and --output go together: myce run --out DIR --output NAME -- <command>")
+	case *outDir != "" && len(outputs) == 0:
+		return fail(exitUsage, "--out requires --output for inline commands: myce run --out DIR --output NAME -- <command>")
 	case isSet(f, "cpu") && *cpu <= 0:
 		return errors.New("cpu must be positive")
 	case *gpu != "" && !slices.Contains([]string{"cuda", "xpu", "metal"}, *gpu):

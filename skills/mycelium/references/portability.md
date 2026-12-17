@@ -1,6 +1,6 @@
 # Make a job portable
 
-Detail for "Make the job portable" in [the guide](../SKILL.md#1-make-the-job-portable).
+Detail for "Make the job portable" in [the guide](../SKILL.md#make-the-job-portable).
 
 ```sh
 myce portability                          # what the fleet has
@@ -9,6 +9,10 @@ myce spec check --resolve --entry NAME    # eligible targets and tools still to 
 ```
 
 All three are read-only. The entry checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to portability or append `FILE` to the resolve command. Fix every uncovered target your code could run on.
+
+For production, compare outputs on the new kind of machine and record
+the successful evidence with `myce parity add`.
+[Production approval by kind](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#production-approval-by-kind-of-machine)
 
 ## CPU work
 
@@ -26,6 +30,7 @@ A CPU entry with a uv or Pixi lock runs wherever the lock resolves. Widen it:
   ```
 
 - **Lock the interpreter.** `environment: {lock_file: uv.lock, python: "3.12"}` gives every machine the same Python.
+- **Keep package hashes.** Use `uv.lock` or generate SHA-256 hashes with `uv pip compile --generate-hashes`. An ephemeral worker using an unhashed lock installs the environment for every attempt.
 - **Write portable commands.** Replace `brew`, `sed -i ''` and absolute paths; read and write relative to the job's folder. List installed tools you rely on in `needs.tools`.
 
 ## Accelerator work

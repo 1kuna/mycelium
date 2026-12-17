@@ -1,19 +1,22 @@
 # Submit
 
-Detail for "Submit" in [the guide](../SKILL.md#2-submit).
+Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
 
 ## Ways to submit
 
-- **Adapter entry** (the default for project work): `myce run --entry NAME`,
-  with `--wait --out DIR` for the whole trip.
-- **One-off:** `myce run -- CMD` runs an installed command; `--out DIR
-  --output NAME` returns its files. `--gpu cuda|xpu|metal` asks for an
-  accelerator.
+- **Adapter entry** (the default for project work). From the project root
+  use `myce run` for the default or sole entry, or `myce run --entry NAME`.
+  Add `--out DIR` to wait and fetch declared outputs. To pass arguments to the
+  entry, use `myce run --entry NAME -- ARGS`.
+- **One-off:** `myce run --wait -- CMD` runs an installed command; `--out DIR
+  --output NAME` returns its files. Use `--output NAME` by itself to keep a file
+  for `myce result` later. `--gpu cuda|xpu|metal` asks for an accelerator.
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
   you build in code, including exact specs with `extension` and `extension_digest`.
 
 For a completion wake, pass `--notify TARGET` (or set `MYCE_NOTIFY`) to
-`myce run` or `myce submit`. Python's `submit`, `submit_yaml`,
+`myce run` or `myce submit`. For an inline command, use `--project PROJECT`
+for the receiver's project. The inline default is `default`. Python's `submit`, `submit_yaml`,
 `submit_and_wait`, `run` and `run_entry` take `notify="TARGET"`; use `submit`
 or `run_entry(..., wait=False)` to hand back with the job ID.
 [Completion wakes](../t3-binding.md)
@@ -150,7 +153,7 @@ can be shared. Use `advanced: {worker_data: ephemeral}` to request an
 Leave sizes out unless you know the real peak; Mycelium measures every run.
 A command with no `needs` runs on CPU. `cpu_cores` sets the thread count the
 job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). GPU and memory
-declarations are covered in [the guide](../SKILL.md#4-declare-gpu-and-memory-needs).
+declarations are covered in [the guide](../SKILL.md#declare-gpu-and-memory-needs).
 
 Set a hard minimum only when the job cannot run below it, with the reason:
 
@@ -215,4 +218,4 @@ dependents. Submit every stage you know about now. See
 [pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces).
 
 After comparing outputs on a new machine kind (OS, architecture, platform),
-[record its production approval](../SKILL.md#1-make-the-job-portable) (MY-51).
+[record its production approval](../SKILL.md#make-the-job-portable) (MY-51).

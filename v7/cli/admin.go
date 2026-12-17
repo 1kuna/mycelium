@@ -397,8 +397,8 @@ func initCmd(ctx context.Context, s stdio, args []string) error {
 	if len(o.Outputs) > 0 {
 		next, ignore = " --out accepted", ignore+" and accepted/"
 	}
-	fmt.Fprintf(s.out, "Created .mycelium/adapter.yaml: entry %s runs %s.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd %s to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --entry %s%s\n",
-		o.Entry, strings.Join(o.Command, " "), ignore, o.Entry, next)
+	fmt.Fprintf(s.out, "Created .mycelium/adapter.yaml: entry %s runs %s.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd %s to .gitignore, then commit the source (git init first in a new project).\nRun: myce run%s\n",
+		o.Entry, strings.Join(o.Command, " "), ignore, next)
 	if o.Resumable {
 		fmt.Fprintln(s.out, "Checkpoint recipes: https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere#checkpoint-recipes")
 	}
