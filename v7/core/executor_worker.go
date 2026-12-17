@@ -1170,6 +1170,9 @@ func (s *custodyStep) decide() error {
 		if report.Retry {
 			report.Sample.MemoryStale = true
 		}
+		// Reader first. Keep this additive evidence out of replicated
+		// placement rows until all voters can replay the write.
+		report.Sample.LaunchControl = 0
 		small := q.diskReport(report)
 		report = s.req.custodyBase.report
 		if s.req.custodyBase.stagingRoot != nil {

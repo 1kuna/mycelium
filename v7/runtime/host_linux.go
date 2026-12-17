@@ -121,10 +121,12 @@ func (h linuxHost) admit(p *plan) error {
 		if launchResource(err) != contract.CauseLaunchBusy {
 			return fault
 		}
-		return &contract.CauseError{Cause: contract.Cause{
+		cause := contract.Cause{
 			Operation: "launch", Class: "host", Code: contract.CauseLaunchBusy,
 			DetailCode: contract.LaunchControl, Reason: "the worker could not acquire a process-control handle",
-		}, Err: fault}
+		}
+		annotateLaunchBusy(&cause, launchErrno(err))
+		return &contract.CauseError{Cause: cause, Err: fault}
 	}
 	switch {
 	case p.Policy.IsolatedBuild && h.enforcer != "bwrap":

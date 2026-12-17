@@ -139,12 +139,16 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	environmentWait := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentNotReady
 	lastLaunchStep := launchFailureStep(cause)
 	var launchControl uint64
-	if launchWait && cause.DetailCode == contract.LaunchControl && refusal != nil {
+	if launchWait && cause.DetailCode == contract.LaunchControl && refusal != nil && w.custody == nil {
 		launchControl = refusal.RefusedSequence
 	}
 	// Standalone activates after the queue is upgraded. Replicated writers
 	// keep producing the previous decisions until all voters have the reader.
 	probeLaunch := launchWait && launchControl == 0 && w.custody == nil
+	if launchWait && a.StartedAt == nil && w.custody == nil {
+		w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID, Cause: contract.CauseLaunchBusy,
+			Refusal: cmp.Or(cause.Reason, causeText(cause))})
+	}
 	holdEnvironment := environmentWait && cause.DetailCode != contract.EnvironmentCacheMiss && !w.viewWithdrawn(a.Machine, cause)
 	if holdEnvironment {
 		lastLaunchStep = "requested the attempt environment"
@@ -198,10 +202,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case a.StartedAt == nil && probeLaunch:
 		j.Cause = cause
 		recordRefusal(j, a.Machine)
-		detail := cmp.Or(cause.Reason, causeText(cause))
-		w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID,
-			Cause: contract.CauseLaunchBusy, Refusal: detail})
-		q.requeue(w, j, detail)
+		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
 	case a.StartedAt == nil && lastLaunchStep != "" && (outcome == contract.OutcomeHostFault || launchWait || holdEnvironment):
 		m := w.machine(a.Machine)
 		hold := contract.LaunchFailure{
