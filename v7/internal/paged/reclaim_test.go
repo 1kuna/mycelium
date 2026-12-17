@@ -2,9 +2,11 @@ package paged
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestCompactProjectionTrimsReusablePages(t *testing.T) {
@@ -228,4 +230,72 @@ func TestReclaimBetweenPrivateSteps(t *testing.T) {
 	if err := s.Read(ctx, func(v *View) error { return v.Verify() }); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type waitingColdScan struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c waitingColdScan) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+// The device can stall while a sweep searches its cold candidate range.
+// The foreground writer must publish before that read is allowed to finish.
+func TestColdSweepReadReleasesWriter(t *testing.T) {
+	s := open(t, t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.PrepareIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.reclaimPiece(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for s.reclaim.phase == markReachable {
+		if err := s.reclaimPiece(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.reclaim.phase != sweepPages {
+		t.Fatal("collector did not reach the page sweep")
+	}
+	cold, err := s.cold.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cold.Close()
+	waiting, result := make(chan struct{}, 1), make(chan error, 1)
+	go func() { result <- s.reclaimPiece(waitingColdScan{ctx, waiting}) }()
+	defer func() {
+		cold.Close()
+		if err := <-result; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal("collector did not start its cold scan")
+	}
+
+	key := Key{Space: Fact, Owner: 1}
+	base := s.Current()
+	next := Position{base.Index + 1, 1, base.Sequence + 1}
+	binding := Binding{Base: base, Next: next, Command: sha256.Sum256([]byte("foreground"))}
+	seal, done, err := s.AdvanceIndexed(ctx, binding, 0, func(b *Batch, _ *Cursor) (bool, error) {
+		return true, put(b, key, "live")
+	})
+	if err != nil || !done {
+		t.Fatalf("private step during blocked sweep: done=%v, %v", done, err)
+	}
+	if err := s.Publish(ctx, binding, seal); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, s, key, "live")
 }
