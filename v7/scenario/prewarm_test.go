@@ -1,6 +1,7 @@
 package scenario
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/files"
 )
 
 func gpuLock(name string) (contract.Spec, string) {
@@ -523,7 +525,7 @@ variants:
 	}
 }
 
-func TestExtensionTrimProtectsLatestAndRecentProductionVersions(t *testing.T) {
+func TestExtensionTrimProtectsLatestAndDemandedProductionVersions(t *testing.T) {
 	t.Parallel()
 	host := cpuBox
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
@@ -561,9 +563,6 @@ variants:
 	m.ready = []string{m.reply.Recipe.Key}
 	m.checkin()
 	f.until("run the older production version", func() bool { return m.runs(j.ID) })
-	if err := m.exit(j.ID, 0, nil); err != nil {
-		t.Fatal(err)
-	}
 	assertProtection := func(protected ...int) {
 		t.Helper()
 		needed := m.checkin().Needed
@@ -578,12 +577,43 @@ variants:
 		}
 	}
 	assertProtection(2, 6)
-	f.clock.Advance(24 * time.Hour)
+	if err := m.exit(j.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
 	f.restart()
-	assertProtection(2, 6)
-	f.clock.Advance(6*24*time.Hour + time.Second)
 	assertProtection(6)
 	s.Name, s.Extension = "queued older version", name+"@4"
 	f.submit(s)
 	assertProtection(4, 6)
+
+	dir := t.TempDir()
+	cache := new(versionedImageCache)
+	for _, x := range versions {
+		key := x.Variants[0].Environments["main"].Key
+		*cache = append(*cache, contract.CacheEntry{
+			Key: x.Digest, ProtectionKey: contract.RegisteredImageProtection(key), Volume: dir,
+		})
+	}
+	sweep := files.NewSweeper(0)
+	sweep.Register(cache)
+	sweep.SetNeeded(m.checkin().Needed)
+	if err := sweep.Trim(f.ctx, dir, true); err != nil {
+		t.Fatal(err)
+	}
+	retained := []string{}
+	for _, entry := range cache.Entries() {
+		retained = append(retained, entry.Key)
+	}
+	if !slices.Equal(retained, []string{versions[3].Digest, versions[5].Digest}) {
+		t.Fatalf("trim retained %v, want the queued and selected images", retained)
+	}
+}
+
+type versionedImageCache []contract.CacheEntry
+
+func (c *versionedImageCache) Entries() []contract.CacheEntry { return slices.Clone(*c) }
+
+func (c *versionedImageCache) Remove(_ context.Context, key string) error {
+	*c = slices.DeleteFunc(*c, func(e contract.CacheEntry) bool { return e.Key == key })
+	return nil
 }
