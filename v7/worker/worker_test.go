@@ -1290,6 +1290,9 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	}
 	deadDirs := attemptDirs(h.root, "job-2-3")
 	h.runner.adopt[ref1] = live
+	h.prober.set(func(s *contract.Sample) {
+		s.Disk = []contract.DiskVolume{{ID: "state", StateRoot: true, TotalBytes: 200 << 30, FreeBytes: 39 << 30}}
+	})
 	h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
 	h.api.drop = 1
 	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})

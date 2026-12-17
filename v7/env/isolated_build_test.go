@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/files"
 )
 
 type stalledBuildStep struct {
@@ -245,6 +244,10 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 		cause.Cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
 		t.Errorf("expected an isolated capability failure: %v (%+v)", err, cause)
 	}
+	refused := &contract.CauseError{Cause: contract.Cause{Code: contract.CauseDiskHeadroom}}
+	if got := installerFailure("fixture", refused, installerOutput{}, installerLock{}, nil); got != refused {
+		t.Fatalf("installer setup changed a typed disk refusal into a build verdict: %v", got)
+	}
 }
 
 func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
@@ -336,43 +339,6 @@ func (s *buildAdmission) Reserve(_ context.Context, writes ...contract.DiskWrite
 	}
 	s.want = want
 	return fakeDiskReservation{}, s.err
-}
-
-// Only the host's room bounds a build volume. A host without room for the
-// measured size refuses the reservation as a disk headroom wait, never as a
-// build disk limit.
-func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
-	sweep := &buildAdmission{err: files.ErrNoRoom}
-	c := newCacheAt(t.TempDir(), sweep, nil, nil)
-	recipe := sourceLockFixture(t, "registry")
-	wheel := `wheels = [{ url = "https://example.org/docopt.whl", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491", size = 1048576 }]`
-	recipe.Files["uv.lock"] = []byte(strings.Replace(string(recipe.Files["uv.lock"]), "\n\n[[package]]\nname = \"environment-fixture\"", "\n"+wheel+"\n\n[[package]]\nname = \"environment-fixture\"", 1))
-	selectIsolatedRecipe(&recipe, "fixture")
-	recipe = recipe.SelectImage()
-	if want := uint64(512<<20 + 3*(25901+1048576)); !recipe.IsolatedImage() || recipe.StagingEstimate != want {
-		t.Fatalf("lock estimate = %d, want %d", recipe.StagingEstimate, want)
-	}
-	check := func(want uint64) {
-		t.Helper()
-		_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
-		if !errors.Is(err, sweep.err) || sweep.want != want {
-			t.Fatalf("cold source build requested %d bytes, want %d, error %v", sweep.want, want, err)
-		}
-	}
-	check(2 * (516 << 20))
-	if err := c.recordBytes(recipe.Key, 3<<30); err != nil {
-		t.Fatal(err)
-	}
-	check(6 << 30)
-	if err := c.recordBytes(recipe.Key, 64<<30); err != nil {
-		t.Fatal(err)
-	}
-	check(128 << 30)
-	_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
-	var failure *contract.CauseError
-	if !errors.Is(err, files.ErrNoRoom) || errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
-		t.Fatalf("a full host must read as disk headroom: %v", err)
-	}
 }
 
 // Each corrective build grows the volume fourfold, past any fixed size.

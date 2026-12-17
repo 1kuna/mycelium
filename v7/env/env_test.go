@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1059,35 +1058,6 @@ func TestPrivateInstallerUsesWorkerSweep(t *testing.T) {
 				t.Fatalf("root matched=%t bytes=%d registered=%d releases=%d", sw.root == root, sw.bytes, len(sw.registered), sw.releases)
 			}
 		})
-	}
-}
-
-type probeReservation struct {
-	contract.Sweeper
-	ctx context.Context
-}
-
-func (*probeReservation) Register(contract.Evictable) {}
-
-func (s *probeReservation) Reserve(ctx context.Context, _ ...contract.DiskWrite) (contract.DiskReservation, error) {
-	s.ctx = ctx
-	return nil, syscall.ENOSPC
-}
-
-type probeRunner struct{ contract.Runner }
-
-func (probeRunner) IsolatesBuilds() bool { return true }
-
-func TestIsolatedBuildProbeUsesItsCallerContext(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
-	sweep := &probeReservation{}
-	c := NewWithProjectWheels(t.TempDir(), sweep, probeRunner{}, nil, nil).(*Cache)
-	ctx := t.Context()
-	got := c.IsolatedBuildStatus(ctx)
-	if sweep.ctx != ctx || got == nil || got.Code != contract.CauseDiskHeadroom {
-		t.Fatalf("probe should use the caller's context and report the actual disk refusal: %+v", got)
 	}
 }
 

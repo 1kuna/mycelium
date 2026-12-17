@@ -131,7 +131,7 @@ func (p *pass) canPrepare(r *route) bool {
 func (p *pass) preparationDiskBlocked(r *route) bool {
 	m := r.m
 	if m.volumes.space != nil {
-		return !r.diskFits() || m.v.Sample.DiskFull()
+		return !r.diskFits()
 	}
 	room, blocked := m.disk, r.diskBlocked
 	// The ledger has already debited a selected recipe. Share

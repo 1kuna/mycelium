@@ -76,6 +76,23 @@ func volumeWorker(id string, state, cache uint64) contract.MachineView {
 }
 
 func TestVolumeAdmission(t *testing.T) {
+	t.Run("preparation charges the volumes its route uses", func(t *testing.T) {
+		m := node("worker", 8, 32, card{"cuda:0", "cuda", 16})
+		m.Prewarm = true
+		m.Sample.Disk = volumeWorker(m.ID, 0, 8*gb).Sample.Disk
+		j := cardJob("j", "cuda", 1, 1, 1, 1)
+		j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "build", StagingEstimate: 3 * gb}
+		for _, scratch := range []uint64{0, gb} {
+			j.PrivateDisk.ScratchBytes = scratch
+			s := snapshot([]contract.MachineView{m}, j)
+			p := planChecked(t, s)
+			d := NewDelivery(t0, s.Policy, m, s.Jobs)
+			want := scratch == 0
+			if (p.Prewarm[m.ID] != nil) != want || d.CanStage(j, "build") != want {
+				t.Fatalf("scratch %d: preparation selection or delivery disagrees with volume demand", scratch)
+			}
+		}
+	})
 	job := func(id string) contract.JobView {
 		j := cpuJob(id, 1, 1)
 		j.PrivateDisk = contract.DiskNeeds{InputBytes: 12 * gb, OutputBytes: gb}

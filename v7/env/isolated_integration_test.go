@@ -241,7 +241,7 @@ type probeAdmission struct {
 
 func (s *probeAdmission) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
 	s.writes = append(s.writes, writes...)
-	if len(s.writes) == 2 {
+	if len(s.writes) == 1 {
 		return nil, &contract.CauseError{
 			Cause: contract.Cause{Operation: "disk", Class: "storage_full", Code: contract.CauseDiskHeadroom},
 			Err:   files.ErrNoRoom,
@@ -255,15 +255,89 @@ func TestIsolatedBuildProbePreservesInstallerReservationRefusal(t *testing.T) {
 	sweep := &probeAdmission{}
 	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	err := c.probeBuildVolume(t.Context())
-	if len(sweep.writes) != 2 || !sweep.writes[0].NoEvict || !sweep.writes[1].NoEvict ||
-		!strings.Contains(sweep.writes[1].Path, "/tools/uv-") {
-		t.Fatalf("expected probe and installer reservations, got %+v, err %v", sweep.writes, err)
+	if len(sweep.writes) != 1 || !sweep.writes[0].NoEvict || !strings.Contains(sweep.writes[0].Path, "/tools/uv-") {
+		t.Fatalf("expected only the refused installer reservation, got %+v, err %v", sweep.writes, err)
 	}
 	if cause := preparationHeadroom(err); !errors.Is(err, files.ErrNoRoom) || cause == nil || cause.Code != contract.CauseDiskHeadroom {
 		t.Fatalf("installer reservation classified as %+v, err %v", cause, err)
 	}
 	if _, err := c.project.isolatedUV(t.Context(), true); err != nil {
 		t.Fatalf("installer after pressure cleared: %v", err)
+	}
+}
+
+// Only the host's room bounds a build volume. A host without room for the
+// measured size refuses the reservation as a disk headroom wait, never as a
+// build disk limit.
+func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	recipe := sourceLockFixture(t, "registry")
+	wheel := `wheels = [{ url = "https://example.org/docopt.whl", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491", size = 1048576 }]`
+	recipe.Files["uv.lock"] = []byte(strings.Replace(string(recipe.Files["uv.lock"]), "\n\n[[package]]\nname = \"environment-fixture\"", "\n"+wheel+"\n\n[[package]]\nname = \"environment-fixture\"", 1))
+	selectIsolatedRecipe(&recipe, "fixture")
+	recipe = recipe.SelectImage()
+	if want := uint64(512<<20 + 3*(25901+1048576)); !recipe.IsolatedImage() || recipe.StagingEstimate != want {
+		t.Fatalf("lock estimate = %d, want %d", recipe.StagingEstimate, want)
+	}
+	req := contract.EnvRequest{Recipe: recipe}
+	full := newCacheAt(t.TempDir(), files.NewSweeper(1), nil, nil)
+	_, err := full.preparePublic(t.Context(), req)
+	if cause := preparationHeadroom(err); !errors.Is(err, files.ErrNoRoom) || cause == nil ||
+		cause.Code != contract.CauseDiskHeadroom || files.ReservationRoom(err, 2) > 1 {
+		t.Fatalf("pinned tool reservation did not return the sweeper's disk refusal: %v (%+v)", err, cause)
+	}
+
+	sweep := &buildAdmission{}
+	c := newCacheAt(t.TempDir(), sweep, nil, nil)
+	if _, err := c.isolatedUV(t.Context(), false); err != nil {
+		t.Fatalf("install fixture tool: %v", err)
+	}
+	sweep.err = &contract.CauseError{
+		Cause: contract.Cause{Operation: "disk", Class: "storage_full", Code: contract.CauseDiskHeadroom},
+		Err:   files.ErrNoRoom,
+	}
+	check := func(want uint64) {
+		t.Helper()
+		_, err := c.preparePublic(t.Context(), req)
+		cause := preparationHeadroom(err)
+		if !errors.Is(err, files.ErrNoRoom) || cause == nil || cause.Code != contract.CauseDiskHeadroom || sweep.want != want {
+			t.Fatalf("cold source build requested %d bytes, want %d, error %v", sweep.want, want, err)
+		}
+	}
+	check(2 * (516 << 20))
+	if err := c.recordBytes(recipe.Key, 3<<30); err != nil {
+		t.Fatal(err)
+	}
+	check(6 << 30)
+	if err := c.recordBytes(recipe.Key, 64<<30); err != nil {
+		t.Fatal(err)
+	}
+	check(128 << 30)
+}
+
+type probeReservation struct {
+	contract.Sweeper
+	ctx context.Context
+}
+
+func (*probeReservation) Register(contract.Evictable) {}
+
+func (s *probeReservation) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
+	if filepath.Base(writes[0].Path) != buildVolumeBacking {
+		return fakeDiskReservation{}, nil
+	}
+	s.ctx = ctx
+	return nil, syscall.ENOSPC
+}
+
+func TestIsolatedBuildProbeUsesItsCallerContext(t *testing.T) {
+	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
+	sweep := &probeReservation{}
+	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil, nil).(*Cache)
+	ctx := t.Context()
+	got := probeFailure(ctx, c.probeBuildVolume(ctx))
+	if sweep.ctx != ctx || got == nil || got.Code != contract.CauseDiskHeadroom {
+		t.Fatalf("probe should use the caller's context and report the actual disk refusal: %+v", got)
 	}
 }
 
@@ -620,13 +694,11 @@ func TestStageIsolatedUVRejectsForgedCacheReceipt(t *testing.T) {
 }
 
 func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
 	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil, nil).(*Cache)
+	sweep := &probeAdmission{}
+	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil, nil).(*Cache)
 	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
 	fetching := make(chan error, 1)
 	fetchTool = func(ctx context.Context, _ string) (io.ReadCloser, error) {
@@ -645,6 +717,9 @@ func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
 	case err := <-fetching:
 		if !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("installer download held a staging directory: %v", err)
+		}
+		if len(sweep.writes) != 0 {
+			t.Errorf("installer download held disk room: %+v", sweep.writes)
 		}
 	case reason := <-result:
 		t.Fatalf("probe exited before fetching the installer: %s", reason)

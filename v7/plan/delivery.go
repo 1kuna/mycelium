@@ -58,7 +58,7 @@ func grantRoute(m *machine, j *job, st *contract.Start) *route {
 // at the point its builder would be delivered.
 func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	m := d.m.v
-	if m.Sample.DiskStale || m.Sample.DiskFull() {
+	if m.Sample.DiskStale {
 		return false
 	}
 	if retry, ok := j.DiskRetries[m.ID]; ok && retry.Waiting(m.Sample) {

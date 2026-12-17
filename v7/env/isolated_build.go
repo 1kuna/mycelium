@@ -359,6 +359,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
+	installer, err := c.isolatedUV(ctx, false)
+	if err != nil {
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
+	}
 	measured := c.measuredBytes(r.Key)
 	staging := cmp.Or(c.fixedStaging, r.IsolatedStagingBytes(measured))
 	publish := filepath.Join(stage, "publish")
@@ -378,10 +382,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		// Release after staging cleanup. Any backing file left for recovery
 		// already occupies disk and the installer cannot write outside it.
 		defer hold.Release()
-	}
-	installer, err := c.isolatedUV(ctx, false)
-	if err != nil {
-		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}
 	defer func() {
 		if errors.Is(err, errBuildStepStillRunning) {
