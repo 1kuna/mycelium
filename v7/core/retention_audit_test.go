@@ -356,6 +356,39 @@ func (o expiryOverlapOwner) Decide(ctx context.Context, term uint64, in command.
 	return o.memberOwner.Decide(ctx, term, in, src, f, background, fence)
 }
 
+func TestRetentionPacesAgainstForegroundReplies(t *testing.T) {
+	var pace retentionPace
+	ctx := t.Context()
+	must(t, pace.wait(ctx))
+	pace.beginRequest()
+	pace.beginRequest()
+	waiting := make(chan struct{}, 1)
+	admitted := make(chan error, 1)
+	go func() { admitted <- pace.wait(writerWaitContext{Context: ctx, waiting: waiting}) }()
+	select {
+	case <-waiting:
+	case err := <-admitted:
+		t.Fatalf("publication proceeded before a foreground reply: %v", err)
+	}
+	pace.endRequest()
+	must(t, <-admitted)
+
+	cancelled, cancel := context.WithCancel(ctx)
+	go func() { admitted <- pace.wait(writerWaitContext{Context: cancelled, waiting: waiting}) }()
+	select {
+	case <-waiting:
+	case err := <-admitted:
+		t.Fatalf("publication reused the same foreground progress: %v", err)
+	}
+	cancel()
+	if err := <-admitted; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled wait: %v", err)
+	}
+	pace.endRequest()
+	must(t, pace.wait(ctx))
+	must(t, pace.wait(ctx))
+}
+
 func TestExpiryAdvancesPastOverlappingPublications(t *testing.T) {
 	env, e := longBindingFixture(t)
 	env.clock.Advance(RecordRetention + time.Hour)

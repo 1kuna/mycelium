@@ -13,6 +13,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -332,6 +333,54 @@ type pruneResult struct {
 	Removed uint64 `json:"removed"`
 	Next    uint64 `json:"next,omitempty"`
 	batch   *jobExpiry
+}
+
+// Foreground requests continue reading their committed reply after releasing
+// the writer. Let each finished request admit another expiry publication
+// while foreground work is in flight. An idle queue can retire continuously.
+type retentionPace struct {
+	mu       sync.Mutex
+	requests int
+	spent    bool
+	progress chan struct{}
+}
+
+func (p *retentionPace) beginRequest() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.requests++
+}
+
+func (p *retentionPace) endRequest() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.requests--
+	p.spent = false
+	if p.progress != nil {
+		close(p.progress)
+		p.progress = nil
+	}
+}
+
+func (p *retentionPace) wait(ctx context.Context) error {
+	for ctx.Err() == nil {
+		p.mu.Lock()
+		if p.requests == 0 || !p.spent {
+			p.spent = true
+			p.mu.Unlock()
+			return nil
+		}
+		if p.progress == nil {
+			p.progress = make(chan struct{})
+		}
+		progress := p.progress
+		p.mu.Unlock()
+		select {
+		case <-progress:
+		case <-ctx.Done():
+		}
+	}
+	return ctx.Err()
 }
 
 // PruneRecords runs one retention pass as background decisions. The writer

@@ -41,6 +41,7 @@ type Member struct {
 	resumeChecks    map[*resumeCheck]struct{}
 	demand          demandReader
 	retentionPass   sync.Mutex
+	retentionPace   retentionPace
 	retentionStatus atomic.Pointer[contract.RecordRetentionHealth]
 	planned         time.Time // last ordered plan; ticks plan at most every memberPlanEvery
 }
@@ -123,6 +124,11 @@ type pruneReplyKey struct{}
 // Decide prepares read-heavy retention work before admission to either writer.
 func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src *io.SectionReader, facts command.Facts, background bool, fence func() error) (shared.Candidate, paged.Root, error) {
 	if in.Op != command.Prune || in.Event.Phase != pruneDetached && in.Event.Phase != pruneObservations {
+		if background && (in.Op == command.Prune || in.Op == command.ImportJobHistory) {
+			if err := m.retentionPace.wait(ctx); err != nil {
+				return shared.Candidate{}, m.exec.data.Current(), err
+			}
+		}
 		return m.memberOwner.Decide(ctx, term, in, src, facts, background, fence)
 	}
 	if in.Event.Phase == pruneDetached {
@@ -152,11 +158,20 @@ func (m *Member) Decide(ctx context.Context, term uint64, in command.Input, src 
 		raw, err := json.Marshal(empty)
 		return shared.Candidate{Result: raw}, base, err
 	}
+	if background {
+		if err := m.retentionPace.wait(ctx); err != nil {
+			return shared.Candidate{}, base, err
+		}
+	}
 	ctx = context.WithValue(ctx, preparedPrune{}, preparedPrune{base, a.value})
 	return m.memberOwner.Decide(ctx, term, in, src, facts, background, fence)
 }
 
 func (m *Member) request(ctx context.Context, req command.Request, body any, arrival int64, background bool, project func(*paged.View, decisionReceipt, *paged.Root) error) error {
+	if !background {
+		m.retentionPace.beginRequest()
+		defer m.retentionPace.endRequest()
+	}
 	term := m.LeaderTerm()
 	if term == 0 {
 		return shared.ErrUnavailable

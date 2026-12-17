@@ -360,9 +360,10 @@ the publisher and fixing forward. Keep the running service in charge.
 
 The queue retires finished records after seven days once releases, receipts
 and live references permit it. A pass folds learning before atomically
-detaching families. The writer gives foreground traffic preference, and a
-restart resumes physical cleanup from the committed cursor. Finished files
-keep their separate 72-hour lifetime.
+detaching families. The writer gives foreground traffic preference. While
+requests are in flight, retention waits for their progress between
+publications. A restart resumes physical cleanup from the committed cursor.
+Finished files keep their separate 72-hour lifetime.
 
 `myce health` reports the pass state, jobs left to scan, and families detached
 or deferred. The queue verifies converted history against the fenced source
