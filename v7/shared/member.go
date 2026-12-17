@@ -104,7 +104,7 @@ func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram
 		}
 		endpoints = append(endpoints, peerEndpoint{p.Member, p.Certificate, listener, p.Address})
 	}
-	limits := peerLimits{cfg.LocalTimeout, max(cfg.CommitTimeout, 2*time.Minute), cfg.BulkBytesPerSecond, cfg.SnapshotBytes}
+	limits := peerLimits{cfg.LocalTimeout, cfg.BulkBytesPerSecond, cfg.SnapshotBytes}
 	network, err := newPeerNetwork(ctx, program.Data.Current().Cluster, cfg.Member, cfg.Identity, endpoints, limits)
 	if err != nil {
 		return nil, err

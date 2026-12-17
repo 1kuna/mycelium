@@ -22,7 +22,7 @@ func (c *Client) workerStream(ctx context.Context, path string, in any, dst io.W
 	if err != nil {
 		return err
 	}
-	req := request{method: http.MethodPost, path: path, body: body, stream: true, singleAttempt: true}
+	req := request{method: http.MethodPost, path: path, body: body, singleAttempt: true}
 	return c.exchange(ctx, req, func(resp *http.Response) error {
 		_, err := io.Copy(dst, resp.Body)
 		return err
