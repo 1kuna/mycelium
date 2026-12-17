@@ -388,9 +388,19 @@ func (m *Mirror) passLocked(ctx context.Context, v contract.View, reader checkpo
 			continue
 		}
 		cp := j.ResumeFiles
-		if cp == nil || cp.Generation <= m.done[j.ID] {
+		if cp == nil {
 			delete(m.repair, j.ID)
 			continue
+		}
+		if cp.Generation <= m.done[j.ID] {
+			_, err := root.Stat(filepath.Join(dir, "checkpoint.json"))
+			if !missing(err) {
+				failures = append(failures, err)
+				m.recordFailure(j.ID, err)
+				continue
+			}
+			delete(m.done, j.ID)
+			delete(m.repair, j.ID)
 		}
 		published, err := prepareMirror(root, dir, cp.Generation)
 		if err != nil {
