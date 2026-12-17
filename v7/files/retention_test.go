@@ -345,6 +345,54 @@ func checkpointMirrorJob(t *testing.T, store *Store, job, data string) contract.
 		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": ref}}}
 }
 
+type mirrorCheckpointReader func(context.Context, string, int64) (*contract.FileCheckpoint, error)
+
+func (read mirrorCheckpointReader) CheckpointForMirror(ctx context.Context, id string, generation int64) (*contract.FileCheckpoint, error) {
+	return read(ctx, id, generation)
+}
+
+func TestMirrorRestartPublishesNewGenerationsBeforeRechecks(t *testing.T) {
+	ctx := t.Context()
+	side := newQueueSide(t)
+	nas := t.TempDir()
+	clock := contract.SystemClock{}
+	old := checkpointMirrorJob(t, side.store, "first", "old")
+	other := checkpointMirrorJob(t, side.store, "second", "other")
+	fresh := checkpointMirrorJob(t, side.store, "fresh", "new")
+	m := NewMirror(side.store, nas, clock, nil)
+	if err := m.Pass(ctx, contract.View{Jobs: []contract.Job{old, other}}); err != nil {
+		t.Fatal(err)
+	}
+	m = NewMirror(side.store, nas, clock, nil)
+	view := contract.View{Jobs: []contract.Job{old, other, fresh}}
+	checkpoints := map[string]*contract.FileCheckpoint{old.ID: old.ResumeFiles, other.ID: other.ResumeFiles, fresh.ID: fresh.ResumeFiles}
+	for i := range view.Jobs {
+		view.Jobs[i].ResumeFiles = &contract.FileCheckpoint{Generation: 1}
+	}
+	var read []string
+	reader := mirrorCheckpointReader(func(_ context.Context, id string, _ int64) (*contract.FileCheckpoint, error) {
+		read = append(read, id)
+		if id != fresh.ID {
+			if _, err := os.Stat(filepath.Join(nas, "checkpoints", fresh.ID, "checkpoint.json")); err != nil {
+				t.Fatalf("new generation was not published before checking %s: %v", id, err)
+			}
+		}
+		return checkpoints[id], nil
+	})
+	if err := m.passView(ctx, view, reader, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(read, ","); got != "fresh,first" {
+		t.Fatalf("rechecks did not yield to new queue events: %s", got)
+	}
+	if err := m.passView(ctx, view, reader, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(read, ","); got != "fresh,first,second" {
+		t.Fatalf("rechecks did not resume: %s", got)
+	}
+}
+
 func TestMirrorFloorHoldDoesNotHideSourceFailure(t *testing.T) {
 	side := newQueueSide(t)
 	m := NewMirror(side.store, t.TempDir(), contract.SystemClock{}, nil)
