@@ -3,7 +3,6 @@ package core
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -23,42 +22,37 @@ import (
 // Entries are immutable. A decision builds its working maps from this
 // projection, and publication installs a successor from the sealed edits.
 type plannerState struct {
-	index    uint64
-	jobs     map[int64]*liveJob
-	byID     map[string]*liveJob
-	attempts map[int64]store.PagedAttempt
-	hosts    map[int64]*machine
-	usage    map[int64]projectUse
-	policy   contract.Policy
-	keys     []string
-	tiers    map[string]int
-	doc      store.PolicyDoc
-	history  planHistory
-	learned  *learn.State
-	obs      map[int64]contract.Observation
-	estimate contract.Estimator
-	staging  map[paged.Key]stagingControl
+	index            uint64
+	term             uint64
+	jobs             map[int64]*liveJob
+	byID             map[string]*liveJob
+	attempts         map[int64]store.PagedAttempt
+	hosts            map[int64]*machine
+	usage            map[int64]projectUse
+	policy           contract.Policy
+	keys             []string
+	tiers            map[string]int
+	doc              store.PolicyDoc
+	history          planHistory
+	learned          *learn.State
+	obs              map[int64]contract.Observation
+	estimate         contract.Estimator
+	observationCount int
 }
 
 // These inputs depend on the job and its mounted files, not the clock or
 // any worker report. Sharing them avoids walking a parent manifest for
 // every piece on every plan pass.
 type plannerInputs struct {
-	keys   []string
-	disk   contract.DiskNeeds
-	setup  *contract.SetupDisk
-	memory contract.WorkKey
+	keys  []string
+	disk  contract.DiskNeeds
+	setup *contract.SetupDisk
 }
 
 func mountedInputs(j *store.Job) plannerInputs {
 	var v contract.JobView
 	setDisk(&v, j)
-	return plannerInputs{inputKeys(j), v.PrivateDisk, v.SetupDisk, memoryWork(j)}
-}
-
-type stagingControl struct {
-	version contract.WorkerVersion
-	page    contract.StagingPage
+	return plannerInputs{inputKeys(j), v.PrivateDisk, v.SetupDisk}
 }
 
 type projectUse struct {
@@ -81,7 +75,7 @@ func controlChange(key paged.Key) bool {
 			columnOf(key, store.Policies) || columnOf(key, store.Settings) ||
 			columnOf(key, store.Observations)
 	case paged.Worker:
-		return key.Owner == workerSample || key.Owner == workerStaging
+		return key.Owner == workerSample
 	default:
 		return key == planKey
 	}
@@ -103,21 +97,44 @@ func (e *executor) primePlanner(ctx context.Context, term uint64) error {
 }
 
 func loadPlanner(v *paged.View, term uint64) (*plannerState, error) {
-	p := &plannerState{
-		jobs: map[int64]*liveJob{}, attempts: map[int64]store.PagedAttempt{},
-		hosts: map[int64]*machine{}, usage: map[int64]projectUse{},
-		obs: map[int64]contract.Observation{}, staging: map[paged.Key]stagingControl{},
+	return loadPlannerBase(v, term, nil)
+}
+
+func loadPlannerBase(v *paged.View, term uint64, cold *livePass) (*plannerState, error) {
+	p := &plannerState{}
+	keys := []paged.Key{planKey, store.Column(store.Policies, 0, "data")}
+	tables := []string{store.Machines, store.Usage}
+	if cold == nil {
+		tables = append(tables, store.Observations)
+		keys = append(keys, store.Column(store.Settings, 0, "data"))
 	}
-	keys := map[paged.Key]bool{planKey: true, store.Column(store.Policies, 0, "data"): true, store.Column(store.Settings, 0, "data"): true}
-	for _, table := range []string{store.Machines, store.Usage, store.Observations} {
+	for _, table := range tables {
 		if err := planRows(v, table, func(_ *paged.View, row int64) error {
-			keys[store.Column(table, row, "data")] = true
+			keys = append(keys, store.Column(table, row, "data"))
 			return nil
 		}); err != nil {
 			return nil, err
 		}
 	}
-	for _, scan := range []func(*paged.View, paged.Key) (paged.Key, paged.Key, error){store.NextLiveJob, store.NextLiveAttempt} {
+	scans := []func(*paged.View, paged.Key) (paged.Key, paged.Key, error){store.NextLiveAttempt, store.NextLiveJob}
+	if cold != nil {
+		prior, same, err := cold.unchanged(v)
+		if err != nil {
+			return nil, err
+		}
+		if same {
+			p.jobs = prior
+			scans = scans[:1]
+			// The job ranges do not cover custody. Refresh the projected
+			// yield for jobs whose most recent attempt can supply it.
+			for row, entry := range prior {
+				if entry.job.PlannedStops > 0 && entry.job.Attempt > 0 {
+					keys = append(keys, store.Column(store.Jobs, row, "data"))
+				}
+			}
+		}
+	}
+	for _, scan := range scans {
 		for after := (paged.Key{}); ; {
 			next, data, err := scan(v, after)
 			if err == io.EOF {
@@ -128,32 +145,30 @@ func loadPlanner(v *paged.View, term uint64) (*plannerState, error) {
 			}
 			after = next
 			if data != (paged.Key{}) {
-				keys[data] = true
+				keys = append(keys, data)
 			}
 		}
 	}
-	first := paged.Key{Space: paged.Worker, Owner: workerStaging}
-	for record, err := v.Seek(first); ; record, err = v.Next(record.Key) {
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		if record.Space != first.Space || record.Owner != first.Owner {
-			break
-		}
-		keys[record.Key] = true
+	state, err := p.update(v, keys, term, true, nil, cold)
+	if err == nil && cold != nil {
+		cold.finish(state.jobs)
 	}
-	return p.advance(v, slices.Collect(maps.Keys(keys)), term, true, nil)
+	return state, err
 }
 
 func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, opening bool, request *adminCommand) (*plannerState, error) {
+	if p.term != term {
+		return nil, paged.ErrBase
+	}
+	return p.update(v, keys, term, opening, request, nil)
+}
+
+func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, opening bool, request *adminCommand, cold *livePass) (*plannerState, error) {
 	next := *p
-	next.index = v.Root().Index
+	next.index, next.term = v.Root().Index, term
 	jobs, attempts, hosts, usage := map[int64]bool{}, map[int64]bool{}, map[int64]bool{}, map[int64]bool{}
 	samples := map[paged.Key]bool{}
-	var policy, history, learned, obs, staging bool
+	var policy, history, learned, obs bool
 	var changedObservations []int64
 	for _, key := range keys {
 		switch {
@@ -179,24 +194,6 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 		case columnOf(key, store.Observations):
 			obs = true
 			changedObservations = append(changedObservations, store.RowNumber(key))
-		case key.Space == paged.Worker && key.Owner == workerStaging:
-			if !staging {
-				next.staging, staging = maps.Clone(p.staging), true
-			}
-			rec, err := v.Seek(key)
-			if err == io.EOF || err == nil && rec.Key != key {
-				delete(next.staging, key)
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			version := contract.WorkerVersion{Digest: hex.EncodeToString(rec.Digest[:]), Bytes: rec.Size}
-			page, err := readStagingPage(v, version)
-			if err != nil {
-				return nil, err
-			}
-			next.staging[key] = stagingControl{version, page}
 		}
 	}
 	if history && request != nil && request.op == command.Plan {
@@ -224,6 +221,9 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 	}
 	if obs {
 		next.obs = maps.Clone(p.obs)
+		if next.obs == nil {
+			next.obs = map[int64]contract.Observation{}
+		}
 		for _, row := range changedObservations {
 			o, err := readObservationRow(v, v, row, opening)
 			if errors.Is(err, paged.ErrMissing) {
@@ -242,25 +242,63 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 			rows = append(rows, next.obs[row])
 		}
 		next.estimate = learn.BuildCommitted(next.learned, rows)
+		next.observationCount = int(next.learned.Folded) + len(next.obs)
+	}
+	if len(attempts) > 0 {
+		next.attempts = make(map[int64]store.PagedAttempt, len(p.attempts)+len(attempts))
+		maps.Copy(next.attempts, p.attempts)
+		for row := range attempts {
+			a, err := attemptRow(v, row)
+			if err != nil && !errors.Is(err, paged.ErrMissing) {
+				return nil, err
+			}
+			if errors.Is(err, paged.ErrMissing) {
+				a = p.attempts[row]
+			}
+			if entry := p.byID[a.Ref.Job]; entry != nil && entry.job.Attempt == a.Ref.Attempt && entry.job.PlannedStops > 0 {
+				jobs[entry.row] = true
+			}
+			if errors.Is(err, paged.ErrMissing) || !a.Live() {
+				delete(next.attempts, row)
+				continue
+			}
+			if a.KeptRef != 0 {
+				if err := restoreAttempt(v, &a, 3); err != nil {
+					return nil, err
+				}
+			}
+			next.attempts[row] = a
+		}
 	}
 	if len(jobs) > 0 {
-		next.jobs = maps.Clone(p.jobs)
+		next.jobs = make(map[int64]*liveJob, len(p.jobs)+len(jobs))
+		maps.Copy(next.jobs, p.jobs)
 		manifests := planManifests{}
 		var mounted readManifest
 		if request != nil {
 			mounted = p.mountedManifests(v.Root().Sequence, request)
 		}
-		for row := range jobs {
-			entry, err := readPlannerJob(v, row, p.jobs[row], manifests, mounted)
+		for _, row := range slices.Sorted(maps.Keys(jobs)) {
+			prior := p.jobs[row]
+			if cold != nil {
+				prior = cold.get(row)
+			}
+			entry, err := readPlannerJob(v, row, prior, manifests, mounted)
 			if err != nil {
 				return nil, err
 			}
 			if entry == nil {
 				delete(next.jobs, row)
 			} else {
+				entry, err = entry.withYield(v)
+				if err != nil {
+					return nil, err
+				}
 				next.jobs[row] = entry
 			}
 		}
+	}
+	if len(jobs) > 0 || cold != nil {
 		next.byID = make(map[string]*liveJob, len(next.jobs))
 		keys := map[string]bool{}
 		next.tiers = map[string]int{}
@@ -276,35 +314,6 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 		}
 		next.keys = slices.Sorted(maps.Keys(keys))
 	}
-	if len(attempts) > 0 {
-		next.attempts = maps.Clone(p.attempts)
-		for row := range attempts {
-			var a store.PagedAttempt
-			key := store.Column(store.Attempts, row, "data")
-			index := paged.Key{Space: paged.Attempt, Owner: key.Seq}
-			rec, err := v.Seek(index)
-			if err != nil && err != io.EOF {
-				return nil, err
-			}
-			if rec.Key == index {
-				key = index
-			}
-			err = readWorkerJSON(v, key, &a)
-			if errors.Is(err, paged.ErrMissing) || err == nil && !a.Live() {
-				delete(next.attempts, row)
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			if a.KeptRef != 0 {
-				if err := restoreAttempt(v, &a, 3); err != nil {
-					return nil, err
-				}
-			}
-			next.attempts[row] = a
-		}
-	}
 	if len(samples) > 0 {
 		for row, m := range p.hosts {
 			if samples[workerKey(workerSample, m.rec.ID)] {
@@ -313,7 +322,8 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 		}
 	}
 	if len(hosts) > 0 {
-		next.hosts = maps.Clone(p.hosts)
+		next.hosts = make(map[int64]*machine, len(p.hosts)+len(hosts))
+		maps.Copy(next.hosts, p.hosts)
 		for row := range hosts {
 			m := new(machine)
 			err := readWorkerJSON(v, store.Column(store.Machines, row, "data"), &m.rec)
@@ -330,7 +340,7 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 			if m.round == 0 {
 				if prior := p.hosts[row]; prior != nil && prior.rec.Session == m.rec.Session {
 					m.round = prior.round
-				} else if opening {
+				} else if opening && cold == nil {
 					if err := restoreMachineRound(v, m); err != nil {
 						return nil, err
 					}
@@ -340,7 +350,8 @@ func (p *plannerState) advance(v *paged.View, keys []paged.Key, term uint64, ope
 		}
 	}
 	if len(usage) > 0 {
-		next.usage = maps.Clone(p.usage)
+		next.usage = make(map[int64]projectUse, len(p.usage)+len(usage))
+		maps.Copy(next.usage, p.usage)
 		for row := range usage {
 			var u projectUse
 			err := readWorkerJSON(v, store.Column(store.Usage, row, "data"), &u.use)
@@ -395,8 +406,18 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 	if err != nil {
 		return nil, err
 	}
+	digest, err := store.DataDigest(v, key)
+	if errors.Is(err, paged.ErrMissing) || err == io.EOF {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if prior != nil && prior.digest == digest {
+		return prior, nil
+	}
 	var control pagedJob
-	err = readWorkerJSON(v, key, &control)
+	err = readJSON(v, key, &control)
 	if errors.Is(err, paged.ErrMissing) || err == nil && control.State.Terminal() {
 		return nil, nil
 	}
@@ -414,10 +435,10 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 			return nil, err
 		}
 		entry := *prior
-		entry.job = j
+		entry.job, entry.digest = j, digest
 		if j.PagedFileBytes != prior.job.PagedFileBytes || j.PagedCheckpointBytes != prior.job.PagedCheckpointBytes ||
 			!reflect.DeepEqual(j.Dependency, prior.job.Dependency) || !reflect.DeepEqual(j.Checkpoint, prior.job.Checkpoint) {
-			entry.inputs = mountedInputs(&j.Job)
+			entry.inputs, entry.memory = mountedInputs(&j.Job), memoryWork(&j.Job)
 		}
 		return &entry, nil
 	}
@@ -430,7 +451,8 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 	if err != nil {
 		return nil, err
 	}
-	if err := manifests.mount(v, j); err != nil {
+	base, err := manifests.mount(v, j)
+	if err != nil {
 		return nil, err
 	}
 	if j.Parent == "" {
@@ -453,10 +475,32 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 		mappings = slices.Sorted(maps.Keys(j.Spec.After.Outputs))
 	}
 	return &liveJob{
-		job: j, variants: q.variants[j.ID], refusal: q.specRefusals[j.ID],
+		row: row, digest: digest, job: j, variants: q.variants[j.ID], refusal: q.specRefusals[j.ID],
 		staging: stagingKeys(q.variants), mappings: mappings, extension: extension,
-		inputs: mountedInputs(&j.Job), original: original,
+		inputs: base.inputsFor(j), memory: memoryWork(&j.Job), original: original,
 	}, nil
+}
+
+// A released attempt can still fence the scarce host for the job it yielded to.
+func (entry *liveJob) withYield(v *paged.View) (*liveJob, error) {
+	j := entry.job
+	if j.PlannedStops == 0 || j.Attempt == 0 {
+		return entry, nil
+	}
+	a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
+	if err != nil {
+		return nil, err
+	}
+	var target string
+	if ok {
+		target = yieldedTo(&a.Attempt)
+	}
+	if target == j.YieldTo {
+		return entry, nil
+	}
+	job, clone := *j, *entry
+	job.YieldTo, clone.job = target, &job
+	return &clone, nil
 }
 
 func (p *plannerState) image(q *Queue) *planExecution {
@@ -481,11 +525,6 @@ func (p *plannerState) image(q *Queue) *planExecution {
 			q.exts[entry.job.Spec.ExtensionDigest] = *entry.extension
 		}
 		j := *entry.job
-		if j.PlannedStops > 0 && j.Attempt > 0 {
-			if a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]; a != nil {
-				j.YieldTo = yieldedTo(a)
-			}
-		}
 		image.rows[j.ID], q.jobs[j.ID] = &j, &j.Job
 		q.variants[j.ID] = entry.variants
 		if entry.refusal != nil {
@@ -494,16 +533,4 @@ func (p *plannerState) image(q *Queue) *planExecution {
 	}
 	q.estimator = p.estimate
 	return image
-}
-
-func (p *plannerState) stagingPage(version contract.WorkerVersion) (contract.StagingPage, error) {
-	entry, ok := p.staging[workerKey(workerStaging, version.Digest)]
-	if !ok || entry.version != version {
-		return contract.StagingPage{}, paged.ErrCorrupt
-	}
-	return entry.page, nil
-}
-
-func (p *plannerState) stagingSize(root contract.WorkerVersion, key string) (uint64, error) {
-	return lookupStaging(root, key, p.stagingPage)
 }

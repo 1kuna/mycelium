@@ -283,7 +283,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	if input := q.planInputs[j.ID]; input != nil {
 		v.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
 		v.PrivateDisk, v.SetupDisk = input.inputs.disk, input.inputs.setup
-		v.MemoryWork, v.Inputs = input.inputs.memory, input.inputs.keys
+		v.MemoryWork, v.Inputs = input.memory, input.inputs.keys
 	} else {
 		setDisk(&v, j)
 		v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)

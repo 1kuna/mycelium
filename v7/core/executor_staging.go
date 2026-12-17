@@ -37,9 +37,6 @@ func readStagingPage(v *paged.View, version contract.WorkerVersion) (contract.St
 
 func (a *adminCommand) checkStaging(v *paged.View) error {
 	read := func(version contract.WorkerVersion) (contract.StagingPage, error) { return readStagingPage(v, version) }
-	if a.control != nil {
-		read = a.control.stagingPage
-	}
 	if a.stagingRoot != nil {
 		_, err := read(*a.stagingRoot)
 		return err
@@ -103,7 +100,11 @@ func stagingKeys(variants map[string][]contract.Variant) []string {
 }
 
 func materializeStaging(v *paged.View, q *Queue, variants map[string][]contract.Variant) error {
-	return applyStaging(q, stagingKeys(variants), func(root contract.WorkerVersion, key string) (uint64, error) {
+	return materializeStagingKeys(v, q, stagingKeys(variants))
+}
+
+func materializeStagingKeys(v *paged.View, q *Queue, keys []string) error {
+	return applyStaging(q, keys, func(root contract.WorkerVersion, key string) (uint64, error) {
 		var size uint64
 		err := v.ReadStep(func(step *paged.View) error {
 			var err error

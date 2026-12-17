@@ -956,7 +956,7 @@ func (s *custodyStep) scanExtension() error {
 	keys := s.req.custodyBase.extensions
 	if s.Preparation >= uint64(len(keys)) {
 		s.c.Phase = custodyDecide
-		if s.req.custodyBase.stagingRoot != nil && s.req.control == nil {
+		if s.req.custodyBase.stagingRoot != nil {
 			s.c.Phase = custodyStagingKeys
 		}
 		return nil
@@ -1091,24 +1091,6 @@ func (s *custodyStep) decide() error {
 	grants := map[string]store.PagedAttempt{}
 	if err := s.image(q, jobs, grants); err != nil {
 		return err
-	}
-	if control := s.req.control; control != nil && s.req.custodyBase.stagingRoot != nil {
-		keys := map[string]bool{}
-		for id := range q.variants {
-			for _, key := range control.byID[id].staging {
-				keys[key] = true
-			}
-		}
-		s.sizes = make(map[string]uint64, len(keys))
-		for key := range keys {
-			size, err := control.stagingSize(*s.req.custodyBase.stagingRoot, key)
-			if err != nil {
-				return err
-			}
-			if size > 0 {
-				s.sizes[key] = size
-			}
-		}
 	}
 	for id, m := range s.req.custodyBase.openingMachines {
 		if id != s.machine {

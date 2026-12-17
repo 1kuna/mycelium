@@ -223,7 +223,9 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 		a.importedRecipes = *recipes
 	}
 	a.importedRecipesPending = e.returned && a.importedRecipes == nil
-	a.control = e.planner()
+	if control := e.planner(); control != nil && control.index == base.Index && control.term == f.Term {
+		a.control = control
+	}
 	keep := false
 	defer func() {
 		if !keep {
@@ -474,6 +476,9 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	var updateRetention func()
 	var changed []paged.Key
 	control := x.owner.planner()
+	if control != nil && control.term != x.facts.Term {
+		control = nil
+	}
 	opening := x.owner.startupEdits != nil
 	retention, building := x.owner.retention.beginPublication()
 	published := false
