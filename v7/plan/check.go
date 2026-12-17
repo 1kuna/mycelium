@@ -163,8 +163,8 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		if recipe := pl.Prewarm[m.v.ID]; recipe != nil {
 			for _, r := range routes {
 				if r.m == m && r.missing != nil && r.missing.Key == recipe.Key {
-					if result := p.admit(builder(m, recipe.Key, r.preparationDisk()), true); result.deficit != "" {
-						fail("prewarm on %s failed admission: %s", m.v.ID, result.deficit)
+					if deficit := p.admitPreparation(m, recipe.Key, r.preparationDisk(), true); deficit != "" {
+						fail("prewarm on %s failed admission: %s", m.v.ID, deficit)
 					}
 					break
 				}
