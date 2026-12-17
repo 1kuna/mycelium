@@ -59,8 +59,8 @@ func TestCommandProducers(t *testing.T) {
 	} {
 		expected[pattern]++
 	}
-	// OnExpired consults ordered state without producing a command.
-	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal, "OnExpired": 0}
+	// OnExpired reads ordered state. WithPeerToken only configures authentication.
+	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal, "OnExpired": 0, "WithPeerToken": 0}
 	// Count each call once, including branches that reach the same hook
 	// through a shared helper. A new caller or an extra call fails closed.
 	sites := map[string]bool{
@@ -72,6 +72,7 @@ func TestCommandProducers(t *testing.T) {
 		"servePreflight.admitRequest/preflight": true,
 		"putVerified.reserve/upload":            true, "createUpload.reserve/upload": true,
 		"putProjectWheel.reserve/upload": true, "restoreUpload.reserve/upload_restore": true,
+		"repairCheckpoint.reserve/checkpoint repair": true,
 	}
 	set := token.NewFileSet()
 	names := map[string]string{}

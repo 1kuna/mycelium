@@ -225,7 +225,7 @@ func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 		}
 		return len(a.value.([]byte)) != 0, nil
 	}
-	if state := m.exec.control.Load(); state != nil {
+	if state := m.exec.planner(); state != nil {
 		q, p, _ := controlPlanImage(state, f)
 		return check(q, p)
 	}
@@ -264,6 +264,9 @@ func restoreMachineRound(v *paged.View, host *machine) error {
 }
 
 func (m *Member) Tick(ctx context.Context) error {
+	if m.exec.returned && m.exec.planner() == nil {
+		return nil // placement awaits a complete opening projection
+	}
 	term := m.LeaderTerm()
 	_, err := m.choices(term, 0)
 	if err != nil {
@@ -278,7 +281,7 @@ func (m *Member) Tick(ctx context.Context) error {
 	}
 	machines := map[string]*machine{}
 	rows := map[string]uint64{}
-	if state := m.exec.control.Load(); state != nil {
+	if state := m.exec.planner(); state != nil {
 		for row, host := range state.hosts {
 			clone := *host
 			machines[host.rec.ID], rows[host.rec.ID] = &clone, store.AfterRow(store.Machines, row).Seq

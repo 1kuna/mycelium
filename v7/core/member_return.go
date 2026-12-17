@@ -1,12 +1,16 @@
 package core
 
 import (
+	"container/list"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"maps"
 	"runtime/trace"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,6 +38,7 @@ type terminalOwner struct {
 	clock     contract.Clock
 	writer    decisionWriter
 	collector sync.WaitGroup
+	start     sync.Once
 	exec      *executor
 	ctx       context.Context
 	stop      context.CancelFunc
@@ -48,73 +53,80 @@ const returnedControlBurst = 8
 
 type decisionWriter struct {
 	mu         sync.Mutex
-	changed    chan struct{}
 	active     bool
-	foreground int
-	background int
+	foreground list.List
+	background list.List
 	controls   int
 }
 
 func (w *decisionWriter) acquire(ctx context.Context, background bool) error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	waiters := &w.background
-	if !background {
-		waiters = &w.foreground
-	}
-	(*waiters)++
-	defer func() {
-		(*waiters)--
-		if !w.active {
-			w.signal()
-		}
-	}()
-	for w.active || w.otherLaneFirst(background) {
-		if w.changed == nil {
-			w.changed = make(chan struct{})
-		}
-		changed := w.changed
-		w.mu.Unlock()
-		select {
-		case <-ctx.Done():
-		case <-changed:
-		}
-		w.mu.Lock()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
 	if err := ctx.Err(); err != nil {
+		w.mu.Unlock()
 		return err
 	}
+	if !w.active {
+		w.admit(background)
+		w.mu.Unlock()
+		return nil
+	}
+	queue := &w.foreground
+	if background {
+		queue = &w.background
+	}
+	ready := make(chan struct{})
+	entry := queue.PushBack(ready)
+	w.mu.Unlock()
+
+	select {
+	case <-ready:
+		if err := ctx.Err(); err != nil {
+			w.release()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		w.mu.Lock()
+		select {
+		case <-ready:
+			w.handoff()
+		default:
+			queue.Remove(entry)
+		}
+		w.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (w *decisionWriter) admit(background bool) {
 	w.active = true
 	if background {
 		w.controls = 0
 	} else {
 		w.controls = min(w.controls+1, returnedControlBurst)
 	}
-	return nil
 }
 
-func (w *decisionWriter) otherLaneFirst(background bool) bool {
+// Hand the turn directly to a queued caller. A busy submitter can
+// otherwise reenter while a check-in is still waking from the last turn.
+func (w *decisionWriter) handoff() {
+	queue := &w.foreground
+	background := w.background.Len() != 0 && (w.foreground.Len() == 0 || w.controls >= returnedControlBurst)
 	if background {
-		return w.foreground != 0 && w.controls < returnedControlBurst
+		queue = &w.background
 	}
-	return w.background != 0 && w.controls >= returnedControlBurst
-}
-
-func (w *decisionWriter) signal() {
-	if w.changed != nil {
-		close(w.changed)
-		w.changed = nil
+	if next := queue.Front(); next != nil {
+		w.admit(background)
+		close(queue.Remove(next).(chan struct{}))
+	} else {
+		w.active = false
 	}
 }
 
 func (w *decisionWriter) release() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.active = false
-	w.signal()
+	w.handoff()
 }
 
 func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
@@ -123,17 +135,92 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 		return nil, nil, err
 	}
 	owner := m.memberOwner.(*terminalOwner)
-	if err := m.exec.prime(ctx, config.Clock); err != nil {
-		return nil, nil, errors.Join(err, m.Close(), data.Close())
-	}
-	if err := data.ReadDecision(ctx, m.exec.primeImportedRecipes); err != nil {
-		return nil, nil, errors.Join(err, m.Close(), data.Close())
-	}
-	if err := m.exec.primePlanner(ctx, seal.Term); err != nil {
-		return nil, nil, errors.Join(err, m.Close(), data.Close())
-	}
+	m.exec.returned = true
+	m.exec.startupEdits = make(map[paged.Key]bool)
 	owner.collector.Go(func() { data.RunCollection(owner.ctx) })
 	return m, data, nil
+}
+
+// StartServing begins rebuilding disposable state after the listener has
+// opened. Check-ins and submits already have access to ordered storage.
+func (m *Member) StartServing() {
+	owner, ok := m.memberOwner.(*terminalOwner)
+	if !ok || !m.exec.returned {
+		return
+	}
+	owner.start.Do(func() {
+		owner.collector.Go(func() {
+			for owner.ctx.Err() == nil {
+				if err := owner.restoreProjections(); err == nil {
+					return
+				} else if owner.ctx.Err() == nil {
+					log.Printf("queue: startup projection rebuild: %v", err)
+				}
+				select {
+				case <-owner.ctx.Done():
+				case <-owner.clock.After(time.Second):
+				}
+			}
+		})
+	})
+}
+
+func (o *terminalOwner) restoreProjections() error {
+	p, err := o.loadProjections()
+	if err != nil {
+		return err
+	}
+	return o.publishPlanner(p)
+}
+
+func (o *terminalOwner) loadProjections() (*plannerState, error) {
+	e := o.exec
+	if e.importedRecipes.Load() == nil {
+		if err := e.data.ReadTick(o.ctx, e.primeImportedRecipes); err != nil {
+			return nil, err
+		}
+	}
+	if err := e.data.ReadTick(o.ctx, e.finished.refresh); err != nil {
+		return nil, err
+	}
+	var p *plannerState
+	err := e.data.ReadTick(o.ctx, func(v *paged.View) error {
+		var err error
+		p, err = loadPlanner(v, o.term)
+		return err
+	})
+	return p, err
+}
+
+func (o *terminalOwner) publishPlanner(p *plannerState) error {
+	e := o.exec
+	for {
+		if err := o.writer.acquire(o.ctx, true); err != nil {
+			return err
+		}
+		if len(e.startupEdits) == 0 {
+			root := e.data.Current()
+			p.index = root.Index
+			err := e.data.PrimeProjection(root, p)
+			if err == nil {
+				e.startupEdits = nil
+			}
+			o.writer.release()
+			return err
+		}
+		pending := e.startupEdits
+		e.startupEdits = make(map[paged.Key]bool)
+		o.writer.release()
+		if err := e.data.ReadTick(o.ctx, func(v *paged.View) error {
+			var err error
+			p, err = p.advance(v, slices.Collect(maps.Keys(pending)), o.term, true, nil)
+			return err
+		}); err != nil {
+			// The next build reads a new complete snapshot, which already
+			// includes the edits we drained before this read failed.
+			return err
+		}
+	}
 }
 
 // The signed retirement root and the physical writer binding must both
@@ -185,6 +272,7 @@ func (o *terminalOwner) FirstLeader() <-chan struct{}       { return o.ready }
 func (o *terminalOwner) Done() <-chan struct{}              { return o.ctx.Done() }
 func (o *terminalOwner) Close() error {
 	o.stop()
+	o.start.Do(func() {})
 	o.collector.Wait()
 	if err := o.writer.acquire(context.Background(), false); err != nil {
 		return err
@@ -234,6 +322,11 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 		return shared.Candidate{}, o.exec.data.Current(), err
 	}
 	defer o.writer.release()
+	defer func() {
+		if err == nil {
+			o.exec.data.CaptureReply(ctx)
+		}
+	}()
 	admitted := elapsed.Now()
 	initialSync := o.exec.data.Stats().Sync
 	var applying time.Time
@@ -258,7 +351,7 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 		return shared.Candidate{}, base, err
 	}
 	if expiry != nil && base != expiryBase {
-		return shared.Candidate{}, base, errExpiryBaseMoved
+		return shared.Candidate{}, base, expiryScanMoved{expiry.next}
 	}
 	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = base.Index, base.Term, base.Digest, base.Sequence
 	f.Index, f.Term, f.Verdict = base.Index+1, term, 1

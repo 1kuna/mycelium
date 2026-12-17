@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"sync/atomic"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -21,7 +22,9 @@ type executor struct {
 	data    *paged.Store
 	scratch string
 
-	importedRecipes map[contract.AttemptRef]observationRecipes
+	importedRecipes atomic.Pointer[map[contract.AttemptRef]observationRecipes]
+	returned        bool
+	startupEdits    map[paged.Key]bool // held by the returned member's writer
 	observations    atomic.Pointer[observationPrefix]
 	finished        finishedJobs
 	waitPlan        waitPlanCache
@@ -29,7 +32,6 @@ type executor struct {
 	statusPeaks     statusPeakIndex
 	extensions      extensionRows
 	live            liveJobs
-	control         atomic.Pointer[plannerState]
 	retention       retentionImage
 	alerts          func(contract.View) []contract.Alert
 	install         orderedInstaller
@@ -113,7 +115,7 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 	// A timer decision can enter the custody cascade, which needs the
 	// finished-job index at this exact base. Placement with a control
 	// image has its own live rows and never enters that cascade.
-	if e.control.Load() == nil || in.Op != command.Plan {
+	if e.planner() == nil || in.Op != command.Plan {
 		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return nil
@@ -156,7 +158,7 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 		err = e.data.Ingress(func() error {
 			return e.data.InputStep(ctx, base, func(v *paged.View) error {
 				var err error
-				prior, err = workerPrior(v, key, id, round)
+				prior, err = workerPrior(v, key, id, round, time.Unix(0, f.Clock))
 				return err
 			})
 		})
@@ -214,8 +216,11 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 		return nil, nil, err
 	}
 	a.finished, a.base = &e.finished, base.Index
-	a.importedRecipes = e.importedRecipes
-	a.control = e.control.Load()
+	if recipes := e.importedRecipes.Load(); recipes != nil {
+		a.importedRecipes = *recipes
+	}
+	a.importedRecipesPending = e.returned && a.importedRecipes == nil
+	a.control = e.planner()
 	keep := false
 	defer func() {
 		if !keep {
@@ -460,7 +465,8 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	var next *plannerState
 	var updateRetention func()
 	var changed []paged.Key
-	control := x.owner.control.Load()
+	control := x.owner.planner()
+	opening := x.owner.startupEdits != nil
 	retention, building := x.owner.retention.beginPublication()
 	published := false
 	defer func() { x.owner.retention.endPublication(changed, x.seal.Root, updateRetention, published) }()
@@ -477,13 +483,13 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 	var prepare func(*paged.View, []paged.Key) error
 	detach, _ := x.request.value.(*jobExpiry)
 	fence := expiry && len(detach.family) != 0
-	if building || fence && retention != nil || !expiry && (control != nil || retention != nil) {
+	if opening || building || fence && retention != nil || !expiry && (control != nil || retention != nil) {
 		match = controlChange
-		if expiry || control == nil {
+		if !opening && (expiry || control == nil) {
 			match = retentionChange
 		}
 		prepare = func(v *paged.View, keys []paged.Key) error {
-			if building {
+			if building || opening {
 				changed = keys
 			}
 			var err error
@@ -499,14 +505,16 @@ func (x *execution) commit(ctx context.Context, input command.Input, committed c
 			return err
 		}
 	}
-	if err := x.owner.data.PublishWithChanges(ctx, x.binding, x.seal, match, prepare); err != nil {
+	if err := x.owner.data.PublishWithChanges(ctx, x.binding, x.seal, match, prepare, func() any { return next }); err != nil {
 		return err
 	}
 	if fence {
 		x.owner.finished.detach(detach.family, detach.root.ID)
 	}
-	if next != nil {
-		x.owner.control.Store(next)
+	if opening {
+		for _, key := range changed {
+			x.owner.startupEdits[key] = true
+		}
 	}
 	published = true
 

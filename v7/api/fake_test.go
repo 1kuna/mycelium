@@ -410,6 +410,9 @@ func (f *fakeQueue) RecordSubmissionDelivery(context.Context, string, contract.W
 type fakeBlobs struct{}
 
 func (fakeBlobs) Stat(context.Context, contract.FileRef) (bool, error) { return true, nil }
+func (fakeBlobs) VerifyCheckpoint(context.Context, contract.FileRef) (bool, error) {
+	return true, nil
+}
 func (fakeBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
 	return io.NopCloser(strings.NewReader("")), nil
 }

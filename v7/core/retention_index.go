@@ -112,10 +112,10 @@ func expiryHistory(v *paged.View, j *pagedJob, row int64, attempts map[int]bool)
 			return uncertainExpiry{fmt.Sprintf("unexpected grant identity %d", number)}
 		}
 	}
-	return creationHistory(v, j)
+	return nativeExpiryHistory(v, j, row)
 }
 
-func creationHistory(v *paged.View, j *pagedJob) error {
+func nativeExpiryHistory(v *paged.View, j *pagedJob, row int64) error {
 	first, err := firstRow(v, store.Ledger, "job", j.ID)
 	if err != nil {
 		return err
@@ -127,10 +127,21 @@ func creationHistory(v *paged.View, j *pagedJob) error {
 	if err := readJSON(v, store.Column(store.Ledger, first, "data"), &entry); err != nil {
 		return err
 	}
-	if !entry.At.Equal(j.Queued) || entry.Kind != "state" {
+	if !entry.At.Equal(j.Queued) || entry.Kind != "state" || entry.Attempt != 0 {
 		return uncertainExpiry{"missing creation ledger prefix"}
 	}
-	return nil
+	if entry.State == string(contract.StateQueued) {
+		return nil
+	}
+	// The current native writer can collapse creation and a terminal
+	// transition into one entry. Its atomic creation marker proves the
+	// entry only when it matches that terminal state and decision time.
+	if j.FinishedAt != nil && j.FinishedAt.Equal(j.Queued) && entry.State == string(j.State) {
+		if _, err := readLinks(v, row); !errors.Is(err, paged.ErrMissing) {
+			return err
+		}
+	}
+	return uncertainExpiry{"missing creation ledger prefix"}
 }
 
 // compareConversionHistory is used by the isolated reader audit. The

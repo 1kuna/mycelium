@@ -66,6 +66,33 @@ func TestGetReadsFromAPeerNotTheQueue(t *testing.T) {
 	}
 }
 
+func TestVerifyCheckpointRepairsCorruptQueueCopyFromPeer(t *testing.T) {
+	q := newQueueSide(t)
+	q.store.peerToken = "secret-token"
+	data := []byte("saved state")
+	ref, err := putBytes(t, q, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerHolding(t, q, "holder", data)
+	path := q.store.blobPath(ref.SHA256)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := q.store.VerifyCheckpoint(t.Context(), ref); !ok || err != nil {
+		t.Fatalf("peer-only checkpoint = %t, %v", ok, err)
+	}
+	bad := bytes.Clone(data)
+	bad[0] ^= 1
+	writeFile(t, path, bad)
+	if ok, err := q.store.VerifyCheckpoint(t.Context(), ref); !ok || err != nil {
+		t.Fatalf("checkpoint with corrupt local shadow = %t, %v", ok, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("queue copy was not repaired: %q, %v", got, err)
+	}
+}
+
 // A peer that goes away mid-transfer: the download resumes from the queue
 // at the offset it reached and verifies the whole file.
 func TestGetResumesFromTheQueueWhenAPeerGoesAway(t *testing.T) {

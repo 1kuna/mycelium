@@ -33,6 +33,7 @@ import (
 // The store has no size of its own: the disk floor is its only limit.
 type Store struct {
 	root       string
+	peerToken  string
 	cold       *ColdTier
 	local      localStorage
 	placements [256]sync.Mutex
@@ -57,6 +58,9 @@ type Store struct {
 
 // StoreOption configures OpenStore.
 type StoreOption func(*Store)
+
+// WithPeerToken authorizes checkpoint verification against registered holders.
+func WithPeerToken(token string) StoreOption { return func(s *Store) { s.peerToken = token } }
 
 // Blob operations run under the placement lock. Upload operations
 // run with the sole writer for that digest.

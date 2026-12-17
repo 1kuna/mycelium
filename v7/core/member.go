@@ -121,6 +121,9 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if term == 0 {
 		return shared.ErrUnavailable
 	}
+	if resume, ok := body.(resumeInput); ok && resume.term != term {
+		return shared.ErrUnavailable
+	}
 
 	if submit, ok := body.(contract.SubmitRequest); ok {
 		raw, err := json.Marshal(submit.Spec)
@@ -154,6 +157,11 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	}
 	facts.Generation = generation
 	src := io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len()))
+	var reply *paged.ReplyRead
+	if project != nil {
+		ctx, reply = paged.WithReplyRead(ctx, req.Op == command.Checkin || req.Op == command.Complete)
+		defer reply.Close()
+	}
 	candidate, root, err := m.Decide(ctx, term, in, src, facts, background, nil)
 	if report, checkin := body.(contract.Checkin); checkin || req.Op == command.Complete || req.Op == command.Submit || req.Op == command.SubmitNotify {
 		stats := m.exec.data.Stats()
@@ -163,11 +171,7 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if err != nil || project == nil {
 		return err
 	}
-	read := m.exec.data.ReadControl
-	if req.Op == command.Checkin || req.Op == command.Complete {
-		read = m.exec.data.ReadWorker
-	}
-	return read(ctx, func(v *paged.View) error {
+	return reply.Read(ctx, func(v *paged.View) error {
 		if m.LeaderTerm() != term || v.Root() != root {
 			return shared.ErrUnavailable
 		}
@@ -411,7 +415,7 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 		switch r := body.(type) {
 		case contract.AttemptResult:
 			id := completePrefix + store.AttemptID(r.Ref)
-			prior, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil)
+			prior, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil, m.clock.Now())
 			if err != nil {
 				return err
 			}

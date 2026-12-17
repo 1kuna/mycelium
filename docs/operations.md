@@ -1142,6 +1142,46 @@ Rehearse on an isolated queue fixture before an authorized cutover. Measure disk
 headroom, transfer and verification time, and restore/rejoin time for the actual
 roots; derive downtime and recovery expectations from that rehearsal.
 
+### Replay placement without running jobs
+
+Use `myce status --sections jobs,machines,idle --json` and
+`myce health --json` for the current diagnosis. These views contain the
+published reasons and per-device advice. A planner replay also needs the
+live job specs, eligibility, attempt reservations and learned estimates from
+one committed projection root.
+
+Use an existing closed copy of `projection.db` from an upgrade rehearsal or
+a restored terminal backup. Keep it in an owner-only directory on the
+analysis machine. The replay reader refuses a projection with an active
+writer lock or an uncheckpointed journal. It opens the copy read-only,
+reconstructs the input with the serving readers and evaluates at the saved
+decision clock or worker receipt time, whichever is later. For a converted
+root without a saved clock, supply the capture time as
+`MYCE_PLANNER_REPLAY_AT` in RFC 3339.
+
+```sh
+umask 077
+MYCE_PLANNER_REPLAY_DIR="$PRIVATE_PROJECTION" \
+  go test ./v7/core -run '^TestPlannerReplay$' -count=1 -v
+```
+
+The test checks rank, memory, production protection and the validity of
+wait reasons. Compare the starts from both planner revisions on the same
+input to evaluate MY-71. The previously published start count is context
+only because the projection also contains the effects of those grants.
+`MYCE_PLANNER_REPLAY_EXPORT` writes the exact reconstructed input and legacy
+rank fields to a new private file for comparing revisions. Treat that file
+and any replay errors as private queue data.
+
+For CI, reproduce the smallest failing arrangement in `v7/plan` using the
+fixture builders from `cases_test.go`. Keep only the variants, resource
+relationships, fences and attempt state needed to reproduce the choice.
+Use generic machine, job, project and recipe IDs, a fake clock and synthetic
+resource values that preserve the fit or shortage. Verify that the reduced
+case still fails on the affected planner. Commit the reduced case alone.
+`TestReplayRankPreservingFill` enumerates legal assignments for small cases
+independently of the planner's route scoring.
+
 ### Schedule backups of a terminal queue
 
 For a paged queue with a signed retirement receipt, create a private directory

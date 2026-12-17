@@ -171,6 +171,20 @@ func (v *View) Memo(key Key, read func() (any, error)) (any, error) {
 
 func (v *View) Root() Root { return v.gen.Root }
 
+// Projection returns the immutable decoded state published with this root.
+func (v *View) Projection() any { return v.gen.projection }
+
+// PrimeProjection attaches the decoded state while opening the current root.
+func (s *Store) PrimeProjection(root Root, projection any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.head.Root != root {
+		return ErrBase
+	}
+	s.head.projection = projection
+	return nil
+}
+
 func (s *Store) Read(ctx context.Context, fn func(*View) error) error {
 	return s.read(ctx, response, s.readers, true, fn)
 }
@@ -247,7 +261,7 @@ func (s *Store) account() {
 // A reader of the head holds nothing the head does not, so admission never
 // depends on other readers. A reader left on an old generation is the one
 // holding disk: publish drops it once that no longer fits.
-func (s *Store) pinned(ctx context.Context, readers *sql.DB, fn func(*View) error) error {
+func (s *Store) pinHead() (*pin, generation, <-chan struct{}, func()) {
 	s.mu.Lock()
 	g := s.head
 	changed := s.changed
@@ -262,13 +276,6 @@ func (s *Store) pinned(ctx context.Context, readers *sql.DB, fn func(*View) erro
 	s.stats.PeakReaders = max(s.stats.Readers, s.stats.PeakReaders)
 	s.account()
 	s.mu.Unlock()
-	// Expiry drops the root even if a downstream consumer is still
-	// blocked. Every page fetch uses the cancelled context. Its buffer
-	// reservation remains charged until the consumer actually returns.
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	stopDrop := context.AfterFunc(p.ctx, func() { cancel(context.Cause(p.ctx)) })
-	defer stopDrop()
 	unpin := sync.OnceFunc(func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -285,11 +292,97 @@ func (s *Store) pinned(ctx context.Context, readers *sql.DB, fn func(*View) erro
 		}
 		s.account()
 	})
+	return p, g, changed, unpin
+}
+
+type replyReadKey struct{}
+
+// ReplyRead is one decision's continuation. Capturing its root is in
+// memory only; reply I/O takes place after the decision owner's turn.
+type ReplyRead struct {
+	mu             sync.Mutex
+	worker, closed bool
+	read           func(context.Context, func(*View) error) error
+	release        func()
+}
+
+func WithReplyRead(ctx context.Context, worker bool) (context.Context, *ReplyRead) {
+	reply := &ReplyRead{worker: worker}
+	return context.WithValue(ctx, replyReadKey{}, reply), reply
+}
+
+// CaptureReply must run after commitment and before admitting any successor.
+func (s *Store) CaptureReply(ctx context.Context) {
+	if reply, ok := ctx.Value(replyReadKey{}).(*ReplyRead); ok {
+		reply.mu.Lock()
+		defer reply.mu.Unlock()
+		if !reply.closed {
+			reply.read, reply.release = s.pinReply(reply.worker)
+		}
+	}
+}
+
+func (r *ReplyRead) Read(ctx context.Context, fn func(*View) error) error {
+	r.mu.Lock()
+	read := r.read
+	r.mu.Unlock()
+	if read == nil {
+		return ErrBase
+	}
+	return read(ctx, fn)
+}
+
+func (r *ReplyRead) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed, r.read = true, nil
+	if r.release != nil {
+		r.release()
+		r.release = nil
+	}
+}
+
+func (s *Store) pinReply(worker bool) (func(context.Context, func(*View) error) error, func()) {
+	p, g, changed, release := s.pinHead()
+	lane, readers := response, s.controlReads
+	if worker {
+		lane, readers = workerRead, s.workerReads
+	}
+	return func(ctx context.Context, fn func(*View) error) error {
+		if err := s.admitRead(ctx, lane, false); err != nil {
+			return err
+		}
+		defer s.release(lane, streamBytes)
+		if !worker {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, s.limits.Lifetime)
+			defer cancel()
+		}
+		return s.readPin(ctx, readers, p, g, changed, release, fn)
+	}, release
+}
+
+func (s *Store) pinned(ctx context.Context, readers *sql.DB, fn func(*View) error) error {
+	p, g, changed, release := s.pinHead()
+	return s.readPin(ctx, readers, p, g, changed, release, fn)
+}
+
+func (s *Store) readPin(ctx context.Context, readers *sql.DB, p *pin, g generation, changed <-chan struct{}, unpin func(), fn func(*View) error) error {
+	// Expiry drops the root even if a downstream consumer is still
+	// blocked. Every page fetch uses the cancelled context. Its buffer
+	// reservation remains charged until the consumer actually returns.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stopDrop := context.AfterFunc(p.ctx, func() { cancel(context.Cause(p.ctx)) })
+	defer stopDrop()
+	if cause := context.Cause(p.ctx); cause != nil {
+		cancel(cause)
+	}
 	stop := context.AfterFunc(ctx, unpin)
 	defer stop()
 	defer unpin()
 	if err := ctx.Err(); err != nil {
-		return err
+		return context.Cause(ctx)
 	}
 	meter, _ := ctx.Value(readMeterKey{}).(*ReadMeter)
 	// Every pin refers to a committed generation, including subscriptions

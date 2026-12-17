@@ -564,52 +564,85 @@ func removeStagedFiles(dir string, uploads map[string]string) error {
 	return result
 }
 
-// CleanupReceipts reclaims abandoned staging in the current checkout only
-// where a receipt records queue acceptance. Busy checkouts are retried the
-// next time the client starts.
+// CleanupReceipts reclaims abandoned private freezes and accepted
+// staging. The directory scan does not block checkout receipt updates.
 func CleanupReceipts() error {
 	dir := filepath.Join(".mycelium", "receipts")
-	f, err := os.OpenFile(filepath.Join(dir, "submit.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if err := localfs.TryLock(f); err != nil {
-		if localfs.LockBusy(err) {
-			return nil
-		}
-		return err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
+	lockPath := filepath.Join(dir, "submit.lock")
 	var result error
 	for _, entry := range entries {
-		if !entry.IsDir() || len(entry.Name()) != sha256.Size*2 {
+		name := entry.Name()
+		if !entry.IsDir() {
 			continue
 		}
-		if _, err := hex.DecodeString(entry.Name()); err != nil {
+		private := strings.HasPrefix(name, ".freeze-") || strings.HasPrefix(name, ".prepare-")
+		if !private {
+			if len(name) != sha256.Size*2 {
+				continue
+			}
+			if _, err := hex.DecodeString(name); err != nil {
+				continue
+			}
+		}
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return errors.Join(result, err)
+		}
+		if err := localfs.TryLock(f); err != nil {
+			f.Close()
+			if localfs.LockBusy(err) {
+				return result // retry on a later invocation
+			}
+			return errors.Join(result, err)
+		}
+		stage := filepath.Join(dir, name)
+		if private {
+			idle, err := abandonedFreeze(stage)
+			f.Close()
+			if err == nil && idle {
+				err = os.RemoveAll(stage)
+			}
+			result = errors.Join(result, err)
 			continue
 		}
-		stage := filepath.Join(dir, entry.Name())
 		path := filepath.Join(stage, "receipt.json")
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
+		if err == nil && info.Mode().IsRegular() {
+			// Older receipts may have different spec fields.
+			var ack struct {
+				JobID   string            `json:"job_id"`
+				Uploads map[string]string `json:"uploads"`
+			}
+			if readJSON(path, &ack) == nil && ack.JobID != "" {
+				result = errors.Join(result, removeStagedFiles(stage, ack.Uploads))
+			}
 		}
-		// Legacy spec fields can differ. Only custody and the staged
-		// file list matter when reclaiming the local bytes.
-		var ack struct {
-			JobID   string            `json:"job_id"`
-			Uploads map[string]string `json:"uploads"`
-		}
-		if readJSON(path, &ack) == nil && ack.JobID != "" {
-			result = errors.Join(result, removeStagedFiles(stage, ack.Uploads))
-		}
+		f.Close()
 	}
 	return result
+}
+
+func abandonedFreeze(stage string) (bool, error) {
+	guard, err := os.OpenFile(filepath.Join(stage, "prepare.lock"), os.O_RDWR, 0)
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer guard.Close()
+	if err := localfs.TryLock(guard); err != nil {
+		if localfs.LockBusy(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }

@@ -122,10 +122,11 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   is named only through one reasoned `advanced.pin` (MY-27, MY-31, MY-69).
 - No GPU-to-CPU fallback unless `advanced.allow_cpu_fallback` (MY-54).
 - Classes are `production`, `interactive`, `deadline`, `experiment` (default),
-  `ci`, `test`, `batch`, `rollout` and `eval`. The queue places production
-  before interactive to protect production work. The policy orders projects
-  and classes within the production, interactive and remaining tiers.
-  [MY-76](../DECISIONS.md#my-76)
+  `ci`, `test`, `batch`, `rollout` and `eval`. Production comes first,
+  interactive second and ordinary work third. Within each band, a job's
+  `job_priority` is `urgent`, `normal` (default) or `low` across all
+  projects. Low work declares resumable saves or permits restart. The owner
+  can change the priority of a live job and its pieces. [MY-78](../DECISIONS.md)
 - **Submission identity.** `(project, submission_key)` is unique. The queue
   persists key, spec and job ID before replying. An identical repeat returns
   the same job, even a finished one, and never reruns it. A different spec
@@ -243,11 +244,10 @@ The scheduler is the design's
 [never-stuck section](../design-proposal.md#measured-work-and-completion-aware-placement),
 built whole. What package `plan` must do:
 
-1. **Rank is a hard order.** Heads are taken by tier (production,
-   interactive, then the configured remaining tiers), then project weight (MY-68), then fair share
-   (furthest below its share of recent use, 24-hour half-life), then within a
-   project: later stages of started pipelines first, then explicit front,
-   deadline, age. A lower-ranked job never starts ahead of a higher-ranked one
+1. **Rank is a hard order.** Heads are taken by class band, job priority and
+   fair share (least recent project use, 24-hour half-life). Within a project
+   later stages of started pipelines come first, followed by deadline, age
+   and stable ID. A lower-ranked job never starts ahead of a higher-ranked one
    unless there is spare concurrent room and no higher-ranked job is waiting
    for it (MY-70).
 2. **Hard facts veto; everything else is cost.** Vetoes: no variant for the
@@ -286,17 +286,15 @@ built whole. What package `plan` must do:
    still holds the head's room. Once those blockers finish, the head reclaims remaining backfill immediately and
    blocks further movable backfill while releasing, preventing starvation
    ([scheduling-model.md](scheduling-model.md)).
-7. **Making room** (MY-56, MY-70, MY-26, MY-18, MY-76). Production or
-   interactive work that needs room releases lower-tier attempts on one chosen host, only if releasing them
-   all would make it fit (memory v2 R2), preferring idle capacity anywhere.
-   Same-tier higher-ranked work moves resumable lower-ranked work. Portable
-   work leaves a machine that is the only one able to run waiting work. A
-   move costs the measured save plus setup at the destination. One guard
-   replaces every r6.77 back-off: after two planned stops, a job runs at
-   least its measured move cost before another stop by work of its own
-   tier; a higher tier never waits behind it (MY-78). Production
-   never yields to non-production. Only production or higher-ranked work can
-   preempt interactive work. Lower-ranked jobs wait or use another route.
+7. **Making room** (MY-56, MY-70, MY-26, MY-18, MY-76, MY-78). A higher
+   class band or job priority can reclaim the room it needs on one host
+   when the releases would make it fit (memory v2 R2). Prefer idle capacity
+   and keep disjoint work running. A move retains the old reservation until
+   exact release. Running production keeps its room. Interactive attempts get
+   their full stop grace when preempted. Equal priority permits a portable
+   job to move off a scarce route when it can fit elsewhere and the added
+   wait exceeds its move cost. The move costs save time plus setup at the
+   destination. Fair share orders admissions only.
 8. **Every waiting job has one reason** (`contract.Reason`) with owner,
    clearing condition, and `By` when Mycelium owns it. "Can't run anywhere"
    only when every machine rules the job out; otherwise the reason is the one

@@ -579,6 +579,9 @@ const (
 	// CauseProcessCapacity is emitted only when creating the supervisor fails
 	// before it acquires custody. Retrying the allocation can prove recovery.
 	CauseProcessCapacity = "process_capacity"
+	// CauseDescriptorCapacity reports a failed descriptor allocation before
+	// the supervisor starts. Retrying the allocation can prove recovery.
+	CauseDescriptorCapacity = "descriptor_capacity"
 )
 
 // CauseEnvironmentBuildFailed is a setup failure without recipe-wide

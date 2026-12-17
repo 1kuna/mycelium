@@ -368,6 +368,12 @@ func (m *Member) pruneRecords(ctx context.Context) error {
 			case <-m.clock.After(3 * took):
 			}
 			if stale {
+				var scan expiryScanMoved
+				if errors.As(err, &scan) {
+					if next = scan.next; next == 0 {
+						break
+					}
+				}
 				continue
 			}
 			if phase == pruneDetached || phase == pruneObservations {

@@ -81,8 +81,9 @@ func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides)
 	return sub, err
 }
 
-// LockEntry serializes local staging, then pins just this frozen input
-// until the uploader releases it. Concurrent retries share the same bytes.
+// LockEntry freezes source and inputs privately, then adopts or publishes
+// a receipt under the checkout lock. The upload pin protects those bytes
+// until the caller finishes, independently of later submissions.
 func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) {
 	p, root, err := readEntry(adapterPath, entry, o.Platform)
 	if err != nil {
@@ -100,85 +101,145 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	if err = os.MkdirAll(receipts, 0700); err != nil {
 		return contract.Submission{}, nil, err
 	}
-	unlock, err := lockCheckout(ctx, filepath.Join(receipts, "submit.lock"), pl.Deadline, pl.Name, key)
+	dir, r, release, err := pl.stageEntry(ctx, receipts, key)
 	if err != nil {
 		return contract.Submission{}, nil, err
+	}
+	sub, err := stagedSubmission(dir, r)
+	if err != nil {
+		release()
+		return contract.Submission{}, nil, err
+	}
+	return sub, release, nil
+}
+
+func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
+	var r receipt
+	err := readJSON(filepath.Join(dir, "receipt.json"), &r)
+	if os.IsNotExist(err) {
+		return receipt{}, false, nil
+	}
+	if err != nil {
+		return receipt{}, false, err
+	}
+	if r.Key != key || r.Project != pl.Project {
+		return receipt{}, false, errors.New("submission receipt identifies a different project or key")
+	}
+	if r.Intent != pl.intent {
+		msg := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
+		if r.Spec.Supersedes != "" {
+			msg += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)
+		} else if pl.Supersedes != "" {
+			msg += " without --supersedes, as in the saved receipt"
+		}
+		return receipt{}, false, refusal(65, msg+"; use a new --key to create another job")
+	}
+	return r, r.JobID == "" || uploading(dir), nil
+}
+
+func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (string, receipt, func(), error) {
+	lockPath := filepath.Join(receipts, "submit.lock")
+	lock := func() (func(), error) { return lockCheckout(ctx, lockPath, pl.Deadline, pl.Name, key) }
+	dirFor := func(key string) string { return filepath.Join(receipts, digest([]string{pl.Project, key})) }
+	// An explicit retry of pending custody keeps its original bytes even
+	// when the checkout has moved since the first invocation.
+	if key != "" {
+		unlock, err := lock()
+		if err != nil {
+			return "", receipt{}, nil, err
+		}
+		dir := dirFor(key)
+		r, ready, err := pl.existingStage(dir, key)
+		if err != nil || ready {
+			defer unlock()
+			if err != nil {
+				return "", receipt{}, nil, err
+			}
+			return pinSubmission(lockPath, dir, r)
+		}
+		unlock()
+	}
+
+	key, err := pl.identify(ctx, key)
+	if err != nil {
+		return "", receipt{}, nil, err
+	}
+	dir := dirFor(key)
+	unlock, err := lock()
+	if err != nil {
+		return "", receipt{}, nil, err
+	}
+	r, ready, err := pl.existingStage(dir, key)
+	if err != nil || ready {
+		defer unlock()
+		if err != nil {
+			return "", receipt{}, nil, err
+		}
+		return pinSubmission(lockPath, dir, r)
+	}
+	stage, guard, err := beginFreeze(receipts)
+	unlock()
+	if err != nil {
+		return "", receipt{}, nil, err
+	}
+	defer os.RemoveAll(stage)
+	defer guard.Close()
+	r, err = pl.prepare(ctx, stage, key)
+	if err != nil {
+		return "", receipt{}, nil, err
+	}
+
+	unlock, err = lock()
+	if err != nil {
+		return "", receipt{}, nil, err
 	}
 	defer unlock()
-	sub, err := pl.stageEntry(ctx, receipts, key)
+	current, ready, err := pl.existingStage(dir, key)
 	if err != nil {
-		return contract.Submission{}, nil, err
+		return "", receipt{}, nil, err
 	}
-	dir := filepath.Dir(sub.Receipt)
+	if ready {
+		return pinSubmission(lockPath, dir, current)
+	}
+	if err := guard.Close(); err != nil {
+		return "", receipt{}, nil, err
+	}
+	if err := os.Remove(filepath.Join(stage, "prepare.lock")); err != nil {
+		return "", receipt{}, nil, err
+	}
+	if err := publishStage(stage, dir, current.Key != ""); err != nil {
+		return "", receipt{}, nil, err
+	}
+	return pinSubmission(lockPath, dir, r)
+}
+
+func pinSubmission(lockPath, dir string, r receipt) (string, receipt, func(), error) {
 	pin, err := os.OpenFile(filepath.Join(dir, "upload.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return contract.Submission{}, nil, err
+		return "", receipt{}, nil, err
 	}
 	if err := localfs.TrySharedLock(pin); err != nil {
 		pin.Close()
-		return contract.Submission{}, nil, err
+		return "", receipt{}, nil, err
 	}
 	release := sync.OnceFunc(func() {
 		// A crash releases the shared lock too. Cleanup can then reclaim
 		// the frozen bytes from an accepted submission.
 		pin.Close()
-		unlock, err := lockCheckout(context.Background(), filepath.Join(receipts, "submit.lock"), nil, "", key)
+		unlock, err := lockCheckout(context.Background(), lockPath, nil, "", r.Key)
 		if err != nil {
 			return
 		}
 		defer unlock()
-		var r receipt
-		if readJSON(sub.Receipt, &r) == nil && r.JobID != "" {
-			_ = removeStagedFiles(dir, r.Uploads)
+		var current receipt
+		if readJSON(filepath.Join(dir, "receipt.json"), &current) == nil && current.JobID != "" {
+			_ = removeStagedFiles(dir, current.Uploads)
 		}
 	})
-	return sub, release, nil
+	return dir, r, release, nil
 }
 
-func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (contract.Submission, error) {
-	var err error
-	stale, _ := filepath.Glob(filepath.Join(receipts, ".prepare-*"))
-	for _, s := range stale {
-		if err = os.RemoveAll(s); err != nil {
-			return contract.Submission{}, err
-		}
-	}
-	var r receipt
-	var dir string
-	if key != "" {
-		dir = filepath.Join(receipts, digest([]string{pl.Project, key}))
-		err = readJSON(filepath.Join(dir, "receipt.json"), &r)
-		if err == nil && r.Intent != pl.intent {
-			msg := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
-			if r.Spec.Supersedes != "" {
-				msg += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)
-			} else if pl.Supersedes != "" {
-				msg += " without --supersedes, as in the saved receipt"
-			}
-			return contract.Submission{}, refusal(65, msg+"; use a new --key to create another job")
-		}
-		if err != nil && !os.IsNotExist(err) {
-			return contract.Submission{}, err
-		}
-	}
-	// A receipt holds the frozen bytes only until the queue accepts them;
-	// then it is a record of the job, not a submission. An accepted key is
-	// frozen again from the checkout: a queue that knows the key answers it
-	// before checking files, and one that does not gets the bytes it needs.
-	if r.Key == "" || r.JobID != "" && !uploading(dir) {
-		if key, err = pl.identify(ctx, key); err != nil {
-			return contract.Submission{}, err
-		}
-		dir, r = filepath.Join(receipts, digest([]string{pl.Project, key})), receipt{}
-		if err = readJSON(filepath.Join(dir, "receipt.json"), &r); err != nil && !os.IsNotExist(err) {
-			return contract.Submission{}, err
-		}
-	}
-	if r.Key == "" || r.JobID != "" && !uploading(dir) {
-		if r, err = pl.prepare(ctx, receipts, dir, key); err != nil {
-			return contract.Submission{}, err
-		}
-	}
+func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 	sub := contract.Submission{Spec: r.Spec, LocalInputs: map[string]string{}, Receipt: filepath.Join(dir, "receipt.json")}
 	// A variant entry's extension is frozen beside its receipt; the CLI
 	// registers it before the submit names its digest.
@@ -251,14 +312,25 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 	return sub, nil
 }
 
-// prepare freezes into a private stage and publishes it with its receipt
-// in one rename.
-func (pl *plan) prepare(ctx context.Context, receipts, dir, key string) (receipt, error) {
-	stage, err := os.MkdirTemp(receipts, ".prepare-")
+// The checkout lock protects creation until the private stage has its
+// own lock. Cleanup can then distinguish live work from an abandoned stage.
+func beginFreeze(receipts string) (string, *os.File, error) {
+	stage, err := os.MkdirTemp(receipts, ".freeze-")
 	if err != nil {
-		return receipt{}, err
+		return "", nil, err
 	}
-	defer os.RemoveAll(stage)
+	guard, err := os.OpenFile(filepath.Join(stage, "prepare.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err == nil {
+		if err = localfs.TryLock(guard); err == nil {
+			return stage, guard, nil
+		}
+		guard.Close()
+	}
+	os.RemoveAll(stage)
+	return "", nil, err
+}
+
+func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error) {
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
 		return receipt{}, err
@@ -272,13 +344,33 @@ func (pl *plan) prepare(ctx context.Context, receipts, dir, key string) (receipt
 	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
 		return receipt{}, err
 	}
-	if err = os.RemoveAll(dir); err != nil { // an accepted receipt this run replaces
-		return receipt{}, err
-	}
-	if err = localfs.RenameDurable(stage, dir); err != nil {
-		return receipt{}, err
-	}
 	return r, nil
+}
+
+func publishStage(stage, dir string, replacing bool) error {
+	if !replacing {
+		return localfs.RenameDurable(stage, dir)
+	}
+	// The old receipt has acknowledged custody and nobody can still
+	// upload from it. Retain the acknowledgement through any interrupted
+	// rename. Only publish the new intent after every input is durable.
+	files, err := os.ReadDir(stage)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		name := file.Name()
+		if name != "receipt.json" {
+			if err := os.Rename(filepath.Join(stage, name), filepath.Join(dir, name)); err != nil {
+				return err
+			}
+		}
+	}
+	target := filepath.Join(dir, "receipt.json")
+	if err := localfs.SyncParent(target); err != nil {
+		return err
+	}
+	return localfs.RenameDurable(filepath.Join(stage, "receipt.json"), target)
 }
 
 func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, key string) (func(), error) {
