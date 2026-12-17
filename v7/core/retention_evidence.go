@@ -119,7 +119,13 @@ type retentionWitness struct {
 
 func historyEvidenceKey(id string) paged.Key { return fileKey(retentionEvidence, id) }
 
-func historyEvidenceChange(key paged.Key) bool {
+func (w retentionWitness) validAt(key paged.Key) bool {
+	return w.Row > 0 && w.ID != "" && historyEvidenceKey(w.ID) == key
+}
+
+// This range also contains legacy health delivery rows. Check the record
+// when interpreting a change, since witness and health key shapes can overlap.
+func possibleHistoryEvidenceChange(key paged.Key) bool {
 	return key.Space == paged.Maintenance && key.Owner == retentionEvidence && key != maintenanceKey(retentionEvidence, 0)
 }
 

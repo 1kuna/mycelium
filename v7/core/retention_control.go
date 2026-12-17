@@ -330,7 +330,7 @@ func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), err
 			attempts[store.RowNumber(key)] = true
 		case completionChange(key):
 			deliveries[store.RowNumber(key)] = true
-		case historyEvidenceChange(key):
+		case possibleHistoryEvidenceChange(key):
 			var witness retentionWitness
 			err := readJSON(v, key, &witness)
 			if errors.Is(err, paged.ErrMissing) {
@@ -338,6 +338,12 @@ func (p *retentionControl) changes(v *paged.View, keys []paged.Key) (func(), err
 			}
 			if err != nil {
 				return nil, err
+			}
+			if healthRowKey(key) && witness == (retentionWitness{}) {
+				continue
+			}
+			if !witness.validAt(key) {
+				return nil, paged.ErrCorrupt
 			}
 			jobs[witness.Row] = true
 		case key == store.DetachingFamily:
@@ -479,7 +485,7 @@ func retentionChange(key paged.Key) bool {
 	return columnOf(key, store.Jobs) || columnOf(key, store.Attempts) || completionChange(key) ||
 		key.Space == paged.JobSpec && key.Seq == 1 && key.Ordinal == 0 ||
 		key.Space == paged.Attempt && key.Seq == 0 && key.Ordinal == 0 ||
-		key == store.DetachingFamily || historyEvidenceChange(key)
+		key == store.DetachingFamily || possibleHistoryEvidenceChange(key)
 }
 
 // Copy the selection verdict for one family. The caller reads its pinned

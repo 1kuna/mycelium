@@ -34,6 +34,7 @@ type executor struct {
 	extensions      extensionRows
 	live            liveJobs
 	retention       retentionImage
+	health          *paged.KeySelection
 	alerts          func(contract.View) []contract.Alert
 	install         orderedInstaller
 }
@@ -41,7 +42,7 @@ type executor struct {
 type orderedInstaller func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error)
 
 func newCommandExecutor(data *paged.Store, scratch string, alerts func(contract.View) []contract.Alert, install orderedInstaller) *executor {
-	return &executor{data: data, scratch: scratch, alerts: alerts, install: install}
+	return &executor{data: data, scratch: scratch, health: newHealthSelection(), alerts: alerts, install: install}
 }
 
 type execution struct {
