@@ -145,7 +145,19 @@ func (r exitingInstallerRunner) Start(_ context.Context, spec contract.ProcessSp
 	return exitingInstaller{stalledBuildStep: stalledBuildStep{done: make(chan contract.Exit, 1)}, exit: r.exit}, nil
 }
 
-func TestIsolatedInstallerExitSurvivesCancellation(t *testing.T) {
+func TestInstallerExitSurvivesCancellation(t *testing.T) {
+	for _, mode := range []struct {
+		name     string
+		isolated bool
+	}{{"ordinary", false}, {"isolated", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			testInstallerExitSurvivesCancellation(t, mode.isolated)
+		})
+	}
+}
+
+func testInstallerExitSurvivesCancellation(t *testing.T, isolated bool) {
+	t.Helper()
 	for _, tc := range []struct {
 		name string
 		exit contract.Exit
@@ -161,7 +173,15 @@ func TestIsolatedInstallerExitSurvivesCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			c := newCacheAt(stage, nil, exitingInstallerRunner{cancel: cancel, exit: tc.exit}, nil)
-			_, err := c.runIsolatedBuildStep(ctx, stage, stage, "uv", []string{"uv"}, nil, contract.EnvRequest{BuildRunning: func(bool) {}}, installerLock{})
+			req := contract.EnvRequest{BuildRunning: func(bool) {}}
+			var err error
+			if isolated {
+				_, err = c.runIsolatedBuildStep(ctx, stage, stage, "uv", []string{"uv"}, nil, req, installerLock{})
+			} else {
+				var output installerOutput
+				_, err = c.exec(ctx, []string{"uv"}, stage, nil, nil, nil, true, req, 0, &output, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
+				err = installerFailure("fixture", err, output, installerLock{}, nil)
+			}
 			if !tc.hash {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("a stopped build must surface cancellation: %v", err)
