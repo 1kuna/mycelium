@@ -101,6 +101,7 @@ type retentionProofHeader struct {
 	Pin      string
 	Root     [32]byte
 	Sequence uint64
+	Manifest [32]byte `json:",omitzero"`
 }
 
 type retentionImport struct {
@@ -123,8 +124,14 @@ func historyEvidenceChange(key paged.Key) bool {
 }
 
 func (b retentionImport) valid() bool {
-	if b.Proof.Pin == "" || b.Proof.Root == [32]byte{} || b.Offset < 0 || b.AfterRow < 0 ||
-		(b.Offset == 0 && b.AfterRow == 0 && !b.Complete) || (b.Offset != 0 && (b.AfterRow != 0 || b.Complete)) || len(b.Rows) > pruneDecision {
+	if b.Proof.Root == [32]byte{} || b.Offset < 0 || b.AfterRow < 0 || len(b.Rows) > pruneDecision {
+		return false
+	}
+	if b.Offset != 0 {
+		if b.Proof.Pin == "" || b.Proof.Manifest != [32]byte{} || b.AfterRow != 0 || b.Complete {
+			return false
+		}
+	} else if b.Proof.Pin != "" || b.Proof.Manifest == [32]byte{} || b.AfterRow == 0 && !b.Complete {
 		return false
 	}
 	for _, row := range b.Rows {
@@ -133,6 +140,16 @@ func (b retentionImport) valid() bool {
 		}
 	}
 	return true
+}
+
+func (b retentionImport) bind(source store.ReplicaID, sequence uint64) error {
+	if b.Offset != 0 {
+		return nil // older ordered imports bind the original projection pin on apply
+	}
+	if !source.Valid() || b.Proof.Manifest != source.Manifest || b.Proof.Sequence != source.SealedSeq || b.Proof.Sequence > sequence {
+		return fmt.Errorf("%w: retention proof does not match the enrolled source", store.ErrManifest)
+	}
+	return nil
 }
 
 func bindRetentionProof(v *paged.View, proof retentionProofHeader, sequence uint64) error {
@@ -147,7 +164,7 @@ func bindRetentionProof(v *paged.View, proof retentionProofHeader, sequence uint
 }
 
 func (b retentionImport) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
-	if c.Ordinal == 0 {
+	if c.Ordinal == 0 && b.Offset != 0 {
 		if err := bindRetentionProof(v, b.Proof, f.Sequence); err != nil {
 			return false, err
 		}
@@ -208,7 +225,8 @@ func (e conversionEvidence) witness(v *paged.View) (retentionWitness, error) {
 func (m *Member) confirmRetentionHistory(ctx context.Context) error {
 	var prior retentionImport
 	var root paged.Root
-	var pin string
+	var proven bool
+	source := m.exec.retentionSource
 	err := m.read(ctx, func(v *paged.View) error {
 		root = v.Root()
 		marker := store.SeedExpiryKey()
@@ -217,11 +235,8 @@ func (m *Member) confirmRetentionHistory(ctx context.Context) error {
 			return err
 		}
 		if record.Key == marker {
+			proven = true
 			return nil
-		}
-		pin, err = v.ConversionPin()
-		if err != nil || pin == "" {
-			return err
 		}
 		err = readJSON(v, maintenanceKey(retentionEvidence, 0), &prior)
 		if errors.Is(err, paged.ErrMissing) {
@@ -229,18 +244,18 @@ func (m *Member) confirmRetentionHistory(ctx context.Context) error {
 		}
 		return err
 	})
-	if err != nil || pin == "" || prior.Proof.Pin == pin && prior.Complete {
+	if err != nil || proven || prior.Complete && prior.bind(source, root.Sequence) == nil {
 		return err
 	}
 	seedPath := filepath.Join(m.exec.scratch, "seed.db")
-	return store.ConversionHistoryFiles(ctx, m.config.DB, seedPath, fmt.Sprintf("%x", root.Cluster), pin, func(int64, bool) {}, func(sequence uint64, seed *store.Tx) error {
-		batch := retentionImport{Proof: retentionProofHeader{Pin: pin, Root: root.Digest, Sequence: sequence}}
-		if prior.Proof.Pin == pin && prior.Proof.Sequence == sequence && prior.Offset == 0 {
+	return store.SealedRetentionHistory(ctx, m.config.DB, seedPath, source, func(sequence uint64, seed *store.Tx) error {
+		batch := retentionImport{Proof: retentionProofHeader{Root: root.Digest, Sequence: sequence, Manifest: source.Manifest}}
+		if prior.Offset == 0 && prior.bind(source, root.Sequence) == nil {
 			batch = prior
 		}
 		for !batch.Complete {
 			err := m.bulkRead(ctx, func(v *paged.View) error {
-				if err := bindRetentionProof(v, batch.Proof, v.Root().Sequence); err != nil {
+				if err := batch.bind(source, v.Root().Sequence); err != nil {
 					return err
 				}
 				return batch.confirmRows(v, seed)

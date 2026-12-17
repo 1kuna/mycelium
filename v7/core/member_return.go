@@ -18,6 +18,7 @@ import (
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/shared"
+	"mycelium/v7/store"
 )
 
 // The terminal owner publishes through the same executor and projection as
@@ -129,12 +130,13 @@ func (w *decisionWriter) release() {
 	w.handoff()
 }
 
-func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
-	m, data, err := openReturned(ctx, id, root, seal, profile, dir, scratch, limits, config, alerts, install)
+func OpenReturnedMember(ctx context.Context, id store.ReplicaID, root paged.Root, seal contract.TerminalSeal, profile contract.QueueCluster, dir, scratch string, limits paged.Limits, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, *paged.Store, error) {
+	m, data, err := openReturned(ctx, id.Member, root, seal, profile, dir, scratch, limits, config, alerts, install)
 	if err != nil {
 		return nil, nil, err
 	}
 	owner := m.memberOwner.(*terminalOwner)
+	m.exec.retentionSource = id
 	m.exec.returned = true
 	m.exec.startupEdits = make(map[paged.Key]bool)
 	owner.collector.Go(func() { data.RunCollection(owner.ctx) })

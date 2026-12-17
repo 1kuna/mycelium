@@ -19,8 +19,9 @@ import (
 
 // An executor has no queue, Raft owner, clock, random source or I/O hooks.
 type executor struct {
-	data    *paged.Store
-	scratch string
+	data            *paged.Store
+	scratch         string
+	retentionSource store.ReplicaID
 
 	importedRecipes atomic.Pointer[map[contract.AttemptRef]observationRecipes]
 	returned        bool
@@ -260,6 +261,11 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 			})
 			return err
 		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	if a.op == command.ImportJobHistory {
+		if err := a.value.(retentionImport).bind(e.retentionSource, f.Sequence); err != nil {
 			return nil, nil, err
 		}
 	}

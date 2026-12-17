@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -16,12 +17,20 @@ import (
 // source and its seed. The source has a cluster seal and a handoff fence;
 // the seed has the locally checksummed copy of the same conversion rows.
 func ConversionHistory(ctx context.Context, dir, cluster string, pin string, progress func(int64, bool), inspect func(uint64, *Tx) error) error {
-	return ConversionHistoryFiles(ctx, filepath.Join(dir, "queue.db"), filepath.Join(dir, "seed.db"), cluster, pin, progress, inspect)
+	return conversionHistoryFiles(ctx, filepath.Join(dir, "queue.db"), filepath.Join(dir, "seed.db"), cluster, pin, ReplicaID{}, progress, inspect)
 }
 
-// ConversionHistoryFiles verifies the same fenced source and sealed seed
-// when the member keeps them in separate directories.
-func ConversionHistoryFiles(ctx context.Context, sourcePath, seedPath, cluster, pin string, progress func(int64, bool), inspect func(uint64, *Tx) error) error {
+// SealedRetentionHistory verifies the conversion against the source seal
+// recorded in the independently preserved member identity. A restored
+// projection does not carry the old migration tables.
+func SealedRetentionHistory(ctx context.Context, sourcePath, seedPath string, identity ReplicaID, inspect func(uint64, *Tx) error) error {
+	if !identity.Valid() {
+		return ErrManifest
+	}
+	return conversionHistoryFiles(ctx, sourcePath, seedPath, identity.Cluster, "", identity, func(int64, bool) {}, inspect)
+}
+
+func conversionHistoryFiles(ctx context.Context, sourcePath, seedPath, cluster, pin string, identity ReplicaID, progress func(int64, bool), inspect func(uint64, *Tx) error) error {
 	open := func(path string) (*sql.DB, error) {
 		name := filepath.Base(path)
 		for _, suffix := range []string{"-wal", "-journal"} {
@@ -53,7 +62,7 @@ func ConversionHistoryFiles(ctx context.Context, sourcePath, seedPath, cluster, 
 	if err != nil {
 		return err
 	}
-	if gotPin != pin || pin == "" {
+	if gotPin == "" || (pin != "" || !identity.Valid()) && gotPin != pin {
 		return fmt.Errorf("%w: seed pin differs from projection", ErrManifest)
 	}
 	source, err := open(sourcePath)
@@ -68,11 +77,15 @@ func ConversionHistoryFiles(ctx context.Context, sourcePath, seedPath, cluster, 
 	defer frozen.Rollback()
 	var sequence uint64
 	var fenced bool
-	err = frozen.QueryRowContext(ctx, `SELECT sealed_seq,
+	var manifest []byte
+	err = frozen.QueryRowContext(ctx, `SELECT sealed_seq,manifest,
 		EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='queue_handed_off')
-		FROM migration_seals WHERE cluster=? AND length(manifest)=32`, cluster).Scan(&sequence, &fenced)
+		FROM migration_seals WHERE cluster=? AND length(manifest)=32`, cluster).Scan(&sequence, &manifest, &fenced)
 	if err != nil {
 		return fmt.Errorf("conversion seal: %w", err)
+	}
+	if identity.Valid() && (sequence != identity.SealedSeq || !bytes.Equal(manifest, identity.Manifest[:])) {
+		return fmt.Errorf("%w: source seal differs from the enrolled member", ErrManifest)
 	}
 	sourceSeq, err := (&Tx{tx: frozen}).Sequence()
 	if err != nil {

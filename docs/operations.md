@@ -1192,8 +1192,13 @@ logs give the cause of a refusal. An unavailable mount or exhausted pin
 budget can delay the next successful backup.
 
 Keep the queue's independently preserved `member.json` and signed
-`retired.json` with the private configuration inventory below. Preserve
-referenced file-store bytes separately. To drill recovery, copy those two
+`retired.json` with the private configuration inventory below. The member
+identity includes the conversion manifest and sealed sequence. Preserve
+referenced file-store bytes separately. An image published after converted
+history verification finishes includes the committed expiry witnesses. For an
+earlier image, also preserve the fenced source `queue.db` and final `seed.db`
+in the disaster recovery set. Restore those copies beside the returned queue
+and in its member directory, respectively, to verify converted history. To drill recovery, copy those two
 receipts into an isolated member directory and run
 `myce queue restore-backup BACKUP_FILE MEMBER_DIR` with absolute paths. The
 command verifies the image and binds the rebuilt database to its new physical

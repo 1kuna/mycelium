@@ -830,7 +830,7 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 	logRoot, err := os.OpenRoot(t.TempDir())
 	must(t, err)
 	defer logRoot.Close()
-	_, err = j.IssueSeed(ctx, 1, manifest(), e.data, logRoot, func(_ *os.Root, _ store.ReplicaID, bind func() error) error {
+	identity, err := j.IssueSeed(ctx, 1, manifest(), e.data, logRoot, func(_ *os.Root, _ store.ReplicaID, bind func() error) error {
 		return bind()
 	})
 	must(t, err)
@@ -858,8 +858,6 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 
 	// Use the same member and sealed source paths the serving pass opens.
 	jobCommandAt(t, e, command.Request{Op: command.SetSetting, First: "serving"}, true, workerChoices(e, 2))
-	m := readMember(t, env, e)
-	m.config.DB = filepath.Join(historyDir, "queue.db")
 	editRetentionFixture(t, e, func(b *paged.Batch) error {
 		if err := b.Delete(store.SeedExpiryKey()); err != nil {
 			return err
@@ -895,6 +893,36 @@ func TestRetentionAuditSealedHistory(t *testing.T) {
 	// converted job has subsequently lost its grant. Expire only its intact
 	// neighbor, then ensure a second pass doesn't reimport conversion facts.
 	jobCommandAt(t, e, command.Request{Op: command.SetSetting, First: "serving"}, true, workerChoices(e, 2))
+	var snapshot bytes.Buffer
+	must(t, e.data.WriteBackup(ctx, func(_ context.Context, _ paged.Root, write func(io.Writer) error) error {
+		return write(&snapshot)
+	}))
+	restored := testExecutor(t, t.TempDir())
+	must(t, restored.data.InstallCommitted(ctx, &snapshot, e.data.Current()))
+	must(t, restored.data.PrepareIndex(ctx))
+	copyFixtureDB(t, seedPath, filepath.Join(restored.scratch, "seed.db"))
+	m := readMember(t, env, restored)
+	m.config.DB = filepath.Join(historyDir, "queue.db")
+	restored.retentionSource = identity
+	restored.retentionSource.Manifest[0] ^= 1
+	before := restored.data.Current()
+	if err := m.confirmRetentionHistory(ctx); !errors.Is(err, store.ErrManifest) || restored.data.Current() != before {
+		t.Fatalf("mismatched source seal published evidence: %v", err)
+	}
+	restored.retentionSource = identity
+	must(t, m.confirmRetentionHistory(ctx))
+
+	// After confirmation, the committed witnesses travel with every backup.
+	// Recover from the snapshot and member identity without either source DB.
+	must(t, restored.data.WriteBackup(ctx, func(_ context.Context, _ paged.Root, write func(io.Writer) error) error {
+		return write(&snapshot)
+	}))
+	e = testExecutor(t, t.TempDir())
+	must(t, e.data.InstallCommitted(ctx, &snapshot, restored.data.Current()))
+	must(t, e.data.PrepareIndex(ctx))
+	e.retentionSource = identity
+	m = readMember(t, env, e)
+	m.config.DB = filepath.Join(e.scratch, "missing-source.db")
 	env.clock.Advance(RecordRetention + time.Hour)
 	must(t, m.PruneRecords(ctx))
 	status := m.RecordRetentionHealth()

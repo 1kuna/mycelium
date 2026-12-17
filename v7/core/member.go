@@ -56,6 +56,7 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 		return nil, err
 	}
 	e := newCommandExecutor(data, scratch, alerts, install)
+	e.retentionSource = cfg.ReplicaID
 	owner, err := shared.OpenMember(ctx, cfg, e.program())
 	if err != nil {
 		return nil, err
