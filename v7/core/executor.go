@@ -70,6 +70,7 @@ const (
 )
 
 var readinessKey = paged.Key{Space: paged.Configuration, Owner: 1}
+var decisionClock = paged.Key{Space: paged.Configuration, Owner: 2}
 
 func receiptKey(in command.Input, id []byte, seq uint64) paged.Key {
 	if in.Epoch == 0 {
@@ -336,7 +337,7 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 			return false, paged.ErrBase
 		}
 		c.Phase = 1
-		if err := putJSON(b, demandClock, x.facts.Clock); err != nil {
+		if err := putJSON(b, decisionClock, x.facts.Clock); err != nil {
 			return false, err
 		}
 		if old != want {
@@ -347,7 +348,7 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 	if c.Phase == receiptBody || c.Phase == receiptJob {
 		envelope := x.receipt
 		if envelope.Round != nil {
-			version, err := demandVersion(b.View(), x.binding.Base.Cluster, x.facts.Clock)
+			version, err := demandVersion(b.View(), x.binding.Base.Cluster)
 			if err != nil {
 				return false, err
 			}
@@ -406,7 +407,7 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 		return false, nil
 	}
 	if x.receipt.Round != nil {
-		version, err := demandVersion(b.View(), x.binding.Base.Cluster, x.facts.Clock)
+		version, err := demandVersion(b.View(), x.binding.Base.Cluster)
 		if err != nil {
 			return false, err
 		}

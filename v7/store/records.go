@@ -294,37 +294,6 @@ func (t *Tx) ExtensionsInRegistrationOrder(fn func(contract.Extension)) error {
 	})
 }
 
-// ProductionExtensionUses reads past runs for live or recently finished
-// jobs. The finish and live indexes bound the job scan at queue startup.
-func (t *Tx) ProductionExtensionUses(since time.Time, fn func(string, time.Time)) error {
-	rows, err := t.tx.Query(`
-		SELECT json_extract(j.data, '$.spec.extension_digest'), json_extract(a.data, '$.ended_at')
-		FROM jobs j JOIN attempts a ON a.job = j.id
-		WHERE (j.finished > ? OR j.live = 1)
-		  AND json_extract(j.data, '$.spec.class') = 'production'
-		  AND json_extract(j.data, '$.spec.extension_digest') <> ''
-		  AND json_extract(a.data, '$.started_at') IS NOT NULL
-		  AND json_extract(a.data, '$.ended_at') IS NOT NULL`, since.UnixNano())
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var digest, ended string
-		if err := rows.Scan(&digest, &ended); err != nil {
-			return err
-		}
-		at, err := time.Parse(time.RFC3339Nano, ended)
-		if err != nil {
-			return err
-		}
-		if at.After(since) {
-			fn(digest, at)
-		}
-	}
-	return rows.Err()
-}
-
 // Machine is a machine's durable identity and operator state. Live readings
 // stay in memory.
 type Machine struct {

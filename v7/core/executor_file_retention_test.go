@@ -53,7 +53,7 @@ func renewalChoices(t *testing.T, e *executor) command.Facts {
 			return err
 		}
 		f.Term, f.OpenedAt = ready.Term, ready.OpenedAt
-		return readJSON(v, demandClock, &f.Clock)
+		return readJSON(v, decisionClock, &f.Clock)
 	}))
 	return f
 }

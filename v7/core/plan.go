@@ -588,14 +588,6 @@ func (q *Queue) producer(j *store.Job) string {
 	return a.Job
 }
 
-const extensionProductionRetention = store.ProductionRetention
-
-func (q *Queue) recordExtensionUse(digest string, at time.Time) {
-	if digest != "" && at.After(q.extensionUse[digest]) {
-		q.extensionUse[digest] = at
-	}
-}
-
 func needsInputs(state contract.JobState) bool {
 	return store.NeedsInputs(state)
 }
@@ -636,12 +628,6 @@ func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]str
 	if protectRegistered {
 		for _, digest := range q.latestExt {
 			protected[digest] = true
-		}
-		cutoff := q.clock.Now().Add(-extensionProductionRetention)
-		for digest, at := range q.extensionUse {
-			if at.After(cutoff) {
-				protected[digest] = true
-			}
 		}
 	}
 	for _, j := range q.jobs {

@@ -684,9 +684,6 @@ func (t *PagedTx) StageJob(j *PagedJob) (int64, error) {
 }
 
 func (t *PagedTx) PutAttempt(a *PagedAttempt) error {
-	if err := t.productionUse(a); err != nil {
-		return err
-	}
 	raw, err := encodeControl(a)
 	if err != nil {
 		return err

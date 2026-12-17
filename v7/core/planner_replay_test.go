@@ -42,7 +42,7 @@ func TestPlannerReplay(t *testing.T) {
 			return err
 		}
 		var clock int64
-		if err := readJSON(v, demandClock, &clock); err != nil && !errors.Is(err, paged.ErrMissing) {
+		if err := readJSON(v, decisionClock, &clock); err != nil && !errors.Is(err, paged.ErrMissing) {
 			return err
 		}
 		now := history.Plan.At

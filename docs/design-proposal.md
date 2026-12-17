@@ -477,8 +477,9 @@ approval is needed to run what a host can run (MY-44).
 - **Disk** (MY-58). Admission keeps about 40 GiB free. Every cache and store
   shares the room above the floor. Worker maintenance also frees idle cache
   to target 20% free, up to 150 GiB, with the admission floor as a minimum.
-  Running attempts, queued jobs and registered production environments keep
-  their cache entries. Queue results follow their own retention window.
+  Running attempts, queued jobs and currently selected production digests keep
+  their cache entries. A rollback can rebuild an evicted historical digest
+  from its registration. Queue results follow their own retention window.
 - **Ruled exceptions.** The agents' workstation keeps its small slice (MY-45,
   MY-62) and the CUDA node a 4 GB owner reserve (MY-48). Host roles keep the
   always-on services host light so its GPUs stay schedulable (MY-45).

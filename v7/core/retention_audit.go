@@ -306,14 +306,14 @@ func (f *readerAudit) readAuxiliary(v *paged.View, e *executor, q *Queue) error 
 			f.readTransfer(v, rec, id)
 		}
 	}
-	version, at, err := currentDemand(v)
+	version, err := currentDemand(v)
 	if err == nil {
 		db, dbErr := openDemand("")
 		if dbErr != nil {
 			return errors.Join(append(errs, dbErr)...)
 		}
 		defer db.Close()
-		build := demandBuild{db: db, view: v, clock: at}
+		build := demandBuild{db: db, view: v}
 		_, err = build.run(version)
 		if err != nil {
 			// Replay individual sources into rolled-back scratch transactions.

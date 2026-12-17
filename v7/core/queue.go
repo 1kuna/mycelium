@@ -72,7 +72,6 @@ type Queue struct {
 	machines     map[string]*machine
 	exts         map[string]contract.Extension // by digest
 	latestExt    map[string]string             // extension name -> most recently registered digest
-	extensionUse map[string]time.Time          // digest -> last completed production attempt
 	policy       contract.Policy
 	policyDoc    store.PolicyDoc
 	usage        map[string]store.Use
@@ -216,7 +215,7 @@ func queueImage(cfg Config) *Queue {
 		cfg: cfg, clock: cfg.Clock,
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
-		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, extensionUse: map[string]time.Time{}, usage: map[string]store.Use{},
+		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
@@ -413,9 +412,7 @@ func (q *Queue) load(tx *store.Tx) error {
 	}); err != nil {
 		return err
 	}
-	if err := tx.ProductionExtensionUses(q.clock.Now().Add(-extensionProductionRetention), q.recordExtensionUse); err != nil {
-		return err
-	}
+
 	if err := tx.Scan(store.Usage, "", nil, func(id string, data []byte) error {
 		var u store.Use
 		err := json.Unmarshal(data, &u)
@@ -854,11 +851,6 @@ func (w *txn) install() {
 		}
 	}
 	for id, a := range w.attempts {
-		if a.StartedAt != nil && a.EndedAt != nil {
-			if j := w.view(a.Ref.Job); j != nil && j.Spec.Class == "production" {
-				q.recordExtensionUse(j.Spec.ExtensionDigest, *a.EndedAt)
-			}
-		}
 		if a.Live() {
 			q.attempts[id] = a
 		} else {

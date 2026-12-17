@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"time"
 
 	"mycelium/v7/internal/paged"
 )
@@ -108,16 +107,7 @@ func seedProtection(t *Tx, b *paged.Batch) error {
 			return err
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	var writeErr error
-	err = t.ProductionExtensionUses(time.Unix(0, -1<<63), func(digest string, at time.Time) {
-		if writeErr == nil {
-			writeErr = indexUse(b, digest, at)
-		}
-	})
-	return errors.Join(err, writeErr)
+	return rows.Err()
 }
 
 // Remove the old piece before replacing its control record. Other pieces

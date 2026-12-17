@@ -19,12 +19,8 @@ import (
 	"mycelium/v7/store"
 )
 
-func demandVersion(v *paged.View, cluster [16]byte, clock int64) (contract.DemandVersion, error) {
+func demandVersion(v *paged.View, cluster [16]byte) (contract.DemandVersion, error) {
 	root, err := store.DemandRoot(v)
-	if err != nil {
-		return contract.DemandVersion{}, err
-	}
-	last, next, err := store.DemandWindow(v, clock)
 	if err != nil {
 		return contract.DemandVersion{}, err
 	}
@@ -32,20 +28,12 @@ func demandVersion(v *paged.View, cluster [16]byte, clock int64) (contract.Deman
 		Cluster [16]byte
 		Rules   uint16
 		Source  [32]byte
-		Last    int64
-	}{cluster, 1, root, last})
-	return contract.DemandVersion{Root: contract.VersionOf(raw).Digest, Next: next}, nil
+	}{cluster, 2, root})
+	return contract.DemandVersion{Root: contract.VersionOf(raw).Digest}, nil
 }
 
-var demandClock = paged.Key{Space: paged.Configuration, Owner: 2}
-
-func currentDemand(v *paged.View) (contract.DemandVersion, int64, error) {
-	var at int64
-	if err := readJSON(v, demandClock, &at); err != nil && !errors.Is(err, paged.ErrMissing) {
-		return contract.DemandVersion{}, 0, err
-	}
-	version, err := demandVersion(v, v.Root().Cluster, at)
-	return version, at, err
+func currentDemand(v *paged.View) (contract.DemandVersion, error) {
+	return demandVersion(v, v.Root().Cluster)
 }
 
 // The scratch database is private to one consumer. No SQL transaction
@@ -77,7 +65,6 @@ type demandCursor struct {
 type demandBuild struct {
 	db       *sql.DB
 	view     *paged.View
-	clock    int64
 	filter   map[string]bool
 	liveOnly bool
 }
@@ -193,7 +180,7 @@ func (b *demandBuild) claim(tx *sql.Tx, key, class string, live bool) error {
 
 func (b *demandBuild) source(tx *sql.Tx, c *demandCursor) error {
 	r, err := b.view.Next(c.After)
-	if err == io.EOF || err == nil && (r.Space != paged.Demand || b.liveOnly && r.Owner != store.DemandJobs) {
+	if err == io.EOF || err == nil && (r.Space != paged.Demand || r.Owner > store.DemandLatest || b.liveOnly && r.Owner != store.DemandJobs) {
 		c.Phase++
 		return nil
 	}
@@ -204,9 +191,6 @@ func (b *demandBuild) source(tx *sql.Tx, c *demandCursor) error {
 	var src store.DemandSource
 	if err := readJSON(b.view, r.Key, &src); err != nil {
 		return err
-	}
-	if r.Owner == store.DemandUse && src.Expiry <= b.clock {
-		return nil
 	}
 	live := r.Owner == store.DemandJobs
 
@@ -470,7 +454,7 @@ func (d *demandReader) fetch(ctx context.Context, version contract.DemandVersion
 		if v.Root().Index < index || v.Root().Term != term {
 			return contract.ErrStale
 		}
-		current, at, err := currentDemand(v)
+		current, err := currentDemand(v)
 		if err != nil {
 			return err
 		}
@@ -515,7 +499,7 @@ func (d *demandReader) fetch(ctx context.Context, version contract.DemandVersion
 		if version != current && !cursor.Sealed {
 			return contract.ErrStale
 		}
-		build := demandBuild{db: db, view: v, clock: at}
+		build := demandBuild{db: db, view: v}
 		manifest, err := build.run(version)
 		if err != nil {
 			d.expires = time.Time{}
@@ -590,7 +574,7 @@ func (d *demandReader) confirm(ctx context.Context, req contract.DemandRequest) 
 		if !ok || machine.Session != binding.Session || machine.Ledger != binding.Ledger || !machine.Inventory.RetainsData(machine.InteractiveReserveGB) {
 			return contract.ErrStale
 		}
-		version, clock, err := currentDemand(v)
+		version, err := currentDemand(v)
 		if err != nil {
 			return err
 		}
@@ -599,7 +583,7 @@ func (d *demandReader) confirm(ctx context.Context, req contract.DemandRequest) 
 			return err
 		}
 		defer db.Close()
-		build := demandBuild{db: db, view: v, clock: clock, filter: filter}
+		build := demandBuild{db: db, view: v, filter: filter}
 		if _, err := build.run(version); err != nil {
 			return err
 		}

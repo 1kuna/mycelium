@@ -88,7 +88,7 @@ const (
 	RetiredSession // indexed worker session ancestry
 	Checkpoint     // immutable checkpoint files and marker by publication
 	Extension      // recipe files resolved from a shared bundle
-	Demand         // source handles for live jobs, registrations and recent production
+	Demand         // source handles for live jobs and selected registrations
 	DemandMember   // live piece to its current retention group
 	Expiry         // end time plus retention, ordered by clock
 	Maintenance    // durable file, delivery and retirement obligations
