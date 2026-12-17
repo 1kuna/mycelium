@@ -1,22 +1,69 @@
 # Mycelium architecture reset
 
-Proposal for review · 15 December 2026 · based on `7cc164d4b`
+Design proposal · 17 December 2026
 
-**Keep the queue, planner and workers. Shrink what must happen together.**
-A worker reporting that it finished a job should have to wait for durable
-agreement about that job. Today it can also wait for the queue to clean up
-old storage, rebuild planning data and compete for disk with an installer.
-When that takes too long, another part of the system can decide the worker
-has failed. That turns one slow disk into lost progress across the fleet.
+**An agent submits work and gets the result. Mycelium chooses the machines
+and keeps filling them while useful work fits.** The agent supplies a
+command or a project entry, inputs and any real constraints. It can wait
+or receive completion later. Retrying the same submission key returns
+the same job. Machine names, card counts for placement, queue internals
+and recovery steps stay out of the ordinary request.
 
-I would first reproduce that sequence and take cleanup out of the path
-of check-ins. Then give agents control of priority and prove which
-machines could actually have taken the waiting work. Keep new features
-[parked](https://github.com/1kuna/mycelium/issues/3370). A second scheduler
-or a new database would leave the same question unanswered at every handoff.
-**What fact makes it safe to take the next action?**
+## Prove one job journey before dividing the work
 
-## What the idle machines tell us
+1. Submit four different shareable jobs to one two-GPU worker through the
+   normal client. Give each a measured peak that allows two per card.
+   Require four overlapping running attempts. Check the worker's actual
+   device assignments. A plan with four offers is insufficient.
+2. Queue a fifth equal job. Release one attempt and require the fifth to
+   start while the other three run. Repeat with a real constraint such as
+   exclusive access. Check the reason for waiting and the event that
+   clears it. A setup permit may stagger starts only during setup.
+3. Lose the leader after a grant commits and before its reply arrives.
+   Retry the round and restart the worker. Recover the same assignment,
+   adopt the process and reject stale attempts' results. Cancel a parent
+   during recovery and check that no new child starts. Lose quorum and
+   verify that existing work continues while new grants stop.
+4. Interrupt an output transfer. Resume it, verify the bytes, then commit
+   the manifest reference, outcome and completion intent together. Retry
+   delivery with the same identity. Fetch the result through the client.
+
+Run with injected devices on a laptop, then verify real overlap and useful
+throughput on qualified hardware. Compare against the existing mixed load
+of 2,000 retained and 64 live jobs with concurrent transfers and a held
+reader. Require check-in p99 under one second, preserved priority and
+production protection, and no increase in avoidable idle capacity.
+Count room for another eligible job on an occupied GPU. A busy flag can
+hide three missed starts. Verify shared memory, CPU and setup costs too.
+
+## Which decisions need agreement?
+
+The planner ranks feasible work by the placement objective below. The
+queue owns grants, stop orders and permission to publish. The worker owns
+the machine's resource ledger and process tree. An attempt holds resources
+until confirmed release. A model's occupancy follows that lifetime. An
+operator's maintenance hold lasts until the operator clears it. Encoding
+the former as the latter can strand work after the model exits.
+
+**Experiment under [#2853](https://github.com/1kuna/mycelium/issues/2853).**
+Run placement once on the leader. Have voters validate the named base,
+custody, capacity and launch guards and apply one ordered set of choices.
+Reject a stale base and plan again. Keep the effects that govern later
+decisions. Recompute disposable rankings and explanations on demand.
+Preserve atomic displacement, majority durability and shared manifest
+references. Compare the code removed from replay and planner history
+with the code added for validation, encoding and recovery.
+
+In a CPU replay with 256 children sharing a 34 MB manifest, the 767 bytes
+of encoded grants and stops lost other committed effects. A 3,340-byte
+record reproduced the original state. That exceeds the approved 1,024-byte
+descriptor. These are example sizes. The experiment needs a defensible
+bound for every supported pass, including large fan-outs. Reject it if
+it strands a valid pass, copies shared inputs, duplicates placement policy
+or requires another paging protocol. The [existing replication contract](design-queue-consensus.md)
+governs releases until the integrated proof passes and a change is approved.
+
+## What the idle machines told us on 15 December at `7cc164d4b`
 
 At 2:31 pm ET on December 15, a read-only `myce status` sample showed
 4 running, 44 waiting and 19 paused. Of the 44 queued rows, 26 reported

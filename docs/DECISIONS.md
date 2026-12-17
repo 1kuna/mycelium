@@ -91,6 +91,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Split work across machines that can run it, in parallel; a machine or variant joins a split only after its outputs match the reference. (MY-07, MY-19)
 - Maximize speed and concurrency.
 - A multi-GPU host is one machine. Fit each model on one card whenever possible and pack work using its measured memory needs. Shard a model across cards on one host when it exceeds one card's capacity and the command supports sharding. (MY-30, MY-74, [2026-12-09](#gpu-placement-2026-12-09))
+- Keep filling partly occupied cards. If four queued jobs can safely run together on two GPUs, run all four concurrently. Count missed usable capacity even while both cards show activity. (MY-52, MY-74)
 - Production priority uses the priority tiers and preemption, not host-wide exclusion or special cases. (MY-30)
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)
 - When production needs a machine, Mycelium pauses lower-priority work there or moves it, so production doesn't wait. The consumer skill tells agents to save progress and explains the risk of not doing so. (MY-56)
@@ -117,6 +118,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-31, 2026-11-02: “picking the system, cards, amount of cards to use, when to transfer jobs, etc. is all on mycelium to figure out. truly a self improving, load balancing, local server cluster.” Pins: “okay as a feature but definitely i wanna keep them as optional and situational”.
 - 2026-11-24: “mycelium should keep trying to maximize speed and concurrency. we have tons of machines this stuff can run on.”
 - MY-30, 2026-11-02: “we can either split the cards or shard the models across both cards. mycelium should understand that and handle it, whichever way is most beneficial to the running projects … we need to stop with this whole [the production consumer] production paranoia stuff”.
+- MY-52, MY-74, 2026-12-17, describing earlier versions: “if a system had 2 GPUs that were fully capable of running 4 different jobs at the same time that were in the queue, it would only have one of them running, instead of all four”. The count illustrates spare capacity and depends on the jobs.
 - MY-50, 2026-11-12: “i dont want mycelium to just hard reserve the [CUDA node] at all. but yes if we're talking about priority then only the gpu not the whole machine.”
 - MY-56, 2026-11-16: “we can pause other projects or move them to other machines when [the production consumer] needs to run so we don't spend time waiting.” 2026-11-23: “we should encourage agents to always add a way to make their work saved in case of stoppage with them being made known of the risk of not doing so in their skill file.”
 - Stage ordering, 2026-11-23: “uhh, yes? but i don't really understand”.
