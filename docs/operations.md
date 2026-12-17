@@ -717,16 +717,14 @@ Without a mount, the queue uses local storage only, in `root` when specified
 or beside the database. A zero `min_free_bytes` uses the configured volume's
 normal floor. For a cold tier this setting applies to the share. Local
 admission still uses the queue host's volume floor. On the same mount, the
-checkpoint mirror and cold tier share this floor. Each checks space for its
-temporary file before starting a copy. On a guarded mount the mirror resolves
-writes through the verified directory handle. An oversized file waits while
-other files that fit can still copy. The mirror removes expired copies and
-superseded partial generations before checking space, then waits for its
-minute retry if the volume is at the floor. Health and status report the
-hold with the sampled free and floor bytes alongside any outstanding
-mirror failure. The queue
-keeps serving resumes from its accepted store. Other NAS writers can still
-consume free space.
+checkpoint mirror and cold tier share this floor. The mirror reserves space
+for a generation's remaining files and marker before copying. An oversized
+generation waits while smaller ones can still publish. The mirror uses the
+verified directory handle and clears expired and unpublished copies through
+the current generation before checking space. At the floor it waits for its
+minute retry. Health and status report the sampled free and floor bytes
+alongside any outstanding mirror failure. The queue serves resumes from its
+accepted store. Other NAS writers can still consume free space.
 
 Set `nas_copy_bytes_per_second` in the same file to pace background NAS
 copies. One budget covers cold-tier preparation, checkpoint mirroring and

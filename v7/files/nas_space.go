@@ -26,7 +26,7 @@ func (e *nasFloorError) atFloor() bool { return e.space.FreeBytes <= e.space.Flo
 
 func (e *nasFloorError) Unwrap() error { return ErrNoRoom }
 
-// reserve accounts for each temporary file until it is published or removed.
+// reserve accounts for outstanding writes until their reservation ends.
 // If a reservation ended during the free-space sample, take a fresh sample
 // before admitting another write. Other NAS clients can still consume space.
 func (s *nasSpace) reserve(size, floor uint64, disk func() (uint64, uint64, error)) (func(), error) {

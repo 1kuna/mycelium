@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -155,9 +156,9 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A concurrent cold copy has reserved all but two of the bytes above
-	// the floor. Leave the previous mirror intact and retry on recovery.
-	release, err := m.space.reserve(free-m.floor-2, m.floor, func() (uint64, uint64, error) { return m.disk(nil) })
+	// A concurrent cold copy leaves room for the blob alone, but no
+	// room for the new marker. Keep the previous generation intact.
+	release, err := m.space.reserve(free-m.floor-3, m.floor, func() (uint64, uint64, error) { return m.disk(nil) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -467,6 +468,75 @@ func TestMirrorCopiesSmallerCheckpointAfterOversizedOne(t *testing.T) {
 	}
 }
 
+func TestMirrorDoesNotStrandSpaceWithAnIncompleteGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		interrupted bool
+	}{
+		{"new", false},
+		{"interrupted", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			side := newQueueSide(t)
+			nas := t.TempDir()
+			m := NewMirror(side.store, nas, contract.SystemClock{}, nil)
+			m.floor = 1024
+			const headroom = 1024
+			big := checkpointMirrorJob(t, side.store, "big", strings.Repeat("a", 900))
+			sibling := checkpointMirrorJob(t, side.store, "sibling", strings.Repeat("b", 1200))
+			big.ResumeFiles.Files["generation-1/sibling"] = sibling.ResumeFiles.Files["generation-1/state.bin"]
+			small := checkpointMirrorJob(t, side.store, "small", strings.Repeat("c", 200))
+
+			bigJobDir := filepath.Join(nas, "checkpoints", big.ID)
+			bigDir := filepath.Join(bigJobDir, "generation-1")
+			stagedMarker := filepath.Join(bigJobDir, ".myce-checkpoint-ab012345cd6789ef.tmp")
+			if tc.interrupted {
+				writeFile(t, filepath.Join(bigDir, "state.bin"), bytes.Repeat([]byte("a"), 900))
+				writeFile(t, stagedMarker, bytes.Repeat([]byte("x"), 100))
+			}
+			probes := 0
+			m.disk = func(*os.Root) (uint64, uint64, error) {
+				probes++
+				free := m.floor + headroom
+				err := filepath.WalkDir(nas, func(path string, entry os.DirEntry, err error) error {
+					if err != nil || entry.IsDir() {
+						return err
+					}
+					info, err := entry.Info()
+					if err == nil {
+						free -= uint64(info.Size())
+					}
+					return err
+				})
+				return free, m.floor + headroom, err
+			}
+			for pass := 1; pass <= 3; pass++ {
+				probes = 0
+				view := contract.View{Jobs: []contract.Job{big, small}}
+				if err := m.Pass(t.Context(), view); !errors.Is(err, ErrNoRoom) {
+					t.Fatalf("pass %d = %v, want the oversized generation held", pass, err)
+				}
+				smallMarker := filepath.Join(nas, "checkpoints", small.ID, "checkpoint.json")
+				if _, err := os.Stat(smallMarker); err != nil {
+					t.Fatalf("pass %d blocked the smaller checkpoint: %v", pass, err)
+				}
+				for _, path := range []string{bigDir, stagedMarker} {
+					if _, err := os.Stat(path); !os.IsNotExist(err) {
+						t.Fatalf("pass %d left incomplete data at %s: %v", pass, path, err)
+					}
+				}
+				wantProbes := 1
+				if pass == 1 {
+					wantProbes = 2
+				}
+				if probes != wantProbes {
+					t.Fatalf("pass %d used %d probes, want %d", pass, probes, wantProbes)
+				}
+			}
+		})
+	}
+}
+
 func TestMirrorExpiryStillRunsDuringFloorHold(t *testing.T) {
 	side := newQueueSide(t)
 	nas := t.TempDir()
@@ -492,6 +562,8 @@ func TestMirrorRetriesOnlyUnverifiedFiles(t *testing.T) {
 	clock := advancingCopyClock{contract.NewFakeClock(time.Now())}
 	budget := NewNASCopyBudget(1<<20, clock)
 	m := NewMirror(side.store, nas, clock, budget)
+	m.floor = 1024
+	m.disk = func(*os.Root) (uint64, uint64, error) { return 2048, 4096, nil }
 	const readyName, missingName = "generation-1/ready", "generation-1/missing"
 	ready := make([]byte, 128<<10)
 	missing := []byte("unavailable checkpoint data")
@@ -655,15 +727,15 @@ func TestMirrorRetriesFloorHoldWhenSpaceReturns(t *testing.T) {
 	clock := mirrorRetryClock{FakeClock: contract.NewFakeClock(time.Now()), armed: make(chan time.Duration, 2)}
 	m := NewMirror(side.store, nas, clock, nil)
 	m.floor = 1024
-	markerProbe := make(chan struct{})
+	generationProbe := make(chan struct{})
 	probes := 0
 	m.disk = func(*os.Root) (uint64, uint64, error) {
 		probes++
 		switch probes {
 		case 1:
 			return 512, 4096, nil
-		case 3:
-			close(markerProbe)
+		case 2:
+			close(generationProbe)
 		}
 		return 4096, 4096, nil
 	}
@@ -685,7 +757,7 @@ func TestMirrorRetriesFloorHoldWhenSpaceReturns(t *testing.T) {
 	}
 	clock.Advance(mirrorRetry)
 	select {
-	case <-markerProbe:
+	case <-generationProbe:
 	case <-ctx.Done():
 		t.Fatal("mirror did not retry after space returned without a job event")
 	}
