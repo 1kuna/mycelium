@@ -284,7 +284,9 @@ candidate digest. This reserves the card for an exclusive check of that
 digest. Remove any conflicting hold for the same digest in that revision.
 Verify the policy and physical mapping before turning the device on.
 Run `myce extension check --reserve --key WINDOW_ID --host HOST --gpu PLATFORM --device DEVICE --digest DIGEST NAME@VERSION`.
-Check the actual grant, receipt and release. Use a new window ID for every
+The reserved check requires the same physical identity and ordinal on every retry.
+If the mapping changes, cancel the old check and verify the new mapping before
+starting another window. Check the actual grant, receipt and release. Use a new window ID for every
 qualification and reuse it only to recover an interrupted request. Turn the device off again before removing the
 window, even after failure. Restore normal placement only after reviewing
 the result. Policy changes preserve attempts already in custody.

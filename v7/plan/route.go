@@ -370,6 +370,10 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		})
 		if len(r.cands) < r.width {
 			b := p.reason(contract.ReasonExtensionDeviceHold, m.v.ID, nil, fmt.Sprintf("extension %.12s held on %s", v.Extension, held))
+			if j.v.CheckIdentity != "" {
+				b.Clears = "the reserved card returns to its original selector and policy permits the check"
+				b.Next = "verify the physical card and policy before cancelling and reserving a new check window"
+			}
 			r.block = &b
 			return r
 		}

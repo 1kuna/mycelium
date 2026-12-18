@@ -800,6 +800,7 @@ type JobView struct {
 	Excluded      []string
 	PinHost       string
 	PinDevice     string
+	CheckIdentity string
 	Resumable     bool
 	Preemptible   bool
 	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
@@ -895,6 +896,9 @@ type ExtensionDeviceHold struct {
 // DeviceHeld also withholds an unidentified card until the worker can
 // distinguish it from a held card on the same machine.
 func (p Policy) DeviceHeld(machine string, d Device, j *JobView, v *Variant) bool {
+	if j.CheckIdentity != "" && j.CheckIdentity != d.Identity {
+		return true
+	}
 	for _, h := range p.ExtensionDeviceHolds {
 		if h.Machine != machine || d.Identity != "" && d.Identity != h.Identity {
 			continue

@@ -1470,12 +1470,8 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 	}
 }
 
-// The planner's whole-device decision travels with the attempt: the
-// worker's launch and the next pass's running attempt carry it, across a
-// reopen, so both apply contract.SharesDevice to the same fact. A launch the
-// worker refuses for device state (MY-30) is no host fault: nothing is
-// charged and the route's success is not lowered.
-func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
+func wholeDeviceFixture(t *testing.T) (*env, *contract.Inventory, func(uint64) contract.CheckinReply) {
+	t.Helper()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -1496,6 +1492,46 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 		}
 		return reply
 	}
+	return e, &inv, check
+}
+
+func TestReservedCheckRefusalKeepsPhysicalIdentity(t *testing.T) {
+	e, inv, check := wholeDeviceFixture(t)
+	s := spec("check")
+	s.ExtensionCheck = []byte(`{"device_identity":"original"}`)
+	j := e.submit(s)
+	check(7 << 30)
+	e.tick()
+	first := find(check(7<<30), contract.ActStart)
+	if first == nil || first.Launch.DeviceIdentities["cuda:0"] != "original" {
+		t.Fatalf("unbound grant: %+v", first)
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused,
+		Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}})
+	e.reopen()
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "replacement"
+	check(7 << 30)
+	e.tick()
+	if st := find(check(7<<30), contract.ActStart); st != nil {
+		t.Fatalf("retried on replacement: %+v", st)
+	}
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "original"
+	check(7 << 30)
+	e.tick()
+	if st := find(check(7<<30), contract.ActStart); st == nil || st.Ref.Job != j.ID || st.Ref.Attempt <= first.Ref.Attempt {
+		t.Fatalf("missing retry on original: %+v", st)
+	}
+}
+
+// The planner's whole-device decision travels with the attempt: the
+// worker's launch and the next pass's running attempt carry it, across a
+// reopen, so both apply contract.SharesDevice to the same fact. A launch the
+// worker refuses for device state (MY-30) is no host fault: nothing is
+// charged and the route's success is not lowered.
+func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
+	e, inv, check := wholeDeviceFixture(t)
 	policy := "version: 1\nextension_device_holds:\n  - {machine: m1, identity: sibling, digest: " + strings.Repeat("a", 64) + "}"
 	if _, err := e.q.SetPolicy(e.ctx, []byte(policy), 0); err != nil {
 		t.Fatal(err)

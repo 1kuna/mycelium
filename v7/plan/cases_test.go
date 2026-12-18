@@ -2108,6 +2108,16 @@ func TestExtensionDeviceHold(t *testing.T) {
 	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != "" {
 		t.Fatalf("reserved check refused: %s", why)
 	}
+	s.Jobs[0].CheckIdentity = "left"
+	s.Machines[0].Inventory.Devices[0].Identity = "replacement"
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonExtensionDeviceHold {
+		t.Fatalf("remapped delivery: %s", why)
+	}
+	if next := startOf(planChecked(t, s), j.ID); next != nil {
+		t.Fatalf("retry qualified a replacement: %+v", next)
+	}
+	s.Machines[0].Inventory.Devices[0].Identity = "left"
+	s.Jobs[0].CheckIdentity = ""
 	window.Digest = other.Variants[0].Extension
 	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonExtensionDeviceHold {
 		t.Fatalf("stale check admitted: %s", why)

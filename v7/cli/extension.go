@@ -283,8 +283,18 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		identity = append(append(identity, 0), r.key...)
 	}
 	spec.SubmissionKey = fmt.Sprintf("check-%x", sha256.Sum256(identity))
-	if err := checkTarget(ctx, c, spec, r.host, r.platform); err != nil {
+	target, err := checkTarget(ctx, c, spec, r.host, r.platform)
+	if err != nil {
 		return err
+	}
+	if r.reserve {
+		if target.DeviceIdentity == "" {
+			return errors.New("reserved check requires a physical device identity from the queue")
+		}
+		// Keep the original submission key so a remap conflicts on retry
+		// instead of silently starting a second check in the same window.
+		check["device_identity"] = target.DeviceIdentity
+		spec.ExtensionCheck, _ = json.Marshal(check)
 	}
 	report := checkReport{e: e, platform: r.platform}
 	job, err := c.Submit(ctx, spec, "")
@@ -333,16 +343,16 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 
 // checkTarget refuses a check no live machine could take: the host is not
 // enrolled, or has no target of the extension's variants on the platform.
-func checkTarget(ctx context.Context, c *client.Client, spec contract.Spec, host, platform string) error {
+func checkTarget(ctx context.Context, c *client.Client, spec contract.Spec, host, platform string) (env.ResolveTarget, error) {
 	var report env.ResolveReport
 	if err := c.Call(ctx, http.MethodPost, "/api/resolve", map[string]any{"spec": spec}, &report); err != nil {
-		return err
+		return env.ResolveTarget{}, err
 	}
 	reasons := []string{}
 	for _, t := range report.Targets {
 		if t.Machine == host && t.Target.Platform == platform {
 			if t.Eligible {
-				return nil
+				return t, nil
 			}
 			reasons = append(reasons, t.Reason)
 		}
@@ -354,5 +364,5 @@ func checkTarget(ctx context.Context, c *client.Client, spec contract.Spec, host
 	if why := clauses("; ", reasons...); why != "" {
 		msg += ": " + why
 	}
-	return errors.New(msg)
+	return env.ResolveTarget{}, errors.New(msg)
 }

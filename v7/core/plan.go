@@ -276,6 +276,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.Allowed, v.Excluded = q.policy.AllowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.Recheck = len(s.ExtensionCheck) > 0
+	v.CheckIdentity = s.CheckIdentity()
 	v.LegacyTools = q.legacyPlacement
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
@@ -567,7 +568,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	}
 	// Bind physical identity when granting, before a new inventory can
 	// remap a selector on first delivery or a lost-reply retry.
-	if len(w.q.policy.ExtensionDeviceHolds) != 0 && len(st.Devices) != 0 {
+	if identity := wj.Spec.CheckIdentity(); identity != "" && len(st.Devices) == 1 {
+		a.DeviceIdentities = map[string]string{st.Devices[0]: identity}
+	} else if len(w.q.policy.ExtensionDeviceHolds) != 0 && len(st.Devices) != 0 {
 		a.DeviceIdentities = make(map[string]string, len(st.Devices))
 		for _, d := range m.rec.Inventory.Devices {
 			if slices.Contains(st.Devices, d.ID) {

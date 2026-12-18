@@ -39,11 +39,12 @@ type ResolveReport struct {
 }
 
 type ResolveTarget struct {
-	Machine   string                   `json:"machine"`
-	Target    contract.ExecutionTarget `json:"target"`
-	Freshness string                   `json:"freshness"`
-	Eligible  bool                     `json:"eligible"`
-	Reason    string                   `json:"reason"`
+	DeviceIdentity string                   `json:"device_identity,omitempty"`
+	Machine        string                   `json:"machine"`
+	Target         contract.ExecutionTarget `json:"target"`
+	Freshness      string                   `json:"freshness"`
+	Eligible       bool                     `json:"eligible"`
+	Reason         string                   `json:"reason"`
 }
 
 // ResolveFinding names the field, the side that can't see or run it, and a fix.
@@ -91,7 +92,15 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 			}
 			ok, why := admission(m, vt, s, v.Policy)
 			t := concrete(vt.Target, m)
-			report.Targets = append(report.Targets, ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why})
+			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
+			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+				for _, d := range m.Inventory.Devices {
+					if d.ID == s.Needs.GPU.Devices[0] {
+						target.DeviceIdentity = d.Identity
+					}
+				}
+			}
+			report.Targets = append(report.Targets, target)
 			listed = true
 			if ok {
 				report.Resolved = append(report.Resolved, m.ID+" "+t.OS+"/"+t.Arch+"/"+t.Platform)
@@ -176,7 +185,7 @@ func admission(m contract.MachineView, v contract.Variant, s contract.Spec, p co
 // fits uses submission's hardware rules, then checks live availability
 // and the tools already verified by this worker.
 func fits(m contract.MachineView, v contract.Variant, s contract.Spec, p contract.Policy) (bool, string) {
-	j := contract.JobView{Recheck: len(s.ExtensionCheck) != 0, Allowed: s.AllowedMachines, Excluded: s.ExcludedMachines}
+	j := contract.JobView{Recheck: len(s.ExtensionCheck) != 0, CheckIdentity: s.CheckIdentity(), Allowed: s.AllowedMachines, Excluded: s.ExcludedMachines}
 	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 		j.PinDevice = s.Needs.GPU.Devices[0]
 	}
