@@ -27,8 +27,9 @@ A waiting job has exactly one reason from the queue's current plan, shown as
 `hold.next` is their next action. When Mycelium owns the wait, `hold.deadline` is
 when it expects to clear it, and a wait past `deadline` is Mycelium's defect.
 `hold.detail` can name the measured requirement or the job it waits behind.
-`variant_advice` sits beside the hold whenever an authoring change would let
-idle machines take the job.
+Read `variant_advice` beside the hold for possible changes or a predicted
+opening. For a fan-out, check `piece_holds` for the remaining pieces and
+their next actions. Check recorded pause reasons before resuming any work.
 
 `portability` reports `eligible_machines` out of `fleet_machines` under the
 project's placement policy. Each `blocked` entry names a `machine`, `cause`
@@ -201,7 +202,20 @@ every piece settles and lists each distinct piece error.
 `myce status --sections idle` shows the latest plan's cards and CPU pools
 with room beside waiting jobs, including occupied cards with usable shares.
 `opportunity: true` marks room a job could use after an authoring change.
-Read that job's `variant_advice` for the change.
+Use `myce status JOB_ID` for the suggested change. The fleet summary shows
+only the first action and may be reporting a different job or host.
+
+- `missing_variant` — Run `myce portability --all --summary` from the project
+  root. Add the missing target, lock its dependencies and test on that kind
+  of machine. Check output parity before production use.
+- `restrictive_pin` — Relax a job selector only when the work is portable
+  and its data can run there. Project policy still applies.
+- A declared RAM peak above the available budget calls for measurement.
+  Lower the declaration only if a representative peak fits. This advice
+  alone does not establish usable room or count as an idle opportunity.
+
+Recheck the changed entry with `myce spec check --resolve --entry NAME`.
+The accepted job keeps its submitted requirements.
 
 `myce health` labels fleet idle-hour estimates as current-plan figures.
 Its separate historical observations cover the last 24 hours. They show
