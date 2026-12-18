@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -56,6 +57,35 @@ func TestWorkerBuildCancellationReportsFailedStop(t *testing.T) {
 		runner.done <- contract.Exit{Signaled: true}
 		if !pending.Settled() {
 			t.Fatal("missed late exit")
+		}
+	})
+}
+
+func TestIsolatedStageRetryHoldsExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		killed, exit := make(chan struct{}), make(chan contract.Exit, 1)
+		var calls atomic.Int32
+		p := &BuildCleanupPending{KillReturned: killed, Exited: exit, cleanup: func(context.Context) error {
+			if calls.Add(1) == 1 {
+				return errors.New("detach busy")
+			}
+			return nil
+		}}
+		p.FinishStage(t.Context(), contract.SystemClock{}, time.Second)
+		exit <- contract.Exit{Signaled: true}
+		synctest.Wait()
+		if calls.Load() != 0 || p.Settled() {
+			t.Fatal("cleanup raced the stop request")
+		}
+		close(killed)
+		synctest.Wait()
+		if calls.Load() != 1 || p.Settled() {
+			t.Fatal("failed detach released custody")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if calls.Load() != 2 || !p.Settled() {
+			t.Fatal("successful retry did not release custody")
 		}
 	})
 }

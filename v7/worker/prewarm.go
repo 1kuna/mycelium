@@ -161,6 +161,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	w.mu.Lock()
 	var pending *env.BuildCleanupPending
 	if errors.As(err, &pending) {
+		pending.FinishStage(w.ctx, w.clock, w.period)
 		w.buildCleanup = append(w.buildCleanup, preparationCleanup{p.id, ram, w.clock.Now(), pending})
 	}
 	w.preparation = nil

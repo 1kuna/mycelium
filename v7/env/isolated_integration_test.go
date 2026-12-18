@@ -421,6 +421,56 @@ func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
 	}
 }
 
+func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	runner := stalledBuildRunner{done: make(chan contract.Exit, 1), stopErr: errors.New("stop failed")}
+	c := newCacheAt(t.TempDir(), nil, runner, nil)
+	c.fixedStaging = 96 << 20
+	r := sourceLockFixture(t, "registry")
+	selectIsolatedRecipe(&r, "fixture")
+	r = r.SelectImage()
+	stage := filepath.Join(c.root, publicBuilds, r.Key)
+	t.Cleanup(func() {
+		if err := removeBuildStage(context.Background(), stage); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, _, err := c.acquirePublic(ctx, contract.EnvRequest{Recipe: r, BuildRunning: func(running bool) {
+		if running {
+			cancel()
+		}
+	}}, io.Discard)
+	var pending *BuildCleanupPending
+	if !errors.As(err, &pending) || pending.Settled() {
+		t.Fatalf("expected pending stop, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stage, stepFile)); err != nil {
+		t.Error(err)
+	}
+	if unlock, ok := c.tryLockKey(r.Key); ok {
+		unlock()
+		t.Error("released the recipe before its installer exited")
+	}
+	pending.FinishStage(t.Context(), contract.SystemClock{}, time.Second)
+	runner.done <- contract.Exit{Signaled: true}
+	select {
+	case <-pending.Exited:
+	case <-time.After(15 * time.Second):
+		t.Fatal("late exit did not settle")
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging volume remains after exit: %v", err)
+	}
+	if unlock, ok := c.tryLockKey(r.Key); !ok {
+		t.Fatal("recipe still held after cleanup")
+	} else {
+		unlock()
+	}
+}
+
 func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
