@@ -26,6 +26,7 @@ import (
 
 // spec is the authored job, in the r6.77 field order.
 type spec struct {
+	Pipeline            *pipelineSpec            `json:"pipeline,omitempty" yaml:"pipeline,omitempty"`
 	Supersedes          string                   `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	CheckpointPolicy    string                   `json:"checkpoint_policy,omitempty" yaml:"-"`
 	AuthoringOrigin     string                   `json:"authoring_origin,omitempty" yaml:"-"`

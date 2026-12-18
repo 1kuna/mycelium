@@ -733,6 +733,7 @@ type LaunchPermit struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
+	Pipeline *PipelineLaunch `json:"pipeline,omitempty"`
 	// Local to the worker. Only a verified pin can supply file paths.
 	InputFile            string         `json:"-"`
 	Pin                  *LaunchVersion `json:"-"`

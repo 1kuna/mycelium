@@ -94,6 +94,7 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		fmt.Fprintf(&text, "Capacity evidence for the last %.0f h, with current-plan idle estimates. Eligible jobs are counted individually and may share the same capacity.\n", window)
 		fmt.Fprintln(&text, "Historical observations show spare room a waiting job could have used with a compatible variant or a relaxed pin. Historical idle and planner defect hours are unknown.")
 	}
+	_ = printPipelines(&text, report.Pipelines)
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
 			w.SubmissionRetrying, w.CompletionRetrying)
@@ -215,4 +216,14 @@ func plural(n int, noun string) string {
 		return noun
 	}
 	return noun + "s"
+}
+
+func printPipelines(w io.Writer, rows []contract.PipelineStageStatus) error {
+	for _, row := range rows {
+		if _, err := fmt.Fprintf(w, "pipeline %s/%s · %d ready, %d blocked, %d active · %d loaded, %d starting, %d draining · %.0f items/min\n",
+			row.Pipeline, row.Stage, row.Ready, row.Blocked, row.Active, row.Workers, row.Starting, row.Draining, row.PerMinute); err != nil {
+			return err
+		}
+	}
+	return nil
 }

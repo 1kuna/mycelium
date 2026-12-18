@@ -237,6 +237,7 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 		o.RecordRetention = member.RecordRetentionHealth
 		o.Cluster = n.cluster
 	}
+	o.Pipeline, _ = n.Queue.(contract.PipelineControl)
 	h := api.Handler(n.health(), n.Blobs, o)
 	if n.routes != nil {
 		return n.routes.handler(n, h)

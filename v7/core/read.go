@@ -214,6 +214,11 @@ func (q *Queue) livePieces(j *store.Job) family {
 		}
 	}
 	f.live = map[string]bool{}
+	for _, p := range f.pieces {
+		if q.holdsPipelineItem(nil, q.jobs[p.id]) {
+			f.live[p.id] = true
+		}
+	}
 	for _, a := range q.attempts {
 		f.live[a.Ref.Job] = true
 	}
@@ -329,7 +334,15 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			out.Copies = append(out.Copies, attemptCopy(j.Checkpoint, a))
 		}
 	}
+	if pipelineTask(j) && j.Attempt > 0 {
+		a := j.Pipeline.Attempts[j.Attempt-1]
+		out.Machine, out.AssignedAt, out.StartedAt = a.Machine, &a.LeasedAt, a.Timing.StartedAt
+		out.ReleaseConfirmed = !q.holdsPipelineItem(nil, j)
+	}
 	if cur != nil {
+		if pipelineResident(j) {
+			out.Pipeline.ReadyAt = cur.PipelineReadyAt
+		}
 		current(&out, j.Checkpoint, cur)
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
@@ -557,6 +570,9 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if j.State == contract.StateStopping && r != nil && r.Code != contract.ReasonReleasing {
 		return nil
 	}
+	if r == nil {
+		return q.pipelineWaitReason(j)
+	}
 	return r
 }
 
@@ -725,6 +741,11 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
 		CompletionTarget: j.Notify, Hold: j.LastHold, PieceHolds: j.PieceHolds,
 	}
+	out.PipelineTasks = j.PipelineTasks
+	if j.Pipeline != nil {
+		member := j.Pipeline.PipelineJob
+		out.Pipeline = &member
+	}
 	out.Spec.JobPriority = cmp.Or(j.Priority, "normal")
 	if j.State.Terminal() {
 		out.FilesExpired = q.expired(j)
@@ -747,6 +768,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}, Concurrency: 1}
 	}
 	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 ||
+		j.State == contract.StateFailed && (pipelineTask(j) || len(j.PipelineTasks) != 0) ||
 		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired {
 		out.Next = out.FailureAction()
 	}

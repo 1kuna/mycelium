@@ -1417,6 +1417,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
 	}
+	if pipelineResident(j) {
+		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
+	}
 	if s.Class == "production" {
 		l.OOMScoreAdj = 500
 	}

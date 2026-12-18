@@ -31,6 +31,7 @@ import (
 // Options configures the handler. Join, Fleet and Dev are mounted only when
 // set; Resolve and Portability likewise.
 type Options struct {
+	Pipeline        contract.PipelineControl
 	Cluster         *contract.QueueCluster
 	WorkerTransfer  contract.WorkerTransfer
 	Token           string

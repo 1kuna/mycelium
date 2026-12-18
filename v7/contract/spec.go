@@ -44,8 +44,9 @@ type Spec struct {
 	SharedInputs   map[string]SharedInput   `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 
-	FanOut *FanOut          `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
-	After  *PieceDependency `json:"after,omitempty" yaml:"after,omitempty"`
+	Pipeline *PipelineSpec    `json:"pipeline,omitempty" yaml:"pipeline,omitempty"`
+	FanOut   *FanOut          `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
+	After    *PieceDependency `json:"after,omitempty" yaml:"after,omitempty"`
 
 	Deadline *time.Time `json:"deadline,omitempty" yaml:"deadline,omitempty"`
 	Logs     string     `json:"logs,omitempty" yaml:"logs,omitempty"`
@@ -116,7 +117,7 @@ var SpecOmitted = []string{
 	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
-	"prepare_source", "profile_memory", "reason", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
+	"pipeline", "prepare_source", "profile_memory", "reason", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
 	"run", "shared_inputs", "size_hint", "supersedes", "targets", "wall_time",
 }
 

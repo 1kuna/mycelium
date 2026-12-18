@@ -21,6 +21,7 @@ A one-off runs in an empty job directory and is CPU-only by default. Use an entr
 - **Several jobs, or a long job when you only need its outcome.** Submit each with `myce run --id-only --entry NAME` or `myce run --id-only --key KEY -- COMMAND ARGS`. Save each printed ID and check each command's exit. Run one `myce wait --summary ID1 ID2 ...` on the accepted IDs, in your local command runner if needed. It prints counts and any failure details after all jobs finish. [Batch waits and optional webhooks](t3-binding.md)
 - **Fetch on completion.** Run `myce result JOB_ID --out DIR` on success, within 72 hours by default. Mycelium checks each file's size and SHA-256. Check the content for the task. [Results and retention](references/results.md)
 - **Recover an interrupted submission.** Keep the job ID and key. Repeat the same command with the same key and receiver if the reply was lost. Entries derive a key from the work and adopt the same job on repeat. For a deliberate rerun of identical work use a new `--key`. [Submission identity](references/submit.md#source-and-keys)
+- **Many items with a shared model load.** On a standalone v7 queue, upload immutable model and item files, then use `myce submit PIPELINE.yaml` with mailbox-aware stage commands. Read `pipeline_tasks` in `myce status ID --json` for the individual wait, cancel and result IDs. [Pipeline YAML and resident protocol](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md)
 
 ## Make the job portable
 

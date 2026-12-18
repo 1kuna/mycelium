@@ -1562,6 +1562,7 @@ func (w *worker) checkin() contract.Checkin {
 	w.reportFreshMemory = c.Sample.MemoryStale
 	if !w.sentInv {
 		inv := w.inventory
+		_, inv.ResidentStages = w.cfg.API.(contract.PipelineControl)
 		c.Inventory = &inv
 	}
 	for _, a := range w.attempts {

@@ -120,6 +120,7 @@ type CapacityMiss struct {
 }
 
 type HealthReport struct {
+	Pipelines        []PipelineStageStatus  `json:"pipelines,omitempty"`
 	OldestReady      *ReadyWait             `json:"oldest_ready,omitempty"`
 	Openings         []OpeningProgress      `json:"openings,omitempty"`
 	Waiting          []WaitState            `json:"waiting,omitempty"`

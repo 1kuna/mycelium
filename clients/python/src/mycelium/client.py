@@ -352,6 +352,11 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(result.get("environment"), str):
         result["environment"] = {"name": result["environment"]}
     _lower_pin(result)
+    pipeline = result.get("pipeline")
+    if isinstance(pipeline, dict):
+        for stage in pipeline.get("stages", []):
+            if isinstance(stage, dict) and isinstance(stage.get("job"), Mapping) and "pipeline" not in stage["job"]:
+                stage["job"] = _normalize(stage["job"])
     return result
 
 
@@ -737,6 +742,9 @@ class Client:
         after={"job": parent_id, "outputs": {local: "KEY/OUTPUT_NAME"}}
         waits for the whole fan-out parent. Set after.piece for early single-piece
         readiness on an ordinary job. fan_out may accompany the whole-parent form.
+
+        A keyed pipeline contains stages and input tasks. The response maps
+        keys to ordinary job IDs in pipeline_tasks[task_key][stage_name].
         """
         if not isinstance(job, Mapping):
             return self.submit_yaml(job, timeout=timeout, notify=notify, replicas=replicas,

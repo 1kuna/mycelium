@@ -30,10 +30,11 @@ import (
 // the launch path, the process wait and the finish; the loop changes it only
 // through haltLocked, releaseLocked and abandonLocked.
 type attempt struct {
-	ref    contract.AttemptRef
-	launch contract.Launch
-	dirs   contract.AttemptDirs
-	xpu    bool // cooperative: never killed for a planned stop, never frozen
+	pipelineFault bool // protected by worker.mu
+	ref           contract.AttemptRef
+	launch        contract.Launch
+	dirs          contract.AttemptDirs
+	xpu           bool // cooperative: never killed for a planned stop, never frozen
 
 	ctx        context.Context // ends when the attempt is let go (stale, sleep, release)
 	cancel     context.CancelFunc
@@ -202,9 +203,16 @@ func (w *worker) life(a *attempt) {
 		}
 	}
 	if res == nil && a.proc != nil {
-		exit, ok := w.supervise(a)
+		supervise := w.supervise
+		if a.launch.Pipeline != nil {
+			supervise = w.supervisePipeline
+		}
+		exit, ok := supervise(a)
 		if !ok {
 			return
+		}
+		if a.launch.Pipeline != nil {
+			w.cleanExitedPipeline(a)
 		}
 		res = w.settle(a, exit)
 	}
@@ -442,6 +450,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	if err := makeDirs(a.dirs); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
+	}
+	if l.Pipeline != nil {
+		if err := os.MkdirAll(filepath.Join(a.dirs.Root, pipelineDir), 0o700); err != nil {
+			return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
+		}
 	}
 	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Variant.MinScratch); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom}, err)
@@ -1227,7 +1240,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		copy := *a.stop
 		stop = &copy
 	}
-	reading := a.reading
+	reading, pipelineFault := a.reading, a.pipelineFault
 	var ramAtExit *contract.RAMRetry
 	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom {
 		snapshot := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
@@ -1257,6 +1270,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Peaks["ram"] = peak
 	}
 	switch {
+	case stop != nil && stop.cause == contract.StopPipeline && pipelineFault:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "resident_protocol", Reason: "check the resident mailbox protocol and worker log, then resubmit"}
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
 		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading
@@ -1284,6 +1299,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		if exit.Cause.Class == "host" {
 			res.Outcome = contract.OutcomeHostFault
 		}
+	case a.launch.Pipeline != nil && exit.Code == 0 && !exit.Signaled:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "resident_exited", Reason: "keep the resident available until Mycelium requests retirement"}
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
 		outputs, cause, err := w.uploadOutputs(a)

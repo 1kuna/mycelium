@@ -118,8 +118,16 @@ func cancellationAck(j *store.Job, release string) contract.Cancellation {
 // hold a machine, "confirmed" once all are proven released, and
 // "not_applicable" when it never ran.
 func (q *Queue) release(j *store.Job) string {
+	if q.holdsPipelineItem(nil, j) {
+		return releaseStatus(true, true)
+	}
+	for _, id := range j.Children {
+		if q.holdsPipelineItem(nil, q.jobs[id]) {
+			return releaseStatus(true, true)
+		}
+	}
 	for _, a := range q.attempts {
-		if a.Ref.Job == j.ID || slices.Contains(j.Children, a.Ref.Job) {
+		if a.Ref.Job == j.ID || a.PipelineParent == j.ID || slices.Contains(j.Children, a.Ref.Job) {
 			return releaseStatus(true, true)
 		}
 	}

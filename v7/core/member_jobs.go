@@ -662,6 +662,9 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 }
 
 func (m *Member) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
+	if r.Spec.Pipeline != nil {
+		return contract.Job{}, apiErr(400, "pipeline_unavailable", "resident pipelines require a standalone queue authority")
+	}
 	req := command.Request{Op: command.Submit}
 	switch {
 	case r.Replicas:
