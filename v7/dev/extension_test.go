@@ -37,12 +37,13 @@ entries:
 	var out, errOut bytes.Buffer
 	script := `set -e
 myce portability --entry fixture
+myce portability --all --summary
 myce spec check --resolve --entry fixture
 mv .mycelium/adapter.yaml custom.yaml
 myce spec check --resolve custom.yaml
 myce extension list > registry.json`
 	if code := Session(t.Context(), []string{"--", "sh", "-c", script}, strings.NewReader(""), &out, &errOut); code != 0 ||
-		!strings.Contains(out.String(), "checks on first use") || !strings.Contains(out.String(), `"eligible": true`) {
+		!strings.Contains(out.String(), "fake:0 unchecked") || !strings.Contains(out.String(), "synthetic inputs") || !strings.Contains(out.String(), "checks on first use") || !strings.Contains(out.String(), `"eligible": true`) {
 		t.Fatalf("advice exit %d, stdout %s, stderr %s", code, out.String(), errOut.String())
 	}
 	if b, err := os.ReadFile("registry.json"); err != nil || strings.Contains(string(b), "fixture") {

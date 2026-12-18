@@ -135,6 +135,32 @@ func TestPortabilityByMachineKind(t *testing.T) {
 	if strings.Contains(string(b), v.Machines[1].ID) {
 		t.Fatal("portability names a host")
 	}
+
+	// A legacy host pass and one current receipt must not qualify its sibling.
+	m := &v.Machines[1]
+	m.Inventory.Devices = append(m.Inventory.Devices, contract.Device{ID: "fake:1", Platform: "fake", MemoryBytes: 8 << 30})
+	vt := contract.Variant{Extension: x.Digest, Target: x.Variants[0].Target, Cards: 1}
+	m.Ready = []string{contract.ReadyKey(vt), contract.ReadyKey(vt) + "/fake:0"}
+	body, _ = json.Marshal(map[string]any{"extension": "fixture@1", "coverage": true})
+	for _, want := range []string{"unchecked", "failed", "failed (unavailable)"} {
+		out, err := Portability(t.Context(), body, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := out.(PortabilityReport).Targets[0]
+		checks := target.Hosts[0].DeviceChecks
+		if checks["fake:0"] != "qualified" || checks["fake:1"] != want {
+			t.Fatalf("want sibling %q: %v", want, checks)
+		}
+		if strings.Contains(target.NativeCheck, "--digest "+x.Digest) != (m.DevicesOff == nil) {
+			t.Fatalf("unexpected check for %s: %s", want, target.NativeCheck)
+		}
+		if want == "unchecked" {
+			m.Ready = append(m.Ready, contract.FailedKey(vt)+"/fake:1")
+		} else {
+			m.DevicesOff = map[string]string{"fake:1": "maintenance"}
+		}
+	}
 }
 
 func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {

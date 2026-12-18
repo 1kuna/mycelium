@@ -27,6 +27,8 @@ A one-off runs in an empty job directory and is CPU-only by default. Use an entr
 
 Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant on native hardware and record justified exclusions.
 
+For a registered extension, run `myce portability --extension NAME@VERSION --project PROJECT --summary`. Read each device's native check separately. Use `myce status --sections machines` to match HOST and DEVICE before running the suggested check with a fresh key. An unavailable device must wait. After comparing verified outputs, record accepted parity with `myce parity add --project PROJECT --work extension:NAME --evidence JOB`.
+
 For production, list explicit OS, architecture and platform targets whose output parity you've accepted. Use `advanced.pin` only for a hard architecture or data residency requirement and record why. [Locks, variants, parity and smoke tests](references/portability.md)
 
 Use the submit receipt or `myce status JOB_ID` to see what would widen placement. Use `myce spec check --resolve --entry NAME` with the intended project and class to see which hosts fit and which the queue's allow-lists exclude. [Placement advice](references/portability.md)
