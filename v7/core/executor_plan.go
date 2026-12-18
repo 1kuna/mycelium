@@ -25,10 +25,11 @@ import (
 var planKey = paged.Key{Space: paged.Configuration, Owner: 3}
 
 type planHistory struct {
-	Term         uint64
-	Observations int
-	Plan         contract.Plan
-	Spells       []contract.CapacityMiss
+	Term           uint64
+	Observations   int
+	PolicyRevision uint64 `json:",omitempty"`
+	Plan           contract.Plan
+	Spells         []contract.CapacityMiss
 	// These planner-only fields are omitted from the public Plan JSON.
 	ReplicaReasons []replicaReason
 	Replacements   []int
@@ -141,9 +142,16 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 		publish()
 		p.mergeResidents(residents)
 		h.remember(q.plan)
+		h.PolicyRevision = 0
+		if e.returned || len(q.policy.ClassAllow) > 0 {
+			h.PolicyRevision = q.planPolicyRevision
+		}
 		h.Spells = nil
 		p.workers = slices.Sorted(maps.Keys(q.machines))
 		p.plan = q.plan
+		if !e.returned {
+			p.plan.Prefetch = nil // legacy check-ins never received the plan's prefetch hint
+		}
 		for _, slot := range orderedSlots(q.capacitySpells) {
 			h.Spells = append(h.Spells, slot.spell(q.capacitySpells[slot], q.plan.At))
 		}
@@ -610,10 +618,13 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 				plan.Ranked = append(plan.Ranked, head)
 			}
 		}
+		if job := p.plan.Prefetch[id]; job != "" {
+			plan.Prefetch = map[string]string{id: job}
+		}
 		if need, ok := p.plan.DiskNeed[id]; ok {
 			plan.DiskNeed = map[string]uint64{id: need}
 		}
-		return false, putJSON(t.Batch(), workerKey(workerPlan, id), planHistory{Term: f.Term, Plan: plan})
+		return false, putJSON(t.Batch(), workerKey(workerPlan, id), planHistory{Term: f.Term, Plan: plan, PolicyRevision: p.historyState.PolicyRevision})
 	}
 	n -= len(p.workers)
 	if w == nil {
@@ -719,7 +730,7 @@ func newPlanQueue(f command.Facts) *Queue {
 }
 
 func loadPlanHistory(q *Queue, h planHistory) {
-	q.plan = h.Plan
+	q.plan, q.planPolicyRevision = h.Plan, h.PolicyRevision
 	q.capacitySpells = map[projectSlot]time.Time{}
 	for _, spell := range h.Spells {
 		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since

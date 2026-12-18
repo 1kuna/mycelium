@@ -10,6 +10,13 @@ import (
 	"mycelium/v7/store"
 )
 
+// Worker transfers use the policy that selected their plan. Historical
+// replicated plans have no policy stamp and must still replay as committed.
+func (q *Queue) currentTransferPlan() bool {
+	return q.planPolicyRevision == q.policy.Revision ||
+		q.legacyPlacement && q.planPolicyRevision == 0 && len(q.policy.ClassAllow) == 0
+}
+
 // kickLocked asks for a plan pass. Passes are coalesced: at most one runs
 // and one is pending. The caller holds q.mu.
 func (q *Queue) kickLocked() {
@@ -266,7 +273,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], LaunchFailures: j.LaunchFailures}
 	s := j.Spec
-	v.Allowed, v.Excluded = q.allowedMachines(s), s.ExcludedMachines
+	v.Allowed, v.Excluded = q.policy.AllowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.Recheck = len(s.ExtensionCheck) > 0
 	v.LegacyTools = q.legacyPlacement
@@ -631,7 +638,7 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 	})
 	return func() {
 		p.Tools = q.liveTools()
-		q.plan = p
+		q.plan, q.planPolicyRevision = p, q.policy.Revision
 		q.capacitySpells = spells
 	}, err
 }

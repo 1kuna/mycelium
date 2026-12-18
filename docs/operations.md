@@ -1488,7 +1488,7 @@ job to end it early.
 
 ### Project policy
 
-Project weights and production holds live in the queue's live policy:
+Edit the queue's live policy using the revision you exported.
 
 ```sh
 myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
@@ -1496,11 +1496,11 @@ myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
 myce policy set policy.yaml --if-revision N --config QUEUE_CONFIG
 ```
 
-```yaml
-projects:
-  example:
-    weight: 1
-```
+Verify a placement rule using entries with the same project and classes as
+the intended submissions. In `myce spec check --resolve --entry NAME`,
+confirm that the approved machine is eligible and that the alternate machine
+is refused by the class rule. Check an experiment entry against that alternate
+machine before relying on it for comparisons. [Project placement policy](scheduling.md#job-priority-and-owner-policy)
 
 ### Disk
 

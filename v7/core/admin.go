@@ -25,7 +25,10 @@ type policyDoc struct {
 	// Legacy documents include class selectors and project weights.
 	Tiers    yaml.Node `yaml:"tiers"`
 	Projects map[string]struct {
-		DefaultCallPriority      string   `yaml:"default_call_priority,omitempty"`
+		DefaultCallPriority string `yaml:"default_call_priority,omitempty"`
+		Classes             map[string]struct {
+			AllowedMachines []string `yaml:"allowed_machines"`
+		} `yaml:"classes,omitempty"`
 		AllowedMachines          []string `yaml:"allowed_machines,omitempty"`
 		MaxConcurrent            int      `yaml:"max_concurrent,omitempty"`
 		Weight                   float64  `yaml:"weight"`
@@ -60,15 +63,37 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "policy requires version 1")
 	}
 	p := contract.Policy{Allow: map[string][]string{}, Limits: map[string]int{}}
-	for name, pp := range d.Projects {
+	for _, name := range slices.Sorted(maps.Keys(d.Projects)) {
+		pp := d.Projects[name]
 		if len(pp.AllowedMachines) > 0 {
 			p.Allow[name] = pp.AllowedMachines
+		}
+		for _, class := range slices.Sorted(maps.Keys(pp.Classes)) {
+			field := "projects." + name + ".classes." + class
+			if !slices.Contains(contract.JobClasses(), class) {
+				return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, field, "unknown job class "+class)
+			}
+			machines := pp.Classes[class].AllowedMachines
+			if len(machines) == 0 || slices.ContainsFunc(machines, func(machine string) bool { return strings.TrimSpace(machine) == "" }) {
+				return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, field+".allowed_machines", "a class rule requires a nonempty list of machine IDs")
+			}
+			if p.ClassAllow == nil {
+				p.ClassAllow = map[string]map[string][]string{}
+			}
+			if p.ClassAllow[name] == nil {
+				p.ClassAllow[name] = map[string][]string{}
+			}
+			p.ClassAllow[name][class] = machines
 		}
 		if pp.MaxConcurrent > 0 {
 			p.Limits[name] = pp.MaxConcurrent
 		}
 	}
 	return p, nil
+}
+
+func (q *Queue) policyAllows(s contract.Spec, machine string) bool {
+	return q.policy.MachineRestriction(s.Project, s.EffectiveClass(), machine) == ""
 }
 
 // Policy returns the owner policy and its YAML document.
@@ -108,6 +133,7 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 	}
 	p.Revision = next.Revision
 	q.policy, q.policyDoc = p, next
+	q.portAdvice = nil
 	return p, nil
 }
 

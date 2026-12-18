@@ -255,6 +255,8 @@ type custodyBase struct {
 	report          contract.Checkin
 	stagingRoot     *contract.WorkerVersion
 	evidence        contract.WorkerEvidence
+
+	planPolicyRevision uint64
 }
 
 func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root paged.Root, f command.Facts) error {
@@ -1114,7 +1116,8 @@ func (s *custodyStep) decide() error {
 	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
 	q.legacyPlacement = !s.req.returned
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
-	q.plan, q.buildTiers = s.req.custodyBase.plan, s.req.custodyBase.buildTiers
+	q.plan, q.planPolicyRevision = s.req.custodyBase.plan, s.req.custodyBase.planPolicyRevision
+	q.buildTiers = s.req.custodyBase.buildTiers
 	jobs := map[string]pagedJob{}
 	grants := map[string]store.PagedAttempt{}
 	if err := s.image(q, jobs, grants); err != nil {
@@ -1947,6 +1950,26 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 	var header []byte
 	key := workerKey(workerLaunch, store.AttemptID(version.Ref))
 	var saved, grant paged.Record
+	var policyRoot paged.Root
+	var unsent bool
+	allows := func(v *paged.View) error {
+		root := v.Root()
+		if !unsent || root == policyRoot {
+			return nil
+		}
+		var q Queue
+		if state, _ := v.Projection().(*plannerState); state != nil && state.index == root.Index {
+			q.policy = state.policy
+		} else if err := readPolicy(v, &q); err != nil {
+			return err
+		}
+		l := desc.Header.Launch
+		if q.policy.MachineRestriction(l.Project, l.Class, machine) != "" {
+			return contract.ErrStale
+		}
+		policyRoot = root
+		return nil
+	}
 	err := read(func(v *paged.View) error {
 		if _, err := store.PagedData(v, store.Jobs, version.Ref.Job); errors.Is(err, paged.ErrMissing) {
 			return contract.ErrStale
@@ -1982,6 +2005,10 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 		if err != nil || want != version || h.Machine != machine || h.Session != session || h.Ledger != ledger {
 			return contract.ErrStale
 		}
+		unsent = a.Unsent
+		if err := allows(v); err != nil {
+			return err
+		}
 		header = wire
 		saved, err = v.Seek(key)
 		return err
@@ -2013,6 +2040,9 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 				current, err := v.Seek(grant.Key)
 				if err != nil || current != grant {
 					return errors.Join(err, contract.ErrStale)
+				}
+				if err := allows(v); err != nil {
+					return err
 				}
 				for buf.Len() < paged.PageSize {
 					if err := it.advance(v); err != nil {
@@ -2239,7 +2269,7 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 		if err != nil {
 			return err
 		}
-		b.plan = h.Plan
+		b.plan, b.planPolicyRevision = h.Plan, h.PolicyRevision
 		b.heads = b.plan.Ranked
 		// A protected prefix can cross machines indirectly. Use planning's
 		// pinned readiness evidence, without giving the local transaction

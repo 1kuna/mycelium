@@ -267,7 +267,7 @@ func (d decision) pullPipeline(ctx context.Context, r contract.PipelinePull) (co
 		return reply, nil
 	}
 	var candidates []*store.Job
-	unfinished := false
+	unfinished, held := false, false
 	now := q.clock.Now()
 	for _, id := range parent.Children {
 		j := q.jobs[id]
@@ -276,6 +276,7 @@ func (d decision) pullPipeline(ctx context.Context, r contract.PipelinePull) (co
 		}
 		unfinished = true
 		if activePipelineItem(j) && j.Pipeline.Attempts[j.Attempt-1].Replica == r.Replica {
+			held = true
 			ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
 			if pipelineItemCancelled(j, now) || reply.Drain {
 				reply.Cancel = append(reply.Cancel, ref)
@@ -288,6 +289,8 @@ func (d decision) pullPipeline(ctx context.Context, r contract.PipelinePull) (co
 		}
 	}
 	reply.Drain = reply.Drain || !unfinished
+	// Finish leases already issued here before retiring the resident.
+	reply.Drain = reply.Drain || !held && !q.policyAllows(resident.Spec, r.Machine)
 	if r.Observe || reply.Drain || len(reply.Tasks) > 0 {
 		return reply, nil
 	}

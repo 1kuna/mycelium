@@ -91,6 +91,8 @@ type Queue struct {
 	sweep        sync.Mutex        // serializes changes to the active file sweep
 	sweepBefore  time.Time         // index cutoff of the active sweep
 
+	planPolicyRevision uint64
+
 	capacitySpells map[projectSlot]time.Time // first observation of each project's open idle spell
 
 	// Check-in arrivals must be recorded even when the queue writer stalls.

@@ -92,7 +92,7 @@ func TestReturnedMemberPlacementWake(t *testing.T) {
 }
 
 func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
-	for _, scenario := range []string{"sole route", "eligible peer", "lost after refusal"} {
+	for _, scenario := range []string{"sole route", "eligible peer", "lost after refusal", "policy changes before retry"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			e := newEnv(t)
@@ -125,7 +125,11 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			report.Inventory = nil
 			must(t, m.memberOwner.(*terminalOwner).restoreProjections())
 			must(t, m.Tick(ctx))
-			job, err := m.Submit(ctx, contract.SubmitRequest{Spec: spec("train")})
+			s := spec("train")
+			if scenario == "policy changes before retry" {
+				s.Class = "deadline"
+			}
+			job, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
 			must(t, err)
 			jobID := job.ID
 			start := func(c *contract.Checkin, attempts ...contract.AttemptReport) contract.AttemptRef {
@@ -158,6 +162,10 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			if scenario != "sole route" {
 				send(peer)
 				peer.Inventory = nil
+			}
+			if scenario == "policy changes before retry" {
+				_, err := m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
+				must(t, err)
 			}
 			cause := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseLaunchBusy, Reason: "the worker could not acquire a file or process resource during launch: too many open files"}
 			exited := contract.AttemptReport{Ref: first, Phase: contract.PhaseExited}
@@ -204,7 +212,7 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			// is still a full interval away.
 			must(t, m.Tick(ctx))
 			candidate := &report
-			if scenario == "eligible peer" {
+			if scenario == "eligible peer" || scenario == "policy changes before retry" {
 				candidate = &peer
 				if reply := next(&report); len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
 					t.Fatal("returned queue preferred the worker that refused")
