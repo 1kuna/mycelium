@@ -637,10 +637,32 @@ func TestAgentWaitReturnsOneInterventionAndCanReattach(t *testing.T) {
 	}
 }
 
+func TestHealthSummaryKeepsActionableWaits(t *testing.T) {
+	f, url := newFake(t)
+	upstream := func(id string) *contract.Hold {
+		return &contract.Hold{Code: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Detail: id}
+	}
+	f.health.Waiting = []contract.WaitState{
+		{ID: "first", State: contract.StateQueued, Hold: upstream("a")},
+		{ID: "second", State: contract.StateQueued, Hold: upstream("b")},
+		{ID: "parent", State: contract.StateQueued, PieceHolds: []contract.PieceHold{{Count: 1, Hold: *upstream("c")}}},
+		{ID: "peer", State: contract.StateQueued, PieceHolds: []contract.PieceHold{{Count: 1, Hold: *upstream("d")}}},
+		{ID: "repair", State: contract.StateQueued, Hold: &contract.Hold{Code: contract.ReasonUpstream, Owner: contract.OwnerYou, Next: "fix input"}},
+	}
+	out, err, code := runCLI(t, url, "", "health", "--summary")
+	if code != 0 || !strings.Contains(out, "2 jobs, example first") || !strings.Contains(out, "2 jobs, example parent") || !strings.Contains(out, "fix input") || strings.Contains(out, "second") {
+		t.Fatalf("summary: %s %s", out, err)
+	}
+	out, err, code = runCLI(t, url, "", "health")
+	if code != 0 || !strings.Contains(out, "second") || !strings.Contains(out, "peer") {
+		t.Fatalf("full: %s %s", out, err)
+	}
+}
+
 func TestHealthPrintsRetryingWebhooks(t *testing.T) {
 	var out bytes.Buffer
 	report := contract.HealthReport{Webhooks: &contract.WebhookFailures{SubmissionRetrying: 2, CompletionRetrying: 1}}
-	if err := printHealth(&out, report); err != nil {
+	if err := printHealth(&out, report, false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "Webhook delivery retrying after failure (2 submission, 1 completion)") {
