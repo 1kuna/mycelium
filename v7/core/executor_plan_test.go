@@ -29,6 +29,11 @@ func planCopy(t *testing.T, r *executor) *executor {
 	dir := t.TempDir()
 	_, err := r.data.Save(t.Context(), dir)
 	must(t, err)
+	return installPlanSnapshot(t, dir)
+}
+
+func installPlanSnapshot(t *testing.T, dir string) *executor {
+	t.Helper()
 	file, err := os.Open(filepath.Join(dir, "snapshot.bin"))
 	must(t, err)
 	defer file.Close()

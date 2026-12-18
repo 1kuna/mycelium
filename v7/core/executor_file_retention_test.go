@@ -115,7 +115,12 @@ func TestCommandFileRenewalRecovery(t *testing.T) {
 
 	// A fresh executor has only the durable root and starts at the next
 	// cursor. A lost reply can never advance or overwrite that cursor.
-	reopened := forkProjection(t, e)
+	root := e.data.Current()
+	must(t, e.data.Close())
+	reopened := testExecutor(t, e.scratch)
+	if reopened.data.Current() != root {
+		t.Fatal("reopening changed the published renewal root")
+	}
 	remaining := readFileRenewalBatch(t, reopened)
 	if remaining.Key != batch.Key || remaining.Before.After != batch.After || len(remaining.Refs) != 2 {
 		t.Fatalf("renewal lost its continuation after reopen: %+v", remaining)
