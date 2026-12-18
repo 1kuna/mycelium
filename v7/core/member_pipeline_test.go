@@ -281,6 +281,12 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 	req.Spec.SubmissionKey = "resident-failure"
 	failed, err := m.Submit(ctx, req)
 	must(t, err)
+	// The first resident has exited but is still sending its item receipt.
+	// A replacement can fail the stage before that receipt arrives.
+	draining := start(1)
+	late := pull(draining, 1)[0]
+	report.Attempts[0].Phase = contract.PhaseExited
+	checkin()
 	worker := start(1)
 	leased := pull(worker, 1)[0]
 	exitCode := 17
@@ -292,6 +298,15 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 	if final.State != contract.StateFailed || !strings.Contains(final.Reason, "exited with code 17") {
 		t.Fatalf("resident command failure did not reach the parent: %+v", final)
 	}
+	receipt := contract.PipelineSettlement{PipelineWorker: draining, Ref: late.Ref, DeletedAt: e.clock.Now(), Abandoned: true}
+	must(t, m.SettlePipeline(ctx, receipt))
+	must(t, m.SettlePipeline(ctx, receipt))
+	terminal, err := m.Job(ctx, late.Ref.Job)
+	must(t, err)
+	if terminal.State != contract.StateFailed || terminal.Pipeline.Attempts[0].DeletedAt == nil {
+		t.Fatalf("late deletion changed the terminal result or lost its receipt: %+v", terminal)
+	}
+	must(t, m.Complete(ctx, contract.AttemptResult{Ref: draining.Replica, Machine: draining.Machine, Session: draining.Session, Released: true, Success: true}))
 	report.Attempts = []contract.AttemptReport{{Ref: worker.Replica, Phase: contract.PhaseReleased, PrivateData: true,
 		Deletion: &contract.DeletionReceipt{Machine: worker.Machine, At: e.clock.Now(), Verified: true,
 			Removed: []string{"attempt_tree", "custody_payload"}}}}

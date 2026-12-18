@@ -41,7 +41,7 @@ func (w *worker) supervisePipeline(a *attempt) (contract.Exit, bool) {
 		if err != nil {
 			log.Printf("worker: %v: resident stage: %v", a.ref, err)
 			if !requestStale(err) {
-				a.pipelineFault = true
+				a.pipelineFault = pipelineFailure(err)
 			}
 		}
 		if a.live() && a.stop == nil {
@@ -53,6 +53,18 @@ func (w *worker) supervisePipeline(a *attempt) (contract.Exit, bool) {
 	cancel()
 	<-done
 	return exit, ok
+}
+
+func pipelineFailure(err error) *contract.Cause {
+	cause := contract.Cause{Operation: "staging", Class: "host"}
+	if errors.Is(err, files.ErrNoRoom) {
+		cause.Class = "storage_full"
+	}
+	if pressure := cause.Headroom(err); pressure != nil {
+		return pressure
+	}
+	return &contract.Cause{Operation: "run", Class: "job", Code: "resident_protocol",
+		Reason: "check the resident mailbox protocol and worker log, then resubmit"}
 }
 
 func (w *worker) pipelineWorker(a *attempt) contract.PipelineWorker {
@@ -329,6 +341,13 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 			return false, false, fmt.Errorf("cannot verify scoped deletion of %s: %v", path, err)
 		}
 	}
+	// Both the staging and published item removals must survive a
+	// power loss before the queue can acknowledge scoped deletion.
+	for _, parent := range []string{".", pipelineDir} {
+		if err := syncPipelineDir(root, parent); err != nil {
+			return false, false, err
+		}
+	}
 	r := *journal.Settlement
 	r.PipelineWorker = w.pipelineWorker(a)
 	r.DeletedAt = w.clock.Now()
@@ -462,7 +481,11 @@ func pipelineWrite(root *os.Root, name string, value any) error {
 	if err := root.Rename(tmp, name); err != nil {
 		return err
 	}
-	dir, err := root.Open(filepath.Dir(name))
+	return syncPipelineDir(root, filepath.Dir(name))
+}
+
+func syncPipelineDir(root *os.Root, name string) error {
+	dir, err := root.Open(name)
 	if err != nil {
 		return err
 	}
@@ -480,7 +503,7 @@ func (w *worker) pipelineWait(ctx context.Context) error {
 
 func (w *worker) pipelineRetry(ctx context.Context, fn func() error) error {
 	for ctx.Err() == nil {
-		if err := fn(); err == nil || !retryable(err) {
+		if err := fn(); err == nil || !retryable(err) || errors.Is(err, files.ErrNoRoom) || contract.HeadroomCode(err) != "" {
 			return err
 		}
 		select {

@@ -295,6 +295,9 @@ func (e *executor) preparePipelineControl(v *paged.View, a *adminCommand, f comm
 			if err != nil {
 				return err
 			}
+			// Terminal items leave the live projection. Keep their durable
+			// row alongside the job for a late scoped deletion receipt.
+			p.rows[j.ID] = j
 			q.jobs[j.ID] = &j.Job
 		}
 		err = d.checkPipelineSettlement(r)

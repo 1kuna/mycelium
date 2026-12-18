@@ -30,7 +30,7 @@ import (
 // the launch path, the process wait and the finish; the loop changes it only
 // through haltLocked, releaseLocked and abandonLocked.
 type attempt struct {
-	pipelineFault bool // protected by worker.mu
+	pipelineFault *contract.Cause // protected by worker.mu
 	ref           contract.AttemptRef
 	launch        contract.Launch
 	dirs          contract.AttemptDirs
@@ -210,9 +210,6 @@ func (w *worker) life(a *attempt) {
 		exit, ok := supervise(a)
 		if !ok {
 			return
-		}
-		if a.launch.Pipeline != nil {
-			w.cleanExitedPipeline(a)
 		}
 		res = w.settle(a, exit)
 	}
@@ -1242,7 +1239,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	reading, pipelineFault := a.reading, a.pipelineFault
 	var ramAtExit *contract.RAMRetry
-	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom {
+	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
+		pipelineFault != nil && pipelineFault.Code == contract.CauseMemoryHeadroom {
 		snapshot := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
 		ramAtExit = &snapshot
 	}
@@ -1252,6 +1250,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	w.poke()
 	if a.ctx.Err() != nil {
 		return nil
+	}
+	// Let a fresh sample free the exited tree's compute while item
+	// uploads and deletion receipts still hold result custody.
+	if a.launch.Pipeline != nil {
+		w.cleanExitedPipeline(a)
 	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
@@ -1270,8 +1273,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Peaks["ram"] = peak
 	}
 	switch {
-	case stop != nil && stop.cause == contract.StopPipeline && pipelineFault:
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "resident_protocol", Reason: "check the resident mailbox protocol and worker log, then resubmit"}
+	case stop != nil && stop.cause == contract.StopPipeline && pipelineFault != nil:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, pipelineFault
+		if pipelineFault.Headroom(nil) != nil {
+			res.Outcome = contract.OutcomeHostFault
+		}
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
 		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 type pipelineReceiver struct {
@@ -70,5 +71,81 @@ func TestPipelineRestartAfterItemDeletion(t *testing.T) {
 	}
 	if _, err := root.Lstat(pipelineJournal + name); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("journal after acknowledgement: %v", err)
+	}
+}
+
+type pipelineDiskFull struct{ fakeSweeper }
+
+func (s pipelineDiskFull) Need(ctx context.Context, path string, size uint64) (contract.DiskReservation, error) {
+	if size > 0 {
+		return nil, files.ErrNoRoom
+	}
+	return s.fakeSweeper.Need(ctx, path, size)
+}
+
+type stalledSettlement struct {
+	*fakeAPI
+	received chan contract.PipelineSettlement
+	resume   chan struct{}
+}
+
+func (s *stalledSettlement) PullPipeline(context.Context, contract.PipelinePull) (contract.PipelineLeases, error) {
+	return contract.PipelineLeases{Tasks: []contract.PipelineLease{{
+		Ref: contract.AttemptRef{Job: "item", Attempt: 1}, Key: "item",
+		Inputs: contract.FileManifest{"data": {SizeBytes: 10}}, Names: []string{"data"},
+	}}}, nil
+}
+
+func (s *stalledSettlement) SettlePipeline(ctx context.Context, r contract.PipelineSettlement) error {
+	select {
+	case s.received <- r:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-s.resume:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestPipelineDiskPressureReleasesComputeBeforeSettlement(t *testing.T) {
+	h := makeHarness(t)
+	api := &stalledSettlement{fakeAPI: h.api, received: make(chan contract.PipelineSettlement, 1), resume: make(chan struct{})}
+	cfg := h.config()
+	cfg.API, cfg.Sweeper = api, pipelineDiskFull{}
+	h.bootWith(cfg)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Pipeline = &contract.PipelineLaunch{} })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	proc := h.runner.proc(0)
+	root, err := os.OpenRoot(proc.dirs.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := pipelineWrite(root, pipelineDir+"/ready.json", contract.PipelineReady{Protocol: 1, MaxItems: 1}); err != nil {
+		t.Fatal(err)
+	}
+	h.until(func() bool { terminated, _, _, _ := proc.state(); return terminated > 0 }, true)
+	proc.exit(contract.Exit{Signaled: true})
+	select {
+	case receipt := <-api.received:
+		if !receipt.Abandoned || receipt.DeletedAt.IsZero() {
+			t.Fatalf("expected abandoned item with cleanup: %+v", receipt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing settlement")
+	}
+	h.cycle()
+	if report, ok := h.report(ref1); !ok || report.Phase != contract.PhaseExited {
+		t.Errorf("blocked settlement held compute after exit: %s", report.Phase)
+	}
+	close(api.resume)
+	h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+	result, _ := h.api.result()
+	if result.Outcome != contract.OutcomeHostFault || result.Cause == nil || result.Cause.Code != contract.CauseDiskHeadroom {
+		t.Fatalf("disk pressure should retry on fresh capacity: %+v", result)
 	}
 }
