@@ -27,6 +27,7 @@ A one-off runs in an empty job directory and is CPU-only by default. Use an entr
 
 Use `myce feedback` when a Mycelium workflow is confusing, costly, blocked or
 surprising, even if you completed it. You can send a report independently.
+Use an authenticated HTTPS queue for remote reports. Loopback accepts HTTP.
 
 ```bash
 myce feedback <<'JSON'
