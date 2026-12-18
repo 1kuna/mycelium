@@ -288,9 +288,21 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	if p == nil {
 		return
 	}
+	// A probe that crossed a supervisor change can count a running
+	// attempt in physical usage without its matching footprint. Keep
+	// responding to actual host pressure, and wait for paired evidence
+	// before using the attempt commitments to stop a build.
+	var memoryPressure bool
+	if s.MemoryStale {
+		memoryPressure = slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool {
+			return pool.Name == "ram" && pool.BlocksStart()
+		})
+	} else {
+		memoryPressure = hasRAM && w.preparationRAM(s) == 0
+	}
 	// Ordinary installers can outgrow their estimate. Isolated installers
 	// write into backing allocated by the sweeper before they run.
-	if hasRAM && w.preparationRAM(s) == 0 || !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
+	if memoryPressure || !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
 	}) {
 		p.cancel(errPreparationPressure)

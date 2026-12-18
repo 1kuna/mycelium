@@ -575,6 +575,58 @@ func TestPreparationSurvivesMissingRAMReading(t *testing.T) {
 	}
 }
 
+func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		name     string
+		free     uint64
+		stale    bool
+		pressure bool
+		foot     uint64
+		yield    bool
+	}{
+		{name: "probe crossed a supervisor change", free: 5 * gib, stale: true},
+		{name: "paired probe credits the resident attempt", free: 5 * gib, foot: 7 * gib},
+		{name: "paired probe confirms commitments exceed room", free: 5 * gib, yield: true},
+		{name: "physical pressure still yields", free: 5 * gib, stale: true, pressure: true, yield: true},
+		{name: "physical reserve still yields", free: gib, stale: true, yield: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			w := h.w
+			w.cfg.Cluster = "fixture"
+			w.cfg.Envs = stalledEnvs{entered: make(chan struct{}, 1)}
+			w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+				{Name: "ram", CapacityBytes: 32 * gib, FreeBytes: 16 * gib, ReserveBytes: gib},
+			}}
+			w.attempts[ref1] = &attempt{ref: ref1, phase: contract.PhaseRunning,
+				launch: contract.Launch{Expected: map[string]uint64{"ram": 8 * gib}}}
+			recipe := &contract.EnvironmentRecipe{Key: "fixture"}
+			w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"})
+			t.Cleanup(w.stopPreparation)
+			w.mu.Lock()
+			prep := w.preparation
+			if prep == nil {
+				w.mu.Unlock()
+				t.Fatal("fixture did not start preparation")
+			}
+			sample := w.sample
+			sample.Pools = slices.Clone(sample.Pools)
+			sample.Pools[0].FreeBytes, sample.Pools[0].Pressure = tc.free, tc.pressure
+			sample.MemoryStale = tc.stale
+			if tc.foot != 0 {
+				sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": tc.foot}}}
+			}
+			w.applyLocked(sample, false, false)
+			cause := context.Cause(prep.ctx)
+			w.mu.Unlock()
+			if tc.yield && cause != errPreparationPressure || !tc.yield && cause != nil {
+				t.Fatalf("preparation cancellation = %v, want yield %t", cause, tc.yield)
+			}
+		})
+	}
+}
+
 type measuredBuilder struct {
 	fakeEnvs
 	request chan contract.EnvRequest
