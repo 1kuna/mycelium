@@ -18,8 +18,10 @@ attempt folders; no shared mount is required. The store is **not a backup**.
   ```
 
   `myce file put FILE` prints that identity; `myce file get --size-bytes N
-  SHA256 DEST` downloads one. `myce submit --files-from DIR job.yaml` uploads
-  a spec's mapped inputs for you.
+  SHA256 DEST` downloads one. For local `inputs`,
+  run `myce spec check --resolve --files-from DIR job.yaml` before
+  `myce submit --files-from DIR job.yaml`. Both commands resolve the mapped
+  paths inside DIR. Omit `--files-from` for uploaded `files` references.
 - **Shared inputs:** for large reusable data, keep an immutable copy on the
   NAS and declare it, so it isn't uploaded:
 

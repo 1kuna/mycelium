@@ -15,6 +15,11 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
   you build in code, including exact specs with `extension` and `extension_digest`.
 
+For batch YAML with local `inputs: {DEST: relative/path}`, use
+`myce spec check --resolve --files-from DIR job.yaml`, then
+`myce submit --files-from DIR job.yaml`. Omit `--files-from` for
+already uploaded `files` references.
+
 `myce run --id-only` prints the accepted ID for either an entry or an inline
 command and suppresses the inherited completion receiver for new jobs.
 Save the IDs and wait once with `myce wait ID1 ID2 ...`. Add `--out DIR` to

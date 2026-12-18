@@ -982,3 +982,42 @@ func onlyReceipt(t *testing.T) string {
 	}
 	return receipts[0]
 }
+
+func TestResolveBatchInputsBeforeUpload(t *testing.T) {
+	work := t.TempDir()
+	t.Chdir(work)
+	f, url := newFake(t)
+	f.resolveEligible = true
+	root := t.TempDir()
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const job = "name: mapped\nproject: test\nrun: {command: [cat, data]}\n"
+	resolve := []string{"spec", "check", "--resolve", "--files-from", root, "job.yaml"}
+	submit := []string{"submit", "--files-from", root, "job.yaml"}
+	reject := func(field, want string) {
+		t.Helper()
+		write("job.yaml", job+field)
+		for _, args := range [][]string{resolve, submit} {
+			if out, diagnostic, code := runCLI(t, url, "", args...); code == 0 || !strings.Contains(out+diagnostic, want) {
+				t.Fatalf("%s accepted or misdiagnosed %s: %s %s", args[0], field, out, diagnostic)
+			}
+		}
+	}
+	reject("files: {data: {sha256: "+strings.Repeat("a", 64)+", size_bytes: 3}}", "files-from")
+	reject("inputs: {data: absent}", "data")
+	if err := os.Symlink(filepath.Join(work, "job.yaml"), filepath.Join(root, "outside")); err == nil {
+		reject("inputs: {data: outside}", "escapes")
+	}
+	write(filepath.Join(root, "private-source"), "abc")
+	write("job.yaml", job+"inputs: {data: private-source}")
+	if _, err, code := runCLI(t, url, "", resolve...); code != 0 || len(f.blobs) != 0 || len(f.jobs) != 0 || f.bodies[contract.RouteResolve] == "" || strings.Contains(f.bodies[contract.RouteResolve], "private-source") {
+		t.Fatalf("read-only resolve: %s %v", err, f.requests)
+	}
+	if _, err, code := runCLI(t, url, "", submit...); code != 0 || f.jobs[jobID] == nil || f.jobs[jobID].Spec.Files["data"].SizeBytes != 3 {
+		t.Fatalf("mapped submit: %s", err)
+	}
+}
