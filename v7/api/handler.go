@@ -26,11 +26,13 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/feedback"
 )
 
 // Options configures the handler. Join, Fleet and Dev are mounted only when
 // set; Resolve and Portability likewise.
 type Options struct {
+	FeedbackDir     string // private inbox on the storage authority
 	Pipeline        contract.PipelineControl
 	Cluster         *contract.QueueCluster
 	WorkerTransfer  contract.WorkerTransfer
@@ -76,7 +78,7 @@ type server struct {
 // other than the queue (long-polls and byte streams). Counting them would
 // make a quiet download look like a stalled queue to the client's
 // queue_stalled rule.
-var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteLaunch, contract.RouteDetails, filesPrefix}
+var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteLaunch, contract.RouteDetails, filesPrefix, "POST " + feedback.Path}
 
 // filesPrefix is every file route; package files serves them all.
 const filesPrefix = "/api/files/"
@@ -290,6 +292,8 @@ var messages = map[string]string{
 	contract.CodePolicyRevision:     "policy revision changed",
 	"route_unknown":                 "route is unknown",
 	"request_failed":                "request failed",
+	"feedback_invalid":              "provide one short report with outcome, observed behavior and impact; see myce feedback --help",
+	"feedback_unavailable":          "feedback inbox is unavailable; keep the pending report and retry",
 	"status_unavailable":            "queue status could not be read",
 	"worker_protocol_mismatch":      "the v7 worker protocol is required; upgrade the worker to this queue's release",
 	"completion_target_invalid":     "notify requires a registered target name",

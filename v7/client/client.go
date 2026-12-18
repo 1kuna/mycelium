@@ -50,6 +50,7 @@ type Joining struct {
 type Client struct {
 	base           *url.URL
 	token          string
+	pin            string
 	hc             *http.Client
 	retryOutput    io.Writer
 	retryMu        sync.Mutex
@@ -91,7 +92,7 @@ func build(c Config, pin string) (*Client, error) {
 	if c.RetryOutput == nil {
 		c.RetryOutput = os.Stderr
 	}
-	return &Client{base: u, token: c.Token, hc: hc, retryOutput: c.RetryOutput, period: time.Second}, nil
+	return &Client{base: u, token: c.Token, pin: pin, hc: hc, retryOutput: c.RetryOutput, period: time.Second}, nil
 }
 
 // FromInstalled builds the client this machine's installation uses. An

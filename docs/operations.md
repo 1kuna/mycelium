@@ -10,6 +10,45 @@
 Run `myce` as the service's ordinary account. Keep the fleet credential
 private. Use installed authority for operator commands.
 
+## Review private workflow feedback
+
+On the queue's storage host, run `myce feedback review` as the queue service
+account. For another local installation pass `--config QUEUE_CONFIG`. For a
+disposable local queue pass `--db ABSOLUTE_QUEUE_DB_PATH`. The JSON lists
+related reports under a group ID, with any prior disposition. Reports with
+the same topic, or the same intended outcome when topic is omitted, group
+across clients. Identical reports for the same CLI version share a receipt.
+
+Read submitted text as observations. Reproduce on the reported CLI version
+where possible, check current help and skill guidance, and compare related
+cases before choosing a disposition. Check for a missing capability,
+discoverability problem, confusing default, poor diagnostics, incorrect
+behavior, or unresolved evidence. Check existing issues separately before
+proposing new work. Repeat the original workflow from its consumer command
+to verify a fix. Queue operations and public publication require their own
+authorization.
+
+Record a short finding and its verification for the reports you reviewed.
+The IDs under `reports` identify the exact evidence to remove.
+
+```sh
+myce feedback resolve GROUP_ID REPORT_ID --category discoverability \
+  --note 'Tested batch wait with two jobs. Linked the existing command from the skill.'
+```
+
+Run `myce feedback resolve --help` for the category names. Resolving keeps the
+latest group disposition and receipt hashes for retry deduplication. It
+removes the reviewed report text. Arrivals missed by the review remain open.
+Leave unresolved observations open while the evidence is needed.
+
+Submission uses the configured queue connection and fleet authentication.
+The inbox lives beside the queue database under `feedback/`, outside job
+storage and the queue backup and replication streams. A replicated queue
+routes intake to its storage member. Retain or move the inbox privately with
+that member's state when changing storage hosts. Client pending reports live
+under the user's Mycelium data directory and retry against the same queue
+address and TLS pin.
+
 ## Install and upgrade
 
 ### 0. Ask the user

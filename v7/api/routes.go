@@ -9,11 +9,15 @@ import (
 	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/feedback"
 )
 
 func (s *server) routes() {
 	m := s.mux
 	m.HandleFunc(contract.RoutePing, s.ping)
+	if s.o.FeedbackDir != "" {
+		m.HandleFunc("POST "+feedback.Path, s.feedback)
+	}
 	m.HandleFunc(contract.RouteSubmit, s.submit)
 	m.HandleFunc(contract.RouteReplicas, s.submit)
 	m.HandleFunc(contract.RouteQueueReplicas, s.submit)
