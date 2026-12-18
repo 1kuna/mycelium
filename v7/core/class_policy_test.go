@@ -236,6 +236,12 @@ func TestReturnedMemberProjectClassStaging(t *testing.T) {
 	must(t, m.FetchDetails(ctx, *offer.Details, io.Discard))
 	_, err = m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
 	must(t, err)
+	// Replicated plans omit the stamp without class restrictions. Their
+	// oversized recipes must follow the same gate as inline preparation.
+	replicated := &executor{data: m.exec.data}
+	if err := replicated.streamDetails(ctx, *offer.Details, io.Discard); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("replicated recipe after exclusion: %v", err)
+	}
 	var payload bytes.Buffer
 	if err := m.FetchDetails(ctx, *offer.Details, &payload); !errors.Is(err, contract.ErrStale) || payload.Len() != 0 {
 		t.Fatalf("old preparation after exclusion: bytes=%d err=%v", payload.Len(), err)
@@ -262,4 +268,8 @@ func TestReturnedMemberProjectClassStaging(t *testing.T) {
 		t.Fatal("re-enabled worker needs a fresh preparation reference")
 	}
 	must(t, m.FetchDetails(ctx, *restored.Details, io.Discard))
+	must(t, replicated.streamDetails(ctx, *offer.Details, io.Discard))
+	if err := m.FetchDetails(ctx, *offer.Details, io.Discard); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("returned queue accepted unstamped recipe after policy change: %v", err)
+	}
 }

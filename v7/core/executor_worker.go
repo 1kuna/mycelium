@@ -1755,11 +1755,11 @@ func (e *executor) streamDetails(ctx context.Context, version contract.WorkerVer
 		if header.Recipe == nil {
 			return nil
 		}
-		var doc store.PolicyDoc
-		if _, err := readWorkerRow(v, store.Policies, "policy", &doc); err != nil {
+		q := &Queue{legacyPlacement: !e.returned, planPolicyRevision: header.PolicyRevision}
+		if err := readPolicy(v, q); err != nil {
 			return err
 		}
-		if header.PolicyRevision != doc.Revision {
+		if !q.currentTransferPlan() {
 			return contract.ErrStale
 		}
 		return nil
