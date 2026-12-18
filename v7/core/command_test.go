@@ -3154,7 +3154,9 @@ func TestCommandDifferential(t *testing.T) {
 			ancestors[typ] = true
 			defer delete(ancestors, typ)
 			switch path {
-			case "Job.ID", "Job.State", "Job.Parent", "Job.Piece", "Job.Children", "Job.Pause", "Job.Dependency", "Job.Priority",
+			// Pipeline membership is a structural link like Parent and Piece.
+			// TestResidentPipelineLeaseCustody migrates a real leased family.
+			case "Job.ID", "Job.State", "Job.Parent", "Job.Piece", "Job.Children", "Job.Pipeline", "Job.Pause", "Job.Dependency", "Job.Priority",
 				"Job.Spec.After", "Job.Spec.FanOut", "Job.Spec.Advanced", "Job.Spec.SubmissionKey", "Job.Spec.Class", "Job.Spec.Priority", "Job.Spec.JobPriority",
 				"Attempt.Ref", "Attempt.Stop.Cause", "Attempt.Outcome", "Attempt.Phase", "Attempt.WorkerStop":
 				return

@@ -75,6 +75,15 @@ type PipelineLease struct {
 	Deadline *time.Time   `json:"deadline,omitempty"`
 }
 
+// InputBytes counts each target path because item files are private copies.
+func (l PipelineLease) InputBytes() uint64 {
+	var size uint64
+	for _, input := range l.Inputs {
+		size = AddBytes(size, uint64(input.SizeBytes))
+	}
+	return size
+}
+
 type PipelineLeases struct {
 	Tasks  []PipelineLease `json:"tasks,omitempty"`
 	Cancel []AttemptRef    `json:"cancel,omitempty"`

@@ -321,6 +321,7 @@ func (d decision) pullPipeline(ctx context.Context, r contract.PipelinePull) (co
 			limit = 1
 		}
 		units := 0
+		remaining := pipelineInputRoom(q.machines[r.Machine].sample)
 		for _, j := range candidates {
 			if len(reply.Tasks) == limit {
 				break
@@ -328,6 +329,14 @@ func (d decision) pullPipeline(ctx context.Context, r contract.PipelinePull) (co
 			if stage.MaxUnits > 0 && j.Pipeline.Units > stage.MaxUnits-units {
 				continue
 			}
+			lease := pipelineLease(j)
+			size := lease.InputBytes()
+			// The worker can reclaim space for the first item. Additional
+			// items must fit alongside everything staged for this request.
+			if len(reply.Tasks) > 0 && size > remaining {
+				continue
+			}
+			remaining -= min(remaining, size)
 			j := w.job(j.ID)
 			m := editPipeline(j)
 			m.Attempts = append(m.Attempts, contract.PipelineTaskAttempt{Replica: r.Replica, Machine: r.Machine, LeasedAt: w.now})
@@ -335,13 +344,35 @@ func (d decision) pullPipeline(ctx context.Context, r contract.PipelinePull) (co
 			j.Starts++
 			j.State = contract.StateRunning
 			w.note(j.ID, "resident accepted task lease")
-			reply.Tasks = append(reply.Tasks, pipelineLease(j))
+			lease.Ref.Attempt = j.Attempt
+			reply.Tasks = append(reply.Tasks, lease)
 			wa.PipelineDispatched = true
 			units += j.Pipeline.Units
 		}
 		return nil
 	})
 	return reply, err
+}
+
+// Item trees live under the attempt root. A separate cache volume
+// cannot contribute space to them.
+func pipelineInputRoom(sample contract.Sample) uint64 {
+	if sample.DiskStale {
+		return 0
+	}
+	for _, volume := range sample.Disk {
+		if !volume.StateRoot {
+			continue
+		}
+		room := volume.RoomBytes
+		for _, write := range volume.Writes {
+			room -= min(room, write.Remaining)
+		}
+		return room
+	}
+	// Older workers lack volume roles. Keep the worker's own admission
+	// check authoritative for those reports.
+	return math.MaxUint64
 }
 
 func pipelineLease(j *store.Job) contract.PipelineLease {

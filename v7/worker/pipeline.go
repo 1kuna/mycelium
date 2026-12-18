@@ -138,7 +138,16 @@ func (w *worker) runPipeline(ctx context.Context, a *attempt) error {
 		for _, l := range batch.Tasks {
 			task, err := w.stagePipelineItem(ctx, a, root, l)
 			if err != nil {
-				return fmt.Errorf("stage item %s: %w", l.Key, err)
+				if len(request.Tasks) == 0 || pipelineFailure(err).Code != contract.CauseDiskHeadroom {
+					return fmt.Errorf("stage item %s: %w", l.Key, err)
+				}
+				// Space changed after the lease. Run the staged prefix.
+				// The next pull replays the remaining leases after scoped
+				// deletion frees the prefix, without another attempt.
+				if err := root.RemoveAll(pipelineStage + task.Dir); err != nil {
+					return err
+				}
+				break
 			}
 			request.Tasks = append(request.Tasks, task)
 		}
@@ -188,11 +197,7 @@ func (w *worker) stagePipelineItem(ctx context.Context, a *attempt, root *os.Roo
 	if err := root.RemoveAll(stage); err != nil {
 		return request, err
 	}
-	var bytes uint64
-	for _, f := range l.Inputs {
-		bytes += uint64(f.SizeBytes)
-	}
-	if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, a.dirs.Root, bytes); err != nil {
+	if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, a.dirs.Root, l.InputBytes()); err != nil {
 		return request, err
 	}
 	for _, dir := range []string{"inputs", "outputs", "scratch", "tmp"} {

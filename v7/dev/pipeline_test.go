@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -26,6 +27,20 @@ import (
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 )
+
+// Simulate space disappearing between the queue sample and the second
+// download in a warm batch. The worker must use the staged prefix first.
+type pipelineTransfer struct {
+	contract.Transfer
+	audio atomic.Int32
+}
+
+func (p *pipelineTransfer) Get(ctx context.Context, ref contract.FileRef, dest string) error {
+	if filepath.Base(dest) == "audio" && p.audio.Add(1) == 3 {
+		return syscall.ENOSPC
+	}
+	return p.Transfer.Get(ctx, ref, dest)
+}
 
 func TestNativeResidentPipeline(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 45*time.Second)
@@ -55,13 +70,14 @@ func TestNativeResidentPipeline(t *testing.T) {
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	done, bound := make(chan error, 1), make(chan struct{})
 	state := filepath.Join(root, "worker")
+	transfer := &pipelineTransfer{Transfer: files.NewTransfer(srv.URL, token, nil)}
 	go func() {
 		done <- RunWorker(workerCtx, WorkerConfig{
 			API: c, Clock: contract.SystemClock{},
 			Node:     contract.NodeConfig{Host: "fixture", StateRoot: state, CacheRoot: filepath.Join(root, "cache")},
 			Prober:   probe.Fake(4, 16, []probe.FakeDevice{{Platform: "fake", MemoryGB: 16}}),
 			Runner:   runtime.New(runtime.Config{StateRoot: state, Disposable: true}),
-			Transfer: files.NewTransfer(srv.URL, token, nil), Bound: func() { close(bound) }, disposable: true,
+			Transfer: transfer, Bound: func() { close(bound) }, disposable: true,
 		})
 	}()
 	defer func() {
@@ -191,6 +207,9 @@ func TestNativeResidentPipeline(t *testing.T) {
 			y.Pipeline.Attempts[0].DeletedAt == nil {
 			t.Fatalf("item %d: %s %s %+v %+v", i, x.State, y.State, x.Pipeline, y.Pipeline)
 		}
+	}
+	if got := transfer.audio.Load(); got != 31 {
+		t.Fatalf("expected 30 successful audio transfers and one disk refusal, got %d calls", got)
 	}
 	if x, y := read(0, "format"), read(2, "format"); x.OutputRefs["out"] != y.OutputRefs["out"] {
 		t.Fatalf("warm A differs from cold A: %+v %+v", x.OutputRefs, y.OutputRefs)

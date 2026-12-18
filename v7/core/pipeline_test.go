@@ -8,9 +8,54 @@ import (
 	"testing"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/paged"
 )
 
 func TestResidentPipelineLeaseCustody(t *testing.T) {
+	t.Run("migration retains item custody in control reads", func(t *testing.T) {
+		f := newPipelineFixture(t, 2)
+		lease := f.pull(f.worker).Tasks[0]
+		engine, _, _ := migrateCommands(t, f.e)
+		must(t, engine.data.Read(t.Context(), func(v *paged.View) error {
+			parent, err := loadControl(v, f.parent)
+			if err != nil {
+				return err
+			}
+			for _, id := range parent.Children {
+				item, err := loadControl(v, id)
+				if err != nil {
+					return err
+				}
+				if !pipelineTask(&item.Job) || item.Pipeline.Pipeline != f.parent {
+					t.Fatalf("missing migrated item %s", id)
+				}
+				if id == lease.Ref.Job && (len(item.Pipeline.Attempts) != 1 || item.Pipeline.Attempts[0].Replica != f.worker.Replica) {
+					t.Fatal("migration lost the resident lease")
+				}
+			}
+			return nil
+		}))
+	})
+	t.Run("batch fits remaining state volume", func(t *testing.T) {
+		const gib = 1 << 30
+		f := pipelineFixtureWithInput(t, 3, 6*gib)
+		first := f.pull(f.worker).Tasks[0]
+		f.finish(f.worker, first.Ref, "")
+		f.e.q.mu.Lock()
+		sample := &f.e.q.machines[f.worker.Machine].sample
+		sample.Disk = []contract.DiskVolume{
+			{ID: "cache", CacheRoot: true, RoomBytes: 100 * gib},
+			{ID: "state", StateRoot: true, RoomBytes: 13 * gib, Writes: []contract.PendingWrite{{ID: 1, Peak: 3 * gib, Remaining: 3 * gib}}},
+		}
+		f.e.q.mu.Unlock()
+		for range 2 {
+			batch := f.pull(f.worker)
+			if len(batch.Tasks) != 1 {
+				t.Fatalf("expected one 6 GiB lease in 10 GiB of room, got %d", len(batch.Tasks))
+			}
+			f.finish(f.worker, batch.Tasks[0].Ref, "")
+		}
+	})
 	t.Run("parent cancellation waits for an unleased resident", func(t *testing.T) {
 		f := newPipelineFixture(t, 1)
 		ack := func() string {
@@ -149,13 +194,23 @@ type pipelineFixture struct {
 }
 
 func newPipelineFixture(t *testing.T, tasks int) *pipelineFixture {
+	return pipelineFixtureWithInput(t, tasks, 0)
+}
+
+func pipelineFixtureWithInput(t *testing.T, tasks, size int) *pipelineFixture {
 	e := newEnv(t)
 	stage := spec("resident")
 	stage.Outputs = map[string]string{"out": "file"}
 	s := contract.Spec{Name: "synthetic pipeline", Project: "p", SubmissionKey: "pipeline", Pipeline: &contract.PipelineSpec{
 		Stages: []contract.PipelineStage{{Job: stage, Name: "stage", Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 3}}}}}
 	for i := range tasks {
-		s.Pipeline.Tasks = append(s.Pipeline.Tasks, contract.PipelineTask{Key: "task-" + strconv.Itoa(i)})
+		task := contract.PipelineTask{Key: "task-" + strconv.Itoa(i)}
+		if size != 0 {
+			input := ref(size)
+			e.blobs.add(input)
+			task.Inputs = []contract.PipelineInput{{Stage: "stage", Name: "data", File: input}}
+		}
+		s.Pipeline.Tasks = append(s.Pipeline.Tasks, task)
 	}
 	parent := e.submit(s)
 	e.blobs.add(ref(10))

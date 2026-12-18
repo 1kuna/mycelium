@@ -128,14 +128,14 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 	if len(parent.PipelineTasks) != 3 {
 		t.Fatalf("wrong pipeline routes: %+v", parent)
 	}
-	start := func(want int) contract.PipelineWorker {
+	start := func(reportStart bool) contract.PipelineWorker {
 		t.Helper()
 		e.clock.Advance(time.Second)
 		must(t, m.Tick(ctx))
 		offers := checkin().Offers
-		if len(offers) != want {
+		if len(offers) != 1 {
 			view, _ := m.View(ctx)
-			t.Fatalf("got %d offers, want %d: %+v", len(offers), want, view.Plan)
+			t.Fatalf("got %d offers, want one: %+v", len(offers), view.Plan)
 		}
 		resident, err := m.Job(ctx, offers[0].Ref.Job)
 		must(t, err)
@@ -159,10 +159,12 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 		live := running(a.Ref)
 		live.StartedAt = tptr(e.clock.Now())
 		report.Attempts = append(report.Attempts, live)
-		checkin()
+		if reportStart {
+			checkin()
+		}
 		return contract.PipelineWorker{Replica: a.Ref, Machine: report.Machine, Session: report.Session}
 	}
-	first := start(1)
+	first := start(true)
 	pull := func(w contract.PipelineWorker, n int) []contract.PipelineLease {
 		t.Helper()
 		res, err := apiClient.PullPipeline(ctx, contract.PipelinePull{PipelineWorker: w, Ready: contract.PipelineReady{Protocol: 1, MaxItems: 3}})
@@ -211,7 +213,7 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 		t.Fatalf("handoff did not become ready: %+v", next)
 	}
 	upstream := pull(first, 2)
-	second := start(1)
+	second := start(true)
 	downstream := pull(second, 1)[0]
 	if downstream.TaskID != inFlight.TaskID || downstream.Inputs["source"] != ref(10) {
 		t.Fatalf("wrong downstream lease: %+v", downstream)
@@ -283,7 +285,7 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 	must(t, err)
 	// The first resident has exited but is still sending its item receipt.
 	// A replacement can fail the stage before that receipt arrives.
-	draining := start(1)
+	draining := start(false)
 	late := pull(draining, 1)[0]
 	report.Attempts[0].Phase = contract.PhaseExited
 	report.Attempts[0].Stopping = true
@@ -300,7 +302,7 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 	report.Sample.DiskAt = e.clock.Now()
 	report.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 128 << 30, FreeBytes: 72 << 30, LentBytes: 50 << 30, RoomBytes: 12 << 30}}
 	checkin()
-	worker := start(1)
+	worker := start(true)
 	leased := pull(worker, 1)[0]
 	exitCode := 17
 	crashed := contract.AttemptResult{Ref: worker.Replica, Machine: worker.Machine, Session: worker.Session,
