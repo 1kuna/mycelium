@@ -76,6 +76,10 @@ type adminCommand struct {
 	dependencies         map[uint64]contract.FileManifest // selected during this execution
 	event                command.Event
 	custodyBase          *custodyBase
+	pipelineJobs         []pipelineDefinition
+	pipelineEdits        []byte
+	pipelineCascade      bool
+	pipelineOutputs      contract.FileManifest
 	planning             *planExecution
 	finished             *finishedJobs // finished-job index at base
 	base                 uint64
@@ -304,6 +308,18 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		a.value = report
 		a.semantic = roundFence{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Round: report.Round}.semantic()
 		return a, nil
+	case command.PipelinePull:
+		var report contract.PipelinePull
+		if err := decode(&report); err != nil {
+			return nil, err
+		}
+		method, canonical, a.value = "pipeline-pull", report, report
+	case command.PipelineSettle:
+		var report contract.PipelineSettlement
+		if err := decode(&report); err != nil {
+			return nil, err
+		}
+		method, canonical, a.value = "pipeline-settle", report, report
 	case command.Complete:
 		var result contract.AttemptResult
 		if err := decode(&result); err != nil {
@@ -669,6 +685,8 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.write(t, c, store.Settings, a.value)
 	case command.UploadMetadata, command.AppendUpload, command.RenewBlob, command.RenewResume, command.ProjectWheel, command.Preflight, command.UploadProgress, command.MoveFile, command.RestoreUpload:
 		return a.applyFile(t, f)
+	case command.PipelinePull, command.PipelineSettle:
+		return a.applyPipeline(v, t, c, f)
 	case command.Tick:
 		return a.tick(t, c, f)
 	case command.MigrateCustody:

@@ -52,6 +52,9 @@ func (q *Queue) planPass() error {
 	q.refreshEstimator()
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if err := q.syncPipelineResidents(); err != nil {
+		return err
+	}
 	publish, err := q.local().stagePlan()
 	if err == nil {
 		publish()
@@ -101,6 +104,15 @@ func (q *Queue) snapshot() contract.Snapshot {
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
 	replacementUntil := map[string]time.Time{}
+	residentRecovering := map[string]bool{}
+	for _, j := range q.jobs {
+		if activePipelineItem(j) {
+			ref := j.Pipeline.Attempts[j.Attempt-1].Replica
+			if pipelineRecoveryPending(q.attempts[store.AttemptID(ref)]) {
+				residentRecovering[ref.Job] = true
+			}
+		}
+	}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
 		j := q.jobs[a.Ref.Job]
@@ -128,8 +140,8 @@ func (q *Queue) snapshot() contract.Snapshot {
 	}
 	slices.SortFunc(s.Machines, func(a, b contract.MachineView) int { return compare(a.ID, b.ID) })
 	for _, j := range q.jobs {
-		if len(j.Children) > 0 {
-			continue // a fan-out parent runs only through its pieces
+		if len(j.Children) > 0 || pipelineTask(j) || residentRecovering[j.ID] {
+			continue // logical work runs only through physical jobs
 		}
 		v := q.jobView(j, current[j.ID])
 		v.ReplacementUntil = replacementUntil[j.ID]
@@ -326,6 +338,10 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		if p = q.jobs[p.Spec.After.Job]; p == nil {
 			break
 		}
+	}
+	if pipelineResident(j) {
+		v.ResidentStage = true
+		v.Stage = j.Pipeline.Index
 	}
 	v.Reason = coreReason(j)
 	// Wait for cleanup while the failed launch's custodian is connected.
@@ -540,6 +556,12 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Unsent: true, Backfill: st.Backfill,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+	}
+	if pipelineResident(wj) {
+		a.PipelineParent = wj.Pipeline.Pipeline
+		if parent := w.view(a.PipelineParent); parent != nil && !parent.PiecesRan {
+			w.job(parent.ID).PiecesRan = true
+		}
 	}
 	if w.replicated() {
 		a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}

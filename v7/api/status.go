@@ -21,7 +21,7 @@ import (
 // MY-52's numbers, alerts, one row per machine, current and paused jobs, and
 // one sentence with its next action in Detail ("SENTENCE; next: ACTION").
 func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
-	out := contract.CompactStatus{Now: v.At, Counts: map[string]int{}, Numbers: numbers(v), Alerts: Alerts(v), Local: local}
+	out := contract.CompactStatus{Pipelines: pipelineStatus(v, ""), Now: v.At, Counts: map[string]int{}, Numbers: numbers(v), Alerts: Alerts(v), Local: local}
 	for _, j := range v.Jobs {
 		if j.FanOut != nil && j.FanOut.Replicas {
 			out.Replicas = append(out.Replicas, replicaStatus(v, j)...)
@@ -596,6 +596,9 @@ type planDetail struct {
 func (s *server) document(v contract.View, o statusQuery) statusDoc {
 	doc := statusDoc{CompactStatus: Status(v, s.o.Local)}
 	doc.Release = s.o.Release
+	if o.project != "" {
+		doc.Pipelines = pipelineStatus(v, o.project)
+	}
 	jobs, paused, page := selectJobs(v, o)
 	if o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != "" {
 		doc.Jobs, doc.Paused = jobs, paused

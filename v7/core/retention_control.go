@@ -457,6 +457,31 @@ func (p *retentionControl) expiryBlocker(row int64, parent string, cutoff time.T
 		}
 		return "", fact.history
 	}
+	if pipelineTask(&j.Job) {
+		if len(grants) != 0 || j.Attempt != len(j.Pipeline.Attempts) {
+			return "", uncertainExpiry{"logical task lease history disagrees"}
+		}
+		for _, lease := range j.Pipeline.Attempts {
+			if lease.DeletedAt != nil {
+				if !lease.DeletedAt.Before(cutoff) {
+					return "attempts_or_receipts", nil
+				}
+				continue
+			}
+			for _, a := range p.byJob[lease.Replica.Job] {
+				if a.number != lease.Replica.Attempt {
+					continue
+				}
+				if a.err != nil {
+					return "", a.err
+				}
+				if a.blocked || !a.safeAfter.Before(cutoff) {
+					return "attempts_or_receipts", nil
+				}
+			}
+		}
+		return "", fact.history
+	}
 	high := max(j.Attempt, j.LastGranted)
 	if len(grants) != high {
 		return "", uncertainExpiry{fmt.Sprintf("missing grant identities: found %d, expected %d", len(grants), high)}

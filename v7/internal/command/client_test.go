@@ -120,9 +120,12 @@ func TestCommandHTTPRoutes(t *testing.T) {
 	_, checkpoint := c.PublishCheckpoint(ctx, contract.CheckpointPublication{Machine: "worker", Session: "s"})
 	_, leave := c.Leave(ctx, "worker", true)
 	complete := c.Complete(ctx, contract.AttemptResult{Machine: "worker", Session: "s", Success: true})
+	resident := contract.PipelineWorker{Machine: "worker", Session: "s", Replica: contract.AttemptRef{Job: "resident", Attempt: 1}}
+	_, pull := c.PullPipeline(ctx, contract.PipelinePull{PipelineWorker: resident, Ready: contract.PipelineReady{Protocol: 1, MaxItems: 1}})
+	settle := c.SettlePipeline(ctx, contract.PipelineSettlement{PipelineWorker: resident, Ref: contract.AttemptRef{Job: "item", Attempt: 1}})
 	logs := c.AppendLogs(ctx, contract.LogBatch{Machine: "worker", Session: "s", Chunks: []contract.LogChunk{{Text: "first\nsecond"}}})
 	sleep := c.Sleep(ctx, contract.SleepNotice{Machine: "worker", Session: "s"})
-	if err := errors.Join(evidence, check, checkpoint, leave, complete, logs, sleep); err != nil {
+	if err := errors.Join(evidence, check, checkpoint, leave, complete, pull, settle, logs, sleep); err != nil {
 		t.Fatal(err)
 	}
 

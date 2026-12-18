@@ -30,6 +30,7 @@ func (q decision) stageTick() ([]machineLoss, error) {
 	var lost []machineLoss
 	err := q.change(func(w *txn) error {
 		lost = q.tickMachines(w)
+		q.tickPipelineItems(w)
 		return nil
 	})
 	return lost, err

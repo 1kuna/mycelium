@@ -69,6 +69,7 @@ type planExecution struct {
 	workers                            []string
 	plan                               contract.Plan
 	refusal                            error
+	residents                          map[string]pipelineDefinition
 }
 
 func readPlan(v *paged.View, term uint64) (planHistory, error) {
@@ -122,6 +123,13 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 			return err
 		}
 	} else {
+		var residents *txn
+		if e.returned {
+			residents, err = p.prepareResidents(v, q, f, state.staging)
+			if err != nil {
+				return err
+			}
+		}
 		d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
 			p.write, err = q.stage(func(w *txn) error { w.custody = &custodyEffects{seed: f.Seed}; return fn(w) })
 			return err
@@ -131,6 +139,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 			return err
 		}
 		publish()
+		p.mergeResidents(residents)
 		h.remember(q.plan)
 		h.Spells = nil
 		p.workers = slices.Sorted(maps.Keys(q.machines))
@@ -146,7 +155,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 	p.history, p.historyState = string(data), h
 	if w := p.write; w != nil {
 		for _, id := range slices.Sorted(maps.Keys(w.jobs)) {
-			if p.rows[id] != nil {
+			if p.rows[id] != nil || p.residents[id].row.ID != "" {
 				p.jobs = append(p.jobs, id)
 			}
 		}
@@ -613,6 +622,20 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	}
 	if n < len(p.jobs) {
 		id := p.jobs[n]
+		step := jobStep{jobProgress: &jobProgress{Events: uint64(n)}, tx: t, v: t.Batch().View(), now: w.now, f: f, c: c}
+		if d, ok := p.residents[id]; ok {
+			done, err := d.write(&step)
+			if err != nil || !done {
+				c.After.Ordinal--
+				return false, err
+			}
+			c.After.Seq = 0
+			d.row.Job = *w.jobs[id]
+			if a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: d.row.Attempt})); a != nil {
+				step.grant.Attempt = *a
+			}
+			return false, step.insertPipelineJob(d.row, w.notes[id])
+		}
 		row := *p.rows[id]
 		row.Job = *w.jobs[id]
 		row.WorkerUpdated = true
@@ -641,7 +664,6 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 				return false, err
 			}
 		}
-		step := jobStep{jobProgress: &jobProgress{Events: uint64(n)}, tx: t, v: t.Batch().View(), now: w.now, f: f, c: c}
 		return false, step.persist(row, w.before[id], w.notes[id], a, 0)
 	}
 	n -= len(p.jobs)

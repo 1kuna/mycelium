@@ -48,11 +48,14 @@ func jobPayloads(j *pagedJob) []payloadGroup {
 		{j.OutputRef, []paged.Space{paged.Output, paged.Name}},
 		{j.CheckpointRef, []paged.Space{paged.Checkpoint, paged.LaunchFiles}},
 	}
-	if j.Parent == "" {
+	if j.Parent == "" || pipelineTask(&j.Job) {
 		groups = append(groups,
 			payloadGroup{j.SpecRef, []paged.Space{paged.JobSpec, paged.Manifest, paged.SharedInput, paged.Shadow, paged.Mapping, paged.Source, paged.Declaration, paged.LaunchFiles}},
 			payloadGroup{j.DependencyRef, []paged.Space{paged.Dependency, paged.LaunchFiles}},
-			payloadGroup{j.FamilyRef, []paged.Space{paged.Family}},
+			payloadGroup{j.FamilyRef, []paged.Space{paged.Family}})
+	}
+	if j.Parent == "" && !pipelineResident(&j.Job) {
+		groups = append(groups,
 			payloadGroup{j.ProjectRef, []paged.Space{paged.Target}},
 			payloadGroup{j.TargetRef, []paged.Space{paged.Target}})
 	}

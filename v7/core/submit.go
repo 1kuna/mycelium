@@ -32,6 +32,9 @@ const piecePrefix = ".myce-pieces/"
 // (project, submission_key). The binding is committed before the reply.
 func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
 	a := foldSubmission(r)
+	if a.submitted.Pipeline != nil {
+		return q.submitPipeline(ctx, a)
+	}
 	local := q.local()
 	q.mu.Lock()
 	if j, err := local.replay(a); j != nil || err != nil {
@@ -847,7 +850,7 @@ func pinsOf(s contract.Spec) (host, device string) {
 // compatibility checks used by placement. Caller holds q.mu.
 func (q *Queue) staticJob(s contract.Spec) contract.JobView {
 	host, device := pinsOf(s)
-	v := contract.JobView{Allowed: q.allowedMachines(s), Excluded: s.ExcludedMachines, PinHost: host, PinDevice: device}
+	v := contract.JobView{ResidentStage: s.AuthoringOrigin == "pipeline_replica", Allowed: q.allowedMachines(s), Excluded: s.ExcludedMachines, PinHost: host, PinDevice: device}
 	setDisk(&v, &store.Job{Spec: s})
 	return v
 }

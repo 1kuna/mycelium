@@ -21,6 +21,11 @@ func SeedExpiryKey() paged.Key { return JobLinksKey(0) }
 type JobLinks [3][sha256.Size]byte
 
 func References(j *PagedJob, supersedes string) JobLinks {
+	// Resident recipes cannot supersede a job. Use that reference slot
+	// to keep their pipeline alive through the last resident release.
+	if j.Pipeline != nil && j.Pipeline.Launch != nil {
+		supersedes = j.Pipeline.Pipeline
+	}
 	var dependency string
 	if j.Spec.After != nil {
 		dependency = j.Spec.After.Job

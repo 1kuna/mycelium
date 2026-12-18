@@ -281,7 +281,7 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 		return sub, err
 	}
 	if !adapter {
-		return decodeBatch(data)
+		return decodeBatch(data, path)
 	}
 	p, root, err := decodeEntry(data, path, entry, platform)
 	if err != nil {
@@ -456,10 +456,10 @@ func Batch(path string) (contract.Submission, error) {
 	if err != nil {
 		return contract.Submission{}, err
 	}
-	return decodeBatch(data)
+	return decodeBatch(data, path)
 }
 
-func decodeBatch(data []byte) (contract.Submission, error) {
+func decodeBatch(data []byte, path string) (contract.Submission, error) {
 	var s spec
 	if err := strict(data, &s); err != nil {
 		return contract.Submission{}, err
@@ -469,6 +469,11 @@ func decodeBatch(data []byte) (contract.Submission, error) {
 	}
 	s.AuthoringOrigin = "job_spec"
 	out := contract.Submission{Spec: s.contract(), LocalInputs: s.Inputs}
+	if s.Pipeline != nil {
+		var err error
+		out.Spec.Pipeline, err = s.Pipeline.lower(path)
+		return out, err
+	}
 	return out, nil
 }
 
@@ -550,6 +555,6 @@ func Check(path, entry string) error {
 		}
 		return nil
 	}
-	_, err = decodeBatch(data)
+	_, err = decodeBatch(data, path)
 	return err
 }

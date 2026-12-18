@@ -6,6 +6,9 @@ func (j Job) FailureAction() string {
 	if j.Next != "" {
 		return j.Next
 	}
+	if len(j.PipelineTasks) != 0 {
+		return "check the failed task-stage IDs in myce status " + j.ID + " --json, then resubmit with a new key after fixing the reported causes"
+	}
 	// A saved hold describes a past wait. Its action applied to a live job.
 	if j.DiagnosticCode == "give_up_at_reached" || len(j.PieceHolds) > 0 {
 		if j.Batch != nil {
@@ -14,6 +17,13 @@ func (j Job) FailureAction() string {
 		return "after all reported blockers clear, resubmit with a new key, a future give_up_at and --supersedes " + j.ID
 	}
 	switch j.DiagnosticCode {
+	case "pipeline_task_failed":
+		if j.Pipeline != nil && len(j.Pipeline.Attempts) > 0 {
+			replica := j.Pipeline.Attempts[len(j.Pipeline.Attempts)-1].Replica.Job
+			return "fix the reported cause before resubmitting, using myce logs " + replica + " for the resident log"
+		}
+	case "task_deadline":
+		return "review the task deadline and resubmit with a new key"
 	case "infrastructure_retries_exhausted":
 		if j.ResumeFiles != nil {
 			return "check fleet health and resume from the retained checkpoint once the infrastructure is repaired"

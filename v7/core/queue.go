@@ -442,7 +442,9 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	for id, j := range q.jobs {
-		q.compile(id, j.Spec)
+		if !pipelineTask(j) {
+			q.compile(id, j.Spec)
+		}
 	}
 	return nil
 }
@@ -452,6 +454,9 @@ func (q *Queue) load(tx *store.Tx) error {
 // needs) has no variants. The next tick settles the queued job as failed.
 func (q *Queue) compile(id string, s contract.Spec) {
 	v, err := q.cfg.Variants(s, q.extensionFor(s))
+	if s.AuthoringOrigin == "pipeline_replica" {
+		v = residentVariants(v)
+	}
 	q.variants[id] = v
 	delete(q.specRefusals, id)
 	if err != nil {
@@ -845,7 +850,7 @@ func (w *txn) install() {
 			delete(q.pieces, id)
 			delete(q.specRefusals, id)
 		} else {
-			if _, ok := q.variants[id]; !ok || w.before[id].State == "" {
+			if _, ok := q.variants[id]; !pipelineTask(j) && (!ok || w.before[id].State == "") {
 				q.compile(id, j.Spec)
 			}
 			q.jobs[id] = j

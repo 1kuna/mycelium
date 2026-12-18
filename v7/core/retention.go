@@ -958,6 +958,23 @@ func eligibleRow(v *paged.View, row int64, cutoff time.Time, names func() (jobNa
 	} else if !errors.Is(err, paged.ErrMissing) {
 		return j, false, err
 	}
+	if pipelineTask(&j.Job) {
+		for _, lease := range j.Pipeline.Attempts {
+			if lease.DeletedAt != nil {
+				if !lease.DeletedAt.Before(cutoff) {
+					return j, false, nil
+				}
+				continue
+			}
+			a, ok, err := readAttemptControl(v, lease.Replica)
+			if err != nil {
+				return j, false, err
+			}
+			if ok && !expiredAttempt(&a.Attempt, cutoff) {
+				return j, false, nil
+			}
+		}
+	}
 	attempts := map[int]bool{}
 	err = store.LookupRows(v, store.Attempts, "job", j.ID, func(n int64) error {
 		a, err := attemptRow(v, n)

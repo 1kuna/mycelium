@@ -431,6 +431,8 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 	switch op {
 	case command.Submit, command.SubmitNotify, command.Replicas, command.QueueReplicas:
 		return m.verifySubmission(ctx, body.(contract.SubmitRequest))
+	case command.PipelineSettle:
+		return m.verifyPipelineSettlement(ctx, body.(contract.PipelineSettlement))
 	case command.Complete:
 		files, field = resultFiles(body.(contract.AttemptResult)), "outputs"
 	case command.PublishCheckpoint:

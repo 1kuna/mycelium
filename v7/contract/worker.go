@@ -733,6 +733,7 @@ type LaunchPermit struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
+	Pipeline *PipelineLaunch `json:"pipeline,omitempty"`
 	// Local to the worker. Only a verified pin can supply file paths.
 	InputFile            string         `json:"-"`
 	Pin                  *LaunchVersion `json:"-"`
@@ -791,6 +792,7 @@ type AttemptResult struct {
 	StartedAt       *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
 	StopKind        StopCause           `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading  `json:"memory_at_stop,omitempty"`
+	RefusedDisk     *DiskRetry          `json:"refused_disk,omitempty"`
 	RefusedRAM      *RAMRetry           `json:"refused_ram,omitempty"`
 	PeakSamples     map[string]uint64   `json:"peak_samples,omitempty"`
 	MemoryStopAt    time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited

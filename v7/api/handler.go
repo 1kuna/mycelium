@@ -31,6 +31,7 @@ import (
 // Options configures the handler. Join, Fleet and Dev are mounted only when
 // set; Resolve and Portability likewise.
 type Options struct {
+	Pipeline        contract.PipelineControl
 	Cluster         *contract.QueueCluster
 	WorkerTransfer  contract.WorkerTransfer
 	Token           string
@@ -52,7 +53,7 @@ type Options struct {
 // and environment files above it travel through the file store
 // (files_ref) instead. Streamed bodies (tus PATCH) never pass through it:
 // package files writes them to disk as they arrive.
-const maxBody = 64 << 20
+const maxBody = contract.RequestBodyLimit
 
 // Handler serves every route. q is the queue authority, b the file store.
 func Handler(q contract.Queue, b contract.Blobs, o Options) http.Handler {

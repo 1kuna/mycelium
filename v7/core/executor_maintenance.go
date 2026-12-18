@@ -108,6 +108,9 @@ func (a *adminCommand) prepareTick(q *Queue, f command.Facts) error {
 	w, err := s.stage(q, func(w *txn) error {
 		w.custody = &custodyEffects{seed: f.Seed}
 		q.tickTimers(w, nil)
+		if a.returned {
+			q.tickPipelineItems(w)
+		}
 		return nil
 	})
 	if err != nil || w == nil {

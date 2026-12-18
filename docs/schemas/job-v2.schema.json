@@ -3291,6 +3291,18 @@
           "$ref": "#/$defs/payloadDiskWait",
           "x-contract": "diagnostic"
         },
+        "pipeline": {
+          "$ref": "#/$defs/PipelineJob"
+        },
+        "pipeline_tasks": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "type": "object"
+        },
         "placement": {
           "$ref": "#/$defs/PlacementDecision",
           "x-contract": "diagnostic"
@@ -4735,6 +4747,94 @@
         "reason"
       ],
       "type": "object"
+    },
+    "PipelineJob": {
+      "properties": {
+        "attempts": {
+          "items": {
+            "$ref": "#/$defs/PipelineTaskAttempt"
+          },
+          "type": "array"
+        },
+        "pipeline": {
+          "type": "string"
+        },
+        "ready_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pipeline",
+        "stage"
+      ],
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "PipelineTaskAttempt": {
+      "properties": {
+        "deleted_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "leased_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "replica": {
+          "properties": {
+            "attempt": {
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "attempt"
+          ],
+          "type": "object",
+          "unevaluatedProperties": false
+        },
+        "timing": {
+          "properties": {
+            "finished_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "input_ready_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "started_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "type": "object",
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "replica",
+        "machine",
+        "leased_at"
+      ],
+      "type": "object",
+      "unevaluatedProperties": false
     },
     "PlacementCoverage": {
       "properties": {

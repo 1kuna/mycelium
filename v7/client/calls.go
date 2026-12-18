@@ -145,3 +145,13 @@ func (c *Client) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 func (c *Client) Sleep(ctx context.Context, n contract.SleepNotice) error {
 	return c.worker(ctx, "/api/workers/sleep", n, nil)
 }
+
+func (c *Client) PullPipeline(ctx context.Context, r contract.PipelinePull) (contract.PipelineLeases, error) {
+	var out contract.PipelineLeases
+	err := c.worker(ctx, "/api/workers/pipeline/pull", r, &out)
+	return out, err
+}
+
+func (c *Client) SettlePipeline(ctx context.Context, r contract.PipelineSettlement) error {
+	return c.worker(ctx, "/api/workers/pipeline/settle", r, nil)
+}

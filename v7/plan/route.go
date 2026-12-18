@@ -651,6 +651,8 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 	inv := &m.Inventory
 	lane, ok := inv.Lane(v.Target)
 	switch {
+	case jv.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
+		return "worker does not support resident stages on this target"
 	case !ok:
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):

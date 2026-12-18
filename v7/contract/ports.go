@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+// RequestBodyLimit bounds a JSON control request, including a recovered
+// resident settlement. File contents travel separately through the store.
+const RequestBodyLimit = 64 << 20
+
 // ---- Queue: implemented by package core, called by package api ---------
 
 // Queue is the queue authority. Every method is one short transaction or

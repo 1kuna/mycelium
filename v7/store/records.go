@@ -11,6 +11,9 @@ import (
 
 // Job stores facts, including the final wait diagnosis of an expired job.
 type Job struct {
+	Pipeline      *PipelineMember              `json:"pipeline,omitempty"`
+	PipelineTasks map[string]map[string]string `json:"pipeline_tasks,omitempty"`
+
 	Opening              *contract.Opening `json:"opening,omitempty"`
 	PagedCheckpointBytes uint64            `json:"-"` // one installed resume copy
 	PagedFileBytes       uint64            `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
@@ -82,6 +85,15 @@ type Job struct {
 	Dependency *contract.DependencyState `json:"dependency,omitempty"`
 }
 
+// PipelineMember links a stage's ordinary resident jobs and logical item jobs.
+type PipelineMember struct {
+	contract.PipelineJob
+	Index  int                      `json:"index"`
+	Units  int                      `json:"units,omitempty"`
+	Inputs []string                 `json:"inputs,omitempty"`
+	Launch *contract.PipelineLaunch `json:"launch,omitempty"`
+}
+
 // PieceHold is the pause a piece of fan-out p holds while p is paused: p's
 // own pause, naming p as the parent whose resume (or timer) resumes the
 // piece. It is nil unless p is paused. Every way a piece reaches the queue
@@ -119,6 +131,10 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	PipelineParent     string     `json:"pipeline_parent,omitempty"`
+	PipelineReadyAt    *time.Time `json:"pipeline_ready_at,omitempty"`
+	PipelineDispatched bool       `json:"pipeline_dispatched,omitempty"`
+
 	PlannedOn     contract.PlanSample              `json:"planned_on,omitzero"`
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`

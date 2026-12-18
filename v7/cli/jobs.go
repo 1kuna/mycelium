@@ -114,6 +114,9 @@ func status(ctx context.Context, s stdio, args []string) error {
 			_, err = fmt.Fprintln(s.out, waitLine(contract.WaitState{ID: j.ID, State: j.State, Reason: j.Reason, Hold: j.Hold, PieceHolds: j.PieceHolds}))
 		}
 	}
+	if err == nil {
+		err = printPipelines(s.out, view.Pipelines)
+	}
 	for _, row := range view.Replicas {
 		if err != nil {
 			return err

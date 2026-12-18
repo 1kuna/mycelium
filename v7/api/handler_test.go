@@ -312,6 +312,7 @@ func allRoutes() []string {
 		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability,
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
 		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteComplete,
+		contract.RoutePipelinePull, contract.RoutePipelineSettle,
 		contract.RouteEvidence, contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RouteCheckpoint, contract.RouteLogBatch, contract.RouteSleep, contract.RouteLeave, contract.RouteHostOff,
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RoutePolicySet, contract.RouteParityList, contract.RouteParityAdd,
@@ -561,6 +562,10 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 	whole := true
 	hold := contract.Reason{Code: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Clears: "the producer finishes", By: &at, Next: "wait", Detail: "d", Machine: "m1"}.Hold()
 	j := contract.Job{
+		PipelineTasks: map[string]map[string]string{"task": {"stage": "job-id"}},
+		Pipeline: &contract.PipelineJob{Pipeline: "pipeline-id", Stage: "stage", Task: "task", TaskID: "task-id", ReadyAt: &at,
+			Attempts: []contract.PipelineTaskAttempt{{Replica: contract.AttemptRef{Job: "resident", Attempt: 1},
+				Machine: "m1", LeasedAt: at, DeletedAt: &at, Timing: contract.PipelineTiming{InputReadyAt: &at, StartedAt: &at, FinishedAt: &at}}}},
 		ID: id, State: contract.StateFailed, Revision: 4, Reason: "exit 3", DiagnosticCode: "command_exit",
 		EnvironmentPreparation: &contract.EnvironmentPreparation{Machine: "m1", State: contract.EnvironmentFailed, Detail: "build failed", RetryAt: &at},
 		VariantAdvice:          []string{"test another variant"},

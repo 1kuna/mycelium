@@ -82,6 +82,8 @@ const (
 	RenewFileRetention       Op = 64
 	UpgradeFileSweep         Op = 65
 	SettleLegacyReplacement  Op = 66
+	PipelinePull             Op = 67
+	PipelineSettle           Op = 68
 )
 
 var (
@@ -127,7 +129,7 @@ const (
 // smuggled through the ordinary request path, including during recovery.
 func (op Op) shape() shape {
 	switch op {
-	case Submit, Replicas, QueueReplicas, CancelKey, AddExtension, SetPolicy,
+	case Submit, Replicas, QueueReplicas, CancelKey, AddExtension, SetPolicy, PipelinePull, PipelineSettle,
 		SetParity, RemoveParity, Checkin, Complete, PublishCheckpoint, AppendLogs,
 		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight, ImportJobHistory, RenewFileRetention, CondemnFiles, FinishFileSweep, UpgradeFileSweep, SettleLegacyReplacement:
 		return body
@@ -251,6 +253,10 @@ func CaptureHTTP(dst io.Writer, pattern string, r *http.Request, epoch uint64, i
 		req.Op = Checkin
 	case contract.RouteComplete:
 		req.Op = Complete
+	case contract.RoutePipelinePull:
+		req.Op = PipelinePull
+	case contract.RoutePipelineSettle:
+		req.Op = PipelineSettle
 	case contract.RouteCheckpoint:
 		req.Op = PublishCheckpoint
 	case contract.RouteLogBatch:

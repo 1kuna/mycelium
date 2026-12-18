@@ -655,6 +655,10 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 	if err != nil || q == nil {
 		return seq, err
 	}
+	if r.Spec.Pipeline != nil {
+		_, files, findings := q.preparePipeline(ctx, a, func(int) string { return "" })
+		return seq, contract.ValidationErrors(findings, q.statAll(ctx, "pipeline.files", false, files))
+	}
 	if err := q.preflightSubmission(ctx, a); err != nil {
 		return 0, err
 	}
@@ -662,6 +666,9 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 }
 
 func (m *Member) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
+	if r.Spec.Pipeline != nil && !m.exec.returned {
+		return contract.Job{}, apiErr(400, "pipeline_unavailable", "resident pipelines require a single-writer queue authority")
+	}
 	req := command.Request{Op: command.Submit}
 	switch {
 	case r.Replicas:

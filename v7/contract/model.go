@@ -55,8 +55,9 @@ func (t ExecutionTarget) On(k MachineKind) ExecutionTarget {
 
 // Inventory changes rarely: on boot, driver change or device fault.
 type Inventory struct {
-	BinarySHA256  string `json:"binary_sha256,omitempty"`
-	WorkerService string `json:"worker_service,omitempty"`
+	ResidentStages bool   `json:"resident_stages,omitempty"`
+	BinarySHA256   string `json:"binary_sha256,omitempty"`
+	WorkerService  string `json:"worker_service,omitempty"`
 
 	Kind        MachineKind     `json:"kind"`
 	Lanes       []ExecutionLane `json:"lanes,omitempty"`
@@ -746,8 +747,9 @@ type LaunchFailure struct {
 }
 
 type JobView struct {
-	Entry     string `json:",omitempty"`
-	PortField string `json:",omitempty"`
+	ResidentStage bool
+	Entry         string `json:",omitempty"`
+	PortField     string `json:",omitempty"`
 
 	Opening       *Opening       `json:",omitempty"`
 	Refused       map[string]int // recent launch refusals by machine for this job
@@ -984,17 +986,18 @@ type Start struct {
 type StopCause string
 
 const (
-	StopPreempt StopCause = "preempt"      // higher tier needs the room (MY-56)
-	StopRank    StopCause = "rank"         // higher-ranked same-tier waiting work (MY-70)
-	StopYield   StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
-	StopMemory  StopCause = "memory"       // memory v2 R4
-	StopOwner   StopCause = "owner"        // owner return / pressure (worker freezes first)
-	StopLeave   StopCause = "leave"
-	StopOff     StopCause = "maintenance"
-	StopUpgrade StopCause = "upgrade"
-	StopCancel  StopCause = "cancel"
-	StopSplit   StopCause = "split" // network-split duplicate (keep the newest save)
-	StopPause   StopCause = "pause" // myce pause --yield
+	StopPreempt  StopCause = "preempt"      // higher tier needs the room (MY-56)
+	StopRank     StopCause = "rank"         // higher-ranked same-tier waiting work (MY-70)
+	StopYield    StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
+	StopMemory   StopCause = "memory"       // memory v2 R4
+	StopOwner    StopCause = "owner"        // owner return / pressure (worker freezes first)
+	StopLeave    StopCause = "leave"
+	StopOff      StopCause = "maintenance"
+	StopUpgrade  StopCause = "upgrade"
+	StopCancel   StopCause = "cancel"
+	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
+	StopPipeline StopCause = "resident_retire"
+	StopPause    StopCause = "pause" // myce pause --yield
 )
 
 type Stop struct {

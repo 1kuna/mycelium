@@ -504,7 +504,9 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 		}
 		q.exts[j.Spec.ExtensionDigest] = *extension
 	}
-	q.compile(j.ID, j.Spec)
+	if !pipelineTask(&j.Job) && len(j.PipelineTasks) == 0 {
+		q.compile(j.ID, j.Spec)
+	}
 	var mappings []string
 	if j.Spec.After != nil {
 		// Both seed conversion and submission write mapping ordinals

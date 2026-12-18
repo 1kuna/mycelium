@@ -238,6 +238,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			var refusedDisk *contract.DiskRetry
 			if refusal != nil {
 				refusedDisk = refusal.RefusedDisk
+			} else if res != nil {
+				refusedDisk = res.RefusedDisk
 			}
 			w.waitForDisk(j, a.Machine, cause, refusedDisk)
 		} else if headroom && cause.Code == contract.CauseMemoryHeadroom {
@@ -441,7 +443,10 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 		if !ok {
 			t = q.pieces[j.ID]
 		}
-		j.PiecesRan = t.ran
+		j.PiecesRan = j.PiecesRan || t.ran
+	}
+	if pipelineResident(j) && state == contract.StateFailed {
+		q.failPipelineStage(w, j)
 	}
 	var next []jobTask
 	if len(j.Children) != 0 {
@@ -895,7 +900,7 @@ func (q *Queue) settleCancel(w *txn, j *store.Job) {
 	if j.State.Terminal() {
 		return
 	}
-	if q.holding(w, j.ID) {
+	if q.holding(w, j.ID) || q.holdsPipelineItem(w, j) {
 		j.State = contract.StateStopping
 		return
 	}
