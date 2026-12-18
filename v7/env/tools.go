@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,6 +67,16 @@ func pinnedTool(name, goos, arch string) (toolRelease, bool) {
 	return toolRelease{}, false
 }
 
+// Redirect targets for tools and wheels can contain signed asset queries.
+// Keep the underlying failure without including the redirected URL in logs.
+func downloadError(err error) error {
+	var failed *url.Error
+	if errors.As(err, &failed) && failed.Err != nil {
+		return failed.Err
+	}
+	return err
+}
+
 // fetchTool downloads a pinned archive. Tests replace it.
 var fetchTool = func(ctx context.Context, url string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -79,11 +90,12 @@ var fetchTool = func(ctx context.Context, url string) (io.ReadCloser, error) {
 		if slices.ContainsFunc(via, func(previous *http.Request) bool { return previous.URL.String() == r.URL.String() }) {
 			return errors.New("tool download returned to an earlier URL before delivering the archive")
 		}
+		r.Header.Del("Referer")
 		return nil
 	}}
 	res, err := c.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, downloadError(err)
 	}
 	if res.StatusCode != http.StatusOK {
 		res.Body.Close()

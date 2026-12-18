@@ -11,7 +11,6 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -312,12 +311,7 @@ func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cach
 	}}
 	resp, err := client.Do(req)
 	if err != nil {
-		// The URL in a redirect error may carry a signed asset query.
-		var failed *url.Error
-		if errors.As(err, &failed) && failed.Err != nil {
-			err = failed.Err
-		}
-		return nil, fmt.Errorf("download public wheel %s: %w", wheel.filename, err)
+		return nil, fmt.Errorf("download public wheel %s: %w", wheel.filename, downloadError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
