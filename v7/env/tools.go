@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -66,6 +68,20 @@ func pinnedTool(name, goos, arch string) (toolRelease, bool) {
 	return toolRelease{}, false
 }
 
+// Redirect targets for tools and wheels can contain signed asset queries.
+// Keep the underlying failure without including the redirected URL in logs.
+func downloadError(err error) error {
+	var failed *url.Error
+	if errors.As(err, &failed) && failed.Err != nil {
+		// net/http quotes the raw Location header when parsing fails.
+		if strings.Contains(failed.Err.Error(), "?") {
+			return errors.New("invalid redirect or download URL")
+		}
+		return failed.Err
+	}
+	return err
+}
+
 // fetchTool downloads a pinned archive. Tests replace it.
 var fetchTool = func(ctx context.Context, url string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -79,11 +95,12 @@ var fetchTool = func(ctx context.Context, url string) (io.ReadCloser, error) {
 		if slices.ContainsFunc(via, func(previous *http.Request) bool { return previous.URL.String() == r.URL.String() }) {
 			return errors.New("tool download returned to an earlier URL before delivering the archive")
 		}
+		r.Header.Del("Referer")
 		return nil
 	}}
 	res, err := c.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, downloadError(err)
 	}
 	if res.StatusCode != http.StatusOK {
 		res.Body.Close()
@@ -117,6 +134,9 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, no
 	defer unlock()
 	dir := filepath.Join(c.root, "tools", r.name+"-"+r.version)
 	exe := filepath.Join(dir, r.name)
+	if r.name == "uv" && c.buildTools != nil {
+		digest = isolatedUVChecksums[runtime.GOOS+"/"+runtime.GOARCH]
+	}
 	expected := digest
 	if expected == "" {
 		receipt, _ := os.ReadFile(exe + ".sha256")
@@ -125,24 +145,9 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, no
 	if expected != "" && fileDigest(ctx, exe) == expected {
 		return exe, nil
 	}
-	body, err := fetchTool(ctx, r.url)
+	bin, err := c.toolBinary(ctx, r, noEvict)
 	if err != nil {
-		return "", fmt.Errorf("pinned %s release did not download: %w", r.name, err)
-	}
-	data, err := io.ReadAll(io.LimitReader(body, 128<<20+1))
-	body.Close()
-	if err != nil {
-		return "", fmt.Errorf("read pinned %s archive: %w", r.name, err)
-	}
-	if len(data) > 128<<20 {
-		return "", fmt.Errorf("pinned %s archive is too large", r.name)
-	}
-	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != r.sha256 {
-		return "", fmt.Errorf("pinned %s archive checksum differs", r.name)
-	}
-	bin, err := archiveFile(data, r.name)
-	if err != nil {
-		return "", fmt.Errorf("pinned %s archive: %w", r.name, err)
+		return "", err
 	}
 	sum := sha256.Sum256(bin)
 	if digest != "" && hex.EncodeToString(sum[:]) != digest {
@@ -177,6 +182,38 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, no
 		return "", err
 	}
 	return exe, os.WriteFile(exe+".sha256", []byte(hex.EncodeToString(sum[:])), 0o600)
+}
+
+func (c *Cache) toolBinary(ctx context.Context, r toolRelease, noEvict bool) ([]byte, error) {
+	// A private install gets its own copy of the verified worker tool.
+	// Keep package downloads and installer state inside the attempt.
+	if r.name == "uv" && c.buildTools != nil {
+		source, err := c.isolatedUV(ctx, noEvict)
+		if err != nil {
+			return nil, err
+		}
+		return os.ReadFile(source.path)
+	}
+	body, err := fetchTool(ctx, r.url)
+	if err != nil {
+		return nil, fmt.Errorf("pinned %s release did not download: %w", r.name, err)
+	}
+	data, err := io.ReadAll(io.LimitReader(body, 128<<20+1))
+	body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read pinned %s archive: %w", r.name, err)
+	}
+	if len(data) > 128<<20 {
+		return nil, fmt.Errorf("pinned %s archive is too large", r.name)
+	}
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != r.sha256 {
+		return nil, fmt.Errorf("pinned %s archive checksum differs", r.name)
+	}
+	bin, err := archiveFile(data, r.name)
+	if err != nil {
+		return nil, fmt.Errorf("pinned %s archive: %w", r.name, err)
+	}
+	return bin, nil
 }
 
 func fileDigest(ctx context.Context, path string) string {

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -58,6 +59,21 @@ func TestPinnedToolWhenPathLacksIt(t *testing.T) {
 	if _, err := c.tool(t.Context(), "npm", os.Getenv("PATH")); err == nil {
 		t.Fatal("npm has no pinned release and is not on PATH")
 	}
+	oldDigest := isolatedUVChecksums[key]
+	t.Cleanup(func() { isolatedUVChecksums[key] = oldDigest })
+	isolatedUVChecksums[key] = fmt.Sprintf("%x", sha256.Sum256(script))
+	for _, scoped := range []*Cache{c.privateCache(t.TempDir()), c.attemptCache(t.TempDir())} {
+		path, err := scoped.tool(t.Context(), "uv", os.Getenv("PATH"))
+		if err != nil || fetches != 2 || !strings.HasPrefix(path, scoped.root+string(filepath.Separator)) {
+			t.Fatalf("private tool: %s %v, %d fetches", path, err, fetches)
+		}
+		if err := os.WriteFile(path, []byte("changed"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(exe); err != nil || !bytes.Equal(got, script) {
+			t.Fatalf("private write changed the worker tool: %v", err)
+		}
+	}
 }
 
 func TestPinnedToolFetchFollowsNewHTTPSRedirects(t *testing.T) {
@@ -67,6 +83,8 @@ func TestPinnedToolFetchFollowsNewHTTPSRedirects(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = original })
 	for _, tc := range []struct{ name, target, finding string }{
 		{name: "long chain"},
+		{name: "timeout", finding: "TLS handshake timeout"},
+		{name: "malformed", target: "https://example.org/%zz?sig=signed-token", finding: "invalid redirect"},
 		{name: "cycle", target: source, finding: "earlier URL"},
 		{name: "downgrade", target: "http://example.org/tool.tar.gz", finding: "off HTTPS"},
 	} {
@@ -74,9 +92,15 @@ func TestPinnedToolFetchFollowsNewHTTPSRedirects(t *testing.T) {
 			calls := 0
 			http.DefaultTransport = wheelTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
+				if calls == 9 && tc.name == "timeout" {
+					return nil, fmt.Errorf("TLS handshake timeout")
+				}
+				if strings.Contains(r.Referer(), "signed-token") {
+					t.Error("forwarded a signed redirect URL")
+				}
 				target := tc.target
 				if calls <= 8 {
-					target = fmt.Sprintf("https://example.org/asset/%d", calls)
+					target = fmt.Sprintf("https://example.org/asset/%d?sig=signed-token", calls)
 				}
 				if calls <= 9 && target != "" {
 					return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {target}}, Body: http.NoBody}, nil
@@ -85,7 +109,7 @@ func TestPinnedToolFetchFollowsNewHTTPSRedirects(t *testing.T) {
 			})
 			body, err := fetchTool(t.Context(), source)
 			if tc.finding != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.finding) || calls != 9 {
+				if err == nil || !strings.Contains(err.Error(), tc.finding) || strings.Contains(err.Error(), "signed-token") || calls != 9 {
 					t.Fatalf("redirect finding: %v, requests %d", err, calls)
 				}
 				return

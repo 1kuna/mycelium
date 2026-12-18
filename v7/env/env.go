@@ -74,7 +74,7 @@ type Cache struct {
 	usersChanged chan struct{}
 	recovered    int // adopted commands can still open paths from either cache layout
 	keyLock      map[string]chan struct{}
-	buildTools   *Cache // pinned tools shared by public and project image builds
+	buildTools   *Cache // worker-owned pinned tools for scoped builds
 	measurements *Cache // attempt-only builds keep size estimates outside the attempt
 
 	viewMu      sync.Mutex // serializes capability proofs
@@ -310,7 +310,7 @@ func readMarker(dir string) (marker, error) {
 // their working trees to retention.
 func (c *Cache) privateCache(root string) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
-	private.sweep, private.measurements = c.sweep, c
+	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
 	return private
 }
 
@@ -325,6 +325,7 @@ func (c *Cache) attemptCache(root string) *Cache {
 		return cache
 	}
 	private := scoped(root, c)
+	private.buildTools = c
 	private.public = scoped(filepath.Join(root, publicCacheDir), c.public)
 	if c.project != nil {
 		private.project = scoped(ProjectWheelCache(root), c.project)
