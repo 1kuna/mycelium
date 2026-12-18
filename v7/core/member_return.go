@@ -143,14 +143,22 @@ func OpenReturnedMember(ctx context.Context, id store.ReplicaID, root paged.Root
 	return m, data, nil
 }
 
-// StartServing begins rebuilding disposable state after the listener has
-// opened. Check-ins and submits already have access to ordered storage.
+// StartServing starts the contact grace and rebuilds disposable state after
+// the listener opens. Check-ins and submits already have ordered storage.
 func (m *Member) StartServing() {
 	owner, ok := m.memberOwner.(*terminalOwner)
 	if !ok || !m.exec.returned {
 		return
 	}
 	owner.start.Do(func() {
+		m.mu.Lock()
+		m.contact.contactMu.Lock()
+		// Allow a full window to reconnect. Ordered decisions still use
+		// the persisted opening time for this term.
+		m.contact.openedAt = m.clock.Now()
+		m.contact.contactMu.Unlock()
+		m.mu.Unlock()
+
 		owner.collector.Go(func() {
 			for owner.ctx.Err() == nil {
 				if err := owner.restoreProjections(); err == nil {

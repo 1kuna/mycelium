@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,30 +26,12 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			e := newEnv(t)
-			dir := t.TempDir()
-			clusterID := [16]byte{42}
-			limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}
-			seed, err := paged.Open(dir, clusterID, limits)
-			must(t, err)
-			must(t, seed.Update(ctx, seed.Current(), paged.Position{Index: 1, Term: 1}, func(*paged.Batch) error { return nil }))
-			root := seed.Current()
-			must(t, seed.RetireWriter(ctx, root))
-			must(t, seed.Close())
+			open, generation := returnedMemberFixture(t, e.cfg)
+			m, _ := open()
 			const version = "same-release"
 			report := workerRound(1)
-			report.ControlBytes, report.Version, report.TerminalGeneration = contract.ControlBytes, version, "returned-launch-fixture"
+			report.ControlBytes, report.Version, report.TerminalGeneration = contract.ControlBytes, version, generation.Generation
 			report.Sample.Sequence = report.Round
-			pub, key, err := ed25519.GenerateKey(rand.Reader)
-			must(t, err)
-			profile := contract.QueueCluster{Cluster: hex.EncodeToString(clusterID[:]), SealKey: pub}
-			generation := contract.TerminalGeneration{Cluster: profile.Cluster, Generation: report.TerminalGeneration, Term: root.Term, Index: root.Index, Sequence: root.Sequence, Root: root.Digest}
-			seal := contract.TerminalSeal{TerminalGeneration: generation, Signature: ed25519.Sign(key, generation.SigningBytes())}
-			m, data, err := OpenReturnedMember(ctx, store.ReplicaID{Member: 1}, root, seal, profile, dir, t.TempDir(), limits, e.cfg, api.Alerts,
-				func(_ command.Op, _ []byte, _ command.Facts, _ func(string, any) (bool, error)) (string, any, json.RawMessage, error) {
-					return "", nil, nil, nil
-				})
-			must(t, err)
-			defer func() { must(t, m.Close()); must(t, data.Close()) }()
 
 			send := func(c contract.Checkin) contract.CheckinReply {
 				t.Helper()
@@ -165,6 +148,160 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			}
 			if count != 1 {
 				t.Fatalf("expected one worker launch diagnosis, got %d", count)
+			}
+		})
+	}
+}
+
+func returnedMemberFixture(t *testing.T, cfg Config) (func() (*Member, func()), contract.TerminalGeneration) {
+	t.Helper()
+	ctx := t.Context()
+	dir := t.TempDir()
+	cluster := [16]byte{42}
+	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}
+	seed, err := paged.Open(dir, cluster, limits)
+	must(t, err)
+	must(t, seed.Update(ctx, seed.Current(), paged.Position{Index: 1, Term: 1}, func(*paged.Batch) error { return nil }))
+	root := seed.Current()
+	must(t, seed.RetireWriter(ctx, root))
+	must(t, seed.Close())
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	must(t, err)
+	profile := contract.QueueCluster{Cluster: hex.EncodeToString(cluster[:]), SealKey: pub}
+	generation := contract.TerminalGeneration{Cluster: profile.Cluster, Generation: "returned-fixture", Term: root.Term, Index: root.Index, Sequence: root.Sequence, Root: root.Digest}
+	seal := contract.TerminalSeal{TerminalGeneration: generation, Signature: ed25519.Sign(key, generation.SigningBytes())}
+	open := func() (*Member, func()) {
+		t.Helper()
+		m, data, err := OpenReturnedMember(ctx, store.ReplicaID{Member: 1}, root, seal, profile, dir, t.TempDir(), limits, cfg, api.Alerts,
+			func(_ command.Op, _ []byte, _ command.Facts, _ func(string, any) (bool, error)) (string, any, json.RawMessage, error) {
+				return "", nil, nil, nil
+			})
+		must(t, err)
+		closeMember := sync.OnceFunc(func() {
+			t.Helper()
+			must(t, m.Close())
+			must(t, data.Close())
+		})
+		t.Cleanup(closeMember)
+		return m, closeMember
+	}
+	return open, generation
+}
+
+func TestReturnedMemberListenerRecoveryGrace(t *testing.T) {
+	for _, scenario := range []string{"adoption", "silent worker"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			e := newEnv(t)
+			open, generation := returnedMemberFixture(t, e.cfg)
+			m, closeMember := open()
+			send := func(c contract.Checkin) contract.CheckinReply {
+				t.Helper()
+				reply, err := m.Checkin(ctx, c)
+				must(t, err)
+				if reply.Binding == nil || reply.Binding.Generation != generation.Generation {
+					t.Fatalf("missing returned binding: %+v", reply)
+				}
+				return reply
+			}
+			next := func(c *contract.Checkin) contract.CheckinReply {
+				t.Helper()
+				c.Round++
+				c.Sample.At, c.Sample.Sequence = e.clock.Now(), c.Round
+				return send(*c)
+			}
+			newReport := func(machine, session, ledger string) contract.Checkin {
+				c := workerRound(0)
+				c.Machine, c.Session, c.Ledger = machine, session, ledger
+				c.ControlBytes, c.TerminalGeneration = contract.ControlBytes, generation.Generation
+				return c
+			}
+			start := func(c *contract.Checkin, offer contract.CheckinReply) contract.AttemptRef {
+				t.Helper()
+				if len(offer.Offers) != 1 {
+					t.Fatalf("expected one launch offer for %s, got %+v", c.Machine, offer)
+				}
+				var body bytes.Buffer
+				must(t, m.FetchLaunch(ctx, contract.LaunchRequest{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, Version: offer.Offers[0]}, &body))
+				c.Staged = offer.Offers
+				d := find(next(c), contract.ActStart)
+				c.Staged = nil
+				if d == nil || d.Permit == nil {
+					t.Fatal("missing bound start permit")
+				}
+				return d.Ref
+			}
+
+			original := newReport("original", "old-session", "original-ledger")
+			next(&original)
+			original.Inventory = nil
+			must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+			job, err := m.Submit(ctx, contract.SubmitRequest{Spec: spec("train")})
+			must(t, err)
+			must(t, m.Tick(ctx))
+			first := start(&original, next(&original))
+			if first != (contract.AttemptRef{Job: job.ID, Attempt: 1}) {
+				t.Fatalf("initial permit: %+v", first)
+			}
+			proof := running(first)
+			proof.LiveTree = true
+			original.Attempts = []contract.AttemptReport{proof}
+			next(&original)
+
+			closeMember()
+			m, _ = open()
+			e.clock.Advance(machineLossGrace) // no check-ins while the listener opens
+			m.StartServing()
+			// The first tick can place work once the startup projection is live.
+			deadline := time.NewTimer(5 * time.Second)
+			defer deadline.Stop()
+			ready := time.NewTicker(time.Millisecond)
+			defer ready.Stop()
+			for m.exec.planner() == nil {
+				select {
+				case <-ready.C:
+				case <-deadline.C:
+					t.Fatal("returned member did not rebuild its startup projection")
+				}
+			}
+
+			e.clock.Advance(machineLossGrace - memberPlanEvery)
+			peer := newReport("peer", "peer-session", "peer-ledger")
+			next(&peer)
+			peer.Inventory = nil
+			must(t, m.Tick(ctx))
+			reply := next(&peer)
+			if len(reply.Offers) != 0 {
+				t.Fatalf("peer received a start permit before the listener's grace elapsed: %+v", start(&peer, reply))
+			}
+			if d := find(reply, contract.ActStart); d != nil {
+				t.Fatalf("peer received a start directive before the listener's grace elapsed: %+v", d.Ref)
+			}
+
+			if scenario == "silent worker" {
+				m.StartServing() // repeated calls must leave the first deadline intact
+				e.clock.Advance(memberPlanEvery)
+				must(t, m.Tick(ctx))
+				if second := start(&peer, next(&peer)); second.Job != job.ID || second.Attempt != 2 {
+					t.Fatalf("expected replacement at the end of grace, got %+v", second)
+				}
+				return
+			}
+
+			adopted := newReport(original.Machine, "new-session", original.Ledger)
+			adopted.PreviousSession, adopted.Attempts = original.Session, original.Attempts
+			accepted := next(&adopted)
+			adopted.Retry = true
+			replayed := send(adopted)
+			for i, reply := range []contract.CheckinReply{accepted, replayed} {
+				if reply.Binding.Replayed != (i == 1) || len(reply.Stale) != 0 || len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil || find(reply, contract.ActStop) != nil {
+					t.Fatalf("adoption check-in changed custody: %+v", reply)
+				}
+			}
+			got, err := m.Job(ctx, job.ID)
+			must(t, err)
+			if got.State != contract.StateRunning || got.Attempt != first.Attempt || got.Starts != 1 || got.Losses != 0 || got.Session != adopted.Session {
+				t.Fatalf("adoption did not preserve the original start: %+v", got)
 			}
 		})
 	}
