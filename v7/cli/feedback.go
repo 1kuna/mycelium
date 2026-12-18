@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
@@ -54,13 +55,16 @@ func feedbackCmd(ctx context.Context, s stdio, args []string) error {
 		if err := feedback.Decode(bytes.NewReader(body), &report.Observation); err != nil {
 			return err
 		}
-		report.Version = Version
+		report.Version, report.Submission = Version, rand.Text()
 		if err := report.Validate(); err != nil {
 			return err
 		}
 	}
 	c, err := a.client()
 	if err != nil {
+		return err
+	}
+	if err := c.CheckFeedbackTransport(); err != nil {
 		return err
 	}
 	outbox, err := state.Pending(c.FeedbackScope())

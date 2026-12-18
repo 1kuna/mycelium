@@ -242,6 +242,10 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		Inputs: contract.FileManifest{"data/in.csv": put([]byte("a,b\n")), "cfg.json": put([]byte("{}"))},
 	}
 	s := NewStager(t.TempDir(), "", q.t, nil)
+	reserved := contract.Launch{Inputs: contract.FileManifest{".myce-inputs.json": launch.Inputs["cfg.json"]}}
+	if _, err := s.Stage(ctx, reserved, t.TempDir()); err == nil || !strings.Contains(causeCode(t, err).Reason, "inputs.json") {
+		t.Fatalf("reserved manifest needs an actionable name: %v", err)
+	}
 	work := t.TempDir()
 	if _, err := s.Stage(ctx, launch, work); err != nil {
 		t.Fatal(err)

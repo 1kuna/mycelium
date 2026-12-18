@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 
 	"mycelium/v7/feedback"
@@ -20,6 +21,9 @@ func (c *Client) FeedbackScope() string {
 
 // SendFeedback makes one attempt. The CLI's durable outbox owns retries.
 func (c *Client) SendFeedback(ctx context.Context, report feedback.Report) error {
+	if err := c.CheckFeedbackTransport(); err != nil {
+		return err
+	}
 	if c.token == "" {
 		return errors.New("feedback requires an authenticated queue")
 	}
@@ -47,6 +51,13 @@ func (c *Client) SendFeedback(ctx context.Context, report feedback.Report) error
 		return errors.New("feedback receipt was not confirmed")
 	}
 	return nil
+}
+
+func (c *Client) CheckFeedbackTransport() error {
+	if c.base.Scheme == "https" || net.ParseIP(c.base.Hostname()).IsLoopback() || c.base.Hostname() == "localhost" {
+		return nil
+	}
+	return errors.New("remote feedback requires an HTTPS queue")
 }
 
 func (c *Client) FeedbackHasCredential(report feedback.Report) bool {

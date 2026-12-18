@@ -104,6 +104,7 @@ func Review(ctx context.Context, dir string) ([]Group, error) {
 		SELECT group_id, id, body, '', '' FROM reports WHERE body IS NOT NULL
 		UNION ALL
 		SELECT group_id, '', '', category, note FROM dispositions
+		WHERE group_id IN (SELECT group_id FROM reports WHERE body IS NOT NULL)
 		ORDER BY group_id, id
 	`)
 	if err != nil {
@@ -155,11 +156,15 @@ func Resolve(ctx context.Context, dir, group string, ids []string, d Disposition
 		return err
 	}
 	defer tx.Rollback()
+	query := "UPDATE reports SET body = NULL WHERE id = ? AND group_id = ? AND body IS NOT NULL"
+	if d.Category == "unresolved-evidence" {
+		query = "UPDATE reports SET body = body WHERE id = ? AND group_id = ? AND body IS NOT NULL"
+	}
 	for _, id := range ids {
 		if !feedback.ValidID(id) {
 			return errors.New("invalid reviewed report ID")
 		}
-		result, err := tx.ExecContext(ctx, "UPDATE reports SET body = NULL WHERE id = ? AND group_id = ? AND body IS NOT NULL", id, group)
+		result, err := tx.ExecContext(ctx, query, id, group)
 		if err != nil {
 			return err
 		}

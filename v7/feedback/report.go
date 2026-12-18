@@ -32,7 +32,8 @@ type Observation struct {
 
 type Report struct {
 	Observation
-	Version string `json:"version"`
+	Version    string `json:"version"`
+	Submission string `json:"submission"`
 }
 
 type Receipt struct {
@@ -70,8 +71,8 @@ func (r *Report) Validate() error {
 			return fmt.Errorf("%s must be a single line of at most 500 bytes", f.name)
 		}
 	}
-	if !identifier.MatchString(r.Version) || (r.Job != "" && !identifier.MatchString(r.Job)) {
-		return errors.New("version and optional job reference must be identifiers")
+	if !identifier.MatchString(r.Submission) || !identifier.MatchString(r.Version) || (r.Job != "" && !identifier.MatchString(r.Job)) {
+		return errors.New("submission, version and optional job reference must be identifiers")
 	}
 	b, _ := json.Marshal(r)
 	if len(b) > BodyLimit {
@@ -96,7 +97,7 @@ func (r Report) GroupID() string {
 // Contains checks authored fields before a credential can reach either spool.
 func (r Report) Contains(text string) bool {
 	for _, value := range []string{r.Outcome, r.Observed, r.Impact, r.Expectation,
-		r.Workaround, r.Job, r.Suggestion, r.Topic, r.Version} {
+		r.Workaround, r.Job, r.Suggestion, r.Topic, r.Version, r.Submission} {
 		if strings.Contains(value, text) {
 			return true
 		}

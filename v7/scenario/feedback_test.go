@@ -101,9 +101,21 @@ func TestFeedbackPrivateRetryAndReview(t *testing.T) {
 		t.Fatalf("second client flushed first client's outbox: %s", got)
 	}
 	setHome(homeA)
+	origin, err := client.New(client.Config{Queue: proxy.URL, Token: f.token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbox, err := state.Pending(origin.FeedbackScope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := outbox.Read(pending.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mode.Store(2)
-	if again := submit(one, "pending"); again != pending {
-		t.Fatalf("ambiguous retry changed receipt: %+v", again)
+	if err := origin.SendFeedback(t.Context(), original); err == nil {
+		t.Fatal("lost receipt counted as confirmed")
 	}
 	mode.Store(0)
 
@@ -114,7 +126,7 @@ func TestFeedbackPrivateRetryAndReview(t *testing.T) {
 		retries.Go(func() {
 			c, err := client.New(client.Config{Queue: proxy.URL, Token: f.token})
 			if err == nil {
-				err = c.SendFeedback(t.Context(), feedback.Report{Observation: one, Version: cli.Version})
+				err = c.SendFeedback(t.Context(), original)
 			}
 			if err != nil {
 				t.Error(err)
@@ -147,24 +159,45 @@ func TestFeedbackPrivateRetryAndReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.SendFeedback(t.Context(), feedback.Report{Observation: one, Version: cli.Version}); err != nil {
+	if err := c.SendFeedback(t.Context(), original); err != nil {
 		t.Fatal(err)
 	}
 	if got := review(); len(got) != 1 || len(got[0].Reports) != 1 {
 		t.Fatalf("resolved retry restored evidence: %+v", got)
 	}
+	run("", "resolve", groups[0].ID, second.ID, "--category", "discoverability",
+		"--note", "Verified multi-job wait from the command help.", "--db", db)
+	if got := review(); len(got) != 0 {
+		t.Fatalf("resolved group still consumes review output: %+v", got)
+	}
+	t.Setenv("MYCE_QUEUE", f.srv.URL)
+	repeat := submit(one, "received")
+	if repeat.ID == pending.ID {
+		t.Fatal("an independent recurrence reused the original receipt")
+	}
+	run("", "resolve", group, repeat.ID, "--category", "unresolved-evidence", "--note", "Recheck current help", "--db", db)
+	if got := review(); len(got) != 1 || len(got[0].Reports) != 1 || got[0].Reports[0].ID != repeat.ID {
+		t.Fatalf("unresolved recurrence disappeared: %+v", got)
+	}
 }
 
 func TestFeedbackDoesNotExposeReportsOverHTTP(t *testing.T) {
 	f := newFleet(t)
+	remote, err := client.New(client.Config{Queue: "http://example.invalid", Token: f.token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.CheckFeedbackTransport(); err == nil {
+		t.Fatal("remote plaintext feedback permitted")
+	}
 	for _, check := range []struct {
 		method, token, body string
 		status              int
 	}{
 		{http.MethodPost, "", `{}`, http.StatusUnauthorized},
 		{http.MethodGet, f.token, "", http.StatusMethodNotAllowed},
-		{http.MethodPost, f.token, `{"outcome":"a","observed":"b","impact":"c","version":"dev","raw_log":"private marker"}`, http.StatusBadRequest},
-		{http.MethodPost, f.token, `{"outcome":"a","observed":"b","impact":"` + f.token + `","version":"dev"}`, http.StatusBadRequest},
+		{http.MethodPost, f.token, `{"outcome":"a","observed":"b","impact":"c","version":"dev","submission":"example","raw_log":"private marker"}`, http.StatusBadRequest},
+		{http.MethodPost, f.token, `{"outcome":"a","observed":"b","impact":"` + f.token + `","version":"dev","submission":"example"}`, http.StatusBadRequest},
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), check.method, f.srv.URL+feedback.Path, strings.NewReader(check.body))
 		if err != nil {

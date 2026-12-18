@@ -54,9 +54,10 @@ a folder too large for the store (`limit_exceeded`).
 
 ### Folder and glob outputs
 
-The worker stages inputs into the [work folder](jobs.md#what-a-job-sees) and
-lists their names in `.myce-inputs.json` there. Folder and glob outputs skip
-those inputs and every name starting `.myce-`, which outputs cannot use. A
+The worker tracks inputs in the launch record. If your program needs a list
+in the [work folder](jobs.md#what-a-job-sees), supply an ordinary input such
+as `inputs.json`. Top-level names starting `.myce-` are reserved.
+Folder and glob outputs skip staged inputs and reserved names. A
 folder holding only staged inputs therefore fails as `empty_folder`. To
 return an input, name it as a single-file output.
 
