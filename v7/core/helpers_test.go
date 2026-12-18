@@ -232,7 +232,11 @@ func (e *env) checkin(machine, session string, reports ...contract.AttemptReport
 // which may be earlier than its arrival.
 func (e *env) checkinAt(at time.Time, machine, session string, reports ...contract.AttemptReport) contract.CheckinReply {
 	e.t.Helper()
-	inv := inventory
+	return e.checkinInventory(at, machine, session, inventory, reports...)
+}
+
+func (e *env) checkinInventory(at time.Time, machine, session string, inv contract.Inventory, reports ...contract.AttemptReport) contract.CheckinReply {
+	e.t.Helper()
 	r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: session, Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
 		Sample: contract.Sample{At: at, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}})
 	if err != nil {

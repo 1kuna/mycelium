@@ -269,6 +269,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.Allowed, v.Excluded = q.allowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.Recheck = len(s.ExtensionCheck) > 0
+	v.LegacyTools = q.legacyPlacement
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
 	// A save resumes on the target that wrote it and those its
