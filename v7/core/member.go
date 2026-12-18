@@ -43,10 +43,11 @@ type Member struct {
 	retentionPass   sync.Mutex
 	retentionPace   retentionPace
 	retentionStatus atomic.Pointer[contract.RecordRetentionHealth]
-	planned         time.Time // last ordered plan; ticks plan at most every memberPlanEvery
+	planned         time.Time // start of the last successful plan
+	planCost        time.Duration
 }
 
-// Coalesce placement work independently of timer and loss checks.
+// Periodic fallback for changes without an explicit placement signal.
 const memberPlanEvery = 5 * time.Second
 
 func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store, scratch string, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, error) {
