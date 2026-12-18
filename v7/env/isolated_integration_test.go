@@ -630,7 +630,7 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 			// uv removes its partial extraction before exiting, so the
 			// volume looks nearly empty afterwards.
 			runner.fail = true
-			fmt.Fprintln(spec.Logs, "No space left on device")
+			fmt.Fprintln(spec.Logs, "Git operation failed\nfatal: cannot create directory: No\n      space left on device")
 			return os.Remove(f.Name())
 		}
 		if err != nil {
