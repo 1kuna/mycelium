@@ -641,10 +641,15 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 // refused.
 func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 	for _, c := range []struct {
-		name         string
-		first, again bool // whole devices
-		refused      bool
-	}{{"both in part", false, false, false}, {"beside a whole holder", true, false, true}, {"wanting it whole", false, true, true}} {
+		name              string
+		first, again      bool // whole devices
+		refused, draining bool
+	}{
+		{name: "both in part"},
+		{name: "log drain after exit", draining: true},
+		{name: "beside a whole holder", first: true, refused: true},
+		{name: "wanting it whole", again: true, refused: true},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
 			ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
@@ -657,6 +662,16 @@ func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, card(c.first))}})
 			h.cycle()
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			var exitAt time.Time
+			if c.draining {
+				h.clock.Advance(time.Second)
+				exitAt = h.clock.Now()
+				proc := h.runner.proc(0)
+				proc.mu.Lock()
+				proc.treeExit = exitAt
+				proc.mu.Unlock()
+				h.clock.Advance(time.Second)
+			}
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref2, card(c.again))}})
 			h.cycle()
 			if !c.refused {
@@ -665,12 +680,19 @@ func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 				h.runner.proc(1).exit(contract.Exit{})
 				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 				h.clock.Advance(time.Second)
-				h.runner.proc(0).exit(contract.Exit{})
+				h.runner.proc(0).exit(contract.Exit{At: exitAt})
 				h.until(func() bool { result, ok := h.api.result(); return ok && result.Ref == ref1 }, false)
 				h.api.mu.Lock()
 				defer h.api.mu.Unlock()
 				for _, result := range h.api.results {
-					if result.DeviceOverlap == nil || *result.DeviceOverlap != 2*time.Second {
+					want := 2 * time.Second
+					if c.draining {
+						want = 0
+						if result.Ref == ref1 && result.Run != time.Second {
+							t.Errorf("log drain inflated run to %v", result.Run)
+						}
+					}
+					if result.DeviceOverlap == nil || *result.DeviceOverlap != want {
 						t.Fatalf("device overlap includes post-exit custody: %+v", result)
 					}
 				}

@@ -318,6 +318,18 @@ func TestDeviceOverlapRequiresMatchedEvidence(t *testing.T) {
 	if d := measure(est); d.Solo.Round(time.Millisecond) != 8*time.Second || d.Shared.Round(time.Millisecond) != 32*time.Second || d != measure(BuildCommitted(nil, series)) {
 		t.Fatalf("lost paired measurements across retention: %+v", d)
 	}
+	for i := 1; i < len(series); i += 2 {
+		tiny := time.Millisecond
+		series[i].DeviceOverlap = &tiny
+	}
+	if d := measure(BuildCommitted(nil, series)); d.Shared != 0 {
+		t.Fatalf("incidental overlap established a penalty: %+v", d)
+	}
+	m.Inventory.Devices = []contract.Device{{Platform: "cuda", Fingerprint: "fast"}, {Platform: "cuda", Fingerprint: "slow"}}
+	if d := measure(est); d.Shared != 0 {
+		t.Fatalf("pooled unlike devices: %+v", d)
+	}
+	m.Inventory.Devices = nil
 	m.Inventory.Fingerprint = "new"
 	if d := measure(est); d.Shared != 0 {
 		t.Fatalf("changed hardware inherited contention: %+v", d)

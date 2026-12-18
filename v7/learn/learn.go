@@ -55,8 +55,12 @@ func (m *moments) samples() float64 { return m.W * m.W / m.W2 }
 // spread includes the uncertainty of the mean itself (mean/sqrt(n)), so a
 // single sample's spread is the sample, as the design asks.
 func (m *moments) spread() float64 {
+	return m.spreadFor(m.samples())
+}
+
+func (m *moments) spreadFor(samples float64) float64 {
 	mean := m.mean()
-	return math.Sqrt(max(0, m.S2/m.W-mean*mean) + mean*mean/m.samples())
+	return math.Sqrt(max(0, m.S2/m.W-mean*mean) + mean*mean/samples)
 }
 
 // route is everything learned for one work and variant in one scope: one
@@ -96,15 +100,35 @@ func (r *route) observeDevice(o *contract.Observation) {
 	}
 }
 
+// Host-level summaries cannot distinguish contention from different cards.
+func comparableCards(devices []contract.Device, platform string) bool {
+	var first *contract.Device
+	for i := range devices {
+		d := &devices[i]
+		if d.Platform != platform {
+			continue
+		}
+		if first == nil {
+			first = d
+		} else if d.Fingerprint == "" || first.Fingerprint != d.Fingerprint || first.MemoryBytes != d.MemoryBytes {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *deviceRuns) timing(fingerprint string) contract.DeviceTiming {
 	if d == nil || d.Fingerprint != fingerprint || !d.Solo.known() || !d.Shared.known() {
 		return contract.DeviceTiming{}
 	}
 	solo, shared := d.Solo.mean(), d.Shared.mean()
-	if shared-solo <= d.Solo.spread()+d.Shared.spread() {
+	// Equal tiny weights have the same effective count as full runs.
+	// Limit confidence to the accumulated equivalent fully shared runs.
+	spread := d.Shared.spreadFor(min(d.Shared.samples(), d.Shared.W))
+	if shared-solo <= d.Solo.spread()+spread {
 		return contract.DeviceTiming{}
 	}
-	return contract.DeviceTiming{Solo: secs(solo), Shared: secs(shared), SoloSpread: secs(d.Solo.spread()), SharedSpread: secs(d.Shared.spread())}
+	return contract.DeviceTiming{Solo: secs(solo), Shared: secs(shared), SoloSpread: secs(d.Solo.spread()), SharedSpread: secs(spread)}
 }
 
 // window is memory v2's per-pool expected peak state for one work on one
@@ -498,7 +522,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
 		out.SaveTime = secs(r.Save.mean())
 	}
-	if exact != nil && v.Cards == 1 && !v.Exclusive {
+	if exact != nil && exact.Device != nil && v.Cards == 1 && !v.Exclusive && comparableCards(m.Inventory.Devices, v.Target.Platform) {
 		out.DeviceTiming = exact.Device.timing(m.Inventory.Fingerprint)
 	}
 	out.Setup = e.setup(input, v, m, exact, plat)

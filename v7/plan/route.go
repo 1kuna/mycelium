@@ -181,9 +181,6 @@ func (p *pass) placementRoutes(j *job) []*route {
 // Swapping a card out of the selected set can leave a pinned job its
 // only route. Compare exchanges without enumerating every shard set.
 func (p *pass) startOptions(r *route) []*route {
-	if r.startable() {
-		r.priceDevice(nil)
-	}
 	out := []*route{r}
 	if r.width == 0 || !r.startable() {
 		return out
@@ -197,10 +194,9 @@ func (p *pass) startOptions(r *route) []*route {
 			on.devices = slices.Clone(r.devices)
 			on.devices[i] = d.d.ID
 			slices.Sort(on.devices)
-			check := p.checkFences(&on, p.now)
+			check := p.checkFences(&on, p.now, nil)
 			if check.refused == nil {
 				on.backfill = check.backfill
-				on.priceDevice(nil)
 				out = append(out, &on)
 			}
 		}
@@ -432,7 +428,6 @@ func (p *pass) forecast(r *route) {
 		r.devices, g = cards, nonInteractive
 	}
 	r.fence, r.backfill = p.fenceOf(r, g)
-	r.priceDevice(g)
 }
 
 // Count running peers and grants made earlier in this pass. A forecast
@@ -545,7 +540,7 @@ func (r *route) sizeDevices() string {
 func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	m := r.m
 	start := r.startOr(p.soon(m))
-	first := p.checkFences(r, start)
+	first := p.checkFences(r, start, g)
 	if !first.tryCards || r.width == 0 {
 		return first.refused, first.backfill
 	}
@@ -559,7 +554,7 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 		if slices.Equal(r.devices, tried) {
 			continue
 		}
-		next := p.checkFences(r, start)
+		next := p.checkFences(r, start, g)
 		if !next.tryCards {
 			return next.refused, next.backfill
 		}
@@ -569,9 +564,11 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	}
 	if bfSet != nil {
 		r.devices = bfSet
+		r.priceDevice(g)
 		return nil, true
 	}
 	r.devices = tried
+	r.priceDevice(g)
 	return first.refused, false
 }
 
@@ -583,7 +580,8 @@ type fenceCheck struct {
 
 // The selected cards already fit the route, now or after forecast
 // releases. Only a live start can compete with the opening prefix.
-func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
+func (p *pass) checkFences(r *route, start time.Time, g gone) fenceCheck {
+	r.priceDevice(g)
 	m, yield := r.m, r.j.yield
 	openings := r.fits && len(p.claims) > 0 && p.limit(r.j) == ""
 	if !openings && len(m.fences) == 0 && yield == nil {
@@ -613,7 +611,7 @@ func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
 		}
 		if !m.fitsHost(f.r, f.released) {
 			if !p.movableBackfill(r, f, start) {
-				return fenceCheck{refused: f}
+				return fenceCheck{refused: f, tryCards: r.peers > 0}
 			}
 			hostBackfill = true
 			continue
@@ -868,6 +866,37 @@ func clearlyBetter(a, b cost) bool {
 // best takes the routes no other route is clearly better than, and breaks
 // the tie by today's order. why says what decided it.
 func (p *pass) best(rs []*route) (*route, string) {
+	// Card-specific costs can eliminate every route that preserves a later
+	// rank, including one on another host. Compare fill before cost within
+	// each admission tier. Shadow replays use pick directly to avoid recursion.
+	if len(rs) > 1 && slices.ContainsFunc(rs, func(r *route) bool {
+		return r.startable() && r.est.DeviceTiming.Shared > 0
+	}) {
+		least := math.MaxInt
+		for _, r := range rs {
+			least = min(least, r.j.v.Refused[r.m.v.ID])
+		}
+		if p.shadowRoom == nil {
+			p.indexShadow()
+		}
+		best := map[bool][]uint8{}
+		for _, r := range rs {
+			if !r.startable() || r.j.v.Refused[r.m.v.ID] != least {
+				continue
+			}
+			p.greedyFillsPrefix(r)
+			if fill := p.fillAfter(r, true); slices.Compare(fill, best[r.backfill]) > 0 {
+				best[r.backfill] = fill
+			}
+		}
+		kept := slices.DeleteFunc(slices.Clone(rs), func(r *route) bool {
+			return r.startable() && slices.Compare(r.fill, best[r.backfill]) < 0
+		})
+		if len(kept) == 1 {
+			return kept[0], "starts more work in rank order"
+		}
+		rs = kept
+	}
 	return p.pick(rs, p.tieKey)
 }
 
@@ -892,11 +921,6 @@ func (p *pass) pick(rs []*route, tie func(a, b *route) (int, string)) (*route, s
 		}
 		beaten := false
 		for k := range rs {
-			// Preserve opportunities for later ranks before choosing between
-			// cards on the same route. placementTie compares their occupancy.
-			if r.m == rs[k].m && r.vi == rs[k].vi && r.est.DeviceTiming.Shared > 0 {
-				continue
-			}
 			if k != i && rs[k].j.v.Refused[rs[k].m.v.ID] == leastRefusals && clearlyBetter(costs[k], costs[i]) {
 				beaten = true
 				break

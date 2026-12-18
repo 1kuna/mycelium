@@ -375,6 +375,8 @@ type OwnerPresence struct {
 
 // AttemptReading is one attempt's footprint by memory v2's counting rule.
 type AttemptReading struct {
+	DeviceOverlap time.Duration `json:"device_overlap,omitempty"` // completed shared intervals on this card
+
 	Ref        AttemptRef        `json:"ref"`
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
 	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes

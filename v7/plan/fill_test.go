@@ -145,6 +145,13 @@ func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 	if len(mixed.Starts) != 2 || mixed.Starts[0].Job != urgent.ID || mixed.Starts[0].Devices[0] != "cuda:0" {
 		t.Fatalf("contention preference displaced a pinned job: %+v", mixed.Starts)
 	}
+	peer := node("peer", 8, 64, card{"cuda:0", "cuda", 16})
+	known(&urgent, peer.ID, 0, 16*time.Second, time.Second, 1)
+	scarce.Allowed = []string{occupied.ID}
+	mixed = planChecked(t, snapshot([]contract.MachineView{occupied, peer}, resident, urgent, scarce))
+	if len(mixed.Starts) != 2 || mixed.Starts[0].Machine != peer.ID {
+		t.Fatalf("expected fastest placement preserving both starts: %+v", mixed.Starts)
+	}
 	// Snapshot after a restart. One process finished, leaving its peer on card zero.
 	for i := 1; i < 4; i++ {
 		run(&m, &jobs[i], t0, p.Starts[i].Devices...)
@@ -152,5 +159,63 @@ func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 	refill := planChecked(t, snapshot([]contract.MachineView{m}, jobs[1:]...))
 	if st := startOf(refill, jobs[4].ID); st == nil || st.Devices[0] != p.Starts[0].Devices[0] {
 		t.Fatalf("missed refill: %+v", refill)
+	}
+}
+
+func TestHolderAfterSharedPeerLeaves(t *testing.T) {
+	m := node("a", 8, 64, card{"cuda:0", "cuda", 16})
+	j := cardJob("running", "cuda", 1, 1, 2, 6)
+	known(&j, m.ID, 0, 20*time.Second, time.Second, 1)
+	key := contract.RouteKey{Machine: m.ID}
+	e := j.Estimates[key]
+	e.DeviceTiming = contract.DeviceTiming{Solo: 8 * time.Second, Shared: 32 * time.Second}
+	j.Estimates[key] = e
+	run(&m, &j, t0.Add(-15*time.Second), "cuda:0")
+	m.Sample.Attempts[0].DeviceOverlap = 15 * time.Second
+	s := snapshot([]contract.MachineView{m}, j)
+	// 15/32 of the work is done. The remaining 17/32 takes 4.25s solo.
+	if end := newPass(&s).byID[m.ID].holders[0].end; !end.Equal(t0.Add(4250 * time.Millisecond)) {
+		t.Fatalf("lost shared progress after peer exit: %v", end)
+	}
+	s.Now = t0.Add(5 * time.Second)
+	if end := newPass(&s).byID[m.ID].holders[0].end; !end.IsZero() {
+		t.Fatalf("overdue forecast promised release: %v", end)
+	}
+}
+
+func TestDeviceTimingBeforeBackfill(t *testing.T) {
+	m := node("a", 8, 64, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
+	running := cardJob("running", "cuda", 1, 4, 2, 6)
+	running.Class = "production"
+	known(&running, m.ID, 0, time.Minute, time.Second, 1)
+	run(&m, &running, t0.Add(-48*time.Second), "cuda:0")
+	head := cpuJob("head", 8, 2)
+	head.Class = "production"
+	low := cardJob("low", "cuda", 1, 1, 2, 6)
+	low.Preemptible = true
+	known(&low, m.ID, 0, 8*time.Second, time.Second, 1)
+	key := contract.RouteKey{Machine: m.ID}
+	e := low.Estimates[key]
+	e.DeviceTiming = contract.DeviceTiming{Solo: 8 * time.Second, Shared: 32 * time.Second}
+	low.Estimates[key] = e
+	// A known release fence, independent of any additional opening claims.
+	try := func() []*route {
+		s := snapshot([]contract.MachineView{m}, running, head, low)
+		p := newPass(&s)
+		host := p.byID[m.ID]
+		waiting := p.routeNow(p.jobs[head.ID], 0, host)
+		host.fences = []*fence{host.fenceFor(waiting, t0.Add(12*time.Second), true, func(*holder) bool { return true })}
+		return p.startOptions(p.routeNow(p.jobs[low.ID], 0, host))
+	}
+	low.PinDevice = "cuda:0"
+	if try()[0].startable() {
+		t.Error("shared run exceeds opening")
+	}
+	low.PinDevice = ""
+	e.Duration = e.DeviceTiming.Shared
+	low.Estimates[key] = e
+	options := try()
+	if len(options) != 1 || !options[0].startable() || options[0].devices[0] != "cuda:1" || !options[0].backfill {
+		t.Errorf("expected only solo backfill, got %d options, first %+v", len(options), options[0])
 	}
 }

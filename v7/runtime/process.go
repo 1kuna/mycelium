@@ -126,6 +126,17 @@ func (p *process) LiveTree() bool {
 	return err == nil && live
 }
 
+// TreeExitAt is available before Done waits for the log tail. Closing gone
+// publishes the supervisor's exit record without taking a process lock.
+func (p *process) TreeExitAt() time.Time {
+	select {
+	case <-p.gone:
+		return p.exit.At
+	default:
+		return time.Time{}
+	}
+}
+
 // Done delivers the exit to every caller once the whole tree is gone.
 func (p *process) Done() <-chan contract.Exit {
 	ch := make(chan contract.Exit, 1)

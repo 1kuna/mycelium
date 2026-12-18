@@ -64,7 +64,8 @@ type device struct {
 // holder is an attempt that withholds room: a live attempt or one of this
 // pass's starts.
 type holder struct {
-	job       *job // nil when the attempt's job is not in the snapshot
+	overlap   time.Duration // completed shared intervals
+	job       *job          // nil when the attempt's job is not in the snapshot
 	a         *contract.RunningAttempt
 	tier      int
 	commit    map[string]int64 // pool -> max(E, high-water)
@@ -128,6 +129,9 @@ func accountMemory(mv *contract.MachineView) *machine {
 			continue
 		}
 		h := &holder{a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
+		if reading != nil {
+			h.overlap = reading.DeviceOverlap
+		}
 		delete(readings, a.Ref)
 		for name, e := range a.Expected {
 			// A listed attempt holds max(E, high-water) - footprint and
@@ -254,7 +258,14 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	e := p.estimate(h.job, vi, m)
 	if e.DeviceTiming.Shared > 0 && len(h.devices) == 1 && !h.wholeDev {
-		e = deviceEstimate(e, m.devicePeers(h.devices[0], nil)-1)
+		peers := m.devicePeers(h.devices[0], nil) - 1
+		e = deviceEstimate(e, peers)
+		// Shared seconds made solo/shared as much progress as solo seconds.
+		// Once alone, add only the time already lost, capped at a full run.
+		if d := e.DeviceTiming; peers == 0 && h.overlap > 0 && d.Shared > d.Solo {
+			fraction := float64(min(h.overlap, d.Shared)) / float64(d.Shared)
+			e.Duration += time.Duration(fraction * float64(d.Shared-d.Solo))
+		}
 	}
 	start := h.a.StartedAt
 	if start.IsZero() {

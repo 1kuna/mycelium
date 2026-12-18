@@ -491,7 +491,7 @@ func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
 	report.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
 	report.Inventory.Kind.MemoryLayout = "discrete"
 	for _, id := range []string{"cuda:0", "cuda:1"} {
-		report.Inventory.Devices = append(report.Inventory.Devices, contract.Device{ID: id, Platform: "cuda", MemoryBytes: 16 << 30})
+		report.Inventory.Devices = append(report.Inventory.Devices, contract.Device{ID: id, Platform: "cuda", Fingerprint: "same-model", MemoryBytes: 16 << 30})
 		report.Sample.Pools = append(report.Sample.Pools, contract.Pool{Name: id, CapacityBytes: 16 << 30, FreeBytes: 16 << 30})
 	}
 	check := func() contract.CheckinReply {

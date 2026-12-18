@@ -1324,6 +1324,9 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 					r.HighWater[pool] = max(r.HighWater[pool], peak)
 				}
 			}
+			if a.deviceUse.observed && !a.deviceUse.uncertain {
+				r.DeviceOverlap = a.deviceUse.overlap
+			}
 			a.reading = r
 			if incomplete {
 				// The last good footprint is not paired with today's free
