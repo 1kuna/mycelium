@@ -47,6 +47,12 @@ missing bytes and estimate any remainder from history. A known transfer
 without a measured rate has unknown setup time. Ephemeral attempts fetch
 every distinct input into private staging.
 
+Prepared environments can still take time to attach and start sidecars.
+Learn grant-to-start time minus staging separately for prepared and cold
+grants. Use accepted attempts on the same worker fingerprint first, then
+other workers on the same platform. With no launch history, a prepared
+route costs only staging and a cold route has unknown setup time.
+
 When only one machine can fit a waiting job, portable work there can
 yield if it fits on another eligible machine once room frees. Both checks
 include the CPU cores the machine lends, host memory and whether the model

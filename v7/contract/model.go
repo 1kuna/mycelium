@@ -427,9 +427,10 @@ type Observation struct {
 	Fingerprint string              `json:"fingerprint"`
 	At          time.Time           `json:"at"`
 	Outcome     Outcome             `json:"outcome"`
-	Run         time.Duration       `json:"run"`     // command start to exit
-	Setup       time.Duration       `json:"setup"`   // staging + build + check, measured
-	Staging     time.Duration       `json:"staging"` // the staging part of Setup
+	Run         time.Duration       `json:"run"`                // command start to exit
+	Setup       time.Duration       `json:"setup"`              // grant to command start, measured
+	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
+	Staging     time.Duration       `json:"staging"`            // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
 	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
