@@ -173,7 +173,7 @@ type worker struct {
 	memoryFailed      bool   // the last read did not produce paired evidence
 	memoryGeneration  uint64 // custody paired with the published memory sample
 	diskFailed        bool   // the last full sample failed, so the disk reading predates it
-	reportFreshMemory bool   // the last check-in carried an old memory reading
+	reportFreshMemory bool   // the last check-in needs a newer memory reading
 	probeGeneration   uint64 // changes invalidate a probe in flight
 	unpaired          int    // launches awaiting a measurable supervisor
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
@@ -1321,8 +1321,8 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 			w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
 		}
 		if w.refreshRAM || w.reportFreshMemory {
-			// A heartbeat can miss each fresh sample when the two loops run
-			// at the same cadence. Report recovery immediately.
+			// A heartbeat can miss each fresh sample when the two loops
+			// run at the same cadence. Send the paired reading promptly.
 			w.refreshRAM, w.reportFreshMemory = false, false
 			w.poke()
 		}
@@ -1547,6 +1547,14 @@ func (w *worker) checkin() contract.Checkin {
 			key := fmt.Sprintf("attempt/%s/%d", a.ref.Job, a.ref.Attempt)
 			c.Environments = putCleanupReport(c.Environments, key, a.cleanupPending,
 				w.clock.Now().Sub(a.cleanupSince), a.launch.Expected["ram"])
+		}
+	}
+	// An exit can race the sampler. Report the next paired reading
+	// promptly so the planner can refill the released room.
+	for _, r := range c.Sample.Attempts {
+		if a := w.attempts[r.Ref]; a != nil && a.phase == contract.PhaseExited {
+			w.reportFreshMemory = true
+			break
 		}
 	}
 	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })

@@ -26,7 +26,11 @@ func (p *pass) oneShot(j *job, a *contract.RunningAttempt) bool {
 			}
 		}
 		h := m.live[a.Ref]
-		return h != nil && !h.stopOverdue && !h.a.UnconfirmedCustody && !h.a.Inactive &&
+		if h == nil {
+			// The tree exited. Its result still holds the logical slot.
+			return a.Exited
+		}
+		return !h.stopOverdue && !h.a.UnconfirmedCustody && !h.a.Inactive &&
 			(!h.a.Stopping || !h.releaseBy.IsZero() && p.now.Before(h.releaseBy))
 	}
 	return !a.Stopping || !a.ReleaseBy.IsZero() && p.now.Before(a.ReleaseBy)
@@ -39,13 +43,15 @@ func (p *pass) releasesFor(r *route) []contract.AttemptRef {
 		if m != r.m && !limited && r.j.v.GroupLimit == 0 {
 			continue
 		}
-		for _, h := range m.holders {
-			if !p.oneShot(h.job, h.a) || h.stopOverdue {
+		for i := range m.v.Running {
+			a := &m.v.Running[i]
+			j := p.jobs[a.Ref.Job]
+			if !p.oneShot(j, a) {
 				continue
 			}
-			if m == r.m || limited && h.job.v.Project == r.j.v.Project ||
-				r.j.v.GroupLimit > 0 && h.job.v.Group == r.j.v.Group {
-				refs = append(refs, h.a.Ref)
+			if m == r.m || limited && j.v.Project == r.j.v.Project ||
+				r.j.v.GroupLimit > 0 && j.v.Group == r.j.v.Group {
+				refs = append(refs, a.Ref)
 			}
 		}
 	}

@@ -131,6 +131,10 @@ type commandRunner struct{ *runtime.Runner }
 func (commandRunner) IsolatesBuilds() bool { return false }
 
 func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live {
+	return newLiveWithDevices(t, []probe.FakeDevice{{Platform: "fake", MemoryGB: 8}}, middleware...)
+}
+
+func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...func(http.Handler) http.Handler) *live {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not installed")
@@ -171,8 +175,13 @@ func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live 
 			t.Errorf("attempt processes left behind: %s", out)
 		}
 	})
-	l.startWorker("fake-1")
-	l.startWorker("fake-2")
+	for _, name := range []string{"fake-1", "fake-2"} {
+		root := filepath.Join(l.root, "workers", name)
+		l.workers[name] = &liveWorker{node: contract.NodeConfig{Host: name, Roles: []string{"worker"}, Queue: l.srv.URL, Role: "node",
+			StateRoot: filepath.Join(root, "state"), CacheRoot: filepath.Join(root, "cache")},
+			prober: probe.Fake(4, 8, devices).(*probe.FakeProber)}
+		l.startWorker(name)
+	}
 	// A pinned submission is refused if only the other machine has joined.
 	for name := range l.workers {
 		l.awaitBound(name)
@@ -183,13 +192,6 @@ func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live 
 func (l *live) startWorker(name string) {
 	l.t.Helper()
 	w := l.workers[name]
-	if w == nil {
-		root := filepath.Join(l.root, "workers", name)
-		w = &liveWorker{node: contract.NodeConfig{Host: name, Roles: []string{"worker"}, Queue: l.srv.URL, Role: "node",
-			StateRoot: filepath.Join(root, "state"), CacheRoot: filepath.Join(root, "cache")},
-			prober: probe.Fake(4, 8, []probe.FakeDevice{{Platform: "fake", MemoryGB: 8}}).(*probe.FakeProber)}
-		l.workers[name] = w
-	}
 	ctx, stop := context.WithCancel(context.Background())
 	w.stop, w.done, w.bound = stop, make(chan error, 1), make(chan struct{})
 	cache := filepath.Join(w.node.CacheRoot, "environments")
@@ -302,6 +304,136 @@ func (l *live) saved(id string, gen int64) func() bool {
 func processState(pid string) string {
 	out, _ := exec.Command("ps", "-o", "stat=", "-p", pid).Output()
 	return strings.TrimSpace(string(out))
+}
+
+func TestGPURefillsWhileResultIsPending(t *testing.T) {
+	t.Parallel()
+	completing, deliver := make(chan time.Time, 1), make(chan struct{})
+	var opened atomic.Bool
+	unblock := func() {
+		if opened.CompareAndSwap(false, true) {
+			close(deliver)
+		}
+	}
+	defer unblock()
+	l := newLiveWithDevices(t, []probe.FakeDevice{
+		{Platform: "fake", MemoryGB: 24}, {Platform: "fake", MemoryGB: 16},
+	}, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/workers/complete" {
+				select {
+				case completing <- time.Now():
+				default:
+				}
+				select {
+				case <-deliver:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	dir, err := os.MkdirTemp(l.root, "gpu-pids-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := func(name, tier, card string, memory float64) contract.Spec {
+		return contract.Spec{
+			Name: name, Project: "proj", Class: tier, WallTime: "2m",
+			Run: contract.RunSpec{Command: []string{"/bin/sh", "-c", `
+set -eu
+printf '%s' "$$" > "$1.tmp"
+mv "$1.tmp" "$1"
+while [ ! -f "$1.finish" ]; do sleep 0.05; done
+printf '%s' "$2" > result.txt
+`, l.marker, filepath.Join(dir, name), name}},
+			Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: memory, HostMemoryGB: 1, CPUCores: 1,
+				GPU: &contract.GPUSelection{Devices: []string{card}}},
+			Advanced: &contract.Advanced{Pin: &contract.Pin{Host: "fake-1", Reason: "architecture: exercise the fixture host"},
+				RequirementReasons: map[string]string{"device": "exercise the fixture card"}},
+			Outputs: map[string]string{"result.txt": "result.txt"},
+		}
+	}
+	finish := func(name string) {
+		if err := os.WriteFile(filepath.Join(dir, name+".finish"), nil, 0600); err != nil {
+			t.Error(err)
+		}
+	}
+	pid := func(name string) string {
+		data, _ := os.ReadFile(filepath.Join(dir, name))
+		return string(data)
+	}
+	waitPID := func(name string) string {
+		l.eventually(name+" starts a payload", 15*time.Second, func() bool { return pid(name) != "" })
+		return pid(name)
+	}
+	t.Cleanup(func() {
+		names := []string{"first", "resident", "other-card", "peer", "production", "background"}
+		for _, name := range names {
+			finish(name)
+		}
+		l.eventually("fixture payloads exit", 5*time.Second, func() bool {
+			for _, name := range names {
+				if p := pid(name); p != "" && processState(p) != "" {
+					return false
+				}
+			}
+			return true
+		})
+	})
+
+	first := l.submit(spec("first", "production", "fake:0", 10))
+	firstPID := waitPID("first")
+	resident := l.submit(spec("resident", "production", "fake:0", 10))
+	residentPID := waitPID("resident")
+	other := l.submit(spec("other-card", "production", "fake:1", 10))
+	otherPID := waitPID("other-card")
+	peerSpec := spec("peer", "production", "fake:0", 10)
+	peerSpec.Advanced.Pin.Host = "fake-2"
+	peer := l.submit(peerSpec)
+	peerPID := waitPID("peer")
+	background := l.submit(spec("background", "experiment", "fake:0", 10))
+	production := l.submit(spec("production", "production", "fake:0", 10))
+	l.eventually("the full card holds both queued jobs", 5*time.Second, func() bool {
+		return l.job(production.ID).State == contract.StateQueued && l.job(background.ID).State == contract.StateQueued
+	})
+	finish("first")
+	var completedAt time.Time
+	select {
+	case completedAt = <-completing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first worker did not send its completion")
+	}
+	if processState(firstPID) != "" {
+		t.Fatalf("completion was sent before payload %s exited", firstPID)
+	}
+	l.eventually("production starts while the first result is pending", 15*time.Second, func() bool { return pid("production") != "" })
+	productionPID := pid("production")
+	if j := l.job(first.ID); j.State.Terminal() || j.ReleaseConfirmed {
+		t.Fatalf("refill depended on accepting the pending result: %+v", j)
+	}
+	if pid("background") != "" || processState(residentPID) == "" || processState(otherPID) == "" || processState(peerPID) == "" {
+		t.Fatalf("background or existing jobs changed during refill: background PID %q, resident PIDs %s, %s and %s",
+			pid("background"), residentPID, otherPID, peerPID)
+	}
+	t.Logf("payload %s exited. Observed production payload %s %s after the held completion request, with resident PIDs %s, %s and %s alive",
+		firstPID, productionPID, time.Since(completedAt).Round(time.Millisecond), residentPID, otherPID, peerPID)
+
+	unblock()
+	finish("production")
+	waitPID("background")
+	finish("background")
+	finish("resident")
+	finish("other-card")
+	finish("peer")
+	for _, j := range []contract.Job{first, production, background, resident, other, peer} {
+		l.finishes(j.ID, 10*time.Second)
+		got := l.job(j.ID)
+		if got.State != contract.StateSucceeded || got.Starts != 1 || got.Attempt != 1 || l.result(got) != j.Spec.Name {
+			t.Fatalf("%s did not complete exactly once with its output: %+v", j.Spec.Name, got)
+		}
+	}
 }
 
 // TestScenarioWorker runs the planned stop, owner return, sleep, refused
