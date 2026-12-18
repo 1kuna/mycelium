@@ -604,12 +604,13 @@ func VariantKeyOn(v Variant, k MachineKind) string {
 
 // Estimate is the one estimate per (work, variant, machine).
 type Estimate struct {
-	Duration     time.Duration `json:"duration"`  // decayed mean of accepted run time; Unknown with no history
-	Spread       time.Duration `json:"spread"`    // decayed spread; Unknown with no history
-	Setup        time.Duration `json:"setup"`     // 0 when prepared; Unknown when unprepared with no history
-	Success      float64       `json:"success"`   // accepted / attributed ends; 1 with no history
-	Samples      float64       `json:"samples"`   // effective sample count
-	PeakHost     uint64        `json:"peak_host"` // memory v2 E for RAM (first-run floor with no history)
+	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
+	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
+	Spread       time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
+	Setup        time.Duration `json:"setup"`                   // 0 when prepared; Unknown when unprepared with no history
+	Success      float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
+	Samples      float64       `json:"samples"`                 // effective sample count
+	PeakHost     uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
 	HostSource   MemorySource  `json:"-"`
 	CardSource   MemorySource  `json:"-"`
 	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
@@ -627,10 +628,18 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 	return wait + e.Setup + time.Duration(float64(e.Duration)/e.Success)
 }
 
+// EstimateInput keeps the identity used for learning separate from this
+// placement's download. A known cache hit costs zero bytes, nil uses history.
+type EstimateInput struct {
+	Job              string
+	Work, MemoryWork WorkKey
+	FetchBytes       *uint64
+}
+
 // Estimator answers estimates. Package learn builds it from Observations.
 // The job's own attempts outrank its work's.
 type Estimator interface {
-	Estimate(job string, work, memoryWork WorkKey, variant Variant, machine MachineView) Estimate
+	Estimate(input EstimateInput, variant Variant, machine MachineView) Estimate
 }
 
 // ---- Planner input and output -------------------------------------------
@@ -756,6 +765,7 @@ type JobView struct {
 	MemoryWork    WorkKey
 	RAMLimit      uint64 `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
+	PriceInputs   bool          `json:",omitempty"` // false during replay of legacy placement decisions
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
 	Group         string        // fan-out parent: its pieces share GroupLimit
 	GroupLimit    int           // the parent's max_concurrency, 0 = none
@@ -790,6 +800,7 @@ type JobView struct {
 }
 
 type SetupDisk struct {
+	ArchiveBytes map[string]uint64 `json:",omitempty"` // compressed transfer when the disk reservation includes expansion
 	UnkeyedCache uint64
 	Copies       uint64
 	Cache        map[string]uint64

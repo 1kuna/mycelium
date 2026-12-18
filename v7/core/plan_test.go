@@ -8,8 +8,69 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/learn"
 	"mycelium/v7/plan"
+	"mycelium/v7/store"
 )
+
+func TestPlacementPricesMissingInputs(t *testing.T) {
+	big, small, other := ref(1), ref(2), ref(3)
+	big.SizeBytes, small.SizeBytes, other.SizeBytes = 1000, 1, 1
+	source := &store.Job{}
+	source.Spec.Files = contract.FileManifest{"model": big, "copy": big, "a": small, "b": other}
+	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, FirstRunHost: 1 << 30}
+	j := contract.JobView{ID: "job", Project: "p", Work: "model", Ready: true, State: contract.StateQueued,
+		Class: "experiment", Queued: t0, Variants: []contract.Variant{v}, Inputs: inputKeys(source), PriceInputs: true}
+	setDisk(&j, source)
+	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerRound(1).Sample, Fresh: true, Lending: true, Role: "node"}
+	b := a
+	b.ID = "b"
+	a.Cached = []string{contract.FileKey(small), contract.FileKey(other)}
+	b.Cached = []string{contract.FileKey(big)}
+	s := contract.Snapshot{Now: t0, Jobs: []contract.JobView{j}, Machines: []contract.MachineView{a, b}}
+	var history []contract.Observation
+	for _, m := range s.Machines {
+		history = append(history, contract.Observation{Work: j.Work, Machine: m.ID, Platform: inventory.Kind,
+			Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0,
+			Run: time.Second, Staging: time.Second, StagedBytes: 10, Setup: time.Second})
+	}
+	for _, observations := range [][]contract.Observation{nil, history} {
+		fillEstimates(&s, learn.Build(nil, observations, t0))
+		p := plan.New().Plan(s)
+		if len(p.Starts) != 1 || p.Starts[0].Machine != "b" {
+			t.Fatalf("expected larger cached input to win: starts %+v, reasons %+v", p.Starts, p.Reasons)
+		}
+	}
+	est := s.Jobs[0].Estimates
+	if est[contract.RouteKey{Machine: "a"}].Setup != 100*time.Second || est[contract.RouteKey{Machine: "b"}].Setup != 200*time.Millisecond {
+		t.Fatalf("expected one transfer per missing digest: %+v", est)
+	}
+	// Compare the transfer to a real opening. Short waits for the holder
+	// pay off, but a longer wait should send the job to the free worker.
+	for _, wait := range []time.Duration{30 * time.Second, 2 * time.Minute} {
+		run := contract.RunningAttempt{Ref: contract.AttemptRef{Job: "busy", Attempt: 1}, Machine: b.ID,
+			Cores: 8, Expected: map[string]uint64{"ram": 1 << 30}, StartedAt: t0.Add(-time.Minute)}
+		busy := contract.JobView{ID: "busy", Class: j.Class, Project: j.Project, State: contract.StateRunning,
+			Running: &run, Variants: []contract.Variant{v}, Estimates: map[contract.RouteKey]contract.Estimate{
+				{Machine: b.ID}: {Duration: time.Minute + wait, Success: 1, Cores: 8, PeakHost: 1 << 30, Samples: 5},
+			}}
+		b.Running = []contract.RunningAttempt{run}
+		b.Sample.FreeCPUs = 0
+		b.Sample.Attempts = []contract.AttemptReading{{Ref: run.Ref, Footprint: run.Expected, HighWater: run.Expected, Clean: true}}
+		p := plan.New().Plan(contract.Snapshot{Now: t0, Jobs: []contract.JobView{busy, s.Jobs[0]}, Machines: []contract.MachineView{a, b}})
+		if wait < 100*time.Second {
+			if r := p.Reasons[j.ID]; r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || !r.By.Equal(t0.Add(wait)) {
+				t.Fatalf("expected a bounded wait for the holder: %+v, starts %+v", r, p.Starts)
+			}
+		} else if len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
+			t.Fatalf("expected immediate start when transfer beats waiting: %+v", p.Reasons)
+		}
+	}
+	j.Ephemeral = true
+	if fetchBytes(&j, nil) != nil {
+		t.Fatal("private staging priced from shared cache")
+	}
+}
 
 func TestPriorityStopCannotCommitForProduction(t *testing.T) {
 	e := newEnv(t)
