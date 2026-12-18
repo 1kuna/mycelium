@@ -1024,32 +1024,48 @@ func (w *worker) sharedHost(a *attempt) bool {
 // attempt's private install. The normal launch gate still decides admission.
 func (w *worker) admitSetup(a *attempt) error {
 	w.mu.Lock()
-	var reading chan struct{}
+	// Polling consumes a Linux PSI event. A new poll inside the same
+	// notification window cannot distinguish sustained pressure from relief.
+	if delay := w.setupPSIUntil.Sub(w.clock.Now()); delay > 0 {
+		w.mu.Unlock()
+		select {
+		case <-a.launchCtx.Done():
+			return a.launchCtx.Err()
+		case <-w.clock.After(delay):
+		}
+		w.mu.Lock()
+	}
 	for _, pool := range w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).Pools {
-		if pool.Name == "ram" && pool.Pressure && !pool.LegacyDiscount && pool.FreeBytes > pool.AdmissionReserve() {
-			if w.setupRead == nil {
-				w.setupRead = make(chan struct{})
-			}
-			reading = w.setupRead
-			w.requestSample()
+		if pool.Name != "ram" || pool.LegacyDiscount || pool.FreeBytes <= pool.AdmissionReserve() {
+			continue
+		}
+		if !pool.Pressure && w.setupPSIUntil.IsZero() {
 			break
 		}
-	}
-	period := w.period
-	w.mu.Unlock()
-	if reading != nil {
+		if w.setupRead == nil {
+			w.setupRead = make(chan struct{})
+		}
+		reading, period := w.setupRead, w.period
+		w.requestSample()
+		w.mu.Unlock()
+		var confirmed bool
 		select {
 		case <-a.launchCtx.Done():
 			return a.launchCtx.Err()
 		case <-reading:
+			confirmed = true
 		case <-w.clock.After(period):
-			w.mu.Lock()
+		}
+		w.mu.Lock()
+		if !confirmed || !w.setupPSIUntil.IsZero() {
 			a.refusedSequence = w.sample.Sequence
 			w.mu.Unlock()
 			return contract.ErrLaunchRAM
 		}
+		break
 	}
-	return w.admitStart(a)
+	defer w.mu.Unlock()
+	return w.admitStartLocked(a)
 }
 
 // Record calls this with custody on disk and the supervisor still suspended.
@@ -1061,6 +1077,10 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.admitStartLocked(a)
+}
+
+func (w *worker) admitStartLocked(a *attempt) error {
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
 	}

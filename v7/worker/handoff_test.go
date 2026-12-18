@@ -671,6 +671,20 @@ func TestQualificationPressure(t *testing.T) {
 				if len(runner.released) != 1 || runner.released[0] != "setup" || h.phase(ref1, contract.PhaseRefused)() {
 					t.Fatalf("expected suspended check after setup, released=%v", runner.released)
 				}
+				if outcome == "clear" {
+					// Linux PSI consumes its notification. An immediate poll
+					// without another event is not an all-clear.
+					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
+					h.w.observe(h.ctx, false)
+					synctest.Wait()
+					if len(runner.released) != 1 {
+						t.Fatal("early empty PSI poll admitted setup")
+					}
+				}
+				if outcome != "cancel" {
+					h.clock.Advance(2 * time.Second)
+					synctest.Wait()
+				}
 				switch outcome {
 				case "in flight":
 					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })

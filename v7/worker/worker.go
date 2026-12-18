@@ -180,9 +180,10 @@ type worker struct {
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
 	period            time.Duration
-	custodyProofs     bool   // learned from a successful queue check-in
-	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool   // this session is on disk for the next worker process
+	setupPSIUntil     time.Time // next meaningful Linux PSI check during setup
+	custodyProofs     bool      // learned from a successful queue check-in
+	prevSession       string    // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool      // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	upgraded          bool
 	// startMu is held across Runner.Start; reexec, set under it once the
@@ -1159,6 +1160,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	var ready, cached []string
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	setupRead := w.setupRead
+	began := w.clock.Now()
 	w.memoryProbes++
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
@@ -1196,6 +1198,9 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		if full && probeGeneration == w.probeGeneration && (w.cfg.Cluster == "" || !s.MemoryStale) {
 			w.diskReady, w.diskCached = ready, cached
+		}
+		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
+			w.setupPSIUntil = time.Time{}
 		}
 		w.applyLocked(s, full, idle && generation == w.owners.generation)
 		if setupRead != nil && setupRead == w.setupRead && !s.MemoryStale {
@@ -1279,6 +1284,9 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 		p := &s.Pools[i]
 		if p.Name == "ram" {
 			hasRAM = true
+			if p.Pressure && w.inventory.Kind.OS == "linux" {
+				w.setupPSIUntil = w.clock.Now().Add(contract.LinuxPressureWindow)
+			}
 			p.OwnersPeakBytes = w.owners.observe(w.clock.Now(), *p, idle && len(w.attempts) == 0)
 		}
 	}
