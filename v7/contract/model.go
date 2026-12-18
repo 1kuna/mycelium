@@ -130,13 +130,14 @@ type DarwinUnmeasuredResidue struct {
 // ExecutionLane qualifies targets under one machine's physical ledger.
 // A guest can have an additional RAM ceiling within the host's shared RAM.
 type ExecutionLane struct {
-	Kind          MachineKind `json:"kind"`
-	Tools         []string    `json:"tools,omitempty"`
-	ToolsAsked    []string    `json:"tools_asked,omitempty"` // names checked in this lane
-	Sandbox       []string    `json:"sandbox,omitempty"`
-	RAMPool       string      `json:"ram_pool,omitempty"`
-	ExclusiveGPU  bool        `json:"exclusive_gpu,omitempty"`
-	PlainCommands bool        `json:"plain_commands,omitempty"`
+	Kind            MachineKind `json:"kind"`
+	Tools           []string    `json:"tools,omitempty"`
+	ToolsAsked      []string    `json:"tools_asked,omitempty"`       // names checked in this lane
+	ToolProbeFailed bool        `json:"tool_probe_failed,omitempty"` // last PATH request went unanswered
+	Sandbox         []string    `json:"sandbox,omitempty"`
+	RAMPool         string      `json:"ram_pool,omitempty"`
+	ExclusiveGPU    bool        `json:"exclusive_gpu,omitempty"`
+	PlainCommands   bool        `json:"plain_commands,omitempty"`
 }
 
 func (i Inventory) ExecutionLanes() []ExecutionLane {
