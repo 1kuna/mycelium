@@ -1250,7 +1250,7 @@ func (s *custodyStep) decide() error {
 		// Only the authorizing call reads the applied action set. Duplicate
 		// lookups receive the acknowledgement vector in the round receipt.
 		if len(report.Environments) == 0 {
-			if err := budgetReply(s.stageWrite, report, &reply); err != nil {
+			if err := budgetReply(s.stageWrite, report, &reply, q.planPolicyRevision); err != nil {
 				return err
 			}
 		} else {
@@ -1698,7 +1698,7 @@ func (r decisionReceipt) checkinReply(v *paged.View, binding contract.CheckinBin
 
 // Include the binding and reserve maximum term and cluster widths before
 // accepting an action set. Overflow aborts the private result as a whole.
-func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract.CheckinReply) error {
+func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract.CheckinReply, policyRevision uint64) error {
 	bound := *r
 	bound.Binding = &contract.CheckinBinding{Cluster: strings.Repeat("f", 64), Term: ^uint64(0), Machine: c.Machine, Ledger: c.Ledger, Session: c.Session, Round: c.Round, Replayed: true}
 	bound.Demand = &contract.DemandVersion{Root: strings.Repeat("f", 64), Next: -1 << 63}
@@ -1706,6 +1706,9 @@ func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract
 		return nil
 	}
 	details := contract.WorkerDetails{ReleasePreparations: r.ReleasePreparations, Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, DiskNeed: r.DiskNeed, Tools: r.Tools, Recipe: r.Recipe}
+	if details.Recipe != nil {
+		details.PolicyRevision = policyRevision
+	}
 	data, err := json.Marshal(details)
 	if err != nil {
 		return err
@@ -1737,7 +1740,29 @@ func (e *executor) streamDetails(ctx context.Context, version contract.WorkerVer
 	// Release the generation pin before an arbitrary transport write.
 	var data bytes.Buffer
 	err := e.data.Read(ctx, func(v *paged.View) error {
-		return readDetails(v, version, &data)
+		if err := readDetails(v, version, &data); err != nil {
+			return err
+		}
+		// A reference can outlive the placement policy that authorized it.
+		// Recheck the recipe in this generation before releasing any bytes.
+		var header struct {
+			Recipe         *struct{} `json:"recipe"`
+			PolicyRevision uint64    `json:"policy_revision"`
+		}
+		if err := json.Unmarshal(data.Bytes(), &header); err != nil {
+			return err
+		}
+		if header.Recipe == nil {
+			return nil
+		}
+		var doc store.PolicyDoc
+		if _, err := readWorkerRow(v, store.Policies, "policy", &doc); err != nil {
+			return err
+		}
+		if header.PolicyRevision != doc.Revision {
+			return contract.ErrStale
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -2343,7 +2368,7 @@ func (a *adminCommand) releaseBuilders(v *paged.View, t *store.PagedTx, c *paged
 		}
 	}
 	c.Phase, c.After = custodyFinish, paged.Key{}
-	if err := budgetReply(func(k paged.Key, value any) error { return putJSON(t.Batch(), k, value) }, report, &reply); err != nil {
+	if err := budgetReply(func(k paged.Key, value any) error { return putJSON(t.Batch(), k, value) }, report, &reply, a.custodyBase.planPolicyRevision); err != nil {
 		return err
 	}
 	return putJSON(t.Batch(), key, reply)

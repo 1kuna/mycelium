@@ -128,6 +128,9 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			s := spec("train")
 			if scenario == "policy changes before retry" {
 				s.Class = "deadline"
+				s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
+				s.SharedInputs = map[string]contract.SharedInput{"data": {SHA256: ref(1).SHA256, SizeBytes: ref(1).SizeBytes}}
+				e.blobs.add(ref(1))
 			}
 			job, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
 			must(t, err)
@@ -174,6 +177,9 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 				Outcome: contract.OutcomeHostFault, Cause: cause}))
 			must(t, m.Tick(ctx))
 			pending := next(&report, exited)
+			if scenario == "policy changes before retry" && pending.Prefetch != "" {
+				t.Fatalf("excluded custodian received prefetch %q", pending.Prefetch)
+			}
 			if len(pending.Offers) != 0 || find(pending, contract.ActStart) != nil {
 				t.Fatal("replacement offered before proving exact release")
 			}

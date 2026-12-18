@@ -208,6 +208,8 @@ func TestReturnedMemberProjectClassStaging(t *testing.T) {
 	check()
 	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
 	bundle := demandBundle(1)
+	// Force recipe delivery through the deferred details endpoint.
+	bundle.Files["requirements.txt"] = bytes.Repeat([]byte("# synthetic dependency metadata\n"), contract.ControlBytes/24)
 	bundle.Files["extension.yaml"] = bytes.ReplaceAll(bundle.Files["extension.yaml"], []byte("platform: cpu"), []byte("platform: cuda"))
 	_, err := m.AddExtension(ctx, bundle)
 	must(t, err)
@@ -226,12 +228,18 @@ func TestReturnedMemberProjectClassStaging(t *testing.T) {
 		t.Fatalf("missing preparation and prefetch in the original plan: %+v", view.Plan)
 	}
 
-	if reply := check(); reply.Recipe == nil || reply.Prefetch != job.ID {
-		t.Fatalf("eligible worker did not receive planned staging: %+v", reply)
+	offer := check()
+	if offer.Details == nil || offer.Prefetch != job.ID {
+		t.Fatalf("eligible worker did not receive planned staging: %+v", offer)
 	}
 
+	must(t, m.FetchDetails(ctx, *offer.Details, io.Discard))
 	_, err = m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
 	must(t, err)
+	var payload bytes.Buffer
+	if err := m.FetchDetails(ctx, *offer.Details, &payload); !errors.Is(err, contract.ErrStale) || payload.Len() != 0 {
+		t.Fatalf("old preparation after exclusion: bytes=%d err=%v", payload.Len(), err)
+	}
 	// Read the old worker plan after the policy commits, before replanning.
 	reply := check()
 	if reply.Recipe != nil || reply.PrepareKey != "" || reply.Prefetch != "" || len(reply.Offers) != 0 {
@@ -244,4 +252,14 @@ func TestReturnedMemberProjectClassStaging(t *testing.T) {
 	if view.Plan.Prewarm[report.Machine] != nil || view.Plan.Prefetch[report.Machine] != "" {
 		t.Fatalf("new plan would stage on the excluded worker: %+v", view.Plan)
 	}
+
+	_, err = m.SetPolicy(ctx, []byte(DefaultPolicy), 1)
+	must(t, err)
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	restored := check()
+	if restored.Details == nil || *restored.Details == *offer.Details {
+		t.Fatal("re-enabled worker needs a fresh preparation reference")
+	}
+	must(t, m.FetchDetails(ctx, *restored.Details, io.Discard))
 }
