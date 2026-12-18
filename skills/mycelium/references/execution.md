@@ -6,8 +6,9 @@ Where a job runs, and opt-in features named in [the guide](../SKILL.md).
 
 Each attempt gets four sibling folders on its worker:
 
-- `work/`: the working directory, holding the source, staged inputs and
-  `.myce-inputs.json`. Outputs and `keep_on_failure` files are read here.
+- `work/`: the working directory, holding the source and staged inputs.
+  Supply `inputs.json` if your program needs a manifest. Top-level `.myce-*`
+  names are reserved. Outputs and `keep_on_failure` files are read here.
 - `tmp/`: `TMPDIR`, `TMP` and `TEMP`.
 - `checkpoint/`: `MYCE_CHECKPOINT_DIR`.
 - `scratch/`: `MYCE_SCRATCH_DIR`, for caches and intermediates nobody collects.

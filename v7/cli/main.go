@@ -36,9 +36,10 @@ const usage = `Usage: myce COMMAND [options]
   priority Change a live job’s priority
   status   See jobs and machines
   health   See what would let each machine take more work
-  wait     Wait for a job
+  wait     Wait for one or more jobs and fetch outputs with --out
   result   Get job outputs
   cancel   Cancel a job
+  feedback Report private workflow feedback
 
 To add a machine, run myce invite and paste its output there.
 Run myce COMMAND --help for command options.`
@@ -57,7 +58,7 @@ func init() {
 		"run": run, "submit": submit, "status": status, "health": health, "wait": wait, "result": result, "logs": logs,
 		"priority": priority, "pause": pause, "resume": resume, "cancel": cancel, "notify": notify, "file": file,
 		"host": host, "policy": policy, "parity": parity, "spec": spec, "portability": portability,
-		"init": initCmd, "version": version, "skill": skill, "extension": extension,
+		"feedback": feedbackCmd, "init": initCmd, "version": version, "skill": skill, "extension": extension,
 	}
 }
 

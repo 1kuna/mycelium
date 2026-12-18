@@ -16,6 +16,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
+	"mycelium/v7/feedback"
 	"mycelium/v7/install"
 	"mycelium/v7/shared"
 )
@@ -123,7 +124,7 @@ func (r *memberRoutes) destination(req *http.Request) uint64 {
 	switch {
 	case req.URL.Path == "/api/ping":
 		return r.local
-	case strings.HasPrefix(req.URL.Path, "/api/files/"):
+	case strings.HasPrefix(req.URL.Path, "/api/files/"), req.URL.Path == feedback.Path:
 		return r.storage
 	default:
 		leader := r.member.Leader()
