@@ -25,6 +25,9 @@ var idleWords = map[contract.JobState]string{
 
 // jobReason is the job's one current reason and its owner's next action.
 func jobReason(j contract.Job) (reason, next string) {
+	if c := j.ExecutionCause; j.State == contract.StateFailed && c != nil && c.Operation == "sidecar" && c.DetailCode != "" {
+		return clauses(". ", j.Reason, strings.ReplaceAll(c.DetailCode, "_", " ")), ""
+	}
 	if h := j.Hold; h != nil {
 		reason = cmpOr(h.Summary(), strings.ReplaceAll(h.Kind, "_", " "))
 		if j.State.Terminal() {

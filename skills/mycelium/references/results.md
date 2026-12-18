@@ -9,7 +9,7 @@ no accepted outputs. `--attempt N` fetches a failed attempt's diagnostics.
 Write results as relative files in the [work folder](execution.md#attempt-folder)
 and declare them as outputs: files, folders (`plots/`) or globs
 (`"logs/*.txt"`); don't tar them. Folder and glob outputs skip the inputs the
-worker staged there, listed in `.myce-inputs.json`, and every `.myce-*` name.
+worker staged there and reserved top-level `.myce-*` names.
 To return a staged input, name it as a single-file output. An empty folder or
 unmatched glob, counted after those skips, fails the output contract even
 after exit 0; `execution_cause` explains it.

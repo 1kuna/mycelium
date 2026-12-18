@@ -49,6 +49,8 @@ func TestCommandProducers(t *testing.T) {
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RouteParityList,
 		contract.RouteInputClaim, contract.RouteRelease, contract.RouteArtifact,
 		"GET /api/files/project-wheels/{scope}/{hash}",
+		// Feedback writes only the storage host's private inbox.
+		contract.RouteFeedback,
 		// Store-local cache records: a lost environment image record is a miss.
 		contract.RouteEnvironmentImagePut, contract.RouteEnvironmentImage,
 		"/api/files/", "/api/invites", "/api/invites/", "/api/fleet/", "/api/dev/",

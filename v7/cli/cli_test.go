@@ -338,6 +338,32 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	}
 }
 
+func TestReservedCheckSelectsOnlyRequestedVariant(t *testing.T) {
+	f, _ := newFake(t)
+	f.waitFailure = http.StatusInternalServerError
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/resolve" {
+			send(w, env.ResolveReport{Targets: []env.ResolveTarget{{
+				Machine: "m1", Target: contract.ExecutionTarget{Platform: "fake"}, Eligible: true, DeviceIdentity: "card-A",
+			}}})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	_, diagnostic, _ := runCLI(t, server.URL, "", "extension", "check", "--reserve", "--key", "window", "--gpu", "fake", "--device", "0", "--host", "m1", "fixture@1")
+	if len(f.jobs) != 1 {
+		t.Fatalf("missing check: %s", diagnostic)
+	}
+	for _, job := range f.jobs {
+		x := contract.Extension{Digest: job.Spec.ExtensionDigest, Platforms: []string{"cpu", "fake"}}
+		variants, err := env.Variants(job.Spec, &x)
+		if err != nil || len(variants) != 1 || variants[0].Target.Platform != "fake" || job.Spec.CheckIdentity() != "card-A" {
+			t.Fatalf("reserved check compiled to %v: %v", variants, err)
+		}
+	}
+}
+
 // A queue outage during a check's wait leaves the job queued (#3345).
 func TestExtensionCheckWaitFailureKeepsJobQueued(t *testing.T) {
 	f, url := newFake(t)
@@ -401,17 +427,20 @@ func TestExtensionCheckReplaysAfterLostReply(t *testing.T) {
 		t.Errorf("retry left %d jobs and original job %+v", len(f.jobs), f.jobs[jobID])
 	}
 	f.mu.Unlock()
+	run("--key", "after-repair")
+	run("--key", "after-repair")
 	run("--timeout", "25h")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.jobs) != 2 {
-		t.Fatalf("changed timeout left %d jobs, want 2", len(f.jobs))
+	if len(f.jobs) != 3 {
+		t.Fatalf("fresh key, retry and changed timeout left %d jobs, want 3", len(f.jobs))
 	}
-	for id, j := range f.jobs {
-		if id != jobID && j.Spec.WallTime != (25*time.Hour).String() {
-			t.Fatalf("authored timeout was changed: %q", j.Spec.WallTime)
+	for _, j := range f.jobs {
+		if j.Spec.WallTime == (25 * time.Hour).String() {
+			return
 		}
 	}
+	t.Fatal("authored timeout was lost")
 }
 
 func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {

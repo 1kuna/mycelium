@@ -130,7 +130,7 @@ advanced:
 ### What a job sees
 
 Each attempt gets four sibling folders: `work/` (the working directory, with
-the source, staged inputs and `.myce-inputs.json`; outputs and kept files are
+the source and staged inputs; outputs and kept files are
 read here), `tmp/` (`TMPDIR`, `TMP`, `TEMP`), `checkpoint/`
 (`MYCE_CHECKPOINT_DIR`) and `scratch/` (`MYCE_SCRATCH_DIR`). Read them from the
 environment. r6.77's scratch at `.scratch` inside the work folder under

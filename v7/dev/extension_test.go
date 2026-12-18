@@ -73,7 +73,14 @@ myce extension list | grep -Fq "$d"
 printf 'name: by-digest\nproject: p\nextension: fixture@1\nextension_digest: %s\nneeds: {platform: fake}\n' "$d" > job.yaml
 id=$(myce submit job.yaml)
 myce wait "$id" >/dev/null && echo submitted-by-digest-ok && echo "$id" > job.id
-myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1`
+myce host off fake-1 fake:0 --reason qualification
+printf 'version: 1\nextension_device_holds:\n  - {machine: fake-1, identity: fake-0, digest: %s, qualification_only: true}\n' "$d" > policy.yaml
+myce policy set policy.yaml --if-revision 0
+myce host on fake-1 fake:0
+if myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1; then exit 1; fi
+reserved() { myce extension check --reserve --key new-window --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1; }
+reserved
+if reserved; then exit 1; fi`
 	var out, errOut bytes.Buffer
 	// Before #2909 the first job's check refused to start and the job never
 	// ended: bound the session so that is a failure, not a hang.

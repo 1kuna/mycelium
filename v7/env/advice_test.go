@@ -142,7 +142,7 @@ func TestPortabilityByMachineKind(t *testing.T) {
 	vt := contract.Variant{Extension: x.Digest, Target: x.Variants[0].Target, Cards: 1}
 	m.Ready = []string{contract.ReadyKey(vt), contract.ReadyKey(vt) + "/fake:0"}
 	body, _ = json.Marshal(map[string]any{"extension": "fixture@1", "coverage": true})
-	for _, want := range []string{"unchecked", "failed", "failed (unavailable)"} {
+	for _, want := range []string{"unchecked", "failed", "failed (unavailable)", "failed (policy hold)"} {
 		out, err := Portability(t.Context(), body, v)
 		if err != nil {
 			t.Fatal(err)
@@ -152,13 +152,19 @@ func TestPortabilityByMachineKind(t *testing.T) {
 		if checks["fake:0"] != "qualified" || checks["fake:1"] != want {
 			t.Fatalf("want sibling %q: %v", want, checks)
 		}
-		if strings.Contains(target.NativeCheck, "--digest "+x.Digest) != (m.DevicesOff == nil) {
+		if strings.Contains(target.NativeCheck, "--digest "+x.Digest) != (want == "unchecked" || want == "failed") {
 			t.Fatalf("unexpected check for %s: %s", want, target.NativeCheck)
 		}
-		if want == "unchecked" {
+		switch want {
+		case "unchecked":
 			m.Ready = append(m.Ready, contract.FailedKey(vt)+"/fake:1")
-		} else {
+		case "failed":
 			m.DevicesOff = map[string]string{"fake:1": "maintenance"}
+		case "failed (unavailable)":
+			m.DevicesOff = nil
+			m.Inventory.Devices[0].Identity = "left"
+			m.Inventory.Devices[1].Identity = "right"
+			v.Policy.ExtensionDeviceHolds = []contract.ExtensionDeviceHold{{Machine: m.ID, Identity: "right", Digest: x.Digest}}
 		}
 	}
 }

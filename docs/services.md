@@ -384,8 +384,7 @@ the same schema as `execution.main` and `execution.sidecars`.
 Helpers share main's working directory and
 [attempt folders](jobs.md#what-a-job-sees). Put server caches in
 `MYCE_SCRATCH_DIR`; r6.77's `./.scratch` now lands in `work/`, beside the
-staged inputs that `.myce-inputs.json` lists for
-[folder and glob outputs](files.md#folder-and-glob-outputs) to skip. To keep a helper's log from a failed attempt, write it to a
+staged inputs that [folder and glob outputs](files.md#folder-and-glob-outputs) skip. To keep a helper's log from a failed attempt, write it to a
 file in `work/` and list it in
 [`advanced.keep_on_failure`](files.md#keep-files-from-a-failed-attempt), which
 replaces r6.77's `advanced.diagnostics`. Read a released attempt from the job

@@ -23,6 +23,26 @@ A one-off runs in an empty job directory and is CPU-only by default. Use an entr
 - **Recover an interrupted submission.** Keep the job ID and key. Repeat the same command with the same key and receiver if the reply was lost. Entries derive a key from the work and adopt the same job on repeat. For a deliberate rerun of identical work use a new `--key`. [Submission identity](references/submit.md#source-and-keys)
 - **Many items with a shared model load.** On a single-writer v7 queue, upload immutable model and item files, then use `myce submit PIPELINE.yaml` with mailbox-aware stage commands. Use `myce wait --out DIR ID` once for the batch. Read `pipeline_tasks` in `myce status ID --json` for the individual wait, cancel and result IDs. [Pipeline YAML and resident protocol](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md)
 
+## Report workflow friction
+
+Use `myce feedback` when a Mycelium workflow is confusing, costly, blocked or
+surprising, even if you completed it. You can send a report independently.
+Use an authenticated HTTPS queue for remote reports. Loopback accepts HTTP.
+
+```bash
+myce feedback <<'JSON'
+{"outcome":"Retrieve outputs for two finished jobs","observed":"I found the single-job result command before finding that wait accepts several IDs","impact":"I checked each job separately","topic":"batch results"}
+JSON
+```
+
+Write short observations in `outcome`, `observed` and `impact`. Optional
+fields are `expectation`, `workaround`, `job` (a Mycelium job ID),
+`suggestion` (a hypothesis), and `topic` (a short workflow label for grouping).
+Leave out credentials, customer content, private paths, prompts and raw logs.
+Save the receipt. `received` means the queue stored it. `pending` means it is
+saved on this client. A later report also attempts delivery, or run
+`myce feedback flush` from the same account and queue profile when it is back.
+
 ## Make the job portable
 
 Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant on native hardware and record justified exclusions.

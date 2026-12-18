@@ -6,8 +6,9 @@ Where a job runs, and opt-in features named in [the guide](../SKILL.md).
 
 Each attempt gets four sibling folders on its worker:
 
-- `work/`: the working directory, holding the source, staged inputs and
-  `.myce-inputs.json`. Outputs and `keep_on_failure` files are read here.
+- `work/`: the working directory, holding the source and staged inputs.
+  Supply `inputs.json` if your program needs a manifest. Top-level `.myce-*`
+  names are reserved. Outputs and `keep_on_failure` files are read here.
 - `tmp/`: `TMPDIR`, `TMP` and `TEMP`.
 - `checkpoint/`: `MYCE_CHECKPOINT_DIR`.
 - `scratch/`: `MYCE_SCRATCH_DIR`, for caches and intermediates nobody collects.
@@ -117,17 +118,19 @@ the queue registry. For a worker's cached qualification, add
 `myce extension check --gpu PLATFORM --device N --digest SHA256 NAME@VERSION`
 runs an exact-digest check on the worker. Use `--timeout DURATION` to set an
 execution deadline. By default the check runs until it exits or is cancelled.
-`--reserve` gives a GPU check exclusive use of its device for the attempt.
+Use `--reserve --key WINDOW_ID` for exclusive GPU qualification. The queue
+binds the check to the physical device at that ordinal across attempts.
+If the mapping changes, cancel the old check, verify the device and use a new key.
 From elsewhere, submit the useful
 job with `extension: NAME@VERSION` and `extension_digest`; the queue checks the
-target first. A failed check runs once per machine: the job then moves to
-another machine or waits as `cant_run_anywhere` naming the failed check. Fix
-the extension or the machine, then run `myce extension check` to decide it
+target first. A failed single-card check excludes that device. The job can move to
+a healthy sibling or another machine, or wait as `cant_run_anywhere` naming the failed check. Fix
+the extension or the machine, then run `myce extension check --key NEW_ID` to decide it
 again (a new digest or a driver change also does). The check's data is the
 baseline `input` bundled in the extension folder (`MYCE_CHECK_INPUT`). It sees
 the job's models (`MYCE_MODEL_*`) but never the inputs of the job it runs
 before. A check job's own declared inputs stay visible. Put generated files in
-`MYCE_EXTENSION_CACHE`. For a check that needs a whole host, add `--reserve`.
+`MYCE_EXTENSION_CACHE`. Reuse the same key only to recover the same check.
 Only Ctrl-C cancels a waiting check. If the wait fails for any other reason
 (the queue is unreachable, the connection drops or the client is stopped), the
 check job keeps its queue place and the command exits non-zero with the job ID;
