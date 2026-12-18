@@ -749,6 +749,58 @@ func TestReplicatedQualificationRAM(t *testing.T) {
 	}
 }
 
+func TestReplicatedLaunchPressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		h.w.cfg.Stager = samplingStager{sample: func() {
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
+			h.w.observe(h.ctx, false)
+		}}
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		h.cycle()
+		synctest.Wait()
+		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
+		h.w.observe(h.ctx, false)
+		synctest.Wait()
+		if h.phase(ref1, contract.PhaseRefused)() || !h.w.startMu.TryLock() {
+			t.Fatal("discarded a staged attempt or blocked other launches during confirmation")
+		}
+		h.w.startMu.Unlock()
+		if h.phase(ref1, contract.PhaseRunning)() {
+			t.Fatal("empty poll inside the pressure window released the supervisor")
+		}
+		h.clock.Advance(contract.LinuxPressureWindow)
+		synctest.Wait()
+		h.w.observe(h.ctx, false)
+		synctest.Wait()
+		if h.runner.count() != 1 {
+			t.Fatal("expected one launch on the original grant after pressure cleared")
+		}
+	})
+}
+
+func TestStartDeadlineDuringPressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		startBy := h.clock.Now().Add(time.Second)
+		h.w.cfg.Stager = samplingStager{sample: func() {
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
+			h.w.observe(h.ctx, false)
+		}}
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.StartBy = &startBy })}})
+		h.cycle()
+		synctest.Wait()
+		// The start context expires before the worker's pressure timer.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		h.cycle()
+		r, ok := h.report(ref1)
+		if !ok || r.Started || r.Cause == nil || r.Cause.Code != "start_deadline_exceeded" || h.runner.count() != 0 {
+			t.Fatalf("pressure wait outlived the launch deadline: %+v", r)
+		}
+	})
+}
+
 func TestReplicatedRAMDuringCustodySync(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, api := replicatedWorker(t)
@@ -1022,6 +1074,10 @@ func TestReplicatedRefusalRefresh(t *testing.T) {
 		}
 		h.cycle()
 		api.edit = nil
+		synctest.Wait()
+		h.clock.Advance(contract.LinuxPressureWindow)
+		synctest.Wait()
+		h.w.observe(h.ctx, false) // renewed pressure refuses the held grant
 		// The log loop and refusal can contend for the spool mutex.
 		// Wait for the actual flush instead of waiting for both to park.
 		<-logEntered
