@@ -17,6 +17,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/launch"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
@@ -72,6 +73,120 @@ func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 		return err
 	}))
 	return h.Plan
+}
+
+func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		name                     string
+		returned, capped, revoke bool
+		starts                   int
+		charge, limit            uint64
+	}{
+		{name: "returned", returned: true, capped: true, starts: 2, charge: 6 * gib, limit: 6 * gib},
+		{name: "containment withdrawn", returned: true, capped: true, revoke: true, starts: 2, charge: 6 * gib, limit: 6 * gib},
+		{name: "uncontained", returned: true, starts: 1, charge: 16 * gib, limit: 6 * gib},
+		{name: "uncapped", returned: true, capped: true, starts: 1, charge: 16 * gib},
+		{name: "replicated", capped: true, starts: 1, charge: 16 * gib, limit: 6 * gib},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := testExecutor(t, t.TempDir())
+			commandBase(t, e)
+			e.returned = tc.returned
+			c := workerRound(0)
+			c.ControlBytes = contract.ControlBytes
+			c.SetupPermits = 4 // leave a third setup available so RAM is the bottleneck
+			c.Inventory.Kind.MemoryLayout = "discrete"
+			if tc.capped {
+				c.Inventory.Containment = "cgroup-v2"
+			}
+			// The owner reserve leaves 16 GiB and the sample has eight CPUs.
+			c.Sample.Pools[0].ReserveBytes = 8 * gib
+			c.Sample.Pools[0].FreeBytes = 24 * gib
+			report := func() contract.CheckinReply {
+				c.Round++
+				c.Sample.Sequence = c.Round
+				c.Sample.At = time.Unix(0, workerChoices(e, 2).Arrival).UTC()
+				return checkinCommand(t, e, c, 2)
+			}
+			report()
+			inv := c.Inventory
+			c.Inventory = nil
+			for _, cmd := range []string{"first", "second", "third"} {
+				s := spec(cmd)
+				s.Class, s.Isolation, s.Needs.CPUCores = "production", "sandboxed", 2
+				if tc.limit > 0 {
+					limit := float64(tc.limit) / gib
+					s.MemoryLimitGB = &limit
+				}
+				jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+			}
+			report()
+			var p contract.Plan
+			if !tc.returned {
+				p = replayPlan(t, e, 2)
+			} else {
+				applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+				must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+					h, err := readPlan(v, 2)
+					p = h.Plan
+					return err
+				}))
+			}
+			if len(p.Starts) != tc.starts {
+				t.Fatalf("got %d starts, want %d: %+v; reasons: %+v", len(p.Starts), tc.starts, p.Starts, p.Reasons)
+			}
+			for _, s := range p.Starts {
+				source := contract.MemoryCapacity
+				if tc.charge == 6*gib {
+					source = contract.MemoryHardLimit
+				}
+				if s.Expected["ram"] != tc.charge || s.MemorySources["ram"] != source {
+					t.Fatalf("RAM charge %d from %q, want %d from %q", s.Expected["ram"], s.MemorySources["ram"], tc.charge, source)
+				}
+			}
+			if tc.starts == 2 {
+				if !slices.ContainsFunc(slices.Collect(maps.Values(p.Reasons)), func(r contract.Reason) bool {
+					return r.Code == contract.ReasonWaitingForRoom && strings.Contains(r.Detail, "4.0 GiB allocatable RAM")
+				}) {
+					t.Fatalf("third job did not wait for the remaining 4 GiB: %+v", p.Reasons)
+				}
+			}
+			c.Staged = report().Offers
+			if len(c.Staged) != tc.starts {
+				t.Fatalf("got %d offers, want %d", len(c.Staged), tc.starts)
+			}
+			for _, pin := range c.Staged {
+				payload, err := os.CreateTemp(t.TempDir(), "pin")
+				must(t, err)
+				must(t, e.streamLaunch(t.Context(), c.Machine, c.Session, c.Ledger, pin, 0, payload))
+				h, err := launch.Read(payload, pin, nil)
+				must(t, err)
+				must(t, payload.Close())
+				if h.Launch.MemoryLimit != tc.limit || h.Launch.Expected["ram"] != tc.charge {
+					t.Fatalf("launch cap %d, RAM charge %d", h.Launch.MemoryLimit, h.Launch.Expected["ram"])
+				}
+			}
+			if tc.revoke {
+				inv.Containment = "none"
+				c.Inventory = inv
+				if reply := report(); len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
+					t.Fatalf("delivered grants after containment disappeared: %+v", reply)
+				}
+				return
+			}
+			permits := 0
+			for _, d := range report().Directives {
+				if d.Action == contract.ActStart && d.Permit != nil && int(d.Permit.Ordinal) < len(c.Staged) &&
+					d.Permit.Digest == c.Staged[d.Permit.Ordinal].Digest {
+					permits++
+				}
+			}
+			if permits != tc.starts {
+				t.Fatalf("got %d bound permits, want %d", permits, tc.starts)
+			}
+		})
+	}
 }
 
 func TestReplicatedExitedAttemptReplay(t *testing.T) {
@@ -1077,17 +1192,25 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 				t.Fatalf("registry wait paused or charged %s: %+v", id, got.Job)
 			}
 		}
-		retry := time.Unix(0, workerChoices(r, 2).Clock).Add(time.Minute)
-		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: offer.PrepareID,
+		c.Sample.DiskAt = time.Unix(0, workerChoices(r, 2).Clock).UTC()
+		full := c.Sample.BuildDiskReading()
+		full.Room = 0
+		volume := &c.Sample.Disk[0]
+		volume.StateRoot, volume.CacheRoot = true, true
+		volume.FreeBytes, volume.RoomBytes = 40<<30, 0
+		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentFailed, RetryDisk: &full, PrepareID: offer.PrepareID,
 			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
-				DetailCode: contract.BuildDiagnosticHashMismatch, Reason: "hash mismatch"}}}
+				DetailCode: contract.BuildDiagnosticDiskLimit, Reason: "installer ran out of disk space"}}}
 		c.PreparationLog = &contract.PreparationLog{PrepareID: offer.PrepareID, Tail: "installer tail"}
 		check()
 		if got := job(jobs[0]); got.Losses != 0 {
 			t.Fatalf("the check-in charged a waiting job: %+v", got.Job)
 		}
 		replayPlan(t, r, 2)
-		check() // a replayed report spends nothing more
+		c.Sample.DiskAt = full.At.Add(time.Second)
+		if got := check(); got.Recipe != nil {
+			t.Fatalf("a replayed failure with fresh but unchanged disk retried: %+v", got)
+		}
 		replayPlan(t, r, 2)
 		for _, id := range jobs {
 			if got := job(id); got.Losses != 1 || got.Refused[c.Machine] != 1 || got.StartBuildWait != nil {
@@ -1117,6 +1240,18 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 			}
 			return nil
 		}))
+		volume.FreeBytes, volume.RoomBytes = 90<<30, 50<<30
+		c.Sample.DiskAt = full.At.Add(2 * time.Second)
+		check()
+		replayPlan(t, r, 2)
+		if next := check(); next.Recipe == nil || next.PrepareID == "" || next.PrepareID == offer.PrepareID {
+			t.Fatalf("fresh recovered disk did not get a new receipt: %+v", next)
+		}
+		for _, id := range jobs {
+			if got := job(id); got.Losses != 1 {
+				t.Fatalf("old receipt charged again after recovery: %+v", got.Job)
+			}
+		}
 	}
 	if packed[2] != packed[8] {
 		t.Fatalf("check-in input grew with waiting jobs: %v", packed)

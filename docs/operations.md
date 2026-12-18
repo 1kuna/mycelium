@@ -523,12 +523,17 @@ when a job can traverse their parent directories. Set the existing worker's
 
 ### Limit concurrent worker setup
 
-Each worker defaults to two concurrent setups. Set `--setup-permits N` on
-worker install to use a measured positive limit (`setup_permits` in the
-worker configuration). Reinstalls preserve the override. The worker reports
-its limit at check-in. Outstanding grants, staging, foreground installs
-and prewarm share the limit. Once the command starts it frees its setup
-permit. Drain before reducing the limit and restart the worker to apply it.
+Workers size the setup window from sampled spare CPU cores, within the CPU
+slice of an interactive host. RAM pressure or no headroom on the attempt
+volume shrinks the automatic window. Each launch still needs room on the
+volumes it uses. Setup already admitted can finish, and canceled installers
+hold their permits until the stop returns and process-tree exit is confirmed.
+Outstanding grants, staging, foreground installs and prewarm share the
+window. A command frees its setup permit when it starts.
+
+Set `--setup-permits N` on worker install to use a fixed positive limit
+(`setup_permits` in the worker configuration). Reinstalls preserve the
+override. Drain before reducing a fixed limit and restart to apply it.
 
 <a id="share-a-queue-hosts-disk-with-a-worker"></a>
 

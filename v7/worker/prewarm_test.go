@@ -198,6 +198,9 @@ func TestPreparationFailureCheckin(t *testing.T) {
 				t.Fatalf("expected the failure detail on the matching receipt: %+v", report)
 			}
 			if tc.disable {
+				if report.RetryAt != nil {
+					t.Fatalf("withdrawn isolation used a retry timer: %+v", report)
+				}
 				if c.Inventory == nil || c.Inventory.IsolatedEnvironmentBuilds != tc.reason || !c.Inventory.WheelImages {
 					t.Fatalf("expected only isolated builds to be disabled, with no retry charge: report %+v, inventory %+v", report, c.Inventory)
 				}
@@ -250,7 +253,7 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 				} else if report.Cause != nil || report.Detail != "waiting for host or disk headroom to retry the build" {
 					t.Fatalf("resource refusal spent a retry: %+v", report)
 				}
-			} else if report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+			} else if report.RetryAt == nil || report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
 				report.Cause.DetailCode != tc.diagnostic || report.Cause.Reason != contract.BuildDiagnosticReason(tc.diagnostic) {
 				t.Fatalf("expected a retryable installer failure, got %+v", report)
 			}
@@ -833,10 +836,13 @@ func TestSlowPreparationContinuesUntilItYields(t *testing.T) {
 	h.w.checkPreparation(h.w.sample, true)
 	h.w.mu.Unlock()
 	h.clock.Advance(2*time.Hour + time.Second)
-	report := h.w.checkin().Environments[recipe.Key]
+	// The state volume is full, but the build on the separate cache
+	// volume can continue and owns the only available setup permit.
+	checkin := h.w.checkin()
+	report := checkin.Environments[recipe.Key]
 	if report.State != contract.EnvironmentBuilding || report.PrepareID != "request" ||
-		report.BuildElapsed == nil || *report.BuildElapsed <= 2*time.Hour || h.freeSetups() != 1 {
-		t.Fatalf("slow build lost its receipt or permit: %+v", report)
+		report.BuildElapsed == nil || *report.BuildElapsed <= 2*time.Hour || checkin.SetupPermits != 1 || h.freeSetups() != 0 {
+		t.Fatalf("slow build: %+v, permits=%d free=%d", report, checkin.SetupPermits, h.freeSetups())
 	}
 	h.w.mu.Lock()
 	canceled := h.w.preparation == nil || h.w.preparation.ctx.Err() != nil

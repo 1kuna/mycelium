@@ -1914,22 +1914,28 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 	h := newHarness(t)
 	h.cycle()
-	launch := *start(ref1).Launch
-	rec := record{Ref: ref1, Session: h.w.session, Launch: launch, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, "job-1-1")}
-	if err := writeRecord(h.root, rec); err != nil {
-		t.Fatal(err)
+	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
+	for _, ref := range []contract.AttemptRef{ref1, ref2} {
+		launch := *start(ref).Launch
+		name, _ := attemptName(ref)
+		rec := record{Ref: ref, Session: h.w.session, Launch: launch, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, name)}
+		if err := writeRecord(h.root, rec); err != nil {
+			t.Fatal(err)
+		}
 	}
+	h.prober.set(func(s *contract.Sample) {
+		s.FreeCPUs = 1
+		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 8 << 30}}
+		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true, RoomBytes: 8 << 30}}
+	})
 	h.restart()
 	marker := filepath.Join(custodyDir(h.root), ledgerName)
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
 	h.cycle()
-	h.w.mu.Lock()
-	h.w.cfg.Node.SetupPermits = 1
-	h.w.mu.Unlock()
-	if h.freeSetups() != 0 {
-		t.Fatal("pre-start custody did not reserve setup after restart")
+	if h.api.last().SetupPermits != 1 || h.freeSetups() != -1 {
+		t.Fatal("both recovered setups should count against the smaller window")
 	}
 	if h.api.last().LedgerComplete || h.runner.count() != 0 {
 		t.Fatal("incomplete check-in admitted a recovered launch")
@@ -1938,11 +1944,12 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.until(h.phase(ref1, contract.PhaseRunning), true)
+	h.until(h.phase(ref2, contract.PhaseRunning), true)
 	if h.freeSetups() != 1 {
 		t.Fatal("replayed setup held its permit after launch")
 	}
-	if h.runner.count() != 1 {
-		t.Fatal("recovery did not start the attempt exactly once")
+	if h.runner.count() != 2 {
+		t.Fatal("recovery did not start each attempt exactly once")
 	}
 }
 

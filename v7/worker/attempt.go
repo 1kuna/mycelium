@@ -427,7 +427,10 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	// A replay can encounter a tighter limit than the original grant.
 	w.mu.Lock()
-	admitted := w.attempts[a.ref] == a && a.phase == contract.PhaseStaging && w.setupFreeLocked() >= 0
+	// The adaptive window controls new custody. A smaller window must
+	// not discard staging already admitted, including recovered attempts.
+	cap := w.cfg.Node.SetupPermits
+	admitted := w.attempts[a.ref] == a && a.phase == contract.PhaseStaging && (cap == 0 || w.setupUsedLocked() <= cap)
 	w.mu.Unlock()
 	if !admitted {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}, nil)
