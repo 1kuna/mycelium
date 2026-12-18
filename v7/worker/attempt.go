@@ -292,7 +292,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				spec.Background = true
 				spec.MemoryLimit = a.launch.MemoryLimit
 			}
-			spec.Record = func(contract.Custody) error { return w.admitSetup(a) }
+			spec.Record = func(contract.Custody) error { return w.admitSetup(a.launchCtx, a) }
 			return w.trackSupervisor(a, spec)
 		}
 	}
@@ -712,6 +712,16 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// An upgrade can proceed while a supervisor prepares. Hold the launch
 	// lock only while recording custody and giving the supervisor authority.
 	spec.AuthorizeStart = func(handoff func() error) error {
+		// Confirm a recent Linux pressure event before serializing custody.
+		// Record still checks the latest reservations after the journal sync.
+		w.mu.Lock()
+		pending := !w.setupPSIUntil.IsZero() && (w.cfg.Cluster != "" || w.sharedHost(a))
+		w.mu.Unlock()
+		if pending {
+			if err := w.admitSetup(startCtx, a); err != nil {
+				return err
+			}
+		}
 		w.startMu.Lock()
 		defer w.startMu.Unlock()
 		if w.reexec {
@@ -1023,15 +1033,15 @@ func (w *worker) sharedHost(a *attempt) bool {
 // A pressure notification can outlive the stall that raised it. Keep the
 // setup supervisor suspended for one paired reading before discarding the
 // attempt's private install. The normal launch gate still decides admission.
-func (w *worker) admitSetup(a *attempt) error {
+func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
 	w.mu.Lock()
 	// Polling consumes a Linux PSI event. A new poll inside the same
 	// notification window cannot distinguish sustained pressure from relief.
 	if delay := w.setupPSIUntil.Sub(w.clock.Now()); delay > 0 {
 		w.mu.Unlock()
 		select {
-		case <-a.launchCtx.Done():
-			return a.launchCtx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-w.clock.After(delay):
 		}
 		w.mu.Lock()
@@ -1051,8 +1061,8 @@ func (w *worker) admitSetup(a *attempt) error {
 		w.mu.Unlock()
 		var confirmed bool
 		select {
-		case <-a.launchCtx.Done():
-			return a.launchCtx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-reading:
 			confirmed = true
 		case <-w.clock.After(period):
@@ -1084,6 +1094,11 @@ func (w *worker) admitStart(a *attempt) error {
 func (w *worker) admitStartLocked(a *attempt) error {
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
+	}
+	// An unpaired pressure event can leave the last usable sequence unchanged.
+	if !w.setupPSIUntil.IsZero() {
+		a.refusedSequence = w.sample.Sequence
+		return contract.ErrLaunchRAM
 	}
 	planned := a.launch.PlannedOn
 	if !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence {
