@@ -135,6 +135,7 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	}
 	projects := map[string]string{}
 	if project == "" {
+		out.IdleHoursScope = contract.IdleHoursCurrentPlan
 		for _, alert := range v.Alerts {
 			switch alert.Code {
 			case contract.AlertCheckpointMirrorStuck, contract.AlertCheckpointMirrorFailing, contract.AlertCheckpointMirrorHeldByFloor:
@@ -157,6 +158,9 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			default:
 				idle.Legitimate += s.hours
 			}
+		}
+		for id, observations := range idleObservations(v, out.From) {
+			machine(id).row.IdleObserved = observations
 		}
 	} else {
 		for _, j := range v.Jobs {
@@ -263,6 +267,45 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			return cmp.Or(cmp.Compare(a.Cause, b.Cause), cmp.Compare(a.Action, b.Action))
 		})
 		out.Machines = append(out.Machines, m.row)
+	}
+	return out
+}
+
+// Only project opportunity spells carry both a slot and an observation
+// time. Use their recorded endpoints and collapse projects and duplicate
+// open/closed records onto one row per machine and slot. At is the time
+// of the last plan that saw the opportunity, including for a closed spell.
+func idleObservations(v contract.View, from time.Time) map[string][]contract.IdleObservation {
+	byMachine := map[string]map[string]contract.IdleObservation{}
+	for _, evidence := range [][]contract.CapacityMiss{v.CapacityHistory, v.CapacitySpells} {
+		for _, e := range evidence {
+			if e.Project == "" || e.Slot == "" || e.Since.IsZero() || e.At.Before(e.Since) {
+				continue
+			}
+			for _, at := range [...]time.Time{e.Since, e.At} {
+				if at.Before(from) || at.After(v.At) {
+					continue
+				}
+				if byMachine[e.Machine] == nil {
+					byMachine[e.Machine] = map[string]contract.IdleObservation{}
+				}
+				row := byMachine[e.Machine][e.Slot]
+				if row.First.IsZero() || at.Before(row.First) {
+					row.First = at
+				}
+				if at.After(row.Last) {
+					row.Last = at
+				}
+				row.Slot = e.Slot
+				byMachine[e.Machine][e.Slot] = row
+			}
+		}
+	}
+	out := map[string][]contract.IdleObservation{}
+	for id, slots := range byMachine {
+		for _, slot := range slices.Sorted(maps.Keys(slots)) {
+			out[id] = append(out[id], slots[slot])
+		}
 	}
 	return out
 }

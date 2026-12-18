@@ -127,6 +127,7 @@ type HealthReport struct {
 	Now              time.Time              `json:"now"`
 	Project          string                 `json:"project,omitempty"`
 	Machines         []MachineHealth        `json:"machines"`
+	IdleHoursScope   string                 `json:"idle_slot_hours_scope,omitempty"`
 	Webhooks         *WebhookFailures       `json:"webhooks,omitempty"`
 	RecordRetention  *RecordRetentionHealth `json:"record_retention,omitempty"`
 	QueueBackup      *QueueBackupHealth     `json:"queue_backup,omitempty"`
@@ -178,6 +179,7 @@ type WebhookFailures struct {
 type MachineHealth struct {
 	ID             string              `json:"id"`
 	Idle           IdleHours           `json:"idle_slot_hours"`
+	IdleObserved   []IdleObservation   `json:"idle_opportunities_observed,omitempty"`
 	Missed         map[string]int      `json:"missed_jobs"`
 	Refusals       map[string]int      `json:"storage_refusals"`
 	LaunchRefusals map[string]int      `json:"launch_refusals,omitempty"`
@@ -189,10 +191,21 @@ type MachineHealth struct {
 	Environments map[string]int `json:"waiting_job_environments,omitempty"`
 }
 
+const IdleHoursCurrentPlan = "current_plan"
+
 type IdleHours struct {
 	Defect      float64 `json:"defect"`
 	Opportunity float64 `json:"opportunity"`
 	Legitimate  float64 `json:"legitimate"`
+}
+
+// IdleObservation identifies a slot on which the planner recorded room for
+// a job with a variant or placement gap. The two observations can be the
+// same instant. Coverage between observations is unknown.
+type IdleObservation struct {
+	Slot  string    `json:"slot"`
+	First time.Time `json:"first_observed"`
+	Last  time.Time `json:"last_observed"`
 }
 
 type HealthAction struct {

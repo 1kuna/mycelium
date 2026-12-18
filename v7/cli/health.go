@@ -46,6 +46,9 @@ func health(ctx context.Context, s stdio, args []string) error {
 			return errors.New("queue did not return project-scoped health")
 		}
 	} else {
+		if report.IdleHoursScope == "" {
+			report.IdleHoursScope = contract.IdleHoursCurrentPlan
+		}
 		addLocalProcesses(&report, auth.config, c.Queue())
 	}
 	if *asJSON {
@@ -88,7 +91,8 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 			fmt.Fprintln(&text, "  No jobs blocked by missing variants or restrictive placement.")
 		}
 	} else {
-		fmt.Fprintf(&text, "Capacity evidence for the last %.0f h. Eligible jobs are counted individually and may share the same capacity.\n", window)
+		fmt.Fprintf(&text, "Capacity evidence for the last %.0f h, with current-plan idle estimates. Eligible jobs are counted individually and may share the same capacity.\n", window)
+		fmt.Fprintln(&text, "Historical observations show spare room a waiting job could have used with a compatible variant or a relaxed pin. Historical idle and planner defect hours are unknown.")
 	}
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
@@ -133,8 +137,15 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	}
 	for _, m := range report.Machines {
 		if report.Project == "" {
-			fmt.Fprintf(&text, "\n%s  idle device or CPU pool hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
+			fmt.Fprintf(&text, "\n%s  current-plan idle device or CPU pool hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
 				m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)
+			if len(m.IdleObserved) == 0 {
+				fmt.Fprintln(&text, "  Historical spare-room observations unavailable.")
+			}
+			for _, slot := range m.IdleObserved {
+				fmt.Fprintf(&text, "  %s had spare room, but a missing variant or restrictive pin blocked placement. Last observed %s ago.\n",
+					slot.Slot, max(0, report.Now.Sub(slot.Last)).Round(time.Second))
+			}
 		} else {
 			fmt.Fprintf(&text, "\n%s  %.2f idle device or CPU pool hours these gaps kept you from\n", m.ID, m.Idle.Opportunity)
 		}

@@ -1108,6 +1108,47 @@ func TestCommandCapacityHistory(t *testing.T) {
 	}
 }
 
+func TestClosedIdleSpellKeepsLastObservationTime(t *testing.T) {
+	e := newEnv(t)
+	apply := func(p contract.Plan) {
+		t.Helper()
+		e.clock.Advance(p.At.Sub(e.clock.Now()))
+		e.q.mu.Lock()
+		defer e.q.mu.Unlock()
+		publish, err := e.q.local().apply(p)
+		must(t, err)
+		publish()
+	}
+	observed := contract.Plan{
+		At: t0,
+		Idle: []contract.IdleSlot{
+			{Machine: "worker", Slot: "cuda:0", Job: "job", Opportunity: true},
+		},
+		Capacity: []contract.CapacityAction{
+			{Machine: "worker", Slots: []string{"cuda:0"}, Job: "job", Project: "project", Cause: contract.CapacityPin},
+		},
+	}
+	apply(observed)
+	observed.At = t0.Add(2 * time.Second)
+	apply(observed)
+	closedAt := t0.Add(9 * time.Second)
+	apply(contract.Plan{At: closedAt})
+	history, err := e.q.CapacityHistory(t0, closedAt)
+	must(t, err)
+	count := 0
+	for _, entry := range history {
+		if entry.Slot == "cuda:0" {
+			count++
+			if !entry.At.Equal(observed.At) || !entry.Since.Equal(t0) {
+				t.Fatalf("closed spell timestamps %+v", entry)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected one closed spell in %+v", history)
+	}
+}
+
 // A member check-in sees only jobs touching its machine. It must still ask
 // about tools a queued job elsewhere needs, or a restarted worker never
 // reports them and the job waits forever on "missing tool".
