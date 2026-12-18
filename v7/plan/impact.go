@@ -63,7 +63,7 @@ func (p *pass) greedyFillsPrefix(first *route) bool {
 // a whole-card request behind several partial grants.
 func (p *pass) assignedFill(first *route) []uint8 {
 	defer p.restore(p.hold(first, first.devices, &holder{}, true))
-	a := shadowAssignments{p: p, alternatives: len(first.j.shadow)}
+	a := shadowAssignments{p: p, used: make(map[*machine]int), budget: len(first.j.shadow)}
 	defer func() { p.restore(a.spent...) }()
 	bits := make([]uint8, len(p.order))
 	// Later exchanges can recover fragmented room. Only the bound before
@@ -81,18 +81,20 @@ func (p *pass) assignedFill(first *route) []uint8 {
 		} else if !a.repack(j) {
 			continue
 		}
-		// Share one retry per eligible route across the entire tail.
-		a.alternatives += len(j.shadow)
+		// Every candidate host can explore the assigned routes once.
+		// An impossible request on another host cannot spend its retries.
+		a.budget += len(j.shadow)
 		bits[j.position] = 1
 	}
 	return bits
 }
 
 type shadowAssignments struct {
-	p            *pass
-	routes       []*route
-	spent        []placement
-	alternatives int
+	p      *pass
+	routes []*route
+	spent  []placement
+	used   map[*machine]int
+	budget int
 }
 
 func (a *shadowAssignments) charge(r *route) {
@@ -101,10 +103,28 @@ func (a *shadowAssignments) charge(r *route) {
 }
 
 func (a *shadowAssignments) repack(j *job) bool {
-	if a.alternatives == 0 || !a.canMovePeer(j) {
+	// Keep fixed grants charged. Moving a portable CPU job can free a
+	// setup slot, but cannot make two fixed GPU reservations fit.
+	movable := func(h *holder) bool {
+		for i, c := range a.spent {
+			if c.h == h {
+				r := a.routes[i]
+				return len(r.j.shadow) > 1 || len(r.j.shadow[0].cands) > r.width
+			}
+		}
 		return false
 	}
-	a.alternatives--
+	var target *machine
+	for _, r := range j.shadow {
+		m := r.m
+		if a.used[m] < a.budget && (target == nil || a.used[m] < a.used[target]) && m.fitsHost(r, movable) && m.hasCards(r, movable) {
+			target = m
+		}
+	}
+	if target == nil {
+		return false
+	}
+	alternatives := a.budget - a.used[target] - 1
 	before := a.routes
 	a.p.restore(a.spent...)
 	a.spent, a.routes = nil, nil
@@ -115,37 +135,22 @@ func (a *shadowAssignments) repack(j *job) bool {
 		}
 		jobs = append(jobs, j)
 		slices.SortStableFunc(jobs, func(a, b *job) int { return len(a.shadow) - len(b.shadow) })
-		if a.assign(jobs) {
+		if a.assign(jobs, &alternatives) {
+			a.used[target] = a.budget - alternatives
 			return true
 		}
 	}
 	// Restoring the old assignment also costs one charge per job.
-	a.alternatives = max(0, a.alternatives-len(before))
+	a.used[target] = a.budget - max(0, alternatives-len(before))
 	for _, r := range before {
 		a.charge(r)
 	}
 	return false
 }
 
-// An exchange must first free room on a machine this job can use.
-// A fixed placement there cannot be helped by rearranging unrelated hosts.
-func (a *shadowAssignments) canMovePeer(j *job) bool {
-	for _, r := range a.routes {
-		if len(r.j.shadow) == 1 && len(r.j.shadow[0].cands) <= r.width {
-			continue
-		}
-		for _, target := range j.shadow {
-			if target.m == r.m {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // All jobs here must fit together. Try the most constrained jobs first
 // so a pinned request fails before we explore unrelated portable routes.
-func (a *shadowAssignments) assign(jobs []*job) bool {
+func (a *shadowAssignments) assign(jobs []*job, alternatives *int) bool {
 	if len(jobs) == 0 {
 		return true
 	}
@@ -161,13 +166,13 @@ func (a *shadowAssignments) assign(jobs []*job) bool {
 	routes[0], routes[i] = routes[i], routes[0]
 	for i, r := range routes {
 		if i > 0 {
-			if a.alternatives == 0 {
+			if *alternatives == 0 {
 				return false
 			}
-			a.alternatives--
+			*alternatives--
 		}
 		a.charge(r)
-		if a.assign(jobs[1:]) {
+		if a.assign(jobs[1:], alternatives) {
 			return true
 		}
 		last := len(a.spent) - 1

@@ -253,9 +253,13 @@ func TestMeasuredFillMovesSharedCardTogether(t *testing.T) {
 	for i := range 7 {
 		j := cpuJob(fmt.Sprintf("cpu%d", i), 1, 1)
 		j.Allowed = []string{"f", "g", "h"}
+		if i == 0 {
+			// Even a portable CPU job here cannot free GPU memory.
+			j.Allowed = []string{"e", "f"}
+		}
 		jobs = append(jobs, j)
 	}
-	for _, id := range []string{"fixed", "blocked"} {
+	for _, id := range []string{"fixed", "blocked", "blocked-again"} {
 		j := cardJob(id, "cuda", 1, 1, 1, 5)
 		j.Allowed = []string{"e"}
 		jobs = append(jobs, j)
@@ -265,7 +269,7 @@ func TestMeasuredFillMovesSharedCardTogether(t *testing.T) {
 		jobs[i].Queued = t0.Add(time.Duration(i-len(jobs)) * time.Minute)
 	}
 	pl = planChecked(t, snapshot(hosts, jobs...))
-	if len(pl.Starts) != len(jobs)-1 || startOf(pl, "blocked") != nil {
+	if len(pl.Starts) != len(jobs)-2 || startOf(pl, "blocked") != nil || startOf(pl, "blocked-again") != nil {
 		t.Fatalf("expected only the fixed card conflict to wait: %+v", pl.Starts)
 	}
 }
