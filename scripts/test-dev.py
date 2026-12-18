@@ -85,6 +85,10 @@ func TestSkipped(t *testing.T) { t.Skip("fixture") }
         self.assertIn("Passed 1 top-level Go tests", self.dev())
 
     def test_exact_names_and_zero_tests(self):
+        self.assertIn("Passed 1 top-level Go tests", self.dev("TestExample"))
+        self.put("two/new_test.go", "package two\nimport \"testing\"\nfunc TestExample(t *testing.T) {}\n")
+        self.assertIn("Specify a package", self.dev("TestExample", status=2))
+        (self.root / "two/new_test.go").unlink()
         self.assertIn("Passed 1 top-level Go tests", self.dev("one", "TestExample"))
         output = self.dev("./one", "TestExample", "TestMissing", "TestSkipped", status=1)
         self.assertIn("Requested tests without a pass: 'TestMissing', 'TestSkipped'", output)
@@ -96,7 +100,9 @@ func TestSkipped(t *testing.T) { t.Skip("fixture") }
         self.assertIn("wrong test ran", output)
         self.assertIn("one/one_test.go:4 >", output)
         self.assertIn("go test wall", output)
-        self.assertIn("reported top-level test durations sum", output)
+        self.assertIn("build to first package", output)
+        self.assertIn("startup/wait to first test", output)
+        self.assertIn("test sum", output)
         reproduction = output.split("Reproduce: ", 1)[1].splitlines()[0]
         self.assertIn("&& go test -json -count=1 -run '^TestExampleSuffix$' ./one", reproduction)
         log = Path(shlex.split(output.split("Full log: ", 1)[1])[0])
@@ -109,6 +115,12 @@ func TestSkipped(t *testing.T) { t.Skip("fixture") }
         output = self.dev("./one", "TestExample", status=1)
         self.assertIn("undefined: missingSymbol", output)
         self.assertIn("one/one.go:2 >", output)
+
+    def test_edit_one_test_skips_unrelated_failure(self):
+        path = self.root / "one/one_test.go"
+        path.write_text(path.read_text().replace("TestExample(t *testing.T) {}", 'TestExample(t *testing.T) { t.Log("edit") }'))
+        self.assertIn("focused on edited tests", self.dev("--explain"))
+        self.assertIn("Passed 1 top-level Go tests", self.dev())
 
 
 if __name__ == "__main__":

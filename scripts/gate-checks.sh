@@ -135,6 +135,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
 step selector-regressions python3 scripts/test-gate-related.py
+step dev-regressions python3 scripts/test-dev.py
 step deploy-regressions python3 scripts/test-v7-deploy.py
 step profile-regressions python3 scripts/test-go-test-profile.py
 step build go build -o "$scratch/myce" ./v7/cmd

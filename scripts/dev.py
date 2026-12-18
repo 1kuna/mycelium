@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from datetime import datetime
 import itertools
 import json
 import os
@@ -28,8 +29,7 @@ def git(*args):
     return os.fsdecode(result.stdout)
 
 
-def changed_paths(base):
-    ancestor = git("merge-base", "--", "HEAD", base).strip()
+def changed_paths(ancestor):
     diff = ("diff", "--name-only", "--no-renames", "--no-ext-diff", "-z")
     paths = set()
     for output in (git(*diff, ancestor, "HEAD"), git(*diff, "--cached", "HEAD"),
@@ -68,6 +68,48 @@ def affected_packages(paths):
 def display_paths(paths):
     shown = ", ".join(repr(path) for path in paths[:LIMIT])
     return shown + (f" and {len(paths) - LIMIT} more" if len(paths) > LIMIT else "")
+
+
+def named_package(name):
+    # Include new tests before git add. Go still verifies that the test runs.
+    result = subprocess.run(
+        ["git", "grep", "--untracked", "-lzE", rf"^func[[:space:]]+{name}[[:space:]]*\(",
+         "--", "*_test.go"], cwd=ROOT, capture_output=True)
+    if result.returncode not in (0, 1):
+        raise ValueError(os.fsdecode(result.stderr).strip())
+    files = os.fsdecode(result.stdout).split("\0")
+    packages = {Path(p).parent.as_posix() for p in files if p and "testdata" not in Path(p).parts}
+    if len(packages) != 1:
+        matches = display_paths(sorted(packages)) or "none"
+        raise ValueError(f"{name} package matches: {matches}. Specify a package before the name.")
+    return package_path(packages.pop())
+
+
+def edited_tests(ancestor, paths):
+    """Narrow a test-only edit when all hunks sit inside named Go tests."""
+    tests = set()
+    for path in paths:
+        if not path.endswith("_test.go") or not (ROOT / path).is_file():
+            return []
+        source = (ROOT / path).read_text(errors="replace")
+        diff = git("diff", "--no-ext-diff", "-U0", ancestor, "--", ":(literal)" + path)
+        hunks = re.findall(r"^@@ -[\d,]+ \+(\d+)(?:,(\d+))? @@", diff, re.M)
+        if not hunks:
+            return []
+        # Go's formatted top-level declarations start at column zero.
+        owners = {}
+        owner = None
+        for index, line in enumerate(source.splitlines(), 1):
+            if line and not line[0].isspace():
+                match = re.match(r"func (Test[A-Z0-9_]\w*)\s*\(", line)
+                owner = match[1] if match else None
+            owners[index] = owner
+        for start, count in hunks:
+            for index in range(int(start), int(start) + max(1, int(count or 1))):
+                if not owners.get(index):
+                    return []
+                tests.add(owners[index])
+    return sorted(tests)
 
 
 def package_path(value):
@@ -138,6 +180,8 @@ def failure_details(log, failures, packages):
         )
         if not relevant or output.startswith(("=== ", "--- ", "FAIL", "exit status ")):
             continue
+        if shown == 0 and "/" in test:
+            print(f"Subtest: {test}")
         printed = shown < LIMIT
         if printed:
             print(f"  {output[:400]}")
@@ -149,7 +193,7 @@ def failure_details(log, failures, packages):
                     print(f"  {output[:400]}")
                 print(*context, sep="\n")
                 context_shown = True
-        if shown >= LIMIT and context_shown:
+        if context_shown:
             break
 
 
@@ -157,6 +201,7 @@ def run(command, packages, names, selection_seconds):
     directory = Path(tempfile.mkdtemp(prefix="mycelium-dev-"))
     log = directory / "go-test.jsonl"
     started = time.monotonic()
+    wall_start = time.time()
     try:
         with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             try:
@@ -172,9 +217,17 @@ def run(command, packages, names, selection_seconds):
     passed = Counter()
     passed_names, failures, completed = set(), set(), set()
     test_seconds = 0.0
+    first_start = first_run = None
     for event in events(log):
         action, test = event.get("Action"), event.get("Test")
         package = event.get("Package") or event.get("ImportPath")
+        if action in ("start", "run") and event.get("Time") and first_run is None:
+            stamp = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), event["Time"])
+            timestamp = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+            if action == "start" and first_start is None:
+                first_start = timestamp
+            if action == "run":
+                first_run = timestamp
         if action in ("fail", "build-fail"):
             failures.add((package, test or ""))
         if not test and action in ("pass", "skip", "fail"):
@@ -189,9 +242,14 @@ def run(command, packages, names, selection_seconds):
     missing = set(names) - passed_names
     no_tests = sorted(completed - passed.keys() - {package for package, _ in failures})
     failed = status != 0 or failures or missing or no_tests or len(completed) != len(packages)
-    print(f"Timing: selection {selection_seconds:.3f}s, queue wait none (local), "
-          f"go test wall {elapsed:.3f}s (includes build and any local waits), "
-          f"reported top-level test durations sum {test_seconds:.3f}s")
+    # Go emits start after building each package, before invoking its test binary.
+    phases = ""
+    if first_start is not None:
+        phases += f", build to first package {first_start - wall_start:.3f}s"
+        if first_run is not None:
+            phases += f", startup/wait to first test {first_run - first_start:.3f}s"
+    print(f"Timing: selection {selection_seconds:.3f}s, go test wall {elapsed:.3f}s{phases}, "
+          f"test sum {test_seconds:.3f}s")
     if not failed:
         print(f"Passed {sum(passed.values())} top-level Go tests in {len(completed)} package(s).")
         shutil.rmtree(directory)
@@ -206,7 +264,7 @@ def run(command, packages, names, selection_seconds):
         print(f"No passing top-level Go tests: {display_paths(no_tests)}")
     if len(completed) != len(packages) and status == 0:
         print(f"Go reported {len(completed)} package result(s) for {len(packages)} selected.")
-    failed_tests = sorted(f"{package} {test}" for package, test in failures if test)
+    failed_tests = sorted(f"{package} {test}" for package, test in failures if test and "/" not in test)
     if failed_tests:
         print(f"Failed tests: {display_paths(failed_tests)}")
     failure_details(log, failures, packages)
@@ -218,7 +276,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--explain", action="store_true", help="show the selection and command without running tests")
     parser.add_argument("--base", default="origin/main", help="base ref for diff selection (default: origin/main)")
-    parser.add_argument("package", nargs="?", help="one local Go package directory")
+    parser.add_argument("package", nargs="?", help="one local Go package directory or a unique test name")
     parser.add_argument("tests", nargs="*", metavar="TestName", help="exact top-level Go test names")
     args = parser.parse_args()
 
@@ -226,14 +284,23 @@ def main():
     unmapped = []
     try:
         if args.package:
-            packages = [package_path(args.package)]
+            if args.package.startswith("Test") and args.package.isidentifier():
+                args.tests.insert(0, args.package)
+                packages = [named_package(args.package)]
+            else:
+                packages = [package_path(args.package)]
             if any(not name.startswith("Test") or not name.isidentifier() for name in args.tests):
                 raise ValueError("use exact top-level Go test names, such as TestExample")
-            reason = "explicit package"
+            reason = "explicit test or package"
         else:
-            paths = changed_paths(args.base)
+            ancestor = git("merge-base", "--", "HEAD", args.base).strip()
+            paths = changed_paths(ancestor)
             packages, unmapped = affected_packages(paths)
             reason = f"{len(paths)} changed path(s) since the merge base with {args.base!r}, including local edits"
+            if len(packages) == 1:
+                args.tests = edited_tests(ancestor, paths - set(unmapped))
+                if args.tests:
+                    reason += ", focused on edited tests"
     except ValueError as error:
         parser.error(str(error))
 
@@ -243,6 +310,10 @@ def main():
         print(f"Unmapped paths: {display_paths(unmapped)}")
     if not packages:
         print("No Go packages selected. Specify a local package and optional test names.")
+        return 2
+    if not args.package and not args.tests and "./v7/core" in packages:
+        print("The full core suite writes large databases. Pick a test with ./scripts/dev.sh "
+              "TestName or use the fleet quick gate for package coverage.")
         return 2
 
     command = ["go", "test", "-json", "-count=1"]

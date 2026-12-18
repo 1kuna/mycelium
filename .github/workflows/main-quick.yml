@@ -161,7 +161,7 @@ jobs:
           fi
           mapfile -t packages <<< "$selected"
           set -o pipefail
-          go test -json -count=1 -run "$RUN_TESTS" -skip "$SKIP_TESTS" "${packages[@]}" |
+          go test -json -count=1 -exec "$PWD/scripts/gate-test-io.py" -run "$RUN_TESTS" -skip "$SKIP_TESTS" "${packages[@]}" |
             python3 scripts/gate-test-output.py "${packages[@]}"
 
   # Release evidence: every package's Linux-only tests. v7-deploy reads
