@@ -37,6 +37,7 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 		ready, units, busy, total int
 		queued                    []*store.Job
 		serving                   []*store.Attempt
+		disk                      map[string]contract.DiskRetry
 	}
 	stages := map[pipelineStageKey]*demand{}
 	active := map[contract.AttemptRef]bool{}
@@ -69,6 +70,19 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 		if d == nil {
 			d = new(demand)
 			stages[key] = d
+		}
+		// Replicas share the same stage input requirements. A new
+		// physical job ID must not bypass an outstanding volume refusal.
+		for host, retry := range j.DiskRetries {
+			if m := q.machines[host]; m != nil && !retry.Waiting(m.sample) {
+				continue
+			}
+			if d.disk == nil {
+				d.disk = make(map[string]contract.DiskRetry)
+			}
+			if old, ok := d.disk[host]; !ok || old.At.Before(retry.At) {
+				d.disk[host] = retry
+			}
 		}
 		ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
 		switch {
@@ -131,15 +145,23 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 		for i, j := range d.queued {
 			if i >= want {
 				q.cancel(w, w.job(j.ID), "resident has no ready items")
-			} else if j.Priority != parent.Priority {
+				continue
+			}
+			if j.Priority != parent.Priority {
 				w.setPriority(w.job(j.ID), parent.Priority)
+			}
+			for host, retry := range d.disk {
+				if old, ok := j.DiskRetries[host]; !ok || old.At.Before(retry.At) {
+					w.job(j.ID).DiskRetries = d.disk
+					break
+				}
 			}
 		}
 		for i := len(d.queued); i < want; i++ {
 			idle, _ := time.ParseDuration(stage.IdleTimeout)
 			spec := stage.Job
 			spec.JobPriority = parent.Priority
-			resident := &store.Job{ID: nextID(), Spec: spec, Pipeline: &store.PipelineMember{
+			resident := &store.Job{ID: nextID(), Spec: spec, DiskRetries: d.disk, Pipeline: &store.PipelineMember{
 				PipelineJob: contract.PipelineJob{Pipeline: key.parent, Stage: stage.Name},
 				Index:       key.index,
 				Launch:      &contract.PipelineLaunch{PipelineBatch: stage.Batch, IdleTimeout: idle, Outputs: spec.Outputs},

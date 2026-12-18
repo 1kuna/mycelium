@@ -238,6 +238,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			var refusedDisk *contract.DiskRetry
 			if refusal != nil {
 				refusedDisk = refusal.RefusedDisk
+			} else if res != nil {
+				refusedDisk = res.RefusedDisk
 			}
 			w.waitForDisk(j, a.Machine, cause, refusedDisk)
 		} else if headroom && cause.Code == contract.CauseMemoryHeadroom {

@@ -286,6 +286,19 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 	draining := start(1)
 	late := pull(draining, 1)[0]
 	report.Attempts[0].Phase = contract.PhaseExited
+	report.Attempts[0].Stopping = true
+	report.Attempts[0].StopKind = contract.StopPipeline
+	report.Attempts[0].Cause = &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseDiskHeadroom}
+	report.Attempts[0].RefusedDisk = &contract.DiskRetry{At: e.clock.Now(), Room: map[string]uint64{"root": 0}}
+	checkin()
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	if offers := checkin().Offers; len(offers) != 0 {
+		t.Fatalf("replacement bypassed the draining resident's disk refusal: %+v", offers)
+	}
+	e.clock.Advance(memberPlanEvery)
+	report.Sample.DiskAt = e.clock.Now()
+	report.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 128 << 30, FreeBytes: 72 << 30, LentBytes: 50 << 30, RoomBytes: 12 << 30}}
 	checkin()
 	worker := start(1)
 	leased := pull(worker, 1)[0]

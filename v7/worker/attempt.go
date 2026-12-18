@@ -1245,6 +1245,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		ramAtExit = &snapshot
 	}
 	res := w.baseResult(a)
+	res.RefusedDisk = a.refusedDisk
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
 	w.mu.Unlock()
 	w.poke()

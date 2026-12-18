@@ -792,6 +792,7 @@ type AttemptResult struct {
 	StartedAt       *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
 	StopKind        StopCause           `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading  `json:"memory_at_stop,omitempty"`
+	RefusedDisk     *DiskRetry          `json:"refused_disk,omitempty"`
 	RefusedRAM      *RAMRetry           `json:"refused_ram,omitempty"`
 	PeakSamples     map[string]uint64   `json:"peak_samples,omitempty"`
 	MemoryStopAt    time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited

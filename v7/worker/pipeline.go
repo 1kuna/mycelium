@@ -42,6 +42,11 @@ func (w *worker) supervisePipeline(a *attempt) (contract.Exit, bool) {
 			log.Printf("worker: %v: resident stage: %v", a.ref, err)
 			if !requestStale(err) {
 				a.pipelineFault = pipelineFailure(err)
+				if a.pipelineFault.Code == contract.CauseDiskHeadroom {
+					a.cause = a.pipelineFault
+					a.refusedDisk = diskRefusal(w.sample)
+					w.requestSample()
+				}
 			}
 		}
 		if a.live() && a.stop == nil {
@@ -289,15 +294,15 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 	dir := pipelineDir + "/" + name
 	if journal.Settlement == nil {
 		var result contract.PipelineTaskResult
-		err := readSmallJSON(a.dirs.Root, dir+"/result.json", &result)
+		resultErr := readSmallJSON(a.dirs.Root, dir+"/result.json", &result)
 		settlement := &contract.PipelineSettlement{Ref: ref, Timing: contract.PipelineTiming{InputReadyAt: journal.StagedAt}}
 		switch {
-		case errors.Is(err, fs.ErrNotExist):
+		case errors.Is(resultErr, fs.ErrNotExist):
 			if !exited {
 				return false, false, nil
 			}
 			settlement.Abandoned = true
-		case err != nil || result.Ref != ref || !result.Reset:
+		case resultErr != nil || result.Ref != ref || !result.Reset:
 			if !exited {
 				// The app hasn't proven it stopped using the item. Do
 				// not clean it until the whole process tree has exited.
@@ -326,8 +331,13 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 			}
 		}
 		journal.Settlement = settlement
-		if err := pipelineWrite(root, journalPath, journal); err != nil {
-			return false, false, err
+		// After exact exit, a missing result always means abandonment.
+		// The initial lease journal already proves that on recovery, so
+		// a full disk need not accept another write to free partial inputs.
+		if !errors.Is(resultErr, fs.ErrNotExist) {
+			if err := pipelineWrite(root, journalPath, journal); err != nil {
+				return false, false, err
+			}
 		}
 	}
 	for _, path := range []string{dir, pipelineStage + name} {

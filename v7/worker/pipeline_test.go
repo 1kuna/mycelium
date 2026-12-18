@@ -129,6 +129,17 @@ func TestPipelineDiskPressureReleasesComputeBeforeSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.until(func() bool { terminated, _, _, _ := proc.state(); return terminated > 0 }, true)
+	// Model a partial download and a volume unable to create another
+	// journal. The initial lease record is already durable.
+	if err := root.MkdirAll(pipelineStage+"item-1/inputs", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(pipelineStage+"item-1/inputs/data.myce-part", []byte("part"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.MkdirAll(pipelineJournal+"item-1.tmp/occupied", 0700); err != nil {
+		t.Fatal(err)
+	}
 	proc.exit(contract.Exit{Signaled: true})
 	select {
 	case receipt := <-api.received:
@@ -138,9 +149,13 @@ func TestPipelineDiskPressureReleasesComputeBeforeSettlement(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing settlement")
 	}
+	if _, err := root.Lstat(pipelineStage + "item-1"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("partial input survived deletion acknowledgement: %v", err)
+	}
 	h.cycle()
-	if report, ok := h.report(ref1); !ok || report.Phase != contract.PhaseExited {
-		t.Errorf("blocked settlement held compute after exit: %s", report.Phase)
+	report, ok := h.report(ref1)
+	if !ok || report.Phase != contract.PhaseExited || report.RefusedDisk == nil || report.Cause == nil || report.Cause.Code != contract.CauseDiskHeadroom {
+		t.Errorf("missing exit or disk hold during blocked settlement: %+v", report)
 	}
 	close(api.resume)
 	h.until(func() bool { _, ok := h.api.result(); return ok }, true)
