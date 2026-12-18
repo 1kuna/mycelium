@@ -458,13 +458,6 @@ func (c *Cache) saveSelection(recipe string, digests []string) error {
 	return writeFile(selection, b)
 }
 
-func unavailableImage(req contract.EnvRequest, reason string) error {
-	if req.Recipe.LockedWheels() || req.Recipe.IsolatedImage() {
-		return environmentNotReady(reason)
-	}
-	return viewUnavailable(reason)
-}
-
 // Run the resolver and installer under the same custody, cancellation and
 // diagnostic rules. Both use scratch isolated from the job's files.
 func (c *Cache) wheelCommand(ctx context.Context, req contract.EnvRequest, stage string, env map[string]string, m *marker) (func(bool, ...string) error, error) {

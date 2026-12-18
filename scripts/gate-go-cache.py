@@ -125,7 +125,10 @@ def run(command, root, lock, cap, slot=None):
 
 def run_release(command, root, lock, cap):
     # Match testhost.openSlot even when the gate isolates HOME.
-    directory = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Caches"
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    directory = Path(home) / "Library" / "Caches"
+    if home == "/var/empty" and os.environ.get("GATE_DARWIN_SLOT_DIR"):
+        directory = Path(os.environ["GATE_DARWIN_SLOT_DIR"])
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
     slot = os.open(directory / "mycelium-test-slot", flags, 0o600)
@@ -170,6 +173,10 @@ def main(command):
             raise ValueError("Mycelium gate requires the worker's absolute scratch directory")
         # v7 gives each attempt a private scratch tree, removed on release.
         os.environ.update(GOCACHE=str(scratch / "go-build"), GOTMPDIR=str(scratch))
+        # A dedicated sandbox account has no writable user cache. Keep
+        # nested gate and test processes on the same attempt-owned slots.
+        if sys.platform == "darwin" and pwd.getpwuid(os.getuid()).pw_dir == "/var/empty":
+            os.environ["GATE_DARWIN_SLOT_DIR"] = str(scratch / "test-slots")
         os.execvp(command[0], command)
 
     cap = int(float(os.environ.get("GATE_GOCACHE_CAP_GB", "15")) * (1 << 30))

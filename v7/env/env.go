@@ -747,10 +747,6 @@ func (m marker) env(dir string) map[string]string {
 	return env
 }
 
-func environmentNotReady(reason string) error {
-	return &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady}, Err: errors.New(reason)}
-}
-
 // CacheMiss identifies the local recipe whose previously advertised
 // publication could no longer be acquired.
 type CacheMiss struct{ Key string }
