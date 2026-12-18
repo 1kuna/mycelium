@@ -1972,6 +1972,47 @@ func TestLegacyQualificationIgnoresCleanedWork(t *testing.T) {
 	}
 }
 
+type drainingPublisher struct {
+	fakePublisher
+	drain chan struct{}
+}
+
+func (p drainingPublisher) Run(ctx context.Context) error {
+	<-ctx.Done()
+	<-p.drain
+	return nil
+}
+
+func TestRestartWaitsForCheckpointPublisher(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := makeHarness(t)
+		drain := make(chan struct{})
+		h.publish = func(_ contract.AttemptRef, dir, _ string) Publisher {
+			return drainingPublisher{fakePublisher{ev: h.ev, xfer: h.xfer, dir: dir}, drain}
+		}
+		h.boot()
+		defer close(drain)
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
+		h.cycle()
+		synctest.Wait()
+		if !h.phase(ref1, contract.PhaseRunning)() {
+			t.Fatal("resumable attempt did not start")
+		}
+		h.stop()
+		done := make(chan struct{})
+		go func() {
+			h.w.wg.Wait()
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("worker returned while the old publisher still owned the checkpoint directory")
+		default:
+		}
+	})
+}
+
 // A resumable attempt that exits while its worker is down, or after the
 // restart but before the first check-in rebinds it, still publishes its
 // final save, then its result, once the queue holds it under the new session.

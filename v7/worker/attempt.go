@@ -1201,6 +1201,8 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 			}
 			if a.pubStop != nil {
 				a.pubStop()
+				// The successor will publish from this same checkpoint directory.
+				<-a.pubDone
 			}
 			return contract.Exit{}, false
 		}
