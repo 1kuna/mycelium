@@ -283,7 +283,9 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		v = &selected
 	}
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
-	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
+	var pending string
+	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyTools)
+	if r.ruled != "" {
 		return r
 	}
 	r.sizeHost()
@@ -373,6 +375,11 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 				r.block = &b
 			}
 		}
+	}
+	if pending != "" && r.block == nil {
+		by := p.soon(m)
+		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for the worker to check PATH for "+pending)
+		r.block = &reason
 	}
 	if m.block != nil {
 		r.block = m.block
@@ -663,23 +670,36 @@ func clampBytes(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 // fingerprint, the digest or an explicit check decides it again. Withheld machines (off, silent, lending off,
 // owner pressure, a short disk) are blocks, not rule-outs.
 func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
+	why, _ := requirements(jv, v, m, false)
+	return why
+}
+
+// The planner can wait for a PATH probe. A grant still requires positive
+// evidence for every tool on the selected execution lane.
+func requirements(jv *contract.JobView, v *contract.Variant, m *machine, allowPending bool) (ruled, pending string) {
 	lane, _ := m.v.Inventory.Lane(v.Target)
 	if why := hardwareRule(jv, v, m.v); why != "" {
-		return why
+		return why, ""
 	}
 	if jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }) {
-		return "its checkpoint can't resume on this target"
+		return "its checkpoint can't resume on this target", ""
 	}
 	for _, t := range v.Tools {
-		if !slices.Contains(lane.Tools, t) {
-			return "missing tool " + t
+		if slices.Contains(lane.Tools, t) {
+			continue
+		}
+		if !allowPending || slices.Contains(lane.ToolsAsked, t) {
+			return "missing tool " + t, ""
+		}
+		if pending == "" {
+			pending = t
 		}
 	}
 	if !jv.Recheck && v.Extension != "" && slices.Contains(m.v.Ready, contract.FailedKey(*v)) {
 		return "the qualification check of extension " + cmp.Or(jv.Extension, v.Extension) + " failed on " + contract.VariantKey(*v) +
-			": fix the extension or the machine, then run myce extension check"
+			": fix the extension or the machine, then run myce extension check", ""
 	}
-	return ""
+	return "", pending
 }
 
 func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.MachineView) string {

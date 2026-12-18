@@ -781,6 +781,7 @@ type JobView struct {
 	MemoryWork    WorkKey
 	RAMLimit      uint64 `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
+	LegacyTools   bool          `json:"-"`          // replay classified unanswered probes as missing
 	PriceInputs   bool          `json:",omitempty"` // false during replay of legacy placement decisions
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
 	Group         string        // fan-out parent: its pieces share GroupLimit

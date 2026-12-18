@@ -1741,6 +1741,10 @@ func TestGiveUpUpstreamAndMixedPieceHolds(t *testing.T) {
 	if err := e.complete("m1", "s1", run, true, "", contract.FileManifest{"out": ref(7)}); err != nil {
 		t.Fatal(err)
 	}
+	// The worker has checked PATH and confirmed the required tool is absent.
+	inv := inventory
+	inv.ToolsAsked = split.Needs.Tools
+	e.checkinInventory(e.clock.Now(), "m1", "s1", inv)
 	e.clock.Advance(time.Second)
 	e.tick()
 	blocked := e.job(second).Hold
