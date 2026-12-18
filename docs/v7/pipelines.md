@@ -6,7 +6,7 @@ The queue places its process and sidecars like an ordinary job. A replica holds
 its accelerator set exclusively. A shardable stage can use more than one card.
 When there is enough ready work, the planner can grant multiple replicas.
 
-Resident pipelines use a standalone v7 queue and a Linux or macOS worker with
+Resident pipelines use a single-writer v7 queue (standalone or returned) and a Linux or macOS worker with
 resident stage support and sandboxed execution.
 
 ## Submit and get results
@@ -60,7 +60,9 @@ pipeline:
           file: {sha256: AUDIO_SHA256, size_bytes: 9123}
 ```
 
-Run `myce submit pipeline.yaml`, then `myce status PIPELINE_ID --json`. Look up
+Run `myce submit pipeline.yaml`, then `myce wait --out DIR PIPELINE_ID` to
+fetch a successful batch under `DIR/TASK_KEY/STAGE_NAME/`. For individual
+items, run `myce status PIPELINE_ID --json` and look up
 each job ID in `pipeline_tasks[TASK_KEY][STAGE_NAME]`. Use `myce wait`,
 `myce result ID --out DIR` and `myce cancel ID` with the corresponding IDs.
 The parent settles after every task-stage job settles. Cancel the parent to
