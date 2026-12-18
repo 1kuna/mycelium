@@ -70,9 +70,10 @@ type Job struct {
 	InfrastructureRetries int `json:"infrastructure_retries"`
 	PreemptionCount       int `json:"preemption_count"`
 
-	Machine          string   `json:"machine,omitempty"`
-	Session          string   `json:"session,omitempty"`
-	AllocatedDevices []string `json:"allocated_devices,omitempty"`
+	Machine          string           `json:"machine,omitempty"`
+	Session          string           `json:"session,omitempty"`
+	AllocatedDevices []string         `json:"allocated_devices,omitempty"`
+	ExecutionTarget  *ExecutionTarget `json:"execution_target,omitempty"` // concrete lane of this attempt, including guest OS
 	// DeviceExclusive is v7's own field (r6.77's job reply had none): true
 	// when the current attempt was granted allocated_devices whole, so no
 	// other attempt shared them while it held them (contract.SharesDevice);

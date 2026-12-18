@@ -54,6 +54,8 @@ func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
 	}
 	if j := e.job(first.ID); j.State != contract.StateSucceeded {
 		t.Fatalf("state %s", j.State)
+	} else if j.ExecutionTarget == nil || *j.ExecutionTarget != (contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}) {
+		t.Fatalf("lost the accepted attempt's target: %+v", j.ExecutionTarget)
 	}
 	again := e.submit(s)
 	if again.ID != first.ID || again.State != contract.StateSucceeded {
