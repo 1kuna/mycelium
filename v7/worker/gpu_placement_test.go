@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -83,7 +85,25 @@ func testGPUPlacement(t *testing.T, returned bool) {
 				t.Cleanup(func() { must(standalone.Close()) })
 				q = standalone
 			}
-			server := httptest.NewServer(api.Handler(q, blobs, options))
+			var holdCompletion atomic.Bool
+			deliver := make(chan struct{})
+			releaseCompletion := func() {
+				if holdCompletion.Swap(false) {
+					close(deliver)
+				}
+			}
+			defer releaseCompletion()
+			handler := api.Handler(q, blobs, options)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/workers/complete" && holdCompletion.Load() {
+					select {
+					case <-deliver:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				handler.ServeHTTP(w, r)
+			}))
 			t.Cleanup(server.Close)
 			c, err := client.New(client.Config{Queue: server.URL, Token: token, HTTP: server.Client()})
 			must(err)
@@ -153,19 +173,27 @@ func testGPUPlacement(t *testing.T, returned bool) {
 				must(err)
 				return j
 			}
-			end := func(ref contract.AttemptRef) {
+			exit := func(ref contract.AttemptRef) {
 				t.Helper()
 				for i := range h.runner.count() {
 					if proc := h.runner.proc(i); proc.Ref() == ref {
 						proc.exit(contract.Exit{Code: 0})
-						until("worker result and exact release", func() bool {
-							j := job(ref)
-							return j.State == contract.StateSucceeded && j.ReleaseConfirmed
-						})
 						return
 					}
 				}
 				t.Fatalf("missing process %v", ref)
+			}
+			released := func(ref contract.AttemptRef) {
+				t.Helper()
+				until("worker result and exact release", func() bool {
+					j := job(ref)
+					return j.State == contract.StateSucceeded && j.ReleaseConfirmed
+				})
+			}
+			end := func(ref contract.AttemptRef) {
+				t.Helper()
+				exit(ref)
+				released(ref)
 			}
 			launch := func(ref contract.AttemptRef) contract.Launch {
 				t.Helper()
@@ -255,10 +283,16 @@ func testGPUPlacement(t *testing.T, returned bool) {
 				t.Fatalf("card occupancy %v, waiting job %+v", counts, job(waiting))
 			}
 			freed := launch(refs[0]).Devices[0]
-			end(refs[0])
-			until("waiting job uses the released slot", func() bool {
+			holdCompletion.Store(true)
+			exit(refs[0])
+			until("waiting job uses the released slot before the result is accepted", func() bool {
 				return h.phase(waiting, contract.PhaseRunning)() && job(waiting).Starts == 1
 			})
+			if j := job(refs[0]); j.State.Terminal() || j.ReleaseConfirmed {
+				t.Fatalf("refill waited for settlement: %+v", j)
+			}
+			releaseCompletion()
+			released(refs[0])
 			if got := checkGrant(waiting); got != freed {
 				t.Fatalf("replacement on %s, freed %s", got, freed)
 			}

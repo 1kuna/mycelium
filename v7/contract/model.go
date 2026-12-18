@@ -700,6 +700,7 @@ type RunningAttempt struct {
 	StartedAt          time.Time
 	Launching          bool // the worker has not reported a command start
 	Exited             bool `json:",omitempty"` // the worker has reported that the process tree is gone
+	HoldExitedCompute  bool `json:",omitempty"` // legacy replicated decisions hold compute through settlement
 	Stopping           bool
 	StopAt             time.Time // when the stop began (zero unless Stopping)
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains

@@ -478,6 +478,39 @@ func TestFirstRunTakesAnIdleDiscreteCard(t *testing.T) {
 	}
 }
 
+func TestExitedCardHolderNeedsFreshRoomAndKeepsItsSlot(t *testing.T) {
+	m := node("a", 8, 32, card{"cuda:0", "cuda", 24})
+	first := cardJob("first", "cuda", 1, 1, 4, 18)
+	run(&m, &first, t0.Add(-time.Minute), "cuda:0")
+	first.Running.Exited, m.Running[0].Exited = true, true
+	next := cardJob("next", "cuda", 1, 1, 4, 10)
+	check := func(wantStart bool) {
+		t.Helper()
+		s := snapshot([]contract.MachineView{m}, first, next)
+		if p := planChecked(t, s); (startOf(p, next.ID) != nil) != wantStart {
+			t.Fatalf("start=%v, want %v. Reasons %+v", p.Starts, wantStart, p.Reasons)
+		}
+	}
+	check(false) // the prior sample still includes the tree
+	m.Sample.Attempts = nil
+	m.Sample.FreeCPUs = 8
+	m.Sample.Pools[0].FreeBytes = 32 * gb
+	m.Sample.Pools[1].FreeBytes = 24*gb - (40 << 20)
+	m.Sample.MemoryStale = true
+	check(false)
+	m.Sample.MemoryStale = false
+	first.Running.Inactive, m.Running[0].Inactive = true, true
+	check(false) // an ended attempt with outstanding release custody still holds room
+	first.Running.Inactive, m.Running[0].Inactive = false, false
+	check(true)
+	s := snapshot([]contract.MachineView{m}, first, next)
+	s.Policy.Limits = map[string]int{"p": 1}
+	p := planChecked(t, s)
+	if startOf(p, next.ID) != nil || p.Reasons[next.ID].Code != contract.ReasonProjectLimit || p.Openings[next.ID] == nil {
+		t.Fatalf("pending result lost its project slot or its protected release: %+v", p)
+	}
+}
+
 // "Can't run anywhere" is never scoped to one machine, and only when every
 // machine rules the job out.
 func TestCantRunAnywhereOnlyWhenEveryMachineRulesItOut(t *testing.T) {

@@ -40,7 +40,15 @@ against the worker's current sample and the commitments ahead of it.
 When the reading is stale, the queue waits for a fresh sample before
 deciding. If the grant no longer fits, the queue withdraws it and requeues the job
 without spending a retry. An offered attempt keeps its charge until exact
-release and a subsequent fresh reading establish the available room. [Memory v2 R1–R3](../design-memory-v2.md)
+release and a fresh reading establish the available room. While the result
+is pending, the bound worker can report that the process tree has exited.
+A current sample without that attempt's footprint makes its compute room
+available. The attempt still owns its result and concurrency slots until
+settlement. [Memory v2 R1–R3](../design-memory-v2.md)
+
+Standalone and returned queues use this exit evidence. Replicated queues
+retain the earlier compute charge through settlement so replay of their
+committed plans, check-ins and admissions produces the original roots.
 
 ## Learning
 

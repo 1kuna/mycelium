@@ -226,7 +226,7 @@ func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 		return len(a.value.([]byte)) != 0, nil
 	}
 	if state := m.exec.planner(); state != nil && state.term == term {
-		q, p, _ := controlPlanImage(state, f)
+		q, p, _ := m.exec.controlPlanImage(state, f)
 		return check(q, p)
 	}
 	var due bool

@@ -37,12 +37,12 @@ func TestPlannerLoaderTermBarrier(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		b, _, retained := controlPlanImage(previous, f)
+		b, _, retained := r.controlPlanImage(previous, f)
 		fresh, err := loadPlanner(v, f.Term)
 		if err != nil {
 			return err
 		}
-		d, _, reloaded := controlPlanImage(fresh, f)
+		d, _, reloaded := r.controlPlanImage(fresh, f)
 		old, newTerm, reload := b.machines[c.Machine], a.machines[c.Machine], d.machines[c.Machine]
 		if cold.Term != next.Term || reloaded.Term != next.Term || retained.Term != base.Term ||
 			old.sample.FreeCPUs != 8 || newTerm.sample.FreeCPUs != 0 || reload.sample.FreeCPUs != 0 ||

@@ -23,7 +23,7 @@ func TestColdGPUCardReach(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFleet(t, xpuHost)
 			m := f.machine("xpu-a")
-			m.deviceUsed = map[string]uint64{"xpu:0": driverBytes}
+			m.deviceUsed = map[string]uint64{"xpu:0": driverBytes, "xpu:1": 3 * driverBytes}
 			xpu := func(name string, gb float64) contract.Spec {
 				spec := sized(gpu(name, gb), 4)
 				spec.Needs.Platform.Required = []string{"xpu"}

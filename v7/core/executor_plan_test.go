@@ -2,9 +2,11 @@ package core
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -70,6 +72,144 @@ func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 		return err
 	}))
 	return h.Plan
+}
+
+func TestReplicatedExitedAttemptReplay(t *testing.T) {
+	// Result facts recorded with the pre-refill executor at 25f0564a3.
+	for _, event := range []struct {
+		name                    string
+		op                      command.Op
+		steps                   uint64
+		semantic, effects, root string
+	}{
+		{"plan", command.Plan, 15, "7bc626c8ebf60ac8ddaa47148b6cf1a72fb56296d49d2eb192234b04d41e16d4", "34015918317c780cc51de5940f57ebe0db3a1161915f5875745572ed33753901", "2663249707e69b3735672da649ae812a928848c1cab032f7c56a419ebccfd612"},
+		{"checkin", command.Checkin, 34, "2755baf518bc3b48ee5c8e593ab6ce2869625b4a0d4042b229759af863bf3469", "4127912cc21d86fbaad9ec8795e416ad0200d6b580f478ef620fe67633d3f91d", "5272ef26c09b9df5d224c79d99037fb2ee1353e7ba77af4768c5b59bb86faf98"},
+		{name: "replicas", op: command.Replicas},
+	} {
+		t.Run(event.name, func(t *testing.T) {
+			op := event.op
+			e := testExecutor(t, t.TempDir())
+			commandBase(t, e)
+			ctx := t.Context()
+			c := workerRound(0)
+			c.ControlBytes = contract.ControlBytes
+			report := func() contract.CheckinReply {
+				c.Round++
+				c.Sample.Sequence = c.Round
+				c.Sample.At = time.Unix(0, workerChoices(e, 2).Arrival).UTC()
+				return checkinCommand(t, e, c, 2)
+			}
+			report()
+			c.Inventory = nil
+			submit := func(name string, memory float64) {
+				s := spec(name)
+				s.Needs.HostMemoryGB = memory
+				jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+			}
+			tick := func() {
+				applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+			}
+			submit("first", 20)
+			tick()
+			c.Staged = report().Offers
+			start := find(report(), contract.ActStart)
+			if start == nil || start.Permit == nil {
+				t.Fatal("missing initial permit")
+			}
+			c.Staged = nil
+			started := time.Unix(0, workerChoices(e, 2).Arrival).UTC()
+			c.Attempts = []contract.AttemptReport{{Ref: start.Ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &started}}
+			report()
+
+			if op != command.Replicas {
+				submit("next", 10)
+			}
+			if op == command.Checkin {
+				// The grant fits the previous reading, before other RAM use
+				// reduces free memory by 5 GiB.
+				tick()
+				c.Staged = report().Offers
+				if len(c.Staged) != 1 {
+					t.Fatal("missing staged replacement")
+				}
+			}
+			c.Attempts[0].Phase = contract.PhaseExited
+			c.Sample.Pools[0].FreeBytes = 25 << 30
+			if op != command.Checkin {
+				report()
+			}
+			var in command.Input
+			var raw []byte
+			switch op {
+			case command.Plan:
+				var err error
+				in, err = (command.Event{Op: command.Plan}).Input()
+				must(t, err)
+			case command.Checkin:
+				c.Round++
+				c.Sample.Sequence = c.Round
+				c.Sample.At = time.Unix(0, workerChoices(e, 2).Arrival).UTC()
+				in, raw = captureAdmin(t, command.Request{Op: op}, c)
+			case command.Replicas:
+				s := spec("replica")
+				s.Class, s.SubmissionKey, s.Preemptible = "interactive", "replica", true
+				s.Needs.HostMemoryGB = 10
+				s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "one"}}}
+				in, raw = captureAdmin(t, command.Request{Op: op}, s)
+			}
+			f := workerChoices(e, 2)
+			src := func() *io.SectionReader { return io.NewSectionReader(bytes.NewReader(raw), 0, int64(len(raw))) }
+			other := planCopy(t, e)
+			if op == command.Replicas {
+				// Before activation, an infeasible replica set is refused
+				// before it can become a committed event.
+				x, _, err := other.begin(ctx, in, src(), f, false)
+				must(t, err)
+				if _, err := x.finishPrivate(ctx); code(err) != "model_not_loaded" {
+					t.Fatalf("legacy replica admission: %v", err)
+				}
+			} else {
+				hash := func(s string) [32]byte {
+					b, err := hex.DecodeString(s)
+					must(t, err)
+					return [32]byte(b)
+				}
+				old := f
+				old.Steps, old.Semantic, old.Effects, old.ResultRoot = event.steps, hash(event.semantic), hash(event.effects), hash(event.root)
+				seal, err := other.replayCommand(ctx, in, src(), old)
+				must(t, err)
+				if seal.Root.Digest != old.ResultRoot {
+					t.Fatalf("replayed root %x, want %x", seal.Root.Digest, old.ResultRoot)
+				}
+			}
+
+			e.returned = true
+			x, _, err := e.begin(ctx, in, bytes.NewReader(raw), f, false)
+			must(t, err)
+			committed := finishCommand(t, x)
+			must(t, x.publish(ctx, in, committed))
+			switch op {
+			case command.Plan:
+				if len(x.request.planning.plan.Starts) != 1 {
+					t.Fatal("returned plan withheld the available room")
+				}
+			case command.Checkin:
+				must(t, e.data.Read(ctx, func(v *paged.View) error {
+					reply, err := x.receipt.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: f.Term}, &x.seal.Root)
+					if err == nil {
+						if d := find(reply, contract.ActStart); d == nil || d.Permit == nil {
+							t.Fatal("returned check-in withheld the start permit")
+						}
+					}
+					return err
+				}))
+			case command.Replicas:
+				if x.request.planning.write == nil || len(x.request.planning.write.attempts) != 1 {
+					t.Fatal("returned replica admission withheld the available room")
+				}
+			}
+		})
+	}
 }
 
 func TestPlanReplacement(t *testing.T) {

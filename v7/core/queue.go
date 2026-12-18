@@ -56,10 +56,11 @@ const DefaultFileRetention = 72 * time.Hour
 
 // Queue is the queue authority.
 type Queue struct {
-	buildTiers map[string]int // current competing recipes on a private check-in image
-	cfg        Config
-	db         *store.DB
-	clock      contract.Clock
+	holdExitedCompute bool           // legacy replicated decisions must reproduce the committed roots
+	buildTiers        map[string]int // current competing recipes on a private check-in image
+	cfg               Config
+	db                *store.DB
+	clock             contract.Clock
 
 	mu           queueLock
 	pending      *txn                  // reserved standalone write; only its machine fences are read during I/O
