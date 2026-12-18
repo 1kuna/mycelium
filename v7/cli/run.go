@@ -22,7 +22,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Exit codes under --wait and --out: the command's own code when it failed,
+// Exit codes under --wait, --summary and --out: the command's own code when it failed,
 // 1 for another failed or cancelled job, 125 when Mycelium or the run
 // failed, 126 when the waiter detached and the job continues.
 const (
@@ -70,6 +70,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
 	idOnly := f.Bool("id-only", false, "print only the accepted job ID, ignore MYCE_NOTIFY and return")
 	waitFlag := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
+	summary := f.Bool("summary", false, "wait and report one outcome without streaming logs")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
 	f.Func("output", "inline command output NAME to keep for myce result or --out (repeatable)", func(v string) error {
@@ -99,18 +100,18 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		inputs[dest] = local
 	}
-	waiting := *waitFlag || *outDir != ""
+	waiting := *waitFlag || *summary || *outDir != ""
 	if (waiting || *idOnly) && !isSet(f, "notify") {
 		*target = ""
 	}
 	if *idOnly && (waiting || *target != "") {
-		return fail(exitUsage, "--id-only cannot be combined with --wait, --out or a completion receiver")
+		return fail(exitUsage, "--id-only cannot be combined with --wait, --summary, --out or a completion receiver")
 	}
-	if *idOnly {
+	if *idOnly || *summary {
 		a.err = io.Discard
 	}
 	if waiting && (*detach || *target != "") {
-		return fail(exitUsage, "--wait and --out require an attached run without --notify")
+		return fail(exitUsage, "--wait, --summary and --out require an attached run without --notify")
 	}
 	if err := checkNotify(*target); err != nil {
 		return err
@@ -127,7 +128,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			}
 		}
 		o.Platform, o.Args, o.Inputs = explicit(f, "platform", platform), f.Args(), inputs
-		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, *target, waiting, *idOnly, *outDir)
+		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, *target, waiting, *idOnly, *summary, *outDir)
 	}
 	switch {
 	case isSet(f, "platform"):
@@ -172,14 +173,14 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
 	}
-	if !*idOnly {
+	if !*idOnly && !*summary {
 		_ = printPortability(s.err, job.Portability)
 	}
 	if *idOnly || *detach || *target != "" {
 		_, err = fmt.Fprintln(s.out, job.ID)
 		return err
 	}
-	return follow(ctx, s, c, job.ID, spec.Project, spec.SubmissionKey, waiting, *outDir)
+	return follow(ctx, s, c, job.ID, spec.Project, spec.SubmissionKey, waiting, *summary, *outDir)
 }
 
 func cleanName(name string) bool {
@@ -201,7 +202,7 @@ type receipt struct {
 }
 
 // runEntry uploads an entry's local files, submits with the frozen key, records the receipt, and prints it or follows the job.
-func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, target string, waiting, idOnly bool, out string) error {
+func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, target string, waiting, idOnly, summary bool, out string) error {
 	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
 	if err != nil {
 		return err
@@ -241,7 +242,9 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 	if err != nil {
 		return err
 	}
-	_ = printPortability(s.err, job.Portability)
+	if !summary {
+		_ = printPortability(s.err, job.Portability)
+	}
 	if !waiting {
 		if err := printJSON(s.out, r); err != nil {
 			return err
@@ -251,8 +254,10 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 		}
 		return nil
 	}
-	fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
-	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, out)
+	if !summary {
+		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
+	}
+	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, summary, out)
 }
 
 // upload sends local inputs and the source bundle, naming each in
@@ -306,14 +311,17 @@ func writeJSON(path string, v any) error {
 	return os.Rename(tmp, path)
 }
 
-// follow waits for a job like myce wait, streams its logs to stdout and
-// fetches its outputs. A signal detaches; the job continues.
-func follow(ctx context.Context, s stdio, c *client.Client, id, project, key string, strict bool, out string) error {
+// follow waits for a job and fetches its outputs. Attached runs stream logs
+// unless summary mode is selected. A signal detaches; the job continues.
+func follow(ctx context.Context, s stdio, c *client.Client, id, project, key string, strict, summary bool, out string) error {
 	var cursor int64
 	var last contract.WaitState
-	_, err := waitJobs(ctx, c, []string{id}, func(w contract.WaitState, changed bool) error {
+	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
-		if changed && w.State != contract.StateFailed {
+		if summary {
+			return nil
+		}
+		if changed && !w.State.Terminal() {
 			fmt.Fprintln(s.err, waitLine(w))
 		}
 		return drainLogs(ctx, c, w.ID, &cursor, func(l contract.Log) error {
@@ -325,6 +333,17 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		return detached(id, project, key)
 	}
 	if err != nil {
+		var action *waitIntervention
+		if errors.As(err, &action) {
+			reattach := "myce wait " + id
+			if out != "" {
+				reattach += " --out DIR"
+			}
+			return fail(exitDetached, "%s\nReattach with %s.", action, reattach)
+		}
+		if summary {
+			return fail(exitInfra, "%s wait: %s; next: retry myce wait %s", id, err, id)
+		}
 		if last.State == contract.StateFailed {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
 		}
@@ -338,20 +357,31 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		if err != nil {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
 		}
+		if summary {
+			if last.Next == "" && j.State == contract.StateFailed {
+				last.Next = j.FailureAction()
+			}
+			return fail(commandExit(j), "%s", waitFailure(last))
+		}
 		return fail(commandExit(j), "%s %s", j.ID, clauses(". ", statusLine(j), jobGuidance(j, time.Now())))
 	}
 	if out == "" {
-		return nil
+		line := waitLine(last)
+		if summary {
+			line = id + " succeeded"
+		}
+		_, err := fmt.Fprintln(s.err, line)
+		return err
 	}
 	n, err := fetchResult(ctx, c, id, out, 0, true)
 	if ctx.Err() != nil {
 		return detached(id, project, key)
 	}
 	if err != nil {
-		return fail(exitInfra, "%s", err)
+		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
 	}
-	fmt.Fprintf(s.err, "%s outputs verified: %d file(s) in %s\n", id, n, out)
-	return nil
+	_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
+	return err
 }
 
 // commandExit is the command's own exit code when it failed, else 1.

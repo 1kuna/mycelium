@@ -73,7 +73,7 @@ class _QueueRecovery:
             return owner_end
         return self.deadline if owner_end is None else min(self.deadline, owner_end)
 
-    def pause(self, error, owner_end, started, *, waiting=False):
+    def pause(self, error, owner_end, started, *, waiting=False, verbose=True):
         now = self.clock.monotonic()
         if isinstance(error, APIError) and error.status == 429:
             self.pressure.observe(now - started)
@@ -81,7 +81,8 @@ class _QueueRecovery:
         else:
             if self.last_error is None:
                 if waiting:
-                    print("myce: queue stalled or unreachable, still waiting for job status", file=sys.stderr)
+                    if verbose:
+                        print("myce: queue stalled or unreachable, still waiting for job status", file=sys.stderr)
                 else:
                     self.deadline = now + QUEUE_RETRY_WINDOW
                     print("myce: queue appears to be restarting; retrying", file=sys.stderr)
@@ -274,8 +275,24 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"cannot encode {type(value).__name__} as JSON")
 
 
-def _wait_notice(job: Mapping[str, Any]) -> str:
+class WaitIntervention(RuntimeError):
+    """The wait ended early so its caller can act. The jobs remain queued or paused."""
+
+    def __init__(self, jobs: list[dict[str, Any]], job_ids: list[str]):
+        self.jobs = jobs
+        self.job_ids = job_ids
+        details = "\n".join(f"{job['id']} {_wait_notice(job, actionable_only=True)}" for job in jobs)
+        super().__init__(f"Action needed. After addressing the hold, repeat the wait with the same IDs.\n{details}")
+
+
+def _wait_notice(job: Mapping[str, Any], *, actionable_only: bool = False) -> str:
     terminal = job["state"] in TERMINAL
+    if terminal and actionable_only:
+        return ""
+
+    def show(hold):
+        return hold.get("code") and (not actionable_only or
+            hold.get("owner") == "consumer" and hold["code"] in {"needs_you", "cant_run_anywhere"})
 
     def describe(hold):
         text = f"{hold['code']} (owner {hold['owner']})"
@@ -287,11 +304,12 @@ def _wait_notice(job: Mapping[str, Any]) -> str:
         return text if terminal else f"{text}; next: {hold['next']}"
 
     parts = []
-    if (hold := job.get("hold")) and hold.get("code"):
+    if (hold := job.get("hold")) and show(hold):
         parts.append(describe(hold))
     for group in job.get("piece_holds", []):
-        noun = "piece" if group["count"] == 1 else "pieces"
-        parts.append(f"{group['count']} {noun}: {describe(group['hold'])}")
+        if show(group["hold"]):
+            noun = "piece" if group["count"] == 1 else "pieces"
+            parts.append(f"{group['count']} {noun}: {describe(group['hold'])}")
     notice = ". ".join(parts)
     if notice and terminal:
         recovery = job.get("next") or f"check myce status {job['id']} for recovery"
@@ -900,6 +918,8 @@ class Client:
             command += ["--class", class_]
         if notify is not None:
             command += ["--notify", notify]
+        elif wait:
+            environment.pop("MYCE_NOTIFY", None)
         for dest, local in (inputs or {}).items():
             command += ["--input", f"{dest}={local}"]
         command += ["--", *map(str, args)]
@@ -1117,8 +1137,9 @@ class Client:
     def download_results(self, job: str | Mapping[str, Any], destination: str | Path) -> dict[str, Path]:
         """Download every accepted output of a succeeded job into a directory.
 
-        job is an ID or a Job reply from get() or wait(). Each file lands at destination/NAME and is
-        checked against its recorded size and SHA-256. Returns {name: path}.
+        job is an ID or a Job reply from get() or wait(). Files land at destination/NAME
+        (destination/PIECE/NAME for a fan-out parent) and are checked against their
+        recorded size and SHA-256. Returns {name: path}.
         Raises APIError (result_expired, request_stale) when the job has no
         accepted result to fetch.
         """
@@ -1128,7 +1149,12 @@ class Client:
             raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
         if job["state"] != "succeeded":
             raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
-        refs = job.get("output_refs") or {}
+        refs = dict(job.get("output_refs") or {})
+        for key, piece in ((job.get("fan_out") or {}).get("results") or {}).items():
+            for name, ref in (piece.get("output_refs") or {}).items():
+                if not _local_name(key) or not _local_name(name):
+                    raise ValueError("result names must be clean relative paths")
+                refs[f"{key}/{name}"] = ref
         if not all(_local_name(name) for name in refs):
             raise ValueError("result names must be clean relative paths")
         root = Path(destination).absolute()
@@ -1355,20 +1381,25 @@ class Client:
             raise APIError(502, '{"code":"job_reply_invalid","error":"invalid wait reply"}')
         return [_job_reply(row) for row in rows]
 
-    def wait(self, job_id: str | list[str], *, timeout: float | None = None):
-        """Wait for one ID, or batch a list of IDs; timeout never cancels work."""
-        if isinstance(job_id, str):
-            return self.wait_many([job_id], timeout=timeout)[0]
-        return self.wait_many(job_id, timeout=timeout)
+    def wait(self, job_id: str | list[str], *, timeout: float | None = None,
+             verbose: bool = False, stop_on_intervention: bool = False):
+        """Wait for one ID or batch a list of IDs. See wait_many for wait behavior."""
+        ids = [job_id] if isinstance(job_id, str) else job_id
+        jobs = self.wait_many(ids, timeout=timeout, verbose=verbose,
+                              stop_on_intervention=stop_on_intervention)
+        return jobs[0] if isinstance(job_id, str) else jobs
 
-    def wait_many(self, job_ids, *, timeout: float | None = None) -> list[dict[str, Any]]:
+    def wait_many(self, job_ids, *, timeout: float | None = None, verbose: bool = False,
+                  stop_on_intervention: bool = False) -> list[dict[str, Any]]:
         """Wait for all named jobs, returning full terminal Jobs in input order.
 
-        Both supported releases provide scalar deadline metadata through the
-        batch endpoint. Fetch full Jobs only when they reach a terminal state.
-        Rotate through batch-v1 requests. No jobs are cancelled.
+        Ordinary waits and transport recovery are quiet unless verbose=True.
+        Submitter-owned repair holds produce a notice. With stop_on_intervention=True,
+        the holds instead raise WaitIntervention with the affected Jobs and original
+        IDs to wait on after repair. A timeout or interrupted wait leaves jobs alive.
         """
         ids = list(job_ids)
+        original_ids = ids
         if any(not isinstance(job_id, str) or not job_id for job_id in ids):
             raise ValueError("job IDs must be nonempty strings")
         pending = dict.fromkeys(ids)
@@ -1424,19 +1455,33 @@ class Client:
                 # Allow a transport recovery period for transit beyond the hold.
                 transport_timeout = max(self.timeout or 0, seconds + RECOVERY_PERIOD)
                 observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
+                interventions = {}
                 for original, row in zip(batch, observations):
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
                     jobs[original] = row
-                    notices[row["id"]] = _report_wait(row, notices.get(row["id"]))
+                    action = _wait_notice(row, actionable_only=True)
+                    if stop_on_intervention and action:
+                        interventions[row["id"]] = row
+                        continue
+                    notice = _wait_notice(row) if verbose else action
+                    if notice and notice != notices.get(row["id"]):
+                        print(f"{row['id']} {row['state']}. {notice}", file=sys.stderr)
+                    if verbose or notice:
+                        notices[row["id"]] = notice
+                if interventions:
+                    raise WaitIntervention(list(interventions.values()), list(original_ids))
                 refresh_deadline()
                 for original, row in zip(batch, observations):
                     observed = row
                     if row["state"] in TERMINAL:
                         try:
-                            budget = min(self.timeout or math.inf, remaining_budget())
-                            observed = self._read_job(row["id"], timeout=budget if math.isfinite(budget) else None,
-                                                      wait=True, deadline=end)
+                            if row["id"] in results:
+                                observed = results[row["id"]]
+                            else:
+                                budget = min(self.timeout or math.inf, remaining_budget())
+                                observed = self._read_job(row["id"], timeout=budget if math.isfinite(budget) else None,
+                                                          wait=True, deadline=end)
                         except REQUEST_ERRORS as error:
                             if not self._retryable(error, "wait"):
                                 raise
@@ -1461,7 +1506,7 @@ class Client:
                 failure = error
             if failure is not None:
                 remaining_budget()
-                recovery.pause(failure, end, started, waiting=True)
+                recovery.pause(failure, end, started, waiting=True, verbose=verbose)
             elif recovery.last_error is not None:
                 recovery = _QueueRecovery(self._clock, self._jitter)
 

@@ -17,7 +17,8 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
 
 `myce run --id-only` prints the accepted ID for either an entry or an inline
 command and suppresses the inherited completion receiver for new jobs.
-Save the IDs and wait once with `myce wait --summary ID1 ID2 ...`.
+Save the IDs and wait once with `myce wait ID1 ID2 ...`. Add `--out DIR` to
+fetch each succeeded job’s verified outputs in the same call.
 
 For a completion wake, pass `--notify TARGET` (or set `MYCE_NOTIFY`) to
 `myce run` or `myce submit`. For an inline command, use `--project PROJECT`

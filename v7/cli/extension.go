@@ -282,7 +282,7 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 	if err != nil {
 		return err
 	}
-	_, err = waitJobs(ctx, c, []string{job.ID}, func(w contract.WaitState, changed bool) error {
+	_, err = waitJobs(ctx, c, []string{job.ID}, false, func(w contract.WaitState, changed bool) error {
 		return reportHold(s, w, changed)
 	})
 	if err != nil {

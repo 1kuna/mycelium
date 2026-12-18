@@ -94,8 +94,8 @@ func TestOnlyAttributedEndsTeach(t *testing.T) {
 	}
 }
 
-// Setup is zero when prepared, the measured build when not, and a
-// fingerprint change resets the machine's own term.
+// Cold launches and prepared launches have separate costs. A fingerprint
+// change resets the machine's own term.
 func TestSetupAndFingerprintReset(t *testing.T) {
 	v := cpuVariant
 	v.Environment = &contract.EnvironmentRecipe{Key: "env"}
@@ -116,6 +116,26 @@ func TestSetupAndFingerprintReset(t *testing.T) {
 	}
 	if e := est.Estimate(workInput(""), v, machine("b", "fp9")); e.Setup != 10*time.Minute {
 		t.Fatalf("another machine of the platform: %v", e.Setup)
+	}
+	warm := built
+	warm.Prepared, warm.Staging, warm.Setup, warm.StagedBytes = true, 5*time.Second, 35*time.Second, 50
+	est = Build(nil, []contract.Observation{built, warm}, t0.Add(time.Hour))
+	in := workInput("")
+	in.CompleteSizes, in.MissingBytes = true, 20
+	if got := est.Estimate(in, v, m).Setup; got != 32*time.Second {
+		t.Fatalf("expected 30s launch plus 2s transfer, got %v", got)
+	}
+	in.MissingBytes = 0
+	if got := est.Estimate(in, v, machine("a", "fp1")).Setup; got != built.Setup {
+		t.Fatalf("prepared launch changed cold estimate: %v", got)
+	}
+	m.Inventory.Fingerprint = "fp2"
+	if got := est.Estimate(in, v, m).Setup; got != 0 {
+		t.Fatalf("old fingerprint leaked through platform estimate: %v", got)
+	}
+	m.ID = "b"
+	if got := est.Estimate(in, v, m).Setup; got != 30*time.Second {
+		t.Fatalf("missing prepared platform estimate: %v", got)
 	}
 	staged := built
 	staged.StagedBytes, staged.Setup, staged.Staging = 600*gb/10, time.Minute, time.Minute // 1 GiB/s
@@ -232,6 +252,7 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 		o := obs(k, m, outcome, time.Duration(20+k%7)*time.Minute)
 		o.Job = []string{"live", "gone"}[k%2]
 		o.Setup, o.Staging, o.StagedBytes, o.SaveSeconds = time.Duration(k%4)*time.Minute, 10*time.Second, uint64(k)<<20, float64(k%3)
+		o.Prepared = k%2 == 0
 		o.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: uint64(1+k%5) * gb, Clean: outcome == contract.OutcomeAccepted, OverE: outcome == contract.OutcomeJobFault}}
 		series = append(series, o)
 	}
