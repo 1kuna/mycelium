@@ -44,10 +44,15 @@ export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$scratch/uv" PIXI_HO
 export GORACE=atexit_sleep_ms=0
 export PYTHONDONTWRITEBYTECODE=1
 
+# Linux reports each test binary's disk writes to gate-test-output.py.
+test_io=()
+if [[ -r /proc/self/io ]]; then
+  test_io=(-exec "$repo/scripts/gate-test-io.py")
+fi
 # Require actual passing tests for each selected package, even when Go
 # exits successfully after skipping every test or finding no test files.
 release_tests() {
-  go test -json -count=1 -vet=off "$@"
+  go test -json -count=1 -vet=off ${test_io[@]+"${test_io[@]}"} "$@"
 }
 release_linux_tests() {
   # The signer already ran the common tests, including bulk load checks.
@@ -110,7 +115,7 @@ go_deadcode() {
   python3 scripts/gate-deadcode.py "$scratch/deadcode"
 }
 go_tests() {
-  go test -race -count=1 -timeout=1h -p=1 -json "$@" | python3 "$repo/scripts/gate-test-output.py"
+  go test -race -count=1 -timeout=1h -p=1 -json ${test_io[@]+"${test_io[@]}"} "$@" | python3 "$repo/scripts/gate-test-output.py"
 }
 python_tests() {
   PYTHONPATH="$repo/clients/python/src:$repo/clients/python/tests" "$python_client" -m unittest discover -s clients/python/tests
