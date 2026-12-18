@@ -4,6 +4,7 @@ end with the slowest tests and each package's disk writes (gate-test-io.py)."""
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -31,9 +32,10 @@ for line in sys.stdin:
         continue
     if output := event.get("Output"):
         if not event.get("Test") and output.startswith("gate-test-io: "):
-            fields = dict(field.split("=") for field in output.split()[1:])
-            writes[event["Package"]] = int(fields["write_bytes"]), int(fields["cancelled_write_bytes"])
-            continue
+            match = re.fullmatch(r"gate-test-io: write_bytes=(\d+) cancelled_write_bytes=(\d+)\s*", output)
+            if match and event.get("Package"):
+                writes[event["Package"]] = int(match[1]), int(match[2])
+                continue
         print(output, end="", flush=True)
     if event.get("Action") in ("pass", "fail") and "Elapsed" in event:
         if not event.get("Test"):
@@ -50,7 +52,6 @@ for line in sys.stdin:
         tests = failures.setdefault(package, set())
         if test := event.get("Test"):
             tests.add(test)
-
 
 
 def size(count):

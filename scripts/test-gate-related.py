@@ -44,6 +44,14 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(len(selected), 7)
         self.assertTrue(all(pattern == "." for pattern in selected.values()))
 
+    def test_quick_checks_edited_tools_and_executable_docs(self):
+        for path, suite in (("scripts/dev.py", "@dev"),
+                            ("skills/mycelium/scripts/go-cache-seed.py", "@go-cache-seed"),
+                            ("docs/operations.md", "@python-client"),
+                            ("docs/v7/pipelines.md", "v7/author")):
+            with self.subTest(path=path):
+                self.assertIn(suite, self.selection([path]))
+
 
 class PullRequestSelectorTests(unittest.TestCase):
     def selection(self, *paths):

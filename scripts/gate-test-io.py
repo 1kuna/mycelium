@@ -6,6 +6,7 @@ delta covers the test binary and every subprocess it waited for. The line is
 emitted after the binary exits, so go test -json attributes it to the package.
 """
 import ctypes
+import os
 import signal
 import subprocess
 import sys
@@ -19,8 +20,14 @@ def io():
     return int(fields["write_bytes"]), int(fields["cancelled_write_bytes"])
 
 
+parent = os.getpid()
+
+
 def die_with_parent():
-    ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    if ctypes.CDLL(None).prctl(1, signal.SIGKILL) != 0:  # PR_SET_PDEATHSIG
+        os._exit(125)
+    if os.getppid() != parent:
+        os._exit(125)
 
 
 before = io()
@@ -31,6 +38,7 @@ status = child.wait()
 written, cancelled = (after - start for after, start in zip(io(), before))
 print(f"{MARKER} write_bytes={written} cancelled_write_bytes={cancelled}", flush=True)
 if status < 0:
-    signal.signal(-status, signal.SIG_DFL)
+    if -status != signal.SIGKILL:
+        signal.signal(-status, signal.SIG_DFL)
     signal.raise_signal(-status)
 sys.exit(status)

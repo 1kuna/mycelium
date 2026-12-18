@@ -122,6 +122,15 @@ func TestSkipped(t *testing.T) { t.Skip("fixture") }
         self.assertIn("focused on edited tests", self.dev("--explain"))
         self.assertIn("Passed 1 top-level Go tests", self.dev())
 
+    def test_setup_edit_keeps_package_coverage(self):
+        self.put("one/main_test.go", 'package one\nimport "testing"\nfunc TestMain(m *testing.M) { m.Run() }\n')
+        self.git("add", "one/main_test.go")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "setup")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.put("one/main_test.go", 'package one\nimport "testing"\nfunc TestMain(m *testing.M) { _ = m.Run() }\n')
+        output = self.dev("--explain")
+        self.assertIn("go test -json -count=1 ./one", output)
+
 
 if __name__ == "__main__":
     unittest.main()

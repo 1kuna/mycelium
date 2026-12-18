@@ -188,8 +188,15 @@ def select(base):
     packages = output("go", "list", "-f", "{{.ImportPath}}", "./...")
     for package in affected_packages(paths, {name.removeprefix("mycelium/") for name in packages}):
         selection[package] = "."
-    if any(path.startswith(("clients/python/", "skills/")) for path in paths):
+    if (any(path.startswith(("clients/python/", "skills/")) for path in paths)
+            or paths & {"docs/operations.md", "examples/quickstart.yaml", "examples/quickstart-input/hello.txt"}):
         selection["@python-client"] = "."
+    if "docs/v7/pipelines.md" in paths:
+        selection["v7/author"] = "."
+    if paths & {"scripts/dev.py", "scripts/dev.sh", "scripts/test-dev.py"}:
+        selection["@dev"] = "."
+    if paths & {"skills/mycelium/scripts/go-cache-seed.py", "scripts/test-go-cache-seed.py"}:
+        selection["@go-cache-seed"] = "."
     return sorted(selection.items())
 
 

@@ -135,10 +135,8 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
 step selector-regressions python3 scripts/test-gate-related.py
-step dev-regressions python3 scripts/test-dev.py
 step deploy-regressions python3 scripts/test-v7-deploy.py
 step profile-regressions python3 scripts/test-go-test-profile.py
-step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
 step build go build -o "$scratch/myce" ./v7/cmd
 if [[ -x $scratch/myce ]]; then
   export MYCE_TEST_CLI="$scratch/myce"
@@ -146,6 +144,8 @@ fi
 step vet go vet ./...
 step deadcode go_deadcode
 if [[ $mode == full ]]; then
+  step dev-regressions python3 scripts/test-dev.py
+  step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
   step go-tests go_tests -vet=off ./...
   step python-client python_tests
   step ci-listener-regressions ci_listener_tests
@@ -154,6 +154,10 @@ else
     [[ -n $package ]] || continue
     if [[ $package == @python-client ]]; then
       step python-client python_tests
+    elif [[ $package == @dev ]]; then
+      step dev-regressions python3 scripts/test-dev.py
+    elif [[ $package == @go-cache-seed ]]; then
+      step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
     else
       step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
     fi

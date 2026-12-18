@@ -102,7 +102,7 @@ def edited_tests(ancestor, paths):
         for index, line in enumerate(source.splitlines(), 1):
             if line and not line[0].isspace():
                 match = re.match(r"func (Test[A-Z0-9_]\w*)\s*\(", line)
-                owner = match[1] if match else None
+                owner = match[1] if match and match[1] != "TestMain" else None
             owners[index] = owner
         for start, count in hunks:
             for index in range(int(start), int(start) + max(1, int(count or 1))):

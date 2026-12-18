@@ -7,12 +7,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/main-quick.yml
-      - 'clients/python/**'
-      - 'docs/operations.md'
-      - 'docs/v7/pipelines.md'
       - 'docs/schemas/**'
-      - 'examples/quickstart.yaml'
-      - 'examples/quickstart-input/hello.txt'
       - 'skills/**'
       - 'v7/**'
       - 'apps/windows-tray/**'
@@ -20,7 +15,6 @@ on:
       - 'scripts/gate-checks.sh'
       - 'scripts/gate-related.py'
       - 'scripts/gate-test-*'
-      - 'scripts/test-gate-related.py'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
       - go.sum
