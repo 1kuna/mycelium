@@ -477,13 +477,7 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 				}
 				return errors.New("signal: killed")
 			}
-			verifying := false
-			_, err := c.buildIsolated(ctx, contract.EnvRequest{Recipe: r, BuildVerifying: func() {
-				verifying = true
-			}}, io.Discard)
-			if !verifying {
-				t.Fatal("publication began without reporting installer completion")
-			}
+			_, err := c.buildIsolated(ctx, contract.EnvRequest{Recipe: r}, io.Discard)
 			if ctx.Err() == nil || err != context.Canceled {
 				t.Errorf("publication did not return cancellation: %v (context: %v)", err, ctx.Err())
 			}

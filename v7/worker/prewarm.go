@@ -21,10 +21,11 @@ type preparation struct {
 	diskWeight   int
 	started      time.Time
 	ramAt        time.Time // evidence paired with the installer memory limit
+	admittedRAM  uint64
+	confirmPSI   <-chan time.Time
 	disk         contract.BuildDiskWait
 	boundedDisk  bool
-	verifyRAM    uint64 // original headroom once the isolated installer has exited
-	running      bool   // inside the installer after disk admission and key acquisition
+	running      bool // inside the installer after disk admission and key acquisition
 	registryWait bool
 	ctx          context.Context
 	cancel       context.CancelCauseFunc
@@ -125,7 +126,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, diskWeight: reply.PrepareDiskWeight,
-		started: w.clock.Now(), ramAt: w.sample.At, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
+		started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
@@ -138,11 +139,6 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	isolated := recipe.IsolatedImage()
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		DiskWeight: p.diskWeight,
-		BuildVerifying: func() {
-			w.mu.Lock()
-			p.verifyRAM = ram
-			w.mu.Unlock()
-		},
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
 			p.running = running
@@ -290,21 +286,10 @@ func (w *worker) stopPreparation() {
 // The caller holds w.mu.
 func (w *worker) preparationRAM(s contract.Sample) uint64 {
 	for _, pool := range s.Pools {
-		if pool.Name != "ram" {
+		if pool.Name != "ram" || pool.BlocksStart() {
 			continue
 		}
 		free, ceiling := pool.FreeBytes-min(pool.FreeBytes, pool.AdmissionReserve()), pool.Ceiling()
-		// Reading back a completed image can itself cause a Linux PSI
-		// notification. With no competing attempt and the original room
-		// restored, finish verification. New starts still see pressure.
-		if p := w.preparation; p != nil && p.verifyRAM > 0 && min(free, ceiling) >= p.verifyRAM &&
-			len(w.attempts) == 0 && w.inventory.Kind.OS == "linux" &&
-			w.cfg.Node.Role != "interactive" && w.inventory.RetainsData(0) {
-			pool.Pressure = false
-		}
-		if pool.BlocksStart() {
-			return 0
-		}
 		for ref, a := range w.attempts {
 			if a.phase == contract.PhaseReleased || a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused {
 				continue
@@ -337,12 +322,35 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	// responding to actual host pressure, and wait for paired evidence
 	// before using the attempt commitments to stop a build.
 	var memoryPressure bool
-	if s.MemoryStale {
+	if p.confirmPSI != nil {
+		// A renewed alert, lost evidence or competing work ends the grace
+		// period. Only a paired probe after the kernel window clears it.
+		memoryPressure = s.MemoryStale || !hasRAM || len(w.attempts) != 0 || w.preparationRAM(s) < p.admittedRAM
+		if w.setupPSIUntil.IsZero() {
+			p.confirmPSI = nil
+		}
+	} else if s.MemoryStale {
 		memoryPressure = slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool {
 			return pool.Name == "ram" && pool.BlocksStart()
 		})
 	} else {
 		memoryPressure = hasRAM && w.preparationRAM(s) == 0
+		if memoryPressure && w.canConfirmPressure(s, p) {
+			timeout := w.clock.After(contract.LinuxPressureWindow + w.period)
+			p.confirmPSI = timeout
+			go func() {
+				select {
+				case <-p.ctx.Done():
+				case <-timeout:
+					w.mu.Lock()
+					if p.confirmPSI == timeout {
+						p.cancel(errPreparationPressure)
+					}
+					w.mu.Unlock()
+				}
+			}()
+			return
+		}
 	}
 	// Ordinary installers can outgrow their estimate. Isolated installers
 	// write into backing allocated by the sweeper before they run.
@@ -351,4 +359,21 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	}) {
 		p.cancel(errPreparationPressure)
 	}
+}
+
+// A single Linux stall can occur with all the builder's original RAM
+// still available. Confirm it only for an already bounded, sole builder.
+// The pressure reading continues to block every new admission.
+func (w *worker) canConfirmPressure(s contract.Sample, p *preparation) bool {
+	if !p.boundedDisk || p.admittedRAM == 0 || len(w.attempts) != 0 ||
+		w.inventory.Kind.OS != "linux" || w.cfg.Node.Role == "interactive" || !w.inventory.RetainsData(0) {
+		return false
+	}
+	for _, pool := range s.Pools {
+		if pool.Name == "ram" {
+			free := pool.FreeBytes - min(pool.FreeBytes, pool.AdmissionReserve())
+			return pool.Pressure && min(free, pool.Ceiling()) >= p.admittedRAM
+		}
+	}
+	return false
 }

@@ -507,6 +507,9 @@ func (w *worker) sampleLoop(ctx context.Context) {
 func (w *worker) watchingMemory() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.preparation != nil && w.preparation.confirmPSI != nil {
+		return true
+	}
 	for _, a := range w.attempts {
 		if a.live() {
 			return true
