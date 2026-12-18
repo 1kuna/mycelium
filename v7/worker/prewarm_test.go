@@ -578,6 +578,87 @@ func TestPreparationSurvivesMissingRAMReading(t *testing.T) {
 	}
 }
 
+func TestIsolatedPreparationPressure(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		name                                string
+		stale, ordinary, interactive, other bool
+		free                                uint64
+		confirm                             bool
+		timeout, clear                      bool
+	}{
+		{name: "room restored", free: 54 * gib, confirm: true},
+		{name: "confirmation timeout", free: 54 * gib, confirm: true, timeout: true},
+		{name: "fresh confirmation", free: 54 * gib, confirm: true, clear: true},
+		{name: "less room", free: 52 * gib},
+		{name: "unpaired", stale: true, free: 54 * gib},
+		{name: "ordinary", ordinary: true, free: 54 * gib},
+		{name: "interactive", interactive: true, free: 54 * gib},
+		{name: "other attempt", other: true, free: 54 * gib},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			w := h.w
+			w.inventory.Kind.OS = "linux"
+			if tc.interactive {
+				w.cfg.Node.Role = "interactive"
+			}
+			if tc.other {
+				w.attempts[ref1] = &attempt{phase: contract.PhaseRunning}
+			}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			w.preparation = &preparation{ctx: ctx, cancel: cancel, boundedDisk: !tc.ordinary, admittedRAM: 52 * gib}
+			defer func() { w.preparation = nil }()
+			ram := contract.Pool{Name: "ram", CapacityBytes: 64 * gib, ReserveBytes: gib, FreeBytes: tc.free, Pressure: true}
+			sample := contract.Sample{MemoryStale: tc.stale, Pools: []contract.Pool{ram}}
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.applyLocked(sample, false, false)
+			if (ctx.Err() == nil) != tc.confirm {
+				t.Fatalf("confirm=%v, cause=%v", tc.confirm, context.Cause(ctx))
+			}
+			if !tc.confirm {
+				return
+			}
+			if w.preparationRAM(sample) != 0 || !w.sample.Pools[0].Pressure {
+				t.Fatal("pressure must still block admission")
+			}
+			// An empty poll within the kernel window cannot clear the alert.
+			sample.Pools[0].Pressure = false
+			w.applyLocked(sample, false, false)
+			if w.preparationRAM(w.sample) != 0 || !w.sample.Pools[0].Pressure {
+				t.Fatal("early empty poll advertised room before confirmation")
+			}
+			if tc.timeout {
+				h.clock.Advance(contract.LinuxPressureWindow + w.period)
+				w.mu.Unlock()
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+					t.Error("stalled probe left the builder running")
+				}
+				w.mu.Lock()
+				return
+			}
+			if tc.clear {
+				h.clock.Advance(contract.LinuxPressureWindow)
+				w.setupPSIUntil = time.Time{} // paired probe started after the window
+				w.applyLocked(sample, false, false)
+				if w.preparation.confirmPSI != nil || ctx.Err() != nil || w.sample.Pools[0].Pressure {
+					t.Fatal("fresh confirmation did not preserve the builder")
+				}
+				return
+			}
+			sample.Pools[0].Pressure = true
+			w.applyLocked(sample, false, false)
+			if context.Cause(ctx) != errPreparationPressure {
+				t.Fatal("renewed pressure did not stop preparation")
+			}
+		})
+	}
+}
+
 func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {

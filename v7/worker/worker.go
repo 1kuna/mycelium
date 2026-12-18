@@ -139,6 +139,7 @@ type worker struct {
 
 	wake       chan struct{}
 	sampleWake chan struct{} // a host signal: sample now
+	setupRead  chan struct{} // paired RAM reading for suspended setup supervisors
 	diskWake   chan struct{} // an accepted check-in found disk pressure
 	repairWake chan struct{} // account inspection found withheld capacity
 	logWake    chan struct{} // a check-in got through: send the next log chunks
@@ -179,9 +180,10 @@ type worker struct {
 	refreshRAM        bool   // send the first reading taken after a reservation refusal
 	owners            ownersPeak
 	period            time.Duration
-	custodyProofs     bool   // learned from a successful queue check-in
-	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool   // this session is on disk for the next worker process
+	setupPSIUntil     time.Time // next meaningful Linux PSI check during setup
+	custodyProofs     bool      // learned from a successful queue check-in
+	prevSession       string    // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool      // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	upgraded          bool
 	// startMu is held across Runner.Start; reexec, set under it once the
@@ -505,6 +507,9 @@ func (w *worker) sampleLoop(ctx context.Context) {
 func (w *worker) watchingMemory() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.preparation != nil && w.preparation.confirmPSI != nil {
+		return true
+	}
 	for _, a := range w.attempts {
 		if a.live() {
 			return true
@@ -1157,6 +1162,8 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	inv, retain := w.inventory, !w.noRetainedData
 	var ready, cached []string
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
+	setupRead := w.setupRead
+	began := w.clock.Now()
 	w.memoryProbes++
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
@@ -1195,7 +1202,14 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		if full && probeGeneration == w.probeGeneration && (w.cfg.Cluster == "" || !s.MemoryStale) {
 			w.diskReady, w.diskCached = ready, cached
 		}
+		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
+			w.setupPSIUntil = time.Time{}
+		}
 		w.applyLocked(s, full, idle && generation == w.owners.generation)
+		if setupRead != nil && setupRead == w.setupRead && !s.MemoryStale {
+			close(setupRead)
+			w.setupRead = nil
+		}
 	}
 	if !full {
 		s, err := w.cfg.Prober.Memory(ctx, procs)
@@ -1273,6 +1287,9 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 		p := &s.Pools[i]
 		if p.Name == "ram" {
 			hasRAM = true
+			if p.Pressure && w.inventory.Kind.OS == "linux" {
+				w.setupPSIUntil = w.clock.Now().Add(contract.LinuxPressureWindow)
+			}
 			p.OwnersPeakBytes = w.owners.observe(w.clock.Now(), *p, idle && len(w.attempts) == 0)
 		}
 	}
@@ -1280,6 +1297,15 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 		w.owners.paired = false
 	}
 	w.checkPreparation(s, hasRAM)
+	// The builder needs raw events to detect renewed pressure. Other
+	// admissions must see the alert until a paired probe clears it.
+	if w.preparation != nil && w.preparation.confirmPSI != nil {
+		for i := range s.Pools {
+			if s.Pools[i].Name == "ram" {
+				s.Pools[i].Pressure = true
+			}
+		}
+	}
 	if w.memoryRule(s) {
 		w.poke()
 	}

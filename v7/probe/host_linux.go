@@ -338,7 +338,7 @@ func openPressure() pressureReading {
 	if err != nil {
 		return pressureReading{}
 	}
-	if _, err := f.WriteString("full 50000 2000000\n"); err != nil {
+	if _, err := fmt.Fprintf(f, "full 50000 %d\n", contract.LinuxPressureWindow.Microseconds()); err != nil {
 		f.Close()
 		return pressureReading{}
 	}

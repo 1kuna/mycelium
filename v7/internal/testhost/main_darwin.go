@@ -43,6 +43,9 @@ func openSlots(focused bool) ([]*os.File, error) {
 		return nil, err
 	}
 	dir := filepath.Join(account.HomeDir, "Library", "Caches")
+	if slots := os.Getenv("GATE_DARWIN_SLOT_DIR"); slots != "" && account.HomeDir == "/var/empty" {
+		dir = slots
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
