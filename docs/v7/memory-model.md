@@ -64,6 +64,12 @@ platform family.
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
 | Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
 
+On standalone and returned queues, an opted-in `memory_limit_gb` can also
+bound the cold RAM fallback for native, bubblewrap-sandboxed Linux CPU
+commands on a worker that enforces the cap with cgroup v2. The queue
+rechecks containment before granting the start. Live RAM, the owner
+reserve, and the job's hard minimum still apply.
+
 Clean acceptance clears an exact-recipe raise for that pool. A kernel
 OOM kill, a verified RAM shortage stop over the grant, or a failed card
 attempt measured over its reservation can raise the next estimate.

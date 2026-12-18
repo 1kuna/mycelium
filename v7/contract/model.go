@@ -162,6 +162,18 @@ func (i Inventory) KindFor(t ExecutionTarget) MachineKind {
 	return i.Kind
 }
 
+// EnforcesColdRAMLimit reports whether an existing per-job memory.max
+// can size an unmeasured payload. Restrict this to native CPU commands
+// with no accelerator or environment preparation outside the job cgroup.
+func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
+	lane, ok := i.Lane(v.Target)
+	return ok && i.Kind.OS == "linux" && i.Kind.MemoryLayout == "discrete" && i.Containment == "cgroup-v2" &&
+		lane.Kind.OS == "linux" && lane.Kind.MemoryLayout == "discrete" && lane.RAMPool == "" && !lane.PlainCommands &&
+		slices.Contains(lane.Sandbox, "bwrap") &&
+		v.Target.Platform == "cpu" && v.Cards == 0 && (v.Isolation == "sandboxed" || v.Isolation == "ci") &&
+		v.Environment == nil && v.Extension == "" && !v.Sidecars
+}
+
 // SupportsReadOnlyCache reports whether the lane can deny job writes
 // to a shared package tree even for unsandboxed commands.
 func (l ExecutionLane) SupportsReadOnlyCache() bool {
@@ -742,6 +754,7 @@ type JobView struct {
 	Priority      string
 	Work          WorkKey
 	MemoryWork    WorkKey
+	RAMLimit      uint64 `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
 	Group         string        // fan-out parent: its pieces share GroupLimit
@@ -924,14 +937,15 @@ type PrewarmDemand struct {
 type MemorySource string
 
 const (
-	MemoryDeclared MemorySource = "declared"
-	MemoryLearned  MemorySource = "learned"
-	MemorySibling  MemorySource = "sibling"
-	MemoryDoubled  MemorySource = "doubled"
-	MemoryMedian   MemorySource = "platform_median"
-	MemoryCapacity MemorySource = "capacity"
-	MemoryWhole    MemorySource = "whole_device"
-	MemoryMinimum  MemorySource = "minimum"
+	MemoryDeclared  MemorySource = "declared"
+	MemoryLearned   MemorySource = "learned"
+	MemorySibling   MemorySource = "sibling"
+	MemoryDoubled   MemorySource = "doubled"
+	MemoryMedian    MemorySource = "platform_median"
+	MemoryCapacity  MemorySource = "capacity"
+	MemoryWhole     MemorySource = "whole_device"
+	MemoryMinimum   MemorySource = "minimum"
+	MemoryHardLimit MemorySource = "hard_limit"
 )
 
 type Start struct {

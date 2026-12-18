@@ -149,7 +149,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	v := contract.RunningAttempt{
 		Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited,
-		HoldExitedCompute: q.holdExitedCompute && a.Phase == contract.PhaseExited,
+		HoldExitedCompute: q.legacyPlacement && a.Phase == contract.PhaseExited,
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
 		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
@@ -281,6 +281,9 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
+	if limit := s.MemoryLimitGB; !q.legacyPlacement && limit != nil && *limit > 0 && *limit*(1<<30) < 1<<64 {
+		v.RAMLimit = uint64(*limit * (1 << 30))
+	}
 	if input := q.planInputs[j.ID]; input != nil {
 		v.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
 		v.PrivateDisk, v.SetupDisk = input.inputs.disk, input.inputs.setup

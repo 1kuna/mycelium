@@ -1005,8 +1005,11 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		if !a.Executable() || !a.Live() {
 			continue
 		}
+		lostRAMLimit := a.MemorySources["ram"] == contract.MemoryHardLimit &&
+			(d.Launch.MemoryLimit != a.Expected["ram"] || !inv.EnforcesColdRAMLimit(d.Launch.Variant))
 		if a.Session != c.Session || a.Stop != nil || rec.Off != "" || rec.Leaving ||
 			rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || mv.CustodyIncomplete ||
+			lostRAMLimit ||
 			d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy) {
 			q.withdrawGrant(w, a, nil)
 			continue

@@ -9,6 +9,47 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestColdHardRAMLimitEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*contract.Inventory, *contract.Variant, *contract.Estimate)
+		want uint64
+	}{
+		{"contained", func(*contract.Inventory, *contract.Variant, *contract.Estimate) {}, 6 * gb},
+		{"unified", func(i *contract.Inventory, _ *contract.Variant, _ *contract.Estimate) {
+			i.Kind.MemoryLayout = "unified"
+		}, 16 * gb},
+		{"unsandboxed", func(_ *contract.Inventory, v *contract.Variant, _ *contract.Estimate) { v.Isolation = "unsandboxed" }, 16 * gb},
+		{"minimum", func(_ *contract.Inventory, v *contract.Variant, _ *contract.Estimate) { v.MinHostBytes = 8 * gb }, 16 * gb},
+		{"sibling", func(_ *contract.Inventory, _ *contract.Variant, e *contract.Estimate) {
+			e.HostSource = contract.MemorySibling
+		}, 16 * gb},
+		{"median", func(_ *contract.Inventory, _ *contract.Variant, e *contract.Estimate) {
+			e.HostSource = contract.MemoryMedian
+		}, 16 * gb},
+		{"prior overshoot", func(_ *contract.Inventory, _ *contract.Variant, e *contract.Estimate) {
+			e.HostSource = contract.MemoryDoubled
+		}, 16 * gb},
+		{"preparation", func(_ *contract.Inventory, v *contract.Variant, _ *contract.Estimate) {
+			v.Environment = &contract.EnvironmentRecipe{Key: "prep"}
+		}, 16 * gb},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := node("worker", 8, 16)
+			m.Inventory.Containment, m.Inventory.Sandbox = "cgroup-v2", []string{"bwrap"}
+			j := cpuJob("job", 2, 0)
+			j.RAMLimit, j.Variants[0].Isolation = 6*gb, "sandboxed"
+			e := contract.Estimate{PeakHost: 16 * gb, HostSource: contract.MemoryCapacity, Cores: 2, Success: 1}
+			tc.edit(&m.Inventory, &j.Variants[0], &e)
+			j.Estimates = map[contract.RouteKey]contract.Estimate{{Machine: m.ID}: e}
+			p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+			if s := startOf(p, j.ID); s == nil || s.Expected["ram"] != tc.want {
+				t.Fatalf("got %+v, want RAM charge %d", s, tc.want)
+			}
+		})
+	}
+}
+
 // #2829: a job that failed on one machine runs on another, and with no
 // timer reruns on the same machine when it is the only one.
 func TestFailedRouteRunsElsewhereThenReturns(t *testing.T) {
