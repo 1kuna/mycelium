@@ -102,20 +102,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # v7/core tests run sequentially, so a shard costs the sum of its
+        # tests. Splits follow measured CI times: each shard ~200-230s.
+        # Named tests only move between shards; a renamed one falls back to
+        # its prefix shard, and a shard that runs nothing fails.
         include:
           - name: core
             packages: ./v7/core
-            skip: ^Test(Command|Member)
+            skip: ^Test(Command|Member|ReturnedMemberServesBeforeReadingHistory$)
           - name: core-members
             packages: ./v7/core
             run: ^TestMember
+            skip: ^TestMember(TickControlTurnLatency|DueTimerAfterPlanUsesFinishedIndex)$
           - name: core-commands
             packages: ./v7/core
-            run: ^TestCommand
-            skip: ^TestCommandDifferential$
-          - name: core-differential
+            run: ^Test(Command|MemberDueTimerAfterPlanUsesFinishedIndex$)
+          - name: core-slow
             packages: ./v7/core
-            run: ^TestCommandDifferential$
+            run: ^Test(ReturnedMemberServesBeforeReadingHistory|MemberTickControlTurnLatency)$
           - name: integration
             packages: ./v7/dev ./v7/scenario ./v7/store
     runs-on: ubuntu-24.04
