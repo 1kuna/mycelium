@@ -573,6 +573,9 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if r == nil {
 		return q.pipelineWaitReason(j)
 	}
+	if q.planPolicyRevision != q.policy.Revision {
+		r.VariantAdvice = nil
+	}
 	return r
 }
 

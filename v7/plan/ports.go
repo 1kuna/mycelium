@@ -30,12 +30,12 @@ func ported(v contract.Variant, target contract.ExecutionTarget) contract.Varian
 type PortAdvice func(string, []string) []string
 
 type entryKey struct {
-	project, name string
-	work          contract.WorkKey
+	project, class, name string
+	work                 contract.WorkKey
 }
 
 func entry(j contract.JobView) entryKey {
-	return entryKey{j.Project, cmp.Or(j.Entry, j.Group, j.ID), j.Work}
+	return entryKey{j.Project, j.Class, cmp.Or(j.Entry, j.Group, j.ID), j.Work}
 }
 
 func ComparePorts(s contract.Snapshot, base contract.Plan) PortAdvice {
@@ -52,9 +52,8 @@ func ComparePorts(s contract.Snapshot, base contract.Plan) PortAdvice {
 				continue
 			}
 			key := entry(*j.v)
-			allowed, restricted := s.Policy.Allow[j.v.Project]
 			for _, m := range p.machines {
-				if restricted && !slices.Contains(allowed, m.v.ID) {
+				if s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" {
 					continue
 				}
 				for _, a := range p.opportunities(j, j, m) {

@@ -384,7 +384,10 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 }
 
 func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
-	reply.Prefetch = q.plan.Prefetch[c.Machine]
+	// Speculative transfers belong to the policy snapshot that selected them.
+	if q.currentTransferPlan() {
+		reply.Prefetch = q.plan.Prefetch[c.Machine]
+	}
 	m := q.machines[c.Machine]
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 

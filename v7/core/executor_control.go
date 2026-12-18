@@ -208,7 +208,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 		if err := readPolicy(v, &q); err != nil {
 			return nil, err
 		}
-		next.policy, next.doc = q.policy, q.policyDoc
+		next.policy, next.doc, next.replan = q.policy, q.policyDoc, true
 	}
 	if learned {
 		var state learn.State

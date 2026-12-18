@@ -167,8 +167,8 @@ func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.Execu
 // admission explains policy exclusions in the live reports. JobPortability
 // measures coverage only within the project's permitted fleet.
 func admission(m contract.MachineView, v contract.Variant, s contract.Spec, p contract.Policy) (bool, string) {
-	if allow, restricted := p.Allow[s.Project]; restricted && !slices.Contains(allow, m.ID) {
-		return false, "outside the project's machine allow-list"
+	if why := p.MachineRestriction(s.Project, s.EffectiveClass(), m.ID); why != "" {
+		return false, why
 	}
 	return fits(m, v, s)
 }
@@ -244,10 +244,9 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 		unpinned.Targets = nil
 		unfiltered, _ = Variants(unpinned, x)
 	}
-	allow, restricted := view.Policy.Allow[s.Project]
 	report := &contract.JobPortability{}
 	for _, m := range view.Machines {
-		if restricted && !slices.Contains(allow, m.ID) {
+		if view.Policy.MachineRestriction(s.Project, s.EffectiveClass(), m.ID) != "" {
 			continue
 		}
 		report.FleetMachines++

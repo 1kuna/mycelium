@@ -1,0 +1,275 @@
+package core
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"slices"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+const classMachinePolicy = `version: 1
+projects:
+  p:
+    allowed_machines: [worker, peer]
+    classes:
+      production: {allowed_machines: [peer, outside]}
+      deadline: {allowed_machines: [peer]}
+`
+
+func TestProjectClassPolicyValidation(t *testing.T) {
+	for _, rule := range []string{
+		"prodcution: {allowed_machines: [peer]}",
+		"production: {allowed_machines: []}",
+		"production: {allowed_machines: null}",
+		"production: {}",
+		"production: {allowed_machines: [' ']}",
+		"production: {allow: [peer]}",
+	} {
+		t.Run(rule, func(t *testing.T) {
+			if _, err := parsePolicy([]byte("version: 1\nprojects:\n  p:\n    classes:\n      " + rule)); code(err) != contract.CodeRequestInvalid {
+				t.Fatalf("accepted invalid class policy: %v", err)
+			}
+		})
+	}
+	p, err := parsePolicy([]byte(classMachinePolicy))
+	must(t, err)
+	for _, tc := range []struct {
+		spec contract.Spec
+		want []string
+	}{
+		{contract.Spec{Project: "p"}, []string{"worker", "peer"}},
+		{contract.Spec{Project: "p", Class: "production"}, []string{"peer"}},
+		{contract.Spec{Project: "p", Priority: "deadline"}, []string{"peer"}},
+		{contract.Spec{Project: "p", Class: "production", AllowedMachines: []string{"worker", "outside"}}, []string{}},
+		{contract.Spec{Project: "other", Class: "production"}, nil},
+	} {
+		got := p.AllowedMachines(tc.spec)
+		if (got == nil) != (tc.want == nil) || !slices.Equal(got, tc.want) {
+			t.Errorf("%+v: got %#v, want %#v", tc.spec, got, tc.want)
+		}
+	}
+}
+
+func TestReturnedMemberProjectClassPolicy(t *testing.T) {
+	ctx := t.Context()
+	e := newEnv(t)
+	open, generation := returnedMemberFixture(t, e.cfg)
+	m, closeMember := open()
+	worker, peer := workerRound(1), workerRound(1)
+	peer.Machine, peer.Session, peer.Ledger = "peer", "peer-session", "peer-ledger"
+	check := func(c *contract.Checkin) contract.CheckinReply {
+		t.Helper()
+		c.ControlBytes, c.TerminalGeneration = contract.ControlBytes, generation.Generation
+		c.SetupPermits = 1
+		c.Sample.At, c.Sample.Sequence = e.clock.Now(), c.Round
+		reply, err := m.Checkin(ctx, *c)
+		must(t, err)
+		c.Round++
+		c.Inventory = nil
+		return reply
+	}
+	replan := func() {
+		t.Helper()
+		e.clock.Advance(time.Second)
+		must(t, m.Tick(ctx))
+	}
+	offer := func(c *contract.Checkin, ids []string) contract.LaunchVersion {
+		t.Helper()
+		reply := check(c)
+		if len(reply.Offers) != 1 || !slices.Contains(ids, reply.Offers[0].Ref.Job) {
+			t.Fatalf("expected one offer from %v on %s, got %+v", ids, c.Machine, reply.Offers)
+		}
+		return reply.Offers[0]
+	}
+	start := func(c *contract.Checkin, version contract.LaunchVersion) contract.AttemptRef {
+		t.Helper()
+		c.Staged = []contract.LaunchVersion{version}
+		d := find(check(c), contract.ActStart)
+		c.Staged = nil
+		if d == nil || d.Permit == nil || d.Ref != version.Ref {
+			t.Fatalf("start permit does not match advertised launch %v: %+v", version.Ref, d)
+		}
+		return d.Ref
+	}
+	submit := func(s contract.Spec) contract.Job {
+		t.Helper()
+		j, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
+		must(t, err)
+		return j
+	}
+	check(&worker)
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	s := spec("train")
+	s.Class, s.SubmissionKey = "production", "fanout"
+	s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
+	s.FanOut = &contract.FanOut{MaxConcurrency: 2, Pieces: []contract.FanOutPiece{{Key: "one"}, {Key: "two"}}}
+	s.Files = contract.FileManifest{"data": ref(1)}
+	e.blobs.add(ref(1))
+	parent := submit(s)
+	replan()
+	active := start(&worker, offer(&worker, parent.FanOut.Children))
+	worker.Attempts = []contract.AttemptReport{running(active)}
+	check(&worker)
+	replan()
+	old := offer(&worker, parent.FanOut.Children)
+	if old.Ref == active {
+		t.Fatal("expected sibling's first offer")
+	}
+	fetch := contract.LaunchRequest{Machine: worker.Machine, Session: worker.Session, Ledger: worker.Ledger, Version: old}
+	must(t, m.FetchLaunch(ctx, fetch, io.Discard))
+	check(&peer)
+
+	policy, err := m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
+	must(t, err)
+	if policy.Revision != 1 {
+		t.Fatalf("revision %d", policy.Revision)
+	}
+	if _, err := m.SetPolicy(ctx, []byte(DefaultPolicy), 0); code(err) != contract.CodePolicyRevision {
+		t.Fatalf("stale policy write: %v", err)
+	}
+	if err := m.FetchLaunch(ctx, fetch, io.Discard); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("forbidden worker could fetch the old advertisement: %v", err)
+	}
+	bound := s
+	bound.FanOut, bound.SubmissionKey = nil, ""
+	bound.AllowedMachines = []string{"worker", "outside"}
+	if _, err := m.Submit(ctx, contract.SubmitRequest{Spec: bound}); code(err) != contract.CodeNoQualifiedTarget {
+		t.Fatalf("disjoint placement should be refused: %v", err)
+	}
+	worker.Staged = []contract.LaunchVersion{old}
+	if reply := check(&worker); find(reply, contract.ActStart) != nil || len(reply.Offers) != 0 || len(reply.Stale) != 0 {
+		t.Fatalf("policy moved running work or delivered stale grant: %+v", reply)
+	}
+	worker.Staged = nil
+	closeMember()
+	m, closeMember = open()
+	defer closeMember()
+	check(&worker)
+	check(&peer)
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	current, _, err := m.Policy(ctx)
+	must(t, err)
+	if current.Revision != 1 || !slices.Equal(current.AllowedMachines(s), []string{"peer"}) {
+		t.Fatalf("policy lost after restart: %+v", current)
+	}
+	if replay := submit(s); replay.ID != parent.ID || len(replay.Spec.AllowedMachines) != 0 {
+		t.Fatalf("policy rewrote a bound submission: %+v", replay)
+	}
+	experiment := spec("compare")
+	experiment.Needs.CPUCores, experiment.Needs.MemoryGB = 1, 1
+	experiment.AllowedMachines = []string{"worker"}
+	experimentID := submit(experiment).ID
+	replan()
+	start(&worker, offer(&worker, []string{experimentID}))
+	next := start(&peer, offer(&peer, []string{old.Ref.Job}))
+	if next.Attempt <= old.Ref.Attempt {
+		t.Fatalf("replacement reused a withdrawn grant: old %v new %v", old.Ref, next)
+	}
+	finished := e.clock.Now()
+	must(t, m.Complete(ctx, contract.AttemptResult{Ref: active, Machine: worker.Machine, Session: worker.Session,
+		Success: true, Outcome: contract.OutcomeAccepted, Released: true, StartedAt: &finished}))
+	child, err := m.Job(ctx, active.Job)
+	must(t, err)
+	if child.State != contract.StateSucceeded || child.Starts != 1 {
+		t.Fatalf("active child lost its custody: %+v", child)
+	}
+}
+
+func TestReturnedMemberProjectClassStaging(t *testing.T) {
+	ctx := t.Context()
+	e := newEnv(t)
+	open, generation := returnedMemberFixture(t, e.cfg)
+	m, _ := open()
+	report := workerRound(1)
+	report.Prewarm, report.PrewarmReceipts = true, true
+	report.ControlBytes, report.TerminalGeneration = contract.ControlBytes, generation.Generation
+	report.SetupPermits = 1
+	report.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
+	report.Inventory.Kind.MemoryLayout = "discrete"
+	report.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}
+	report.Sample.Pools = append(report.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
+	report.Sample.Disk = []contract.DiskVolume{
+		{ID: "state", StateRoot: true, TotalBytes: 100 << 30, FreeBytes: 80 << 30, RoomBytes: 40 << 30, LentBytes: 60 << 30},
+		{ID: "cache", CacheRoot: true, TotalBytes: 100 << 30, FreeBytes: 80 << 30, RoomBytes: 40 << 30, LentBytes: 60 << 30},
+	}
+	check := func() contract.CheckinReply {
+		t.Helper()
+		report.Sample.At, report.Sample.DiskAt, report.Sample.Sequence = e.clock.Now(), e.clock.Now(), report.Round
+		reply, err := m.Checkin(ctx, report)
+		must(t, err)
+		report.Round++
+		report.Inventory = nil
+		return reply
+	}
+	check()
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	bundle := demandBundle(1)
+	// Force recipe delivery through the deferred details endpoint.
+	bundle.Files["requirements.txt"] = bytes.Repeat([]byte("# synthetic dependency metadata\n"), contract.ControlBytes/24)
+	bundle.Files["extension.yaml"] = bytes.ReplaceAll(bundle.Files["extension.yaml"], []byte("platform: cpu"), []byte("platform: cuda"))
+	_, err := m.AddExtension(ctx, bundle)
+	must(t, err)
+	s := spec()
+	s.Class, s.Extension = "production", "shared@1"
+	s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
+	s.Files = contract.FileManifest{"source": ref(1)}
+	e.blobs.add(ref(1))
+	job, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
+	must(t, err)
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	view, err := m.View(ctx)
+	must(t, err)
+	if view.Plan.Prewarm[report.Machine] == nil || view.Plan.Prefetch[report.Machine] != job.ID {
+		t.Fatalf("missing preparation and prefetch in the original plan: %+v", view.Plan)
+	}
+
+	offer := check()
+	if offer.Details == nil || offer.Prefetch != job.ID {
+		t.Fatalf("eligible worker did not receive planned staging: %+v", offer)
+	}
+
+	must(t, m.FetchDetails(ctx, *offer.Details, io.Discard))
+	_, err = m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
+	must(t, err)
+	// Replicated plans omit the stamp without class restrictions. Their
+	// oversized recipes must follow the same gate as inline preparation.
+	replicated := &executor{data: m.exec.data}
+	if err := replicated.streamDetails(ctx, *offer.Details, io.Discard); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("replicated recipe after exclusion: %v", err)
+	}
+	var payload bytes.Buffer
+	if err := m.FetchDetails(ctx, *offer.Details, &payload); !errors.Is(err, contract.ErrStale) || payload.Len() != 0 {
+		t.Fatalf("old preparation after exclusion: bytes=%d err=%v", payload.Len(), err)
+	}
+	// Read the old worker plan after the policy commits, before replanning.
+	reply := check()
+	if reply.Recipe != nil || reply.PrepareKey != "" || reply.Prefetch != "" || len(reply.Offers) != 0 {
+		t.Fatalf("stale plan would stage work on the excluded worker: %+v", reply)
+	}
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	view, err = m.View(ctx)
+	must(t, err)
+	if view.Plan.Prewarm[report.Machine] != nil || view.Plan.Prefetch[report.Machine] != "" {
+		t.Fatalf("new plan would stage on the excluded worker: %+v", view.Plan)
+	}
+
+	_, err = m.SetPolicy(ctx, []byte(DefaultPolicy), 1)
+	must(t, err)
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	restored := check()
+	if restored.Details == nil || *restored.Details == *offer.Details {
+		t.Fatal("re-enabled worker needs a fresh preparation reference")
+	}
+	must(t, m.FetchDetails(ctx, *restored.Details, io.Discard))
+	must(t, replicated.streamDetails(ctx, *offer.Details, io.Discard))
+	if err := m.FetchDetails(ctx, *offer.Details, io.Discard); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("returned queue accepted unstamped recipe after policy change: %v", err)
+	}
+}

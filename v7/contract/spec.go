@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"cmp"
 	"encoding/json"
 	"path"
 	"slices"
@@ -485,3 +486,8 @@ type EnvironmentImage struct {
 }
 
 func (i EnvironmentImage) Published() bool { return i.Archive.SizeBytes > 0 }
+
+// EffectiveClass resolves the legacy class alias and the submission default.
+func (s Spec) EffectiveClass() string {
+	return cmp.Or(s.Class, s.Priority, "experiment")
+}

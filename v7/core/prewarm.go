@@ -132,6 +132,9 @@ func (q *Queue) settleBuilds(w *txn) {
 			if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
 				continue
 			}
+			if (!q.legacyPlacement || len(q.policy.ClassAllow) > 0) && !q.policyAllows(j.Spec, id) {
+				continue
+			}
 			switch {
 			case fault != "":
 				j = w.job(jid)
@@ -178,6 +181,9 @@ func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live 
 // selectedPreparation checks the plan's demand and worker eligibility
 // before replaying first offers. Resource admission follows in grant order.
 func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, reply *contract.CheckinReply) (string, *contract.PrewarmDemand) {
+	if !q.currentTransferPlan() {
+		return "", nil
+	}
 	r := q.plan.Prewarm[m.ID]
 	demand, ok := q.plan.PrewarmDemand[m.ID]
 	if !m.Inventory.RetainsData(m.InteractiveReserveGB) || r == nil || !ok || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||

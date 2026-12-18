@@ -57,13 +57,12 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 		}
 		var fits []adviceFit
 		diagnose := j.started == nil && j.v.Reason == nil && j.v.Ready
-		allowed, restricted := p.s.Policy.Allow[j.v.Project]
 		unpinned := *j.v
 		unpinned.PinHost, unpinned.PinDevice, unpinned.Allowed, unpinned.Excluded = "", "", nil, nil
 		candidate := *j
 		candidate.v = &unpinned
 		for _, m := range p.machines {
-			if restricted && !slices.Contains(allowed, m.v.ID) {
+			if p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" {
 				continue
 			}
 			if diagnose {
