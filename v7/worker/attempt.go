@@ -292,7 +292,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				spec.Background = true
 				spec.MemoryLimit = a.launch.MemoryLimit
 			}
-			spec.Record = func(contract.Custody) error { return w.admitStart(a) }
+			spec.Record = func(contract.Custody) error { return w.admitSetup(a) }
 			return w.trackSupervisor(a, spec)
 		}
 	}
@@ -1017,6 +1017,35 @@ func (w *worker) trackSupervisor(a *attempt, spec *contract.ProcessSpec) func() 
 
 func (w *worker) sharedHost(a *attempt) bool {
 	return a.launch.InteractiveReserveGB > 0 || w.cfg.Node.Role == "interactive"
+}
+
+// A pressure notification can outlive the stall that raised it. Keep the
+// setup supervisor suspended for one paired reading before discarding the
+// attempt's private install. The normal launch gate still decides admission.
+func (w *worker) admitSetup(a *attempt) error {
+	w.mu.Lock()
+	var reading chan struct{}
+	for _, pool := range w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).Pools {
+		if pool.Name == "ram" && pool.Pressure && !pool.LegacyDiscount && pool.FreeBytes > pool.AdmissionReserve() {
+			if w.setupRead == nil {
+				w.setupRead = make(chan struct{})
+			}
+			reading = w.setupRead
+			w.requestSample()
+			break
+		}
+	}
+	period := w.period
+	w.mu.Unlock()
+	if reading != nil {
+		select {
+		case <-a.launchCtx.Done():
+			return a.launchCtx.Err()
+		case <-reading:
+		case <-w.clock.After(period):
+		}
+	}
+	return w.admitStart(a)
 }
 
 // Record calls this with custody on disk and the supervisor still suspended.

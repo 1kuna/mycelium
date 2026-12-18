@@ -139,6 +139,7 @@ type worker struct {
 
 	wake       chan struct{}
 	sampleWake chan struct{} // a host signal: sample now
+	setupRead  chan struct{} // paired RAM reading for suspended setup supervisors
 	diskWake   chan struct{} // an accepted check-in found disk pressure
 	repairWake chan struct{} // account inspection found withheld capacity
 	logWake    chan struct{} // a check-in got through: send the next log chunks
@@ -1309,6 +1310,10 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	}
 	if paired {
 		w.memoryGeneration = w.probeGeneration
+		if w.setupRead != nil {
+			close(w.setupRead)
+			w.setupRead = nil
+		}
 		if w.cfg.Cluster != "" {
 			s.Sequence = w.sample.Sequence + 1
 		}

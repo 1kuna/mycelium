@@ -58,6 +58,7 @@ type fakeAPI struct {
 	// its previous session. Reports under any other session are stale.
 	session           string
 	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
+	logEntered        chan struct{}
 	logsOffline       bool          // only log uploads fail; check-ins keep working
 	busy              int           // the next n results are refused: retention is removing a named file
 	pendingCheckpoint bool          // the exact attempt's expired custody is awaiting proof
@@ -139,6 +140,10 @@ func (f *fakeAPI) PublishCheckpoint(_ context.Context, p contract.CheckpointPubl
 func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	f.mu.Lock()
 	gate := f.logGate
+	if f.logEntered != nil {
+		close(f.logEntered)
+		f.logEntered = nil
+	}
 	f.mu.Unlock()
 	if gate != nil {
 		select {
