@@ -58,6 +58,71 @@ func (p *pass) greedyFillsPrefix(first *route) bool {
 	return complete
 }
 
+// Assign each later rank actual room. If a job has no remaining route,
+// find an augmenting path through earlier assignments. A successful move
+// keeps every previously placed job. The first route stays fixed.
+func (p *pass) assignedFill(first *route) []uint8 {
+	defer p.restore(p.hold(first, first.devices, &holder{}, true))
+	a := shadowAssignments{p: p}
+	defer func() { p.restore(a.spent...) }()
+	bits := make([]uint8, len(p.order))
+	for _, j := range p.order[first.j.position+1:] {
+		if p.shadowPermits() == 0 {
+			break
+		}
+		if len(j.shadow) > 0 && p.limit(j) == "" && a.place(j, make(map[*job]bool)) {
+			bits[j.position] = 1
+		}
+	}
+	return bits
+}
+
+type shadowAssignments struct {
+	p      *pass
+	routes []*route
+	spent  []placement
+}
+
+func (a *shadowAssignments) place(j *job, seen map[*job]bool) bool {
+	seen[j] = true
+	p := a.p
+	if r, _ := p.pick(p.immediateRoutes(j, false), p.placementTie); r != nil {
+		a.routes = append(a.routes, r)
+		a.spent = append(a.spent, p.hold(r, r.devices, &holder{}, true))
+		return true
+	}
+	// Visit each displaced job at most once per search. Every exchange
+	// uses the same fit, fence and charge checks as an immediate placement.
+	for i, old := range a.routes {
+		if seen[old.j] || !slices.ContainsFunc(j.shadow, func(r *route) bool { return r.m == old.m }) {
+			continue
+		}
+		a.replace(i, nil)
+		replacement, _ := p.pick(p.immediateRoutes(j, false), p.placementTie)
+		if replacement != nil {
+			a.replace(i, replacement)
+			if a.place(old.j, seen) {
+				return true
+			}
+		}
+		a.replace(i, old)
+	}
+	return false
+}
+
+// restore is a stack. Reapply the suffix so that even shared disk charges
+// and project limits reflect exactly the remaining assignments.
+func (a *shadowAssignments) replace(i int, replacement *route) {
+	a.p.restore(a.spent[i:]...)
+	a.spent = a.spent[:i]
+	a.routes[i] = replacement
+	for _, r := range a.routes[i:] {
+		if r != nil {
+			a.spent = append(a.spent, a.p.hold(r, r.devices, &holder{}, true))
+		}
+	}
+}
+
 type shadowRoom struct {
 	hostOnly bool
 	cards    map[*device]shadowCard
@@ -200,7 +265,7 @@ func (p *pass) fillAfter(first *route, allocate bool) []uint8 {
 		if len(routes) != 0 {
 			bits[j.position] = 1
 			if allocate {
-				r, _ := p.rankedPick(routes, false)
+				r, _ := p.pick(routes, p.availabilityTie)
 				spent = append(spent, p.hold(r, r.devices, &holder{}, true))
 				permits = p.shadowPermits()
 			}

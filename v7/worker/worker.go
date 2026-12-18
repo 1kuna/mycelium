@@ -1309,6 +1309,8 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	if w.memoryRule(s) {
 		w.poke()
 	}
+	// A relay can still be draining after its supervisor has exited.
+	w.retireDeviceUses()
 	for i, r := range s.Attempts {
 		if a := w.attempts[r.Ref]; a != nil {
 			incomplete := r.Incomplete

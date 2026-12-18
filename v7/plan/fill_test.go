@@ -163,32 +163,41 @@ func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 }
 
 func TestMeasuredFillKeepsNextRankInShadow(t *testing.T) {
-	var hosts []contract.MachineView
-	for _, id := range []string{"a", "b", "c"} {
-		hosts = append(hosts, node(id, 1, 8, card{"cuda:0", "cuda", 8}))
-	}
-	var jobs []contract.JobView
-	for i, allowed := range [][]string{{"a", "b"}, {"a", "c"}, {"c"}, {"b"}} {
-		j := cardJob(fmt.Sprint(i), "cuda", 1, 1, 1, 8)
-		j.Allowed = allowed
-		j.Queued = t0.Add(time.Duration(i-4) * time.Minute)
-		for _, id := range allowed {
-			solo := 16 * time.Second
-			if id == "c" {
-				solo = 4 * time.Second
-			}
-			known(&j, id, 0, solo, time.Second, 1)
-			key := contract.RouteKey{Machine: id}
-			e := j.Estimates[key]
-			e.DeviceTiming = contract.DeviceTiming{Solo: solo, Shared: 4 * solo, SoloSpread: time.Second}
-			j.Estimates[key] = e
+	// Every intermediate job can slide to the preceding free host. All
+	// those moves are necessary to preserve the last pinned rank.
+	for _, ids := range [][]string{{"a", "b", "c"}, {"a", "b", "c", "d"}, {"a", "b", "c", "d", "e", "f"}} {
+		var hosts []contract.MachineView
+		for _, id := range ids {
+			hosts = append(hosts, node(id, 1, 8, card{"cuda:0", "cuda", 8}))
 		}
-		jobs = append(jobs, j)
-	}
-	pl := planChecked(t, snapshot(hosts, jobs...))
-	for i, id := range []string{"b", "a", "c"} {
-		if st := startOf(pl, jobs[i].ID); st == nil || st.Machine != id {
-			t.Fatalf("rank %d lost placement on %s: %+v", i, id, pl.Starts)
+		choices := [][]string{{"a", "b"}, {"a", "c"}}
+		for i := 3; i < len(ids); i++ {
+			choices = append(choices, ids[i-1:i+1])
+		}
+		choices = append(choices, ids[len(ids)-1:], []string{"b"})
+		var jobs []contract.JobView
+		for i, allowed := range choices {
+			j := cardJob(fmt.Sprint(i), "cuda", 1, 1, 1, 8)
+			j.Allowed = allowed
+			j.Queued = t0.Add(time.Duration(i-len(choices)) * time.Minute)
+			for _, id := range allowed {
+				solo := 16 * time.Second
+				if id == "c" {
+					solo = 4 * time.Second
+				}
+				known(&j, id, 0, solo, time.Second, 1)
+				key := contract.RouteKey{Machine: id}
+				e := j.Estimates[key]
+				e.DeviceTiming = contract.DeviceTiming{Solo: solo, Shared: 4 * solo, SoloSpread: time.Second}
+				j.Estimates[key] = e
+			}
+			jobs = append(jobs, j)
+		}
+		pl := planChecked(t, snapshot(hosts, jobs...))
+		for i, id := range append([]string{"b", "a"}, ids[2:]...) {
+			if st := startOf(pl, jobs[i].ID); st == nil || st.Machine != id {
+				t.Fatalf("rank %d lost placement on %s: %+v", i, id, pl.Starts)
+			}
 		}
 	}
 }

@@ -866,12 +866,7 @@ func clearlyBetter(a, b cost) bool {
 // best takes the routes no other route is clearly better than, and breaks
 // the tie by today's order. why says what decided it.
 func (p *pass) best(rs []*route) (*route, string) {
-	return p.rankedPick(rs, true)
-}
-
-// Compare ranked starts before card costs in both live placement and its
-// shadow. The shadow scores availability without allocating another layer.
-func (p *pass) rankedPick(rs []*route, allocate bool) (*route, string) {
+	// Preserve ranked starts before comparing measured contention costs.
 	if len(rs) > 1 && slices.ContainsFunc(rs, func(r *route) bool {
 		return r.startable() && r.est.DeviceTiming.Shared > 0
 	}) {
@@ -887,24 +882,21 @@ func (p *pass) rankedPick(rs []*route, allocate bool) (*route, string) {
 			if !r.startable() || r.j.v.Refused[r.m.v.ID] != least {
 				continue
 			}
-			if allocate {
-				p.greedyFillsPrefix(r)
+			if !p.greedyFillsPrefix(r) {
+				r.fill = p.assignedFill(r)
 			}
-			if fill := p.fillAfter(r, allocate); slices.Compare(fill, best[r.backfill]) > 0 {
+			if fill := r.fill; slices.Compare(fill, best[r.backfill]) > 0 {
 				best[r.backfill] = fill
 			}
 		}
 		kept := slices.DeleteFunc(slices.Clone(rs), func(r *route) bool {
 			return r.startable() && r.j.v.Refused[r.m.v.ID] == least &&
-				slices.Compare(p.fillAfter(r, allocate), best[r.backfill]) < 0
+				slices.Compare(r.fill, best[r.backfill]) < 0
 		})
 		if len(kept) == 1 {
 			return kept[0], "starts more work in rank order"
 		}
 		rs = kept
-	}
-	if !allocate {
-		return p.pick(rs, p.availabilityTie)
 	}
 	return p.pick(rs, p.tieKey)
 }
