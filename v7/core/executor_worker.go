@@ -515,6 +515,8 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 	switch report := a.value.(type) {
 	case contract.AttemptResult:
 		s.ref = report.Ref
+	case contract.PipelineSettlement:
+		s.ref = report.Ref
 	case contract.CheckpointPublication:
 		s.ref = report.Ref
 	}
@@ -1202,7 +1204,13 @@ func (s *custodyStep) decide() error {
 		for _, r := range effects.Deletions {
 			row, found := s.retained[r.Ref]
 			if err := acknowledgeDeletion(&row.Attempt, found, s.machine, r, &reply, func(*store.Attempt) error {
-				return s.enqueueEdit(custodyEdit{Grant: &row})
+				if err := s.enqueueEdit(custodyEdit{Grant: &row}); err != nil {
+					return err
+				}
+				if row.PipelineParent != "" {
+					s.pending = append(s.pending, jobTask{ID: row.PipelineParent, Resident: row.Ref.Job, Attempt: row.Ref.Attempt, Op: ackPipelineDeletion})
+				}
+				return nil
 			}); err != nil {
 				return err
 			}
@@ -1289,9 +1297,17 @@ func (s *custodyStep) decide() error {
 	s.c.Phase = custodyWrite
 	s.Page = 1
 	if write == nil {
+		if !s.req.returned {
+			return nil
+		}
+		for _, next := range s.pending {
+			if err := s.enqueueEdit(custodyEdit{Visit: &next}); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	if len(write.jobs) > 0 {
+	if len(write.jobs) > 0 || s.req.returned && len(s.pending) != 0 {
 		s.c.Phase = custodyIndex
 		// A start or running report needs the current grant for the
 		// ledger. Only cascades and settlements consult the family index.
@@ -1322,7 +1338,7 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 		row := jobs[id]
 		row.Job = *w.jobs[id]
 		row.WorkerUpdated = true
-		if s.req.op == command.Complete && id == s.ref.Job && len(row.Outputs) > 0 {
+		if (s.req.op == command.Complete || s.req.op == command.PipelineSettle) && id == s.ref.Job && len(row.Outputs) > 0 {
 			row.OutputRef, s.Output = s.f.Sequence+1, 1
 			row.Outputs = nil
 		}
@@ -1473,7 +1489,10 @@ func (s *custodyStep) persistEdit() error {
 	// visits. Only the ordinals survive a restart.
 	if s.Output > 0 && s.Output <= uint64(len(s.req.outputs)) {
 		name := s.req.outputs[s.Output-1]
-		ref := s.req.value.(contract.AttemptResult).Outputs[name]
+		ref := s.req.pipelineOutputs[name]
+		if s.req.op == command.Complete {
+			ref = s.req.value.(contract.AttemptResult).Outputs[name]
+		}
 		s.Output++
 		return store.PutOutput(s.tx.Batch(), s.f.Sequence+1, s.Output-1, name, ref)
 	}

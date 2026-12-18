@@ -655,7 +655,7 @@ func expandJobSource(v *paged.View, j *pagedJob, includeFiles bool, original **s
 				return nil, err
 			}
 			for name, shared := range spec.SharedInputs {
-				if len(shared.Manifest) == 0 {
+				if len(shared.Manifest) == 0 || pipelineResident(&j.Job) {
 					continue
 				}
 				var group uint64

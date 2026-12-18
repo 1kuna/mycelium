@@ -28,10 +28,14 @@ const (
 	settleCancellation
 	markUpstream
 	priorityChild
+	failResidentItems
+	failResidentItem
+	ackPipelineDeletion
 )
 
 type jobTask struct {
 	ID                  string
+	Resident            string `json:",omitempty"`
 	Attempt             int
 	Op                  cascadeOp
 	Children, Consumers bool
@@ -75,7 +79,7 @@ func (t jobTask) advance(g cascadeGraph) error {
 		t.Offset++
 		id = j.Children[len(j.Children)-int(t.Offset)]
 	} else {
-		if t.Last || t.Op == cancelDependent && j.Parent != "" {
+		if t.Last || t.Op == cancelDependent && j.Parent != "" && !pipelineTask(j) {
 			// A dependency always names a root. Piece selection is a
 			// separate field, decided when the piece finishes.
 			return nil

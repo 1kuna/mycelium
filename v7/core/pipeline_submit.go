@@ -30,6 +30,44 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 	epoch := q.epoch
 	q.mu.Unlock()
 
+	jobs, files, findings := q.preparePipeline(ctx, a, func(int) string { return newID() })
+	filesErr := q.statAll(ctx, "pipeline.files", false, files)
+	if fileStoreUnavailable(filesErr) {
+		return contract.Job{}, filesErr
+	}
+	preflight := contract.ValidationErrors(findings, filesErr)
+	if preflight != nil && notify == "" {
+		return contract.Job{}, preflight
+	}
+
+	q.mu.Lock()
+	local := q.local()
+	if j, err := local.replay(a); j != nil || err != nil {
+		return local.readJob(j, err)
+	}
+	var parent *store.Job
+	err := local.change(func(w *txn) error {
+		if err := contract.ValidationErrors(preflight, local.checkCompletionTarget(spec.Project, notify)); err != nil {
+			return err
+		}
+		if err := q.fenced("pipeline.files", epoch, files); err != nil {
+			return err
+		}
+		parent = q.createJobs(w, jobs)
+		w.see = append(w.see, refs(files)...)
+		w.extra = append(w.extra, func(tx *store.Tx) error {
+			if err := enqueueSubmissionDeliveries(tx, parent); err != nil {
+				return err
+			}
+			return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: a.fp, Job: parent.ID})
+		})
+		return nil
+	})
+	return local.readJob(parent, err)
+}
+
+func (q *Queue) preparePipeline(ctx context.Context, a *admission, id func(int) string) ([]*store.Job, contract.FileManifest, error) {
+	spec, notify := a.submitted, a.request.NotifyTarget
 	findings := []error{a.foldErr, a.keyErr, normalizeClass(&spec), validatePriority(contract.Spec{Preemptible: true}, cmp.Or(spec.JobPriority, "normal"))}
 	p := spec.Pipeline
 	if a.request.Replicas || a.request.QueueReplicas {
@@ -54,7 +92,7 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 		findings = append(findings, pipelineField("pipeline", "declare execution, custody and file bindings on stages and tasks"))
 	}
 	if len(p.Stages) == 0 || len(p.Tasks) == 0 || len(p.Tasks) > contract.WaitBatchSize || len(p.Stages) > contract.WaitBatchSize/len(p.Tasks) {
-		return contract.Job{}, contract.ValidationErrors(append(findings, pipelineField("pipeline", "declare 1 to 256 total task-stage executions"))...)
+		return nil, nil, contract.ValidationErrors(append(findings, pipelineField("pipeline", "declare 1 to 256 total task-stage executions"))...)
 	}
 
 	frozen := &contract.PipelineSpec{Stages: slices.Clone(p.Stages)}
@@ -135,7 +173,7 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 		}
 		frozen.Stages[i].Job = s
 	}
-	parent := &store.Job{ID: newID(), Spec: spec, Fingerprint: a.fp, Notify: notify, PipelineTasks: map[string]map[string]string{}}
+	parent := &store.Job{ID: id(0), Spec: spec, Fingerprint: a.fp, Notify: notify, PipelineTasks: map[string]map[string]string{}}
 	parent.Spec.Files = maps.Clone(files) // retain every stage artifact while its pipeline is live
 	parent.Spec.Pipeline = frozen
 	jobs := []*store.Job{parent}
@@ -146,14 +184,14 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 		}
 		routes := make([]*store.Job, len(frozen.Stages))
 		parent.PipelineTasks[task.Key] = map[string]string{}
-		taskID := newID()
+		taskID := id(len(jobs))
 		for i, stage := range frozen.Stages {
-			id := taskID
+			jobID := taskID
 			if i > 0 {
-				id = newID()
+				jobID = id(len(jobs))
 			}
 			job := &store.Job{
-				ID: id, Parent: parent.ID, Piece: task.Key + "/" + stage.Name,
+				ID: jobID, Parent: parent.ID, Piece: task.Key + "/" + stage.Name,
 				Pipeline: &store.PipelineMember{
 					PipelineJob: contract.PipelineJob{Pipeline: parent.ID, Stage: stage.Name, Task: task.Key, TaskID: taskID},
 					Index:       i, Units: cmp.Or(task.Units[stage.Name], 1),
@@ -192,38 +230,7 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 			files["tasks/"+task.Key+"/"+input.Stage+"/"+input.Name] = input.File
 		}
 	}
-	filesErr := q.statAll(ctx, "pipeline.files", false, files)
-	if fileStoreUnavailable(filesErr) {
-		return contract.Job{}, filesErr
-	}
-	preflight := contract.ValidationErrors(append(findings, filesErr)...)
-	if preflight != nil && notify == "" {
-		return contract.Job{}, preflight
-	}
-
-	q.mu.Lock()
-	local := q.local()
-	if j, err := local.replay(a); j != nil || err != nil {
-		return local.readJob(j, err)
-	}
-	err := local.change(func(w *txn) error {
-		if err := contract.ValidationErrors(preflight, local.checkCompletionTarget(spec.Project, notify)); err != nil {
-			return err
-		}
-		if err := q.fenced("pipeline.files", epoch, files); err != nil {
-			return err
-		}
-		q.createJobs(w, jobs)
-		w.see = append(w.see, refs(files)...)
-		w.extra = append(w.extra, func(tx *store.Tx) error {
-			if err := enqueueSubmissionDeliveries(tx, parent); err != nil {
-				return err
-			}
-			return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: a.fp, Job: parent.ID})
-		})
-		return nil
-	})
-	return local.readJob(parent, err)
+	return jobs, files, contract.ValidationErrors(findings...)
 }
 
 func pipelineField(field, message string) error {

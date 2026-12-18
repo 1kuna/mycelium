@@ -55,7 +55,7 @@ func (s *jobStep) indexID(key paged.Key, id string) error {
 
 func (s *jobStep) nextCandidate(t *jobTask, j *store.Job) (*store.Job, error) {
 	producer := j.ID
-	if j.Parent != "" {
+	if j.Parent != "" && !pipelineTask(j) {
 		producer = j.Parent
 	}
 	key, err := s.jobKey(edges, producer)
@@ -367,10 +367,17 @@ func (s *jobStep) indexAttempt() error {
 	if err := putJSON(s.tx.Batch(), status, g); err != nil {
 		return err
 	}
-	if a.Unsent || j.Parent == "" {
+	parent := j.Parent
+	if a.PipelineParent != "" {
+		parent = a.PipelineParent
+	}
+	if a.Unsent || parent == "" {
 		return nil
 	}
-	f, key, err := s.family(j.Parent)
+	f, key, err := s.family(parent)
+	if errors.Is(err, paged.ErrMissing) && a.PipelineParent != "" {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -607,7 +614,23 @@ func (s *jobStep) controlReply() error {
 		return err
 	}
 	s.ReplyProject = j.ProjectRef
-	release := releaseStatus(f.Held || g.Held != (paged.Key{}), f.Ran || j.Attempt != 0 || j.PiecesRan)
+	held := f.Held || g.Held != (paged.Key{})
+	if pipelineTask(&j.Job) && !held {
+		for _, lease := range j.Pipeline.Attempts {
+			if lease.DeletedAt != nil {
+				continue
+			}
+			a, ok, err := readAttemptControl(s.v, lease.Replica)
+			if err != nil {
+				return err
+			}
+			if ok && a.Live() {
+				held = true
+				break
+			}
+		}
+	}
+	release := releaseStatus(held, f.Ran || j.Attempt != 0 || j.PiecesRan)
 	return s.reply(cancellationAck(&j.Job, release))
 }
 
@@ -748,11 +771,23 @@ func (s *jobStep) grantContext(q *Queue, a store.PagedAttempt) {
 
 func (s *jobStep) transition(task jobTask) error {
 	row, err := loadControl(s.v, task.ID)
+	if task.Op == ackPipelineDeletion && errors.Is(err, paged.ErrMissing) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	j := &row.Job
 	before := versionOf(j)
+	if task.Op == ackPipelineDeletion {
+		return s.ackPipelineDeletion(task, row)
+	}
+	if task.Op == failResidentItems {
+		return s.failResidentItems(task, row)
+	}
+	if task.Op == failResidentItem {
+		return s.failResidentItem(task, row, before)
+	}
 	if task.Op == stopGrant {
 		return s.stopGrant(task, row)
 	}
@@ -788,6 +823,18 @@ func (s *jobStep) transition(task jobTask) error {
 	}
 	if task.Op == inheritPiece && parent != nil {
 		q.jobs[j.Parent] = &parent.Job
+	}
+	if pipelineTask(j) && task.Op == settleCancellation {
+		for _, lease := range j.Pipeline.Attempts {
+			if lease.DeletedAt != nil {
+				continue
+			}
+			if grant, ok, err := readCustodyAttempt(s.v, lease.Replica); err != nil {
+				return err
+			} else if ok {
+				q.attempts[store.AttemptID(lease.Replica)] = &grant.Attempt
+			}
+		}
 	}
 	if j.Attempt != 0 && (task.Op == controlRoot || task.Op == settleCancellation) {
 		g, _, err := s.grants(j.ID)

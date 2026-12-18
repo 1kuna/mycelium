@@ -219,7 +219,7 @@ func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 	}
 	f.Term = term
 	check := func(q *Queue, p *planExecution) (bool, error) {
-		a := &adminCommand{op: command.Tick, planning: p}
+		a := &adminCommand{op: command.Tick, planning: p, returned: m.exec.returned}
 		if err := a.prepareTick(q, f); err != nil {
 			return false, err
 		}

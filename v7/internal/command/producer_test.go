@@ -22,6 +22,7 @@ var clientRoutes = map[string]Op{
 	contract.RouteHostOff: SetHostOff, contract.RoutePolicySet: SetPolicy,
 	contract.RouteParityAdd: SetParity, contract.RouteParityDel: RemoveParity,
 	contract.RouteCheckin: Checkin, contract.RouteComplete: Complete,
+	contract.RoutePipelinePull: PipelinePull, contract.RoutePipelineSettle: PipelineSettle,
 	contract.RouteCheckpoint: PublishCheckpoint, contract.RouteLogBatch: AppendLogs,
 	contract.RouteEvidence: WorkerInventory, contract.RouteSleep: Sleep, contract.RouteLeave: Leave,
 }

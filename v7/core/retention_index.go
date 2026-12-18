@@ -103,6 +103,12 @@ func expiryHistory(v *paged.View, j *pagedJob, row int64, attempts map[int]bool)
 		}
 		return uncertainExpiry{"missing verified conversion attempt and ledger baseline"}
 	}
+	if pipelineTask(&j.Job) {
+		if len(attempts) != 0 || j.Attempt != len(j.Pipeline.Attempts) {
+			return uncertainExpiry{"logical task lease history disagrees"}
+		}
+		return nativeExpiryHistory(v, j, row)
+	}
 	high := max(j.Attempt, j.LastGranted)
 	if high != len(attempts) {
 		return uncertainExpiry{fmt.Sprintf("missing grant identities: found %d, expected %d", len(attempts), high)}
