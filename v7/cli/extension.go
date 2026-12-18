@@ -21,6 +21,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/probe"
 )
 
 // extension is r6.77's `myce extension init|add|list|check`, with its flags,
@@ -36,6 +37,7 @@ func extension(ctx context.Context, s stdio, args []string) error {
 	}
 	f, a := newFlags(s, "extension "+args[0])
 	envCache := f.String("environment-cache", "", "the worker's environment cache, for list --gpu (default: installed worker cache)")
+	key := f.String("key", "", "check identity: reuse for retry, change for a fresh check")
 	reserve := f.Bool("reserve", false, "hold the target device for the check alone (GPU checks)")
 	static := f.Bool("static", false, "validate folder without executing or qualifying")
 	hostID := f.String("host", "", "the host to check on (default: this machine's installed worker)")
@@ -68,7 +70,7 @@ func extension(ctx context.Context, s stdio, args []string) error {
 			return nil
 		}
 		return extensionCheck(ctx, s, a, checkRequest{selector: f.Arg(0), args: f.NArg(), digest: *digest, host: *hostID,
-			platform: *platform, device: *device, timeout: *timeout, reserve: *reserve})
+			platform: *platform, device: *device, timeout: *timeout, reserve: *reserve, key: *key})
 	default:
 		return errors.New("unknown extension command")
 	}
@@ -166,6 +168,10 @@ func extensionList(ctx context.Context, s stdio, a *authority, f *flag.FlagSet, 
 		}
 		cache = filepath.Join(cfg.CacheRoot, "environments")
 	}
+	inv, err := probe.CurrentInventory(ctx)
+	if err != nil {
+		return err
+	}
 	id := deviceID(platform, device)
 	for _, e := range list {
 		if !slices.ContainsFunc(e.Variants, func(v contract.ExtensionVariant) bool {
@@ -175,7 +181,7 @@ func extensionList(ctx context.Context, s stdio, a *authority, f *flag.FlagSet, 
 			continue
 		}
 		r := checkReport{e: e, platform: platform, reason: "check required"}
-		if env.Qualified(cache, e.Digest, platform, id) {
+		if env.Qualified(cache, e.Digest, platform, id, inv) {
 			r.qualified, r.reason = true, ""
 		}
 		fmt.Fprintln(s.out, r)
@@ -184,10 +190,10 @@ func extensionList(ctx context.Context, s stdio, a *authority, f *flag.FlagSet, 
 }
 
 type checkRequest struct {
-	selector, digest, host, platform, device string
-	args                                     int
-	timeout                                  time.Duration
-	reserve                                  bool
+	selector, digest, host, platform, device, key string
+	args                                          int
+	timeout                                       time.Duration
+	reserve                                       bool
 }
 
 // checkReport is r6.77's extension report line.
@@ -273,6 +279,9 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 	if err != nil {
 		return err
 	}
+	if r.key != "" {
+		identity = append(append(identity, 0), r.key...)
+	}
 	spec.SubmissionKey = fmt.Sprintf("check-%x", sha256.Sum256(identity))
 	if err := checkTarget(ctx, c, spec, r.host, r.platform); err != nil {
 		return err
@@ -281,6 +290,9 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 	job, err := c.Submit(ctx, spec, "")
 	if err != nil {
 		return err
+	}
+	if job.State.Terminal() {
+		fmt.Fprintf(s.out, "Reused completed check %s. Use a new --key for a fresh qualification.\n", job.ID)
 	}
 	_, err = waitJobs(ctx, c, []string{job.ID}, false, func(w contract.WaitState, changed bool) error {
 		return reportHold(s, w, changed)

@@ -1424,6 +1424,16 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
 	}
+	// A device window follows physical hardware. Refuse an ordinal
+	// remapped between delivery and the worker's inventory lookup.
+	if len(q.policy.ExtensionDeviceHolds) != 0 && len(a.Devices) != 0 {
+		l.DeviceIdentities = make(map[string]string, len(a.Devices))
+		for _, d := range mv.Inventory.Devices {
+			if slices.Contains(a.Devices, d.ID) {
+				l.DeviceIdentities[d.ID] = d.Identity
+			}
+		}
+	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
 	}

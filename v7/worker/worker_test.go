@@ -640,6 +640,15 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 // grant beside an attempt holding it whole, or one wanting it whole, is
 // refused.
 func TestDeviceSharingFollowsTheGrant(t *testing.T) {
+	t.Run("physical device changed after delivery", func(t *testing.T) {
+		w := &worker{inventory: contract.Inventory{Devices: []contract.Device{{ID: "fake:0", Identity: "replacement"}}}}
+		a := &attempt{}
+		a.launch.Devices = []string{"fake:0"}
+		a.launch.DeviceIdentities = map[string]string{"fake:0": "original"}
+		if _, cause := w.devicesFor(a); cause == nil || cause.Code != "device_unavailable" {
+			t.Fatalf("remapped grant: %+v", cause)
+		}
+	})
 	for _, c := range []struct {
 		name              string
 		first, again      bool // whole devices

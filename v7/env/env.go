@@ -1429,7 +1429,10 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		return fmt.Errorf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)
 	}
 	if len(v.Check) == 0 {
-		return nil // nothing to check: present is qualified
+		if r.Recheck {
+			return errors.New("extension variant has no qualification command")
+		}
+		return nil
 	}
 	key := contract.VariantKey(contract.Variant{Target: v.Target, Cards: len(r.Devices)})
 	devices := map[string]string{}

@@ -693,12 +693,21 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 		t.Fatal("one card qualified the entire host")
 	}
 	inv.Devices[1].Identity = "pci-c"
-	if slices.Contains(c.Ready(inv), qualified) {
+	if slices.Contains(c.Ready(inv), qualified) || Qualified(c.root, x.Digest, "fake", card.ID, inv) {
 		t.Fatal("another physical card inherited a check at the same ordinal")
 	}
 	inv.Devices[1] = card
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 1 {
 		t.Fatalf("a qualified variant was checked again: %v", err)
+	}
+	withoutCheck := req
+	withoutCheck.Recheck = true
+	missing := *x
+	missing.Variants = slices.Clone(x.Variants)
+	missing.Variants[0].Check = nil
+	withoutCheck.Extension = &missing
+	if err := c.qualify(t.Context(), withoutCheck, contract.Activation{}, io.Discard); err == nil {
+		t.Fatal("explicit check passed without a qualification command")
 	}
 	// An extension check job (Recheck) runs the check again all the same.
 	recheck := req

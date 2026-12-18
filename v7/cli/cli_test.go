@@ -401,17 +401,20 @@ func TestExtensionCheckReplaysAfterLostReply(t *testing.T) {
 		t.Errorf("retry left %d jobs and original job %+v", len(f.jobs), f.jobs[jobID])
 	}
 	f.mu.Unlock()
+	run("--key", "after-repair")
+	run("--key", "after-repair")
 	run("--timeout", "25h")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.jobs) != 2 {
-		t.Fatalf("changed timeout left %d jobs, want 2", len(f.jobs))
+	if len(f.jobs) != 3 {
+		t.Fatalf("fresh key, retry and changed timeout left %d jobs, want 3", len(f.jobs))
 	}
-	for id, j := range f.jobs {
-		if id != jobID && j.Spec.WallTime != (25*time.Hour).String() {
-			t.Fatalf("authored timeout was changed: %q", j.Spec.WallTime)
+	for _, j := range f.jobs {
+		if j.Spec.WallTime == (25 * time.Hour).String() {
+			return
 		}
 	}
+	t.Fatal("authored timeout was lost")
 }
 
 func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {

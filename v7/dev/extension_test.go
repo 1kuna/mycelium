@@ -77,7 +77,7 @@ printf 'version: 1\nextension_device_holds:\n  - {machine: fake-1, identity: fak
 myce policy set policy.yaml --if-revision 0
 myce host on fake-1 fake:0
 if myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1; then exit 1; fi
-myce extension check --reserve --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1`
+myce extension check --reserve --key new-window --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1`
 	var out, errOut bytes.Buffer
 	// Before #2909 the first job's check refused to start and the job never
 	// ended: bound the session so that is a failure, not a hang.
