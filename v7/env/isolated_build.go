@@ -585,25 +585,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	return m, nil
 }
 
-// The worker must be able to report a failed stop immediately. Forward
-// the exit only after the installer can no longer write and the mount has
-// been cleaned up under the original recipe lock.
-func (p *BuildCleanupPending) finishStage(ctx context.Context, stage string, unlock func()) {
-	exit := p.Exited
-	finished := make(chan contract.Exit, 1)
-	p.Exited = finished
-	go func() {
-		<-p.KillReturned
-		result := <-exit
-		if err := removeBuildStage(context.WithoutCancel(ctx), stage); err != nil {
-			log.Printf("worker: isolated environment %s: staging cleanup deferred: %.1024q", short(filepath.Base(stage)), err.Error())
-		}
-		unlock()
-		finished <- result
-		close(finished)
-	}()
-}
-
 func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, source string, replacements map[string][]byte, reserve func(int64, func() (bool, error)) (bool, error)) error {
 	if r, ok := c.run.(interface {
 		CopyBuildPublication(context.Context, int, string, string, map[string][]byte, func(int64, func() (bool, error)) (bool, error)) error

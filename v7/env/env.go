@@ -1290,6 +1290,46 @@ type BuildCleanupPending struct {
 	KillReturned <-chan struct{}
 	Exited       <-chan contract.Exit
 	stopErr      error // published by KillReturned
+	cleanup      func(context.Context) error
+}
+
+// FinishStage binds cleanup to the worker lifetime, before the pending
+// stop is shared with check-in. A late exit keeps the recipe locked until
+// detach succeeds. Worker shutdown leaves the journal for startup recovery.
+func (p *BuildCleanupPending) FinishStage(ctx context.Context, clock contract.Clock, period time.Duration) {
+	if p.cleanup == nil {
+		return
+	}
+	exit := p.Exited
+	finished := make(chan contract.Exit, 1)
+	p.Exited = finished
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.KillReturned:
+		}
+		var result contract.Exit
+		select {
+		case <-ctx.Done():
+			return
+		case result = <-exit:
+		}
+		for ctx.Err() == nil {
+			err := p.cleanup(ctx)
+			if err == nil {
+				finished <- result
+				close(finished)
+				return
+			}
+			log.Printf("worker: isolated environment cleanup pending: %.1024q", err.Error())
+			select {
+			case <-ctx.Done():
+				return
+			case <-clock.After(period):
+			}
+		}
+	}()
 }
 
 func (*BuildCleanupPending) Error() string { return errBuildStepStillRunning.Error() }

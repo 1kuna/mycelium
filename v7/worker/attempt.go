@@ -392,6 +392,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 // Shutdown leaves the installer journal for the successor to settle.
 func (w *worker) waitInstallerExit(a *attempt, pending *env.BuildCleanupPending) {
 	w.mu.Lock()
+	pending.FinishStage(w.ctx, w.clock, w.period)
 	a.cleanupSince, a.cleanupPending = w.clock.Now(), pending
 	w.mu.Unlock()
 	w.poke()

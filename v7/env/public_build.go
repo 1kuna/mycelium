@@ -289,7 +289,14 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 		if err != nil {
 			var pending *BuildCleanupPending
 			if errors.As(err, &pending) {
-				pending.finishStage(ctx, filepath.Join(c.root, publicBuilds, recipe), unlock)
+				release := unlock
+				pending.cleanup = func(ctx context.Context) error {
+					if err := removeBuildStage(ctx, filepath.Join(c.root, publicBuilds, recipe)); err != nil {
+						return err
+					}
+					release()
+					return nil
+				}
 				unlock = nil // the late exit owns the recipe through detach
 			}
 			return marker{}, false, err

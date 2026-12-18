@@ -454,6 +454,7 @@ func TestIsolatedBuildCleansStageAfterLateExit(t *testing.T) {
 		unlock()
 		t.Error("released the recipe before its installer exited")
 	}
+	pending.FinishStage(t.Context(), contract.SystemClock{}, time.Second)
 	runner.done <- contract.Exit{Signaled: true}
 	select {
 	case <-pending.Exited:
