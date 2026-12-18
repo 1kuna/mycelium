@@ -339,7 +339,9 @@ func TestMemberFileExpiryPreparesFanoutOnceOutsideWriter(t *testing.T) {
 func measureFileExpiry(t *testing.T, finished int) fileExpiryTurn {
 	t.Helper()
 	env := newEnv(t)
-	const outputs = 160
+	// Populate several SQLite pages per piece while keeping both fan-out
+	// sizes and the full comparison of custody visits.
+	const outputs = 64
 	last := ref(finished * outputs)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		parent := &store.Job{ID: "parent", Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
