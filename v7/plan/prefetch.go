@@ -20,6 +20,11 @@ func (p *pass) prefetch() {
 			j.v.Ephemeral || j.v.SetupDisk == nil || !m.v.Inventory.RetainsData(0) {
 			continue
 		}
+		// During retry cleanup the reason names the previous custodian,
+		// which may no longer be eligible to stage this job.
+		if p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" {
+			continue
+		}
 		have := cached[m]
 		if have == nil {
 			have = make(map[string]bool, len(m.v.Cached))

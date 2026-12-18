@@ -203,3 +203,42 @@ func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 		t.Fatal("lock with only an unsupported architecture passed compilation")
 	}
 }
+
+func TestAdviceRespectsProjectClassMachines(t *testing.T) {
+	v := fleet()
+	v.Policy.ClassAllow = map[string]map[string][]string{"example": {"production": {v.Machines[0].ID}}}
+	for _, class := range []string{"production", "experiment"} {
+		t.Run(class, func(t *testing.T) {
+			// Priority is the legacy alias for class.
+			s := contract.Spec{Project: "example", Priority: class, Run: contract.RunSpec{Command: []string{"true"}}}
+			body, err := json.Marshal(map[string]any{"spec": s})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := Resolve(t.Context(), body, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolve := out.(ResolveReport)
+			out, err = Portability(t.Context(), body, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			portability := out.(PortabilityReport)
+			wantMachines, wantReason, wantAdmission := 2, "eligible", "eligible"
+			if class == "production" {
+				wantMachines, wantReason = 1, "outside the project's production machine allow-list"
+				wantAdmission = "refused: " + wantReason
+			}
+			if len(resolve.Resolved) != wantMachines || resolve.Targets[1].Reason != wantReason ||
+				portability.Targets[0].Hosts[1].Admission != wantAdmission {
+				t.Fatalf("resolve: %+v, portability: %+v", resolve, portability)
+			}
+			s.AllowedMachines = []string{"elsewhere"}
+			report := JobPortability(contract.Job{Spec: s}, nil, nil, v)
+			if report == nil || report.FleetMachines != wantMachines || len(report.Blocked) != wantMachines || report.EligibleMachines != 0 {
+				t.Fatalf("job portability: %+v", report)
+			}
+		})
+	}
+}

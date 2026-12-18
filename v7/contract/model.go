@@ -918,6 +918,39 @@ type Policy struct {
 	Revision             uint64
 	Allow                map[string][]string
 	Limits               map[string]int
+	ClassAllow           map[string]map[string][]string `json:",omitempty"`
+}
+
+// MachineRestriction explains the first owner policy rule that excludes a host.
+func (p Policy) MachineRestriction(project, class, machine string) string {
+	if allow, ok := p.Allow[project]; ok && !slices.Contains(allow, machine) {
+		return "outside the project's machine allow-list"
+	}
+	if allow, ok := p.ClassAllow[project][class]; ok && !slices.Contains(allow, machine) {
+		return "outside the project's " + class + " machine allow-list"
+	}
+	return ""
+}
+
+// AllowedMachines intersects owner policy and authored selectors. A nil list
+// means unrestricted. An empty intersection must keep its non-nil slice.
+func (p Policy) AllowedMachines(s Spec) []string {
+	class := s.EffectiveClass()
+	projectMachines, projectRestricted := p.Allow[s.Project]
+	classMachines, classRestricted := p.ClassAllow[s.Project][class]
+	allowed := s.AllowedMachines
+	if !projectRestricted && !classRestricted {
+		return allowed
+	}
+	if allowed == nil {
+		if !projectRestricted {
+			return classMachines
+		}
+		allowed = projectMachines
+	}
+	return slices.DeleteFunc(slices.Clone(allowed), func(machine string) bool {
+		return p.MachineRestriction(s.Project, class, machine) != ""
+	})
 }
 
 // JobTier is the interruptible part of rank. Smaller values run first.

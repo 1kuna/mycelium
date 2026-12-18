@@ -181,6 +181,10 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 	defer closeMember()
 	checkin()
 	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	if !failures {
+		_, err := m.SetPolicy(ctx, []byte("version: 1\nprojects: {p: {classes: {experiment: {allowed_machines: [elsewhere]}}}}\n"), 0)
+		must(t, err)
+	}
 	if replay := pull(first, 1)[0]; replay.Ref != inFlight.Ref {
 		t.Fatalf("restart lost lease: %+v", replay)
 	}
@@ -211,6 +215,15 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 	must(t, err)
 	if next.Dependency == nil || next.Dependency.State != "ready" {
 		t.Fatalf("handoff did not become ready: %+v", next)
+	}
+	if !failures {
+		reply, err := apiClient.PullPipeline(ctx, contract.PipelinePull{PipelineWorker: first, Ready: contract.PipelineReady{Protocol: 1, MaxItems: 3}})
+		must(t, err)
+		if !reply.Drain || len(reply.Tasks) != 0 || len(reply.Cancel) != 0 {
+			t.Fatalf("excluded resident pulled new items: %+v", reply)
+		}
+		_, err = m.SetPolicy(ctx, []byte(DefaultPolicy), 1)
+		must(t, err)
 	}
 	upstream := pull(first, 2)
 	second := start(true)

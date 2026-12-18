@@ -29,7 +29,7 @@ Run `myce portability --all --summary` from the project root when creating or ch
 
 For production, list explicit OS, architecture and platform targets whose output parity you've accepted. Use `advanced.pin` only for a hard architecture or data residency requirement and record why. [Locks, variants, parity and smoke tests](references/portability.md)
 
-Use the submit receipt or `myce status JOB_ID` to see what would widen placement. When changing a recipe, `myce spec check --resolve --entry NAME` shows which declared targets fit. [Placement advice](references/portability.md)
+Use the submit receipt or `myce status JOB_ID` to see what would widen placement. Use `myce spec check --resolve --entry NAME` with the intended project and class to see which hosts fit and which the queue's allow-lists exclude. [Placement advice](references/portability.md)
 
 ## Declare GPU and memory needs
 

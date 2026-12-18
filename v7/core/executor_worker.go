@@ -255,6 +255,8 @@ type custodyBase struct {
 	report          contract.Checkin
 	stagingRoot     *contract.WorkerVersion
 	evidence        contract.WorkerEvidence
+
+	planPolicyRevision uint64
 }
 
 func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root paged.Root, f command.Facts) error {
@@ -1114,7 +1116,8 @@ func (s *custodyStep) decide() error {
 	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
 	q.legacyPlacement = !s.req.returned
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
-	q.plan, q.buildTiers = s.req.custodyBase.plan, s.req.custodyBase.buildTiers
+	q.plan, q.planPolicyRevision = s.req.custodyBase.plan, s.req.custodyBase.planPolicyRevision
+	q.buildTiers = s.req.custodyBase.buildTiers
 	jobs := map[string]pagedJob{}
 	grants := map[string]store.PagedAttempt{}
 	if err := s.image(q, jobs, grants); err != nil {
@@ -1247,7 +1250,7 @@ func (s *custodyStep) decide() error {
 		// Only the authorizing call reads the applied action set. Duplicate
 		// lookups receive the acknowledgement vector in the round receipt.
 		if len(report.Environments) == 0 {
-			if err := budgetReply(s.stageWrite, report, &reply); err != nil {
+			if err := budgetReply(s.stageWrite, report, &reply, q.planPolicyRevision); err != nil {
 				return err
 			}
 		} else {
@@ -1695,7 +1698,7 @@ func (r decisionReceipt) checkinReply(v *paged.View, binding contract.CheckinBin
 
 // Include the binding and reserve maximum term and cluster widths before
 // accepting an action set. Overflow aborts the private result as a whole.
-func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract.CheckinReply) error {
+func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract.CheckinReply, policyRevision uint64) error {
 	bound := *r
 	bound.Binding = &contract.CheckinBinding{Cluster: strings.Repeat("f", 64), Term: ^uint64(0), Machine: c.Machine, Ledger: c.Ledger, Session: c.Session, Round: c.Round, Replayed: true}
 	bound.Demand = &contract.DemandVersion{Root: strings.Repeat("f", 64), Next: -1 << 63}
@@ -1703,6 +1706,9 @@ func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract
 		return nil
 	}
 	details := contract.WorkerDetails{ReleasePreparations: r.ReleasePreparations, Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, DiskNeed: r.DiskNeed, Tools: r.Tools, Recipe: r.Recipe}
+	if details.Recipe != nil {
+		details.PolicyRevision = policyRevision
+	}
 	data, err := json.Marshal(details)
 	if err != nil {
 		return err
@@ -1734,7 +1740,29 @@ func (e *executor) streamDetails(ctx context.Context, version contract.WorkerVer
 	// Release the generation pin before an arbitrary transport write.
 	var data bytes.Buffer
 	err := e.data.Read(ctx, func(v *paged.View) error {
-		return readDetails(v, version, &data)
+		if err := readDetails(v, version, &data); err != nil {
+			return err
+		}
+		// A reference can outlive the placement policy that authorized it.
+		// Recheck the recipe in this generation before releasing any bytes.
+		var header struct {
+			Recipe         *struct{} `json:"recipe"`
+			PolicyRevision uint64    `json:"policy_revision"`
+		}
+		if err := json.Unmarshal(data.Bytes(), &header); err != nil {
+			return err
+		}
+		if header.Recipe == nil {
+			return nil
+		}
+		q := &Queue{legacyPlacement: !e.returned, planPolicyRevision: header.PolicyRevision}
+		if err := readPolicy(v, q); err != nil {
+			return err
+		}
+		if !q.currentTransferPlan() {
+			return contract.ErrStale
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -1947,6 +1975,26 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 	var header []byte
 	key := workerKey(workerLaunch, store.AttemptID(version.Ref))
 	var saved, grant paged.Record
+	var policyRoot paged.Root
+	var unsent bool
+	allows := func(v *paged.View) error {
+		root := v.Root()
+		if !unsent || root == policyRoot {
+			return nil
+		}
+		var q Queue
+		if state, _ := v.Projection().(*plannerState); state != nil && state.index == root.Index {
+			q.policy = state.policy
+		} else if err := readPolicy(v, &q); err != nil {
+			return err
+		}
+		l := desc.Header.Launch
+		if q.policy.MachineRestriction(l.Project, l.Class, machine) != "" {
+			return contract.ErrStale
+		}
+		policyRoot = root
+		return nil
+	}
 	err := read(func(v *paged.View) error {
 		if _, err := store.PagedData(v, store.Jobs, version.Ref.Job); errors.Is(err, paged.ErrMissing) {
 			return contract.ErrStale
@@ -1982,6 +2030,10 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 		if err != nil || want != version || h.Machine != machine || h.Session != session || h.Ledger != ledger {
 			return contract.ErrStale
 		}
+		unsent = a.Unsent
+		if err := allows(v); err != nil {
+			return err
+		}
 		header = wire
 		saved, err = v.Seek(key)
 		return err
@@ -2013,6 +2065,9 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 				current, err := v.Seek(grant.Key)
 				if err != nil || current != grant {
 					return errors.Join(err, contract.ErrStale)
+				}
+				if err := allows(v); err != nil {
+					return err
 				}
 				for buf.Len() < paged.PageSize {
 					if err := it.advance(v); err != nil {
@@ -2239,7 +2294,7 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 		if err != nil {
 			return err
 		}
-		b.plan = h.Plan
+		b.plan, b.planPolicyRevision = h.Plan, h.PolicyRevision
 		b.heads = b.plan.Ranked
 		// A protected prefix can cross machines indirectly. Use planning's
 		// pinned readiness evidence, without giving the local transaction
@@ -2313,7 +2368,7 @@ func (a *adminCommand) releaseBuilders(v *paged.View, t *store.PagedTx, c *paged
 		}
 	}
 	c.Phase, c.After = custodyFinish, paged.Key{}
-	if err := budgetReply(func(k paged.Key, value any) error { return putJSON(t.Batch(), k, value) }, report, &reply); err != nil {
+	if err := budgetReply(func(k paged.Key, value any) error { return putJSON(t.Batch(), k, value) }, report, &reply, a.custodyBase.planPolicyRevision); err != nil {
 		return err
 	}
 	return putJSON(t.Batch(), key, reply)
