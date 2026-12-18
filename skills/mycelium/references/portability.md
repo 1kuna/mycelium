@@ -3,12 +3,15 @@
 Detail for "Make the job portable" in [the guide](../SKILL.md#make-the-job-portable).
 
 ```sh
-myce portability                          # what the fleet has
+myce portability --all --summary          # every entry against observed fleet kinds
+myce portability --all --json             # detailed reports keyed by entry
 myce portability --entry NAME             # which machine kinds this entry covers
 myce spec check --resolve --entry NAME    # eligible targets and tools still to verify
 ```
 
-All three are read-only. The entry checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to portability or append `FILE` to the resolve command. Fix every uncovered target your code could run on.
+These commands are read-only. The entry checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to portability or append `FILE` to the resolve command. Fix every uncovered target your code could run on.
+
+An eligible route passes the current admission checks. A build or native check may still be pending. For a safe test input, run `myce run --entry NAME --platform PLATFORM --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
 
 For production, compare outputs on the new kind of machine and record
 the successful evidence with `myce parity add`.

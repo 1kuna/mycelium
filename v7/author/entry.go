@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -257,6 +258,19 @@ func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 		}
 	}
 	return sub, nil
+}
+
+// AdapterEntries lists entries in stable order without requiring a default.
+func AdapterEntries(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	a, err := decodeAdapter(data)
+	if err != nil {
+		return nil, refusal(64, "adapter_invalid: "+err.Error())
+	}
+	return slices.Sorted(maps.Keys(a.Entries)), nil
 }
 
 // Advice freezes a job for read-only checks. Variant entries need their

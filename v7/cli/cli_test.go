@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/internal/smoketest"
 )
@@ -818,6 +819,47 @@ func TestStartupCleansAcknowledgedReceipts(t *testing.T) {
 		if data, err := os.ReadFile(path); err != nil || string(data) != tc.body {
 			t.Errorf("%s receipt changed to %q: %v", tc.name, data, err)
 		}
+	}
+}
+
+func TestProjectPortability(t *testing.T) {
+	t.Chdir(project(t))
+	adapter := `project: example
+entries:
+  report:
+    run: {command: [sh, -c, echo report]}
+  train:
+    run: {command: ["true"]}
+    needs: {platform: cuda}
+`
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(adapter), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m := contract.MachineView{ID: "private-host", Fresh: true, Off: "maintenance", Inventory: contract.Inventory{
+		Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}},
+		LogicalCPUs: 4, Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}},
+	}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/portability" {
+			t.Errorf("unexpected route %s", r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		report, err := env.Portability(r.Context(), body, contract.View{Machines: []contract.MachineView{m, m}})
+		if err != nil {
+			t.Error(err)
+		}
+		send(w, report)
+	}))
+	defer server.Close()
+	out, stderr, code := runCLI(t, server.URL, "", "portability", "--all", "--summary")
+	if code != 0 || !strings.HasPrefix(out, "report  linux/amd64/cpu") || !strings.Contains(out, "train  linux/amd64/cuda") ||
+		strings.Count(out, "uncovered") != 2 || strings.Count(out, "offline") != 2 || strings.Contains(out, m.ID) {
+		t.Fatalf("exit %d: %s %s", code, out, stderr)
+	}
+	out, stderr, code = runCLI(t, server.URL, "", "portability", "--all", "--json")
+	var reports map[string]env.PortabilityReport
+	if code != 0 || json.Unmarshal([]byte(out), &reports) != nil || len(reports["report"].FleetTargets) != 2 || len(reports["train"].Targets) != 1 {
+		t.Fatalf("exit %d: %s %s", code, out, stderr)
 	}
 }
 
