@@ -470,6 +470,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, err
 	}
+	if req.BuildVerifying != nil {
+		req.BuildVerifying()
+	}
 	free, _, err := localfs.Usage(volume)
 	if err != nil {
 		return marker{}, err

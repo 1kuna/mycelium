@@ -23,7 +23,8 @@ type preparation struct {
 	ramAt        time.Time // evidence paired with the installer memory limit
 	disk         contract.BuildDiskWait
 	boundedDisk  bool
-	running      bool // inside the installer after disk admission and key acquisition
+	verifyRAM    uint64 // original headroom once the isolated installer has exited
+	running      bool   // inside the installer after disk admission and key acquisition
 	registryWait bool
 	ctx          context.Context
 	cancel       context.CancelCauseFunc
@@ -137,6 +138,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	isolated := recipe.IsolatedImage()
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		DiskWeight: p.diskWeight,
+		BuildVerifying: func() {
+			w.mu.Lock()
+			p.verifyRAM = ram
+			w.mu.Unlock()
+		},
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
 			p.running = running
@@ -284,10 +290,21 @@ func (w *worker) stopPreparation() {
 // The caller holds w.mu.
 func (w *worker) preparationRAM(s contract.Sample) uint64 {
 	for _, pool := range s.Pools {
-		if pool.Name != "ram" || pool.BlocksStart() {
+		if pool.Name != "ram" {
 			continue
 		}
 		free, ceiling := pool.FreeBytes-min(pool.FreeBytes, pool.AdmissionReserve()), pool.Ceiling()
+		// Reading back a completed image can itself cause a Linux PSI
+		// notification. With no competing attempt and the original room
+		// restored, finish verification. New starts still see pressure.
+		if p := w.preparation; p != nil && p.verifyRAM > 0 && min(free, ceiling) >= p.verifyRAM &&
+			len(w.attempts) == 0 && w.inventory.Kind.OS == "linux" &&
+			w.cfg.Node.Role != "interactive" && w.inventory.RetainsData(0) {
+			pool.Pressure = false
+		}
+		if pool.BlocksStart() {
+			return 0
+		}
 		for ref, a := range w.attempts {
 			if a.phase == contract.PhaseReleased || a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused {
 				continue
