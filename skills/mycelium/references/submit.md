@@ -4,6 +4,15 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
 
 ## Ways to submit
 
+- **v8 preview** — From a clean Git root without an adapter, run
+  `myce run --portable --output result.txt --out ../accepted -- python3 measure.py`.
+  This sends committed project source and uses a tracked uv or Pixi lock.
+  With neither lock, a bare executable becomes a required worker tool.
+  The default target is CPU. Use an adapter for multiple native variants,
+  explicit source selection or production. Keep outputs outside the checkout
+  or ignored. Repeating the same command and inputs adopts the same job.
+  Runtime dependency tracing and automatic accelerator porting are pending.
+
 - **Adapter entry** (the default for project work). From the project root
   use `myce run --wait` for the default or sole entry, or
   `myce run --wait --entry NAME`.

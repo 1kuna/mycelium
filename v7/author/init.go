@@ -31,38 +31,9 @@ func Init(dir string, o InitOptions) error {
 	if !nameRule.MatchString(o.Entry) {
 		return errors.New("init: entry names use lowercase letters, digits, '.', '_' and '-'")
 	}
-	env, err := detectLock(dir, o.Lock, o.Python)
+	e, project, err := discoverCommand(dir, o)
 	if err != nil {
 		return err
-	}
-	command := o.Command
-	if len(command) == 0 {
-		switch {
-		case o.Resumable:
-			return errors.New("init: pass a checkpoint-aware command: myce init --resumable -- COMMAND ARGS")
-		case env == nil:
-			return errors.New("init: no pixi.lock or uv.lock found; pass the command to run with installed tools: myce init -- COMMAND ARGS")
-		}
-		command = []string{"python", "-m", "pytest"}
-	}
-	for _, arg := range command {
-		if command[0] == "" || strings.ContainsRune(arg, 0) || filepath.IsAbs(arg) {
-			return errors.New("init: command arguments must be portable; use project-relative paths")
-		}
-	}
-	var outputs map[string]string
-	for _, name := range o.Outputs {
-		if !outputDeclaration(name) {
-			return errors.New("init: --output must be a clean relative file, folder/ or glob")
-		}
-		if outputs == nil {
-			outputs = map[string]string{}
-		}
-		outputs[name] = "results"
-	}
-	project := strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(filepath.Base(dir), "-"), "-")
-	if project == "" {
-		project = "project"
 	}
 	type initRun struct {
 		Command []string `yaml:"command"`
@@ -73,7 +44,10 @@ func Init(dir string, o InitOptions) error {
 		Outputs     map[string]string `yaml:"outputs,omitempty"`
 		Advanced    *advanced         `yaml:"advanced,omitempty,flow"`
 	}
-	value := initEntry{Run: initRun{command}, Environment: env, Outputs: outputs}
+	value := initEntry{Run: initRun{e.Run.Command}, Outputs: e.Outputs}
+	if e.Environment.LockFile != "" {
+		value.Environment = &e.Environment
+	}
 	if o.Resumable {
 		value.Advanced = &advanced{Resumable: true, CheckpointPolicy: "local_files"}
 	}
@@ -103,6 +77,50 @@ func Init(dir string, o InitOptions) error {
 	}
 	_, err = f.Write(buf.Bytes())
 	return errors.Join(err, f.Close())
+}
+
+// discoverCommand is shared by the editable adapter and the in-memory run.
+func discoverCommand(dir string, o InitOptions) (entry, string, error) {
+	env, err := detectLock(dir, o.Lock, o.Python)
+	if err != nil {
+		return entry{}, "", err
+	}
+	command := o.Command
+	if len(command) == 0 {
+		switch {
+		case o.Resumable:
+			return entry{}, "", errors.New("init: pass a checkpoint-aware command: myce init --resumable -- COMMAND ARGS")
+		case env == nil:
+			return entry{}, "", errors.New("init: no pixi.lock or uv.lock found; pass the command to run with installed tools: myce init -- COMMAND ARGS")
+		}
+		command = []string{"python", "-m", "pytest"}
+	}
+	for _, arg := range command {
+		if command[0] == "" || strings.ContainsRune(arg, 0) || filepath.IsAbs(arg) {
+			return entry{}, "", errors.New("init: command arguments must be portable; use project-relative paths")
+		}
+	}
+	var outputs map[string]string
+	for _, name := range o.Outputs {
+		if !outputDeclaration(name) {
+			return entry{}, "", errors.New("init: --output must be a clean relative file, folder/ or glob")
+		}
+		if outputs == nil {
+			outputs = map[string]string{}
+		}
+		outputs[name] = "results"
+	}
+	project := strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(filepath.Base(dir), "-"), "-")
+	if project == "" {
+		project = "project"
+	}
+	var e entry
+	e.Run.Command = command
+	e.Outputs = outputs
+	if env != nil {
+		e.Environment = *env
+	}
+	return e, project, nil
 }
 
 // detectLock finds the project's Pixi or uv lock (or the one named), or nil.

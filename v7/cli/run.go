@@ -58,6 +58,7 @@ func applyPriority(spec *contract.Spec, o contract.Overrides) {
 
 func run(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "run")
+	portable := f.Bool("portable", false, "preview: send committed Git source and infer a uv or Pixi environment for COMMAND")
 	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
 	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
 	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
@@ -121,6 +122,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	o := contract.Overrides{JobPriority: *priority, Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
 		Supersedes: explicit(f, "supersedes", supersedes), Key: *key}
+	if *portable && (*adapter != "" || *entry != "" || *name != "" || f.NArg() == 0) {
+		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter, --entry or --name")
+	}
 	if *adapter != "" || *entry != "" || f.NArg() == 0 {
 		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
 			if isSet(f, opt) {
@@ -133,7 +137,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	switch {
 	case isSet(f, "platform"):
 		return errors.New("--platform requires an adapter entry")
-	case len(inputs) > 0:
+	case len(inputs) > 0 && !*portable:
 		return errors.New("--input requires an adapter entry")
 	case *outDir != "" && len(outputs) == 0:
 		return fail(exitUsage, "--out requires --output for inline commands: myce run --out DIR --output NAME -- <command>")
@@ -146,6 +150,17 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if _, err := time.Parse(time.RFC3339, *deadline); err != nil {
 			return errors.New("deadline must be RFC3339")
 		}
+	}
+	if *portable {
+		o.Inputs = inputs
+		if !isSet(f, "project") {
+			*project = ""
+		}
+		sub, unlock, err := author.LockPortable(ctx, f.Args(), outputs, *project, *gpu, *cpu, o)
+		if err != nil {
+			return err
+		}
+		return submitEntry(ctx, s, a, sub, unlock, o, *target, waiting, *idOnly || *detach, *summary, *outDir)
 	}
 	o.Key = cmpOr(*key, "run-"+rand.Text())
 	spec, err := author.Command(o, f.Args(), *gpu, *cpu, *project, *class, *name)
@@ -207,6 +222,10 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 	if err != nil {
 		return err
 	}
+	return submitEntry(ctx, s, a, sub, unlock, o, target, waiting, idOnly, summary, out)
+}
+
+func submitEntry(ctx context.Context, s stdio, a *authority, sub contract.Submission, unlock func(), o contract.Overrides, target string, waiting, idOnly, summary bool, out string) error {
 	defer unlock()
 	applyPriority(&sub.Spec, o)
 	c, err := a.client()

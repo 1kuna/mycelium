@@ -4,6 +4,17 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 ## Current rulings
 
+### v8 — universal job portability
+
+Zach, 2026-12-18: “can we make that universal job portability thing a v8 and start working on it and figuring out how it works?”
+
+“we can make it a separate branch or something so we can focus on making v7 work well first at least.”
+
+Implementer's reading: let an agent submit its usual command once. Discover
+requirements, prepare native implementations, compare their results and
+explain any remaining constraints. This reduces the compatibility work per
+job (MY-26). Track design and verification in [#3694](https://github.com/1kuna/mycelium/issues/3694).
+
 ### Environment preparation and start windows
 
 - Zach, 2026-12-14: "why is there a 16gb limit? there shouldnt be a limit

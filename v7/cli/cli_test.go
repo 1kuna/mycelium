@@ -705,6 +705,30 @@ func TestInit(t *testing.T) {
 	}
 }
 
+func TestPortableCommand(t *testing.T) {
+	_, url := newFake(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("measure.py", []byte("print(42)"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	run := func() (string, string, int) {
+		return runCLI(t, url, "", "run", "--portable", "--id-only", "--", "python3", "measure.py")
+	}
+	for range 2 {
+		if out, diagnostic, code := run(); code != 0 || out != jobID+"\n" {
+			t.Fatalf("portable replay: %d %q %q", code, out, diagnostic)
+		}
+	}
+	if err := os.WriteFile("measure.py", []byte("print(43)"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, diagnostic, code := run(); code != 64 || !strings.Contains(diagnostic, "dirty HEAD") {
+		t.Fatalf("dirty source: %d %q", code, diagnostic)
+	}
+}
+
 func TestLockedEntrySmokeMatchesSubmission(t *testing.T) {
 	smoketest.Require(t)
 	f, url := newFake(t)

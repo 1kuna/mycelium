@@ -90,6 +90,67 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
+	return lockSelected(ctx, root, p, o)
+}
+
+// LockPortable freezes an ordinary command as an in-memory project entry.
+// Never widen a project's declared source or ignore its placement policy.
+func LockPortable(ctx context.Context, command, outputs []string, project, gpu string, cpu int, o contract.Overrides) (contract.Submission, func(), error) {
+	if len(command) == 0 {
+		return contract.Submission{}, nil, refusal(64, "--portable requires a command")
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	prefix, err := git(ctx, root, "rev-parse", "--show-prefix").Output()
+	if err != nil || strings.TrimRight(string(prefix), "\r\n") != "" {
+		return contract.Submission{}, nil, refusal(64, "--portable requires the root of a Git checkout")
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".mycelium", "adapter.yaml")); !errors.Is(err, os.ErrNotExist) {
+		return contract.Submission{}, nil, refusal(64, "check .mycelium/adapter.yaml and use myce run --entry NAME to honor project settings")
+	}
+	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: outputs})
+	if err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+"; use myce init for explicit settings")
+	}
+	if project == "" {
+		project = inferred
+	}
+	if lock := e.Environment.LockFile; lock != "" {
+		files, err := LockFiles(e.Environment.Backend, lock)
+		if err != nil {
+			return contract.Submission{}, nil, err
+		}
+		for _, name := range files {
+			info, err := os.Lstat(name)
+			if err != nil || !info.Mode().IsRegular() {
+				return contract.Submission{}, nil, refusal(64, "portable command: expected a regular file for "+name)
+			}
+		}
+		if err := git(ctx, root, append([]string{"ls-files", "--error-unmatch", "--"}, files...)...).Run(); err != nil {
+			return contract.Submission{}, nil, refusal(64, "portable command: commit the environment files "+strings.Join(files, ", "))
+		}
+	}
+	e.Needs.CPUCores = cpu
+	if gpu != "" {
+		e.Needs.Platform.Required = []string{gpu}
+	}
+	if e.Environment.LockFile == "" && !strings.ContainsAny(command[0], "/\\") {
+		e.Needs.Tools = []string{command[0]}
+	}
+	if err := e.validate(); err != nil {
+		return contract.Submission{}, nil, refusal(64, err.Error())
+	}
+	a := adapterFile{Project: project, Entries: map[string]entry{"command": e}}
+	p, err := a.selectEntry("command", "")
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	return lockSelected(ctx, root, p, o)
+}
+
+func lockSelected(ctx context.Context, root string, p selected, o contract.Overrides) (contract.Submission, func(), error) {
 	pl, err := newPlan(ctx, root, p, o)
 	if err != nil {
 		return contract.Submission{}, nil, err
