@@ -370,3 +370,7 @@ func checkLegacyStagingCheckpoint(t *testing.T, e *executor, in command.Input, r
 		t.Fatal("published the old private check-in")
 	}
 }
+
+func materializeStaging(v *paged.View, q *Queue, variants map[string][]contract.Variant) error {
+	return materializeStagingKeys(v, q, stagingKeys(variants), nil)
+}

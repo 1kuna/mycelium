@@ -604,3 +604,8 @@ func TestDemandContributors(t *testing.T) {
 		})
 	}
 }
+
+// neededKeys ranks live cache demand and optionally protects registrations.
+func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
+	return q.collectDemand(protectRegistered, nil)
+}

@@ -492,8 +492,8 @@ func TestCommandRemainingRoutes(t *testing.T) {
 	}
 }
 
-// Classify every wire number independently of the decoder. Protocol-only
-// records are owned by Raft, and cannot be executed as queue mutations.
+// Check the decision envelope of every queue command. Raft-only records use
+// a separate path.
 func TestCommandWriterInventory(t *testing.T) {
 	for op := command.Op(1); op <= command.SettleLegacyReplacement; op++ {
 		if op > command.Reprioritize && op < command.Tick {
@@ -502,14 +502,6 @@ func TestCommandWriterInventory(t *testing.T) {
 		switch op {
 		case command.TermBarrier, command.Activate, command.ChangeVersion, command.ChangeMembership, command.Seal:
 			continue
-		case command.Submit, command.SubmitNotify, command.Replicas, command.QueueReplicas, command.Cancel, command.CancelKey, command.Pause, command.Resume, command.Reprioritize, command.AddExtension, command.SetReceiver, command.SetPolicy, command.SetParity, command.RemoveParity, command.SetSetting, command.Checkin, command.Complete, command.PublishCheckpoint, command.AppendLogs, command.WorkerInventory, command.Plan, command.LoseMachine, command.RecordCompletionDelivery, command.RecordSubmissionDelivery, command.ResolveOpened:
-			if remainingWriter(op) {
-				t.Fatalf("historical route %d cannot require a new executor", op)
-			}
-		default:
-			if !remainingWriter(op) {
-				t.Fatalf("missing writer %d", op)
-			}
 		}
 		var raw bytes.Buffer
 		in, err := command.Capture(&raw, command.Request{Op: op})

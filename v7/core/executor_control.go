@@ -2,7 +2,6 @@ package core
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -87,16 +86,6 @@ func controlChange(key paged.Key) bool {
 func (e *executor) planner() *plannerState {
 	state, _ := e.data.CurrentProjection().(*plannerState)
 	return state
-}
-
-func (e *executor) primePlanner(ctx context.Context, term uint64) error {
-	return e.data.ReadDecision(ctx, func(v *paged.View) error {
-		state, err := loadPlanner(v, term)
-		if err != nil {
-			return err
-		}
-		return e.data.PrimeProjection(v.Root(), state)
-	})
 }
 
 func loadPlanner(v *paged.View, term uint64) (*plannerState, error) {

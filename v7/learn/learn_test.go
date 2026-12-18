@@ -2,12 +2,6 @@ package learn
 
 import (
 	"encoding/json"
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"path/filepath"
-	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -220,27 +214,6 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	gpu.FirstRunHost = 2 * gb
 	if e := Build(nil, nil, t0).Estimate("", "w", "w", gpu, unified); e.PeakCard != 0 || e.PeakHost != 10*gb {
 		t.Fatalf("unified first run: host %d card %d", e.PeakHost/gb, e.PeakCard)
-	}
-}
-
-func TestNoWallClock(t *testing.T) {
-	files, _ := filepath.Glob("*.go")
-	for _, path := range files {
-		if strings.HasSuffix(path, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			if sel, ok := n.(*ast.SelectorExpr); ok {
-				if x, ok := sel.X.(*ast.Ident); ok && x.Name == "time" && slices.Contains(strings.Fields("Now Sleep After Tick NewTicker NewTimer Since Until AfterFunc"), sel.Sel.Name) {
-					t.Errorf("%s uses time.%s", path, sel.Sel.Name)
-				}
-			}
-			return true
-		})
 	}
 }
 

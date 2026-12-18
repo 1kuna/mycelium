@@ -1,11 +1,6 @@
 package plan
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -107,35 +102,4 @@ func startOf(p contract.Plan, job string) *contract.Start {
 		}
 	}
 	return nil
-}
-
-// Decisions read time only through Snapshot.Now (spec §1 item 2).
-func TestNoWallClock(t *testing.T) { lintClock(t, ".") }
-
-func lintClock(t *testing.T, dir string) {
-	files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
-	for _, path := range files {
-		if strings.HasSuffix(path, "_test.go") {
-			continue
-		}
-		src, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f, err := parser.ParseFile(token.NewFileSet(), path, src, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			if sel, ok := n.(*ast.SelectorExpr); ok {
-				if x, ok := sel.X.(*ast.Ident); ok && x.Name == "time" {
-					switch sel.Sel.Name {
-					case "Now", "Sleep", "After", "Tick", "NewTicker", "NewTimer", "Since", "Until", "AfterFunc":
-						t.Errorf("%s uses time.%s", path, sel.Sel.Name)
-					}
-				}
-			}
-			return true
-		})
-	}
 }

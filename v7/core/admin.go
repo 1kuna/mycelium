@@ -522,8 +522,6 @@ func (q *Queue) held() map[string]bool {
 	return held
 }
 
-func itoa(n int) string { return strconv.Itoa(n) }
-
 func atoi64(s string) int64 {
 	n, _ := strconv.ParseInt(s, 10, 64)
 	return n

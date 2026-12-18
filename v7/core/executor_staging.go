@@ -139,10 +139,6 @@ func stagingKeys(variants map[string][]contract.Variant) []string {
 	return slices.Sorted(maps.Keys(keys))
 }
 
-func materializeStaging(v *paged.View, q *Queue, variants map[string][]contract.Variant) error {
-	return materializeStagingKeys(v, q, stagingKeys(variants), nil)
-}
-
 func materializeStagingKeys(v *paged.View, q *Queue, keys []string, prior stagingPages) error {
 	read := stagingRead{prior: prior}
 	for _, id := range slices.Sorted(maps.Keys(q.machines)) {

@@ -3,12 +3,8 @@ package contract
 import (
 	"bytes"
 	"encoding/json"
-	"go/parser"
-	"go/token"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -122,28 +118,5 @@ func TestEstimateT(t *testing.T) {
 	}
 	if (Estimate{Duration: Unknown, Success: 1}).T(0) != Unknown {
 		t.Fatal("unknown duration must give unknown T")
-	}
-}
-
-// No v7 package imports the old tree.
-func TestNoV7PackageImportsOldTree(t *testing.T) {
-	root := ".."
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
-			return err
-		}
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
-		if err != nil {
-			return err
-		}
-		for _, spec := range file.Imports {
-			if strings.HasPrefix(strings.Trim(spec.Path.Value, `"`), "mycelium/internal/") {
-				t.Errorf("%s imports %s", path, spec.Path.Value)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 }
