@@ -231,7 +231,11 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, false, err
 		}
 	}
-	defer unlock()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return marker{}, false, err
 	}
@@ -283,6 +287,11 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 	if req.Recipe.IsolatedImage() {
 		m, err := c.buildIsolated(ctx, req, logs)
 		if err != nil {
+			var pending *BuildCleanupPending
+			if errors.As(err, &pending) {
+				pending.finishStage(ctx, filepath.Join(c.root, publicBuilds, recipe), unlock)
+				unlock = nil // the late exit owns the recipe through detach
+			}
 			return marker{}, false, err
 		}
 		c.hold(m.Key)
