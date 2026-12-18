@@ -58,69 +58,112 @@ func (p *pass) greedyFillsPrefix(first *route) bool {
 	return complete
 }
 
-// Assign each later rank actual room. If a job has no remaining route,
-// find an augmenting path through earlier assignments. A successful move
-// keeps every previously placed job. The first route stays fixed.
+// Preserve the best prefix found so far. When a rank cannot fit, replay
+// the assigned jobs together with that rank. Moving just one job misses
+// a whole-card request behind several partial grants.
 func (p *pass) assignedFill(first *route) []uint8 {
 	defer p.restore(p.hold(first, first.devices, &holder{}, true))
-	a := shadowAssignments{p: p}
+	a := shadowAssignments{p: p, alternatives: len(first.j.shadow)}
 	defer func() { p.restore(a.spent...) }()
 	bits := make([]uint8, len(p.order))
+	// Later exchanges can recover fragmented room. Only the bound before
+	// these provisional assignments can rule out another start.
+	upper := p.shadowPermits()
 	for _, j := range p.order[first.j.position+1:] {
-		if p.shadowPermits() == 0 {
+		if len(a.routes) == upper {
 			break
 		}
-		if len(j.shadow) > 0 && p.limit(j) == "" && a.place(j, make(map[*job]bool)) {
-			bits[j.position] = 1
+		if len(j.shadow) == 0 || p.limit(j) != "" {
+			continue
 		}
+		if r, _ := p.pick(p.immediateRoutes(j, false), p.placementTie); r != nil {
+			a.charge(r)
+		} else if !a.repack(j) {
+			continue
+		}
+		// Each new placement can conflict with every earlier placement on
+		// each of its routes. Share this search budget across the tail so
+		// a long queue of blocked jobs cannot restart the search for free.
+		a.alternatives += len(j.shadow) * len(a.routes)
+		bits[j.position] = 1
 	}
 	return bits
 }
 
 type shadowAssignments struct {
-	p      *pass
-	routes []*route
-	spent  []placement
+	p            *pass
+	routes       []*route
+	spent        []placement
+	alternatives int
 }
 
-func (a *shadowAssignments) place(j *job, seen map[*job]bool) bool {
-	seen[j] = true
-	p := a.p
-	if r, _ := p.pick(p.immediateRoutes(j, false), p.placementTie); r != nil {
-		a.routes = append(a.routes, r)
-		a.spent = append(a.spent, p.hold(r, r.devices, &holder{}, true))
-		return true
+func (a *shadowAssignments) charge(r *route) {
+	a.routes = append(a.routes, r)
+	a.spent = append(a.spent, a.p.hold(r, r.devices, &holder{}, true))
+}
+
+func (a *shadowAssignments) repack(j *job) bool {
+	if len(a.routes) == 0 || a.alternatives == 0 {
+		return false
 	}
-	// Visit each displaced job at most once per search. Every exchange
-	// uses the same fit, fence and charge checks as an immediate placement.
-	for i, old := range a.routes {
-		if seen[old.j] || !slices.ContainsFunc(j.shadow, func(r *route) bool { return r.m == old.m }) {
-			continue
+	a.alternatives--
+	before := a.routes
+	a.p.restore(a.spent...)
+	a.spent, a.routes = nil, nil
+	if len(a.p.immediateRoutes(j, true)) > 0 {
+		jobs := make([]*job, 0, len(before)+1)
+		for _, r := range before {
+			jobs = append(jobs, r.j)
 		}
-		a.replace(i, nil)
-		replacement, _ := p.pick(p.immediateRoutes(j, false), p.placementTie)
-		if replacement != nil {
-			a.replace(i, replacement)
-			if a.place(old.j, seen) {
-				return true
-			}
+		if a.assign(append(jobs, j)) {
+			return true
 		}
-		a.replace(i, old)
+	}
+	for _, r := range before {
+		a.charge(r)
 	}
 	return false
 }
 
-// restore is a stack. Reapply the suffix so that even shared disk charges
-// and project limits reflect exactly the remaining assignments.
-func (a *shadowAssignments) replace(i int, replacement *route) {
-	a.p.restore(a.spent[i:]...)
-	a.spent = a.spent[:i]
-	a.routes[i] = replacement
-	for _, r := range a.routes[i:] {
-		if r != nil {
-			a.spent = append(a.spent, a.p.hold(r, r.devices, &holder{}, true))
+// Search in rank order. Prune a branch as soon as any remaining job
+// loses its last route. Always try the preferred route first.
+func (a *shadowAssignments) assign(jobs []*job) bool {
+	if len(jobs) == 0 {
+		return true
+	}
+	if len(jobs) > 1 {
+		if len(jobs) > a.p.shadowPermits() {
+			return false
+		}
+		for _, later := range jobs[1:] {
+			if len(a.p.immediateRoutes(later, true)) == 0 {
+				return false
+			}
 		}
 	}
+	routes := a.p.immediateRoutes(jobs[0], false)
+	preferred, _ := a.p.pick(routes, a.p.placementTie)
+	if preferred == nil {
+		return false
+	}
+	i := slices.Index(routes, preferred)
+	routes[0], routes[i] = routes[i], routes[0]
+	for i, r := range routes {
+		if i > 0 {
+			if a.alternatives == 0 {
+				return false
+			}
+			a.alternatives--
+		}
+		a.charge(r)
+		if a.assign(jobs[1:]) {
+			return true
+		}
+		last := len(a.spent) - 1
+		a.p.restore(a.spent[last])
+		a.spent, a.routes = a.spent[:last], a.routes[:last]
+	}
+	return false
 }
 
 type shadowRoom struct {

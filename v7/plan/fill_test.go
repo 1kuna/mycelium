@@ -202,6 +202,43 @@ func TestMeasuredFillKeepsNextRankInShadow(t *testing.T) {
 	}
 }
 
+func TestMeasuredFillMovesSharedCardTogether(t *testing.T) {
+	var hosts []contract.MachineView
+	for _, id := range []string{"a", "b", "c", "d"} {
+		m := node(id, 1, 16, card{"cuda:0", "cuda", 8})
+		if id == "c" {
+			m = node(id, 2, 16, card{"cuda:0", "cuda", 8})
+			m.SetupPermits = 2
+		}
+		hosts = append(hosts, m)
+	}
+	var jobs []contract.JobView
+	for i, allowed := range [][]string{{"a", "b"}, {"b", "c"}, {"c", "d"}, {"c"}} {
+		size := []uint64{8, 3, 3, 8}[i]
+		j := cardJob(fmt.Sprint(i), "cuda", 1, 1, 1, size)
+		j.Queued = t0.Add(time.Duration(i-4) * time.Minute)
+		j.Allowed = allowed
+		for _, id := range allowed {
+			solo := 30 * time.Second
+			if id == "b" && i == 0 || id == "c" {
+				solo = 20 * time.Second
+			}
+			known(&j, id, 0, solo, time.Second, 1)
+			key := contract.RouteKey{Machine: id}
+			e := j.Estimates[key]
+			e.DeviceTiming = contract.DeviceTiming{Solo: solo, Shared: solo + 5*time.Second, SoloSpread: time.Second, SharedSpread: time.Second}
+			j.Estimates[key] = e
+		}
+		jobs = append(jobs, j)
+	}
+	pl := planChecked(t, snapshot(hosts, jobs...))
+	for i, id := range []string{"a", "b", "d", "c"} {
+		if st := startOf(pl, jobs[i].ID); st == nil || st.Machine != id {
+			t.Fatalf("rank %d lost %s: %+v, %v", i, id, pl.Starts, pl.Reasons[jobs[3].ID])
+		}
+	}
+}
+
 func TestHolderAfterSharedPeerLeaves(t *testing.T) {
 	m := node("a", 8, 64, card{"cuda:0", "cuda", 16})
 	j := cardJob("running", "cuda", 1, 1, 2, 6)
