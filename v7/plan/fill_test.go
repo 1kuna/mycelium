@@ -237,6 +237,37 @@ func TestMeasuredFillMovesSharedCardTogether(t *testing.T) {
 			t.Fatalf("rank %d lost %s: %+v, %v", i, id, pl.Starts, pl.Reasons[jobs[3].ID])
 		}
 	}
+
+	// A blocked pair on a separate card must not spend the exchange
+	// budget rearranging unrelated CPU jobs before the last rank.
+	for _, id := range []string{"e", "f", "g", "h"} {
+		m := node(id, 4, 16)
+		if id == "e" {
+			m = node(id, 4, 16, card{"cuda:0", "cuda", 8})
+		}
+		m.SetupPermits = 4
+		hosts = append(hosts, m)
+	}
+	tail := jobs[3]
+	jobs = jobs[:3]
+	for i := range 7 {
+		j := cpuJob(fmt.Sprintf("cpu%d", i), 1, 1)
+		j.Allowed = []string{"f", "g", "h"}
+		jobs = append(jobs, j)
+	}
+	for _, id := range []string{"fixed", "blocked"} {
+		j := cardJob(id, "cuda", 1, 1, 1, 5)
+		j.Allowed = []string{"e"}
+		jobs = append(jobs, j)
+	}
+	jobs = append(jobs, tail)
+	for i := range jobs {
+		jobs[i].Queued = t0.Add(time.Duration(i-len(jobs)) * time.Minute)
+	}
+	pl = planChecked(t, snapshot(hosts, jobs...))
+	if len(pl.Starts) != len(jobs)-1 || startOf(pl, "blocked") != nil {
+		t.Fatalf("expected only the fixed card conflict to wait: %+v", pl.Starts)
+	}
 }
 
 func TestHolderAfterSharedPeerLeaves(t *testing.T) {

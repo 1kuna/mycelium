@@ -81,10 +81,8 @@ func (p *pass) assignedFill(first *route) []uint8 {
 		} else if !a.repack(j) {
 			continue
 		}
-		// Each new placement can conflict with every earlier placement on
-		// each of its routes. Share this search budget across the tail so
-		// a long queue of blocked jobs cannot restart the search for free.
-		a.alternatives += len(j.shadow) * len(a.routes)
+		// Share one retry per eligible route across the entire tail.
+		a.alternatives += len(j.shadow)
 		bits[j.position] = 1
 	}
 	return bits
@@ -103,7 +101,7 @@ func (a *shadowAssignments) charge(r *route) {
 }
 
 func (a *shadowAssignments) repack(j *job) bool {
-	if len(a.routes) == 0 || a.alternatives == 0 {
+	if a.alternatives == 0 || !a.canMovePeer(j) {
 		return false
 	}
 	a.alternatives--
@@ -115,31 +113,44 @@ func (a *shadowAssignments) repack(j *job) bool {
 		for _, r := range before {
 			jobs = append(jobs, r.j)
 		}
-		if a.assign(append(jobs, j)) {
+		jobs = append(jobs, j)
+		slices.SortStableFunc(jobs, func(a, b *job) int { return len(a.shadow) - len(b.shadow) })
+		if a.assign(jobs) {
 			return true
 		}
 	}
+	// Restoring the old assignment also costs one charge per job.
+	a.alternatives = max(0, a.alternatives-len(before))
 	for _, r := range before {
 		a.charge(r)
 	}
 	return false
 }
 
-// Search in rank order. Prune a branch as soon as any remaining job
-// loses its last route. Always try the preferred route first.
+// An exchange must first free room on a machine this job can use.
+// A fixed placement there cannot be helped by rearranging unrelated hosts.
+func (a *shadowAssignments) canMovePeer(j *job) bool {
+	for _, r := range a.routes {
+		if len(r.j.shadow) == 1 && len(r.j.shadow[0].cands) <= r.width {
+			continue
+		}
+		for _, target := range j.shadow {
+			if target.m == r.m {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// All jobs here must fit together. Try the most constrained jobs first
+// so a pinned request fails before we explore unrelated portable routes.
 func (a *shadowAssignments) assign(jobs []*job) bool {
 	if len(jobs) == 0 {
 		return true
 	}
-	if len(jobs) > 1 {
-		if len(jobs) > a.p.shadowPermits() {
-			return false
-		}
-		for _, later := range jobs[1:] {
-			if len(a.p.immediateRoutes(later, true)) == 0 {
-				return false
-			}
-		}
+	if len(jobs) > a.p.shadowPermits() {
+		return false
 	}
 	routes := a.p.immediateRoutes(jobs[0], false)
 	preferred, _ := a.p.pick(routes, a.p.placementTie)
