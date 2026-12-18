@@ -1114,6 +1114,8 @@ func TestReplicatedRefusalRefresh(t *testing.T) {
 		case <-h.w.wake:
 		default:
 		}
+		// The renewed pressure event started another confirmation window.
+		h.clock.Advance(contract.LinuxPressureWindow)
 		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
 		h.w.observe(h.ctx, true)
 		if len(h.w.wake) == 0 {
