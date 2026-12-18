@@ -216,7 +216,7 @@ func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir stri
 		return n, err
 	}
 	defer release()
-	if err := untarFile(ctx, path, dir, false, ref.SizeBytes); err != nil {
+	if err := UntarFile(ctx, path, dir, false, ref.SizeBytes); err != nil {
 		var disk *os.PathError
 		if errors.As(err, &disk) {
 			return n, err
@@ -341,7 +341,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 			if err := reserve(bytes); err != nil {
 				return 0, err
 			}
-			if err := untarFile(ctx, archive, tmp, gz, in.UnpackedBytes); err != nil {
+			if err := UntarFile(ctx, archive, tmp, gz, in.UnpackedBytes); err != nil {
 				return 0, fail("input_staging", "invalid", "", err)
 			}
 			return uint64(ref.SizeBytes), nil

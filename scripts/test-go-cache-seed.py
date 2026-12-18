@@ -69,7 +69,7 @@ class GoCacheSeedTests(unittest.TestCase):
         (root / "scratch").mkdir()
         env = self.env | {"MYCE_SCRATCH_DIR": str(root / "scratch")}
         result = subprocess.run(
-            [sys.executable, SCRIPT, "exec", "--tree", tree or self.tree, "--seed", seed, "--",
+            [sys.executable, SCRIPT, "exec", "--tree", tree or self.tree, "--bytes", str(self.unpacked), "--seed", seed, "--",
              *command], cwd=work, env=env, text=True, capture_output=True)
         return result, root / "scratch" / "go-build"
 
@@ -93,12 +93,13 @@ class GoCacheSeedTests(unittest.TestCase):
                 seed = self.stage()
                 shard = seed / "go-build" / "ab"
                 shard.mkdir(exist_ok=True)
-                victim = next(p for p in (seed / "go-build").rglob("*-d") if p.is_file())
+                victim = next(p for p in (seed / "go-build").rglob("*-d") if p.is_file() and p.stat().st_size)
                 if change == "extra":
                     (shard / ("ab" * 32 + "-a")).write_text("planted")
                 elif change == "edit":
                     victim.chmod(0o644)
-                    victim.write_bytes(victim.read_bytes() + b"x")
+                    original = victim.read_bytes()
+                    victim.write_bytes(bytes([original[0] ^ 1]) + original[1:])
                 else:
                     (shard / ("cd" * 32 + "-d")).symlink_to(victim)
                 result, _ = self.attempt(seed, "touch", "ran")
@@ -118,7 +119,7 @@ class GoCacheSeedTests(unittest.TestCase):
 
     def test_exec_needs_attempt_scratch(self):
         env = self.env | {"MYCE_SCRATCH_DIR": "relative"}
-        result = subprocess.run([sys.executable, SCRIPT, "exec", "--tree", self.tree, "--",
+        result = subprocess.run([sys.executable, SCRIPT, "exec", "--tree", self.tree, "--bytes", str(self.unpacked), "--",
                                  "true"], env=env, text=True, capture_output=True)
         self.assertEqual(2, result.returncode)
         self.assertIn("MYCE_SCRATCH_DIR", result.stderr)

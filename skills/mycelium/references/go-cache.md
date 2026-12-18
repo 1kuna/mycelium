@@ -14,9 +14,14 @@ from the same seed. Each seeded time includes 0.5 s to clone and verify the
 
 ## Use it
 
-1. Copy `scripts/go-cache-seed.py` from the installed skill folder (for
-   example `~/.claude/skills/mycelium/scripts/`) into the project and commit it.
-   It needs only Python 3.9 or newer and `go` on Linux or macOS.
+1. From the project root, copy the helper into a scripts directory and
+   commit it. It uses Python 3.9 or newer, Go and the system copy tools
+   on macOS or GNU/Linux.
+
+   ```sh
+   mkdir -p scripts
+   myce skill show scripts/go-cache-seed.py > scripts/go-cache-seed.py
+   ```
 2. On a trusted machine, from a reviewed commit, compile what the jobs build:
 
    ```sh
@@ -34,18 +39,22 @@ from the same seed. Each seeded time includes 0.5 s to clone and verify the
      test-linux-amd64:
        class: test
        targets: [{os: linux, arch: amd64, platform: cpu}]
+       advanced: {disk: {min_scratch_bytes: M}}
        run:
          command: [python3, scripts/go-cache-seed.py, exec, --tree, TREE_SHA256,
-                   --, go, test, -count=1, ./...]
+                   --bytes, "M", --, go, test, -count=1, ./...]
        shared_inputs:
          gocache: {local: .cache/gocache-linux-amd64.tar.gz, sha256: ARCHIVE_SHA256,
                    size_bytes: N, archive: tar.gz, unpacked_bytes: M}
    ```
 
-   `myce run --entry` uploads the file with the submission and refuses a
+   Use the printed unpacked size for `M`. Raise the scratch minimum to
+   include additional build and test space when needed. The wrapper
+   checks the size before copying. `myce run --entry` uploads the file and refuses a
    file whose digest differs. A seed on the NAS uses `nas: PATH` in place of
    `local`. Make one entry per target, since each seed serves one OS and
-   architecture.
+   architecture. With a local archive, [smoke](portability.md#smoke-test-the-frozen-source)
+   unpacks the seed under the same byte limit as a worker.
 
 ## What it guarantees
 
@@ -55,7 +64,8 @@ from the same seed. Each seeded time includes 0.5 s to clone and verify the
   otherwise. The copy is removed with the attempt.
 - `exec` checks every file in its private copy against `--tree` before it runs
   the command. A missing, added, changed or symlinked entry exits 3 without
-  running the command. Another job on the host can't change a build.
+  running the command. Always point Go at the private copy. Writing to the
+  shared input can break verification for subsequent jobs.
 - A seed for another Go version, OS or architecture leaves the cache empty
   and says so on stderr. The build still runs, uncached.
 - Seeds never hold test results (`pack` adds `-count=1`), so tests always run.
@@ -71,8 +81,7 @@ from the same seed. Each seeded time includes 0.5 s to clone and verify the
   own output is not trusted.
 - Paths in binaries and stack traces are module-relative because of
   `-trimpath`.
-- An old seed only misses, it never gives wrong results. Repack when the Go
-  version or many dependencies change.
+- Repack when the Go version, native libraries or dependencies change.
 - Disk: without clone support the copy uses the seed's `unpacked_bytes` in
   scratch, in addition to the build's own use.
 - Windows is not supported.
