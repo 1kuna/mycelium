@@ -769,12 +769,18 @@ func TestReplicatedLaunchPressure(t *testing.T) {
 		if h.phase(ref1, contract.PhaseRunning)() {
 			t.Fatal("empty poll inside the pressure window released the supervisor")
 		}
+		if !h.w.checkin().Sample.Pools[0].Pressure {
+			t.Fatal("empty poll advertised room while launch was still blocked by pressure")
+		}
 		h.clock.Advance(contract.LinuxPressureWindow)
 		synctest.Wait()
 		h.w.observe(h.ctx, false)
 		synctest.Wait()
 		if h.runner.count() != 1 {
 			t.Fatal("expected one launch on the original grant after pressure cleared")
+		}
+		if h.w.checkin().Sample.Pools[0].Pressure {
+			t.Fatal("paired reading after the pressure window did not reopen admission")
 		}
 	})
 }
@@ -1108,6 +1114,8 @@ func TestReplicatedRefusalRefresh(t *testing.T) {
 		case <-h.w.wake:
 		default:
 		}
+		// The renewed pressure event started another confirmation window.
+		h.clock.Advance(contract.LinuxPressureWindow)
 		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
 		h.w.observe(h.ctx, true)
 		if len(h.w.wake) == 0 {
