@@ -1297,6 +1297,15 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 		w.owners.paired = false
 	}
 	w.checkPreparation(s, hasRAM)
+	// The builder needs raw events to detect renewed pressure. Other
+	// admissions must see the alert until a paired probe clears it.
+	if w.preparation != nil && w.preparation.confirmPSI != nil {
+		for i := range s.Pools {
+			if s.Pools[i].Name == "ram" {
+				s.Pools[i].Pressure = true
+			}
+		}
+	}
 	if w.memoryRule(s) {
 		w.poke()
 	}

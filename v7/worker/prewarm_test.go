@@ -627,6 +627,9 @@ func TestIsolatedPreparationPressure(t *testing.T) {
 			// An empty poll within the kernel window cannot clear the alert.
 			sample.Pools[0].Pressure = false
 			w.applyLocked(sample, false, false)
+			if w.preparationRAM(w.sample) != 0 || !w.sample.Pools[0].Pressure {
+				t.Fatal("early empty poll advertised room before confirmation")
+			}
 			if tc.timeout {
 				h.clock.Advance(contract.LinuxPressureWindow + w.period)
 				w.mu.Unlock()
@@ -642,7 +645,7 @@ func TestIsolatedPreparationPressure(t *testing.T) {
 				h.clock.Advance(contract.LinuxPressureWindow)
 				w.setupPSIUntil = time.Time{} // paired probe started after the window
 				w.applyLocked(sample, false, false)
-				if w.preparation.confirmPSI != nil || ctx.Err() != nil {
+				if w.preparation.confirmPSI != nil || ctx.Err() != nil || w.sample.Pools[0].Pressure {
 					t.Fatal("fresh confirmation did not preserve the builder")
 				}
 				return
