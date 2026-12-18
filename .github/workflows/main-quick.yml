@@ -7,7 +7,12 @@ on:
   pull_request:
     paths:
       - .github/workflows/main-quick.yml
+      - 'clients/python/**'
+      - 'docs/operations.md'
+      - 'docs/v7/pipelines.md'
       - 'docs/schemas/**'
+      - 'examples/quickstart.yaml'
+      - 'examples/quickstart-input/hello.txt'
       - 'skills/**'
       - 'v7/**'
       - 'apps/windows-tray/**'
@@ -15,6 +20,7 @@ on:
       - 'scripts/gate-checks.sh'
       - 'scripts/gate-related.py'
       - 'scripts/gate-test-*'
+      - 'scripts/test-gate-related.py'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
       - go.sum
@@ -180,7 +186,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the Linux-only release tests
         run: bash scripts/gate-checks.sh release-linux
-      - name: Run affected common release packages on pull requests
+      - name: Run affected common release packages and Python client tests on pull requests
         if: github.event_name == 'pull_request'
         shell: bash
         env:
@@ -199,6 +205,12 @@ jobs:
           mapfile -t packages < "$RUNNER_TEMP/release-packages"
           if (( ${#packages[@]} )); then
             bash scripts/gate-checks.sh release "${packages[@]}"
+          fi
+          if jq -e '. == null or index("@python-client") != null' <<< "$affected" > /dev/null; then
+            go build -o "$RUNNER_TEMP/myce" ./v7/cmd
+            MYCE_TEST_CLI="$RUNNER_TEMP/myce" PYTHONPATH="$PWD/clients/python/src" \
+              UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never \
+              python3 -m unittest discover -s clients/python/tests
           fi
 
   windows:
