@@ -419,6 +419,10 @@ type Variant struct {
 
 // Observation is one ended attempt, the only input to learning.
 type Observation struct {
+	// Time with another running process tree on the same device. Nil when
+	// the worker did not observe the full attempt, including after adoption.
+	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
+
 	Job         string              `json:"job"` // a job's own attempts outrank its kind's
 	Work        WorkKey             `json:"work"`
 	MemoryWork  WorkKey             `json:"memory_work,omitempty"` // frozen execution and input recipe
@@ -604,8 +608,16 @@ func VariantKeyOn(v Variant, k MachineKind) string {
 	return VariantKey(v)
 }
 
+// DeviceTiming separates comparable single-card runs when sharing has
+// measurably increased their duration.
+type DeviceTiming struct {
+	Solo, Shared             time.Duration
+	SoloSpread, SharedSpread time.Duration
+}
+
 // Estimate is the one estimate per (work, variant, machine).
 type Estimate struct {
+	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
 	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
 	Spread       time.Duration `json:"spread"`                  // decayed spread; Unknown with no history

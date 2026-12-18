@@ -13,6 +13,7 @@ import (
 
 // route is one way a job can run: one variant on one machine.
 type route struct {
+	peers         int // predicted co-runners for a measured single-device route
 	fill          []uint8
 	greedy        *bool
 	available     []uint8
@@ -180,6 +181,9 @@ func (p *pass) placementRoutes(j *job) []*route {
 // Swapping a card out of the selected set can leave a pinned job its
 // only route. Compare exchanges without enumerating every shard set.
 func (p *pass) startOptions(r *route) []*route {
+	if r.startable() {
+		r.priceDevice(nil)
+	}
 	out := []*route{r}
 	if r.width == 0 || !r.startable() {
 		return out
@@ -196,6 +200,7 @@ func (p *pass) startOptions(r *route) []*route {
 			check := p.checkFences(&on, p.now)
 			if check.refused == nil {
 				on.backfill = check.backfill
+				on.priceDevice(nil)
 				out = append(out, &on)
 			}
 		}
@@ -420,6 +425,36 @@ func (p *pass) forecast(r *route) {
 		r.devices, g = cards, nonInteractive
 	}
 	r.fence, r.backfill = p.fenceOf(r, g)
+	r.priceDevice(g)
+}
+
+// Count running peers and grants made earlier in this pass. A forecast
+// excludes holders already released at the proposed start.
+func (m *machine) devicePeers(id string, gone gone) int {
+	n := 0
+	for _, h := range m.holders {
+		if (gone == nil || !gone(h)) && slices.Contains(h.devices, id) {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *route) priceDevice(g gone) {
+	if r.est.DeviceTiming.Shared == 0 || len(r.devices) != 1 || r.wholeDev {
+		return
+	}
+	r.peers = r.m.devicePeers(r.devices[0], g)
+	r.est = deviceEstimate(r.est, r.peers)
+}
+
+func deviceEstimate(e contract.Estimate, peers int) contract.Estimate {
+	if peers > 0 {
+		e.Duration, e.Spread = e.DeviceTiming.Shared, e.DeviceTiming.SharedSpread
+	} else {
+		e.Duration, e.Spread = e.DeviceTiming.Solo, e.DeviceTiming.SoloSpread
+	}
+	return e
 }
 
 // custodyBlock names the reservations a route needs released by their
@@ -837,6 +872,11 @@ func (p *pass) pick(rs []*route, tie func(a, b *route) (int, string)) (*route, s
 		}
 		beaten := false
 		for k := range rs {
+			// Preserve opportunities for later ranks before choosing between
+			// cards on the same route. placementTie compares their occupancy.
+			if r.m == rs[k].m && r.vi == rs[k].vi && r.est.DeviceTiming.Shared > 0 {
+				continue
+			}
 			if k != i && rs[k].j.v.Refused[rs[k].m.v.ID] == leastRefusals && clearlyBetter(costs[k], costs[i]) {
 				beaten = true
 				break
@@ -890,6 +930,11 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 	}
 	if c := compareBool(a.backfill, b.backfill); c != 0 {
 		return c, "avoids fenced room"
+	}
+	if a.m == b.m && a.vi == b.vi {
+		if c := cmp.Compare(a.peers, b.peers); c != 0 {
+			return c, "less measured device contention"
+		}
 	}
 	if c := cmp.Compare(a.m.scarcity, b.m.scarcity); c != 0 {
 		return c, "least scarce machine"

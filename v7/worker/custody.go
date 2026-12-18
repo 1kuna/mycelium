@@ -674,6 +674,9 @@ func (w *worker) recover(ctx context.Context) error {
 			log.Printf("worker: %v: custody record: %v", rec.Ref, err)
 		}
 		w.attempts[rec.Ref] = a
+		if a.proc != nil {
+			w.beginDeviceUse(a, false)
+		}
 		w.wg.Add(1)
 		go func() {
 			if release := holds[rec.Ref]; release != nil {

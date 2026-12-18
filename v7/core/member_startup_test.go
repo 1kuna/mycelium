@@ -478,3 +478,69 @@ func TestReturnedMemberServesBeforeReadingHistory(t *testing.T) {
 		})
 	}
 }
+
+// Device observations must survive the compact custody write and restart.
+// The same work can then use the second card instead of packing the first.
+func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	open, generation := returnedMemberFixture(t, e.cfg)
+	m, closeMember := open()
+	report := workerRound(1)
+	report.TerminalGeneration, report.ControlBytes = generation.Generation, contract.ControlBytes
+	report.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
+	report.Inventory.Kind.MemoryLayout = "discrete"
+	for _, id := range []string{"cuda:0", "cuda:1"} {
+		report.Inventory.Devices = append(report.Inventory.Devices, contract.Device{ID: id, Platform: "cuda", MemoryBytes: 16 << 30})
+		report.Sample.Pools = append(report.Sample.Pools, contract.Pool{Name: id, CapacityBytes: 16 << 30, FreeBytes: 16 << 30})
+	}
+	check := func() contract.CheckinReply {
+		t.Helper()
+		report.Sample.At, report.Sample.Sequence = e.clock.Now(), report.Round
+		reply, err := m.Checkin(ctx, report)
+		must(t, err)
+		report.Round++
+		return reply
+	}
+	check()
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	s := spec("projection")
+	s.Needs.Platform.Required = []string{"cuda"}
+	s.Needs.CPUCores, s.Needs.MemoryGB, s.Needs.HostMemoryGB = 1, 4, 1
+	submit := func() {
+		t.Helper()
+		_, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
+		must(t, err)
+	}
+	for i := range 8 {
+		submit()
+		e.clock.Advance(time.Second)
+		must(t, m.Tick(ctx))
+		report.Staged = check().Offers
+		start := find(check(), contract.ActStart)
+		report.Staged = nil
+		if start == nil {
+			t.Fatalf("missing start on round %d", i)
+		}
+		overlap, duration := time.Duration(0), 8*time.Second
+		if i%2 == 1 {
+			overlap, duration = 30*time.Second, 32*time.Second
+		}
+		exit := 0
+		must(t, m.Complete(ctx, contract.AttemptResult{Ref: start.Ref, Machine: report.Machine, Session: report.Session, Released: true, Success: true, Outcome: contract.OutcomeAccepted, ExitCode: &exit, Run: duration, DeviceOverlap: &overlap}))
+	}
+	closeMember()
+	m, _ = open()
+	check()
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	submit()
+	submit()
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	view, err := m.View(ctx)
+	must(t, err)
+	starts := view.Plan.Starts
+	if len(starts) != 2 || len(starts[0].Devices) != 1 || len(starts[1].Devices) != 1 || starts[0].Devices[0] == starts[1].Devices[0] {
+		t.Fatalf("lost device evidence after restart: %+v", starts)
+	}
+}

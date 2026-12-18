@@ -114,3 +114,43 @@ func TestPlacementPreservesHostRoomForNextRank(t *testing.T) {
 		t.Fatalf("spending all cores on a portable job hid a concurrent start: %+v", p.Starts)
 	}
 }
+
+func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
+	m := node("gpu", 8, 64, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
+	m.SetupPermits = 5 // make device room the binding constraint
+	var jobs []contract.JobView
+	for i := range 5 {
+		j := cardJob(fmt.Sprintf("projection-%d", i), "cuda", 1, 1, 2, 6)
+		known(&j, m.ID, 0, 20*time.Second, time.Second, 1)
+		key := contract.RouteKey{Machine: m.ID}
+		e := j.Estimates[key]
+		e.DeviceTiming = contract.DeviceTiming{Solo: 8 * time.Second, Shared: 32 * time.Second, SoloSpread: time.Second, SharedSpread: 3 * time.Second}
+		j.Estimates[key] = e
+		jobs = append(jobs, j)
+	}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	if len(p.Starts) != 4 || p.Starts[0].Devices[0] == p.Starts[1].Devices[0] || startOf(p, jobs[4].ID) != nil {
+		t.Fatalf("expected two solo starts then two shared starts: %+v", p.Starts)
+	}
+	// The free card is the only possible route for a larger job. Sharing
+	// must still win when it lets both ranks start.
+	occupied := node("gpu", 8, 64, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
+	resident := cardJob("running", "cuda", 1, 1, 2, 6)
+	run(&occupied, &resident, t0, "cuda:0")
+	scarce := cardJob("scarce", "cuda", 1, 1, 2, 16)
+	scarce.PinDevice = "cuda:1"
+	urgent := jobs[0]
+	urgent.Priority = "urgent"
+	mixed := planChecked(t, snapshot([]contract.MachineView{occupied}, resident, urgent, scarce))
+	if len(mixed.Starts) != 2 || mixed.Starts[0].Job != urgent.ID || mixed.Starts[0].Devices[0] != "cuda:0" {
+		t.Fatalf("contention preference displaced a pinned job: %+v", mixed.Starts)
+	}
+	// Snapshot after a restart. One process finished, leaving its peer on card zero.
+	for i := 1; i < 4; i++ {
+		run(&m, &jobs[i], t0, p.Starts[i].Devices...)
+	}
+	refill := planChecked(t, snapshot([]contract.MachineView{m}, jobs[1:]...))
+	if st := startOf(refill, jobs[4].ID); st == nil || st.Devices[0] != p.Starts[0].Devices[0] {
+		t.Fatalf("missed refill: %+v", refill)
+	}
+}

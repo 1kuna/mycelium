@@ -661,6 +661,19 @@ func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 			h.cycle()
 			if !c.refused {
 				h.until(h.phase(ref2, contract.PhaseRunning), false)
+				h.clock.Advance(2 * time.Second)
+				h.runner.proc(1).exit(contract.Exit{})
+				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+				h.clock.Advance(time.Second)
+				h.runner.proc(0).exit(contract.Exit{})
+				h.until(func() bool { result, ok := h.api.result(); return ok && result.Ref == ref1 }, false)
+				h.api.mu.Lock()
+				defer h.api.mu.Unlock()
+				for _, result := range h.api.results {
+					if result.DeviceOverlap == nil || *result.DeviceOverlap != 2*time.Second {
+						t.Fatalf("device overlap includes post-exit custody: %+v", result)
+					}
+				}
 				return
 			}
 			h.until(h.phase(ref2, contract.PhaseRefused), false)

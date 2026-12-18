@@ -35,10 +35,14 @@ type moments struct {
 }
 
 func (m *moments) add(x float64) {
-	m.W = m.W*decay + 1
-	m.W2 = m.W2*decay*decay + 1
-	m.S1 = m.S1*decay + x
-	m.S2 = m.S2*decay + x*x
+	m.addWeighted(x, 1)
+}
+
+func (m *moments) addWeighted(x, weight float64) {
+	m.W = m.W*decay + weight
+	m.W2 = m.W2*decay*decay + weight*weight
+	m.S1 = m.S1*decay + weight*x
+	m.S2 = m.S2*decay + weight*x*x
 }
 
 func (m *moments) known() bool { return m != nil && m.W > 0 }
@@ -60,13 +64,47 @@ func (m *moments) spread() float64 {
 // machine, or one platform (the variant's OS, arch and backend plus the
 // machine's memory layout).
 type route struct {
-	Run      moments    `json:"run"`
-	Cores    moments    `json:"cores"`
-	Save     moments    `json:"save"`
-	OK       float64    `json:"ok"`   // decayed accepted ends
-	Ends     float64    `json:"ends"` // decayed attributed ends
-	Setup    setupTimes `json:"setup,omitempty"`
-	Prepared setupTimes `json:"prepared,omitempty"`
+	Device   *deviceRuns `json:"device,omitempty"`
+	Run      moments     `json:"run"`
+	Cores    moments     `json:"cores"`
+	Save     moments     `json:"save"`
+	OK       float64     `json:"ok"`   // decayed accepted ends
+	Ends     float64     `json:"ends"` // decayed attributed ends
+	Setup    setupTimes  `json:"setup,omitempty"`
+	Prepared setupTimes  `json:"prepared,omitempty"`
+}
+
+// Keep two decayed summaries per exact work/machine route. A short
+// overlap contributes proportionally less evidence of contention.
+type deviceRuns struct {
+	Fingerprint  string
+	Solo, Shared moments
+}
+
+func (r *route) observeDevice(o *contract.Observation) {
+	if o.DeviceOverlap == nil || o.Run <= 0 || *o.DeviceOverlap < 0 || *o.DeviceOverlap > o.Run {
+		return
+	}
+	if r.Device == nil || r.Device.Fingerprint != o.Fingerprint {
+		r.Device = &deviceRuns{Fingerprint: o.Fingerprint}
+	}
+	d := r.Device
+	if *o.DeviceOverlap == 0 {
+		d.Solo.add(o.Run.Seconds())
+	} else {
+		d.Shared.addWeighted(o.Run.Seconds(), float64(*o.DeviceOverlap)/float64(o.Run))
+	}
+}
+
+func (d *deviceRuns) timing(fingerprint string) contract.DeviceTiming {
+	if d == nil || d.Fingerprint != fingerprint || !d.Solo.known() || !d.Shared.known() {
+		return contract.DeviceTiming{}
+	}
+	solo, shared := d.Solo.mean(), d.Shared.mean()
+	if shared-solo <= d.Solo.spread()+d.Shared.spread() {
+		return contract.DeviceTiming{}
+	}
+	return contract.DeviceTiming{Solo: secs(solo), Shared: secs(shared), SoloSpread: secs(d.Solo.spread()), SharedSpread: secs(d.Shared.spread())}
 }
 
 // window is memory v2's per-pool expected peak state for one work on one
@@ -162,6 +200,10 @@ func (s *State) Clone() *State {
 			c := *r
 			c.Setup = maps.Clone(r.Setup)
 			c.Prepared = maps.Clone(r.Prepared)
+			if r.Device != nil {
+				device := *r.Device
+				c.Device = &device
+			}
 			out.Routes[k] = &c
 		}
 		cloneWindows := func(in map[string]*window) map[string]*window {
@@ -330,6 +372,9 @@ func (s *State) fold(o *contract.Observation) {
 	layout := o.Platform.MemoryLayout
 	exact, plat := s.route(machineKey(o.Work, o.Variant, o.Machine)), s.route(platformKey(o.Work, o.Variant, layout))
 	accepted := o.Outcome == contract.OutcomeAccepted
+	if accepted {
+		exact.observeDevice(o)
+	}
 	scopes := []*route{exact, plat}
 	if o.Job != "" {
 		scopes = append(scopes, s.route(jobKey(o.Job, o.Variant, o.Machine)))
@@ -452,6 +497,9 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
 		out.SaveTime = secs(r.Save.mean())
+	}
+	if exact != nil && v.Cards == 1 && !v.Exclusive {
+		out.DeviceTiming = exact.Device.timing(m.Inventory.Fingerprint)
 	}
 	out.Setup = e.setup(input, v, m, exact, plat)
 	out.MissingBytes = input.MissingBytes

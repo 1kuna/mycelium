@@ -253,6 +253,9 @@ func (p *pass) describe(m *machine, h *holder) {
 		return
 	}
 	e := p.estimate(h.job, vi, m)
+	if e.DeviceTiming.Shared > 0 && len(h.devices) == 1 && !h.wholeDev {
+		e = deviceEstimate(e, m.devicePeers(h.devices[0], nil)-1)
+	}
 	start := h.a.StartedAt
 	if start.IsZero() {
 		if e.Setup == contract.Unknown {
