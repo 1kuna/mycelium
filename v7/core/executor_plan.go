@@ -706,7 +706,7 @@ func loadPlanHistory(q *Queue, h planHistory) {
 
 func (e *executor) controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecution, planHistory) {
 	q := newPlanQueue(f)
-	q.holdExitedCompute = !e.returned
+	q.legacyPlacement = !e.returned
 	p, h := state.image(q), state.history
 	loadPlanHistory(q, h)
 	return q, p, h

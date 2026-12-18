@@ -349,8 +349,15 @@ func (m *Member) Tick(ctx context.Context) error {
 		}
 	}
 	now := m.clock.Now()
+	state := m.exec.planner()
 	m.mu.Lock()
-	due := m.planned.IsZero() || now.Sub(m.planned) >= memberPlanEvery
+	interval := memberPlanEvery
+	if state != nil && state.term == term && state.replan {
+		// Leave at least the previous plan's cost to other writers before
+		// accelerating another turn. The regular tick coalesces bursts.
+		interval = min(interval, 2*m.planCost)
+	}
+	due := m.planned.IsZero() || now.Sub(m.planned) >= interval
 	m.mu.Unlock()
 	if !due {
 		return nil
@@ -360,6 +367,7 @@ func (m *Member) Tick(ctx context.Context) error {
 	}
 	m.mu.Lock()
 	m.planned = now
+	m.planCost = m.clock.Now().Sub(now)
 	m.mu.Unlock()
 	return nil
 }
