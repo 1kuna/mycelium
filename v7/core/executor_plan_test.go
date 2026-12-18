@@ -1077,17 +1077,25 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 				t.Fatalf("registry wait paused or charged %s: %+v", id, got.Job)
 			}
 		}
-		retry := time.Unix(0, workerChoices(r, 2).Clock).Add(time.Minute)
-		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: offer.PrepareID,
+		c.Sample.DiskAt = time.Unix(0, workerChoices(r, 2).Clock).UTC()
+		full := c.Sample.BuildDiskReading()
+		full.Room = 0
+		volume := &c.Sample.Disk[0]
+		volume.StateRoot, volume.CacheRoot = true, true
+		volume.FreeBytes, volume.RoomBytes = 40<<30, 0
+		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentFailed, RetryDisk: &full, PrepareID: offer.PrepareID,
 			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
-				DetailCode: contract.BuildDiagnosticHashMismatch, Reason: "hash mismatch"}}}
+				DetailCode: contract.BuildDiagnosticDiskLimit, Reason: "installer ran out of disk space"}}}
 		c.PreparationLog = &contract.PreparationLog{PrepareID: offer.PrepareID, Tail: "installer tail"}
 		check()
 		if got := job(jobs[0]); got.Losses != 0 {
 			t.Fatalf("the check-in charged a waiting job: %+v", got.Job)
 		}
 		replayPlan(t, r, 2)
-		check() // a replayed report spends nothing more
+		c.Sample.DiskAt = full.At.Add(time.Second)
+		if got := check(); got.Recipe != nil {
+			t.Fatalf("a replayed failure with fresh but unchanged disk retried: %+v", got)
+		}
 		replayPlan(t, r, 2)
 		for _, id := range jobs {
 			if got := job(id); got.Losses != 1 || got.Refused[c.Machine] != 1 || got.StartBuildWait != nil {
@@ -1117,6 +1125,18 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 			}
 			return nil
 		}))
+		volume.FreeBytes, volume.RoomBytes = 90<<30, 50<<30
+		c.Sample.DiskAt = full.At.Add(2 * time.Second)
+		check()
+		replayPlan(t, r, 2)
+		if next := check(); next.Recipe == nil || next.PrepareID == "" || next.PrepareID == offer.PrepareID {
+			t.Fatalf("fresh recovered disk did not get a new receipt: %+v", next)
+		}
+		for _, id := range jobs {
+			if got := job(id); got.Losses != 1 {
+				t.Fatalf("old receipt charged again after recovery: %+v", got.Job)
+			}
+		}
 	}
 	if packed[2] != packed[8] {
 		t.Fatalf("check-in input grew with waiting jobs: %v", packed)

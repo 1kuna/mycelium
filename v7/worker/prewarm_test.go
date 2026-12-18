@@ -198,6 +198,9 @@ func TestPreparationFailureCheckin(t *testing.T) {
 				t.Fatalf("expected the failure detail on the matching receipt: %+v", report)
 			}
 			if tc.disable {
+				if report.RetryAt != nil {
+					t.Fatalf("withdrawn isolation used a retry timer: %+v", report)
+				}
 				if c.Inventory == nil || c.Inventory.IsolatedEnvironmentBuilds != tc.reason || !c.Inventory.WheelImages {
 					t.Fatalf("expected only isolated builds to be disabled, with no retry charge: report %+v, inventory %+v", report, c.Inventory)
 				}
@@ -250,7 +253,7 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 				} else if report.Cause != nil || report.Detail != "waiting for host or disk headroom to retry the build" {
 					t.Fatalf("resource refusal spent a retry: %+v", report)
 				}
-			} else if report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+			} else if report.RetryAt == nil || report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
 				report.Cause.DetailCode != tc.diagnostic || report.Cause.Reason != contract.BuildDiagnosticReason(tc.diagnostic) {
 				t.Fatalf("expected a retryable installer failure, got %+v", report)
 			}

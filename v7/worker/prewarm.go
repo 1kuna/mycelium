@@ -101,7 +101,11 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
 	}
-	if w.prepFailures[r.Key].WaitingToRetry(w.clock.Now(), w.sample) {
+	failure := w.prepFailures[r.Key]
+	// Charged failures need a new receipt. Improved room can make a
+	// new offer eligible, but cannot revive a failed offer.
+	if failure.Cause != nil && failure.PrepareID != "" && failure.PrepareID == reply.PrepareID ||
+		failure.RetryDisk != nil && w.diskFailed || failure.WaitingToRetry(w.clock.Now(), w.sample) {
 		return
 	}
 	if w.memoryStaleLocked() {
@@ -115,7 +119,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	ram := w.preparationRAM(w.sample)
 	if ram == 0 || w.sample.FreeCPUs < 1 ||
-		w.prepFailures[r.Key].WaitingForBuildRAM(w.sample, ram) {
+		failure.WaitingForBuildRAM(w.sample, ram) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
@@ -182,22 +186,20 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Detail = "waiting for more RAM for the environment build"
 			w.requestSample()
 		case failure.LaunchFaultCode() != "":
-			report.Cause, report.Detail = failure, failure.Reason
+			report.Cause, report.RetryAt = failure, nil
 		case !buildFailed && headroom != nil && headroom.Code == contract.CauseDiskHeadroom:
 			reading := p.disk
 			reading.Room = files.ReservationRoom(err, reading.Room)
 			report.RetryAt, report.RetryDisk = nil, &reading
 			report.Detail = "waiting for more space on the environment cache volume"
 			w.requestSample()
-		case !buildFailed && (pressureStoppedBuild || headroom != nil):
+		case !buildFailed && pressureStoppedBuild:
+			report.RetryAt = nil
 			report.Detail = "waiting for host or disk headroom to retry the build"
-			if headroom == nil {
-				report.RetryAt = nil
-			}
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"
 		case isolated && cancellation == nil && failure.Code == contract.CauseIsolatedBuildUnavailable:
-			report.Cause = failure
+			report.Cause, report.RetryAt = failure, nil
 			w.withdrawIsolatedBuildsLocked(failure.Reason)
 		default:
 			report.Cause = environmentFailure(failure, err)
@@ -212,6 +214,17 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Detail = report.Cause.Reason
 			if detail := report.Cause.BuildRepairDetail(); detail != "" {
 				report.RetryAt, report.Detail = nil, detail
+			}
+			// Ordinary installers can report disk exhaustion only in their
+			// output. Keep the failed verdict. Replace the retry timer if
+			// a paired reading taken during the build confirms a full cache
+			// volume. An isolated prefix has its own separate disk limit.
+			if !isolated && report.Cause.DetailCode == contract.BuildDiagnosticDiskLimit &&
+				w.cacheVolumeFullSince(p.disk.At) {
+				reading := w.sample.BuildDiskReading()
+				report.RetryAt, report.RetryDisk = nil, &reading
+				report.Detail += ". Waiting for space on the environment cache volume."
+				w.requestSample()
 			}
 			if _, tail := env.InstallerEvidence(err); p.logs && tail != "" {
 				w.prepLog = &contract.PreparationLog{PrepareID: p.id, Tail: tail}
@@ -239,6 +252,16 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		log.Printf("worker: environment %.12q: %s: %s; error: %.1024q", p.key, reported.DetailCode, reported.Reason, environmentErrorText(err))
 	}
 	w.poke()
+}
+
+// The caller holds w.mu. Only the cache volume's physical floor is
+// evidence here. The installer's own reservation can consume all the
+// reported room and disappear when the installer exits.
+func (w *worker) cacheVolumeFullSince(at time.Time) bool {
+	s := w.sample
+	return !w.diskFailed && !s.DiskStale && s.DiskAt.After(at) && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
+		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes <= files.Floor(v.TotalBytes)
+	})
 }
 
 func (w *worker) withdrawIsolatedBuildsLocked(reason string) {

@@ -560,7 +560,7 @@ func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample, room uint64) b
 	return p.RetryRAM != nil && (sample.MemoryStale || !sample.At.After(p.RetryRAM.At) || room <= p.RetryRAM.Room)
 }
 
-// EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
+// EnvironmentRetryDelay paces failures without a worker-observable recovery condition.
 const EnvironmentRetryDelay = time.Minute
 
 // IsolatedStagingBytes sizes the bounded build volume. Leave at least
