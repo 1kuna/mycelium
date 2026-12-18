@@ -14,6 +14,10 @@ const gb = uint64(1) << 30
 
 var cpuVariant = contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 4, FirstRunHost: 2 * gb}
 
+func workInput(id string) contract.EstimateInput {
+	return contract.EstimateInput{Job: id, Work: "w", MemoryWork: "w"}
+}
+
 func machine(id, fingerprint string) contract.MachineView {
 	return contract.MachineView{ID: id, Inventory: contract.Inventory{
 		Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}, MemoryLayout: "discrete"},
@@ -40,18 +44,18 @@ func TestDurationConverges(t *testing.T) {
 		}
 		series = append(series, obs(k, "a", contract.OutcomeAccepted, run))
 	}
-	e := Build(nil, series, t0.Add(time.Hour*24)).Estimate("", "w", "w", cpuVariant, machine("a", "fp1"))
+	e := Build(nil, series, t0.Add(time.Hour*24)).Estimate(workInput(""), cpuVariant, machine("a", "fp1"))
 	if d := e.Duration; d < 30*time.Minute || d > 32*time.Minute {
 		t.Fatalf("duration %v, want about 31m", d)
 	}
 	if e.Spread > 15*time.Minute || e.Samples < horizon/2 {
 		t.Fatalf("spread %v samples %.1f", e.Spread, e.Samples)
 	}
-	one := Build(nil, series[:1], t0.Add(time.Hour)).Estimate("", "w", "w", cpuVariant, machine("a", "fp1"))
+	one := Build(nil, series[:1], t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, machine("a", "fp1"))
 	if one.Duration != time.Hour || one.Spread != time.Hour || one.Cores != 3 {
 		t.Fatalf("one sample: %+v, want its spread to be the sample itself", one)
 	}
-	none := Build(nil, nil, t0).Estimate("", "w", "w", cpuVariant, machine("a", "fp1"))
+	none := Build(nil, nil, t0).Estimate(workInput(""), cpuVariant, machine("a", "fp1"))
 	if none.Duration != contract.Unknown || none.Spread != contract.Unknown || none.Success != 1 || none.Setup != 0 || none.Cores != 4 {
 		t.Fatalf("no history: %+v", none)
 	}
@@ -64,19 +68,19 @@ func TestOnlyAttributedEndsTeach(t *testing.T) {
 	noisy := append(append([]contract.Observation{}, base...),
 		obs(1, "a", contract.OutcomePlanned, time.Minute), obs(2, "a", contract.OutcomeCancelled, time.Minute))
 	m := machine("a", "fp1")
-	if a, b := Build(nil, base, t0.Add(time.Hour)).Estimate("", "w", "w", cpuVariant, m), Build(nil, noisy, t0.Add(time.Hour)).Estimate("", "w", "w", cpuVariant, m); a != b {
+	if a, b := Build(nil, base, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m), Build(nil, noisy, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m); a != b {
 		t.Fatalf("planned or cancelled ends changed the estimate:\n%+v\n%+v", a, b)
 	}
 	failed := Build(nil, []contract.Observation{obs(0, "a", contract.OutcomeHostFault, 0)}, t0.Add(time.Hour))
-	if e := failed.Estimate("", "w", "w", cpuVariant, m); e.Success != 0.5 || e.Duration != contract.Unknown {
+	if e := failed.Estimate(workInput(""), cpuVariant, m); e.Success != 0.5 || e.Duration != contract.Unknown {
 		t.Fatalf("one host fault: %+v", e)
 	}
 	other := machine("b", "fp1")
 	other.Inventory.Kind.MemoryLayout = "discrete"
-	if e := failed.Estimate("", "w", "w", cpuVariant, other); e.Success != 0.5 {
+	if e := failed.Estimate(workInput(""), cpuVariant, other); e.Success != 0.5 {
 		t.Fatalf("platform fallback: %+v", e)
 	}
-	if e := Build(nil, base, t0.Add(-time.Hour)).Estimate("", "w", "w", cpuVariant, m); e.Duration != contract.Unknown {
+	if e := Build(nil, base, t0.Add(-time.Hour)).Estimate(workInput(""), cpuVariant, m); e.Duration != contract.Unknown {
 		t.Fatalf("an observation after now taught: %+v", e)
 	}
 	// A job's own attempts outrank its kind's: one job failed twice here
@@ -85,7 +89,7 @@ func TestOnlyAttributedEndsTeach(t *testing.T) {
 		obs(2, "a", contract.OutcomeJobFault, 0), obs(3, "a", contract.OutcomeJobFault, 0)}
 	mixed[2].Job, mixed[3].Job = "j1", "j1"
 	est := Build(nil, mixed, t0.Add(time.Hour))
-	if own, kind := est.Estimate("j1", "w", "w", cpuVariant, m), est.Estimate("j2", "w", "w", cpuVariant, m); own.Success >= kind.Success || own.Success > 0.4 {
+	if own, kind := est.Estimate(workInput("j1"), cpuVariant, m), est.Estimate(workInput("j2"), cpuVariant, m); own.Success >= kind.Success || own.Success > 0.4 {
 		t.Fatalf("own %v, kind %v", own.Success, kind.Success)
 	}
 }
@@ -100,23 +104,23 @@ func TestSetupAndFingerprintReset(t *testing.T) {
 	built.Setup = 10 * time.Minute
 	est := Build(nil, []contract.Observation{built}, t0.Add(time.Hour))
 	m := machine("a", "fp1")
-	if e := est.Estimate("", "w", "w", v, m); e.Setup != 10*time.Minute {
+	if e := est.Estimate(workInput(""), v, m); e.Setup != 10*time.Minute {
 		t.Fatalf("unprepared: %v", e.Setup)
 	}
 	m.Ready = []string{"env"}
-	if e := est.Estimate("", "w", "w", v, m); e.Setup != 0 {
+	if e := est.Estimate(workInput(""), v, m); e.Setup != 0 {
 		t.Fatalf("prepared: %v", e.Setup)
 	}
-	if e := est.Estimate("", "w", "w", v, machine("a", "fp2")); e.Setup != contract.Unknown {
+	if e := est.Estimate(workInput(""), v, machine("a", "fp2")); e.Setup != contract.Unknown {
 		t.Fatalf("after a fingerprint change: %v, want unknown", e.Setup)
 	}
-	if e := est.Estimate("", "w", "w", v, machine("b", "fp9")); e.Setup != 10*time.Minute {
+	if e := est.Estimate(workInput(""), v, machine("b", "fp9")); e.Setup != 10*time.Minute {
 		t.Fatalf("another machine of the platform: %v", e.Setup)
 	}
 	staged := built
 	staged.StagedBytes, staged.Setup, staged.Staging = 600*gb/10, time.Minute, time.Minute // 1 GiB/s
 	staged.Variant = contract.VariantKey(cpuVariant)
-	if e := Build(nil, []contract.Observation{staged}, t0.Add(time.Hour)).Estimate("", "w", "w", cpuVariant, machine("a", "fp1")); e.Setup != time.Minute {
+	if e := Build(nil, []contract.Observation{staged}, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, machine("a", "fp1")); e.Setup != time.Minute {
 		t.Fatalf("staging: %v", e.Setup)
 	}
 }
@@ -139,13 +143,13 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	m := machine("a", "fp1") // RAM reach 60 GiB
 	series := []contract.Observation{peak(0, 10*gb, contract.PoolPeak{Clean: true}), peak(1, 8*gb, contract.PoolPeak{Clean: true})}
 	host := func(s []contract.Observation, m contract.MachineView) uint64 {
-		return Build(nil, s, t0.Add(time.Hour)).Estimate("", "w", "w", cpuVariant, m).PeakHost
+		return Build(nil, s, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m).PeakHost
 	}
 	if e := host(series, m); e != 10*gb {
 		t.Fatalf("window max %d", e/gb)
 	}
 	series = append(series, peak(2, 12*gb, contract.PoolPeak{OverE: true}))
-	raised := Build(nil, series, t0.Add(time.Hour)).Estimate("", "w", "w", cpuVariant, m)
+	raised := Build(nil, series, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m)
 	if raised.PeakHost != 24*gb || raised.HostSource != contract.MemoryDoubled {
 		t.Fatalf("raised charge = %+v, want doubled 24 GiB", raised)
 	}
@@ -176,7 +180,7 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	card := contract.Variant{Target: contract.ExecutionTarget{Platform: "cuda"}, Cards: 1}
 	cardFailure.Variant = contract.VariantKeyOn(card, m.Inventory.Kind)
 	m.Inventory.Devices[0].MemoryBytes = 32 * gb
-	if e := Build(nil, []contract.Observation{cardFailure}, t0.Add(time.Hour)).Estimate("", "w", "w", card, m).PeakCard; e != 32*gb {
+	if e := Build(nil, []contract.Observation{cardFailure}, t0.Add(time.Hour)).Estimate(workInput(""), card, m).PeakCard; e != 32*gb {
 		t.Fatalf("failed card overshoot taught %d GiB; want doubled and capped at 32", e/gb)
 	}
 	dirty := []contract.Observation{peak(0, 30*gb, contract.PoolPeak{})}
@@ -187,10 +191,10 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	untyped.FirstRunHost = 0
 	other := peak(0, 6*gb, contract.PoolPeak{Clean: true})
 	other.MemoryWork = "other"
-	if e := Build(nil, []contract.Observation{other}, t0.Add(time.Hour)).Estimate("", "w", "w", untyped, m).PeakHost; e != 6*gb {
+	if e := Build(nil, []contract.Observation{other}, t0.Add(time.Hour)).Estimate(workInput(""), untyped, m).PeakHost; e != 6*gb {
 		t.Fatalf("family median %d", e/gb)
 	}
-	if e := Build(nil, nil, t0).Estimate("", "w", "w", untyped, m).PeakHost; e != 60*gb {
+	if e := Build(nil, nil, t0).Estimate(workInput(""), untyped, m).PeakHost; e != 60*gb {
 		t.Fatalf("reach %d", e/gb)
 	}
 	// The reach leaves out the owners' live use: on a machine whose other
@@ -198,21 +202,21 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	// can start (a capacity-sized E would wait on them forever).
 	busy := machine("a", "fp1")
 	busy.Sample.Pools[0].FreeBytes = 24 * gb
-	if e := Build(nil, nil, t0).Estimate("", "w", "w", untyped, busy).PeakHost; e != 20*gb {
+	if e := Build(nil, nil, t0).Estimate(workInput(""), untyped, busy).PeakHost; e != 20*gb {
 		t.Fatalf("first run on a busy machine %d GiB, want 20", e/gb)
 	}
 	gpu := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, FirstRunDevice: 8 * gb}
-	if e := Build(nil, nil, t0).Estimate("", "w", "w", gpu, m); e.PeakCard != 8*gb || e.CardSource != contract.MemoryDeclared {
+	if e := Build(nil, nil, t0).Estimate(workInput(""), gpu, m); e.PeakCard != 8*gb || e.CardSource != contract.MemoryDeclared {
 		t.Fatalf("declared discrete card first run: %+v, want 8 GiB declared", e)
 	}
 	untypedGPU := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1}
-	if e := Build(nil, nil, t0).Estimate("", "w", "w", untypedGPU, m); e.PeakCard != 0 || e.CardSource != contract.MemoryCapacity {
+	if e := Build(nil, nil, t0).Estimate(workInput(""), untypedGPU, m); e.PeakCard != 0 || e.CardSource != contract.MemoryCapacity {
 		t.Fatalf("untyped discrete card first run: %+v, want planner to size the selected card", e)
 	}
 	unified := machine("a", "fp1")
 	unified.Inventory.Kind.MemoryLayout = "unified"
 	gpu.FirstRunHost = 2 * gb
-	if e := Build(nil, nil, t0).Estimate("", "w", "w", gpu, unified); e.PeakCard != 0 || e.PeakHost != 10*gb {
+	if e := Build(nil, nil, t0).Estimate(workInput(""), gpu, unified); e.PeakCard != 0 || e.PeakHost != 10*gb {
 		t.Fatalf("unified first run: host %d card %d", e.PeakHost/gb, e.PeakCard)
 	}
 }
@@ -245,7 +249,7 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 	full, folded := Build(nil, series, now), Build(&restored, series[60:], now)
 	for _, m := range []contract.MachineView{machine("a", "fp1"), machine("b", "fp1"), machine("c", "fp2")} {
 		for _, job := range []string{"", "live"} {
-			if a, b := full.Estimate(job, "w", "w", cpuVariant, m), folded.Estimate(job, "w", "w", cpuVariant, m); a != b {
+			if a, b := full.Estimate(workInput(job), cpuVariant, m), folded.Estimate(workInput(job), cpuVariant, m); a != b {
 				t.Fatalf("job %q on %s: raw %+v, folded %+v", job, m.ID, a, b)
 			}
 		}

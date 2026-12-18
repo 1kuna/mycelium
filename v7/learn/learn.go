@@ -410,7 +410,8 @@ func (w *window) current() uint64 {
 // Estimate answers the one estimate for a route. Each term takes the exact
 // machine's evidence when it has any, then the same work and variant on the
 // same platform, then the no-history value the design's table gives.
-func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v contract.Variant, m contract.MachineView) contract.Estimate {
+func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m contract.MachineView) contract.Estimate {
+	job, work, memoryWork := input.Job, input.Work, input.MemoryWork
 	kind := m.Inventory.KindFor(v.Target)
 	vk := contract.VariantKeyOn(v, kind)
 	layout := kind.MemoryLayout
@@ -439,7 +440,8 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
 		out.SaveTime = secs(r.Save.mean())
 	}
-	out.Setup = e.setup(work, v, m, exact, plat)
+	out.Setup = e.setup(input, v, m, exact, plat)
+	out.MissingBytes = input.MissingBytes
 	fam := family(vk, layout)
 	host, device := v.DeclaredMemory(layout)
 	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes), host, true)
@@ -455,16 +457,29 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 
 func secs(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 
-// setup is zero for a prepared route apart from staging (the work's usual
-// staged bytes over the machine's measured staging rate). An unprepared
+// Price missing inputs at the machine's measured staging rate. Fall back
+// to the work's usual staging volume for unknown manifests. An unprepared
 // route costs its measured setup on this machine since its fingerprint,
 // else its mean on the other machines of the platform, else it is unknown.
 // A fingerprint change resets the machine's own term: its evidence is keyed
 // by fingerprint and never returns through the platform.
-func (e *estimator) setup(work contract.WorkKey, v contract.Variant, m contract.MachineView, exact, plat *route) time.Duration {
+func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m contract.MachineView, exact, plat *route) time.Duration {
 	var staging time.Duration
-	if st, r := e.Staged[work], e.Rate[m.ID]; st.known() && st.mean() > 0 && r != nil && r.Bytes > 0 {
-		staging = secs(st.mean() / (r.Bytes / r.Secs))
+	bytes := float64(input.MissingBytes)
+	if !input.CompleteSizes {
+		if st := e.Staged[input.Work]; st.known() {
+			bytes = max(bytes, st.mean()-float64(input.CachedBytes))
+		}
+	}
+	r := e.Rate[m.ID]
+	if input.MissingBytes > 0 && (r == nil || r.Bytes <= 0 || r.Secs <= 0) {
+		return contract.Unknown
+	}
+	if bytes > 0 && r != nil && r.Bytes > 0 {
+		staging = secs(bytes / (r.Bytes / r.Secs))
+		if staging < 0 {
+			return contract.Unknown
+		}
 	}
 	if contract.Prepared(v, m.Ready) {
 		return staging

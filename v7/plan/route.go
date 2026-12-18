@@ -898,6 +898,9 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 	if c := cmp.Compare(max(1, a.width), max(1, b.width)); c != 0 {
 		return c, "fewer cards"
 	}
+	if c := cmp.Compare(a.est.MissingBytes, b.est.MissingBytes); c != 0 {
+		return c, "fewer input bytes to fetch"
+	}
 	if c := cmp.Compare(cold(a), cold(b)); c != 0 {
 		return c, "warm cache"
 	}
@@ -933,6 +936,9 @@ func (r *route) fitSlack() int64 {
 
 // cold counts the job's input cache keys the route's machine lacks.
 func cold(r *route) int {
+	if r.j.v.PriceInputs && r.j.v.Ephemeral {
+		return 0
+	}
 	n := 0
 	for _, k := range r.j.v.Inputs {
 		if !slices.Contains(r.m.v.Cached, k) {
