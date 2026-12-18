@@ -484,6 +484,12 @@ func FailedKey(v Variant) string {
 	return "check_failed:" + v.Extension + "/" + VariantKey(v)
 }
 
+// FailedDevice applies only to single-card checks. An explicit recheck
+// can replace the failed receipt.
+func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
+	return !j.Recheck && v.Extension != "" && v.Cards == 1 && slices.Contains(ready, FailedKey(v)+"/"+id)
+}
+
 // Prepared reports a variant that needs no environment build or
 // qualification check on a machine whose Ready list is ready.
 func Prepared(v Variant, ready []string) bool {
@@ -794,6 +800,7 @@ type JobView struct {
 	Excluded      []string
 	PinHost       string
 	PinDevice     string
+	CheckIdentity string
 	Resumable     bool
 	Preemptible   bool
 	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
@@ -878,12 +885,44 @@ type RouteKey struct {
 	Machine string
 }
 
+// ExtensionDeviceHold follows a physical card through ordinal changes.
+type ExtensionDeviceHold struct {
+	QualificationOnly bool   `yaml:"qualification_only,omitempty" json:"qualification_only,omitempty"`
+	Machine           string `yaml:"machine" json:"machine"`
+	Identity          string `yaml:"identity" json:"identity"`
+	Digest            string `yaml:"digest" json:"digest"`
+}
+
+// DeviceHeld also withholds an unidentified card until the worker can
+// distinguish it from a held card on the same machine.
+func (p Policy) DeviceHeld(machine string, d Device, j *JobView, v *Variant) bool {
+	if j.CheckIdentity != "" && j.CheckIdentity != d.Identity {
+		return true
+	}
+	for _, h := range p.ExtensionDeviceHolds {
+		if h.Machine != machine || d.Identity != "" && d.Identity != h.Identity {
+			continue
+		}
+		if h.QualificationOnly {
+			// Reserve the physical device before maintenance is lifted.
+			// Exclusive alone is insufficient: ordinary jobs can request it.
+			if d.Identity == "" || !j.Recheck || j.PinDevice != d.ID || !v.Exclusive || v.Extension != h.Digest {
+				return true
+			}
+		} else if h.Digest == v.Extension {
+			return true
+		}
+	}
+	return false
+}
+
 // Policy restricts eligibility and concurrency independently of job order.
 type Policy struct {
-	Revision   uint64
-	Allow      map[string][]string
-	Limits     map[string]int
-	ClassAllow map[string]map[string][]string `json:",omitempty"`
+	ExtensionDeviceHolds []ExtensionDeviceHold `json:"extension_device_holds,omitempty"`
+	Revision             uint64
+	Allow                map[string][]string
+	Limits               map[string]int
+	ClassAllow           map[string]map[string][]string `json:",omitempty"`
 }
 
 // MachineRestriction explains the first owner policy rule that excludes a host.

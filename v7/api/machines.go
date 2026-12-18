@@ -138,13 +138,8 @@ func machineRowOf(v contract.View, m contract.MachineView) machineRow {
 	return r
 }
 
-// reports is every registered extension's qualification on platform of
-// machine m (on device, when set), as r6.77's worker reported it: one
-// report per extension with a variant for this host's OS, architecture and
-// platform. v7 decides qualification per host and variant: the machine's
-// Ready list names "qualified:DIGEST/os/arch/platform/cards" once a check
-// passed and "check_failed:..." while one has failed (contract.ReadyKey,
-// contract.FailedKey); every device of that platform shares it.
+// Device reports require a single-card receipt. Older workers only
+// supplied a host summary, which cannot identify the card they checked.
 func reports(v contract.View, m contract.MachineView, platform, device string) []extensionReport {
 	k := m.Inventory.Kind
 	var out []extensionReport
@@ -157,7 +152,10 @@ func reports(v contract.View, m contract.MachineView, platform, device string) [
 		}
 		prefix := e.Digest + "/" + k.OS + "/" + k.Arch + "/" + platform + "/"
 		has := func(kind string) bool {
-			return slices.ContainsFunc(m.Ready, func(s string) bool { return strings.HasPrefix(s, kind+":"+prefix) })
+			if device != "" {
+				return slices.Contains(m.Ready, kind+":"+prefix+"1/"+device)
+			}
+			return slices.Contains(m.Ready, kind+":"+prefix+"0")
 		}
 		t := contract.ExecutionTarget{OS: k.OS, Arch: k.Arch, Platform: platform}
 		r := extensionReport{Device: device, Host: m.ID, Target: &t, Name: e.Name, Version: e.Version, Digest: e.Digest,

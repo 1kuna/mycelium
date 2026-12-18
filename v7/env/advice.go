@@ -39,11 +39,12 @@ type ResolveReport struct {
 }
 
 type ResolveTarget struct {
-	Machine   string                   `json:"machine"`
-	Target    contract.ExecutionTarget `json:"target"`
-	Freshness string                   `json:"freshness"`
-	Eligible  bool                     `json:"eligible"`
-	Reason    string                   `json:"reason"`
+	DeviceIdentity string                   `json:"device_identity,omitempty"`
+	Machine        string                   `json:"machine"`
+	Target         contract.ExecutionTarget `json:"target"`
+	Freshness      string                   `json:"freshness"`
+	Eligible       bool                     `json:"eligible"`
+	Reason         string                   `json:"reason"`
 }
 
 // ResolveFinding names the field, the side that can't see or run it, and a fix.
@@ -91,7 +92,15 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 			}
 			ok, why := admission(m, vt, s, v.Policy)
 			t := concrete(vt.Target, m)
-			report.Targets = append(report.Targets, ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why})
+			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
+			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+				for _, d := range m.Inventory.Devices {
+					if d.ID == s.Needs.GPU.Devices[0] {
+						target.DeviceIdentity = d.Identity
+					}
+				}
+			}
+			report.Targets = append(report.Targets, target)
 			listed = true
 			if ok {
 				report.Resolved = append(report.Resolved, m.ID+" "+t.OS+"/"+t.Arch+"/"+t.Platform)
@@ -170,19 +179,21 @@ func admission(m contract.MachineView, v contract.Variant, s contract.Spec, p co
 	if why := p.MachineRestriction(s.Project, s.EffectiveClass(), m.ID); why != "" {
 		return false, why
 	}
-	return fits(m, v, s)
+	return fits(m, v, s, p)
 }
 
 // fits uses submission's hardware rules, then checks live availability
 // and the tools already verified by this worker.
-func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, string) {
-	j := contract.JobView{Allowed: s.AllowedMachines, Excluded: s.ExcludedMachines}
+func fits(m contract.MachineView, v contract.Variant, s contract.Spec, p contract.Policy) (bool, string) {
+	j := contract.JobView{Recheck: len(s.ExtensionCheck) != 0, CheckIdentity: s.CheckIdentity(), Allowed: s.AllowedMachines, Excluded: s.ExcludedMachines}
 	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 		j.PinDevice = s.Needs.GPU.Devices[0]
 	}
 	// Only usable cards count toward a live route. The view shares the
 	// queue's inventory, so never filter its backing slice in place.
-	unavailable := func(d contract.Device) bool { return d.Fault != "" || m.DevicesOff[d.ID] != "" }
+	unavailable := func(d contract.Device) bool {
+		return d.Fault != "" || m.DevicesOff[d.ID] != "" || p.DeviceHeld(m.ID, d, &j, &v) || j.FailedDevice(v, m.Ready, d.ID)
+	}
 	if v.Cards > 0 && slices.ContainsFunc(m.Inventory.Devices, unavailable) {
 		m.Inventory.Devices = slices.DeleteFunc(slices.Clone(m.Inventory.Devices), unavailable)
 	}
@@ -255,13 +266,13 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 		available := m.Fresh && m.Off == "" && !m.Silent
 		m.Off, m.Silent = "", false
 		if slices.ContainsFunc(variants, func(v contract.Variant) bool {
-			ok, _ := fits(m, v, s)
+			ok, _ := fits(m, v, s, view.Policy)
 			return ok
 		}) {
 			report.EligibleMachines++
 			continue
 		}
-		if block := portabilityBlock(m, s, unpinned, variants, unfiltered); block != nil {
+		if block := portabilityBlock(view.Policy, m, s, unpinned, variants, unfiltered); block != nil {
 			block.Idle = available && hasIdleOpportunity(j, m.ID, view.Plan)
 			report.Blocked = append(report.Blocked, *block)
 		}
@@ -273,17 +284,17 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 	return report
 }
 
-func fittingTargets(m contract.MachineView, variants []contract.Variant, s contract.Spec) []contract.ExecutionTarget {
+func fittingTargets(p contract.Policy, m contract.MachineView, variants []contract.Variant, s contract.Spec) []contract.ExecutionTarget {
 	var targets []contract.ExecutionTarget
 	for _, v := range variants {
-		if ok, _ := fits(m, v, s); ok {
+		if ok, _ := fits(m, v, s, p); ok {
 			targets = append(targets, concrete(v.Target, m))
 		}
 	}
 	return sortedTargets(targets)
 }
 
-func portabilityBlock(m contract.MachineView, s, unpinned contract.Spec, variants, unfiltered []contract.Variant) *contract.PortabilityBlock {
+func portabilityBlock(p contract.Policy, m contract.MachineView, s, unpinned contract.Spec, variants, unfiltered []contract.Variant) *contract.PortabilityBlock {
 	block := &contract.PortabilityBlock{Machine: m.ID, Cause: contract.CapacityPin}
 	add := func(field string) {
 		block.Placement = append(block.Placement, contract.PortabilityPlacement{Field: field, Unreasoned: !s.HasPlacementReason(field)})
@@ -298,18 +309,18 @@ func portabilityBlock(m contract.MachineView, s, unpinned contract.Spec, variant
 	// alone would allow.
 	machineRelaxed := unpinned
 	machineRelaxed.RequirementReasons = s.RequirementReasons
-	targets := fittingTargets(m, variants, machineRelaxed)
+	targets := fittingTargets(p, m, variants, machineRelaxed)
 	if len(targets) == 0 {
-		targets = fittingTargets(m, variants, unpinned)
+		targets = fittingTargets(p, m, variants, unpinned)
 		if len(targets) > 0 {
 			add("device")
 		}
 	}
 	if len(targets) == 0 {
-		targets = fittingTargets(m, unfiltered, machineRelaxed)
+		targets = fittingTargets(p, m, unfiltered, machineRelaxed)
 		if len(targets) > 0 {
 			add("targets")
-		} else if targets = fittingTargets(m, unfiltered, unpinned); len(targets) > 0 {
+		} else if targets = fittingTargets(p, m, unfiltered, unpinned); len(targets) > 0 {
 			add("targets")
 			add("device")
 		}

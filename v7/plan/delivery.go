@@ -117,6 +117,12 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	lane, _ := m.v.Inventory.Lane(v.Target)
 	for _, dev := range m.devices {
 		if dev.off == "" && lane.DeviceFor(v, *dev.d, j.v.PinDevice) && slices.Contains(st.Devices, dev.d.ID) {
+			if r.width == 1 && j.v.FailedDevice(v, m.v.Ready, dev.d.ID) {
+				return contract.CauseQualificationFailed, false
+			}
+			if d.p.s.Policy.DeviceHeld(m.v.ID, *dev.d, j.v, &v) {
+				return contract.ReasonExtensionDeviceHold, false
+			}
 			r.cands = append(r.cands, dev)
 		}
 	}

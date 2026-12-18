@@ -1227,6 +1227,11 @@ func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
 		if i < 0 || w.inventory.Devices[i].Fault != "" {
 			return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}
 		}
+		if identities := a.launch.DeviceIdentities; identities != nil {
+			if expected, ok := identities[id]; !ok || expected != w.inventory.Devices[i].Identity {
+				return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}
+			}
+		}
 		if held[id] {
 			return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_busy"}
 		}
