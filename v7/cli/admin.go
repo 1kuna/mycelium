@@ -239,6 +239,7 @@ func spec(ctx context.Context, s stdio, args []string) error {
 	help := func() {
 		fmt.Fprintln(s.err, specUsage)
 		fmt.Fprintln(s.err, "Checks YAML or JSON locally. Add --resolve for read-only queue eligibility checks.")
+		fmt.Fprintln(s.err, "Use --files-from DIR with inputs: {destination: relative/path} to check local files without uploading.")
 		fmt.Fprintln(s.err, "Add --smoke to run an explicit command against a frozen adapter entry locally.")
 		fmt.Fprintln(s.err, "Exit codes: 0 valid (or help; with --resolve, at least one eligible target); 1 failed check, failed smoke or no eligible target; 2 usage error.")
 	}
@@ -293,6 +294,10 @@ func spec(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	if err := batchInputs(&sub, *filesFrom); err != nil {
+		return err
+	}
+	sub.Spec.Inputs = nil // local paths belong only to the submitter
 	var report struct {
 		Targets []target `json:"targets"`
 	}

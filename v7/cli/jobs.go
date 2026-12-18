@@ -781,7 +781,7 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 
 func submit(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "submit")
-	filesFrom := f.String("files-from", "", "upload declared inputs from this directory")
+	filesFrom := f.String("files-from", "", "upload inputs: {destination: relative/path} from this directory")
 	target := notifyFlag(f)
 	if err := positionals(f, args, 1, "usage: myce submit [--files-from DIR] [--notify TARGET] job.yaml"); err != nil {
 		return err
@@ -793,14 +793,8 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	if *filesFrom != "" {
-		if len(sub.Spec.Files) > 0 {
-			return errors.New("files-from cannot be combined with files")
-		}
-		if sub.LocalInputs, err = inputsFrom(*filesFrom, sub.Spec.Inputs); err != nil {
-			return err
-		}
-		sub.Spec.Inputs = nil
+	if err := batchInputs(&sub, *filesFrom); err != nil {
+		return err
 	}
 	c, err := a.client()
 	if err != nil {
@@ -821,31 +815,55 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	return err
 }
 
-// inputsFrom resolves a batch file's inputs inside folder, refusing any
-// path that escapes it.
-func inputsFrom(folder string, inputs map[string]string) (map[string]string, error) {
-	root, err := filepath.EvalSymlinks(folder)
-	if err == nil {
-		root, err = filepath.Abs(root)
-	}
-	if err != nil {
-		return nil, err
-	}
-	local := map[string]string{}
-	for dest, source := range inputs {
-		if filepath.IsAbs(source) {
-			return nil, errors.New("input source must be relative")
+// batchInputs checks the same local files before advice and upload.
+// Keep the original input mapping for existing keyed submissions without a root.
+func batchInputs(sub *contract.Submission, folder string) error {
+	if folder != "" {
+		if len(sub.Spec.Files) > 0 {
+			return errors.New("--files-from uploads local inputs; omit it for uploaded files or declare inputs: {destination: relative/path}")
 		}
-		real, err := filepath.EvalSymlinks(filepath.Join(root, source))
+		root, err := filepath.EvalSymlinks(folder)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if rel, err := filepath.Rel(root, real); err != nil || !filepath.IsLocal(rel) {
-			return nil, errors.New("input escapes files-from folder")
+		folder, err = filepath.Abs(root)
+		if err != nil {
+			return err
 		}
-		local[dest] = real
+		sub.Spec.Inputs = nil
 	}
-	return local, nil
+	for _, dest := range slices.Sorted(maps.Keys(sub.LocalInputs)) {
+		source := sub.LocalInputs[dest]
+		if folder != "" {
+			if filepath.IsAbs(source) {
+				return fmt.Errorf("inputs.%s must be relative to --files-from", dest)
+			}
+			real, err := filepath.EvalSymlinks(filepath.Join(folder, source))
+			if err != nil {
+				return fmt.Errorf("inputs.%s: %w", dest, err)
+			}
+			if rel, err := filepath.Rel(folder, real); err != nil || !filepath.IsLocal(rel) {
+				return fmt.Errorf("inputs.%s escapes --files-from folder", dest)
+			}
+			source = real
+			sub.LocalInputs[dest] = real
+		}
+		info, err := os.Stat(source)
+		if err != nil {
+			return fmt.Errorf("inputs.%s: %w", dest, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("inputs.%s must be a regular file", dest)
+		}
+		f, err := os.Open(source)
+		if err != nil {
+			return fmt.Errorf("inputs.%s: %w", dest, err)
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const notifyUsage = "usage: myce notify set NAME --project PROJECT < URL_FILE  (the receiver URL is read from stdin, never from arguments)"
