@@ -163,11 +163,7 @@ func (s *jobStep) insertPipelineJob(j pagedJob, note string) error {
 	if err != nil {
 		return err
 	}
-	var retainedBy string
-	if pipelineResident(&j.Job) {
-		retainedBy = j.Pipeline.Pipeline
-	}
-	return store.PutLinks(s.tx.Batch(), store.RowNumber(key), store.References((*store.PagedJob)(&j), retainedBy))
+	return store.PutLinks(s.tx.Batch(), store.RowNumber(key), store.References((*store.PagedJob)(&j), j.Spec.Supersedes))
 }
 
 func (p *planExecution) prepareResidents(v *paged.View, q *Queue, f command.Facts, staging stagingPages) (*txn, error) {
