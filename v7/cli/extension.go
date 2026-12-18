@@ -261,7 +261,7 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 	id := deviceID(r.platform, r.device)
 	spec := contract.Spec{Name: "extension-check", Project: contract.ExtensionCheckProject, RequireTarget: true,
 		Extension: r.selector, ExtensionDigest: e.Digest, AllowedMachines: []string{r.host},
-		Needs:           contract.ResourceNeeds{Platform: contract.Platform{Required: []string{r.platform}}},
+		Targets:         []contract.ExecutionTarget{{Platform: r.platform}},
 		ExclusiveDevice: r.reserve}
 	if r.platform != "cpu" {
 		spec.Needs.GPU = &contract.GPUSelection{Devices: []string{id}}
