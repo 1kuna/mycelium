@@ -3024,6 +3024,22 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 	if _, err := e.q.SetPolicy(e.ctx, []byte("version: 1\ntiers: []\nbogus: 1\n"), 1); err == nil {
 		t.Fatal("unknown field accepted")
 	}
+	hold := "version: 1\nextension_device_holds:\n  - {machine: m, identity: card, digest: "
+	if _, err := e.q.SetPolicy(e.ctx, []byte(hold+"partial}"), 1); err == nil {
+		t.Fatal("partial digest accepted")
+	}
+	digest := strings.Repeat("a", 64)
+	if _, err := e.q.SetPolicy(e.ctx, []byte(hold+digest+"}"), 1); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	current, _, err := e.q.Policy(e.ctx)
+	if err != nil || !current.DeviceHeld("m", contract.Device{Identity: "card"}, &contract.JobView{}, &contract.Variant{Extension: digest}) {
+		t.Fatalf("lost hold on restart: %+v %v", current, err)
+	}
+	if _, err := e.q.SetPolicy(e.ctx, doc, current.Revision); err != nil {
+		t.Fatal(err)
+	}
 	j := e.submit(spec("x"))
 	e.q.Cancel(e.ctx, j.ID)
 	page, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 10)

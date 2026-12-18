@@ -21,7 +21,8 @@ import (
 
 // policyDoc is the r6.77 owner policy document (MY-01, MY-29, MY-68).
 type policyDoc struct {
-	Version int `yaml:"version"`
+	ExtensionDeviceHolds []contract.ExtensionDeviceHold `yaml:"extension_device_holds,omitempty"`
+	Version              int                            `yaml:"version"`
 	// Legacy documents include class selectors and project weights.
 	Tiers    yaml.Node `yaml:"tiers"`
 	Projects map[string]struct {
@@ -60,6 +61,12 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "policy requires version 1")
 	}
 	p := contract.Policy{Allow: map[string][]string{}, Limits: map[string]int{}}
+	for _, h := range d.ExtensionDeviceHolds {
+		if !contract.ValidSHA(h.Digest) || h.Machine == "" || h.Identity == "" || strings.TrimSpace(h.Machine) != h.Machine || strings.TrimSpace(h.Identity) != h.Identity {
+			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "extension_device_holds requires an exact machine, physical identity and lowercase SHA-256 digest")
+		}
+	}
+	p.ExtensionDeviceHolds = d.ExtensionDeviceHolds
 	for name, pp := range d.Projects {
 		if len(pp.AllowedMachines) > 0 {
 			p.Allow[name] = pp.AllowedMachines

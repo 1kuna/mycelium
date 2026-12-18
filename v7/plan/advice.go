@@ -38,7 +38,7 @@ type adviceFit struct {
 func canAdvise(code string) bool {
 	switch code {
 	case contract.ReasonCantRunAnywhere, contract.ReasonWaitingForRoom, contract.ReasonDarwinJobCleanup, contract.ReasonDarwinRepair, contract.ReasonBehindHigher,
-		contract.ReasonMachineSilent, contract.ReasonMemoryReading, contract.ReasonMachineOff, contract.ReasonOwnerBusy, contract.ReasonFasterElsewhere:
+		contract.ReasonMachineSilent, contract.ReasonMemoryReading, contract.ReasonMachineOff, contract.ReasonExtensionDeviceHold, contract.ReasonOwnerBusy, contract.ReasonFasterElsewhere:
 		return true
 	default:
 		return false

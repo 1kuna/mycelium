@@ -10,7 +10,7 @@ Detail for "Declare GPU and memory needs" in [the guide](../SKILL.md#declare-gpu
 - **Cards are never stopped.** An allocation past a card fails inside your program. A failed run that went over its reservation retries with double the reservation.
 - **The unified-memory CUDA host** has no separate card pool: `memory_gb` and `host_memory_gb` land together on its RAM, and CPU jobs share what is left.
 
-Mycelium sets `MYCE_DEVICE`, `MYCE_DEVICES`, `MYCE_GPU_COUNT`, `CUDA_VISIBLE_DEVICES` (with `CUDA_DEVICE_ORDER=PCI_BUS_ID`) and `ZE_AFFINITY_MASK` for the cards the attempt holds. The ordinals are the job's own view, so one CUDA card is `0`. Never set these yourself.
+Mycelium sets `MYCE_DEVICE`, `MYCE_DEVICES`, `MYCE_GPU_COUNT`, `CUDA_VISIBLE_DEVICES` (with `CUDA_DEVICE_ORDER=PCI_BUS_ID`) and `ZE_AFFINITY_MASK` for the cards the attempt holds. Use `MYCE_DEVICE` for the first job-local accelerator. `MYCE_DEVICES` lists the granted physical selectors in order. For example, physical selector `1` can appear as `xpu:0` to the program. A sandbox can renumber the affinity mask. Never infer a PCI address from that mask or override the worker's visibility variables.
 
 ## One card: batch through a resident model
 

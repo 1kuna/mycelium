@@ -351,6 +351,28 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		}
 	}
 	if v.Cards > 0 {
+		if r.width == 1 && v.Extension != "" {
+			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool {
+				return j.v.FailedDevice(*v, m.v.Ready, d.d.ID)
+			})
+			if len(r.cands) == 0 {
+				r.ruled = failedCheck(j.v, v)
+				return r
+			}
+		}
+		var held string
+		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool {
+			if !p.s.Policy.DeviceHeld(m.v.ID, *d.d, j.v, v) {
+				return false
+			}
+			held = d.d.ID
+			return true
+		})
+		if len(r.cands) < r.width {
+			b := p.reason(contract.ReasonExtensionDeviceHold, m.v.ID, nil, fmt.Sprintf("extension %.12s held on %s", v.Extension, held))
+			r.block = &b
+			return r
+		}
 		var off string
 		live := 0
 		for _, d := range r.cands {
@@ -694,10 +716,14 @@ func requirements(jv *contract.JobView, v *contract.Variant, m *machine, allowPe
 		}
 	}
 	if !jv.Recheck && v.Extension != "" && slices.Contains(m.v.Ready, contract.FailedKey(*v)) {
-		return "the qualification check of extension " + cmp.Or(jv.Extension, v.Extension) + " failed on " + contract.VariantKey(*v) +
-			": fix the extension or the machine, then run myce extension check", ""
+		return failedCheck(jv, v), ""
 	}
 	return "", pending
+}
+
+func failedCheck(j *contract.JobView, v *contract.Variant) string {
+	return "the qualification check of extension " + cmp.Or(j.Extension, v.Extension) + " failed on " + contract.VariantKey(*v) +
+		": fix the extension or the machine, then run myce extension check"
 }
 
 func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.MachineView) string {

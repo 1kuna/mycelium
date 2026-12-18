@@ -267,6 +267,29 @@ output of the test jobs. Say where the credential file lives, but not its
 contents. Mention anything you skipped or had to change. Point them to
 [day-to-day controls](#day-to-day-controls) for upkeep.
 
+## Isolate an extension on one device
+
+Read the current physical identity from `myce status --sections machines`.
+Export the full policy with `myce policy get --yaml`. Add a row to
+`extension_device_holds` and apply the full document with
+`myce policy set policy.yaml --if-revision N`. Each row specifies a
+`machine`, its device `identity` (PCI or UUID), and the exact extension
+`digest` (64 lowercase hex digits). A normal hold excludes that digest
+from new grants on that card. Other extensions can use it.
+
+For an isolated check, first turn the device off with
+`myce host off HOST DEVICE --reason qualification` and verify all prior
+attempts released it. Set `qualification_only: true` on a row for the
+candidate digest. This reserves the card for an exclusive check of that
+digest. Remove any conflicting hold for the same digest in that revision.
+Verify the policy and physical mapping before turning the device on.
+Run `myce extension check --reserve --host HOST --gpu PLATFORM --device DEVICE --digest DIGEST NAME@VERSION`.
+Check the actual grant, receipt and release. An identical submission key
+can return an earlier job. Turn the device off again before removing the
+window, even after failure. Restore normal placement only after reviewing
+the result. Policy changes preserve attempts already in custody.
+
+
 ## Upgrade shared chat
 
 Deploy the Python agents first. Older agents require fields the new gateway

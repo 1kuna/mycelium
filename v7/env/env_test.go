@@ -661,7 +661,7 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	x := fixtureExtension(t, `test -z "${MYCE_TOKEN:-}" && test "$MYCE_JOB_ID" = job-1 && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
 	v := x.Variants[0]
 	c, r, _ := newCache(t)
-	card := contract.Device{ID: "fake:1", Platform: "fake", Fingerprint: "driver-a"}
+	card := contract.Device{ID: "fake:1", Identity: "pci-b", Platform: "fake", Fingerprint: "driver-a"}
 	inv := contract.Inventory{Devices: []contract.Device{{ID: "fake:0", Platform: "fake", Fingerprint: "driver-a"}, card}}
 	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, Devices: []contract.Device{card},
 		JobEnv: attemptEnv(t, x), QualificationRoot: filepath.Join(t.TempDir(), "qualification")}
@@ -680,13 +680,23 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 		}
 		return n
 	}
-	qualified := contract.ReadyKey(contract.Variant{Target: v.Target, Cards: 1, Extension: x.Digest})
+	base := contract.ReadyKey(contract.Variant{Target: v.Target, Cards: 1, Extension: x.Digest})
+	qualified := base + "/fake:1"
+	req.Check = false // A stale host-wide warm hint must never skip the card check.
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 1 {
 		t.Fatalf("first prepare: %v, %d checks", err, checks())
 	}
 	if !slices.Contains(c.Ready(inv), qualified) {
 		t.Fatalf("not qualified: %v", c.Ready(inv))
 	}
+	if slices.Contains(c.Ready(inv), base) {
+		t.Fatal("one card qualified the entire host")
+	}
+	inv.Devices[1].Identity = "pci-c"
+	if slices.Contains(c.Ready(inv), qualified) {
+		t.Fatal("another physical card inherited a check at the same ordinal")
+	}
+	inv.Devices[1] = card
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 1 {
 		t.Fatalf("a qualified variant was checked again: %v", err)
 	}

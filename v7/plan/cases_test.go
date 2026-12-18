@@ -2046,3 +2046,78 @@ func TestOpaquePreparationFailureWaitsForWorkerRepair(t *testing.T) {
 		t.Fatalf("the new session did not make the recipe eligible: %+v", p.Prewarm)
 	}
 }
+
+func TestExtensionDeviceHold(t *testing.T) {
+	m := node("a", 8, 32, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
+	m.Inventory.Devices[0].Identity = "left"
+	m.Inventory.Devices[1].Identity = "right"
+	digest := strings.Repeat("a", 64)
+	j := cardJob("retry", "cuda", 1, 1, 1, 4)
+	j.Variants[0].Extension = digest
+	j.PinDevice = "cuda:0"
+	s := snapshot([]contract.MachineView{m}, j)
+	st := startOf(planChecked(t, s), j.ID)
+	if st == nil {
+		t.Fatal("missing baseline start")
+	}
+	s.Machines[0].Ready = []string{contract.FailedKey(j.Variants[0]) + "/cuda:0"}
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.CauseQualificationFailed {
+		t.Fatalf("failed check after planning: %q", why)
+	}
+	s.Jobs[0].PinDevice = ""
+	if next := startOf(planChecked(t, s), j.ID); next == nil || !slices.Equal(next.Devices, []string{"cuda:1"}) {
+		t.Fatalf("failed check blocked healthy sibling: %+v", next)
+	}
+	s.Machines[0].Ready = nil
+	s.Jobs[0].PinDevice = "cuda:0"
+	s.Policy.ExtensionDeviceHolds = []contract.ExtensionDeviceHold{{Machine: m.ID, Identity: "left", Digest: digest}}
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonExtensionDeviceHold {
+		t.Fatalf("stale first offer: %q", why)
+	}
+	if r := planChecked(t, s).Reasons[j.ID]; r.Code != contract.ReasonExtensionDeviceHold || !strings.Contains(r.Next, "policy") {
+		t.Fatalf("pinned retry: %+v", r)
+	}
+	s.Jobs[0].PinDevice = ""
+	if next := startOf(planChecked(t, s), j.ID); next == nil || !slices.Equal(next.Devices, []string{"cuda:1"}) {
+		t.Fatalf("sibling: %+v", next)
+	}
+	busy := cardJob("active", "cuda", 1, 1, 1, 4)
+	busy.Variants[0].Extension = digest
+	run(&m, &busy, t0, "cuda:0")
+	other := cardJob("other", "cuda", 1, 1, 1, 4)
+	other.Variants[0].Extension = strings.Repeat("b", 64)
+	other.PinDevice = "cuda:0"
+	mixed := snapshot([]contract.MachineView{m}, busy, other)
+	mixed.Policy = s.Policy
+	pl := planChecked(t, mixed)
+	if len(pl.Stops) != 0 || startOf(pl, other.ID) == nil {
+		t.Fatalf("unrelated digest or active custody affected: %+v", pl)
+	}
+	window := &s.Policy.ExtensionDeviceHolds[0]
+	window.QualificationOnly = true
+	s.Jobs[0].PinDevice = "cuda:0"
+	s.Jobs[0].Variants[0].Exclusive = true
+	if st := startOf(planChecked(t, s), j.ID); st != nil {
+		t.Fatalf("ordinary exclusive job entered qualification window: %+v", st)
+	}
+	s.Jobs[0].Recheck = true
+	st = startOf(planChecked(t, s), j.ID)
+	if st == nil || !st.Whole || !slices.Equal(st.Devices, []string{"cuda:0"}) {
+		t.Fatalf("reserved check: %+v", st)
+	}
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != "" {
+		t.Fatalf("reserved check refused: %s", why)
+	}
+	window.Digest = other.Variants[0].Extension
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonExtensionDeviceHold {
+		t.Fatalf("stale check admitted: %s", why)
+	}
+	window.Digest, window.QualificationOnly = digest, false
+	s.Jobs[0].Recheck, s.Jobs[0].PinDevice = false, ""
+	s.Jobs[0].Variants[0].Exclusive = false
+	s.Machines[0].Inventory.Devices[0].Identity = "right"
+	s.Machines[0].Inventory.Devices[1].Identity = "left"
+	if next := startOf(planChecked(t, s), j.ID); next == nil || !slices.Equal(next.Devices, []string{"cuda:0"}) {
+		t.Fatalf("renumbered: %+v", next)
+	}
+}
