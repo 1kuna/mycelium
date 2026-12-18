@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -154,7 +155,7 @@ func newPipelineFixture(t *testing.T, tasks int) *pipelineFixture {
 	s := contract.Spec{Name: "synthetic pipeline", Project: "p", SubmissionKey: "pipeline", Pipeline: &contract.PipelineSpec{
 		Stages: []contract.PipelineStage{{Job: stage, Name: "stage", Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 3}}}}}
 	for i := range tasks {
-		s.Pipeline.Tasks = append(s.Pipeline.Tasks, contract.PipelineTask{Key: "task-" + itoa(i)})
+		s.Pipeline.Tasks = append(s.Pipeline.Tasks, contract.PipelineTask{Key: "task-" + strconv.Itoa(i)})
 	}
 	parent := e.submit(s)
 	e.blobs.add(ref(10))

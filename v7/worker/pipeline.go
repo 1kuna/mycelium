@@ -87,7 +87,7 @@ func (w *worker) runPipeline(ctx context.Context, a *attempt) error {
 	}
 	pull := contract.PipelinePull{PipelineWorker: w.pipelineWorker(a), Ready: ready}
 	var request contract.PipelineRequest
-	err = readSmallJSON(a.dirs.Root, pipelineDir+"/request.json", &request)
+	err = readPipelineRecord(a.dirs.Root, pipelineDir+"/request.json", &request)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -152,8 +152,17 @@ func (w *worker) stagePipelineItem(ctx context.Context, a *attempt, root *os.Roo
 	request := contract.PipelineRequestTask{Ref: l.Ref, Key: l.Key, TaskID: l.TaskID, Dir: name, Scratch: name + "/scratch",
 		Tmp: name + "/tmp", Names: l.Names, Units: l.Units, Deadline: l.Deadline}
 	stage, dest := pipelineStage+name, pipelineDir+"/"+name
-	if info, err := root.Lstat(dest); err == nil && info.IsDir() {
-		return request, nil // exact path staged before worker adoption
+	if info, err := root.Lstat(dest); err == nil {
+		var prior pipelineItemJournal
+		if err := readPipelineRecord(a.dirs.Root, pipelineJournal+name, &prior); err != nil {
+			return request, err
+		}
+		if !info.IsDir() || prior.Ref != l.Ref || prior.StagedAt == nil || prior.Settlement != nil {
+			return request, fmt.Errorf("no matching staged item for %v", l.Ref)
+		}
+		return request, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return request, err
 	}
 	journal := pipelineItemJournal{Ref: l.Ref}
 	if err := pipelineWrite(root, pipelineJournal+name, journal); err != nil {
@@ -258,7 +267,7 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 	}
 	journalPath := pipelineJournal + name
 	var journal pipelineItemJournal
-	err := readSmallJSON(a.dirs.Root, journalPath, &journal)
+	err := readPipelineRecord(a.dirs.Root, journalPath, &journal)
 	if errors.Is(err, fs.ErrNotExist) {
 		return true, false, nil // acknowledged and cleaned before adoption
 	}
@@ -378,7 +387,7 @@ func (w *worker) cleanExitedPipeline(a *attempt) {
 			continue
 		}
 		var journal pipelineItemJournal
-		if err := readSmallJSON(a.dirs.Root, name, &journal); err != nil {
+		if err := readPipelineRecord(a.dirs.Root, name, &journal); err != nil {
 			log.Printf("worker: %v: resident cleanup journal: %v", a.ref, err)
 			continue
 		}
@@ -417,10 +426,23 @@ func (w *worker) pipelineStopping(a *attempt) bool {
 	return a.stop != nil
 }
 
+// A worker record can contain a full manifest. Keep the smaller marker
+// bound for ready.json and result.json supplied by the resident.
+func readPipelineRecord(dir, name string, value any) error {
+	data, err := confine.ReadFile(dir, name, contract.RequestBodyLimit)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, value)
+}
+
 func pipelineWrite(root *os.Root, name string, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
+	}
+	if len(data) > contract.RequestBodyLimit {
+		return fmt.Errorf("resident record %s exceeds the queue request limit", name)
 	}
 	tmp := name + ".tmp"
 	if err := root.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -430,14 +452,21 @@ func pipelineWrite(root *os.Root, name string, value any) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := root.Rename(tmp, name); err != nil {
 		return err
 	}
-	return root.Rename(tmp, name)
+	dir, err := root.Open(filepath.Dir(name))
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 func (w *worker) pipelineWait(ctx context.Context) error {

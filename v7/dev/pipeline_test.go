@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
@@ -218,7 +219,19 @@ func TestNativeResidentPipeline(t *testing.T) {
 	if x := newItem(0, "infer"); x.State != contract.StateSucceeded || x.Pipeline.Attempts[0].Replica == replica {
 		t.Fatalf("changed model used the old resident or failed: %+v", x)
 	}
-	assertBytes(newItem(0, "format").OutputRefs["out"], "formatted:model-v2:a")
+	// Fetch both stages from the parent just as an agent would.
+	out := filepath.Join(root, "download")
+	var report strings.Builder
+	args := []string{"wait", "--queue", srv.URL, "--token", token, "--timeout", "10s", "--out", out, changed.ID}
+	if code := cli.Main(args, strings.NewReader(""), &report, &report); code != 0 {
+		t.Fatalf("pipeline wait exited %d: %s", code, report.String())
+	}
+	for stage, want := range map[string]string{"infer": "model-v2:a", "format": "formatted:model-v2:a"} {
+		got, err := os.ReadFile(filepath.Join(out, "item-00", stage, "out"))
+		if err != nil || string(got) != want {
+			t.Fatalf("downloaded %s = %q, want %q: %v", stage, got, want, err)
+		}
+	}
 
 	p.SubmissionKey = "reset-failure"
 	p.Pipeline.Stages = p.Pipeline.Stages[:1]
