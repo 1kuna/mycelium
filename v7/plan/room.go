@@ -64,7 +64,8 @@ type device struct {
 // holder is an attempt that withholds room: a live attempt or one of this
 // pass's starts.
 type holder struct {
-	overlap   time.Duration // completed shared intervals
+	start     time.Time     // observed or forecast process start
+	overlap   time.Duration // shared time through the last sample
 	job       *job          // nil when the attempt's job is not in the snapshot
 	a         *contract.RunningAttempt
 	tier      int
@@ -257,16 +258,6 @@ func (p *pass) describe(m *machine, h *holder) {
 		return
 	}
 	e := p.estimate(h.job, vi, m)
-	if e.DeviceTiming.Shared > 0 && len(h.devices) == 1 && !h.wholeDev {
-		peers := m.devicePeers(h.devices[0], nil) - 1
-		e = deviceEstimate(e, peers)
-		// Shared seconds made solo/shared as much progress as solo seconds.
-		// Once alone, add only the time already lost, capped at a full run.
-		if d := e.DeviceTiming; peers == 0 && h.overlap > 0 && d.Shared > d.Solo {
-			fraction := float64(min(h.overlap, d.Shared)) / float64(d.Shared)
-			e.Duration += time.Duration(fraction * float64(d.Shared-d.Solo))
-		}
-	}
 	start := h.a.StartedAt
 	if start.IsZero() {
 		if e.Setup == contract.Unknown {
@@ -274,14 +265,40 @@ func (p *pass) describe(m *machine, h *holder) {
 		}
 		start = p.now.Add(e.Setup)
 	}
-	h.forecastEnd(start, e, p.now)
+	h.start = start
+	if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 && len(h.devices) == 1 && !h.wholeDev {
+		through := m.v.Sample.At
+		if through.IsZero() || through.After(p.now) {
+			through = p.now
+		}
+		e = h.progress(e, through, m.devicePeers(h.devices[0], nil) > 1)
+	}
+	h.forecastEnd(e, p.now)
+}
+
+// Convert only the time spent at the other speed. A change in occupancy
+// changes the rate of future work, never the work already completed.
+func (h *holder) progress(e contract.Estimate, through time.Time, shared bool) contract.Estimate {
+	d := e.DeviceTiming
+	elapsed := max(0, through.Sub(h.start))
+	overlap := min(elapsed, max(0, h.overlap))
+	if shared {
+		solo := elapsed - overlap
+		fraction := float64(min(solo, d.Solo)) / float64(d.Solo)
+		e.Duration = d.Shared - time.Duration(fraction*float64(d.Shared-d.Solo))
+	} else {
+		fraction := float64(min(overlap, d.Shared)) / float64(d.Shared)
+		e.Duration = d.Solo + time.Duration(fraction*float64(d.Shared-d.Solo))
+	}
+	return e
 }
 
 // Once a live attempt outlasts its forecast, its end is unknown. Treating
 // it as due now would keep a free peer waiting on every pass.
-func (h *holder) forecastEnd(start time.Time, e contract.Estimate, now time.Time) {
+func (h *holder) forecastEnd(e contract.Estimate, now time.Time) {
+	h.end = time.Time{}
 	if d := expectedRun(h.job.v, e); d != contract.Unknown {
-		if end := start.Add(d); end.After(now) {
+		if end := h.start.Add(d); end.After(now) {
 			h.end = end
 		}
 	}
@@ -682,11 +699,38 @@ func (p *pass) trackStart(r *route, h *holder) {
 	h.backfill = r.backfill
 	h.bound, h.bounded = r.upper(p.now)
 	if r.est.Setup != contract.Unknown {
-		h.forecastEnd(p.now.Add(r.est.Setup), r.est, p.now)
+		h.start = p.now.Add(r.est.Setup)
+		h.forecastEnd(r.est, p.now)
+		p.updateSharing(m, h)
 	}
 	m.sortHolders()
 	r.devices = h.devices
 	r.j.started = r
+}
+
+// A new grant can slow an existing holder even when the new job itself
+// has no measurements. Update the first peer before sorting release times.
+func (p *pass) updateSharing(m *machine, added *holder) {
+	for _, id := range added.devices {
+		if m.devicePeers(id, nil) != 2 {
+			continue
+		}
+		for _, h := range m.holders {
+			if h == added || len(h.devices) != 1 || h.devices[0] != id || h.wholeDev || !h.end.After(added.start) {
+				continue
+			}
+			var vi int
+			if h.a != nil {
+				vi = h.a.Variant
+			} else {
+				vi = h.job.started.vi
+			}
+			e := p.estimate(h.job, vi, m)
+			if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 {
+				h.forecastEnd(h.progress(e, added.start, true), p.now)
+			}
+		}
+	}
 }
 
 type placement struct {

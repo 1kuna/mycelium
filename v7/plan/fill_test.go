@@ -162,6 +162,37 @@ func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 	}
 }
 
+func TestMeasuredFillKeepsNextRankInShadow(t *testing.T) {
+	var hosts []contract.MachineView
+	for _, id := range []string{"a", "b", "c"} {
+		hosts = append(hosts, node(id, 1, 8, card{"cuda:0", "cuda", 8}))
+	}
+	var jobs []contract.JobView
+	for i, allowed := range [][]string{{"a", "b"}, {"a", "c"}, {"c"}, {"b"}} {
+		j := cardJob(fmt.Sprint(i), "cuda", 1, 1, 1, 8)
+		j.Allowed = allowed
+		j.Queued = t0.Add(time.Duration(i-4) * time.Minute)
+		for _, id := range allowed {
+			solo := 16 * time.Second
+			if id == "c" {
+				solo = 4 * time.Second
+			}
+			known(&j, id, 0, solo, time.Second, 1)
+			key := contract.RouteKey{Machine: id}
+			e := j.Estimates[key]
+			e.DeviceTiming = contract.DeviceTiming{Solo: solo, Shared: 4 * solo, SoloSpread: time.Second}
+			j.Estimates[key] = e
+		}
+		jobs = append(jobs, j)
+	}
+	pl := planChecked(t, snapshot(hosts, jobs...))
+	for i, id := range []string{"b", "a", "c"} {
+		if st := startOf(pl, jobs[i].ID); st == nil || st.Machine != id {
+			t.Fatalf("rank %d lost placement on %s: %+v", i, id, pl.Starts)
+		}
+	}
+}
+
 func TestHolderAfterSharedPeerLeaves(t *testing.T) {
 	m := node("a", 8, 64, card{"cuda:0", "cuda", 16})
 	j := cardJob("running", "cuda", 1, 1, 2, 6)
@@ -170,6 +201,33 @@ func TestHolderAfterSharedPeerLeaves(t *testing.T) {
 	e := j.Estimates[key]
 	e.DeviceTiming = contract.DeviceTiming{Solo: 8 * time.Second, Shared: 32 * time.Second}
 	j.Estimates[key] = e
+	t.Run("peer joins after seven solo seconds", func(t *testing.T) {
+		host := node("a", 8, 64, card{"cuda:0", "cuda", 16})
+		running := j
+		run(&host, &running, t0.Add(-7*time.Second), "cuda:0")
+		peer := cardJob("peer", "cuda", 1, 1, 2, 6)
+		known(&peer, host.ID, 0, time.Minute, time.Second, 1)
+		s := snapshot([]contract.MachineView{host}, running, peer)
+		p := newPass(&s)
+		machine := p.byID[host.ID]
+		first := machine.holders[0]
+		r := p.routeNow(p.jobs[peer.ID], 0, machine)
+		p.take(r, r.devices)
+		want := t0.Add(4 * time.Second)
+		if !first.end.Equal(want) {
+			t.Errorf("same pass end %v, want %v", first.end, want)
+		}
+		run(&host, &peer, t0, "cuda:0")
+		host.Sample.At = t0.Add(2 * time.Second)
+		host.Sample.Attempts[0].DeviceOverlap = 2 * time.Second
+		s = snapshot([]contract.MachineView{host}, running, peer)
+		s.Now = t0.Add(2 * time.Second)
+		for _, h := range newPass(&s).byID[host.ID].holders {
+			if h.a.Ref.Job == running.ID && !h.end.Equal(want) {
+				t.Errorf("later pass end %v, want %v", h.end, want)
+			}
+		}
+	})
 	run(&m, &j, t0.Add(-15*time.Second), "cuda:0")
 	m.Sample.Attempts[0].DeviceOverlap = 15 * time.Second
 	s := snapshot([]contract.MachineView{m}, j)

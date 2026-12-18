@@ -100,6 +100,19 @@ func (r *route) observeDevice(o *contract.Observation) {
 	}
 }
 
+// The Linux CUDA probe includes the physical UUID between model and
+// driver. Keep the full fingerprint for hardware invalidation, but compare
+// models and drivers when deciding whether one host's cards are alike.
+func deviceClass(d contract.Device) string {
+	if d.Platform == "cuda" {
+		model, rest, ok := strings.Cut(d.Fingerprint, " GPU-")
+		if _, driver, found := strings.Cut(rest, " driver "); ok && found && model != "" && driver != "" {
+			return model + " driver " + driver
+		}
+	}
+	return d.Fingerprint
+}
+
 // Host-level summaries cannot distinguish contention from different cards.
 func comparableCards(devices []contract.Device, platform string) bool {
 	var first *contract.Device
@@ -110,7 +123,7 @@ func comparableCards(devices []contract.Device, platform string) bool {
 		}
 		if first == nil {
 			first = d
-		} else if d.Fingerprint == "" || first.Fingerprint != d.Fingerprint || first.MemoryBytes != d.MemoryBytes {
+		} else if d.Fingerprint == "" || deviceClass(*first) != deviceClass(*d) || first.MemoryBytes != d.MemoryBytes || first.Unified != d.Unified {
 			return false
 		}
 	}

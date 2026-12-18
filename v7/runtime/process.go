@@ -91,7 +91,7 @@ type process struct {
 	exits    io.ReadCloser // the supervisor's exit channel; nil for an adopted tree
 	finished chan struct{}
 	gone     chan struct{} // the tree is gone; the log file is complete
-	drained  chan struct{} // an adopted tree's log tail has written all of it; nil without one
+	drained  chan struct{} // the relay or adopted log tail has finished
 	exit     contract.Exit
 
 	mu         sync.Mutex

@@ -200,7 +200,7 @@ func (p *pass) fillAfter(first *route, allocate bool) []uint8 {
 		if len(routes) != 0 {
 			bits[j.position] = 1
 			if allocate {
-				r, _ := p.pick(routes, p.availabilityTie)
+				r, _ := p.rankedPick(routes, false)
 				spent = append(spent, p.hold(r, r.devices, &holder{}, true))
 				permits = p.shadowPermits()
 			}

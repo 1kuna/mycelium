@@ -325,7 +325,14 @@ func TestDeviceOverlapRequiresMatchedEvidence(t *testing.T) {
 	if d := measure(BuildCommitted(nil, series)); d.Shared != 0 {
 		t.Fatalf("incidental overlap established a penalty: %+v", d)
 	}
-	m.Inventory.Devices = []contract.Device{{Platform: "cuda", Fingerprint: "fast"}, {Platform: "cuda", Fingerprint: "slow"}}
+	m.Inventory.Devices = []contract.Device{
+		{Platform: "cuda", Fingerprint: "NVIDIA A100 GPU-abc driver 550.0"},
+		{Platform: "cuda", Fingerprint: "NVIDIA A100 GPU-def driver 550.0"},
+	}
+	if d := measure(est); d.Shared == 0 {
+		t.Error("physical UUIDs split identical models")
+	}
+	m.Inventory.Devices[1].Fingerprint = "NVIDIA H100 GPU-def driver 550.0"
 	if d := measure(est); d.Shared != 0 {
 		t.Fatalf("pooled unlike devices: %+v", d)
 	}

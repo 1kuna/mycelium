@@ -1326,6 +1326,9 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 			}
 			if a.deviceUse.observed && !a.deviceUse.uncertain {
 				r.DeviceOverlap = a.deviceUse.overlap
+				if a.deviceUse.peers > 0 {
+					r.DeviceOverlap += max(0, s.At.Sub(a.deviceUse.since))
+				}
 			}
 			a.reading = r
 			if incomplete {
