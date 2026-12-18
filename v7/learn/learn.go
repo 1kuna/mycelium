@@ -60,12 +60,13 @@ func (m *moments) spread() float64 {
 // machine, or one platform (the variant's OS, arch and backend plus the
 // machine's memory layout).
 type route struct {
-	Run   moments             `json:"run"`
-	Cores moments             `json:"cores"`
-	Save  moments             `json:"save"`
-	OK    float64             `json:"ok"`              // decayed accepted ends
-	Ends  float64             `json:"ends"`            // decayed attributed ends
-	Setup map[string]*moments `json:"setup,omitempty"` // machine scope: by fingerprint; platform scope: by machine
+	Run      moments    `json:"run"`
+	Cores    moments    `json:"cores"`
+	Save     moments    `json:"save"`
+	OK       float64    `json:"ok"`   // decayed accepted ends
+	Ends     float64    `json:"ends"` // decayed attributed ends
+	Setup    setupTimes `json:"setup,omitempty"`
+	Prepared setupTimes `json:"prepared,omitempty"`
 }
 
 // window is memory v2's per-pool expected peak state for one work on one
@@ -159,11 +160,8 @@ func (s *State) Clone() *State {
 		out.Routes = make(map[string]*route, len(s.Routes))
 		for k, r := range s.Routes {
 			c := *r
-			c.Setup = make(map[string]*moments, len(r.Setup))
-			for f, m := range r.Setup {
-				m := *m
-				c.Setup[f] = &m
-			}
+			c.Setup = maps.Clone(r.Setup)
+			c.Prepared = maps.Clone(r.Prepared)
 			out.Routes[k] = &c
 		}
 		cloneWindows := func(in map[string]*window) map[string]*window {
@@ -272,22 +270,32 @@ type estimator struct{ *State }
 func (s *State) route(k string) *route {
 	r := s.Routes[k]
 	if r == nil {
-		r = &route{Setup: map[string]*moments{}}
+		r = &route{}
 		s.Routes[k] = r
 	}
 	return r
 }
 
-func (r *route) addSetup(key string, d time.Duration) {
-	if r.Setup == nil {
-		r.Setup = map[string]*moments{}
+// Machine routes key setup by fingerprint, platform routes by machine.
+type setupTimes map[string]moments
+
+func (r *route) setupTimes(prepared bool) setupTimes {
+	if r == nil {
+		return nil
 	}
-	m := r.Setup[key]
-	if m == nil {
-		m = &moments{}
-		r.Setup[key] = m
+	if prepared {
+		return r.Prepared
 	}
+	return r.Setup
+}
+
+func (times *setupTimes) add(key string, d time.Duration) {
+	if *times == nil {
+		*times = setupTimes{}
+	}
+	m := (*times)[key]
 	m.add(d.Seconds())
+	(*times)[key] = m
 }
 
 const jobScope = "\x00j:"
@@ -339,11 +347,16 @@ func (s *State) fold(o *contract.Observation) {
 			r.Save.add(o.SaveSeconds)
 		}
 	}
-	// Setup is staging plus build and check: the build part is learned per
-	// route, staging as the machine's rate (bytes over staging time).
-	if build := o.Setup - o.Staging; accepted && build > 0 {
-		exact.addSetup(o.Fingerprint, build)
-		plat.addSetup(o.Machine, build)
+	// Attaching a prepared environment and starting sidecars still cost time.
+	// Keep those samples separate from launches that had to build or qualify.
+	if launch := o.Setup - o.Staging; accepted && launch > 0 {
+		if o.Prepared {
+			exact.Prepared.add(o.Fingerprint, launch)
+			plat.Prepared.add(o.Machine, launch)
+		} else {
+			exact.Setup.add(o.Fingerprint, launch)
+			plat.Setup.add(o.Machine, launch)
+		}
 	}
 	if o.StagedBytes > 0 && o.Staging > 0 {
 		r := s.Rate[o.Machine]
@@ -481,24 +494,22 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 			return contract.Unknown
 		}
 	}
-	if contract.Prepared(v, m.Ready) {
-		return staging
-	}
-	if exact != nil {
-		if s := exact.Setup[m.Inventory.Fingerprint]; s.known() {
-			return staging + secs(s.mean())
-		}
+	prepared := contract.Prepared(v, m.Ready)
+	if s := exact.setupTimes(prepared)[m.Inventory.Fingerprint]; s.known() {
+		return staging + secs(s.mean())
 	}
 	var w, s1 float64
-	if plat != nil {
-		for _, machine := range slices.Sorted(maps.Keys(plat.Setup)) { // sorted: float sums stay deterministic
-			if s := plat.Setup[machine]; machine != m.ID {
-				w, s1 = w+s.W, s1+s.S1
-			}
+	times := plat.setupTimes(prepared)
+	for _, machine := range slices.Sorted(maps.Keys(times)) { // sorted: float sums stay deterministic
+		if s := times[machine]; machine != m.ID {
+			w, s1 = w+s.W, s1+s.S1
 		}
 	}
 	if w > 0 {
 		return staging + secs(s1/w)
+	}
+	if prepared {
+		return staging
 	}
 	return contract.Unknown
 }

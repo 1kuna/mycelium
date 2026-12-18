@@ -14,6 +14,23 @@ import (
 	"mycelium/v7/store"
 )
 
+func TestPreparedLaunchSurvivesRestart(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("compute"))
+	ref := e.start("m1", "s1")
+	exit := 0
+	if err := e.q.Complete(e.ctx, contract.AttemptResult{
+		Ref: ref, Machine: "m1", Session: "s1", Released: true, Success: true, ExitCode: &exit,
+		Run: time.Minute, Setup: 35 * time.Second, Staging: 5 * time.Second,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	if o := e.lastObs(); !o.Prepared || o.Setup-o.Staging != 30*time.Second {
+		t.Fatalf("lost prepared launch cost: %+v", o)
+	}
+}
+
 func TestPlacementPricesMissingInputs(t *testing.T) {
 	big, small, other := ref(1), ref(2), ref(3)
 	big.SizeBytes, small.SizeBytes, other.SizeBytes = 1000, 1, 1
@@ -69,6 +86,18 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		} else if len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
 			t.Fatalf("expected immediate start when transfer beats waiting: %+v", p.Reasons)
 		}
+	}
+	// The holder's recurring sidecar load can outweigh the transfer saving.
+	launches := slices.Clone(history)
+	for i := range launches {
+		launches[i].Prepared = true
+		launches[i].Fingerprint = inventory.Fingerprint
+		launches[i].Setup += time.Second
+	}
+	launches[1].Setup += 2 * time.Minute
+	fillEstimates(&s, learn.Build(nil, launches, t0))
+	if p := plan.New().Plan(s); len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
+		t.Fatalf("expected faster launch despite missing input: %+v", p.Starts)
 	}
 	s.Jobs[0].Inputs = append(j.Inputs, "unsized-model")
 	fillEstimates(&s, learn.Build(nil, history, t0))
