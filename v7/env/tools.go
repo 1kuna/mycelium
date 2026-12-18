@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -72,6 +73,10 @@ func pinnedTool(name, goos, arch string) (toolRelease, bool) {
 func downloadError(err error) error {
 	var failed *url.Error
 	if errors.As(err, &failed) && failed.Err != nil {
+		// net/http quotes the raw Location header when parsing fails.
+		if strings.Contains(failed.Err.Error(), "?") {
+			return errors.New("invalid redirect or download URL")
+		}
 		return failed.Err
 	}
 	return err

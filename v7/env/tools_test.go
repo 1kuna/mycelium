@@ -84,6 +84,7 @@ func TestPinnedToolFetchFollowsNewHTTPSRedirects(t *testing.T) {
 	for _, tc := range []struct{ name, target, finding string }{
 		{name: "long chain"},
 		{name: "timeout", finding: "TLS handshake timeout"},
+		{name: "malformed", target: "https://example.org/%zz?sig=signed-token", finding: "invalid redirect"},
 		{name: "cycle", target: source, finding: "earlier URL"},
 		{name: "downgrade", target: "http://example.org/tool.tar.gz", finding: "off HTTPS"},
 	} {
