@@ -198,12 +198,17 @@ every piece settles and lists each distinct piece error.
 
 ## Portability gaps
 
-`myce status --sections idle` lists each idle slot (a card or a machine's
-CPU) beside the job that waits while it sits idle, with that job's reason code
-and the idle hours. `opportunity: true` marks a slot the job could use after
-an authoring change; read that job's `variant_advice` for the change.
+`myce status --sections idle` shows the latest plan's cards and CPU pools
+with room beside waiting jobs, including occupied cards with usable shares.
+`opportunity: true` marks room a job could use after an authoring change.
+Read that job's `variant_advice` for the change.
+
+`myce health` shows retained spare-room observations from the last 24 hours
+for variant and placement gaps. Their first and last timestamps establish
+when the planner saw room. Fleet idle hours between those timestamps are unknown.
 
 `myce health --project PROJECT --json` reports each machine's
 `blocked_jobs` by cause and `idle_slot_hours.opportunity` for that project in
-the last 24 hours. Hours count planner observations once per slot within a
-project. Projects can have opportunities on the same slot.
+the last 24 hours when the queue retained a span. Hours summarize those
+recorded spans once per slot within the project. Projects can have
+opportunities on the same slot.

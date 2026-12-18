@@ -31,7 +31,7 @@ func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 	}
 	out := healthOf(v, "")
 	m := out.Machines[0]
-	if m.ID != "m1" || m.Idle.Defect != 3 || m.Idle.Opportunity != 3 || m.Missed["storage_floor"] != 3 ||
+	if m.ID != "m1" || m.Idle != nil || len(m.IdleObserved) != 0 || m.Missed["storage_floor"] != 3 ||
 		m.Refusals["preflight"] != 1 || m.Refusals["upload"] != 1 || len(m.Refusals) != 2 || m.LaunchRefusals["too many open files"] != 2 ||
 		!slices.ContainsFunc(m.Actions, func(a contract.HealthAction) bool { return a.Cause == "storage_floor" && a.Bytes == 30 && a.Jobs == 2 }) {
 		t.Fatalf("unexpected health %+v", m)
@@ -68,9 +68,39 @@ func TestProjectHealthClipsAndDeduplicatesObservedSlotHours(t *testing.T) {
 		t.Fatalf("machines %+v", out.Machines)
 	}
 	m := out.Machines[0]
-	if m.Idle.Opportunity != 6 || !slices.Equal(m.BlockedJobs[contract.CapacityPin], []string{"pruned-job"}) ||
+	if m.Idle == nil || m.Idle.Opportunity != 6 || len(m.IdleObserved) != 0 || !slices.Equal(m.BlockedJobs[contract.CapacityPin], []string{"pruned-job"}) ||
 		!slices.Equal(m.BlockedJobs[contract.CapacityVariant], []string{"retained"}) {
 		t.Fatalf("health %+v", m)
+	}
+}
+
+func TestFleetHealthDeduplicatesRecordedIdleObservations(t *testing.T) {
+	ago := func(h int) time.Time { return t0.Add(-time.Duration(h) * time.Hour) }
+	spell := func(machine, project, slot string, from, through int) contract.CapacityMiss {
+		return contract.CapacityMiss{Machine: machine, Project: project, Slot: slot, Since: ago(from), At: ago(through)}
+	}
+	v := contract.View{
+		At: t0,
+		CapacityHistory: []contract.CapacityMiss{
+			spell("m1", "alpha", "cuda:0", 27, 20),
+			spell("m1", "beta", "cuda:0", 23, 5),
+			spell("m1", "beta", "cpu", 10, 10),
+			spell("expired", "alpha", "cpu", 27, 25),
+			{Machine: "m1", Job: "miss", Project: "alpha", Cause: contract.CapacityPin, At: ago(1)},
+		},
+		CapacitySpells: []contract.CapacityMiss{
+			spell("m1", "beta", "cuda:0", 23, 5),
+			spell("m1", "alpha", "cuda:0", 4, -1),
+		},
+	}
+	out := healthOf(v, "")
+	want := []contract.IdleObservation{
+		{Slot: "cpu", First: ago(10), Last: ago(10)},
+		{Slot: "cuda:0", First: ago(23), Last: ago(4)},
+	}
+	if len(out.Machines) != 1 || out.Machines[0].Idle != nil ||
+		!slices.Equal(out.Machines[0].IdleObserved, want) {
+		t.Fatalf("unexpected fleet evidence %+v", out.Machines)
 	}
 }
 

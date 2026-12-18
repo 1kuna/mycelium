@@ -103,16 +103,33 @@ can retry from the last accepted checkpoint. The original machine keeps the
 reservation until the custodian confirms release. See the
 [custody model](v7/custody-model.md).
 
-## Idle device or CPU pool hours while compatible work waited
+## Spare room for waiting work
 
-`myce status --sections idle` covers the last 168 hours. `idle.slots` gives each
-accelerator and CPU pool hours `busy`, `busy_with_work_waiting`,
-`idle_with_work_waiting`, `idle_no_demand`, `held` and `unknown`, with the
-cause of waiting where known (memory, CPU, disk, staging, storage,
-preparation, target, maintenance, fairness). Its totals are MY-52's first
-and third measures: `idle_card_hours_while_work_waited` and
-`non_production_gpu_busy_share`, the busy share of accelerator time outside
-production work.
+`myce status --sections idle` shows the latest placement plan. `idle.slots`
+lists cards and CPU pools beside a waiting job, the planner's classification
+and an estimate of the current wait's duration. `idle.devices` diagnoses
+unoccupied cards and CPU pools with free cores. A card in use can also appear
+in `idle.slots` when its remaining share can fit more work.
+
+`myce health` reports retained spare-room observations from the last 24
+hours. In JSON, `idle_opportunities_observed` lists the first and last
+recorded observations in the window for each card or CPU pool on a machine.
+The same slot appears once even when several projects could use it. A slot
+can still appear after demand clears. Project and job identities are omitted
+from these observations. The fleet report omits `idle_slot_hours`.
+Project-scoped health still summarizes that project's recorded opportunity
+spans when available.
+
+The retained planner spells cover opportunities that an author could open
+by adding a variant or relaxing restrictive placement. They store the first
+and last observations of each spell. The queue also retains job-level block
+observations and attempt times. These records cannot establish continuous
+usable capacity between observations, which decisions missed a feasible
+start, or how much time slots spent busy, held, idle without demand, or
+unobserved. An empty observation list means the queue has no evidence for
+that machine in the window. Historical fleet idle hours require collection
+of slot fit and classification over time, with explicit coverage across
+missing samples and restarts.
 
 ## Attempt publication timings
 

@@ -46,6 +46,10 @@ func health(ctx context.Context, s stdio, args []string) error {
 			return errors.New("queue did not return project-scoped health")
 		}
 	} else {
+		// Older queues returned a latest-plan estimate in this field.
+		for i := range report.Machines {
+			report.Machines[i].Idle = nil
+		}
 		addLocalProcesses(&report, auth.config, c.Queue())
 	}
 	if *asJSON {
@@ -89,6 +93,7 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		}
 	} else {
 		fmt.Fprintf(&text, "Capacity evidence for the last %.0f h. Eligible jobs are counted individually and may share the same capacity.\n", window)
+		fmt.Fprintln(&text, "Spare-room observations cover recorded variant or placement gaps. Historical idle hours and planner defect hours are unknown.")
 	}
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
@@ -133,8 +138,16 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	}
 	for _, m := range report.Machines {
 		if report.Project == "" {
-			fmt.Fprintf(&text, "\n%s  idle device or CPU pool hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
-				m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)
+			fmt.Fprintf(&text, "\n%s\n", m.ID)
+			if len(m.IdleObserved) == 0 {
+				fmt.Fprintln(&text, "  Historical spare-room observations unavailable.")
+			}
+			for _, slot := range m.IdleObserved {
+				fmt.Fprintf(&text, "  %s had room for waiting work, last observed %s ago.\n",
+					slot.Slot, max(0, report.Now.Sub(slot.Last)).Round(time.Second))
+			}
+		} else if m.Idle == nil {
+			fmt.Fprintf(&text, "\n%s  historical idle capacity for these gaps unknown\n", m.ID)
 		} else {
 			fmt.Fprintf(&text, "\n%s  %.2f idle device or CPU pool hours these gaps kept you from\n", m.ID, m.Idle.Opportunity)
 		}
