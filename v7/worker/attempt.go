@@ -1043,6 +1043,10 @@ func (w *worker) admitSetup(a *attempt) error {
 			return a.launchCtx.Err()
 		case <-reading:
 		case <-w.clock.After(period):
+			w.mu.Lock()
+			a.refusedSequence = w.sample.Sequence
+			w.mu.Unlock()
+			return contract.ErrLaunchRAM
 		}
 	}
 	return w.admitStart(a)

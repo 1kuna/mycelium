@@ -1158,6 +1158,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	inv, retain := w.inventory, !w.noRetainedData
 	var ready, cached []string
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
+	setupRead := w.setupRead
 	w.memoryProbes++
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
@@ -1197,6 +1198,10 @@ func (w *worker) observe(ctx context.Context, full bool) {
 			w.diskReady, w.diskCached = ready, cached
 		}
 		w.applyLocked(s, full, idle && generation == w.owners.generation)
+		if setupRead != nil && setupRead == w.setupRead && !s.MemoryStale {
+			close(setupRead)
+			w.setupRead = nil
+		}
 	}
 	if !full {
 		s, err := w.cfg.Prober.Memory(ctx, procs)
@@ -1310,10 +1315,6 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	}
 	if paired {
 		w.memoryGeneration = w.probeGeneration
-		if w.setupRead != nil {
-			close(w.setupRead)
-			w.setupRead = nil
-		}
 		if w.cfg.Cluster != "" {
 			s.Sequence = w.sample.Sequence + 1
 		}

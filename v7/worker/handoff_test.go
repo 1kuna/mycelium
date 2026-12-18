@@ -552,6 +552,7 @@ type admissionRunner struct {
 	h                  *harness
 	dropAt             string
 	pressureAt         string
+	inFlight           chan struct{}
 	holdCheck          bool
 	check              *fakeProc
 	prepared, released []string
@@ -571,6 +572,12 @@ func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (cont
 	if r.pressureAt == cmd {
 		r.h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
 		r.h.w.observe(r.h.ctx, false)
+		if r.inFlight != nil {
+			r.h.prober.gate = r.inFlight
+			r.h.prober.entered = make(chan struct{}, 1)
+			go r.h.w.observe(r.h.ctx, false)
+			<-r.h.prober.entered
+		}
 	}
 	if err := s.ReleaseSupervisor(p.Custody(), func() error {
 		r.released = append(r.released, cmd)
@@ -649,11 +656,14 @@ func TestSharedQualificationRAM(t *testing.T) {
 }
 
 func TestQualificationPressure(t *testing.T) {
-	for _, outcome := range []string{"clear", "persistent", "less room", "timeout", "cancel"} {
+	for _, outcome := range []string{"clear", "persistent", "less room", "timeout", "cancel", "in flight"} {
 		t.Run(outcome, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h, api := replicatedWorker(t)
 				runner := &admissionRunner{h: h, pressureAt: "check"}
+				if outcome == "in flight" {
+					runner.inFlight = make(chan struct{})
+				}
 				h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
 				api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
 				h.cycle()
@@ -662,6 +672,15 @@ func TestQualificationPressure(t *testing.T) {
 					t.Fatalf("expected suspended check after setup, released=%v", runner.released)
 				}
 				switch outcome {
+				case "in flight":
+					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
+					close(runner.inFlight)
+					synctest.Wait()
+					if len(runner.released) != 1 || h.phase(ref1, contract.PhaseRefused)() {
+						t.Fatal("a probe already in progress decided admission")
+					}
+					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
+					h.w.observe(h.ctx, false)
 				case "cancel":
 					h.w.attempts[ref1].stopLaunch()
 					synctest.Wait()
