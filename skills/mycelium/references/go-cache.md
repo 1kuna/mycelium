@@ -1,0 +1,78 @@
+# Warm Go build cache
+
+Go jobs start with an empty build cache in the attempt's scratch folder, so
+every attempt recompiles the standard library and dependencies. A trusted
+project can opt in to a read-only seed of compiled packages. Each attempt
+gets its own copy, verified against a digest in the entry, so nothing a job
+writes reaches the seed, another job or a later build.
+
+On an M-series Mac with Go 1.25.6, `go vet` over three Mycelium packages took
+3.4–3.6 s with an empty cache and 0.75–0.79 s with a seed packed from it. A
+separate standard-library program built in 3.0–3.5 s cold and 0.77–0.81 s
+from the same seed. Each seeded time includes 0.5 s to clone and verify the
+122 MiB seed.
+
+## Use it
+
+1. Copy `scripts/go-cache-seed.py` from the installed skill folder (for
+   example `~/.claude/skills/mycelium/scripts/`) into the project and commit it.
+   It needs only Python 3.9 or newer and `go` on Linux or macOS.
+2. On a trusted machine, from a reviewed commit, compile what the jobs build:
+
+   ```sh
+   python3 scripts/go-cache-seed.py pack .cache/gocache-linux-amd64.tar.gz -- go test -run '^$' ./...
+   ```
+
+   Use the same toolchain, OS and architecture as the target workers and the
+   same build flags as the job, such as `-race` or `CGO_ENABLED`. Make one seed
+   per target. `pack` prints the `shared_inputs` block and the `--tree` digest.
+3. Keep the seed out of Git (ignore `.cache/`). Declare it in the entry with
+   its digest and wrap the command:
+
+   ```yaml
+   entries:
+     test-linux-amd64:
+       class: test
+       targets: [{os: linux, arch: amd64, platform: cpu}]
+       run:
+         command: [python3, scripts/go-cache-seed.py, exec, --tree, TREE_SHA256,
+                   --, go, test, -count=1, ./...]
+       shared_inputs:
+         gocache: {local: .cache/gocache-linux-amd64.tar.gz, sha256: ARCHIVE_SHA256,
+                   size_bytes: N, archive: tar.gz, unpacked_bytes: M}
+   ```
+
+   `myce run --entry` uploads the file with the submission and refuses a
+   file whose digest differs. A seed on the NAS uses `nas: PATH` in place of
+   `local`. Make one entry per target, since each seed serves one OS and
+   architecture.
+
+## What it guarantees
+
+- The worker verifies the archive's SHA-256 and unpacks it once per host.
+  `exec` copies it into `$MYCE_SCRATCH_DIR/go-build`. It uses APFS clones on
+  macOS and reflinks on Linux filesystems that support them, and copies
+  otherwise. The copy is removed with the attempt.
+- `exec` checks every file in its private copy against `--tree` before it runs
+  the command. A missing, added, changed or symlinked entry exits 3 without
+  running the command. Another job on the host can't change a build.
+- A seed for another Go version, OS or architecture leaves the cache empty
+  and says so on stderr. The build still runs, uncached.
+- Seeds never hold test results (`pack` adds `-count=1`), so tests always run.
+- `exec` adds `-trimpath` to `GOFLAGS`, which `pack` also uses. Go then keys
+  packages by module path and version instead of their folder, so the seed
+  matches in every attempt folder and other projects' builds. A build without
+  `-trimpath` matches nothing in the seed.
+
+## Limits
+
+- Trust: anyone who can produce a seed can put compiled code into your builds.
+  Pack seeds only on machines and commits you trust. A seed made by a job's
+  own output is not trusted.
+- Paths in binaries and stack traces are module-relative because of
+  `-trimpath`.
+- An old seed only misses, it never gives wrong results. Repack when the Go
+  version or many dependencies change.
+- Disk: without clone support the copy uses the seed's `unpacked_bytes` in
+  scratch, in addition to the build's own use.
+- Windows is not supported.

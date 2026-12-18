@@ -138,6 +138,7 @@ step selector-regressions python3 scripts/test-gate-related.py
 step dev-regressions python3 scripts/test-dev.py
 step deploy-regressions python3 scripts/test-v7-deploy.py
 step profile-regressions python3 scripts/test-go-test-profile.py
+step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
 step build go build -o "$scratch/myce" ./v7/cmd
 if [[ -x $scratch/myce ]]; then
   export MYCE_TEST_CLI="$scratch/myce"

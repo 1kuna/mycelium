@@ -62,7 +62,8 @@ the workflow run.
 
 On Mycelium workers, gates and the Go test profile put the Go build cache and
 compiler scratch in `MYCE_SCRATCH_DIR`. The worker owns that directory for the
-life of the attempt. Local gates and the Go test profile share Go's configured
+life of the attempt. Trusted Go jobs can start from a digest-pinned seed
+([warm Go build cache](../skills/mycelium/references/go-cache.md)). Local gates and the Go test profile share Go's configured
 build cache under a filesystem lock. They trim allocated cache objects to
 15 GiB before each run and again on normal exit. The next startup trim covers
 objects left by an interrupted run.
