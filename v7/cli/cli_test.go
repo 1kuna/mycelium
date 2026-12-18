@@ -84,6 +84,9 @@ func TestCLIGolden(t *testing.T) {
 		{name: "run out output", args: []string{"run", "--out", filepath.Join(dir, "o"), "--output", "r.txt", "--", "sh", "-c", "echo hi > r.txt"},
 			setup: func(f *fakeAPI) { f.finish = succeed(f, map[string]string{"r.txt": "hi\n"}) }, stdout: "hi\n", stderr: "outputs verified: 1 file(s)",
 			checkFile: [2]string{filepath.Join(dir, "o", "r.txt"), "hi\n"}},
+		{name: "run summary with out keeps logs out of the outcome", args: []string{"run", "--summary", "--out", filepath.Join(dir, "quiet"), "--output", "r.txt", "--", "true"},
+			setup:  func(f *fakeAPI) { f.finish = succeed(f, map[string]string{"r.txt": "hi\n"}) },
+			stderr: jobID + " succeeded. outputs verified: 1 file(s)", checkFile: [2]string{filepath.Join(dir, "quiet", "r.txt"), "hi\n"}},
 		{name: "run out without output", args: []string{"run", "--out", "o", "--", "true"}, stderr: "--out requires --output", code: 64},
 		{name: "run wait detach", args: []string{"run", "--wait", "--detach", "--", "true"}, stderr: "require an attached run", code: 64},
 		{name: "run wait explicit notify", args: []string{"run", "--wait", "--notify", "orch-1", "--", "true"}, stderr: "require an attached run", code: 64},
@@ -124,7 +127,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "health json", args: []string{"health", "--json"}, setup: capacityFixture, stdout: `~"historical_requests_eligible":1`},
 		{name: "status usage", args: []string{"status", "a", "b"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
-		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stdout: "job4cccc succeeded\njob5dddd failed\n", stderr: "one or more jobs failed", code: 1},
+		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "1 succeeded, 1 failed or cancelled\njob5dddd failed; next: check myce status job5dddd", code: 1},
 		{name: "wait unknown", args: []string{"wait", "missing", "--timeout", "2s"}, stderr: contract.CodeJobUnknown, code: 2},
 		{name: "wait usage", args: []string{"wait"}, stderr: "wait requires at least one job ID", code: 2},
 		{name: "result", args: []string{"result", "job4", "--out", filepath.Join(dir, "res")}, setup: func(f *fakeAPI) {
@@ -245,7 +248,7 @@ func TestConcurrentReceipts(t *testing.T) {
 		var out, stderr bytes.Buffer
 		s := stdio{strings.NewReader(""), &out, &stderr}
 		a := &authority{queue: srv.URL, token: token, err: &stderr}
-		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, "", false, false, "")
+		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, "", false, false, false, "")
 		var r receipt
 		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
 			t.Errorf("key %s: %v, %s %s", key, err, out.String(), stderr.String())
@@ -305,7 +308,7 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 		}
 		want += "; next: fixture action"
 		for _, args := range [][]string{
-			{"status", jobID}, {"status"}, {"health"}, {"wait", jobID}, {"run", "--wait", "--", "true"}, {"logs", "--follow", jobID},
+			{"status", jobID}, {"status"}, {"health"}, {"wait", "--verbose", jobID}, {"run", "--wait", "--", "true"}, {"logs", "--follow", jobID},
 			{"extension", "check", "--gpu", "cpu", "--host", "m1", "fixture@1"},
 		} {
 			t.Run(reason.Code+"/"+strings.Join(args, " "), func(t *testing.T) {
@@ -459,8 +462,8 @@ func TestWaitAcrossProtocolBatches(t *testing.T) {
 	}))
 	defer server.Close()
 	out, diagnostic, code := runCLI(t, server.URL, "", append([]string{"wait"}, ids...)...)
-	if code != 0 || polls != 3 || strings.Count(out, " succeeded") != len(ids) {
-		t.Fatalf("exit %d, polls %d, successes %d: %.160s", code, polls, strings.Count(out, " succeeded"), diagnostic)
+	if code != 0 || polls != 3 || out != "257 succeeded, 0 failed or cancelled\n" || diagnostic != "" {
+		t.Fatalf("exit %d, polls %d: %q %q", code, polls, out, diagnostic)
 	}
 }
 
@@ -502,12 +505,105 @@ func TestWaitStallIsNotAJobFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 	out, diagnostic, code := runCLI(t, srv.URL, "", "wait", "demo", "--timeout", "5s")
-	if code != 0 || out != "demo succeeded\n" || !strings.Contains(diagnostic, "still waiting") {
+	if code != 0 || out != "demo succeeded\n" || diagnostic != "" {
 		t.Fatalf("recovered wait exit %d: %q %q", code, out, diagnostic)
 	}
 	out, diagnostic, code = runCLI(t, srv.URL, "", "wait", "demo", "--timeout", "100ms")
 	if code != 3 || out != "" || !strings.Contains(diagnostic, "wait timed out") || strings.Contains(diagnostic, "jobs failed") {
 		t.Fatalf("timed out wait exit %d: %q %q", code, out, diagnostic)
+	}
+}
+
+func TestAgentWaitDownloadsFanOutAfterReconnectAndPeerFailures(t *testing.T) {
+	f, _ := newFake(t)
+	const parent, downstream, cancelled = "parent-job", "downstream-job", "cancelled-job"
+	f.add(contract.Job{ID: parent, State: contract.StateSucceeded, FanOut: &contract.FanOutState{
+		Children: []string{"child-a", "child-b"},
+		Results: map[string]contract.PieceResult{
+			"a": {OutputRefs: contract.FileManifest{"report.txt": f.put("first")}},
+			"b": {OutputRefs: contract.FileManifest{"report.txt": f.put("second")}},
+		},
+	}})
+	var disconnected atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/wait" {
+			if !strings.HasPrefix(r.URL.Path, "/api/files/blobs/") && r.URL.Path != "/api/jobs/"+parent {
+				t.Errorf("unexpected result lookup %s", r.URL.Path)
+			}
+			f.ServeHTTP(w, r)
+			return
+		}
+		var req contract.WaitRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if req.After[parent] > 0 && !disconnected.Swap(true) {
+			refuse(w, http.StatusServiceUnavailable, "queue_restarting")
+			return
+		}
+		rows := map[string]contract.WaitState{
+			parent:     {ID: parent, State: contract.StateRunning, Revision: 1, Reason: "first piece accepted"},
+			downstream: {ID: downstream, State: contract.StateQueued, Revision: 1, Reason: "waiting_on_upstream"},
+			cancelled:  {ID: cancelled, State: contract.StateRunning, Revision: 1},
+		}
+		if req.After[parent] > 0 {
+			for _, id := range req.IDs {
+				if req.After[id] != 1 {
+					t.Errorf("lost revision on reconnect: %+v", req)
+				}
+			}
+			rows[parent] = contract.WaitState{ID: parent, State: contract.StateSucceeded, Revision: 2}
+			rows[downstream] = contract.WaitState{ID: downstream, State: contract.StateFailed, Revision: 2,
+				Reason: "report parser exited", Next: "fix the parser"}
+			rows[cancelled] = contract.WaitState{ID: cancelled, State: contract.StateCancelled, Revision: 2}
+		}
+		var wait contract.WaitReply
+		for _, id := range req.IDs {
+			wait.Jobs = append(wait.Jobs, rows[id])
+		}
+		send(w, wait)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	out, diagnostic, code := runCLI(t, srv.URL, "", "wait", "--timeout", "10s", "--out", dir, parent, downstream, cancelled)
+	for piece, expected := range map[string]string{"a": "first", "b": "second"} {
+		data, err := os.ReadFile(filepath.Join(dir, parent, piece, "report.txt"))
+		if err != nil || string(data) != expected {
+			t.Errorf("piece %s: %q, %v", piece, data, err)
+		}
+	}
+	if code != 1 || out != "" || !disconnected.Load() || strings.Count(diagnostic, "1 succeeded, 2 failed or cancelled") != 1 ||
+		!strings.Contains(diagnostic, "Outputs verified: 2 file(s)") || !strings.Contains(diagnostic, "next: fix the parser") ||
+		!strings.Contains(diagnostic, cancelled+" cancelled") || strings.Contains(diagnostic, "first piece") ||
+		strings.Contains(diagnostic, "waiting_on_upstream") || strings.Contains(diagnostic, "still waiting") {
+		t.Fatalf("exit %d: %q %q", code, out, diagnostic)
+	}
+}
+
+func TestAgentWaitReturnsOneInterventionAndCanReattach(t *testing.T) {
+	f, url := newFake(t)
+	hold := func(code, next string) *contract.Hold {
+		return contract.Reason{Code: code, Owner: contract.OwnerYou, Detail: "fixture", Next: next}.Hold()
+	}
+	f.add(contract.Job{ID: "parent", State: contract.StateQueued, PieceHolds: []contract.PieceHold{
+		{Count: 2, Hold: *hold(contract.ReasonCantRunAnywhere, "add a variant")},
+		{Count: 1, Hold: *contract.Reason{Code: contract.ReasonRetrying, Owner: contract.OwnerMycelium}.Hold()},
+	}})
+	f.add(contract.Job{ID: "peer", State: contract.StatePaused, Hold: hold(contract.ReasonNeedsYou, "fix the inputs")})
+	out, diagnostic, code := runCLI(t, url, "", "wait", "parent", "peer")
+	if code != 5 || out != "" || strings.Count(diagnostic, "Action needed") != 1 ||
+		!strings.Contains(diagnostic, "parent (2 pieces)") || !strings.Contains(diagnostic, "next: add a variant") ||
+		!strings.Contains(diagnostic, "next: fix the inputs") || strings.Contains(diagnostic, "retrying") {
+		t.Fatalf("exit %d: %q %q", code, out, diagnostic)
+	}
+	f.mu.Lock()
+	f.jobs["parent"].State, f.jobs["parent"].PieceHolds = contract.StateSucceeded, nil
+	f.jobs["peer"].State, f.jobs["peer"].Hold = contract.StateSucceeded, nil
+	f.mu.Unlock()
+	out, diagnostic, code = runCLI(t, url, "", "wait", "parent", "peer")
+	if code != 0 || diagnostic != "" || out != "2 succeeded, 0 failed or cancelled\n" {
+		t.Fatalf("reattach exit %d: %q %q", code, out, diagnostic)
 	}
 }
 
