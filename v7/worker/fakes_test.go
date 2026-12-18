@@ -241,6 +241,7 @@ type fakeProc struct {
 	frozen     bool
 	background bool
 	thaws      int
+	treeExit   time.Time
 	started    time.Time
 	killHold   <-chan struct{} // test can withhold exact exit after a kill
 	verified   bool            // runtime has checked the live process identity
@@ -248,6 +249,12 @@ type fakeProc struct {
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
 	return &fakeProc{ref: ref, dirs: dirs, ev: ev, done: make(chan contract.Exit, 1), started: time.Now()}
+}
+
+func (p *fakeProc) TreeExitAt() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.treeExit
 }
 
 func (p *fakeProc) exit(e contract.Exit) {

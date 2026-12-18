@@ -103,6 +103,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
 		o.Prepared = !q.legacyPlacement && !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
 		a.Peaks = res.Peaks
+		if !q.legacyPlacement && max(len(a.Devices), a.DeviceCount) == 1 && !a.Whole && res.DeviceOverlap != nil &&
+			*res.DeviceOverlap >= 0 && *res.DeviceOverlap <= res.Run {
+			o.DeviceOverlap = res.DeviceOverlap
+		}
 		a.PeakSamples = mergePeakSamples(a.PeakSamples, res.PeakSamples, a.Expected)
 		recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
 		if res.MemoryAtStop != nil && cause != nil && cause.RAMAtReserve {

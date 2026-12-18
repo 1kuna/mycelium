@@ -13,6 +13,7 @@ import (
 
 // route is one way a job can run: one variant on one machine.
 type route struct {
+	peers         int // predicted co-runners for a measured single-device route
 	fill          []uint8
 	greedy        *bool
 	available     []uint8
@@ -193,7 +194,7 @@ func (p *pass) startOptions(r *route) []*route {
 			on.devices = slices.Clone(r.devices)
 			on.devices[i] = d.d.ID
 			slices.Sort(on.devices)
-			check := p.checkFences(&on, p.now)
+			check := p.checkFences(&on, p.now, nil)
 			if check.refused == nil {
 				on.backfill = check.backfill
 				out = append(out, &on)
@@ -429,6 +430,35 @@ func (p *pass) forecast(r *route) {
 	r.fence, r.backfill = p.fenceOf(r, g)
 }
 
+// Count running peers and grants made earlier in this pass. A forecast
+// excludes holders already released at the proposed start.
+func (m *machine) devicePeers(id string, gone gone) int {
+	n := 0
+	for _, h := range m.holders {
+		if (gone == nil || !gone(h)) && slices.Contains(h.devices, id) {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *route) priceDevice(g gone) {
+	if r.est.DeviceTiming.Shared == 0 || len(r.devices) != 1 || r.wholeDev {
+		return
+	}
+	r.peers = r.m.devicePeers(r.devices[0], g)
+	r.est = deviceEstimate(r.est, r.peers)
+}
+
+func deviceEstimate(e contract.Estimate, peers int) contract.Estimate {
+	if peers > 0 {
+		e.Duration, e.Spread = e.DeviceTiming.Shared, e.DeviceTiming.SharedSpread
+	} else {
+		e.Duration, e.Spread = e.DeviceTiming.Solo, e.DeviceTiming.SoloSpread
+	}
+	return e
+}
+
 // custodyBlock names the reservations a route needs released by their
 // custodian. The counterfactual identifies the blockers without promising a
 // start time or fencing the capacity of a route that may never open.
@@ -510,7 +540,7 @@ func (r *route) sizeDevices() string {
 func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	m := r.m
 	start := r.startOr(p.soon(m))
-	first := p.checkFences(r, start)
+	first := p.checkFences(r, start, g)
 	if !first.tryCards || r.width == 0 {
 		return first.refused, first.backfill
 	}
@@ -524,7 +554,7 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 		if slices.Equal(r.devices, tried) {
 			continue
 		}
-		next := p.checkFences(r, start)
+		next := p.checkFences(r, start, g)
 		if !next.tryCards {
 			return next.refused, next.backfill
 		}
@@ -534,9 +564,11 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	}
 	if bfSet != nil {
 		r.devices = bfSet
+		r.priceDevice(g)
 		return nil, true
 	}
 	r.devices = tried
+	r.priceDevice(g)
 	return first.refused, false
 }
 
@@ -548,7 +580,8 @@ type fenceCheck struct {
 
 // The selected cards already fit the route, now or after forecast
 // releases. Only a live start can compete with the opening prefix.
-func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
+func (p *pass) checkFences(r *route, start time.Time, g gone) fenceCheck {
+	r.priceDevice(g)
 	m, yield := r.m, r.j.yield
 	openings := r.fits && len(p.claims) > 0 && p.limit(r.j) == ""
 	if !openings && len(m.fences) == 0 && yield == nil {
@@ -578,7 +611,7 @@ func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
 		}
 		if !m.fitsHost(f.r, f.released) {
 			if !p.movableBackfill(r, f, start) {
-				return fenceCheck{refused: f}
+				return fenceCheck{refused: f, tryCards: r.peers > 0}
 			}
 			hostBackfill = true
 			continue
@@ -833,6 +866,38 @@ func clearlyBetter(a, b cost) bool {
 // best takes the routes no other route is clearly better than, and breaks
 // the tie by today's order. why says what decided it.
 func (p *pass) best(rs []*route) (*route, string) {
+	// Preserve ranked starts before comparing measured contention costs.
+	if len(rs) > 1 && slices.ContainsFunc(rs, func(r *route) bool {
+		return r.startable() && r.est.DeviceTiming.Shared > 0
+	}) {
+		least := math.MaxInt
+		for _, r := range rs {
+			least = min(least, r.j.v.Refused[r.m.v.ID])
+		}
+		if p.shadowRoom == nil {
+			p.indexShadow()
+		}
+		best := map[bool][]uint8{}
+		for _, r := range rs {
+			if !r.startable() || r.j.v.Refused[r.m.v.ID] != least {
+				continue
+			}
+			if !p.greedyFillsPrefix(r) {
+				r.fill = p.assignedFill(r)
+			}
+			if fill := r.fill; slices.Compare(fill, best[r.backfill]) > 0 {
+				best[r.backfill] = fill
+			}
+		}
+		kept := slices.DeleteFunc(slices.Clone(rs), func(r *route) bool {
+			return r.startable() && r.j.v.Refused[r.m.v.ID] == least &&
+				slices.Compare(r.fill, best[r.backfill]) < 0
+		})
+		if len(kept) == 1 {
+			return kept[0], "starts more work in rank order"
+		}
+		rs = kept
+	}
 	return p.pick(rs, p.tieKey)
 }
 
@@ -910,6 +975,11 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 	}
 	if c := compareBool(a.backfill, b.backfill); c != 0 {
 		return c, "avoids fenced room"
+	}
+	if a.m == b.m && a.vi == b.vi {
+		if c := cmp.Compare(a.peers, b.peers); c != 0 {
+			return c, "less measured device contention"
+		}
 	}
 	if c := cmp.Compare(a.m.scarcity, b.m.scarcity); c != 0 {
 		return c, "least scarce machine"

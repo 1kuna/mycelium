@@ -56,6 +56,7 @@ type attempt struct {
 	writing         chan struct{} // non-nil while a replicated record is being synced
 	rec             record
 	phase           contract.AttemptPhase
+	deviceUse       deviceUse
 	mainAt          *time.Time // when the command itself began (Process.Started); nil until it has
 	cause           *contract.Cause
 	refusalLog      []byte
@@ -140,6 +141,81 @@ func (a *attempt) mainStarted() *time.Time {
 // live reports whether the attempt still holds a process tree the worker controls.
 func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
+}
+
+// deviceUse counts the union of overlapping process lifetimes, excluding
+// staging, result publication and time spent waiting for a launch permit.
+// Changes happen under worker.mu at process start, adoption and exact exit.
+type deviceUse struct {
+	active, observed, uncertain bool
+	peers                       int
+	since                       time.Time
+	overlap                     time.Duration
+}
+
+func (w *worker) beginDeviceUse(a *attempt, observed bool) {
+	if len(a.launch.Devices) == 0 || a.launch.WholeDevices {
+		return
+	}
+	w.retireDeviceUses()
+	_, timed := a.proc.(treeTiming)
+	a.deviceUse = deviceUse{active: true, observed: len(a.launch.Devices) == 1, uncertain: !observed || !timed}
+	w.changeDevicePeers(a, 1, w.clock.Now())
+}
+
+// Only runtimes that expose exit before log drain can establish sharing.
+// An adopted tree can already be gone when its handle is returned.
+type treeTiming interface {
+	TreeExitAt() time.Time
+}
+
+// Retire exits in timestamp order before any new start or settlement.
+// worker.mu serializes these boundaries. A slow log reader can delay Done
+// for several peers, but cannot extend their shared interval.
+func (w *worker) retireDeviceUses() {
+	type ended struct {
+		a  *attempt
+		at time.Time
+	}
+	var exits []ended
+	for _, a := range w.attempts {
+		if proc, ok := a.proc.(treeTiming); ok && a.deviceUse.active {
+			if at := proc.TreeExitAt(); !at.IsZero() {
+				exits = append(exits, ended{a, at})
+			}
+		}
+	}
+	slices.SortFunc(exits, func(a, b ended) int { return a.at.Compare(b.at) })
+	for _, exit := range exits {
+		w.endDeviceUse(exit.a, exit.at)
+	}
+}
+
+func (w *worker) endDeviceUse(a *attempt, at time.Time) {
+	w.changeDevicePeers(a, -1, at)
+	a.deviceUse.active = false
+}
+
+func (w *worker) changeDevicePeers(a *attempt, delta int, now time.Time) {
+	for _, peer := range w.attempts {
+		if peer == a || !peer.deviceUse.active || !slices.ContainsFunc(a.launch.Devices, func(id string) bool {
+			return slices.Contains(peer.launch.Devices, id)
+		}) {
+			continue
+		}
+		if a.deviceUse.uncertain || peer.deviceUse.uncertain {
+			a.deviceUse.observed, peer.deviceUse.observed = false, false
+		}
+		for _, use := range []*deviceUse{&a.deviceUse, &peer.deviceUse} {
+			if use.peers == 0 {
+				use.since = now
+			}
+			use.peers += delta
+			if use.peers == 0 {
+				use.overlap += max(0, now.Sub(use.since))
+			}
+		}
+	}
 }
 
 func privateLaunch(l *contract.Launch) {
@@ -770,6 +846,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
+	w.beginDeviceUse(a, true)
 	if untrack != nil {
 		defer untrack()
 	}
@@ -1223,6 +1300,18 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 // and upload outputs (or keep_on_failure files). The result is recorded in
 // custody before delivery so a restart still sends it.
 func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
+	w.mu.Lock()
+	end := exit.At
+	if end.IsZero() {
+		end = w.clock.Now()
+	}
+	if a.deviceUse.active {
+		w.retireDeviceUses()
+		if a.deviceUse.active {
+			w.endDeviceUse(a, end)
+		}
+	}
+	w.mu.Unlock()
 	close(a.exited)
 	if a.pubStop != nil {
 		a.pubStop()
@@ -1247,6 +1336,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	res := w.baseResult(a)
 	res.RefusedDisk = a.refusedDisk
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
+	if a.deviceUse.observed && !a.deviceUse.uncertain && end.After(a.rec.StartedAt) {
+		res.Run = end.Sub(a.rec.StartedAt)
+		overlap := a.deviceUse.overlap
+		res.DeviceOverlap = &overlap
+	}
 	w.mu.Unlock()
 	w.poke()
 	if a.ctx.Err() != nil {

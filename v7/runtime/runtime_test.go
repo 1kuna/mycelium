@@ -305,6 +305,35 @@ func TestExitCodeAndLogs(t *testing.T) {
 	}
 }
 
+func TestTreeExitPrecedesBlockedLogRelay(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	s := spec(t, "echo finished")
+	s.Logs = writer
+	proc := start(t, New(Config{}), s).(*process)
+	select {
+	case <-proc.gone:
+		if proc.TreeExitAt().IsZero() {
+			t.Fatal("missing exit time")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("blocked log relay hid process exit")
+	}
+	select {
+	case <-proc.finished:
+		t.Fatal("reported completion before draining logs")
+	default:
+	}
+	buf := make([]byte, len("finished\n"))
+	if _, err := io.ReadFull(reader, buf); err != nil || string(buf) != "finished\n" {
+		t.Fatalf("relay returned %q: %v", buf, err)
+	}
+	if exit := waitExitOf(t, proc, 10*time.Second); !exit.At.Equal(proc.TreeExitAt()) {
+		t.Fatalf("exit time changed during log drain: %v", exit.At)
+	}
+}
+
 func TestInstallerLogsAreStreamedWithoutSpool(t *testing.T) {
 	var logs logBuf
 	s := spec(t, "echo private-installer-output >&2; exit 3")

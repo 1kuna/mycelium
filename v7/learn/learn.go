@@ -35,10 +35,14 @@ type moments struct {
 }
 
 func (m *moments) add(x float64) {
-	m.W = m.W*decay + 1
-	m.W2 = m.W2*decay*decay + 1
-	m.S1 = m.S1*decay + x
-	m.S2 = m.S2*decay + x*x
+	m.addWeighted(x, 1)
+}
+
+func (m *moments) addWeighted(x, weight float64) {
+	m.W = m.W*decay + weight
+	m.W2 = m.W2*decay*decay + weight*weight
+	m.S1 = m.S1*decay + weight*x
+	m.S2 = m.S2*decay + weight*x*x
 }
 
 func (m *moments) known() bool { return m != nil && m.W > 0 }
@@ -51,8 +55,12 @@ func (m *moments) samples() float64 { return m.W * m.W / m.W2 }
 // spread includes the uncertainty of the mean itself (mean/sqrt(n)), so a
 // single sample's spread is the sample, as the design asks.
 func (m *moments) spread() float64 {
+	return m.spreadFor(m.samples())
+}
+
+func (m *moments) spreadFor(samples float64) float64 {
 	mean := m.mean()
-	return math.Sqrt(max(0, m.S2/m.W-mean*mean) + mean*mean/m.samples())
+	return math.Sqrt(max(0, m.S2/m.W-mean*mean) + mean*mean/samples)
 }
 
 // route is everything learned for one work and variant in one scope: one
@@ -60,13 +68,80 @@ func (m *moments) spread() float64 {
 // machine, or one platform (the variant's OS, arch and backend plus the
 // machine's memory layout).
 type route struct {
-	Run      moments    `json:"run"`
-	Cores    moments    `json:"cores"`
-	Save     moments    `json:"save"`
-	OK       float64    `json:"ok"`   // decayed accepted ends
-	Ends     float64    `json:"ends"` // decayed attributed ends
-	Setup    setupTimes `json:"setup,omitempty"`
-	Prepared setupTimes `json:"prepared,omitempty"`
+	Device   *deviceRuns `json:"device,omitempty"`
+	Run      moments     `json:"run"`
+	Cores    moments     `json:"cores"`
+	Save     moments     `json:"save"`
+	OK       float64     `json:"ok"`   // decayed accepted ends
+	Ends     float64     `json:"ends"` // decayed attributed ends
+	Setup    setupTimes  `json:"setup,omitempty"`
+	Prepared setupTimes  `json:"prepared,omitempty"`
+}
+
+// Keep two decayed summaries per exact work/machine route. A short
+// overlap contributes proportionally less evidence of contention.
+type deviceRuns struct {
+	Fingerprint  string
+	Solo, Shared moments
+}
+
+func (r *route) observeDevice(o *contract.Observation) {
+	if o.DeviceOverlap == nil || o.Run <= 0 || *o.DeviceOverlap < 0 || *o.DeviceOverlap > o.Run {
+		return
+	}
+	if r.Device == nil || r.Device.Fingerprint != o.Fingerprint {
+		r.Device = &deviceRuns{Fingerprint: o.Fingerprint}
+	}
+	d := r.Device
+	if *o.DeviceOverlap == 0 {
+		d.Solo.add(o.Run.Seconds())
+	} else {
+		d.Shared.addWeighted(o.Run.Seconds(), float64(*o.DeviceOverlap)/float64(o.Run))
+	}
+}
+
+// The Linux CUDA probe includes the physical UUID between model and
+// driver. Keep the full fingerprint for hardware invalidation, but compare
+// models and drivers when deciding whether one host's cards are alike.
+func deviceClass(d contract.Device) string {
+	if d.Platform == "cuda" {
+		model, rest, ok := strings.Cut(d.Fingerprint, " GPU-")
+		if _, driver, found := strings.Cut(rest, " driver "); ok && found && model != "" && driver != "" {
+			return model + " driver " + driver
+		}
+	}
+	return d.Fingerprint
+}
+
+// Host-level summaries cannot distinguish contention from different cards.
+func comparableCards(devices []contract.Device, platform string) bool {
+	var first *contract.Device
+	for i := range devices {
+		d := &devices[i]
+		if d.Platform != platform {
+			continue
+		}
+		if first == nil {
+			first = d
+		} else if d.Fingerprint == "" || deviceClass(*first) != deviceClass(*d) || first.MemoryBytes != d.MemoryBytes || first.Unified != d.Unified {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *deviceRuns) timing(fingerprint string) contract.DeviceTiming {
+	if d == nil || d.Fingerprint != fingerprint || !d.Solo.known() || !d.Shared.known() {
+		return contract.DeviceTiming{}
+	}
+	solo, shared := d.Solo.mean(), d.Shared.mean()
+	// Equal tiny weights have the same effective count as full runs.
+	// Limit confidence to the accumulated equivalent fully shared runs.
+	spread := d.Shared.spreadFor(min(d.Shared.samples(), d.Shared.W))
+	if shared-solo <= d.Solo.spread()+spread {
+		return contract.DeviceTiming{}
+	}
+	return contract.DeviceTiming{Solo: secs(solo), Shared: secs(shared), SoloSpread: secs(d.Solo.spread()), SharedSpread: secs(spread)}
 }
 
 // window is memory v2's per-pool expected peak state for one work on one
@@ -162,6 +237,10 @@ func (s *State) Clone() *State {
 			c := *r
 			c.Setup = maps.Clone(r.Setup)
 			c.Prepared = maps.Clone(r.Prepared)
+			if r.Device != nil {
+				device := *r.Device
+				c.Device = &device
+			}
 			out.Routes[k] = &c
 		}
 		cloneWindows := func(in map[string]*window) map[string]*window {
@@ -330,6 +409,9 @@ func (s *State) fold(o *contract.Observation) {
 	layout := o.Platform.MemoryLayout
 	exact, plat := s.route(machineKey(o.Work, o.Variant, o.Machine)), s.route(platformKey(o.Work, o.Variant, layout))
 	accepted := o.Outcome == contract.OutcomeAccepted
+	if accepted {
+		exact.observeDevice(o)
+	}
 	scopes := []*route{exact, plat}
 	if o.Job != "" {
 		scopes = append(scopes, s.route(jobKey(o.Job, o.Variant, o.Machine)))
@@ -452,6 +534,9 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
 		out.SaveTime = secs(r.Save.mean())
+	}
+	if exact != nil && exact.Device != nil && v.Cards == 1 && !v.Exclusive && comparableCards(m.Inventory.Devices, v.Target.Platform) {
+		out.DeviceTiming = exact.Device.timing(m.Inventory.Fingerprint)
 	}
 	out.Setup = e.setup(input, v, m, exact, plat)
 	out.MissingBytes = input.MissingBytes

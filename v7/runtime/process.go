@@ -91,7 +91,7 @@ type process struct {
 	exits    io.ReadCloser // the supervisor's exit channel; nil for an adopted tree
 	finished chan struct{}
 	gone     chan struct{} // the tree is gone; the log file is complete
-	drained  chan struct{} // an adopted tree's log tail has written all of it; nil without one
+	drained  chan struct{} // the relay or adopted log tail has finished
 	exit     contract.Exit
 
 	mu         sync.Mutex
@@ -124,6 +124,17 @@ func (p *process) LiveTree() bool {
 	}
 	live, err := sameProcess(p.leader, p.birth)
 	return err == nil && live
+}
+
+// TreeExitAt is available before Done waits for the log tail. Closing gone
+// publishes the supervisor's exit record without taking a process lock.
+func (p *process) TreeExitAt() time.Time {
+	select {
+	case <-p.gone:
+		return p.exit.At
+	default:
+		return time.Time{}
+	}
 }
 
 // Done delivers the exit to every caller once the whole tree is gone.

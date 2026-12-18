@@ -785,6 +785,10 @@ type Launch struct {
 // for the current attempt on its bound session (else ErrStale), verifies
 // every output ref exists in the store outside its lock, then commits.
 type AttemptResult struct {
+	// Time with another running process tree on the same device. Nil when
+	// the worker did not observe the full attempt, including after adoption.
+	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
+
 	Ref             AttemptRef          `json:"ref"`
 	Machine         string              `json:"machine"`
 	Session         string              `json:"session"`

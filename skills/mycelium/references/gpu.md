@@ -5,7 +5,7 @@ Detail for "Declare GPU and memory needs" in [the guide](../SKILL.md#declare-gpu
 ## How a job gets cards
 
 - **First run:** `needs.memory_gb` is the charge and decides how many cards the job needs; without it, the job is charged one card's reachable capacity. A job that fits one card gets one card, even a busy one.
-- **Later runs:** the measured peak is the charge. Jobs pack onto occupied cards first when their peaks fit, then onto the tightest free card.
+- **Later runs:** the measured peak is the charge. When a job fits several cards, Mycelium normally packs onto a busy one. If repeated single-card runs on that machine show a slowdown beyond the measured variation, it prefers fewer neighbors when that preserves ranked starts. The placement reason shows solo and shared run times. Sharing stays available when all cards are busy.
 - **Learning:** each frozen recipe (command, arguments, environment and inputs) learns its own peak. Until a piece has its own, it uses peaks measured by sibling pieces with the same command, environment, models and sidecars.
 - **Cards are never stopped.** An allocation past a card fails inside your program. A failed run that went over its reservation retries with double the reservation.
 - **The unified-memory CUDA host** has no separate card pool: `memory_gb` and `host_memory_gb` land together on its RAM, and CPU jobs share what is left.

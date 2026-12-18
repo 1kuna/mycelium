@@ -1309,6 +1309,8 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	if w.memoryRule(s) {
 		w.poke()
 	}
+	// A relay can still be draining after its supervisor has exited.
+	w.retireDeviceUses()
 	for i, r := range s.Attempts {
 		if a := w.attempts[r.Ref]; a != nil {
 			incomplete := r.Incomplete
@@ -1322,6 +1324,12 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 						r.HighWater = map[string]uint64{}
 					}
 					r.HighWater[pool] = max(r.HighWater[pool], peak)
+				}
+			}
+			if a.deviceUse.observed && !a.deviceUse.uncertain {
+				r.DeviceOverlap = a.deviceUse.overlap
+				if a.deviceUse.peers > 0 {
+					r.DeviceOverlap += max(0, s.At.Sub(a.deviceUse.since))
 				}
 			}
 			a.reading = r
