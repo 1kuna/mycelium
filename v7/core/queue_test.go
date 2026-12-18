@@ -1470,12 +1470,8 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 	}
 }
 
-// The planner's whole-device decision travels with the attempt: the
-// worker's launch and the next pass's running attempt carry it, across a
-// reopen, so both apply contract.SharesDevice to the same fact. A launch the
-// worker refuses for device state (MY-30) is no host fault: nothing is
-// charged and the route's success is not lowered.
-func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
+func wholeDeviceFixture(t *testing.T) (*env, *contract.Inventory, func(uint64) contract.CheckinReply) {
+	t.Helper()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -1485,7 +1481,7 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	inv := inventory
 	inv.Kind.Platforms = []string{"cpu", "cuda"}
 	inv.Kind.MemoryLayout = "discrete"
-	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Identity: "original", Platform: "cuda", MemoryBytes: 8 << 30}}
 	check := func(free uint64) contract.CheckinReply {
 		t.Helper()
 		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: contract.Sample{
@@ -1495,6 +1491,50 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 			t.Fatal(err)
 		}
 		return reply
+	}
+	return e, &inv, check
+}
+
+func TestReservedCheckRefusalKeepsPhysicalIdentity(t *testing.T) {
+	e, inv, check := wholeDeviceFixture(t)
+	s := spec("check")
+	s.ExtensionCheck = []byte(`{"device_identity":"original"}`)
+	j := e.submit(s)
+	check(7 << 30)
+	e.tick()
+	first := find(check(7<<30), contract.ActStart)
+	if first == nil || first.Launch.DeviceIdentities["cuda:0"] != "original" {
+		t.Fatalf("unbound grant: %+v", first)
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused,
+		Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}})
+	e.reopen()
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "replacement"
+	check(7 << 30)
+	e.tick()
+	if st := find(check(7<<30), contract.ActStart); st != nil {
+		t.Fatalf("retried on replacement: %+v", st)
+	}
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "original"
+	check(7 << 30)
+	e.tick()
+	if st := find(check(7<<30), contract.ActStart); st == nil || st.Ref.Job != j.ID || st.Ref.Attempt <= first.Ref.Attempt {
+		t.Fatalf("missing retry on original: %+v", st)
+	}
+}
+
+// The planner's whole-device decision travels with the attempt: the
+// worker's launch and the next pass's running attempt carry it, across a
+// reopen, so both apply contract.SharesDevice to the same fact. A launch the
+// worker refuses for device state (MY-30) is no host fault: nothing is
+// charged and the route's success is not lowered.
+func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
+	e, inv, check := wholeDeviceFixture(t)
+	policy := "version: 1\nextension_device_holds:\n  - {machine: m1, identity: sibling, digest: " + strings.Repeat("a", 64) + "}"
+	if _, err := e.q.SetPolicy(e.ctx, []byte(policy), 0); err != nil {
+		t.Fatal(err)
 	}
 	j := e.submit(spec("x"))
 	check(7 << 30)
@@ -1508,11 +1548,21 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	}
 	check(4 << 30)
 	e.tick()
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "replacement"
 	st := find(check(4<<30), contract.ActStart)
 	if st == nil || !st.Launch.WholeDevices || len(st.Launch.Devices) != 1 {
 		t.Fatalf("start %+v", st)
 	}
+	if got := st.Launch.DeviceIdentities["cuda:0"]; got != "original" {
+		t.Fatalf("first delivery rebound the grant to %q", got)
+	}
 	e.reopen()
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "another"
+	if retry := find(check(4<<30), contract.ActStart); retry == nil || retry.Launch.DeviceIdentities["cuda:0"] != "original" {
+		t.Fatalf("lost reply changed the physical grant: %+v", retry)
+	}
 	e.q.mu.Lock()
 	snap := e.q.snapshot()
 	e.q.mu.Unlock()
@@ -3023,6 +3073,22 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 	}
 	if _, err := e.q.SetPolicy(e.ctx, []byte("version: 1\ntiers: []\nbogus: 1\n"), 1); err == nil {
 		t.Fatal("unknown field accepted")
+	}
+	hold := "version: 1\nextension_device_holds:\n  - {machine: m, identity: card, digest: "
+	if _, err := e.q.SetPolicy(e.ctx, []byte(hold+"partial}"), 1); err == nil {
+		t.Fatal("partial digest accepted")
+	}
+	digest := strings.Repeat("a", 64)
+	if _, err := e.q.SetPolicy(e.ctx, []byte(hold+digest+"}"), 1); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	current, _, err := e.q.Policy(e.ctx)
+	if err != nil || !current.DeviceHeld("m", contract.Device{Identity: "card"}, &contract.JobView{}, &contract.Variant{Extension: digest}) {
+		t.Fatalf("lost hold on restart: %+v %v", current, err)
+	}
+	if _, err := e.q.SetPolicy(e.ctx, doc, current.Revision); err != nil {
+		t.Fatal(err)
 	}
 	j := e.submit(spec("x"))
 	e.q.Cancel(e.ctx, j.ID)

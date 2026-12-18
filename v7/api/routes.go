@@ -14,6 +14,9 @@ import (
 func (s *server) routes() {
 	m := s.mux
 	m.HandleFunc(contract.RoutePing, s.ping)
+	if s.o.FeedbackDir != "" {
+		m.HandleFunc(contract.RouteFeedback, s.feedback)
+	}
 	m.HandleFunc(contract.RouteSubmit, s.submit)
 	m.HandleFunc(contract.RouteReplicas, s.submit)
 	m.HandleFunc(contract.RouteQueueReplicas, s.submit)

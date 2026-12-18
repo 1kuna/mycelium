@@ -227,7 +227,11 @@ func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir stri
 }
 
 func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest string) (uint64, error) {
-	if !cleanName(dest) || workerOwned(dest) || !validRef(ref) {
+	if workerOwned(dest) {
+		return 0, &contract.CauseError{Cause: contract.Cause{Operation: "input_staging", Class: "invalid",
+			Reason: "top-level .myce-* names are reserved; use an ordinary input name such as inputs.json"}}
+	}
+	if !cleanName(dest) || !validRef(ref) {
 		return 0, fail("input_staging", "invalid", "", errors.New("input names are clean relative paths and need a valid file reference"))
 	}
 	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))

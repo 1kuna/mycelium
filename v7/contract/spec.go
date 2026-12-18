@@ -113,6 +113,20 @@ func (s Spec) public() Spec {
 	return p
 }
 
+// CheckIdentity binds a reserved check to the physical device seen at resolution.
+func (s Spec) CheckIdentity() string {
+	if len(s.ExtensionCheck) == 0 {
+		return ""
+	}
+	var check struct {
+		Identity string `json:"device_identity"`
+	}
+	if json.Unmarshal(s.ExtensionCheck, &check) != nil {
+		return ""
+	}
+	return check.Identity
+}
+
 // SpecOmitted is every spec path a reply never carries (public), sorted.
 var SpecOmitted = []string{
 	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",

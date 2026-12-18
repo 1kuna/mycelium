@@ -336,7 +336,7 @@ func (c *Cache) attemptCache(root string) *Cache {
 }
 
 // Prepare makes the recipe's environment present (building it from the
-// exact lock when missing) and, when asked, qualifies the extension variant
+// exact lock when missing) and qualifies GPU or explicitly requested variants
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
@@ -413,7 +413,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		var viewStartFailed bool
 		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
-			if err == nil && r.Check {
+			// A host-level warm hint can predate the grant or describe a
+			// sibling. Always consult the exact receipt for a GPU launch.
+			if err == nil && (r.Check || len(r.Devices) != 0) {
 				// A launch check's output belongs to its verdict. Capture it
 				// until that verdict is known so a refusal can carry it.
 				var output installerOutput
@@ -1427,12 +1429,15 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		return fmt.Errorf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)
 	}
 	if len(v.Check) == 0 {
-		return nil // nothing to check: present is qualified
+		if r.Recheck {
+			return errors.New("extension variant has no qualification command")
+		}
+		return nil
 	}
 	key := contract.VariantKey(contract.Variant{Target: v.Target, Cards: len(r.Devices)})
 	devices := map[string]string{}
 	for _, d := range r.Devices {
-		devices[d.ID] = d.Fingerprint
+		devices[d.ID] = checkFingerprint(d)
 	}
 	id := checkID(x.Digest, key, devices, r.HostFingerprint)
 	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
@@ -1640,9 +1645,10 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 	for _, f := range failures {
 		var ch check
 		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &ch) == nil && fingerprintsMatch(ch, inv) {
-			out = append(out, "check_failed:"+ch.Extension+"/"+ch.Variant)
+			out = append(out, ch.readyKey("check_failed:"))
 		}
 	}
+	passes := make(map[string][]string)
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
@@ -1658,7 +1664,23 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 			if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &ch) != nil || !fingerprintsMatch(ch, inv) {
 				continue
 			}
-			out = append(out, "qualified:"+ch.Extension+"/"+ch.Variant)
+			out = append(out, ch.readyKey("qualified:"))
+			if len(ch.Devices) == 1 {
+				base := "qualified:" + ch.Extension + "/" + ch.Variant
+				for id := range ch.Devices {
+					passes[base] = append(passes[base], id)
+				}
+			}
+		}
+	}
+	// The estimator uses a host-wide warm hint before picking a card.
+	// Publish it only if every sibling has its own current pass.
+	for base, ids := range passes {
+		parts := strings.Split(base, "/")
+		if len(parts) == 5 && !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool {
+			return d.Platform == parts[3] && !slices.Contains(ids, d.ID)
+		}) {
+			out = append(out, base)
 		}
 	}
 	sort.Strings(out)
@@ -1667,12 +1689,31 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 
 const imageChecksDir = "image-checks"
 
+func checkFingerprint(d contract.Device) string {
+	if d.Identity == "" {
+		return d.Fingerprint
+	}
+	return hash([]string{d.Identity, d.Fingerprint})
+}
+
+// Single-card receipts apply only to the named device. CPU and collective
+// checks keep the variant key and cannot qualify an individual card.
+func (ch check) readyKey(prefix string) string {
+	key := prefix + ch.Extension + "/" + ch.Variant
+	if len(ch.Devices) == 1 {
+		for id := range ch.Devices {
+			return key + "/" + id
+		}
+	}
+	return key
+}
+
 func fingerprintsMatch(ch check, inv contract.Inventory) bool {
 	if ch.Host != "" && ch.Host != inv.Fingerprint {
 		return false
 	}
 	for id, fp := range ch.Devices {
-		if !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == id && d.Fingerprint == fp }) {
+		if !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == id && checkFingerprint(d) == fp }) {
 			return false
 		}
 	}

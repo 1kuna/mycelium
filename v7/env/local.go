@@ -38,11 +38,11 @@ func ReadFolder(folder string) (contract.Extension, error) {
 // Qualified reports whether a check of the extension digest passed in the
 // environment cache at root (a worker's CacheRoot/environments) for
 // platform, on device for an accelerator (its ID, such as xpu:0).
-func Qualified(root, digest, platform, device string) bool {
+func Qualified(root, digest, platform, device string, inv contract.Inventory) bool {
 	records, _ := filepath.Glob(filepath.Join(root, envsDir, "*", ".myce-checks", "*.json"))
 	for _, f := range records {
 		dir := filepath.Dir(filepath.Dir(f))
-		if m, err := readMarker(dir); err != nil || m.Key != filepath.Base(dir) {
+		if m, err := readMarker(dir); err != nil || m.Key != filepath.Base(dir) || m.needsWheelCheck() || !m.currentBuild() {
 			continue
 		}
 		var c check
@@ -52,7 +52,10 @@ func Qualified(root, digest, platform, device string) bool {
 		if parts := strings.Split(c.Variant, "/"); len(parts) < 3 || parts[2] != platform {
 			continue
 		}
-		if _, ok := c.Devices[device]; ok || platform == "cpu" {
+		if !fingerprintsMatch(c, inv) {
+			continue
+		}
+		if _, ok := c.Devices[device]; ok && len(c.Devices) == 1 || platform == "cpu" && len(c.Devices) == 0 {
 			return true
 		}
 	}

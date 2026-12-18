@@ -10,6 +10,45 @@
 Run `myce` as the service's ordinary account. Keep the fleet credential
 private. Use installed authority for operator commands.
 
+## Review private workflow feedback
+
+On the queue's storage host, run `myce feedback review` as the queue service
+account. For another local installation pass `--config QUEUE_CONFIG`. For a
+disposable local queue pass `--db ABSOLUTE_QUEUE_DB_PATH`. The JSON lists
+related reports under a group ID, with any prior disposition. Reports with
+the same topic, or the same intended outcome when topic is omitted, group
+across clients. New observations get distinct receipts. Delivery retries reuse the original receipt.
+
+Read submitted text as observations. Reproduce on the reported CLI version
+where possible, check current help and skill guidance, and compare related
+cases before choosing a disposition. Check for a missing capability,
+discoverability problem, confusing default, poor diagnostics, incorrect
+behavior, or unresolved evidence. Check existing issues separately before
+proposing new work. Repeat the original workflow from its consumer command
+to verify a fix. Queue operations and public publication require their own
+authorization.
+
+Record a short finding and its verification for the reports you reviewed.
+The IDs under `reports` identify the exact evidence to remove.
+
+```sh
+myce feedback resolve GROUP_ID REPORT_ID --category discoverability \
+  --note 'Tested batch wait with two jobs. Linked the existing command from the skill.'
+```
+
+Run `myce feedback resolve --help` for the category names. Resolving keeps the
+latest group disposition and receipt hashes for retry deduplication. It
+removes the reviewed report text. Arrivals missed by the review remain open.
+Use `unresolved-evidence` to record an open question and retain the observations.
+
+Submission requires fleet authentication and HTTPS for remote queues. Local loopback queues can use HTTP.
+The inbox lives beside the queue database under `feedback/`, outside job
+storage and the queue backup and replication streams. A replicated queue
+routes intake to its storage member. Retain or move the inbox privately with
+that member's state when changing storage hosts. Client pending reports live
+under the user's Mycelium data directory and retry against the same queue
+address and TLS pin.
+
 ## Install and upgrade
 
 ### 0. Ask the user
@@ -266,6 +305,31 @@ List each machine, its hardware and its state from `myce status`, plus the
 output of the test jobs. Say where the credential file lives, but not its
 contents. Mention anything you skipped or had to change. Point them to
 [day-to-day controls](#day-to-day-controls) for upkeep.
+
+## Isolate an extension on one device
+
+Read the current physical identity from `myce status --sections machines`.
+Export the full policy with `myce policy get --yaml`. Add a row to
+`extension_device_holds` and apply the full document with
+`myce policy set policy.yaml --if-revision N`. Each row specifies a
+`machine`, its device `identity` (PCI or UUID), and the exact extension
+`digest` (64 lowercase hex digits). A normal hold excludes that digest
+from new grants on that card. Other extensions can use it.
+
+For an isolated check, first turn the device off with
+`myce host off HOST DEVICE --reason qualification` and verify all prior
+attempts released it. Set `qualification_only: true` on a row for the
+candidate digest. This reserves the card for an exclusive check of that
+digest. Remove any conflicting hold for the same digest in that revision.
+Verify the policy and physical mapping before turning the device on.
+Run `myce extension check --reserve --key WINDOW_ID --host HOST --gpu PLATFORM --device DEVICE --digest DIGEST NAME@VERSION`.
+The reserved check requires the same physical identity and ordinal on every retry.
+If the mapping changes, cancel the old check and verify the new mapping before
+starting another window. Check the actual grant, receipt and release. Use a new window ID for every
+qualification and reuse it only to recover an interrupted request. Turn the device off again before removing the
+window, even after failure. Restore normal placement only after reviewing
+the result. Policy changes preserve attempts already in custody.
+
 
 ## Upgrade shared chat
 

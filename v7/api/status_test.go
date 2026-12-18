@@ -354,7 +354,7 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 				Devices: []contract.Device{{ID: "xpu:0", Platform: "xpu", MemoryBytes: 24 << 30}, {ID: "xpu:1", Platform: "xpu", MemoryBytes: 24 << 30}}},
 				Sample:       contract.Sample{At: t0.Add(-time.Second)},
 				BuildCleanup: &contract.BuildCleanupHold{Cause: contract.Cause{Code: contract.CauseBuildCleanup}, Owner: contract.OwnerOperator, Next: "inspect worker logs"},
-				Ready:        []string{"qualified:d1/linux/amd64/xpu/1", "check_failed:d2/linux/amd64/xpu/1"}},
+				Ready:        []string{"qualified:d1/linux/amd64/xpu/1", "qualified:d1/linux/amd64/xpu/1/xpu:1", "check_failed:d2/linux/amd64/xpu/1/xpu:0"}},
 			{ID: "phantom", Silent: true, Inventory: contract.Inventory{Kind: contract.MachineKind{Platforms: []string{"cpu"}}}},
 		},
 		Extensions: []contract.Extension{
@@ -393,7 +393,7 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 		}
 		got[r.Device+" "+r.Digest] = state
 	}
-	want := map[string]string{" d1": reasonUnchecked, "xpu:0 d1": "qualified", "xpu:1 d1": "qualified", "xpu:0 d2": "failed", "xpu:1 d2": "failed"}
+	want := map[string]string{" d1": reasonUnchecked, "xpu:0 d1": reasonUnchecked, "xpu:1 d1": "qualified", "xpu:0 d2": "failed", "xpu:1 d2": reasonUnchecked}
 	if len(got) != len(want) {
 		t.Errorf("host extension_reports %v, want %v", got, want)
 	}

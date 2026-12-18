@@ -50,6 +50,11 @@ func (p *local) emit(s contract.HostSignal) {
 	}
 }
 
+// CurrentInventory takes one local reading without starting a watcher.
+func CurrentInventory(ctx context.Context) (contract.Inventory, error) {
+	return (&local{}).Inventory(ctx)
+}
+
 // Inventory reads the machine's hardware, devices, tools and isolation.
 func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 	devices, err := devices(ctx)

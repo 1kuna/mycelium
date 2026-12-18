@@ -49,6 +49,7 @@ type group interface {
 // the worker that started the tree, and written over the record file it
 // reserved (pending until then) for one that adopts it.
 type exitRecord struct {
+	Detail   string        `json:"detail,omitempty"`
 	Pending  bool          `json:"pending,omitempty"`
 	Code     int           `json:"code"`
 	Signaled bool          `json:"signaled,omitempty"`
@@ -72,7 +73,7 @@ func (r exitRecord) cause() *contract.Cause {
 	}
 	switch r.Fault {
 	case faultSidecar:
-		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault}
+		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault, DetailCode: r.Detail}
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
 	case faultLauncher, faultSuper:

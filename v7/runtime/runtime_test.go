@@ -389,7 +389,7 @@ func TestKillDuringForks(t *testing.T) {
 		proc := start(t, New(Config{}), s)
 		time.Sleep(time.Duration(50+40*i) * time.Millisecond)
 		if err := proc.Kill(); err != nil {
-			t.Fatal(err)
+			t.Fatalf("round %d: kill during fork: %v (cause: %v)", i, err, errors.Unwrap(err))
 		}
 		waitExitOf(t, proc, 10*time.Second)
 		time.Sleep(100 * time.Millisecond) // a missed child becomes visible once scheduled
@@ -1117,12 +1117,20 @@ func TestSidecarReadiness(t *testing.T) {
 	}
 }
 
-func TestSidecarExitingEarlyFailsAttempt(t *testing.T) {
-	s := spec(t, `sleep 30`)
-	zero := 0
-	s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", "exit 1"}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
-	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 125 {
-		t.Fatalf("exit %+v", e)
+func TestSidecarReadinessFailureWithoutLogs(t *testing.T) {
+	for _, tc := range []struct{ command, timeout, detail string }{
+		{"exit 1", "10s", "sidecar_exited_before_ready"},
+		{"sleep 30", "500ms", "sidecar_readiness_timeout"},
+	} {
+		t.Run(tc.detail, func(t *testing.T) {
+			s := spec(t, "exit 0")
+			zero := 0
+			s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", tc.command}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: tc.timeout}}}
+			e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
+			if e.Code != 125 || e.Cause == nil || e.Cause.Code != faultSidecar || e.Cause.DetailCode != tc.detail || e.Cause.Reason != "" {
+				t.Fatalf("exit %+v cause %+v", e, e.Cause)
+			}
+		})
 	}
 }
 
@@ -1138,7 +1146,7 @@ func TestSidecarSlowReadinessResponse(t *testing.T) {
 	}))
 	defer server.Close()
 	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}
-	if cause := awaitReady(m, nil, nil, nil); cause != "" {
+	if _, cause := awaitReady(m, nil, nil, nil); cause != "" {
 		t.Fatal(cause)
 	}
 }
@@ -1154,7 +1162,8 @@ func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
 	terms := make(chan struct{})
 	result := make(chan string, 1)
 	go func() {
-		result <- awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, nil, nil, terms)
+		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, nil, nil, terms)
+		result <- cause
 	}()
 	<-started
 	close(terms)
