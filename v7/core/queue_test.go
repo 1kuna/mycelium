@@ -1485,7 +1485,7 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	inv := inventory
 	inv.Kind.Platforms = []string{"cpu", "cuda"}
 	inv.Kind.MemoryLayout = "discrete"
-	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Identity: "original", Platform: "cuda", MemoryBytes: 8 << 30}}
 	check := func(free uint64) contract.CheckinReply {
 		t.Helper()
 		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: contract.Sample{
@@ -1495,6 +1495,10 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 			t.Fatal(err)
 		}
 		return reply
+	}
+	policy := "version: 1\nextension_device_holds:\n  - {machine: m1, identity: sibling, digest: " + strings.Repeat("a", 64) + "}"
+	if _, err := e.q.SetPolicy(e.ctx, []byte(policy), 0); err != nil {
+		t.Fatal(err)
 	}
 	j := e.submit(spec("x"))
 	check(7 << 30)
@@ -1508,11 +1512,21 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	}
 	check(4 << 30)
 	e.tick()
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "replacement"
 	st := find(check(4<<30), contract.ActStart)
 	if st == nil || !st.Launch.WholeDevices || len(st.Launch.Devices) != 1 {
 		t.Fatalf("start %+v", st)
 	}
+	if got := st.Launch.DeviceIdentities["cuda:0"]; got != "original" {
+		t.Fatalf("first delivery rebound the grant to %q", got)
+	}
 	e.reopen()
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "another"
+	if retry := find(check(4<<30), contract.ActStart); retry == nil || retry.Launch.DeviceIdentities["cuda:0"] != "original" {
+		t.Fatalf("lost reply changed the physical grant: %+v", retry)
+	}
 	e.q.mu.Lock()
 	snap := e.q.snapshot()
 	e.q.mu.Unlock()

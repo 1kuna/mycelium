@@ -389,7 +389,7 @@ func TestKillDuringForks(t *testing.T) {
 		proc := start(t, New(Config{}), s)
 		time.Sleep(time.Duration(50+40*i) * time.Millisecond)
 		if err := proc.Kill(); err != nil {
-			t.Fatal(err)
+			t.Fatalf("round %d: kill during fork: %v (cause: %v)", i, err, errors.Unwrap(err))
 		}
 		waitExitOf(t, proc, 10*time.Second)
 		time.Sleep(100 * time.Millisecond) // a missed child becomes visible once scheduled

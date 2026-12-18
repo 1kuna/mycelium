@@ -292,6 +292,9 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		return err
 	}
 	if job.State.Terminal() {
+		if r.reserve {
+			return fmt.Errorf("reserved check %s already finished (%s); inspect it with myce status %s or use a new --key for a fresh qualification", job.ID, job.State, job.ID)
+		}
 		fmt.Fprintf(s.out, "Reused completed check %s. Use a new --key for a fresh qualification.\n", job.ID)
 	}
 	_, err = waitJobs(ctx, c, []string{job.ID}, false, func(w contract.WaitState, changed bool) error {

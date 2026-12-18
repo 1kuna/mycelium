@@ -1421,21 +1421,11 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	l := contract.Launch{
 		PlannedOn: a.PlannedOn,
 		Ref:       a.Ref, Project: s.Project, Class: s.Class, Priority: j.Priority, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
-		Sidecars: s.Run.Sidecars, Devices: a.Devices, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
+		Sidecars: s.Run.Sidecars, Devices: a.Devices, DeviceIdentities: a.DeviceIdentities, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
-	}
-	// A device window follows physical hardware. Refuse an ordinal
-	// remapped between delivery and the worker's inventory lookup.
-	if len(q.policy.ExtensionDeviceHolds) != 0 && len(a.Devices) != 0 {
-		l.DeviceIdentities = make(map[string]string, len(a.Devices))
-		for _, d := range mv.Inventory.Devices {
-			if slices.Contains(a.Devices, d.ID) {
-				l.DeviceIdentities[d.ID] = d.Identity
-			}
-		}
 	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
