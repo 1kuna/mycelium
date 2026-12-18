@@ -46,6 +46,10 @@ A current sample without that attempt's footprint makes its compute room
 available. The attempt still owns its result and concurrency slots until
 settlement. [Memory v2 R1–R3](../design-memory-v2.md)
 
+Standalone and returned queues use this exit evidence. Replicated queues
+retain the earlier compute charge through settlement so replay of their
+committed plans, check-ins and admissions produces the original roots.
+
 ## Learning
 
 The first available evidence establishes the peak for each pool on a

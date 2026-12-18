@@ -124,7 +124,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 		// An exited tree with no remaining footprint in the worker's
 		// reading holds no compute. Its bound attempt still owns the
 		// result and any project or fan-out slot until settlement.
-		if a.Exited && !a.Inactive && reading == nil {
+		if a.Exited && !a.HoldExitedCompute && !a.Inactive && reading == nil {
 			continue
 		}
 		h := &holder{a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}

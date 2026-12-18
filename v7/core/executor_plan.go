@@ -102,7 +102,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 	if err != nil {
 		return err
 	}
-	q, p, h := controlPlanImage(state, f)
+	q, p, h := e.controlPlanImage(state, f)
 	a.planning = p
 	if a.op == command.Tick {
 		return a.prepareTick(q, f)
@@ -704,8 +704,9 @@ func loadPlanHistory(q *Queue, h planHistory) {
 	}
 }
 
-func controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecution, planHistory) {
+func (e *executor) controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecution, planHistory) {
 	q := newPlanQueue(f)
+	q.holdExitedCompute = !e.returned
 	p, h := state.image(q), state.history
 	loadPlanHistory(q, h)
 	return q, p, h
@@ -734,6 +735,6 @@ func (e *executor) planImage(v *paged.View, f command.Facts) (*Queue, *planExecu
 	if err != nil {
 		return nil, nil, planHistory{}, err
 	}
-	q, p, h := controlPlanImage(state, f)
+	q, p, h := e.controlPlanImage(state, f)
 	return q, p, h, nil
 }
