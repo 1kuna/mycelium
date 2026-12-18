@@ -562,6 +562,21 @@ func (s *server) changeParity(remove bool) http.HandlerFunc {
 		if !decode(w, r, &p) {
 			return
 		}
+		if !remove {
+			if strings.TrimSpace(p.Evidence) == "" {
+				fail(w, &contract.APIError{Status: 400, Code: contract.CodeRequestInvalid, Message: "parity requires an evidence job"})
+				return
+			}
+			job, err := s.q.Job(r.Context(), p.Evidence)
+			if err != nil {
+				s.failJob(w, err, p.Evidence)
+				return
+			}
+			if err := p.BindEvidence(job); err != nil {
+				fail(w, &contract.APIError{Status: 400, Code: contract.CodeRequestInvalid, Message: err.Error()})
+				return
+			}
+		}
 		if err := s.q.SetParity(r.Context(), p, remove); err != nil {
 			fail(w, err)
 			return

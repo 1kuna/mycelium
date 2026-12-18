@@ -343,7 +343,7 @@ func TestExtensionCheckWaitFailureKeepsJobQueued(t *testing.T) {
 	_, diagnostic, code := runCLI(t, url, "", "extension", "check", "--gpu", "cpu", "--host", "m1", "fixture@1")
 	var id string
 	for _, j := range f.jobs {
-		if j.Spec.Project == checkProject {
+		if j.Spec.Project == contract.ExtensionCheckProject {
 			id = j.ID
 		}
 	}

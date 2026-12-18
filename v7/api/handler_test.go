@@ -174,6 +174,46 @@ func TestCheckinDeliveryHeader(t *testing.T) {
 	}
 }
 
+func TestParityBindsEvidenceToGrantedKind(t *testing.T) {
+	f := newFake()
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	j := contract.Job{ID: "proof123", State: contract.StateSucceeded, Spec: contract.Spec{Project: "p"},
+		ExecutionTarget: &contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+		Extension:       &contract.ExtensionSelection{Name: "demo"}}
+	f.put(j)
+	add := func(kind string, status int) {
+		t.Helper()
+		body, _ := json.Marshal(contract.ParityApproval{Project: "p", Work: "extension:demo", Evidence: "proof", Kind: kind})
+		w := serve(h, call{method: "POST", path: "/api/parity", body: string(body)})
+		if w.Code != status {
+			t.Fatalf("kind %q: %d %s", kind, w.Code, w.Body)
+		}
+	}
+	add("", 200)
+	if len(f.parity) != 1 || f.parity[0].Kind != "linux/amd64/cuda" || f.parity[0].Evidence != j.ID {
+		t.Fatalf("approval lost the actual kind or full ID: %+v", f.parity)
+	}
+	add("linux,x86", 200)
+	add("*/amd64/cuda", 200)
+	add("metal", 400)
+	j.State = contract.StateFailed
+	f.put(j)
+	add("cuda", 400)
+	j.State, j.Spec.Project = contract.StateSucceeded, "other"
+	f.put(j)
+	add("", 400)
+	j.Spec.Project = contract.ExtensionCheckProject
+	j.Spec.ExtensionCheck = json.RawMessage(`{"work":"extension:demo"}`)
+	f.put(j)
+	add("cuda", 200)
+	j.Extension.Name = "other"
+	f.put(j)
+	add("", 400)
+	if len(f.parity) != 4 {
+		t.Fatal("refused evidence changed the registry")
+	}
+}
+
 func TestJobReplyEmptiesRunAndWaitView(t *testing.T) {
 	h := Handler(fixtureQueue(), fakeBlobs{}, Options{Token: token})
 	body := decodeBody(t, serve(h, call{method: "GET", path: "/api/jobs/example-job-id"}))
@@ -531,6 +571,7 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		PieceHolds: []contract.PieceHold{{Count: 2, Hold: *hold}}, Hold: hold, Next: "resolve the blockers before retrying",
 		Queued: at, WaitingSince: at, Front: 1, Attempt: 2, Starts: 2, Losses: 1, InfrastructureRetries: 1, PreemptionCount: 1,
 		Machine: "m1", Session: "s1", AllocatedDevices: []string{"cuda:0"}, AssignedAt: &at, StartedAt: &at, FinishedAt: &at, CancelledAt: &at,
+		ExecutionTarget:     &contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
 		StartLatencySeconds: 1.5, Progress: gen, ReleaseConfirmed: true, ExitCode: &code, DeviceExclusive: &whole,
 		Extension: &contract.ExtensionSelection{Name: "x", Version: "1", Digest: strings.Repeat("b", 64)},
 		ApplicationProgress: &contract.ApplicationProgress{CadenceSeconds: 30, Completed: 3, Total: 4, Unit: "records", Attempt: 2, Machine: "m1", Session: "s1",

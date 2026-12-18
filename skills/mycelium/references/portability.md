@@ -13,8 +13,11 @@ These commands are read-only. The entry checks use `.mycelium/adapter.yaml`, inc
 
 An eligible route passes the current admission checks. A build or native check may still be pending. For a safe test input, run `myce run --entry NAME --platform PLATFORM --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
 
-For production, compare outputs on the new kind of machine and record
-the successful evidence with `myce parity add`.
+For production, compare outputs on the new kind of machine. Verify
+`execution_target` on the successful physical job and record the evidence
+with `myce parity add --project PROJECT --work extension:NAME --evidence JOB_ID`.
+The queue derives the exact kind from the grant. Keep production targets
+explicit and limited to the kinds you verified.
 [Production approval by kind](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#production-approval-by-kind-of-machine)
 
 ## CPU work

@@ -63,8 +63,8 @@ exact release. Other work keeps using the rest of the host.
 ### Production approval by kind of machine
 
 A project approves, per work identity, the kinds of machine whose outputs
-matched its reference (MY-19, MY-51). Production then runs only on those kinds,
-including hosts that join later:
+matched its reference (MY-19, MY-51). Keep production targets explicit and
+limited to approved kinds while planner enforcement is pending (#3123).
 
 ```sh
 myce parity add --project transcribe --work extension:asr --evidence JOB_ID              # the kind it ran as
@@ -74,8 +74,12 @@ myce parity remove --project transcribe --work extension:asr --kind cuda
 ```
 
 Kinds are words (`cuda`, `mac`, `linux,x86`, `arm,metal`) or `os/arch/platform`
-with `*` for any part. The evidence job is a check or experiment that compared
-outputs with your reference and succeeded only when they matched.
+with `*` for any part. Use a successful comparison job from the same project
+or a check for the same registered extension. The queue records the full job
+ID and uses the accepted attempt's `execution_target` by default. An explicit
+kind must include that target. For a fan-out, supply the physical child that
+ran the comparison. Only approve after verifying output against the project's
+reference. A completed run alone establishes execution.
 
 ## Sharing GPUs and fairness
 

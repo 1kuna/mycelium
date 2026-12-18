@@ -23,10 +23,6 @@ import (
 	"mycelium/v7/env"
 )
 
-// checkProject is the project r6.77's extension checks ran under; the check
-// ID is the job's submission key there.
-const checkProject = "extension-check"
-
 // extension is r6.77's `myce extension init|add|list|check`, with its flags,
 // stdout and exit codes. Extensions live in the queue's registry: add
 // registers a folder, and check runs the registered variant's check as a
@@ -257,7 +253,7 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		return errors.New("FAIL: digest mismatch")
 	}
 	id := deviceID(r.platform, r.device)
-	spec := contract.Spec{Name: "extension-check", Project: checkProject, RequireTarget: true,
+	spec := contract.Spec{Name: "extension-check", Project: contract.ExtensionCheckProject, RequireTarget: true,
 		Extension: r.selector, ExtensionDigest: e.Digest, AllowedMachines: []string{r.host},
 		Needs:           contract.ResourceNeeds{Platform: contract.Platform{Required: []string{r.platform}}},
 		ExclusiveDevice: r.reserve}
@@ -297,7 +293,7 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if _, cerr := c.CancelKey(cleanup, checkProject, spec.SubmissionKey); cerr != nil {
+		if _, cerr := c.CancelKey(cleanup, contract.ExtensionCheckProject, spec.SubmissionKey); cerr != nil {
 			return fmt.Errorf("interrupted; cancelling check job %s failed: %w; cancel explicitly: myce cancel %s", job.ID, cerr, job.ID)
 		}
 		return fmt.Errorf("interrupted; cancelled check job %s", job.ID)

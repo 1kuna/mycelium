@@ -509,6 +509,10 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 		out.EnvironmentView = cur.Deletion.EnvironmentView
 	}
 	if cur.Machine != "" { // a grant; an imported row records only kept files
+		target := cur.Target
+		if target.OS != "" && target.Arch != "" && target.Platform != "" {
+			out.ExecutionTarget = &target
+		}
 		whole := cur.Whole
 		out.DeviceExclusive = &whole
 	}
