@@ -367,6 +367,7 @@ func hasIdleOpportunity(j contract.Job, machine string, plan contract.Plan) bool
 // ---- Portability ---------------------------------------------------------
 
 type portabilityRequest struct {
+	Coverage           bool                `json:"coverage,omitempty"`
 	SourceUnverified   bool                `json:"source_unverified,omitempty"`
 	Project            string              `json:"project,omitempty"`
 	Extension          string              `json:"extension,omitempty"`
@@ -377,11 +378,12 @@ type portabilityRequest struct {
 
 // PortabilityReport is the /api/portability body.
 type PortabilityReport struct {
-	ObservedAt   time.Time                `json:"observed_at"`
-	Inventory    string                   `json:"inventory"`
-	Requirements []PortabilityRequirement `json:"requirements"`
-	Targets      []PortabilityTarget      `json:"targets"`
-	Notes        []string                 `json:"notes"`
+	FleetTargets []contract.ExecutionTarget `json:"fleet_targets,omitempty"`
+	ObservedAt   time.Time                  `json:"observed_at"`
+	Inventory    string                     `json:"inventory"`
+	Requirements []PortabilityRequirement   `json:"requirements"`
+	Targets      []PortabilityTarget        `json:"targets"`
+	Notes        []string                   `json:"notes"`
 }
 
 type PortabilityRequirement struct {
@@ -419,17 +421,18 @@ type PortabilityEnvironment struct {
 
 // PortabilityHost names a host by an opaque ordinal, never its identity.
 type PortabilityHost struct {
-	Host                    string            `json:"host"`
-	LastSeen                time.Time         `json:"last_seen"`
-	Freshness               string            `json:"freshness"`
-	LogicalCPUs             int               `json:"logical_cpus"`
-	FreeCPUCores            int               `json:"free_cpu_cores"`
-	AcceleratorMemoryGB     float64           `json:"accelerator_memory_gb"`
-	FreeAcceleratorMemoryGB float64           `json:"free_accelerator_memory_gb"`
-	Prepared                string            `json:"prepared"`
-	Builds                  map[string]string `json:"builds"`
-	Qualification           string            `json:"qualification"`
-	Admission               string            `json:"admission"`
+	Target                  *contract.ExecutionTarget `json:"target,omitempty"`
+	Host                    string                    `json:"host"`
+	LastSeen                time.Time                 `json:"last_seen"`
+	Freshness               string                    `json:"freshness"`
+	LogicalCPUs             int                       `json:"logical_cpus"`
+	FreeCPUCores            int                       `json:"free_cpu_cores"`
+	AcceleratorMemoryGB     float64                   `json:"accelerator_memory_gb"`
+	FreeAcceleratorMemoryGB float64                   `json:"free_accelerator_memory_gb"`
+	Prepared                string                    `json:"prepared"`
+	Builds                  map[string]string         `json:"builds"`
+	Qualification           string                    `json:"qualification"`
+	Admission               string                    `json:"admission"`
 }
 
 // Portability says, per machine kind, whether a spec or extension runs
@@ -440,6 +443,16 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 		return nil, err
 	}
 	report := PortabilityReport{ObservedAt: v.At, Inventory: fmt.Sprintf("%d machines", len(v.Machines)), Requirements: []PortabilityRequirement{}, Targets: []PortabilityTarget{}, Notes: []string{}}
+	if req.Coverage {
+		for _, m := range v.Machines {
+			for _, lane := range m.Inventory.ExecutionLanes() {
+				for _, p := range lane.Kind.Platforms {
+					report.FleetTargets = append(report.FleetTargets, contract.ExecutionTarget{OS: lane.Kind.OS, Arch: lane.Kind.Arch, Platform: p})
+				}
+			}
+		}
+		report.FleetTargets = sortedTargets(report.FleetTargets)
+	}
 	var s contract.Spec
 	if req.Spec != nil {
 		s = *req.Spec
@@ -484,6 +497,10 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			pt.Observed = true
 			h := PortabilityHost{Host: fmt.Sprintf("host-%d", i+1), LastSeen: m.Sample.At, Freshness: freshness(m), LogicalCPUs: m.Inventory.LogicalCPUs,
 				FreeCPUCores: int(m.Sample.FreeCPUs), Builds: map[string]string{}, Prepared: "nothing to prepare", Qualification: "not needed", Admission: why}
+			if req.Coverage {
+				target := concrete(vt.Target, m)
+				h.Target = &target
+			}
 			for _, d := range m.Inventory.Devices {
 				if d.Platform == vt.Target.Platform {
 					h.AcceleratorMemoryGB += gbOf(d.MemoryBytes)
@@ -504,6 +521,8 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 				h.Qualification = "checks on first use"
 				if slices.Contains(m.Ready, contract.ReadyKey(vt)) {
 					h.Qualification = "qualified"
+				} else if slices.Contains(m.Ready, contract.FailedKey(vt)) {
+					h.Qualification = "failed"
 				}
 			}
 			if !ok {

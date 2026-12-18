@@ -24,7 +24,7 @@ A one-off runs in an empty job directory and is CPU-only by default. Use an entr
 
 ## Make the job portable
 
-Declare every backend that gives acceptable results. Use `needs.platform` for a single command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Include CPU for accelerator work only if CPU output and performance are acceptable. Lock dependencies for the platforms you support, test each variant on native hardware and record why any platform is excluded.
+Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant on native hardware and record justified exclusions.
 
 For production, list explicit OS, architecture and platform targets whose output parity you've accepted. Use `advanced.pin` only for a hard architecture or data residency requirement and record why. [Locks, variants, parity and smoke tests](references/portability.md)
 

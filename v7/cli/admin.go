@@ -311,6 +311,7 @@ type target struct {
 }
 
 type adviceRequest struct {
+	Coverage   bool                `json:"coverage,omitempty"`
 	Spec       *contract.Spec      `json:"spec,omitempty"`
 	Recipe     *contract.Extension `json:"recipe,omitempty"`
 	InspectNAS bool                `json:"inspect_nas,omitempty"`
@@ -344,15 +345,20 @@ func portability(ctx context.Context, s stdio, args []string) error {
 	entry := f.String("entry", "", "entry name (default: adapter default)")
 	extension := f.String("extension", "", "registered extension name@version")
 	project := f.String("project", "", "project policy for registered extension admission")
-	f.Bool("json", false, "structured portability report")
+	asJSON := f.Bool("json", false, "structured portability report")
+	all := f.Bool("all", false, "check every adapter entry")
+	summary := f.Bool("summary", false, "group fleet targets and show next actions")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	checkEntry := *adapter != "" || *entry != ""
-	if f.NArg() != 0 || *extension != "" && checkEntry {
-		return errors.New("usage: myce portability [[--adapter FILE] [--entry NAME] | --extension NAME@VERSION] [--json]")
+	if f.NArg() != 0 || *extension != "" && (checkEntry || *all) || *all && *entry != "" || *summary && *asJSON {
+		return errors.New("usage: myce portability [[--adapter FILE] [--entry NAME | --all] | --extension NAME@VERSION] [--json | --summary]")
 	}
 	body := adviceRequest{Extension: *extension, Project: *project}
+	if *all || *summary {
+		return projectPortability(ctx, s, a, body, cmpOr(*adapter, ".mycelium/adapter.yaml"), *entry, *all, *summary)
+	}
 	if checkEntry {
 		sub, err := author.Advice(ctx, cmpOr(*adapter, ".mycelium/adapter.yaml"), *entry, nil)
 		if err != nil {
