@@ -310,9 +310,17 @@ func TestReplicatedReplyBinding(t *testing.T) {
 
 func TestReplicatedRoundRetry(t *testing.T) {
 	h, api := replicatedWorker(t)
+	h.prober.set(func(s *contract.Sample) {
+		s.FreeCPUs = 4
+		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 8 << 30}}
+		s.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, RoomBytes: 8 << 30}}
+	})
 	api.drop = 1
-	h.w.cycle(h.ctx)
+	h.cycle()
 	wantRetry := api.last()
+	if wantRetry.SetupPermits != 4 {
+		t.Fatalf("initial setup window: %d", wantRetry.SetupPermits)
+	}
 	first := api.sent
 	wantRetry.Retry = true
 	want := packet(t, wantRetry)
@@ -321,6 +329,7 @@ func TestReplicatedRoundRetry(t *testing.T) {
 		r.Binding.Replayed = true
 		r.Directives = []contract.Directive{start(ref1)}
 	}
+	h.prober.set(func(s *contract.Sample) { s.FreeCPUs = 1 })
 	h.cycle()
 	if packet(t, api.last()) != want {
 		t.Fatal("retry changed the outstanding inventory")
@@ -336,7 +345,7 @@ func TestReplicatedRoundRetry(t *testing.T) {
 	api.term++
 	h.cycle()
 	h.expectBound(true)
-	if c := api.last(); c.Round != 2 || c.Sample.At.IsZero() {
+	if c := api.last(); c.Round != 2 || c.Sample.At.IsZero() || c.SetupPermits != 1 {
 		t.Fatal("receipt did not advance to a fresh sample")
 	}
 	h.crash()

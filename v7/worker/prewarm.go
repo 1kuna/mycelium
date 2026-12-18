@@ -63,6 +63,10 @@ func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key st
 // Count custody, including pre-start records recovered before the first
 // check-in. A canceled setup holds its slot until its installer exits.
 func (w *worker) setupFreeLocked() int {
+	return w.setupLimitLocked() - w.setupUsedLocked()
+}
+
+func (w *worker) setupUsedLocked() int {
 	used := len(w.buildCleanup)
 	for _, a := range w.attempts {
 		if a.phase == contract.PhaseStaging || a.phase == contract.PhasePreparing {
@@ -72,7 +76,7 @@ func (w *worker) setupFreeLocked() int {
 	if w.preparation != nil {
 		used++
 	}
-	return w.cfg.Node.SetupPermits - used
+	return used
 }
 
 func (w *worker) applyPreparation(reply contract.CheckinReply) {

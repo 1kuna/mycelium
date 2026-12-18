@@ -236,7 +236,7 @@ const (
 	PhaseRefused    AttemptPhase = "refused"  // never launched; Cause says why
 )
 
-// SetupLimit applies the fleet default to an unconfigured node.
+// SetupLimit supplies the historical limit when no window is reported.
 func SetupLimit(configured int) int {
 	if configured == 0 {
 		return 2

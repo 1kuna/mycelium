@@ -72,6 +72,11 @@ func testGPUPlacement(t *testing.T, returned bool) {
 				Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
 			}
 			cfg := h.config()
+			var staging *gatedSetup
+			if memory.source == contract.MemoryDeclared {
+				staging = &gatedSetup{entered: make(chan contract.AttemptRef, memory.overlap+1), release: make(chan struct{})}
+				cfg.Stager = staging
+			}
 			const token = "gpu-placement-fixture"
 			options := api.Options{Token: token}
 			var q contract.Queue
@@ -124,7 +129,7 @@ func testGPUPlacement(t *testing.T, returned bool) {
 					Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 64 * gib},
 						{Name: "cuda:0", CapacityBytes: 24 * gib, FreeBytes: 24 * gib},
 						{Name: "cuda:1", CapacityBytes: 24 * gib, FreeBytes: 24 * gib}},
-					Disk: []contract.DiskVolume{{ID: "root", LentBytes: 100 * gib, RoomBytes: 100 * gib}},
+					Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, LentBytes: 100 * gib, RoomBytes: 100 * gib}},
 				}
 				for _, a := range w.attempts {
 					if a.phase != contract.PhaseRunning {
@@ -207,8 +212,8 @@ func testGPUPlacement(t *testing.T, returned bool) {
 			}
 
 			step()
-			if w.cfg.Node.SetupPermits != contract.SetupLimit(0) {
-				t.Fatal("test must use the default number of setup permits")
+			if w.cfg.Node.SetupPermits != 0 {
+				t.Fatal("test must use an unconfigured setup limit")
 			}
 			specs := make([]contract.Spec, memory.overlap+1)
 			for i := range specs {
@@ -238,6 +243,16 @@ func testGPUPlacement(t *testing.T, returned bool) {
 				refs[i] = submit(spec)
 			}
 			waiting := refs[memory.overlap]
+			if staging != nil {
+				until("all fitting jobs hold a setup permit during staging", func() bool {
+					return len(staging.entered) == memory.overlap
+				})
+				if h.runner.count() != 0 || !h.gone(waiting)() {
+					t.Fatal("the staging gate opened early or the non-fitting job received a grant")
+				}
+				t.Logf("%d queue grants staging together before the first start", len(staging.entered))
+				close(staging.release)
+			}
 			until("all fitting jobs running before the last waits", func() bool {
 				for _, ref := range refs[:memory.overlap] {
 					if !h.phase(ref, contract.PhaseRunning)() || job(ref).Starts != 1 {

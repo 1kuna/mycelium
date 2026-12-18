@@ -199,8 +199,7 @@ type worker struct {
 }
 
 func newWorker(cfg Config) (*worker, error) {
-	cfg.Node.SetupPermits = contract.SetupLimit(cfg.Node.SetupPermits)
-	if cfg.Node.SetupPermits < 1 {
+	if cfg.Node.SetupPermits < 0 {
 		return nil, errors.New("worker: setup_permits must be positive")
 	}
 	if cfg.Node.Host == "" || cfg.Node.StateRoot == "" {
@@ -1422,7 +1421,6 @@ func (w *worker) wheelImagesReadyLocked() bool {
 }
 
 func (w *worker) checkin() contract.Checkin {
-	permits := w.cfg.Node.SetupPermits
 	w.mu.Lock()
 	inv, retain, pairedDisk := w.inventory, !w.noRetainedData, w.sample.HasVolumeLedger()
 	w.mu.Unlock()
@@ -1483,7 +1481,7 @@ func (w *worker) checkin() contract.Checkin {
 		Version:            w.cfg.Version,
 		Sample:             w.sample,
 		Ready:              ready,
-		SetupPermits:       permits,
+		SetupPermits:       w.setupLimitLocked(),
 		Prewarm:            retain,
 		PrewarmReceipts:    true,
 		SupportsSharedHost: true,
