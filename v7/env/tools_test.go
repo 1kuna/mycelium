@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -57,6 +58,21 @@ func TestPinnedToolWhenPathLacksIt(t *testing.T) {
 	}
 	if _, err := c.tool(t.Context(), "npm", os.Getenv("PATH")); err == nil {
 		t.Fatal("npm has no pinned release and is not on PATH")
+	}
+	oldDigest := isolatedUVChecksums[key]
+	t.Cleanup(func() { isolatedUVChecksums[key] = oldDigest })
+	isolatedUVChecksums[key] = fmt.Sprintf("%x", sha256.Sum256(script))
+	for _, scoped := range []*Cache{c.privateCache(t.TempDir()), c.attemptCache(t.TempDir())} {
+		path, err := scoped.tool(t.Context(), "uv", os.Getenv("PATH"))
+		if err != nil || fetches != 2 || !strings.HasPrefix(path, scoped.root+string(filepath.Separator)) {
+			t.Fatalf("private tool: %s %v, %d fetches", path, err, fetches)
+		}
+		if err := os.WriteFile(path, []byte("changed"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(exe); err != nil || !bytes.Equal(got, script) {
+			t.Fatalf("private write changed the worker tool: %v", err)
+		}
 	}
 }
 

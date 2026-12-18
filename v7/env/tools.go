@@ -129,6 +129,9 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, no
 	defer unlock()
 	dir := filepath.Join(c.root, "tools", r.name+"-"+r.version)
 	exe := filepath.Join(dir, r.name)
+	if r.name == "uv" && c.buildTools != nil {
+		digest = isolatedUVChecksums[runtime.GOOS+"/"+runtime.GOARCH]
+	}
 	expected := digest
 	if expected == "" {
 		receipt, _ := os.ReadFile(exe + ".sha256")
@@ -137,24 +140,9 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, no
 	if expected != "" && fileDigest(ctx, exe) == expected {
 		return exe, nil
 	}
-	body, err := fetchTool(ctx, r.url)
+	bin, err := c.toolBinary(ctx, r, noEvict)
 	if err != nil {
-		return "", fmt.Errorf("pinned %s release did not download: %w", r.name, err)
-	}
-	data, err := io.ReadAll(io.LimitReader(body, 128<<20+1))
-	body.Close()
-	if err != nil {
-		return "", fmt.Errorf("read pinned %s archive: %w", r.name, err)
-	}
-	if len(data) > 128<<20 {
-		return "", fmt.Errorf("pinned %s archive is too large", r.name)
-	}
-	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != r.sha256 {
-		return "", fmt.Errorf("pinned %s archive checksum differs", r.name)
-	}
-	bin, err := archiveFile(data, r.name)
-	if err != nil {
-		return "", fmt.Errorf("pinned %s archive: %w", r.name, err)
+		return "", err
 	}
 	sum := sha256.Sum256(bin)
 	if digest != "" && hex.EncodeToString(sum[:]) != digest {
@@ -189,6 +177,38 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, no
 		return "", err
 	}
 	return exe, os.WriteFile(exe+".sha256", []byte(hex.EncodeToString(sum[:])), 0o600)
+}
+
+func (c *Cache) toolBinary(ctx context.Context, r toolRelease, noEvict bool) ([]byte, error) {
+	// A private install gets its own copy of the verified worker tool.
+	// Keep package downloads and installer state inside the attempt.
+	if r.name == "uv" && c.buildTools != nil {
+		source, err := c.isolatedUV(ctx, noEvict)
+		if err != nil {
+			return nil, err
+		}
+		return os.ReadFile(source.path)
+	}
+	body, err := fetchTool(ctx, r.url)
+	if err != nil {
+		return nil, fmt.Errorf("pinned %s release did not download: %w", r.name, err)
+	}
+	data, err := io.ReadAll(io.LimitReader(body, 128<<20+1))
+	body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read pinned %s archive: %w", r.name, err)
+	}
+	if len(data) > 128<<20 {
+		return nil, fmt.Errorf("pinned %s archive is too large", r.name)
+	}
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != r.sha256 {
+		return nil, fmt.Errorf("pinned %s archive checksum differs", r.name)
+	}
+	bin, err := archiveFile(data, r.name)
+	if err != nil {
+		return nil, fmt.Errorf("pinned %s archive: %w", r.name, err)
+	}
+	return bin, nil
 }
 
 func fileDigest(ctx context.Context, path string) string {
