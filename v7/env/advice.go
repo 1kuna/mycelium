@@ -185,10 +185,7 @@ func admission(m contract.MachineView, v contract.Variant, s contract.Spec, p co
 // fits uses submission's hardware rules, then checks live availability
 // and the tools already verified by this worker.
 func fits(m contract.MachineView, v contract.Variant, s contract.Spec, p contract.Policy) (bool, string) {
-	j := contract.JobView{Recheck: len(s.ExtensionCheck) != 0, CheckIdentity: s.CheckIdentity(), Allowed: s.AllowedMachines, Excluded: s.ExcludedMachines}
-	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
-		j.PinDevice = s.Needs.GPU.Devices[0]
-	}
+	j := adviceJob(s)
 	// Only usable cards count toward a live route. The view shares the
 	// queue's inventory, so never filter its backing slice in place.
 	unavailable := func(d contract.Device) bool {
@@ -403,6 +400,7 @@ type PortabilityRequirement struct {
 }
 
 type PortabilityTarget struct {
+	NativeCheck  string                   `json:"native_check,omitempty"`
 	Parity       string                   `json:"parity,omitempty"`
 	Target       contract.ExecutionTarget `json:"target"`
 	Observed     bool                     `json:"observed"`
@@ -431,6 +429,7 @@ type PortabilityEnvironment struct {
 
 // PortabilityHost names a host by an opaque ordinal, never its identity.
 type PortabilityHost struct {
+	DeviceChecks            map[string]string         `json:"device_checks,omitempty"`
 	Target                  *contract.ExecutionTarget `json:"target,omitempty"`
 	Host                    string                    `json:"host"`
 	LastSeen                time.Time                 `json:"last_seen"`
@@ -527,7 +526,11 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 					h.Prepared, h.Builds[r.Key] = "ready", "ready"
 				}
 			}
-			if vt.Extension != "" {
+			if req.Coverage && vt.Extension != "" && vt.Cards == 1 {
+				// A host-wide cache hit cannot attest to a particular card.
+				h.DeviceChecks = deviceChecks(m, vt, s, v.Policy)
+				h.Qualification = "see device checks"
+			} else if vt.Extension != "" {
 				h.Qualification = "checks on first use"
 				if slices.Contains(m.Ready, contract.ReadyKey(vt)) {
 					h.Qualification = "qualified"
@@ -540,6 +543,18 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			}
 			pt.Hosts = append(pt.Hosts, h)
 		}
+		if req.Coverage && x != nil && vt.Cards == 1 {
+			variant, _ := variantFor(x, vt.Target)
+			if len(variant.Check) == 0 {
+				pt.NativeCheck = vt.Target.Platform + ": add a native check to the extension variant"
+			} else if needsDeviceCheck(pt.Hosts) {
+				if req.Recipe != nil {
+					pt.NativeCheck = vt.Target.Platform + ": run the entry on native hardware with synthetic inputs to register and check this recipe"
+				} else {
+					pt.NativeCheck = fmt.Sprintf("myce extension check --host HOST --gpu %s --device DEVICE --digest %s --key NEW_ID %s@%s", vt.Target.Platform, x.Digest, x.Name, x.Version)
+				}
+			}
+		}
 		if !pt.Observed {
 			pt.Actions = append(pt.Actions, "no machine of this kind is in the fleet; join one or run another variant")
 		} else if !slices.ContainsFunc(pt.Hosts, func(h PortabilityHost) bool { return !strings.HasPrefix(h.Admission, "refused") }) {
@@ -548,6 +563,50 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 		report.Targets = append(report.Targets, pt)
 	}
 	return report, nil
+}
+
+func adviceJob(s contract.Spec) contract.JobView {
+	j := contract.JobView{Recheck: len(s.ExtensionCheck) != 0, CheckIdentity: s.CheckIdentity(), Allowed: s.AllowedMachines, Excluded: s.ExcludedMachines}
+	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+		j.PinDevice = s.Needs.GPU.Devices[0]
+	}
+	return j
+}
+
+func deviceChecks(m contract.MachineView, v contract.Variant, s contract.Spec, policy contract.Policy) map[string]string {
+	lane, _ := m.Inventory.Lane(v.Target)
+	j := adviceJob(s)
+	checks := make(map[string]string)
+	for _, d := range m.Inventory.Devices {
+		if !lane.DeviceFor(v, d, j.PinDevice) {
+			continue
+		}
+		state := "unchecked"
+		switch {
+		case slices.Contains(m.Ready, contract.FailedKey(v)+"/"+d.ID):
+			state = "failed"
+		case slices.Contains(m.Ready, contract.ReadyKey(v)+"/"+d.ID):
+			state = "qualified"
+		}
+		if !m.Fresh || m.Off != "" || m.DevicesOff[d.ID] != "" || d.Fault != "" {
+			state += " (unavailable)"
+		} else if policy.MachineRestriction(s.Project, s.EffectiveClass(), m.ID) != "" || policy.DeviceHeld(m.ID, d, &j, &v) {
+			state += " (policy hold)"
+		}
+		checks[d.ID] = state
+	}
+	return checks
+}
+
+func needsDeviceCheck(hosts []PortabilityHost) bool {
+	for _, h := range hosts {
+		for _, state := range h.DeviceChecks {
+			if state == "failed" || state == "unchecked" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func backend(b string) string {

@@ -87,6 +87,9 @@ func portabilitySummary(r env.PortabilityReport) string {
 		if !t.Observed && t.Declared {
 			actions = append(actions, targetLabel(t.Target)+" absent")
 		}
+		if t.NativeCheck != "" {
+			actions = append(actions, t.NativeCheck)
+		}
 		if t.Parity != "" {
 			actions = append(actions, t.Parity)
 		}
@@ -105,12 +108,15 @@ func portabilitySummary(r env.PortabilityReport) string {
 				if h.Freshness != "fresh" {
 					state = h.Freshness + " inventory, " + state
 				}
-				if h.Qualification != "not needed" {
+				if len(h.DeviceChecks) == 0 && h.Qualification != "not needed" {
 					state += ", " + h.Qualification
 				}
 				if h.Prepared == "builds on first use" {
 					state += ", build pending"
 				}
+			}
+			for _, id := range slices.Sorted(maps.Keys(h.DeviceChecks)) {
+				state += ", " + id + " " + h.DeviceChecks[id]
 			}
 			states[key] = append(states[key], state)
 		}
