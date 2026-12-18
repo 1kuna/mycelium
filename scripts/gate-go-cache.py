@@ -167,7 +167,7 @@ def main(command):
             ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True
         ).strip()
         os.environ.update(CC="/usr/bin/clang", CXX="/usr/bin/clang++", SDKROOT=sdk)
-    if os.environ.get("MYCE_JOB_ID") and not release_slot:
+    if os.environ.get("MYCE_JOB_ID"):
         scratch = Path(os.environ.get("MYCE_SCRATCH_DIR", ""))
         if not scratch.is_absolute() or not scratch.is_dir():
             raise ValueError("Mycelium gate requires the worker's absolute scratch directory")
@@ -177,7 +177,8 @@ def main(command):
         # nested gate and test processes on the same attempt-owned slots.
         if sys.platform == "darwin" and pwd.getpwuid(os.getuid()).pw_dir == "/var/empty":
             os.environ["GATE_DARWIN_SLOT_DIR"] = str(scratch / "test-slots")
-        os.execvp(command[0], command)
+        if not release_slot:
+            os.execvp(command[0], command)
 
     cap = int(float(os.environ.get("GATE_GOCACHE_CAP_GB", "15")) * (1 << 30))
     if cap < 0:
