@@ -252,10 +252,13 @@ func TestMeasuredFillMovesSharedCardTogether(t *testing.T) {
 	jobs = jobs[:3]
 	for i := range 7 {
 		j := cpuJob(fmt.Sprintf("cpu%d", i), 1, 1)
-		j.Allowed = []string{"f", "g", "h"}
 		if i == 0 {
 			// Even a portable CPU job here cannot free GPU memory.
 			j.Allowed = []string{"e", "f"}
+			known(&j, "e", 0, 10*time.Second, time.Second, 1)
+			known(&j, "f", 0, 30*time.Second, time.Second, 1)
+		} else {
+			j.Allowed = []string{hosts[5+(i-1)%3].ID}
 		}
 		jobs = append(jobs, j)
 	}
