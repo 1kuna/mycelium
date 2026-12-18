@@ -7,13 +7,24 @@ A field your queue doesn't return is unknown, not false.
 
 The [bound orchestrator thread](../t3-binding.md) gets one completion wake
 per submitted job; a job with pieces wakes it once, after its pieces settle.
-For interactive use, `myce wait JOB_A JOB_B` follows the named jobs, and
-Python uses `client.wait(id)` or `client.wait_many([...])`. Waits back off
-through queue stalls, transport timeouts and restarts until a reply or the
-wait deadline. Keep the job running through a retry notice. `myce wait` exits
-0 on success, 1 on failure or cancellation, 2 on a usage or API error, 3 on
-`--timeout` and 4 on interruption. After a timeout or interruption, wait again
-with the same IDs.
+Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
+Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
+files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
+outputs add the piece key to the path. Use `--verbose` for status, retry
+notices and a wait that continues through holds.
+
+Waits recover through queue stalls and restarts. `myce wait` exits 0 on success,
+1 on failure or cancellation, 2 on a usage, API or download error, 3 on
+`--timeout`, 4 on interruption and 5 when it finds `needs_you` or
+`cant_run_anywhere` owned by the submitter. For an actionable hold, resolve it
+and repeat the wait with the same IDs. After timeout or interruption, wait
+again with those IDs. A wait ending early leaves the jobs in the queue.
+
+Python `client.wait(id)` and `client.wait_many([...])` return full terminal Job
+records in input order. Pass `verbose=True` for progress and retry notices
+or `stop_on_intervention=True` to raise `WaitIntervention` with the affected
+rows and the original IDs. `client.download_results(job, destination)` accepts
+a returned successful Job, including a fan-out parent.
 
 Other reads, keyed submissions and idempotent cancellations retry a queue
 restart until the caller cancels or its deadline expires. Results resume from the received offset and

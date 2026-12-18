@@ -1,10 +1,12 @@
 # Wait for Mycelium jobs in T3
 
-Run a short job in the shell with `myce run --wait -- COMMAND ARGS` or
-`myce run --wait --entry NAME`. Use `myce run --out DIR` to fetch declared
-outputs on success. For a long job, give the same command to your local
-background command runner and have it report once on exit. Both flags
-override inherited `MYCE_NOTIFY`.
+Use `myce run --summary --out DIR --entry NAME` to submit, wait and fetch
+verified outputs with one outcome. Omit `--out` if you only need the exit
+code. Use `--wait` instead of `--summary` for live logs. For a long job, give
+the command to your local background command runner with one report on exit.
+`--wait`, `--summary` and `--out` clear inherited `MYCE_NOTIFY`. If a fix is
+needed, `run --summary` detaches with exit 126 and gives the job ID to wait
+on after repair.
 
 ## Wait once for a set of jobs
 
@@ -20,18 +22,23 @@ on. Keep any printed ID even if updating the local receipt reports an
 error. If a submission fails, keep earlier IDs and handle the error. If
 the acknowledgement was lost, repeat the same submission with the same key.
 
-Run `myce wait --summary ID1 ID2 ...` once on the accepted IDs. For long waits,
-give that one command to the local runner. It reports the success count and
-any failed or cancelled IDs with the next action after the whole set settles.
-Exit codes are 0 for all succeeded, 1 for failed or cancelled, 2 for usage or
-API errors, 3 for timeout and 4 for interruption. After an interruption or
-timeout, run the same wait on the saved IDs. Fetch outputs with
+Run one `myce wait --out DIR ID1 ID2 ...` on the accepted IDs. With several
+IDs it puts each succeeded job's files under `DIR/JOB_ID/`. A fan-out puts each
+piece's files under its key. Wait on the parent ID to get one outcome after its
+pieces settle. Include dependent job IDs when you need their results too.
+Omit `--out` to collect only statuses, and pass `--verbose` to follow live
+status and retry notices through holds.
+
+Exit codes are 0 for all succeeded, 1 for failed or cancelled, 2 for usage,
+API or download errors, 3 for timeout, 4 for interruption and 5 for a submitter
+hold that needs a fix. After a hold, timeout or interruption, repeat the wait
+with the saved IDs. You can retrieve a successful job separately with
 `myce result JOB_ID --out DIR`.
 
 Jobs already bound to a completion receiver keep that binding when you
 wait or replay their key. A new, independent job needs a new key.
-Project-wide submission listeners, where configured, also keep receiving
-their events.
+Project-wide submission listeners keep receiving their events. For an accepted
+job without a receiver, use the saved ID with the local command runner.
 
 ## Opt in to per-job completion wakes
 
