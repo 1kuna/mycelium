@@ -441,9 +441,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.SaveTime = secs(r.Save.mean())
 	}
 	out.Setup = e.setup(input, v, m, exact, plat)
-	if input.FetchBytes != nil {
-		out.MissingBytes = *input.FetchBytes
-	}
+	out.MissingBytes = input.MissingBytes
 	fam := family(vk, layout)
 	host, device := v.DeclaredMemory(layout)
 	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes), host, true)
@@ -467,13 +465,17 @@ func secs(s float64) time.Duration { return time.Duration(s * float64(time.Secon
 // by fingerprint and never returns through the platform.
 func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m contract.MachineView, exact, plat *route) time.Duration {
 	var staging time.Duration
-	var bytes float64
-	if input.FetchBytes != nil {
-		bytes = float64(*input.FetchBytes)
-	} else if st := e.Staged[input.Work]; st.known() {
-		bytes = st.mean()
+	bytes := float64(input.MissingBytes)
+	if !input.CompleteSizes {
+		if st := e.Staged[input.Work]; st.known() {
+			bytes = max(bytes, st.mean()-float64(input.CachedBytes))
+		}
 	}
-	if r := e.Rate[m.ID]; bytes > 0 && r != nil && r.Bytes > 0 {
+	r := e.Rate[m.ID]
+	if input.MissingBytes > 0 && (r == nil || r.Bytes <= 0 || r.Secs <= 0) {
+		return contract.Unknown
+	}
+	if bytes > 0 && r != nil && r.Bytes > 0 {
 		staging = secs(bytes / (r.Bytes / r.Secs))
 		if staging < 0 {
 			return contract.Unknown

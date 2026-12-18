@@ -936,6 +936,9 @@ func (r *route) fitSlack() int64 {
 
 // cold counts the job's input cache keys the route's machine lacks.
 func cold(r *route) int {
+	if r.j.v.PriceInputs && r.j.v.Ephemeral {
+		return 0
+	}
 	n := 0
 	for _, k := range r.j.v.Inputs {
 		if !slices.Contains(r.m.v.Cached, k) {

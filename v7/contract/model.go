@@ -629,11 +629,12 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 }
 
 // EstimateInput keeps the identity used for learning separate from this
-// placement's download. A known cache hit costs zero bytes, nil uses history.
+// placement's download. Incomplete sizes rely on history for the remainder.
 type EstimateInput struct {
-	Job              string
-	Work, MemoryWork WorkKey
-	FetchBytes       *uint64
+	Job                       string
+	Work, MemoryWork          WorkKey
+	MissingBytes, CachedBytes uint64
+	CompleteSizes             bool
 }
 
 // Estimator answers estimates. Package learn builds it from Observations.
@@ -800,7 +801,8 @@ type JobView struct {
 }
 
 type SetupDisk struct {
-	ArchiveBytes map[string]uint64 `json:",omitempty"` // compressed transfer when the disk reservation includes expansion
+	RestoreBytes uint64            `json:"-"` // checkpoint download is outside the input cache
+	ArchiveBytes map[string]uint64 `json:"-"` // compressed transfer when the disk reservation includes expansion
 	UnkeyedCache uint64
 	Copies       uint64
 	Cache        map[string]uint64

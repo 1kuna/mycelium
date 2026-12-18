@@ -292,11 +292,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		setDisk(&v, j)
 		v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
 	}
-	v.PriceInputs = !q.legacyPlacement && j.Checkpoint == nil && !v.Ephemeral && len(v.Inputs) > 0
-	if !q.legacyPlacement && v.Ephemeral {
-		// The private stager cannot consume a machine's shared input cache.
-		v.Inputs = nil
-	}
+	v.PriceInputs = !q.legacyPlacement && (len(v.Inputs) > 0 || j.Checkpoint != nil)
 	v.Entry, v.PortField = s.Name, "needs.platform"
 	if s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
 		v.PortField = "target-specific variant"
@@ -439,6 +435,7 @@ func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
 		}
 		d.InputBytes = contract.AddBytes(d.InputBytes, restore)
 		if setup != nil {
+			setup.RestoreBytes = restore
 			setup.Copies = contract.AddBytes(setup.Copies, restore)
 		}
 	}
@@ -480,27 +477,32 @@ func coreReason(j *store.Job) *contract.Reason {
 	return nil
 }
 
-// Only replace historical staging volume when every input has an identity
-// and size. Never page in a large manifest to decide placement.
-func fetchBytes(j *contract.JobView, cached map[string]bool) *uint64 {
+// Use the known part of the manifest even if a model has no declared size.
+// Private staging downloads every key, regardless of shared cache contents.
+func estimateInput(j *contract.JobView, cached map[string]bool) contract.EstimateInput {
+	input := contract.EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork}
 	d := j.SetupDisk
-	if !j.PriceInputs || j.Ephemeral || d == nil || d.UnkeyedCache != 0 || len(j.Inputs) == 0 {
-		return nil
+	if !j.PriceInputs || d == nil {
+		return input
 	}
-	var bytes uint64
+	input.CompleteSizes = d.UnkeyedCache == 0
+	input.MissingBytes = d.RestoreBytes
 	for _, key := range j.Inputs {
 		size, known := d.Cache[key]
 		if !known {
-			return nil
+			input.CompleteSizes = false
+			continue
 		}
 		if archive, ok := d.ArchiveBytes[key]; ok {
 			size = archive
 		}
-		if !cached[key] {
-			bytes = contract.AddBytes(bytes, size)
+		if !j.Ephemeral && cached[key] {
+			input.CachedBytes = contract.AddBytes(input.CachedBytes, size)
+		} else {
+			input.MissingBytes = contract.AddBytes(input.MissingBytes, size)
 		}
 	}
-	return &bytes
+	return input
 }
 
 // fillEstimates asks the estimator about every route.
@@ -512,13 +514,13 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 		var cached map[string]bool
 		for i := range s.Jobs {
 			j := &s.Jobs[i]
-			if cached == nil && j.PriceInputs && len(j.Inputs) > 0 && len(m.Cached) > 0 {
+			if cached == nil && j.PriceInputs && !j.Ephemeral && len(m.Cached) > 0 {
 				cached = make(map[string]bool, len(m.Cached))
 				for _, key := range m.Cached {
 					cached[key] = true
 				}
 			}
-			input := contract.EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, FetchBytes: fetchBytes(j, cached)}
+			input := estimateInput(j, cached)
 			for vi, v := range j.Variants {
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(input, v, m)
 			}

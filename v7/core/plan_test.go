@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"reflect"
 	"slices"
 	"sync"
@@ -36,6 +37,9 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	}
 	for _, observations := range [][]contract.Observation{nil, history} {
 		fillEstimates(&s, learn.Build(nil, observations, t0))
+		if len(observations) == 0 && s.Jobs[0].Estimates[contract.RouteKey{Machine: "a"}].Setup != contract.Unknown {
+			t.Fatal("a download without a measured rate cannot bound backfill")
+		}
 		p := plan.New().Plan(s)
 		if len(p.Starts) != 1 || p.Starts[0].Machine != "b" {
 			t.Fatalf("expected larger cached input to win: starts %+v, reasons %+v", p.Starts, p.Reasons)
@@ -66,9 +70,40 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 			t.Fatalf("expected immediate start when transfer beats waiting: %+v", p.Reasons)
 		}
 	}
-	j.Ephemeral = true
-	if fetchBytes(&j, nil) != nil {
-		t.Fatal("private staging priced from shared cache")
+	s.Jobs[0].Inputs = append(j.Inputs, "unsized-model")
+	fillEstimates(&s, learn.Build(nil, history, t0))
+	if got := s.Jobs[0].Estimates[contract.RouteKey{Machine: "a"}].Setup; got != 100*time.Second {
+		t.Fatalf("unsized model erased known transfer: %v", got)
+	}
+	s.Jobs[0].Ephemeral = true
+	fillEstimates(&s, learn.Build(nil, history, t0))
+	for k, e := range s.Jobs[0].Estimates {
+		if e.Setup != 100200*time.Millisecond {
+			t.Fatalf("private staging on %v must fetch all distinct inputs: %v", k, e.Setup)
+		}
+	}
+}
+
+func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
+	source := &store.Job{}
+	source.Spec.SharedInputs = map[string]contract.SharedInput{"data": {
+		Archive: "tar.gz", SHA256: ref(1).SHA256, SizeBytes: 100, UnpackedBytes: 900,
+	}}
+	j := contract.JobView{Inputs: inputKeys(source), PriceInputs: true}
+	setDisk(&j, source)
+	if got := estimateInput(&j, nil).MissingBytes; got != 100 {
+		t.Fatalf("archive transfer includes expansion: %d", got)
+	}
+	// The prewarm stage embeds SetupDisk in the committed plan. Pricing
+	// metadata is local to the snapshot and must not change its wire bytes.
+	old := struct {
+		UnkeyedCache, Copies uint64
+		Cache                map[string]uint64
+	}{Cache: map[string]uint64{j.Inputs[0]: 1000}}
+	want, _ := json.Marshal(old)
+	got, err := json.Marshal(j.SetupDisk)
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("changed prewarm disk encoding: %s, want %s (%v)", got, want, err)
 	}
 }
 
