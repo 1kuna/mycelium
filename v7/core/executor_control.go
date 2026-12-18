@@ -24,6 +24,8 @@ import (
 type plannerState struct {
 	index            uint64
 	term             uint64
+	replan           bool // new demand or freed capacity since the last committed plan
+	hasQueued        bool
 	jobs             map[int64]*liveJob
 	byID             map[string]*liveJob
 	attempts         map[int64]store.PagedAttempt
@@ -266,12 +268,23 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 				jobs[entry.row] = true
 			}
 			if errors.Is(err, paged.ErrMissing) || !a.Live() {
+				if _, held := p.attempts[row]; held {
+					next.replan = true
+				}
 				delete(next.attempts, row)
 				continue
 			}
 			if a.KeptRef != 0 {
 				if err := restoreAttempt(v, &a, 3); err != nil {
 					return nil, err
+				}
+			}
+			if old, held := p.attempts[row]; held {
+				// A start returns a setup permit. An exit can free compute
+				// before the result and release arrive.
+				if old.StartedAt == nil && a.StartedAt != nil ||
+					old.Phase != contract.PhaseExited && a.Phase == contract.PhaseExited {
+					next.replan = true
 				}
 			}
 			next.attempts[row] = a
@@ -302,16 +315,24 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 					return nil, err
 				}
 				next.jobs[row] = entry
+				if entry.job.State == contract.StateQueued && (prior == nil || prior.job.State != contract.StateQueued ||
+					dependencyReady(&entry.job.Job) && !dependencyReady(&prior.job.Job)) {
+					next.replan = true
+				}
 			}
 		}
 	}
 	if len(jobs) > 0 || cold != nil {
+		next.hasQueued = false
 		next.byID = make(map[string]*liveJob, len(next.jobs))
 		keys := map[string]bool{}
 		next.tiers = map[string]int{}
 		for _, entry := range next.jobs {
 			next.byID[entry.job.ID] = entry
 			j := entry.job
+			if j.State == contract.StateQueued && len(j.Children) == 0 {
+				next.hasQueued = true
+			}
 			for _, key := range entry.staging {
 				keys[key] = true
 				if needsInputs(j.State) {
@@ -360,6 +381,9 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 				}
 			}
 			reloadStaging = reloadStaging || stagingVersion(m) != stagingVersion(p.hosts[row])
+			if prior := p.hosts[row]; prior != nil && (prior.preparing && !m.preparing || prior.setupPermits < m.setupPermits) {
+				next.replan = true
+			}
 			next.hosts[row] = m
 		}
 	}
@@ -388,6 +412,11 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 		if err := next.loadStaging(v, priorStaging); err != nil {
 			return nil, err
 		}
+	}
+	// Clear the hint in the same publication as the plan. A later commit
+	// can request another pass even before the tick returns.
+	if !next.hasQueued || request != nil && request.op == command.Plan {
+		next.replan = false
 	}
 	return &next, nil
 }

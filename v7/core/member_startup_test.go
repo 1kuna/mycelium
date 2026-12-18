@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
@@ -20,6 +21,75 @@ import (
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
+
+func TestReturnedMemberPlacementWake(t *testing.T) {
+	ctx := t.Context()
+	e := newEnv(t)
+	open, generation := returnedMemberFixture(t, e.cfg)
+	m, _ := open()
+	report := workerRound(1)
+	report.SetupPermits = 1
+	report.TerminalGeneration, report.ControlBytes = generation.Generation, contract.ControlBytes
+	checkin := func() contract.CheckinReply {
+		t.Helper()
+		report.Sample.At, report.Sample.Sequence = e.clock.Now(), report.Round
+		reply, err := m.Checkin(ctx, report)
+		must(t, err)
+		report.Inventory = nil
+		report.Round++
+		return reply
+	}
+	checkin()
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	turns := &observedDecisions{memberOwner: m.memberOwner}
+	m.memberOwner = turns
+	tick := func(want int) {
+		t.Helper()
+		must(t, m.Tick(ctx))
+		if len(turns.plans) != want {
+			t.Fatalf("got %d plans, want %d", len(turns.plans), want)
+		}
+	}
+	turns.beforePlan = func(context.Context) error {
+		e.clock.Advance(time.Second)
+		return nil
+	}
+	tick(1)
+	turns.beforePlan = nil
+	for _, name := range []string{"first", "second"} {
+		s := spec(name)
+		s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
+		_, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
+		must(t, err)
+	}
+	tick(1) // leave a writer turn after the slow plan
+	e.clock.Advance(time.Second)
+	tick(2) // both submissions coalesce
+	reply := checkin()
+	if len(reply.Offers) != 1 {
+		t.Fatalf("one setup permit, got %+v", reply.Offers)
+	}
+	report.Staged = reply.Offers
+	start := find(checkin(), contract.ActStart)
+	if start == nil || start.Permit == nil {
+		t.Fatal("missing first permit")
+	}
+	report.Staged = nil
+	tick(2) // staging and heartbeats leave the permit occupied
+	live := running(start.Ref)
+	live.StartedAt = tptr(e.clock.Now())
+	report.Attempts = []contract.AttemptReport{live}
+	checkin()
+	tick(3)
+	if offers := checkin().Offers; len(offers) != 1 || offers[0].Ref.Job == start.Ref.Job {
+		view, err := m.View(ctx)
+		must(t, err)
+		t.Fatalf("freed permit did not admit the second job: %+v, reasons %+v", offers, view.Plan.Reasons)
+	}
+	tick(3)
+	e.clock.Advance(memberPlanEvery)
+	tick(4)
+}
 
 func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 	for _, scenario := range []string{"sole route", "eligible peer"} {
@@ -54,14 +124,10 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			send(report)
 			report.Inventory = nil
 			must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+			must(t, m.Tick(ctx))
 			job, err := m.Submit(ctx, contract.SubmitRequest{Spec: spec("train")})
 			must(t, err)
 			jobID := job.ID
-			planNext := func() {
-				t.Helper()
-				e.clock.Advance(memberPlanEvery)
-				must(t, m.Tick(ctx))
-			}
 			start := func(c *contract.Checkin, attempts ...contract.AttemptReport) contract.AttemptRef {
 				t.Helper()
 				offer := next(c, attempts...)
@@ -98,7 +164,7 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			next(&report, exited)
 			must(t, m.Complete(ctx, contract.AttemptResult{Ref: first, Machine: report.Machine, Session: report.Session,
 				Outcome: contract.OutcomeHostFault, Cause: cause}))
-			planNext()
+			must(t, m.Tick(ctx))
 			pending := next(&report, exited)
 			if len(pending.Offers) != 0 || find(pending, contract.ActStart) != nil {
 				t.Fatal("replacement offered before proving exact release")
@@ -118,7 +184,9 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 				len(replayed.Offers) != 0 || find(replayed, contract.ActStart) != nil {
 				t.Fatalf("lost release reply changed custody: original %+v, replay %+v", ack, replayed)
 			}
-			planNext()
+			// The release frees the retry even when the periodic plan
+			// is still a full interval away.
+			must(t, m.Tick(ctx))
 			candidate := &report
 			if scenario == "eligible peer" {
 				candidate = &peer

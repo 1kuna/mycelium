@@ -149,7 +149,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	v := contract.RunningAttempt{
 		Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited,
-		HoldExitedCompute: q.holdExitedCompute && a.Phase == contract.PhaseExited,
+		HoldExitedCompute: q.legacyPlacement && a.Phase == contract.PhaseExited,
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
 		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
@@ -324,6 +324,21 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		}
 	}
 	v.Reason = coreReason(j)
+	// A transient launch failure can requeue a job while its first worker
+	// still owns cleanup. A fresh peer must wait for the same release.
+	if !q.legacyPlacement && j.State == contract.StateQueued && j.Cause != nil && j.Cause.Code == contract.CauseLaunchBusy {
+		ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
+		if a := q.attempts[store.AttemptID(ref)]; a != nil && a.Live() && a.EndedAt != nil && a.StartedAt == nil &&
+			a.Cause != nil && a.Cause.Code == contract.CauseLaunchBusy {
+			by := a.EndedAt.Add(q.window(a.Machine))
+			v.Reason = &contract.Reason{Code: contract.ReasonReleasing, Machine: a.Machine, Owner: contract.OwnerMycelium,
+				By: &by, Clears: "the worker confirms release of the failed launch", Next: "Mycelium retries after release"}
+			if m := q.machines[a.Machine]; !m.succeeds(a.Session) || m.lost {
+				v.Reason = &contract.Reason{Code: contract.ReasonCustodyUnconfirmed, Machine: a.Machine, Owner: contract.OwnerOperator,
+					Clears: "the failed launch is verified released", Next: "verify exact release with the worker that held custody"}
+			}
+		}
+	}
 	return v
 }
 
