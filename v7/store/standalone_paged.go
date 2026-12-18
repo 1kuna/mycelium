@@ -838,7 +838,9 @@ func ProjectKey(owner uint64, quoted bool) paged.Key {
 }
 
 func (j *PagedJob) Restore(source Job) {
+	j.PipelineTasks = source.PipelineTasks
 	if !j.WorkerUpdated {
+		j.Pipeline = source.Pipeline
 		if j.OriginalOpening {
 			j.Opening = source.Opening
 		}
