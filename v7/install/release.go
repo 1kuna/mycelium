@@ -235,6 +235,10 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 		body, _ := json.Marshal(map[string]string{"approved_version": r.Manifest.Version, "origin": r.Origin})
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		if next != "" && req.ProtoMajor == 1 {
+			// A retry must not reuse a connection the restart is about to close.
+			w.Header().Set("Connection", "close")
+		}
 		w.Write(body)
 		if next != "" {
 			http.NewResponseController(w).Flush()

@@ -506,8 +506,9 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 	// reply must already be whole.
 	self.Restart = func() { queue.CloseClientConnections(); restarted <- struct{}{} }
 	type result struct {
-		Code int
-		Body string
+		Code  int
+		Body  string
+		Close bool
 	}
 	post := func() result {
 		body, _ := json.Marshal(Approval{Signed: signed, Key: pub, Origin: srv.URL + "/v7.1.0", CACert: ca, Provision: true})
@@ -520,7 +521,7 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 		if err != nil {
 			t.Fatalf("approval reply cut short: %v", err)
 		}
-		return result{resp.StatusCode, string(b)}
+		return result{resp.StatusCode, string(b), resp.Close}
 	}
 	stored := func() []byte { b, _ := q.Setting(context.Background(), contract.SettingRelease); return b }
 	targets := func() map[string]contract.ReleaseTarget {
@@ -536,7 +537,7 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 		t.Fatal("a refused approval touched the queue binary")
 	}
 	serve = binary
-	if rec := post(); rec.Code != 200 || !strings.Contains(rec.Body, `"approved_version":"v7.1.0"`) {
+	if rec := post(); rec.Code != 200 || !rec.Close || !strings.Contains(rec.Body, `"approved_version":"v7.1.0"`) {
 		t.Fatalf("approval: %d %s", rec.Code, rec.Body)
 	}
 	<-restarted
