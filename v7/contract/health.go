@@ -127,6 +127,7 @@ type HealthReport struct {
 	Now              time.Time              `json:"now"`
 	Project          string                 `json:"project,omitempty"`
 	Machines         []MachineHealth        `json:"machines"`
+	IdleHoursScope   string                 `json:"idle_slot_hours_scope,omitempty"`
 	Webhooks         *WebhookFailures       `json:"webhooks,omitempty"`
 	RecordRetention  *RecordRetentionHealth `json:"record_retention,omitempty"`
 	QueueBackup      *QueueBackupHealth     `json:"queue_backup,omitempty"`
@@ -177,7 +178,7 @@ type WebhookFailures struct {
 
 type MachineHealth struct {
 	ID             string              `json:"id"`
-	Idle           *IdleHours          `json:"idle_slot_hours,omitempty"` // project-scoped opportunity spans
+	Idle           IdleHours           `json:"idle_slot_hours"`
 	IdleObserved   []IdleObservation   `json:"idle_opportunities_observed,omitempty"`
 	Missed         map[string]int      `json:"missed_jobs"`
 	Refusals       map[string]int      `json:"storage_refusals"`
@@ -189,6 +190,8 @@ type MachineHealth struct {
 
 	Environments map[string]int `json:"waiting_job_environments,omitempty"`
 }
+
+const IdleHoursCurrentPlan = "current_plan"
 
 type IdleHours struct {
 	Defect      float64 `json:"defect"`

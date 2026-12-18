@@ -135,6 +135,7 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	}
 	projects := map[string]string{}
 	if project == "" {
+		out.IdleHoursScope = contract.IdleHoursCurrentPlan
 		for _, alert := range v.Alerts {
 			switch alert.Code {
 			case contract.AlertCheckpointMirrorStuck, contract.AlertCheckpointMirrorFailing, contract.AlertCheckpointMirrorHeldByFloor:
@@ -147,6 +148,17 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 		for _, d := range v.Plan.DeviceFits {
 			machine(d.Machine).row.Devices = append(machine(d.Machine).row.Devices, d)
 		}
+		for _, s := range idleSpells(v) {
+			idle := &machine(s.machine).row.Idle
+			switch {
+			case s.defect:
+				idle.Defect += s.hours
+			case s.opportunity:
+				idle.Opportunity += s.hours
+			default:
+				idle.Legitimate += s.hours
+			}
+		}
 		for id, observations := range idleObservations(v, out.From) {
 			machine(id).row.IdleObserved = observations
 		}
@@ -155,7 +167,7 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			projects[j.ID] = j.Spec.Project
 		}
 		for id, hours := range projectIdleHours(v, project, out.From) {
-			machine(id).row.Idle = &contract.IdleHours{Opportunity: hours}
+			machine(id).row.Idle.Opportunity = hours
 		}
 	}
 	inScope := func(job, observedProject, cause string) bool {
@@ -261,7 +273,8 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 
 // Only project opportunity spells carry both a slot and an observation
 // time. Use their recorded endpoints and collapse projects and duplicate
-// open/closed records onto one row per physical slot.
+// open/closed records onto one row per machine and slot. At is the time
+// of the last plan that saw the opportunity, including for a closed spell.
 func idleObservations(v contract.View, from time.Time) map[string][]contract.IdleObservation {
 	byMachine := map[string]map[string]contract.IdleObservation{}
 	for _, evidence := range [][]contract.CapacityMiss{v.CapacityHistory, v.CapacitySpells} {

@@ -203,12 +203,13 @@ with room beside waiting jobs, including occupied cards with usable shares.
 `opportunity: true` marks room a job could use after an authoring change.
 Read that job's `variant_advice` for the change.
 
-`myce health` shows retained spare-room observations from the last 24 hours
-for variant and placement gaps. Their first and last timestamps establish
-when the planner saw room. Fleet idle hours between those timestamps are unknown.
+`myce health` labels fleet idle-hour estimates as current-plan figures.
+Its separate historical observations cover the last 24 hours. They show
+when the planner found spare room that a waiting job could have used with
+a compatible variant or a relaxed pin. Historical fleet idle hours are unknown.
 
 `myce health --project PROJECT --json` reports each machine's
 `blocked_jobs` by cause and `idle_slot_hours.opportunity` for that project in
-the last 24 hours when the queue retained a span. Hours summarize those
-recorded spans once per slot within the project. Projects can have
+the last 24 hours. Hours summarize recorded spans once per slot within
+the project. Projects can have
 opportunities on the same slot.

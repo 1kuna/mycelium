@@ -232,8 +232,10 @@ func TestFleetHealthRetainsOpportunityOnOccupiedCard(t *testing.T) {
 	if j := f.job(waiter.ID); j.State != contract.StateQueued || !spare.runs(shared.ID) {
 		t.Fatalf("fixture did not leave demand waiting beside an occupied card: %s", j.State)
 	}
-	current := row(health("--json"))
-	if current.Idle != nil || len(current.IdleObserved) != 1 || current.IdleObserved[0].Slot != "cuda:0" ||
+	report := health("--json")
+	current := row(report)
+	if report.IdleHoursScope != contract.IdleHoursCurrentPlan || current.Idle.Opportunity <= 0 ||
+		len(current.IdleObserved) != 1 || current.IdleObserved[0].Slot != "cuda:0" ||
 		!current.IdleObserved[0].Last.After(current.IdleObserved[0].First) ||
 		slices.ContainsFunc(current.Devices, func(d contract.DeviceFit) bool { return d.Slot == "cuda:0" }) {
 		t.Fatalf("missing evidence on the occupied card: %+v; allocation %+v; status %s",
@@ -252,16 +254,17 @@ func TestFleetHealthRetainsOpportunityOnOccupiedCard(t *testing.T) {
 		t.Fatal("live idle snapshot still shows released demand")
 	}
 	history := row(health("--json"))
-	if history.Idle != nil || len(history.IdleObserved) != 1 ||
+	if history.Idle != (contract.IdleHours{}) || len(history.IdleObserved) != 1 ||
 		!history.IdleObserved[0].First.Equal(current.IdleObserved[0].First) ||
 		history.IdleObserved[0].Last.Before(current.IdleObserved[0].Last) {
 		t.Fatalf("released wait lost its historical observations: %+v", history)
 	}
-	if text := call("health"); !strings.Contains(text, "cuda:0 had room for waiting work") || !strings.Contains(text, "planner defect hours are unknown") {
+	if text := call("health"); !strings.Contains(text, "cuda:0 had spare room, but a missing variant or restrictive pin blocked placement.") ||
+		!strings.Contains(text, "current-plan idle device or CPU pool hours") || !strings.Contains(text, "Historical idle and planner defect hours are unknown.") {
 		t.Fatalf("health text: %s", text)
 	}
 	scoped := row(health("--project", wait.Project, "--json"))
-	if len(scoped.IdleObserved) != 0 || scoped.Idle == nil || scoped.Idle.Opportunity <= 0 {
+	if len(scoped.IdleObserved) != 0 || scoped.Idle.Opportunity <= 0 {
 		t.Fatalf("project report lost its own hours or exposed fleet observations: %+v", scoped)
 	}
 	if unrelated := health("--project", "unrelated", "--json"); len(unrelated.Machines) != 0 {

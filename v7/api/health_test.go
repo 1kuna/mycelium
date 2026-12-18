@@ -1,8 +1,9 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
 	"reflect"
-
 	"slices"
 	"testing"
 	"time"
@@ -31,13 +32,37 @@ func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 	}
 	out := healthOf(v, "")
 	m := out.Machines[0]
-	if m.ID != "m1" || m.Idle != nil || len(m.IdleObserved) != 0 || m.Missed["storage_floor"] != 3 ||
+	if m.ID != "m1" || m.Idle.Defect != 3 || m.Idle.Opportunity != 3 || len(m.IdleObserved) != 0 || m.Missed["storage_floor"] != 3 ||
 		m.Refusals["preflight"] != 1 || m.Refusals["upload"] != 1 || len(m.Refusals) != 2 || m.LaunchRefusals["too many open files"] != 2 ||
 		!slices.ContainsFunc(m.Actions, func(a contract.HealthAction) bool { return a.Cause == "storage_floor" && a.Bytes == 30 && a.Jobs == 2 }) {
 		t.Fatalf("unexpected health %+v", m)
 	}
 	if got := out.Machines[1]; got.Missed["missing_variant"] != 1 || len(got.Actions) != 1 || got.Actions[0].Jobs != 1 {
 		t.Fatalf("unexpected variant advice %+v", got)
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Decode the original fields with their original value shape and also
+	// verify the key exists when every current-plan estimate is zero.
+	var legacy struct {
+		Machines []struct {
+			Idle struct {
+				Defect, Opportunity, Legitimate float64
+			} `json:"idle_slot_hours"`
+		}
+	}
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if out.IdleHoursScope != contract.IdleHoursCurrentPlan || len(legacy.Machines) != 3 ||
+		contract.IdleHours(legacy.Machines[0].Idle) != out.Machines[0].Idle ||
+		contract.IdleHours(legacy.Machines[1].Idle) != out.Machines[1].Idle ||
+		contract.IdleHours(legacy.Machines[2].Idle) != out.Machines[2].Idle ||
+		out.Machines[2].Idle != (contract.IdleHours{}) ||
+		!bytes.Contains(raw, []byte(`"idle_slot_hours":{"defect":0,"opportunity":0,"legitimate":0}`)) {
+		t.Fatalf("legacy idle fields changed: %s", raw)
 	}
 }
 
@@ -68,7 +93,7 @@ func TestProjectHealthClipsAndDeduplicatesObservedSlotHours(t *testing.T) {
 		t.Fatalf("machines %+v", out.Machines)
 	}
 	m := out.Machines[0]
-	if m.Idle == nil || m.Idle.Opportunity != 6 || len(m.IdleObserved) != 0 || !slices.Equal(m.BlockedJobs[contract.CapacityPin], []string{"pruned-job"}) ||
+	if out.IdleHoursScope != "" || m.Idle.Opportunity != 6 || len(m.IdleObserved) != 0 || !slices.Equal(m.BlockedJobs[contract.CapacityPin], []string{"pruned-job"}) ||
 		!slices.Equal(m.BlockedJobs[contract.CapacityVariant], []string{"retained"}) {
 		t.Fatalf("health %+v", m)
 	}
@@ -98,7 +123,7 @@ func TestFleetHealthDeduplicatesRecordedIdleObservations(t *testing.T) {
 		{Slot: "cpu", First: ago(10), Last: ago(10)},
 		{Slot: "cuda:0", First: ago(23), Last: ago(4)},
 	}
-	if len(out.Machines) != 1 || out.Machines[0].Idle != nil ||
+	if len(out.Machines) != 1 || out.Machines[0].Idle != (contract.IdleHours{}) ||
 		!slices.Equal(out.Machines[0].IdleObserved, want) {
 		t.Fatalf("unexpected fleet evidence %+v", out.Machines)
 	}

@@ -111,18 +111,19 @@ and an estimate of the current wait's duration. `idle.devices` diagnoses
 unoccupied cards and CPU pools with free cores. A card in use can also appear
 in `idle.slots` when its remaining share can fit more work.
 
-`myce health` reports retained spare-room observations from the last 24
-hours. In JSON, `idle_opportunities_observed` lists the first and last
+`myce health` labels the fleet's `idle_slot_hours` as current-plan
+estimates. JSON identifies their scope as `idle_slot_hours_scope: current_plan`.
+The separate 24-hour `idle_opportunities_observed` list gives the first and last
 recorded observations in the window for each card or CPU pool on a machine.
 The same slot appears once even when several projects could use it. A slot
 can still appear after demand clears. Project and job identities are omitted
-from these observations. The fleet report omits `idle_slot_hours`.
-Project-scoped health still summarizes that project's recorded opportunity
-spans when available.
+from these observations. Project-scoped `idle_slot_hours.opportunity`
+continues to summarize that project's recorded spans in the last 24 hours.
 
 The retained planner spells cover opportunities that an author could open
-by adding a variant or relaxing restrictive placement. They store the first
-and last observations of each spell. The queue also retains job-level block
+by adding a compatible variant or relaxing a restrictive pin. They store
+the first and last plans that saw the opportunity. The last timestamp is
+the final observation before a spell closes. The queue also retains job-level block
 observations and attempt times. These records cannot establish continuous
 usable capacity between observations, which decisions missed a feasible
 start, or how much time slots spent busy, held, idle without demand, or
