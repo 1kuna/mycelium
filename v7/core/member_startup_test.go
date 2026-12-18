@@ -92,7 +92,7 @@ func TestReturnedMemberPlacementWake(t *testing.T) {
 }
 
 func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
-	for _, scenario := range []string{"sole route", "eligible peer"} {
+	for _, scenario := range []string{"sole route", "eligible peer", "lost after refusal"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			e := newEnv(t)
@@ -155,7 +155,7 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			peer.TerminalGeneration, peer.Version, peer.ControlBytes = generation.Generation, version, contract.ControlBytes
 			peer.Machine, peer.Session, peer.Ledger, peer.Sample.At = "peer", "peer-session", "peer-ledger", e.clock.Now()
 			peer.Sample.Sequence = peer.Round
-			if scenario == "eligible peer" {
+			if scenario != "sole route" {
 				send(peer)
 				peer.Inventory = nil
 			}
@@ -169,10 +169,26 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			if len(pending.Offers) != 0 || find(pending, contract.ActStart) != nil {
 				t.Fatal("replacement offered before proving exact release")
 			}
-			if scenario == "eligible peer" {
+			if scenario != "sole route" {
 				if reply := next(&peer); len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
 					t.Fatal("peer offered a replacement before exact release")
 				}
+			}
+			if scenario == "lost after refusal" {
+				// The failed launch never ran. After formal machine loss a
+				// peer can retry, but the original ledger still owes cleanup.
+				e.clock.Advance(machineLossGrace)
+				next(&peer)
+				must(t, m.Tick(ctx))
+				if retry := start(&peer); retry.Job != jobID || retry.Attempt != 2 {
+					t.Fatalf("peer retry after loss: %+v", retry)
+				}
+				for _, a := range m.exec.planner().attempts {
+					if a.Ref == first && a.Live() && !a.Executable() {
+						return
+					}
+				}
+				t.Fatal("lost worker's original reservation was released without proof")
 			}
 			released := contract.AttemptReport{Ref: first, Phase: contract.PhaseReleased}
 			ack := next(&report, released)

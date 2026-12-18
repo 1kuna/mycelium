@@ -324,18 +324,17 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		}
 	}
 	v.Reason = coreReason(j)
-	// A transient launch failure can requeue a job while its first worker
-	// still owns cleanup. A fresh peer must wait for the same release.
+	// Wait for cleanup while the failed launch's custodian is connected.
+	// After machine loss the refusal proves the command never started.
+	// Its old reservation still counts until exact release.
 	if !q.legacyPlacement && j.State == contract.StateQueued && j.Cause != nil && j.Cause.Code == contract.CauseLaunchBusy {
 		ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
 		if a := q.attempts[store.AttemptID(ref)]; a != nil && a.Live() && a.EndedAt != nil && a.StartedAt == nil &&
 			a.Cause != nil && a.Cause.Code == contract.CauseLaunchBusy {
-			by := a.EndedAt.Add(q.window(a.Machine))
-			v.Reason = &contract.Reason{Code: contract.ReasonReleasing, Machine: a.Machine, Owner: contract.OwnerMycelium,
-				By: &by, Clears: "the worker confirms release of the failed launch", Next: "Mycelium retries after release"}
-			if m := q.machines[a.Machine]; !m.succeeds(a.Session) || m.lost {
-				v.Reason = &contract.Reason{Code: contract.ReasonCustodyUnconfirmed, Machine: a.Machine, Owner: contract.OwnerOperator,
-					Clears: "the failed launch is verified released", Next: "verify exact release with the worker that held custody"}
+			if m := q.machines[a.Machine]; m.succeeds(a.Session) && !m.lost {
+				by := a.EndedAt.Add(q.window(a.Machine))
+				v.Reason = &contract.Reason{Code: contract.ReasonReleasing, Machine: a.Machine, Owner: contract.OwnerMycelium,
+					By: &by, Clears: "the worker confirms release of the failed launch", Next: "Mycelium retries after release"}
 			}
 		}
 	}
