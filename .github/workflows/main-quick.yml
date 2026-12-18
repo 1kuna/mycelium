@@ -202,7 +202,7 @@ jobs:
           fi
           if jq -e '. == null or index("@python-client") != null' <<< "$affected" > /dev/null; then
             go build -o "$RUNNER_TEMP/myce" ./v7/cmd
-            MYCE_TEST_CLI="$RUNNER_TEMP/myce" PYTHONPATH="$PWD/clients/python/src" \
+            MYCE_TEST_CLI="$RUNNER_TEMP/myce" PYTHONPATH="$PWD/clients/python/src:$PWD/clients/python/tests" \
               UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never \
               python3 -m unittest discover -s clients/python/tests
           fi
