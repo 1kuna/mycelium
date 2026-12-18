@@ -287,6 +287,9 @@ func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
 		{"error sending request for a package", contract.BuildDiagnosticNetwork},
 		{"error: command 'cc' failed: No such file or directory", contract.BuildDiagnosticMissingTool},
 		{"No space left on device", contract.BuildDiagnosticDiskLimit},
+		{"Git operation failed\nerror: unable to create file: No space\n      left on device", contract.BuildDiagnosticDiskLimit},
+		{"Git operation failed\nfatal: cannot create directory: No\n      space left on device", contract.BuildDiagnosticDiskLimit},
+		{"Failed to build fixture: Disk quota\r\n    exceeded", contract.BuildDiagnosticDiskLimit},
 		{"Failed to download and build fixture\nGit operation failed", contract.BuildDiagnosticGit},
 		{"opaque-customer-token-fixture", contract.BuildDiagnosticInstaller},
 	} {
