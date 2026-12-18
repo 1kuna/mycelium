@@ -21,13 +21,14 @@ import (
 
 func health(ctx context.Context, s stdio, args []string) error {
 	f, auth := newFlags(s, "health")
+	summary := f.Bool("summary", false, "group routine queue waits and show one example per group")
 	asJSON := f.Bool("json", false, "print capacity actions and counts as JSON")
 	project := f.String("project", "", "show portability opportunities for this project's jobs")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	if f.NArg() != 0 {
-		return errors.New("usage: myce health [--project PROJECT] [--json]")
+	if f.NArg() != 0 || *summary && *asJSON {
+		return errors.New("usage: myce health [--project PROJECT] [--json | --summary]")
 	}
 	c, err := auth.client()
 	if err != nil {
@@ -54,7 +55,7 @@ func health(ctx context.Context, s stdio, args []string) error {
 	if *asJSON {
 		return printJSON(s.out, report)
 	}
-	return printHealth(s.out, report)
+	return printHealth(s.out, report, *summary)
 }
 
 func addLocalProcesses(report *contract.HealthReport, config, queue string) {
@@ -81,7 +82,7 @@ func addLocalProcesses(report *contract.HealthReport, config, queue string) {
 	}
 }
 
-func printHealth(out io.Writer, report contract.HealthReport) error {
+func printHealth(out io.Writer, report contract.HealthReport, summary bool) error {
 	var text strings.Builder
 	window := report.Now.Sub(report.From).Hours()
 	if report.Project != "" {
@@ -133,9 +134,7 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		}
 		fmt.Fprintln(&text)
 	}
-	for _, w := range report.Waiting {
-		fmt.Fprintln(&text, waitLine(w))
-	}
+	printHealthWaits(&text, report.Waiting, summary)
 	for _, m := range report.Machines {
 		if report.Project == "" {
 			fmt.Fprintf(&text, "\n%s  current-plan idle device or CPU pool hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
@@ -190,6 +189,58 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	}
 	_, err := io.WriteString(out, text.String())
 	return err
+}
+
+// Group only routine queue-owned waits. Keep repairs, mixed fan-outs and
+// distinct placement advice individually actionable, in their original order.
+func printHealthWaits(out io.Writer, waiting []contract.WaitState, summary bool) {
+	if !summary {
+		for _, w := range waiting {
+			fmt.Fprintln(out, waitLine(w))
+		}
+		return
+	}
+	type group struct {
+		code, scope, priority, detail, next, advice string
+		pieces                                      int
+	}
+	first := make(map[group]int)
+	counts := make([]int, len(waiting))
+	for i, w := range waiting {
+		counts[i] = 1
+		if w.State != contract.StateQueued || w.Next != "" {
+			continue
+		}
+		h := w.Hold
+		pieces := 0
+		if h == nil && len(w.PieceHolds) == 1 {
+			h, pieces = &w.PieceHolds[0].Hold, w.PieceHolds[0].Count
+		} else if len(w.PieceHolds) != 0 {
+			continue
+		}
+		if h == nil || h.Owner != contract.OwnerMycelium || (h.Code != contract.ReasonUpstream && h.Code != contract.ReasonWaitingForRoom) {
+			continue
+		}
+		key := group{h.Code, h.Scope, w.Priority, h.Detail, h.Next, strings.Join(w.VariantAdvice, " "), pieces}
+		if h.Code == contract.ReasonUpstream {
+			key.detail = "" // producer IDs differ
+		}
+		if index, ok := first[key]; ok {
+			counts[index]++
+			counts[i] = 0
+		} else {
+			first[key] = i
+		}
+	}
+	for i, n := range counts {
+		if n == 0 {
+			continue
+		}
+		if n > 1 {
+			fmt.Fprintf(out, "%d jobs, example ", n)
+		}
+		fmt.Fprintln(out, waitLine(waiting[i]))
+	}
 }
 
 func printDeviceFit(out io.Writer, d contract.DeviceFit) {

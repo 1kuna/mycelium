@@ -160,6 +160,28 @@ func TestIdleDeviceShowsRankedLocalObstaclesAndOneChange(t *testing.T) {
 	}
 }
 
+func TestIdleDeviceSeparatesPolicyAndDependenciesFromMissingBackends(t *testing.T) {
+	m := node("idle", 8, 64, card{"metal:0", "metal", 24})
+	held := cardJob("customer", "xpu", 1, 1, 2, 4)
+	held.Class, held.Allowed = "production", []string{"other"}
+	held.Ready, held.Upstream = false, "producer"
+	dependent := cardJob("dependent", "xpu", 1, 1, 2, 4)
+	dependent.Ready, dependent.Upstream = false, "producer"
+	port := cardJob("portable", "cuda", 1, 1, 2, 4)
+	s := snapshot([]contract.MachineView{m}, held, dependent, port)
+	s.Policy.ClassAllow = map[string]map[string][]string{"p": {"production": {"other"}}}
+	p := planChecked(t, s)
+	card := p.DeviceFits[1]
+	want := []contract.DeviceObstacle{
+		{Kind: contract.DeviceConstraint, Job: held.ID, Detail: "outside the project's production machine allow-list"},
+		{Kind: contract.DeviceDependency, Job: dependent.ID, Code: contract.ReasonUpstream, Detail: "producer"},
+		{Kind: contract.DeviceBackend, Job: port.ID, Code: missingVariant, Detail: "no variant for metal"},
+	}
+	if !slices.Equal(card.Obstacles, want) || card.Change == nil || card.Change.Job != port.ID || len(p.Starts) != 0 {
+		t.Fatalf("idle explanation: %+v, starts: %v", card, p.Starts)
+	}
+}
+
 func TestIdleDeviceNamesFirstFeasibleMissedStart(t *testing.T) {
 	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24})
 	high := cardJob("high", "xpu", 1, 1, 2, 4)
