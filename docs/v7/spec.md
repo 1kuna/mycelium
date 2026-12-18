@@ -735,9 +735,8 @@ module. v7 uses one `go.sum`. P10 embeds `go.etcd.io/raft/v3` in the
 queue role. The cutover becomes "point `cmd/myce` at `v7/cmd`,
 delete `internal/` and the old `cmd/myce` files", with no import-path rewrite
 of a nested module. The import overlay (§6.1) compiles against the r6.77 tree
-it reads. The guard test in `v7/contract` keeps every v7 package off
-`mycelium/internal/...`. After cutover a mechanical `git mv v7/* .` with an
-import rewrite is optional.
+it reads. The r6 source tree was removed after cutover (#2985). A mechanical
+`git mv v7/* .` with an import rewrite is optional.
 
 Writers merged to branch `v7` until the cutover. Since 2026-12-09 `main`
 carries v7; merge there.
@@ -1582,7 +1581,7 @@ One integration owner runs it after the pieces land on `v7`.
 2. Apply the contract change requests from the handoffs in one commit, then
    fix each piece by deleting the code the change replaced.
 3. Write `v7/cmd` (P9). `go vet ./v7/... && go test ./v7/...` green, with the
-   clock lint and the import guard.
+   clock lint.
 4. Count lines; report any piece over its budget by a quarter.
 
 ### 7.2 Port the scenario suite

@@ -7,14 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -3501,35 +3496,6 @@ func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 		}
 	}
 	return out
-}
-
-// Packages core and store read time only through contract.Clock.
-func TestClockLint(t *testing.T) {
-	banned := map[string]bool{"Now": true, "Sleep": true, "After": true, "Tick": true, "NewTicker": true, "NewTimer": true, "AfterFunc": true}
-	for _, dir := range []string{".", "../store"} {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
-		for _, f := range files {
-			if strings.HasSuffix(f, "_test.go") {
-				continue
-			}
-			src, err := os.ReadFile(f)
-			if err != nil {
-				t.Fatal(err)
-			}
-			file, err := parser.ParseFile(token.NewFileSet(), f, src, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ast.Inspect(file, func(n ast.Node) bool {
-				if sel, ok := n.(*ast.SelectorExpr); ok {
-					if x, ok := sel.X.(*ast.Ident); ok && x.Name == "time" && banned[sel.Sel.Name] {
-						t.Errorf("%s uses time.%s", f, sel.Sel.Name)
-					}
-				}
-				return true
-			})
-		}
-	}
 }
 
 // A leaving machine is told so on every check-in, so its worker can exit

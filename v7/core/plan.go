@@ -629,11 +629,6 @@ func demandRank(class string) int {
 	return len(demandClasses)
 }
 
-// neededKeys ranks live cache demand and optionally protects registrations.
-func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
-	return q.collectDemand(protectRegistered, nil)
-}
-
 func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]string)) map[string]string {
 	out := map[string]string{}
 	need := func(key, class string) {

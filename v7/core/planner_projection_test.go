@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
@@ -165,4 +166,14 @@ func TestPlannerLoaderReturnedRelease(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (e *executor) primePlanner(ctx context.Context, term uint64) error {
+	return e.data.ReadDecision(ctx, func(v *paged.View) error {
+		state, err := loadPlanner(v, term)
+		if err != nil {
+			return err
+		}
+		return e.data.PrimeProjection(v.Root(), state)
+	})
 }

@@ -99,20 +99,6 @@ func readInt(v *paged.View, table string, n int64, name string) (int64, error) {
 	return int64(binary.LittleEndian.Uint64(buf.Bytes())), nil
 }
 
-func remainingWriter(op command.Op) bool {
-	switch op {
-	case command.Tick, command.Sleep, command.Leave, command.SetHostOff,
-		command.FileStored, command.FileReused, command.RecordStoreRefusal,
-		command.Invite, command.Redeem, command.SetRelease, command.ReconcileRelease,
-		command.UploadMetadata, command.AppendUpload, command.RenewBlob, command.RenewResume,
-		command.Preflight, command.ProjectWheel, command.RestoreUpload, command.UploadProgress, command.MoveFile,
-		command.Prune, command.CondemnFiles, command.FinishFileSweep, command.RenewFileRetention, command.UpgradeFileSweep, command.SettleLegacyReplacement, command.HealthPass, command.HealthResult,
-		command.MigrateCustody, command.IssueEpoch, command.RetireEpoch, command.PruneReceipts:
-		return true
-	}
-	return false
-}
-
 // Loss timers have already passed contact admission. Other clocked
 // transitions share the standalone pass and the custody cascade writer.
 func (a *adminCommand) prepareTick(q *Queue, f command.Facts) error {

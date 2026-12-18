@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -277,7 +278,7 @@ func (e *env) complete(m, session string, ref contract.AttemptRef, ok bool, outc
 
 func ref(n int) contract.FileRef {
 	h := "0000000000000000000000000000000000000000000000000000000000000000"
-	s := itoa(n)
+	s := strconv.Itoa(n)
 	return contract.FileRef{SHA256: h[:64-len(s)] + s, SizeBytes: int64(n)}
 }
 

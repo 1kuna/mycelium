@@ -16,7 +16,6 @@
 //     and is refused with ErrStale.
 //   - MYCE_TOKEN never reaches a job process, and the fleet token is never
 //     logged, returned or written into a job's directory.
-//   - No piece under v7/ imports mycelium/internal/... (guarded by a test).
 //
 // Wire types (Spec, Job, WaitReply, Cancellation, FileRef, ...) keep the
 // exact JSON field names of r6.77 so consumer projects do not change.
