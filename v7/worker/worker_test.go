@@ -4883,6 +4883,7 @@ func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
 			}
 		}
 		check("waiting", false, 1)
+		check("", false, 1)
 		check("waiting", false, 1)
 		check("other", false, 2)
 		check("waiting", false, 3)
@@ -4897,6 +4898,13 @@ func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
 		check("other", true, 4)
 		if calls[3].Err() == nil {
 			t.Fatal("private worker continued prefetch")
+		}
+		check("other", false, 5)
+		h.api.push(contract.CheckinReply{Off: "maintenance", Prefetch: "other"})
+		h.cycle()
+		synctest.Wait()
+		if len(calls) != 5 || calls[4].Err() == nil {
+			t.Fatal("worker in maintenance continued prefetch")
 		}
 	})
 }
@@ -4923,9 +4931,21 @@ func TestPrefetchRecoversPartialTransfer(t *testing.T) {
 		h.xfer.ref(data)
 		h.cycle()
 		synctest.Wait()
+		if !slices.Contains(stager.Cached(), contract.FileKey(model)) {
+			t.Fatal("second hint did not complete the partial transfer")
+		}
+		// The queue withdraws its hint once the inputs are present. A
+		// subsequent eviction can put the same job back in the plan.
+		h.api.push(contract.CheckinReply{}, hint)
+		h.cycle()
+		if err := stager.Remove(t.Context(), contract.FileKey(model)); err != nil {
+			t.Fatal(err)
+		}
+		h.cycle()
+		synctest.Wait()
 		staged, err := stager.Stage(t.Context(), contract.Launch{Inputs: inputs.Inputs}, t.TempDir())
 		if err != nil || staged.Bytes != 0 {
-			t.Fatalf("launch fetched %d bytes after a second hint: %v", staged.Bytes, err)
+			t.Fatalf("launch fetched %d bytes after eviction and a renewed hint: %v", staged.Bytes, err)
 		}
 	})
 }

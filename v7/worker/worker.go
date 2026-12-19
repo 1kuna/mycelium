@@ -166,7 +166,8 @@ type worker struct {
 	diskReady         []string
 	diskCached        []string
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
-	prefetchJob       string            // the job currently staging or successfully prefetched
+	prefetchHint      string            // coalesce an uninterrupted series of successful hints
+	prefetchActive    string            // may still be finishing after a hint was withdrawn
 	prefetchStop      context.CancelFunc
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
@@ -901,9 +902,12 @@ func (w *worker) cycle(ctx context.Context) {
 	previous := w.noRetainedData
 	w.noRetainedData = reply.NoRetainedData || !w.inventory.RetainsData(0)
 	private := w.noRetainedData
-	if private && w.prefetchStop != nil {
-		w.prefetchStop()
-		w.prefetchJob, w.prefetchStop = "", nil
+	canPrefetch := !private && reply.Off == "" && !reply.Leaving
+	if !canPrefetch {
+		if w.prefetchStop != nil {
+			w.prefetchStop()
+		}
+		w.prefetchHint, w.prefetchActive, w.prefetchStop = "", "", nil
 	}
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
 	w.mu.Unlock()
@@ -929,7 +933,7 @@ func (w *worker) cycle(ctx context.Context) {
 		w.requestDisk(c.Sample.Disk, reply.DiskNeed)
 		w.answerTools(reply.Tools)
 	}
-	if !private {
+	if canPrefetch {
 		w.prefetch(ctx, reply.Prefetch)
 	}
 	ready := c.LedgerComplete
@@ -977,41 +981,43 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		Prefetch(context.Context, contract.Launch) error
 	})
 	jobs, known := w.cfg.API.(contract.PrefetchSource)
-	if !ok || !known || job == "" {
+	if !ok || !known {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if job == w.prefetchJob {
+	previous := w.prefetchHint
+	w.prefetchHint = job
+	if job == "" || job == previous || job == w.prefetchActive {
 		return
 	}
 	if w.prefetchStop != nil {
 		w.prefetchStop()
 	}
 	run, stop := context.WithCancel(ctx)
-	w.prefetchJob, w.prefetchStop = job, stop
+	w.prefetchActive, w.prefetchStop = job, stop
 	req := contract.PrefetchRequest{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Job: job}
-	go func() {
+	w.wg.Go(func() {
 		defer stop()
 		inputs, err := jobs.FetchPrefetch(run, req)
 		if err == nil {
 			err = stager.Prefetch(run, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
-		}
-		if err == nil {
-			return
 		}
 		w.mu.Lock()
 		// Replacement cancels run under this lock, even if the queue
 		// has since selected the same job again.
 		current := run.Err() == nil
 		if current {
-			w.prefetchJob, w.prefetchStop = "", nil
+			w.prefetchActive, w.prefetchStop = "", nil
+			if err != nil {
+				w.prefetchHint = ""
+			}
 		}
 		w.mu.Unlock()
-		if current {
+		if current && err != nil {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
-	}()
+	})
 }
 
 // lend applies a changed storage reservation from the installed config
