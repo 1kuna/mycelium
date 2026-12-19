@@ -595,17 +595,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	phase("relocate")
 	dst := c.envDir(r.Key)
-	copySize := func(relocated map[string][]byte) (uint64, error) {
-		return isolatedPublishBytes(ctx, image, relocated)
-	}
-	copyBytes, err := copySize(nil)
-	if err != nil {
-		return marker{}, err
-	}
 	// Calculate the relocated contents before allocating the publication
 	// tree. Each file is copied directly to its final size.
 	relocated := make(map[string][]byte)
-	m.Bytes = treeBytes(image)
 	resolvedImage, err := filepath.EvalSymlinks(image)
 	if err != nil {
 		return marker{}, err
@@ -619,28 +611,17 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		if err != nil {
 			return err
 		}
-		info, err := os.Stat(resolved)
-		if err != nil {
-			return err
-		}
-		key := filepath.ToSlash(relative)
-		previousSize := uint64(info.Size())
-		if previous, ok := relocated[key]; ok {
-			previousSize = uint64(len(previous))
-		}
-		relocated[key] = contents
-		m.Bytes = m.Bytes - previousSize + uint64(len(contents))
+		relocated[filepath.ToSlash(relative)] = contents
 		return nil
 	})
 	if err != nil {
 		return marker{}, err
 	}
-	if len(relocated) != 0 {
-		copyBytes, err = copySize(relocated)
-		if err != nil {
-			return marker{}, err
-		}
+	copyBytes, imageBytes, err := isolatedPublishBytes(ctx, image, relocated)
+	if err != nil {
+		return marker{}, err
 	}
+	m.Bytes = imageBytes
 	if copyBytes > staging {
 		// The completed image gives the exact copy requirement, regardless
 		// of how the installer obtained its current staging budget.
@@ -782,10 +763,10 @@ var errIsolatedImageBudget = errors.New("environment image exceeds its staging v
 // logical size much greater than the backing volume, and the copy writes
 // every byte, so disk admission charges the logical size with allocation
 // and metadata overhead.
-func isolatedPublishBytes(ctx context.Context, image string, relocated map[string][]byte) (uint64, error) {
+func isolatedPublishBytes(ctx context.Context, image string, relocated map[string][]byte) (reservation, payload uint64, err error) {
 	const block = 16 << 10
-	bytes := uint64(block) // ready marker
-	err := filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
+	reservation = block // ready marker
+	err = filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -806,11 +787,14 @@ func isolatedPublishBytes(ctx context.Context, image string, relocated map[strin
 				size = int64(len(contents))
 			}
 		}
+		if entry.Type().IsRegular() {
+			payload = contract.AddBytes(payload, uint64(size))
+		}
 		n := contract.AddBytes(uint64(size), block-1) / block * block
-		bytes = contract.AddBytes(bytes, contract.AddBytes(n, block))
+		reservation = contract.AddBytes(reservation, contract.AddBytes(n, block))
 		return nil
 	})
-	return bytes, err
+	return reservation, payload, err
 }
 
 func validateIsolatedTree(ctx context.Context, image string) error {
