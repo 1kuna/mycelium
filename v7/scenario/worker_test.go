@@ -604,19 +604,7 @@ func TestScenarioQualificationRefusalDeliversStderr(t *testing.T) {
 	if got := l.job(j.ID); got.State != contract.StateQueued || got.ExecutionCause.Code != contract.CauseQualificationFailed || got.Losses != 0 || got.InfrastructureRetries != 0 {
 		t.Fatalf("qualification refusal: state %s, cause %+v, losses %d, retries %d", got.State, got.ExecutionCause, got.Losses, got.InfrastructureRetries)
 	}
-	logs, err := l.c.Logs(l.ctx, j.ID, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := 0
-	for _, row := range logs {
-		if strings.Contains(row.Text, stderr) && row.Attempt == 1 {
-			seen++
-		}
-	}
-	if seen != 1 {
-		t.Fatalf("owner saw %d copies of the first qualification stderr, logs: %+v", seen, logs)
-	}
+	l.checkQualificationLog(j.ID, stderr)
 }
 
 func TestScenarioEphemeralQualificationUsesHealthyRoute(t *testing.T) {
@@ -660,9 +648,14 @@ fi
 		t.Fatalf("qualification route: state %s, attempt %d on %s, starts %d, losses %d, retries %d",
 			got.State, got.Attempt, got.Machine, got.Starts, got.Losses, got.InfrastructureRetries)
 	}
-	logs, err := l.c.Logs(l.ctx, j.ID, 0)
+	l.checkQualificationLog(j.ID, stderr)
+}
+
+func (l *live) checkQualificationLog(id, stderr string) {
+	l.t.Helper()
+	logs, err := l.c.Logs(l.ctx, id, 0)
 	if err != nil {
-		t.Fatal(err)
+		l.t.Fatal(err)
 	}
 	seen := 0
 	for _, row := range logs {
@@ -671,7 +664,7 @@ fi
 		}
 	}
 	if seen != 1 {
-		t.Fatalf("owner saw %d copies of the first qualification stderr, logs: %+v", seen, logs)
+		l.t.Fatalf("owner saw %d copies of the first qualification stderr, logs: %+v", seen, logs)
 	}
 }
 
