@@ -280,7 +280,7 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 	}
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
 	var pending string
-	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyTools)
+	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyPlan)
 	if r.ruled != "" {
 		return r
 	}
@@ -399,9 +399,17 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		}
 	}
 	if pending != "" && r.block == nil {
-		by := p.soon(m)
-		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for the worker to check PATH for "+pending)
-		r.block = &reason
+		lane, _ := m.v.Inventory.Lane(v.Target)
+		if lane.ToolProbeFailed {
+			reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, lane.Kind.OS+" lane did not answer the PATH check for "+pending)
+			reason.Clears = "the lane answers the worker's PATH check"
+			reason.Next = "check that the worker can reach the " + lane.Kind.OS + " guest service; the worker retries automatically"
+			r.block = &reason
+		} else {
+			by := p.soon(m)
+			reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for the worker to check PATH for "+pending)
+			r.block = &reason
+		}
 	}
 	if m.block != nil {
 		r.block = m.block

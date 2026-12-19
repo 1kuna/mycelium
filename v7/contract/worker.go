@@ -517,11 +517,16 @@ func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) boo
 	return p.Cause.BuildRepairDetail() != "" || p.RetryAt != nil && now.Before(*p.RetryAt)
 }
 
-// BuildRepairDetail describes an opaque background failure. Repeating the
+// BuildRepairDetail describes a background failure requiring repair. Repeating the
 // build in the same worker session has no evidence of improvement.
 func (c *Cause) BuildRepairDetail() string {
 	if c == nil || c.Code != CauseEnvironmentBuildFailed || c.Class != "host" {
 		return ""
+	}
+	// Older reports with the same diagnostic charged a loss and retried.
+	// Replay those receipts according to the worker's recorded decision.
+	if c.BuildRepair {
+		return cmp.Or(c.Reason, BuildDiagnosticReason(c.DetailCode))
 	}
 	var step string
 	switch c.DetailCode {

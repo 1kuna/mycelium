@@ -627,7 +627,10 @@ func TestAgentWaitReturnsOneInterventionAndCanReattach(t *testing.T) {
 		!strings.Contains(diagnostic, "next: fix the inputs") || strings.Contains(diagnostic, "retrying") {
 		t.Fatalf("exit %d: %q %q", code, out, diagnostic)
 	}
+	parentFile, peerFile := f.put("first"), f.put("second")
 	f.mu.Lock()
+	f.jobs["parent"].OutputRefs = contract.FileManifest{"proof.txt": parentFile}
+	f.jobs["peer"].OutputRefs = contract.FileManifest{"proof.txt": peerFile}
 	f.jobs["parent"].State, f.jobs["parent"].PieceHolds = contract.StateSucceeded, nil
 	f.jobs["peer"].State, f.jobs["peer"].Hold = contract.StateSucceeded, nil
 	f.mu.Unlock()
@@ -635,12 +638,45 @@ func TestAgentWaitReturnsOneInterventionAndCanReattach(t *testing.T) {
 	if code != 0 || diagnostic != "" || out != "2 succeeded, 0 failed or cancelled\n" {
 		t.Fatalf("reattach exit %d: %q %q", code, out, diagnostic)
 	}
+	dir := t.TempDir()
+	out, diagnostic, code = runCLI(t, url, "", "wait", "--out", dir, "parent", "peer")
+	if code != 0 || diagnostic != "" || out != "2 succeeded. Verified 2 files.\n" {
+		t.Fatalf("download exit %d: %q %q", code, out, diagnostic)
+	}
+	for id, want := range map[string]string{"parent": "first", "peer": "second"} {
+		got, err := os.ReadFile(filepath.Join(dir, id, "proof.txt"))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s output: %q, %v", id, got, err)
+		}
+	}
+}
+
+func TestHealthSummaryKeepsActionableWaits(t *testing.T) {
+	f, url := newFake(t)
+	upstream := func(id string) *contract.Hold {
+		return &contract.Hold{Code: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Detail: id}
+	}
+	f.health.Waiting = []contract.WaitState{
+		{ID: "first", State: contract.StateQueued, Hold: upstream("a")},
+		{ID: "second", State: contract.StateQueued, Hold: upstream("b")},
+		{ID: "parent", State: contract.StateQueued, PieceHolds: []contract.PieceHold{{Count: 1, Hold: *upstream("c")}}},
+		{ID: "peer", State: contract.StateQueued, PieceHolds: []contract.PieceHold{{Count: 1, Hold: *upstream("d")}}},
+		{ID: "repair", State: contract.StateQueued, Hold: &contract.Hold{Code: contract.ReasonUpstream, Owner: contract.OwnerYou, Next: "fix input"}},
+	}
+	out, err, code := runCLI(t, url, "", "health", "--summary")
+	if code != 0 || !strings.Contains(out, "2 jobs, example first") || !strings.Contains(out, "2 jobs, example parent") || !strings.Contains(out, "fix input") || strings.Contains(out, "second") {
+		t.Fatalf("summary: %s %s", out, err)
+	}
+	out, err, code = runCLI(t, url, "", "health")
+	if code != 0 || !strings.Contains(out, "second") || !strings.Contains(out, "peer") {
+		t.Fatalf("full: %s %s", out, err)
+	}
 }
 
 func TestHealthPrintsRetryingWebhooks(t *testing.T) {
 	var out bytes.Buffer
 	report := contract.HealthReport{Webhooks: &contract.WebhookFailures{SubmissionRetrying: 2, CompletionRetrying: 1}}
-	if err := printHealth(&out, report); err != nil {
+	if err := printHealth(&out, report, false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "Webhook delivery retrying after failure (2 submission, 1 completion)") {
@@ -948,7 +984,8 @@ func TestStartupCleansAcknowledgedReceipts(t *testing.T) {
 }
 
 func TestProjectPortability(t *testing.T) {
-	t.Chdir(project(t))
+	root := project(t)
+	t.Chdir(root)
 	adapter := `project: example
 entries:
   report:
@@ -985,6 +1022,78 @@ entries:
 	var reports map[string]env.PortabilityReport
 	if code != 0 || json.Unmarshal([]byte(out), &reports) != nil || len(reports["report"].FleetTargets) != 2 || len(reports["train"].Targets) != 1 {
 		t.Fatalf("exit %d: %s %s", code, out, stderr)
+	}
+	adapter += `  analyze:
+    run: {command: [python, analyze.py]}
+    environment: {lock_file: tools/uv.lock, python: "3.12"}
+`
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(adapter), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code = runCLI(t, server.URL, "", "portability", "--all", "--summary")
+	if code != 64 || !strings.Contains(stderr, "analyze") || !strings.Contains(stderr, filepath.Join("tools", "uv.lock")) ||
+		!strings.Contains(stderr, "uv lock") || strings.Contains(stderr, root) || strings.Count(out, "offline") != 2 {
+		t.Fatalf("missing lock should leave both other reports visible, exit %d: %s %s", code, out, stderr)
+	}
+}
+
+func TestExtensionPortabilityParity(t *testing.T) {
+	var reads atomic.Int32
+	linux := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
+	mac := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/portability":
+			send(w, env.PortabilityReport{FleetTargets: []contract.ExecutionTarget{linux, mac},
+				Targets: []env.PortabilityTarget{{Parity: "generic reminder", Hosts: []env.PortabilityHost{
+					{Target: &linux, Admission: "eligible", Qualification: "qualified", Freshness: "fresh"},
+					{Target: &mac, Admission: "refused: machine is off: maintenance"},
+				}}}})
+		case "/api/parity":
+			reads.Add(1)
+			if r.URL.Query().Get("project") != "demo" {
+				t.Errorf("unexpected project: %s", r.URL)
+			}
+			send(w, []contract.ParityApproval{
+				{Project: "demo", Work: "extension:test", Kind: "mac,arm", Evidence: "proof"},
+				{Project: "demo", Work: "extension:other", Kind: "cpu", Evidence: "other"},
+				{Project: "other", Work: "extension:test", Kind: "linux/amd64/cpu", Evidence: "other"},
+			})
+		default:
+			t.Errorf("unexpected route %s", r.URL)
+		}
+	}))
+	defer server.Close()
+	out, diagnostic, code := runCLI(t, server.URL, "", "portability", "--extension", "test@1", "--project", "demo", "--summary")
+	if code != 0 || diagnostic != "" || !strings.Contains(out, "linux/amd64/cpu eligible, qualified, parity missing") ||
+		!strings.Contains(out, "darwin/arm64/cpu offline, parity recorded") || strings.Contains(out, "generic reminder") ||
+		!strings.Contains(out, "myce parity add --project demo --work extension:test --evidence JOB_ID") {
+		t.Fatalf("exit %d: %s %s", code, out, diagnostic)
+	}
+	t.Chdir(t.TempDir())
+	const variant = `  test:
+    source: {directory: src}
+    variants:
+      - target: {os: linux, arch: amd64, platform: cpu}
+        execution: {main: {command: ["true"]}}
+        checks: {qualification: ["true"]}
+        baselines: {'extension:test': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}
+`
+	if err := os.Mkdir("src", 0700); err != nil {
+		t.Fatal(err)
+	}
+	adapter := "project: demo\nentries:\n" + variant + strings.ReplaceAll(variant, "test", "second")
+	for name, content := range map[string]string{"adapter.yaml": adapter, "src/in.txt": "1", "src/out.txt": "1"} {
+		if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads.Store(0)
+	out, diagnostic, code = runCLI(t, server.URL, "", "portability", "--adapter", "adapter.yaml", "--all", "--json")
+	var reports map[string]env.PortabilityReport
+	if code != 0 || json.Unmarshal([]byte(out), &reports) != nil || reads.Load() != 1 ||
+		reports["test"].Targets[0].Hosts[1].Parity != "recorded" || reports["second"].Targets[0].Hosts[1].Parity != "missing" {
+		t.Fatalf("exit %d, %d parity reads: %s %s", code, reads.Load(), out, diagnostic)
 	}
 }
 

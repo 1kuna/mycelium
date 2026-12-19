@@ -860,12 +860,14 @@ launch without a separate round trip.
    a typed cause. A job fault ends the job and sends one completion. An
    environment build failure without evidence of a job fault records an
    infrastructure loss and prefers another eligible machine. An unavailable
-   launcher, launcher failure or supervisor failure counts as a loss even
-   before the command starts. The affected
-   worker waits one minute before retrying that job. A busy launcher and
-   disk or memory shortages use the same wait without counting a loss,
-   starting with the first custody write. Other eligible workers can take
-   the job immediately.
+   launcher or supervisor can block the affected route until the worker
+   session, version or inventory changes. Launcher and supervisor failures
+   count as losses even before the command starts. A busy launcher waits
+   for release. Disk and memory shortages wait for resource evidence.
+   These capacity waits cost no loss, including at the first custody write.
+   A background build reporting an incompatible package manager with
+   `build_repair` waits for a worker restart after repair or publication of
+   the environment. Other eligible workers can take the job immediately.
    A launch fault reported on exit follows the same rules. A host OOM kill
    also raises the next RAM reservation using the kernel peak. A kill at the
    job's own memory cap ends the job with `memory_killed` and the measured

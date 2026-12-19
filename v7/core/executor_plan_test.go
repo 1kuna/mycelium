@@ -1249,12 +1249,28 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		c.Sample.DiskAt = full.At.Add(2 * time.Second)
 		check()
 		replayPlan(t, r, 2)
-		if next := check(); next.Recipe == nil || next.PrepareID == "" || next.PrepareID == offer.PrepareID {
+		next := check()
+		if next.Recipe == nil || next.PrepareID == "" || next.PrepareID == offer.PrepareID {
 			t.Fatalf("fresh recovered disk did not get a new receipt: %+v", next)
 		}
 		for _, id := range jobs {
 			if got := job(id); got.Losses != 1 {
 				t.Fatalf("old receipt charged again after recovery: %+v", got.Job)
+			}
+		}
+		const lock = contract.BuildDiagnosticLockVersion
+		c.PreparationLog = nil
+		c.Environments[key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, PrepareID: next.PrepareID,
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+				DetailCode: lock, Reason: contract.BuildDiagnosticReason(lock), BuildRepair: true}}
+		check()
+		replayPlan(t, r, 2)
+		if again := check(); again.Recipe != nil {
+			t.Fatalf("retried incompatible lock on unchanged worker: %+v", again)
+		}
+		for _, id := range jobs {
+			if got := job(id); got.Losses != 1 || got.Cause == nil || got.Cause.DetailCode != lock || got.StartBuildWait != nil {
+				t.Fatalf("repair must preserve the prior loss and end build credit: %+v", got.Job)
 			}
 		}
 	}

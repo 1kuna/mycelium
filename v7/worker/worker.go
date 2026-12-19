@@ -1654,10 +1654,14 @@ func (w *worker) answerLaneTools(probe interface {
 	changed := false
 	for i := range lanes {
 		l := &lanes[i]
-		if tools, checked := found[l.Kind.OS]; checked {
-			if recordToolChecks(&l.ToolsAsked, &l.Tools, missing, tools) {
-				changed = true
-			}
+		tools, checked := found[l.Kind.OS]
+		failed := !checked
+		if l.ToolProbeFailed != failed {
+			l.ToolProbeFailed = failed
+			changed = true
+		}
+		if checked && recordToolChecks(&l.ToolsAsked, &l.Tools, missing, tools) {
+			changed = true
 		}
 	}
 	if changed {
@@ -1795,6 +1799,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {
 				inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked = old.Tools, old.ToolsAsked
+				inv.Lanes[i].ToolProbeFailed = old.ToolProbeFailed
 			}
 		}
 	}

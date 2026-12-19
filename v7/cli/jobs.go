@@ -278,7 +278,11 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		case ctx.Err() != nil:
 			return fail(4, "wait interrupted during output retrieval; repeat the wait with the same IDs")
 		}
-		outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
+		if f.NArg() > 1 && !*summary && !*verbose && !failed && len(downloadErrors) == 0 {
+			outcome = fmt.Sprintf("%d succeeded. Verified %d %s.", len(succeeded), files, plural(files, "file"))
+		} else {
+			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
+		}
 	}
 	slices.Sort(failures)
 	switch {

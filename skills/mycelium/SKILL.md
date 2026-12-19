@@ -47,6 +47,8 @@ saved on this client. A later report also attempts delivery, or run
 
 Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant on native hardware and record justified exclusions.
 
+For a registered extension, run `myce portability --extension NAME@VERSION --project PROJECT --summary`. Read each device's native check separately. Use `myce status --sections machines` to match HOST and DEVICE before running the suggested check with a fresh key. An unavailable device must wait. `parity recorded` covers the project, extension name and machine kind. For missing parity, compare verified outputs before running the suggested `myce parity add` command.
+
 For production, list explicit OS, architecture and platform targets whose output parity you've accepted. Use `advanced.pin` only for a hard architecture or data residency requirement and record why. [Locks, variants, parity and smoke tests](references/portability.md)
 
 Use the submit receipt or `myce status JOB_ID` to see what would widen placement. Use `myce spec check --resolve --entry NAME` with the intended project and class to see which hosts fit and which the queue's allow-lists exclude. [Placement advice](references/portability.md)
@@ -73,6 +75,7 @@ Test a restore before declaring `resumable`. A resume stays on the target that w
 
 - **Failed.** Follow `next` in the completion event or `myce status JOB_ID`, then use `myce logs JOB_ID` for details. An owner-fixable launch refusal fails the job, and the log ends with `mycelium: launch refused (CODE): ERROR` when logging is enabled. Fix all reported causes before resubmitting. Attached runs return the command's failure code when available. `myce wait` exits 1 for failure or cancellation and 5 when the wait stops for a fix. After fixing a hold, wait again with the same IDs.
 - **Queued.** Keep the ID and key. Refresh `myce status JOB_ID` before reporting a delay. Read `hold.next` and `hold.owner` in `--json`. Act on consumer holds, send operator holds to the operator and let Mycelium clear its own holds.
+- **Idle hardware with waiting work.** Run `myce health --summary` for grouped queue waits, individual repairs and device obstacles. Check the example with `myce status JOB_ID`. Only a verified capacity change shows what could start now. Respect project and class restrictions.
 - **Worker launch busy.** The job stays queued. Mycelium prefers another eligible worker and can retry a sole eligible route on a normal placement pass. Operators can see worker launch refusals in `myce health`.
 - **Paused.** Follow the status reason before using `myce resume JOB_ID`. An interrupted wait leaves the job running.
 

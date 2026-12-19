@@ -101,23 +101,29 @@ func (p *pass) inspectSlot(s *idleSlot, j *job, routes []*route) {
 			best, physical = r, onRoom
 		}
 	}
+	// An unrelated CPU command cannot explain an idle accelerator. Policy
+	// and upstream dependencies also survive adding another backend.
+	if best == nil && (s.device == nil || !slices.ContainsFunc(routes, func(r *route) bool { return r.v.Cards > 0 })) {
+		return
+	}
+	if why := p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID); why != "" {
+		s.addObstacle(j, contract.DeviceConstraint, "", why)
+		return
+	}
 	switch {
-	case best == nil:
-		// A CPU-only command does not imply a missing GPU implementation.
-		if s.device != nil && slices.ContainsFunc(routes, func(r *route) bool { return r.v.Cards > 0 }) {
-			detail := "no variant for " + platform
-			if j.v.PinHost != "" && j.v.PinHost != m.v.ID ||
-				j.v.PinDevice != "" && j.v.PinDevice != s.report.Slot ||
-				j.v.Allowed != nil && !slices.Contains(j.v.Allowed, m.v.ID) || slices.Contains(j.v.Excluded, m.v.ID) {
-				detail += "; placement is also restricted"
-			}
-			s.addObstacle(j, contract.DeviceBackend, missingVariant, detail)
-		}
 	case j.v.Reason != nil:
 		r := j.v.Reason
 		s.addObstacle(j, contract.DeviceConstraint, r.Code, cmp.Or(r.Detail, r.Clears))
 	case !j.v.Ready:
 		s.addObstacle(j, contract.DeviceDependency, contract.ReasonUpstream, p.out.Reasons[j.v.ID].Detail)
+	case best == nil:
+		detail := "no variant for " + platform
+		if j.v.PinHost != "" && j.v.PinHost != m.v.ID ||
+			j.v.PinDevice != "" && j.v.PinDevice != s.report.Slot ||
+			j.v.Allowed != nil && !slices.Contains(j.v.Allowed, m.v.ID) || slices.Contains(j.v.Excluded, m.v.ID) {
+			detail += "; placement is also restricted"
+		}
+		s.addObstacle(j, contract.DeviceBackend, missingVariant, detail)
 	default:
 		p.inspectFit(s, best, physical)
 	}

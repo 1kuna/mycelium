@@ -197,6 +197,16 @@ func TestPreparationFailureCheckin(t *testing.T) {
 				report.Cause == nil || report.Cause.Code != tc.code || report.Cause.DetailCode != tc.detail || report.Cause.Reason != tc.reason {
 				t.Fatalf("expected the failure detail on the matching receipt: %+v", report)
 			}
+			if tc.detail == contract.BuildDiagnosticLockVersion {
+				if report.RetryAt != nil || !report.WaitingToRetry(h.clock.Now().Add(time.Hour), w.sample) {
+					t.Fatalf("unchanged package manager retried an incompatible lock: %+v", report)
+				}
+				legacy := *report.Cause
+				legacy.BuildRepair = false
+				if legacy.BuildRepairDetail() != "" {
+					t.Fatal("reclassified an older worker's timed retry on replay")
+				}
+			}
 			if tc.disable {
 				if report.RetryAt != nil {
 					t.Fatalf("withdrawn isolation used a retry timer: %+v", report)

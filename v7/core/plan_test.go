@@ -29,11 +29,26 @@ func TestPreparedLaunchSurvivesRestart(t *testing.T) {
 	if o := e.lastObs(); !o.Prepared || o.Setup-o.Staging != 30*time.Second {
 		t.Fatalf("lost prepared launch cost: %+v", o)
 	}
+	// The worker has the same prepared route. Preserve its measured launch
+	// cost through another reopen, before it reports starting the command.
+	e.q.cfg.Planner, e.q.cfg.Learn = plan.New(), learn.Build
+	e.submit(spec("compute"))
+	e.checkin("m1", "s1")
+	e.tick()
+	e.reopen()
+	s := e.q.snapshot()
+	if len(s.Machines) != 1 || len(s.Machines[0].Running) != 1 {
+		t.Fatalf("missing launch after restart: %+v", s.Machines)
+	}
+	a := s.Machines[0].Running[0]
+	if !a.Launching || !a.ForecastStart.Equal(a.StartedAt.Add(30*time.Second)) {
+		t.Fatalf("lost grant-time forecast: %+v", a)
+	}
 }
 
 func TestPlacementPricesMissingInputs(t *testing.T) {
 	big, small, other := ref(1), ref(2), ref(3)
-	big.SizeBytes, small.SizeBytes, other.SizeBytes = 1000, 1, 1
+	big.SizeBytes, small.SizeBytes, other.SizeBytes = 10_000<<20, 10<<20, 10<<20
 	source := &store.Job{}
 	source.Spec.Files = contract.FileManifest{"model": big, "copy": big, "a": small, "b": other}
 	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, FirstRunHost: 1 << 30}
@@ -50,7 +65,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	for _, m := range s.Machines {
 		history = append(history, contract.Observation{Work: j.Work, Machine: m.ID, Platform: inventory.Kind,
 			Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0,
-			Run: time.Second, Staging: time.Second, StagedBytes: 10, Setup: time.Second})
+			Run: time.Second, Staging: time.Second, StagedBytes: 100 << 20, Setup: time.Second})
 	}
 	for _, observations := range [][]contract.Observation{nil, history} {
 		fillEstimates(&s, learn.Build(nil, observations, t0))
@@ -66,8 +81,17 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	if est[contract.RouteKey{Machine: "a"}].Setup != 100*time.Second || est[contract.RouteKey{Machine: "b"}].Setup != 200*time.Millisecond {
 		t.Fatalf("expected one transfer per missing digest: %+v", est)
 	}
-	// Compare the transfer to a real opening. Short waits for the holder
-	// pay off, but a longer wait should send the job to the free worker.
+	// Two jobs need the same large object. One receives it from an
+	// accepted parent output, the other names it directly.
+	child := j
+	child.ID = "child"
+	childRow := &store.Job{}
+	childRow.Spec.Files = contract.FileManifest{"a": small, "b": other}
+	childRow.Dependency = &contract.DependencyState{Job: "producer", State: "ready", Files: contract.FileManifest{"model": big}}
+	child.Inputs = inputKeys(childRow)
+	setDisk(&child, childRow)
+	pair := contract.Snapshot{Now: t0, Jobs: []contract.JobView{j, child}, Machines: s.Machines}
+	fillEstimates(&pair, learn.Build(nil, history, t0))
 	for _, wait := range []time.Duration{30 * time.Second, 2 * time.Minute} {
 		run := contract.RunningAttempt{Ref: contract.AttemptRef{Job: "busy", Attempt: 1}, Machine: b.ID,
 			Cores: 8, Expected: map[string]uint64{"ram": 1 << 30}, StartedAt: t0.Add(-time.Minute)}
@@ -78,13 +102,21 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		b.Running = []contract.RunningAttempt{run}
 		b.Sample.FreeCPUs = 0
 		b.Sample.Attempts = []contract.AttemptReading{{Ref: run.Ref, Footprint: run.Expected, HighWater: run.Expected, Clean: true}}
-		p := plan.New().Plan(contract.Snapshot{Now: t0, Jobs: []contract.JobView{busy, s.Jobs[0]}, Machines: []contract.MachineView{a, b}})
+		p := plan.New().Plan(contract.Snapshot{Now: t0, Jobs: append([]contract.JobView{busy}, pair.Jobs...), Machines: []contract.MachineView{a, b}})
+		want := a.ID
 		if wait < 100*time.Second {
-			if r := p.Reasons[j.ID]; r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || !r.By.Equal(t0.Add(wait)) {
-				t.Fatalf("expected a bounded wait for the holder: %+v, starts %+v", r, p.Starts)
+			for _, job := range pair.Jobs {
+				r := p.Reasons[job.ID]
+				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.By == nil || !r.By.Equal(t0.Add(wait)) {
+					t.Fatalf("expected a bounded wait for the holder: %+v, starts %+v", r, p.Starts)
+				}
 			}
-		} else if len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
-			t.Fatalf("expected immediate start when transfer beats waiting: %+v", p.Reasons)
+			pair.Now = t0.Add(wait)
+			p = plan.New().Plan(pair)
+			want = b.ID
+		}
+		if len(p.Starts) != 2 || p.Starts[0].Machine != want || p.Starts[1].Machine != want {
+			t.Fatalf("holder delay %v: both jobs should start on %s, got %+v, reasons %+v", wait, want, p.Starts, p.Reasons)
 		}
 	}
 	// The holder's recurring sidecar load can outweigh the transfer saving.

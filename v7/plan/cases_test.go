@@ -417,11 +417,11 @@ func TestPlacementRequiresReportedTools(t *testing.T) {
 	j := cpuJob("j", 1, 1)
 	j.Variants[0].Tools = []string{"tar"}
 	m := node("a", 8, 32)
-	j.LegacyTools = true
+	j.LegacyPlan = true
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); p.Reasons[j.ID].Code != contract.ReasonCantRunAnywhere {
 		t.Fatalf("legacy replay changed the recorded tool refusal: %+v", p)
 	}
-	j.LegacyTools = false
+	j.LegacyPlan = false
 	for _, checked := range [][]string{nil, {"tar"}} {
 		m.Inventory.ToolsAsked = checked
 		p := planChecked(t, snapshot([]contract.MachineView{m}, j))
@@ -436,6 +436,21 @@ func TestPlacementRequiresReportedTools(t *testing.T) {
 			t.Fatalf("checked %v: want %s for tar, got %+v", checked, want, reason)
 		}
 	}
+	lane := m.Inventory.ExecutionLanes()[0]
+	lane.ToolProbeFailed = true
+	lane.ToolsAsked = nil
+	m.Inventory.Lanes = []contract.ExecutionLane{lane}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	reason := p.Reasons[j.ID]
+	if len(p.Starts) != 0 || reason.Owner != contract.OwnerOperator || !strings.Contains(reason.Detail, "PATH check for tar") || !strings.Contains(reason.Next, "guest service") {
+		t.Fatalf("unanswered lane probe: %+v", p)
+	}
+	m.Inventory.Lanes[0].ToolProbeFailed = false
+	m.Inventory.Lanes[0].Tools = []string{"tar"}
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) == nil {
+		t.Fatalf("recovered lane did not start queued job: %+v", p)
+	}
+	m.Inventory.Lanes = nil
 	j.Variants[0].Tools = []string{"zip", "tar"}
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); p.Reasons[j.ID].Code != contract.ReasonCantRunAnywhere {
 		t.Fatalf("unchecked zip hid a confirmed missing tar: %+v", p)
@@ -634,6 +649,46 @@ func TestTailRule(t *testing.T) {
 		known(&j, "slow", 0, 60*time.Minute, 5*time.Minute, 1)
 		return j
 	}
+	t.Run("setup still in progress", func(t *testing.T) {
+		holder := cpuJob("launching", 4, 4)
+		host := node("fast", 4, 32)
+		run(&host, &holder, t0.Add(-time.Minute))
+		holder.Running.Launching = true
+		host.Running[0] = *holder.Running
+		known(&holder, host.ID, 0, 10*time.Minute, time.Minute, 1)
+		dependent := cpuJob("dependent", 1, 1)
+		dependent.Ready, dependent.Upstream = false, holder.ID
+		plan := func(setup time.Duration) contract.Plan {
+			// Current inventory is warm. Use only the setup priced at grant.
+			holder.Running.ForecastStart = time.Time{}
+			if setup != contract.Unknown {
+				holder.Running.ForecastStart = holder.Running.StartedAt.Add(setup)
+			}
+			host.Running[0] = *holder.Running
+			return planChecked(t, snapshot([]contract.MachineView{host, slow}, holder, dependent, work("j")))
+		}
+		// The grant is one minute old. Nine more minutes of setup and ten
+		// of execution remain before either the host or the output is ready.
+		p := plan(10 * time.Minute)
+		for _, id := range []string{"j", dependent.ID} {
+			if r := p.Reasons[id]; r.By == nil || !r.By.Equal(t0.Add(19*time.Minute)) {
+				t.Errorf("%s: wrong opening during setup: %+v", id, r)
+			}
+		}
+		for _, setup := range []time.Duration{time.Hour, contract.Unknown, 30 * time.Second} {
+			p = plan(setup)
+			if start := startOf(p, "j"); start == nil || start.Machine != slow.ID {
+				t.Errorf("setup %v: left free peer idle: %+v", setup, p.Reasons["j"])
+			}
+		}
+		holder.LegacyPlan = true
+		p = plan(time.Hour)
+		for _, id := range []string{"j", dependent.ID} {
+			if r := p.Reasons[id]; r.By == nil || !r.By.Equal(t0.Add(9*time.Minute)) {
+				t.Errorf("%s: legacy opening changed: %+v", id, r)
+			}
+		}
+	})
 	p := planChecked(t, snapshot([]contract.MachineView{fast, slow}, busy, work("j")))
 	r := p.Reasons["j"]
 	if r.Code != contract.ReasonFasterElsewhere || r.Machine != "fast" || !r.By.Equal(t0.Add(5*time.Minute)) {

@@ -20,6 +20,10 @@ Waits recover through queue stalls and restarts. `myce wait` exits 0 on success,
 and repeat the wait with the same IDs. After timeout or interruption, wait
 again with those IDs. A wait ending early leaves the jobs in the queue.
 
+If a guest lane fails to answer a PATH check, the worker retries automatically.
+Check the guest service from the worker account if the failure persists.
+Keep the queued job and its ID. A successful probe can resume placement.
+
 Python `client.wait(id)` and `client.wait_many([...])` return full terminal Job
 records in input order. Pass `verbose=True` for progress and retry notices
 or `stop_on_intervention=True` to raise `WaitIntervention` with the affected

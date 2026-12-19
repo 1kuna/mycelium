@@ -135,6 +135,38 @@ func TestPortabilityByMachineKind(t *testing.T) {
 	if strings.Contains(string(b), v.Machines[1].ID) {
 		t.Fatal("portability names a host")
 	}
+
+	// A legacy host pass and one current receipt must not qualify its sibling.
+	m := &v.Machines[1]
+	m.Inventory.Devices = append(m.Inventory.Devices, contract.Device{ID: "fake:1", Platform: "fake", MemoryBytes: 8 << 30})
+	vt := contract.Variant{Extension: x.Digest, Target: x.Variants[0].Target, Cards: 1}
+	m.Ready = []string{contract.ReadyKey(vt), contract.ReadyKey(vt) + "/fake:0"}
+	body, _ = json.Marshal(map[string]any{"extension": "fixture@1", "coverage": true})
+	for _, want := range []string{"unchecked", "failed", "failed (unavailable)", "failed (policy hold)"} {
+		out, err := Portability(t.Context(), body, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := out.(PortabilityReport).Targets[0]
+		checks := target.Hosts[0].DeviceChecks
+		if checks["fake:0"] != "qualified" || checks["fake:1"] != want {
+			t.Fatalf("want sibling %q: %v", want, checks)
+		}
+		if strings.Contains(target.NativeCheck, "--digest "+x.Digest) != (want == "unchecked" || want == "failed") {
+			t.Fatalf("unexpected check for %s: %s", want, target.NativeCheck)
+		}
+		switch want {
+		case "unchecked":
+			m.Ready = append(m.Ready, contract.FailedKey(vt)+"/fake:1")
+		case "failed":
+			m.DevicesOff = map[string]string{"fake:1": "maintenance"}
+		case "failed (unavailable)":
+			m.DevicesOff = nil
+			m.Inventory.Devices[0].Identity = "left"
+			m.Inventory.Devices[1].Identity = "right"
+			v.Policy.ExtensionDeviceHolds = []contract.ExtensionDeviceHold{{Machine: m.ID, Identity: "right", Digest: x.Digest}}
+		}
+	}
 }
 
 func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {

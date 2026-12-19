@@ -74,7 +74,7 @@ func withExtensionFiles(r contract.EnvironmentRecipe, x *contract.Extension) con
 	r.Files = map[string][]byte{}
 	if r.LockFile != "" {
 		dir := path.Dir(r.LockFile)
-		names, _ := lockFiles(r.Backend, r.LockFile)
+		names, _ := LockFiles(r.Backend, r.LockFile)
 		if r.Backend == "npm" {
 			names = append(names, "pixi.lock", "pixi.toml")
 		}
@@ -92,7 +92,8 @@ func withExtensionFiles(r contract.EnvironmentRecipe, x *contract.Extension) con
 	return r
 }
 
-func lockFiles(backend, lock string) ([]string, error) {
+// LockFiles lists the companion files to freeze alongside a recipe lock.
+func LockFiles(backend, lock string) ([]string, error) {
 	name := path.Base(lock)
 	switch {
 	case backend == "pixi" && name == "pixi.lock":

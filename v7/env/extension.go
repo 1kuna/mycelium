@@ -59,7 +59,7 @@ func Register(in contract.Extension) (contract.Extension, error) {
 			r.Platform, r.Target = v.Target.Platform, &v.Target
 			r = withExtensionFiles(r, &x)
 			if r.LockFile != "" {
-				names, err := lockFiles(r.Backend, r.LockFile)
+				names, err := LockFiles(r.Backend, r.LockFile)
 				if err != nil {
 					return x, err
 				}
