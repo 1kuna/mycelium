@@ -736,10 +736,14 @@ func TestColdTierDamagedLegacySessionOnlyFencesItsDigest(t *testing.T) {
 func TestColdTierExpiryDoesNotResurrectColdCopyDuringOutage(t *testing.T) {
 	s, c, index, clock := coldFixture(t)
 	ref := putHot(t, s, index, "retained until expiry")
+	peer := putHot(t, s, index, "concurrent expiry")
 	forceCold(s)
 	runCold(t, c, 0)
 	clock.Advance(coldMinAge)
-	runCold(t, c, 1)
+	runCold(t, c, 2)
+	if err := s.RemoveGuarded(t.Context(), ref, func() (bool, error) { return false, nil }); err != nil {
+		t.Fatal(err)
+	}
 	open := c.open
 	c.open = func() (*os.Root, error) { return nil, fs.ErrNotExist }
 	if err := s.Remove(t.Context(), ref); !errors.Is(err, fs.ErrNotExist) {
@@ -749,8 +753,26 @@ func TestColdTierExpiryDoesNotResurrectColdCopyDuringOutage(t *testing.T) {
 	if expired, err := s.Expired(t.Context(), ref); !expired || err != nil {
 		t.Fatalf("expired blob is visible from the cold copy: %v, %v", expired, err)
 	}
+	if n, bytes := c.takeExpiry(); n != 0 || bytes != 0 {
+		t.Fatalf("charged stale or unavailable removal: %d blobs, %d bytes", n, bytes)
+	}
+	var wg sync.WaitGroup
+	for _, file := range []contract.FileRef{ref, peer} {
+		wg.Go(func() {
+			if err := s.RemoveGuarded(t.Context(), file, func() (bool, error) { return true, nil }); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
 	if err := s.Remove(t.Context(), ref); err != nil {
 		t.Fatal(err)
+	}
+	if n, bytes := c.takeExpiry(); n != 2 || bytes != ref.SizeBytes+peer.SizeBytes {
+		t.Fatalf("unlinks including retry: %d blobs, %d bytes", n, bytes)
+	}
+	if n, bytes := c.takeExpiry(); n != 0 || bytes != 0 {
+		t.Fatalf("reported twice: %d blobs, %d bytes", n, bytes)
 	}
 	if _, err := os.Stat(blobPath(c.path, ref.SHA256)); !missing(err) {
 		t.Fatalf("expired cold copy remains: %v", err)

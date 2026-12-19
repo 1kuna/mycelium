@@ -820,6 +820,11 @@ unavailable. Both tiers follow the same default 72-hour retention. Protect
 cold-only blobs with your storage backup if the share's underlying volume can
 be lost.
 
+The queue logs successful cold-tier expiry unlinks and their referenced
+bytes on the cold-tier loop, including while demotion is paused. Already
+absent blobs contribute zero. A share's recycle bin can keep the removed
+bytes allocated. A restart can lose unreported counts.
+
 Create `file-store.pause` beside the database to defer new demotions,
 interrupt a preparing copy at its next read, and fence local reclamation.
 The pause can't interrupt an outstanding kernel I/O request. Keep it
