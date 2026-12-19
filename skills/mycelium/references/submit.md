@@ -218,14 +218,16 @@ space, shrink the input or ask the host operator to free disk.
 
 ## Pieces and stages
 
-`pieces:` runs one command per item. The queue stores up to 256 pieces per
-family. Use unique lowercase keys. A piece's `args` follow the base command
-and its `inputs` reach only that piece. A `max_concurrency` above the piece
+Use `fan_out.pieces` in a `myce submit` job file and `pieces` on a
+`myce run` adapter entry. Wait once with `myce wait --out DIR PARENT`.
+The queue stores up to 256 pieces per family. Use unique lowercase keys.
+Each piece's `args` follow the base command. Adapter entries also allow
+per-piece `inputs`. A `max_concurrency` above the piece
 count allows the whole family to run as capacity permits.
 Pieces run in parallel across every machine that fits, and a failed piece
 doesn't stop the others. `after:` starts a stage when its parent's outputs are
-accepted, and receives them by digest; cancelling a parent cancels its
-dependents. Submit every stage you know about now. See
+accepted and receives them by digest. A failed producer fails waiting
+consumers. A cancelled producer cancels them. Submit every stage you know about now. See
 [pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces).
 
 After comparing outputs on a new machine kind (OS, architecture, platform),
