@@ -1037,6 +1037,66 @@ entries:
 	}
 }
 
+func TestExtensionPortabilityParity(t *testing.T) {
+	var reads atomic.Int32
+	linux := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
+	mac := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/portability":
+			send(w, env.PortabilityReport{FleetTargets: []contract.ExecutionTarget{linux, mac},
+				Targets: []env.PortabilityTarget{{Parity: "generic reminder", Hosts: []env.PortabilityHost{
+					{Target: &linux, Admission: "eligible", Qualification: "qualified", Freshness: "fresh"},
+					{Target: &mac, Admission: "refused: machine is off: maintenance"},
+				}}}})
+		case "/api/parity":
+			reads.Add(1)
+			if r.URL.Query().Get("project") != "demo" {
+				t.Errorf("unexpected project: %s", r.URL)
+			}
+			send(w, []contract.ParityApproval{
+				{Project: "demo", Work: "extension:test", Kind: "mac,arm", Evidence: "proof"},
+				{Project: "demo", Work: "extension:other", Kind: "cpu", Evidence: "other"},
+				{Project: "other", Work: "extension:test", Kind: "linux/amd64/cpu", Evidence: "other"},
+			})
+		default:
+			t.Errorf("unexpected route %s", r.URL)
+		}
+	}))
+	defer server.Close()
+	out, diagnostic, code := runCLI(t, server.URL, "", "portability", "--extension", "test@1", "--project", "demo", "--summary")
+	if code != 0 || diagnostic != "" || !strings.Contains(out, "linux/amd64/cpu eligible, qualified, parity missing") ||
+		!strings.Contains(out, "darwin/arm64/cpu offline, parity recorded") || strings.Contains(out, "generic reminder") ||
+		!strings.Contains(out, "myce parity add --project demo --work extension:test --evidence JOB_ID") {
+		t.Fatalf("exit %d: %s %s", code, out, diagnostic)
+	}
+	t.Chdir(t.TempDir())
+	const variant = `  test:
+    source: {directory: src}
+    variants:
+      - target: {os: linux, arch: amd64, platform: cpu}
+        execution: {main: {command: ["true"]}}
+        checks: {qualification: ["true"]}
+        baselines: {'extension:test': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}
+`
+	if err := os.Mkdir("src", 0700); err != nil {
+		t.Fatal(err)
+	}
+	adapter := "project: demo\nentries:\n" + variant + strings.ReplaceAll(variant, "test", "second")
+	for name, content := range map[string]string{"adapter.yaml": adapter, "src/in.txt": "1", "src/out.txt": "1"} {
+		if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads.Store(0)
+	out, diagnostic, code = runCLI(t, server.URL, "", "portability", "--adapter", "adapter.yaml", "--all", "--json")
+	var reports map[string]env.PortabilityReport
+	if code != 0 || json.Unmarshal([]byte(out), &reports) != nil || reads.Load() != 1 ||
+		reports["test"].Targets[0].Hosts[1].Parity != "recorded" || reports["second"].Targets[0].Hosts[1].Parity != "missing" {
+		t.Fatalf("exit %d, %d parity reads: %s %s", code, reads.Load(), out, diagnostic)
+	}
+}
+
 func TestEntryAdviceLeavesNoStagedReceipt(t *testing.T) {
 	_, url := newFake(t)
 	t.Chdir(project(t))

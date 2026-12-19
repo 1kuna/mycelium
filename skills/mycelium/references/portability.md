@@ -17,6 +17,12 @@ These commands are read-only. The entry checks use `.mycelium/adapter.yaml`, inc
 
 An eligible route passes the current admission checks. A build or native check may still be pending. For a safe test input, run `myce run --entry NAME --platform PLATFORM --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
 
+For registered extensions and adapter variants, the summary and `--all --json`
+show parity per observed OS, architecture and platform. `recorded` means the
+project approved that kind for the extension name, across versions. Check
+`myce parity list --project PROJECT` for the evidence. `missing` calls for
+comparison and `unknown` means the execution target is incomplete.
+
 For production, compare outputs on the new kind of machine. Verify
 `execution_target` on the successful physical job and record the evidence
 with `myce parity add --project PROJECT --work extension:NAME --evidence JOB_ID`.
