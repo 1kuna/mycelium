@@ -408,6 +408,9 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 	must(t, journal.Close())
 	first := checkinCommand(t, r, workerRound(1), 2)
 	reader := testDemandReader(t, r)
+	// Only time between page requests is under test control. Registering
+	// extensions and collecting old roots can outlast a lease under -race.
+	reader.clock = contract.NewFakeClock(time.Now())
 	version := *first.Demand
 	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 		db, err := openDemand(filepath.Join(reader.dir, "demand.db"))
@@ -459,6 +462,9 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 	}
 	if digest != page.Manifest.Digest {
 		t.Fatal("bad resumed seal")
+	}
+	if _, err := reader.fetch(t.Context(), version, 0); !errors.Is(err, contract.ErrStale) {
+		t.Fatal("completed generation still pinned", err)
 	}
 	// A returned member stamps its seal generation on every binding. It
 	// must confirm those, and neither it nor a quorum confirms another's.

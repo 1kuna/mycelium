@@ -117,6 +117,25 @@ go_deadcode() {
 go_tests() {
   go test -race -count=1 -timeout=1h -p=1 -json ${test_io[@]+"${test_io[@]}"} "$@" | python3 "$repo/scripts/gate-test-output.py"
 }
+core_tests() {
+  # The combined race run can exhaust Go's package timeout on ARM64.
+  # Keep the same per-process deadline and run every test exactly once.
+  step core-commands go_tests -vet=off -run '^TestCommand' ./v7/core
+  local latency='^TestMember(TickControlTurnLatency|DueTimerAfterPlanUsesFinishedIndex)$'
+  step core-latency go_tests -vet=off -run "$latency" ./v7/core
+  step core-members go_tests -vet=off -run '^TestMember' -skip "$latency" ./v7/core
+  step core-other go_tests -vet=off -skip '^Test(Command|Member)' ./v7/core
+}
+other_packages() {
+  local packages=() package
+  go list -race ./... > "$scratch/packages" || return
+  while IFS= read -r package; do
+    if [[ $package != mycelium/v7/core ]]; then
+      packages+=("$package")
+    fi
+  done < "$scratch/packages"
+  go_tests -vet=off "${packages[@]}"
+}
 python_tests() {
   PYTHONPATH="$repo/clients/python/src:$repo/clients/python/tests" "$python_client" -m unittest discover -s clients/python/tests
 }
@@ -146,7 +165,8 @@ step deadcode go_deadcode
 if [[ $mode == full ]]; then
   step dev-regressions python3 scripts/test-dev.py
   step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
-  step go-tests go_tests -vet=off ./...
+  core_tests
+  step go-tests other_packages
   step python-client python_tests
   step ci-listener-regressions ci_listener_tests
 else
@@ -158,6 +178,8 @@ else
       step dev-regressions python3 scripts/test-dev.py
     elif [[ $package == @go-cache-seed ]]; then
       step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
+    elif [[ $package == v7/core && $pattern == . ]]; then
+      core_tests
     else
       step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
     fi
