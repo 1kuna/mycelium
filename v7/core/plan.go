@@ -587,13 +587,20 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	}
 	// Bind physical identity when granting, before a new inventory can
 	// remap a selector on first delivery or a lost-reply retry.
+	bindResident := !w.q.legacyPlacement && pipelineResident(wj)
 	if identity := wj.Spec.CheckIdentity(); identity != "" && len(st.Devices) == 1 {
 		a.DeviceIdentities = map[string]string{st.Devices[0]: identity}
-	} else if len(st.Devices) != 0 && (len(w.q.policy.ExtensionDeviceHolds) != 0 || !w.q.legacyPlacement && pipelineResident(wj)) {
+	} else if len(st.Devices) != 0 && (len(w.q.policy.ExtensionDeviceHolds) != 0 || bindResident) {
 		a.DeviceIdentities = make(map[string]string, len(st.Devices))
+		if bindResident {
+			a.PipelineFingerprints = make(map[string]string, len(st.Devices))
+		}
 		for _, d := range m.rec.Inventory.Devices {
 			if slices.Contains(st.Devices, d.ID) {
 				a.DeviceIdentities[d.ID] = d.Identity
+				if bindResident {
+					a.PipelineFingerprints[d.ID] = d.Fingerprint
+				}
 			}
 		}
 	}

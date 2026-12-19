@@ -14,15 +14,20 @@ import (
 )
 
 func TestResidentPipelineLeaseCustody(t *testing.T) {
-	for _, change := range []string{"host off", "device off", "card replaced", "qualification window"} {
+	for _, change := range []string{"host off", "device off", "card remapped", "same slot new UUID", "qualification window"} {
 		t.Run(change, func(t *testing.T) {
 			e, inv, _ := wholeDeviceFixture(t)
+			inv.Devices[0].Fingerprint = "model GPU-first driver 1"
 			f := pipelineOn(e, 2, 0, *inv)
 			lease := f.pull(f.worker).Tasks[0]
 			switch change {
-			case "card replaced":
+			case "card remapped", "same slot new UUID":
 				f.inventory.Devices = slices.Clone(f.inventory.Devices)
-				f.inventory.Devices[0].Identity = "second"
+				if change == "card remapped" {
+					f.inventory.Devices[0].Identity = "second"
+				} else {
+					f.inventory.Devices[0].Fingerprint = "model GPU-second driver 1"
+				}
 				f.checkin("m1", "initial", "", running(f.worker.Replica))
 			case "qualification window":
 				doc := "version: 1\nextension_device_holds:\n- {machine: m1, identity: original, qualification_only: true, digest: " + strings.Repeat("a", 64) + "}\n"
@@ -132,6 +137,7 @@ func TestResidentPipelineLeaseCustody(t *testing.T) {
 	})
 	t.Run("restart and worker rebind", func(t *testing.T) {
 		e, inv, _ := wholeDeviceFixture(t)
+		inv.Devices[0].Fingerprint = "model GPU-first driver 1"
 		f := pipelineOn(e, 2, 0, *inv)
 		lease := f.pull(f.worker).Tasks[0]
 		f.e.reopen()
