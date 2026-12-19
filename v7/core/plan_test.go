@@ -29,6 +29,21 @@ func TestPreparedLaunchSurvivesRestart(t *testing.T) {
 	if o := e.lastObs(); !o.Prepared || o.Setup-o.Staging != 30*time.Second {
 		t.Fatalf("lost prepared launch cost: %+v", o)
 	}
+	// The worker has the same prepared route. Preserve its measured launch
+	// cost through another reopen, before it reports starting the command.
+	e.q.cfg.Planner, e.q.cfg.Learn = plan.New(), learn.Build
+	e.submit(spec("compute"))
+	e.checkin("m1", "s1")
+	e.tick()
+	e.reopen()
+	s := e.q.snapshot()
+	if len(s.Machines) != 1 || len(s.Machines[0].Running) != 1 {
+		t.Fatalf("missing launch after restart: %+v", s.Machines)
+	}
+	a := s.Machines[0].Running[0]
+	if !a.Launching || !a.ForecastStart.Equal(a.StartedAt.Add(30*time.Second)) {
+		t.Fatalf("lost grant-time forecast: %+v", a)
+	}
 }
 
 func TestPlacementPricesMissingInputs(t *testing.T) {

@@ -175,6 +175,8 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
+	} else {
+		v.ForecastStart = a.ForecastStart
 	}
 	if a.Stop != nil {
 		v.StopAt = a.Stop.At
@@ -277,7 +279,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.Recheck = len(s.ExtensionCheck) > 0
 	v.CheckIdentity = s.CheckIdentity()
-	v.LegacyTools = q.legacyPlacement
+	v.LegacyPlan = q.legacyPlacement
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
 	// A save resumes on the target that wrote it and those its
@@ -565,6 +567,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Unsent: true, Backfill: st.Backfill,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+	}
+	if !w.q.legacyPlacement && st.ForecastStart.After(w.now) {
+		a.ForecastStart = st.ForecastStart
 	}
 	// Bind physical identity when granting, before a new inventory can
 	// remap a selector on first delivery or a lost-reply retry.

@@ -214,6 +214,9 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		h.tier = contract.JobTier(a.Class, "")
 		if h.job != nil {
 			h.tier = h.job.rank.tier
+			if running := h.job.v.Running; running != nil && running.Ref == a.Ref {
+				h.job.active = h
+			}
 		}
 		var variant *contract.Variant
 		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
@@ -259,7 +262,14 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	e := p.estimate(h.job, vi, m)
 	start := h.a.StartedAt
-	if start.IsZero() {
+	// A grant's timestamp includes no execution. Cache reports during
+	// staging can change the next job's setup estimate, not this grant's.
+	if h.a.Launching && !h.job.v.LegacyPlan {
+		start = h.a.ForecastStart
+		if !start.After(p.now) {
+			return // absent or overdue: wait for evidence of a start
+		}
+	} else if start.IsZero() {
 		if e.Setup == contract.Unknown {
 			return
 		}

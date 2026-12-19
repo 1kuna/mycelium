@@ -742,10 +742,11 @@ type RunningAttempt struct {
 	Whole              bool // holds its devices whole (SharesDevice)
 	Cores              float64
 	Expected           map[string]uint64 // pool -> E at start
-	StartedAt          time.Time
-	Launching          bool // the worker has not reported a command start
-	Exited             bool `json:",omitempty"` // the worker has reported that the process tree is gone
-	HoldExitedCompute  bool `json:",omitempty"` // legacy replicated decisions hold compute through settlement
+	StartedAt          time.Time         // grant time while launching, then the observed start
+	ForecastStart      time.Time         `json:",omitzero"` // fixed at grant until the command starts
+	Launching          bool              // the worker has not reported a command start
+	Exited             bool              `json:",omitempty"` // the worker has reported that the process tree is gone
+	HoldExitedCompute  bool              `json:",omitempty"` // legacy replicated decisions hold compute through settlement
 	Stopping           bool
 	StopAt             time.Time // when the stop began (zero unless Stopping)
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
@@ -790,7 +791,7 @@ type JobView struct {
 	MemoryWork    WorkKey
 	RAMLimit      uint64 `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
-	LegacyTools   bool          `json:"-"`          // replay classified unanswered probes as missing
+	LegacyPlan    bool          `json:"-"`          // preserve committed replicated placement decisions
 	PriceInputs   bool          `json:",omitempty"` // false during replay of legacy placement decisions
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
 	Group         string        // fan-out parent: its pieces share GroupLimit
@@ -1053,8 +1054,9 @@ const (
 )
 
 type Start struct {
-	AfterOpenings []string `json:",omitempty"` // preceding protected heads on this machine
-	AfterPrewarm  string   `json:",omitempty"` // recipe selected before this start on the same machine
+	ForecastStart time.Time `json:"-"`          // passed directly to the grant writer
+	AfterOpenings []string  `json:",omitempty"` // preceding protected heads on this machine
+	AfterPrewarm  string    `json:",omitempty"` // recipe selected before this start on the same machine
 	Job           string
 	Machine       string
 	Variant       int
