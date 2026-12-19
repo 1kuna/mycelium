@@ -771,9 +771,19 @@ func TestPriorityAcrossProjectsAndDevices(t *testing.T) {
 	s.Jobs[0].Priority = "low"
 	s.Jobs[0].ReplicaDrain = time.Minute
 	s.Machines[0].Running[0].Class = "interactive"
-	if p := planChecked(t, s); len(p.Stops) != 0 {
-		t.Fatalf("ordinary work interrupted interactive: %+v", p.Stops)
+	p = planChecked(t, s)
+	if len(p.Stops) != 0 || len(p.Starts) != 0 {
+		t.Fatalf("ordinary work interrupted interactive: %+v", p)
 	}
+	if detail := p.Reasons[test.ID].Detail; !strings.Contains(detail, "held by interactive low") ||
+		!strings.Contains(detail, "needs capacity on pinned device cuda:0") {
+		t.Fatalf("missing pinned device constraint: %q", detail)
+	}
+	s.Jobs[2].LegacyPlan = true
+	if detail := planChecked(t, s).Reasons[test.ID].Detail; !strings.Contains(detail, "1 free cuda card") {
+		t.Fatalf("legacy wait changed: %q", detail)
+	}
+	s.Jobs[2].LegacyPlan = false
 	s.Jobs[2].Class = "production"
 	if p := planChecked(t, s); len(p.Stops) != 1 || p.Stops[0].Grace != time.Minute+m.Allowance {
 		t.Fatalf("lost interactive grace: %+v", p.Stops)
@@ -1949,13 +1959,13 @@ func TestDeliveryDeficits(t *testing.T) {
 			m.Sample.Pools[1].FreeBytes = 10 * gb
 		}, ""},
 		{"builder", func(m *contract.MachineView) { m.Sample.Pools[0].FreeBytes = 11*gb - 1 }, "memory:"},
-		{"card", func(m *contract.MachineView) { m.Sample.Pools[1].FreeBytes = 10*gb - 1 }, "1 free cuda card"},
+		{"card", func(m *contract.MachineView) { m.Sample.Pools[1].FreeBytes = 10*gb - 1 }, "needs capacity on 1 cuda card"},
 		{"cores", func(m *contract.MachineView) { m.Sample.FreeCPUs = 1 }, "cores:"},
 		{"slot", func(m *contract.MachineView) { m.Sample.DarwinJobsUnavailable = []contract.AttemptRef{{}} }, "plain macOS"},
 		{"volume", func(m *contract.MachineView) {
 			m.Sample.Disk = append(m.Sample.Disk, contract.DiskVolume{ID: "work", TotalBytes: 100 * gb, FreeBytes: 2*gb - 1, RoomBytes: gb - 1, LentBytes: 99 * gb})
 		}, "room in the storage reservation"},
-		{"exclusive", func(m *contract.MachineView) { m.Running[0].Whole = true }, "1 free cuda card"},
+		{"exclusive", func(m *contract.MachineView) { m.Running[0].Whole = true }, "needs capacity on 1 cuda card"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			report := m
