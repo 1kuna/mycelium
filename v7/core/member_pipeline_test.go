@@ -327,8 +327,18 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 	}
 	final, err := m.Job(ctx, parent.ID)
 	must(t, err)
-	if final.State != contract.StateFailed || !strings.Contains(final.Reason, "synthetic failure") {
+	if final.State != contract.StateFailed ||
+		!strings.Contains(final.Reason, downstream.Key+"/second: pipeline_task_failed: synthetic failure (myce logs "+second.Replica.Job+")") ||
+		!strings.Contains(final.Reason, reissued.Key+"/second: cancelled") {
 		t.Fatalf("pipeline did not report the failed task: %+v", final)
+	}
+	must(t, m.SetReceiver(ctx, project, "done", contract.Receiver{URL: "https://example.invalid/hook"}))
+	_, err = m.AttachNotify(ctx, parent.ID, contract.AttachNotifyRequest{Project: project, Target: "done"})
+	must(t, err)
+	heads, _, err := m.CompletionHeads(ctx, e.clock.Now())
+	must(t, err)
+	if len(heads) != 1 || heads[0].Payload.Reason != final.Reason || heads[0].Payload.Next != final.Next {
+		t.Fatalf("completion disagrees with failed parent: %+v", heads)
 	}
 
 	for _, worker := range []contract.PipelineWorker{first, second} {

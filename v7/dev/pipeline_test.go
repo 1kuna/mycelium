@@ -260,6 +260,9 @@ func TestNativeResidentPipeline(t *testing.T) {
 		}},
 		contract.PipelineTask{Key: "item-02", Inputs: []contract.PipelineInput{
 			{Stage: "infer", Name: "audio", File: upload("a")},
+		}},
+		contract.PipelineTask{Key: "item-03", Inputs: []contract.PipelineInput{
+			{Stage: "infer", Name: "audio", File: upload("invalid-frame")},
 		}})
 	resetJob, err := c.Submit(ctx, p, "")
 	if err != nil {
@@ -273,6 +276,21 @@ func TestNativeResidentPipeline(t *testing.T) {
 		good.Pipeline.Attempts[0].DeletedAt == nil || good.Pipeline.Attempts[0].Replica != bad.Pipeline.Attempts[0].Replica ||
 		good.Pipeline.Attempts[0].Replica == good.Pipeline.Attempts[1].Replica {
 		t.Fatalf("reset failure did not retire the resident and requeue its unfinished sibling: %s %s %+v %+v", bad.State, good.State, bad.Pipeline, good.Pipeline)
+	}
+	report.Reset()
+	if code := cli.Main([]string{"wait", "--queue", srv.URL, "--token", token, "--summary", "--timeout", "10s", resetJob.ID},
+		strings.NewReader(""), &report, &report); code != 1 {
+		t.Fatalf("failed batch wait exited %d: %s", code, report.String())
+	}
+	for _, want := range []string{
+		"item-01/infer: pipeline_task_failed: publish a valid result",
+		"item-03/infer: pipeline_task_failed: replace the invalid frame",
+		"myce logs " + bad.Pipeline.Attempts[0].Replica.Job,
+		"myce logs " + good.Pipeline.Attempts[1].Replica.Job,
+	} {
+		if !strings.Contains(report.String(), want) {
+			t.Fatalf("missing %q in parent wait: %s", want, report.String())
+		}
 	}
 }
 
@@ -373,6 +391,8 @@ func runResidentFixture(stage string) error {
 				result.Error = "cancelled by the caller"
 			} else if requestState == "reset-failure" {
 				result.Reset = false
+			} else if requestState == "invalid-frame" {
+				result.Error = "replace the invalid frame"
 			} else {
 				prefix := "formatted:"
 				if stage == "infer" {

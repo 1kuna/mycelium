@@ -69,6 +69,11 @@ The parent settles after every task-stage job settles. Cancel the parent to
 stop the whole batch. A repeat with the same project, key and specification
 adopts the existing submission.
 
+On failure, the parent wait and completion webhook group task/stage keys
+by cause. For an item error, use the reported `myce logs` command to inspect
+the resident that handled that attempt. Fetch successful siblings by their
+individual IDs. Use a fresh submission key for corrected inputs.
+
 The number of stages times the number of tasks may be at most 256. Stages form
 an ordered chain. Each `from` mapping binds a local input name to a declared
 file output from the preceding stage. Acceptance of an item's verified outputs

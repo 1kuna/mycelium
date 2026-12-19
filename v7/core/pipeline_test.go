@@ -155,24 +155,37 @@ func TestResidentPipelineLeaseCustody(t *testing.T) {
 		f.finish(next, redo.Ref, "")
 	})
 	t.Run("item failure and successful sibling", func(t *testing.T) {
-		f := newPipelineFixture(t, 3)
+		f := newPipelineFixture(t, 4)
 		first := f.pull(f.worker).Tasks[0]
 		f.finish(f.worker, first.Ref, "")
 		batch := f.pull(f.worker)
-		if len(batch.Tasks) != 2 {
+		if len(batch.Tasks) != 3 {
 			t.Fatalf("warm resident got %d items", len(batch.Tasks))
 		}
 		f.finish(f.worker, batch.Tasks[0].Ref, "unsupported frame")
 		f.finish(f.worker, batch.Tasks[1].Ref, "")
+		f.finish(f.worker, batch.Tasks[2].Ref, "unsupported frame")
 		bad, good := f.e.job(batch.Tasks[0].Ref.Job), f.e.job(batch.Tasks[1].Ref.Job)
 		if bad.State != contract.StateFailed || bad.Reason != "unsupported frame" || good.State != contract.StateSucceeded ||
 			bad.Pipeline.Attempts[0].DeletedAt == nil || !custodyHeld(f.e, f.worker.Replica) {
 			t.Fatalf("item failure affected sibling or released the card: %s %s", bad.State, good.State)
 		}
 		parent := f.e.job(f.parent)
+		keys := []string{batch.Tasks[0].Key + "/stage", batch.Tasks[2].Key + "/stage"}
+		slices.Sort(keys)
 		if !strings.Contains(bad.Next, "myce logs "+f.worker.Replica.Job) || parent.State != contract.StateFailed ||
-			!strings.Contains(parent.Reason, "unsupported frame") || !strings.Contains(parent.Next, "task-stage IDs") {
+			!strings.Contains(parent.Reason, strings.Join(keys, ", ")+": pipeline_task_failed: unsupported frame") ||
+			strings.Count(parent.Reason, "unsupported frame") != 1 || !strings.Contains(parent.Next, "task-stage IDs") {
 			t.Fatalf("missing actionable failure from item or parent: %+v %+v", bad.Next, parent)
+		}
+		must(t, f.e.q.SetReceiver(f.e.ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/hook"}))
+		_, err := f.e.q.AttachNotify(f.e.ctx, parent.ID, contract.AttachNotifyRequest{Project: "p", Target: "done"})
+		must(t, err)
+		f.e.reopen()
+		heads, _, err := f.e.q.CompletionHeads(f.e.ctx, f.e.clock.Now())
+		must(t, err)
+		if len(heads) != 1 || heads[0].Payload.Reason != parent.Reason || !strings.Contains(heads[0].Payload.Reason, "myce logs "+f.worker.Replica.Job) {
+			t.Fatalf("reopened completion lost the resident failure: %+v", heads)
 		}
 	})
 	t.Run("cancel during output verification", func(t *testing.T) {
