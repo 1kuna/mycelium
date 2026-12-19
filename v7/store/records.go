@@ -11,6 +11,9 @@ import (
 
 // Job stores facts, including the final wait diagnosis of an expired job.
 type Job struct {
+	Pipeline      *PipelineMember              `json:"pipeline,omitempty"`
+	PipelineTasks map[string]map[string]string `json:"pipeline_tasks,omitempty"`
+
 	Opening              *contract.Opening `json:"opening,omitempty"`
 	PagedCheckpointBytes uint64            `json:"-"` // one installed resume copy
 	PagedFileBytes       uint64            `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
@@ -82,6 +85,15 @@ type Job struct {
 	Dependency *contract.DependencyState `json:"dependency,omitempty"`
 }
 
+// PipelineMember links a stage's ordinary resident jobs and logical item jobs.
+type PipelineMember struct {
+	contract.PipelineJob
+	Index  int                      `json:"index"`
+	Units  int                      `json:"units,omitempty"`
+	Inputs []string                 `json:"inputs,omitempty"`
+	Launch *contract.PipelineLaunch `json:"launch,omitempty"`
+}
+
 // PieceHold is the pause a piece of fan-out p holds while p is paused: p's
 // own pause, naming p as the parent whose resume (or timer) resumes the
 // piece. It is nil unless p is paused. Every way a piece reaches the queue
@@ -119,6 +131,14 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	CacheOutputs         bool              `json:"cache_outputs,omitempty"`
+	DeviceIdentities     map[string]string `json:"device_identities,omitempty"`
+	PipelineFingerprints map[string]string `json:"pipeline_fingerprints,omitempty"`
+
+	PipelineParent     string     `json:"pipeline_parent,omitempty"`
+	PipelineReadyAt    *time.Time `json:"pipeline_ready_at,omitempty"`
+	PipelineDispatched bool       `json:"pipeline_dispatched,omitempty"`
+
 	PlannedOn     contract.PlanSample              `json:"planned_on,omitzero"`
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`
@@ -145,7 +165,10 @@ type Attempt struct {
 	Resumable     bool                             `json:"resumable,omitempty"`
 
 	GrantedAt         time.Time                    `json:"granted_at"`
+	ForecastStart     time.Time                    `json:"forecast_start,omitzero"`
 	StartedAt         *time.Time                   `json:"started_at,omitempty"`
+	WorkerStartedAt   *time.Time                   `json:"worker_started_at,omitempty"`
+	RunBeforeReport   time.Duration                `json:"run_before_report,omitempty"`
 	ExpiredAt         *time.Time                   `json:"expired_at,omitempty"`   // result authority suspended until recovery or a later offer
 	PeerOffered       bool                         `json:"peer_offered,omitempty"` // an expired attempt has a replacement offer on another machine
 	EndedAt           *time.Time                   `json:"ended_at,omitempty"`
@@ -161,6 +184,7 @@ type Attempt struct {
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
+	WorkerSetup       *contract.WorkerSetup        `json:"worker_setup,omitempty"`
 	EnvironmentView   *contract.EnvironmentView    `json:"environment_view,omitempty"`
 	LastSave          time.Time                    `json:"last_save,omitzero"`
 	Peaks             map[string]contract.PoolPeak `json:"peaks,omitempty"`
@@ -293,10 +317,19 @@ func (t *Tx) ExtensionsInRegistrationOrder(fn func(contract.Extension)) error {
 	})
 }
 
+// CachedResult identifies an accepted execution and, for a gather, the
+// piece whose outputs are addressed through the logical parent.
+type CachedResult struct {
+	contract.AttemptRef
+	Parent string `json:"parent,omitempty"`
+	Piece  string `json:"piece,omitempty"`
+}
+
 // Machine is a machine's durable identity and operator state. Live readings
 // stay in memory.
 type Machine struct {
-	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"`
+	CachedResults        []CachedResult `json:"cached_results,omitempty"` // transfer hints until the next inventory
+	InteractiveReserveGB uint64         `json:"interactive_reserve_gb,omitempty"`
 
 	ID             string             `json:"id"`
 	Session        string             `json:"session,omitempty"`

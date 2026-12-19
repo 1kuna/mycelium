@@ -77,6 +77,8 @@ type Cache struct {
 	buildTools   *Cache // worker-owned pinned tools for scoped builds
 	measurements *Cache // attempt-only builds keep size estimates outside the attempt
 
+	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
+
 	viewMu      sync.Mutex // serializes capability proofs
 	viewStorage []viewStorage
 }
@@ -317,7 +319,7 @@ func (c *Cache) privateCache(root string) *Cache {
 // An attempt owns all its package managers, image scopes, extension files
 // and checks. Use the host disk budget without registering any of these
 // directories for eviction. Only size observations and pinned worker tools
-// can outlive this cache.
+// outlive this cache on disk. A failed route stays in memory.
 func (c *Cache) attemptCache(root string) *Cache {
 	scoped := func(path string, parent *Cache) *Cache {
 		cache := newCacheAt(path, nil, c.run, c.clock)
@@ -336,11 +338,12 @@ func (c *Cache) attemptCache(root string) *Cache {
 }
 
 // Prepare makes the recipe's environment present (building it from the
-// exact lock when missing) and, when asked, qualifies the extension variant
+// exact lock when missing) and qualifies GPU or explicitly requested variants
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	ctx = procenv.WithBackground(ctx, r.SharedHost)
+	routes := c
 	if r.AttemptOnly {
 		if r.PrivateRoot == "" {
 			return contract.Activation{}, errors.New("attempt environment needs its own root")
@@ -413,7 +416,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		var viewStartFailed bool
 		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
-			if err == nil && r.Check {
+			// A host-level warm hint can predate the grant or describe a
+			// sibling. Always consult the exact receipt for a GPU launch.
+			if err == nil && (r.Check || len(r.Devices) != 0) {
 				// A launch check's output belongs to its verdict. Capture it
 				// until that verdict is known so a refusal can carry it.
 				var output installerOutput
@@ -421,7 +426,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 				if !r.Recheck {
 					checkLogs = struct{ io.Writer }{&output}
 				}
-				err = c.qualify(ctx, r, act, checkLogs)
+				err = c.qualify(ctx, routes, r, act, checkLogs)
 				if err != nil && qualificationFailure(err) {
 					err = &qualificationError{err: fmt.Errorf("%w: %w", ErrQualification, err), tail: output.tail}
 				} else if len(output.tail) > 0 {
@@ -940,7 +945,29 @@ func (c *Cache) measuredSizes() map[string]uint64 {
 	return sizes
 }
 
+// A previous worker looks up the image key directly. Keep target-specific
+// retries out of that slot until publication proves the build fits.
+const (
+	stagingRetryPrefix = "staging-retry/"
+	stagingBasePrefix  = "staging-base/"
+)
+
 func (c *Cache) readSizes() (map[string]uint64, error) {
+	sizes, err := c.readStoredSizes()
+	for key, n := range sizes {
+		if image, ok := strings.CutPrefix(key, stagingRetryPrefix); ok {
+			// An older worker may have published the image after a rollback.
+			if sizes[image] == sizes[stagingBasePrefix+image] {
+				sizes[image] = n
+			}
+			delete(sizes, key)
+			delete(sizes, stagingBasePrefix+image)
+		}
+	}
+	return sizes, err
+}
+
+func (c *Cache) readStoredSizes() (map[string]uint64, error) {
 	var sizes map[string]uint64
 	b, err := os.ReadFile(filepath.Join(c.root, "sizes.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -962,12 +989,20 @@ func (c *Cache) recordBytes(key string, n uint64) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	sizes, err := c.readSizes()
+	sizes, err := c.readStoredSizes()
 	if err != nil {
 		return err
 	}
 	if sizes == nil {
 		sizes = map[string]uint64{}
+	}
+	if image, retry := strings.CutPrefix(key, stagingRetryPrefix); retry {
+		// Preserve the last published budget for workers that ignore retries.
+		// Bind the correction to that measurement in the same atomic write.
+		sizes[stagingBasePrefix+image] = sizes[image]
+	} else {
+		delete(sizes, stagingRetryPrefix+key)
+		delete(sizes, stagingBasePrefix+key)
 	}
 	sizes[key] = n
 	b, err := json.Marshal(sizes)
@@ -1420,21 +1455,31 @@ func qualificationFailure(err error) bool {
 
 // qualify runs the variant's check against its bundled baseline on exactly
 // req.Devices, unless a passed check already matches their fingerprints.
-func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
+func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
 	x := r.Extension
 	v, ok := variantFor(x, r.Target)
 	if !ok {
 		return fmt.Errorf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)
 	}
 	if len(v.Check) == 0 {
-		return nil // nothing to check: present is qualified
+		if r.Recheck {
+			return errors.New("extension variant has no qualification command")
+		}
+		return nil
 	}
 	key := contract.VariantKey(contract.Variant{Target: v.Target, Cards: len(r.Devices)})
 	devices := map[string]string{}
 	for _, d := range r.Devices {
-		devices[d.ID] = d.Fingerprint
+		devices[d.ID] = checkFingerprint(d)
 	}
 	id := checkID(x.Digest, key, devices, r.HostFingerprint)
+	// Activations have separate pass files but share this route's failure.
+	// Serialize decisions for the same fingerprint across those activations.
+	unlock, err := routes.lockKeyContext(ctx, "check/"+id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
 	if r.ExtensionCache != "" {
 		switch {
@@ -1452,26 +1497,40 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 			recorded = filepath.Join(r.ExtensionCache, ".myce-checks", id+".json")
 		}
 	}
-	failed := filepath.Join(c.root, failedDir, id+".json")
+	failed := filepath.Join(routes.root, failedDir, id+".json")
 	if r.Recheck {
-		// An explicit check revokes the recorded pass or failure before it runs.
-		for _, f := range []string{recorded, failed} {
-			if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
+		// Keep a prior failure authoritative through cancellation or a
+		// resource refusal. Only a completed recheck can replace it.
+		if err := os.Remove(recorded); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
-	} else if _, err := os.Stat(recorded); err == nil {
-		return nil
+	} else if r.AttemptOnly {
+		if _, failed := routes.attemptFailures.Load(id); failed {
+			return errors.New("qualification check failed on this machine")
+		}
 	} else if b, err := os.ReadFile(failed); err == nil {
 		// Decided once: the route stays unqualified until a fingerprint, the
 		// digest or an explicit check changes (#2913).
 		var ch check
 		_ = json.Unmarshal(b, &ch)
 		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	} else if _, err := os.Stat(recorded); err == nil {
+		return nil
 	}
 	fail := func(err error) error {
 		if ctx.Err() == nil && qualificationFailure(err) {
-			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: err.Error()})
+			if r.AttemptOnly {
+				routes.attemptFailures.Store(id, check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint})
+				return err
+			}
+			// Private diagnostics can include paths or command output.
+			reason := "see the earlier check's log"
+			if c == routes && r.PrivateRoot == "" {
+				reason = err.Error()
+			}
+			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: reason})
 			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
 				_ = writeFile(failed, rec)
 			}
@@ -1538,7 +1597,17 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	if err = os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
 		return err
 	}
-	return writeFile(recorded, rec)
+	if err := writeFile(recorded, rec); err != nil {
+		return err
+	}
+	if r.Recheck && r.AttemptOnly {
+		routes.attemptFailures.Delete(id)
+	} else if r.Recheck {
+		if err := os.Remove(failed); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // failedDir holds failed checks, outside any environment so an evicted
@@ -1629,20 +1698,47 @@ func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
 // A check recorded on a device or host whose fingerprint has since changed
 // no longer counts, passed or failed.
 func (c *Cache) Ready(inv contract.Inventory) []string {
+	blocked := map[string]bool{}
+	out := c.collectReady(inv, blocked)
+	out = slices.DeleteFunc(out, func(key string) bool { return blocked[key] })
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+// AttemptFailures reports only the failed routes for the current inventory.
+// Attempt-only workers never consult the host cache or reuse a pass.
+func (c *Cache) AttemptFailures(inv contract.Inventory) []string {
+	var out []string
+	c.attemptFailures.Range(func(_, value any) bool {
+		ch := value.(check)
+		if fingerprintsMatch(ch, inv) {
+			out = append(out, ch.readyKey("check_failed:"))
+		}
+		return true
+	})
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool) []string {
 	var out []string
 	if c.public != nil {
-		out = append(out, c.public.Ready(inv)...)
+		out = append(out, c.public.collectReady(inv, blocked)...)
 	}
 	if c.project != nil {
-		out = append(out, c.project.Ready(inv)...)
+		out = append(out, c.project.collectReady(inv, blocked)...)
 	}
 	failures, _ := filepath.Glob(filepath.Join(c.root, failedDir, "*.json"))
 	for _, f := range failures {
 		var ch check
 		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &ch) == nil && fingerprintsMatch(ch, inv) {
-			out = append(out, "check_failed:"+ch.Extension+"/"+ch.Variant)
+			out = append(out, ch.readyKey("check_failed:"))
+			// Also suppress a host-wide warm hint from another cache.
+			blocked[ch.readyKey("qualified:")] = true
+			blocked["qualified:"+ch.Extension+"/"+ch.Variant] = true
 		}
 	}
+	passes := make(map[string][]string)
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
@@ -1658,21 +1754,58 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 			if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &ch) != nil || !fingerprintsMatch(ch, inv) {
 				continue
 			}
-			out = append(out, "qualified:"+ch.Extension+"/"+ch.Variant)
+			out = append(out, ch.readyKey("qualified:"))
+			if len(ch.Devices) == 1 {
+				base := "qualified:" + ch.Extension + "/" + ch.Variant
+				for id := range ch.Devices {
+					passes[base] = append(passes[base], id)
+				}
+			}
 		}
 	}
-	sort.Strings(out)
-	return slices.Compact(out)
+	// The estimator uses a host-wide warm hint before picking a card.
+	// Publish it only if every sibling has its own current pass.
+	for base, ids := range passes {
+		parts := strings.Split(base, "/")
+		if len(parts) == 5 && !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool {
+			return d.Platform == parts[3] && !slices.Contains(ids, d.ID)
+		}) {
+			out = append(out, base)
+		}
+	}
+	return out
 }
 
 const imageChecksDir = "image-checks"
+
+func checkFingerprint(d contract.Device) string {
+	if d.Identity == "" {
+		return d.Fingerprint
+	}
+	return hash([]string{d.Identity, d.Fingerprint})
+}
+
+// Single-card receipts apply only to the named device. CPU and collective
+// checks keep the variant key and cannot qualify an individual card.
+func (ch check) readyKey(prefix string) string {
+	key := prefix + ch.Extension + "/" + ch.Variant
+	if len(ch.Devices) == 1 {
+		for id := range ch.Devices {
+			return key + "/" + id
+		}
+	}
+	if len(ch.Devices) > 1 && prefix == "check_failed:" {
+		return key + "/" + contract.CheckDeviceSet(slices.Collect(maps.Keys(ch.Devices)))
+	}
+	return key
+}
 
 func fingerprintsMatch(ch check, inv contract.Inventory) bool {
 	if ch.Host != "" && ch.Host != inv.Fingerprint {
 		return false
 	}
 	for id, fp := range ch.Devices {
-		if !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == id && d.Fingerprint == fp }) {
+		if !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == id && checkFingerprint(d) == fp }) {
 			return false
 		}
 	}

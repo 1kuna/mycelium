@@ -155,11 +155,17 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}}, contract.CheckinReply{Directives: []contract.Directive{d}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	// Put the simulated runtime stamp on the worker's fake clock.
+	began := h.clock.Now()
+	h.w.mu.Lock()
+	h.w.attempts[ref1].mainAt = &began
+	h.w.mu.Unlock()
+	h.clock.Advance(4 * time.Second)
 	h.cycle() // the queue re-sends start until it sees the report
 	if n := h.runner.count(); n != 1 {
 		t.Fatalf("started %d times", n)
 	}
-	if r, ok := h.report(ref1); !ok || !r.Started {
+	if r, ok := h.report(ref1); !ok || !r.Started || r.RunBeforeReport != 4*time.Second {
 		t.Fatalf("running attempt not reported: %+v", r)
 	}
 	spec := h.runner.spec(0)
@@ -640,11 +646,25 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 // grant beside an attempt holding it whole, or one wanting it whole, is
 // refused.
 func TestDeviceSharingFollowsTheGrant(t *testing.T) {
+	t.Run("physical device changed after delivery", func(t *testing.T) {
+		w := &worker{inventory: contract.Inventory{Devices: []contract.Device{{ID: "fake:0", Identity: "replacement"}}}}
+		a := &attempt{}
+		a.launch.Devices = []string{"fake:0"}
+		a.launch.DeviceIdentities = map[string]string{"fake:0": "original"}
+		if _, cause := w.devicesFor(a); cause == nil || cause.Code != "device_unavailable" {
+			t.Fatalf("remapped grant: %+v", cause)
+		}
+	})
 	for _, c := range []struct {
-		name         string
-		first, again bool // whole devices
-		refused      bool
-	}{{"both in part", false, false, false}, {"beside a whole holder", true, false, true}, {"wanting it whole", false, true, true}} {
+		name              string
+		first, again      bool // whole devices
+		refused, draining bool
+	}{
+		{name: "both in part"},
+		{name: "log drain after exit", draining: true},
+		{name: "beside a whole holder", first: true, refused: true},
+		{name: "wanting it whole", again: true, refused: true},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
 			ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
@@ -657,10 +677,53 @@ func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, card(c.first))}})
 			h.cycle()
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			var exitAt time.Time
+			if c.draining {
+				h.clock.Advance(time.Second)
+				exitAt = h.clock.Now()
+				proc := h.runner.proc(0)
+				proc.mu.Lock()
+				proc.treeExit = exitAt
+				proc.mu.Unlock()
+				h.clock.Advance(time.Second)
+			}
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref2, card(c.again))}})
 			h.cycle()
 			if !c.refused {
 				h.until(h.phase(ref2, contract.PhaseRunning), false)
+				h.clock.Advance(2 * time.Second)
+				secondExit := h.clock.Now()
+				proc := h.runner.proc(1)
+				proc.mu.Lock()
+				proc.treeExit = secondExit
+				proc.mu.Unlock()
+				h.clock.Advance(4 * time.Second)
+				h.w.mu.Lock()
+				h.w.applyLocked(contract.Sample{At: h.clock.Now(), Attempts: []contract.AttemptReading{{Ref: ref1}}}, false, false)
+				overlap := h.w.attempts[ref1].reading.DeviceOverlap
+				h.w.mu.Unlock()
+				if !c.draining && overlap != 2*time.Second {
+					t.Errorf("live sample counted a draining peer: %v", overlap)
+				}
+				h.runner.proc(1).exit(contract.Exit{At: secondExit})
+				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+				h.clock.Advance(time.Second)
+				h.runner.proc(0).exit(contract.Exit{At: exitAt})
+				h.until(func() bool { result, ok := h.api.result(); return ok && result.Ref == ref1 }, false)
+				h.api.mu.Lock()
+				defer h.api.mu.Unlock()
+				for _, result := range h.api.results {
+					want := 2 * time.Second
+					if c.draining {
+						want = 0
+						if result.Ref == ref1 && result.Run != time.Second {
+							t.Errorf("log drain inflated run to %v", result.Run)
+						}
+					}
+					if result.DeviceOverlap == nil || *result.DeviceOverlap != want {
+						t.Fatalf("device overlap includes post-exit custody: %+v", result)
+					}
+				}
 				return
 			}
 			h.until(h.phase(ref2, contract.PhaseRefused), false)
@@ -3090,10 +3153,13 @@ func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 	if h.w.sentInv || !slices.Equal(lanes[0].ToolsAsked, asked) || len(lanes[0].Tools) != 0 || len(lanes[1].ToolsAsked) != 0 {
 		t.Fatalf("one lane answered: %+v", lanes)
 	}
+	if lanes[0].ToolProbeFailed || !lanes[1].ToolProbeFailed {
+		t.Fatalf("failed probe must identify only the unanswered lane: %+v", lanes)
+	}
 	h.w.sentInv = true
 	h.w.answerLaneTools(laneToolResults{"windows": nil, "linux": asked}, asked)
 	lanes = h.w.inventory.Lanes
-	if h.w.sentInv || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
+	if h.w.sentInv || lanes[1].ToolProbeFailed || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
 		t.Fatalf("both lanes answered: %+v", lanes)
 	}
 }
@@ -4767,51 +4833,137 @@ func TestStorageReservationChangesWithoutRestart(t *testing.T) {
 	}
 }
 
+type prefetchAPI struct {
+	*fakeAPI
+	inputs contract.PrefetchInputs
+}
+
+func (a prefetchAPI) FetchPrefetch(_ context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	if r.Job == "waiting" {
+		return a.inputs, nil
+	}
+	return contract.PrefetchInputs{}, nil
+}
+
 type prefetchStager struct {
 	fakeStager
-	fetched chan contract.Launch
+	fetch func(context.Context, contract.Launch) error
 }
 
-func (s prefetchStager) Prefetch(_ context.Context, l contract.Launch) error {
-	s.fetched <- l
-	return nil
+func (prefetchStager) Evictions() uint64 { return 0 }
+
+func (s prefetchStager) Prefetch(ctx context.Context, l contract.Launch) error {
+	return s.fetch(ctx, l)
 }
 
-type jobAPI struct {
-	*fakeAPI
-	spec contract.Spec
-}
-
-func (a jobAPI) Job(_ context.Context, id, _ string) (contract.Job, error) {
-	return contract.Job{ID: id, Spec: a.spec}, nil
-}
-
-// The queue names a waiting job expected here; the worker stages its
-// inputs once, not again on the next check-in naming the same job.
 func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
-	h := newHarness(t)
-	model := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 7}
-	source := contract.FileRef{SHA256: strings.Repeat("b", 64), SizeBytes: 9}
-	stager := prefetchStager{fetched: make(chan contract.Launch, 4)}
-	h.w.cfg.Stager = stager
-	h.w.cfg.API = jobAPI{h.api, contract.Spec{Files: contract.FileManifest{"model.bin": model, contract.SourceBundle: source}}}
-	h.api.push(contract.CheckinReply{Prefetch: "waiting"})
-	h.api.push(contract.CheckinReply{Prefetch: "waiting"})
-	h.cycle()
-	select {
-	case l := <-stager.fetched:
-		if l.Inputs["model.bin"] != model || l.Source == nil || *l.Source != source || len(l.Inputs) != 1 {
-			t.Fatalf("prefetch staged %+v", l)
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		model := h.xfer.ref("model")
+		source := h.xfer.ref("source")
+		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"model.bin": model}, Source: &source}
+		h.w.cfg.API = prefetchAPI{h.api, inputs}
+		var calls []context.Context
+		finishFirst := make(chan struct{})
+		h.w.cfg.Stager = prefetchStager{fetch: func(ctx context.Context, l contract.Launch) error {
+			calls = append(calls, ctx)
+			switch len(calls) {
+			case 1:
+				<-finishFirst
+				return ctx.Err()
+			case 3:
+				if l.Inputs["model.bin"] != model || l.Source == nil || *l.Source != source || len(l.Inputs) != 1 {
+					t.Errorf("prefetch staged %+v", l)
+				}
+				return nil
+			default:
+				<-ctx.Done()
+				return ctx.Err()
+			}
+		}}
+		check := func(job string, private bool, want int) {
+			t.Helper()
+			h.api.push(contract.CheckinReply{Prefetch: job, NoRetainedData: private})
+			h.cycle()
+			synctest.Wait()
+			if len(calls) != want {
+				t.Fatalf("hint %q private=%t started %d transfers, want %d", job, private, len(calls), want)
+			}
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the check-in started no prefetch")
-	}
-	h.cycle()
-	select {
-	case l := <-stager.fetched:
-		t.Fatalf("prefetched the same job again: %+v", l)
-	case <-time.After(100 * time.Millisecond):
-	}
+		check("waiting", false, 1)
+		check("", false, 1)
+		check("waiting", false, 1)
+		check("other", false, 2)
+		check("waiting", false, 3)
+		// The first transfer fails after the replacement has succeeded.
+		close(finishFirst)
+		synctest.Wait()
+		if calls[0].Err() == nil || calls[1].Err() == nil {
+			t.Fatal("superseded transfers were not cancelled")
+		}
+		check("waiting", false, 3)
+		check("other", false, 4)
+		check("other", true, 4)
+		if calls[3].Err() == nil {
+			t.Fatal("private worker continued prefetch")
+		}
+		check("other", false, 5)
+		h.api.push(contract.CheckinReply{Off: "maintenance", Prefetch: "other"})
+		h.cycle()
+		synctest.Wait()
+		if len(calls) != 5 || calls[4].Err() == nil {
+			t.Fatal("worker in maintenance continued prefetch")
+		}
+	})
+}
+
+func TestPrefetchRecoversPartialTransfer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		sweep := files.NewSweeper(0)
+		stager := files.NewStager(t.TempDir(), "", h.xfer, sweep)
+		h.w.cfg.Sweeper, h.w.cfg.Stager = sweep, stager
+		data := strings.Repeat("x", 1<<20)
+		model := h.xfer.ref(data)
+		config := h.xfer.ref("config")
+		delete(h.xfer.blobs, model.SHA256)
+		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"config": config, "model": model}}
+		h.w.cfg.API = prefetchAPI{h.api, inputs}
+		hint := contract.CheckinReply{Prefetch: "waiting"}
+		h.api.push(hint, hint)
+		h.cycle()
+		synctest.Wait()
+		if got := stager.Cached(); !slices.Equal(got, []string{contract.FileKey(config)}) {
+			t.Fatalf("partial transfer cached %v", got)
+		}
+		h.xfer.ref(data)
+		h.cycle()
+		synctest.Wait()
+		if !slices.Contains(stager.Cached(), contract.FileKey(model)) {
+			t.Fatal("second hint did not complete the partial transfer")
+		}
+		// Eviction can precede the next cache report, or happen after
+		// the queue sees the complete cache and withdraws the hint.
+		for _, withdrawn := range []bool{false, true} {
+			if withdrawn {
+				h.api.push(contract.CheckinReply{})
+				h.cycle()
+			}
+			if err := stager.Remove(t.Context(), contract.FileKey(model)); err != nil {
+				t.Fatal(err)
+			}
+			h.api.push(hint)
+			h.cycle()
+			synctest.Wait()
+			if !slices.Contains(stager.Cached(), contract.FileKey(model)) {
+				t.Fatalf("evicted input still missing after hint (withdrawn=%t)", withdrawn)
+			}
+		}
+		staged, err := stager.Stage(t.Context(), contract.Launch{Inputs: inputs.Inputs}, t.TempDir())
+		if err != nil || staged.Bytes != 0 {
+			t.Fatalf("launch fetched %d bytes after eviction and a renewed hint: %v", staged.Bytes, err)
+		}
+	})
 }
 
 type laneProber struct {

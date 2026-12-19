@@ -2,6 +2,7 @@ package env
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -238,6 +239,120 @@ func sourceLockFixture(t *testing.T, kind string) contract.EnvironmentRecipe {
 	return r
 }
 
+func addSourceLockWheels(t *testing.T, r contract.EnvironmentRecipe, wheels ...string) {
+	t.Helper()
+	raw := string(r.Files["uv.lock"])
+	const root = "\n\n[[package]]\nname = \"environment-fixture\""
+	before, after, ok := strings.Cut(raw, root)
+	if !ok {
+		t.Fatal("source lock fixture has no root package")
+	}
+	r.Files["uv.lock"] = []byte(before + "\nwheels = [\n" + strings.Join(wheels, ",\n") + "\n]" + root + after)
+}
+
+func sourceLockWheel(tag, size string) string {
+	return `{ url = "https://example.org/docopt-0.6.2-py3-none-` + tag +
+		`.whl?download=1", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491"` + size + " }"
+}
+
+func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
+	t.Run("only foreign sizes", func(t *testing.T) {
+		r := sourceLockFixture(t, "registry")
+		r.Files["uv.lock"] = []byte(strings.ReplaceAll(string(r.Files["uv.lock"]), "size = 25901", "size = 0"))
+		addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 1048576"))
+		selectIsolatedRecipe(&r, "fixture")
+		target := contract.ExecutionTarget{OS: "darwin", Arch: "arm64"}
+		if got := r.TargetStaging[target]; got != 512<<20 || r.StagingEstimate != 515<<20 {
+			t.Fatalf("foreign wheel: target %d, all %d", got, r.StagingEstimate)
+		}
+	})
+	r := sourceLockFixture(t, "registry")
+	addSourceLockWheels(t, r,
+		sourceLockWheel("manylinux2014_x86_64.manylinux_2_17_x86_64", ", size = 6442450944"),
+		sourceLockWheel("musllinux_1_2_aarch64", ", size = 1073741824"),
+		sourceLockWheel("win_amd64", ", size = 2147483648"),
+		sourceLockWheel("macosx_11_0_universal2", ", size = 1048576"),
+		sourceLockWheel("macosx_11_0_arm64", ", size = 2097152"),
+		sourceLockWheel("any", ", size = 3145728"),
+		sourceLockWheel("win_arm64.unfamiliar", ", size = 4194304"),
+		sourceLockWheel("macosx_12_0_x86_64", ""),
+	)
+	variants, err := Variants(contract.Spec{Project: "fixture",
+		Environment: contract.Environment{Backend: r.Backend, LockFile: r.LockFile, Python: r.Python, Files: r.Files}}, nil)
+	if err != nil || len(variants) != 1 {
+		t.Fatalf("compile wildcard variant: %v, %v", variants, err)
+	}
+	v := variants[0]
+	v.SidecarEnvironments = []contract.EnvironmentRecipe{*v.Environment}
+	key := isolatedImageKey(r, "fixture")
+	const common = 25901 + 7<<20
+	const all = common + 9<<30 + 3<<20
+	for _, tc := range []struct {
+		os, arch string
+		archives uint64
+	}{
+		{"darwin", "arm64", common + 3<<20},
+		{"darwin", "amd64", common + 1<<20},
+		{"linux", "arm64", common + 1<<30},
+		{"linux", "amd64", common + 6<<30},
+		{"windows", "amd64", common + 2<<30},
+		{"", "arm64", all},
+		{"darwin", "unknown", all},
+	} {
+		t.Run(tc.os+"/"+tc.arch, func(t *testing.T) {
+			inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true, StorageRole: contract.NoRetainedData,
+				Kind: contract.MachineKind{OS: tc.os, Arch: tc.arch, Platforms: []string{"cpu"}}}
+			saved, err := json.Marshal(v.ForPrewarmStage(inv))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stage contract.Variant
+			if err := json.Unmarshal(saved, &stage); err != nil {
+				t.Fatal(err)
+			}
+			selected := stage.ForInventory(inv)
+			want := uint64(512<<20) + 3*tc.archives
+			for _, got := range []*contract.EnvironmentRecipe{selected.Environment, &selected.SidecarEnvironments[0]} {
+				if !got.IsolatedImage() || got.Key != key || got.StagingEstimate != want {
+					t.Fatalf("image = %s, estimate = %d, want %s and %d", got.Key, got.StagingEstimate, key, want)
+				}
+			}
+			changed := inv
+			changed.Kind.Arch = ""
+			if got := stage.ForInventory(changed).Environment.StagingEstimate; got != v.Environment.StagingEstimate {
+				t.Fatalf("persisted staging hint survived an unknown architecture: %d", got)
+			}
+			var disk contract.DiskNeeds
+			m := &contract.MachineView{Inventory: inv}
+			if got, want := disk.DiskDemand(v, m, true), 4*selected.Environment.IsolatedStagingBytes(0); got != want {
+				t.Fatalf("private disk admission = %d, want %d", got, want)
+			}
+			legacy := contract.JobView{LegacyPlan: true}
+			if got, want := legacy.DiskDemand(v, m, true), 4*v.Environment.IsolatedStagingBytes(0); got != want {
+				t.Fatalf("legacy private disk admission = %d, want %d", got, want)
+			}
+			m.BuildStaging = map[string]uint64{key: 1 << 30}
+			if got := disk.DiskDemand(v, m, true); got != 4<<30 {
+				t.Fatalf("measured private disk admission = %d, want 4 GiB", got)
+			}
+			m.Inventory.TargetedIsolatedStaging = false
+			if got, want := disk.DiskDemand(v, m, true), uint64(4<<30); got != want {
+				t.Fatalf("older worker lost its measured size: %d, want %d", got, want)
+			}
+			m.BuildStaging = nil
+			if got, want := disk.DiskDemand(v, m, true), 4*v.Environment.IsolatedStagingBytes(0); got != want {
+				t.Fatalf("older worker got reduced admission: %d, want %d", got, want)
+			}
+			old := legacy.VariantForInventory(v, inv)
+			if want := uint64(512<<20 + 3*all); old.Environment.StagingEstimate != want || old.SidecarEnvironments[0].StagingEstimate != want ||
+				v.Environment.StagingEstimate != want || v.SidecarEnvironments[0].StagingEstimate != want {
+				t.Fatalf("legacy replay or compiled recipe lost its all-platform estimate of %d", want)
+			}
+		})
+	}
+	t.Logf("all-platform staging estimate %d bytes, darwin/arm64 %d bytes", 512<<20+3*all, 512<<20+3*(common+3<<20))
+}
+
 func TestUVSourceLocksSelectProjectImages(t *testing.T) {
 	// These locks were produced by uv lock from the adjacent manifests.
 	for _, kind := range []string{"direct", "registry", "git"} {
@@ -374,13 +489,40 @@ func (s *buildAdmission) Reserve(_ context.Context, writes ...contract.DiskWrite
 	return fakeDiskReservation{}, s.err
 }
 
+func TestTargetedRetryPreservesLearnedSizeAcrossRollback(t *testing.T) {
+	root := t.TempDir()
+	c := newCacheAt(root, nil, nil, nil)
+	r := contract.EnvironmentRecipe{Key: "fixture", AllPlatformStagingEstimate: 3 << 30}
+	if err := c.recordBytes(r.Key, 768<<20); err != nil {
+		t.Fatal(err)
+	}
+	c.recordDiskOverage(r, 768<<20, 1<<30, errIsolatedImageBudget)
+	c = newCacheAt(root, nil, nil, nil)
+	raw, err := c.readStoredSizes()
+	if err != nil || raw[r.Key] != 768<<20 || c.IsolatedStaging()[r.Key] != 1<<30 {
+		t.Fatalf("old and current workers need their respective budgets: %v, %v", raw, err)
+	}
+	// The old worker publishes successfully and updates only the image key.
+	raw[r.Key] = 800 << 20
+	data, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(root, "sizes.json"), data); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.IsolatedStaging(); len(got) != 1 || got[r.Key] != 800<<20 {
+		t.Fatalf("stale retry masked the newer measurement: %v", got)
+	}
+}
+
 // Each corrective build grows the volume fourfold, past any fixed size.
 func TestIsolatedStagingGrowsWithoutCeiling(t *testing.T) {
 	c := newCacheAt(t.TempDir(), nil, nil, nil)
 	const key = "fixture"
 	staging := uint64(512 << 20)
 	for _, want := range []uint64{2 << 30, 8 << 30, 32 << 30, 128 << 30} {
-		err := c.recordDiskOverage(key, staging, 4*staging, errIsolatedImageBudget)
+		err := c.recordDiskOverage(contract.EnvironmentRecipe{Key: key}, staging, 4*staging, errIsolatedImageBudget)
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || failure.Cause.Class != contract.BuildReservationGrew || c.measuredBytes(key) != want {
 			t.Fatalf("staging %d should grow to %d: measured %d, error %v", staging, want, c.measuredBytes(key), err)

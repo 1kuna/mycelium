@@ -3291,6 +3291,18 @@
           "$ref": "#/$defs/payloadDiskWait",
           "x-contract": "diagnostic"
         },
+        "pipeline": {
+          "$ref": "#/$defs/PipelineJob"
+        },
+        "pipeline_tasks": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "type": "object"
+        },
         "placement": {
           "$ref": "#/$defs/PlacementDecision",
           "x-contract": "diagnostic"
@@ -3516,6 +3528,36 @@
         },
         "worker_data_cleanup": {
           "$ref": "#/$defs/WorkerDataCleanup",
+          "x-contract": "diagnostic"
+        },
+        "worker_started_at": {
+          "description": "Command start on the worker clock. The queue records receipt separately in started_at.",
+          "format": "date-time",
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
+        "worker_setup": {
+          "description": "Worker time from grant receipt through recording process custody, split at the end of input staging.",
+          "properties": {
+            "preparation_seconds": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "staged_bytes": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "staging_seconds": {
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "required": [
+            "staging_seconds",
+            "preparation_seconds",
+            "staged_bytes"
+          ],
+          "type": "object",
           "x-contract": "diagnostic"
         },
         "yield_generation": {
@@ -4736,6 +4778,94 @@
       ],
       "type": "object"
     },
+    "PipelineJob": {
+      "properties": {
+        "attempts": {
+          "items": {
+            "$ref": "#/$defs/PipelineTaskAttempt"
+          },
+          "type": "array"
+        },
+        "pipeline": {
+          "type": "string"
+        },
+        "ready_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pipeline",
+        "stage"
+      ],
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "PipelineTaskAttempt": {
+      "properties": {
+        "deleted_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "leased_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "replica": {
+          "properties": {
+            "attempt": {
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "attempt"
+          ],
+          "type": "object",
+          "unevaluatedProperties": false
+        },
+        "timing": {
+          "properties": {
+            "finished_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "input_ready_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "started_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "type": "object",
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "replica",
+        "machine",
+        "leased_at"
+      ],
+      "type": "object",
+      "unevaluatedProperties": false
+    },
     "PlacementCoverage": {
       "properties": {
         "origin": {
@@ -5337,6 +5467,17 @@
     },
     "RuntimeCause": {
       "properties": {
+        "build_seconds": {
+          "description": "Worker elapsed seconds from the start of background preparation to its failure.",
+          "minimum": 0,
+          "type": "number"
+        },
+        "code": {
+          "type": "string"
+        },
+        "detail_code": {
+          "type": "string"
+        },
         "admission": {
           "$ref": "#/$defs/AdmissionDetail"
         },

@@ -44,16 +44,16 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 	return out, err
 }
 
-func (m *Member) IdleRelease(engines []contract.IdleEngine) contract.IdleRelease {
+func (m *Member) IdleRelease(ctx context.Context, engines []contract.IdleEngine) contract.IdleRelease {
 	var out contract.IdleRelease
 	var base paged.Root
-	err := m.bulkRead(context.Background(), func(v *paged.View) error {
+	err := m.bulkRead(ctx, func(v *paged.View) error {
 		q, err := m.projection(v)
 		if err != nil {
 			return err
 		}
 		base = v.Root()
-		out = q.IdleRelease(engines)
+		out = q.idleRelease(ctx, engines, func() bool { return m.exec.data.Current() == base })
 		return nil
 	})
 	if err != nil || m.exec.data.Current() != base {
@@ -242,6 +242,7 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 	q.clock = contract.NewFakeClock(m.clock.Now())
 	ids := slices.Clone(r.IDs)
 	var havePlan bool
+	var retained []int
 	for i, id := range ids {
 		full, err := resolveJob(v, id)
 		if err != nil {
@@ -285,6 +286,9 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 			if err != nil {
 				return contract.WaitReply{}, false, err
 			}
+			if ok && q.checkDiagnostics(&j.Job) && (a.KeptFiles != 0 || len(a.Kept) > 0) {
+				retained = append(retained, i)
+			}
 			if ok && a.Live() {
 				q.attempts[store.AttemptID(ref)] = &a.Attempt
 			}
@@ -313,7 +317,17 @@ func (m *Member) waitAt(v *paged.View, r contract.WaitRequest) (contract.WaitRep
 			q.plan.Reasons[id] = reason
 		}
 	}
-	return q.waitStates(ids, r.After)
+	reply, moved, err := q.waitStates(ids, r.After)
+	if err != nil {
+		return contract.WaitReply{}, false, err
+	}
+	for _, i := range retained {
+		row := &reply.Jobs[i]
+		if row.Next == "" {
+			row.Next = (contract.AttemptRef{Job: row.ID, Attempt: q.jobs[row.ID].Attempt}).KeptFileAction()
+		}
+	}
+	return reply.WaitReply, moved, nil
 }
 
 func (m *Member) Wait(ctx context.Context, r contract.WaitRequest) (contract.WaitReply, error) {

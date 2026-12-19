@@ -256,9 +256,10 @@ type AttemptReport struct {
 	SaveProgress    SaveProgress       `json:"save_progress,omitzero"` // advancing checkpoint observations on this stop
 	StopKind        StopCause          `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading `json:"memory_at_stop,omitempty"`
-	Stopping        bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
-	Started         bool               `json:"started"`              // the command itself began; the queue reads StartedAt
-	StartedAt       *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
+	Stopping        bool               `json:"stopping,omitempty"`          // the worker already initiated a stop
+	RunBeforeReport time.Duration      `json:"run_before_report,omitempty"` // elapsed on the worker clock at check-in
+	Started         bool               `json:"started"`                     // the command itself began; the queue reads StartedAt
+	StartedAt       *time.Time         `json:"started_at,omitempty"`        // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
 	Cause           *Cause             `json:"cause,omitempty"`
 	RefusalLog      []byte             `json:"refusal_log,omitempty"`  // job output committed with a pre-start refusal
 	Checkpoint      *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
@@ -402,6 +403,26 @@ type CheckinBinding struct {
 	Replayed   bool   `json:"replayed,omitempty"`
 }
 
+// PrefetchRequest binds a speculative read to the worker selected by the queue.
+type PrefetchRequest struct {
+	Machine string `json:"machine"`
+	Session string `json:"session"`
+	Ledger  string `json:"ledger"`
+	Job     string `json:"job"`
+}
+
+// PrefetchInputs contains only the cacheable part of a launch.
+type PrefetchInputs struct {
+	Inputs       FileManifest             `json:"inputs,omitempty"`
+	Source       *FileRef                 `json:"source,omitempty"`
+	SharedInputs map[string]SharedInput   `json:"shared_inputs,omitempty"`
+	Models       map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+}
+
+type PrefetchSource interface {
+	FetchPrefetch(context.Context, PrefetchRequest) (PrefetchInputs, error)
+}
+
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
 	Demand         *DemandVersion  `json:"demand,omitempty"`
@@ -437,6 +458,8 @@ type CheckinReply struct {
 // WorkerDetails can be fetched ahead of the next check-in. A start,
 // stop, release or preparation order always comes from a bound reply.
 type WorkerDetails struct {
+	ParityGeneration    uint64             `json:"parity_generation,omitempty"`
+	PolicyRevision      uint64             `json:"policy_revision,omitempty"` // plan that authorized the deferred recipe
 	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
 	Machine             string             `json:"machine"`
 	Session             string             `json:"session"`
@@ -469,7 +492,7 @@ type EnvironmentPreparation struct {
 	RetryDisk      *BuildDiskWait `json:"retry_disk,omitempty"`
 	CleanupRAM     uint64         `json:"cleanup_ram,omitempty"`     // already charged to the attempt grant
 	CleanupElapsed time.Duration  `json:"cleanup_elapsed,omitempty"` // time waiting for installer stop and exit on the worker
-	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // live build only, measured on the worker's clock
+	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // worker elapsed time for a live or failed build
 	RegistryWait   bool           `json:"registry_wait,omitempty"`
 	PrepareID      string         `json:"prepare_id,omitempty"` // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
@@ -516,11 +539,16 @@ func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) boo
 	return p.Cause.BuildRepairDetail() != "" || p.RetryAt != nil && now.Before(*p.RetryAt)
 }
 
-// BuildRepairDetail describes an opaque background failure. Repeating the
+// BuildRepairDetail describes a background failure requiring repair. Repeating the
 // build in the same worker session has no evidence of improvement.
 func (c *Cause) BuildRepairDetail() string {
 	if c == nil || c.Code != CauseEnvironmentBuildFailed || c.Class != "host" {
 		return ""
+	}
+	// Older reports with the same diagnostic charged a loss and retried.
+	// Replay those receipts according to the worker's recorded decision.
+	if c.BuildRepair {
+		return cmp.Or(c.Reason, BuildDiagnosticReason(c.DetailCode))
 	}
 	var step string
 	switch c.DetailCode {
@@ -733,6 +761,8 @@ type LaunchPermit struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
+	CacheOutputs bool            `json:"cache_outputs,omitempty"` // another job is waiting for these files
+	Pipeline     *PipelineLaunch `json:"pipeline,omitempty"`
 	// Local to the worker. Only a verified pin can supply file paths.
 	InputFile            string         `json:"-"`
 	Pin                  *LaunchVersion `json:"-"`
@@ -751,6 +781,7 @@ type Launch struct {
 	Sidecars         []Sidecar                `json:"sidecars,omitempty"`
 	Variant          Variant                  `json:"variant"`
 	Devices          []string                 `json:"devices,omitempty"`
+	DeviceIdentities map[string]string        `json:"device_identities,omitempty"`
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
 	Cores            float64                  `json:"cores"`
 	Expected         map[string]uint64        `json:"expected"` // pool -> E; the worker's own stop rule uses it
@@ -784,6 +815,11 @@ type Launch struct {
 // for the current attempt on its bound session (else ErrStale), verifies
 // every output ref exists in the store outside its lock, then commits.
 type AttemptResult struct {
+	OutputsCached bool `json:"outputs_cached,omitempty"` // all published outputs were also cached locally
+	// Time with another running process tree on the same device. Nil when
+	// the worker did not observe the full attempt, including after adoption.
+	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
+
 	Ref             AttemptRef          `json:"ref"`
 	Machine         string              `json:"machine"`
 	Session         string              `json:"session"`
@@ -791,6 +827,7 @@ type AttemptResult struct {
 	StartedAt       *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
 	StopKind        StopCause           `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading  `json:"memory_at_stop,omitempty"`
+	RefusedDisk     *DiskRetry          `json:"refused_disk,omitempty"`
 	RefusedRAM      *RAMRetry           `json:"refused_ram,omitempty"`
 	PeakSamples     map[string]uint64   `json:"peak_samples,omitempty"`
 	MemoryStopAt    time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited
@@ -801,7 +838,7 @@ type AttemptResult struct {
 	Kept            FileManifest        `json:"kept,omitempty"` // keep_on_failure files
 	Peaks           map[string]PoolPeak `json:"peaks,omitempty"`
 	Run             time.Duration       `json:"run"`
-	Setup           time.Duration       `json:"setup"`   // grant to command start: staging + build + check
+	Setup           time.Duration       `json:"setup"`   // worker grant receipt to process custody
 	Staging         time.Duration       `json:"staging"` // the staging part of Setup; StagedBytes over it is the machine's staging rate
 	StagedBytes     uint64              `json:"staged_bytes"`
 	EnvironmentView *EnvironmentView    `json:"environment_view,omitempty"`

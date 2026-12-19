@@ -83,7 +83,7 @@ func TestCommandHTTPRoutes(t *testing.T) {
 		})
 	}
 	mux.HandleFunc(contract.RouteJob, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"id":"job","state":"paused","pause_revision":2}`)
+		io.WriteString(w, `{"id":"job","state":"paused","pause_revision":2,"spec":{"project":"p"}}`)
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -95,7 +95,8 @@ func TestCommandHTTPRoutes(t *testing.T) {
 		{"run", "--detach", "--", "true"}, {"run", "--notify", "hook", "--", "true"},
 		{"cancel", "job"}, {"cancel", "--project", "p", "--key", "key"},
 		{"pause", "job", "--reason", "<>&\x00"}, {"resume", "job"}, {"priority", "job", "--project", "p", "--priority", "urgent"},
-		{"notify", "set", "hook", "--project", "p"}, {"host", "off", "worker", "--reason", "service"},
+		{"notify", "set", "hook", "--project", "p"}, {"notify", "attach", "job", "hook"},
+		{"host", "off", "worker", "--reason", "service"},
 		{"policy", "set", "policy.yaml", "--if-revision", "2"},
 		{"parity", "add", "--project", "p", "--work", "extension:demo", "--kind", "cpu", "--evidence", "job"},
 		{"parity", "remove", "--project", "p", "--work", "extension:demo", "--kind", "cpu"},
@@ -120,9 +121,12 @@ func TestCommandHTTPRoutes(t *testing.T) {
 	_, checkpoint := c.PublishCheckpoint(ctx, contract.CheckpointPublication{Machine: "worker", Session: "s"})
 	_, leave := c.Leave(ctx, "worker", true)
 	complete := c.Complete(ctx, contract.AttemptResult{Machine: "worker", Session: "s", Success: true})
+	resident := contract.PipelineWorker{Machine: "worker", Session: "s", Replica: contract.AttemptRef{Job: "resident", Attempt: 1}}
+	_, pull := c.PullPipeline(ctx, contract.PipelinePull{PipelineWorker: resident, Ready: contract.PipelineReady{Protocol: 1, MaxItems: 1}})
+	settle := c.SettlePipeline(ctx, contract.PipelineSettlement{PipelineWorker: resident, Ref: contract.AttemptRef{Job: "item", Attempt: 1}})
 	logs := c.AppendLogs(ctx, contract.LogBatch{Machine: "worker", Session: "s", Chunks: []contract.LogChunk{{Text: "first\nsecond"}}})
 	sleep := c.Sleep(ctx, contract.SleepNotice{Machine: "worker", Session: "s"})
-	if err := errors.Join(evidence, check, checkpoint, leave, complete, logs, sleep); err != nil {
+	if err := errors.Join(evidence, check, checkpoint, leave, complete, pull, settle, logs, sleep); err != nil {
 		t.Fatal(err)
 	}
 

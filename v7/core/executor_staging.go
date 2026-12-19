@@ -139,6 +139,28 @@ func stagingKeys(variants map[string][]contract.Variant) []string {
 	return slices.Sorted(maps.Keys(keys))
 }
 
+// Both preflight and pipeline commit compile the submitted spec on a
+// private queue image. Resolve the same immutable worker measurements
+// before checking feasibility, outside q.mu and only for those recipes.
+func (q *Queue) submissionCompiler(load func([]string) error) contract.VariantCompiler {
+	for _, host := range q.machines {
+		if host.stagingRoot != nil {
+			return func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+				variants, err := environment.Variants(s, ext)
+				if err != nil {
+					return nil, err
+				}
+				keys := stagingKeys(map[string][]contract.Variant{"": variants})
+				if len(keys) != 0 {
+					err = load(keys)
+				}
+				return variants, err
+			}
+		}
+	}
+	return environment.Variants
+}
+
 func materializeStagingKeys(v *paged.View, q *Queue, keys []string, prior stagingPages) error {
 	read := stagingRead{prior: prior}
 	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
@@ -207,6 +229,13 @@ func (s *custodyStep) readStaging() error {
 		q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
 		if err := s.image(q, map[string]pagedJob{}, map[string]store.PagedAttempt{}); err != nil {
 			return err
+		}
+		// A persisted prewarm can be the only demand on this worker.
+		// Its lead need not appear among the active grants or openings.
+		if s.req.returned {
+			if stage := s.req.custodyBase.plan.PrewarmDemand[s.machine].Stage; stage != nil {
+				q.variants[stage.ID] = slices.Concat(q.variants[stage.ID], stage.Variants)
+			}
 		}
 		keys := stagingKeys(q.variants)
 		s.c.Ordinal = 0

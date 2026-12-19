@@ -265,6 +265,7 @@ type kind struct {
 	unified        bool
 	sandbox        []string
 	isolatedBuilds bool
+	residentStages bool
 }
 
 var (
@@ -296,7 +297,7 @@ func (k kind) inventory(id string) contract.Inventory {
 	}
 	inv := contract.Inventory{Kind: contract.MachineKind{OS: k.os, Arch: k.arch, Platforms: platforms, MemoryLayout: layout},
 		LogicalCPUs: k.cpus, RAMBytes: uint64(k.ramGB * float64(gib)), Devices: k.devices, Chassis: "server",
-		Fingerprint: "fp-" + id, Containment: "none", Role: "node", Sandbox: k.sandbox}
+		Fingerprint: "fp-" + id, Containment: "none", Role: "node", Sandbox: k.sandbox, ResidentStages: k.residentStages}
 	if k.isolatedBuilds {
 		inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
 	}

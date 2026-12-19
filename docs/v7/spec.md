@@ -440,7 +440,7 @@ An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If bo
   same document. MY-52's three numbers are on both.
 - Health alerts come from check-ins, maintenance and attempt outcomes, and are
   delivered to a local hook executable, never with the fleet token.
-- Completion delivery: a job submitted with `--notify TARGET` posts to the
+- Completion delivery: a job bound at submission or by `notify attach` posts to the
   project's registered receiver after its pieces settle. Every terminal
   failure has one completion record with the diagnostic, the known reasons,
   and the next action. Completion IDs are `job-completion/JOB`.
@@ -522,7 +522,7 @@ less on stderr, never different stdout.
 | `myce logs JOB [--follow]` | | |
 | `myce pause JOB --reason TEXT [--until RFC3339] [--yield --project P [--confirm-restart]]`, `myce resume JOB` | | |
 | `myce cancel [--wait] [--timeout D] JOB`, `myce cancel [--wait] --project P --key K` | | 75 release still pending at the deadline |
-| `myce notify ...` (receiver registration), `myce file put [--project P] FILE`, `myce file get --size-bytes N SHA256 DEST` | | |
+| `myce notify set TARGET --project PROJECT`, `myce notify attach JOB_ID TARGET`, `myce file put [--project P] FILE`, `myce file get --size-bytes N SHA256 DEST` | | |
 | `myce extension init [--name N] [--gpu P] FOLDER`, `myce extension add [--local] FOLDER`, `myce extension list [--gpu P --device N]`, `myce extension check --static [--digest SHA256] FOLDER`, `myce extension check --gpu P [--device N] [--digest SHA256] [--host H] [--timeout D] [--reserve] NAME@VERSION` | `check` runs the registered variant's check as a queue job (project `extension-check`, keyed by the printed check ID) pinned to the host and device, and prints the r6.77 report line, `check ID ...` and `PASS check NAME@VERSION` | 0 passed; 1 failed or refused |
 | `myce dev -- CMD` | disposable queue, 2 fake workers by default; sets `MYCE_QUEUE`/`MYCE_TOKEN` in the child env | the child's code |
 | `myce join`, `myce leave [--name H] [--now]`, `myce invite`, `myce install`, `myce uninstall`, `myce version`, `myce skill` | operator; keep the names | |
@@ -557,6 +557,13 @@ status codes and error codes. Specifics a writer can miss:
   `X-Myce-Completion-Target`. A new job whose target has no completion
   registration in its project is refused with `completion_target_unregistered`.
   The Python client safely replays keyed submissions after a lost reply.
+- `POST /api/jobs/{id}/notify` takes `{"project":"p","target":"done"}`
+  under job control authorization. It binds the parent job to a completion
+  receiver in its owning project and returns `{"delivery_id":"job-completion/JOB"}`.
+  A repeat preserves the binding and delivery outcome. A different target
+  returns `completion_target_conflict`. An eligible terminal job becomes due
+  immediately. A new binding after the original retry window returns
+  `result_expired`.
 - Completion webhooks POST `{delivery_id, event: "completed", job_id,
   status, finished_at, result_reference}`. `finished_at` is the RFC 3339
   job finish time. Failed jobs also carry `diagnostic_code`, `reason`
@@ -860,12 +867,14 @@ launch without a separate round trip.
    a typed cause. A job fault ends the job and sends one completion. An
    environment build failure without evidence of a job fault records an
    infrastructure loss and prefers another eligible machine. An unavailable
-   launcher, launcher failure or supervisor failure counts as a loss even
-   before the command starts. The affected
-   worker waits one minute before retrying that job. A busy launcher and
-   disk or memory shortages use the same wait without counting a loss,
-   starting with the first custody write. Other eligible workers can take
-   the job immediately.
+   launcher or supervisor can block the affected route until the worker
+   session, version or inventory changes. Launcher and supervisor failures
+   count as losses even before the command starts. A busy launcher waits
+   for release. Disk and memory shortages wait for resource evidence.
+   These capacity waits cost no loss, including at the first custody write.
+   A background build reporting an incompatible package manager with
+   `build_repair` waits for a worker restart after repair or publication of
+   the environment. Other eligible workers can take the job immediately.
    A launch fault reported on exit follows the same rules. A host OOM kill
    also raises the next RAM reservation using the kernel peak. A kill at the
    job's own memory cap ends the job with `memory_killed` and the measured
@@ -1343,7 +1352,7 @@ type InitOptions struct {
 	Command             []string
 }
 
-func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, error)
+func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) // release after upload and receipt recording
 func Batch(path string) (contract.Submission, error)
 func Command(o contract.Overrides, cmd []string, gpu string, cpu int, project, class, name string) (contract.Spec, error) // myce run -- CMD
 func Init(dir string, o InitOptions) error

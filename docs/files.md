@@ -18,8 +18,10 @@ attempt folders; no shared mount is required. The store is **not a backup**.
   ```
 
   `myce file put FILE` prints that identity; `myce file get --size-bytes N
-  SHA256 DEST` downloads one. `myce submit --files-from DIR job.yaml` uploads
-  a spec's mapped inputs for you.
+  SHA256 DEST` downloads one. For local `inputs`,
+  run `myce spec check --resolve --files-from DIR job.yaml` before
+  `myce submit --files-from DIR job.yaml`. Both commands resolve the mapped
+  paths inside DIR. Omit `--files-from` for uploaded `files` references.
 - **Shared inputs:** for large reusable data, keep an immutable copy on the
   NAS and declare it, so it isn't uploaded:
 
@@ -54,9 +56,10 @@ a folder too large for the store (`limit_exceeded`).
 
 ### Folder and glob outputs
 
-The worker stages inputs into the [work folder](jobs.md#what-a-job-sees) and
-lists their names in `.myce-inputs.json` there. Folder and glob outputs skip
-those inputs and every name starting `.myce-`, which outputs cannot use. A
+The worker tracks inputs in the launch record. If your program needs a list
+in the [work folder](jobs.md#what-a-job-sees), supply an ordinary input such
+as `inputs.json`. Top-level names starting `.myce-` are reserved.
+Folder and glob outputs skip staged inputs and reserved names. A
 folder holding only staged inputs therefore fails as `empty_folder`. To
 return an input, name it as a single-file output.
 
@@ -239,6 +242,12 @@ They stage inputs and build environments inside the attempt, including public
 packages. They skip prewarming and shared image reuse. After process exit,
 the worker keeps pending results until the queue accepts or abandons them.
 Cleanup resumes from the custody record after a restart.
+
+A failed native check blocks the matching route for the worker process's
+lifetime. The worker keeps only the digest, variant and host and device
+fingerprints in memory. A successful explicit recheck clears the block.
+A new worker process or a changed fingerprint gets a fresh check. Every
+attempt still runs its own check before using the device.
 
 On workers that retain data, the job can request the following policy.
 

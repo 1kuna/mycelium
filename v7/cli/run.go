@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -35,14 +34,12 @@ const (
 // SourceBundle is the Files name of a frozen source bundle (prepare_source).
 const SourceBundle = ".myce-source.tar"
 
-var targetPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
-
 func notifyFlag(f *flag.FlagSet) *string {
 	return f.String("notify", os.Getenv("MYCE_NOTIFY"), "completion receiver registered for this project (defaults to MYCE_NOTIFY)")
 }
 
 func checkNotify(target string) error {
-	if target != "" && !targetPattern.MatchString(target) {
+	if target != "" && !contract.ValidReceiverName(target) {
 		return fail(exitUsage, "--notify requires a registered target name")
 	}
 	return nil
@@ -50,7 +47,7 @@ func checkNotify(target string) error {
 
 // Apply scheduling choices after deriving the entry key.
 func applyPriority(spec *contract.Spec, o contract.Overrides) {
-	if o.JobPriority != "normal" {
+	if o.JobPriority != "" {
 		spec.JobPriority = o.JobPriority
 	}
 	spec.Preemptible = spec.Preemptible || o.Preemptible
@@ -120,10 +117,13 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if !contract.ValidPriority(*priority) {
 		return fail(exitUsage, "--priority must be urgent, normal or low")
 	}
-	o := contract.Overrides{JobPriority: *priority, Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
+	o := contract.Overrides{Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
 		Supersedes: explicit(f, "supersedes", supersedes), Key: *key}
 	if *portable && (*adapter != "" || *entry != "" || *name != "" || f.NArg() == 0) {
 		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter, --entry or --name")
+	}
+	if isSet(f, "priority") {
+		o.JobPriority = *priority
 	}
 	if *adapter != "" || *entry != "" || f.NArg() == 0 {
 		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {

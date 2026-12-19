@@ -27,8 +27,24 @@ func (p *pass) place(j *job) {
 		return
 	}
 	routes := p.routes(j)
+	// An unapproved peer cannot hide a wait on an approved kind or make
+	// that kind appear less scarce.
+	var missing *contract.Reason
+	if j.v.ParityKinds != nil {
+		routes = slices.DeleteFunc(routes, func(r *route) bool {
+			if r.block == nil || r.block.Code != contract.ReasonParityRequired {
+				return false
+			}
+			missing = r.block
+			return true
+		})
+	}
 	if detail, all := ruledEverywhere(routes); all {
-		p.out.Reasons[id] = p.reason(contract.ReasonCantRunAnywhere, "", nil, detail)
+		if missing != nil {
+			p.out.Reasons[id] = *missing
+		} else {
+			p.out.Reasons[id] = p.reason(contract.ReasonCantRunAnywhere, "", nil, detail)
+		}
 		return
 	}
 	only := onlyCapableMachine(routes)
@@ -139,7 +155,7 @@ func (p *pass) place(j *job) {
 			detail = placement + ". " + detail
 		}
 		if !b.fits {
-			detail += ". Also waiting for " + short(b)
+			detail += ". Also waiting for " + strings.TrimPrefix(short(b), "needs ")
 		}
 		p.out.Reasons[id] = p.reason(contract.ReasonBehindHigher, b.m.v.ID, &by, detail)
 		return
@@ -247,6 +263,9 @@ func (p *pass) start(j *job, r *route, why string) {
 	if placement := r.placement(nil); placement != "" {
 		why = placement + "; " + why
 	}
+	if d := r.est.DeviceTiming; d.Shared > 0 && len(cards) == 1 && !r.wholeDev {
+		why += fmt.Sprintf("; measured run %s solo, %s shared (peers at placement: %d)", d.Solo.Round(time.Millisecond), d.Shared.Round(time.Millisecond), r.peers)
+	}
 	h := p.take(r, cards)
 	expected := map[string]uint64{}
 	sources := map[string]contract.MemorySource{}
@@ -271,7 +290,7 @@ func (p *pass) start(j *job, r *route, why string) {
 		}
 	}
 	p.out.Starts = append(p.out.Starts, contract.Start{AfterOpenings: p.precedingOpenings(), Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
-		AfterPrewarm: r.m.preparationKey, Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, WholePeaks: peaks, Prepare: r.prepare, Why: why})
+		ForecastStart: h.start, AfterPrewarm: r.m.preparationKey, Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, WholePeaks: peaks, Prepare: r.prepare, Why: why})
 	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {
 		code = contract.ReasonPreparing
@@ -341,6 +360,15 @@ func short(r *route) string {
 	case slices.ContainsFunc(m.holders, func(h *holder) bool { return h.wholeHost || r.wholeHost }):
 		return "exclusive use of the host"
 	case r.width > 0:
+		if !r.wholeDev && m.pools["ram"] != nil && m.cudaSlack(nil) < r.host {
+			for _, d := range r.cands {
+				if d.d.UnifiedCUDA() && slices.ContainsFunc(m.holders, func(h *holder) bool {
+					return !h.wholeDev && slices.Contains(h.devices, d.d.ID)
+				}) {
+					return fmt.Sprintf("shared CUDA memory: needs %s, %s immediately free after reservations", gib(r.host), gib(max(0, m.cudaSlack(nil))))
+				}
+			}
+		}
 		if r.m.unified {
 			return "exclusive use of the " + r.v.Target.Platform + " device"
 		}
@@ -348,7 +376,13 @@ func short(r *route) string {
 		if r.width == 1 {
 			cards = "card"
 		}
-		return fmt.Sprintf("%d free %s %s", r.width, r.v.Target.Platform, cards)
+		if r.j.v.LegacyPlan {
+			return fmt.Sprintf("%d free %s %s", r.width, r.v.Target.Platform, cards)
+		}
+		if pin := r.j.v.PinDevice; pin != "" {
+			return "needs capacity on pinned device " + pin
+		}
+		return fmt.Sprintf("needs capacity on %d %s %s", r.width, r.v.Target.Platform, cards)
 	}
 	return "the whole host"
 }

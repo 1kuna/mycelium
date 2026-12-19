@@ -48,6 +48,21 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
   charged cores), `runtime`, `application_progress`, findings and attempt
   history. A field the queue doesn't return is unknown, not false.
 
+For physical attempts, `started_at` records when the queue first learned the
+command had started. `worker_started_at` records command start on the worker
+clock when available. Clocks can differ. Use queue timestamps for queue
+latency and worker durations for setup. A short command may first report
+its start with its result.
+
+After the current attempt reports a result, `worker_setup` splits the worker's
+own elapsed time at the end of input staging. `staging_seconds` covers grant
+receipt through checkpoint restore and input staging, including local waits.
+`staged_bytes` counts restored and staged bytes. `preparation_seconds` covers
+the remaining setup through recording process custody, including any
+foreground environment work. The sum excludes queue delivery and subsequent
+sidecar readiness. Older records and attempts without valid timing omit the
+object.
+
 The same hold appears on batch and single-job waits, in health’s `waiting`
 rows and on `give_up_at` completions. A parent’s `piece_holds` pairs each
 distinct hold with its `count`. The job’s own time limit is independent of
@@ -107,7 +122,11 @@ reservation until the custodian confirms release. See the
 
 `myce status --sections idle` shows the latest placement plan. `idle.slots`
 lists cards and CPU pools beside a waiting job, the planner's classification
-and an estimate of the current wait's duration. `idle.devices` diagnoses
+and an estimate of the current wait's duration. Each slot names the `owner`
+and `next` action. A matching wait reason adds its clearing condition
+(`clears`) and deadline (`by`) when available. A suggested authoring change
+matches the job, machine, slot and cause. When the plan lacks a matching
+action, `next` points to the job's status. `idle.devices` diagnoses
 unoccupied cards and CPU pools with free cores. A card in use can also appear
 in `idle.slots` when its remaining share can fit more work.
 
@@ -146,7 +165,15 @@ be traced to one side.
 
 Job status carries the current placement reason and the next action. Use
 `--history` to inspect retained attempt outcomes, including launch, execution
-and publication evidence. Use the idle status view for observed slot blockers.
+and publication evidence. A queued entry with `grant withdrawn before delivery`
+records why the queue withdrew that reservation before offering it to the
+worker. Check the attempt number and release evidence when counting starts.
+Use the idle status view for observed slot blockers.
+
+An extension can have a passing check in one environment and a later failure
+in another. A failure for the same digest, target and current fingerprints
+blocks that route until an explicit recheck passes. Check the failing job's
+environment first. Ephemeral jobs use an attempt-local home directory.
 
 ## File-store capacity refusals
 

@@ -23,7 +23,9 @@ error. If a submission fails, keep earlier IDs and handle the error. If
 the acknowledgement was lost, repeat the same submission with the same key.
 
 Run one `myce wait --out DIR ID1 ID2 ...` on the accepted IDs. With several
-IDs it puts each succeeded job's files under `DIR/JOB_ID/`. A fan-out puts each
+IDs it puts each succeeded job's files under `DIR/JOB_ID/`. On success the
+default receipt counts jobs and verified files. Add `--summary` to include
+the destination and explicit failure count. A fan-out puts each
 piece's files under its key. Wait on the parent ID to get one outcome after its
 pieces settle. Include dependent job IDs when you need their results too.
 Omit `--out` to collect only statuses, and pass `--verbose` to follow live
@@ -31,14 +33,14 @@ status and retry notices through holds.
 
 Exit codes are 0 for all succeeded, 1 for failed or cancelled, 2 for usage,
 API or download errors, 3 for timeout, 4 for interruption and 5 for a submitter
-hold that needs a fix. After a hold, timeout or interruption, repeat the wait
-with the saved IDs. You can retrieve a successful job separately with
-`myce result JOB_ID --out DIR`.
+hold that needs a fix. The compact wait checks the other pending jobs for
+additional fixes before returning one report. After a hold, timeout or
+interruption, repeat the wait with the saved IDs. You can retrieve a
+successful job separately with `myce result JOB_ID --out DIR`.
 
 Jobs already bound to a completion receiver keep that binding when you
 wait or replay their key. A new, independent job needs a new key.
-Project-wide submission listeners keep receiving their events. For an accepted
-job without a receiver, use the saved ID with the local command runner.
+Project-wide submission listeners keep receiving their events.
 
 ## Opt in to per-job completion wakes
 
@@ -57,7 +59,10 @@ myce notify set ORCHESTRATOR_TARGET --project PROJECT < receiver-url-file
 
 Registration stores the URL without sending a test wake. Use public HTTPS.
 Private receivers need the operator's `--notify-allow`. Repeat registration
-to rotate the URL and retry outstanding notifications.
+to rotate the URL and retry outstanding notifications. If a wake is missing,
+use `myce wait --summary JOB_ID` for the result. Fleet operators can run
+`myce health --summary` for retry counts by event and last failure code.
+The queue retries automatically with the original delivery ID.
 
 Give agents the receiver name for explicit submissions. Projects that
 want to inherit a receiver can set `MYCE_NOTIFY=ORCHESTRATOR_TARGET`.
@@ -84,6 +89,15 @@ Register the name as a completion receiver in the job's project before
 submitting. The queue reports `completion_target_unregistered` if the
 target has no completion registration.
 
+### Attach to an accepted job
+
+Run `myce notify attach JOB_ID ORCHESTRATOR_TARGET` with the parent job ID
+and a completion receiver registered in its project. The queue schedules an
+eligible finished job immediately. The original finish time sets the retry
+deadline. Repeating the command returns the same `delivery_id` and preserves
+any acknowledgement. A different receiver is refused.
+If a job was superseded, attach to the replacement job for its completion.
+
 ### On a wake
 
 T3 wakes the bound thread on the parent job's final status after all pieces
@@ -105,3 +119,9 @@ webhooks retry until the earlier of 72 hours from finish or the end of the
 job's result retention.
 Duplicates and out-of-order delivery are possible, so deduplicate by
 `delivery_id`.
+
+For `receiver_http_409`, check the receiver's durable record for the same
+`delivery_id`. If it already accepted that event, return 2xx on replay
+without triggering another wake. Otherwise resolve the conflict and let
+the queue retry. Use `myce wait --summary JOB_ID` to get the result while
+the receiver recovers.

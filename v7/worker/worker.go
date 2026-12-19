@@ -166,7 +166,9 @@ type worker struct {
 	diskReady         []string
 	diskCached        []string
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
-	prefetchJob       string            // the waiting job whose inputs this worker last began staging
+	prefetchEvictions uint64
+	prefetchHint      string // coalesce an uninterrupted series of successful hints
+	prefetchActive    string // may still be finishing after a hint was withdrawn
 	prefetchStop      context.CancelFunc
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
@@ -523,6 +525,7 @@ func (w *worker) watchingMemory() bool {
 func (w *worker) start(ctx context.Context) error {
 	w.ctx = ctx
 	if w.cfg.Cluster != "" {
+		w.startDemand()
 		if sweep, ok := w.cfg.Sweeper.(contract.GuardedSweeper); ok {
 			sweep.SetEvictionGuard(w.guardEviction)
 		}
@@ -561,6 +564,7 @@ func (w *worker) start(ctx context.Context) error {
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
 		IsolatedBuildStatus(context.Context) *contract.Cause
 	})
+	inv.TargetedIsolatedStaging = probesBuilds
 	if probesBuilds {
 		inv.IsolatedEnvironmentBuilds = "pending isolated build probe"
 	}
@@ -899,6 +903,13 @@ func (w *worker) cycle(ctx context.Context) {
 	previous := w.noRetainedData
 	w.noRetainedData = reply.NoRetainedData || !w.inventory.RetainsData(0)
 	private := w.noRetainedData
+	canPrefetch := !private && reply.Off == "" && !reply.Leaving
+	if !canPrefetch {
+		if w.prefetchStop != nil {
+			w.prefetchStop()
+		}
+		w.prefetchHint, w.prefetchActive, w.prefetchStop = "", "", nil
+	}
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
 	w.mu.Unlock()
 	if w.cfg.Cluster != "" && !c.Retry && !c.Sample.MemoryStale {
@@ -923,7 +934,7 @@ func (w *worker) cycle(ctx context.Context) {
 		w.requestDisk(c.Sample.Disk, reply.DiskNeed)
 		w.answerTools(reply.Tools)
 	}
-	if !private {
+	if canPrefetch {
 		w.prefetch(ctx, reply.Prefetch)
 	}
 	ready := c.LedgerComplete
@@ -962,8 +973,6 @@ func (w *worker) cycle(ctx context.Context) {
 	w.mu.Unlock()
 }
 
-// requestDisk runs after the queue has supplied current cache custody. A
-// stable shortage does not rescan the caches on every check-in.
 // prefetch stages the inputs of the waiting job the queue expects here
 // next, so it starts with nothing to fetch (#3378). One runs at a time; a
 // different job replaces it, and a job that leaves the plan finishes its
@@ -971,46 +980,53 @@ func (w *worker) cycle(ctx context.Context) {
 func (w *worker) prefetch(ctx context.Context, job string) {
 	stager, ok := w.cfg.Stager.(interface {
 		Prefetch(context.Context, contract.Launch) error
+		Evictions() uint64
 	})
-	jobs, known := w.cfg.API.(interface {
-		Job(ctx context.Context, id, view string) (contract.Job, error)
-	})
-	if !ok || !known || job == "" {
+	jobs, known := w.cfg.API.(contract.PrefetchSource)
+	if !ok || !known {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if job == w.prefetchJob {
+	if job == "" {
+		w.prefetchHint = ""
+		return
+	}
+	if job == w.prefetchActive {
+		return
+	}
+	evictions := stager.Evictions()
+	if job == w.prefetchHint && evictions == w.prefetchEvictions {
 		return
 	}
 	if w.prefetchStop != nil {
 		w.prefetchStop()
 	}
 	run, stop := context.WithCancel(ctx)
-	w.prefetchJob, w.prefetchStop = job, stop
-	go func() {
+	w.prefetchHint, w.prefetchEvictions = job, evictions
+	w.prefetchActive, w.prefetchStop = job, stop
+	req := contract.PrefetchRequest{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Job: job}
+	w.wg.Go(func() {
 		defer stop()
-		j, err := jobs.Job(run, job, "")
+		inputs, err := jobs.FetchPrefetch(run, req)
 		if err == nil {
-			err = stager.Prefetch(run, prefetchInputs(j.Spec))
+			err = stager.Prefetch(run, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
 		}
-		if err != nil && run.Err() == nil {
+		w.mu.Lock()
+		// Replacement cancels run under this lock, even if the queue
+		// has since selected the same job again.
+		current := run.Err() == nil
+		if current {
+			w.prefetchActive, w.prefetchStop = "", nil
+			if err != nil {
+				w.prefetchHint = ""
+			}
+		}
+		w.mu.Unlock()
+		if current && err != nil {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
-	}()
-}
-
-// prefetchInputs names a spec's cached inputs as a launch would.
-func prefetchInputs(s contract.Spec) contract.Launch {
-	l := contract.Launch{SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, WorkerData: s.WorkerData, Inputs: contract.FileManifest{}}
-	for name, ref := range s.Files {
-		if name == contract.SourceBundle {
-			l.Source = &ref
-			continue
-		}
-		l.Inputs[name] = ref
-	}
-	return l
+	})
 }
 
 // lend applies a changed storage reservation from the installed config
@@ -1034,6 +1050,8 @@ func (w *worker) lend() bool {
 	return true
 }
 
+// requestDisk runs after the queue has supplied current cache custody. A
+// stable shortage does not rescan the caches on every check-in.
 func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint64) {
 	for _, vol := range volumes {
 		if vol.RoomBytes == 0 {
@@ -1309,6 +1327,8 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	if w.memoryRule(s) {
 		w.poke()
 	}
+	// A relay can still be draining after its supervisor has exited.
+	w.retireDeviceUses()
 	for i, r := range s.Attempts {
 		if a := w.attempts[r.Ref]; a != nil {
 			incomplete := r.Incomplete
@@ -1322,6 +1342,12 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 						r.HighWater = map[string]uint64{}
 					}
 					r.HighWater[pool] = max(r.HighWater[pool], peak)
+				}
+			}
+			if a.deviceUse.observed && !a.deviceUse.uncertain {
+				r.DeviceOverlap = a.deviceUse.overlap
+				if a.deviceUse.peers > 0 {
+					r.DeviceOverlap += max(0, s.At.Sub(a.deviceUse.since))
 				}
 			}
 			a.reading = r
@@ -1473,7 +1499,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if retain && w.sample.HasVolumeLedger() {
+	if !retain {
+		ready = w.cfg.Envs.AttemptFailures(w.inventory)
+	} else if w.sample.HasVolumeLedger() {
 		ready, cached = w.diskReady, w.diskCached
 	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
@@ -1562,10 +1590,21 @@ func (w *worker) checkin() contract.Checkin {
 	w.reportFreshMemory = c.Sample.MemoryStale
 	if !w.sentInv {
 		inv := w.inventory
+		_, inv.ResidentStages = w.cfg.API.(contract.PipelineControl)
 		c.Inventory = &inv
 	}
 	for _, a := range w.attempts {
-		c.Attempts = append(c.Attempts, a.report())
+		report := a.report()
+		if report.StartedAt != nil && report.Phase == contract.PhaseRunning {
+			// The queue uses only the first report. Advancing the clock here
+			// would invalidate a large evidence upload on every heartbeat.
+			if a.firstRunReport == nil {
+				elapsed := max(0, w.clock.Now().Sub(*report.StartedAt))
+				a.firstRunReport = &elapsed
+			}
+			report.RunBeforeReport = *a.firstRunReport
+		}
+		c.Attempts = append(c.Attempts, report)
 		if !a.cleanupSince.IsZero() {
 			c.BuildCleanup = true
 			key := fmt.Sprintf("attempt/%s/%d", a.ref.Job, a.ref.Attempt)
@@ -1645,10 +1684,14 @@ func (w *worker) answerLaneTools(probe interface {
 	changed := false
 	for i := range lanes {
 		l := &lanes[i]
-		if tools, checked := found[l.Kind.OS]; checked {
-			if recordToolChecks(&l.ToolsAsked, &l.Tools, missing, tools) {
-				changed = true
-			}
+		tools, checked := found[l.Kind.OS]
+		failed := !checked
+		if l.ToolProbeFailed != failed {
+			l.ToolProbeFailed = failed
+			changed = true
+		}
+		if checked && recordToolChecks(&l.ToolsAsked, &l.Tools, missing, tools) {
+			changed = true
 		}
 	}
 	if changed {
@@ -1781,11 +1824,13 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
+	inv.TargetedIsolatedStaging = w.inventory.TargetedIsolatedStaging
 	inv.ProjectNPM = true
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {
 				inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked = old.Tools, old.ToolsAsked
+				inv.Lanes[i].ToolProbeFailed = old.ToolProbeFailed
 			}
 		}
 	}

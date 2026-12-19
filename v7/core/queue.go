@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -73,6 +74,7 @@ type Queue struct {
 	machines     map[string]*machine
 	exts         map[string]contract.Extension // by digest
 	latestExt    map[string]string             // extension name -> most recently registered digest
+	approvals    []contract.ParityApproval
 	policy       contract.Policy
 	policyDoc    store.PolicyDoc
 	usage        map[string]store.Use
@@ -90,6 +92,9 @@ type Queue struct {
 	named        map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
 	sweep        sync.Mutex        // serializes changes to the active file sweep
 	sweepBefore  time.Time         // index cutoff of the active sweep
+
+	planPolicyRevision uint64
+	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
 
 	capacitySpells map[projectSlot]time.Time // first observation of each project's open idle spell
 
@@ -428,6 +433,11 @@ func (q *Queue) load(tx *store.Tx) error {
 	if err := q.loadObservations(tx); err != nil {
 		return err
 	}
+	approvals, err := loadApprovals(tx)
+	if err != nil {
+		return err
+	}
+	q.approvals = approvals
 	var doc store.PolicyDoc
 	if _, err := tx.Get(store.Policies, "policy", &doc); err != nil {
 		return err
@@ -442,7 +452,9 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	for id, j := range q.jobs {
-		q.compile(id, j.Spec)
+		if !pipelineTask(j) {
+			q.compile(id, j.Spec)
+		}
 	}
 	return nil
 }
@@ -452,6 +464,9 @@ func (q *Queue) load(tx *store.Tx) error {
 // needs) has no variants. The next tick settles the queued job as failed.
 func (q *Queue) compile(id string, s contract.Spec) {
 	v, err := q.cfg.Variants(s, q.extensionFor(s))
+	if s.AuthoringOrigin == "pipeline_replica" {
+		v = residentVariants(v)
+	}
 	q.variants[id] = v
 	delete(q.specRefusals, id)
 	if err != nil {
@@ -845,7 +860,7 @@ func (w *txn) install() {
 			delete(q.pieces, id)
 			delete(q.specRefusals, id)
 		} else {
-			if _, ok := q.variants[id]; !ok || w.before[id].State == "" {
+			if _, ok := q.variants[id]; !pipelineTask(j) && (!ok || w.before[id].State == "") {
 				q.compile(id, j.Spec)
 			}
 			q.jobs[id] = j
@@ -917,6 +932,7 @@ func (q *Queue) publish(c store.Commit) {
 			}
 		}
 	}
+	q.placementVersion.Add(1)
 	q.lastSeq = c.Seq
 	for s := range q.subs {
 		if s.lagging {

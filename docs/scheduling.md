@@ -53,10 +53,31 @@ still contain tiers and weights. Move intended preferences to individual jobs.
 ```yaml
 version: 1
 projects:
-  example: {max_concurrent: 2}
+  example:
+    max_concurrent: 2
+    classes:
+      production:
+        allowed_machines: [approved-worker]
+      deadline:
+        allowed_machines: [approved-worker]
 ```
 
-Change policy with `myce policy get` and `myce policy set --if-revision N`.
+Set `projects.PROJECT.classes.CLASS.allowed_machines` to restrict a single
+job class. Use a supported job class and a nonempty list of machine IDs.
+Omit a class rule to use the project's usual eligibility for that class.
+An eligible worker must pass the class list, any nonempty project-wide
+`allowed_machines` list, and the job's authored constraints.
+If these restrictions leave no common host, placement is refused.
+
+Export policy with `myce policy get --yaml` and apply edits with
+`myce policy set POLICY.yaml --if-revision N`.
+The queue applies the current policy to queued jobs, fan-out pieces, retries,
+and worker preparation, prefetch and launch offers. Attempts that already
+received a start permit keep custody. Policy updates preserve submitted specs
+and submission keys. Earlier preparation or prefetch may already be
+underway. A worker may retain bytes from previously authorized work, and
+existing file API permissions still apply.
+
 Production reclaims just the cards, memory and cores it needs and waits for
 exact release. Other work keeps using the rest of the host.
 
@@ -64,7 +85,14 @@ exact release. Other work keeps using the rest of the host.
 
 A project approves, per work identity, the kinds of machine whose outputs
 matched its reference (MY-19, MY-51). Keep production targets explicit and
-limited to approved kinds while planner enforcement is pending (#3123).
+limited to approved kinds. On the standalone and returned queues, production
+jobs using a registered extension with several variants require an approval
+for the actual execution kind. A missing approval can leave the job queued
+with `parity_required`. Check the project, extension and kind, then record
+the comparison and repeat `myce wait` with the same IDs. Removing approval
+protects future starts while running attempts finish. Single-variant
+extensions, plain commands and legacy replicated placement still rely on
+authored target restrictions (#3123).
 
 ```sh
 myce parity add --project transcribe --work extension:asr --evidence JOB_ID              # the kind it ran as
@@ -87,9 +115,15 @@ At equal priority, projects with less recent use go first. Fair share
 alone never interrupts work. Higher-priority jobs reclaim the room they
 need immediately from saving or restartable lower work. Running production
 keeps its room regardless of the priority of a waiting job. A planned move
-spends no retry. On a unified-memory GPU, a work
-family runs one attempt at a time once measured overlap lowers its throughput;
-measured single-card work on discrete cards can share a card ([GPU work](../skills/mycelium/references/gpu.md)).
+spends no retry.
+
+For shareable single-card work, the planner compares solo and shared
+run times on the same machine. When the slowdown exceeds the measured
+variation, it prefers fewer neighbors if the same ranked jobs can start.
+Two jobs can still share the only eligible GPU, including a unified-memory
+GPU. The placement reason reports both timings and the peer count at
+placement. See [GPU work](../skills/mycelium/references/gpu.md).
+
 New production offers on unified CUDA reserve at least the observed peak of
 comparable completed work. A partial measurement can raise the reservation
 without qualifying the work for concurrent use of the card.
@@ -107,7 +141,8 @@ percent and idle hours over the last seven days. The idle section shows why comp
 ## Live portability advice
 
 `myce portability` and `myce spec check --resolve` report per target the
-authored eligibility, lock coverage and parity, and what each blocked target
-needs. They are read-only: nothing is prepared, reserved or rewritten. A lock
-covers dependencies, not your program's correctness on a new target; the first
+authored eligibility, applicable project and class machine policy, lock coverage
+and parity, and what each blocked target needs. Check an entry with the same
+project and class as the intended submission. These commands only read
+queue state. A lock covers dependencies, not your program's correctness on a new target; the first
 real run there is the proof.

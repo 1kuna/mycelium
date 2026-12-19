@@ -51,6 +51,7 @@ type machineRoom struct {
 
 type pool struct {
 	ceil, slack int64
+	reclaimable int64 // part of slack that requires RAM reclaim
 	reach       int64 // usable bytes after releasing all holders in the snapshot
 }
 
@@ -64,7 +65,10 @@ type device struct {
 // holder is an attempt that withholds room: a live attempt or one of this
 // pass's starts.
 type holder struct {
-	job       *job // nil when the attempt's job is not in the snapshot
+	timed     bool          // uses measured solo and shared command rates
+	start     time.Time     // observed or forecast process start
+	overlap   time.Duration // shared time through the last sample
+	job       *job          // nil when the attempt's job is not in the snapshot
 	a         *contract.RunningAttempt
 	tier      int
 	commit    map[string]int64 // pool -> max(E, high-water)
@@ -92,10 +96,10 @@ type holder struct {
 // about to launch. An exited peer has no commitment. Its bytes still count
 // against measured free until the allocator returns them. The planner's
 // extra wait for a post-release reading applies only to new placements.
-func ReservationFits(sample contract.Sample, running []contract.RunningAttempt, guestRAM string) bool {
-	m := accountMemory(&contract.MachineView{Sample: sample, Running: running})
+func ReservationFits(mv *contract.MachineView, guestRAM string, devices []string) bool {
+	m := accountMemory(mv)
 	ram := m.pools["ram"]
-	if ram == nil || m.startHeld || ram.slack < 0 {
+	if ram == nil || m.startHeld || ram.slack < 0 || !m.heldCUDAFits(devices) {
 		return false
 	}
 	guest := m.pools[guestRAM]
@@ -106,7 +110,11 @@ func ReservationFits(sample contract.Sample, running []contract.RunningAttempt, 
 func accountMemory(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}}
 	for _, pl := range mv.Sample.Pools {
-		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.AdmissionReserve())}
+		m.pools[pl.Name] = &pool{
+			ceil:        clampBytes(pl.Ceiling()),
+			slack:       clampBytes(pl.FreeBytes) - clampBytes(pl.AdmissionReserve()),
+			reclaimable: clampBytes(min(pl.ReclaimableBytes, pl.FreeBytes)),
+		}
 		m.startHeld = m.startHeld || pl.BlocksStart()
 		m.atReserve = m.atReserve || pl.AtReserve()
 	}
@@ -128,6 +136,9 @@ func accountMemory(mv *contract.MachineView) *machine {
 			continue
 		}
 		h := &holder{a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
+		if reading != nil {
+			h.overlap = reading.DeviceOverlap
+		}
 		delete(readings, a.Ref)
 		for name, e := range a.Expected {
 			// A listed attempt holds max(E, high-water) - footprint and
@@ -163,7 +174,11 @@ func accountMemory(mv *contract.MachineView) *machine {
 	}
 	m.released = len(readings) > 0
 	for name, pl := range m.pools {
+		// Apply the slice ceiling independently to both readings. Holds
+		// and modeled releases move both by the same amount thereafter.
+		immediate := pl.slack - pl.reclaimable
 		pl.slack = min(pl.slack, pl.ceil-commits[name])
+		pl.reclaimable = max(0, pl.slack-immediate)
 		pl.reach = max(0, pl.slack+commits[name])
 	}
 	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs-unlisted)
@@ -209,15 +224,18 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		h.tier = contract.JobTier(a.Class, "")
 		if h.job != nil {
 			h.tier = h.job.rank.tier
+			if running := h.job.v.Running; running != nil && running.Ref == a.Ref {
+				h.job.active = h
+			}
 		}
 		var variant *contract.Variant
 		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
 			variant = &h.job.v.Variants[a.Variant]
 			if m.volumes.space != nil && !a.Exited {
-				demand := setupDemand(h.job.v, variant.ForInventory(mv.Inventory), mv, a, m.volumes.private[a.Ref])
+				demand := setupDemand(h.job.v, h.job.v.VariantForInventory(*variant, mv.Inventory), mv, a, m.volumes.private[a.Ref])
 				m.volumes = m.volumes.charge(demand)
 			} else if (a.Launching || !mv.Inventory.RetainsData(0)) && !a.Exited && m.disk > 0 {
-				need := h.job.v.PrivateDisk.DiskDemand(*variant, mv, a.Launching)
+				need := h.job.v.DiskDemand(*variant, mv, a.Launching)
 				m.disk -= clampBytes(need)
 			}
 		}
@@ -228,6 +246,9 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 			m.jobSlots--
 		}
 		p.describe(m, h)
+	}
+	for _, dev := range m.devices {
+		p.forecastSharing(m, dev.d.ID)
 	}
 	m.sortHolders()
 	m.block = p.blockOf(m)
@@ -254,20 +275,132 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	e := p.estimate(h.job, vi, m)
 	start := h.a.StartedAt
-	if start.IsZero() {
+	if !h.a.Launching && !h.job.v.LegacyPlan {
+		start = start.Add(-h.a.RunBeforeReport)
+	}
+	// A grant's timestamp includes no execution. Cache reports during
+	// staging can change the next job's setup estimate, not this grant's.
+	if h.a.Launching && !h.job.v.LegacyPlan {
+		start = h.a.ForecastStart
+		if !start.After(p.now) {
+			return // absent or overdue: wait for evidence of a start
+		}
+	} else if start.IsZero() {
 		if e.Setup == contract.Unknown {
 			return
 		}
 		start = p.now.Add(e.Setup)
 	}
-	h.forecastEnd(start, e, p.now)
+	h.start = start
+	if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 && len(h.devices) == 1 && !h.wholeDev {
+		if h.job.v.LegacyPlan {
+			e = h.progress(e, m.sampleThrough(p.now), m.devicePeers(h.devices[0], nil) > 1)
+		} else {
+			h.timed = true
+		}
+	}
+	h.forecastEnd(e, p.now)
+}
+
+func (m *machine) sampleThrough(now time.Time) time.Time {
+	if at := m.v.Sample.At; !at.IsZero() && at.Before(now) {
+		return at
+	}
+	return now
+}
+
+// Only execution competes for device time. Treat an unknown start as
+// immediate and an unknown end as continuing through the next launch.
+func (h *holder) commandStart(now time.Time) time.Time {
+	if a := h.a; a != nil {
+		if a.Launching {
+			return maxTime(now, a.ForecastStart)
+		}
+		return now
+	}
+	return maxTime(now, h.start)
+}
+
+func (h *holder) usesDevice(id string) bool {
+	return (h.a == nil || !h.a.Exited) && slices.Contains(h.devices, id)
+}
+
+func (h *holder) variantIndex() int {
+	if h.a != nil {
+		return h.a.Variant
+	}
+	return h.job.started.vi
+}
+
+// A later grant may finish setup first. Walk commands in start order
+// so each sees the revised ends of earlier commands, including ones
+// slowed by a third grant. Memory stays charged until actual release.
+func (p *pass) forecastSharing(m *machine, id string) {
+	if !slices.ContainsFunc(m.holders, func(h *holder) bool { return h.timed && h.devices[0] == id }) {
+		return
+	}
+	var commands []*holder
+	for _, h := range m.holders {
+		if h.usesDevice(id) {
+			commands = append(commands, h)
+		}
+	}
+	slices.SortFunc(commands, func(a, b *holder) int {
+		return a.commandStart(p.now).Compare(b.commandStart(p.now))
+	})
+	var through time.Time
+	unknown := false
+	for i, h := range commands {
+		if h.timed {
+			start := h.commandStart(p.now)
+			var peer time.Time
+			if unknown || through.After(start) {
+				peer = start
+			} else if i+1 < len(commands) {
+				peer = commands[i+1].commandStart(p.now)
+			}
+			e := p.estimate(h.job, h.variantIndex(), m)
+			h.forecastEnd(h.deviceProgress(e, m.sampleThrough(p.now), p.now, peer), p.now)
+		}
+		unknown = unknown || h.end.IsZero()
+		through = maxTime(through, h.end)
+	}
+}
+
+func (h *holder) deviceProgress(e contract.Estimate, through, now, peer time.Time) contract.Estimate {
+	if !peer.IsZero() && !peer.After(now) {
+		return h.progress(e, through, true)
+	}
+	solo := h.progress(e, through, false)
+	if peer.IsZero() || !peer.Before(h.start.Add(solo.Duration)) {
+		return solo
+	}
+	return h.progress(e, peer, true)
+}
+
+// Convert only the time spent at the other speed. A change in occupancy
+// changes the rate of future work, never the work already completed.
+func (h *holder) progress(e contract.Estimate, through time.Time, shared bool) contract.Estimate {
+	d := e.DeviceTiming
+	elapsed := max(0, through.Sub(h.start))
+	overlap := min(elapsed, max(0, h.overlap))
+	if shared {
+		solo := elapsed - overlap
+		fraction := float64(min(solo, d.Solo)) / float64(d.Solo)
+		e.Duration = d.Shared - time.Duration(fraction*float64(d.Shared-d.Solo))
+	} else {
+		fraction := float64(min(overlap, d.Shared)) / float64(d.Shared)
+		e.Duration = d.Solo + time.Duration(fraction*float64(d.Shared-d.Solo))
+	}
+	return e
 }
 
 // Once a live attempt outlasts its forecast, its end is unknown. Treating
 // it as due now would keep a free peer waiting on every pass.
-func (h *holder) forecastEnd(start time.Time, e contract.Estimate, now time.Time) {
+func (h *holder) forecastEnd(e contract.Estimate, now time.Time) {
+	h.end = time.Time{}
 	if d := expectedRun(h.job.v, e); d != contract.Unknown {
-		if end := start.Add(d); end.After(now) {
+		if end := h.start.Add(d); end.After(now) {
 			h.end = end
 		}
 	}
@@ -470,11 +603,28 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	if r.width == 0 {
 		return nil, true
 	}
-	cards := m.freeCards(r, g)
-	if len(cards) < r.width {
-		return nil, false
+	ids := r.selectCards(m.freeCards(r, g))
+	return ids, ids != nil
+}
+
+func (r *route) hasCardSet(cards []*device) bool {
+	if len(r.failedSets) == 0 {
+		return len(cards) >= r.width
 	}
-	return cardIDs(cards[:r.width]), true
+	return r.selectCards(cards) != nil
+}
+
+func (r *route) selectCards(cards []*device) []string {
+	if len(cards) < r.width {
+		return nil
+	}
+	if len(r.failedSets) == 0 {
+		return cardIDs(cards[:r.width])
+	}
+	for set := range r.cardSets(cards) {
+		return cardIDs(set)
+	}
+	return nil
 }
 
 func (m *machine) fitsHost(r *route, g gone) bool {
@@ -504,6 +654,9 @@ func (m *machine) fitsAfterHostRAM(r *route, g gone) bool {
 
 // A fence only needs to know whether enough cards fit, not their pack order.
 func (m *machine) hasCards(r *route, g gone) bool {
+	if len(r.failedSets) != 0 {
+		return r.selectCards(m.freeCards(r, g)) != nil
+	}
 	needed := r.width
 	for _, d := range r.cands {
 		if m.cardFree(d, r, g) {
@@ -550,12 +703,16 @@ func (m *machine) freeCards(r *route, g gone) []*device {
 
 // cardSets tries alternative sets when a rank fence or a release decision
 // distinguishes the otherwise interchangeable fitting cards.
-func cardSets(cards []*device, width int) iter.Seq[[]*device] {
+func (r *route) cardSets(cards []*device) iter.Seq[[]*device] {
+	width := r.width
 	return func(yield func([]*device) bool) {
 		set := make([]*device, width)
 		var walk func(int, int) bool
 		walk = func(from, chosen int) bool {
 			if chosen == width {
+				if len(r.failedSets) != 0 && r.failedSet(cardIDs(set)) {
+					return true
+				}
 				return yield(set)
 			}
 			for i := from; i <= len(cards)-(width-chosen); i++ {
@@ -570,10 +727,44 @@ func cardSets(cards []*device, width int) iter.Seq[[]*device] {
 	}
 }
 
+// A shared CUDA start cannot rely on reclaiming the host file cache.
+// A solitary command can still use the normal available-RAM budget.
+func (m *machine) cudaSlack(g gone) int64 {
+	ram := m.pools["ram"]
+	if ram == nil {
+		return 0
+	}
+	return m.slack("ram", g) - ram.reclaimable
+}
+
+// A resend or local launch is already in holders and charged to slack.
+func (m *machine) heldCUDAFits(devices []string) bool {
+	if len(devices) == 0 || m.cudaSlack(nil) >= 0 {
+		return true
+	}
+	for _, d := range m.v.Inventory.Devices {
+		if !d.UnifiedCUDA() || !slices.Contains(devices, d.ID) {
+			continue
+		}
+		count := 0
+		for _, h := range m.holders {
+			if slices.Contains(h.devices, d.ID) {
+				count++
+			}
+		}
+		if count > 1 {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
 	for _, h := range m.holders {
-		if (g == nil || !g(h)) && !contract.SharesDevice(h.wholeDev, r.wholeDev) && slices.Contains(h.devices, d.d.ID) {
-			return false
+		if (g == nil || !g(h)) && slices.Contains(h.devices, d.d.ID) {
+			if !contract.SharesDevice(h.wholeDev, r.wholeDev) || d.d.UnifiedCUDA() && m.cudaSlack(g) < r.host {
+				return false
+			}
 		}
 	}
 	need := r.cardPeak(d.pool)
@@ -608,9 +799,21 @@ func (p *pass) immovableInteractive(r *route, h *holder) bool {
 	return !movable
 }
 
+// When the host already fits, only holders on candidate devices can
+// affect the remaining device shortage. Host memory can span all cards.
+func (r *route) usesCandidateDevice(h *holder) bool {
+	return slices.ContainsFunc(r.cands, func(d *device) bool {
+		return slices.Contains(h.devices, d.d.ID)
+	})
+}
+
 func (p *pass) interactiveResidents(r *route) []string {
 	var ids []string
+	deviceOnly := !r.j.v.LegacyPlan && r.m.fitsHost(r, p.releasable(r))
 	for _, h := range r.m.holders {
+		if deviceOnly && !r.usesCandidateDevice(h) {
+			continue
+		}
 		if p.immovableInteractive(r, h) {
 			if id := h.jobID(); id != "" && !slices.Contains(ids, id) {
 				ids = append(ids, id)
@@ -668,11 +871,34 @@ func (p *pass) trackStart(r *route, h *holder) {
 	h.backfill = r.backfill
 	h.bound, h.bounded = r.upper(p.now)
 	if r.est.Setup != contract.Unknown {
-		h.forecastEnd(p.now.Add(r.est.Setup), r.est, p.now)
+		h.start = p.now.Add(r.est.Setup)
+		h.forecastEnd(r.est, p.now)
+		h.timed = !r.j.v.LegacyPlan && len(h.devices) == 1 && !h.wholeDev &&
+			r.est.DeviceTiming.Solo > 0 && r.est.DeviceTiming.Shared > 0
 	}
-	m.sortHolders()
 	r.devices = h.devices
 	r.j.started = r
+	for _, id := range h.devices {
+		if !r.j.v.LegacyPlan {
+			p.forecastSharing(m, id)
+		} else if !h.start.IsZero() && m.devicePeers(id, nil) == 2 {
+			p.legacySharing(m, id, h)
+		}
+	}
+	m.sortHolders()
+}
+
+// Replay the original transition when the second holder was admitted.
+func (p *pass) legacySharing(m *machine, id string, added *holder) {
+	for _, h := range m.holders {
+		if h == added || len(h.devices) != 1 || h.devices[0] != id || h.wholeDev || !h.end.After(maxTime(p.now, added.start)) {
+			continue
+		}
+		e := p.estimate(h.job, h.variantIndex(), m)
+		if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 {
+			h.forecastEnd(h.progress(e, added.start, true), p.now)
+		}
+	}
 }
 
 type placement struct {
@@ -757,7 +983,7 @@ func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	var best []*holder
 	found := false
 	on := *r
-	for set := range cardSets(m.freeCards(r, all), r.width) {
+	for set := range r.cardSets(m.freeCards(r, all)) {
 		on.cands = set
 		got, ok := m.releaseOn(&on, g, hs)
 		if ok && (!found || cmp.Or(cmp.Compare(top(best), top(got)), cmp.Compare(len(got), len(best)),

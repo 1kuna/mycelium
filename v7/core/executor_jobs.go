@@ -121,7 +121,7 @@ type jobStep struct {
 }
 
 func (a *adminCommand) workerCommand() bool {
-	return a.op == command.Tick || a.op == command.Leave || a.op == command.Sleep || a.op == command.SetHostOff || a.op == command.Checkin || a.op == command.Complete || a.op == command.PublishCheckpoint || a.op == command.LoseMachine
+	return a.op == command.Tick || a.op == command.Leave || a.op == command.Sleep || a.op == command.SetHostOff || a.op == command.Checkin || a.op == command.Complete || a.op == command.PublishCheckpoint || a.op == command.LoseMachine || a.op == command.PipelinePull || a.op == command.PipelineSettle
 }
 
 func (a *adminCommand) jobs(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
@@ -134,7 +134,7 @@ func (a *adminCommand) jobs(v *paged.View, t *store.PagedTx, c *paged.Cursor, f 
 		for range 32 {
 			r, err := v.Next(progressKey)
 			if err == io.EOF || err == nil && r.Space != paged.Work {
-				if a.op == command.ResolveOpened {
+				if a.op == command.ResolveOpened || a.op == command.PipelinePull || a.op == command.PipelineSettle {
 					return true, nil
 				}
 				if state.ReplyProject != 0 {
@@ -287,6 +287,8 @@ func (s *jobStep) submission() store.Submission {
 
 func (s *jobStep) start() error {
 	switch v := s.req.value.(type) {
+	case attachNotifyInput:
+		return s.checkAttachment(v)
 	case *submissionInput:
 		if err := contract.ValidationErrors(v.foldErr, v.keyErr); err != nil {
 			return err
@@ -444,9 +446,47 @@ func (s *jobStep) labels() error {
 	return nil
 }
 
-func (s *jobStep) target() error {
+func (s *jobStep) checkAttachment(r attachNotifyInput) error {
+	j, err := loadControl(s.v, s.req.key)
+	if errors.Is(err, paged.ErrMissing) {
+		return apiErr(404, contract.CodeJobUnknown, "job is unknown")
+	}
+	if err != nil {
+		return err
+	}
+	matches, err := j.projectMatches(s.v, r.Project)
+	if err != nil {
+		return err
+	}
+	bound := j.Notify != "" || j.TargetRef != 0
+	same := j.Notify == r.Target
+	if matches && j.TargetRef != 0 {
+		same, err = s.v.EqualInput(paged.Key{Space: paged.Target, Owner: j.TargetRef}, []byte(r.Project+"/"+r.Target))
+		if err != nil {
+			return err
+		}
+	}
+	if err := checkAttachment(&j.Job, r.AttachNotifyRequest, matches, bound, same, s.now, r.Retention); err != nil {
+		return err
+	}
+	if bound {
+		s.Phase = jobFinish
+		return s.reply(contract.CompletionID(j.ID))
+	}
+	s.Phase = jobTarget
+	return nil
+}
+
+func (s *jobStep) completionReceiver() (string, string) {
+	if r, ok := s.req.value.(attachNotifyInput); ok {
+		return r.Project, r.Target
+	}
 	input := s.req.value.(*submissionInput)
-	project, name := input.spec.Project, input.request.NotifyTarget
+	return input.spec.Project, input.request.NotifyTarget
+}
+
+func (s *jobStep) target() error {
+	project, name := s.completionReceiver()
 	if name == "" {
 		s.Phase = jobNotify
 		return nil
@@ -475,23 +515,41 @@ func (s *jobStep) target() error {
 }
 
 func (s *jobStep) notify() error {
-	input := s.req.value.(*submissionInput)
-	spec := input.spec
-
-	if target := input.request.NotifyTarget; target != "" {
+	project, target := s.completionReceiver()
+	if target != "" {
 		if s.TargetRow == 0 {
-			return completionTarget(spec.Project, target, contract.Receiver{}, false)
+			return completionTarget(project, target, contract.Receiver{}, false)
 		}
 		r, digest, done, err := readReceiver(s.v, s.c, store.Column(store.Receivers, s.TargetRow, "data"))
 		if err != nil || !done {
 			return err
 		}
-		if err := completionTarget(spec.Project, target, r, digest != ""); err != nil {
+		if err := completionTarget(project, target, r, digest != ""); err != nil {
 			return err
 		}
 	}
+	if s.req.op == command.AttachNotify {
+		j, err := loadControl(s.v, s.req.key)
+		if err != nil {
+			return err
+		}
+		if len(project) > store.ProjectInlineLimit || len(target) > store.ProjectInlineLimit {
+			j.TargetRef = s.f.Sequence + 1
+		} else {
+			j.Notify = target
+		}
+		// Retire a migrated job's seed projection before publishing its new control row.
+		if _, err := s.tx.StageJob((*store.PagedJob)(j)); err != nil {
+			return err
+		}
+		if err := s.persist(*j, versionOf(&j.Job), "", nil, j.PauseRef); err != nil {
+			return err
+		}
+		s.Phase = jobFinish
+		return s.reply(contract.CompletionID(j.ID))
+	}
 	s.Phase = jobSpec
-	if spec.After != nil {
+	if s.req.value.(*submissionInput).spec.After != nil {
 		s.Phase = jobProducerProject
 	}
 	return nil
@@ -525,6 +583,10 @@ func (s *jobStep) project() error {
 }
 
 func (s *jobStep) writeSpec() error {
+	if len(s.req.pipelineJobs) != 0 {
+		s.Phase = jobCreate
+		return nil
+	}
 	input := s.req.value.(*submissionInput)
 	spec := input.spec
 
@@ -653,7 +715,11 @@ func (s *jobStep) bind() error {
 }
 
 func (s *jobStep) insert(j pagedJob, note string) error {
-	if err := s.insertRow(j, note); err != nil {
+	var grant *store.Attempt
+	if j.Attempt != 0 && s.req.op == command.Replicas {
+		grant = s.req.planning.write.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
+	}
+	if err := s.insertRow(j, note, grant); err != nil {
 		return err
 	}
 	key, err := store.PagedData(s.v, store.Jobs, j.ID)
@@ -667,7 +733,7 @@ func (s *jobStep) insert(j pagedJob, note string) error {
 	return store.PutLinks(s.tx.Batch(), store.RowNumber(key), store.References((*store.PagedJob)(&j), spec.Supersedes))
 }
 
-func (s *jobStep) insertRow(j pagedJob, note string) error {
+func (s *jobStep) insertRow(j pagedJob, note string, grant *store.Attempt) error {
 	if _, err := store.PagedData(s.v, store.Jobs, j.ID); !errors.Is(err, paged.ErrMissing) {
 		if err != nil {
 			return err
@@ -678,19 +744,34 @@ func (s *jobStep) insertRow(j pagedJob, note string) error {
 		j.TargetRef, j.Notify = s.f.Sequence+1, ""
 	}
 	if len(j.Spec.Project) > store.ProjectInlineLimit {
-		j.ProjectRef, j.Spec.Project = s.f.Sequence+1, ""
+		if j.ProjectRef == 0 {
+			j.ProjectRef = s.f.Sequence + 1
+		}
+		j.Spec.Project = ""
 	}
-	if j.Spec.After != nil {
+	if j.Spec.After != nil && !pipelineTask(&j.Job) {
 		return s.save(j, jobVersion{}, note)
-	}
-	var grant *store.Attempt
-	if j.Attempt != 0 && s.req.op == command.Replicas {
-		grant = s.req.planning.write.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
 	}
 	return s.persist(j, jobVersion{}, note, grant, 0)
 }
 
 func (s *jobStep) create() error {
+	if jobs := s.req.pipelineJobs; len(jobs) != 0 {
+		d := jobs[s.Child]
+		done, err := d.write(s)
+		if err != nil || !done {
+			return err
+		}
+		if err := s.insertPipelineJob(d.row, ""); err != nil {
+			return err
+		}
+		s.Child++
+		s.c.After.Seq = 0
+		if s.Child == uint64(len(jobs)) {
+			s.Phase = jobSelect
+		}
+		return nil
+	}
 	input := s.req.value.(*submissionInput)
 	spec := input.spec
 

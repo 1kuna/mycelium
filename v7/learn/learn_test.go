@@ -284,3 +284,61 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceOverlapRequiresMatchedEvidence(t *testing.T) {
+	v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1}
+	m := machine("a", "fp1")
+	var series []contract.Observation
+	for k := range 12 {
+		overlap, run := time.Duration(0), 8*time.Second
+		if k%2 == 1 {
+			overlap, run = 30*time.Second, 32*time.Second
+		}
+		o := obs(k, "a", contract.OutcomeAccepted, run)
+		o.DeviceOverlap, o.Variant = &overlap, contract.VariantKey(v)
+		series = append(series, o)
+	}
+	measure := func(est contract.Estimator) contract.DeviceTiming {
+		return est.Estimate(workInput(""), v, m).DeviceTiming
+	}
+	if d := measure(BuildCommitted(nil, series[:2])); d.Shared != 0 {
+		t.Fatalf("one noisy pair established a penalty: %+v", d)
+	}
+	var state State
+	state.Fold(series, func(string) bool { return false })
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored State
+	if err := json.Unmarshal(raw, &restored); err != nil {
+		t.Fatal(err)
+	}
+	est := BuildCommitted(&restored, nil)
+	if d := measure(est); d.Solo.Round(time.Millisecond) != 8*time.Second || d.Shared.Round(time.Millisecond) != 32*time.Second || d != measure(BuildCommitted(nil, series)) {
+		t.Fatalf("lost paired measurements across retention: %+v", d)
+	}
+	for i := 1; i < len(series); i += 2 {
+		tiny := time.Millisecond
+		series[i].DeviceOverlap = &tiny
+	}
+	if d := measure(BuildCommitted(nil, series)); d.Shared != 0 {
+		t.Fatalf("incidental overlap established a penalty: %+v", d)
+	}
+	m.Inventory.Devices = []contract.Device{
+		{Platform: "cuda", Fingerprint: "NVIDIA A100 GPU-abc driver 550.0"},
+		{Platform: "cuda", Fingerprint: "NVIDIA A100 GPU-def driver 550.0"},
+	}
+	if d := measure(est); d.Shared == 0 {
+		t.Error("physical UUIDs split identical models")
+	}
+	m.Inventory.Devices[1].Fingerprint = "NVIDIA H100 GPU-def driver 550.0"
+	if d := measure(est); d.Shared != 0 {
+		t.Fatalf("pooled unlike devices: %+v", d)
+	}
+	m.Inventory.Devices = nil
+	m.Inventory.Fingerprint = "new"
+	if d := measure(est); d.Shared != 0 {
+		t.Fatalf("changed hardware inherited contention: %+v", d)
+	}
+}

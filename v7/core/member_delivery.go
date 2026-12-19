@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -266,7 +265,7 @@ type deliveryScan struct {
 	index  *deliveryIndex
 	lanes  map[string]*deliveryLane
 	oldest *contract.SubmissionDelivery
-	failed int
+	failed contract.WebhookRetries
 }
 
 func (s *deliveryScan) nextRetry() time.Time {
@@ -368,11 +367,7 @@ func (s *deliveryScan) reader(table string, now time.Time, retention time.Durati
 				if err != nil {
 					return err
 				}
-				window := max(retention, contract.WebhookRetention)
-				if countOnly {
-					window = retention
-				}
-				cutoff := now.Add(-window)
+				cutoff := now.Add(-max(retention, contract.WebhookRetention))
 				superseded = map[string]bool{}
 				for _, link := range links {
 					if link.finished == nil || !link.finished.Before(cutoff) {
@@ -398,8 +393,8 @@ func (s *deliveryScan) reader(table string, now time.Time, retention time.Durati
 				}
 			}
 		}
-		if d.outcome.Failures > 0 {
-			s.failed++
+		if countOnly && d.outcome.Failures > 0 {
+			s.failed.Add(d.outcome.Error, 1)
 		}
 		if !countOnly {
 			accept(d)
@@ -484,19 +479,30 @@ func (idx *deliveryIndex) completion(v *paged.View, q queueView, d *deliveryCand
 			return contract.CompletionDelivery{}, err
 		}
 	}
-	return q.record(&j.Job).Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))), nil
+	job := q.record(&j.Job)
+	if job.Next == "" && q.checkDiagnostics(&j.Job) {
+		ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
+		a, ok, err := readAttemptControl(v, ref)
+		if err != nil {
+			return contract.CompletionDelivery{}, err
+		}
+		if ok && (a.KeptFiles != 0 || len(a.Kept) > 0) {
+			job.Next = ref.KeptFileAction()
+		}
+	}
+	return job.Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))), nil
 }
-func (m *Member) failed(ctx context.Context, table string, now time.Time) (int, error) {
+func (m *Member) failed(ctx context.Context, table string, now time.Time) (contract.WebhookRetries, error) {
 	scan := deliveryScan{index: &m.exec.deliveries}
 	err := m.bulkRead(ctx, func(v *paged.View) error {
 		return scan.scan(v, table, now, queueImage(m.config).resultRetention(), true)
 	})
 	return scan.failed, err
 }
-func (m *Member) FailedCompletions(ctx context.Context, now time.Time) (int, error) {
+func (m *Member) FailedCompletions(ctx context.Context, now time.Time) (contract.WebhookRetries, error) {
 	return m.failed(ctx, store.CompletionDeliveries, now)
 }
-func (m *Member) FailedSubmissions(ctx context.Context) (int, error) {
+func (m *Member) FailedSubmissions(ctx context.Context) (contract.WebhookRetries, error) {
 	return m.failed(ctx, store.SubmissionDeliveries, m.clock.Now())
 }
 
@@ -506,26 +512,16 @@ func (m *Member) recordDelivery(ctx context.Context, op command.Op, id string, r
 		return command.ErrConflict
 	}
 	e := command.Event{Op: op, Ordinal: f.Row, Attempt: f.Attempt, Digest: f.Digest}
-	switch result.Error {
-	case "":
+	if result.Error == "" {
 		if !result.Settled() {
 			return command.ErrFormat
 		}
 		e.Success = 1
-	case "receiver_not_registered":
-		e.Phase = 1
-	case "receiver_unreachable":
-		e.Phase = 2
-	case "webhook_payload_invalid":
-		e.Phase = 3
-	case "receiver_destination_denied":
-		e.Phase = 4
-	default:
-		status, err := strconv.ParseUint(strings.TrimPrefix(result.Error, "receiver_http_"), 10, 64)
-		if err != nil || status < 100 || status > 999 {
+	} else {
+		e.Phase = contract.DeliveryPhase(result.Error)
+		if e.Phase == 0 {
 			return command.ErrFormat
 		}
-		e.Phase = status
 	}
 	return m.orderEvent(ctx, f.Term, e, nil)
 }

@@ -13,10 +13,12 @@ import (
 
 // route is one way a job can run: one variant on one machine.
 type route struct {
+	peers         int // predicted co-runners for a measured single-device route
 	fill          []uint8
 	greedy        *bool
 	available     []uint8
 	residentBlock bool
+	failedSets    map[string]bool // exact collective checks at the selected width
 
 	writes         diskDemand
 	j              *job
@@ -193,7 +195,10 @@ func (p *pass) startOptions(r *route) []*route {
 			on.devices = slices.Clone(r.devices)
 			on.devices[i] = d.d.ID
 			slices.Sort(on.devices)
-			check := p.checkFences(&on, p.now)
+			if on.failedSet(on.devices) {
+				continue
+			}
+			check := p.checkFences(&on, p.now, nil)
 			if check.refused == nil {
 				on.backfill = check.backfill
 				out = append(out, &on)
@@ -214,7 +219,7 @@ func (r *route) sizeHost() {
 	if r.cores <= 0 {
 		r.cores = float64(v.CPUCores)
 	}
-	r.scratch = clampBytes(r.j.v.PrivateDisk.DiskDemand(*v, r.m.v, true))
+	r.scratch = clampBytes(r.j.v.DiskDemand(*v, r.m.v, true))
 	if r.m.volumes.space != nil {
 		r.writes = setupDemand(r.j.v, *v, r.m.v, nil, 0)
 		r.scratch = clampBytes(r.writes.state)
@@ -274,11 +279,13 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 // admission. The ceiling explanation depends on live shared reservations.
 func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate, checkDiskCeiling bool) *route {
 	if v.Environment != nil || len(v.SidecarEnvironments) != 0 {
-		selected := v.ForInventory(m.v.Inventory)
+		selected := j.v.VariantForInventory(*v, m.v.Inventory)
 		v = &selected
 	}
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
-	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
+	var pending string
+	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyPlan)
+	if r.ruled != "" {
 		return r
 	}
 	r.sizeHost()
@@ -305,6 +312,12 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		if r.ruled = r.sizeDevices(); r.ruled != "" {
 			return r
 		}
+	}
+	if target, missing := missingApproval(j.v, v, m); missing {
+		detail := fmt.Sprintf("missing production approval for %s/%s/%s", target.OS, target.Arch, target.Platform)
+		b := p.reason(contract.ReasonParityRequired, m.v.ID, nil, detail)
+		r.block = &b
+		return r
 	}
 	if v.UsesWheelImages() && !m.v.Inventory.WheelImages {
 		by := p.soon(m)
@@ -348,25 +361,69 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		}
 	}
 	if v.Cards > 0 {
-		var off string
-		live := 0
-		for _, d := range r.cands {
-			if d.off == "" {
-				live++
-			} else if off == "" {
-				off = d.off
+		if r.width == 1 && v.Extension != "" {
+			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool {
+				return j.v.FailedDevice(*v, m.v.Ready, d.d.ID)
+			})
+			if len(r.cands) == 0 {
+				r.ruled = failedCheck(j.v, v)
+				return r
 			}
 		}
-		if live < r.width {
+		r.loadFailedSets()
+		if !r.hasCardSet(r.cands) {
+			checked := *v
+			checked.Cards = r.width
+			r.ruled = failedCheck(j.v, &checked)
+			return r
+		}
+		var held string
+		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool {
+			if !p.s.Policy.DeviceHeld(m.v.ID, *d.d, j.v, v) {
+				return false
+			}
+			held = d.d.ID
+			return true
+		})
+		if !r.hasCardSet(r.cands) {
+			b := p.reason(contract.ReasonExtensionDeviceHold, m.v.ID, nil, fmt.Sprintf("extension %.12s held on %s", v.Extension, held))
+			if j.v.CheckIdentity != "" {
+				b.Clears = "the reserved card returns to its original selector and policy permits the check"
+				b.Next = "verify the physical card and policy before cancelling and reserving a new check window"
+			}
+			r.block = &b
+			return r
+		}
+		var off string
+		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool {
+			if off == "" {
+				off = d.off
+			}
+			return d.off != ""
+		})
+		if !r.hasCardSet(r.cands) {
 			b := p.reason(contract.ReasonMachineOff, m.v.ID, nil, r.placement(nil)+" needs more available cards: "+off)
 			r.block = &b
 		} else {
-			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.off != "" || !d.d.Unified && d.pool == nil })
-			if len(r.cands) < r.width {
+			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return !d.d.Unified && d.pool == nil })
+			if !r.hasCardSet(r.cands) {
 				by := p.soon(m)
 				b := p.reason(contract.ReasonMemoryReading, m.v.ID, &by, r.placement(nil)+" needs current card memory readings")
 				r.block = &b
 			}
+		}
+	}
+	if pending != "" && r.block == nil {
+		lane, _ := m.v.Inventory.Lane(v.Target)
+		if lane.ToolProbeFailed {
+			reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, lane.Kind.OS+" lane did not answer the PATH check for "+pending)
+			reason.Clears = "the lane answers the worker's PATH check"
+			reason.Next = "check that the worker can reach the " + lane.Kind.OS + " guest service; the worker retries automatically"
+			r.block = &reason
+		} else {
+			by := p.soon(m)
+			reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for the worker to check PATH for "+pending)
+			r.block = &reason
 		}
 	}
 	if m.block != nil {
@@ -422,6 +479,66 @@ func (p *pass) forecast(r *route) {
 	r.fence, r.backfill = p.fenceOf(r, g)
 }
 
+// Count running peers and grants made earlier in this pass. A forecast
+// excludes holders already released at the proposed start.
+func (m *machine) devicePeers(id string, gone gone) int {
+	n := 0
+	for _, h := range m.holders {
+		if (gone == nil || !gone(h)) && slices.Contains(h.devices, id) {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *route) priceDevice(g gone, start time.Time) {
+	if r.est.DeviceTiming.Shared == 0 || len(r.devices) != 1 || r.wholeDev {
+		return
+	}
+	if r.j.v.LegacyPlan || r.est.DeviceTiming.Solo <= 0 {
+		r.peers = r.m.devicePeers(r.devices[0], g)
+		r.est = deviceEstimate(r.est, r.peers)
+		return
+	}
+	command := start
+	if r.est.Setup != contract.Unknown {
+		command = start.Add(r.est.Setup)
+	}
+	var first time.Time
+	r.peers = 0
+	for _, h := range r.m.holders {
+		if g != nil && g(h) || !h.usesDevice(r.devices[0]) {
+			continue
+		}
+		r.peers++
+		if !h.end.IsZero() && !h.end.After(command) {
+			continue
+		}
+		if at := h.commandStart(command); first.IsZero() || at.Before(first) {
+			first = at
+		}
+	}
+	r.est = deviceEstimate(r.est, r.peers)
+	if r.est.Setup == contract.Unknown {
+		return
+	}
+	if first.IsZero() || !first.Before(command.Add(r.est.DeviceTiming.Solo)) {
+		r.est = deviceEstimate(r.est, 0)
+	} else if first.After(command) {
+		h := holder{start: command}
+		r.est = h.progress(r.est, first, true)
+	}
+}
+
+func deviceEstimate(e contract.Estimate, peers int) contract.Estimate {
+	if peers > 0 {
+		e.Duration, e.Spread = e.DeviceTiming.Shared, e.DeviceTiming.SharedSpread
+	} else {
+		e.Duration, e.Spread = e.DeviceTiming.Solo, e.DeviceTiming.SoloSpread
+	}
+	return e
+}
+
 // custodyBlock names the reservations a route needs released by their
 // custodian. The counterfactual identifies the blockers without promising a
 // start time or fencing the capacity of a route that may never open.
@@ -450,6 +567,29 @@ func (p *pass) custodyBlock(r *route, other gone) *contract.Reason {
 	return &b
 }
 
+// Collective receipts use the actual shard count, which is learned only
+// after sizing. A failed pair says nothing about either member in isolation.
+func (r *route) loadFailedSets() {
+	if r.width < 2 || r.v.Extension == "" || r.j.v.Recheck || r.j.v.LegacyPlan {
+		return
+	}
+	v := *r.v
+	v.Cards = r.width
+	prefix := contract.FailedKey(v) + "/"
+	for _, key := range r.m.v.Ready {
+		if set, ok := strings.CutPrefix(key, prefix); ok {
+			if r.failedSets == nil {
+				r.failedSets = make(map[string]bool)
+			}
+			r.failedSets[set] = true
+		}
+	}
+}
+
+func (r *route) failedSet(ids []string) bool {
+	return len(r.failedSets) != 0 && r.failedSets[contract.CheckDeviceSet(ids)]
+}
+
 // sizeDevices determines the viable width and physical candidates before
 // looking at free room, off switches, or sample freshness.
 func (r *route) sizeDevices() string {
@@ -458,8 +598,13 @@ func (r *route) sizeDevices() string {
 	r.wholeDev = lane.ExclusiveGPU || v.Exclusive
 	var capacities []uint64
 	var largest uint64
+	unidentified := false
 	for _, d := range m.devices {
 		if !lane.DeviceFor(*v, *d.d, r.j.v.PinDevice) {
+			continue
+		}
+		if r.j.v.ResidentStage && !r.j.v.LegacyPlan && (d.d.Identity == "" || d.d.Fingerprint == "") {
+			unidentified = true
 			continue
 		}
 		r.cands = append(r.cands, d)
@@ -467,6 +612,9 @@ func (r *route) sizeDevices() string {
 		largest = max(largest, d.d.MemoryBytes)
 	}
 	if len(capacities) == 0 {
+		if unidentified {
+			return "resident stage needs a device identity and fingerprint"
+		}
 		return "no compatible " + v.Target.Platform + " card"
 	}
 	total := max(v.MinDeviceBytes, r.est.PeakCard)
@@ -503,7 +651,7 @@ func (r *route) sizeDevices() string {
 func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	m := r.m
 	start := r.startOr(p.soon(m))
-	first := p.checkFences(r, start)
+	first := p.checkFences(r, start, g)
 	if !first.tryCards || r.width == 0 {
 		return first.refused, first.backfill
 	}
@@ -512,12 +660,12 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	if first.backfill {
 		bfSet = tried
 	}
-	for set := range cardSets(m.freeCards(r, g), r.width) {
+	for set := range r.cardSets(m.freeCards(r, g)) {
 		r.devices = cardIDs(set)
 		if slices.Equal(r.devices, tried) {
 			continue
 		}
-		next := p.checkFences(r, start)
+		next := p.checkFences(r, start, g)
 		if !next.tryCards {
 			return next.refused, next.backfill
 		}
@@ -527,9 +675,11 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	}
 	if bfSet != nil {
 		r.devices = bfSet
+		r.priceDevice(g, start)
 		return nil, true
 	}
 	r.devices = tried
+	r.priceDevice(g, start)
 	return first.refused, false
 }
 
@@ -541,7 +691,8 @@ type fenceCheck struct {
 
 // The selected cards already fit the route, now or after forecast
 // releases. Only a live start can compete with the opening prefix.
-func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
+func (p *pass) checkFences(r *route, start time.Time, g gone) fenceCheck {
+	r.priceDevice(g, start)
 	m, yield := r.m, r.j.yield
 	openings := r.fits && len(p.claims) > 0 && p.limit(r.j) == ""
 	if !openings && len(m.fences) == 0 && yield == nil {
@@ -571,7 +722,7 @@ func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
 		}
 		if !m.fitsHost(f.r, f.released) {
 			if !p.movableBackfill(r, f, start) {
-				return fenceCheck{refused: f}
+				return fenceCheck{refused: f, tryCards: r.peers > 0}
 			}
 			hostBackfill = true
 			continue
@@ -623,34 +774,68 @@ func (r *route) startOr(t time.Time) time.Time {
 
 func clampBytes(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
+// Approval follows the concrete execution lane, including guest OS and architecture.
+func missingApproval(j *contract.JobView, v *contract.Variant, m *machine) (contract.ExecutionTarget, bool) {
+	if j.ParityKinds == nil {
+		return contract.ExecutionTarget{}, false
+	}
+	lane, ok := m.v.Inventory.Lane(v.Target)
+	target := v.Target.On(lane.Kind)
+	return target, !ok || !target.ApprovedBy(j.ParityKinds)
+}
+
 // ruleOut is the hard-fact veto list that rules a machine out for a variant
 // for good (spec §2.4 item 2), or, for a failed qualification check, until a
 // fingerprint, the digest or an explicit check decides it again. Withheld machines (off, silent, lending off,
 // owner pressure, a short disk) are blocks, not rule-outs.
 func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
+	why, _ := requirements(jv, v, m, false)
+	if why == "" {
+		if _, missing := missingApproval(jv, v, m); missing {
+			return contract.ReasonParityRequired
+		}
+	}
+	return why
+}
+
+// The planner can wait for a PATH probe. A grant still requires positive
+// evidence for every tool on the selected execution lane.
+func requirements(jv *contract.JobView, v *contract.Variant, m *machine, allowPending bool) (ruled, pending string) {
 	lane, _ := m.v.Inventory.Lane(v.Target)
 	if why := hardwareRule(jv, v, m.v); why != "" {
-		return why
+		return why, ""
 	}
 	if jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }) {
-		return "its checkpoint can't resume on this target"
+		return "its checkpoint can't resume on this target", ""
 	}
 	for _, t := range v.Tools {
-		if !slices.Contains(lane.Tools, t) {
-			return "missing tool " + t
+		if slices.Contains(lane.Tools, t) {
+			continue
+		}
+		if !allowPending || slices.Contains(lane.ToolsAsked, t) {
+			return "missing tool " + t, ""
+		}
+		if pending == "" {
+			pending = t
 		}
 	}
 	if !jv.Recheck && v.Extension != "" && slices.Contains(m.v.Ready, contract.FailedKey(*v)) {
-		return "the qualification check of extension " + cmp.Or(jv.Extension, v.Extension) + " failed on " + contract.VariantKey(*v) +
-			": fix the extension or the machine, then run myce extension check"
+		return failedCheck(jv, v), ""
 	}
-	return ""
+	return "", pending
+}
+
+func failedCheck(j *contract.JobView, v *contract.Variant) string {
+	return "the qualification check of extension " + cmp.Or(j.Extension, v.Extension) + " failed on " + contract.VariantKey(*v) +
+		": fix the extension or the machine, then run myce extension check"
 }
 
 func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.MachineView) string {
 	inv := &m.Inventory
 	lane, ok := inv.Lane(v.Target)
 	switch {
+	case jv.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
+		return "worker does not support resident stages on this target"
 	case !ok:
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
@@ -706,8 +891,12 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 		findings = append(findings, "too few cores")
 	}
 	room := newDiskRoom(mv)
-	if room.space != nil && !room.fits(setupDemand(j, *v, mv, nil, 0), true) || room.space == nil && slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
-		return j.PrivateDisk.DiskDemand(*v, mv, true) > vol.LentBytes
+	diskVariant := *v
+	if !j.LegacyPlan && room.space != nil {
+		diskVariant = j.VariantForInventory(diskVariant, mv.Inventory)
+	}
+	if room.space != nil && !room.fits(setupDemand(j, diskVariant, mv, nil, 0), true) || room.space == nil && slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
+		return j.DiskDemand(*v, mv, true) > vol.LentBytes
 	}) {
 		findings = append(findings, "storage reservation too small")
 	}
@@ -811,6 +1000,38 @@ func clearlyBetter(a, b cost) bool {
 // best takes the routes no other route is clearly better than, and breaks
 // the tie by today's order. why says what decided it.
 func (p *pass) best(rs []*route) (*route, string) {
+	// Preserve ranked starts before comparing measured contention costs.
+	if len(rs) > 1 && slices.ContainsFunc(rs, func(r *route) bool {
+		return r.startable() && r.est.DeviceTiming.Shared > 0
+	}) {
+		least := math.MaxInt
+		for _, r := range rs {
+			least = min(least, r.j.v.Refused[r.m.v.ID])
+		}
+		if p.shadowRoom == nil {
+			p.indexShadow()
+		}
+		best := map[bool][]uint8{}
+		for _, r := range rs {
+			if !r.startable() || r.j.v.Refused[r.m.v.ID] != least {
+				continue
+			}
+			if !p.greedyFillsPrefix(r) {
+				r.fill = p.assignedFill(r)
+			}
+			if fill := r.fill; slices.Compare(fill, best[r.backfill]) > 0 {
+				best[r.backfill] = fill
+			}
+		}
+		kept := slices.DeleteFunc(slices.Clone(rs), func(r *route) bool {
+			return r.startable() && r.j.v.Refused[r.m.v.ID] == least &&
+				slices.Compare(r.fill, best[r.backfill]) < 0
+		})
+		if len(kept) == 1 {
+			return kept[0], "starts more work in rank order"
+		}
+		rs = kept
+	}
 	return p.pick(rs, p.tieKey)
 }
 
@@ -888,6 +1109,11 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 	}
 	if c := compareBool(a.backfill, b.backfill); c != 0 {
 		return c, "avoids fenced room"
+	}
+	if a.m == b.m && a.vi == b.vi {
+		if c := cmp.Compare(a.peers, b.peers); c != 0 {
+			return c, "less measured device contention"
+		}
 	}
 	if c := cmp.Compare(a.m.scarcity, b.m.scarcity); c != 0 {
 		return c, "least scarce machine"

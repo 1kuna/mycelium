@@ -130,6 +130,7 @@ func readPlan(path string) (*plan, error) {
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
 // JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
+	Detail   string        `json:"detail,omitempty"`
 	Eval     *evalProof    `json:"eval,omitempty"`
 	Ready    bool          `json:"ready,omitempty"`
 	Started  *time.Time    `json:"started,omitempty"`
@@ -474,7 +475,7 @@ func supervise(path string, disposable bool) int {
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
 		rec.Resource, rec.DiskFull = st.Resource, st.Resource == contract.CauseDiskHeadroom
-		rec.Errno = st.Errno
+		rec.Errno, rec.Detail = st.Errno, st.Detail
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
 		if !ready && len(p.Policy.ImageCopies) > 0 {
@@ -723,7 +724,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		}
 		close(eof)
 	}()
-	fail := func(fault string, err error) (int, error) {
+	fail := func(fault, detail string, err error) (int, error) {
 		endAll()
 		resource := launchResource(err)
 		if resource != "" {
@@ -731,17 +732,17 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			// it reads a new launcher's status and ignores Resource.
 			fault = faultLauncher
 		}
-		return report(launchStatus{Code: 125, Cause: err.Error(), Fault: fault, Resource: resource, Errno: launchErrno(err)})
+		return report(launchStatus{Code: 125, Cause: err.Error(), Fault: fault, Detail: detail, Resource: resource, Errno: launchErrno(err)})
 	}
 
 	for _, m := range p.Members[:len(p.Members)-1] {
 		r, err := start(m)
 		if err != nil {
-			return fail(faultSidecar, fmt.Errorf("sidecar %s did not start: %w", m.Name, err))
+			return fail(faultSidecar, "sidecar_start_failed", fmt.Errorf("sidecar %s did not start: %w", m.Name, err))
 		}
 		if m.Ready != "" {
-			if cause := awaitReady(m, r.done, eof, terms); cause != "" {
-				return fail(faultSidecar, errors.New(cause))
+			if detail, cause := awaitReady(m, r.done, eof, terms); cause != "" {
+				return fail(faultSidecar, detail, errors.New(cause))
 			}
 		}
 	}
@@ -750,7 +751,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 	}
 	main, err := start(p.main())
 	if err != nil {
-		return fail(faultCommand, fmt.Errorf("command did not start: %w", err))
+		return fail(faultCommand, "", fmt.Errorf("command did not start: %w", err))
 	}
 	now := time.Now()
 	if data, err := json.Marshal(launchStatus{Started: &now, Eval: proof}); err == nil {
@@ -828,12 +829,12 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 
 // awaitReady polls a sidecar's readiness URL until it answers 2xx, the
 // sidecar exits, the supervisor goes, or the authored timeout passes.
-func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) string {
+func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) (detail, cause string) {
 	ctx, cancel := context.WithTimeout(context.Background(), m.ReadyTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.Ready, nil)
 	if err != nil {
-		return "sidecar " + m.Name + " has an invalid readiness URL"
+		return "sidecar_invalid_readiness", "sidecar " + m.Name + " has an invalid readiness URL"
 	}
 	ready := make(chan struct{})
 	go func() {
@@ -855,15 +856,15 @@ func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) st
 	}()
 	select {
 	case <-ready:
-		return ""
+		return "", ""
 	case <-exited:
-		return "sidecar " + m.Name + " exited before it was ready"
+		return "sidecar_exited_before_ready", "sidecar " + m.Name + " exited before it was ready"
 	case <-eof:
-		return "supervisor gone"
+		return "", "supervisor gone"
 	case <-terms:
-		return "attempt stopped before its sidecars were ready"
+		return "", "attempt stopped before its sidecars were ready"
 	case <-ctx.Done():
-		return fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
+		return "sidecar_readiness_timeout", fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
 	}
 }
 

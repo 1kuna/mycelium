@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+// RequestBodyLimit bounds a JSON control request, including a recovered
+// resident settlement. File contents travel separately through the store.
+const RequestBodyLimit = 64 << 20
+
 // ---- Queue: implemented by package core, called by package api ---------
 
 // Queue is the queue authority. Every method is one short transaction or
@@ -19,6 +23,7 @@ import (
 // Blobs.Stat before taking the lock and recheck the attempt inside it.
 type Queue interface {
 	WorkerAPI
+	PrefetchSource
 
 	// Consumer.
 	Submit(ctx context.Context, r SubmitRequest) (Job, error) // idempotent by (project, submission_key)
@@ -26,6 +31,7 @@ type Queue interface {
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
 	CancelKey(ctx context.Context, project, key string) (Cancellation, error)
+	AttachNotify(ctx context.Context, id string, r AttachNotifyRequest) (string, error)
 	Reprioritize(ctx context.Context, id string, r PriorityRequest) (Job, error)
 	Pause(ctx context.Context, id string, r PauseJobRequest) (Job, error)
 	Resume(ctx context.Context, id string, r ResumeJobRequest) (Job, error)
@@ -34,7 +40,7 @@ type Queue interface {
 
 	// Reads for status, resolve and portability (package api projects them).
 	View(ctx context.Context) (View, error)
-	IdleRelease([]IdleEngine) IdleRelease
+	IdleRelease(context.Context, []IdleEngine) IdleRelease
 	CapacityHistory(from, through time.Time) ([]CapacityMiss, error)
 
 	// Extensions and receivers.
@@ -44,10 +50,10 @@ type Queue interface {
 	SetReceiver(ctx context.Context, project, name string, r Receiver) error
 	Receiver(ctx context.Context, project, name string) (Receiver, error)
 	CompletionHeads(ctx context.Context, now time.Time) (heads []CompletionDelivery, nextRetry time.Time, err error)
-	FailedCompletions(ctx context.Context, now time.Time) (int, error)
+	FailedCompletions(ctx context.Context, now time.Time) (WebhookRetries, error)
 	RecordCompletionDelivery(ctx context.Context, id string, result WebhookOutcome) error
 	SubmissionHeads(ctx context.Context, now time.Time) (heads []SubmissionDelivery, oldest *SubmissionDelivery, nextRetry time.Time, err error)
-	FailedSubmissions(ctx context.Context) (int, error)
+	FailedSubmissions(ctx context.Context) (WebhookRetries, error)
 	RecordSubmissionDelivery(ctx context.Context, id string, result WebhookOutcome) error
 
 	// Machines.
@@ -227,8 +233,10 @@ type CompletionDelivery struct {
 	Expires      time.Time
 }
 
+func CompletionID(id string) string { return "job-completion/" + id }
+
 func (j Job) Completion(outcome WebhookOutcome, expires time.Time) CompletionDelivery {
-	event := CompletionWebhook{ID: "job-completion/" + j.ID, Event: EventCompleted, JobID: j.ID, State: string(j.State), FinishedAt: j.FinishedAt, ResultReference: j.OutputRefs}
+	event := CompletionWebhook{ID: CompletionID(j.ID), Event: EventCompleted, JobID: j.ID, State: string(j.State), FinishedAt: j.FinishedAt, ResultReference: j.OutputRefs}
 	if j.State == StateFailed {
 		event.Hold, event.PieceHolds = j.Hold, j.PieceHolds
 		event.DiagnosticCode, event.Reason, event.Next = j.DiagnosticCode, j.Reason, j.FailureAction()
@@ -613,7 +621,8 @@ type Environments interface {
 	RecoverBuilds(ctx context.Context) error   // settle incomplete verified image builds at startup
 	HoldRecovered(publicKeys ...string) func() // protect paths a recovered attempt may still open
 	PruneRetired(ctx context.Context) error
-	Ready(inv Inventory) []string // keys present, and checks passed on inv's current fingerprints
+	Ready(inv Inventory) []string           // keys present and current check verdicts
+	AttemptFailures(inv Inventory) []string // in-memory negative verdicts only, no disk access
 	Evictable
 }
 
@@ -632,6 +641,7 @@ type EnvRequest struct {
 	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
 	RecordReusedImageView   func(key string) error // journal a view of an existing image during preparation
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
+	BuildPhase              func(string)           // fixed phase names only, never installer arguments
 	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting
 	BuildRegistryWait       func(bool)             // reports a confirmed upstream server outage while replaying an installer step
 	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit

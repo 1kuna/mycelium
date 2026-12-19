@@ -128,11 +128,9 @@ func TestEntryKeysMatchR677(t *testing.T) {
 				t.Fatalf("no recorded key: %s", want.Error)
 			}
 			t.Chdir(project(t, c.Project, c.Git))
-			sub, err := Entry(t.Context(), c.Adapter, c.Entry, contract.Overrides{Platform: c.Platform, Class: c.Class, Deadline: c.Deadline,
-				Supersedes: c.Supersedes, Key: c.Key, Args: c.Args, Inputs: c.Inputs})
-			if err != nil {
-				t.Fatal(err)
-			}
+			overrides := contract.Overrides{Platform: c.Platform, Class: c.Class, Deadline: c.Deadline,
+				Supersedes: c.Supersedes, Key: c.Key, Args: c.Args, Inputs: c.Inputs}
+			sub, release := freezeEntry(t, c.Adapter, c.Entry, overrides)
 			var r receipt
 			if err := readJSON(sub.Receipt, &r); err != nil {
 				t.Fatal(err)
@@ -164,10 +162,10 @@ func TestEntryKeysMatchR677(t *testing.T) {
 				t.Fatalf("extension %+v, r6.77 %s %s", x, want.ExtensionVersion, want.ExtensionDigest)
 			}
 			// A repeat finds the receipt and returns the same frozen spec.
-			again, err := Entry(t.Context(), c.Adapter, c.Entry, contract.Overrides{Platform: c.Platform, Class: c.Class, Deadline: c.Deadline,
-				Supersedes: c.Supersedes, Key: c.Key, Args: c.Args, Inputs: c.Inputs})
-			if err != nil || again.Receipt != sub.Receipt || !reflect.DeepEqual(canonical(t, again.Spec), canonical(t, sub.Spec)) {
-				t.Fatalf("repeat: %v %s", err, again.Receipt)
+			release()
+			again, _ := freezeEntry(t, c.Adapter, c.Entry, overrides)
+			if again.Receipt != sub.Receipt || !reflect.DeepEqual(canonical(t, again.Spec), canonical(t, sub.Spec)) {
+				t.Fatalf("repeat: %s", again.Receipt)
 			}
 		})
 	}

@@ -62,10 +62,13 @@ func TestPinnedToolWhenPathLacksIt(t *testing.T) {
 	oldDigest := isolatedUVChecksums[key]
 	t.Cleanup(func() { isolatedUVChecksums[key] = oldDigest })
 	isolatedUVChecksums[key] = fmt.Sprintf("%x", sha256.Sum256(script))
-	for _, scoped := range []*Cache{c.privateCache(t.TempDir()), c.attemptCache(t.TempDir())} {
+	// A trailing slash in TMPDIR can give the gate a doubled separator.
+	privateRoot := t.TempDir() + string(filepath.Separator)
+	for _, scoped := range []*Cache{c.privateCache(privateRoot), c.attemptCache(t.TempDir())} {
 		path, err := scoped.tool(t.Context(), "uv", os.Getenv("PATH"))
-		if err != nil || fetches != 2 || !strings.HasPrefix(path, scoped.root+string(filepath.Separator)) {
-			t.Fatalf("private tool: %s %v, %d fetches", path, err, fetches)
+		want := filepath.Join(scoped.root, "tools", "uv-"+pinnedUVVersion, "uv")
+		if err != nil || fetches != 2 || path != want {
+			t.Fatalf("private tool: got %q, want %q, %v, %d fetches", path, want, err, fetches)
 		}
 		if err := os.WriteFile(path, []byte("changed"), 0700); err != nil {
 			t.Fatal(err)

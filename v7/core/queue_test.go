@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	buildenv "mycelium/v7/env"
+	"mycelium/v7/internal/command"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -38,6 +40,162 @@ func code(err error) string {
 		return err.Error()
 	}
 	return ""
+}
+
+func TestAttachNotify(t *testing.T) {
+	for _, returned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
+			e := newEnv(t)
+			ctx := t.Context()
+			e.cfg.FileRetention = time.Hour
+			e.reopen()
+			var q contract.Queue = e.q
+			restart := func() {
+				e.reopen()
+				q = e.q
+			}
+			if returned {
+				open, _ := returnedMemberFixture(t, e.cfg)
+				m, closeMember := open()
+				q = m
+				restart = func() {
+					closeMember()
+					m, closeMember = open()
+					q = m
+				}
+			}
+			req := contract.AttachNotifyRequest{Project: "p", Target: "done"}
+			receiver := contract.Receiver{URL: "https://example.invalid/hook"}
+			must(t, q.SetReceiver(ctx, "other", "done", receiver))
+			s := spec("true")
+			s.SubmissionKey = "key"
+			submit := func() contract.Job {
+				j, err := q.Submit(ctx, contract.SubmitRequest{Spec: s})
+				must(t, err)
+				return j
+			}
+			j := submit()
+			check := func(r contract.AttachNotifyRequest, want string) {
+				t.Helper()
+				id, err := q.AttachNotify(ctx, j.ID, r)
+				if code(err) != want || want == "" && id != "job-completion/"+j.ID {
+					t.Fatalf("attach %v: %s %v, want %s", r, id, err, want)
+				}
+			}
+			check(contract.AttachNotifyRequest{Project: "other", Target: "done"}, "job_project_mismatch")
+			check(req, contract.CodeCompletionTargetUnregistered)
+			must(t, q.SetReceiver(ctx, "p", "done", contract.Receiver{URL: receiver.URL, Event: contract.EventSubmitted}))
+			check(req, contract.CodeCompletionTargetUnregistered)
+			must(t, q.SetReceiver(ctx, "p", "done", receiver))
+			for _, late := range []bool{false, true} {
+				if late {
+					s.SubmissionKey = "late"
+					j = submit()
+				} else {
+					check(req, "")
+				}
+				restart()
+				_, err := q.Cancel(ctx, j.ID)
+				must(t, err)
+				check(req, "")
+				check(contract.AttachNotifyRequest{Project: "p", Target: "different"}, "completion_target_conflict")
+				restart()
+				if replay := submit(); replay.ID != j.ID {
+					t.Fatal("key replay reran job")
+				}
+				heads, _, err := q.CompletionHeads(ctx, e.clock.Now())
+				must(t, err)
+				if len(heads) != 1 || heads[0].Payload.ID != "job-completion/"+j.ID || heads[0].ReceiverName != "done" {
+					t.Fatalf("delivery: %+v", heads)
+				}
+				must(t, q.RecordCompletionDelivery(ctx, j.ID, contract.WebhookOutcome{Fence: heads[0].Outcome.Fence, Delivered: true}))
+				check(req, "")
+				heads, _, err = q.CompletionHeads(ctx, e.clock.Now())
+				must(t, err)
+				if len(heads) != 0 {
+					t.Fatal("reattach rearmed acknowledgement")
+				}
+			}
+			s.SubmissionKey, s.Supersedes = "replace-acknowledged", j.ID
+			submit()
+			check(req, "")
+			s.SubmissionKey, s.Supersedes = "original", ""
+			j = submit()
+			s.SubmissionKey, s.Supersedes = "replacement", j.ID
+			submit()
+			restart()
+			check(contract.AttachNotifyRequest{Project: "other", Target: "done"}, "job_project_mismatch")
+			check(req, "completion_superseded")
+			s.Supersedes = ""
+			s.SubmissionKey = "expired"
+			j = submit()
+			_, err := q.Cancel(ctx, j.ID)
+			must(t, err)
+			e.clock.Advance(e.cfg.FileRetention)
+			check(req, contract.CodeResultExpired)
+		})
+	}
+}
+
+func TestAttachNotifyDuringFinish(t *testing.T) {
+	e := newEnv(t)
+	must(t, e.q.SetReceiver(e.ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/hook"}))
+	j := e.submit(spec("true"))
+	ref := e.start("m", "s")
+	result := make(chan error, 1)
+	go func() { result <- e.complete("m", "s", ref, true, "", nil) }()
+	_, err := e.q.AttachNotify(e.ctx, j.ID, contract.AttachNotifyRequest{Project: "p", Target: "done"})
+	must(t, <-result)
+	must(t, err)
+	heads, _, err := e.q.CompletionHeads(e.ctx, e.clock.Now())
+	must(t, err)
+	if len(heads) != 1 || heads[0].Payload.JobID != j.ID || heads[0].Payload.State != "succeeded" {
+		t.Fatalf("delivery: %+v", heads)
+	}
+}
+
+func TestWaitAndCompletionPointToRetainedFailure(t *testing.T) {
+	e := newEnv(t)
+	e.blobs.add(ref(7))
+	s := spec("render")
+	s.KeepOnFailure = []contract.KeepFile{{Path: "diagnostic.txt"}}
+	j := e.submit(s)
+	attempt := e.start("m", "s")
+	exit := 1
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: attempt, Machine: "m", Session: "s",
+		ExitCode: &exit, Released: true, Run: time.Minute, Kept: contract.FileManifest{"diagnostic.txt": ref(7)}}))
+	must(t, e.q.SetReceiver(e.ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/hook"}))
+	_, err := e.q.AttachNotify(e.ctx, j.ID, contract.AttachNotifyRequest{Project: "p", Target: "done"})
+	must(t, err)
+	// A declaration alone does not prove a file was retained.
+	empty := e.submit(s)
+	must(t, e.complete("m", "s", e.start("m", "s"), false, "", nil))
+	e.reopen()
+	want := e.job(j.ID).KeptFileAction()
+	if want == "" {
+		t.Fatal("expected retained failure evidence")
+	}
+	exec, _, _ := migrateCommands(t, e)
+	applyEvent(t, exec, command.Event{Op: command.Plan}, workerChoices(exec, 2))
+	queues := []contract.Queue{e.q, readMember(t, e, exec)}
+	req := contract.WaitRequest{IDs: []string{empty.ID, j.ID}}
+	for _, q := range queues {
+		w, err := q.Wait(t.Context(), req)
+		must(t, err)
+		heads, _, err := q.CompletionHeads(t.Context(), e.clock.Now())
+		must(t, err)
+		if len(heads) != 1 || heads[0].Payload.Next != want || w.Jobs[1].Next != want || strings.Contains(w.Jobs[0].Next, "--attempt") {
+			t.Errorf("%T wait %+v, heads %+v, want %q only for %s", q, w.Jobs, heads, want, j.ID)
+		}
+	}
+	e.clock.Advance(e.cfg.FileRetention + time.Second)
+	for _, q := range queues {
+		w, err := q.Wait(t.Context(), req)
+		must(t, err)
+		if strings.Contains(w.Jobs[1].Next, "--attempt") {
+			t.Errorf("%T offered expired files: %+v", q, w.Jobs[1])
+		}
+	}
 }
 
 func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
@@ -411,6 +569,7 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 	e.clock.Advance(time.Second)
 	r := running(other)
 	r.ApplicationProgress = &contract.ProgressReport{Completed: 2, Total: 5, UpdatedAt: e.clock.Now()}
+	beforeHeartbeat := q.placementVersion.Load()
 	var beat contract.CheckinReply
 	var beatErr error
 	go func() {
@@ -422,6 +581,9 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 		affected, affectedErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Attempts: []contract.AttemptReport{running(ref)}})
 	}()
 	synctest.Wait()
+	if q.placementVersion.Load() == beforeHeartbeat {
+		t.Error("volatile worker sample left idle release advice current")
+	}
 	if affected.Period != 0 {
 		t.Error("answered before cancellation settled")
 	}
@@ -550,6 +712,15 @@ func TestCheckinAcknowledgementsDuringCommit(t *testing.T) {
 		if err != nil || len(replay.Stale) != 0 || !slices.Equal(replay.ReleaseAcks, reply.ReleaseAcks) ||
 			!slices.Equal(replay.DeletionAcks, reply.DeletionAcks) || e.q.db.Seq() != base+2 {
 			t.Fatalf("replay: %+v %v, writes: %d", replay, err, e.q.db.Seq()-base)
+		}
+		// The worker drops both acknowledged receipts. Give the planner
+		// one busy round to refill, then resume idle check-ins.
+		c.Attempts = nil
+		for _, want := range []time.Duration{busyPeriod, idlePeriod} {
+			beat, err := e.q.Checkin(e.ctx, c)
+			if err != nil || beat.Period != want {
+				t.Fatalf("after release: period %v, want %v, err %v", beat.Period, want, err)
+			}
 		}
 	})
 }
@@ -816,6 +987,17 @@ func TestPlannedStopsChargeNothing(t *testing.T) {
 	if e.stored(j.ID).PlannedStops != 4 {
 		t.Fatal("planned stops not counted")
 	}
+	page, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
+	must(t, err)
+	var stops int
+	for _, entry := range page.Entries {
+		if entry.State == string(contract.StateQueued) && entry.Reason == "planned: stop: rank" {
+			stops++
+		}
+	}
+	if stops != 4 {
+		t.Fatalf("retained %d rank stops, want 4", stops)
+	}
 }
 
 func TestScarceYieldSurvivesRestart(t *testing.T) {
@@ -912,15 +1094,29 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	consumer := spec("use")
 	consumer.After = &contract.PieceDependency{Job: pj.ID, Piece: "a", Outputs: map[string]string{"in.txt": "out.txt"}}
 	cj := e.submit(consumer)
-	if got := e.job(cj.ID); got.Dependency == nil || got.Dependency.State != "blocked" {
+	if got := e.job(cj.ID); got.Dependency == nil || got.Dependency.State != "blocked" || got.Dependency.ReadyAt != nil {
 		t.Fatalf("consumer not blocked: %+v", got.Dependency)
 	}
 	e.blobs.add(ref(7))
 	pieceA := pj.FanOut.Children[0]
+	e.clock.Advance(time.Second)
 	for i := 0; i < 3 && e.job(pj.ID).State != contract.StateSucceeded; i++ {
 		r := e.start("m1", "s1")
-		if err := e.complete("m1", "s1", r, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
-			t.Fatal(err)
+		code := 0
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{
+			Ref: r, Machine: "m1", Session: "s1", Released: true, Success: true, ExitCode: &code,
+			Outputs: contract.FileManifest{"out.txt": ref(7)}, OutputsCached: true, Run: time.Minute,
+		}))
+		if r.Job == pieceA {
+			m := e.q.snapshot().Machines[0]
+			key := contract.FileKey(ref(7))
+			if !m.RecentInputs[key] || slices.Contains(m.Cached, key) {
+				t.Fatal("expected transfer credit without disk credit")
+			}
+			e.checkin("m1", "s1")
+			if e.q.snapshot().Machines[0].RecentInputs[key] {
+				t.Fatal("result hint survived the next cache inventory")
+			}
 		}
 		got := e.job(cj.ID)
 		if a := e.job(pieceA); (got.Dependency.State == "ready") != (a.State == contract.StateSucceeded) {
@@ -930,8 +1126,59 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 			t.Fatalf("mapped files %+v", got.Dependency.Files)
 		}
 	}
+	e.clock.Advance(time.Second)
+	e.reopen()
+	accepted := e.job(pieceA).FinishedAt
+	if ready := e.job(cj.ID).Dependency.ReadyAt; ready == nil || accepted == nil || !ready.Equal(*accepted) {
+		t.Fatalf("dependency ready at %v, piece accepted at %v", ready, accepted)
+	}
 	if got := e.job(pj.ID); got.State != contract.StateSucceeded || len(got.OutputRefs) != 2 || got.OutputRefs["a/out.txt"] != ref(7) {
 		t.Fatalf("parent %s outputs %v", got.State, got.OutputRefs)
+	}
+}
+
+func TestGatherPricesOnlyMappedPiecesOnTheirWorkers(t *testing.T) {
+	e := newEnv(t)
+	s := spec("split")
+	s.Outputs = map[string]string{"out.txt": "out.txt"}
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}, {Key: "other"}}}
+	parent := e.submit(s)
+	gather := spec("gather")
+	gather.After = &contract.PieceDependency{Job: parent.ID, Outputs: map[string]string{"first": "a/out.txt", "second": "b/out.txt"}}
+	child := e.submit(gather)
+	workers := []string{"m1", "m2", "m3"}
+	for _, id := range workers {
+		e.checkin(id, id)
+	}
+	e.tick()
+	expected := map[string]map[string]bool{}
+	for _, id := range workers {
+		d := find(e.checkin(id, id), contract.ActStart)
+		if d == nil {
+			t.Fatalf("no piece on %s", id)
+		}
+		index := slices.Index(parent.FanOut.Children, d.Ref.Job)
+		if d.Launch.CacheOutputs != (index < 2) {
+			t.Errorf("piece %d cache request = %t", index, d.Launch.CacheOutputs)
+		}
+		output := ref(index + 1)
+		if index < 2 {
+			expected[id] = map[string]bool{contract.FileKey(output): true}
+		}
+		e.blobs.add(output)
+		code := 0
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{
+			Ref: d.Ref, Machine: id, Session: id, Released: true, Success: true, ExitCode: &code,
+			Outputs: contract.FileManifest{"out.txt": output}, OutputsCached: d.Launch.CacheOutputs,
+		}))
+	}
+	if got := e.job(child.ID); got.Dependency.State != "ready" {
+		t.Fatalf("gather dependency: %+v", got.Dependency)
+	}
+	for _, m := range e.q.snapshot().Machines {
+		if !maps.Equal(m.RecentInputs, expected[m.ID]) {
+			t.Errorf("worker %s has hints %v, expected %v", m.ID, m.RecentInputs, expected[m.ID])
+		}
 	}
 }
 
@@ -1454,6 +1701,21 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 				offers++
 				continue
 			}
+			if short && limit == 2 {
+				page, err := e.q.Ledger(e.ctx, st.Job, 0, -1, 10)
+				must(t, err)
+				last := page.Entries[len(page.Entries)-1]
+				want := "cores: needs"
+				switch change {
+				case "ram-first":
+					want = "RAM is short"
+				case "ineligible-first":
+					want = "no variant"
+				}
+				if last.Attempt != 1 || !strings.Contains(last.Reason, want) {
+					t.Fatalf("withdrawal lost %q: %+v", want, last)
+				}
+			}
 			hs, err := e.q.HostState(e.ctx, st.Machine)
 			j := e.job(st.Job)
 			if err != nil || !hs.Quiescent || j.State != contract.StateQueued || j.Losses != 0 || j.InfrastructureRetries != 0 {
@@ -1470,12 +1732,8 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 	}
 }
 
-// The planner's whole-device decision travels with the attempt: the
-// worker's launch and the next pass's running attempt carry it, across a
-// reopen, so both apply contract.SharesDevice to the same fact. A launch the
-// worker refuses for device state (MY-30) is no host fault: nothing is
-// charged and the route's success is not lowered.
-func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
+func wholeDeviceFixture(t *testing.T) (*env, *contract.Inventory, func(uint64) contract.CheckinReply) {
+	t.Helper()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
@@ -1485,7 +1743,7 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	inv := inventory
 	inv.Kind.Platforms = []string{"cpu", "cuda"}
 	inv.Kind.MemoryLayout = "discrete"
-	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Identity: "original", Platform: "cuda", MemoryBytes: 8 << 30}}
 	check := func(free uint64) contract.CheckinReply {
 		t.Helper()
 		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: contract.Sample{
@@ -1495,6 +1753,50 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 			t.Fatal(err)
 		}
 		return reply
+	}
+	return e, &inv, check
+}
+
+func TestReservedCheckRefusalKeepsPhysicalIdentity(t *testing.T) {
+	e, inv, check := wholeDeviceFixture(t)
+	s := spec("check")
+	s.ExtensionCheck = []byte(`{"device_identity":"original"}`)
+	j := e.submit(s)
+	check(7 << 30)
+	e.tick()
+	first := find(check(7<<30), contract.ActStart)
+	if first == nil || first.Launch.DeviceIdentities["cuda:0"] != "original" {
+		t.Fatalf("unbound grant: %+v", first)
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused,
+		Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}})
+	e.reopen()
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "replacement"
+	check(7 << 30)
+	e.tick()
+	if st := find(check(7<<30), contract.ActStart); st != nil {
+		t.Fatalf("retried on replacement: %+v", st)
+	}
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "original"
+	check(7 << 30)
+	e.tick()
+	if st := find(check(7<<30), contract.ActStart); st == nil || st.Ref.Job != j.ID || st.Ref.Attempt <= first.Ref.Attempt {
+		t.Fatalf("missing retry on original: %+v", st)
+	}
+}
+
+// The planner's whole-device decision travels with the attempt: the
+// worker's launch and the next pass's running attempt carry it, across a
+// reopen, so both apply contract.SharesDevice to the same fact. A launch the
+// worker refuses for device state (MY-30) is no host fault: nothing is
+// charged and the route's success is not lowered.
+func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
+	e, inv, check := wholeDeviceFixture(t)
+	policy := "version: 1\nextension_device_holds:\n  - {machine: m1, identity: sibling, digest: " + strings.Repeat("a", 64) + "}"
+	if _, err := e.q.SetPolicy(e.ctx, []byte(policy), 0); err != nil {
+		t.Fatal(err)
 	}
 	j := e.submit(spec("x"))
 	check(7 << 30)
@@ -1508,11 +1810,21 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	}
 	check(4 << 30)
 	e.tick()
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "replacement"
 	st := find(check(4<<30), contract.ActStart)
 	if st == nil || !st.Launch.WholeDevices || len(st.Launch.Devices) != 1 {
 		t.Fatalf("start %+v", st)
 	}
+	if got := st.Launch.DeviceIdentities["cuda:0"]; got != "original" {
+		t.Fatalf("first delivery rebound the grant to %q", got)
+	}
 	e.reopen()
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "another"
+	if retry := find(check(4<<30), contract.ActStart); retry == nil || retry.Launch.DeviceIdentities["cuda:0"] != "original" {
+		t.Fatalf("lost reply changed the physical grant: %+v", retry)
+	}
 	e.q.mu.Lock()
 	snap := e.q.snapshot()
 	e.q.mu.Unlock()
@@ -1741,6 +2053,10 @@ func TestGiveUpUpstreamAndMixedPieceHolds(t *testing.T) {
 	if err := e.complete("m1", "s1", run, true, "", contract.FileManifest{"out": ref(7)}); err != nil {
 		t.Fatal(err)
 	}
+	// The worker has checked PATH and confirmed the required tool is absent.
+	inv := inventory
+	inv.ToolsAsked = split.Needs.Tools
+	e.checkinInventory(e.clock.Now(), "m1", "s1", inv)
 	e.clock.Advance(time.Second)
 	e.tick()
 	blocked := e.job(second).Hold
@@ -2197,11 +2513,15 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	fail := func(host, id string, losses int) {
 		t.Helper()
 		retry := e.clock.Now().Add(time.Minute)
+		elapsed := time.Duration(losses)*time.Second + 500*time.Millisecond
 		reports[host] = contract.EnvironmentPreparation{
-			State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: id,
+			State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: id, BuildElapsed: &elapsed,
 			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: detail, Reason: reason},
 		}
 		check(host)
+		// An unrelated withdrawal blocks stale offers but must preserve the
+		// receipt's claimants until settlement.
+		must(t, e.q.SetParity(e.ctx, contract.ParityApproval{Project: "other", Work: "extension:other", Kind: "cuda"}, true))
 		e.tick() // the plan pass settles the report on the jobs waiting on that build
 		if got := e.job(j.ID); got.Losses != losses {
 			t.Fatalf("build on %s did not consume exactly one loss: %+v", host, got)
@@ -2228,6 +2548,8 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	}
 	if got := e.job(j.ID); got.Losses != 1 {
 		t.Fatalf("replayed background failure charged a retry after restart: %+v", got)
+	} else if c := got.ExecutionCause; c == nil || c.BuildSeconds == nil || *c.BuildSeconds != 1.5 {
+		t.Fatalf("lost failed build time after restart: %+v", c)
 	}
 	if got := e.job(later.ID); got.Losses != 0 {
 		t.Fatalf("a later job inherited an unrelated failure: %+v", got)
@@ -2236,7 +2558,7 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 		t.Fatalf("a later job inherited another receipt's output: %+v, %v", logs, err)
 	}
 	if logs, err := e.q.Logs(e.ctx, j.ID, 0); err != nil || len(logs) != 1 || logs[0].Attempt != 0 ||
-		!strings.Contains(logs[0].Text, tail) || !strings.Contains(logs[0].Text, detail) {
+		!strings.Contains(logs[0].Text, tail) || !strings.Contains(logs[0].Text, detail) || !strings.Contains(logs[0].Text, "1.5s") {
 		t.Fatalf("expected one retained installer log after replay: %+v, %v", logs, err)
 	}
 	if got := e.job(disabled.ID); got.Losses != 1 {
@@ -2249,7 +2571,7 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	staleFor = id
 	fail(host, id, 2)
 	if logs, err := e.q.Logs(e.ctx, j.ID, 0); err != nil || len(logs) != 2 ||
-		strings.Contains(logs[1].Text, tail) || !strings.Contains(logs[1].Text, detail) {
+		strings.Contains(logs[1].Text, tail) || !strings.Contains(logs[1].Text, detail) || !strings.Contains(logs[1].Text, "2.5s") {
 		t.Fatalf("incorrect log receipt match: %+v, %v", logs, err)
 	}
 	host, id = selectBuild()
@@ -2267,7 +2589,7 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 		}
 	}
 	if err != nil || !slices.ContainsFunc(history.Entries, func(entry contract.LedgerEntry) bool {
-		return entry.Attempt == 0 && entry.State == "queued" && strings.Contains(entry.Reason, detail+": "+reason)
+		return entry.Attempt == 0 && entry.State == "queued" && strings.Contains(entry.Reason, detail+": "+reason) && strings.Contains(entry.Reason, "3.5s")
 	}) {
 		t.Fatalf("missing prewarm finding in attempt-0 history: %+v, %v", history, err)
 	}
@@ -2464,28 +2786,70 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 	}
 }
 
+func TestIsolatedSubmissionUsesWorkerDiskEvidence(t *testing.T) {
+	const gib = 1 << 30
+	e := newEnv(t)
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
+			Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: 6 * gib},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+	c := contract.Checkin{Machine: "mac", Session: "session", Inventory: &inv,
+		Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), FreeCPUs: 8,
+			Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
+				TotalBytes: 50 * gib, FreeBytes: 50 * gib, RoomBytes: 10 * gib, LentBytes: 10 * gib}}}}
+	report := func() {
+		t.Helper()
+		if _, err := e.q.Checkin(e.ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report()
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: spec("cold")}); err == nil || !strings.Contains(err.Error(), "storage reservation too small") {
+		t.Fatalf("cold image requires 12 GiB: %v", err)
+	}
+	c.Ready = []string{"isolated"}
+	report()
+	e.submit(spec("cached"))
+	c.Ready = nil
+	c.BuildStaging = map[string]uint64{"isolated": 4 * gib}
+	report()
+	e.submit(spec("measured"))
+}
+
 func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {
 		name     string
 		estimate uint64
+		targeted bool
 	}{
 		{name: "small"},
 		{name: "large", estimate: 5 * gib},
+		{name: "target-aware", estimate: 5 * gib, targeted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
 			e.cfg.Planner = plan.New()
 			e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+				target := contract.ExecutionTarget{OS: "darwin", Arch: "arm64"}
+				r := &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: tc.estimate}
+				if tc.targeted {
+					r.TargetStaging = map[contract.ExecutionTarget]uint64{target: gib}
+				}
 				return []contract.Variant{{
-					Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, CPUCores: 1,
-					Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: tc.estimate},
+					Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, Environment: r,
 				}}, nil
 			}
 			e.reopen()
 			inv := inventory
 			inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
 			inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+			inv.TargetedIsolatedStaging = true
 			req := contract.Checkin{Machine: "mac", Session: "session", Inventory: &inv, Prewarm: true,
 				PrewarmReceipts: true, BuildStaging: map[string]uint64{},
 				Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}},
@@ -2505,19 +2869,37 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 			j := e.submit(s)
 			e.tick()
 			reply := check()
-			if tc.estimate == 0 {
+			if tc.estimate == 0 || tc.targeted {
 				if reply.PrepareID == "" || reply.PrepareKey != "isolated" {
 					t.Fatalf("small recipe did not get a build receipt with 8 GiB above the floor: %+v", reply)
 				}
+				if tc.targeted && (reply.Recipe == nil || reply.Recipe.StagingEstimate != gib) {
+					t.Fatalf("preparation did not carry the worker's cold estimate: %+v", reply.Recipe)
+				}
+				elapsed := 3500 * time.Millisecond
 				req.BuildStaging = map[string]uint64{"isolated": 5 * gib}
 				req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {
-					State: contract.EnvironmentFailed, PrepareID: reply.PrepareID,
+					State: contract.EnvironmentFailed, PrepareID: reply.PrepareID, BuildElapsed: &elapsed,
 					Cause: &contract.Cause{Operation: "environment", Class: contract.BuildReservationGrew,
-						Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticDiskLimit},
+						Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticDiskLimit),
+						Code:   contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticDiskLimit},
 				}}
 				check()
 				e.tick()
 				reply = check()
+				got := e.job(j.ID)
+				cause := got.ExecutionCause
+				if !cause.BuildDiskReservationGrew() || cause.BuildSeconds == nil || *cause.BuildSeconds != elapsed.Seconds() ||
+					got.Attempt != 0 || got.InfrastructureRetries != 0 {
+					t.Fatalf("lost reservation correction or charged a retry: %+v", got)
+				}
+				history, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
+				must(t, err)
+				if !slices.ContainsFunc(history.Entries, func(entry contract.LedgerEntry) bool {
+					return entry.Attempt == 0 && strings.Contains(entry.Reason, cause.DetailCode) && strings.Contains(entry.Reason, "3.5s")
+				}) {
+					t.Fatalf("missing disk correction in history: %+v", history.Entries)
+				}
 			}
 			if reply.PrepareID != "" || reply.DiskNeed["root"] != 10*gib {
 				t.Fatalf("large reservation should wait for disk: %+v", reply)
@@ -3020,6 +3402,22 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 	if _, err := e.q.SetPolicy(e.ctx, []byte("version: 1\ntiers: []\nbogus: 1\n"), 1); err == nil {
 		t.Fatal("unknown field accepted")
 	}
+	hold := "version: 1\nextension_device_holds:\n  - {machine: m, identity: card, digest: "
+	if _, err := e.q.SetPolicy(e.ctx, []byte(hold+"partial}"), 1); err == nil {
+		t.Fatal("partial digest accepted")
+	}
+	digest := strings.Repeat("a", 64)
+	if _, err := e.q.SetPolicy(e.ctx, []byte(hold+digest+"}"), 1); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	current, _, err := e.q.Policy(e.ctx)
+	if err != nil || !current.DeviceHeld("m", contract.Device{Identity: "card"}, &contract.JobView{}, &contract.Variant{Extension: digest}) {
+		t.Fatalf("lost hold on restart: %+v %v", current, err)
+	}
+	if _, err := e.q.SetPolicy(e.ctx, doc, current.Revision); err != nil {
+		t.Fatal(err)
+	}
 	j := e.submit(spec("x"))
 	e.q.Cancel(e.ctx, j.ID)
 	page, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 10)
@@ -3175,14 +3573,16 @@ func TestHostProfilePreparation(t *testing.T) {
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{
-			Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, CPUCores: 1,
-			Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"},
+			Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
+			Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: 5 << 30,
+				TargetStaging: map[contract.ExecutionTarget]uint64{{OS: "darwin", Arch: "arm64"}: 2 << 30}},
 		}}, nil
 	}
 	e.reopen()
 	inv := inventory
 	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
 	inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+	inv.TargetedIsolatedStaging = true
 	req := contract.Checkin{Machine: "mac", Session: "s", Inventory: &inv, Prewarm: true, PrewarmReceipts: true, SupportsSharedHost: true,
 		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
 			{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
@@ -3210,7 +3610,6 @@ func TestHostProfilePreparation(t *testing.T) {
 	req.Ready = []string{"isolated"}
 	req.Cached = []string{"old"}
 	req.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 64 << 30, FreeBytes: 44 << 30, RoomBytes: 4 << 30, LentBytes: 24 << 30}}
-	req.BuildStaging = map[string]uint64{"isolated": 2 << 30}
 	check()
 	s := spec("x")
 	s.Class = "production"
@@ -3237,7 +3636,8 @@ func TestHostProfilePreparation(t *testing.T) {
 	r := check()
 	d := find(r, contract.ActStart)
 	if !r.NoRetainedData || d == nil || !d.Launch.NoRetainedData || d.Launch.WorkerData != contract.WorkerDataEphemeral ||
-		d.Launch.CacheOnly || d.Launch.RetainEnvironment || d.Launch.Variant.MinScratch != 4<<30 || !d.Launch.Variant.UsesIsolatedImages() {
+		d.Launch.CacheOnly || d.Launch.RetainEnvironment || d.Launch.Variant.MinScratch != 4<<30 || !d.Launch.Variant.UsesIsolatedImages() ||
+		d.Launch.Variant.Environment.StagingEstimate != 2<<30 {
 		t.Fatalf("wanted a private, on-demand build: %+v", r)
 	}
 	// The installer learned a larger staging requirement on this grant.
@@ -4311,6 +4711,11 @@ func TestEphemeralDependentPieceAbandonedAttemptReceipt(t *testing.T) {
 	e.blobs.add(ref(7))
 	up := e.start("m1", "s")
 	must(t, e.complete("m1", "s", up, true, "", contract.FileManifest{"out.txt": ref(7)}))
+	for _, id := range []string{pj.ID, child} {
+		if ready := e.job(id).Dependency.ReadyAt; ready == nil || !ready.Equal(e.clock.Now()) {
+			t.Fatalf("%s missing inherited binding time: %v", id, ready)
+		}
+	}
 	e.checkin("m1", "s")
 	e.tick()
 	d := find(e.checkin("m1", "s"), contract.ActStart)

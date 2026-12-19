@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""The quick gate keeps its v7 smoke tests and picks up changed consumers."""
+"""Check consumer selection and conservative fallbacks across gate modes."""
 
 import importlib.util
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -43,29 +44,92 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(len(selected), 7)
         self.assertTrue(all(pattern == "." for pattern in selected.values()))
 
+    def test_quick_checks_edited_tools_and_executable_docs(self):
+        for path, suite in (("scripts/dev.py", "@dev"),
+                            ("skills/mycelium/scripts/go-cache-seed.py", "@go-cache-seed"),
+                            ("docs/operations.md", "@python-client"),
+                            ("docs/v7/pipelines.md", "v7/author")):
+            with self.subTest(path=path):
+                self.assertIn(suite, self.selection([path]))
+
 
 class PullRequestSelectorTests(unittest.TestCase):
-    def selection(self, paths):
-        packages = [
+    def selection(self, *paths):
+        packages = [f"mycelium/{name}|||" for name in (
+            "docs/schemas", "v7/api", "v7/author", "v7/contract", "v7/env", "v7/files",
+            "v7/internal/paged", "v7/internal/command", "v7/plan", "v7/scenario", "v7/store",
+        )] + [
+            "mycelium/skills|||",
+            "mycelium/v7/cli|mycelium/skills||",
+            "mycelium/v7/cmd|mycelium/v7/cli||",
             "mycelium/v7/core|mycelium/v7/store||",
-            "mycelium/v7/store|||",
             "mycelium/v7/worker||mycelium/v7/core|",
-            "mycelium/v7/plan|||",
+            "mycelium/v7/contract/pinned|mycelium/docs/schemas||",
+            "mycelium/v7/dev|||mycelium/v7/contract/pinned",
         ]
-        with patch.object(selector, "output", side_effect=[paths, packages]):
-            return selector.pr_packages("base")
+        with patch.object(selector, "output", return_value=packages):
+            return selector.pr_suites(paths)
 
     def test_test_only_changes_do_not_affect_importers(self):
-        self.assertEqual(self.selection(["v7/store/store_test.go"]), ["v7/store"])
+        self.assertEqual(self.selection("v7/store/store_test.go"), ["v7/store"])
 
     def test_source_changes_follow_transitive_and_test_imports(self):
-        self.assertEqual(self.selection(["v7/store/store.go"]),
+        self.assertEqual(self.selection("v7/store/store.go"),
                          ["v7/core", "v7/dev", "v7/scenario", "v7/store", "v7/worker"])
 
-    def test_changes_with_unknown_impact_run_every_suite(self):
-        for paths in ([], ["go.mod"], ["v7/removed/example.go"], ["docs/schemas/example.json"]):
-            with self.subTest(paths=paths):
-                self.assertIsNone(self.selection(paths))
+    def test_prose_and_executable_documents_have_distinct_consumers(self):
+        self.assertEqual(self.selection("README.md", "docs/assets/how-it-works.svg"), [])
+        self.assertEqual(self.selection("docs/v7/pipelines.md"), ["v7/author"])
+        for path in ("docs/operations.md", "examples/quickstart-input/hello.txt"):
+            self.assertEqual(self.selection(path), ["@python-client"])
+
+    def test_embedded_skill_reaches_go_consumers_and_executable_guides_reach_python(self):
+        self.assertEqual(self.selection("skills/mycelium/SKILL.md"),
+                         ["skills", "v7/cli", "v7/cmd", "v7/dev", "v7/scenario"])
+        self.assertEqual(self.selection("skills/mycelium/references/quickstart.md"),
+                         ["@python-client", "skills", "v7/cli", "v7/cmd", "v7/dev", "v7/scenario"])
+        self.assertEqual(self.selection("v7/cli/cli_test.go"), ["v7/cli"])
+
+    def test_schemas_follow_imports_and_direct_fixture_readers(self):
+        self.assertEqual(self.selection("docs/schemas/job-v2.schema.json"), [
+            "docs/schemas", "v7/api", "v7/contract", "v7/contract/pinned", "v7/dev", "v7/scenario",
+        ])
+        self.assertEqual(self.selection("v7/contract/pinned/examples/r6.77_error-job-unknown.json"),
+                         ["v7/contract/pinned", "v7/dev", "v7/scenario"])
+        self.assertEqual(self.selection("docs/schemas/examples/error-job-unknown.json"),
+                         ["v7/api", "v7/contract", "v7/internal/paged", "v7/scenario"])
+
+    def test_go_tests_that_read_fixtures_or_run_python_are_selected(self):
+        self.assertEqual(self.selection("v7/author/testdata/golden/r677.json"), ["v7/author", "v7/env"])
+        self.assertEqual(self.selection("clients/python/src/mycelium/checkpoint.py"),
+                         ["@python-client", "v7/files", "v7/internal/command", "v7/scenario"])
+        self.assertIn("v7/internal/command", self.selection("v7/contract/job.go"))
+
+    def test_unknown_or_gate_changes_run_every_suite_even_in_a_mixed_diff(self):
+        for path in ("go.mod", "v7/removed/example.go", "docs/schemas/example.json",
+                     "scripts/gate-related.py", "deploy/myce.service"):
+            with self.subTest(path=path):
+                self.assertIsNone(self.selection("docs/operations.md", path))
+
+    def test_missing_base_and_import_graph_fail_open(self):
+        with patch.object(selector.subprocess, "check_output", side_effect=subprocess.CalledProcessError(128, "git")):
+            self.assertIsNone(selector.pr_packages("missing"))
+        with patch.object(selector, "pr_paths", return_value=["v7/cli/skill.go"]), \
+                patch.object(selector, "output", return_value=[]):
+            self.assertIsNone(selector.pr_packages("base"))
+
+    def test_diff_status_controls_fallback(self):
+        for raw, expected in (
+                (b"", None),
+                (b":100644 100644 a b M\0docs/operations.md\0", ["@python-client"]),
+                (b":000000 100644 a b A\0docs/path with spaces\nand newline.md\0", []),
+                (b":100644 000000 a b D\0docs/operations.md\0", None),
+                (b":100644 100755 a b M\0docs/operations.md\0", None),
+                (b":000000 120000 a b A\0docs/operations.md\0", None),
+        ):
+            with self.subTest(raw=raw), patch.object(selector.subprocess, "check_output", return_value=raw) as git:
+                self.assertEqual(selector.pr_packages("base"), expected)
+                self.assertIn("--no-renames", git.call_args.args[0])
 
 
 class ReleaseSelectorTests(unittest.TestCase):

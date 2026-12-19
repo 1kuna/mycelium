@@ -417,13 +417,45 @@ func TestPlacementRequiresReportedTools(t *testing.T) {
 	j := cpuJob("j", 1, 1)
 	j.Variants[0].Tools = []string{"tar"}
 	m := node("a", 8, 32)
+	j.LegacyPlan = true
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); p.Reasons[j.ID].Code != contract.ReasonCantRunAnywhere {
+		t.Fatalf("legacy replay changed the recorded tool refusal: %+v", p)
+	}
+	j.LegacyPlan = false
 	for _, checked := range [][]string{nil, {"tar"}} {
 		m.Inventory.ToolsAsked = checked
-		if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) != nil {
+		p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+		if startOf(p, j.ID) != nil {
 			t.Fatalf("started without a reported tool (checked %v): %+v", checked, p)
 		}
+		want := contract.ReasonPreparing
+		if len(checked) != 0 {
+			want = contract.ReasonCantRunAnywhere
+		}
+		if reason := p.Reasons[j.ID]; reason.Code != want || !strings.Contains(reason.Detail, "tar") {
+			t.Fatalf("checked %v: want %s for tar, got %+v", checked, want, reason)
+		}
 	}
-	m.Inventory.Tools = []string{"tar"}
+	lane := m.Inventory.ExecutionLanes()[0]
+	lane.ToolProbeFailed = true
+	lane.ToolsAsked = nil
+	m.Inventory.Lanes = []contract.ExecutionLane{lane}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	reason := p.Reasons[j.ID]
+	if len(p.Starts) != 0 || reason.Owner != contract.OwnerOperator || !strings.Contains(reason.Detail, "PATH check for tar") || !strings.Contains(reason.Next, "guest service") {
+		t.Fatalf("unanswered lane probe: %+v", p)
+	}
+	m.Inventory.Lanes[0].ToolProbeFailed = false
+	m.Inventory.Lanes[0].Tools = []string{"tar"}
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) == nil {
+		t.Fatalf("recovered lane did not start queued job: %+v", p)
+	}
+	m.Inventory.Lanes = nil
+	j.Variants[0].Tools = []string{"zip", "tar"}
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); p.Reasons[j.ID].Code != contract.ReasonCantRunAnywhere {
+		t.Fatalf("unchecked zip hid a confirmed missing tar: %+v", p)
+	}
+	m.Inventory.Tools = []string{"tar", "zip"}
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) == nil {
 		t.Fatalf("did not start with the tool reported: %+v", p)
 	}
@@ -617,6 +649,62 @@ func TestTailRule(t *testing.T) {
 		known(&j, "slow", 0, 60*time.Minute, 5*time.Minute, 1)
 		return j
 	}
+	t.Run("command ran before first report", func(t *testing.T) {
+		host := node("fast", 4, 32)
+		holder := cpuJob("delayed", 4, 4)
+		known(&holder, host.ID, 0, 20*time.Minute, time.Minute, 1)
+		run(&host, &holder, t0)
+		holder.Running.RunBeforeReport = 15 * time.Minute
+		host.Running[0] = *holder.Running
+		dependent := cpuJob("dependent", 1, 1)
+		dependent.Ready, dependent.Upstream = false, holder.ID
+		p := planChecked(t, snapshot([]contract.MachineView{host, slow}, holder, dependent, work("j")))
+		for _, id := range []string{"j", dependent.ID} {
+			if r := p.Reasons[id]; r.By == nil || !r.By.Equal(t0.Add(5*time.Minute)) {
+				t.Errorf("%s: want opening in five minutes, got %+v", id, r)
+			}
+		}
+	})
+	t.Run("setup still in progress", func(t *testing.T) {
+		holder := cpuJob("launching", 4, 4)
+		host := node("fast", 4, 32)
+		run(&host, &holder, t0.Add(-time.Minute))
+		holder.Running.Launching = true
+		host.Running[0] = *holder.Running
+		known(&holder, host.ID, 0, 10*time.Minute, time.Minute, 1)
+		dependent := cpuJob("dependent", 1, 1)
+		dependent.Ready, dependent.Upstream = false, holder.ID
+		plan := func(setup time.Duration) contract.Plan {
+			// Current inventory is warm. Use only the setup priced at grant.
+			holder.Running.ForecastStart = time.Time{}
+			if setup != contract.Unknown {
+				holder.Running.ForecastStart = holder.Running.StartedAt.Add(setup)
+			}
+			host.Running[0] = *holder.Running
+			return planChecked(t, snapshot([]contract.MachineView{host, slow}, holder, dependent, work("j")))
+		}
+		// The grant is one minute old. Nine more minutes of setup and ten
+		// of execution remain before either the host or the output is ready.
+		p := plan(10 * time.Minute)
+		for _, id := range []string{"j", dependent.ID} {
+			if r := p.Reasons[id]; r.By == nil || !r.By.Equal(t0.Add(19*time.Minute)) {
+				t.Errorf("%s: wrong opening during setup: %+v", id, r)
+			}
+		}
+		for _, setup := range []time.Duration{time.Hour, contract.Unknown, 30 * time.Second} {
+			p = plan(setup)
+			if start := startOf(p, "j"); start == nil || start.Machine != slow.ID {
+				t.Errorf("setup %v: left free peer idle: %+v", setup, p.Reasons["j"])
+			}
+		}
+		holder.LegacyPlan = true
+		p = plan(time.Hour)
+		for _, id := range []string{"j", dependent.ID} {
+			if r := p.Reasons[id]; r.By == nil || !r.By.Equal(t0.Add(9*time.Minute)) {
+				t.Errorf("%s: legacy opening changed: %+v", id, r)
+			}
+		}
+	})
 	p := planChecked(t, snapshot([]contract.MachineView{fast, slow}, busy, work("j")))
 	r := p.Reasons["j"]
 	if r.Code != contract.ReasonFasterElsewhere || r.Machine != "fast" || !r.By.Equal(t0.Add(5*time.Minute)) {
@@ -699,9 +787,19 @@ func TestPriorityAcrossProjectsAndDevices(t *testing.T) {
 	s.Jobs[0].Priority = "low"
 	s.Jobs[0].ReplicaDrain = time.Minute
 	s.Machines[0].Running[0].Class = "interactive"
-	if p := planChecked(t, s); len(p.Stops) != 0 {
-		t.Fatalf("ordinary work interrupted interactive: %+v", p.Stops)
+	p = planChecked(t, s)
+	if len(p.Stops) != 0 || len(p.Starts) != 0 {
+		t.Fatalf("ordinary work interrupted interactive: %+v", p)
 	}
+	if detail := p.Reasons[test.ID].Detail; !strings.Contains(detail, "held by interactive low") ||
+		!strings.Contains(detail, "needs capacity on pinned device cuda:0") {
+		t.Fatalf("missing pinned device constraint: %q", detail)
+	}
+	s.Jobs[2].LegacyPlan = true
+	if detail := planChecked(t, s).Reasons[test.ID].Detail; !strings.Contains(detail, "1 free cuda card") {
+		t.Fatalf("legacy wait changed: %q", detail)
+	}
+	s.Jobs[2].LegacyPlan = false
 	s.Jobs[2].Class = "production"
 	if p := planChecked(t, s); len(p.Stops) != 1 || p.Stops[0].Grace != time.Minute+m.Allowance {
 		t.Fatalf("lost interactive grace: %+v", p.Stops)
@@ -1877,13 +1975,13 @@ func TestDeliveryDeficits(t *testing.T) {
 			m.Sample.Pools[1].FreeBytes = 10 * gb
 		}, ""},
 		{"builder", func(m *contract.MachineView) { m.Sample.Pools[0].FreeBytes = 11*gb - 1 }, "memory:"},
-		{"card", func(m *contract.MachineView) { m.Sample.Pools[1].FreeBytes = 10*gb - 1 }, "1 free cuda card"},
+		{"card", func(m *contract.MachineView) { m.Sample.Pools[1].FreeBytes = 10*gb - 1 }, "needs capacity on 1 cuda card"},
 		{"cores", func(m *contract.MachineView) { m.Sample.FreeCPUs = 1 }, "cores:"},
 		{"slot", func(m *contract.MachineView) { m.Sample.DarwinJobsUnavailable = []contract.AttemptRef{{}} }, "plain macOS"},
 		{"volume", func(m *contract.MachineView) {
 			m.Sample.Disk = append(m.Sample.Disk, contract.DiskVolume{ID: "work", TotalBytes: 100 * gb, FreeBytes: 2*gb - 1, RoomBytes: gb - 1, LentBytes: 99 * gb})
 		}, "room in the storage reservation"},
-		{"exclusive", func(m *contract.MachineView) { m.Running[0].Whole = true }, "1 free cuda card"},
+		{"exclusive", func(m *contract.MachineView) { m.Running[0].Whole = true }, "needs capacity on 1 cuda card"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			report := m
@@ -2027,5 +2125,178 @@ func TestOpaquePreparationFailureWaitsForWorkerRepair(t *testing.T) {
 	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
 	if p.Prewarm[m.ID] != j.Variants[0].Environment {
 		t.Fatalf("the new session did not make the recipe eligible: %+v", p.Prewarm)
+	}
+}
+
+func TestProductionParityOnConcreteKind(t *testing.T) {
+	m := node("a", 8, 32, card{"cuda:0", "cuda", 16})
+	j := cardJob("render", "cuda", 1, 1, 1, 4)
+	j.Class = "production"
+	j.Variants[0].Target.Arch = ""
+	s := snapshot([]contract.MachineView{m}, j)
+	s.Jobs[0].ParityKinds = []string{"linux,x86,cuda"}
+	st := startOf(planChecked(t, s), j.ID)
+	if st == nil {
+		t.Fatal("approved execution kind did not start")
+	}
+	for _, kinds := range [][]string{{}, {"linux/arm64/cuda", "cpu"}} {
+		s.Jobs[0].ParityKinds = kinds
+		p := planChecked(t, s)
+		r := p.Reasons[j.ID]
+		if len(p.Starts) != 0 || r.Code != contract.ReasonParityRequired || r.Owner != contract.OwnerYou ||
+			!strings.Contains(r.Detail, "linux/amd64/cuda") || !strings.Contains(r.Next, "myce parity add") {
+			t.Fatalf("missing production approval: %+v", r)
+		}
+		if why, _ := NewDelivery(t0, s.Policy, m, s.Jobs).Check(*st); why != contract.ReasonParityRequired {
+			t.Fatalf("withdrawn approval before first delivery: %q", why)
+		}
+	}
+	peer := node("b", 8, 32, card{"cuda:0", "cuda", 16})
+	peer.Inventory.Kind.Arch = "arm64"
+	peer.Off = "maintenance"
+	s.Machines = append(s.Machines, peer)
+	if r := planChecked(t, s).Reasons[j.ID]; r.Code != contract.ReasonMachineOff || r.Machine != peer.ID {
+		t.Fatalf("approval request hid maintenance on approved machine: %+v", r)
+	}
+	s.Machines[1].Off = ""
+	if st := startOf(planChecked(t, s), j.ID); st == nil || st.Machine != peer.ID {
+		t.Fatalf("expected start on approved peer, got %+v", st)
+	}
+}
+
+func TestFailedQualificationOnShardSet(t *testing.T) {
+	m := node("a", 8, 32, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16}, card{"cuda:2", "cuda", 16})
+	j := cardJob("shards", "cuda", 1, 1, 1, 24)
+	j.Variants[0].Extension = strings.Repeat("a", 64)
+	j.Variants[0].Shardable = true
+	s := snapshot([]contract.MachineView{m}, j)
+	first := startOf(planChecked(t, s), j.ID)
+	if first == nil || !slices.Equal(first.Devices, []string{"cuda:0", "cuda:1"}) {
+		t.Fatalf("baseline: %+v", first)
+	}
+	checked := j.Variants[0]
+	checked.Cards = 2
+	key := contract.FailedKey(checked) + "/"
+	s.Machines[0].Ready = []string{key + `["cuda:0","cuda:1"]`}
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*first); why != contract.CauseQualificationFailed {
+		t.Fatalf("stale offer: %q", why)
+	}
+	s.Machines[0].Ready = append(s.Machines[0].Ready, key+`["cuda:0","cuda:2"]`)
+	if st := startOf(planChecked(t, s), j.ID); st == nil || !slices.Equal(st.Devices, []string{"cuda:1", "cuda:2"}) {
+		t.Fatalf("remaining pair: %+v", st)
+	}
+	s.Machines[0].Ready = append(s.Machines[0].Ready, key+`["cuda:1","cuda:2"]`)
+	if got := planChecked(t, s).Reasons[j.ID]; got.Code != contract.ReasonCantRunAnywhere || !strings.Contains(got.Detail, "qualification") {
+		t.Fatalf("all pairs failed: %+v", got)
+	}
+	s.Jobs[0].Recheck = true
+	if st := startOf(planChecked(t, s), j.ID); st == nil {
+		t.Fatal("explicit recheck blocked")
+	}
+}
+
+func TestExtensionDeviceHold(t *testing.T) {
+	m := node("a", 8, 32, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
+	t.Run("resident requires an identifiable card", func(t *testing.T) {
+		host := m
+		host.Inventory.ResidentStages = true
+		host.Inventory.Devices = slices.Clone(m.Inventory.Devices)
+		host.Inventory.Devices[0].Identity = ""
+		host.Inventory.Devices[1].Identity = "right"
+		for i := range host.Inventory.Devices {
+			host.Inventory.Devices[i].Fingerprint = "model"
+		}
+		job := cardJob("resident", "cuda", 1, 1, 1, 4)
+		job.ResidentStage = true
+		job.PinDevice = "cuda:0"
+		s := snapshot([]contract.MachineView{host}, job)
+		if st := startOf(planChecked(t, s), job.ID); st != nil {
+			t.Fatalf("offered unidentified device: %+v", st)
+		}
+		s.Jobs[0].PinDevice = ""
+		if st := startOf(planChecked(t, s), job.ID); st == nil || !slices.Equal(st.Devices, []string{"cuda:1"}) {
+			t.Fatalf("missed identified sibling: %+v", st)
+		}
+	})
+	m.Inventory.Devices[0].Identity = "left"
+	m.Inventory.Devices[1].Identity = "right"
+	digest := strings.Repeat("a", 64)
+	j := cardJob("retry", "cuda", 1, 1, 1, 4)
+	j.Variants[0].Extension = digest
+	j.PinDevice = "cuda:0"
+	s := snapshot([]contract.MachineView{m}, j)
+	st := startOf(planChecked(t, s), j.ID)
+	if st == nil {
+		t.Fatal("missing baseline start")
+	}
+	s.Machines[0].Ready = []string{contract.FailedKey(j.Variants[0]) + "/cuda:0"}
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.CauseQualificationFailed {
+		t.Fatalf("failed check after planning: %q", why)
+	}
+	s.Jobs[0].PinDevice = ""
+	if next := startOf(planChecked(t, s), j.ID); next == nil || !slices.Equal(next.Devices, []string{"cuda:1"}) {
+		t.Fatalf("failed check blocked healthy sibling: %+v", next)
+	}
+	s.Machines[0].Ready = nil
+	s.Jobs[0].PinDevice = "cuda:0"
+	s.Policy.ExtensionDeviceHolds = []contract.ExtensionDeviceHold{{Machine: m.ID, Identity: "left", Digest: digest}}
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonExtensionDeviceHold {
+		t.Fatalf("stale first offer: %q", why)
+	}
+	if r := planChecked(t, s).Reasons[j.ID]; r.Code != contract.ReasonExtensionDeviceHold || !strings.Contains(r.Next, "policy") {
+		t.Fatalf("pinned retry: %+v", r)
+	}
+	s.Jobs[0].PinDevice = ""
+	if next := startOf(planChecked(t, s), j.ID); next == nil || !slices.Equal(next.Devices, []string{"cuda:1"}) {
+		t.Fatalf("sibling: %+v", next)
+	}
+	busy := cardJob("active", "cuda", 1, 1, 1, 4)
+	busy.Variants[0].Extension = digest
+	run(&m, &busy, t0, "cuda:0")
+	other := cardJob("other", "cuda", 1, 1, 1, 4)
+	other.Variants[0].Extension = strings.Repeat("b", 64)
+	other.PinDevice = "cuda:0"
+	mixed := snapshot([]contract.MachineView{m}, busy, other)
+	mixed.Policy = s.Policy
+	pl := planChecked(t, mixed)
+	if len(pl.Stops) != 0 || startOf(pl, other.ID) == nil {
+		t.Fatalf("unrelated digest or active custody affected: %+v", pl)
+	}
+	window := &s.Policy.ExtensionDeviceHolds[0]
+	window.QualificationOnly = true
+	s.Jobs[0].PinDevice = "cuda:0"
+	s.Jobs[0].Variants[0].Exclusive = true
+	if st := startOf(planChecked(t, s), j.ID); st != nil {
+		t.Fatalf("ordinary exclusive job entered qualification window: %+v", st)
+	}
+	s.Jobs[0].Recheck = true
+	st = startOf(planChecked(t, s), j.ID)
+	if st == nil || !st.Whole || !slices.Equal(st.Devices, []string{"cuda:0"}) {
+		t.Fatalf("reserved check: %+v", st)
+	}
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != "" {
+		t.Fatalf("reserved check refused: %s", why)
+	}
+	s.Jobs[0].CheckIdentity = "left"
+	s.Machines[0].Inventory.Devices[0].Identity = "replacement"
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonExtensionDeviceHold {
+		t.Fatalf("remapped delivery: %s", why)
+	}
+	if next := startOf(planChecked(t, s), j.ID); next != nil {
+		t.Fatalf("retry qualified a replacement: %+v", next)
+	}
+	s.Machines[0].Inventory.Devices[0].Identity = "left"
+	s.Jobs[0].CheckIdentity = ""
+	window.Digest = other.Variants[0].Extension
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonExtensionDeviceHold {
+		t.Fatalf("stale check admitted: %s", why)
+	}
+	window.Digest, window.QualificationOnly = digest, false
+	s.Jobs[0].Recheck, s.Jobs[0].PinDevice = false, ""
+	s.Jobs[0].Variants[0].Exclusive = false
+	s.Machines[0].Inventory.Devices[0].Identity = "right"
+	s.Machines[0].Inventory.Devices[1].Identity = "left"
+	if next := startOf(planChecked(t, s), j.ID); next == nil || !slices.Equal(next.Devices, []string{"cuda:0"}) {
+		t.Fatalf("renumbered: %+v", next)
 	}
 }

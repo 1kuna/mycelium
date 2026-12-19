@@ -214,6 +214,11 @@ func (q *Queue) livePieces(j *store.Job) family {
 		}
 	}
 	f.live = map[string]bool{}
+	for _, p := range f.pieces {
+		if q.holdsPipelineItem(nil, q.jobs[p.id]) {
+			f.live[p.id] = true
+		}
+	}
 	for _, a := range q.attempts {
 		f.live[a.Ref.Job] = true
 	}
@@ -329,7 +334,15 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			out.Copies = append(out.Copies, attemptCopy(j.Checkpoint, a))
 		}
 	}
+	if pipelineTask(j) && j.Attempt > 0 {
+		a := j.Pipeline.Attempts[j.Attempt-1]
+		out.Machine, out.AssignedAt, out.StartedAt = a.Machine, &a.LeasedAt, a.Timing.StartedAt
+		out.ReleaseConfirmed = !q.holdsPipelineItem(nil, j)
+	}
 	if cur != nil {
+		if pipelineResident(j) {
+			out.Pipeline.ReadyAt = cur.PipelineReadyAt
+		}
 		current(&out, j.Checkpoint, cur)
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
@@ -503,7 +516,9 @@ func (q queueView) history(out contract.Job, ck *store.Checkpoint, lastGranted i
 func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	out.Machine, out.Session, out.AllocatedDevices = cur.Machine, cur.Session, cur.Devices
 	out.AssignedAt, out.StartedAt = tptr(cur.GrantedAt), cur.StartedAt
+	out.WorkerStartedAt = cur.WorkerStartedAt
 	out.ReleaseConfirmed = !cur.Live()
+	out.WorkerSetup = cur.WorkerSetup
 	out.EnvironmentView = cur.EnvironmentView
 	if out.EnvironmentView == nil && cur.Deletion != nil {
 		out.EnvironmentView = cur.Deletion.EnvironmentView
@@ -557,27 +572,31 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if j.State == contract.StateStopping && r != nil && r.Code != contract.ReasonReleasing {
 		return nil
 	}
+	if r == nil {
+		return q.pipelineWaitReason(j)
+	}
+	if q.planPolicyRevision != q.policy.Revision {
+		r.VariantAdvice = nil
+	}
 	return r
 }
 
 // IdleRelease offers a voluntary drain, never an advance on freed capacity.
-func (q *Queue) IdleRelease(engines []contract.IdleEngine) contract.IdleRelease {
+func (q *Queue) IdleRelease(ctx context.Context, engines []contract.IdleEngine) contract.IdleRelease {
+	return q.idleRelease(ctx, engines, nil)
+}
+
+func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, current func() bool) contract.IdleRelease {
 	q.mu.Lock()
 	s, est := q.snapshot(), q.estimator
-	q.evmu.Lock()
-	seq := q.lastSeq
-	q.evmu.Unlock()
+	version := q.placementVersion.Load()
 	q.mu.Unlock()
 	if est != nil {
 		fillEstimates(&s, est)
 	}
-	advice := plan.IdleRelease(s, engines)
-	q.evmu.Lock()
-	defer q.evmu.Unlock()
-	if q.lastSeq != seq {
-		return contract.IdleRelease{}
-	}
-	return advice
+	return plan.IdleRelease(s, engines, func() bool {
+		return ctx.Err() == nil && q.placementVersion.Load() == version && (current == nil || current())
+	})
 }
 
 // View is a consistent read of current facts and the latest plan, plus
@@ -725,6 +744,11 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
 		CompletionTarget: j.Notify, Hold: j.LastHold, PieceHolds: j.PieceHolds,
 	}
+	out.PipelineTasks = j.PipelineTasks
+	if j.Pipeline != nil {
+		member := j.Pipeline.PipelineJob
+		out.Pipeline = &member
+	}
 	out.Spec.JobPriority = cmp.Or(j.Priority, "normal")
 	if j.State.Terminal() {
 		out.FilesExpired = q.expired(j)
@@ -747,6 +771,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}, Concurrency: 1}
 	}
 	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 ||
+		j.State == contract.StateFailed && (pipelineTask(j) || len(j.PipelineTasks) != 0) ||
 		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired {
 		out.Next = out.FailureAction()
 	}
@@ -775,7 +800,7 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	seq := q.lastSeq
 	q.evmu.Unlock()
 	q.mu.Unlock()
-	ids, err := waitForJobs(ctx, q.clock, q.Events, seq, r, reply)
+	ids, err := waitForJobs(ctx, q.clock, q.Events, seq, r, reply.WaitReply)
 	if err != nil {
 		return contract.WaitReply{}, err
 	}
@@ -784,9 +809,27 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	return q.finishWait(reply, err)
 }
 
-func (q *Queue) finishWait(reply contract.WaitReply, err error) (contract.WaitReply, error) {
+type waitSnapshot struct {
+	contract.WaitReply
+	// Only standalone waits defer attempt reads until after releasing q.mu.
+	diagnostics map[int]contract.AttemptRef
+}
+
+func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, error) {
 	ports := q.portAdvice
 	q.mu.Unlock()
+	if len(reply.diagnostics) > 0 {
+		err = q.db.Read(func(tx *store.Tx) error {
+			for i, ref := range reply.diagnostics {
+				action, err := retainedAction(tx, ref)
+				if err != nil {
+					return err
+				}
+				reply.Jobs[i].Next = action
+			}
+			return nil
+		})
+	}
 	if ports != nil {
 		for i := range reply.Jobs {
 			j := &reply.Jobs[i]
@@ -795,18 +838,38 @@ func (q *Queue) finishWait(reply contract.WaitReply, err error) (contract.WaitRe
 			}
 		}
 	}
-	return reply, err
+	return reply.WaitReply, err
 }
 
-func (q queueView) waitStates(ids []string, after map[string]uint64) (contract.WaitReply, bool, error) {
-	reply := contract.WaitReply{Jobs: []contract.WaitState{}}
+func (q *Queue) checkDiagnostics(j *store.Job) bool {
+	return j.State == contract.StateFailed && j.Diagnostic == "command_failed" && j.Attempt > 0 && !q.expired(j)
+}
+
+func retainedAction(tx *store.Tx, ref contract.AttemptRef) (string, error) {
+	var a store.Attempt
+	ok, err := tx.Get(store.Attempts, store.AttemptID(ref), &a)
+	if err != nil || !ok || len(a.Kept) == 0 {
+		return "", err
+	}
+	return ref.KeptFileAction(), nil
+}
+
+func (q queueView) waitStates(ids []string, after map[string]uint64) (waitSnapshot, bool, error) {
+	var reply waitSnapshot
+	reply.Jobs = make([]contract.WaitState, 0, len(ids))
 	moved := false
 	for _, id := range ids {
 		j, err := q.find(id)
 		if err != nil {
-			return contract.WaitReply{}, false, err
+			return waitSnapshot{}, false, err
 		}
 		s := q.waitState(j)
+		if q.pin == nil && s.Next == "" && len(j.Spec.KeepOnFailure) > 0 && q.checkDiagnostics(j) {
+			if reply.diagnostics == nil {
+				reply.diagnostics = make(map[int]contract.AttemptRef)
+			}
+			reply.diagnostics[len(reply.Jobs)] = contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
+		}
 		s.Spec = &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}
 		if a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]; a != nil {
 			s.StartedAt = a.StartedAt

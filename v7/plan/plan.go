@@ -35,7 +35,7 @@ func (p *pass) placeRanked() {
 	p.stopForMemory()
 	for _, j := range p.order {
 		p.place(j)
-		if p.drain != nil && (p.drain.probes < 0 || len(p.drain.best) > 0) {
+		if p.drain != nil && (!p.drain.current() || len(p.drain.best) > 0) {
 			p.drain.head = j.v.ID
 			return
 		}
@@ -63,6 +63,7 @@ type job struct {
 	rank     rankKey
 	yield    *fence // room owed to the named waiter while choosing this job's route
 	started  *route
+	active   *holder  // current attempt supplying downstream forecasts
 	shadow   []*route // qualified routes, independent of provisional charges
 	position int
 }
@@ -186,6 +187,12 @@ func (p *pass) upstreamBy(j *job) time.Time {
 	pj := p.jobs[j.v.Upstream]
 	if pj == nil || pj.v.Running == nil {
 		return p.next
+	}
+	if !pj.v.LegacyPlan {
+		if pj.active == nil {
+			return p.next
+		}
+		return maxTime(p.next, pj.active.end)
 	}
 	best := contract.Unknown
 	for k, e := range pj.v.Estimates {

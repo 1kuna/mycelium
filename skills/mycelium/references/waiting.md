@@ -20,6 +20,10 @@ Waits recover through queue stalls and restarts. `myce wait` exits 0 on success,
 and repeat the wait with the same IDs. After timeout or interruption, wait
 again with those IDs. A wait ending early leaves the jobs in the queue.
 
+If a guest lane fails to answer a PATH check, the worker retries automatically.
+Check the guest service from the worker account if the failure persists.
+Keep the queued job and its ID. A successful probe can resume placement.
+
 Python `client.wait(id)` and `client.wait_many([...])` return full terminal Job
 records in input order. Pass `verbose=True` for progress and retry notices
 or `stop_on_intervention=True` to raise `WaitIntervention` with the affected
@@ -90,6 +94,10 @@ awaiting release under `release_pending`.
 
 ## Why an attempt ended
 
+Use `myce status JOB_ID --history` to trace repeated grants. A grant
+withdrawn before delivery spent no execution retry. Read its reason before
+attributing time to setup or the command.
+
 `execution_cause` names the operation, class and `code`, and `reason` says
 what happened in words.
 
@@ -104,8 +112,11 @@ what happened in words.
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
   input, source, lock or working folder is the job's: it ends `failed`.
-- **Your command's exit:** `exit_code`, and any `keep_on_failure` files
-  ([results](results.md#keep-files-on-failure)).
+- **Your command's exit:** Check `exit_code`. A command that redirects its
+  output can leave `myce logs` empty. When the failed command kept diagnostics,
+  `myce wait` and the completion webhook give the same next step. Run
+  `myce result JOB_ID --attempt N --out DIR` for that attempt and
+  inspect [the files under kept/](results.md#keep-files-on-failure).
 
 ## Classes and preemption
 
@@ -169,6 +180,11 @@ the loss in its history. A command failure still ends the job.
 - `spec.job_priority` gives the job’s effective scheduling priority
   (`urgent`, `normal` or `low`). It replaces `priority_policy` in full job replies.
 - `attempt`, `machine` and `allocated_devices`: where it runs.
+- After a result, use `worker_setup.staging_seconds` and `staged_bytes` for
+  checkpoint and input staging, including local waits from grant receipt.
+  `worker_setup.preparation_seconds` covers the rest of setup until the worker
+  records process custody. Queue delivery and later sidecar startup fall
+  outside both intervals. Missing timing means unknown.
 - `device_exclusive`: `true` when it holds those devices alone, `false` when
   it can share them; absent before a grant.
 - `release_confirmed: true`: the attempt provably released its machine.
@@ -213,7 +229,9 @@ every piece settles and lists each distinct piece error.
 `myce status --sections idle` shows the latest plan's cards and CPU pools
 with room beside waiting jobs, including occupied cards with usable shares.
 `opportunity: true` marks room a job could use after an authoring change.
-Use `myce status JOB_ID` for the suggested change. The fleet summary shows
+Read the slot's `owner` and `next`. For Mycelium waits, check `clears` and
+`by` when present. Use `myce status JOB_ID` if the queue omits the action.
+The fleet summary shows
 only the first action and may be reporting a different job or host.
 
 - `missing_variant` — Run `myce portability --all --summary` from the project

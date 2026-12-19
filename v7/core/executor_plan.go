@@ -24,11 +24,27 @@ import (
 
 var planKey = paged.Key{Space: paged.Configuration, Owner: 3}
 
+// A withdrawal invalidates outstanding staging instructions atomically with
+// the approval deletion. New approvals only expand eligibility.
+var parityGenerationKey = paged.Key{Space: paged.Configuration, Owner: 5}
+
+func readParityGeneration(v *paged.View) (uint64, error) {
+	var seq uint64
+	err := readJSON(v, parityGenerationKey, &seq)
+	if errors.Is(err, paged.ErrMissing) {
+		// Zero is reserved for plans produced before approval enforcement.
+		return 1, nil
+	}
+	return seq, err
+}
+
 type planHistory struct {
-	Term         uint64
-	Observations int
-	Plan         contract.Plan
-	Spells       []contract.CapacityMiss
+	ParityGeneration uint64 `json:",omitempty"` // only worker plans that authorize staging
+	Term             uint64
+	Observations     int
+	PolicyRevision   uint64 `json:",omitempty"`
+	Plan             contract.Plan
+	Spells           []contract.CapacityMiss
 	// These planner-only fields are omitted from the public Plan JSON.
 	ReplicaReasons []replicaReason
 	Replacements   []int
@@ -66,9 +82,11 @@ type planExecution struct {
 	grants                             map[string]store.PagedAttempt
 	history                            string
 	historyState                       planHistory
+	parityGeneration                   uint64
 	workers                            []string
 	plan                               contract.Plan
 	refusal                            error
+	residents                          map[string]pipelineDefinition
 }
 
 func readPlan(v *paged.View, term uint64) (planHistory, error) {
@@ -122,6 +140,13 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 			return err
 		}
 	} else {
+		var residents *txn
+		if e.returned {
+			residents, err = p.prepareResidents(v, q, f, state.staging)
+			if err != nil {
+				return err
+			}
+		}
 		d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
 			p.write, err = q.stage(func(w *txn) error { w.custody = &custodyEffects{seed: f.Seed}; return fn(w) })
 			return err
@@ -131,10 +156,24 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 			return err
 		}
 		publish()
+		p.mergeResidents(residents)
 		h.remember(q.plan)
+		if e.returned && (len(q.plan.Prewarm) != 0 || len(q.plan.Prefetch) != 0) {
+			p.parityGeneration, err = readParityGeneration(v)
+			if err != nil {
+				return err
+			}
+		}
+		h.PolicyRevision = 0
+		if e.returned || len(q.policy.ClassAllow) > 0 {
+			h.PolicyRevision = q.planPolicyRevision
+		}
 		h.Spells = nil
 		p.workers = slices.Sorted(maps.Keys(q.machines))
 		p.plan = q.plan
+		if !e.returned {
+			p.plan.Prefetch = nil // legacy check-ins never received the plan's prefetch hint
+		}
 		for _, slot := range orderedSlots(q.capacitySpells) {
 			h.Spells = append(h.Spells, slot.spell(q.capacitySpells[slot], q.plan.At))
 		}
@@ -146,7 +185,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 	p.history, p.historyState = string(data), h
 	if w := p.write; w != nil {
 		for _, id := range slices.Sorted(maps.Keys(w.jobs)) {
-			if p.rows[id] != nil {
+			if p.rows[id] != nil || p.residents[id].row.ID != "" {
 				p.jobs = append(p.jobs, id)
 			}
 		}
@@ -601,10 +640,17 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 				plan.Ranked = append(plan.Ranked, head)
 			}
 		}
+		if job := p.plan.Prefetch[id]; job != "" {
+			plan.Prefetch = map[string]string{id: job}
+		}
 		if need, ok := p.plan.DiskNeed[id]; ok {
 			plan.DiskNeed = map[string]uint64{id: need}
 		}
-		return false, putJSON(t.Batch(), workerKey(workerPlan, id), planHistory{Term: f.Term, Plan: plan})
+		worker := planHistory{Term: f.Term, Plan: plan, PolicyRevision: p.historyState.PolicyRevision}
+		if plan.Prewarm[id] != nil || plan.Prefetch[id] != "" {
+			worker.ParityGeneration = p.parityGeneration
+		}
+		return false, putJSON(t.Batch(), workerKey(workerPlan, id), worker)
 	}
 	n -= len(p.workers)
 	if w == nil {
@@ -613,6 +659,20 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	}
 	if n < len(p.jobs) {
 		id := p.jobs[n]
+		step := jobStep{jobProgress: &jobProgress{Events: uint64(n)}, tx: t, v: t.Batch().View(), now: w.now, f: f, c: c}
+		if d, ok := p.residents[id]; ok {
+			done, err := d.write(&step)
+			if err != nil || !done {
+				c.After.Ordinal--
+				return false, err
+			}
+			c.After.Seq = 0
+			d.row.Job = *w.jobs[id]
+			if a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: d.row.Attempt})); a != nil {
+				step.grant.Attempt = *a
+			}
+			return false, step.insertPipelineJob(d.row, w.notes[id])
+		}
 		row := *p.rows[id]
 		row.Job = *w.jobs[id]
 		row.WorkerUpdated = true
@@ -641,7 +701,6 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 				return false, err
 			}
 		}
-		step := jobStep{jobProgress: &jobProgress{Events: uint64(n)}, tx: t, v: t.Batch().View(), now: w.now, f: f, c: c}
 		return false, step.persist(row, w.before[id], w.notes[id], a, 0)
 	}
 	n -= len(p.jobs)
@@ -697,7 +756,7 @@ func newPlanQueue(f command.Facts) *Queue {
 }
 
 func loadPlanHistory(q *Queue, h planHistory) {
-	q.plan = h.Plan
+	q.plan, q.planPolicyRevision = h.Plan, h.PolicyRevision
 	q.capacitySpells = map[projectSlot]time.Time{}
 	for _, spell := range h.Spells {
 		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since

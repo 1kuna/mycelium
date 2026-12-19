@@ -359,8 +359,8 @@ func TestEnvironmentOverlayTeardownAfterWorkerRestart(t *testing.T) {
 set -eu
 test "$(cat "$IMAGE/package")" = lower
 printf upper > "$IMAGE/package"
-touch ready
 trap 'exit 9' TERM
+touch ready
 while true; do sleep 0.05; done
 `)
 			s.Env["IMAGE"] = image

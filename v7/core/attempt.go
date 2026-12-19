@@ -103,6 +103,17 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
 		o.Prepared = !q.legacyPlacement && !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
 		a.Peaks = res.Peaks
+		if !q.legacyPlacement && res.Setup > 0 && res.Staging >= 0 && res.Staging <= res.Setup {
+			a.WorkerSetup = &contract.WorkerSetup{
+				StagingSeconds:     res.Staging.Seconds(),
+				PreparationSeconds: (res.Setup - res.Staging).Seconds(),
+				StagedBytes:        res.StagedBytes,
+			}
+		}
+		if !q.legacyPlacement && max(len(a.Devices), a.DeviceCount) == 1 && !a.Whole && res.DeviceOverlap != nil &&
+			*res.DeviceOverlap >= 0 && *res.DeviceOverlap <= res.Run {
+			o.DeviceOverlap = res.DeviceOverlap
+		}
 		a.PeakSamples = mergePeakSamples(a.PeakSamples, res.PeakSamples, a.Expected)
 		recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
 		if res.MemoryAtStop != nil && cause != nil && cause.RAMAtReserve {
@@ -151,6 +162,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		j.CancelledAt = tptr(w.now)
 		q.finish(w, j, contract.StateCancelled, "", "model unloaded for higher-priority work")
 	case outcome == contract.OutcomeAccepted:
+		if a.CacheOutputs && res.OutputsCached && !q.legacyPlacement {
+			m := w.machine(a.Machine)
+			m.CachedResults = append(slices.Clip(m.CachedResults), store.CachedResult{
+				AttemptRef: a.Ref, Parent: j.Parent, Piece: j.Piece,
+			})
+		}
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
 		q.finish(w, j, contract.StateSucceeded, "", "")
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
@@ -238,6 +255,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			var refusedDisk *contract.DiskRetry
 			if refusal != nil {
 				refusedDisk = refusal.RefusedDisk
+			} else if res != nil {
+				refusedDisk = res.RefusedDisk
 			}
 			w.waitForDisk(j, a.Machine, cause, refusedDisk)
 		} else if headroom && cause.Code == contract.CauseMemoryHeadroom {
@@ -267,7 +286,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 			j.YieldTo = yieldedTo(a)
 		}
-		q.requeue(w, j, string(outcome)+": "+causeText(cause))
+		detail := causeText(cause)
+		if !q.legacyPlacement && cause == nil && a.Stop != nil {
+			detail = "stop: " + string(a.Stop.Cause)
+		}
+		q.requeue(w, j, string(outcome)+": "+detail)
 	}
 }
 
@@ -279,7 +302,7 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, caus
 		finding = cause.DetailCode + ": " + finding
 	}
 	recordLoss(j)
-	q.requeue(w, j, "environment build failed on "+machine+": "+finding)
+	q.requeue(w, j, "environment build failed on "+machine+cause.BuildTiming()+": "+finding)
 }
 
 func launchFailureStep(cause *contract.Cause) string {
@@ -441,7 +464,10 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 		if !ok {
 			t = q.pieces[j.ID]
 		}
-		j.PiecesRan = t.ran
+		j.PiecesRan = j.PiecesRan || t.ran
+	}
+	if pipelineResident(j) && state == contract.StateFailed {
+		q.failPipelineStage(w, j)
 	}
 	var next []jobTask
 	if len(j.Children) != 0 {
@@ -521,6 +547,31 @@ func (out accepted) failure(total int) (string, []contract.PieceHold) {
 	failed := slices.Clone(out.failed)
 	var holds []contract.PieceHold
 	slices.Sort(failed)
+	index := map[holdKey]int{}
+	for _, key := range failed {
+		if h := out.ends[key].hold; h != nil {
+			holds = groupHold(holds, index, *h)
+		}
+	}
+	if out.pipeline {
+		// The parent is the agent's single completion. Keep task/stage
+		// keys with their cause, including when several share a resident.
+		groups := map[string][]string{}
+		var order []string
+		for _, key := range failed {
+			cause := cmp.Or(out.findings[key], string(out.ends[key].state), "missing task")
+			if len(groups[cause]) == 0 {
+				order = append(order, cause)
+			}
+			groups[cause] = append(groups[cause], key)
+		}
+		var report strings.Builder
+		fmt.Fprintf(&report, "%d/%d task stages failed or cancelled", len(failed), total)
+		for _, cause := range order {
+			fmt.Fprintf(&report, "; %s: %s", strings.Join(groups[cause], ", "), cause)
+		}
+		return report.String(), holds
+	}
 	shown := failed[:min(10, len(failed))]
 	reason := fmt.Sprintf("%d/%d pieces failed: %s", len(failed), total, strings.Join(shown, ", "))
 	if len(failed) > len(shown) {
@@ -528,12 +579,6 @@ func (out accepted) failure(total int) (string, []contract.PieceHold) {
 	}
 	for _, finding := range slices.Compact(slices.Sorted(maps.Values(out.findings))) {
 		reason += "; " + finding
-	}
-	index := map[holdKey]int{}
-	for _, key := range failed {
-		if h := out.ends[key].hold; h != nil {
-			holds = groupHold(holds, index, *h)
-		}
 	}
 	return reason, holds
 }
@@ -545,6 +590,7 @@ func (out accepted) failure(total int) (string, []contract.PieceHold) {
 // `after:` edges on a piece read this tally instead of its stored row, so
 // they read no rows under q.mu.
 type accepted struct {
+	pipeline bool
 	files    contract.FileManifest
 	n        int
 	ran      bool
@@ -571,6 +617,7 @@ func newAccepted() accepted {
 // write commits.
 func (a accepted) clone() accepted {
 	c := newAccepted()
+	c.pipeline = a.pipeline
 	maps.Copy(c.files, a.files)
 	maps.Copy(c.done, a.done)
 	maps.Copy(c.ends, a.ends)
@@ -608,8 +655,14 @@ func (a *accepted) count(c *store.Job) {
 	a.ends[c.Piece] = end
 	if c.State != contract.StateSucceeded {
 		a.failed = append(a.failed, c.Piece)
+		a.pipeline = pipelineTask(c)
 		if c.State == contract.StateFailed {
-			a.findings[c.Piece] = c.Diagnostic + ": " + c.Reason
+			finding := c.Diagnostic + ": " + c.Reason
+			if a.pipeline && c.Diagnostic == "pipeline_task_failed" && len(c.Pipeline.Attempts) > 0 {
+				last := c.Pipeline.Attempts[len(c.Pipeline.Attempts)-1]
+				finding += " (myce logs " + last.Replica.Job + ")"
+			}
+			a.findings[c.Piece] = finding
 		}
 		return
 	}
@@ -673,6 +726,9 @@ func (q *Queue) resolve(w *txn, id string) {
 	}
 	cj := w.job(id)
 	dep := &contract.DependencyState{State: "ready", Execution: u.exec, Files: files}
+	if !q.legacyPlacement {
+		dep.ReadyAt = tptr(w.now)
+	}
 	w.see = append(w.see, refs(files)...)
 	if len(cj.Children) == 0 {
 		q.follow(w, cj, dep)
@@ -829,7 +885,7 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 	var bestCeil uint64
 	matched := false
 	for _, m := range q.machines {
-		mv := staticMachine(m)
+		mv := q.staticMachine(m)
 		for i := range variants {
 			if ceil, why := plan.StaticFit(&jv, &variants[i], &mv); why == "" {
 				matched = true
@@ -895,7 +951,7 @@ func (q *Queue) settleCancel(w *txn, j *store.Job) {
 	if j.State.Terminal() {
 		return
 	}
-	if q.holding(w, j.ID) {
+	if q.holding(w, j.ID) || q.holdsPipelineItem(w, j) {
 		j.State = contract.StateStopping
 		return
 	}

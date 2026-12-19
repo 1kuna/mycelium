@@ -256,7 +256,18 @@ func waitExitOf(t *testing.T, proc contract.Process, within time.Duration) contr
 	case e := <-proc.Done():
 		return e
 	case <-time.After(within):
-		t.Fatalf("attempt still running after %s", within)
+		if p, ok := proc.(*process); ok {
+			if p.TreeExitAt().IsZero() {
+				t.Fatalf("tree exit unconfirmed after %s (supervisor live: %t)", within, p.LiveTree())
+			}
+			select {
+			case <-p.finished:
+				t.Fatalf("exit delivery pending after %s", within)
+			default:
+				t.Fatalf("tree exited, log drain pending after %s", within)
+			}
+		}
+		t.Fatalf("attempt exit unconfirmed after %s", within)
 	}
 	return contract.Exit{}
 }
@@ -302,6 +313,35 @@ func TestExitCodeAndLogs(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(logPath(s.Dirs.Root)); !strings.Contains(string(data), want) {
 		t.Fatalf("log file %q", data)
+	}
+}
+
+func TestTreeExitPrecedesBlockedLogRelay(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	s := spec(t, "echo finished")
+	s.Logs = writer
+	proc := start(t, New(Config{}), s).(*process)
+	select {
+	case <-proc.gone:
+		if proc.TreeExitAt().IsZero() {
+			t.Fatal("missing exit time")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("blocked log relay hid process exit")
+	}
+	select {
+	case <-proc.finished:
+		t.Fatal("reported completion before draining logs")
+	default:
+	}
+	buf := make([]byte, len("finished\n"))
+	if _, err := io.ReadFull(reader, buf); err != nil || string(buf) != "finished\n" {
+		t.Fatalf("relay returned %q: %v", buf, err)
+	}
+	if exit := waitExitOf(t, proc, 10*time.Second); !exit.At.Equal(proc.TreeExitAt()) {
+		t.Fatalf("exit time changed during log drain: %v", exit.At)
 	}
 }
 
@@ -360,7 +400,7 @@ func TestKillDuringForks(t *testing.T) {
 		proc := start(t, New(Config{}), s)
 		time.Sleep(time.Duration(50+40*i) * time.Millisecond)
 		if err := proc.Kill(); err != nil {
-			t.Fatal(err)
+			t.Fatalf("round %d: kill during fork: %v (cause: %v)", i, err, errors.Unwrap(err))
 		}
 		waitExitOf(t, proc, 10*time.Second)
 		time.Sleep(100 * time.Millisecond) // a missed child becomes visible once scheduled
@@ -686,6 +726,12 @@ func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return 
 // It must be able to exit normally after the stale tree has been drained.
 func unrelatedSession(t *testing.T) int {
 	t.Helper()
+	pid, _ := sessionLeader(t)
+	return pid
+}
+
+func sessionLeader(t *testing.T) (int, func()) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, "cat")
@@ -697,13 +743,47 @@ func unrelatedSession(t *testing.T) int {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	finish := sync.OnceFunc(func() {
 		input.Close()
 		if err := cmd.Wait(); err != nil {
 			t.Errorf("unrelated session interrupted: %v", err)
 		}
 	})
-	return cmd.Process.Pid
+	t.Cleanup(finish)
+	return cmd.Process.Pid, finish
+}
+
+func TestSessionLeaderExitsDuringScan(t *testing.T) {
+	for _, survivor := range []bool{false, true} {
+		pid, finish := sessionLeader(t)
+		birth, err := birthOf(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Mark lookups happen after enumeration and before the final
+		// leader check. Reap the real leader in that exact interval.
+		g := newSessionGroup(pid, func(int) (bool, bool) {
+			finish()
+			return false, true
+		})
+		g.birth = birth
+		if survivor {
+			child := unrelatedSession(t)
+			b, err := birthOf(child)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.known[child] = b
+		}
+		members, err := g.members()
+		if survivor {
+			if !errors.Is(err, errUnprovenSession) {
+				t.Fatalf("lost custody of a surviving member: %v, %v", members, err)
+			}
+		} else if err != nil || len(members) != 0 {
+			t.Fatalf("leader exited during enumeration: %v, %v", members, err)
+		}
+	}
 }
 
 func TestSessionSignalRechecksScannedBirth(t *testing.T) {
@@ -1088,12 +1168,20 @@ func TestSidecarReadiness(t *testing.T) {
 	}
 }
 
-func TestSidecarExitingEarlyFailsAttempt(t *testing.T) {
-	s := spec(t, `sleep 30`)
-	zero := 0
-	s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", "exit 1"}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
-	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 125 {
-		t.Fatalf("exit %+v", e)
+func TestSidecarReadinessFailureWithoutLogs(t *testing.T) {
+	for _, tc := range []struct{ command, timeout, detail string }{
+		{"exit 1", "10s", "sidecar_exited_before_ready"},
+		{"sleep 30", "500ms", "sidecar_readiness_timeout"},
+	} {
+		t.Run(tc.detail, func(t *testing.T) {
+			s := spec(t, "exit 0")
+			zero := 0
+			s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", tc.command}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: tc.timeout}}}
+			e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
+			if e.Code != 125 || e.Cause == nil || e.Cause.Code != faultSidecar || e.Cause.DetailCode != tc.detail || e.Cause.Reason != "" {
+				t.Fatalf("exit %+v cause %+v", e, e.Cause)
+			}
+		})
 	}
 }
 
@@ -1109,7 +1197,7 @@ func TestSidecarSlowReadinessResponse(t *testing.T) {
 	}))
 	defer server.Close()
 	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}
-	if cause := awaitReady(m, nil, nil, nil); cause != "" {
+	if _, cause := awaitReady(m, nil, nil, nil); cause != "" {
 		t.Fatal(cause)
 	}
 }
@@ -1125,7 +1213,8 @@ func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
 	terms := make(chan struct{})
 	result := make(chan string, 1)
 	go func() {
-		result <- awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, nil, nil, terms)
+		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, nil, nil, terms)
+		result <- cause
 	}()
 	<-started
 	close(terms)

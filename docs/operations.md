@@ -10,6 +10,45 @@
 Run `myce` as the service's ordinary account. Keep the fleet credential
 private. Use installed authority for operator commands.
 
+## Review private workflow feedback
+
+On the queue's storage host, run `myce feedback review` as the queue service
+account. For another local installation pass `--config QUEUE_CONFIG`. For a
+disposable local queue pass `--db ABSOLUTE_QUEUE_DB_PATH`. The JSON lists
+related reports under a group ID, with any prior disposition. Reports with
+the same topic, or the same intended outcome when topic is omitted, group
+across clients. New observations get distinct receipts. Delivery retries reuse the original receipt.
+
+Read submitted text as observations. Reproduce on the reported CLI version
+where possible, check current help and skill guidance, and compare related
+cases before choosing a disposition. Check for a missing capability,
+discoverability problem, confusing default, poor diagnostics, incorrect
+behavior, or unresolved evidence. Check existing issues separately before
+proposing new work. Repeat the original workflow from its consumer command
+to verify a fix. Queue operations and public publication require their own
+authorization.
+
+Record a short finding and its verification for the reports you reviewed.
+The IDs under `reports` identify the exact evidence to remove.
+
+```sh
+myce feedback resolve GROUP_ID REPORT_ID --category discoverability \
+  --note 'Tested batch wait with two jobs. Linked the existing command from the skill.'
+```
+
+Run `myce feedback resolve --help` for the category names. Resolving keeps the
+latest group disposition and receipt hashes for retry deduplication. It
+removes the reviewed report text. Arrivals missed by the review remain open.
+Use `unresolved-evidence` to record an open question and retain the observations.
+
+Submission requires fleet authentication and HTTPS for remote queues. Local loopback queues can use HTTP.
+The inbox lives beside the queue database under `feedback/`, outside job
+storage and the queue backup and replication streams. A replicated queue
+routes intake to its storage member. Retain or move the inbox privately with
+that member's state when changing storage hosts. Client pending reports live
+under the user's Mycelium data directory and retry against the same queue
+address and TLS pin.
+
 ## Install and upgrade
 
 ### 0. Ask the user
@@ -266,6 +305,31 @@ List each machine, its hardware and its state from `myce status`, plus the
 output of the test jobs. Say where the credential file lives, but not its
 contents. Mention anything you skipped or had to change. Point them to
 [day-to-day controls](#day-to-day-controls) for upkeep.
+
+## Isolate an extension on one device
+
+Read the current physical identity from `myce status --sections machines`.
+Export the full policy with `myce policy get --yaml`. Add a row to
+`extension_device_holds` and apply the full document with
+`myce policy set policy.yaml --if-revision N`. Each row specifies a
+`machine`, its device `identity` (PCI or UUID), and the exact extension
+`digest` (64 lowercase hex digits). A normal hold excludes that digest
+from new grants on that card. Other extensions can use it.
+
+For an isolated check, first turn the device off with
+`myce host off HOST DEVICE --reason qualification` and verify all prior
+attempts released it. Set `qualification_only: true` on a row for the
+candidate digest. This reserves the card for an exclusive check of that
+digest. Remove any conflicting hold for the same digest in that revision.
+Verify the policy and physical mapping before turning the device on.
+Run `myce extension check --reserve --key WINDOW_ID --host HOST --gpu PLATFORM --device DEVICE --digest DIGEST NAME@VERSION`.
+The reserved check requires the same physical identity and ordinal on every retry.
+If the mapping changes, cancel the old check and verify the new mapping before
+starting another window. Check the actual grant, receipt and release. Use a new window ID for every
+qualification and reuse it only to recover an interrupted request. Turn the device off again before removing the
+window, even after failure. Restore normal placement only after reviewing
+the result. Policy changes preserve attempts already in custody.
+
 
 ## Upgrade shared chat
 
@@ -756,6 +820,23 @@ unavailable. Both tiers follow the same default 72-hour retention. Protect
 cold-only blobs with your storage backup if the share's underlying volume can
 be lost.
 
+When setting up or moving the cold store, check the server's recycle policy
+for the managed job-file directory. If the server matches individual
+directory names, use a dedicated store name unique across the share.
+Check that everything beneath it belongs to the job store, including
+temporary files and upload staging. Keep backups, checkpoint mirrors and
+recovery databases outside it. A rule matching every directory named
+`blobs` can affect other projects. Test through the queue's mounted share
+with disposable files.
+Verify that a nested test file under the exclusion bypasses recycling and
+that a control elsewhere on the share still reaches the bin. Recheck the
+effective rule after the storage server regenerates its configuration.
+
+The queue logs successful cold-tier expiry unlinks and their referenced
+bytes on the cold-tier loop, including while demotion is paused. Already
+absent blobs contribute zero. A share's recycle bin can keep the removed
+bytes allocated. A restart can lose unreported counts.
+
 Create `file-store.pause` beside the database to defer new demotions,
 interrupt a preparing copy at its next read, and fence local reclamation.
 The pause can't interrupt an outstanding kernel I/O request. Keep it
@@ -1161,6 +1242,10 @@ MYCE_PLANNER_REPLAY_DIR="$PRIVATE_PROJECTION" \
   go test ./v7/core -run '^TestPlannerReplay$' -count=1 -v
 ```
 
+The default replay uses returned queue placement, including resident preparation.
+Set `MYCE_PLANNER_REPLAY_MODE=replicated` for a legacy replicated projection.
+Compare revisions in the same mode. The test prints the selected mode.
+
 The test checks rank, memory, production protection and the validity of
 wait reasons. Compare the starts from both planner revisions on the same
 input to evaluate MY-71. The previously published start count is context
@@ -1168,6 +1253,34 @@ only because the projection also contains the effects of those grants.
 `MYCE_PLANNER_REPLAY_EXPORT` writes the exact reconstructed input and legacy
 rank fields to a new private file for comparing revisions. Treat that file
 and any replay errors as private queue data.
+
+To measure queue completion and command duration prediction, also set
+`MYCE_PLANNER_REPLAY_END_DIR` to a later closed projection of the same
+cluster. Use a pair a day apart, within record retention. The observed queue
+completion time runs from the opening clock to the last successful finish of
+all submissions live at opening or admitted before the closing snapshot.
+Each pipeline or fan-out counts once. Empty windows and windows containing
+pending, cancelled or failed submissions report completion as unavailable.
+
+The replay also totals recorded opportunities to run work by adding a variant
+or changing a pin. Overlapping project intervals count once per machine and
+slot. The reported span covers at most the last 24 hours of the window, from
+the first to the last plan observing each opportunity. This history excludes
+scheduling defects and legitimate waits. Those require a timed simulation.
+
+The test reports mean absolute error in seconds for accepted attempts granted in the window.
+It compares opening history with history updated at each grant.
+Only acceptances committed before a grant can teach that grant, even when
+timestamps arrive out of order. The production learner weights visible samples
+by timestamp with commit order breaking ties. Both use the recorded route. Newly predictable
+runs have a separate count and error. Attempts already granted at the
+opening can teach later predictions and are counted separately.
+
+This evaluates the learner's base command duration. Device overlap
+adjustments, staging, queue delay and alternative placements require
+separate measurements. The replay checks the observation sequence between
+the two projections and matches each accepted result to its grant and
+acceptance in the job ledger. Missing records fail the comparison.
 
 For CI, reproduce the smallest failing arrangement in `v7/plan` using the
 fixture builders from `cases_test.go`. Keep only the variants, resource
@@ -1488,7 +1601,7 @@ job to end it early.
 
 ### Project policy
 
-Project weights and production holds live in the queue's live policy:
+Edit the queue's live policy using the revision you exported.
 
 ```sh
 myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
@@ -1496,11 +1609,11 @@ myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
 myce policy set policy.yaml --if-revision N --config QUEUE_CONFIG
 ```
 
-```yaml
-projects:
-  example:
-    weight: 1
-```
+Verify a placement rule using entries with the same project and classes as
+the intended submissions. In `myce spec check --resolve --entry NAME`,
+confirm that the approved machine is eligible and that the alternate machine
+is refused by the class rule. Check an experiment entry against that alternate
+machine before relying on it for comparisons. [Project placement policy](scheduling.md#job-priority-and-owner-policy)
 
 ### Disk
 

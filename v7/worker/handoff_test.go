@@ -605,6 +605,34 @@ func qualificationStart() contract.Directive {
 	})
 }
 
+func TestUnifiedCUDARechecksLaunch(t *testing.T) {
+	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
+	w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+	w.sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 120 << 30, FreeBytes: 59 << 30, ReclaimableBytes: 54 << 30, ReserveBytes: 4 << 30}}
+	add := func(ref contract.AttemptRef, gb uint64) *attempt {
+		d := start(ref)
+		d.Launch.Expected["ram"] = gb << 30
+		d.Launch.Devices = []string{"cuda:0"}
+		a := &attempt{ref: ref, launch: *d.Launch, launchCtx: t.Context()}
+		w.attempts[ref] = a
+		return a
+	}
+	a := add(ref1, 44)
+	peer := add(contract.AttemptRef{Job: "peer", Attempt: 1}, 8)
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("shared launch after loss of immediately free RAM: %v", err)
+	}
+	w.sample.Pools[0].ReclaimableBytes = 3 << 30
+	if err := w.admitStart(a); err != nil {
+		t.Fatalf("exact fit including both unobserved commitments: %v", err)
+	}
+	peer.phase = contract.PhaseExited
+	w.sample.Pools[0].ReclaimableBytes = 54 << 30
+	if err := w.admitStart(a); err != nil {
+		t.Fatalf("solitary launch: %v", err)
+	}
+}
+
 func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
 	builder := start(contract.AttemptRef{Job: "builder", Attempt: 1})
@@ -1527,7 +1555,7 @@ type cachedStager struct {
 func (s cachedStager) Cached() []string { return s.keys }
 
 func TestReplicatedBulkyEvidence(t *testing.T) {
-	t.Run("changing build clock", func(t *testing.T) {
+	t.Run("changing build and command clocks", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h, api := replicatedWorker(t)
 			keys := make([]string, 1024)
@@ -1538,6 +1566,10 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(h.ctx)
 			defer cancel(nil)
 			began := h.clock.Now()
+			a := h.w.newAttempt(*start(ref1).Launch, record{})
+			defer a.cancel()
+			a.phase, a.mainAt = contract.PhaseRunning, &began
+			h.w.attempts[ref1] = a
 			h.w.preparation = &preparation{key: "build", id: "active", started: began, ctx: ctx, cancel: cancel, running: true}
 			var uploads int
 			h.w.cfg.PublishEvidence = func(_ context.Context, data []byte) (contract.WorkerVersion, error) {
@@ -1561,6 +1593,9 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 					t.Fatal(err)
 				}
 				elapsed := c.Environments["build"].BuildElapsed
+				if len(c.Attempts) != 1 || c.Attempts[0].RunBeforeReport != time.Second {
+					t.Fatal("lost command age at first report")
+				}
 				if len(c.Cached) != len(keys) || elapsed == nil || *elapsed != h.clock.Now().Sub(began) {
 					t.Fatal("heartbeat carried stale evidence")
 				}

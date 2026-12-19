@@ -343,7 +343,7 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	}
 	f.BaseIndex, f.BaseTerm, f.BaseRoot, f.Sequence = base.Index, base.Term, base.Digest, base.Sequence
 	f.Index, f.Term, f.Verdict = base.Index+1, term, 1
-	if in.Op == command.Plan || in.Op == command.Tick || in.Op == command.Replicas {
+	if in.Op == command.Plan || in.Op == command.Tick || in.Op == command.Replicas || in.Op == command.PipelinePull || in.Op == command.PipelineSettle {
 		f.Clock = o.clock.Now().UnixNano()
 	}
 	prepare := trace.StartRegion(ctx, "queue decision prepare")
@@ -354,6 +354,12 @@ func (o *terminalOwner) Decide(ctx context.Context, term uint64, in command.Inpu
 	}
 	if prior != nil {
 		raw, err := json.Marshal(prior)
+		return shared.Candidate{Duplicate: true, Result: raw}, base, err
+	}
+	if (in.Op == command.PipelinePull || in.Op == command.PipelineSettle) && len(x.request.pipelineEdits) == 0 {
+		// An empty poll, a replayed lease, or an acknowledged settlement
+		// can answer from the pinned base without another durable receipt.
+		raw, err := json.Marshal(decisionReceipt{Result: x.request.result})
 		return shared.Candidate{Duplicate: true, Result: raw}, base, err
 	}
 	if in.Op == command.Prune {

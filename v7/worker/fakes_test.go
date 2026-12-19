@@ -59,9 +59,9 @@ type fakeAPI struct {
 	session           string
 	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
 	logEntered        chan struct{}
-	logsOffline       bool          // only log uploads fail; check-ins keep working
-	busy              int           // the next n results are refused: retention is removing a named file
-	pendingCheckpoint bool          // the exact attempt's expired custody is awaiting proof
+	logsOffline       bool // only log uploads fail; check-ins keep working
+	busy              int  // the next n results are refused: retention is removing a named file
+	pendingCheckpoint bool // the exact attempt's expired custody is awaiting proof
 	saves             []contract.CheckpointPublication
 	forgot            bool                    // the queue forgot this machine: it refuses check-ins until one carries the inventory
 	jobs              map[string]contract.Job // job status the queue reports; others are running
@@ -241,6 +241,7 @@ type fakeProc struct {
 	frozen     bool
 	background bool
 	thaws      int
+	treeExit   time.Time
 	started    time.Time
 	killHold   <-chan struct{} // test can withhold exact exit after a kill
 	verified   bool            // runtime has checked the live process identity
@@ -248,6 +249,12 @@ type fakeProc struct {
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
 	return &fakeProc{ref: ref, dirs: dirs, ev: ev, done: make(chan contract.Exit, 1), started: time.Now()}
+}
+
+func (p *fakeProc) TreeExitAt() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.treeExit
 }
 
 func (p *fakeProc) exit(e contract.Exit) {
@@ -475,6 +482,8 @@ func (fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Ac
 	}
 	return contract.Activation{Key: "env", Env: map[string]string{"VIRTUAL_ENV": "/env"}}, nil
 }
+func (fakeEnvs) AttemptFailures(contract.Inventory) []string { return nil }
+
 func (fakeEnvs) Ready(contract.Inventory) []string    { return []string{"env"} }
 func (fakeEnvs) Release(...string)                    {}
 func (fakeEnvs) RecoverBuilds(context.Context) error  { return nil }

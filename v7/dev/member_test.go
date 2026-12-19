@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,10 +58,17 @@ func TestInstalledQueueMembers(t *testing.T) {
 	var certs [3]tls.Certificate
 	var addresses [3][3]string
 	var listeners []net.Listener
+	// Voters rebind their configured ports during the rolling restart.
+	// Keep them off the loopback address used by httptest and concurrent
+	// packages on Linux, where the whole 127/8 range is available.
+	voterAddress := "127.0.0.1:0"
+	if runtime.GOOS == "linux" {
+		voterAddress = "127.0.0.2:0"
+	}
 	for i := range certs {
 		certs[i] = membertest.Identity(t, shared.PeerName(cluster, uint64(i+1)), uint64(i+1))
 		for j := range certs {
-			l, err := net.Listen("tcp", "127.0.0.1:0")
+			l, err := net.Listen("tcp", voterAddress)
 			check(err)
 			listeners = append(listeners, l)
 			addresses[i][j] = l.Addr().String()

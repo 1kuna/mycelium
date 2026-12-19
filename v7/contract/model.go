@@ -55,8 +55,9 @@ func (t ExecutionTarget) On(k MachineKind) ExecutionTarget {
 
 // Inventory changes rarely: on boot, driver change or device fault.
 type Inventory struct {
-	BinarySHA256  string `json:"binary_sha256,omitempty"`
-	WorkerService string `json:"worker_service,omitempty"`
+	ResidentStages bool   `json:"resident_stages,omitempty"`
+	BinarySHA256   string `json:"binary_sha256,omitempty"`
+	WorkerService  string `json:"worker_service,omitempty"`
 
 	Kind        MachineKind     `json:"kind"`
 	Lanes       []ExecutionLane `json:"lanes,omitempty"`
@@ -79,6 +80,7 @@ type Inventory struct {
 	WheelImageProbePending    bool   `json:"wheel_image_probe_pending,omitempty"`   // has a wheel image runtime, proof in progress
 	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
+	TargetedIsolatedStaging   bool   `json:"targeted_isolated_staging,omitempty"`   // can recover from a reduced cold staging estimate
 	ProjectNPM                bool   `json:"project_npm,omitempty"`                 // worker supports the current locked npm cache and project links
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
@@ -86,6 +88,10 @@ type Inventory struct {
 }
 
 const NoRetainedData = "no-retained-data"
+
+func (inv Inventory) SupportsTargetedStaging() bool {
+	return inv.TargetedIsolatedStaging && inv.IsolatedEnvironmentBuilds == "ready"
+}
 
 // StorageMachine is the storage role of a machine its operator set aside
 // to keep the fleet's files: the queue prefers it for kept copies.
@@ -129,13 +135,14 @@ type DarwinUnmeasuredResidue struct {
 // ExecutionLane qualifies targets under one machine's physical ledger.
 // A guest can have an additional RAM ceiling within the host's shared RAM.
 type ExecutionLane struct {
-	Kind          MachineKind `json:"kind"`
-	Tools         []string    `json:"tools,omitempty"`
-	ToolsAsked    []string    `json:"tools_asked,omitempty"` // names checked in this lane
-	Sandbox       []string    `json:"sandbox,omitempty"`
-	RAMPool       string      `json:"ram_pool,omitempty"`
-	ExclusiveGPU  bool        `json:"exclusive_gpu,omitempty"`
-	PlainCommands bool        `json:"plain_commands,omitempty"`
+	Kind            MachineKind `json:"kind"`
+	Tools           []string    `json:"tools,omitempty"`
+	ToolsAsked      []string    `json:"tools_asked,omitempty"`       // names checked in this lane
+	ToolProbeFailed bool        `json:"tool_probe_failed,omitempty"` // last PATH request went unanswered
+	Sandbox         []string    `json:"sandbox,omitempty"`
+	RAMPool         string      `json:"ram_pool,omitempty"`
+	ExclusiveGPU    bool        `json:"exclusive_gpu,omitempty"`
+	PlainCommands   bool        `json:"plain_commands,omitempty"`
 }
 
 func (i Inventory) ExecutionLanes() []ExecutionLane {
@@ -203,8 +210,14 @@ type Device struct {
 	Fault       string `json:"fault,omitempty"` // worker-quarantined device names its fault
 }
 
+func (d Device) UnifiedCUDA() bool { return d.Unified && d.Platform == "cuda" }
+
 // Pool is one memory pool (memory v2): host RAM, or one discrete card.
 type Pool struct {
+	// Available RAM requiring reclaim on a unified CUDA host. Older
+	// samples omit this and retain their original admission behavior.
+	ReclaimableBytes uint64 `json:"reclaimable_bytes,omitempty"`
+
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
 
@@ -374,6 +387,8 @@ type OwnerPresence struct {
 
 // AttemptReading is one attempt's footprint by memory v2's counting rule.
 type AttemptReading struct {
+	DeviceOverlap time.Duration `json:"device_overlap,omitempty"` // shared time through this sample
+
 	Ref        AttemptRef        `json:"ref"`
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
 	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes
@@ -418,6 +433,10 @@ type Variant struct {
 
 // Observation is one ended attempt, the only input to learning.
 type Observation struct {
+	// Time with another running process tree on the same device. Nil when
+	// the worker did not observe the full attempt, including after adoption.
+	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
+
 	Job         string              `json:"job"` // a job's own attempts outrank its kind's
 	Work        WorkKey             `json:"work"`
 	MemoryWork  WorkKey             `json:"memory_work,omitempty"` // frozen execution and input recipe
@@ -428,7 +447,7 @@ type Observation struct {
 	At          time.Time           `json:"at"`
 	Outcome     Outcome             `json:"outcome"`
 	Run         time.Duration       `json:"run"`                // command start to exit
-	Setup       time.Duration       `json:"setup"`              // grant to command start, measured
+	Setup       time.Duration       `json:"setup"`              // worker grant receipt to process custody
 	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
 	Staging     time.Duration       `json:"staging"`            // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
@@ -477,6 +496,20 @@ func FailedKey(v Variant) string {
 	return "check_failed:" + v.Extension + "/" + VariantKey(v)
 }
 
+// CheckDeviceSet identifies a collective check regardless of allocation order.
+func CheckDeviceSet(ids []string) string {
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	key, _ := json.Marshal(sorted)
+	return string(key)
+}
+
+// FailedDevice applies only to single-card checks. An explicit recheck
+// can replace the failed receipt.
+func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
+	return !j.Recheck && v.Extension != "" && v.Cards == 1 && slices.Contains(ready, FailedKey(v)+"/"+id)
+}
+
 // Prepared reports a variant that needs no environment build or
 // qualification check on a machine whose Ready list is ready.
 func Prepared(v Variant, ready []string) bool {
@@ -519,22 +552,69 @@ func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
 
-// ForInventory selects a cache identity only when the worker proved its
-// build and view capabilities. The alternate identity cannot match an old
-// ordinary environment on a worker that just acquired those capabilities.
+// ForInventory selects the isolated image and its cold staging estimate
+// only when the worker proved its build and view capabilities.
 func (v Variant) ForInventory(inv Inventory) Variant {
+	return v.forInventory(inv, false)
+}
+
+func (v Variant) forInventory(inv Inventory, legacy bool) Variant {
 	if inv.IsolatedEnvironmentBuilds != "ready" {
 		return v
 	}
+	target := v.isolatedBuildTarget(inv, legacy)
+	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
+		return r.SelectImage().withTargetStaging(target)
+	})
+}
+
+// ForPrewarmStage persists the estimate for this worker while leaving
+// recipe selection to delivery's fresh inventory check.
+func (v Variant) ForPrewarmStage(inv Inventory) Variant {
+	if !inv.SupportsTargetedStaging() {
+		return v
+	}
+	target := v.isolatedBuildTarget(inv, false)
+	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
+		if estimate, ok := r.TargetStaging[target]; ok {
+			r.StagingHint = &TargetStagingEstimate{Target: target, Bytes: estimate}
+		}
+		return r
+	})
+}
+
+func (v Variant) mapRecipes(fn func(EnvironmentRecipe) EnvironmentRecipe) Variant {
 	if v.Environment != nil {
-		selected := v.Environment.SelectImage()
+		selected := fn(*v.Environment)
 		v.Environment = &selected
 	}
 	v.SidecarEnvironments = slices.Clone(v.SidecarEnvironments)
 	for i := range v.SidecarEnvironments {
-		v.SidecarEnvironments[i] = v.SidecarEnvironments[i].SelectImage()
+		v.SidecarEnvironments[i] = fn(v.SidecarEnvironments[i])
 	}
 	return v
+}
+
+func (v Variant) isolatedBuildTarget(inv Inventory, legacy bool) ExecutionTarget {
+	if legacy || !inv.SupportsTargetedStaging() {
+		return ExecutionTarget{}
+	}
+	kind := inv.KindFor(v.Target)
+	return ExecutionTarget{OS: kind.OS, Arch: kind.Arch}
+}
+
+func (r EnvironmentRecipe) withTargetStaging(target ExecutionTarget) EnvironmentRecipe {
+	estimate, ok := r.TargetStaging[target]
+	if hint := r.StagingHint; !ok && hint != nil && hint.Target == target {
+		estimate, ok = hint.Bytes, true
+	}
+	if ok {
+		r.AllPlatformStagingEstimate = r.StagingEstimate
+		r.StagingEstimate = estimate
+	}
+	r.TargetStaging = nil
+	r.StagingHint = nil
+	return r
 }
 
 func (v Variant) UsesWheelImages() bool {
@@ -603,8 +683,16 @@ func VariantKeyOn(v Variant, k MachineKind) string {
 	return VariantKey(v)
 }
 
+// DeviceTiming separates comparable single-card runs when sharing has
+// measurably increased their duration.
+type DeviceTiming struct {
+	Solo, Shared             time.Duration
+	SoloSpread, SharedSpread time.Duration
+}
+
 // Estimate is the one estimate per (work, variant, machine).
 type Estimate struct {
+	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
 	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
 	Spread       time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
@@ -696,6 +784,7 @@ type MachineView struct {
 	Lending          bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
 	Ready            []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
 	Cached           []string          // input cache keys present
+	RecentInputs     map[string]bool   `json:"-"` // transfer hints only, never volume evidence
 	Running          []RunningAttempt
 	Reserve          uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM      bool   // an immediate stop needs a newer memory reading
@@ -720,10 +809,12 @@ type RunningAttempt struct {
 	Whole              bool // holds its devices whole (SharesDevice)
 	Cores              float64
 	Expected           map[string]uint64 // pool -> E at start
-	StartedAt          time.Time
-	Launching          bool // the worker has not reported a command start
-	Exited             bool `json:",omitempty"` // the worker has reported that the process tree is gone
-	HoldExitedCompute  bool `json:",omitempty"` // legacy replicated decisions hold compute through settlement
+	StartedAt          time.Time         // grant time while launching, then the observed start
+	RunBeforeReport    time.Duration     `json:",omitempty"` // worker elapsed at first start report, for forecast progress only
+	ForecastStart      time.Time         `json:",omitzero"`  // fixed at grant until the command starts
+	Launching          bool              // the worker has not reported a command start
+	Exited             bool              `json:",omitempty"` // the worker has reported that the process tree is gone
+	HoldExitedCompute  bool              `json:",omitempty"` // legacy replicated decisions hold compute through settlement
 	Stopping           bool
 	StopAt             time.Time // when the stop began (zero unless Stopping)
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
@@ -746,8 +837,9 @@ type LaunchFailure struct {
 }
 
 type JobView struct {
-	Entry     string `json:",omitempty"`
-	PortField string `json:",omitempty"`
+	ResidentStage bool
+	Entry         string `json:",omitempty"`
+	PortField     string `json:",omitempty"`
 
 	Opening       *Opening       `json:",omitempty"`
 	Refused       map[string]int // recent launch refusals by machine for this job
@@ -767,6 +859,8 @@ type JobView struct {
 	MemoryWork    WorkKey
 	RAMLimit      uint64 `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
+	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
+	LegacyPlan    bool          `json:"-"`          // preserve committed replicated placement decisions
 	PriceInputs   bool          `json:",omitempty"` // false during replay of legacy placement decisions
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
 	Group         string        // fan-out parent: its pieces share GroupLimit
@@ -777,6 +871,7 @@ type JobView struct {
 	Excluded      []string
 	PinHost       string
 	PinDevice     string
+	CheckIdentity string
 	Resumable     bool
 	Preemptible   bool
 	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
@@ -809,6 +904,15 @@ type SetupDisk struct {
 	Cache        map[string]uint64
 }
 
+// VariantForInventory preserves the all-platform estimate during legacy replay.
+func (j *JobView) VariantForInventory(v Variant, inv Inventory) Variant {
+	return v.forInventory(inv, j.LegacyPlan)
+}
+
+func (j *JobView) DiskDemand(v Variant, m *MachineView, launching bool) uint64 {
+	return j.PrivateDisk.diskDemand(v, m, launching, j.LegacyPlan)
+}
+
 // AddBytes caps independent file estimates at the representable maximum.
 func AddBytes(a, b uint64) uint64 { return a + min(b, math.MaxUint64-a) }
 
@@ -829,6 +933,10 @@ func (r *EnvironmentRecipe) BuildDisk(staging map[string]uint64) uint64 {
 // every byte per attempt. Once started, the free-space sample already pays
 // for the installed environment and inputs. Keep room for job writes.
 func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 {
+	return d.diskDemand(v, m, launching, false)
+}
+
+func (d DiskNeeds) diskDemand(v Variant, m *MachineView, launching, legacy bool) uint64 {
 	if m.Inventory.RetainsData(0) {
 		return v.MinScratch
 	}
@@ -838,12 +946,14 @@ func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 
 	add(d.CheckpointBytes)
 	if launching {
 		add(d.InputBytes)
+		target := v.isolatedBuildTarget(m.Inventory, legacy)
 		build := func(recipe *EnvironmentRecipe) {
 			if recipe == nil {
 				return
 			}
 			if recipe.ImageKey != "" && m.Inventory.IsolatedEnvironmentBuilds == "ready" {
-				add(2 * recipe.IsolatedStagingBytes(m.BuildStaging[recipe.ImageKey]))
+				selected := recipe.withTargetStaging(target)
+				add(2 * selected.IsolatedStagingBytes(m.BuildStaging[recipe.ImageKey]))
 			} else {
 				add(max(recipe.StagingEstimate, m.BuildStaging[recipe.Key]))
 			}
@@ -861,11 +971,76 @@ type RouteKey struct {
 	Machine string
 }
 
+// ExtensionDeviceHold follows a physical card through ordinal changes.
+type ExtensionDeviceHold struct {
+	QualificationOnly bool   `yaml:"qualification_only,omitempty" json:"qualification_only,omitempty"`
+	Machine           string `yaml:"machine" json:"machine"`
+	Identity          string `yaml:"identity" json:"identity"`
+	Digest            string `yaml:"digest" json:"digest"`
+}
+
+// DeviceHeld also withholds an unidentified card until the worker can
+// distinguish it from a held card on the same machine.
+func (p Policy) DeviceHeld(machine string, d Device, j *JobView, v *Variant) bool {
+	if j.CheckIdentity != "" && j.CheckIdentity != d.Identity {
+		return true
+	}
+	for _, h := range p.ExtensionDeviceHolds {
+		if h.Machine != machine || d.Identity != "" && d.Identity != h.Identity {
+			continue
+		}
+		if h.QualificationOnly {
+			// Reserve the physical device before maintenance is lifted.
+			// Exclusive alone is insufficient: ordinary jobs can request it.
+			if d.Identity == "" || !j.Recheck || j.PinDevice != d.ID || !v.Exclusive || v.Extension != h.Digest {
+				return true
+			}
+		} else if h.Digest == v.Extension {
+			return true
+		}
+	}
+	return false
+}
+
 // Policy restricts eligibility and concurrency independently of job order.
 type Policy struct {
-	Revision uint64
-	Allow    map[string][]string
-	Limits   map[string]int
+	ExtensionDeviceHolds []ExtensionDeviceHold `json:"extension_device_holds,omitempty"`
+	Revision             uint64
+	Allow                map[string][]string
+	Limits               map[string]int
+	ClassAllow           map[string]map[string][]string `json:",omitempty"`
+}
+
+// MachineRestriction explains the first owner policy rule that excludes a host.
+func (p Policy) MachineRestriction(project, class, machine string) string {
+	if allow, ok := p.Allow[project]; ok && !slices.Contains(allow, machine) {
+		return "outside the project's machine allow-list"
+	}
+	if allow, ok := p.ClassAllow[project][class]; ok && !slices.Contains(allow, machine) {
+		return "outside the project's " + class + " machine allow-list"
+	}
+	return ""
+}
+
+// AllowedMachines intersects owner policy and authored selectors. A nil list
+// means unrestricted. An empty intersection must keep its non-nil slice.
+func (p Policy) AllowedMachines(s Spec) []string {
+	class := s.EffectiveClass()
+	projectMachines, projectRestricted := p.Allow[s.Project]
+	classMachines, classRestricted := p.ClassAllow[s.Project][class]
+	allowed := s.AllowedMachines
+	if !projectRestricted && !classRestricted {
+		return allowed
+	}
+	if allowed == nil {
+		if !projectRestricted {
+			return classMachines
+		}
+		allowed = projectMachines
+	}
+	return slices.DeleteFunc(slices.Clone(allowed), func(machine string) bool {
+		return p.MachineRestriction(s.Project, class, machine) != ""
+	})
 }
 
 // JobTier is the interruptible part of rank. Smaller values run first.
@@ -929,10 +1104,11 @@ type Plan struct {
 	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 	Prefetch   map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
 
-	PrewarmJobs   map[string][]string               // worker -> jobs selected for the recipe in Prewarm, in rank order
-	PrewarmDemand map[string]PrewarmDemand          // worker -> what those jobs need, for check-ins
-	Prewarm       map[string]*EnvironmentRecipe     // one ranked recipe per worker
-	Environments  map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+	PrewarmTargets map[string]ExecutionTarget        `json:",omitempty"` // approval-gated job -> selected build lane
+	PrewarmJobs    map[string][]string               // worker -> jobs selected for the recipe in Prewarm, in rank order
+	PrewarmDemand  map[string]PrewarmDemand          // worker -> what those jobs need, for check-ins
+	Prewarm        map[string]*EnvironmentRecipe     // one ranked recipe per worker
+	Environments   map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
 }
 
 // PrewarmDemand summarizes the jobs waiting on a worker's selected recipe.
@@ -963,8 +1139,9 @@ const (
 )
 
 type Start struct {
-	AfterOpenings []string `json:",omitempty"` // preceding protected heads on this machine
-	AfterPrewarm  string   `json:",omitempty"` // recipe selected before this start on the same machine
+	ForecastStart time.Time `json:"-"`          // passed directly to the grant writer
+	AfterOpenings []string  `json:",omitempty"` // preceding protected heads on this machine
+	AfterPrewarm  string    `json:",omitempty"` // recipe selected before this start on the same machine
 	Job           string
 	Machine       string
 	Variant       int
@@ -984,17 +1161,18 @@ type Start struct {
 type StopCause string
 
 const (
-	StopPreempt StopCause = "preempt"      // higher tier needs the room (MY-56)
-	StopRank    StopCause = "rank"         // higher-ranked same-tier waiting work (MY-70)
-	StopYield   StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
-	StopMemory  StopCause = "memory"       // memory v2 R4
-	StopOwner   StopCause = "owner"        // owner return / pressure (worker freezes first)
-	StopLeave   StopCause = "leave"
-	StopOff     StopCause = "maintenance"
-	StopUpgrade StopCause = "upgrade"
-	StopCancel  StopCause = "cancel"
-	StopSplit   StopCause = "split" // network-split duplicate (keep the newest save)
-	StopPause   StopCause = "pause" // myce pause --yield
+	StopPreempt  StopCause = "preempt"      // higher tier needs the room (MY-56)
+	StopRank     StopCause = "rank"         // higher-ranked same-tier waiting work (MY-70)
+	StopYield    StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
+	StopMemory   StopCause = "memory"       // memory v2 R4
+	StopOwner    StopCause = "owner"        // owner return / pressure (worker freezes first)
+	StopLeave    StopCause = "leave"
+	StopOff      StopCause = "maintenance"
+	StopUpgrade  StopCause = "upgrade"
+	StopCancel   StopCause = "cancel"
+	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
+	StopPipeline StopCause = "resident_retire"
+	StopPause    StopCause = "pause" // myce pause --yield
 )
 
 type Stop struct {

@@ -64,45 +64,6 @@ func CopyPagedSeed(ctx context.Context, source *paged.Store, dir string, limits 
 	})
 }
 
-// ExportStandalone checks the target reader/writer before spending the
-// terminal seal. The coordinator supplies that same independent root on
-// reopen. A seed alone has no local writer authorization.
-func ExportStandalone(ctx context.Context, source *paged.Store, dir string, limits paged.Limits, expected paged.Root, writer uint16) error {
-	if writer != paged.Format || writer != expected.Version {
-		return paged.ErrBase
-	}
-	if err := CopyPagedSeed(ctx, source, dir, limits, expected); err != nil {
-		// A crash may have committed the writer marker before the caller
-		// learned the result. Only that exact, still unused export can retry.
-		if !errors.Is(err, paged.ErrBase) || source.Current() != expected {
-			return err
-		}
-		prior, openErr := paged.OpenWriter(dir, limits, expected)
-		if openErr != nil {
-			return errors.Join(err, openErr)
-		}
-		defer prior.Close()
-		if prior.Current() != expected {
-			return paged.ErrBase
-		}
-		return prior.Read(ctx, func(v *paged.View) error { return v.Verify() })
-	}
-	dst, err := paged.Open(dir, expected.Cluster, limits)
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-	return source.Freeze(ctx, func(v *paged.View, check func() error) error {
-		if v.Root() != expected {
-			return paged.ErrBase
-		}
-		if err := check(); err != nil {
-			return err
-		}
-		return dst.BindWriter(ctx, expected)
-	})
-}
-
 type PagedStandalone struct{ data *paged.Store }
 
 func OpenPagedStandalone(ctx context.Context, dir string, limits paged.Limits, seal paged.Root, writer uint16) (*PagedStandalone, error) {
@@ -123,9 +84,6 @@ func OpenPagedStandalone(ctx context.Context, dir string, limits paged.Limits, s
 }
 
 func (s *PagedStandalone) Close() error { return s.data.Close() }
-func (s *PagedStandalone) Read(ctx context.Context, fn func(*paged.View) error) error {
-	return s.data.Read(ctx, fn)
-}
 
 type PagedTx struct {
 	b                *paged.Batch
@@ -514,49 +472,6 @@ func (t *PagedTx) Append(table string, size int64, data io.Reader, cols ...any) 
 	return n, t.fail(t.change(table, n, strconv.FormatInt(n, 10), "append"))
 }
 
-// CompletePiece stores a successful child's manifest once. The parent's
-// ordered output index and retained change both own immutable references.
-func (t *PagedTx) CompletePiece(child Job, ordinal uint64, size int64, manifest io.Reader, project string, finished int64) error {
-	if child.State != contract.StateSucceeded || child.Parent == "" || child.Piece == "" || child.ID == child.Parent || child.ID == "" || len(child.Outputs) != 0 || ordinal >= 256 {
-		return t.fail(paged.ErrBase)
-	}
-	parent, err := findRow(t.b.View(), Jobs, "id", child.Parent)
-	if err != nil {
-		return t.fail(err)
-	}
-	raw, err := json.Marshal(child)
-	if err != nil {
-		return t.fail(err)
-	}
-	if err := t.Put(Jobs, child.ID, int64(len(raw)), bytes.NewReader(raw), project, int64(0), finished); err != nil {
-		return err
-	}
-	row, err := findRow(t.b.View(), Jobs, "id", child.ID)
-	if err != nil {
-		return t.fail(err)
-	}
-	key := paged.Key{Space: paged.Piece, Owner: uint64(row) ^ signBit}
-	if err := t.b.Put(key, 0, size, manifest); err != nil {
-		return t.fail(err)
-	}
-	link := paged.Key{Space: paged.Piece, Owner: uint64(parent) ^ signBit, Seq: ordinal + 1}
-	if err := t.b.Link(link, row, key); err != nil {
-		return t.fail(err)
-	}
-	return t.fail(t.b.Link(paged.Key{Space: paged.History, Owner: uint64(parent) ^ signBit, Seq: uint64(t.seq), Ordinal: uint64(t.ordinal - 1)}, row, key))
-}
-
-func CopyPiece(v *paged.View, parent string, ordinal uint64, dst io.Writer) error {
-	if ordinal >= 256 {
-		return paged.ErrBase
-	}
-	row, err := findRow(v, Jobs, "id", parent)
-	if err != nil {
-		return err
-	}
-	return v.Copy(paged.Key{Space: paged.Piece, Owner: uint64(row) ^ signBit, Seq: ordinal + 1}, dst)
-}
-
 // NextRow returns only an ordinal. Callers advance after consuming the
 // selected columns, including any partial value left by a prior step.
 func NextRow(v *paged.View, table string, after paged.Key) (int64, bool, error) {
@@ -838,6 +753,7 @@ func ProjectKey(owner uint64, quoted bool) paged.Key {
 }
 
 func (j *PagedJob) Restore(source Job) {
+	j.PipelineTasks = source.PipelineTasks
 	if !j.WorkerUpdated {
 		if j.OriginalOpening {
 			j.Opening = source.Opening
@@ -850,7 +766,11 @@ func (j *PagedJob) Restore(source Job) {
 		j.DiskRetries = source.DiskRetries
 		j.RAMRetries = source.RAMRetries
 	}
-	j.Fingerprint, j.Notify = source.Fingerprint, source.Notify
+	j.Fingerprint = source.Fingerprint
+	// A later attachment belongs to the control row, outside the immutable seed.
+	if j.Notify == "" {
+		j.Notify = source.Notify
+	}
 	if !j.WorkerUpdated && j.StartBuildWait != nil {
 		j.StartBuildWait = source.StartBuildWait
 	}
@@ -1416,7 +1336,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				"jobs.attempt", "jobs.last_granted", "jobs.starts", "jobs.losses", "jobs.infrastructure_retries", "jobs.preemption_count",
 				"jobs.planned_stops", "jobs.last_planned_stop", "jobs.pause_revision", "jobs.start_by", "jobs.paused_at", "jobs.start_wait",
 				"jobs.last_ram_retry", "jobs.finished_at", "jobs.cancelled_at", "jobs.cancel_acked_at", "jobs.exit_code",
-				"jobs.parent", "jobs.piece", "jobs.children", "jobs.pieces_ran",
+				"jobs.parent", "jobs.piece", "jobs.children", "jobs.pieces_ran", "jobs.pipeline",
 				"spec.extension_digest", "spec.project", "spec.submission_key", "spec.class", "spec.resumable", "spec.preemptible", "spec.job_priority", "spec.start_by", "spec.start_window",
 				"piece.key", "after.job", "after.piece", "pause.until", "pause.parent", "dependency.state", "dependency.job", "dependency.piece", "dependency.execution",
 				"checkpoint.attempt", "checkpoint.save_seconds",

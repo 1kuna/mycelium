@@ -21,13 +21,14 @@ import (
 
 func health(ctx context.Context, s stdio, args []string) error {
 	f, auth := newFlags(s, "health")
+	summary := f.Bool("summary", false, "group routine queue waits and show one example per group")
 	asJSON := f.Bool("json", false, "print capacity actions and counts as JSON")
 	project := f.String("project", "", "show portability opportunities for this project's jobs")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	if f.NArg() != 0 {
-		return errors.New("usage: myce health [--project PROJECT] [--json]")
+	if f.NArg() != 0 || *summary && *asJSON {
+		return errors.New("usage: myce health [--project PROJECT] [--json | --summary]")
 	}
 	c, err := auth.client()
 	if err != nil {
@@ -54,7 +55,7 @@ func health(ctx context.Context, s stdio, args []string) error {
 	if *asJSON {
 		return printJSON(s.out, report)
 	}
-	return printHealth(s.out, report)
+	return printHealth(s.out, report, *summary)
 }
 
 func addLocalProcesses(report *contract.HealthReport, config, queue string) {
@@ -81,7 +82,30 @@ func addLocalProcesses(report *contract.HealthReport, config, queue string) {
 	}
 }
 
-func printHealth(out io.Writer, report contract.HealthReport) error {
+func printRetryCauses(out io.Writer, event string, causes contract.WebhookRetries) {
+	for _, code := range slices.Sorted(maps.Keys(causes)) {
+		action := "check the receiver and its registration"
+		switch code {
+		case "receiver_not_registered":
+			action = "register the project's receiver with myce notify set"
+		case "receiver_destination_denied":
+			action = "check the receiver address against the queue destination policy"
+		case "receiver_unreachable":
+			action = "check DNS, TLS and connectivity from the queue"
+		case "receiver_http_409":
+			action = "check the receiver's record for delivery_id and return 2xx for an already accepted event"
+		case "webhook_payload_invalid":
+			action = "report the invalid event with myce feedback"
+		default:
+			if strings.HasPrefix(code, "receiver_http_") {
+				action = "check the receiver response and restore a 2xx acknowledgement"
+			}
+		}
+		fmt.Fprintf(out, "  %d %s (%s) — %s.\n", causes[code], event, code, action)
+	}
+}
+
+func printHealth(out io.Writer, report contract.HealthReport, summary bool) error {
 	var text strings.Builder
 	window := report.Now.Sub(report.From).Hours()
 	if report.Project != "" {
@@ -94,9 +118,12 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		fmt.Fprintf(&text, "Capacity evidence for the last %.0f h, with current-plan idle estimates. Eligible jobs are counted individually and may share the same capacity.\n", window)
 		fmt.Fprintln(&text, "Historical observations show spare room a waiting job could have used with a compatible variant or a relaxed pin. Historical idle and planner defect hours are unknown.")
 	}
+	_ = printPipelines(&text, report.Pipelines)
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
 			w.SubmissionRetrying, w.CompletionRetrying)
+		printRetryCauses(&text, "submission", w.SubmissionCauses)
+		printRetryCauses(&text, "completion", w.CompletionCauses)
 	}
 	if r := report.RecordRetention; r != nil {
 		fmt.Fprintf(&text, "Record retention %s, %d families detached, %d jobs left to scan, %d families deferred",
@@ -132,9 +159,7 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		}
 		fmt.Fprintln(&text)
 	}
-	for _, w := range report.Waiting {
-		fmt.Fprintln(&text, waitLine(w))
-	}
+	printHealthWaits(&text, report.Waiting, summary)
 	for _, m := range report.Machines {
 		if report.Project == "" {
 			fmt.Fprintf(&text, "\n%s  current-plan idle device or CPU pool hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
@@ -191,6 +216,58 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	return err
 }
 
+// Group only routine queue-owned waits. Keep repairs, mixed fan-outs and
+// distinct placement advice individually actionable, in their original order.
+func printHealthWaits(out io.Writer, waiting []contract.WaitState, summary bool) {
+	if !summary {
+		for _, w := range waiting {
+			fmt.Fprintln(out, waitLine(w))
+		}
+		return
+	}
+	type group struct {
+		code, scope, priority, detail, next, advice string
+		pieces                                      int
+	}
+	first := make(map[group]int)
+	counts := make([]int, len(waiting))
+	for i, w := range waiting {
+		counts[i] = 1
+		if w.State != contract.StateQueued || w.Next != "" {
+			continue
+		}
+		h := w.Hold
+		pieces := 0
+		if h == nil && len(w.PieceHolds) == 1 {
+			h, pieces = &w.PieceHolds[0].Hold, w.PieceHolds[0].Count
+		} else if len(w.PieceHolds) != 0 {
+			continue
+		}
+		if h == nil || h.Owner != contract.OwnerMycelium || (h.Code != contract.ReasonUpstream && h.Code != contract.ReasonWaitingForRoom) {
+			continue
+		}
+		key := group{h.Code, h.Scope, w.Priority, h.Detail, h.Next, strings.Join(w.VariantAdvice, " "), pieces}
+		if h.Code == contract.ReasonUpstream {
+			key.detail = "" // producer IDs differ
+		}
+		if index, ok := first[key]; ok {
+			counts[index]++
+			counts[i] = 0
+		} else {
+			first[key] = i
+		}
+	}
+	for i, n := range counts {
+		if n == 0 {
+			continue
+		}
+		if n > 1 {
+			fmt.Fprintf(out, "%d jobs, example ", n)
+		}
+		fmt.Fprintln(out, waitLine(waiting[i]))
+	}
+}
+
 func printDeviceFit(out io.Writer, d contract.DeviceFit) {
 	switch {
 	case d.Job != "":
@@ -215,4 +292,14 @@ func plural(n int, noun string) string {
 		return noun
 	}
 	return noun + "s"
+}
+
+func printPipelines(w io.Writer, rows []contract.PipelineStageStatus) error {
+	for _, row := range rows {
+		if _, err := fmt.Fprintf(w, "pipeline %s/%s · %d ready, %d blocked, %d active · %d loaded, %d starting, %d draining · %.0f items/min\n",
+			row.Pipeline, row.Stage, row.Ready, row.Blocked, row.Active, row.Workers, row.Starting, row.Draining, row.PerMinute); err != nil {
+			return err
+		}
+	}
+	return nil
 }

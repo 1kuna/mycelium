@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -78,6 +79,7 @@ func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
 type isolatedSelection struct {
 	key      string
 	estimate uint64
+	targets  map[contract.ExecutionTarget]uint64
 }
 
 var (
@@ -102,7 +104,7 @@ func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
 	if !ok {
 		c := *r
 		selectIsolatedRecipeUncached(&c, project)
-		s = isolatedSelection{c.ImageKey, c.StagingEstimate}
+		s = isolatedSelection{c.ImageKey, c.StagingEstimate, c.TargetStaging}
 		isolatedMu.Lock()
 		if len(isolatedCache) >= 4096 {
 			clear(isolatedCache)
@@ -110,7 +112,7 @@ func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
 		isolatedCache[id] = s
 		isolatedMu.Unlock()
 	}
-	r.ImageKey, r.StagingEstimate = s.key, s.estimate
+	r.ImageKey, r.StagingEstimate, r.TargetStaging = s.key, s.estimate, s.targets
 }
 
 func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string) {
@@ -122,27 +124,108 @@ func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string)
 	if toml.Unmarshal(r.Files["uv.lock"], &lock) != nil {
 		return
 	}
-	// Charge all recorded artifacts, including alternative platform wheels.
-	// Three times the archive bytes allows for download, unpack and build
-	// files. The base covers managed Python, uv and filesystem overhead.
-	const base = 512 << 20
-	var archives uint64
-	add := func(a uvImageArtifact) {
-		if a.Size > 0 {
-			archives = contract.AddBytes(archives, uint64(a.Size))
+	all, targets := uvLockStaging(lock)
+	if all != 0 {
+		r.StagingEstimate, r.TargetStaging = all, targets
+	}
+}
+
+var uvStagingTargets = [...]contract.ExecutionTarget{
+	{OS: "darwin", Arch: "arm64"}, {OS: "darwin", Arch: "amd64"},
+	{OS: "linux", Arch: "arm64"}, {OS: "linux", Arch: "amd64"},
+	{OS: "windows", Arch: "arm64"}, {OS: "windows", Arch: "amd64"},
+}
+
+func uvLockStaging(lock uvImageLock) (uint64, map[contract.ExecutionTarget]uint64) {
+	var all uint64
+	var archives [len(uvStagingTargets)]uint64
+	add := func(a uvImageArtifact, platforms []contract.ExecutionTarget) {
+		if a.Size <= 0 {
+			return
+		}
+		size := uint64(a.Size)
+		all = contract.AddBytes(all, size)
+		for i, target := range uvStagingTargets {
+			if len(platforms) == 0 || slices.ContainsFunc(platforms, func(p contract.ExecutionTarget) bool {
+				return p.OS == target.OS && (p.Arch == "" || p.Arch == target.Arch)
+			}) {
+				archives[i] = contract.AddBytes(archives[i], size)
+			}
 		}
 	}
 	for _, p := range lock.Package {
 		if p.SDist != nil {
-			add(*p.SDist)
+			add(*p.SDist, nil)
 		}
 		for _, wheel := range p.Wheels {
-			add(wheel)
+			add(wheel, wheelPlatforms(wheel.URL))
 		}
 	}
-	if archives > 0 {
-		r.StagingEstimate = contract.AddBytes(base, contract.AddBytes(archives, contract.AddBytes(archives, archives)))
+	// Three times the archives covers download, unpack and build files.
+	// The base covers managed Python, uv and filesystem overhead.
+	estimate := func(bytes uint64) uint64 {
+		if all == 0 {
+			return 0
+		}
+		return contract.AddBytes(512<<20, contract.AddBytes(bytes, contract.AddBytes(bytes, bytes)))
 	}
+	var targets map[contract.ExecutionTarget]uint64
+	for i, target := range uvStagingTargets {
+		if archives[i] == all {
+			continue
+		}
+		if targets == nil {
+			targets = make(map[contract.ExecutionTarget]uint64, len(uvStagingTargets))
+		}
+		targets[target] = estimate(archives[i])
+	}
+	return estimate(all), targets
+}
+
+var macWheelTag = regexp.MustCompile(`^macosx_[0-9]+_[0-9]+_(arm64|x86_64|universal2)$`)
+var linuxWheelTag = regexp.MustCompile(`^(?:linux|manylinux(?:1|2010|2014|_[0-9]+_[0-9]+)|musllinux_[0-9]+_[0-9]+)_(x86_64|aarch64|i686|armv7l|ppc64le|s390x|riscv64)$`)
+
+// Only rule out wheels with wholly recognized, incompatible platform tags.
+// Keep universal and unfamiliar tags, and leave Python, ABI, OS versions
+// and Linux libc compatibility to uv.
+func wheelPlatforms(raw string) []contract.ExecutionTarget {
+	u := networkArtifact(raw)
+	if u == nil {
+		return nil
+	}
+	name, ok := strings.CutSuffix(path.Base(u.Path), ".whl")
+	parts := strings.Split(name, "-")
+	if !ok || (len(parts) != 5 && len(parts) != 6) || slices.Contains(parts, "") {
+		return nil
+	}
+	var platforms []contract.ExecutionTarget
+	for tag := range strings.SplitSeq(parts[len(parts)-1], ".") {
+		var os, arch string
+		switch {
+		case tag == "win32":
+			os, arch = "windows", "386"
+		case tag == "win_amd64" || tag == "win_arm64":
+			os, arch = "windows", strings.TrimPrefix(tag, "win_")
+		default:
+			if m := macWheelTag.FindStringSubmatch(tag); m != nil {
+				os, arch = "darwin", m[1]
+			} else if m := linuxWheelTag.FindStringSubmatch(tag); m != nil {
+				os, arch = "linux", m[1]
+			} else {
+				return nil
+			}
+		}
+		switch arch {
+		case "x86_64":
+			arch = "amd64"
+		case "aarch64":
+			arch = "arm64"
+		case "universal2":
+			arch = ""
+		}
+		platforms = append(platforms, contract.ExecutionTarget{OS: os, Arch: arch})
+	}
+	return platforms
 }
 
 var fullCommit = regexp.MustCompile(`(?i)^[a-f0-9]{40}$`)
@@ -439,7 +522,13 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	start := time.Now()
 	m := marker{Key: r.Key, RecipeKey: RecipeKey(r), Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
 		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
+	phase := func(name string) {
+		if req.BuildPhase != nil {
+			req.BuildPhase(name)
+		}
+	}
 	run := func(args ...string) error {
+		phase("install")
 		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
@@ -465,11 +554,26 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			// The installer writes only to its bounded volume, so running out
 			// of space means the volume was too small, even when the installer
 			// removed its partial files before exiting. A full volume gives only
-			// a lower bound: grow geometrically so each correction covers more.
-			return marker{}, c.recordDiskOverage(r.Key, staging, 4*staging, err)
+			// a lower bound: grow geometrically without skipping the
+			// all-platform budget that this build might already fit.
+			twice := contract.AddBytes(staging, staging)
+			next := contract.AddBytes(twice, twice)
+			if r.AllPlatformStagingEstimate != 0 {
+				if all := r.IsolatedStagingBytes(r.AllPlatformStagingEstimate); all > staging {
+					next = min(next, all)
+				}
+				// Fit both copies in the room observed before allocating the
+				// backing file. When already at capacity, wait for at least
+				// one more allocation unit instead of repeating a known failure.
+				const mib = 1 << 20
+				room := files.AdmissionRoom(hold, contract.AddBytes(next, next))
+				next = min(next, max(contract.AddBytes(staging, mib), room/(2*mib)*mib))
+			}
+			return marker{}, c.recordDiskOverage(r, staging, next, err)
 		}
 		return marker{}, err
 	}
+	phase("verify")
 	free, _, err := localfs.Usage(volume)
 	if err != nil {
 		return marker{}, err
@@ -489,18 +593,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err != nil {
 		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
+	phase("relocate")
 	dst := c.envDir(r.Key)
-	copySize := func(relocated map[string][]byte) (uint64, error) {
-		return isolatedPublishBytes(ctx, image, relocated)
-	}
-	copyBytes, err := copySize(nil)
-	if err != nil {
-		return marker{}, err
-	}
 	// Calculate the relocated contents before allocating the publication
 	// tree. Each file is copied directly to its final size.
 	relocated := make(map[string][]byte)
-	m.Bytes = treeBytes(image)
 	resolvedImage, err := filepath.EvalSymlinks(image)
 	if err != nil {
 		return marker{}, err
@@ -514,36 +611,21 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		if err != nil {
 			return err
 		}
-		info, err := os.Stat(resolved)
-		if err != nil {
-			return err
-		}
-		key := filepath.ToSlash(relative)
-		previousSize := uint64(info.Size())
-		if previous, ok := relocated[key]; ok {
-			previousSize = uint64(len(previous))
-		}
-		relocated[key] = contents
-		m.Bytes = m.Bytes - previousSize + uint64(len(contents))
+		relocated[filepath.ToSlash(relative)] = contents
 		return nil
 	})
 	if err != nil {
 		return marker{}, err
 	}
-	if len(relocated) != 0 {
-		copyBytes, err = copySize(relocated)
-		if err != nil {
-			return marker{}, err
-		}
+	copyBytes, imageBytes, err := isolatedPublishBytes(ctx, image, relocated)
+	if err != nil {
+		return marker{}, err
 	}
+	m.Bytes = imageBytes
 	if copyBytes > staging {
-		next := copyBytes
-		if measured != 0 {
-			// A first complete image gives an exact copy requirement.
-			// Keep further corrections bounded even if successive builds grow.
-			next = max(next, 4*staging)
-		}
-		return marker{}, c.recordDiskOverage(r.Key, staging, next, errIsolatedImageBudget)
+		// The completed image gives the exact copy requirement, regardless
+		// of how the installer obtained its current staging budget.
+		return marker{}, c.recordDiskOverage(r, staging, copyBytes, errIsolatedImageBudget)
 	}
 	if c.sweep != nil {
 		// Recheck physical room in case something outside the sweeper wrote
@@ -556,6 +638,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, syscall.ENOSPC
 		}
 	}
+	phase("publish")
 	if err := os.Mkdir(publish, 0777); err != nil {
 		return marker{}, err
 	}
@@ -600,7 +683,11 @@ func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, sour
 	return localfs.CopyDiskTree(ctx, dest, os.DirFS(source), replacements, allocate)
 }
 
-func (c *Cache) recordDiskOverage(key string, staging, need uint64, err error) error {
+func (c *Cache) recordDiskOverage(r contract.EnvironmentRecipe, staging, need uint64, err error) error {
+	key := r.Key
+	if r.AllPlatformStagingEstimate != 0 {
+		key = stagingRetryPrefix + key
+	}
 	failure := buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
 	if need > staging && c.recordBytes(key, need) == nil {
 		failure.Cause.Class = contract.BuildReservationGrew
@@ -676,10 +763,10 @@ var errIsolatedImageBudget = errors.New("environment image exceeds its staging v
 // logical size much greater than the backing volume, and the copy writes
 // every byte, so disk admission charges the logical size with allocation
 // and metadata overhead.
-func isolatedPublishBytes(ctx context.Context, image string, relocated map[string][]byte) (uint64, error) {
+func isolatedPublishBytes(ctx context.Context, image string, relocated map[string][]byte) (reservation, payload uint64, err error) {
 	const block = 16 << 10
-	bytes := uint64(block) // ready marker
-	err := filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
+	reservation = block // ready marker
+	err = filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -700,11 +787,14 @@ func isolatedPublishBytes(ctx context.Context, image string, relocated map[strin
 				size = int64(len(contents))
 			}
 		}
+		if entry.Type().IsRegular() {
+			payload = contract.AddBytes(payload, uint64(size))
+		}
 		n := contract.AddBytes(uint64(size), block-1) / block * block
-		bytes = contract.AddBytes(bytes, contract.AddBytes(n, block))
+		reservation = contract.AddBytes(reservation, contract.AddBytes(n, block))
 		return nil
 	})
-	return bytes, err
+	return reservation, payload, err
 }
 
 func validateIsolatedTree(ctx context.Context, image string) error {

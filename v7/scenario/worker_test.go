@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -602,19 +604,7 @@ func TestScenarioQualificationRefusalDeliversStderr(t *testing.T) {
 	if got := l.job(j.ID); got.State != contract.StateQueued || got.ExecutionCause.Code != contract.CauseQualificationFailed || got.Losses != 0 || got.InfrastructureRetries != 0 {
 		t.Fatalf("qualification refusal: state %s, cause %+v, losses %d, retries %d", got.State, got.ExecutionCause, got.Losses, got.InfrastructureRetries)
 	}
-	logs, err := l.c.Logs(l.ctx, j.ID, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := 0
-	for _, row := range logs {
-		if strings.Contains(row.Text, stderr) && row.Attempt == 1 {
-			seen++
-		}
-	}
-	if seen != 1 {
-		t.Fatalf("owner saw %d copies of the first qualification stderr, logs: %+v", seen, logs)
-	}
+	l.checkQualificationLog(j.ID, stderr)
 }
 
 func TestScenarioEphemeralQualificationUsesHealthyRoute(t *testing.T) {
@@ -658,9 +648,14 @@ fi
 		t.Fatalf("qualification route: state %s, attempt %d on %s, starts %d, losses %d, retries %d",
 			got.State, got.Attempt, got.Machine, got.Starts, got.Losses, got.InfrastructureRetries)
 	}
-	logs, err := l.c.Logs(l.ctx, j.ID, 0)
+	l.checkQualificationLog(j.ID, stderr)
+}
+
+func (l *live) checkQualificationLog(id, stderr string) {
+	l.t.Helper()
+	logs, err := l.c.Logs(l.ctx, id, 0)
 	if err != nil {
-		t.Fatal(err)
+		l.t.Fatal(err)
 	}
 	seen := 0
 	for _, row := range logs {
@@ -669,7 +664,7 @@ fi
 		}
 	}
 	if seen != 1 {
-		t.Fatalf("owner saw %d copies of the first qualification stderr, logs: %+v", seen, logs)
+		l.t.Fatalf("owner saw %d copies of the first qualification stderr, logs: %+v", seen, logs)
 	}
 }
 
@@ -978,5 +973,59 @@ func TestScenarioBrokenUVLockFailsOnce(t *testing.T) {
 		!strings.Contains(got.Reason, "uv.lock has invalid TOML at line 2") ||
 		!strings.Contains(got.Reason, "regenerate the lock") {
 		t.Fatalf("broken lock did not produce one actionable failure: %+v", got)
+	}
+}
+
+// Queue the consumer before its producer gets a grant. Both workers have
+// the default disk policy, so neither keeps a dedicated second file copy.
+func TestAfterReusesProducerOutput(t *testing.T) {
+	t.Parallel()
+	digest := sha256.Sum256(make([]byte, 1<<20))
+	blob := "/api/files/blobs/" + hex.EncodeToString(digest[:])
+	gate := make(chan struct{})
+	var downloads atomic.Int32
+	var first atomic.Bool
+	l := newLive(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/workers/complete" && first.CompareAndSwap(false, true) {
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if r.Method == "GET" && r.URL.Path == blob {
+				downloads.Add(1)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	unlock := sync.OnceFunc(func() { close(gate) })
+	defer unlock()
+	trigger := command("sh", "-c", "echo ready > ready", l.marker)
+	trigger.AllowedMachines = []string{"fake-2"}
+	trigger.Outputs = map[string]string{"ready": "ready"}
+	start := l.submit(trigger)
+	produce := command("sh", "-ec", "test -s ready && head -c 1048576 /dev/zero > result.txt", l.marker)
+	produce.AllowedMachines = []string{"fake-2"}
+	produce.After = &contract.PieceDependency{Job: start.ID, Outputs: map[string]string{"ready": "ready"}}
+	produce.Outputs = map[string]string{"result.txt": "result.txt"}
+	parent := l.submit(produce)
+	consume := command("sh", "-ec", "wc -c < in.bin > result.txt", l.marker)
+	consume.After = &contract.PieceDependency{Job: parent.ID, Outputs: map[string]string{"in.bin": "result.txt"}}
+	consume.Outputs = produce.Outputs
+	child := l.submit(consume)
+	unlock()
+	l.finishes(child.ID, time.Minute)
+	child = l.job(child.ID)
+	parent = l.job(parent.ID)
+	if child.State != contract.StateSucceeded || child.Machine != "fake-2" || child.Starts != 1 || parent.Starts != 1 {
+		t.Fatalf("parent %s on %s, child %s on %s: %s", parent.State, parent.Machine, child.State, child.Machine, child.Reason)
+	}
+	if got := downloads.Load(); got != 0 {
+		t.Fatalf("downloaded the parent output %d times", got)
+	}
+	if strings.TrimSpace(l.result(child)) != "1048576" || l.result(parent) != strings.Repeat("\x00", 1<<20) {
+		t.Fatal("incorrect published result")
 	}
 }

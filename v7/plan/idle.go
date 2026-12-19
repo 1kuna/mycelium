@@ -71,8 +71,14 @@ func (p *pass) idle(opportunities map[*machine]map[string]contract.IdleSlot) ([]
 	return ledger, reports
 }
 
+// The first defect wins in rank order, even on an occupied card with
+// spare room. Legacy plans stopped at the first physically fitting job.
+func (s *idleSlot) ledgerFinal(legacy bool) bool {
+	return s.ledger.Job != "" && (legacy || !s.ledger.Legitimate)
+}
+
 func (p *pass) inspectSlot(s *idleSlot, j *job, routes []*route) {
-	if len(routes) == 0 || s.ledger.Job != "" && (!s.idle || s.report.Job != "") {
+	if len(routes) == 0 || s.ledgerFinal(j.v.LegacyPlan) && (!s.idle || s.report.Job != "") {
 		return
 	}
 	m := routes[0].m
@@ -101,23 +107,29 @@ func (p *pass) inspectSlot(s *idleSlot, j *job, routes []*route) {
 			best, physical = r, onRoom
 		}
 	}
+	// An unrelated CPU command cannot explain an idle accelerator. Policy
+	// and upstream dependencies also survive adding another backend.
+	if best == nil && (s.device == nil || !slices.ContainsFunc(routes, func(r *route) bool { return r.v.Cards > 0 })) {
+		return
+	}
+	if why := p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID); why != "" {
+		s.addObstacle(j, contract.DeviceConstraint, "", why)
+		return
+	}
 	switch {
-	case best == nil:
-		// A CPU-only command does not imply a missing GPU implementation.
-		if s.device != nil && slices.ContainsFunc(routes, func(r *route) bool { return r.v.Cards > 0 }) {
-			detail := "no variant for " + platform
-			if j.v.PinHost != "" && j.v.PinHost != m.v.ID ||
-				j.v.PinDevice != "" && j.v.PinDevice != s.report.Slot ||
-				j.v.Allowed != nil && !slices.Contains(j.v.Allowed, m.v.ID) || slices.Contains(j.v.Excluded, m.v.ID) {
-				detail += "; placement is also restricted"
-			}
-			s.addObstacle(j, contract.DeviceBackend, missingVariant, detail)
-		}
 	case j.v.Reason != nil:
 		r := j.v.Reason
 		s.addObstacle(j, contract.DeviceConstraint, r.Code, cmp.Or(r.Detail, r.Clears))
 	case !j.v.Ready:
 		s.addObstacle(j, contract.DeviceDependency, contract.ReasonUpstream, p.out.Reasons[j.v.ID].Detail)
+	case best == nil:
+		detail := "no variant for " + platform
+		if j.v.PinHost != "" && j.v.PinHost != m.v.ID ||
+			j.v.PinDevice != "" && j.v.PinDevice != s.report.Slot ||
+			j.v.Allowed != nil && !slices.Contains(j.v.Allowed, m.v.ID) || slices.Contains(j.v.Excluded, m.v.ID) {
+			detail += "; placement is also restricted"
+		}
+		s.addObstacle(j, contract.DeviceBackend, missingVariant, detail)
 	default:
 		p.inspectFit(s, best, physical)
 	}
@@ -170,11 +182,14 @@ func (p *pass) inspectFit(s *idleSlot, r *route, physical bool) {
 		}
 	}
 	s.addObstacle(j, kind, code, detail)
-	if physical && s.ledger.Job == "" {
+	if physical && !s.ledgerFinal(j.v.LegacyPlan) {
 		if r.block != nil {
 			reason = *r.block
 		}
 		legitimate := kind != contract.DeviceDefect && (reason.Owner != contract.OwnerMycelium || reason.By != nil && reason.By.After(p.now))
+		if s.ledger.Job != "" && legitimate {
+			return
+		}
 		s.ledger = contract.IdleSlot{Machine: s.report.Machine, Slot: s.report.Slot, Job: j.v.ID, Code: code, Legitimate: legitimate}
 	}
 }

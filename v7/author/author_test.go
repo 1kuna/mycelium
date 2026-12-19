@@ -153,10 +153,7 @@ entries:
 			t.Fatal(err)
 		}
 	}
-	sub, err := Entry(t.Context(), "adapter.yaml", "demo", contract.Overrides{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	sub, _ := freezeEntry(t, "adapter.yaml", "demo", contract.Overrides{})
 	x, err := env.Register(*sub.Extension)
 	if err != nil {
 		t.Fatal(err)
@@ -211,28 +208,30 @@ func TestEntryCollectsNPMRecipeFindings(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, err := Entry(t.Context(), adapter, "test", contract.Overrides{})
+	_, _, err := LockEntry(t.Context(), adapter, "test", contract.Overrides{})
 	if err == nil || !strings.Contains(err.Error(), "pixi.toml") || !strings.Contains(err.Error(), "package.json must be a valid JSON object") ||
 		!strings.Contains(err.Error(), "job_platform_invalid") || strings.Contains(err.Error(), "work-tree-relative path") {
 		t.Fatalf("entry did not surface all frozen recipe findings: %v", err)
 	}
 }
 
+func freezeEntry(t *testing.T, adapter, entry string, overrides contract.Overrides) (contract.Submission, func()) {
+	t.Helper()
+	sub, release, err := LockEntry(t.Context(), adapter, entry, overrides)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+	return sub, release
+}
+
 // Simulate a stalled sender by retaining its pin across a second key
 // and a retry that finishes first.
 func TestStalledUpload(t *testing.T) {
 	t.Chdir(project(t, "synth", true))
-	stage := func(key string) (contract.Submission, func()) {
-		sub, release, err := LockEntry(t.Context(), "", "", contract.Overrides{Key: key})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(release)
-		return sub, release
-	}
-	first, finish := stage("one")
-	other, release := stage("two")
-	retry, done := stage("one")
+	first, finish := freezeEntry(t, "", "", contract.Overrides{Key: "one"})
+	other, release := freezeEntry(t, "", "", contract.Overrides{Key: "two"})
+	retry, done := freezeEntry(t, "", "", contract.Overrides{Key: "one"})
 	if retry.Source != first.Source || other.Source == first.Source {
 		t.Fatal("wrong frozen inputs")
 	}
@@ -268,18 +267,18 @@ func TestReceipts(t *testing.T) {
 		t.Skip("git is not installed")
 	}
 	t.Chdir(project(t, "synth", true))
-	sub, err := Entry(t.Context(), "", "", contract.Overrides{Key: "fixed"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	fixed := contract.Overrides{Key: "fixed"}
+	sub, release := freezeEntry(t, "", "", fixed)
 	if sub.Source == "" || len(sub.LocalInputs) != 1 {
 		t.Fatalf("submission %+v", sub)
 	}
-	_, err = Entry(t.Context(), "", "", contract.Overrides{Key: "fixed", Args: []string{"changed"}})
+	_, _, err := LockEntry(t.Context(), "", "", contract.Overrides{Key: "fixed", Args: []string{"changed"}})
 	var r *Refusal
 	if !errors.As(err, &r) || r.ExitCode() != 65 || !strings.Contains(err.Error(), "submission_key_conflict") {
 		t.Fatalf("changed intent under a used key: %v", err)
 	}
+	// A late acknowledgement can arrive after the uploader has exited.
+	release()
 	if err := RecordJob(sub.Receipt, contract.Job{ID: "j-1", State: contract.StateQueued}); err != nil {
 		t.Fatal(err)
 	}
@@ -288,16 +287,33 @@ func TestReceipts(t *testing.T) {
 	}
 	// A repeat after acceptance freezes the same spec and bytes again, so a
 	// queue that no longer knows the key can take the submission.
-	again, err := Entry(t.Context(), "", "", contract.Overrides{Key: "fixed"})
-	if err != nil || len(again.LocalInputs) != 1 || !reflect.DeepEqual(again.Spec, sub.Spec) {
-		t.Fatalf("replay after acceptance: %+v %v", again, err)
+	again, finish := freezeEntry(t, "", "", fixed)
+	if len(again.LocalInputs) != 1 || !reflect.DeepEqual(again.Spec, sub.Spec) {
+		t.Fatalf("replay after acceptance: %+v", again)
 	}
-	if _, err := os.Stat(again.Source); err != nil {
+	staged, err := os.Stat(again.Source)
+	if err != nil {
 		t.Fatalf("replay after acceptance: source not staged: %v", err)
+	}
+	// An interrupted replay must retain its bytes until acknowledged.
+	finish()
+	if err := CleanupReceipts(); err != nil {
+		t.Fatal(err)
+	}
+	retry, done := freezeEntry(t, "", "", fixed)
+	if frozen, err := os.Stat(retry.Source); err != nil || !os.SameFile(staged, frozen) {
+		t.Fatalf("interrupted replay lost its staged source: %s %v", retry.Source, err)
+	}
+	if err := RecordJob(retry.Receipt, contract.Job{ID: "j-1", State: contract.StateQueued}); err != nil {
+		t.Fatal(err)
+	}
+	done()
+	if _, err := os.Stat(retry.Source); !os.IsNotExist(err) {
+		t.Fatal("acknowledged replay left staged source after release")
 	}
 	// A dirty checkout refuses a HEAD source.
 	os.WriteFile("untracked.txt", []byte("x"), 0644)
-	if _, err := Entry(t.Context(), "", "", contract.Overrides{Args: []string{"new"}}); err == nil || !strings.Contains(err.Error(), "dirty") {
+	if _, _, err := LockEntry(t.Context(), "", "", contract.Overrides{Args: []string{"new"}}); err == nil || !strings.Contains(err.Error(), "dirty") {
 		t.Fatalf("dirty source: %v", err)
 	}
 }
@@ -312,6 +328,34 @@ func TestSmokeRunsTheFrozenEntryOffline(t *testing.T) {
 	err := Smoke(t.Context(), "examples/quickstart.yaml", "", "", []string{"python3", "-c", "import socket; socket.create_connection(('1.1.1.1', 53), timeout=3)"})
 	if err == nil {
 		t.Fatal("smoke reached the network")
+	}
+}
+
+func TestSmokeStagesSharedArchive(t *testing.T) {
+	smoketest.Require(t)
+	t.Chdir(project(t, "quickstart", false))
+	t.Setenv("COPYFILE_DISABLE", "1") // Keep macOS extended attributes out of the fixture.
+	if err := exec.Command("tar", "-czf", "seed.tar.gz", "-C", "examples/quickstart-input", "hello.txt").Run(); err != nil {
+		t.Fatal(err)
+	}
+	const adapter = "examples/quickstart.yaml"
+	b, err := os.ReadFile(adapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const shared = "        shared_inputs:\n            gocache: {local: seed.tar.gz, archive: tar.gz, unpacked_bytes: 64}\n"
+	entry := strings.Replace(string(b), "        checks:", shared+"        checks:", 1)
+	if err := os.WriteFile(adapter, []byte(entry), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Smoke(t.Context(), adapter, "", "", []string{"sh", "-c", `cmp hello.txt "$MYCE_INPUT_GOCACHE/hello.txt"`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(adapter, []byte(strings.Replace(entry, "unpacked_bytes: 64", "unpacked_bytes: 1", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Smoke(t.Context(), adapter, "", "", []string{"true"}); err == nil {
+		t.Fatal("smoke ignored the shared archive size limit")
 	}
 }
 

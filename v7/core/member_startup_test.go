@@ -92,7 +92,7 @@ func TestReturnedMemberPlacementWake(t *testing.T) {
 }
 
 func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
-	for _, scenario := range []string{"sole route", "eligible peer", "lost after refusal"} {
+	for _, scenario := range []string{"sole route", "eligible peer", "lost after refusal", "policy changes before retry"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			e := newEnv(t)
@@ -125,7 +125,14 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			report.Inventory = nil
 			must(t, m.memberOwner.(*terminalOwner).restoreProjections())
 			must(t, m.Tick(ctx))
-			job, err := m.Submit(ctx, contract.SubmitRequest{Spec: spec("train")})
+			s := spec("train")
+			if scenario == "policy changes before retry" {
+				s.Class = "deadline"
+				s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
+				s.SharedInputs = map[string]contract.SharedInput{"data": {SHA256: ref(1).SHA256, SizeBytes: ref(1).SizeBytes}}
+				e.blobs.add(ref(1))
+			}
+			job, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
 			must(t, err)
 			jobID := job.ID
 			start := func(c *contract.Checkin, attempts ...contract.AttemptReport) contract.AttemptRef {
@@ -159,6 +166,10 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 				send(peer)
 				peer.Inventory = nil
 			}
+			if scenario == "policy changes before retry" {
+				_, err := m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
+				must(t, err)
+			}
 			cause := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseLaunchBusy, Reason: "the worker could not acquire a file or process resource during launch: too many open files"}
 			exited := contract.AttemptReport{Ref: first, Phase: contract.PhaseExited}
 			next(&report, exited)
@@ -166,6 +177,9 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 				Outcome: contract.OutcomeHostFault, Cause: cause}))
 			must(t, m.Tick(ctx))
 			pending := next(&report, exited)
+			if scenario == "policy changes before retry" && pending.Prefetch != "" {
+				t.Fatalf("excluded custodian received prefetch %q", pending.Prefetch)
+			}
 			if len(pending.Offers) != 0 || find(pending, contract.ActStart) != nil {
 				t.Fatal("replacement offered before proving exact release")
 			}
@@ -204,7 +218,7 @@ func TestReturnedMemberRetriesTransientLaunch(t *testing.T) {
 			// is still a full interval away.
 			must(t, m.Tick(ctx))
 			candidate := &report
-			if scenario == "eligible peer" {
+			if scenario == "eligible peer" || scenario == "policy changes before retry" {
 				candidate = &peer
 				if reply := next(&report); len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
 					t.Fatal("returned queue preferred the worker that refused")
@@ -476,5 +490,158 @@ func TestReturnedMemberServesBeforeReadingHistory(t *testing.T) {
 				t.Fatalf("startup catch-up lost an accepted change or retained observation")
 			}
 		})
+	}
+}
+
+// Device observations must survive the compact custody write and restart.
+// The same work can then use the second card instead of packing the first.
+func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	open, generation := returnedMemberFixture(t, e.cfg)
+	m, closeMember := open()
+	report := workerRound(1)
+	report.TerminalGeneration, report.ControlBytes = generation.Generation, contract.ControlBytes
+	report.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
+	report.Inventory.Kind.MemoryLayout = "discrete"
+	for _, id := range []string{"cuda:0", "cuda:1"} {
+		report.Inventory.Devices = append(report.Inventory.Devices, contract.Device{ID: id, Platform: "cuda", Fingerprint: "same-model", MemoryBytes: 16 << 30})
+		report.Sample.Pools = append(report.Sample.Pools, contract.Pool{Name: id, CapacityBytes: 16 << 30, FreeBytes: 16 << 30})
+	}
+	check := func() contract.CheckinReply {
+		t.Helper()
+		report.Sample.At, report.Sample.Sequence = e.clock.Now(), report.Round
+		reply, err := m.Checkin(ctx, report)
+		must(t, err)
+		report.Round++
+		return reply
+	}
+	check()
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	s := spec("projection")
+	s.Needs.Platform.Required = []string{"cuda"}
+	s.Needs.CPUCores, s.Needs.MemoryGB, s.Needs.HostMemoryGB = 1, 4, 1
+	submit := func() {
+		t.Helper()
+		_, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
+		must(t, err)
+	}
+	var lastJob string
+	for i := range 8 {
+		submit()
+		e.clock.Advance(time.Second)
+		must(t, m.Tick(ctx))
+		report.Staged = check().Offers
+		start := find(check(), contract.ActStart)
+		report.Staged = nil
+		if start == nil {
+			t.Fatalf("missing start on round %d", i)
+		}
+		overlap, duration := time.Duration(0), 8*time.Second
+		if i%2 == 1 {
+			overlap, duration = 30*time.Second, 32*time.Second
+		}
+		exit := 0
+		lastJob = start.Ref.Job
+		began := e.clock.Now()
+		must(t, m.Complete(ctx, contract.AttemptResult{
+			StartedAt: &began,
+			Ref:       start.Ref, Machine: report.Machine, Session: report.Session, Released: true,
+			Success: true, Outcome: contract.OutcomeAccepted, ExitCode: &exit, Run: duration, DeviceOverlap: &overlap,
+			Setup: 1500 * time.Millisecond, Staging: time.Second, StagedBytes: 42,
+		}))
+	}
+	closeMember()
+	m, _ = open()
+	job, err := m.Job(ctx, lastJob)
+	must(t, err)
+	if job.WorkerStartedAt == nil || !job.WorkerStartedAt.Equal(e.clock.Now()) {
+		t.Fatalf("result-only start after member reopen: %v", job.WorkerStartedAt)
+	}
+	want := contract.WorkerSetup{StagingSeconds: 1, PreparationSeconds: 0.5, StagedBytes: 42}
+	if got := job.WorkerSetup; got == nil || *got != want {
+		t.Fatalf("returned worker setup after restart: %+v, want %+v", got, want)
+	}
+	check()
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	submit()
+	submit()
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	view, err := m.View(ctx)
+	must(t, err)
+	starts := view.Plan.Starts
+	if len(starts) != 2 || len(starts[0].Devices) != 1 || len(starts[1].Devices) != 1 || starts[0].Devices[0] == starts[1].Devices[0] {
+		t.Fatalf("lost device evidence after restart: %+v", starts)
+	}
+}
+
+// Price the producer's accepted cache receipt before either worker sends
+// another inventory. A cold tie would select the alphabetically first peer.
+func TestReturnedMemberProducerLocality(t *testing.T) {
+	t.Run("scalar", func(t *testing.T) { testReturnedProducer(t, false) })
+	t.Run("gather", func(t *testing.T) { testReturnedProducer(t, true) })
+}
+
+func testReturnedProducer(t *testing.T, gather bool) {
+	e := newEnv(t)
+	ctx := t.Context()
+	open, generation := returnedMemberFixture(t, e.cfg)
+	m, _ := open()
+	report := workerRound(1)
+	report.TerminalGeneration, report.ControlBytes = generation.Generation, contract.ControlBytes
+	peer := report
+	peer.Machine, peer.Ledger = "alternate", "peer"
+	_, err := m.Checkin(ctx, peer)
+	must(t, err)
+	check := func() contract.CheckinReply {
+		t.Helper()
+		report.Sample.At, report.Sample.Sequence = e.clock.Now(), report.Round
+		r, err := m.Checkin(ctx, report)
+		must(t, err)
+		report.Round++
+		return r
+	}
+	check()
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	produce := spec("produce")
+	produce.AllowedMachines = []string{report.Machine}
+	produce.Outputs = map[string]string{"out": "out"}
+	source := "out"
+	if gather {
+		produce.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "part"}}}
+		source = "part/out"
+	}
+	parent, err := m.Submit(ctx, contract.SubmitRequest{Spec: produce})
+	must(t, err)
+	consume := spec("consume")
+	consume.After = &contract.PieceDependency{Job: parent.ID, Outputs: map[string]string{"in": source}}
+	child, err := m.Submit(ctx, contract.SubmitRequest{Spec: consume})
+	must(t, err)
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	report.Staged = check().Offers
+	start := find(check(), contract.ActStart)
+	producerID := parent.ID
+	if gather {
+		producerID = parent.FanOut.Children[0]
+	}
+	if start == nil || start.Ref.Job != producerID {
+		t.Fatal("missing producer")
+	}
+	output := ref(123)
+	e.blobs.add(output)
+	code := 0
+	must(t, m.Complete(ctx, contract.AttemptResult{
+		Ref: start.Ref, Machine: report.Machine, Session: report.Session, Released: true,
+		Success: true, Outcome: contract.OutcomeAccepted, ExitCode: &code,
+		Outputs: contract.FileManifest{"out": output}, OutputsCached: true,
+	}))
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	v, err := m.View(ctx)
+	must(t, err)
+	if len(v.Plan.Starts) != 1 || v.Plan.Starts[0].Job != child.ID || v.Plan.Starts[0].Machine != report.Machine {
+		t.Fatalf("expected child on producer before inventory: %+v reasons %+v", v.Plan.Starts, v.Plan.Reasons)
 	}
 }

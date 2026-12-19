@@ -3,6 +3,7 @@ package contract
 import (
 	"cmp"
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -10,8 +11,8 @@ import (
 
 // FileRef identifies immutable bytes. Names live in a FileManifest.
 type FileRef struct {
-	SHA256    string `json:"sha256"`
-	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256" yaml:"sha256"`
+	SizeBytes int64  `json:"size_bytes" yaml:"size_bytes"`
 }
 
 // FileManifest maps a clean relative name to its bytes.
@@ -40,6 +41,14 @@ func (s JobState) Terminal() bool {
 	return s == StateSucceeded || s == StateFailed || s == StateCancelled
 }
 
+// WorkerSetup splits the worker's local interval from grant receipt to
+// recording process custody. It excludes queue delivery and sidecar readiness.
+type WorkerSetup struct {
+	StagingSeconds     float64 `json:"staging_seconds"`
+	PreparationSeconds float64 `json:"preparation_seconds"`
+	StagedBytes        uint64  `json:"staged_bytes"`
+}
+
 // Job is the reply of GET /api/jobs/{id} and of a submit. Its wire schema
 // lives in docs/schemas/job-v2.schema.json. The queue computes the reply from
 // stored facts and the latest plan when asked.
@@ -47,10 +56,12 @@ func (s JobState) Terminal() bool {
 // The queue reads it with the stored spec whole (completion delivery reads
 // supersedes); every reply carries Public's projection instead.
 type Job struct {
-	ID       string   `json:"id"`
-	State    JobState `json:"state"`
-	Spec     Spec     `json:"spec"`
-	Revision uint64   `json:"revision"`
+	Pipeline      *PipelineJob                 `json:"pipeline,omitempty"`
+	PipelineTasks map[string]map[string]string `json:"pipeline_tasks,omitempty"`
+	ID            string                       `json:"id"`
+	State         JobState                     `json:"state"`
+	Spec          Spec                         `json:"spec"`
+	Revision      uint64                       `json:"revision"`
 
 	Reason         string          `json:"reason,omitempty"`
 	VariantAdvice  []string        `json:"variant_advice,omitempty"`
@@ -81,6 +92,7 @@ type Job struct {
 	DeviceExclusive *bool      `json:"device_exclusive,omitempty"`
 	AssignedAt      *time.Time `json:"assigned_at,omitempty"`
 	StartedAt       *time.Time `json:"started_at,omitempty"`
+	WorkerStartedAt *time.Time `json:"worker_started_at,omitempty"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 	CancelledAt     *time.Time `json:"cancelled_at,omitempty"`
 
@@ -92,6 +104,7 @@ type Job struct {
 
 	ExitCode        *int             `json:"exit_code,omitempty"`
 	ExecutionCause  *Cause           `json:"execution_cause,omitempty"`
+	WorkerSetup     *WorkerSetup     `json:"worker_setup,omitempty"`
 	EnvironmentView *EnvironmentView `json:"environment_view,omitempty"`
 	OutputRefs      FileManifest     `json:"output_refs,omitempty"`
 	FilesExpired    bool             `json:"files_expired,omitempty"`
@@ -191,13 +204,27 @@ type Hold struct {
 
 // Cause is a typed, public cause for an attempt end. Never a private error text.
 type Cause struct {
-	Operation    string `json:"operation"`
-	Class        string `json:"class"`
-	Code         string `json:"code,omitempty"`
-	DetailCode   string `json:"detail_code,omitempty"`    // classified detail, independent of the retry policy in Code
-	ExitCode     *int   `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
-	Reason       string `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
-	RAMAtReserve bool   `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
+	Operation    string   `json:"operation"`
+	Class        string   `json:"class"`
+	Code         string   `json:"code,omitempty"`
+	DetailCode   string   `json:"detail_code,omitempty"`    // classified detail, independent of the retry policy in Code
+	ExitCode     *int     `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
+	Reason       string   `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
+	RAMAtReserve bool     `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
+	BuildSeconds *float64 `json:"build_seconds,omitempty"`  // worker elapsed time on a failed prewarm receipt
+	BuildRepair  bool     `json:"build_repair,omitempty"`   // worker requests repair instead of a timed build retry
+}
+
+// BuildTiming qualifies a failed preparation only when its worker reported a duration.
+func (c *Cause) BuildTiming() string {
+	if c.BuildSeconds == nil {
+		return ""
+	}
+	elapsed := time.Duration(*c.BuildSeconds * float64(time.Second))
+	if elapsed >= time.Millisecond {
+		elapsed = elapsed.Round(time.Millisecond)
+	}
+	return " after " + elapsed.String()
 }
 
 // LaunchFaultCode identifies a refusal that another route cannot repair.
@@ -243,13 +270,14 @@ type AttemptCopy struct {
 }
 
 // DependencyState is an `after:` job's binding to its producer. The queue
-// stores State, Execution and Files; a reply adds Job and Piece, the
+// stores State, ReadyAt, Execution and Files; a reply adds Job and Piece, the
 // producer the spec names (r6.77's PieceBinding), since spec.after itself
 // is never in a reply.
 type DependencyState struct {
 	Job       string       `json:"job"`
 	Piece     string       `json:"piece"`
-	State     string       `json:"state"` // blocked | ready
+	State     string       `json:"state"`              // blocked | ready
+	ReadyAt   *time.Time   `json:"ready_at,omitempty"` // queue binding time, absent on older records
 	Execution AttemptRef   `json:"execution"`
 	Files     FileManifest `json:"files,omitempty"`
 }
@@ -375,6 +403,15 @@ type ResumeJobRequest struct {
 	IfRevision uint64 `json:"if_revision"`
 }
 
+var receiverName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+func ValidReceiverName(name string) bool { return receiverName.MatchString(name) }
+
+type AttachNotifyRequest struct {
+	Project string `json:"project"`
+	Target  string `json:"target"`
+}
+
 // SubmitRequest is a decoded POST /api/jobs (or /api/jobs/notify, whose
 // X-Myce-Completion-Target header becomes NotifyTarget).
 type SubmitRequest struct {
@@ -481,18 +518,19 @@ type LedgerEntry struct {
 // The menu-bar app reads jobs[].{id,name,project,state,machine,since} and
 // local.{queue,host}; keep those names.
 type CompactStatus struct {
-	Replicas []ReplicaDevice   `json:"replicas,omitempty"`
-	Now      time.Time         `json:"now"`
-	Release  string            `json:"queue_release"`
-	Counts   map[string]int    `json:"counts"`
-	Numbers  FleetNumbers      `json:"numbers"`
-	Alerts   []Alert           `json:"alert_groups,omitempty"`
-	Machines []CompactMachine  `json:"hyphas"`
-	Jobs     []CompactJob      `json:"jobs,omitempty"`
-	Paused   []CompactJob      `json:"paused,omitempty"`
-	Detail   string            `json:"detail"`
-	Local    *CompactLocal     `json:"local,omitempty"`
-	Hosts    map[string]string `json:"host_states,omitempty"`
+	Pipelines []PipelineStageStatus `json:"pipelines,omitempty"`
+	Replicas  []ReplicaDevice       `json:"replicas,omitempty"`
+	Now       time.Time             `json:"now"`
+	Release   string                `json:"queue_release"`
+	Counts    map[string]int        `json:"counts"`
+	Numbers   FleetNumbers          `json:"numbers"`
+	Alerts    []Alert               `json:"alert_groups,omitempty"`
+	Machines  []CompactMachine      `json:"hyphas"`
+	Jobs      []CompactJob          `json:"jobs,omitempty"`
+	Paused    []CompactJob          `json:"paused,omitempty"`
+	Detail    string                `json:"detail"`
+	Local     *CompactLocal         `json:"local,omitempty"`
+	Hosts     map[string]string     `json:"host_states,omitempty"`
 }
 
 // ReplicaDevice counts process grants. The service checks connection readiness.

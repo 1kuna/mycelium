@@ -69,19 +69,6 @@ func decodeEntry(data []byte, adapterPath, name string, narrow *string) (selecte
 	return p, root, nil
 }
 
-// Entry lowers one adapter entry to a frozen submission: the wire spec with
-// its content-derived key, the source bundle and inputs staged under
-// .mycelium/receipts, and the receipt that records the job once accepted.
-// A repeat with the same code, arguments and inputs returns the same key
-// and receipt, so the queue returns the same job.
-func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, error) {
-	sub, unlock, err := LockEntry(ctx, adapterPath, entry, o)
-	if err == nil {
-		unlock()
-	}
-	return sub, err
-}
-
 // LockEntry freezes source and inputs privately, then adopts or publishes
 // a receipt under the checkout lock. The upload pin protects those bytes
 // until the caller finishes, independently of later submissions.
@@ -342,7 +329,7 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 		return sub, err
 	}
 	if !adapter {
-		return decodeBatch(data)
+		return decodeBatch(data, path)
 	}
 	p, root, err := decodeEntry(data, path, entry, platform)
 	if err != nil {
@@ -517,10 +504,10 @@ func Batch(path string) (contract.Submission, error) {
 	if err != nil {
 		return contract.Submission{}, err
 	}
-	return decodeBatch(data)
+	return decodeBatch(data, path)
 }
 
-func decodeBatch(data []byte) (contract.Submission, error) {
+func decodeBatch(data []byte, path string) (contract.Submission, error) {
 	var s spec
 	if err := strict(data, &s); err != nil {
 		return contract.Submission{}, err
@@ -530,6 +517,11 @@ func decodeBatch(data []byte) (contract.Submission, error) {
 	}
 	s.AuthoringOrigin = "job_spec"
 	out := contract.Submission{Spec: s.contract(), LocalInputs: s.Inputs}
+	if s.Pipeline != nil {
+		var err error
+		out.Spec.Pipeline, err = s.Pipeline.lower(path)
+		return out, err
+	}
 	return out, nil
 }
 
@@ -611,6 +603,6 @@ func Check(path, entry string) error {
 		}
 		return nil
 	}
-	_, err = decodeBatch(data)
+	_, err = decodeBatch(data, path)
 	return err
 }

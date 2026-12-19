@@ -11,6 +11,74 @@ import (
 	"mycelium/v7/store"
 )
 
+// A repeat must leave even an expired or acknowledged delivery alone.
+func checkAttachment(j *store.Job, r contract.AttachNotifyRequest, projectMatches, bound, same bool, now time.Time, retention time.Duration) error {
+	if r.Project == "" || !projectMatches {
+		return apiErr(403, "job_project_mismatch", "specify the owning project")
+	}
+	if !contract.ValidReceiverName(r.Target) {
+		return fieldErr("completion_target_invalid", "target", "specify a registered receiver name")
+	}
+	if j.Parent != "" {
+		return apiErr(409, "completion_piece", "attach to the parent job")
+	}
+	if bound {
+		if !same {
+			return apiErr(409, "completion_target_conflict", "job already has another completion receiver")
+		}
+		return nil
+	}
+	if retention <= 0 {
+		retention = DefaultFileRetention
+	}
+	if j.State.Terminal() && (j.FinishedAt == nil || !j.FinishedAt.After(now.Add(-min(retention, contract.WebhookRetention)))) {
+		return apiErr(410, contract.CodeResultExpired, "the completion delivery window has expired")
+	}
+	return nil
+}
+
+func supersededCompletion() error {
+	return apiErr(409, "completion_superseded", "this job's completion was superseded; attach to the replacement job")
+}
+
+func (q *Queue) AttachNotify(ctx context.Context, id string, r contract.AttachNotifyRequest) (string, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	local := q.local()
+	j, err := local.find(id)
+	if err != nil {
+		return "", err
+	}
+	if err := checkAttachment(j, r, r.Project == j.Spec.Project, j.Notify != "", j.Notify == r.Target, q.clock.Now(), q.resultRetention()); err != nil {
+		return "", err
+	}
+	if j.Notify == "" {
+		cutoff := q.clock.Now().Add(-max(q.resultRetention(), contract.WebhookRetention))
+		if err := local.read(func(tx *store.Tx) error {
+			replaced, err := tx.CompletionSuperseded(j.ID, cutoff)
+			if err != nil {
+				return err
+			}
+			if replaced {
+				return supersededCompletion()
+			}
+			return nil
+		}); err != nil {
+			return "", err
+		}
+		if err := local.checkCompletionTarget(j.Spec.Project, r.Target); err != nil {
+			return "", err
+		}
+		if err := local.change(func(w *txn) error {
+			w.edit(j).Notify = r.Target
+			return nil
+		}); err != nil {
+			return "", err
+		}
+	}
+	return contract.CompletionID(j.ID), nil
+}
+
 // Cancel cancels a job by ID or unique prefix. It is idempotent.
 func (q *Queue) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
 	q.mu.Lock()
@@ -118,8 +186,16 @@ func cancellationAck(j *store.Job, release string) contract.Cancellation {
 // hold a machine, "confirmed" once all are proven released, and
 // "not_applicable" when it never ran.
 func (q *Queue) release(j *store.Job) string {
+	if q.holdsPipelineItem(nil, j) {
+		return releaseStatus(true, true)
+	}
+	for _, id := range j.Children {
+		if q.holdsPipelineItem(nil, q.jobs[id]) {
+			return releaseStatus(true, true)
+		}
+	}
 	for _, a := range q.attempts {
-		if a.Ref.Job == j.ID || slices.Contains(j.Children, a.Ref.Job) {
+		if a.Ref.Job == j.ID || a.PipelineParent == j.ID || slices.Contains(j.Children, a.Ref.Job) {
 			return releaseStatus(true, true)
 		}
 	}

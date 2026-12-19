@@ -66,7 +66,7 @@ func TestBridgeCrash(t *testing.T) {
 			})
 			p := projection(t, dir, bridgeLimits)
 			if point == "export" {
-				t.Fatalf("missed export: %v", ExportStandalone(ctx, p, dest, bridgeLimits, p.Current(), paged.Format))
+				t.Fatalf("missed export: %v", exportStandalone(ctx, p, dest, bridgeLimits, p.Current(), paged.Format))
 			}
 			seed, err := OpenSeed(path)
 			if err != nil {
@@ -142,7 +142,7 @@ func TestBridgeCrash(t *testing.T) {
 					w.Close()
 					t.Fatal("torn export opened")
 				}
-				if err := ExportStandalone(t.Context(), p, dest, bridgeLimits, base, paged.Format); err != nil {
+				if err := exportStandalone(t.Context(), p, dest, bridgeLimits, base, paged.Format); err != nil {
 					t.Fatal(err)
 				}
 				w, err := OpenPagedStandalone(t.Context(), dest, bridgeLimits, base, paged.Format)
@@ -196,10 +196,10 @@ func TestBridgeStandaloneDiff(t *testing.T) {
 	}
 	dir := t.TempDir()
 	root := p.Current()
-	if err := ExportStandalone(ctx, p, dir, bridgeLimits, root, paged.Format); err != nil {
+	if err := exportStandalone(ctx, p, dir, bridgeLimits, root, paged.Format); err != nil {
 		t.Fatal(err)
 	}
-	if err := ExportStandalone(ctx, p, dir, bridgeLimits, root, paged.Format); err != nil {
+	if err := exportStandalone(ctx, p, dir, bridgeLimits, root, paged.Format); err != nil {
 		t.Fatalf("retry sealed export: %v", err)
 	}
 	w, err := OpenPagedStandalone(ctx, dir, bridgeLimits, root, paged.Format)

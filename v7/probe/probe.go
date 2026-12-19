@@ -50,6 +50,11 @@ func (p *local) emit(s contract.HostSignal) {
 	}
 }
 
+// CurrentInventory takes one local reading without starting a watcher.
+func CurrentInventory(ctx context.Context) (contract.Inventory, error) {
+	return (&local{}).Inventory(ctx)
+}
+
 // Inventory reads the machine's hardware, devices, tools and isolation.
 func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 	devices, err := devices(ctx)
@@ -167,13 +172,17 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		inv = &i
 	}
 	s := contract.Sample{Attempts: runtime.Readings(ctx, attempts)}
-	if total, avail, err := hostMemory(); err == nil {
-		var slice uint64
+	if ram, err := hostMemory(); err == nil {
+		ram.Name = "ram"
+		ram.ReserveBytes = uint64(p.cfg.ReserveGB * (1 << 30))
+		ram.Pressure = p.pressure.read()
 		if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
-			slice = uint64(p.cfg.SliceGB * (1 << 30))
+			ram.SliceBytes = uint64(p.cfg.SliceGB * (1 << 30))
 		}
-		s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: total, SliceBytes: slice, FreeBytes: avail,
-			ReserveBytes: uint64(p.cfg.ReserveGB * (1 << 30)), Pressure: p.pressure.read()})
+		if !slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA) {
+			ram.ReclaimableBytes = 0
+		}
+		s.Pools = append(s.Pools, ram)
 	}
 	s.At = time.Now()
 	// A missing reading is different from a measured zero. Omit the pool

@@ -32,6 +32,9 @@ const piecePrefix = ".myce-pieces/"
 // (project, submission_key). The binding is committed before the reply.
 func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
 	a := foldSubmission(r)
+	if a.submitted.Pipeline != nil {
+		return q.submitPipeline(ctx, a)
+	}
 	local := q.local()
 	q.mu.Lock()
 	if j, err := local.replay(a); j != nil || err != nil {
@@ -572,7 +575,7 @@ func (q *Queue) endStartWait(j *store.Job, now time.Time) {
 func capacityWait(code string) bool {
 	switch code {
 	case contract.ReasonWaitingForRoom, contract.ReasonBehindHigher, contract.ReasonFasterElsewhere,
-		contract.ReasonReleasing, contract.ReasonProjectLimit, contract.ReasonMachineOff, contract.ReasonCustodyUnconfirmed,
+		contract.ReasonReleasing, contract.ReasonProjectLimit, contract.ReasonMachineOff, contract.ReasonExtensionDeviceHold, contract.ReasonCustodyUnconfirmed,
 		contract.ReasonDarwinRepair, contract.ReasonDarwinJobCleanup:
 		return true
 	}
@@ -689,12 +692,7 @@ func normalizeClass(s *contract.Spec) error {
 	if s.Class != "" && s.Priority != "" && s.Class != s.Priority {
 		return fieldErr("job_class_invalid", "class", "class and priority must agree")
 	}
-	if s.Class == "" {
-		s.Class = s.Priority
-	}
-	if s.Class == "" {
-		s.Class = "experiment"
-	}
+	s.Class = s.EffectiveClass()
 	classes := contract.JobClasses()
 	if !slices.Contains(classes, s.Class) {
 		return fieldErr("job_class_invalid", "class", "class must be one of "+strings.Join(classes, ", "))
@@ -822,17 +820,6 @@ func cleanName(name string) bool {
 	return name != "" && !path.IsAbs(name) && path.Clean(name) == name && name != "." && !strings.HasPrefix(name, "../") && name != ".."
 }
 
-func (q *Queue) allowedMachines(s contract.Spec) []string {
-	allowed := s.AllowedMachines
-	if allow, ok := q.policy.Allow[s.Project]; ok {
-		if allowed == nil {
-			return allow
-		}
-		return slices.DeleteFunc(slices.Clone(allowed), func(m string) bool { return !slices.Contains(allow, m) })
-	}
-	return allowed
-}
-
 func pinsOf(s contract.Spec) (host, device string) {
 	if s.RequirementReasons["host"] != "" && len(s.AllowedMachines) == 1 {
 		host = s.AllowedMachines[0]
@@ -847,17 +834,29 @@ func pinsOf(s contract.Spec) (host, device string) {
 // compatibility checks used by placement. Caller holds q.mu.
 func (q *Queue) staticJob(s contract.Spec) contract.JobView {
 	host, device := pinsOf(s)
-	v := contract.JobView{Allowed: q.allowedMachines(s), Excluded: s.ExcludedMachines, PinHost: host, PinDevice: device}
+	v := contract.JobView{ResidentStage: s.AuthoringOrigin == "pipeline_replica", Allowed: q.policy.AllowedMachines(s), Excluded: s.ExcludedMachines, PinHost: host, PinDevice: device}
+	v.LegacyPlan = q.legacyPlacement
 	setDisk(&v, &store.Job{Spec: s})
 	return v
 }
 
-func staticMachine(m *machine) contract.MachineView {
+func (q *Queue) staticMachine(m *machine) contract.MachineView {
 	inv := admissionInventory(&m.rec)
-	return contract.MachineView{ID: m.rec.ID, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role}
+	mv := contract.MachineView{ID: m.rec.ID, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role}
+	// Use the same image evidence as placement when checking the storage
+	// ceiling. Legacy replay predates the isolated image selection here.
+	if !q.legacyPlacement {
+		mv.Ready, mv.BuildStaging = m.ready, m.buildStaging
+	}
+	return mv
 }
 
 func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) error {
+	j := q.staticJob(s)
+	if _, classRestricted := q.policy.ClassAllow[s.Project][s.EffectiveClass()]; classRestricted &&
+		!slices.ContainsFunc(j.Allowed, func(m string) bool { return !slices.Contains(j.Excluded, m) }) {
+		return apiErr(400, contract.CodeNoQualifiedTarget, "no machine satisfies the job and project machine restrictions")
+	}
 	reasons := map[string]bool{}
 	if len(q.machines) == 0 {
 		if !slices.ContainsFunc(variants, func(v contract.Variant) bool { return v.Environment.LockedWheels() }) {
@@ -865,9 +864,8 @@ func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) erro
 		}
 		reasons["no worker registered with verified wheel image support"] = true
 	}
-	j := q.staticJob(s)
 	for _, m := range q.machines {
-		mv := staticMachine(m)
+		mv := q.staticMachine(m)
 		for i := range variants {
 			_, why := plan.StaticFit(&j, &variants[i], &mv)
 			if why == "" {

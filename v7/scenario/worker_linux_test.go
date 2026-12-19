@@ -53,7 +53,16 @@ func checkFullCustodyDisk(t *testing.T, l *live) {
 		j.Hold.Detail != j.ExecutionCause.Reason {
 		t.Fatalf("first write: %s, attempts %d, starts %d, losses %d, cause %+v, hold %+v", j.State, j.Attempt, j.Starts, j.Losses, j.ExecutionCause, j.Hold)
 	}
-	if _, err := os.Lstat(tmp); !os.IsNotExist(err) {
-		t.Fatalf("failed custody write left %s: %v", tmp, err)
-	}
+	// Release can already be writing a new journal at the same path. The
+	// failed write must have removed the symlink before reporting refusal.
+	l.eventually("custody temporary file retired", 10*time.Second, func() bool {
+		info, err := os.Lstat(tmp)
+		if os.IsNotExist(err) {
+			return true
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("failed custody write left %s: %v, %v", tmp, info, err)
+		}
+		return false
+	})
 }

@@ -30,10 +30,11 @@ import (
 // the launch path, the process wait and the finish; the loop changes it only
 // through haltLocked, releaseLocked and abandonLocked.
 type attempt struct {
-	ref    contract.AttemptRef
-	launch contract.Launch
-	dirs   contract.AttemptDirs
-	xpu    bool // cooperative: never killed for a planned stop, never frozen
+	pipelineFault *contract.Cause // protected by worker.mu
+	ref           contract.AttemptRef
+	launch        contract.Launch
+	dirs          contract.AttemptDirs
+	xpu           bool // cooperative: never killed for a planned stop, never frozen
 
 	ctx        context.Context // ends when the attempt is let go (stale, sleep, release)
 	cancel     context.CancelFunc
@@ -55,7 +56,9 @@ type attempt struct {
 	writing         chan struct{} // non-nil while a replicated record is being synced
 	rec             record
 	phase           contract.AttemptPhase
-	mainAt          *time.Time // when the command itself began (Process.Started); nil until it has
+	deviceUse       deviceUse
+	mainAt          *time.Time     // when the command itself began (Process.Started); nil until it has
+	firstRunReport  *time.Duration // command age in this worker's first running report
 	cause           *contract.Cause
 	refusalLog      []byte
 	proc            contract.Process
@@ -141,6 +144,81 @@ func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
 }
 
+// deviceUse counts the union of overlapping process lifetimes, excluding
+// staging, result publication and time spent waiting for a launch permit.
+// Changes happen under worker.mu at process start, adoption and exact exit.
+type deviceUse struct {
+	active, observed, uncertain bool
+	peers                       int
+	since                       time.Time
+	overlap                     time.Duration
+}
+
+func (w *worker) beginDeviceUse(a *attempt, observed bool) {
+	if len(a.launch.Devices) == 0 || a.launch.WholeDevices {
+		return
+	}
+	w.retireDeviceUses()
+	_, timed := a.proc.(treeTiming)
+	a.deviceUse = deviceUse{active: true, observed: len(a.launch.Devices) == 1, uncertain: !observed || !timed}
+	w.changeDevicePeers(a, 1, w.clock.Now())
+}
+
+// Only runtimes that expose exit before log drain can establish sharing.
+// An adopted tree can already be gone when its handle is returned.
+type treeTiming interface {
+	TreeExitAt() time.Time
+}
+
+// Retire exits in timestamp order before any new start or settlement.
+// worker.mu serializes these boundaries. A slow log reader can delay Done
+// for several peers, but cannot extend their shared interval.
+func (w *worker) retireDeviceUses() {
+	type ended struct {
+		a  *attempt
+		at time.Time
+	}
+	var exits []ended
+	for _, a := range w.attempts {
+		if proc, ok := a.proc.(treeTiming); ok && a.deviceUse.active {
+			if at := proc.TreeExitAt(); !at.IsZero() {
+				exits = append(exits, ended{a, at})
+			}
+		}
+	}
+	slices.SortFunc(exits, func(a, b ended) int { return a.at.Compare(b.at) })
+	for _, exit := range exits {
+		w.endDeviceUse(exit.a, exit.at)
+	}
+}
+
+func (w *worker) endDeviceUse(a *attempt, at time.Time) {
+	w.changeDevicePeers(a, -1, at)
+	a.deviceUse.active = false
+}
+
+func (w *worker) changeDevicePeers(a *attempt, delta int, now time.Time) {
+	for _, peer := range w.attempts {
+		if peer == a || !peer.deviceUse.active || !slices.ContainsFunc(a.launch.Devices, func(id string) bool {
+			return slices.Contains(peer.launch.Devices, id)
+		}) {
+			continue
+		}
+		if a.deviceUse.uncertain || peer.deviceUse.uncertain {
+			a.deviceUse.observed, peer.deviceUse.observed = false, false
+		}
+		for _, use := range []*deviceUse{&a.deviceUse, &peer.deviceUse} {
+			if use.peers == 0 {
+				use.since = now
+			}
+			use.peers += delta
+			if use.peers == 0 {
+				use.overlap += max(0, now.Sub(use.since))
+			}
+		}
+	}
+}
+
 func privateLaunch(l *contract.Launch) {
 	l.NoRetainedData = true
 	l.WorkerData = contract.WorkerDataEphemeral
@@ -202,7 +280,11 @@ func (w *worker) life(a *attempt) {
 		}
 	}
 	if res == nil && a.proc != nil {
-		exit, ok := w.supervise(a)
+		supervise := w.supervise
+		if a.launch.Pipeline != nil {
+			supervise = w.supervisePipeline
+		}
+		exit, ok := supervise(a)
 		if !ok {
 			return
 		}
@@ -442,6 +524,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	if err := makeDirs(a.dirs); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
+	}
+	if l.Pipeline != nil {
+		if err := os.MkdirAll(filepath.Join(a.dirs.Root, pipelineDir), 0o700); err != nil {
+			return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
+		}
 	}
 	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Variant.MinScratch); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom}, err)
@@ -760,6 +847,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
+	w.beginDeviceUse(a, true)
 	if untrack != nil {
 		defer untrack()
 	}
@@ -1083,12 +1171,18 @@ func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
 // The grant already accounts for its own sample. A successor session starts
 // its sequence over, so its readings always supersede inherited grants.
 func (w *worker) admitStart(a *attempt) error {
-	if w.cfg.Cluster == "" && !w.sharedHost(a) {
-		return nil
-	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.cfg.Cluster == "" && !w.sharedHost(a) && !w.sharedCUDA(a) {
+		return nil
+	}
 	return w.admitStartLocked(a)
+}
+
+func (w *worker) sharedCUDA(a *attempt) bool {
+	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
+		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
+	})
 }
 
 func (w *worker) admitStartLocked(a *attempt) error {
@@ -1101,18 +1195,19 @@ func (w *worker) admitStartLocked(a *attempt) error {
 		return contract.ErrLaunchRAM
 	}
 	planned := a.launch.PlannedOn
-	if !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence {
+	if !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
 		return nil
 	}
 	var running []contract.RunningAttempt
 	for ref, held := range w.attempts {
 		if held.holdsResources() {
-			running = append(running, contract.RunningAttempt{Ref: ref, Expected: held.launch.Expected})
+			running = append(running, contract.RunningAttempt{Ref: ref, Expected: held.launch.Expected, Devices: held.launch.Devices})
 		}
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	sample := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB)
-	if !plan.ReservationFits(sample, running, lane.RAMPool) {
+	mv := contract.MachineView{Sample: sample, Running: running, Inventory: w.inventory}
+	if !plan.ReservationFits(&mv, lane.RAMPool, a.launch.Devices) {
 		a.refusedSequence = w.sample.Sequence
 		return contract.ErrLaunchRAM
 	}
@@ -1139,6 +1234,11 @@ func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
 		i := slicesIndex(w.inventory.Devices, id)
 		if i < 0 || w.inventory.Devices[i].Fault != "" {
 			return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}
+		}
+		if identities := a.launch.DeviceIdentities; identities != nil {
+			if expected, ok := identities[id]; !ok || expected != w.inventory.Devices[i].Identity {
+				return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}
+			}
 		}
 		if held[id] {
 			return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_busy"}
@@ -1213,6 +1313,18 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 // and upload outputs (or keep_on_failure files). The result is recorded in
 // custody before delivery so a restart still sends it.
 func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
+	w.mu.Lock()
+	end := exit.At
+	if end.IsZero() {
+		end = w.clock.Now()
+	}
+	if a.deviceUse.active {
+		w.retireDeviceUses()
+		if a.deviceUse.active {
+			w.endDeviceUse(a, end)
+		}
+	}
+	w.mu.Unlock()
 	close(a.exited)
 	if a.pubStop != nil {
 		a.pubStop()
@@ -1227,18 +1339,30 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		copy := *a.stop
 		stop = &copy
 	}
-	reading := a.reading
+	reading, pipelineFault := a.reading, a.pipelineFault
 	var ramAtExit *contract.RAMRetry
-	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom {
+	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
+		pipelineFault != nil && pipelineFault.Code == contract.CauseMemoryHeadroom {
 		snapshot := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
 		ramAtExit = &snapshot
 	}
 	res := w.baseResult(a)
+	res.RefusedDisk = a.refusedDisk
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
+	if a.deviceUse.observed && !a.deviceUse.uncertain && end.After(a.rec.StartedAt) {
+		res.Run = end.Sub(a.rec.StartedAt)
+		overlap := a.deviceUse.overlap
+		res.DeviceOverlap = &overlap
+	}
 	w.mu.Unlock()
 	w.poke()
 	if a.ctx.Err() != nil {
 		return nil
+	}
+	// Let a fresh sample free the exited tree's compute while item
+	// uploads and deletion receipts still hold result custody.
+	if a.launch.Pipeline != nil {
+		w.cleanExitedPipeline(a)
 	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
@@ -1257,6 +1381,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Peaks["ram"] = peak
 	}
 	switch {
+	case stop != nil && stop.cause == contract.StopPipeline && pipelineFault != nil:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, pipelineFault
+		if pipelineFault.Headroom(nil) != nil {
+			res.Outcome = contract.OutcomeHostFault
+		}
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
 		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading
@@ -1284,9 +1413,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		if exit.Cause.Class == "host" {
 			res.Outcome = contract.OutcomeHostFault
 		}
+	case a.launch.Pipeline != nil && exit.Code == 0 && !exit.Signaled:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "resident_exited", Reason: "keep the resident available until Mycelium requests retirement"}
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
-		outputs, cause, err := w.uploadOutputs(a)
+		outputs, cached, cause, err := w.uploadOutputs(a)
 		switch {
 		case a.ctx.Err() != nil:
 			return nil
@@ -1297,7 +1428,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 				res.Outcome = contract.OutcomeHostFault
 			}
 		default:
-			res.Outputs = outputs
+			res.Outputs, res.OutputsCached = outputs, cached
 		}
 	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
@@ -1393,29 +1524,31 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 // the command's fault: the outputs it left break their contract. Failing to
 // send is Mycelium's: the file store or the way to it refused for good, so
 // the cause is the host's.
-func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cause, error) {
+func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contract.Cause, error) {
 	if len(a.launch.Outputs) == 0 {
-		return nil, nil, nil
+		return nil, false, nil, nil
 	}
 	names, err := w.cfg.Collect(a.dirs.Work, a.launch)
 	if err != nil {
 		if cause, ok := files.CauseOf(err); ok && cause.Class == "host" {
-			return nil, &cause, err
+			return nil, false, &cause, err
 		}
-		return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+		return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
 	}
 	out := contract.FileManifest{}
+	cached := a.launch.CacheOutputs && len(names) > 0
 	for _, name := range names {
-		ref, err := w.putIn(a, a.dirs.Work, name)
+		ref, adopted, err := w.putIn(a, a.dirs.Work, name, a.launch.CacheOutputs)
 		switch {
 		case jobsFile(err):
-			return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+			return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
 		case err != nil:
-			return nil, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
+			return nil, false, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
 		}
 		out[name] = ref
+		cached = cached && adopted
 	}
-	return out, nil, nil
+	return out, cached, nil, nil
 }
 
 // uploadKept publishes the keep_on_failure files that exist, opened beneath
@@ -1425,7 +1558,7 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cau
 func (w *worker) uploadKept(a *attempt) contract.FileManifest {
 	kept := contract.FileManifest{}
 	for _, k := range a.launch.KeepOnFailure {
-		ref, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path))
+		ref, _, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path), false)
 		if err != nil {
 			if !jobsFile(err) {
 				log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, k.Path, err)
@@ -1442,21 +1575,21 @@ func (w *worker) uploadKept(a *attempt) contract.FileManifest {
 
 // putIn uploads the job's file rel beneath dir from one confined handle,
 // retrying the upload as the queue allows.
-func (w *worker) putIn(a *attempt, dir, rel string) (contract.FileRef, error) {
+func (w *worker) putIn(a *attempt, dir, rel string, wanted bool) (contract.FileRef, bool, error) {
 	f, err := confine.Open(dir, rel)
 	if err != nil {
-		return contract.FileRef{}, err
+		return contract.FileRef{}, false, err
 	}
 	defer f.Close()
-	var ref contract.FileRef
+	var ref, adopted contract.FileRef
 	if cache, ok := w.cfg.Stager.(interface {
-		Adopt(context.Context, *os.File)
+		Adopt(context.Context, *os.File, bool) contract.FileRef
 	}); ok && !a.rec.PrivateData && !a.launch.NoRetainedData {
 		// The producer's cache is the cheapest place for a second copy.
-		cache.Adopt(a.ctx, f)
+		adopted = cache.Adopt(a.ctx, f, wanted)
 	}
 	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
-	return ref, err
+	return ref, adopted.SHA256 != "" && adopted == ref, err
 }
 
 // jobsFile: the job left no regular file there (missing, a symlink on the
@@ -1512,7 +1645,7 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 			// Retention is removing bytes the result names: send them
 			// again. Content addressing gives the same refs.
 			if res.Success {
-				if _, _, err := w.uploadOutputs(a); err != nil {
+				if _, _, _, err := w.uploadOutputs(a); err != nil {
 					return err
 				}
 			}

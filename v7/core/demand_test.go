@@ -9,13 +9,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/localfs"
 	"mycelium/v7/store"
 )
 
@@ -397,6 +402,76 @@ func TestDemandEqualRank(t *testing.T) {
 	}
 }
 
+func TestDemandWALRecoveryBudget(t *testing.T) {
+	// Copy the database and WAL before the final connection checkpoints
+	// them. The next process must account for recovery before touching either.
+	source := filepath.Join(t.TempDir(), "demand.db")
+	db, err := openDemand(source)
+	must(t, err)
+	defer db.Close()
+	_, err = db.Exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO pages VALUES(0,zeroblob(65536))")
+	must(t, err)
+	path := filepath.Join(t.TempDir(), "demand.db")
+	for _, suffix := range []string{"", "-wal"} {
+		raw, err := os.ReadFile(source + suffix)
+		must(t, err)
+		must(t, os.WriteFile(path+suffix, raw, 0600))
+	}
+	before, err := os.Stat(path)
+	must(t, err)
+	const total = 1 << 40
+	floor := localfs.DiskFloor(total)
+	low := func(string) (uint64, uint64, error) { return floor + 1, total, nil }
+	if failed, err := openDemandWithUsage(path, low); !errors.Is(err, syscall.ENOSPC) {
+		if failed != nil {
+			failed.Close()
+		}
+		t.Fatalf("unbudgeted recovery: %v", err)
+	}
+	after, err := os.Stat(path)
+	must(t, err)
+	if after.Size() != before.Size() {
+		t.Fatal("failed recovery grew the database")
+	}
+	samples := 0
+	recovered, err := openDemandWithUsage(path, func(dir string) (uint64, uint64, error) {
+		samples++
+		if samples == 1 {
+			return total, total, nil
+		}
+		return low(dir)
+	})
+	must(t, err)
+	defer recovered.Close()
+	var size int
+	must(t, recovered.QueryRow("SELECT length(data) FROM pages WHERE n=0").Scan(&size))
+	if size != 65536 {
+		t.Fatal(size)
+	}
+	if tx, err := recovered.BeginTx(t.Context(), nil); !errors.Is(err, syscall.ENOSPC) {
+		if tx != nil {
+			tx.Rollback()
+		}
+		t.Fatalf("reused pre-checkpoint room: %v", err)
+	}
+	// Enough space to begin, but too little for the attempted growth.
+	recovered.usage = func(string) (uint64, uint64, error) { return floor + 4<<20, total, nil }
+	tx, err := recovered.BeginTx(t.Context(), nil)
+	must(t, err)
+	_, err = tx.Exec("INSERT INTO pages VALUES(1,zeroblob(8388608))")
+	tx.Rollback()
+	var full *sqlite.Error
+	if !errors.As(err, &full) || full.Code()&0xff != sqlite3.SQLITE_FULL {
+		t.Fatalf("expected SQLITE_FULL, got %v", err)
+	}
+	recovered.usage = func(string) (uint64, uint64, error) { return total, total, nil }
+	tx, err = recovered.BeginTx(t.Context(), nil)
+	must(t, err)
+	_, err = tx.Exec("INSERT INTO pages VALUES(1,zeroblob(8388608))")
+	must(t, err)
+	must(t, tx.Commit())
+}
+
 // A partially reduced version must survive a restart. The sealed suffix
 // remains readable across later writes, including a new registration.
 func TestDemandResumeAndConfirm(t *testing.T) {
@@ -408,6 +483,9 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 	must(t, journal.Close())
 	first := checkinCommand(t, r, workerRound(1), 2)
 	reader := testDemandReader(t, r)
+	// Only time between page requests is under test control. Registering
+	// extensions and collecting old roots can outlast a lease under -race.
+	reader.clock = contract.NewFakeClock(time.Now())
 	version := *first.Demand
 	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 		db, err := openDemand(filepath.Join(reader.dir, "demand.db"))
@@ -420,6 +498,50 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 		}
 		if cursor.Page != 1 {
 			t.Fatal("did not interrupt a shared range")
+		}
+		return nil
+	}))
+	// Interrupt again after converting claims into the first page. Reopen
+	// after rollback and commit to check both sides of the handoff.
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		db, err := openDemand(filepath.Join(reader.dir, "demand.db"))
+		must(t, err)
+		defer db.Close()
+		build := demandBuild{view: v, db: db}
+		c, err := readDemandCursor(db)
+		must(t, err)
+		for c.Phase < 2 {
+			must(t, build.step(&c))
+		}
+		// Another writer consumes the headroom between steps. Refuse even
+		// though the database is open, then resume the identical prefix.
+		usage := db.usage
+		db.usage = func(string) (uint64, uint64, error) {
+			const total = 1 << 40
+			return localfs.DiskFloor(total) + db.block, total, nil
+		}
+		if err := build.step(&c); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatal("expected disk refusal", err)
+		}
+		saved, err := readDemandCursor(db)
+		must(t, err)
+		if saved != c {
+			t.Fatal("refusal advanced demand cursor")
+		}
+		db.usage = usage
+		tx, err := db.BeginTx(t.Context(), nil)
+		must(t, err)
+		interrupted := c
+		must(t, sealDemandPage(tx, &interrupted))
+		must(t, tx.Rollback())
+		must(t, build.step(&c))
+		if c.Manifest != interrupted.Manifest || c.Manifest.Pages != 1 {
+			t.Fatal("retry changed first page")
+		}
+		var held bool
+		must(t, db.QueryRow("SELECT EXISTS(SELECT 1 FROM claims WHERE key<=?)", c.Last).Scan(&held))
+		if held {
+			t.Fatal("sealed range still occupies the claims index")
 		}
 		return nil
 	}))
@@ -459,6 +581,9 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 	}
 	if digest != page.Manifest.Digest {
 		t.Fatal("bad resumed seal")
+	}
+	if _, err := reader.fetch(t.Context(), version, 0); !errors.Is(err, contract.ErrStale) {
+		t.Fatal("completed generation still pinned", err)
 	}
 	// A returned member stamps its seal generation on every binding. It
 	// must confirm those, and neither it nor a quorum confirms another's.

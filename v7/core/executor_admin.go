@@ -76,6 +76,10 @@ type adminCommand struct {
 	dependencies         map[uint64]contract.FileManifest // selected during this execution
 	event                command.Event
 	custodyBase          *custodyBase
+	pipelineJobs         []pipelineDefinition
+	pipelineEdits        []byte
+	pipelineCascade      bool
+	pipelineOutputs      contract.FileManifest
 	planning             *planExecution
 	finished             *finishedJobs // finished-job index at base
 	base                 uint64
@@ -304,6 +308,18 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		a.value = report
 		a.semantic = roundFence{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Round: report.Round}.semantic()
 		return a, nil
+	case command.PipelinePull:
+		var report contract.PipelinePull
+		if err := decode(&report); err != nil {
+			return nil, err
+		}
+		method, canonical, a.value = "pipeline-pull", report, report
+	case command.PipelineSettle:
+		var report contract.PipelineSettlement
+		if err := decode(&report); err != nil {
+			return nil, err
+		}
+		method, canonical, a.value = "pipeline-settle", report, report
 	case command.Complete:
 		var result contract.AttemptResult
 		if err := decode(&result); err != nil {
@@ -388,6 +404,16 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		}
 		a.key, a.value, a.semantic = first, r, [32]byte(h.Sum(nil))
 		return a, nil
+	case command.AttachNotify:
+		var r attachNotifyInput
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		a.key, a.value = first, r
+		method, canonical = "attach-notify", struct {
+			ID      string
+			Request attachNotifyInput
+		}{first, r}
 	case command.Reprioritize:
 		var r contract.PriorityRequest
 		if err := decode(&r); err != nil {
@@ -669,6 +695,8 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.write(t, c, store.Settings, a.value)
 	case command.UploadMetadata, command.AppendUpload, command.RenewBlob, command.RenewResume, command.ProjectWheel, command.Preflight, command.UploadProgress, command.MoveFile, command.RestoreUpload:
 		return a.applyFile(t, f)
+	case command.PipelinePull, command.PipelineSettle:
+		return a.applyPipeline(v, t, c, f)
 	case command.Tick:
 		return a.tick(t, c, f)
 	case command.MigrateCustody:
@@ -729,12 +757,16 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.custody(v, t, c, f)
 	case command.Plan:
 		return a.planning.apply(t, c, f)
-	case command.Replicas, command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.Reprioritize, command.Cancel, command.CancelKey, command.ResolveOpened:
+	case command.Replicas, command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.AttachNotify, command.Reprioritize, command.Cancel, command.CancelKey, command.ResolveOpened:
 		return a.jobs(v, t, c, f)
 	case command.SetSetting:
 		return a.write(t, c, store.Settings, a.value)
 	case command.SetParity, command.RemoveParity:
-		return a.write(t, c, store.Parity, a.value)
+		done, err := a.write(t, c, store.Parity, a.value)
+		if done && err == nil && a.returned && a.op == command.RemoveParity {
+			err = putJSON(t.Batch(), parityGenerationKey, f.Sequence+1)
+		}
+		return done, err
 	case command.SetPolicy:
 		if c.Phase >= stageKey {
 			return a.write(t, c, store.Policies, a.value)
@@ -943,9 +975,9 @@ func (a *adminCommand) delivery(v *paged.View, t *store.PagedTx, c *paged.Cursor
 	}
 	var failure string
 	if event.Success == 0 {
-		failure, err = deliveryFailure(event.Phase)
-		if err != nil {
-			return false, err
+		failure = contract.DeliveryFailure(event.Phase)
+		if failure == "" {
+			return false, command.ErrFormat
 		}
 		if outcome.Receiver == digest && outcome.Failures >= math.MaxInt32 {
 			return false, command.ErrLimit
@@ -972,23 +1004,6 @@ func deliveryBinding(id, data, target, finished, receiver string) [32]byte {
 		io.WriteString(h, field)
 	}
 	return [32]byte(h.Sum(nil))
-}
-
-func deliveryFailure(phase uint64) (string, error) {
-	switch phase {
-	case 1:
-		return "receiver_not_registered", nil
-	case 2:
-		return "receiver_unreachable", nil
-	case 3:
-		return "webhook_payload_invalid", nil
-	case 4:
-		return "receiver_destination_denied", nil
-	}
-	if phase >= 100 && phase <= 999 {
-		return fmt.Sprintf("receiver_http_%d", phase), nil
-	}
-	return "", command.ErrFormat
 }
 
 func readReceiver(v *paged.View, c *paged.Cursor, key paged.Key) (contract.Receiver, string, bool, error) {

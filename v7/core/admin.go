@@ -21,11 +21,15 @@ import (
 
 // policyDoc is the r6.77 owner policy document (MY-01, MY-29, MY-68).
 type policyDoc struct {
-	Version int `yaml:"version"`
+	ExtensionDeviceHolds []contract.ExtensionDeviceHold `yaml:"extension_device_holds,omitempty"`
+	Version              int                            `yaml:"version"`
 	// Legacy documents include class selectors and project weights.
 	Tiers    yaml.Node `yaml:"tiers"`
 	Projects map[string]struct {
-		DefaultCallPriority      string   `yaml:"default_call_priority,omitempty"`
+		DefaultCallPriority string `yaml:"default_call_priority,omitempty"`
+		Classes             map[string]struct {
+			AllowedMachines []string `yaml:"allowed_machines"`
+		} `yaml:"classes,omitempty"`
 		AllowedMachines          []string `yaml:"allowed_machines,omitempty"`
 		MaxConcurrent            int      `yaml:"max_concurrent,omitempty"`
 		Weight                   float64  `yaml:"weight"`
@@ -60,15 +64,43 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "policy requires version 1")
 	}
 	p := contract.Policy{Allow: map[string][]string{}, Limits: map[string]int{}}
-	for name, pp := range d.Projects {
+	for _, h := range d.ExtensionDeviceHolds {
+		if !contract.ValidSHA(h.Digest) || h.Machine == "" || h.Identity == "" || strings.TrimSpace(h.Machine) != h.Machine || strings.TrimSpace(h.Identity) != h.Identity {
+			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "extension_device_holds requires an exact machine, physical identity and lowercase SHA-256 digest")
+		}
+	}
+	p.ExtensionDeviceHolds = d.ExtensionDeviceHolds
+	for _, name := range slices.Sorted(maps.Keys(d.Projects)) {
+		pp := d.Projects[name]
 		if len(pp.AllowedMachines) > 0 {
 			p.Allow[name] = pp.AllowedMachines
+		}
+		for _, class := range slices.Sorted(maps.Keys(pp.Classes)) {
+			field := "projects." + name + ".classes." + class
+			if !slices.Contains(contract.JobClasses(), class) {
+				return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, field, "unknown job class "+class)
+			}
+			machines := pp.Classes[class].AllowedMachines
+			if len(machines) == 0 || slices.ContainsFunc(machines, func(machine string) bool { return strings.TrimSpace(machine) == "" }) {
+				return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, field+".allowed_machines", "a class rule requires a nonempty list of machine IDs")
+			}
+			if p.ClassAllow == nil {
+				p.ClassAllow = map[string]map[string][]string{}
+			}
+			if p.ClassAllow[name] == nil {
+				p.ClassAllow[name] = map[string][]string{}
+			}
+			p.ClassAllow[name][class] = machines
 		}
 		if pp.MaxConcurrent > 0 {
 			p.Limits[name] = pp.MaxConcurrent
 		}
 	}
 	return p, nil
+}
+
+func (q *Queue) policyAllows(s contract.Spec, machine string) bool {
+	return q.policy.MachineRestriction(s.Project, s.EffectiveClass(), machine) == ""
 }
 
 // Policy returns the owner policy and its YAML document.
@@ -108,6 +140,7 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 	}
 	p.Revision = next.Revision
 	q.policy, q.policyDoc = p, next
+	q.portAdvice = nil
 	return p, nil
 }
 
@@ -117,14 +150,24 @@ func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
 }
 
 func (q queueView) parity() ([]contract.ParityApproval, error) {
-	out := []contract.ParityApproval{}
+	var out []contract.ParityApproval
 	err := q.read(func(tx *store.Tx) error {
-		return tx.Scan(store.Parity, "", nil, func(_ string, data []byte) error {
-			var p contract.ParityApproval
-			err := json.Unmarshal(data, &p)
-			out = append(out, p)
+		var err error
+		out, err = loadApprovals(tx)
+		return err
+	})
+	return out, err
+}
+
+func loadApprovals(tx *store.Tx) ([]contract.ParityApproval, error) {
+	out := []contract.ParityApproval{}
+	err := tx.Scan(store.Parity, "", nil, func(_ string, data []byte) error {
+		var p contract.ParityApproval
+		if err := json.Unmarshal(data, &p); err != nil {
 			return err
-		})
+		}
+		out = append(out, p)
+		return nil
 	})
 	return out, err
 }
@@ -135,12 +178,33 @@ func (q *Queue) SetParity(ctx context.Context, p contract.ParityApproval, remove
 		return fieldErr(contract.CodeRequestInvalid, "parity", "parity names project, work, kind and evidence")
 	}
 	id := p.Project + "\x00" + p.Work + "\x00" + p.Kind
-	return q.write(func(tx *store.Tx) error {
-		if remove {
-			return tx.Delete(store.Parity, id)
-		}
-		return tx.Put(store.Parity, id, p)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	err := q.tx(func(w *txn) error {
+		w.kick = true
+		w.extra = append(w.extra, func(tx *store.Tx) error {
+			if remove {
+				return tx.Delete(store.Parity, id)
+			}
+			return tx.Put(store.Parity, id, p)
+		})
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	q.approvals = slices.DeleteFunc(q.approvals, func(old contract.ParityApproval) bool {
+		return old.Project == p.Project && old.Work == p.Work && old.Kind == p.Kind
+	})
+	if remove {
+		// A worker can check in before the next plan is published.
+		// Retain the recipe and its claimants for failure settlement.
+		q.plan.PrewarmDemand = nil
+		q.plan.Prefetch = nil
+	} else {
+		q.approvals = append(q.approvals, p)
+	}
+	return nil
 }
 
 // write commits a change that touches no job, attempt or machine.

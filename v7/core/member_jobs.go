@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
@@ -344,6 +345,55 @@ func (m *Member) jobRequest(ctx context.Context, req command.Request, body any) 
 	return out, err
 }
 
+// Record the configured window so replay never consults a peer's local settings.
+type attachNotifyInput struct {
+	contract.AttachNotifyRequest
+	Retention time.Duration
+}
+
+func (m *Member) AttachNotify(ctx context.Context, id string, r contract.AttachNotifyRequest) (string, error) {
+	// Check existing replacements against the committed delivery index outside
+	// the writer. A concurrent replacement still suppresses the original POST.
+	if err := m.bulkRead(ctx, func(v *paged.View) error {
+		idx := &m.exec.deliveries
+		links, err := idx.replacements.read(v, store.Jobs, idx.replacementJob)
+		if err != nil {
+			return err
+		}
+		cutoff := m.clock.Now().Add(-max(m.config.FileRetention, contract.WebhookRetention))
+		for _, link := range links {
+			if link.id != id || link.finished != nil && link.finished.Before(cutoff) {
+				continue
+			}
+			j, err := loadControl(v, id)
+			if errors.Is(err, paged.ErrMissing) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if j.Notify != "" || j.TargetRef != 0 {
+				return nil
+			}
+			matches, err := j.projectMatches(v, r.Project)
+			if err != nil {
+				return err
+			}
+			if matches {
+				return supersededCompletion()
+			}
+			break
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	var delivery string
+	input := attachNotifyInput{r, m.config.FileRetention}
+	err := m.request(ctx, command.Request{Op: command.AttachNotify, First: id}, input, 0, false, receiptValue(&delivery))
+	return delivery, err
+}
+
 func (m *Member) Reprioritize(ctx context.Context, id string, r contract.PriorityRequest) (contract.Job, error) {
 	return m.jobRequest(ctx, command.Request{Op: command.Reprioritize, First: id}, r)
 }
@@ -642,7 +692,6 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 		}
 		cfg := m.config
 		cfg.Clock = m.clock
-		cfg.Variants = environment.Variants
 		q = queueImage(cfg)
 		if err := readPolicy(v, q); err != nil {
 			return err
@@ -655,6 +704,15 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 	if err != nil || q == nil {
 		return seq, err
 	}
+	q.cfg.Variants = q.submissionCompiler(func(keys []string) error {
+		return m.exec.data.Read(ctx, func(v *paged.View) error {
+			return materializeStagingKeys(v, q, keys, nil)
+		})
+	})
+	if r.Spec.Pipeline != nil {
+		_, files, findings := q.preparePipeline(ctx, a, func(int) string { return "" })
+		return seq, contract.ValidationErrors(findings, q.statAll(ctx, "pipeline.files", false, files))
+	}
 	if err := q.preflightSubmission(ctx, a); err != nil {
 		return 0, err
 	}
@@ -662,6 +720,9 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 }
 
 func (m *Member) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
+	if r.Spec.Pipeline != nil && !m.exec.returned {
+		return contract.Job{}, apiErr(400, "pipeline_unavailable", "resident pipelines require a single-writer queue authority")
+	}
 	req := command.Request{Op: command.Submit}
 	switch {
 	case r.Replicas:

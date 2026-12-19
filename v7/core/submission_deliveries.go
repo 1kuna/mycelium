@@ -61,11 +61,11 @@ func (q queueView) submissionHeads(now time.Time) (out submissionBatch, err erro
 	return
 }
 
-func (q *Queue) FailedSubmissions(_ context.Context) (int, error) {
+func (q *Queue) FailedSubmissions(_ context.Context) (contract.WebhookRetries, error) {
 	return q.local().failedSubmissions()
 }
 
-func (q queueView) failedSubmissions() (n int, err error) {
+func (q queueView) failedSubmissions() (n contract.WebhookRetries, err error) {
 	cutoff := q.clock.Now().Add(-contract.WebhookRetention)
 	err = q.read(func(tx *store.Tx) error {
 		n, err = tx.FailedSubmissions(cutoff)
@@ -113,20 +113,30 @@ func (q queueView) completionHeads(now time.Time) (completionBatch, error) {
 	var out completionBatch
 	err := q.read(func(tx *store.Tx) error {
 		selected, next, err := tx.CompletionHeads(now, retention)
+		if err != nil {
+			return err
+		}
 		out.nextRetry = next
 		for _, head := range selected {
-			out.heads = append(out.heads, q.record(&head.Job).Completion(head.Outcome, head.Job.FinishedAt.Add(min(retention, contract.WebhookRetention))))
+			job := q.record(&head.Job)
+			if job.Next == "" && len(job.Spec.KeepOnFailure) > 0 && q.checkDiagnostics(&head.Job) {
+				job.Next, err = retainedAction(tx, contract.AttemptRef{Job: job.ID, Attempt: job.Attempt})
+				if err != nil {
+					return err
+				}
+			}
+			out.heads = append(out.heads, job.Completion(head.Outcome, head.Job.FinishedAt.Add(min(retention, contract.WebhookRetention))))
 		}
-		return err
+		return nil
 	})
 	return out, err
 }
 
-func (q *Queue) FailedCompletions(_ context.Context, now time.Time) (int, error) {
+func (q *Queue) FailedCompletions(_ context.Context, now time.Time) (contract.WebhookRetries, error) {
 	return q.local().failedCompletions(now)
 }
 
-func (q queueView) failedCompletions(now time.Time) (count int, err error) {
+func (q queueView) failedCompletions(now time.Time) (count contract.WebhookRetries, err error) {
 	err = q.read(func(tx *store.Tx) error {
 		count, err = tx.FailedCompletions(now, q.resultRetention())
 		return err

@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -62,7 +63,7 @@ func (x *execution) publish(ctx context.Context, in command.Input, committed com
 func TestCommandAuthority(t *testing.T) {
 	writes := map[string]command.Op{
 		"Submit": command.Submit, "Cancel": command.Cancel, "CancelKey": command.CancelKey,
-		"Reprioritize": command.Reprioritize, "Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
+		"AttachNotify": command.AttachNotify, "Reprioritize": command.Reprioritize, "Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
 		"SetReceiver": command.SetReceiver, "Leave": command.Leave, "SetHostOff": command.SetHostOff,
 		"SetPolicy": command.SetPolicy, "SetParity": command.SetParity, "SetSetting": command.SetSetting,
 		"Checkin": command.Checkin, "Complete": command.Complete, "PublishCheckpoint": command.PublishCheckpoint,
@@ -79,7 +80,7 @@ func TestCommandAuthority(t *testing.T) {
 	for i := range authority.NumMethod() {
 		name := authority.Method(i).Name
 		switch name {
-		case "FetchLaunch", "FetchDetails", "FetchDemand", "ConfirmDemand", "IdleRelease", "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
+		case "FetchLaunch", "FetchDetails", "FetchPrefetch", "FetchDemand", "ConfirmDemand", "IdleRelease", "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
 			"Receiver", "CompletionHeads", "FailedCompletions", "SubmissionHeads", "FailedSubmissions",
 			"HostState", "Policy", "Parity", "Setting", "EventSequence", "Events", "IndexedFile", "OldestFiles":
 			continue
@@ -945,6 +946,31 @@ func checkPools(t *testing.T, e *executor) {
 	}
 }
 
+func TestSubmissionWhitespace(t *testing.T) {
+	// Split escapes and separators across reads, including invalid
+	// adjacent tokens that stripping all whitespace would join.
+	for input, want := range map[string]string{
+		`["a  \"  b\\",  1]`: `["a  \"  b\\", 1]`,
+		`[1  2]`:             `[1 2]`,
+		`[tr  ue]`:           `[tr ue]`,
+	} {
+		r := &submissionReader{src: iotest.OneByteReader(strings.NewReader(input))}
+		got, err := io.ReadAll(r)
+		must(t, err)
+		if string(got) != want {
+			t.Fatalf("read %q as %q, want %q", input, got, want)
+		}
+	}
+	body := []byte("{  \"name\":\"job\"}")
+	req := command.Request{Op: command.Submit, Body: bytes.NewReader(body), Length: int64(len(body))}
+	in, _ := captureAdmin(t, req, nil)
+	body[2] = '\t'
+	_, err := decodeSubmission(t.Context(), in, nil, bytes.NewReader(body))
+	if !errors.Is(err, command.ErrIntegrity) {
+		t.Fatalf("altered padding: %v", err)
+	}
+}
+
 func TestCommandJobFanout(t *testing.T) {
 	compareJobFanout(t, 17, 4, 128<<10)
 }
@@ -956,7 +982,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			dir := t.TempDir()
 			e := testExecutor(t, dir)
 			commandBase(t, e)
-			s := spec("split")
+			s := spec("split", "keep  spaces, \"quotes\" and \\slashes")
 			s.SubmissionKey = "batch"
 			s.FanOut = &contract.FanOut{}
 			s.Files = contract.FileManifest{}
@@ -979,7 +1005,16 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 				}
 			}
 			req := command.Request{Op: command.Submit, Epoch: 1, RetryID: "create"}
-			in, raw := captureAdmin(t, req, s)
+			body, err := json.Marshal(s)
+			must(t, err)
+			if !large {
+				// Wire formatting can exceed the decode window inside a
+				// single value. Replay and the standalone oracle must agree.
+				pad := bytes.Repeat([]byte(" \n\t"), paged.PageSize*12)
+				body = bytes.Replace(body, []byte(`"run":{`), append([]byte(`"run":{`), pad...), 1)
+			}
+			req.Body, req.Length = bytes.NewReader(body), int64(len(body))
+			in, raw := captureAdmin(t, req, nil)
 			if large && len(raw) < minBytes {
 				t.Fatal("short shared manifest")
 			}
@@ -1522,9 +1557,13 @@ func TestCommandJobResolution(t *testing.T) {
 			child.After.Outputs[fmt.Sprintf("input_%04d", i)] = fmt.Sprintf("out%03d", i*12)
 		}
 		standalone := e.stored(e.submit(child).ID)
-		if standalone.Dependency == nil || len(standalone.Dependency.Files) != 64 {
-			t.Fatal("standalone did not resolve all inputs")
+		if standalone.Dependency == nil || len(standalone.Dependency.Files) != 64 ||
+			standalone.Dependency.ReadyAt == nil || !standalone.Dependency.ReadyAt.Equal(standalone.Queued) {
+			t.Fatal("standalone did not bind all inputs at submission")
 		}
+		// Legacy replicated commands predate the optional binding timestamp.
+		wantDependency := *standalone.Dependency
+		wantDependency.ReadyAt = nil
 		receipt, _ := jobCommand(t, replica, command.Request{Op: command.Submit}, child)
 		var consumer string
 		if err := json.Unmarshal(receipt.Result, &consumer); err != nil {
@@ -1535,7 +1574,7 @@ func TestCommandJobResolution(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if !reflect.DeepEqual(got.Dependency, standalone.Dependency) {
+			if !reflect.DeepEqual(got.Dependency, &wantDependency) {
 				t.Fatal("selected inputs differ")
 			}
 			return nil
@@ -1579,6 +1618,8 @@ func TestCommandJobResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.reopen()
+			// Compare current binding metadata on both sides at the same clock.
+			replica.returned = true
 			f := testChoices(replica)
 			f.Clock = e.clock.Now().UnixNano()
 			in, err := (command.Event{Op: command.ResolveOpened}).Input()
@@ -1621,6 +1662,45 @@ func TestCommandJobResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestAttachNotifyReplay(t *testing.T) {
+	ctx := t.Context()
+	for _, project := range []string{"p", strings.Repeat("p", store.ProjectInlineLimit+1)} {
+		source := newEnv(t)
+		s := spec("work")
+		s.Project = project
+		j := source.submit(s)
+		must(t, source.q.SetReceiver(ctx, project, "done", contract.Receiver{URL: "https://example.invalid/done"}))
+		_, err := source.q.Cancel(ctx, j.ID)
+		must(t, err)
+		leader, _, _ := migrateCommands(t, source)
+		peer := forkProjection(t, leader)
+		req := command.Request{Op: command.AttachNotify, First: j.ID}
+		body := attachNotifyInput{contract.AttachNotifyRequest{Project: project, Target: "done"}, DefaultFileRetention}
+		receipt, facts := jobCommandAt(t, leader, req, body, workerChoices(leader, 2))
+		if string(receipt.Result) != fmt.Sprintf("%q", contract.CompletionID(j.ID)) {
+			t.Fatalf("attachment receipt: %s", receipt.Result)
+		}
+		in, raw := captureAdmin(t, req, body)
+		replay, _, err := peer.begin(ctx, in, bytes.NewReader(raw), facts, true)
+		must(t, err)
+		must(t, replay.publish(ctx, in, finishCommand(t, replay)))
+		if peer.data.Current() != leader.data.Current() || !reflect.DeepEqual(receipt, replay.receipt) {
+			t.Fatal("attachment replay diverged")
+		}
+		must(t, peer.data.Read(ctx, func(v *paged.View) error {
+			restored, err := loadJob(v, j.ID)
+			if err != nil {
+				return err
+			}
+			if restored.Notify != "done" {
+				t.Fatal("seed restoration lost attachment")
+			}
+			_, err = store.PagedData(v, store.CompletionDeliveries, j.ID)
+			return err
+		}))
 	}
 }
 
@@ -1714,6 +1794,7 @@ func TestCommandMigratedJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, _, _ := migrateCommands(t, source)
+	s.JobPriority = "urgent" // v7 scheduling choice on a keyed r6.77 retry
 	receipt, decision := jobCommand(t, e, command.Request{Op: command.Submit}, s)
 	op := requestDigest(t, "submit", contract.SubmitRequest{Spec: s})
 	if op != decision.Semantic || string(receipt.Result) != fmt.Sprintf("%q", id) {
@@ -1980,6 +2061,9 @@ func TestCommandDifferential(t *testing.T) {
 			// its durable write and the matching in-memory installation.
 			source.q.mu.Lock()
 			source.q.planning = true
+			// The migrated executor replays legacy commands. Generate the
+			// reference writes with the same version of the decision rules.
+			source.q.legacyPlacement = true
 			source.q.mu.Unlock()
 			tc := seed(t, source)
 			engine, journal, _ := migrateCommands(t, source)
@@ -2247,7 +2331,7 @@ func TestCommandDifferential(t *testing.T) {
 	}
 	run("expired siblings", func(t *testing.T, e *env) trial {
 		// Keep each field within one page and both sets over a full step.
-		const pieces = 128
+		const pieces = 80
 		s := spec("split")
 		s.FanOut = &contract.FanOut{}
 		for i := range pieces {
@@ -2289,7 +2373,7 @@ func TestCommandDifferential(t *testing.T) {
 		list := contract.FileManifest{}
 		// Preserve a manifest larger than one command step, with
 		// fewer rows for the seed converter and the retry fingerprint.
-		const entries = 4096
+		const entries = 512
 		prefix := strings.Repeat("segment/", overStep/entries/len("segment/")+1)
 		for i := range entries {
 			list[fmt.Sprintf("%s%06d", prefix, i)] = ref(i + 1)
@@ -3143,10 +3227,20 @@ func TestCommandDifferential(t *testing.T) {
 	type access func(reflect.Value, func(reflect.Value))
 	for _, typ := range []reflect.Type{reflect.TypeFor[store.Job](), reflect.TypeFor[store.Attempt]()} {
 		var fields []mutation
+		// Visit a recursive type once per path. A stage embeds another
+		// Spec, whose fields are already exercised by the outer job.
+		ancestors := map[reflect.Type]bool{}
 		var walk func(reflect.Type, string, access)
 		walk = func(typ reflect.Type, path string, visit access) {
+			if ancestors[typ] {
+				return
+			}
+			ancestors[typ] = true
+			defer delete(ancestors, typ)
 			switch path {
-			case "Job.ID", "Job.State", "Job.Parent", "Job.Piece", "Job.Children", "Job.Pause", "Job.Dependency", "Job.Priority",
+			// Pipeline membership is a structural link like Parent and Piece.
+			// TestResidentPipelineLeaseCustody migrates a real leased family.
+			case "Job.ID", "Job.State", "Job.Parent", "Job.Piece", "Job.Children", "Job.Pipeline", "Job.Pause", "Job.Dependency", "Job.Priority",
 				"Job.Spec.After", "Job.Spec.FanOut", "Job.Spec.Advanced", "Job.Spec.SubmissionKey", "Job.Spec.Class", "Job.Spec.Priority", "Job.Spec.JobPriority",
 				"Attempt.Ref", "Attempt.Stop.Cause", "Attempt.Outcome", "Attempt.Phase", "Attempt.WorkerStop":
 				return

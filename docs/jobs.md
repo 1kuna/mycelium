@@ -63,7 +63,7 @@ myce spec check --resolve --entry NAME
 | `targets` | Any | Exact `{os, arch, platform}` alternatives |
 | `inputs`, `shared_inputs`, `model_snapshots` | None | Files the job reads ([files](files.md)) |
 | `outputs` | None | Files, folders or globs to return |
-| `pieces`, `after` | None | [Pieces](#plain-command-pieces) and [stages](#start-a-consumer-when-one-piece-is-accepted) |
+| `fan_out.pieces`, `after` | None | [Pieces](#plain-command-pieces) and [stages](#start-a-consumer-when-one-piece-is-accepted) |
 
 Platforms are `cuda`, `xpu`, `metal`, `cpu` and `fake` (laptop tests). A
 preference allows other platforms, so the command must support them.
@@ -130,7 +130,7 @@ advanced:
 ### What a job sees
 
 Each attempt gets four sibling folders: `work/` (the working directory, with
-the source, staged inputs and `.myce-inputs.json`; outputs and kept files are
+the source and staged inputs; outputs and kept files are
 read here), `tmp/` (`TMPDIR`, `TMP`, `TEMP`), `checkpoint/`
 (`MYCE_CHECKPOINT_DIR`) and `scratch/` (`MYCE_SCRATCH_DIR`). Read them from the
 environment. r6.77's scratch at `.scratch` inside the work folder under
@@ -149,7 +149,27 @@ frameworks such as Vision can keep their per-user caches there.
 
 ## Plain-command pieces
 
-`pieces:` runs one command over many inputs in one submission:
+For `myce submit job.yaml`, put the pieces under `fan_out`. Each piece
+appends its arguments to the command.
+
+```yaml
+name: labels
+project: example
+submission_key: labels-run-1
+run:
+  command: [sh, -ec, 'printf "%s" "$1" > report.txt', task]
+outputs: {report.txt: results}
+fan_out:
+  max_concurrency: 2
+  pieces:
+    - {key: red, args: [red]}
+    - {key: green, args: [green]}
+```
+
+Repeat the same file and key to recover the parent ID. Give a new run a fresh key.
+
+For `myce run --entry score`, put `pieces` directly on the adapter entry.
+An entry also accepts per-piece input files.
 
 ```yaml
 entries:
@@ -166,13 +186,20 @@ Each piece runs the base command, then CLI arguments, then its `args`; its
 `inputs` reach only that piece. The queue makes one child job per piece and
 places, retries and recovers each. The parent succeeds when every piece
 does; a failed piece doesn't stop the others, and the parent's reason names
-failed keys. `myce result PARENT --out DIR` returns one folder per key.
-Cancelling or pausing the parent covers every unfinished piece. Limits: 1–256
-pieces with unique lowercase keys; not combined with `after:` or `workdir`.
+failed keys. `myce wait --out DIR PARENT` waits once and verifies one folder
+per key on success. Cancelling or pausing the parent covers every unfinished
+piece. Use 1–256 pieces with unique lowercase keys. A fan-out consumer can
+depend on a whole producer by omitting `after.piece`.
 
 ## Start a consumer when one piece is accepted
 
-Submit the producer, then each later stage with `after:`. The queue starts a
+Submit the producer, then each later stage in the same project with `after:`.
+When a dependent stage is waiting before the producer gets a grant, a
+worker with room can cache the outputs locally. For a whole fan-out, only
+pieces named by the output mapping receive that request. The queue still publishes
+the files and weighs saved transfer time against other eligible workers’
+predicted finish times. Ephemeral jobs use private staging.
+Use the full producer job ID. The queue starts a
 stage when its inputs are accepted, even after the submitter exits:
 
 ```yaml
@@ -188,9 +215,9 @@ after:
 `outputs` maps the consumer's input name to the producer's output name. Omit
 `piece` to wait for every piece and map `KEY/OUTPUT` names; for an ordinary
 producer, map its output names directly. Status shows `dependency.state`
-(`blocked`, then `ready`). A failed or cancelled producer cancels its
-dependents (`upstream_cancelled`); expired producer outputs give
-`result_expired`.
+(`blocked`, then `ready`). A failed producer fails waiting consumers
+(`upstream_failed`). Cancelling the producer cancels waiting consumers
+(`upstream_cancelled`). Expired producer outputs give `result_expired`.
 
 ## Keyed submission and cancellation
 

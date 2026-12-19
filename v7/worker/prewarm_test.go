@@ -76,15 +76,16 @@ func TestIsolatedBuildProbeDoesNotBlockWorkerStartup(t *testing.T) {
 		return w.isolatesBuilds
 	}, false)
 	w.setWheelViewsProven(true)
+	w.refreshInventory(ctx)
 	h.runner.proc(0).exit(contract.Exit{Code: 0})
 	h.until(h.phase(ref1, contract.PhaseExited), false)
 	h.cycle()
 	h.api.mu.Lock()
 	defer h.api.mu.Unlock()
 	if !slices.ContainsFunc(h.api.checkins, func(c contract.Checkin) bool {
-		return c.Session == w.session && c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == "ready"
+		return c.Session == w.session && c.Inventory != nil && c.Inventory.SupportsTargetedStaging()
 	}) {
-		t.Fatal("worker never sent ready inventory after the probe and wheel views passed")
+		t.Fatal("worker never advertised support for target staging after refreshing its ready inventory")
 	}
 }
 
@@ -174,7 +175,7 @@ func TestPreparationFailureCheckin(t *testing.T) {
 				fixture.cancel = func() { cancel(errPreparationPressure) }
 			}
 			w.cfg.Envs = fixture
-			p := &preparation{key: "image", id: "request", ctx: ctx, cancel: cancel, done: make(chan struct{})}
+			p := &preparation{key: "image", id: "request", ctx: ctx, cancel: cancel, done: make(chan struct{}), started: h.clock.Now().Add(-2500 * time.Millisecond)}
 			recipe := contract.EnvironmentRecipe{Key: p.key}
 			if tc.isolated {
 				recipe.ImageKey = p.key
@@ -193,9 +194,19 @@ func TestPreparationFailureCheckin(t *testing.T) {
 				}
 				return
 			}
-			if report.Detail != tc.reason || report.PrepareID != p.id ||
+			if report.BuildElapsed == nil || *report.BuildElapsed != 2500*time.Millisecond || report.Detail != tc.reason || report.PrepareID != p.id ||
 				report.Cause == nil || report.Cause.Code != tc.code || report.Cause.DetailCode != tc.detail || report.Cause.Reason != tc.reason {
 				t.Fatalf("expected the failure detail on the matching receipt: %+v", report)
+			}
+			if tc.detail == contract.BuildDiagnosticLockVersion {
+				if report.RetryAt != nil || !report.WaitingToRetry(h.clock.Now().Add(time.Hour), w.sample) {
+					t.Fatalf("unchanged package manager retried an incompatible lock: %+v", report)
+				}
+				legacy := *report.Cause
+				legacy.BuildRepair = false
+				if legacy.BuildRepairDetail() != "" {
+					t.Fatal("reclassified an older worker's timed retry on replay")
+				}
 			}
 			if tc.disable {
 				if report.RetryAt != nil {
@@ -652,6 +663,9 @@ func TestIsolatedPreparationPressure(t *testing.T) {
 			}
 			sample.Pools[0].Pressure = true
 			w.applyLocked(sample, false, false)
+			if !strings.Contains(w.preparation.stopEvidence, "reason=renewed_pressure") {
+				t.Fatalf("lost pressure evidence: %s", w.preparation.stopEvidence)
+			}
 			if context.Cause(ctx) != errPreparationPressure {
 				t.Fatal("renewed pressure did not stop preparation")
 			}
@@ -755,26 +769,32 @@ func TestSharedProfileRetiresOutstandingPreparation(t *testing.T) {
 type cleanupBuilder struct {
 	fakeEnvs
 	pending *env.BuildCleanupPending
+	started chan struct{}
 }
 
-func (b cleanupBuilder) Prepare(ctx context.Context, _ contract.EnvRequest) (contract.Activation, error) {
+func (b cleanupBuilder) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.BuildPhase != nil {
+		req.BuildPhase("publish")
+	}
+	close(b.started)
 	<-ctx.Done()
 	return contract.Activation{}, errors.Join(ctx.Err(), b.pending)
 }
 
 func TestPreparationCleanupHold(t *testing.T) {
-	for _, mode := range []string{"prewarm", "attempt-only", "retained"} {
+	for _, mode := range []string{"prewarm", "pressure", "attempt-only", "retained"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
 			killed, exit := make(chan struct{}), make(chan contract.Exit, 1)
-			w.cfg.Envs = cleanupBuilder{pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exit}}
+			started := make(chan struct{})
+			w.cfg.Envs = cleanupBuilder{started: started, pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exit}}
 			w.sample = contract.Sample{FreeCPUs: 2, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}}
 			recipe := &contract.EnvironmentRecipe{Key: "env"}
 			reportKey := "preparation/build"
 			reserved := w.preparationRAM(w.sample)
 			var grant uint64
-			if mode != "prewarm" {
+			if mode == "attempt-only" || mode == "retained" {
 				reportKey, reserved, grant = "attempt/job-1/1", 0, 1<<30
 				h.api.push(contract.CheckinReply{NoRetainedData: mode == "attempt-only", Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 					l.Variant.Environment = recipe
@@ -785,9 +805,34 @@ func TestPreparationCleanupHold(t *testing.T) {
 				h.api.push(contract.CheckinReply{NoRetainedData: mode == "attempt-only", Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop}}})
 				h.cycle()
 				h.until(func() bool { return w.checkin().BuildCleanup }, false)
-			} else {
+			} else if mode == "prewarm" {
 				w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: "env", PrepareID: "build"})
 				w.stopPreparation()
+			} else {
+				var logged bytes.Buffer
+				previous := log.Writer()
+				log.SetOutput(&logged)
+				defer log.SetOutput(previous)
+				w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: "env", PrepareID: "build"})
+				select {
+				case <-started:
+				case <-time.After(time.Second):
+					t.Fatal("preparation did not reach the builder")
+				}
+				w.mu.Lock()
+				p := w.preparation
+				sample := w.sample
+				sample.Pools = slices.Clone(sample.Pools)
+				sample.Pools[0].Pressure = true
+				w.checkPreparation(sample, true)
+				w.mu.Unlock()
+				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}})
+				<-p.done
+				log.SetOutput(previous)
+				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=%d reserve_bytes=0 pressure=true", reserved, reserved)
+				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "cleanup_pending=true") {
+					t.Fatalf("initial stop lost during cleanup: %s", logged.String())
+				}
 			}
 			h.clock.Advance(6 * time.Minute)
 			c := w.checkin()
@@ -803,7 +848,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				t.Fatal("released before kill returned")
 			}
 			close(killed)
-			if mode != "prewarm" {
+			if mode == "attempt-only" || mode == "retained" {
 				h.until(h.phase(ref1, contract.PhaseReleased), false)
 			}
 			if c := w.checkin(); h.freeSetups() != 2 || c.BuildCleanup || c.BuildRAM != 0 || len(c.Environments) != 0 {

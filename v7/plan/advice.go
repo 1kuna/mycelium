@@ -38,7 +38,7 @@ type adviceFit struct {
 func canAdvise(code string) bool {
 	switch code {
 	case contract.ReasonCantRunAnywhere, contract.ReasonWaitingForRoom, contract.ReasonDarwinJobCleanup, contract.ReasonDarwinRepair, contract.ReasonBehindHigher,
-		contract.ReasonMachineSilent, contract.ReasonMemoryReading, contract.ReasonMachineOff, contract.ReasonOwnerBusy, contract.ReasonFasterElsewhere:
+		contract.ReasonMachineSilent, contract.ReasonMemoryReading, contract.ReasonMachineOff, contract.ReasonExtensionDeviceHold, contract.ReasonOwnerBusy, contract.ReasonFasterElsewhere:
 		return true
 	default:
 		return false
@@ -57,13 +57,12 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 		}
 		var fits []adviceFit
 		diagnose := j.started == nil && j.v.Reason == nil && j.v.Ready
-		allowed, restricted := p.s.Policy.Allow[j.v.Project]
 		unpinned := *j.v
 		unpinned.PinHost, unpinned.PinDevice, unpinned.Allowed, unpinned.Excluded = "", "", nil, nil
 		candidate := *j
 		candidate.v = &unpinned
 		for _, m := range p.machines {
-			if restricted && !slices.Contains(allowed, m.v.ID) {
+			if p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" {
 				continue
 			}
 			if diagnose {
@@ -256,14 +255,14 @@ func (p *pass) addOpportunities(out []opportunity, r *route, code, action string
 // unless a higher-ranked head distinguishes between the cards.
 func (p *pass) opportunityCards(r *route) []*device {
 	cards := r.m.freeCards(r, nil)
-	if len(p.claims) == 0 && !slices.ContainsFunc(r.m.fences, func(f *fence) bool { return f.head.rank.compare(r.j.rank) < 0 }) {
+	if len(r.failedSets) == 0 && len(p.claims) == 0 && !slices.ContainsFunc(r.m.fences, func(f *fence) bool { return f.head.rank.compare(r.j.rank) < 0 }) {
 		return cards
 	}
 	alternative := *r
 	var available []*device
-	for set := range cardSets(cards, r.width) {
+	for set := range r.cardSets(cards) {
 		alternative.devices = cardIDs(set)
-		if p.checkFences(&alternative, p.now).refused != nil {
+		if p.checkFences(&alternative, p.now, nil).refused != nil {
 			continue
 		}
 		for _, d := range set {

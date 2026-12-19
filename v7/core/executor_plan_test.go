@@ -29,6 +29,11 @@ func planCopy(t *testing.T, r *executor) *executor {
 	dir := t.TempDir()
 	_, err := r.data.Save(t.Context(), dir)
 	must(t, err)
+	return installPlanSnapshot(t, dir)
+}
+
+func installPlanSnapshot(t *testing.T, dir string) *executor {
+	t.Helper()
 	file, err := os.Open(filepath.Join(dir, "snapshot.bin"))
 	must(t, err)
 	defer file.Close()
@@ -172,6 +177,22 @@ func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {
 				c.Inventory = inv
 				if reply := report(); len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
 					t.Fatalf("delivered grants after containment disappeared: %+v", reply)
+				}
+				for _, start := range p.Starts {
+					must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+						j, err := loadControl(v, start.Job)
+						if err != nil {
+							return err
+						}
+						page, err := (queueView{pin: v}).ledger(start.Job, j.Queued, 0, -1, 10)
+						if err != nil {
+							return err
+						}
+						if last := page.Entries[len(page.Entries)-1]; !strings.Contains(last.Reason, "RAM limit") {
+							t.Fatalf("missing withdrawal reason: %+v", last)
+						}
+						return nil
+					}))
 				}
 				return
 			}
@@ -667,6 +688,123 @@ func TestCommandPreparationDemand(t *testing.T) {
 		if local.Needed[key] != "production" || !maps.Equal(local.ReleasePreparations, replicated.ReleasePreparations) || (local.ReleasePreparations[key] == "receipt") != (i >= 2) {
 			t.Fatalf("round %d live %v standalone %v replicated %v", i, e.q.neededKeys(false), local.ReleasePreparations, replicated.ReleasePreparations)
 		}
+	}
+}
+
+func isolatedStagingSpec(t *testing.T) contract.Spec {
+	t.Helper()
+	s := spec("fixture")
+	s.Environment = contract.Environment{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{}}
+	for _, name := range []string{"pyproject.toml", "uv.lock"} {
+		raw, err := os.ReadFile(filepath.Join("..", "env", "testdata", "uv-locks", "registry", name))
+		must(t, err)
+		s.Environment.Files[name] = raw
+	}
+	lock := string(s.Environment.Files["uv.lock"])
+	lock = strings.Replace(lock, "size = 25901", "size = 178956970", 1)
+	const root = "\n\n[[package]]\nname = \"environment-fixture\""
+	const wheel = `wheels = [{ url = "https://example.org/docopt-0.6.2-py3-none-win_amd64.whl", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491", size = 1431655765 }]`
+	s.Environment.Files["uv.lock"] = []byte(strings.Replace(lock, root, "\n"+wheel+root, 1))
+	return s
+}
+
+func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
+	const gib = 1 << 30
+	e := testExecutor(t, t.TempDir())
+	commandBase(t, e)
+	e.returned = true
+	c := workerRound(0)
+	c.Prewarm, c.PrewarmReceipts = true, true
+	c.Inventory.Kind.OS, c.Inventory.Kind.Arch = "darwin", "arm64"
+	c.Inventory.WheelImages, c.Inventory.IsolatedEnvironmentBuilds = true, "ready"
+	c.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
+		TotalBytes: 256 * gib, FreeBytes: 48 * gib, RoomBytes: 8 * gib, LentBytes: 216 * gib}}
+	report := func() contract.CheckinReply {
+		t.Helper()
+		c.Round++
+		c.Sample.Sequence++
+		c.Sample.At = time.Unix(0, workerChoices(e, 2).Arrival).UTC()
+		c.Sample.DiskAt = c.Sample.At
+		return checkinCommand(t, e, c, 2)
+	}
+	report()
+	s := isolatedStagingSpec(t)
+	jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
+	report()
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	if reply := report(); reply.Recipe != nil {
+		t.Fatalf("ready worker without recovery support got a %d MiB staging estimate", reply.Recipe.IsolatedStagingBytes(0)>>20)
+	}
+	c.Inventory.TargetedIsolatedStaging = true
+	report()
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	var persisted planHistory
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		return readJSON(v, workerKey(workerPlan, c.Machine), &persisted)
+	}))
+	recipe := persisted.Plan.Prewarm[c.Machine]
+	stage := persisted.Plan.PrewarmDemand[c.Machine].Stage
+	if recipe == nil || stage == nil || recipe.BuildDisk(nil) != 2*gib {
+		t.Fatalf("planner did not select a 2 GiB build: %+v", persisted.Plan)
+	}
+	c.Sample.Disk[0].RoomBytes = gib
+	if reply := report(); reply.PrepareID != "" {
+		t.Fatalf("delivery ignored the worker's reduced disk room: %q", reply.PrepareID)
+	}
+	c.PreviousSession, c.Session = c.Session, "replacement"
+	inv := c.Inventory
+	c.Inventory = nil
+	c.Sample.Disk[0].RoomBytes = 12 * gib
+	if reply := report(); reply.Recipe != nil || reply.PrepareID != "" {
+		t.Fatalf("replacement inherited target staging support before publishing inventory: %+v", reply.Recipe)
+	}
+	c.PreviousSession = ""
+	c.Inventory = inv
+	c.Sample.Disk[0].RoomBytes = 8 * gib
+	reply := report()
+	if reply.PrepareID == "" || reply.Recipe == nil || reply.Recipe.Key != recipe.Key || reply.Recipe.BuildDisk(nil) != 2*gib {
+		selected := stage.VariantForInventory(stage.Variants[0], *c.Inventory)
+		t.Fatalf("persisted check-in did not deliver %s: staging needs %d bytes, available %d bytes, receipt %q",
+			recipe.Key, selected.Environment.BuildDisk(nil), c.Sample.Disk[0].RoomBytes, reply.PrepareID)
+	}
+	if full := reply.Recipe.AllPlatformStagingEstimate; full == 0 || reply.Recipe.IsolatedStagingBytes(full) != 5*gib {
+		t.Fatalf("delivery dropped the all-platform recovery estimate: %d", full)
+	}
+	t.Log("persisted check-in delivered the 2 GiB reservation with 8 GiB room and withheld it with 1 GiB")
+
+	c.PreviousSession, c.Session = c.Session, "older-binary"
+	c.Inventory.TargetedIsolatedStaging = false
+	c.Sample.Disk[0].RoomBytes = 12 * gib
+	if stale := report(); stale.Recipe != nil {
+		t.Fatalf("older binary received the predecessor's target staging estimate: %+v", stale.Recipe)
+	}
+	c.PreviousSession = ""
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	full := report()
+	if full.Recipe == nil || full.Recipe.Key != recipe.Key || full.Recipe.BuildDisk(nil) != 10*gib ||
+		full.Recipe.AllPlatformStagingEstimate != 0 {
+		t.Fatalf("older binary did not receive the same image at the 10 GiB reservation: %+v", full.Recipe)
+	}
+
+	// The sole queued build has no live grant or protected opening to
+	// bring its staging key into the worker's delivery snapshot.
+	c.PreviousSession, c.Session = c.Session, "measured"
+	c.Sample.Disk[0].RoomBytes = 8 * gib
+	upload := stagingUploader(t, e)
+	stagingRoot, err := contract.PublishStaging(map[string]uint64{recipe.Key: 3 * gib}, upload)
+	must(t, err)
+	bulk := c.DetachEvidence()
+	bulk.StagingRoot = &stagingRoot
+	raw, err := json.Marshal(bulk)
+	must(t, err)
+	version, err := upload(raw)
+	must(t, err)
+	c.Evidence = &version
+	report()
+	c.PreviousSession = ""
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	if measured := report(); measured.Recipe == nil || measured.Recipe.Key != recipe.Key {
+		t.Fatalf("delivery lost the measured 6 GiB reservation: %+v", measured.Recipe)
 	}
 }
 
@@ -1244,12 +1382,28 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		c.Sample.DiskAt = full.At.Add(2 * time.Second)
 		check()
 		replayPlan(t, r, 2)
-		if next := check(); next.Recipe == nil || next.PrepareID == "" || next.PrepareID == offer.PrepareID {
+		next := check()
+		if next.Recipe == nil || next.PrepareID == "" || next.PrepareID == offer.PrepareID {
 			t.Fatalf("fresh recovered disk did not get a new receipt: %+v", next)
 		}
 		for _, id := range jobs {
 			if got := job(id); got.Losses != 1 {
 				t.Fatalf("old receipt charged again after recovery: %+v", got.Job)
+			}
+		}
+		const lock = contract.BuildDiagnosticLockVersion
+		c.PreparationLog = nil
+		c.Environments[key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, PrepareID: next.PrepareID,
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+				DetailCode: lock, Reason: contract.BuildDiagnosticReason(lock), BuildRepair: true}}
+		check()
+		replayPlan(t, r, 2)
+		if again := check(); again.Recipe != nil {
+			t.Fatalf("retried incompatible lock on unchanged worker: %+v", again)
+		}
+		for _, id := range jobs {
+			if got := job(id); got.Losses != 1 || got.Cause == nil || got.Cause.DetailCode != lock || got.StartBuildWait != nil {
+				t.Fatalf("repair must preserve the prior loss and end build credit: %+v", got.Job)
 			}
 		}
 	}
@@ -1539,6 +1693,7 @@ func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
 			t.Fatal("missing fan-out")
 		}
 		baseInputs := projected.byID[family.Children[0]].inputs
+		sharedWork := siblingRecipe(s)
 		for i, id := range family.Children {
 			piece := s.FanOut.Pieces[i]
 			entry := projected.byID[id]
@@ -1549,6 +1704,15 @@ func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
 			}
 			if shared := entry.inputs.setup == baseInputs.setup; shared != (piece.Key != "overlay") {
 				t.Fatalf("mounted disk sharing for %s = %t", piece.Key, shared)
+			}
+			// Placement and retained observations must agree on the duration
+			// history even when a piece overrides arguments or input files.
+			recipes, err := readObservationRecipes(v, id)
+			if err != nil {
+				return err
+			}
+			if q.work(q.jobs[id]) != sharedWork || recipes.work != sharedWork {
+				t.Errorf("piece %s lost its parent’s duration history", piece.Key)
 			}
 			want := pieceSpec(family.Spec, piece)
 			want.Files = pieceFiles(s.Files, piece.Key)

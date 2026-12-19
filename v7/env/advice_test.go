@@ -135,6 +135,76 @@ func TestPortabilityByMachineKind(t *testing.T) {
 	if strings.Contains(string(b), v.Machines[1].ID) {
 		t.Fatal("portability names a host")
 	}
+
+	// A legacy host pass and one current receipt must not qualify its sibling.
+	m := &v.Machines[1]
+	m.Inventory.Devices = append(m.Inventory.Devices, contract.Device{ID: "fake:1", Platform: "fake", MemoryBytes: 8 << 30})
+	vt := contract.Variant{Extension: x.Digest, Target: x.Variants[0].Target, Cards: 1}
+	m.Ready = []string{contract.ReadyKey(vt), contract.FailedKey(vt)}
+	out, err = Portability(t.Context(), body, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.(PortabilityReport).Targets[0].Hosts[0].Qualification; got != "failed" {
+		t.Fatalf("conflicting host receipts reported %q", got)
+	}
+	m.Ready = []string{contract.ReadyKey(vt), contract.ReadyKey(vt) + "/fake:0"}
+	// A check submitted on this host would bypass the entry's placement
+	// rules. Keep the receipt visible without recommending that action.
+	for _, spec := range []contract.Spec{
+		{Extension: "fixture@1", ExcludedMachines: []string{m.ID}},
+		{Extension: "fixture@1", Advanced: &contract.Advanced{Pin: &contract.Pin{Host: "elsewhere", Reason: "architecture: special hardware"}}},
+	} {
+		body, _ = json.Marshal(portabilityRequest{Spec: &spec, Coverage: true})
+		out, err := Portability(t.Context(), body, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := out.(PortabilityReport).Targets[0]
+		if target.NativeCheck != "" || !strings.HasPrefix(target.Hosts[0].DeviceChecks["fake:0"], "qualified (blocked:") {
+			t.Fatalf("excluded host: %+v", target)
+		}
+	}
+	body, _ = json.Marshal(map[string]any{"extension": "fixture@1", "coverage": true})
+	// The qualified card can run the entry, but the unchecked sibling
+	// cannot fit it. Check the proposed card's own capacity.
+	x.Variants[0].Needs.MinDeviceMemoryGB = 4
+	m.Inventory.Devices[1].MemoryBytes = 2 << 30
+	out, err = Portability(t.Context(), body, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := out.(PortabilityReport).Targets[0]
+	if target.NativeCheck != "" || target.Hosts[0].Admission != "eligible" ||
+		!strings.Contains(target.Hosts[0].DeviceChecks["fake:1"], "device memory exceeds") {
+		t.Fatalf("undersized sibling: %+v", target)
+	}
+	m.Inventory.Devices[1].MemoryBytes = 8 << 30
+	for _, want := range []string{"unchecked", "failed", "failed (unavailable)", "failed (policy hold)"} {
+		out, err := Portability(t.Context(), body, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := out.(PortabilityReport).Targets[0]
+		checks := target.Hosts[0].DeviceChecks
+		if checks["fake:0"] != "qualified" || checks["fake:1"] != want {
+			t.Fatalf("want sibling %q: %v", want, checks)
+		}
+		if strings.Contains(target.NativeCheck, "--digest "+x.Digest) != (want == "unchecked" || want == "failed") {
+			t.Fatalf("unexpected check for %s: %s", want, target.NativeCheck)
+		}
+		switch want {
+		case "unchecked":
+			m.Ready = append(m.Ready, contract.ReadyKey(vt)+"/fake:1", contract.FailedKey(vt)+"/fake:1")
+		case "failed":
+			m.DevicesOff = map[string]string{"fake:1": "maintenance"}
+		case "failed (unavailable)":
+			m.DevicesOff = nil
+			m.Inventory.Devices[0].Identity = "left"
+			m.Inventory.Devices[1].Identity = "right"
+			v.Policy.ExtensionDeviceHolds = []contract.ExtensionDeviceHold{{Machine: m.ID, Identity: "right", Digest: x.Digest}}
+		}
+	}
 }
 
 func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {
@@ -201,5 +271,44 @@ func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 	spec.Environment.Files["pixi.lock"] = []byte("version: 6\nenvironments: {default: {packages: {linux-ppc64le: []}}}\npackages: []")
 	if _, err := Variants(spec, nil); err == nil {
 		t.Fatal("lock with only an unsupported architecture passed compilation")
+	}
+}
+
+func TestAdviceRespectsProjectClassMachines(t *testing.T) {
+	v := fleet()
+	v.Policy.ClassAllow = map[string]map[string][]string{"example": {"production": {v.Machines[0].ID}}}
+	for _, class := range []string{"production", "experiment"} {
+		t.Run(class, func(t *testing.T) {
+			// Priority is the legacy alias for class.
+			s := contract.Spec{Project: "example", Priority: class, Run: contract.RunSpec{Command: []string{"true"}}}
+			body, err := json.Marshal(map[string]any{"spec": s})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := Resolve(t.Context(), body, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolve := out.(ResolveReport)
+			out, err = Portability(t.Context(), body, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			portability := out.(PortabilityReport)
+			wantMachines, wantReason, wantAdmission := 2, "eligible", "eligible"
+			if class == "production" {
+				wantMachines, wantReason = 1, "outside the project's production machine allow-list"
+				wantAdmission = "refused: " + wantReason
+			}
+			if len(resolve.Resolved) != wantMachines || resolve.Targets[1].Reason != wantReason ||
+				portability.Targets[0].Hosts[1].Admission != wantAdmission {
+				t.Fatalf("resolve: %+v, portability: %+v", resolve, portability)
+			}
+			s.AllowedMachines = []string{"elsewhere"}
+			report := JobPortability(contract.Job{Spec: s}, nil, nil, v)
+			if report == nil || report.FleetMachines != wantMachines || len(report.Blocked) != wantMachines || report.EligibleMachines != 0 {
+				t.Fatalf("job portability: %+v", report)
+			}
+		})
 	}
 }

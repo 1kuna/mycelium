@@ -2,6 +2,7 @@ package contract
 
 import (
 	"errors"
+	"slices"
 	"strings"
 )
 
@@ -31,6 +32,22 @@ func (t ExecutionTarget) MatchesKind(kind string) bool {
 		}
 	}
 	return true
+}
+
+// ApprovedKinds returns the accepted targets for one project's work.
+// An empty result is a restriction, distinct from a job without a parity requirement.
+func ApprovedKinds(rows []ParityApproval, project, work string) []string {
+	kinds := []string{}
+	for _, row := range rows {
+		if row.Project == project && row.Work == work && row.Evidence != "" {
+			kinds = append(kinds, row.Kind)
+		}
+	}
+	return kinds
+}
+
+func (t ExecutionTarget) ApprovedBy(kinds []string) bool {
+	return kinds == nil || slices.ContainsFunc(kinds, t.MatchesKind)
 }
 
 // BindEvidence resolves an abbreviated job ID and an omitted machine kind.

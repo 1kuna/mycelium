@@ -247,6 +247,9 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 			if v.Root() != base {
 				return paged.ErrBase
 			}
+			if input.submitted.Pipeline != nil && e.returned {
+				return e.preparePipelineSubmission(v, a, input, f)
+			}
 			return input.bindRegistration(v)
 		}); err != nil {
 			return nil, nil, err
@@ -281,7 +284,19 @@ func (e *executor) beginPrepared(ctx context.Context, in command.Input, src io.R
 			return nil, nil, err
 		}
 	}
-	if a.workerCommand() && a.op != command.Tick {
+	if a.op == command.PipelinePull || a.op == command.PipelineSettle {
+		if !e.returned {
+			return nil, nil, command.ErrFormat
+		}
+		if err := e.data.ReadDecision(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			return e.preparePipelineControl(v, a, f)
+		}); err != nil {
+			return nil, nil, err
+		}
+	} else if a.workerCommand() && a.op != command.Tick {
 		err := e.data.Ingress(func() error { return a.bindCustody(ctx, e.data, base, f) })
 		if err != nil {
 			return nil, nil, err

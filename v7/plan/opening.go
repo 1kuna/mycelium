@@ -61,9 +61,17 @@ func (p *pass) releasesFor(r *route) []contract.AttemptRef {
 	return refs
 }
 
-// fitsOpening checks the head against the recorded exits only. A returned
-// project slot counts once, and only while that exact attempt owns it.
 func (p *pass) fitsOpening(r *route, refs []contract.AttemptRef) ([]string, bool) {
+	leaving, ok := p.openingReleases(r, refs)
+	if !ok || r.m == nil {
+		return nil, ok // a peer competes only for the shared concurrency slots
+	}
+	return r.m.fit(r, leaving)
+}
+
+// A returned project slot counts once, and only while that exact attempt
+// owns it. Voluntary memory releases cannot change these checks.
+func (p *pass) openingReleases(r *route, refs []contract.AttemptRef) (gone, bool) {
 	leaving := make(map[contract.AttemptRef]bool, len(refs))
 	project, group := p.running[r.j.v.Project], p.group[r.j.v.Group]
 	for _, ref := range refs {
@@ -79,18 +87,12 @@ func (p *pass) fitsOpening(r *route, refs []contract.AttemptRef) ([]string, bool
 			group--
 		}
 	}
-	if p.slotLimit(r.j, project, group) != "" {
+	if p.slotLimit(r.j, project, group) != "" || r.m != nil && r.startDeficit() != "" {
 		return nil, false
 	}
-	if r.m == nil {
-		return nil, true // a peer competes only for the shared concurrency slots
-	}
-	if r.startDeficit() != "" {
-		return nil, false
-	}
-	return r.m.fit(r, func(h *holder) bool {
+	return func(h *holder) bool {
 		return h.a != nil && !h.stopOverdue && leaving[h.a.Ref]
-	})
+	}, true
 }
 
 // Probe claims together in rank order. Each earlier virtual placement

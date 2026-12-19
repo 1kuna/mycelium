@@ -24,6 +24,11 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
   you build in code, including exact specs with `extension` and `extension_digest`.
 
+For batch YAML with local `inputs: {DEST: relative/path}`, use
+`myce spec check --resolve --files-from DIR job.yaml`, then
+`myce submit --files-from DIR job.yaml`. Omit `--files-from` for
+already uploaded `files` references.
+
 `myce run --id-only` prints the accepted ID for either an entry or an inline
 command and suppresses the inherited completion receiver for new jobs.
 Save the IDs and wait once with `myce wait ID1 ID2 ...`. Add `--out DIR` to
@@ -222,14 +227,26 @@ space, shrink the input or ask the host operator to free disk.
 
 ## Pieces and stages
 
-`pieces:` runs one command per item. The queue stores up to 256 pieces per
-family. Use unique lowercase keys. A piece's `args` follow the base command
-and its `inputs` reach only that piece. A `max_concurrency` above the piece
-count allows the whole family to run as capacity permits.
+Use `fan_out.pieces` in a `myce submit` job file and `pieces` on a
+`myce run` adapter entry. Wait once with `myce wait --out DIR PARENT`.
+The queue stores up to 256 pieces per family. Use unique lowercase keys.
+Keep the executable and environment in the base entry. For example, run
+`python score.py` with `args: [--slot, a]` on one piece and
+`args: [--slot, b]` on another. Each piece's arguments follow the base
+command. Adapter entries also allow per-piece `inputs`.
+
+Group pieces with comparable runtimes. Mycelium uses accepted runs to
+estimate later pieces on the same machine or a compatible platform. A new
+base command or source archive starts a separate timing history. Memory
+learning also tracks each piece's exact arguments and frozen inputs.
+
+Use `max_concurrency` to limit how many pieces run at once.
 Pieces run in parallel across every machine that fits, and a failed piece
 doesn't stop the others. `after:` starts a stage when its parent's outputs are
-accepted, and receives them by digest; cancelling a parent cancels its
-dependents. Submit every stage you know about now. See
+accepted and receives them by digest. A failed producer fails waiting
+consumers. A cancelled producer cancels them. Submit known stages together so workers can cache
+outputs for waiting stages. Leave placement open to let the queue weigh
+transfer savings against waiting for the producer’s machine. See
 [pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces).
 
 After comparing outputs on a new machine kind (OS, architecture, platform),

@@ -249,6 +249,10 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			changed = len(w.machines) != 0
 			return nil
 		}
+		if len(rec.CachedResults) > 0 {
+			rec = w.machine(c.Machine)
+			rec.CachedResults = nil
+		}
 		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
 		w.checkinEvidence = c.Sample
 		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
@@ -384,7 +388,12 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 }
 
 func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
-	reply.Prefetch = q.plan.Prefetch[c.Machine]
+	// Heartbeats can change available memory without a durable commit.
+	q.placementVersion.Add(1)
+	// Speculative transfers belong to the policy snapshot that selected them.
+	if q.currentTransferPlan() {
+		reply.Prefetch = q.plan.Prefetch[c.Machine]
+	}
 	m := q.machines[c.Machine]
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
@@ -404,6 +413,10 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 			m.gaps = m.gaps[1:]
 		}
 	}
+	// A worker can drop acknowledged attempts just before the planner
+	// grants their replacements. Keep the next check-in on the busy
+	// cadence even when this report itself writes no custody changes.
+	fewerAttempts := !q.legacyPlacement && len(c.Attempts) < m.reported
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
@@ -416,7 +429,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		}
 	}
 	reply.Period = idlePeriod
-	if changed || c.Incomplete || len(reply.Directives) > 0 || len(reply.Offers) > 0 || len(reply.Stale) > 0 {
+	if changed || fewerAttempts || c.Incomplete || len(reply.Directives) > 0 || len(reply.Offers) > 0 || len(reply.Stale) > 0 {
 		reply.Period = busyPeriod
 	}
 	reply.CustodyProofs = true
@@ -548,6 +561,8 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		switch {
 		case c.Session != rec.Session:
 			rec.RAMFloor = 0
+			// A replacement worker must advertise its own staging recovery.
+			rec.Inventory.TargetedIsolatedStaging = false
 			rec.Leaving, rec.Previous = false, nil
 			// The new session has no build. End the receipt rather than drop
 			// it, so a paused start window keeps its credit. A recorded
@@ -649,9 +664,16 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		wa := w.attempt(id)
 		wa.Reported, wa.Phase = true, r.Phase
 		if r.StartedAt != nil {
-			q.started(w, wa, *r.StartedAt)
+			q.started(w, wa, *r.StartedAt, r.RunBeforeReport)
 		}
 		a = wa
+	}
+	// A draining resident can be replaced before Complete arrives. Fence
+	// that placement after started clears the previous attempt's holds.
+	if r.Stopping && r.RefusedDisk != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
+		if j := w.jobOr(a.Ref.Job); pipelineResident(j) && j.DiskRetries[a.Machine].At.Before(r.RefusedDisk.At) {
+			w.waitForDisk(w.job(j.ID), a.Machine, r.Cause, r.RefusedDisk)
+		}
 	}
 	switch r.Phase {
 	case contract.PhaseRecovering:
@@ -769,7 +791,7 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView, o
 				return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 			}
 			if a.Unsent {
-				q.withdrawGrant(w, a, nil)
+				q.withdrawGrant(w, a, nil, "saved variant unavailable")
 			}
 			return nil
 		}
@@ -1007,16 +1029,30 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		}
 		lostRAMLimit := a.MemorySources["ram"] == contract.MemoryHardLimit &&
 			(d.Launch.MemoryLimit != a.Expected["ram"] || !inv.EnforcesColdRAMLimit(d.Launch.Variant))
-		if a.Session != c.Session || a.Stop != nil || rec.Off != "" || rec.Leaving ||
-			rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || mv.CustodyIncomplete ||
-			lostRAMLimit ||
-			d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy) {
-			q.withdrawGrant(w, a, nil)
+		var withdrawn string
+		switch {
+		case a.Session != c.Session:
+			withdrawn = "worker session changed"
+		case a.Stop != nil:
+			withdrawn = "stop: " + string(a.Stop.Cause)
+		case rec.Off != "" || rec.Leaving:
+			withdrawn = "worker off or leaving"
+		case rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost:
+			withdrawn = "worker cannot enforce the interactive reserve"
+		case mv.CustodyIncomplete:
+			withdrawn = contract.ReasonCustodyUnconfirmed
+		case lostRAMLimit:
+			withdrawn = "worker cannot enforce the granted RAM limit"
+		case d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy):
+			withdrawn = "start deadline passed"
+		}
+		if withdrawn != "" {
+			q.withdrawGrant(w, a, nil, withdrawn)
 			continue
 		}
 		if !allowsEnvironment(&inv, d.Launch.Variant) || (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
 			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
-			q.withdrawGrant(w, a, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady})
+			q.withdrawGrant(w, a, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, contract.CauseEnvironmentNotReady)
 			continue
 		}
 		// A stale report or the initial
@@ -1041,7 +1077,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 				if diskShort {
 					cause = &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}
 				}
-				q.withdrawGrant(w, a, cause)
+				q.withdrawGrant(w, a, cause, deficit)
 				continue
 			}
 		} else if !delivery.ResendFits(a.Expected, a.Whole, a.Devices) {
@@ -1077,13 +1113,18 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 
 // A lost reply can leave an offered attempt running. Only a never-sent
 // grant is safe to release immediately and replan without a worker receipt.
-func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, cause *contract.Cause) {
+func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, cause *contract.Cause, why string) {
 	if !a.Unsent {
 		return
 	}
 	wa := w.attempt(store.AttemptID(a.Ref))
 	wa.Released = true
 	q.endAttempt(w, wa, contract.OutcomePlanned, cause, nil, nil)
+	// This is a queue decision, not a worker fault. Preserve the original
+	// ledger for replicated replay and any intervening pause or cancellation.
+	if j := w.jobOr(a.Ref.Job); !q.legacyPlacement && j != nil && j.Attempt == a.Ref.Attempt && j.State == contract.StateQueued {
+		w.note(j.ID, "grant withdrawn before delivery: "+why)
+	}
 }
 
 func awaitingRAM(m *store.Machine, s contract.Sample) bool {
@@ -1176,7 +1217,7 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 			a.Released = true
 		}
 		if r.StartedAt != nil {
-			q.started(w, a, *r.StartedAt) // the command began and ended between two check-ins
+			q.started(w, a, *r.StartedAt, 0) // the command began and ended between two check-ins
 		}
 		w.see = append(w.see, refs(r.Kept)...)
 		j := w.job(r.Ref.Job)
@@ -1377,11 +1418,19 @@ func (q decision) sleep(n contract.SleepNotice) error {
 // began, never by when the report arrived: a production start after its
 // cutoff fails the job start_deadline_exceeded, and finish stops the
 // attempt; its result is not accepted.
-func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
+func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Duration) {
 	if a.StartedAt != nil {
 		return
 	}
 	a.StartedAt = tptr(w.now)
+	if !q.legacyPlacement {
+		a.WorkerStartedAt = tptr(at)
+		// Compare durations, never absolute times from different machines.
+		// A clock jump cannot establish more execution than the grant age.
+		if elapsed > 0 && elapsed <= w.now.Sub(a.GrantedAt) {
+			a.RunBeforeReport = elapsed
+		}
+	}
 	j := w.job(a.Ref.Job)
 	late := j.Starts == 0 && j.StartBy != nil && at.After(*q.startBy(j, w.now))
 	if j.Attempt == a.Ref.Attempt {
@@ -1404,18 +1453,68 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	}
 }
 
+func (q *Queue) prefetchAllowed(r contract.PrefetchRequest, host *store.Machine) bool {
+	return r.Job != "" && q.plan.Prefetch[r.Machine] == r.Job && q.currentTransferPlan() &&
+		r.Session != "" && host.Session == r.Session && r.Ledger != "" && host.Ledger == r.Ledger &&
+		host.Off == "" && !host.Leaving && host.Inventory.RetainsData(host.InteractiveReserveGB)
+}
+
+func (q *Queue) prefetchable(j *store.Job, machine string) bool {
+	return j != nil && j.State == contract.StateQueued && j.Spec.WorkerData != contract.WorkerDataEphemeral && q.policyAllows(j.Spec, machine)
+}
+
+// FetchPrefetch snapshots the selected job. Copy its manifest outside the queue lock.
+func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	q.mu.Lock()
+	m, j := q.machines[r.Machine], q.jobs[r.Job]
+	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || !q.prefetchable(j, r.Machine) {
+		q.mu.Unlock()
+		return contract.PrefetchInputs{}, contract.ErrStale
+	}
+	spec, dep := j.Spec, j.Dependency
+	q.mu.Unlock()
+	return launchInputs(spec, dep), nil
+}
+
+func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.PrefetchInputs {
+	l := contract.PrefetchInputs{SharedInputs: s.SharedInputs, Models: s.ModelSnapshots}
+	if len(s.Files) > 0 || dep != nil {
+		l.Inputs = contract.FileManifest{}
+		for k, v := range s.Files {
+			if k == contract.SourceBundle {
+				src := v
+				l.Source = &src // unpacked into the work folder, never copied as a file
+				continue
+			}
+			l.Inputs[k] = v
+		}
+		if dep != nil {
+			for k, v := range dep.Files {
+				l.Inputs[k] = v
+			}
+		}
+	}
+	return l
+}
+
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
-	v = v.ForInventory(mv.Inventory)
+	placement := contract.JobView{LegacyPlan: q.legacyPlacement}
+	v = placement.VariantForInventory(v, mv.Inventory)
 	s := j.Spec
+	inputs := launchInputs(s, j.Dependency)
 	l := contract.Launch{
-		PlannedOn: a.PlannedOn,
-		Ref:       a.Ref, Project: s.Project, Class: s.Class, Priority: j.Priority, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
-		Sidecars: s.Run.Sidecars, Devices: a.Devices, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
-		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
+		CacheOutputs: a.CacheOutputs,
+		PlannedOn:    a.PlannedOn,
+		Ref:          a.Ref, Project: s.Project, Class: s.Class, Priority: j.Priority, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
+		Sidecars: s.Run.Sidecars, Devices: a.Devices, DeviceIdentities: a.DeviceIdentities, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
+		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
+	}
+	if pipelineResident(j) {
+		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
 	}
 	if s.Class == "production" {
 		l.OOMScoreAdj = 500
@@ -1444,22 +1543,6 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	l.CheckpointGrace, _ = time.ParseDuration(s.CheckpointGrace)
 	if d, err := time.ParseDuration(s.WallTime); err == nil {
 		l.WallTime = d
-	}
-	if len(s.Files) > 0 || j.Dependency != nil {
-		l.Inputs = contract.FileManifest{}
-		for k, v := range s.Files {
-			if k == contract.SourceBundle {
-				src := v
-				l.Source = &src // unpacked into the work folder, never copied as a file
-				continue
-			}
-			l.Inputs[k] = v
-		}
-		if j.Dependency != nil {
-			for k, v := range j.Dependency.Files {
-				l.Inputs[k] = v
-			}
-		}
 	}
 	if c := j.Checkpoint; c != nil {
 		l.Resume = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}

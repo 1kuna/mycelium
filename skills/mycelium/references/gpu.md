@@ -5,14 +5,25 @@ Detail for "Declare GPU and memory needs" in [the guide](../SKILL.md#declare-gpu
 ## How a job gets cards
 
 - **First run:** `needs.memory_gb` is the charge and decides how many cards the job needs; without it, the job is charged one card's reachable capacity. A job that fits one card gets one card, even a busy one.
-- **Later runs:** the measured peak is the charge. Jobs pack onto occupied cards first when their peaks fit, then onto the tightest free card.
+- **Later runs:** the measured peak is the charge. When a job fits several cards, Mycelium normally packs onto a busy one. If repeated single-card runs on that machine show a slowdown beyond the measured variation, it prefers fewer neighbors when that preserves ranked starts. The placement reason shows solo and shared run times and the peer count when the planner placed the job. Two jobs can still share the only eligible GPU, including a unified-memory GPU.
 - **Learning:** each frozen recipe (command, arguments, environment and inputs) learns its own peak. Until a piece has its own, it uses peaks measured by sibling pieces with the same command, environment, models and sidecars.
 - **Cards are never stopped.** An allocation past a card fails inside your program. A failed run that went over its reservation retries with double the reservation.
-- **The unified-memory CUDA host** has no separate card pool: `memory_gb` and `host_memory_gb` land together on its RAM, and CPU jobs share what is left.
+- **The unified-memory CUDA host** has no separate card pool: `memory_gb` and `host_memory_gb` land together on its RAM, and CPU jobs share what is left. On Linux, overlapping jobs on the same unified CUDA device must also fit in immediately free RAM after reserves and outstanding commitments. The worker samples `MemFree` because CUDA may fail to reclaim file cache counted in `MemAvailable`.
 
-Mycelium sets `MYCE_DEVICE`, `MYCE_DEVICES`, `MYCE_GPU_COUNT`, `CUDA_VISIBLE_DEVICES` (with `CUDA_DEVICE_ORDER=PCI_BUS_ID`) and `ZE_AFFINITY_MASK` for the cards the attempt holds. The ordinals are the job's own view, so one CUDA card is `0`. Never set these yourself.
+Mycelium sets `MYCE_DEVICE`, `MYCE_DEVICES`, `MYCE_GPU_COUNT`, `CUDA_VISIBLE_DEVICES` (with `CUDA_DEVICE_ORDER=PCI_BUS_ID`) and `ZE_AFFINITY_MASK` for the cards the attempt holds. Use `MYCE_DEVICE` for the first job-local accelerator. `MYCE_DEVICES` lists the granted physical selectors in order. For example, physical selector `1` can appear as `xpu:0` to the program. A sandbox can renumber the affinity mask. Never infer a PCI address from that mask or override the worker's visibility variables.
 
 ## One card: batch through a resident model
+
+For finite inputs that share expensive setup, use a [resident stage](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md)
+when the program can reset between items. Compare it with serial jobs on the
+same device using the same inputs, memory settings and `isolation: sandboxed`
+in both arms. Verify results and measure submission through download.
+
+On macOS, time first Metal device creation separately from model loading
+and inference. Plain jobs on dedicated workers can use a separate account,
+and first device creation can dominate a short run. Test sandboxed execution
+when the job can use declared files and needs no nested sandbox.
+[macOS isolation requirements](https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md)
 
 For a [shared model](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat),
 send a chat request. Mycelium loads the model and shares it across turns.

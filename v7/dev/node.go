@@ -19,6 +19,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
+	"mycelium/v7/feedback/state"
 	"mycelium/v7/files"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
@@ -237,6 +238,10 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 		o.RecordRetention = member.RecordRetentionHealth
 		o.Cluster = n.cluster
 	}
+	if n.routes == nil || !n.routes.remoteStore() {
+		o.FeedbackDir = state.InboxDir(n.cfg.DB)
+	}
+	o.Pipeline, _ = n.Queue.(contract.PipelineControl)
 	h := api.Handler(n.health(), n.Blobs, o)
 	if n.routes != nil {
 		return n.routes.handler(n, h)
@@ -645,4 +650,4 @@ type imageShare struct {
 	cache *files.Stager
 }
 
-func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f) }
+func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f, false) }

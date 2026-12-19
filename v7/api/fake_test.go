@@ -149,6 +149,9 @@ func (f *fakeQueue) CancelKey(ctx context.Context, project, key string) (contrac
 	return contract.Cancellation{Project: project, SubmissionKey: &key, State: "absent", WillNotRun: true, Release: &release, AcknowledgedAt: &at}, nil
 }
 
+func (f *fakeQueue) AttachNotify(ctx context.Context, id string, r contract.AttachNotifyRequest) (string, error) {
+	return contract.CompletionID(id), nil
+}
 func (f *fakeQueue) Reprioritize(ctx context.Context, id string, r contract.PriorityRequest) (contract.Job, error) {
 	return f.find(id)
 }
@@ -183,7 +186,7 @@ func (f *fakeQueue) Ledger(ctx context.Context, id string, after, highWater, lim
 	return contract.LedgerPage{HighWater: highWater}, err
 }
 
-func (f *fakeQueue) IdleRelease([]contract.IdleEngine) contract.IdleRelease {
+func (f *fakeQueue) IdleRelease(context.Context, []contract.IdleEngine) contract.IdleRelease {
 	return contract.IdleRelease{}
 }
 
@@ -306,6 +309,10 @@ func (f *fakeQueue) Events(ctx context.Context, after uint64) (contract.EventStr
 
 func (f *fakeQueue) Tick(ctx context.Context) error { return f.enter("Tick") }
 
+func (f *fakeQueue) FetchPrefetch(context.Context, contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	return contract.PrefetchInputs{}, f.enter("FetchPrefetch")
+}
+
 func (f *fakeQueue) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
 	return contract.CheckinReply{Period: time.Second}, f.enter("Checkin")
 }
@@ -374,8 +381,8 @@ func (f *fakeQueue) CompletionHeads(_ context.Context, now time.Time) ([]contrac
 	return result, next, nil
 }
 
-func (f *fakeQueue) FailedCompletions(context.Context, time.Time) (int, error) {
-	return 0, f.enter("FailedCompletions")
+func (f *fakeQueue) FailedCompletions(context.Context, time.Time) (contract.WebhookRetries, error) {
+	return nil, f.enter("FailedCompletions")
 }
 
 func (f *fakeQueue) RecordCompletionDelivery(_ context.Context, id string, outcome contract.WebhookOutcome) error {
@@ -398,8 +405,8 @@ func (f *fakeQueue) SubmissionHeads(context.Context, time.Time) ([]contract.Subm
 	return nil, nil, time.Time{}, f.enter("SubmissionHeads")
 }
 
-func (f *fakeQueue) FailedSubmissions(context.Context) (int, error) {
-	return 0, f.enter("FailedSubmissions")
+func (f *fakeQueue) FailedSubmissions(context.Context) (contract.WebhookRetries, error) {
+	return nil, f.enter("FailedSubmissions")
 }
 
 func (f *fakeQueue) RecordSubmissionDelivery(context.Context, string, contract.WebhookOutcome) error {

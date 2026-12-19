@@ -96,9 +96,15 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 		w.machine(m.ID).Preparation = p.End(w.now)
 		return true // resource and cache waits carry a receipt but spend no retry
 	}
+	if !q.legacyPlacement && report.BuildElapsed != nil && *report.BuildElapsed >= 0 {
+		timed := *failure
+		seconds := report.BuildElapsed.Seconds()
+		timed.BuildSeconds = &seconds
+		failure = &timed
+	}
 	fault := &store.BuildFault{Cause: failure}
-	if failure.Code == contract.CauseEnvironmentBuildFailed {
-		fault.Log = fmt.Sprintf("mycelium: environment build failed (%s): %s\n",
+	if failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil {
+		fault.Log = fmt.Sprintf("mycelium: environment build failed%s (%s): %s\n", failure.BuildTiming(),
 			cmp.Or(failure.DetailCode, failure.Code), failure.Reason)
 	}
 	if output := c.PreparationLog; output != nil && output.PrepareID == p.ID {
@@ -132,27 +138,41 @@ func (q *Queue) settleBuilds(w *txn) {
 			if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
 				continue
 			}
+			if (!q.legacyPlacement || len(q.policy.ClassAllow) > 0) && !q.policyAllows(j.Spec, id) {
+				continue
+			}
+			// Several jobs can share this build. Check the lane each selected
+			// before charging a retry, retaining logs or failing the job.
+			if !q.legacyPlacement && len(j.Spec.ExtensionCheck) == 0 {
+				kinds := productionKinds(q.approvals, j.Spec.Project, j.Spec.EffectiveClass(), q.extensionFor(j.Spec))
+				if !q.plan.PrewarmTargets[jid].ApprovedBy(kinds) {
+					continue
+				}
+			}
+			logFailure := fault != "" || failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil
+			if logFailure && j.Spec.Logs != "none" && p.Fault.Log != "" {
+				w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
+			}
 			switch {
 			case fault != "":
 				j = w.job(jid)
 				j.Cause = failure
-				if j.Spec.Logs != "none" && p.Fault.Log != "" {
-					w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
+				q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+failure.BuildTiming()+". Fix and resubmit.")
+			case failure.Code == contract.CauseIsolatedBuildUnavailable || failure.BuildDiskReservationGrew():
+				// A corrected reservation or withdrawn capability changes the
+				// next placement without consuming an infrastructure retry.
+				if q.legacyPlacement && failure.BuildDiskReservationGrew() {
+					continue
 				}
-				q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+". Fix and resubmit.")
+				w.job(jid).Cause = failure
+				w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
 			case failure.Code == contract.CauseEnvironmentBuildFailed:
-				if j.Spec.Logs != "none" {
-					w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
-				}
 				if detail := failure.BuildRepairDetail(); detail != "" {
 					w.job(jid).Cause = failure
-					w.note(jid, detail)
-				} else if !failure.BuildDiskReservationGrew() {
+					w.note(jid, detail+failure.BuildTiming())
+				} else {
 					q.retryEnvironmentBuild(w, w.job(jid), id, failure)
 				}
-			case failure.Code == contract.CauseIsolatedBuildUnavailable:
-				w.job(jid).Cause = failure
-				w.note(jid, failure.DetailCode+": "+failure.Reason)
 			}
 		}
 	}
@@ -178,11 +198,17 @@ func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live 
 // selectedPreparation checks the plan's demand and worker eligibility
 // before replaying first offers. Resource admission follows in grant order.
 func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, reply *contract.CheckinReply) (string, *contract.PrewarmDemand) {
+	if !q.currentTransferPlan() {
+		return "", nil
+	}
 	r := q.plan.Prewarm[m.ID]
 	demand, ok := q.plan.PrewarmDemand[m.ID]
 	if !m.Inventory.RetainsData(m.InteractiveReserveGB) || r == nil || !ok || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
 		slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments {
 		return "", nil
+	}
+	if r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging() {
+		return "", nil // The selected build budget belonged to a capable worker.
 	}
 	state := c.Environments[r.Key]
 	if state.WaitingToRetry(w.now, c.Sample) {

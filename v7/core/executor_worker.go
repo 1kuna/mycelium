@@ -255,6 +255,9 @@ type custodyBase struct {
 	report          contract.Checkin
 	stagingRoot     *contract.WorkerVersion
 	evidence        contract.WorkerEvidence
+
+	planPolicyRevision uint64
+	parityGeneration   uint64
 }
 
 func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root paged.Root, f command.Facts) error {
@@ -283,7 +286,7 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 				return err
 			}
 		}
-		if err := b.bindPreparation(ctx, data, root, f.Term, a.control); err != nil {
+		if err := b.bindPreparation(ctx, data, root, f.Term, a.control, a.returned); err != nil {
 			return err
 		}
 	case contract.AttemptResult:
@@ -514,6 +517,8 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 	}
 	switch report := a.value.(type) {
 	case contract.AttemptResult:
+		s.ref = report.Ref
+	case contract.PipelineSettlement:
 		s.ref = report.Ref
 	case contract.CheckpointPublication:
 		s.ref = report.Ref
@@ -1012,9 +1017,16 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 		q.machines[m.rec.ID] = m
 	}
 	if state := s.req.control; state != nil {
-		q.policy, q.policyDoc = state.policy, state.doc
+		q.policy, q.policyDoc, q.approvals = state.policy, state.doc, state.approvals
 	} else if err := readPolicy(s.v, q); err != nil {
 		return err
+	}
+	if s.req.control == nil && s.req.returned {
+		var err error
+		q.approvals, err = readApprovals(s.v)
+		if err != nil {
+			return err
+		}
 	}
 	// The reply names the approved release, so workers can upgrade.
 	if _, err := readWorkerRow(s.v, store.Settings, contract.SettingRelease, &q.fleet); err != nil {
@@ -1112,7 +1124,8 @@ func (s *custodyStep) decide() error {
 	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
 	q.legacyPlacement = !s.req.returned
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
-	q.plan, q.buildTiers = s.req.custodyBase.plan, s.req.custodyBase.buildTiers
+	q.plan, q.planPolicyRevision = s.req.custodyBase.plan, s.req.custodyBase.planPolicyRevision
+	q.buildTiers = s.req.custodyBase.buildTiers
 	jobs := map[string]pagedJob{}
 	grants := map[string]store.PagedAttempt{}
 	if err := s.image(q, jobs, grants); err != nil {
@@ -1202,7 +1215,13 @@ func (s *custodyStep) decide() error {
 		for _, r := range effects.Deletions {
 			row, found := s.retained[r.Ref]
 			if err := acknowledgeDeletion(&row.Attempt, found, s.machine, r, &reply, func(*store.Attempt) error {
-				return s.enqueueEdit(custodyEdit{Grant: &row})
+				if err := s.enqueueEdit(custodyEdit{Grant: &row}); err != nil {
+					return err
+				}
+				if row.PipelineParent != "" {
+					s.pending = append(s.pending, jobTask{ID: row.PipelineParent, Resident: row.Ref.Job, Attempt: row.Ref.Attempt, Op: ackPipelineDeletion})
+				}
+				return nil
 			}); err != nil {
 				return err
 			}
@@ -1239,7 +1258,7 @@ func (s *custodyStep) decide() error {
 		// Only the authorizing call reads the applied action set. Duplicate
 		// lookups receive the acknowledgement vector in the round receipt.
 		if len(report.Environments) == 0 {
-			if err := budgetReply(s.stageWrite, report, &reply); err != nil {
+			if err := budgetReply(s.stageWrite, report, &reply, s.req.custodyBase); err != nil {
 				return err
 			}
 		} else {
@@ -1289,9 +1308,17 @@ func (s *custodyStep) decide() error {
 	s.c.Phase = custodyWrite
 	s.Page = 1
 	if write == nil {
+		if !s.req.returned {
+			return nil
+		}
+		for _, next := range s.pending {
+			if err := s.enqueueEdit(custodyEdit{Visit: &next}); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	if len(write.jobs) > 0 {
+	if len(write.jobs) > 0 || s.req.returned && len(s.pending) != 0 {
 		s.c.Phase = custodyIndex
 		// A start or running report needs the current grant for the
 		// ledger. Only cascades and settlements consult the family index.
@@ -1322,7 +1349,7 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 		row := jobs[id]
 		row.Job = *w.jobs[id]
 		row.WorkerUpdated = true
-		if s.req.op == command.Complete && id == s.ref.Job && len(row.Outputs) > 0 {
+		if (s.req.op == command.Complete || s.req.op == command.PipelineSettle) && id == s.ref.Job && len(row.Outputs) > 0 {
 			row.OutputRef, s.Output = s.f.Sequence+1, 1
 			row.Outputs = nil
 		}
@@ -1473,7 +1500,10 @@ func (s *custodyStep) persistEdit() error {
 	// visits. Only the ordinals survive a restart.
 	if s.Output > 0 && s.Output <= uint64(len(s.req.outputs)) {
 		name := s.req.outputs[s.Output-1]
-		ref := s.req.value.(contract.AttemptResult).Outputs[name]
+		ref := s.req.pipelineOutputs[name]
+		if s.req.op == command.Complete {
+			ref = s.req.value.(contract.AttemptResult).Outputs[name]
+		}
 		s.Output++
 		return store.PutOutput(s.tx.Batch(), s.f.Sequence+1, s.Output-1, name, ref)
 	}
@@ -1676,7 +1706,7 @@ func (r decisionReceipt) checkinReply(v *paged.View, binding contract.CheckinBin
 
 // Include the binding and reserve maximum term and cluster widths before
 // accepting an action set. Overflow aborts the private result as a whole.
-func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract.CheckinReply) error {
+func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract.CheckinReply, base *custodyBase) error {
 	bound := *r
 	bound.Binding = &contract.CheckinBinding{Cluster: strings.Repeat("f", 64), Term: ^uint64(0), Machine: c.Machine, Ledger: c.Ledger, Session: c.Session, Round: c.Round, Replayed: true}
 	bound.Demand = &contract.DemandVersion{Root: strings.Repeat("f", 64), Next: -1 << 63}
@@ -1684,6 +1714,10 @@ func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract
 		return nil
 	}
 	details := contract.WorkerDetails{ReleasePreparations: r.ReleasePreparations, Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, DiskNeed: r.DiskNeed, Tools: r.Tools, Recipe: r.Recipe}
+	if details.Recipe != nil {
+		details.PolicyRevision = base.planPolicyRevision
+		details.ParityGeneration = base.parityGeneration
+	}
 	data, err := json.Marshal(details)
 	if err != nil {
 		return err
@@ -1715,7 +1749,39 @@ func (e *executor) streamDetails(ctx context.Context, version contract.WorkerVer
 	// Release the generation pin before an arbitrary transport write.
 	var data bytes.Buffer
 	err := e.data.Read(ctx, func(v *paged.View) error {
-		return readDetails(v, version, &data)
+		if err := readDetails(v, version, &data); err != nil {
+			return err
+		}
+		// A reference can outlive the placement policy that authorized it.
+		// Recheck the recipe in this generation before releasing any bytes.
+		var header struct {
+			Recipe           *struct{} `json:"recipe"`
+			PolicyRevision   uint64    `json:"policy_revision"`
+			ParityGeneration uint64    `json:"parity_generation"`
+		}
+		if err := json.Unmarshal(data.Bytes(), &header); err != nil {
+			return err
+		}
+		if header.Recipe == nil {
+			return nil
+		}
+		q := &Queue{legacyPlacement: !e.returned, planPolicyRevision: header.PolicyRevision}
+		if err := readPolicy(v, q); err != nil {
+			return err
+		}
+		if e.returned {
+			generation, err := readParityGeneration(v)
+			if err != nil {
+				return err
+			}
+			if generation != header.ParityGeneration {
+				return contract.ErrStale
+			}
+		}
+		if !q.currentTransferPlan() {
+			return contract.ErrStale
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -1917,10 +1983,10 @@ func (s *custodyStep) authorize(c contract.Checkin, d *contract.Directive, reply
 // keys are stable across generations. Refuse a changed description rather
 // than splice two versions after a grant or checkpoint changes.
 func (e *executor) streamLaunch(ctx context.Context, machine, session, ledger string, version contract.LaunchVersion, offset int64, dst io.Writer) error {
-	return readLaunch(func(fn func(*paged.View) error) error { return e.data.Read(ctx, fn) }, machine, session, ledger, version, offset, dst)
+	return readLaunch(func(fn func(*paged.View) error) error { return e.data.Read(ctx, fn) }, machine, session, ledger, version, offset, dst, e.returned)
 }
 
-func readLaunch(read func(func(*paged.View) error) error, machine, session, ledger string, version contract.LaunchVersion, offset int64, dst io.Writer) error {
+func readLaunch(read func(func(*paged.View) error) error, machine, session, ledger string, version contract.LaunchVersion, offset int64, dst io.Writer, enforceParity bool) error {
 	if offset < 0 || offset > version.Bytes {
 		return launch.ErrInvalid
 	}
@@ -1928,6 +1994,40 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 	var header []byte
 	key := workerKey(workerLaunch, store.AttemptID(version.Ref))
 	var saved, grant paged.Record
+	var policyRoot paged.Root
+	var target contract.ExecutionTarget
+	var unsent bool
+	allows := func(v *paged.View) error {
+		root := v.Root()
+		if !unsent || root == policyRoot {
+			return nil
+		}
+		l := desc.Header.Launch
+		checkParity := enforceParity && !l.CheckOnly && needsProductionParity(l.Class, l.Extension)
+		var q Queue
+		if state, _ := v.Projection().(*plannerState); state != nil && state.index == root.Index {
+			q.policy, q.approvals = state.policy, state.approvals
+		} else {
+			if err := readPolicy(v, &q); err != nil {
+				return err
+			}
+			if checkParity {
+				var err error
+				q.approvals, err = readApprovals(v)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if checkParity && !target.ApprovedBy(productionKinds(q.approvals, l.Project, l.Class, l.Extension)) {
+			return contract.ErrStale
+		}
+		if q.policy.MachineRestriction(l.Project, l.Class, machine) != "" {
+			return contract.ErrStale
+		}
+		policyRoot = root
+		return nil
+	}
 	err := read(func(v *paged.View) error {
 		if _, err := store.PagedData(v, store.Jobs, version.Ref.Job); errors.Is(err, paged.ErrMissing) {
 			return contract.ErrStale
@@ -1963,6 +2063,10 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 		if err != nil || want != version || h.Machine != machine || h.Session != session || h.Ledger != ledger {
 			return contract.ErrStale
 		}
+		unsent, target = a.Unsent, a.Target
+		if err := allows(v); err != nil {
+			return err
+		}
 		header = wire
 		saved, err = v.Seek(key)
 		return err
@@ -1994,6 +2098,9 @@ func readLaunch(read func(func(*paged.View) error) error, machine, session, ledg
 				current, err := v.Seek(grant.Key)
 				if err != nil || current != grant {
 					return errors.Join(err, contract.ErrStale)
+				}
+				if err := allows(v); err != nil {
+					return err
 				}
 				for buf.Len() < paged.PageSize {
 					if err := it.advance(v); err != nil {
@@ -2198,7 +2305,7 @@ func nextRecipeSource(v *paged.View, after paged.Key, state *plannerState, claim
 	return r.Key, nil
 }
 
-func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, root paged.Root, term uint64, state *plannerState) error {
+func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, root paged.Root, term uint64, state *plannerState, returned bool) error {
 	return data.ReadDecision(ctx, func(v *paged.View) error {
 		if v.Root() != root {
 			return paged.ErrBase
@@ -2220,7 +2327,18 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 		if err != nil {
 			return err
 		}
-		b.plan = h.Plan
+		b.plan, b.planPolicyRevision = h.Plan, h.PolicyRevision
+		if returned && (b.plan.Prewarm[b.machine] != nil || b.plan.Prefetch[b.machine] != "") {
+			generation, err := readParityGeneration(v)
+			if err != nil {
+				return err
+			}
+			if generation != h.ParityGeneration {
+				b.plan.Prewarm = nil
+				b.plan.Prefetch = nil
+			}
+			b.parityGeneration = h.ParityGeneration
+		}
 		b.heads = b.plan.Ranked
 		// A protected prefix can cross machines indirectly. Use planning's
 		// pinned readiness evidence, without giving the local transaction
@@ -2294,7 +2412,7 @@ func (a *adminCommand) releaseBuilders(v *paged.View, t *store.PagedTx, c *paged
 		}
 	}
 	c.Phase, c.After = custodyFinish, paged.Key{}
-	if err := budgetReply(func(k paged.Key, value any) error { return putJSON(t.Batch(), k, value) }, report, &reply); err != nil {
+	if err := budgetReply(func(k paged.Key, value any) error { return putJSON(t.Batch(), k, value) }, report, &reply, a.custodyBase); err != nil {
 		return err
 	}
 	return putJSON(t.Batch(), key, reply)

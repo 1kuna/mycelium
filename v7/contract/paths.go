@@ -14,6 +14,7 @@ const (
 	RouteJob          = "GET /api/jobs/{id}"        // ?view=wait|status -> Job (spec.run emptied)
 	RouteJobLedger    = "GET /api/jobs/{id}/ledger" // ?after=&high_water=&limit=
 	RouteJobLogs      = "GET /api/jobs/{id}/logs"   // ?after=SEQ -> []Log
+	RouteAttachNotify = "POST /api/jobs/{id}/notify"
 	RoutePriority     = "POST /api/jobs/{id}/priority"
 	RoutePause        = "POST /api/jobs/{id}/pause"  // PauseJobRequest -> Job
 	RouteResume       = "POST /api/jobs/{id}/resume" // ResumeJobRequest -> Job
@@ -23,6 +24,7 @@ const (
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
 	RouteHealth       = "GET /api/health"
 	RouteStatusPage   = "GET /{$}"               // web status page (MY-01 keep)
+	RouteFeedback     = "POST /api/feedback"     // private storage-host inbox
 	RouteIdleRelease  = "POST /api/idle-release" // advisory, no queue mutation
 	RouteResolve      = "POST /api/resolve"      // read-only: which targets could run this
 	RoutePortability  = "POST /api/portability"  // read-only portability advice
@@ -45,17 +47,20 @@ const (
 	RouteQueueReplicas = "POST /api/jobs/replicas/queue" // place interactive copies as room opens
 
 	// Worker (v7 protocol; WorkerProtocolHeader required).
-	RouteEvidence      = "POST /api/workers/evidence"
-	RouteLaunch        = "POST /api/workers/launch"
-	RouteDetails       = "POST /api/workers/details"
-	RouteDemand        = "POST /api/workers/demand"
-	RouteConfirmDemand = "POST /api/workers/demand/confirm"
-	RouteCheckin       = "POST /api/workers/checkin"
-	RouteComplete      = "POST /api/workers/complete"
-	RouteCheckpoint    = "POST /api/workers/checkpoint"
-	RouteLogBatch      = "POST /api/workers/log-batch"
-	RouteSleep         = "POST /api/workers/sleep"
-	RouteLeave         = "POST /api/workers/{id}/leave" // {now} -> {ok, waiting_for_non_resumable}
+	RouteEvidence       = "POST /api/workers/evidence"
+	RoutePrefetch       = "POST /api/workers/prefetch"
+	RouteLaunch         = "POST /api/workers/launch"
+	RouteDetails        = "POST /api/workers/details"
+	RouteDemand         = "POST /api/workers/demand"
+	RouteConfirmDemand  = "POST /api/workers/demand/confirm"
+	RouteCheckin        = "POST /api/workers/checkin"
+	RoutePipelinePull   = "POST /api/workers/pipeline/pull"
+	RoutePipelineSettle = "POST /api/workers/pipeline/settle"
+	RouteComplete       = "POST /api/workers/complete"
+	RouteCheckpoint     = "POST /api/workers/checkpoint"
+	RouteLogBatch       = "POST /api/workers/log-batch"
+	RouteSleep          = "POST /api/workers/sleep"
+	RouteLeave          = "POST /api/workers/{id}/leave" // {now} -> {ok, waiting_for_non_resumable}
 
 	// Operator.
 	RouteHostOff   = "POST /api/hosts/{id}/maintenance"

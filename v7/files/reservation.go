@@ -16,10 +16,11 @@ var errReservationOverlap = errors.New("disk reservations overlap")
 var errReservationTargetExists = errors.New("disk reservation target must be new")
 
 type diskReservation struct {
-	writes   []reservationWrite
-	receipt  contract.PendingWrite
-	finished bool
-	noEvict  bool
+	admissionRoom uint64
+	writes        []reservationWrite
+	receipt       contract.PendingWrite
+	finished      bool
+	noEvict       bool
 }
 
 type reservationWrite struct {

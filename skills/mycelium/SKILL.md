@@ -1,11 +1,15 @@
 ---
 name: mycelium
-description: "Run commands and project jobs on your computers, get verified results, and handle completion or failure."
+description: "Use a shared local model for agent prompts, run commands and project jobs on your computers, get verified results, and handle completion or failure."
 ---
 
 # Mycelium
 
 Give Mycelium a command and its real requirements. Mycelium chooses the machine, devices and start time.
+
+## Ask a shared local model
+
+On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat), use the gateway HTTPS origin plus `/v1` as your OpenAI base URL and the caller bearer as your API key. Discover aliases with `GET /v1/models`. Send independent prompts as separate `POST /v1/chat/completions` requests. They can arrive together and share a model load. On HTTP 503 `not_ready`, retry the same turn after `Retry-After` seconds.
 
 ## Submit and get the result
 
@@ -19,17 +23,42 @@ Give Mycelium a command and its real requirements. Mycelium chooses the machine,
 A one-off runs in an empty job directory and is CPU-only by default. Use an entry for project files or dependencies. Entries normally send committed Git `HEAD` with the project's lock and output declarations. [Runnable examples](references/quickstart.md) · [Inputs, arguments and pieces](references/submit.md)
 
 - **One job.** Use `myce run --summary --out DIR --entry NAME` for one outcome with verified outputs. Omit `--out` when you only need the exit code. Use `--wait` in place of `--summary` when you need live logs. For inline files, add `--output NAME` for each file. `--wait`, `--summary` and `--out` clear inherited `MYCE_NOTIFY`.
+- **Same command on independent inputs.** Use [pieces](references/submit.md#pieces-and-stages) with per-piece arguments and inputs. Wait once on the parent. Later pieces can use earlier pieces’ measured runtimes.
 - **Several accepted jobs.** Submit with `myce run --id-only --entry NAME` or `myce run --id-only --key KEY -- COMMAND ARGS`. Check each exit and save each printed ID. Run one `myce wait --out DIR ID1 ID2 ...` in your local background command runner and request one report on exit. It waits through ordinary queue changes and reconnects, fetches verified outputs for succeeded jobs, and gives the next action for failures. A hold you need to fix can return early. [Batch waits and optional webhooks](t3-binding.md)
+- **Add a completion wake.** For an accepted job without a receiver, run `myce notify attach JOB_ID TARGET` using a registered name in its project. Repeating it returns the same delivery ID. [Completion wakes](t3-binding.md)
 - **Fetch separately if needed.** Run `myce result JOB_ID --out DIR` within 72 hours by default. Mycelium checks each file's size and SHA-256. Check the content for the task. [Results and retention](references/results.md)
 - **Recover an interrupted submission.** Keep the job ID and key. Repeat the same command with the same key and receiver if the reply was lost. Entries derive a key from the work and adopt the same job on repeat. For a deliberate rerun of identical work use a new `--key`. [Submission identity](references/submit.md#source-and-keys)
+- **Many items with a shared model load.** On a single-writer v7 queue, upload immutable model and item files, then use `myce submit PIPELINE.yaml` with mailbox-aware stage commands. Use `myce wait --out DIR ID` once for the batch. Keep waiting on that ID if maintenance drains a resident between batches. On failure, read the grouped task/stage causes and inspect the indicated resident logs. Find individual IDs for results or cancellation in `pipeline_tasks` under `myce status ID --json`. [Pipeline YAML and resident protocol](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md)
+
+## Report workflow friction
+
+Use `myce feedback` when a Mycelium workflow is confusing, costly, blocked or
+surprising, even if you completed it. You can send a report independently.
+Use an authenticated HTTPS queue for remote reports. Loopback accepts HTTP.
+
+```bash
+myce feedback <<'JSON'
+{"outcome":"Retrieve outputs for two finished jobs","observed":"I found the single-job result command before finding that wait accepts several IDs","impact":"I checked each job separately","topic":"batch results"}
+JSON
+```
+
+Write short observations in `outcome`, `observed` and `impact`. Optional
+fields are `expectation`, `workaround`, `job` (a Mycelium job ID),
+`suggestion` (a hypothesis), and `topic` (a short workflow label for grouping).
+Leave out credentials, customer content, private paths, prompts and raw logs.
+Save the receipt. `received` means the queue stored it. `pending` means it is
+saved on this client. A later report also attempts delivery, or run
+`myce feedback flush` from the same account and queue profile when it is back.
 
 ## Make the job portable
 
 Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant on native hardware and record justified exclusions.
 
-For production, list explicit OS, architecture and platform targets whose output parity you've accepted. Use `advanced.pin` only for a hard architecture or data residency requirement and record why. [Locks, variants, parity and smoke tests](references/portability.md)
+For a registered extension, run `myce portability --extension NAME@VERSION --project PROJECT --summary`. Read each device's native check separately. Use `myce status --sections machines` to match HOST and DEVICE before running the suggested check with a fresh key. An unavailable device must wait. If automatic qualification fails after a pass, compare runtime paths in the job environment before rechecking. Ephemeral jobs have a private home directory. On no-retained-data workers a failed route stays blocked in memory until a successful recheck, fingerprint change or worker restart. `parity recorded` covers the project, extension name and machine kind. For missing parity, compare verified outputs before running the suggested `myce parity add` command.
 
-Use the submit receipt or `myce status JOB_ID` to see what would widen placement. When changing a recipe, `myce spec check --resolve --entry NAME` shows which declared targets fit. [Placement advice](references/portability.md)
+For production, list explicit OS, architecture and platform targets whose output parity you've accepted. If a multi-variant extension waits on `parity_required`, compare the indicated kind, record approval, then repeat `myce wait` with the original IDs. Use `advanced.pin` only for a hard architecture or data residency requirement and record why. [Locks, variants, parity and smoke tests](references/portability.md)
+
+Use the submit receipt or `myce status JOB_ID` to see what would widen placement. Use `myce spec check --resolve --entry NAME` with the intended project and class to see which hosts fit and which the queue's allow-lists exclude. [Placement advice](references/portability.md)
 
 ## Declare GPU and memory needs
 
@@ -39,7 +68,7 @@ Size inference from the nearest measured job with comparable model, precision, c
 
 ## Set priority when needed
 
-Ordinary jobs use `normal`. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services. [Classes and preemption](references/waiting.md#classes-and-preemption)
+Ordinary jobs use `normal`. Set `job_priority` on a job, project entry or whole pipeline in YAML. An explicit `myce run --priority` overrides the entry for a new submission. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services. [Classes and preemption](references/waiting.md#classes-and-preemption)
 
 ## Save progress
 
@@ -51,11 +80,13 @@ Test a restore before declaring `resumable`. A resume stays on the target that w
 
 ## Handle a wait or failure
 
-- **Failed.** Follow `next` in the completion event or `myce status JOB_ID`, then use `myce logs JOB_ID` for details. An owner-fixable launch refusal fails the job, and the log ends with `mycelium: launch refused (CODE): ERROR` when logging is enabled. Fix all reported causes before resubmitting. Attached runs return the command's failure code when available. `myce wait` exits 1 for failure or cancellation and 5 when the wait stops for a fix. After fixing a hold, wait again with the same IDs.
-- **Queued.** Keep the ID and key. Refresh `myce status JOB_ID` before reporting a delay. Read `hold.next` and `hold.owner` in `--json`. Act on consumer holds, send operator holds to the operator and let Mycelium clear its own holds.
+- **Failed.** Follow `next` in the completion event or `myce status JOB_ID`, then use `myce logs JOB_ID` for details. If a background build fails before attempt 1, check `execution_cause.code`, `detail_code` and `build_seconds` in `myce status JOB_ID --json`. An owner-fixable launch refusal fails the job, and the log ends with `mycelium: launch refused (CODE): ERROR` when logging is enabled. Fix all reported causes before resubmitting. Attached runs return the command's failure code when available. `myce wait` exits 1 for failure or cancellation and 5 when the wait stops for a fix. After fixing a hold, wait again with the same IDs.
+- **Timing.** In `myce status ID --json` a physical attempt’s `started_at` is queue receipt and `worker_started_at` uses the worker clock. Use `worker_setup` for elapsed staging and preparation. Clocks can differ.
+- **Queued.** Keep the ID and key. Refresh `myce status JOB_ID` before reporting a delay. Read `hold.next` and `hold.owner` in `--json`. For an `after:` job, `dependency.ready_at` marks when the queue bound the upstream outputs. Compare it with `queued` and `assigned_at` to separate dependency wait from time awaiting a grant. Act on consumer holds, send operator holds to the operator and let Mycelium clear its own holds.
+- **Idle hardware with waiting work.** Run `myce health --summary` for grouped queue waits, individual repairs and device obstacles. Use `myce status --sections idle` for each slot's owner and next action. Only a verified capacity change shows what could start now. Respect project and class restrictions.
 - **Worker launch busy.** The job stays queued. Mycelium prefers another eligible worker and can retry a sole eligible route on a normal placement pass. Operators can see worker launch refusals in `myce health`.
 - **Paused.** Follow the status reason before using `myce resume JOB_ID`. An interrupted wait leaves the job running.
 
 [Holds and failure recovery](references/waiting.md) · [Pause, resume or cancel](references/control.md) · [Execution and ephemeral data](references/execution.md)
 
-[CLI and skill setup](setup-project.md) · [Model services](https://github.com/1kuna/mycelium/blob/main/docs/services.md) · [Fleet operations](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
+[CLI and skill setup](setup-project.md) · [Warm Go build cache](references/go-cache.md) · [Model services](https://github.com/1kuna/mycelium/blob/main/docs/services.md) · [Fleet operations](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)

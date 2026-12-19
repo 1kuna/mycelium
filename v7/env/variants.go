@@ -115,7 +115,7 @@ func LockFindings(r contract.EnvironmentRecipe) []error {
 	if r.LockFile == "" {
 		return nil
 	}
-	names, err := lockFiles(r.Backend, r.LockFile)
+	names, err := LockFiles(r.Backend, r.LockFile)
 	if err != nil {
 		return []error{invalid("job_environment_invalid", err.Error())}
 	}

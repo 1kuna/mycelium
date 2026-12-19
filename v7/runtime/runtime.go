@@ -316,11 +316,13 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if !r.cfg.Disposable {
 		hold.Close()
 	}
+	// The relay owns its pipe independently of cmd.Wait. Publish tree exit
+	// as soon as cleanup completes, but keep Done behind the last log byte.
+	proc.drained = relayed
 	go proc.watch(func() error {
 		if r.cfg.Disposable {
 			defer hold.Close()
 		}
-		<-relayed
 		return cmd.Wait()
 	})
 	return proc, nil

@@ -120,7 +120,7 @@ func readyProgress(v contract.View, out *contract.HealthReport) {
 }
 
 func healthOf(v contract.View, project string) contract.HealthReport {
-	out := contract.HealthReport{From: v.At.Add(-contract.CapacityWindow), Now: v.At, Project: project, Machines: []contract.MachineHealth{}}
+	out := contract.HealthReport{Pipelines: pipelineStatus(v, project), From: v.At.Add(-contract.CapacityWindow), Now: v.At, Project: project, Machines: []contract.MachineHealth{}}
 	machines := map[string]*machineCapacity{}
 	machine := func(id string) *machineCapacity {
 		if m := machines[id]; m != nil {
@@ -166,7 +166,7 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 		for _, j := range v.Jobs {
 			projects[j.ID] = j.Spec.Project
 		}
-		for id, hours := range projectIdleHours(v, project, out.From) {
+		for id, hours := range v.OpportunityHours(project, out.From) {
 			machine(id).row.Idle.Opportunity = hours
 		}
 	}
@@ -308,44 +308,4 @@ func idleObservations(v contract.View, from time.Time) map[string][]contract.Idl
 		}
 	}
 	return out
-}
-
-func projectIdleHours(v contract.View, project string, from time.Time) map[string]float64 {
-	type slot struct{ machine, id string }
-	type span struct{ start, end time.Time }
-	spans := map[slot][]span{}
-	for _, evidence := range [][]contract.CapacityMiss{v.CapacityHistory, v.CapacitySpells} {
-		for _, e := range evidence {
-			if e.Project != project || e.Slot == "" || e.Since.IsZero() {
-				continue
-			}
-			start, end := e.Since, e.At
-			if start.Before(from) {
-				start = from
-			}
-			if end.After(v.At) {
-				end = v.At
-			}
-			if end.After(start) {
-				key := slot{e.Machine, e.Slot}
-				spans[key] = append(spans[key], span{start, end})
-			}
-		}
-	}
-	hours := map[string]float64{}
-	for key, intervals := range spans {
-		slices.SortFunc(intervals, func(a, b span) int { return a.start.Compare(b.start) })
-		var through time.Time
-		for _, interval := range intervals {
-			start := interval.start
-			if through.After(start) {
-				start = through
-			}
-			if interval.end.After(start) {
-				hours[key.machine] += interval.end.Sub(start).Hours()
-				through = interval.end
-			}
-		}
-	}
-	return hours
 }

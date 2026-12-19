@@ -3,12 +3,20 @@ package core
 import (
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
+
+// Worker transfers use the policy that selected their plan. Historical
+// replicated plans have no policy stamp and must still replay as committed.
+func (q *Queue) currentTransferPlan() bool {
+	return q.planPolicyRevision == q.policy.Revision ||
+		q.legacyPlacement && q.planPolicyRevision == 0 && len(q.policy.ClassAllow) == 0
+}
 
 // kickLocked asks for a plan pass. Passes are coalesced: at most one runs
 // and one is pending. The caller holds q.mu.
@@ -52,6 +60,9 @@ func (q *Queue) planPass() error {
 	q.refreshEstimator()
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if err := q.syncPipelineResidents(); err != nil {
+		return err
+	}
 	publish, err := q.local().stagePlan()
 	if err == nil {
 		publish()
@@ -91,6 +102,15 @@ func (q *Queue) refreshEstimator() {
 	}
 }
 
+type outputSource struct {
+	job, piece string
+}
+
+func gatheredOutput(parent, output string) outputSource {
+	piece, _, _ := strings.Cut(output, "/")
+	return outputSource{parent, piece}
+}
+
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
@@ -101,6 +121,15 @@ func (q *Queue) snapshot() contract.Snapshot {
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
 	replacementUntil := map[string]time.Time{}
+	residentRecovering := map[string]bool{}
+	for _, j := range q.jobs {
+		if activePipelineItem(j) {
+			ref := j.Pipeline.Attempts[j.Attempt-1].Replica
+			if pipelineRecoveryPending(q.attempts[store.AttemptID(ref)]) {
+				residentRecovering[ref.Job] = true
+			}
+		}
+	}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
 		j := q.jobs[a.Ref.Job]
@@ -127,11 +156,41 @@ func (q *Queue) snapshot() contract.Snapshot {
 		s.Machines = append(s.Machines, q.machineView(m, now, running[m.rec.ID]))
 	}
 	slices.SortFunc(s.Machines, func(a, b contract.MachineView) int { return compare(a.ID, b.ID) })
+	// Results can arrive before the next full inventory. Only price the
+	// bound files of an accepted attempt. Disk admission still uses Cached.
+	producers := map[contract.AttemptRef]*contract.MachineView{}
+	pieces := map[outputSource]*contract.MachineView{}
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		if !q.legacyPlacement && m.Inventory.RetainsData(0) {
+			for _, ref := range q.machines[m.ID].rec.CachedResults {
+				producers[ref.AttemptRef] = m
+				if ref.Parent != "" {
+					pieces[outputSource{ref.Parent, ref.Piece}] = m
+				}
+			}
+		}
+	}
 	for _, j := range q.jobs {
-		if len(j.Children) > 0 {
-			continue // a fan-out parent runs only through its pieces
+		if len(j.Children) > 0 || pipelineTask(j) || residentRecovering[j.ID] {
+			continue // logical work runs only through physical jobs
 		}
 		v := q.jobView(j, current[j.ID])
+		if dep := j.Dependency; dep != nil && !v.Ephemeral && (producers[dep.Execution] != nil || len(pieces) > 0) {
+			for name, ref := range dep.Files {
+				m := producers[dep.Execution]
+				if m == nil && j.Spec.After != nil && j.Spec.After.Piece == "" {
+					m = pieces[gatheredOutput(dep.Execution.Job, j.Spec.After.Outputs[name])]
+				}
+				if m == nil {
+					continue
+				}
+				if m.RecentInputs == nil {
+					m.RecentInputs = map[string]bool{}
+				}
+				m.RecentInputs[contract.FileKey(ref)] = true
+			}
+		}
 		v.ReplacementUntil = replacementUntil[j.ID]
 		if r := j.ReplacementRelease; r != nil && q.awaitingReplacementSample(r, now) && r.Until.After(v.ReplacementUntil) {
 			v.ReplacementUntil = r.Until
@@ -156,6 +215,11 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
+		if !q.legacyPlacement {
+			v.RunBeforeReport = a.RunBeforeReport
+		}
+	} else {
+		v.ForecastStart = a.ForecastStart
 	}
 	if a.Stop != nil {
 		v.StopAt = a.Stop.At
@@ -237,6 +301,14 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	if !inv.RetainsData(0) {
 		v.Prewarm, v.PublicEnvironments = false, false
 		v.Ready, v.Cached = nil, nil
+		// Negative check evidence excludes a route and grants no cache credit.
+		if !q.legacyPlacement {
+			for _, key := range m.ready {
+				if strings.HasPrefix(key, "check_failed:") {
+					v.Ready = append(v.Ready, key)
+				}
+			}
+		}
 	}
 	if v.Off == "" && m.rec.InteractiveReserveGB > 0 && !m.supportsSharedHost {
 		v.Off = "worker upgrade required for shared host profile"
@@ -249,14 +321,30 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	return v
 }
 
+func needsProductionParity(class string, x *contract.Extension) bool {
+	return class == "production" && x != nil && x.ProductionParityRequired
+}
+
+func productionKinds(rows []contract.ParityApproval, project, class string, x *contract.Extension) []string {
+	if !needsProductionParity(class, x) {
+		return nil
+	}
+	return contract.ApprovedKinds(rows, project, "extension:"+x.Name)
+}
+
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], LaunchFailures: j.LaunchFailures}
 	s := j.Spec
-	v.Allowed, v.Excluded = q.allowedMachines(s), s.ExcludedMachines
+	v.Allowed, v.Excluded = q.policy.AllowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.Recheck = len(s.ExtensionCheck) > 0
+	v.CheckIdentity = s.CheckIdentity()
+	v.LegacyPlan = q.legacyPlacement
+	if !v.LegacyPlan && !v.Recheck {
+		v.ParityKinds = productionKinds(q.approvals, s.Project, s.EffectiveClass(), q.extensionFor(s))
+	}
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
 	// A save resumes on the target that wrote it and those its
@@ -326,6 +414,10 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		if p = q.jobs[p.Spec.After.Job]; p == nil {
 			break
 		}
+	}
+	if pipelineResident(j) {
+		v.ResidentStage = true
+		v.Stage = j.Pipeline.Index
 	}
 	v.Reason = coreReason(j)
 	// Wait for cleanup while the failed launch's custodian is connected.
@@ -514,8 +606,9 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 		var cached map[string]bool
 		for i := range s.Jobs {
 			j := &s.Jobs[i]
-			if cached == nil && j.PriceInputs && !j.Ephemeral && len(m.Cached) > 0 {
-				cached = make(map[string]bool, len(m.Cached))
+			if cached == nil && j.PriceInputs && !j.Ephemeral && (len(m.Cached) > 0 || len(m.RecentInputs) > 0) {
+				cached = make(map[string]bool, len(m.Cached)+len(m.RecentInputs))
+				maps.Copy(cached, m.RecentInputs)
 				for _, key := range m.Cached {
 					cached[key] = true
 				}
@@ -528,7 +621,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	}
 }
 
-func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) {
+func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
 	wj.ReplacementRelease = nil
 	wj.YieldTo = ""
@@ -541,12 +634,41 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Unsent: true, Backfill: st.Backfill,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
+	if !w.q.legacyPlacement && st.ForecastStart.After(w.now) {
+		a.ForecastStart = st.ForecastStart
+	}
+	// Bind physical identity when granting, before a new inventory can
+	// remap a selector on first delivery or a lost-reply retry.
+	bindResident := !w.q.legacyPlacement && pipelineResident(wj)
+	if identity := wj.Spec.CheckIdentity(); identity != "" && len(st.Devices) == 1 {
+		a.DeviceIdentities = map[string]string{st.Devices[0]: identity}
+	} else if len(st.Devices) != 0 && (len(w.q.policy.ExtensionDeviceHolds) != 0 || bindResident) {
+		a.DeviceIdentities = make(map[string]string, len(st.Devices))
+		if bindResident {
+			a.PipelineFingerprints = make(map[string]string, len(st.Devices))
+		}
+		for _, d := range m.rec.Inventory.Devices {
+			if slices.Contains(st.Devices, d.ID) {
+				a.DeviceIdentities[d.ID] = d.Identity
+				if bindResident {
+					a.PipelineFingerprints[d.ID] = d.Fingerprint
+				}
+			}
+		}
+	}
+	if pipelineResident(wj) {
+		a.PipelineParent = wj.Pipeline.Pipeline
+		if parent := w.view(a.PipelineParent); parent != nil && !parent.PiecesRan {
+			w.job(parent.ID).PiecesRan = true
+		}
+	}
 	if w.replicated() {
 		a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
 	}
 	w.attempts[store.AttemptID(a.Ref)] = a
 	wj.State = contract.StateRunning
 	w.note(wj.ID, "granted: "+st.Why)
+	return a
 }
 
 func (q *Queue) applyStop(w *txn, sp contract.Stop) {
@@ -571,6 +693,27 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 	}
 }
 
+// A gather waits for the logical parent but reads only the pieces named
+// in its output mapping. Each producer makes its own cache reservation.
+func (q *Queue) wantedOutputs() map[outputSource]bool {
+	wanted := map[outputSource]bool{}
+	for _, consumer := range q.jobs {
+		if !waitingForDependency(consumer) || consumer.Spec.WorkerData == contract.WorkerDataEphemeral {
+			continue
+		}
+		after := consumer.Spec.After
+		parent := q.jobs[after.Job]
+		if after.Piece != "" || parent == nil || len(parent.Children) == 0 {
+			wanted[outputSource{after.Job, after.Piece}] = true
+			continue
+		}
+		for _, output := range after.Outputs {
+			wanted[gatheredOutput(after.Job, output)] = true
+		}
+	}
+	return wanted
+}
+
 // apply stages a plan computed in the same hold of q.mu, and pauses or
 // resumes each production start window by what the job now waits on. The
 // caller holds q.mu.
@@ -580,10 +723,16 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 		recordCapacityChanges(w, q.plan, p)
 		recordClosedCapacitySpells(w, q.plan.At, q.capacitySpells, spells)
 		q.settleBuilds(w)
+		var wanted map[outputSource]bool
+		if !q.legacyPlacement && len(p.Starts) != 0 {
+			wanted = q.wantedOutputs()
+		}
 		for order, st := range p.Starts {
 			// A failed build can end a job this plan was about to start.
 			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued {
-				w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
+				a := w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
+				a.CacheOutputs = j.Spec.WorkerData != contract.WorkerDataEphemeral &&
+					(wanted[outputSource{job: st.Job}] || wanted[outputSource{j.Parent, j.Piece}])
 			}
 		}
 		for _, sp := range p.Stops {
@@ -608,7 +757,7 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 	})
 	return func() {
 		p.Tools = q.liveTools()
-		q.plan = p
+		q.plan, q.planPolicyRevision = p, q.policy.Revision
 		q.capacitySpells = spells
 	}, err
 }

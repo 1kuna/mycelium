@@ -3,6 +3,9 @@ package contract
 import (
 	"fmt"
 	"math"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -119,7 +122,51 @@ type CapacityMiss struct {
 	Since   time.Time `json:"since,omitzero"`
 }
 
+// OpportunityHours unions observed project opportunities on each physical
+// slot. An empty project counts a shared slot once across the whole fleet.
+// A gap between observations contributes no time.
+func (v *View) OpportunityHours(project string, from time.Time) map[string]float64 {
+	type slot struct{ machine, id string }
+	type span struct{ start, end time.Time }
+	spans := map[slot][]span{}
+	for _, evidence := range [][]CapacityMiss{v.CapacityHistory, v.CapacitySpells} {
+		for _, e := range evidence {
+			if (project != "" && e.Project != project) || e.Slot == "" || e.Since.IsZero() {
+				continue
+			}
+			start, end := e.Since, e.At
+			if start.Before(from) {
+				start = from
+			}
+			if end.After(v.At) {
+				end = v.At
+			}
+			if end.After(start) {
+				key := slot{e.Machine, e.Slot}
+				spans[key] = append(spans[key], span{start, end})
+			}
+		}
+	}
+	hours := map[string]float64{}
+	for key, intervals := range spans {
+		slices.SortFunc(intervals, func(a, b span) int { return a.start.Compare(b.start) })
+		var through time.Time
+		for _, interval := range intervals {
+			start := interval.start
+			if through.After(start) {
+				start = through
+			}
+			if interval.end.After(start) {
+				hours[key.machine] += interval.end.Sub(start).Hours()
+				through = interval.end
+			}
+		}
+	}
+	return hours
+}
+
 type HealthReport struct {
+	Pipelines        []PipelineStageStatus  `json:"pipelines,omitempty"`
 	OldestReady      *ReadyWait             `json:"oldest_ready,omitempty"`
 	Openings         []OpeningProgress      `json:"openings,omitempty"`
 	Waiting          []WaitState            `json:"waiting,omitempty"`
@@ -170,10 +217,65 @@ type OpeningProgress struct {
 	LastFinish   *time.Time `json:"last_finish,omitempty"`
 }
 
+// The indexes are persisted event phases. HTTP failures use the status itself.
+var deliveryFailures = [...]string{
+	1: "receiver_not_registered",
+	2: "receiver_unreachable",
+	3: "webhook_payload_invalid",
+	4: "receiver_destination_denied",
+}
+
+func DeliveryFailure(phase uint64) string {
+	if phase < uint64(len(deliveryFailures)) {
+		return deliveryFailures[phase]
+	}
+	if phase >= 100 && phase <= 999 {
+		return "receiver_http_" + strconv.FormatUint(phase, 10)
+	}
+	return ""
+}
+
+func DeliveryPhase(code string) uint64 {
+	for phase, name := range deliveryFailures {
+		if name == code {
+			return uint64(phase)
+		}
+	}
+	status, err := strconv.ParseUint(strings.TrimPrefix(code, "receiver_http_"), 10, 64)
+	if err != nil || status < 100 || status > 999 {
+		return 0
+	}
+	return status
+}
+
+// WebhookRetries groups outstanding deliveries by their last public failure code.
+// Older receipts can contain arbitrary text. Never forward it to health clients.
+type WebhookRetries map[string]int
+
+func (r *WebhookRetries) Add(code string, count int) {
+	if code == "" || DeliveryFailure(DeliveryPhase(code)) != code {
+		code = "unknown"
+	}
+	if *r == nil {
+		*r = make(WebhookRetries)
+	}
+	(*r)[code] += count
+}
+
+func (r WebhookRetries) Total() int {
+	total := 0
+	for _, count := range r {
+		total += count
+	}
+	return total
+}
+
 // WebhookFailures counts obligations still owed after a failed attempt.
 type WebhookFailures struct {
-	SubmissionRetrying int `json:"submission_retrying"`
-	CompletionRetrying int `json:"completion_retrying"`
+	SubmissionRetrying int            `json:"submission_retrying"`
+	CompletionRetrying int            `json:"completion_retrying"`
+	SubmissionCauses   WebhookRetries `json:"submission_causes,omitempty"`
+	CompletionCauses   WebhookRetries `json:"completion_causes,omitempty"`
 }
 
 type MachineHealth struct {

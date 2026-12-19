@@ -48,53 +48,6 @@ type Epoch struct {
 	RetryThrough int64
 }
 
-func Issue(tx *sql.Tx, now, deadline int64) (Epoch, error) {
-	if deadline <= now {
-		return Epoch{}, ErrEpoch
-	}
-	var e Epoch
-	err := tx.QueryRow(`UPDATE epoch_state SET issued=issued+1, deadline=?
-        WHERE deadline<=? AND issued<? RETURNING issued,deadline`, deadline, deadline, math.MaxInt64).Scan(&e.Number, &e.RetryThrough)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Epoch{}, ErrEpoch
-	}
-	if err != nil {
-		return Epoch{}, err
-	}
-	_, err = tx.Exec("INSERT INTO retry_epoch VALUES(?,?)", e.Number, e.RetryThrough)
-	return e, err
-}
-
-// Retire advances only the fence. A later PruneOne uses its own database
-// transaction and can observe only a committed watermark.
-func Retire(tx *sql.Tx, now int64) (uint64, error) {
-	var watermark uint64
-	err := tx.QueryRow(`UPDATE epoch_state SET retired=max(retired,coalesce(
-        (SELECT epoch FROM retry_epoch WHERE deadline<? ORDER BY deadline DESC,epoch DESC LIMIT 1),0))
-        RETURNING retired`, now).Scan(&watermark)
-	return watermark, err
-}
-
-func PruneOne(db *sql.DB) (bool, error) {
-	result, err := db.Exec(`DELETE FROM opaque_receipt WHERE (epoch,key_hash)=(
-        SELECT epoch,key_hash FROM opaque_receipt WHERE epoch<=(SELECT retired FROM epoch_state)
-        ORDER BY epoch,key_hash LIMIT 1)`)
-	if err != nil {
-		return false, err
-	}
-	n, err := result.RowsAffected()
-	if err != nil || n != 0 {
-		return n != 0, err
-	}
-	result, err = db.Exec(`DELETE FROM retry_epoch WHERE epoch=(
-        SELECT min(epoch) FROM retry_epoch WHERE epoch<=(SELECT retired FROM epoch_state))`)
-	if err != nil {
-		return false, err
-	}
-	n, err = result.RowsAffected()
-	return n != 0, err
-}
-
 // Identity is a bounded view into the immutable spool. Both the epoch and
 // the exact bytes come from the verified descriptor's field boundaries.
 type Identity struct {
