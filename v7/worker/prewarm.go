@@ -184,6 +184,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			w.poke()
 		},
 	})
+	finished := w.clock.Now()
 	if err == nil {
 		w.cfg.Envs.Release(act.Key)
 	}
@@ -250,6 +251,10 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			w.requestSample()
 		}
 		if report.Cause != nil {
+			if !p.started.IsZero() && !finished.Before(p.started) {
+				elapsed := finished.Sub(p.started)
+				report.BuildElapsed = &elapsed
+			}
 			report.Detail = report.Cause.Reason
 			if detail := report.Cause.BuildRepairDetail(); detail != "" {
 				report.RetryAt, report.Detail = nil, detail

@@ -175,7 +175,7 @@ func TestPreparationFailureCheckin(t *testing.T) {
 				fixture.cancel = func() { cancel(errPreparationPressure) }
 			}
 			w.cfg.Envs = fixture
-			p := &preparation{key: "image", id: "request", ctx: ctx, cancel: cancel, done: make(chan struct{})}
+			p := &preparation{key: "image", id: "request", ctx: ctx, cancel: cancel, done: make(chan struct{}), started: h.clock.Now().Add(-2500 * time.Millisecond)}
 			recipe := contract.EnvironmentRecipe{Key: p.key}
 			if tc.isolated {
 				recipe.ImageKey = p.key
@@ -194,7 +194,7 @@ func TestPreparationFailureCheckin(t *testing.T) {
 				}
 				return
 			}
-			if report.Detail != tc.reason || report.PrepareID != p.id ||
+			if report.BuildElapsed == nil || *report.BuildElapsed != 2500*time.Millisecond || report.Detail != tc.reason || report.PrepareID != p.id ||
 				report.Cause == nil || report.Cause.Code != tc.code || report.Cause.DetailCode != tc.detail || report.Cause.Reason != tc.reason {
 				t.Fatalf("expected the failure detail on the matching receipt: %+v", report)
 			}

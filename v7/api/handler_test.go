@@ -558,6 +558,7 @@ func TestAdviceAndReceiverRegistration(t *testing.T) {
 // added to contract.Job must be set here, so its shape is checked too.
 func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 	at := t0
+	buildSeconds := 2.5
 	code, gen := 3, int64(2)
 	ref := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 1}
 	release, key, id := "pending", "k", "full-job-id"
@@ -583,7 +584,7 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		Extension: &contract.ExtensionSelection{Name: "x", Version: "1", Digest: strings.Repeat("b", 64)},
 		ApplicationProgress: &contract.ApplicationProgress{CadenceSeconds: 30, Completed: 3, Total: 4, Unit: "records", Attempt: 2, Machine: "m1", Session: "s1",
 			ReceivedAt: at, UpdatedAt: at, AgeSeconds: 5, Stale: true, StageIndex: &code, StageCount: &code, TotalWorkKnown: true},
-		ExecutionCause:  &contract.Cause{Operation: "run", Class: "command_exit", Code: "c", ExitCode: &code},
+		ExecutionCause:  &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticBackend, BuildSeconds: &buildSeconds, ExitCode: &code},
 		WorkerSetup:     &contract.WorkerSetup{StagingSeconds: 0.25, PreparationSeconds: 1.25, StagedBytes: 4096},
 		EnvironmentView: &contract.EnvironmentView{Method: "apfs_clonefile", Duration: time.Second},
 		OutputRefs:      contract.FileManifest{"out": ref}, FilesExpired: true,
