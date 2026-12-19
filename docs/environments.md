@@ -100,10 +100,12 @@ Status gives the required and available bytes when the build is waiting for
 disk. When a build outgrows its reservation, it reports `build_disk_limit`
 and retries when the worker can increase the reservation. A first complete
 image that is too large to publish gives the next build an exact copy
-requirement. If the installer fills the volume before finishing or a later
-measurement outgrows the reservation again, the worker grows the staging
-budget by at least four times. Growth never counts against the build retry
-budget. When the host cannot hold the larger build, the build waits for disk
+requirement. If the installer fills the volume before finishing, the
+worker grows the staging budget fourfold, stopping at the all-platform
+estimate if that is between the current and proposed sizes. A later copy
+that outgrows the reservation raises it to at least four times its current
+size. Growth never counts against the build retry budget. When the host
+cannot hold the larger build, the build waits for disk
 like any other write and status says the worker needs more disk space.
 Linux uses bubblewrap and an ext4 backing
 file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and

@@ -2,6 +2,7 @@ package env
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -291,12 +292,25 @@ func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
 		t.Run(tc.os+"/"+tc.arch, func(t *testing.T) {
 			inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", StorageRole: contract.NoRetainedData,
 				Kind: contract.MachineKind{OS: tc.os, Arch: tc.arch, Platforms: []string{"cpu"}}}
-			selected := v.ForInventory(inv)
+			saved, err := json.Marshal(v.ForPrewarmStage(inv))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stage contract.Variant
+			if err := json.Unmarshal(saved, &stage); err != nil {
+				t.Fatal(err)
+			}
+			selected := stage.ForInventory(inv)
 			want := uint64(512<<20) + 3*tc.archives
 			for _, got := range []*contract.EnvironmentRecipe{selected.Environment, &selected.SidecarEnvironments[0]} {
 				if !got.IsolatedImage() || got.Key != key || got.StagingEstimate != want {
 					t.Fatalf("image = %s, estimate = %d, want %s and %d", got.Key, got.StagingEstimate, key, want)
 				}
+			}
+			changed := inv
+			changed.Kind.Arch = ""
+			if got := stage.ForInventory(changed).Environment.StagingEstimate; got != v.Environment.StagingEstimate {
+				t.Fatalf("persisted staging hint survived an unknown architecture: %d", got)
 			}
 			var disk contract.DiskNeeds
 			m := &contract.MachineView{Inventory: inv}

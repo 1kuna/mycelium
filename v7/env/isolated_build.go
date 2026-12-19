@@ -554,8 +554,16 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			// The installer writes only to its bounded volume, so running out
 			// of space means the volume was too small, even when the installer
 			// removed its partial files before exiting. A full volume gives only
-			// a lower bound: grow geometrically so each correction covers more.
-			return marker{}, c.recordDiskOverage(r.Key, staging, 4*staging, err)
+			// a lower bound: grow geometrically without skipping the
+			// all-platform budget that this build might already fit.
+			twice := contract.AddBytes(staging, staging)
+			next := contract.AddBytes(twice, twice)
+			if r.AllPlatformStagingEstimate != 0 {
+				if all := r.IsolatedStagingBytes(r.AllPlatformStagingEstimate); all > staging {
+					next = min(next, all)
+				}
+			}
+			return marker{}, c.recordDiskOverage(r.Key, staging, next, err)
 		}
 		return marker{}, err
 	}

@@ -432,7 +432,14 @@ type EnvironmentRecipe struct {
 	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
 
-	TargetStaging map[ExecutionTarget]uint64 `json:"-" yaml:"-"` // derived estimates keyed by OS and architecture
+	TargetStaging              map[ExecutionTarget]uint64 `json:"-" yaml:"-"`                                       // derived estimates keyed by OS and architecture
+	StagingHint                *TargetStagingEstimate     `json:"staging_hint,omitempty" yaml:"-"`                  // worker-specific estimate in a persisted prewarm plan
+	AllPlatformStagingEstimate uint64                     `json:"all_platform_staging_estimate,omitempty" yaml:"-"` // recovery budget on a selected image
+}
+
+type TargetStagingEstimate struct {
+	Target ExecutionTarget `json:"target"`
+	Bytes  uint64          `json:"bytes"`
 }
 
 func (r *EnvironmentRecipe) LockedWheels() bool {

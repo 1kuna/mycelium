@@ -658,9 +658,7 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 		r.IsolatedStagingBytes(0), r.IsolatedStagingBytes(measured), sweep.first)
 }
 
-func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
-	requireBuildVolume(t)
-	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+func stagingFillRunner() *stepRunner {
 	runner := &stepRunner{}
 	runner.install = func(spec contract.ProcessSpec) error {
 		f, err := os.Create(filepath.Join(spec.Workdir, "installer-scratch"))
@@ -685,7 +683,13 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 		}
 		return os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
 	}
-	c := newCacheAt(t.TempDir(), nil, runner, contract.SystemClock{})
+	return runner
+}
+
+func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	c := newCacheAt(t.TempDir(), nil, stagingFillRunner(), contract.SystemClock{})
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")
 	r = r.SelectImage()
@@ -705,6 +709,55 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 	if want := 4 * r.IsolatedStagingBytes(0); got != want {
 		t.Fatalf("first overflow reserved %d staging bytes, want %d", got, want)
 	}
+}
+
+func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	r := sourceLockFixture(t, "registry")
+	addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 230660819"))
+	all := r
+	selectIsolatedRecipe(&all, "fixture")
+	all = all.SelectImage()
+	r = nativeIsolatedSourceRecipe(t, r)
+	const lent = 3 << 30
+	if all.Key != r.Key || all.IsolatedStagingBytes(0) != 1172<<20 || r.IsolatedStagingBytes(0) != 513<<20 {
+		t.Fatalf("expected the same image at 1172 MiB all-platform and 513 MiB native")
+	}
+	baseline := newCacheAt(t.TempDir(), files.NewSweeper(lent), stagingFillRunner(), contract.SystemClock{})
+	act, err := baseline.preparePublic(t.Context(), contract.EnvRequest{Recipe: all})
+	if err != nil {
+		t.Fatalf("the all-platform build must fit the reservation: %v", err)
+	}
+	baseline.Release(act.Key)
+	root := t.TempDir()
+	c := newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(), contract.SystemClock{})
+	req := contract.EnvRequest{Recipe: r}
+	_, err = c.preparePublic(t.Context(), req)
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit ||
+		failure.Cause.Class != contract.BuildReservationGrew {
+		t.Fatalf("filled staging should request a larger reservation: %v", err)
+	}
+	stage := filepath.Join(root, publicBuilds, r.Key)
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("overflow left its stage: %v", err)
+	}
+	c = newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(), contract.SystemClock{})
+	corrected := r.IsolatedStagingBytes(c.measuredBytes(r.Key))
+	act, err = c.preparePublic(t.Context(), req)
+	if err != nil || act.Key != r.Key {
+		t.Fatalf("retry with %d MiB staging and %d MiB total against a %d MiB loan: %v",
+			corrected>>20, (2*corrected)>>20, lent>>20, err)
+	}
+	c.Release(act.Key)
+	if corrected != 1172<<20 {
+		t.Fatalf("retry used %d bytes, want the 1172 MiB all-platform staging budget", corrected)
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retry left its stage: %v", err)
+	}
+	t.Logf("native overflow grew from 513 MiB to %d MiB staging and publication each within a 3 GiB loan", corrected>>20)
 }
 
 type zeroes struct{}

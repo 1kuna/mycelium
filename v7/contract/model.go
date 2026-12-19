@@ -544,13 +544,34 @@ func (v Variant) forInventory(inv Inventory, legacy bool) Variant {
 		return v
 	}
 	target := v.isolatedBuildTarget(inv, legacy)
+	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
+		return r.SelectImage().withTargetStaging(target)
+	})
+}
+
+// ForPrewarmStage persists the estimate for this worker while leaving
+// recipe selection to delivery's fresh inventory check.
+func (v Variant) ForPrewarmStage(inv Inventory) Variant {
+	if inv.IsolatedEnvironmentBuilds != "ready" {
+		return v
+	}
+	target := v.isolatedBuildTarget(inv, false)
+	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
+		if estimate, ok := r.TargetStaging[target]; ok {
+			r.StagingHint = &TargetStagingEstimate{Target: target, Bytes: estimate}
+		}
+		return r
+	})
+}
+
+func (v Variant) mapRecipes(fn func(EnvironmentRecipe) EnvironmentRecipe) Variant {
 	if v.Environment != nil {
-		selected := v.Environment.SelectImage().withTargetStaging(target)
+		selected := fn(*v.Environment)
 		v.Environment = &selected
 	}
 	v.SidecarEnvironments = slices.Clone(v.SidecarEnvironments)
 	for i := range v.SidecarEnvironments {
-		v.SidecarEnvironments[i] = v.SidecarEnvironments[i].SelectImage().withTargetStaging(target)
+		v.SidecarEnvironments[i] = fn(v.SidecarEnvironments[i])
 	}
 	return v
 }
@@ -559,15 +580,21 @@ func (v Variant) isolatedBuildTarget(inv Inventory, legacy bool) ExecutionTarget
 	if legacy {
 		return ExecutionTarget{}
 	}
-	t := v.Target.On(inv.KindFor(v.Target))
-	return ExecutionTarget{OS: t.OS, Arch: t.Arch}
+	kind := inv.KindFor(v.Target)
+	return ExecutionTarget{OS: kind.OS, Arch: kind.Arch}
 }
 
 func (r EnvironmentRecipe) withTargetStaging(target ExecutionTarget) EnvironmentRecipe {
-	if estimate, ok := r.TargetStaging[target]; ok {
+	estimate, ok := r.TargetStaging[target]
+	if hint := r.StagingHint; !ok && hint != nil && hint.Target == target {
+		estimate, ok = hint.Bytes, true
+	}
+	if ok {
+		r.AllPlatformStagingEstimate = r.StagingEstimate
 		r.StagingEstimate = estimate
 	}
 	r.TargetStaging = nil
+	r.StagingHint = nil
 	return r
 }
 
