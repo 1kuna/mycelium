@@ -3147,10 +3147,13 @@ func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 	if h.w.sentInv || !slices.Equal(lanes[0].ToolsAsked, asked) || len(lanes[0].Tools) != 0 || len(lanes[1].ToolsAsked) != 0 {
 		t.Fatalf("one lane answered: %+v", lanes)
 	}
+	if lanes[0].ToolProbeFailed || !lanes[1].ToolProbeFailed {
+		t.Fatalf("failed probe must identify only the unanswered lane: %+v", lanes)
+	}
 	h.w.sentInv = true
 	h.w.answerLaneTools(laneToolResults{"windows": nil, "linux": asked}, asked)
 	lanes = h.w.inventory.Lanes
-	if h.w.sentInv || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
+	if h.w.sentInv || lanes[1].ToolProbeFailed || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
 		t.Fatalf("both lanes answered: %+v", lanes)
 	}
 }

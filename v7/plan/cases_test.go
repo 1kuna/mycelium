@@ -436,6 +436,21 @@ func TestPlacementRequiresReportedTools(t *testing.T) {
 			t.Fatalf("checked %v: want %s for tar, got %+v", checked, want, reason)
 		}
 	}
+	lane := m.Inventory.ExecutionLanes()[0]
+	lane.ToolProbeFailed = true
+	lane.ToolsAsked = nil
+	m.Inventory.Lanes = []contract.ExecutionLane{lane}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	reason := p.Reasons[j.ID]
+	if len(p.Starts) != 0 || reason.Owner != contract.OwnerOperator || !strings.Contains(reason.Detail, "PATH check for tar") || !strings.Contains(reason.Next, "guest service") {
+		t.Fatalf("unanswered lane probe: %+v", p)
+	}
+	m.Inventory.Lanes[0].ToolProbeFailed = false
+	m.Inventory.Lanes[0].Tools = []string{"tar"}
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) == nil {
+		t.Fatalf("recovered lane did not start queued job: %+v", p)
+	}
+	m.Inventory.Lanes = nil
 	j.Variants[0].Tools = []string{"zip", "tar"}
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); p.Reasons[j.ID].Code != contract.ReasonCantRunAnywhere {
 		t.Fatalf("unchecked zip hid a confirmed missing tar: %+v", p)
