@@ -375,6 +375,7 @@ func (b *demandBuild) files(tx *sql.Tx, c *demandCursor) error {
 }
 
 func sealDemandPage(tx *sql.Tx, c *demandCursor) error {
+	after := c.Last
 	rows, err := tx.Query("SELECT key,worker FROM claims WHERE key>? ORDER BY key LIMIT 256", c.Last)
 	if err != nil {
 		return err
@@ -414,6 +415,12 @@ func sealDemandPage(tx *sql.Tx, c *demandCursor) error {
 	raw, err := json.Marshal(page)
 	if err != nil || len(raw) > contract.DemandPageLimit {
 		return paged.ErrCorrupt
+	}
+	// Only the full worker projection enters the sealing phase. Reuse
+	// its claim pages as we publish each ordered range. A rollback restores
+	// both the claims and the cursor for replay.
+	if _, err := tx.Exec("DELETE FROM claims WHERE key>? AND key<=?", after, c.Last); err != nil {
+		return err
 	}
 	if _, err := tx.Exec("INSERT INTO pages VALUES(?,?)", page.Ordinal, raw); err != nil {
 		return err

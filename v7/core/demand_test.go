@@ -426,6 +426,34 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 		}
 		return nil
 	}))
+	// Interrupt again after converting claims into the first page. Reopen
+	// after rollback and commit to check both sides of the handoff.
+	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+		db, err := openDemand(filepath.Join(reader.dir, "demand.db"))
+		must(t, err)
+		defer db.Close()
+		build := demandBuild{view: v, db: db}
+		c, err := readDemandCursor(db)
+		must(t, err)
+		for c.Phase < 2 {
+			must(t, build.step(&c))
+		}
+		tx, err := db.Begin()
+		must(t, err)
+		interrupted := c
+		must(t, sealDemandPage(tx, &interrupted))
+		must(t, tx.Rollback())
+		must(t, build.step(&c))
+		if c.Manifest != interrupted.Manifest || c.Manifest.Pages != 1 {
+			t.Fatal("retry changed first page")
+		}
+		var held bool
+		must(t, db.QueryRow("SELECT EXISTS(SELECT 1 FROM claims WHERE key<=?)", c.Last).Scan(&held))
+		if held {
+			t.Fatal("sealed range still occupies the claims index")
+		}
+		return nil
+	}))
 	page, err := reader.fetch(t.Context(), version, 0)
 	must(t, err)
 	if page.Manifest.Pages != 3 {
