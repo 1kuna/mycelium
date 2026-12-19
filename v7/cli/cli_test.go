@@ -686,12 +686,14 @@ func TestAgentWaitReturnsOneInterventionAndCanReattach(t *testing.T) {
 	}
 	f.add(contract.Job{ID: "parent", State: contract.StateQueued, PieceHolds: []contract.PieceHold{
 		{Count: 2, Hold: *hold(contract.ReasonCantRunAnywhere, "add a variant")},
+		{Count: 3, Hold: *hold(contract.ReasonParityRequired, "compare outputs before myce parity add")},
 		{Count: 1, Hold: *contract.Reason{Code: contract.ReasonRetrying, Owner: contract.OwnerMycelium}.Hold()},
 	}})
 	f.add(contract.Job{ID: "peer", State: contract.StatePaused, Hold: hold(contract.ReasonNeedsYou, "fix the inputs")})
 	out, diagnostic, code := runCLI(t, url, "", "wait", "parent", "peer")
 	if code != 5 || out != "" || strings.Count(diagnostic, "Action needed") != 1 ||
 		!strings.Contains(diagnostic, "parent (2 pieces)") || !strings.Contains(diagnostic, "next: add a variant") ||
+		!strings.Contains(diagnostic, "parent (3 pieces)") || !strings.Contains(diagnostic, "myce parity add") ||
 		!strings.Contains(diagnostic, "next: fix the inputs") || strings.Contains(diagnostic, "retrying") {
 		t.Fatalf("exit %d: %q %q", code, out, diagnostic)
 	}

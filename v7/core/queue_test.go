@@ -2256,6 +2256,9 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: detail, Reason: reason},
 		}
 		check(host)
+		// An unrelated withdrawal blocks stale offers but must preserve the
+		// receipt's claimants until settlement.
+		must(t, e.q.SetParity(e.ctx, contract.ParityApproval{Project: "other", Work: "extension:other", Kind: "cuda"}, true))
 		e.tick() // the plan pass settles the report on the jobs waiting on that build
 		if got := e.job(j.ID); got.Losses != losses {
 			t.Fatalf("build on %s did not consume exactly one loss: %+v", host, got)

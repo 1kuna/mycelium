@@ -24,12 +24,27 @@ import (
 
 var planKey = paged.Key{Space: paged.Configuration, Owner: 3}
 
+// A withdrawal invalidates outstanding staging instructions atomically with
+// the approval deletion. New approvals only expand eligibility.
+var parityGenerationKey = paged.Key{Space: paged.Configuration, Owner: 5}
+
+func readParityGeneration(v *paged.View) (uint64, error) {
+	var seq uint64
+	err := readJSON(v, parityGenerationKey, &seq)
+	if errors.Is(err, paged.ErrMissing) {
+		// Zero is reserved for plans produced before approval enforcement.
+		return 1, nil
+	}
+	return seq, err
+}
+
 type planHistory struct {
-	Term           uint64
-	Observations   int
-	PolicyRevision uint64 `json:",omitempty"`
-	Plan           contract.Plan
-	Spells         []contract.CapacityMiss
+	ParityGeneration uint64 `json:",omitempty"` // only worker plans that authorize staging
+	Term             uint64
+	Observations     int
+	PolicyRevision   uint64 `json:",omitempty"`
+	Plan             contract.Plan
+	Spells           []contract.CapacityMiss
 	// These planner-only fields are omitted from the public Plan JSON.
 	ReplicaReasons []replicaReason
 	Replacements   []int
@@ -67,6 +82,7 @@ type planExecution struct {
 	grants                             map[string]store.PagedAttempt
 	history                            string
 	historyState                       planHistory
+	parityGeneration                   uint64
 	workers                            []string
 	plan                               contract.Plan
 	refusal                            error
@@ -142,6 +158,12 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 		publish()
 		p.mergeResidents(residents)
 		h.remember(q.plan)
+		if e.returned && (len(q.plan.Prewarm) != 0 || len(q.plan.Prefetch) != 0) {
+			p.parityGeneration, err = readParityGeneration(v)
+			if err != nil {
+				return err
+			}
+		}
 		h.PolicyRevision = 0
 		if e.returned || len(q.policy.ClassAllow) > 0 {
 			h.PolicyRevision = q.planPolicyRevision
@@ -624,7 +646,11 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 		if need, ok := p.plan.DiskNeed[id]; ok {
 			plan.DiskNeed = map[string]uint64{id: need}
 		}
-		return false, putJSON(t.Batch(), workerKey(workerPlan, id), planHistory{Term: f.Term, Plan: plan, PolicyRevision: p.historyState.PolicyRevision})
+		worker := planHistory{Term: f.Term, Plan: plan, PolicyRevision: p.historyState.PolicyRevision}
+		if plan.Prewarm[id] != nil || plan.Prefetch[id] != "" {
+			worker.ParityGeneration = p.parityGeneration
+		}
+		return false, putJSON(t.Batch(), workerKey(workerPlan, id), worker)
 	}
 	n -= len(p.workers)
 	if w == nil {

@@ -58,6 +58,7 @@ var reasonText = map[string][2]string{
 	contract.ReasonUpstream:            {"its producer's result is accepted", "nothing: it starts when the producer is accepted"},
 	contract.ReasonCantRunAnywhere:     {"a machine that meets every requirement joins, or the job's needs change", "add a variant or relax a requirement"},
 	contract.ReasonExtensionDeviceHold: {"an eligible device becomes available or the operator clears the hold", "requalify the extension and remove its device hold with myce policy set"},
+	contract.ReasonParityRequired:      {"the project approves an eligible execution kind", "compare outputs against the reference, then record the accepted kind with myce parity add"},
 	contract.ReasonMachineOff:          {"the operator turns the machine or device back on", "myce host on"},
 	contract.ReasonCustodyUnconfirmed:  {"the previous reservations are verified released", "operator verifies exact release with the worker that held custody"},
 	contract.ReasonDarwinRepair:        {"the worker reports a usable plain macOS job account", "wait for automatic account repair"},

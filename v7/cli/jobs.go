@@ -331,7 +331,7 @@ func waitActions(w contract.WaitState) []string {
 	}
 	var details []string
 	add := func(h contract.Hold, scope string) {
-		if h.Owner == contract.OwnerYou && (h.Code == contract.ReasonNeedsYou || h.Code == contract.ReasonCantRunAnywhere) {
+		if h.Owner == contract.OwnerYou && (h.Code == contract.ReasonNeedsYou || h.Code == contract.ReasonCantRunAnywhere || h.Code == contract.ReasonParityRequired) {
 			line := w.ID + scope + ": " + clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
 			if !slices.Contains(details, line) {
 				details = append(details, line)

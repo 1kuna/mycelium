@@ -48,6 +48,7 @@ const (
 	ReasonNeedsYou            = "needs_you"         // you: fix spec, inputs, lock or recipe (Detail says which)
 	ReasonCantRunAnywhere     = "cant_run_anywhere" // you: every machine rules it out; add a variant or relax a requirement
 	ReasonExtensionDeviceHold = "extension_device_hold"
+	ReasonParityRequired      = "parity_required"
 	ReasonMachineOff          = "machine_off"         // operator: host or device maintenance / off-limits
 	ReasonCustodyUnconfirmed  = "custody_unconfirmed" // operator: a past reservation lacks exact release evidence
 	ReasonOwnerBusy           = "owner_busy"          // machine_owner: lending off or owner pressure
@@ -61,7 +62,7 @@ var reasonOwners = map[string]Owner{
 	ReasonStarting: OwnerMycelium, ReasonWaitingForRoom: OwnerMycelium, ReasonBehindHigher: OwnerMycelium,
 	ReasonFasterElsewhere: OwnerMycelium, ReasonPreparing: OwnerMycelium, ReasonReleasing: OwnerMycelium,
 	ReasonMachineSilent: OwnerMycelium, ReasonMemoryReading: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
-	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou,
+	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou, ReasonParityRequired: OwnerYou,
 	ReasonExtensionDeviceHold: OwnerOperator, ReasonMachineOff: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerOperator,
 	ReasonProjectLimit: OwnerOperator, ReasonStorageDown: OwnerOperator, ReasonLaunchFailure: OwnerOperator,
 }

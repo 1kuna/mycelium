@@ -85,7 +85,14 @@ exact release. Other work keeps using the rest of the host.
 
 A project approves, per work identity, the kinds of machine whose outputs
 matched its reference (MY-19, MY-51). Keep production targets explicit and
-limited to approved kinds while planner enforcement is pending (#3123).
+limited to approved kinds. On the standalone and returned queues, production
+jobs using a registered extension with several variants require an approval
+for the actual execution kind. A missing approval can leave the job queued
+with `parity_required`. Check the project, extension and kind, then record
+the comparison and repeat `myce wait` with the same IDs. Removing approval
+protects future starts while running attempts finish. Single-variant
+extensions, plain commands and legacy replicated placement still rely on
+authored target restrictions (#3123).
 
 ```sh
 myce parity add --project transcribe --work extension:asr --evidence JOB_ID              # the kind it ran as

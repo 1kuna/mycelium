@@ -93,6 +93,7 @@ var plainProjectArg = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 // One wildcard variant can run on several concrete kinds. Approval follows
 // the granted kind, independently of current availability and native checks.
 func showParity(report *env.PortabilityReport, project, work string, rows []contract.ParityApproval) {
+	kinds := contract.ApprovedKinds(rows, project, work)
 	projectArg := project
 	if !plainProjectArg.MatchString(project) {
 		projectArg = "PROJECT"
@@ -112,9 +113,7 @@ func showParity(report *env.PortabilityReport, project, work string, rows []cont
 				h.Parity = "unknown"
 				continue
 			}
-			if slices.ContainsFunc(rows, func(p contract.ParityApproval) bool {
-				return p.Project == project && p.Work == work && p.Evidence != "" && target.MatchesKind(p.Kind)
-			}) {
+			if target.ApprovedBy(kinds) {
 				h.Parity = "recorded"
 				continue
 			}

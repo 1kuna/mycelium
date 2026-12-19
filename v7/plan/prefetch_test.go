@@ -28,6 +28,12 @@ func TestWaitingJobsInputsPrefetchWhereTheyWillRun(t *testing.T) {
 	if got := p.Prefetch["a"]; got != head.ID {
 		t.Fatalf("prefetch on a = %q, want the highest-ranked waiting job %q", got, head.ID)
 	}
+	head.ParityKinds = []string{"arm"}
+	p = planChecked(t, snapshot([]contract.MachineView{a}, busy, head, next))
+	if p.Prefetch["a"] != next.ID {
+		t.Fatalf("unapproved kind received a prefetch hint: %v", p.Prefetch)
+	}
+	head.ParityKinds = nil
 	a.Cached = []string{"files/model"}
 	p = planChecked(t, snapshot([]contract.MachineView{a}, busy, head, next))
 	if got := p.Prefetch["a"]; got != next.ID {

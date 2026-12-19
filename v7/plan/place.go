@@ -27,8 +27,24 @@ func (p *pass) place(j *job) {
 		return
 	}
 	routes := p.routes(j)
+	// An unapproved peer cannot hide a wait on an approved kind or make
+	// that kind appear less scarce.
+	var missing *contract.Reason
+	if j.v.ParityKinds != nil {
+		routes = slices.DeleteFunc(routes, func(r *route) bool {
+			if r.block == nil || r.block.Code != contract.ReasonParityRequired {
+				return false
+			}
+			missing = r.block
+			return true
+		})
+	}
 	if detail, all := ruledEverywhere(routes); all {
-		p.out.Reasons[id] = p.reason(contract.ReasonCantRunAnywhere, "", nil, detail)
+		if missing != nil {
+			p.out.Reasons[id] = *missing
+		} else {
+			p.out.Reasons[id] = p.reason(contract.ReasonCantRunAnywhere, "", nil, detail)
+		}
 		return
 	}
 	only := onlyCapableMachine(routes)

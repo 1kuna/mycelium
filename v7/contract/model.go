@@ -791,6 +791,7 @@ type JobView struct {
 	MemoryWork    WorkKey
 	RAMLimit      uint64 `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
+	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
 	LegacyPlan    bool          `json:"-"`          // preserve committed replicated placement decisions
 	PriceInputs   bool          `json:",omitempty"` // false during replay of legacy placement decisions
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
@@ -1020,10 +1021,11 @@ type Plan struct {
 	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 	Prefetch   map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
 
-	PrewarmJobs   map[string][]string               // worker -> jobs selected for the recipe in Prewarm, in rank order
-	PrewarmDemand map[string]PrewarmDemand          // worker -> what those jobs need, for check-ins
-	Prewarm       map[string]*EnvironmentRecipe     // one ranked recipe per worker
-	Environments  map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+	PrewarmTargets map[string]ExecutionTarget        `json:",omitempty"` // approval-gated job -> selected build lane
+	PrewarmJobs    map[string][]string               // worker -> jobs selected for the recipe in Prewarm, in rank order
+	PrewarmDemand  map[string]PrewarmDemand          // worker -> what those jobs need, for check-ins
+	Prewarm        map[string]*EnvironmentRecipe     // one ranked recipe per worker
+	Environments   map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
 }
 
 // PrewarmDemand summarizes the jobs waiting on a worker's selected recipe.

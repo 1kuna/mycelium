@@ -150,14 +150,24 @@ func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
 }
 
 func (q queueView) parity() ([]contract.ParityApproval, error) {
-	out := []contract.ParityApproval{}
+	var out []contract.ParityApproval
 	err := q.read(func(tx *store.Tx) error {
-		return tx.Scan(store.Parity, "", nil, func(_ string, data []byte) error {
-			var p contract.ParityApproval
-			err := json.Unmarshal(data, &p)
-			out = append(out, p)
+		var err error
+		out, err = loadApprovals(tx)
+		return err
+	})
+	return out, err
+}
+
+func loadApprovals(tx *store.Tx) ([]contract.ParityApproval, error) {
+	out := []contract.ParityApproval{}
+	err := tx.Scan(store.Parity, "", nil, func(_ string, data []byte) error {
+		var p contract.ParityApproval
+		if err := json.Unmarshal(data, &p); err != nil {
 			return err
-		})
+		}
+		out = append(out, p)
+		return nil
 	})
 	return out, err
 }
@@ -168,12 +178,33 @@ func (q *Queue) SetParity(ctx context.Context, p contract.ParityApproval, remove
 		return fieldErr(contract.CodeRequestInvalid, "parity", "parity names project, work, kind and evidence")
 	}
 	id := p.Project + "\x00" + p.Work + "\x00" + p.Kind
-	return q.write(func(tx *store.Tx) error {
-		if remove {
-			return tx.Delete(store.Parity, id)
-		}
-		return tx.Put(store.Parity, id, p)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	err := q.tx(func(w *txn) error {
+		w.kick = true
+		w.extra = append(w.extra, func(tx *store.Tx) error {
+			if remove {
+				return tx.Delete(store.Parity, id)
+			}
+			return tx.Put(store.Parity, id, p)
+		})
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	q.approvals = slices.DeleteFunc(q.approvals, func(old contract.ParityApproval) bool {
+		return old.Project == p.Project && old.Work == p.Work && old.Kind == p.Kind
+	})
+	if remove {
+		// A worker can check in before the next plan is published.
+		// Retain the recipe and its claimants for failure settlement.
+		q.plan.PrewarmDemand = nil
+		q.plan.Prefetch = nil
+	} else {
+		q.approvals = append(q.approvals, p)
+	}
+	return nil
 }
 
 // write commits a change that touches no job, attempt or machine.

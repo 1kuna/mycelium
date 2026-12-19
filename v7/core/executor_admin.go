@@ -752,7 +752,11 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.SetSetting:
 		return a.write(t, c, store.Settings, a.value)
 	case command.SetParity, command.RemoveParity:
-		return a.write(t, c, store.Parity, a.value)
+		done, err := a.write(t, c, store.Parity, a.value)
+		if done && err == nil && a.returned && a.op == command.RemoveParity {
+			err = putJSON(t.Batch(), parityGenerationKey, f.Sequence+1)
+		}
+		return done, err
 	case command.SetPolicy:
 		if c.Phase >= stageKey {
 			return a.write(t, c, store.Policies, a.value)

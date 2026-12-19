@@ -30,6 +30,7 @@ type plannerState struct {
 	attempts         map[int64]store.PagedAttempt
 	hosts            map[int64]*machine
 	usage            map[int64]projectUse
+	approvals        []contract.ParityApproval
 	policy           contract.Policy
 	keys             []string
 	tiers            map[string]int
@@ -74,7 +75,7 @@ func controlChange(key paged.Key) bool {
 	switch key.Space {
 	case paged.Column:
 		return columnOf(key, store.Machines) || columnOf(key, store.Usage) ||
-			columnOf(key, store.Policies) || columnOf(key, store.Settings) ||
+			columnOf(key, store.Policies) || columnOf(key, store.Parity) || columnOf(key, store.Settings) ||
 			columnOf(key, store.Observations)
 	case paged.Worker:
 		return key.Owner == workerSample || key.Owner == workerStaging
@@ -160,7 +161,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 	next.index, next.term = v.Root().Index, term
 	jobs, attempts, hosts, usage := map[int64]bool{}, map[int64]bool{}, map[int64]bool{}, map[int64]bool{}
 	samples := map[paged.Key]bool{}
-	var policy, history, learned, obs bool
+	var policy, history, learned, obs, approvals bool
 	priorStaging := p.staging
 	var reloadStaging bool
 	var changedObservations []int64
@@ -183,6 +184,8 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 			}
 		case columnOf(key, store.Usage):
 			usage[store.RowNumber(key)] = true
+		case columnOf(key, store.Parity):
+			approvals = true
 		case columnOf(key, store.Policies):
 			policy = true
 		case columnOf(key, store.Settings):
@@ -202,6 +205,14 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 		if err != nil {
 			return nil, err
 		}
+	}
+	if approvals || p.index == 0 {
+		var err error
+		next.approvals, err = readApprovals(v)
+		if err != nil {
+			return nil, err
+		}
+		next.replan = true
 	}
 	if policy {
 		var q Queue
@@ -544,7 +555,7 @@ func (entry *liveJob) withYield(v *paged.View) (*liveJob, error) {
 
 func (p *plannerState) image(q *Queue) *planExecution {
 	image := &planExecution{rows: make(map[string]*pagedJob, len(p.jobs)), grants: make(map[string]store.PagedAttempt, len(p.attempts))}
-	q.policy, q.policyDoc = p.policy, p.doc
+	q.policy, q.policyDoc, q.approvals = p.policy, p.doc, p.approvals
 	q.planInputs = p.byID
 	for _, project := range p.usage {
 		q.usage[project.project] = project.use
