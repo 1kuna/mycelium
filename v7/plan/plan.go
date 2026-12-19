@@ -187,6 +187,16 @@ func (p *pass) upstreamBy(j *job) time.Time {
 	if pj == nil || pj.v.Running == nil {
 		return p.next
 	}
+	if !pj.v.LegacyPlan {
+		if m := p.byID[pj.v.Running.Machine]; m != nil {
+			for _, h := range m.holders {
+				if h.a != nil && h.a.Ref == pj.v.Running.Ref {
+					return maxTime(p.next, h.end)
+				}
+			}
+		}
+		return p.next
+	}
 	best := contract.Unknown
 	for k, e := range pj.v.Estimates {
 		if k.Machine == pj.v.Running.Machine && e.Duration != contract.Unknown {

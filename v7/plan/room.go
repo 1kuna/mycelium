@@ -259,11 +259,13 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	e := p.estimate(h.job, vi, m)
 	start := h.a.StartedAt
-	if start.IsZero() {
+	// While launching, StartedAt is the grant time. Keep the forecast
+	// anchored there so another pass neither drops nor restarts setup.
+	if start.IsZero() || h.a.Launching && !h.job.v.LegacyPlan {
 		if e.Setup == contract.Unknown {
 			return
 		}
-		start = p.now.Add(e.Setup)
+		start = cmp.Or(start, p.now).Add(e.Setup)
 	}
 	h.start = start
 	if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 && len(h.devices) == 1 && !h.wholeDev {

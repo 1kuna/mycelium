@@ -417,11 +417,11 @@ func TestPlacementRequiresReportedTools(t *testing.T) {
 	j := cpuJob("j", 1, 1)
 	j.Variants[0].Tools = []string{"tar"}
 	m := node("a", 8, 32)
-	j.LegacyTools = true
+	j.LegacyPlan = true
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); p.Reasons[j.ID].Code != contract.ReasonCantRunAnywhere {
 		t.Fatalf("legacy replay changed the recorded tool refusal: %+v", p)
 	}
-	j.LegacyTools = false
+	j.LegacyPlan = false
 	for _, checked := range [][]string{nil, {"tar"}} {
 		m.Inventory.ToolsAsked = checked
 		p := planChecked(t, snapshot([]contract.MachineView{m}, j))
@@ -649,6 +649,44 @@ func TestTailRule(t *testing.T) {
 		known(&j, "slow", 0, 60*time.Minute, 5*time.Minute, 1)
 		return j
 	}
+	t.Run("setup still in progress", func(t *testing.T) {
+		holder := cpuJob("launching", 4, 4)
+		host := node("fast", 4, 32)
+		run(&host, &holder, t0.Add(-time.Minute))
+		holder.Running.Launching = true
+		host.Running[0] = *holder.Running
+		known(&holder, host.ID, 0, 10*time.Minute, time.Minute, 1)
+		key := contract.RouteKey{Machine: host.ID}
+		dependent := cpuJob("dependent", 1, 1)
+		dependent.Ready, dependent.Upstream = false, holder.ID
+		plan := func(setup time.Duration) contract.Plan {
+			e := holder.Estimates[key]
+			e.Setup = setup
+			holder.Estimates[key] = e
+			return planChecked(t, snapshot([]contract.MachineView{host, slow}, holder, dependent, work("j")))
+		}
+		// The grant is one minute old. Nine more minutes of setup and ten
+		// of execution remain before either the host or the output is ready.
+		p := plan(10 * time.Minute)
+		for _, id := range []string{"j", dependent.ID} {
+			if r := p.Reasons[id]; r.By == nil || !r.By.Equal(t0.Add(19*time.Minute)) {
+				t.Errorf("%s: wrong opening during setup: %+v", id, r)
+			}
+		}
+		for _, setup := range []time.Duration{time.Hour, contract.Unknown} {
+			p = plan(setup)
+			if start := startOf(p, "j"); start == nil || start.Machine != slow.ID {
+				t.Errorf("setup %v: left free peer idle: %+v", setup, p.Reasons["j"])
+			}
+		}
+		holder.LegacyPlan = true
+		p = plan(time.Hour)
+		for _, id := range []string{"j", dependent.ID} {
+			if r := p.Reasons[id]; r.By == nil || !r.By.Equal(t0.Add(9*time.Minute)) {
+				t.Errorf("%s: legacy opening changed: %+v", id, r)
+			}
+		}
+	})
 	p := planChecked(t, snapshot([]contract.MachineView{fast, slow}, busy, work("j")))
 	r := p.Reasons["j"]
 	if r.Code != contract.ReasonFasterElsewhere || r.Machine != "fast" || !r.By.Equal(t0.Add(5*time.Minute)) {

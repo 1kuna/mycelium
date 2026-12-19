@@ -277,7 +277,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.Recheck = len(s.ExtensionCheck) > 0
 	v.CheckIdentity = s.CheckIdentity()
-	v.LegacyTools = q.legacyPlacement
+	v.LegacyPlan = q.legacyPlacement
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
 	// A save resumes on the target that wrote it and those its
