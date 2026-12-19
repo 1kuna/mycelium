@@ -1,11 +1,15 @@
 ---
 name: mycelium
-description: "Run commands and project jobs on your computers, get verified results, and handle completion or failure."
+description: "Use a shared local model for agent prompts, run commands and project jobs on your computers, get verified results, and handle completion or failure."
 ---
 
 # Mycelium
 
 Give Mycelium a command and its real requirements. Mycelium chooses the machine, devices and start time.
+
+## Ask a shared local model
+
+On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat), use the gateway HTTPS origin plus `/v1` as your OpenAI base URL and the caller bearer as your API key. Discover aliases with `GET /v1/models`. Send independent prompts as separate `POST /v1/chat/completions` requests. They can arrive together and share a model load. On HTTP 503 `not_ready`, retry the same turn after `Retry-After` seconds.
 
 ## Submit and get the result
 
