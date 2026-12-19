@@ -30,6 +30,10 @@ type ColdIndex interface {
 // copies when the local volume needs headroom. A pass only unlinks local
 // bytes it has verified in a separate, later pass.
 type ColdTier struct {
+	expiryMu     sync.Mutex
+	expiredCount int
+	expiredBytes int64
+
 	hot         *Store
 	path, mount string
 	floor       uint64
@@ -190,12 +194,29 @@ func (c *ColdTier) restoreReplacement(ctx context.Context, ref contract.FileRef)
 	return true, nil
 }
 
+// Read both counters together so concurrent unlinks stay in one report.
+func (c *ColdTier) takeExpiry() (int, int64) {
+	c.expiryMu.Lock()
+	defer c.expiryMu.Unlock()
+	count, bytes := c.expiredCount, c.expiredBytes
+	c.expiredCount, c.expiredBytes = 0, 0
+	return count, bytes
+}
+
+func (c *ColdTier) reportExpiry() {
+	if count, bytes := c.takeExpiry(); count > 0 {
+		log.Printf("queue: cold tier unlinked %d expired blobs (%d referenced bytes)", count, bytes)
+	}
+}
+
 // Run drives the tier independently of queue state, expiry, and uploads.
 func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
+	defer c.reportExpiry()
 	if c.restoring.Load() {
 		go c.runUploadRestoration(ctx)
 	}
 	for ctx.Err() == nil {
+		c.reportExpiry()
 		if !paused() {
 			count, bytes, err := c.demote(ctx, paused)
 			if count > 0 {
@@ -516,11 +537,17 @@ func (c *ColdTier) remove(ctx context.Context, ref contract.FileRef, current fun
 	}
 	defer root.Close()
 	path := blobPath("", ref.SHA256)
-	err = root.Remove(path)
-	if missing(err) {
-		err = nil
+	if err := root.Remove(path); err != nil {
+		if missing(err) {
+			return nil
+		}
+		return err
 	}
-	return err
+	c.expiryMu.Lock()
+	c.expiredCount++
+	c.expiredBytes += ref.SizeBytes
+	c.expiryMu.Unlock()
+	return nil
 }
 
 type contextReader struct {

@@ -821,13 +821,17 @@ cold-only blobs with your storage backup if the share's underlying volume can
 be lost.
 
 When setting up or moving the cold store, check the server's recycle policy
-for the new job blob directory. A successful unlink can otherwise leave
-the bytes in the share's recycle bin. Scope the exclusion to the managed
+for the new job blob directory. Scope the exclusion to the managed
 job blobs. A rule matching every directory named `blobs` can affect other
 projects. Test through the queue's mounted share with disposable files.
 Verify that a nested test file under the exclusion bypasses recycling and
 that a control elsewhere on the share still reaches the bin. Recheck the
 effective rule after the storage server regenerates its configuration.
+
+The queue logs successful cold-tier expiry unlinks and their referenced
+bytes on the cold-tier loop, including while demotion is paused. Already
+absent blobs contribute zero. A share's recycle bin can keep the removed
+bytes allocated. A restart can lose unreported counts.
 
 Create `file-store.pause` beside the database to defer new demotions,
 interrupt a preparing copy at its next read, and fence local reclamation.
