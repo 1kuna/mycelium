@@ -62,7 +62,7 @@ func (x *execution) publish(ctx context.Context, in command.Input, committed com
 func TestCommandAuthority(t *testing.T) {
 	writes := map[string]command.Op{
 		"Submit": command.Submit, "Cancel": command.Cancel, "CancelKey": command.CancelKey,
-		"Reprioritize": command.Reprioritize, "Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
+		"AttachNotify": command.AttachNotify, "Reprioritize": command.Reprioritize, "Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
 		"SetReceiver": command.SetReceiver, "Leave": command.Leave, "SetHostOff": command.SetHostOff,
 		"SetPolicy": command.SetPolicy, "SetParity": command.SetParity, "SetSetting": command.SetSetting,
 		"Checkin": command.Checkin, "Complete": command.Complete, "PublishCheckpoint": command.PublishCheckpoint,
@@ -1621,6 +1621,45 @@ func TestCommandJobResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestAttachNotifyReplay(t *testing.T) {
+	ctx := t.Context()
+	for _, project := range []string{"p", strings.Repeat("p", store.ProjectInlineLimit+1)} {
+		source := newEnv(t)
+		s := spec("work")
+		s.Project = project
+		j := source.submit(s)
+		must(t, source.q.SetReceiver(ctx, project, "done", contract.Receiver{URL: "https://example.invalid/done"}))
+		_, err := source.q.Cancel(ctx, j.ID)
+		must(t, err)
+		leader, _, _ := migrateCommands(t, source)
+		peer := forkProjection(t, leader)
+		req := command.Request{Op: command.AttachNotify, First: j.ID}
+		body := attachNotifyInput{contract.AttachNotifyRequest{Project: project, Target: "done"}, DefaultFileRetention}
+		receipt, facts := jobCommandAt(t, leader, req, body, workerChoices(leader, 2))
+		if string(receipt.Result) != fmt.Sprintf("%q", contract.CompletionID(j.ID)) {
+			t.Fatalf("attachment receipt: %s", receipt.Result)
+		}
+		in, raw := captureAdmin(t, req, body)
+		replay, _, err := peer.begin(ctx, in, bytes.NewReader(raw), facts, true)
+		must(t, err)
+		must(t, replay.publish(ctx, in, finishCommand(t, replay)))
+		if peer.data.Current() != leader.data.Current() || !reflect.DeepEqual(receipt, replay.receipt) {
+			t.Fatal("attachment replay diverged")
+		}
+		must(t, peer.data.Read(ctx, func(v *paged.View) error {
+			restored, err := loadJob(v, j.ID)
+			if err != nil {
+				return err
+			}
+			if restored.Notify != "done" {
+				t.Fatal("seed restoration lost attachment")
+			}
+			_, err = store.PagedData(v, store.CompletionDeliveries, j.ID)
+			return err
+		}))
 	}
 }
 

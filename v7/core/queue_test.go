@@ -40,6 +40,107 @@ func code(err error) string {
 	return ""
 }
 
+func TestAttachNotify(t *testing.T) {
+	for _, returned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
+			e := newEnv(t)
+			ctx := t.Context()
+			e.cfg.FileRetention = time.Hour
+			e.reopen()
+			var q contract.Queue = e.q
+			restart := func() {
+				e.reopen()
+				q = e.q
+			}
+			if returned {
+				open, _ := returnedMemberFixture(t, e.cfg)
+				m, closeMember := open()
+				q = m
+				restart = func() {
+					closeMember()
+					m, closeMember = open()
+					q = m
+				}
+			}
+			req := contract.AttachNotifyRequest{Project: "p", Target: "done"}
+			receiver := contract.Receiver{URL: "https://example.invalid/hook"}
+			must(t, q.SetReceiver(ctx, "other", "done", receiver))
+			s := spec("true")
+			s.SubmissionKey = "key"
+			submit := func() contract.Job {
+				j, err := q.Submit(ctx, contract.SubmitRequest{Spec: s})
+				must(t, err)
+				return j
+			}
+			j := submit()
+			check := func(r contract.AttachNotifyRequest, want string) {
+				t.Helper()
+				id, err := q.AttachNotify(ctx, j.ID, r)
+				if code(err) != want || want == "" && id != "job-completion/"+j.ID {
+					t.Fatalf("attach %v: %s %v, want %s", r, id, err, want)
+				}
+			}
+			check(contract.AttachNotifyRequest{Project: "other", Target: "done"}, "job_project_mismatch")
+			check(req, contract.CodeCompletionTargetUnregistered)
+			must(t, q.SetReceiver(ctx, "p", "done", contract.Receiver{URL: receiver.URL, Event: contract.EventSubmitted}))
+			check(req, contract.CodeCompletionTargetUnregistered)
+			must(t, q.SetReceiver(ctx, "p", "done", receiver))
+			for _, late := range []bool{false, true} {
+				if late {
+					s.SubmissionKey = "late"
+					j = submit()
+				} else {
+					check(req, "")
+				}
+				restart()
+				_, err := q.Cancel(ctx, j.ID)
+				must(t, err)
+				check(req, "")
+				check(contract.AttachNotifyRequest{Project: "p", Target: "different"}, "completion_target_conflict")
+				restart()
+				if replay := submit(); replay.ID != j.ID {
+					t.Fatal("key replay reran job")
+				}
+				heads, _, err := q.CompletionHeads(ctx, e.clock.Now())
+				must(t, err)
+				if len(heads) != 1 || heads[0].Payload.ID != "job-completion/"+j.ID || heads[0].ReceiverName != "done" {
+					t.Fatalf("delivery: %+v", heads)
+				}
+				must(t, q.RecordCompletionDelivery(ctx, j.ID, contract.WebhookOutcome{Fence: heads[0].Outcome.Fence, Delivered: true}))
+				check(req, "")
+				heads, _, err = q.CompletionHeads(ctx, e.clock.Now())
+				must(t, err)
+				if len(heads) != 0 {
+					t.Fatal("reattach rearmed acknowledgement")
+				}
+			}
+			s.SubmissionKey = "expired"
+			j = submit()
+			_, err := q.Cancel(ctx, j.ID)
+			must(t, err)
+			e.clock.Advance(e.cfg.FileRetention)
+			check(req, contract.CodeResultExpired)
+		})
+	}
+}
+
+func TestAttachNotifyDuringFinish(t *testing.T) {
+	e := newEnv(t)
+	must(t, e.q.SetReceiver(e.ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/hook"}))
+	j := e.submit(spec("true"))
+	ref := e.start("m", "s")
+	result := make(chan error, 1)
+	go func() { result <- e.complete("m", "s", ref, true, "", nil) }()
+	_, err := e.q.AttachNotify(e.ctx, j.ID, contract.AttachNotifyRequest{Project: "p", Target: "done"})
+	must(t, <-result)
+	must(t, err)
+	heads, _, err := e.q.CompletionHeads(e.ctx, e.clock.Now())
+	must(t, err)
+	if len(heads) != 1 || heads[0].Payload.JobID != j.ID || heads[0].Payload.State != "succeeded" {
+		t.Fatalf("delivery: %+v", heads)
+	}
+}
+
 func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
 	e := newEnv(t)
 	s := spec("echo", "hi")

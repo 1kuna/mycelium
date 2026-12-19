@@ -149,6 +149,9 @@ func (f *fakeQueue) CancelKey(ctx context.Context, project, key string) (contrac
 	return contract.Cancellation{Project: project, SubmissionKey: &key, State: "absent", WillNotRun: true, Release: &release, AcknowledgedAt: &at}, nil
 }
 
+func (f *fakeQueue) AttachNotify(ctx context.Context, id string, r contract.AttachNotifyRequest) (string, error) {
+	return contract.CompletionID(id), nil
+}
 func (f *fakeQueue) Reprioritize(ctx context.Context, id string, r contract.PriorityRequest) (contract.Job, error) {
 	return f.find(id)
 }

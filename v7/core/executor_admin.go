@@ -404,6 +404,16 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		}
 		a.key, a.value, a.semantic = first, r, [32]byte(h.Sum(nil))
 		return a, nil
+	case command.AttachNotify:
+		var r attachNotifyInput
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		a.key, a.value = first, r
+		method, canonical = "attach-notify", struct {
+			ID      string
+			Request attachNotifyInput
+		}{first, r}
 	case command.Reprioritize:
 		var r contract.PriorityRequest
 		if err := decode(&r); err != nil {
@@ -747,7 +757,7 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.custody(v, t, c, f)
 	case command.Plan:
 		return a.planning.apply(t, c, f)
-	case command.Replicas, command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.Reprioritize, command.Cancel, command.CancelKey, command.ResolveOpened:
+	case command.Replicas, command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.AttachNotify, command.Reprioritize, command.Cancel, command.CancelKey, command.ResolveOpened:
 		return a.jobs(v, t, c, f)
 	case command.SetSetting:
 		return a.write(t, c, store.Settings, a.value)

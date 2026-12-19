@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -35,14 +34,12 @@ const (
 // SourceBundle is the Files name of a frozen source bundle (prepare_source).
 const SourceBundle = ".myce-source.tar"
 
-var targetPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
-
 func notifyFlag(f *flag.FlagSet) *string {
 	return f.String("notify", os.Getenv("MYCE_NOTIFY"), "completion receiver registered for this project (defaults to MYCE_NOTIFY)")
 }
 
 func checkNotify(target string) error {
-	if target != "" && !targetPattern.MatchString(target) {
+	if target != "" && !contract.ValidReceiverName(target) {
 		return fail(exitUsage, "--notify requires a registered target name")
 	}
 	return nil

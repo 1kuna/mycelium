@@ -707,7 +707,7 @@ func restoreJobDetails(v *paged.View, j *pagedJob, includeFiles bool, prior *pag
 	if manifest == nil {
 		manifest = func(key paged.Key) (contract.FileManifest, error) { return readFileRange(v, key) }
 	}
-	if includeFiles && j.TargetRef != 0 && j.SpecRef < 1<<63 {
+	if includeFiles && j.TargetRef != 0 && j.Notify == "" {
 		var target bytes.Buffer
 		if err := v.Copy(paged.Key{Space: paged.Target, Owner: j.TargetRef}, &target); err != nil {
 			return nil, err

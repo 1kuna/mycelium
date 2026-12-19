@@ -177,8 +177,14 @@ job. Keep the IDs and use one `myce wait --summary ID1 ID2 ...` for final
 counts and failure details. Waiting and keyed replays preserve an existing
 job's receiver binding.
 
-A project
-registers its receiver once, then submits with
+To add a wake after acceptance, run `myce notify attach JOB_ID TARGET`.
+Use the parent job and a completion receiver registered in its project.
+An eligible finished job becomes due immediately. The retry window still
+starts at finish. Repeating the command returns the same `delivery_id`,
+preserves acknowledgements and leaves the job's submission key intact.
+The queue refuses a different receiver once bound.
+
+A project registers its receiver once, then submits with
 `myce run --entry NAME --notify TARGET` (or `MYCE_NOTIFY`) and keeps the
 returned job ID. The queue posts the terminal event and retries receiver
 failures with the same `delivery_id`. See the
@@ -199,8 +205,9 @@ The URL is read from stdin and is a secret: the queue stores it in queue
 state after validating its format and never returns, logs or renders it.
 Registration makes no outbound request. Running the command again
 with the same name updates the URL and clears the current retry delay for
-outstanding notifications, which keep their original `delivery_id`. A project credential with
-`control` can register only its own project's receivers.
+outstanding notifications, which keep their original `delivery_id`. The v7 queue
+requires the fleet bearer token for registration and attachment. It checks
+the receiver against the job’s project when attaching.
 
 Receivers must be HTTPS at a public address. The queue checks every delivery
 when it connects, against the address DNS returned, and refuses

@@ -851,7 +851,11 @@ func (j *PagedJob) Restore(source Job) {
 		j.DiskRetries = source.DiskRetries
 		j.RAMRetries = source.RAMRetries
 	}
-	j.Fingerprint, j.Notify = source.Fingerprint, source.Notify
+	j.Fingerprint = source.Fingerprint
+	// A later attachment belongs to the control row, outside the immutable seed.
+	if j.Notify == "" {
+		j.Notify = source.Notify
+	}
 	if !j.WorkerUpdated && j.StartBuildWait != nil {
 		j.StartBuildWait = source.StartBuildWait
 	}
