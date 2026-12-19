@@ -3530,6 +3530,12 @@
           "$ref": "#/$defs/WorkerDataCleanup",
           "x-contract": "diagnostic"
         },
+        "worker_started_at": {
+          "description": "Command start on the worker clock. The queue records receipt separately in started_at.",
+          "format": "date-time",
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
         "worker_setup": {
           "description": "Worker time from grant receipt through recording process custody, split at the end of input staging.",
           "properties": {

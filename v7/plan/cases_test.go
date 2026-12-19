@@ -649,6 +649,22 @@ func TestTailRule(t *testing.T) {
 		known(&j, "slow", 0, 60*time.Minute, 5*time.Minute, 1)
 		return j
 	}
+	t.Run("command ran before first report", func(t *testing.T) {
+		host := node("fast", 4, 32)
+		holder := cpuJob("delayed", 4, 4)
+		known(&holder, host.ID, 0, 20*time.Minute, time.Minute, 1)
+		run(&host, &holder, t0)
+		holder.Running.RunBeforeReport = 15 * time.Minute
+		host.Running[0] = *holder.Running
+		dependent := cpuJob("dependent", 1, 1)
+		dependent.Ready, dependent.Upstream = false, holder.ID
+		p := planChecked(t, snapshot([]contract.MachineView{host, slow}, holder, dependent, work("j")))
+		for _, id := range []string{"j", dependent.ID} {
+			if r := p.Reasons[id]; r.By == nil || !r.By.Equal(t0.Add(5*time.Minute)) {
+				t.Errorf("%s: want opening in five minutes, got %+v", id, r)
+			}
+		}
+	})
 	t.Run("setup still in progress", func(t *testing.T) {
 		holder := cpuJob("launching", 4, 4)
 		host := node("fast", 4, 32)

@@ -167,6 +167,8 @@ type Attempt struct {
 	GrantedAt         time.Time                    `json:"granted_at"`
 	ForecastStart     time.Time                    `json:"forecast_start,omitzero"`
 	StartedAt         *time.Time                   `json:"started_at,omitempty"`
+	WorkerStartedAt   *time.Time                   `json:"worker_started_at,omitempty"`
+	RunBeforeReport   time.Duration                `json:"run_before_report,omitempty"`
 	ExpiredAt         *time.Time                   `json:"expired_at,omitempty"`   // result authority suspended until recovery or a later offer
 	PeerOffered       bool                         `json:"peer_offered,omitempty"` // an expired attempt has a replacement offer on another machine
 	EndedAt           *time.Time                   `json:"ended_at,omitempty"`

@@ -92,6 +92,7 @@ type Job struct {
 	DeviceExclusive *bool      `json:"device_exclusive,omitempty"`
 	AssignedAt      *time.Time `json:"assigned_at,omitempty"`
 	StartedAt       *time.Time `json:"started_at,omitempty"`
+	WorkerStartedAt *time.Time `json:"worker_started_at,omitempty"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 	CancelledAt     *time.Time `json:"cancelled_at,omitempty"`
 

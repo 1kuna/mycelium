@@ -155,11 +155,17 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}}, contract.CheckinReply{Directives: []contract.Directive{d}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	// Put the simulated runtime stamp on the worker's fake clock.
+	began := h.clock.Now()
+	h.w.mu.Lock()
+	h.w.attempts[ref1].mainAt = &began
+	h.w.mu.Unlock()
+	h.clock.Advance(4 * time.Second)
 	h.cycle() // the queue re-sends start until it sees the report
 	if n := h.runner.count(); n != 1 {
 		t.Fatalf("started %d times", n)
 	}
-	if r, ok := h.report(ref1); !ok || !r.Started {
+	if r, ok := h.report(ref1); !ok || !r.Started || r.RunBeforeReport != 4*time.Second {
 		t.Fatalf("running attempt not reported: %+v", r)
 	}
 	spec := h.runner.spec(0)
