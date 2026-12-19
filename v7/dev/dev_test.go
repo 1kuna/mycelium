@@ -224,6 +224,10 @@ cat verified/r.txt
 	if err := pinned.Check(pinned.Job, body); err != nil {
 		t.Fatal(err)
 	}
+	incomplete := bytes.Replace(body, []byte(`"preparation_seconds"`), []byte(`"other_seconds"`), 1)
+	if pinned.Check(pinned.Job, incomplete) == nil {
+		t.Fatal("job schema accepted incomplete worker setup")
+	}
 	var finished contract.Job
 	if err := json.Unmarshal(body, &finished); err != nil {
 		t.Fatal(err)
