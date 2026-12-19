@@ -152,22 +152,19 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 
 // LockFiles names the files an inline lock freezes, beside the lock.
 func LockFiles(backend, lockFile string) ([]string, error) {
-	name := filepath.Base(lockFile)
-	switch {
-	case backend == "pixi" && name != "pixi.lock":
-		return nil, errors.New("pixi requires pixi.lock")
-	case backend == "pixi":
-		return []string{"pixi.lock", "pixi.toml"}, nil
-	case backend == "npm" && name != "package-lock.json":
-		return nil, errors.New("npm requires package-lock.json")
-	case backend == "npm":
-		return []string{"package-lock.json", "package.json"}, nil
-	case name == "requirements.txt" || name == "pylock.toml":
-		return []string{name}, nil
-	case name == "uv.lock" || name == "pyproject.toml":
-		return []string{"uv.lock", "pyproject.toml"}, nil
+	names, err := env.LockFiles(backend, filepath.ToSlash(lockFile))
+	if err == nil {
+		return names, nil
 	}
-	return nil, errors.New("lock_file must be uv.lock, pyproject.toml, requirements.txt, or pylock.toml")
+	switch backend {
+	case "pixi":
+		return nil, errors.New("pixi requires pixi.lock")
+	case "npm":
+		return nil, errors.New("npm requires package-lock.json")
+	case "", "uv":
+		return nil, errors.New("lock_file must be uv.lock, pyproject.toml, requirements.txt, or pylock.toml")
+	}
+	return nil, err
 }
 
 // attachLock reads a relative inline lock and its companions from the
@@ -187,6 +184,15 @@ func attachLock(e *environment, root string) error {
 		switch {
 		case optional && errors.Is(err, os.ErrNotExist):
 			return false, nil
+		case errors.Is(err, os.ErrNotExist):
+			action := "restore the file or correct environment.lock_file"
+			switch n {
+			case "uv.lock":
+				action = "run uv lock beside pyproject.toml or correct environment.lock_file"
+			case "pixi.lock":
+				action = "run pixi lock beside pixi.toml or correct environment.lock_file"
+			}
+			return false, fmt.Errorf("missing %s: %s", filepath.Join(filepath.Dir(e.LockFile), n), action)
 		case err == nil && len(b) > maxDocument:
 			err = errors.New("exceeds 1 MiB")
 		}
