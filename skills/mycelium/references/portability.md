@@ -18,6 +18,12 @@ These commands are read-only. The entry checks use `.mycelium/adapter.yaml`, inc
 
 An eligible route passes the current admission checks. A build or native check may still be pending. For a safe test input, run `myce run --entry NAME --platform PLATFORM --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
 
+A pending build can be the main environment or a sidecar. For a registered
+extension, use the reported native check command with a fresh key and an
+available host from `myce status`. Keep that key for a retry. CPU checks
+use `--gpu cpu`. For an accelerator, supply the matching device ordinal
+from that host. Skip unavailable devices and policy holds.
+
 For registered extensions and adapter variants, the summary and `--all --json`
 show parity per observed OS, architecture and platform. `recorded` means the
 project approved that kind for the extension name, across versions. Check

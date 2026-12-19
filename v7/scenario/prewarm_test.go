@@ -494,15 +494,26 @@ variants:
 	}
 	s := contract.Spec{Name: "named source environments", Project: "example", Class: "production", Extension: "source-fixture@1", WorkerData: contract.WorkerDataEphemeral}
 	j := f.submit(s)
-	for _, lock := range []string{"example @ git+", "companion @ https:"} {
+	for _, step := range []struct{ lock, prepared string }{
+		{"example @ git+", "builds on first use"},
+		{"companion @ https:", "ready"},
+	} {
 		f.until("offer the next isolated recipe", func() bool { return m.reply.Recipe != nil })
 		assertPreparation(t, f.job(j.ID), contract.EnvironmentPending)
 		recipe := m.reply.Recipe
-		if !recipe.IsolatedImage() || !strings.HasPrefix(string(recipe.Files["requirements.txt"]), lock) {
-			t.Fatalf("offered the wrong named image for %q: %+v", lock, recipe)
+		if !recipe.IsolatedImage() || !strings.HasPrefix(string(recipe.Files["requirements.txt"]), step.lock) {
+			t.Fatalf("offered the wrong named image for %q: %+v", step.lock, recipe)
 		}
 		m.ready = append(m.ready, recipe.Key)
 		m.checkin()
+		var report env.PortabilityReport
+		if err := f.c.Call(f.ctx, http.MethodPost, "/api/portability", map[string]any{"spec": s, "coverage": true}, &report); err != nil {
+			t.Fatal(err)
+		}
+		h := report.Targets[0].Hosts[0]
+		if len(h.Builds) != 2 || h.Prepared != step.prepared {
+			t.Fatalf("wrong preparation advice after %s: %+v", step.lock, h)
+		}
 		f.tick()
 	}
 	f.until("grant only after both images are ready", func() bool { return m.runs(j.ID) })
