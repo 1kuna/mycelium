@@ -548,10 +548,10 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 				h.Qualification = "no check defined"
 			} else if vt.Extension != "" {
 				h.Qualification = "checks on first use"
-				if slices.Contains(m.Ready, contract.ReadyKey(vt)) {
-					h.Qualification = "qualified"
-				} else if slices.Contains(m.Ready, contract.FailedKey(vt)) {
+				if slices.Contains(m.Ready, contract.FailedKey(vt)) {
 					h.Qualification = "failed"
+				} else if slices.Contains(m.Ready, contract.ReadyKey(vt)) {
+					h.Qualification = "qualified"
 				}
 			}
 			if !ok {

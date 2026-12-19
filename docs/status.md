@@ -152,6 +152,11 @@ Job status carries the current placement reason and the next action. Use
 `--history` to inspect retained attempt outcomes, including launch, execution
 and publication evidence. Use the idle status view for observed slot blockers.
 
+An extension can have a passing check in one environment and a later failure
+in another. A failure for the same digest, target and current fingerprints
+blocks that route until an explicit recheck passes. Check the failing job's
+environment first. Ephemeral jobs use an attempt-local home directory.
+
 ## File-store capacity refusals
 
 HTTP 507 `file_store_capacity` names the bytes needed and free above the disk

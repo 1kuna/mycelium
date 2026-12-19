@@ -385,7 +385,7 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 				Devices: []contract.Device{{ID: "xpu:0", Platform: "xpu", MemoryBytes: 24 << 30}, {ID: "xpu:1", Platform: "xpu", MemoryBytes: 24 << 30}}},
 				Sample:       contract.Sample{At: t0.Add(-time.Second)},
 				BuildCleanup: &contract.BuildCleanupHold{Cause: contract.Cause{Code: contract.CauseBuildCleanup}, Owner: contract.OwnerOperator, Next: "inspect worker logs"},
-				Ready:        []string{"qualified:d1/linux/amd64/xpu/1", "qualified:d1/linux/amd64/xpu/1/xpu:1", "check_failed:d2/linux/amd64/xpu/1/xpu:0"}},
+				Ready:        []string{"qualified:d1/linux/amd64/xpu/1", "qualified:d1/linux/amd64/xpu/1/xpu:1", "qualified:d2/linux/amd64/xpu/1/xpu:0", "check_failed:d2/linux/amd64/xpu/1/xpu:0"}},
 			{ID: "phantom", Silent: true, Inventory: contract.Inventory{Kind: contract.MachineKind{Platforms: []string{"cpu"}}}},
 		},
 		Extensions: []contract.Extension{

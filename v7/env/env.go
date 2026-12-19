@@ -1470,6 +1470,13 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		devices[d.ID] = checkFingerprint(d)
 	}
 	id := checkID(x.Digest, key, devices, r.HostFingerprint)
+	// Activations have separate pass files but share this route's failure.
+	// Serialize decisions for the same fingerprint across those activations.
+	unlock, err := c.lockKeyContext(ctx, "check/"+id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
 	if r.ExtensionCache != "" {
 		switch {
@@ -1489,20 +1496,21 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	}
 	failed := filepath.Join(c.root, failedDir, id+".json")
 	if r.Recheck {
-		// An explicit check revokes the recorded pass or failure before it runs.
-		for _, f := range []string{recorded, failed} {
-			if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
+		// Keep a prior failure authoritative through cancellation or a
+		// resource refusal. Only a completed recheck can replace it.
+		if err := os.Remove(recorded); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
-	} else if _, err := os.Stat(recorded); err == nil {
-		return nil
 	} else if b, err := os.ReadFile(failed); err == nil {
 		// Decided once: the route stays unqualified until a fingerprint, the
 		// digest or an explicit check changes (#2913).
 		var ch check
 		_ = json.Unmarshal(b, &ch)
 		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	} else if _, err := os.Stat(recorded); err == nil {
+		return nil
 	}
 	fail := func(err error) error {
 		if ctx.Err() == nil && qualificationFailure(err) {
@@ -1573,7 +1581,15 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	if err = os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
 		return err
 	}
-	return writeFile(recorded, rec)
+	if err := writeFile(recorded, rec); err != nil {
+		return err
+	}
+	if r.Recheck {
+		if err := os.Remove(failed); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // failedDir holds failed checks, outside any environment so an evicted
@@ -1664,18 +1680,29 @@ func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
 // A check recorded on a device or host whose fingerprint has since changed
 // no longer counts, passed or failed.
 func (c *Cache) Ready(inv contract.Inventory) []string {
+	blocked := map[string]bool{}
+	out := c.collectReady(inv, blocked)
+	out = slices.DeleteFunc(out, func(key string) bool { return blocked[key] })
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool) []string {
 	var out []string
 	if c.public != nil {
-		out = append(out, c.public.Ready(inv)...)
+		out = append(out, c.public.collectReady(inv, blocked)...)
 	}
 	if c.project != nil {
-		out = append(out, c.project.Ready(inv)...)
+		out = append(out, c.project.collectReady(inv, blocked)...)
 	}
 	failures, _ := filepath.Glob(filepath.Join(c.root, failedDir, "*.json"))
 	for _, f := range failures {
 		var ch check
 		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &ch) == nil && fingerprintsMatch(ch, inv) {
 			out = append(out, ch.readyKey("check_failed:"))
+			// Also suppress a host-wide warm hint from another cache.
+			blocked[ch.readyKey("qualified:")] = true
+			blocked["qualified:"+ch.Extension+"/"+ch.Variant] = true
 		}
 	}
 	passes := make(map[string][]string)
@@ -1713,8 +1740,7 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 			out = append(out, base)
 		}
 	}
-	sort.Strings(out)
-	return slices.Compact(out)
+	return out
 }
 
 const imageChecksDir = "image-checks"
