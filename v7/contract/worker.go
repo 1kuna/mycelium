@@ -135,8 +135,9 @@ type BuildTime struct {
 }
 
 type AttemptProgress struct {
-	Index  int            `json:"index"`
-	Report ProgressReport `json:"report"`
+	Index           int             `json:"index"`
+	Report          *ProgressReport `json:"report,omitempty"`
+	RunBeforeReport time.Duration   `json:"run_before_report,omitempty"`
 }
 
 // DetachEvidence leaves all current resource readings on the heartbeat.
@@ -154,9 +155,10 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 		}
 	}
 	for i, r := range bulk.Attempts {
-		if r.ApplicationProgress != nil {
-			c.Progress = append(c.Progress, AttemptProgress{i, *r.ApplicationProgress})
+		if r.ApplicationProgress != nil || r.RunBeforeReport != 0 {
+			c.Progress = append(c.Progress, AttemptProgress{Index: i, Report: r.ApplicationProgress, RunBeforeReport: r.RunBeforeReport})
 			bulk.Attempts[i].ApplicationProgress = nil
+			bulk.Attempts[i].RunBeforeReport = 0
 		}
 	}
 	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = nil, nil, nil, nil, nil
@@ -205,7 +207,14 @@ func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 				return errors.New("worker: invalid progress index")
 			}
 			last = entry.Index
-			b.Attempts[last].ApplicationProgress = &entry.Report
+			b.Attempts[last].ApplicationProgress = entry.Report
+			// Earlier workers kept elapsed time in the upload.
+			if entry.RunBeforeReport != 0 {
+				if b.Attempts[last].RunBeforeReport != 0 {
+					return errors.New("worker: conflicting command times")
+				}
+				b.Attempts[last].RunBeforeReport = entry.RunBeforeReport
+			}
 		}
 	}
 	c.BuildTimes, c.Progress = nil, nil
