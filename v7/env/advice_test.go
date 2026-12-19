@@ -140,6 +140,14 @@ func TestPortabilityByMachineKind(t *testing.T) {
 	m := &v.Machines[1]
 	m.Inventory.Devices = append(m.Inventory.Devices, contract.Device{ID: "fake:1", Platform: "fake", MemoryBytes: 8 << 30})
 	vt := contract.Variant{Extension: x.Digest, Target: x.Variants[0].Target, Cards: 1}
+	m.Ready = []string{contract.ReadyKey(vt), contract.FailedKey(vt)}
+	out, err = Portability(t.Context(), body, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.(PortabilityReport).Targets[0].Hosts[0].Qualification; got != "failed" {
+		t.Fatalf("conflicting host receipts reported %q", got)
+	}
 	m.Ready = []string{contract.ReadyKey(vt), contract.ReadyKey(vt) + "/fake:0"}
 	// A check submitted on this host would bypass the entry's placement
 	// rules. Keep the receipt visible without recommending that action.
@@ -187,7 +195,7 @@ func TestPortabilityByMachineKind(t *testing.T) {
 		}
 		switch want {
 		case "unchecked":
-			m.Ready = append(m.Ready, contract.FailedKey(vt)+"/fake:1")
+			m.Ready = append(m.Ready, contract.ReadyKey(vt)+"/fake:1", contract.FailedKey(vt)+"/fake:1")
 		case "failed":
 			m.DevicesOff = map[string]string{"fake:1": "maintenance"}
 		case "failed (unavailable)":

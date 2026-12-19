@@ -172,7 +172,7 @@ func extensionList(ctx context.Context, s stdio, a *authority, f *flag.FlagSet, 
 	if err != nil {
 		return err
 	}
-	id := deviceID(platform, device)
+	qualified := env.QualifiedExtensions(cache, platform, deviceID(platform, device), inv)
 	for _, e := range list {
 		if !slices.ContainsFunc(e.Variants, func(v contract.ExtensionVariant) bool {
 			t := v.Target
@@ -181,7 +181,7 @@ func extensionList(ctx context.Context, s stdio, a *authority, f *flag.FlagSet, 
 			continue
 		}
 		r := checkReport{e: e, platform: platform, reason: "check required"}
-		if env.Qualified(cache, e.Digest, platform, id, inv) {
+		if qualified[e.Digest] {
 			r.qualified, r.reason = true, ""
 		}
 		fmt.Fprintln(s.out, r)

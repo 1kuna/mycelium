@@ -1,7 +1,6 @@
 package env
 
 import (
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -35,29 +34,24 @@ func ReadFolder(folder string) (contract.Extension, error) {
 	return Register(contract.Extension{Files: files})
 }
 
-// Qualified reports whether a check of the extension digest passed in the
-// environment cache at root (a worker's CacheRoot/environments) for
-// platform, on device for an accelerator (its ID, such as xpu:0).
-func Qualified(root, digest, platform, device string, inv contract.Inventory) bool {
-	records, _ := filepath.Glob(filepath.Join(root, envsDir, "*", ".myce-checks", "*.json"))
-	for _, f := range records {
-		dir := filepath.Dir(filepath.Dir(f))
-		if m, err := readMarker(dir); err != nil || m.Key != filepath.Base(dir) || m.needsWheelCheck() || !m.currentBuild() {
+// QualifiedExtensions reads all image scopes once, using the same current
+// fingerprints and failure precedence as the worker's check-in.
+func QualifiedExtensions(root, platform, device string, inv contract.Inventory) map[string]bool {
+	cache := NewWithProjectWheels(root, nil, nil, nil, nil)
+	result := map[string]bool{}
+	for _, key := range cache.Ready(inv) {
+		route, ok := strings.CutPrefix(key, "qualified:")
+		if !ok {
 			continue
 		}
-		var c check
-		if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &c) != nil || c.Extension != digest {
+		parts := strings.Split(route, "/")
+		if len(parts) < 5 || parts[3] != platform {
 			continue
 		}
-		if parts := strings.Split(c.Variant, "/"); len(parts) < 3 || parts[2] != platform {
-			continue
-		}
-		if !fingerprintsMatch(c, inv) {
-			continue
-		}
-		if _, ok := c.Devices[device]; ok && len(c.Devices) == 1 || platform == "cpu" && len(c.Devices) == 0 {
-			return true
+		if platform == "cpu" && len(parts) == 5 && parts[4] == "0" ||
+			len(parts) == 6 && parts[4] == "1" && parts[5] == device {
+			result[parts[0]] = true
 		}
 	}
-	return false
+	return result
 }

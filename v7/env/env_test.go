@@ -693,7 +693,7 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 		t.Fatal("one card qualified the entire host")
 	}
 	inv.Devices[1].Identity = "pci-c"
-	if slices.Contains(c.Ready(inv), qualified) || Qualified(c.root, x.Digest, "fake", card.ID, inv) {
+	if slices.Contains(c.Ready(inv), qualified) || QualifiedExtensions(c.root, "fake", card.ID, inv)[x.Digest] {
 		t.Fatal("another physical card inherited a check at the same ordinal")
 	}
 	inv.Devices[1] = card
@@ -706,7 +706,7 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	missing.Variants = slices.Clone(x.Variants)
 	missing.Variants[0].Check = nil
 	withoutCheck.Extension = &missing
-	if err := c.qualify(t.Context(), withoutCheck, contract.Activation{}, io.Discard); err == nil {
+	if err := c.qualify(t.Context(), c, withoutCheck, contract.Activation{}, io.Discard); err == nil {
 		t.Fatal("explicit check passed without a qualification command")
 	}
 	// An extension check job (Recheck) runs the check again all the same.
@@ -821,6 +821,105 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 	}
 	if slices.ContainsFunc(c.Ready(contract.Inventory{}), func(k string) bool { return strings.HasPrefix(k, "qualified:") }) {
 		t.Fatal("failed check qualified")
+	}
+}
+
+// A second activation can fail the automatic check while the explicit
+// check's original environment still has its own pass.
+func TestQualificationAcrossActivations(t *testing.T) {
+	x := fixtureExtension(t, `test -z "$FAIL_CHECK" && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	v := x.Variants[0]
+	c, runner, _ := newCache(t)
+	card := contract.Device{ID: "fake:0", Identity: "left", Platform: "fake"}
+	peer := contract.Device{ID: "fake:1", Identity: "right", Platform: "fake"}
+	inv := contract.Inventory{Devices: []contract.Device{card, peer}}
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, JobEnv: attemptEnv(t, x)}
+	for _, d := range []contract.Device{peer, card} {
+		req.Devices = []contract.Device{d}
+		act, err := c.Prepare(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Release(act.Key)
+	}
+	other := req
+	other.JobEnv = func(act contract.Activation) map[string]string {
+		env := req.JobEnv(act)
+		env["FAIL_CHECK"] = "1"
+		return env
+	}
+	other.PrivateRoot = t.TempDir()
+	if _, err := c.Prepare(t.Context(), other); !errors.Is(err, ErrQualification) {
+		t.Fatalf("private check: %v", err)
+	}
+	variant := contract.Variant{Extension: x.Digest, Target: v.Target, Cards: 1}
+	base := contract.ReadyKey(variant)
+	verify := func(pass bool) {
+		t.Helper()
+		ready := c.Ready(inv)
+		if slices.Contains(ready, base) != pass || slices.Contains(ready, base+"/"+card.ID) != pass ||
+			slices.Contains(ready, contract.FailedKey(variant)+"/"+card.ID) == pass ||
+			!slices.Contains(ready, base+"/"+peer.ID) || QualifiedExtensions(c.root, "fake", card.ID, inv)[x.Digest] != pass {
+			t.Fatalf("want first card pass=%t and healthy sibling, got %v", pass, ready)
+		}
+	}
+	verify(false)
+	// A fresh cache object must reach the same decision after restart.
+	c = New(c.root, nil, runner).(*Cache)
+	verify(false)
+	if _, err := c.Prepare(t.Context(), req); !errors.Is(err, ErrQualification) {
+		t.Fatalf("old cache bypassed failed check: %v", err)
+	}
+	private := req
+	private.PrivateRoot = t.TempDir()
+	if _, err := c.Prepare(t.Context(), private); !errors.Is(err, ErrQualification) {
+		t.Fatalf("private cache bypassed failed check: %v", err)
+	}
+	recheck := req
+	recheck.Recheck = true
+	c.run = refusedCheck{runner, contract.ErrLaunchRAM}
+	if _, err := c.Prepare(t.Context(), recheck); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("expected RAM refusal: %v", err)
+	}
+	verify(false)
+	c.run = runner
+	recheck.PrivateRoot = t.TempDir()
+	if _, err := c.Prepare(t.Context(), recheck); err != nil {
+		t.Fatal(err)
+	}
+	// The private pass clears the failure. The refused host recheck
+	// removed its own pass, so that activation must check again.
+	ready := c.Ready(inv)
+	if slices.Contains(ready, contract.FailedKey(variant)+"/"+card.ID) || slices.Contains(ready, base+"/"+card.ID) {
+		t.Fatalf("private pass should leave host unchecked: %v", ready)
+	}
+	act, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Release(act.Key)
+	verify(true)
+	other.AttemptOnly = true
+	other.PrivateRoot = t.TempDir()
+	if _, err := c.Prepare(t.Context(), other); !errors.Is(err, ErrQualification) {
+		t.Fatalf("attempt-only check: %v", err)
+	}
+	verify(true)
+
+	// Concurrent first uses of another activation share a single verdict.
+	before := len(runner.started())
+	activation := contract.Activation{Dir: t.TempDir()}
+	done := make(chan error, 2)
+	for range 2 {
+		go func() { done <- c.qualify(t.Context(), c, req, activation, io.Discard) }()
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if calls := len(runner.started()) - before; calls != 1 {
+		t.Fatalf("ran %d checks for one activation", calls)
 	}
 }
 

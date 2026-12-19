@@ -161,10 +161,10 @@ func reports(v contract.View, m contract.MachineView, platform, device string) [
 		r := extensionReport{Device: device, Host: m.ID, Target: &t, Name: e.Name, Version: e.Version, Digest: e.Digest,
 			Platform: platform, Work: "extension:" + e.Name, Fingerprint: m.Inventory.Fingerprint}
 		switch {
-		case has("qualified"):
-			r.Setup, r.Qualified, r.CheckState = true, true, "succeeded"
 		case has("check_failed"):
 			r.CheckState, r.Reason = "failed", reasonCheckFailed
+		case has("qualified"):
+			r.Setup, r.Qualified, r.CheckState = true, true, "succeeded"
 		default:
 			r.Reason = reasonUnchecked
 		}
