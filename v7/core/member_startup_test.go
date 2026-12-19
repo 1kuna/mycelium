@@ -570,3 +570,73 @@ func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
 		t.Fatalf("lost device evidence after restart: %+v", starts)
 	}
 }
+
+// Price the producer's accepted cache receipt before either worker sends
+// another inventory. A cold tie would select the alphabetically first peer.
+func TestReturnedMemberProducerLocality(t *testing.T) {
+	t.Run("scalar", func(t *testing.T) { testReturnedProducer(t, false) })
+	t.Run("gather", func(t *testing.T) { testReturnedProducer(t, true) })
+}
+
+func testReturnedProducer(t *testing.T, gather bool) {
+	e := newEnv(t)
+	ctx := t.Context()
+	open, generation := returnedMemberFixture(t, e.cfg)
+	m, _ := open()
+	report := workerRound(1)
+	report.TerminalGeneration, report.ControlBytes = generation.Generation, contract.ControlBytes
+	peer := report
+	peer.Machine, peer.Ledger = "alternate", "peer"
+	_, err := m.Checkin(ctx, peer)
+	must(t, err)
+	check := func() contract.CheckinReply {
+		t.Helper()
+		report.Sample.At, report.Sample.Sequence = e.clock.Now(), report.Round
+		r, err := m.Checkin(ctx, report)
+		must(t, err)
+		report.Round++
+		return r
+	}
+	check()
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	produce := spec("produce")
+	produce.AllowedMachines = []string{report.Machine}
+	produce.Outputs = map[string]string{"out": "out"}
+	source := "out"
+	if gather {
+		produce.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "part"}}}
+		source = "part/out"
+	}
+	parent, err := m.Submit(ctx, contract.SubmitRequest{Spec: produce})
+	must(t, err)
+	consume := spec("consume")
+	consume.After = &contract.PieceDependency{Job: parent.ID, Outputs: map[string]string{"in": source}}
+	child, err := m.Submit(ctx, contract.SubmitRequest{Spec: consume})
+	must(t, err)
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	report.Staged = check().Offers
+	start := find(check(), contract.ActStart)
+	producerID := parent.ID
+	if gather {
+		producerID = parent.FanOut.Children[0]
+	}
+	if start == nil || start.Ref.Job != producerID {
+		t.Fatal("missing producer")
+	}
+	output := ref(123)
+	e.blobs.add(output)
+	code := 0
+	must(t, m.Complete(ctx, contract.AttemptResult{
+		Ref: start.Ref, Machine: report.Machine, Session: report.Session, Released: true,
+		Success: true, Outcome: contract.OutcomeAccepted, ExitCode: &code,
+		Outputs: contract.FileManifest{"out": output}, OutputsCached: true,
+	}))
+	e.clock.Advance(time.Second)
+	must(t, m.Tick(ctx))
+	v, err := m.View(ctx)
+	must(t, err)
+	if len(v.Plan.Starts) != 1 || v.Plan.Starts[0].Job != child.ID || v.Plan.Starts[0].Machine != report.Machine {
+		t.Fatalf("expected child on producer before inventory: %+v reasons %+v", v.Plan.Starts, v.Plan.Reasons)
+	}
+}

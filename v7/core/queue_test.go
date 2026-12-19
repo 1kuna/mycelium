@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1096,8 +1097,21 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	pieceA := pj.FanOut.Children[0]
 	for i := 0; i < 3 && e.job(pj.ID).State != contract.StateSucceeded; i++ {
 		r := e.start("m1", "s1")
-		if err := e.complete("m1", "s1", r, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
-			t.Fatal(err)
+		code := 0
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{
+			Ref: r, Machine: "m1", Session: "s1", Released: true, Success: true, ExitCode: &code,
+			Outputs: contract.FileManifest{"out.txt": ref(7)}, OutputsCached: true, Run: time.Minute,
+		}))
+		if r.Job == pieceA {
+			m := e.q.snapshot().Machines[0]
+			key := contract.FileKey(ref(7))
+			if !m.RecentInputs[key] || slices.Contains(m.Cached, key) {
+				t.Fatal("expected transfer credit without disk credit")
+			}
+			e.checkin("m1", "s1")
+			if e.q.snapshot().Machines[0].RecentInputs[key] {
+				t.Fatal("result hint survived the next cache inventory")
+			}
 		}
 		got := e.job(cj.ID)
 		if a := e.job(pieceA); (got.Dependency.State == "ready") != (a.State == contract.StateSucceeded) {
@@ -1109,6 +1123,51 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	}
 	if got := e.job(pj.ID); got.State != contract.StateSucceeded || len(got.OutputRefs) != 2 || got.OutputRefs["a/out.txt"] != ref(7) {
 		t.Fatalf("parent %s outputs %v", got.State, got.OutputRefs)
+	}
+}
+
+func TestGatherPricesOnlyMappedPiecesOnTheirWorkers(t *testing.T) {
+	e := newEnv(t)
+	s := spec("split")
+	s.Outputs = map[string]string{"out.txt": "out.txt"}
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}, {Key: "other"}}}
+	parent := e.submit(s)
+	gather := spec("gather")
+	gather.After = &contract.PieceDependency{Job: parent.ID, Outputs: map[string]string{"first": "a/out.txt", "second": "b/out.txt"}}
+	child := e.submit(gather)
+	workers := []string{"m1", "m2", "m3"}
+	for _, id := range workers {
+		e.checkin(id, id)
+	}
+	e.tick()
+	expected := map[string]map[string]bool{}
+	for _, id := range workers {
+		d := find(e.checkin(id, id), contract.ActStart)
+		if d == nil {
+			t.Fatalf("no piece on %s", id)
+		}
+		index := slices.Index(parent.FanOut.Children, d.Ref.Job)
+		if d.Launch.CacheOutputs != (index < 2) {
+			t.Errorf("piece %d cache request = %t", index, d.Launch.CacheOutputs)
+		}
+		output := ref(index + 1)
+		if index < 2 {
+			expected[id] = map[string]bool{contract.FileKey(output): true}
+		}
+		e.blobs.add(output)
+		code := 0
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{
+			Ref: d.Ref, Machine: id, Session: id, Released: true, Success: true, ExitCode: &code,
+			Outputs: contract.FileManifest{"out.txt": output}, OutputsCached: d.Launch.CacheOutputs,
+		}))
+	}
+	if got := e.job(child.ID); got.Dependency.State != "ready" {
+		t.Fatalf("gather dependency: %+v", got.Dependency)
+	}
+	for _, m := range e.q.snapshot().Machines {
+		if !maps.Equal(m.RecentInputs, expected[m.ID]) {
+			t.Errorf("worker %s has hints %v, expected %v", m.ID, m.RecentInputs, expected[m.ID])
+		}
 	}
 }
 

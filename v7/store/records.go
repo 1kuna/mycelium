@@ -131,6 +131,7 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	CacheOutputs         bool              `json:"cache_outputs,omitempty"`
 	DeviceIdentities     map[string]string `json:"device_identities,omitempty"`
 	PipelineFingerprints map[string]string `json:"pipeline_fingerprints,omitempty"`
 
@@ -314,10 +315,19 @@ func (t *Tx) ExtensionsInRegistrationOrder(fn func(contract.Extension)) error {
 	})
 }
 
+// CachedResult identifies an accepted execution and, for a gather, the
+// piece whose outputs are addressed through the logical parent.
+type CachedResult struct {
+	contract.AttemptRef
+	Parent string `json:"parent,omitempty"`
+	Piece  string `json:"piece,omitempty"`
+}
+
 // Machine is a machine's durable identity and operator state. Live readings
 // stay in memory.
 type Machine struct {
-	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"`
+	CachedResults        []CachedResult `json:"cached_results,omitempty"` // transfer hints until the next inventory
+	InteractiveReserveGB uint64         `json:"interactive_reserve_gb,omitempty"`
 
 	ID             string             `json:"id"`
 	Session        string             `json:"session,omitempty"`

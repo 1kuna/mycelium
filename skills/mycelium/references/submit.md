@@ -227,7 +227,9 @@ count allows the whole family to run as capacity permits.
 Pieces run in parallel across every machine that fits, and a failed piece
 doesn't stop the others. `after:` starts a stage when its parent's outputs are
 accepted and receives them by digest. A failed producer fails waiting
-consumers. A cancelled producer cancels them. Submit every stage you know about now. See
+consumers. A cancelled producer cancels them. Submit known stages together so workers can cache
+outputs for waiting stages. Leave placement open to let the queue weigh
+transfer savings against waiting for the producer’s machine. See
 [pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces).
 
 After comparing outputs on a new machine kind (OS, architecture, platform),

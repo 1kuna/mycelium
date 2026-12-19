@@ -249,6 +249,10 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			changed = len(w.machines) != 0
 			return nil
 		}
+		if len(rec.CachedResults) > 0 {
+			rec = w.machine(c.Machine)
+			rec.CachedResults = nil
+		}
 		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
 		w.checkinEvidence = c.Sample
 		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
@@ -1445,8 +1449,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	v = placement.VariantForInventory(v, mv.Inventory)
 	s := j.Spec
 	l := contract.Launch{
-		PlannedOn: a.PlannedOn,
-		Ref:       a.Ref, Project: s.Project, Class: s.Class, Priority: j.Priority, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
+		CacheOutputs: a.CacheOutputs,
+		PlannedOn:    a.PlannedOn,
+		Ref:          a.Ref, Project: s.Project, Class: s.Class, Priority: j.Priority, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, DeviceIdentities: a.DeviceIdentities, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
