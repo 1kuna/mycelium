@@ -79,7 +79,7 @@ func TestCommandAuthority(t *testing.T) {
 	for i := range authority.NumMethod() {
 		name := authority.Method(i).Name
 		switch name {
-		case "FetchLaunch", "FetchDetails", "FetchDemand", "ConfirmDemand", "IdleRelease", "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
+		case "FetchLaunch", "FetchDetails", "FetchPrefetch", "FetchDemand", "ConfirmDemand", "IdleRelease", "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
 			"Receiver", "CompletionHeads", "FailedCompletions", "SubmissionHeads", "FailedSubmissions",
 			"HostState", "Policy", "Parity", "Setting", "EventSequence", "Events", "IndexedFile", "OldestFiles":
 			continue
