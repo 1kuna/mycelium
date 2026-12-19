@@ -78,7 +78,12 @@ func (e durationErrors) String() string {
 	return fmt.Sprintf("%d known, MAE %.3fs", e.known, e.absolute/float64(e.known))
 }
 
-func replayDurations(t *testing.T, dir string, first paged.Root, from time.Time, baseline *learn.State, opening replayCursor) error {
+type replayHistory struct {
+	prior    *learn.State
+	retained []contract.Observation
+}
+
+func replayDurations(t *testing.T, dir string, first paged.Root, from time.Time, baseline replayHistory, opening replayCursor) error {
 	return paged.ReadBackup(t.Context(), dir, func(v *paged.View) error {
 		last := v.Root()
 		if last.Cluster != first.Cluster || last.Sequence <= first.Sequence {
@@ -107,7 +112,7 @@ type durationReport struct {
 	frozen, rolling, newlyKnown durationErrors
 }
 
-func (r *durationReport) read(v *paged.View, baseline *learn.State, opening replayCursor) error {
+func (r *durationReport) read(v *paged.View, baseline replayHistory, opening replayCursor) error {
 	var end replayCursor
 	if err := end.read(v); err != nil {
 		return err
@@ -163,25 +168,33 @@ func (r *durationReport) read(v *paged.View, baseline *learn.State, opening repl
 	return nil
 }
 
-func (r *durationReport) compare(baseline *learn.State, runs []replayRun, opening int64) {
+func (r *durationReport) compare(baseline replayHistory, runs []replayRun, opening int64) {
 	// Only accepted results advance the learner's command duration.
 	results := slices.Clone(runs)
 	slices.SortFunc(results, func(a, b replayRun) int { return cmp.Compare(a.accepted, b.accepted) })
 	slices.SortFunc(runs, func(a, b replayRun) int { return cmp.Compare(a.grant, b.grant) })
-	rolling := baseline.Clone()
+	// Ledger order determines visibility. BuildCommitted orders all visible
+	// samples by timestamp, including those retained at the opening root.
+	visible := slices.Clip(baseline.retained)
+	frozen := learn.BuildCommitted(baseline.prior, visible)
+	rolling := frozen
 	for _, run := range runs {
 		if run.grant <= opening {
 			r.earlier++
 			continue
 		}
+		before := len(visible)
 		for len(results) > 0 && results[0].accepted < run.grant {
-			rolling.Fold([]contract.Observation{results[0].result}, nil)
+			visible = append(visible, results[0].result)
 			results = results[1:]
+		}
+		if len(visible) != before {
+			rolling = learn.BuildCommitted(baseline.prior, visible)
 		}
 		o := run.result
 		input := contract.EstimateInput{Job: o.Job, Work: o.Work}
 		m := contract.MachineView{ID: o.Machine, Inventory: contract.Inventory{Kind: o.Platform}}
-		initial := baseline.Estimate(input, run.variant, m).Duration
+		initial := frozen.Estimate(input, run.variant, m).Duration
 		latest := rolling.Estimate(input, run.variant, m).Duration
 		if initial == contract.Unknown {
 			r.newlyKnown.add(latest, o.Run)
@@ -206,22 +219,41 @@ func TestReplayDurationCausality(t *testing.T) {
 	// The first result was stamped before the concurrent grant, but
 	// committed after it. Only the later grant may learn from it.
 	first.result.At = t0.Add(9 * time.Second)
-	report.compare(base, []replayRun{later, concurrent, first}, 0)
+	report.compare(replayHistory{prior: base}, []replayRun{later, concurrent, first}, 0)
 	if report.frozen.known != 0 || report.newlyKnown.known != 1 || report.newlyKnown.absolute != 4 || len(base.Routes) != 0 {
 		t.Fatalf("report %+v prior routes %d", report, len(base.Routes))
 	}
 	// A grant from the opening projection can teach later grants but
 	// cannot be scored using the history after its own grant.
 	report = durationReport{}
-	report.compare(base, []replayRun{first, later}, first.grant)
+	report.compare(replayHistory{prior: base}, []replayRun{first, later}, first.grant)
 	if report.earlier != 1 || report.newlyKnown.known != 1 || report.newlyKnown.absolute != 4 {
 		t.Fatalf("already running at opening: %+v", report)
+	}
+	// Two visible results committed in reverse timestamp order. Production
+	// weights them by timestamp, keeping commit order only for ties.
+	slow := run("slow", 2, 102)
+	slow.result.At = first.result.At.Add(-time.Second)
+	next := run("next", 103, 163)
+	expected := learn.BuildCommitted(base, []contract.Observation{first.result, slow.result})
+	want := expected.Estimate(contract.EstimateInput{Job: "next", Work: "same"}, v, contract.MachineView{ID: "host"}).Duration
+	report = durationReport{}
+	report.compare(replayHistory{prior: base}, []replayRun{next, slow, first}, 0)
+	if report.newlyKnown.known != 1 || report.newlyKnown.absolute != (want-next.result.Run).Abs().Seconds() {
+		t.Fatalf("out-of-order completion: %+v, want prediction %v", report, want)
+	}
+	// The same ordering applies when the first sample was still retained
+	// at the opening root and the second arrived afterward.
+	report = durationReport{}
+	report.compare(replayHistory{retained: []contract.Observation{first.result}}, []replayRun{next, slow}, first.accepted)
+	if report.earlier != 1 || report.newlyKnown.known != 0 || report.rolling.absolute != (want-next.result.Run).Abs().Seconds() {
+		t.Fatalf("out-of-order across opening: %+v", report)
 	}
 	// Compare both estimators on the same jobs once history exists.
 	prior := run("prior", -30, -10)
 	base.Fold([]contract.Observation{prior.result}, nil)
 	report = durationReport{}
-	report.compare(base, []replayRun{first, later}, 0)
+	report.compare(replayHistory{prior: base}, []replayRun{first, later}, 0)
 	if report.frozen.known != 2 || report.rolling.known != 2 || report.frozen.absolute != 16 ||
 		report.rolling.absolute >= report.frozen.absolute || report.newlyKnown.known != 0 {
 		t.Fatalf("matched forecasts: %+v", report)
@@ -264,11 +296,11 @@ func TestReplayDurationProjection(t *testing.T) {
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		var report durationReport
 		var incomplete durationReport
-		err := incomplete.read(v, new(learn.State), replayCursor{})
+		err := incomplete.read(v, replayHistory{}, replayCursor{})
 		if err == nil || !strings.Contains(err.Error(), "incomplete replay window") {
 			t.Fatalf("window missing a folded result: %v", err)
 		}
-		if err := report.read(v, source.q.learned, replayCursor{observations: 1}); err != nil {
+		if err := report.read(v, replayHistory{prior: source.q.learned}, replayCursor{observations: 1}); err != nil {
 			return err
 		}
 		if report.accepted != 3 || report.earlier != 0 || report.newlyKnown.known != 1 || report.newlyKnown.absolute != 0 {

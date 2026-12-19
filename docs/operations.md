@@ -1258,9 +1258,10 @@ To measure command duration prediction, also set
 `MYCE_PLANNER_REPLAY_END_DIR` to a later closed projection of the same
 cluster. Use a pair a day apart, within record retention. The test reports
 mean absolute error in seconds for accepted attempts granted in the window.
-It compares opening history with history updated in queue ledger order.
+It compares opening history with history updated at each grant.
 Only acceptances committed before a grant can teach that grant, even when
-timestamps arrive out of order. Both use the recorded route. Newly predictable
+timestamps arrive out of order. The production learner weights visible samples
+by timestamp with commit order breaking ties. Both use the recorded route. Newly predictable
 runs have a separate count and error. Attempts already granted at the
 opening can teach later predictions and are counted separately.
 
