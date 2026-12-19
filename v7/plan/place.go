@@ -155,7 +155,7 @@ func (p *pass) place(j *job) {
 			detail = placement + ". " + detail
 		}
 		if !b.fits {
-			detail += ". Also waiting for " + short(b)
+			detail += ". Also waiting for " + strings.TrimPrefix(short(b), "needs ")
 		}
 		p.out.Reasons[id] = p.reason(contract.ReasonBehindHigher, b.m.v.ID, &by, detail)
 		return
@@ -367,7 +367,13 @@ func short(r *route) string {
 		if r.width == 1 {
 			cards = "card"
 		}
-		return fmt.Sprintf("%d free %s %s", r.width, r.v.Target.Platform, cards)
+		if r.j.v.LegacyPlan {
+			return fmt.Sprintf("%d free %s %s", r.width, r.v.Target.Platform, cards)
+		}
+		if pin := r.j.v.PinDevice; pin != "" {
+			return "needs capacity on pinned device " + pin
+		}
+		return fmt.Sprintf("needs capacity on %d %s %s", r.width, r.v.Target.Platform, cards)
 	}
 	return "the whole host"
 }
