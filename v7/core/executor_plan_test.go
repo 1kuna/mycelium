@@ -675,6 +675,23 @@ func TestCommandPreparationDemand(t *testing.T) {
 	}
 }
 
+func isolatedStagingSpec(t *testing.T) contract.Spec {
+	t.Helper()
+	s := spec("fixture")
+	s.Environment = contract.Environment{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{}}
+	for _, name := range []string{"pyproject.toml", "uv.lock"} {
+		raw, err := os.ReadFile(filepath.Join("..", "env", "testdata", "uv-locks", "registry", name))
+		must(t, err)
+		s.Environment.Files[name] = raw
+	}
+	lock := string(s.Environment.Files["uv.lock"])
+	lock = strings.Replace(lock, "size = 25901", "size = 178956970", 1)
+	const root = "\n\n[[package]]\nname = \"environment-fixture\""
+	const wheel = `wheels = [{ url = "https://example.org/docopt-0.6.2-py3-none-win_amd64.whl", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491", size = 1431655765 }]`
+	s.Environment.Files["uv.lock"] = []byte(strings.Replace(lock, root, "\n"+wheel+root, 1))
+	return s
+}
+
 func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 	const gib = 1 << 30
 	e := testExecutor(t, t.TempDir())
@@ -695,18 +712,7 @@ func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 		return checkinCommand(t, e, c, 2)
 	}
 	report()
-	s := spec("fixture")
-	s.Environment = contract.Environment{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{}}
-	for _, name := range []string{"pyproject.toml", "uv.lock"} {
-		raw, err := os.ReadFile(filepath.Join("..", "env", "testdata", "uv-locks", "registry", name))
-		must(t, err)
-		s.Environment.Files[name] = raw
-	}
-	lock := string(s.Environment.Files["uv.lock"])
-	lock = strings.Replace(lock, "size = 25901", "size = 178956970", 1)
-	const root = "\n\n[[package]]\nname = \"environment-fixture\""
-	const wheel = `wheels = [{ url = "https://example.org/docopt-0.6.2-py3-none-win_amd64.whl", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491", size = 1431655765 }]`
-	s.Environment.Files["uv.lock"] = []byte(strings.Replace(lock, root, "\n"+wheel+root, 1))
+	s := isolatedStagingSpec(t)
 	jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
 	report()
 	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
@@ -762,6 +768,27 @@ func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 	if full.Recipe == nil || full.Recipe.Key != recipe.Key || full.Recipe.BuildDisk(nil) != 10*gib ||
 		full.Recipe.AllPlatformStagingEstimate != 0 {
 		t.Fatalf("older binary did not receive the same image at the 10 GiB reservation: %+v", full.Recipe)
+	}
+
+	// The sole queued build has no live grant or protected opening to
+	// bring its staging key into the worker's delivery snapshot.
+	c.PreviousSession, c.Session = c.Session, "measured"
+	c.Sample.Disk[0].RoomBytes = 8 * gib
+	upload := stagingUploader(t, e)
+	stagingRoot, err := contract.PublishStaging(map[string]uint64{recipe.Key: 3 * gib}, upload)
+	must(t, err)
+	bulk := c.DetachEvidence()
+	bulk.StagingRoot = &stagingRoot
+	raw, err := json.Marshal(bulk)
+	must(t, err)
+	version, err := upload(raw)
+	must(t, err)
+	c.Evidence = &version
+	report()
+	c.PreviousSession = ""
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	if measured := report(); measured.Recipe == nil || measured.Recipe.Key != recipe.Key {
+		t.Fatalf("delivery lost the measured 6 GiB reservation: %+v", measured.Recipe)
 	}
 }
 

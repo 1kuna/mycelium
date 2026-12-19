@@ -704,27 +704,11 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 	if err != nil || q == nil {
 		return seq, err
 	}
-	// The worker snapshot can reference immutable staging pages. Resolve
-	// only keys used by this submission, after compilation and outside q.mu.
-	q.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
-		variants, err := environment.Variants(s, ext)
-		if err != nil {
-			return nil, err
-		}
-		keys := stagingKeys(map[string][]contract.Variant{"": variants})
-		if len(keys) == 0 {
-			return variants, nil
-		}
-		for _, host := range q.machines {
-			if host.stagingRoot != nil {
-				err = m.exec.data.Read(ctx, func(v *paged.View) error {
-					return materializeStagingKeys(v, q, keys, nil)
-				})
-				break
-			}
-		}
-		return variants, err
-	}
+	q.cfg.Variants = q.submissionCompiler(func(keys []string) error {
+		return m.exec.data.Read(ctx, func(v *paged.View) error {
+			return materializeStagingKeys(v, q, keys, nil)
+		})
+	})
 	if r.Spec.Pipeline != nil {
 		_, files, findings := q.preparePipeline(ctx, a, func(int) string { return "" })
 		return seq, contract.ValidationErrors(findings, q.statAll(ctx, "pipeline.files", false, files))

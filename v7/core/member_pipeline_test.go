@@ -15,6 +15,7 @@ import (
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/internal/paged"
 )
@@ -26,6 +27,49 @@ func TestReturnedMemberPipeline(t *testing.T) {
 	t.Run("failure and cancellation", func(t *testing.T) {
 		testReturnedMemberPipeline(t, true)
 	})
+}
+
+func TestReturnedMemberPipelineMeasuredStaging(t *testing.T) {
+	e := newEnv(t)
+	open, generation := returnedMemberFixture(t, e.cfg)
+	m, _ := open()
+	ctx := t.Context()
+	stage := isolatedStagingSpec(t)
+	variants, err := environment.Variants(stage, nil)
+	must(t, err)
+	key := variants[0].Environment.ImageKey
+	root, err := contract.PublishStaging(map[string]uint64{key: 3 << 30}, func(raw []byte) (contract.WorkerVersion, error) {
+		return m.PublishEvidence(ctx, raw)
+	})
+	must(t, err)
+	report := workerRound(1)
+	report.Inventory.ResidentStages = true
+	report.Inventory.WheelImages, report.Inventory.IsolatedEnvironmentBuilds = true, "ready"
+	report.Sample.DiskAt = t0
+	report.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
+		TotalBytes: 48 << 30, FreeBytes: 48 << 30, RoomBytes: 8 << 30, LentBytes: 8 << 30}}
+	report.SetupPermits = 1
+	report.TerminalGeneration, report.ControlBytes = generation.Generation, contract.ControlBytes
+	bulk := report.DetachEvidence()
+	bulk.StagingRoot = &root
+	raw, err := json.Marshal(bulk)
+	must(t, err)
+	version, err := m.PublishEvidence(ctx, raw)
+	must(t, err)
+	report.Evidence = &version
+	_, err = m.Checkin(ctx, report)
+	must(t, err)
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+
+	// Both request validation and commit must price the measured 6 GiB
+	// build instead of rejecting the 10 GiB cold estimate.
+	pipeline := contract.Spec{Name: "measured", Project: "p", SubmissionKey: "measured",
+		Pipeline: &contract.PipelineSpec{
+			Stages: []contract.PipelineStage{{Name: "stage", Job: stage, Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}},
+			Tasks:  []contract.PipelineTask{{Key: "item"}},
+		}}
+	_, err = m.Submit(ctx, contract.SubmitRequest{Spec: pipeline})
+	must(t, err)
 }
 
 func TestReturnedMemberPipelineProductionRank(t *testing.T) {
