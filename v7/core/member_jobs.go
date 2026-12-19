@@ -352,6 +352,42 @@ type attachNotifyInput struct {
 }
 
 func (m *Member) AttachNotify(ctx context.Context, id string, r contract.AttachNotifyRequest) (string, error) {
+	// Check existing replacements against the committed delivery index outside
+	// the writer. A concurrent replacement still suppresses the original POST.
+	if err := m.bulkRead(ctx, func(v *paged.View) error {
+		idx := &m.exec.deliveries
+		links, err := idx.replacements.read(v, store.Jobs, idx.replacementJob)
+		if err != nil {
+			return err
+		}
+		cutoff := m.clock.Now().Add(-max(m.config.FileRetention, contract.WebhookRetention))
+		for _, link := range links {
+			if link.id != id || link.finished != nil && link.finished.Before(cutoff) {
+				continue
+			}
+			j, err := loadControl(v, id)
+			if errors.Is(err, paged.ErrMissing) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if j.Notify != "" || j.TargetRef != 0 {
+				return nil
+			}
+			matches, err := j.projectMatches(v, r.Project)
+			if err != nil {
+				return err
+			}
+			if matches {
+				return supersededCompletion()
+			}
+			break
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
 	var delivery string
 	input := attachNotifyInput{r, m.config.FileRetention}
 	err := m.request(ctx, command.Request{Op: command.AttachNotify, First: id}, input, 0, false, receiptValue(&delivery))

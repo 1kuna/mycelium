@@ -92,6 +92,7 @@ and a completion receiver registered in its project. The queue schedules an
 eligible finished job immediately. The original finish time sets the retry
 deadline. Repeating the command returns the same `delivery_id` and preserves
 any acknowledgement. A different receiver is refused.
+If a job was superseded, attach to the replacement job for its completion.
 
 ### On a wake
 

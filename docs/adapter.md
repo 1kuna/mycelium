@@ -182,6 +182,7 @@ Use the parent job and a completion receiver registered in its project.
 An eligible finished job becomes due immediately. The retry window still
 starts at finish. Repeating the command returns the same `delivery_id`,
 preserves acknowledgements and leaves the job's submission key intact.
+If a job was superseded, attach to the replacement job for its completion.
 The queue refuses a different receiver once bound.
 
 A project registers its receiver once, then submits with

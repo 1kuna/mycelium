@@ -114,6 +114,17 @@ func TestAttachNotify(t *testing.T) {
 					t.Fatal("reattach rearmed acknowledgement")
 				}
 			}
+			s.SubmissionKey, s.Supersedes = "replace-acknowledged", j.ID
+			submit()
+			check(req, "")
+			s.SubmissionKey, s.Supersedes = "original", ""
+			j = submit()
+			s.SubmissionKey, s.Supersedes = "replacement", j.ID
+			submit()
+			restart()
+			check(contract.AttachNotifyRequest{Project: "other", Target: "done"}, "job_project_mismatch")
+			check(req, "completion_superseded")
+			s.Supersedes = ""
 			s.SubmissionKey = "expired"
 			j = submit()
 			_, err := q.Cancel(ctx, j.ID)

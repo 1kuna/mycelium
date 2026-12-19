@@ -37,6 +37,10 @@ func checkAttachment(j *store.Job, r contract.AttachNotifyRequest, projectMatche
 	return nil
 }
 
+func supersededCompletion() error {
+	return apiErr(409, "completion_superseded", "this job's completion was superseded; attach to the replacement job")
+}
+
 func (q *Queue) AttachNotify(ctx context.Context, id string, r contract.AttachNotifyRequest) (string, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -49,6 +53,19 @@ func (q *Queue) AttachNotify(ctx context.Context, id string, r contract.AttachNo
 		return "", err
 	}
 	if j.Notify == "" {
+		cutoff := q.clock.Now().Add(-max(q.resultRetention(), contract.WebhookRetention))
+		if err := local.read(func(tx *store.Tx) error {
+			replaced, err := tx.CompletionSuperseded(j.ID, cutoff)
+			if err != nil {
+				return err
+			}
+			if replaced {
+				return supersededCompletion()
+			}
+			return nil
+		}); err != nil {
+			return "", err
+		}
 		if err := local.checkCompletionTarget(j.Spec.Project, r.Target); err != nil {
 			return "", err
 		}
