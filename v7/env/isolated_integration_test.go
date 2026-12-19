@@ -659,6 +659,14 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 		r.IsolatedStagingBytes(0), r.IsolatedStagingBytes(measured), sweep.first)
 }
 
+// Both payloads exceed the 513 MiB cold volume. Leave room for filesystem
+// metadata on the successful path: fuse2fs can exhaust a 768 MiB backing
+// file before writing 700 MiB, and a 1172 MiB file before writing 1100 MiB.
+const (
+	narrowLoanScratch  = 640 << 20
+	allPlatformScratch = 896 << 20
+)
+
 func stagingFillRunner(scratch int64) *stepRunner {
 	runner := &stepRunner{}
 	runner.install = func(spec contract.ProcessSpec) error {
@@ -721,7 +729,7 @@ func TestIsolatedFilteredRetryWithinLoan(t *testing.T) {
 	root := t.TempDir()
 	const lent = 1536 << 20
 	cache := func() *Cache {
-		return newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(700<<20), contract.SystemClock{})
+		return newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(narrowLoanScratch), contract.SystemClock{})
 	}
 	req := contract.EnvRequest{Recipe: r}
 	_, err := cache().preparePublic(t.Context(), req)
@@ -766,14 +774,14 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 	if all.Key != r.Key || all.IsolatedStagingBytes(0) != 1172<<20 || r.IsolatedStagingBytes(0) != 513<<20 {
 		t.Fatalf("expected the same image at 1172 MiB all-platform and 513 MiB native")
 	}
-	baseline := newCacheAt(t.TempDir(), files.NewSweeper(lent), stagingFillRunner(1100<<20), contract.SystemClock{})
+	baseline := newCacheAt(t.TempDir(), files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
 	act, err := baseline.preparePublic(t.Context(), contract.EnvRequest{Recipe: all})
 	if err != nil {
 		t.Fatalf("the all-platform build must fit the reservation: %v", err)
 	}
 	baseline.Release(act.Key)
 	root := t.TempDir()
-	c := newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(1100<<20), contract.SystemClock{})
+	c := newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
 	req := contract.EnvRequest{Recipe: r}
 	_, err = c.preparePublic(t.Context(), req)
 	var failure *contract.CauseError
@@ -785,7 +793,7 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("overflow left its stage: %v", err)
 	}
-	c = newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(1100<<20), contract.SystemClock{})
+	c = newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(allPlatformScratch), contract.SystemClock{})
 	corrected := r.IsolatedStagingBytes(c.measuredBytes(r.Key))
 	act, err = c.preparePublic(t.Context(), req)
 	if err != nil || act.Key != r.Key {

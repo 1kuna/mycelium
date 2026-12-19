@@ -641,6 +641,10 @@ func TestSchedulingModel(t *testing.T) {
 		f.until("small batch jobs run beside resident interactive server", func() bool {
 			return m.runs(small1.ID) && m.runs(small2.ID)
 		})
+		// The last start arrived in a check-in reply. Report it running and
+		// replan before asking which resident holds the experiment's RAM.
+		m.checkin()
+		f.tick()
 		if h := f.job(exp.ID).Hold; h == nil || !strings.Contains(h.Detail, srv.ID) {
 			t.Fatalf("waiting big experiment hold %+v should name interactive resident %s", h, srv.ID)
 		}
