@@ -195,7 +195,8 @@ depend on a whole producer by omitting `after.piece`.
 
 Submit the producer, then each later stage in the same project with `after:`.
 When a dependent stage is waiting before the producer gets a grant, a
-worker with room can cache the outputs locally. The queue still publishes
+worker with room can cache the outputs locally. For a whole fan-out, only
+pieces named by the output mapping receive that request. The queue still publishes
 the files and weighs saved transfer time against other eligible workers’
 predicted finish times. Ephemeral jobs use private staging.
 Use the full producer job ID. The queue starts a

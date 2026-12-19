@@ -157,7 +157,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeAccepted:
 		if a.CacheOutputs && res.OutputsCached && !q.legacyPlacement {
 			m := w.machine(a.Machine)
-			m.CachedResults = append(slices.Clip(m.CachedResults), a.Ref)
+			m.CachedResults = append(slices.Clip(m.CachedResults), store.CachedResult{
+				AttemptRef: a.Ref, Parent: j.Parent, Piece: j.Piece,
+			})
 		}
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
 		q.finish(w, j, contract.StateSucceeded, "", "")
