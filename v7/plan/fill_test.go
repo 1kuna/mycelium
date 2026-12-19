@@ -350,6 +350,67 @@ func TestHolderAfterSharedPeerLeaves(t *testing.T) {
 			}
 		}
 	})
+	t.Run("same pass setup permits solo progress", func(t *testing.T) {
+		host := node("a", 8, 64, card{"cuda:0", "cuda", 24})
+		host.SetupPermits = 3
+		waiting := cardJob("waiting", "cuda", 1, 1, 2, 6)
+		slow := e
+		slow.Setup = 10 * time.Second
+		waiting.Estimates = map[contract.RouteKey]contract.Estimate{key: slow}
+		next := cardJob("next", "cuda", 1, 1, 2, 6)
+		next.Estimates = map[contract.RouteKey]contract.Estimate{key: e}
+		s := snapshot([]contract.MachineView{host}, waiting, next)
+		p := newPass(&s)
+		machine := p.byID[host.ID]
+		r := p.routeNow(p.jobs[waiting.ID], 0, machine)
+		p.take(r, r.devices)
+		for _, setup := range []time.Duration{0, 6 * time.Second} {
+			estimate := e
+			estimate.Setup = setup
+			next.Estimates[key] = estimate
+			r = p.routeNow(p.jobs[next.ID], 0, machine)
+			want := 8 * time.Second
+			if setup > 0 {
+				want = 20 * time.Second // four solo seconds, then half a shared run
+			}
+			if r.est.Duration != want {
+				t.Errorf("setup %v: run %v, want %v", setup, r.est.Duration, want)
+			}
+		}
+	})
+	t.Run("earliest command wins across three grants", func(t *testing.T) {
+		for _, setup := range []time.Duration{2 * time.Second, 7 * time.Second, contract.Unknown} {
+			host := node("a", 8, 64, card{"cuda:0", "cuda", 24})
+			host.SetupPermits = 3
+			running := j
+			run(&host, &running, t0.Add(-4*time.Second), "cuda:0")
+			peer := cardJob("peer", "cuda", 1, 1, 2, 6)
+			known(&peer, host.ID, 0, time.Minute, time.Second, 1)
+			run(&host, &peer, t0, "cuda:0")
+			host.Running[1].Launching = true
+			host.Running[1].ForecastStart = t0.Add(6 * time.Second)
+			peer.Running = &host.Running[1]
+			next := cardJob("next", "cuda", 1, 1, 2, 6)
+			estimate := e
+			estimate.Setup = setup
+			next.Estimates = map[contract.RouteKey]contract.Estimate{key: estimate}
+			s := snapshot([]contract.MachineView{host}, running, peer, next)
+			p := newPass(&s)
+			machine := p.byID[host.ID]
+			first := machine.holders[0]
+			r := p.routeNow(p.jobs[next.ID], 0, machine)
+			p.take(r, r.devices)
+			want := 4 * time.Second
+			if setup == contract.Unknown {
+				want = 16 * time.Second
+			} else if setup < want {
+				want = 10 * time.Second
+			}
+			if !first.end.Equal(t0.Add(want)) {
+				t.Errorf("setup %v: remaining %v, want %v", setup, first.end.Sub(t0), want)
+			}
+		}
+	})
 	t.Run("peer joins after seven solo seconds", func(t *testing.T) {
 		host := node("a", 8, 64, card{"cuda:0", "cuda", 16})
 		running := j

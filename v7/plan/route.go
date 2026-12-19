@@ -491,12 +491,28 @@ func (m *machine) devicePeers(id string, gone gone) int {
 	return n
 }
 
-func (r *route) priceDevice(g gone) {
+func (r *route) priceDevice(g gone, start time.Time) {
 	if r.est.DeviceTiming.Shared == 0 || len(r.devices) != 1 || r.wholeDev {
 		return
 	}
-	r.peers = r.m.devicePeers(r.devices[0], g)
-	r.est = deviceEstimate(r.est, r.peers)
+	if r.j.v.LegacyPlan || r.est.DeviceTiming.Solo <= 0 {
+		r.peers = r.m.devicePeers(r.devices[0], g)
+		r.est = deviceEstimate(r.est, r.peers)
+		return
+	}
+	first, peers := r.m.commandPeers(r.devices[0], nil, g, start)
+	r.peers = peers
+	r.est = deviceEstimate(r.est, peers)
+	if peers == 0 || r.est.Setup == contract.Unknown {
+		return
+	}
+	command := start.Add(r.est.Setup)
+	if !first.Before(command.Add(r.est.DeviceTiming.Solo)) {
+		r.est = deviceEstimate(r.est, 0)
+	} else if first.After(command) {
+		h := holder{start: command}
+		r.est = h.progress(r.est, first, true)
+	}
 }
 
 func deviceEstimate(e contract.Estimate, peers int) contract.Estimate {
@@ -644,11 +660,11 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	}
 	if bfSet != nil {
 		r.devices = bfSet
-		r.priceDevice(g)
+		r.priceDevice(g, start)
 		return nil, true
 	}
 	r.devices = tried
-	r.priceDevice(g)
+	r.priceDevice(g, start)
 	return first.refused, false
 }
 
@@ -661,7 +677,7 @@ type fenceCheck struct {
 // The selected cards already fit the route, now or after forecast
 // releases. Only a live start can compete with the opening prefix.
 func (p *pass) checkFences(r *route, start time.Time, g gone) fenceCheck {
-	r.priceDevice(g)
+	r.priceDevice(g, start)
 	m, yield := r.m, r.j.yield
 	openings := r.fits && len(p.claims) > 0 && p.limit(r.j) == ""
 	if !openings && len(m.fences) == 0 && yield == nil {

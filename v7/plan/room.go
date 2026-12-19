@@ -64,6 +64,7 @@ type device struct {
 // holder is an attempt that withholds room: a live attempt or one of this
 // pass's starts.
 type holder struct {
+	peerStart time.Time     // earliest competing command, zero when alone
 	start     time.Time     // observed or forecast process start
 	overlap   time.Duration // shared time through the last sample
 	job       *job          // nil when the attempt's job is not in the snapshot
@@ -277,40 +278,62 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	h.start = start
 	if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 && len(h.devices) == 1 && !h.wholeDev {
-		through := m.v.Sample.At
-		if through.IsZero() || through.After(p.now) {
-			through = p.now
+		if h.job.v.LegacyPlan {
+			e = h.progress(e, m.sampleThrough(p.now), m.devicePeers(h.devices[0], nil) > 1)
+		} else {
+			h.peerStart, _ = m.commandPeers(h.devices[0], h, nil, p.now)
+			e = h.deviceProgress(e, m.sampleThrough(p.now), p.now)
 		}
-		e = m.deviceProgress(h, e, through, p.now)
 	}
 	h.forecastEnd(e, p.now)
 }
 
-// The worker measures overlap between commands. A peer holds memory
-// during setup, but the current command can still make solo progress.
-func (m *machine) deviceProgress(h *holder, e contract.Estimate, through, now time.Time) contract.Estimate {
-	if h.job.v.LegacyPlan {
-		return h.progress(e, through, m.devicePeers(h.devices[0], nil) > 1)
+func (m *machine) sampleThrough(now time.Time) time.Time {
+	if at := m.v.Sample.At; !at.IsZero() && at.Before(now) {
+		return at
 	}
+	return now
+}
+
+// A reservation holds memory during setup. Only a future command start
+// provides evidence of solo time. Live peers may still await describe.
+func (m *machine) commandPeers(id string, self *holder, gone gone, now time.Time) (time.Time, int) {
 	var first time.Time
+	count := 0
 	for _, peer := range m.holders {
-		if peer == h || !slices.Contains(peer.devices, h.devices[0]) || peer.a.Exited {
+		if peer == self || (gone != nil && gone(peer)) || !slices.Contains(peer.devices, id) {
 			continue
 		}
-		// Without a future start we cannot count on any solo time.
-		start := peer.a.ForecastStart
-		if !peer.a.Launching || !start.After(now) {
-			return h.progress(e, through, true)
+		start := peer.start
+		if a := peer.a; a != nil {
+			if a.Exited {
+				continue
+			}
+			start = now
+			if a.Launching {
+				start = a.ForecastStart
+			}
 		}
-		if first.IsZero() || start.Before(first) {
+		if start.Before(now) {
+			start = now
+		}
+		if count == 0 || start.Before(first) {
 			first = start
 		}
+		count++
+	}
+	return first, count
+}
+
+func (h *holder) deviceProgress(e contract.Estimate, through, now time.Time) contract.Estimate {
+	if !h.peerStart.IsZero() && !h.peerStart.After(now) {
+		return h.progress(e, through, true)
 	}
 	solo := h.progress(e, through, false)
-	if first.IsZero() || !first.Before(h.start.Add(solo.Duration)) {
+	if h.peerStart.IsZero() || !h.peerStart.Before(h.start.Add(solo.Duration)) {
 		return solo
 	}
-	return h.progress(e, first, true)
+	return h.progress(e, h.peerStart, true)
 }
 
 // Convert only the time spent at the other speed. A change in occupancy
@@ -762,6 +785,11 @@ func (p *pass) trackStart(r *route, h *holder) {
 	if r.est.Setup != contract.Unknown {
 		h.start = p.now.Add(r.est.Setup)
 		h.forecastEnd(r.est, p.now)
+		if !r.j.v.LegacyPlan && len(h.devices) == 1 && !h.wholeDev {
+			h.peerStart, _ = m.commandPeers(h.devices[0], h, nil, p.now)
+		}
+	}
+	if !r.j.v.LegacyPlan || !h.start.IsZero() {
 		p.updateSharing(m, h)
 	}
 	m.sortHolders()
@@ -770,14 +798,18 @@ func (p *pass) trackStart(r *route, h *holder) {
 }
 
 // A new grant can slow an existing holder even when the new job itself
-// has no measurements. Update the first peer before sorting release times.
+// has no measurements. A later grant can finish setup first.
 func (p *pass) updateSharing(m *machine, added *holder) {
 	for _, id := range added.devices {
-		if m.devicePeers(id, nil) != 2 {
+		if added.job.v.LegacyPlan && m.devicePeers(id, nil) != 2 {
 			continue
 		}
+		start := maxTime(p.now, added.start)
 		for _, h := range m.holders {
-			if h == added || len(h.devices) != 1 || h.devices[0] != id || h.wholeDev || !h.end.After(added.start) {
+			if h == added || len(h.devices) != 1 || h.devices[0] != id || h.wholeDev || !h.end.After(start) {
+				continue
+			}
+			if !h.peerStart.IsZero() && !start.Before(h.peerStart) {
 				continue
 			}
 			var vi int
@@ -788,7 +820,12 @@ func (p *pass) updateSharing(m *machine, added *holder) {
 			}
 			e := p.estimate(h.job, vi, m)
 			if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 {
-				h.forecastEnd(h.progress(e, added.start, true), p.now)
+				if added.job.v.LegacyPlan {
+					h.forecastEnd(h.progress(e, added.start, true), p.now)
+				} else {
+					h.peerStart = start
+					h.forecastEnd(h.deviceProgress(e, m.sampleThrough(p.now), p.now), p.now)
+				}
 			}
 		}
 	}
