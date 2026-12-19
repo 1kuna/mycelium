@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -464,12 +465,52 @@ func pieceNumber(f *contract.FanOut, key string) uint64 {
 	return 0
 }
 
+// submissionReader collapses runs of formatting whitespace before the
+// decoder charges its window. Keep one separator so invalid tokens like
+// 1 2 cannot turn into 12. Quoted values pass through byte for byte.
+type submissionReader struct {
+	src                    io.Reader
+	quoted, escaped, space bool
+}
+
+func (r *submissionReader) Read(p []byte) (int, error) {
+	for {
+		n, err := r.src.Read(p)
+		kept := 0
+		for _, ch := range p[:n] {
+			if r.quoted {
+				switch {
+				case r.escaped:
+					r.escaped = false
+				case ch == '\\':
+					r.escaped = true
+				case ch == '"':
+					r.quoted = false
+				}
+			} else {
+				space := ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t'
+				if space && r.space {
+					continue
+				}
+				r.space = space
+				r.quoted = ch == '"'
+			}
+			p[kept] = ch
+			kept++
+		}
+		if kept > 0 || n == 0 || err != nil {
+			return kept, err
+		}
+	}
+}
+
 func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body io.Reader) (*adminCommand, error) {
 	// Check the exact bytes decoded, including padding, even if the
 	// underlying ReaderAt changes after the transport pass.
 	h := sha256.New()
 	h.Write(fields)
-	source := &io.LimitedReader{R: io.TeeReader(body, h), N: 32 * paged.PageSize}
+	formatted := &submissionReader{src: bufio.NewReaderSize(io.TeeReader(body, h), paged.PageSize)}
+	source := &io.LimitedReader{R: formatted, N: 32 * paged.PageSize}
 	d := json.NewDecoder(source)
 	d.DisallowUnknownFields()
 	tok, err := d.Token()

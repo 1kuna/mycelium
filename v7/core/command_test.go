@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -945,6 +946,31 @@ func checkPools(t *testing.T, e *executor) {
 	}
 }
 
+func TestSubmissionWhitespace(t *testing.T) {
+	// Split escapes and separators across reads, including invalid
+	// adjacent tokens that stripping all whitespace would join.
+	for input, want := range map[string]string{
+		`["a  \"  b\\",  1]`: `["a  \"  b\\", 1]`,
+		`[1  2]`:             `[1 2]`,
+		`[tr  ue]`:           `[tr ue]`,
+	} {
+		r := &submissionReader{src: iotest.OneByteReader(strings.NewReader(input))}
+		got, err := io.ReadAll(r)
+		must(t, err)
+		if string(got) != want {
+			t.Fatalf("read %q as %q, want %q", input, got, want)
+		}
+	}
+	body := []byte("{  \"name\":\"job\"}")
+	req := command.Request{Op: command.Submit, Body: bytes.NewReader(body), Length: int64(len(body))}
+	in, _ := captureAdmin(t, req, nil)
+	body[2] = '\t'
+	_, err := decodeSubmission(t.Context(), in, nil, bytes.NewReader(body))
+	if !errors.Is(err, command.ErrIntegrity) {
+		t.Fatalf("altered padding: %v", err)
+	}
+}
+
 func TestCommandJobFanout(t *testing.T) {
 	compareJobFanout(t, 17, 4, 128<<10)
 }
@@ -956,7 +982,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 			dir := t.TempDir()
 			e := testExecutor(t, dir)
 			commandBase(t, e)
-			s := spec("split")
+			s := spec("split", "keep  spaces, \"quotes\" and \\slashes")
 			s.SubmissionKey = "batch"
 			s.FanOut = &contract.FanOut{}
 			s.Files = contract.FileManifest{}
@@ -979,7 +1005,16 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 				}
 			}
 			req := command.Request{Op: command.Submit, Epoch: 1, RetryID: "create"}
-			in, raw := captureAdmin(t, req, s)
+			body, err := json.Marshal(s)
+			must(t, err)
+			if !large {
+				// Wire formatting can exceed the decode window inside a
+				// single value. Replay and the standalone oracle must agree.
+				pad := bytes.Repeat([]byte(" \n\t"), paged.PageSize*12)
+				body = bytes.Replace(body, []byte(`"run":{`), append([]byte(`"run":{`), pad...), 1)
+			}
+			req.Body, req.Length = bytes.NewReader(body), int64(len(body))
+			in, raw := captureAdmin(t, req, nil)
 			if large && len(raw) < minBytes {
 				t.Fatal("short shared manifest")
 			}
