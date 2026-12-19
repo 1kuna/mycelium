@@ -785,7 +785,7 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView, o
 				return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 			}
 			if a.Unsent {
-				q.withdrawGrant(w, a, nil)
+				q.withdrawGrant(w, a, nil, "saved variant unavailable")
 			}
 			return nil
 		}
@@ -1023,16 +1023,30 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		}
 		lostRAMLimit := a.MemorySources["ram"] == contract.MemoryHardLimit &&
 			(d.Launch.MemoryLimit != a.Expected["ram"] || !inv.EnforcesColdRAMLimit(d.Launch.Variant))
-		if a.Session != c.Session || a.Stop != nil || rec.Off != "" || rec.Leaving ||
-			rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || mv.CustodyIncomplete ||
-			lostRAMLimit ||
-			d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy) {
-			q.withdrawGrant(w, a, nil)
+		var withdrawn string
+		switch {
+		case a.Session != c.Session:
+			withdrawn = "worker session changed"
+		case a.Stop != nil:
+			withdrawn = "stop: " + string(a.Stop.Cause)
+		case rec.Off != "" || rec.Leaving:
+			withdrawn = "worker off or leaving"
+		case rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost:
+			withdrawn = "worker cannot enforce the interactive reserve"
+		case mv.CustodyIncomplete:
+			withdrawn = contract.ReasonCustodyUnconfirmed
+		case lostRAMLimit:
+			withdrawn = "worker cannot enforce the granted RAM limit"
+		case d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy):
+			withdrawn = "start deadline passed"
+		}
+		if withdrawn != "" {
+			q.withdrawGrant(w, a, nil, withdrawn)
 			continue
 		}
 		if !allowsEnvironment(&inv, d.Launch.Variant) || (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
 			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
-			q.withdrawGrant(w, a, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady})
+			q.withdrawGrant(w, a, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, contract.CauseEnvironmentNotReady)
 			continue
 		}
 		// A stale report or the initial
@@ -1057,7 +1071,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 				if diskShort {
 					cause = &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}
 				}
-				q.withdrawGrant(w, a, cause)
+				q.withdrawGrant(w, a, cause, deficit)
 				continue
 			}
 		} else if !delivery.ResendFits(a.Expected, a.Whole, a.Devices) {
@@ -1093,13 +1107,18 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 
 // A lost reply can leave an offered attempt running. Only a never-sent
 // grant is safe to release immediately and replan without a worker receipt.
-func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, cause *contract.Cause) {
+func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, cause *contract.Cause, why string) {
 	if !a.Unsent {
 		return
 	}
 	wa := w.attempt(store.AttemptID(a.Ref))
 	wa.Released = true
 	q.endAttempt(w, wa, contract.OutcomePlanned, cause, nil, nil)
+	// This is a queue decision, not a worker fault. Preserve the original
+	// ledger for replicated replay and any intervening pause or cancellation.
+	if j := w.jobOr(a.Ref.Job); !q.legacyPlacement && j != nil && j.Attempt == a.Ref.Attempt && j.State == contract.StateQueued {
+		w.note(j.ID, "grant withdrawn before delivery: "+why)
+	}
 }
 
 func awaitingRAM(m *store.Machine, s contract.Sample) bool {

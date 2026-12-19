@@ -150,7 +150,10 @@ be traced to one side.
 
 Job status carries the current placement reason and the next action. Use
 `--history` to inspect retained attempt outcomes, including launch, execution
-and publication evidence. Use the idle status view for observed slot blockers.
+and publication evidence. A queued entry with `grant withdrawn before delivery`
+records why the queue withdrew that reservation before offering it to the
+worker. Check the attempt number and release evidence when counting starts.
+Use the idle status view for observed slot blockers.
 
 ## File-store capacity refusals
 

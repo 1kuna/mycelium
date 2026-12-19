@@ -178,6 +178,22 @@ func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {
 				if reply := report(); len(reply.Offers) != 0 || find(reply, contract.ActStart) != nil {
 					t.Fatalf("delivered grants after containment disappeared: %+v", reply)
 				}
+				for _, start := range p.Starts {
+					must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+						j, err := loadControl(v, start.Job)
+						if err != nil {
+							return err
+						}
+						page, err := (queueView{pin: v}).ledger(start.Job, j.Queued, 0, -1, 10)
+						if err != nil {
+							return err
+						}
+						if last := page.Entries[len(page.Entries)-1]; !strings.Contains(last.Reason, "RAM limit") {
+							t.Fatalf("missing withdrawal reason: %+v", last)
+						}
+						return nil
+					}))
+				}
 				return
 			}
 			permits := 0
