@@ -15,6 +15,9 @@ func TestPipelineProductionFencesThreeCardsWhileStopsRelease(t *testing.T) {
 	host.devices = append(slices.Clone(host.devices),
 		contract.Device{ID: "xpu:2", Platform: "xpu", Selector: "2", Fingerprint: "x2", MemoryBytes: 24 * gib},
 		contract.Device{ID: "xpu:3", Platform: "xpu", Selector: "3", Fingerprint: "x3", MemoryBytes: 24 * gib})
+	for i := range host.devices {
+		host.devices[i].Identity = "slot-" + host.devices[i].Selector
+	}
 	f := newFleet(t, host)
 	m := f.m[f.order[0]]
 	stage := sized(gpu("resident", 4), 2)

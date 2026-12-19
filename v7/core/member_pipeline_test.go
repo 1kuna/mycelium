@@ -268,6 +268,15 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 		}
 		_, err = m.SetPolicy(ctx, []byte(DefaultPolicy), 1)
 		must(t, err)
+		_, err = m.SetHostOff(ctx, contract.HostOff{Machine: first.Machine, Off: true})
+		must(t, err)
+		reply, err = apiClient.PullPipeline(ctx, contract.PipelinePull{PipelineWorker: first, Ready: contract.PipelineReady{Protocol: 1, MaxItems: 3}})
+		must(t, err)
+		if !reply.Drain || len(reply.Tasks) != 0 {
+			t.Fatalf("resident pulled new items during maintenance: %+v", reply)
+		}
+		_, err = m.SetHostOff(ctx, contract.HostOff{Machine: first.Machine})
+		must(t, err)
 	}
 	upstream := pull(first, 2)
 	second := start(true)

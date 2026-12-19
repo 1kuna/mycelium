@@ -91,6 +91,17 @@ items. A finished stage retires its resident. Use the stage job's ordinary
 stage's environment lock, and model data with file refs or pinned model
 snapshots.
 
+Before issuing another batch, the queue checks host and device maintenance,
+the device identities and fingerprints recorded at grant, and current policy. If the
+route is unavailable, the resident finishes its issued leases and drains.
+Remaining items can run on another eligible resident. Use `myce host off --stop`
+to interrupt current work through the normal move path.
+
+Accelerator stages require both fields in worker inventory. Linux CUDA
+fingerprints include the GPU UUID. On devices that report only a slot and
+model or driver details, identical replacements can look the same. Drain
+the device before hardware maintenance.
+
 ## Mailbox protocol 1
 
 The worker creates `$MYCE_SCRATCH_DIR/pipeline`. Publish JSON by writing a

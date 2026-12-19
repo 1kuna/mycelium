@@ -2140,6 +2140,27 @@ func TestProductionParityOnConcreteKind(t *testing.T) {
 
 func TestExtensionDeviceHold(t *testing.T) {
 	m := node("a", 8, 32, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
+	t.Run("resident requires an identifiable card", func(t *testing.T) {
+		host := m
+		host.Inventory.ResidentStages = true
+		host.Inventory.Devices = slices.Clone(m.Inventory.Devices)
+		host.Inventory.Devices[0].Identity = ""
+		host.Inventory.Devices[1].Identity = "right"
+		for i := range host.Inventory.Devices {
+			host.Inventory.Devices[i].Fingerprint = "model"
+		}
+		job := cardJob("resident", "cuda", 1, 1, 1, 4)
+		job.ResidentStage = true
+		job.PinDevice = "cuda:0"
+		s := snapshot([]contract.MachineView{host}, job)
+		if st := startOf(planChecked(t, s), job.ID); st != nil {
+			t.Fatalf("offered unidentified device: %+v", st)
+		}
+		s.Jobs[0].PinDevice = ""
+		if st := startOf(planChecked(t, s), job.ID); st == nil || !slices.Equal(st.Devices, []string{"cuda:1"}) {
+			t.Fatalf("missed identified sibling: %+v", st)
+		}
+	})
 	m.Inventory.Devices[0].Identity = "left"
 	m.Inventory.Devices[1].Identity = "right"
 	digest := strings.Repeat("a", 64)

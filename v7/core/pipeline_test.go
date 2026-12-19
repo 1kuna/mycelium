@@ -14,6 +14,51 @@ import (
 )
 
 func TestResidentPipelineLeaseCustody(t *testing.T) {
+	for _, change := range []string{"host off", "device off", "card remapped", "same slot new UUID", "qualification window"} {
+		t.Run(change, func(t *testing.T) {
+			e, inv, _ := wholeDeviceFixture(t)
+			inv.Devices[0].Fingerprint = "model GPU-first driver 1"
+			f := pipelineOn(e, 2, 0, *inv)
+			lease := f.pull(f.worker).Tasks[0]
+			switch change {
+			case "card remapped", "same slot new UUID":
+				f.inventory.Devices = slices.Clone(f.inventory.Devices)
+				if change == "card remapped" {
+					f.inventory.Devices[0].Identity = "second"
+				} else {
+					f.inventory.Devices[0].Fingerprint = "model GPU-second driver 1"
+				}
+				f.checkin("m1", "initial", "", running(f.worker.Replica))
+			case "qualification window":
+				doc := "version: 1\nextension_device_holds:\n- {machine: m1, identity: original, qualification_only: true, digest: " + strings.Repeat("a", 64) + "}\n"
+				_, err := e.q.SetPolicy(e.ctx, []byte(doc), 0)
+				must(t, err)
+			default:
+				off := contract.HostOff{Machine: "m1", Off: true}
+				if change == "device off" {
+					off.Device = "cuda:0"
+				}
+				_, err := e.q.SetHostOff(e.ctx, off)
+				must(t, err)
+			}
+			if got := f.pull(f.worker); got.Drain || len(got.Cancel) != 0 || len(got.Tasks) != 1 || got.Tasks[0].Ref != lease.Ref {
+				t.Fatalf("lost issued lease: %+v", got)
+			}
+			f.finish(f.worker, lease.Ref, "")
+			if got := f.pull(f.worker); !got.Drain || len(got.Tasks) != 0 {
+				t.Fatalf("ineligible resident accepted another task: %+v", got)
+			}
+			if change == "device off" {
+				must(t, e.complete("m1", f.worker.Session, f.worker.Replica, true, contract.OutcomeAccepted, nil))
+				next := f.start("m2")
+				batch := f.pull(next)
+				if len(batch.Tasks) != 1 || batch.Tasks[0].Key == lease.Key || batch.Tasks[0].Ref.Attempt != 1 {
+					t.Fatalf("wrong replacement batch: %+v", batch)
+				}
+				f.finish(next, batch.Tasks[0].Ref, "")
+			}
+		})
+	}
 	t.Run("migration retains item custody in control reads", func(t *testing.T) {
 		f := newPipelineFixture(t, 2)
 		lease := f.pull(f.worker).Tasks[0]
@@ -91,7 +136,9 @@ func TestResidentPipelineLeaseCustody(t *testing.T) {
 		}
 	})
 	t.Run("restart and worker rebind", func(t *testing.T) {
-		f := newPipelineFixture(t, 2)
+		e, inv, _ := wholeDeviceFixture(t)
+		inv.Devices[0].Fingerprint = "model GPU-first driver 1"
+		f := pipelineOn(e, 2, 0, *inv)
 		lease := f.pull(f.worker).Tasks[0]
 		f.e.reopen()
 		r := running(f.worker.Replica)
@@ -106,6 +153,9 @@ func TestResidentPipelineLeaseCustody(t *testing.T) {
 			t.Fatalf("restart changed the resident's leased task: %+v", got)
 		}
 		f.finish(f.worker, lease.Ref, "")
+		if next := f.pull(f.worker); next.Drain || len(next.Tasks) != 1 || next.Tasks[0].Ref == lease.Ref {
+			t.Fatalf("same card lost its resident across rebind: %+v", next)
+		}
 		f.e.reopen()
 		if j := f.e.job(lease.Ref.Job); j.State != contract.StateSucceeded || j.Pipeline.Attempts[0].DeletedAt == nil {
 			t.Fatalf("rebound worker did not settle task: %+v", j.Pipeline)
@@ -213,10 +263,11 @@ func TestResidentPipelineLeaseCustody(t *testing.T) {
 }
 
 type pipelineFixture struct {
-	e      *env
-	parent string
-	worker contract.PipelineWorker
-	ready  contract.PipelineReady
+	inventory contract.Inventory
+	e         *env
+	parent    string
+	worker    contract.PipelineWorker
+	ready     contract.PipelineReady
 }
 
 func newPipelineFixture(t *testing.T, tasks int) *pipelineFixture {
@@ -224,7 +275,10 @@ func newPipelineFixture(t *testing.T, tasks int) *pipelineFixture {
 }
 
 func pipelineFixtureWithInput(t *testing.T, tasks, size int) *pipelineFixture {
-	e := newEnv(t)
+	return pipelineOn(newEnv(t), tasks, size, inventory)
+}
+
+func pipelineOn(e *env, tasks, size int, inv contract.Inventory) *pipelineFixture {
 	stage := spec("resident")
 	stage.Outputs = map[string]string{"out": "file"}
 	s := contract.Spec{Name: "synthetic pipeline", Project: "p", SubmissionKey: "pipeline", Pipeline: &contract.PipelineSpec{
@@ -240,18 +294,21 @@ func pipelineFixtureWithInput(t *testing.T, tasks, size int) *pipelineFixture {
 	}
 	parent := e.submit(s)
 	e.blobs.add(ref(10))
-	f := &pipelineFixture{e: e, parent: parent.ID, ready: contract.PipelineReady{Protocol: 1, MaxItems: 3}}
+	f := &pipelineFixture{e: e, parent: parent.ID, inventory: inv, ready: contract.PipelineReady{Protocol: 1, MaxItems: 3}}
 	f.worker = f.start("m1")
 	return f
 }
 
 func (f *pipelineFixture) checkin(id, session, previous string, reports ...contract.AttemptReport) contract.CheckinReply {
 	f.e.t.Helper()
-	inv := inventory
+	inv := f.inventory
 	inv.ResidentStages = true
+	pools := []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}
+	for _, device := range inv.Devices {
+		pools = append(pools, contract.Pool{Name: device.ID, CapacityBytes: device.MemoryBytes, FreeBytes: device.MemoryBytes})
+	}
 	out, err := f.e.q.Checkin(f.e.ctx, contract.Checkin{Machine: id, Session: session, PreviousSession: previous,
-		Inventory: &inv, Attempts: reports, Sample: contract.Sample{At: f.e.clock.Now(), FreeCPUs: 8,
-			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}})
+		Inventory: &inv, Attempts: reports, Sample: contract.Sample{At: f.e.clock.Now(), FreeCPUs: 8, Pools: pools}})
 	if err != nil {
 		f.e.t.Fatal(err)
 	}

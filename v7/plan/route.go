@@ -535,8 +535,13 @@ func (r *route) sizeDevices() string {
 	r.wholeDev = lane.ExclusiveGPU || v.Exclusive
 	var capacities []uint64
 	var largest uint64
+	unidentified := false
 	for _, d := range m.devices {
 		if !lane.DeviceFor(*v, *d.d, r.j.v.PinDevice) {
+			continue
+		}
+		if r.j.v.ResidentStage && !r.j.v.LegacyPlan && (d.d.Identity == "" || d.d.Fingerprint == "") {
+			unidentified = true
 			continue
 		}
 		r.cands = append(r.cands, d)
@@ -544,6 +549,9 @@ func (r *route) sizeDevices() string {
 		largest = max(largest, d.d.MemoryBytes)
 	}
 	if len(capacities) == 0 {
+		if unidentified {
+			return "resident stage needs a device identity and fingerprint"
+		}
 		return "no compatible " + v.Target.Platform + " card"
 	}
 	total := max(v.MinDeviceBytes, r.est.PeakCard)
