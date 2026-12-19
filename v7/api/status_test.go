@@ -262,11 +262,42 @@ func TestStatusQueries(t *testing.T) {
 	if jobsOnly["jobs"] == nil || jobsOnly["hyphas"] != nil || jobsOnly["alert_groups"] != nil || jobsOnly["counts"] != nil {
 		t.Errorf("sections=jobs = %v", jobsOnly)
 	}
+	f.view.Plan.Capacity = []contract.CapacityAction{
+		{Machine: "m2", Job: "wait-room", Cause: contract.CapacityVariant, Slots: []string{"cpu"}, Action: "other host"},
+		{Machine: "m1", Job: "wait-room", Cause: contract.CapacityVariant, Slots: []string{"cuda:0"}, Action: "other card"},
+		{Machine: "m1", Job: "wait-room", Cause: contract.CapacityVariant, Slots: []string{"cpu"}, Action: "Add and test a variant targeting cpu"},
+	}
 	idle := get("?sections=idle")
 	slots := idle["idle"].(map[string]any)["slots"].([]any)
 	if len(slots) != 3 || slots[0].(map[string]any)["hours"] != float64(3) || slots[2].(map[string]any)["opportunity"] != true {
 		t.Errorf("idle slots = %v", slots)
 	}
+	room := slots[0].(map[string]any)
+	storage := slots[1].(map[string]any)
+	variant := slots[2].(map[string]any)
+	if room["owner"] != "mycelium" || room["by"] == nil || room["clears"] != "room frees" ||
+		storage["owner"] != "operator" || storage["next"] != "reconnect the NAS" ||
+		variant["owner"] != "consumer" || variant["next"] != "Add and test a variant targeting cpu" || variant["by"] != nil {
+		t.Fatalf("idle actions = %v", slots)
+	}
+	f.view.Policy.Allow = map[string][]string{"a": {"m2"}}
+	restricted := get("?sections=idle")["idle"].(map[string]any)["slots"].([]any)
+	if restricted[2].(map[string]any)["next"] != "myce status wait-room" {
+		t.Fatalf("suggested a variant after policy excluded the machine: %v", restricted)
+	}
+	f.view.Policy.Allow = nil
+	f.view.Plan.Idle[1].Machine = "m1"
+	f.view.Plan.Idle[2].Slot = "cuda:1"
+	for i := range f.view.Jobs {
+		if f.view.Jobs[i].ID == "wait-nas" {
+			f.view.Jobs[i].Hold.Scope = "m2"
+		}
+	}
+	other := get("?sections=idle")["idle"].(map[string]any)["slots"].([]any)
+	if other[1].(map[string]any)["next"] != "myce status wait-nas" || other[2].(map[string]any)["next"] != "myce status wait-room" {
+		t.Fatalf("borrowed advice from another route: %v", other)
+	}
+	f.view = statusFixture()
 	rows := func(m map[string]any) int {
 		a, _ := m["jobs"].([]any)
 		b, _ := m["paused"].([]any)
