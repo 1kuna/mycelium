@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/localfs"
 	"mycelium/v7/store"
 )
 
@@ -424,7 +426,9 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 		if cursor.Page != 1 {
 			t.Fatal("did not interrupt a shared range")
 		}
-		return nil
+		// Exercise reopening the WAL format left by older queues.
+		_, err = db.Exec("PRAGMA journal_mode=WAL")
+		return err
 	}))
 	// Interrupt again after converting claims into the first page. Reopen
 	// after rollback and commit to check both sides of the handoff.
@@ -438,7 +442,23 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 		for c.Phase < 2 {
 			must(t, build.step(&c))
 		}
-		tx, err := db.Begin()
+		// Another writer consumes the headroom between steps. Refuse even
+		// though the database is open, then resume the identical prefix.
+		usage := db.usage
+		db.usage = func(string) (uint64, uint64, error) {
+			const total = 1 << 40
+			return localfs.DiskFloor(total) + db.block, total, nil
+		}
+		if err := build.step(&c); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatal("expected disk refusal", err)
+		}
+		saved, err := readDemandCursor(db)
+		must(t, err)
+		if saved != c {
+			t.Fatal("refusal advanced demand cursor")
+		}
+		db.usage = usage
+		tx, err := db.BeginTx(t.Context(), nil)
 		must(t, err)
 		interrupted := c
 		must(t, sealDemandPage(tx, &interrupted))
