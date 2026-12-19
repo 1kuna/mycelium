@@ -255,33 +255,35 @@ func (k *Keeper) drop(sha string) {
 // read through the same open handle, so the second kept copy of a result
 // is the producer's own and nothing is sent for it. It runs before the
 // upload: the queue places a new file's copies on what machines list after
-// it lands. It is a cache write like any other, skipped with no idle room,
-// and a machine that lends nothing to keep files in skips it altogether.
-func (s *Stager) Adopt(ctx context.Context, f *os.File) {
+// it lands. It is a cache write like any other, skipped with no idle room.
+// A machine that lends nothing to keep files in skips it unless wanted: a
+// waiting job reads the file, so it can run here without fetching it.
+// Adopt returns the cached content identity, or a zero reference on a miss.
+func (s *Stager) Adopt(ctx context.Context, f *os.File, wanted bool) contract.FileRef {
 	info, err := f.Stat()
-	if !s.keeps || err != nil || !info.Mode().IsRegular() {
-		return
+	if !s.keeps && !wanted || err != nil || !info.Mode().IsRegular() {
+		return contract.FileRef{}
 	}
 	ctx = WithBackground(ctx)
 	release, err := s.reserveFile(ctx, s.root, "tmp/adopt/data", uint64(info.Size()))
 	if err != nil {
-		return
+		return contract.FileRef{}
 	}
 	defer release()
 	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "adopt-")
 	if err != nil {
-		return
+		return contract.FileRef{}
 	}
 	defer os.RemoveAll(work)
 	tmp := filepath.Join(work, "data")
 	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444)
 	if err != nil {
-		return
+		return contract.FileRef{}
 	}
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(out, h), io.NewSectionReader(f, 0, info.Size()))
 	if err := errors.Join(err, out.Sync(), out.Close()); err != nil || n != info.Size() {
-		return
+		return contract.FileRef{}
 	}
 	ref := contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}
 	key := contract.FileKey(ref)
@@ -289,7 +291,11 @@ func (s *Stager) Adopt(ctx context.Context, f *os.File) {
 	lock.Lock()
 	defer lock.Unlock()
 	path := filepath.Join(s.root, key)
-	if _, err := os.Stat(path); err != nil {
-		_ = os.Rename(tmp, path)
+	if info, err := os.Stat(path); err == nil && info.Size() == n {
+		return ref
 	}
+	if err := os.Rename(tmp, path); err != nil {
+		return contract.FileRef{}
+	}
+	return ref
 }

@@ -155,6 +155,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		j.CancelledAt = tptr(w.now)
 		q.finish(w, j, contract.StateCancelled, "", "model unloaded for higher-priority work")
 	case outcome == contract.OutcomeAccepted:
+		if a.CacheOutputs && res.OutputsCached && !q.legacyPlacement {
+			m := w.machine(a.Machine)
+			m.CachedResults = append(slices.Clip(m.CachedResults), a.Ref)
+		}
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
 		q.finish(w, j, contract.StateSucceeded, "", "")
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:

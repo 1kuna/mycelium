@@ -146,11 +146,32 @@ func (q *Queue) snapshot() contract.Snapshot {
 		s.Machines = append(s.Machines, q.machineView(m, now, running[m.rec.ID]))
 	}
 	slices.SortFunc(s.Machines, func(a, b contract.MachineView) int { return compare(a.ID, b.ID) })
+	// Results can arrive before the next full inventory. Only price the
+	// bound files of an accepted attempt. Disk admission still uses Cached.
+	producers := map[contract.AttemptRef]*contract.MachineView{}
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		if !q.legacyPlacement && m.Inventory.RetainsData(0) {
+			for _, ref := range q.machines[m.ID].rec.CachedResults {
+				producers[ref] = m
+			}
+		}
+	}
 	for _, j := range q.jobs {
 		if len(j.Children) > 0 || pipelineTask(j) || residentRecovering[j.ID] {
 			continue // logical work runs only through physical jobs
 		}
 		v := q.jobView(j, current[j.ID])
+		if dep := j.Dependency; dep != nil && !v.Ephemeral {
+			if m := producers[dep.Execution]; m != nil {
+				if m.RecentInputs == nil {
+					m.RecentInputs = map[string]bool{}
+				}
+				for _, ref := range dep.Files {
+					m.RecentInputs[contract.FileKey(ref)] = true
+				}
+			}
+		}
 		v.ReplacementUntil = replacementUntil[j.ID]
 		if r := j.ReplacementRelease; r != nil && q.awaitingReplacementSample(r, now) && r.Until.After(v.ReplacementUntil) {
 			v.ReplacementUntil = r.Until
@@ -555,8 +576,9 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 		var cached map[string]bool
 		for i := range s.Jobs {
 			j := &s.Jobs[i]
-			if cached == nil && j.PriceInputs && !j.Ephemeral && len(m.Cached) > 0 {
-				cached = make(map[string]bool, len(m.Cached))
+			if cached == nil && j.PriceInputs && !j.Ephemeral && (len(m.Cached) > 0 || len(m.RecentInputs) > 0) {
+				cached = make(map[string]bool, len(m.Cached)+len(m.RecentInputs))
+				maps.Copy(cached, m.RecentInputs)
 				for _, key := range m.Cached {
 					cached[key] = true
 				}
@@ -569,7 +591,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	}
 }
 
-func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) {
+func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
 	wj.ReplacementRelease = nil
 	wj.YieldTo = ""
@@ -616,6 +638,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	w.attempts[store.AttemptID(a.Ref)] = a
 	wj.State = contract.StateRunning
 	w.note(wj.ID, "granted: "+st.Why)
+	return a
 }
 
 func (q *Queue) applyStop(w *txn, sp contract.Stop) {
@@ -649,10 +672,19 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 		recordCapacityChanges(w, q.plan, p)
 		recordClosedCapacitySpells(w, q.plan.At, q.capacitySpells, spells)
 		q.settleBuilds(w)
+		wanted := map[string]bool{}
+		if !q.legacyPlacement && len(p.Starts) != 0 {
+			for _, consumer := range q.jobs {
+				if waitingForDependency(consumer) && consumer.Spec.WorkerData != contract.WorkerDataEphemeral {
+					wanted[q.producer(consumer)] = true
+				}
+			}
+		}
 		for order, st := range p.Starts {
 			// A failed build can end a job this plan was about to start.
 			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued {
-				w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
+				a := w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
+				a.CacheOutputs = wanted[st.Job] && j.Spec.WorkerData != contract.WorkerDataEphemeral
 			}
 		}
 		for _, sp := range p.Stops {

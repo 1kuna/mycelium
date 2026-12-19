@@ -667,3 +667,36 @@ func TestPrefetchedJobStartsWithNothingToFetch(t *testing.T) {
 		t.Fatalf("the job fetched %d bytes after its inputs were prefetched", staged.Bytes)
 	}
 }
+
+// An output a waiting job reads is adopted into the producer's cache even
+// on a machine that lends nothing for kept files, and a later attempt there
+// stages it without a fetch (the stager has no transfer at all).
+func TestWantedOutputStagesWithoutFetch(t *testing.T) {
+	s := NewStager(t.TempDir(), "", nil, NewSweeper(0))
+	path := filepath.Join(t.TempDir(), "out.bin")
+	data := pattern(1 << 16)
+	writeFile(t, path, data)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ref := refOf(data)
+	if s.Adopt(t.Context(), f, false).SHA256 != "" || len(s.Cached()) != 0 {
+		t.Fatal("adopted an output nothing reads on a machine that keeps no files")
+	}
+	if s.Adopt(t.Context(), f, true) != ref {
+		t.Fatal("did not adopt an output a waiting job reads")
+	}
+	if got := s.Cached(); len(got) != 1 || got[0] != contract.FileKey(ref) {
+		t.Fatalf("cached %v", got)
+	}
+	child := t.TempDir()
+	st, err := s.Stage(t.Context(), contract.Launch{Inputs: contract.FileManifest{"in.bin": ref}}, child)
+	if err != nil || st.Bytes != 0 {
+		t.Fatalf("staged %d bytes, %v", st.Bytes, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(child, "in.bin")); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("child input: %v", err)
+	}
+}

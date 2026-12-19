@@ -770,6 +770,7 @@ type MachineView struct {
 	Lending          bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
 	Ready            []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
 	Cached           []string          // input cache keys present
+	RecentInputs     map[string]bool   `json:"-"` // transfer hints only, never volume evidence
 	Running          []RunningAttempt
 	Reserve          uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM      bool   // an immediate stop needs a newer memory reading

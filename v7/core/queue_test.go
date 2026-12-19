@@ -1096,8 +1096,21 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	pieceA := pj.FanOut.Children[0]
 	for i := 0; i < 3 && e.job(pj.ID).State != contract.StateSucceeded; i++ {
 		r := e.start("m1", "s1")
-		if err := e.complete("m1", "s1", r, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
-			t.Fatal(err)
+		code := 0
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{
+			Ref: r, Machine: "m1", Session: "s1", Released: true, Success: true, ExitCode: &code,
+			Outputs: contract.FileManifest{"out.txt": ref(7)}, OutputsCached: true, Run: time.Minute,
+		}))
+		if r.Job == pieceA {
+			m := e.q.snapshot().Machines[0]
+			key := contract.FileKey(ref(7))
+			if !m.RecentInputs[key] || slices.Contains(m.Cached, key) {
+				t.Fatal("expected transfer credit without disk credit")
+			}
+			e.checkin("m1", "s1")
+			if e.q.snapshot().Machines[0].RecentInputs[key] {
+				t.Fatal("result hint survived the next cache inventory")
+			}
 		}
 		got := e.job(cj.ID)
 		if a := e.job(pieceA); (got.Dependency.State == "ready") != (a.State == contract.StateSucceeded) {
