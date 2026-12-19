@@ -115,7 +115,14 @@ func (q queueView) completionHeads(now time.Time) (completionBatch, error) {
 		selected, next, err := tx.CompletionHeads(now, retention)
 		out.nextRetry = next
 		for _, head := range selected {
-			out.heads = append(out.heads, q.record(&head.Job).Completion(head.Outcome, head.Job.FinishedAt.Add(min(retention, contract.WebhookRetention))))
+			job := q.record(&head.Job)
+			if job.Next == "" && len(job.Spec.KeepOnFailure) > 0 && q.checkDiagnostics(&head.Job) {
+				job.Next, err = retainedAction(tx, contract.AttemptRef{Job: job.ID, Attempt: job.Attempt})
+				if err != nil {
+					return err
+				}
+			}
+			out.heads = append(out.heads, job.Completion(head.Outcome, head.Job.FinishedAt.Add(min(retention, contract.WebhookRetention))))
 		}
 		return err
 	})

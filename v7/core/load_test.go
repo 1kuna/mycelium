@@ -95,7 +95,7 @@ func TestLoadMemberReads(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(got, want) || moved != changed {
+		if !reflect.DeepEqual(got, want.WaitReply) || moved != changed {
 			t.Fatalf("scoped wait %+v, full view %+v", got, want)
 		}
 		return nil

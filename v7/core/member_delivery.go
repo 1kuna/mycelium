@@ -479,7 +479,18 @@ func (idx *deliveryIndex) completion(v *paged.View, q queueView, d *deliveryCand
 			return contract.CompletionDelivery{}, err
 		}
 	}
-	return q.record(&j.Job).Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))), nil
+	job := q.record(&j.Job)
+	if job.Next == "" && q.checkDiagnostics(&j.Job) {
+		ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
+		a, ok, err := readAttemptControl(v, ref)
+		if err != nil {
+			return contract.CompletionDelivery{}, err
+		}
+		if ok && (a.KeptFiles != 0 || len(a.Kept) > 0) {
+			job.Next = ref.KeptFileAction()
+		}
+	}
+	return job.Completion(d.outcome, d.created.Add(min(retention, contract.WebhookRetention))), nil
 }
 func (m *Member) failed(ctx context.Context, table string, now time.Time) (contract.WebhookRetries, error) {
 	scan := deliveryScan{index: &m.exec.deliveries}
