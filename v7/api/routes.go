@@ -37,7 +37,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteIdleRelease, func(w http.ResponseWriter, r *http.Request) {
 		var engines []contract.IdleEngine
 		if decode(w, r, &engines) {
-			reply(w, s.q.IdleRelease(engines))
+			reply(w, s.q.IdleRelease(r.Context(), engines))
 		}
 	})
 	s.advice(contract.RouteResolve, s.o.Resolve)

@@ -44,16 +44,16 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 	return out, err
 }
 
-func (m *Member) IdleRelease(engines []contract.IdleEngine) contract.IdleRelease {
+func (m *Member) IdleRelease(ctx context.Context, engines []contract.IdleEngine) contract.IdleRelease {
 	var out contract.IdleRelease
 	var base paged.Root
-	err := m.bulkRead(context.Background(), func(v *paged.View) error {
+	err := m.bulkRead(ctx, func(v *paged.View) error {
 		q, err := m.projection(v)
 		if err != nil {
 			return err
 		}
 		base = v.Root()
-		out = q.IdleRelease(engines)
+		out = q.idleRelease(ctx, engines, func() bool { return m.exec.data.Current() == base })
 		return nil
 	})
 	if err != nil || m.exec.data.Current() != base {

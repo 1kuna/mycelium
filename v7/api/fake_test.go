@@ -186,7 +186,7 @@ func (f *fakeQueue) Ledger(ctx context.Context, id string, after, highWater, lim
 	return contract.LedgerPage{HighWater: highWater}, err
 }
 
-func (f *fakeQueue) IdleRelease([]contract.IdleEngine) contract.IdleRelease {
+func (f *fakeQueue) IdleRelease(context.Context, []contract.IdleEngine) contract.IdleRelease {
 	return contract.IdleRelease{}
 }
 

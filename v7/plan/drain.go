@@ -2,6 +2,8 @@ package plan
 
 import (
 	"cmp"
+	"maps"
+	"math/big"
 	"slices"
 
 	"mycelium/v7/contract"
@@ -9,33 +11,38 @@ import (
 
 // IdleRelease follows real placement up to the first head for which the
 // gateway can help. Never spend a voluntary release in this plan.
-func IdleRelease(s contract.Snapshot, engines []contract.IdleEngine) contract.IdleRelease {
-	d := &drainSearch{cost: map[contract.AttemptRef]int64{}, probes: 4096}
+// current must stay false once the request ends or the snapshot changes.
+// An interrupted search cannot establish minimum cost.
+func IdleRelease(s contract.Snapshot, engines []contract.IdleEngine, current func() bool) contract.IdleRelease {
+	d := &drainSearch{cost: map[contract.AttemptRef]int64{}, current: current}
 	for _, e := range engines {
-		if e.ReloadMS > 0 && e.ReloadMS <= 86400000 {
+		if e.ReloadMS > 0 {
 			d.cost[e.AttemptRef] = e.ReloadMS
 		}
 	}
 	p := newPass(&s)
 	p.drain = d
 	p.placeRanked()
-	if d.probes < 0 {
+	if !current() {
 		return contract.IdleRelease{} // no proven minimum
 	}
 	return contract.IdleRelease{Head: d.head, Engines: d.best}
 }
 
 type drainSearch struct {
-	head   string
-	cost   map[contract.AttemptRef]int64
-	best   []contract.AttemptRef
-	price  int64
-	probes int
+	head    string
+	cost    map[contract.AttemptRef]int64
+	best    []contract.AttemptRef
+	price   big.Int
+	current func() bool
 }
 
 func (p *pass) considerDrain(j *job, routes []*route) {
 	d := p.drain
 	for _, r := range routes {
+		if !d.current() {
+			return
+		}
 		if !(r.open() || r.residentBlock) || r.prepare || r.missing != nil || r.fence != nil {
 			continue
 		}
@@ -63,35 +70,72 @@ func (p *pass) considerDrain(j *job, routes []*route) {
 		slices.SortFunc(idle, func(a, b *holder) int {
 			return cmp.Or(cmp.Compare(d.cost[a.a.Ref], d.cost[b.a.Ref]), cmp.Compare(a.a.Ref.Job, b.a.Ref.Job))
 		})
-		var search func(int, int64, []contract.AttemptRef)
-		search = func(start int, cost int64, set []contract.AttemptRef) {
-			for i := start; i < len(idle); i++ {
-				h := idle[i]
-				price := cost + d.cost[h.a.Ref]
-				if d.best != nil && price >= d.price || d.probes < 0 {
-					return
-				}
-				d.probes--
-				// Keep the engine's cores, exclusive devices and concurrency
-				// slots charged. Only its memory may change the verdict.
-				for name, n := range h.commit {
-					if pool := r.m.pools[name]; pool != nil {
-						pool.slack += n
-					}
-				}
-				next := append(set, h.a.Ref)
-				if _, ok := r.m.fit(r, leaving); ok {
-					d.best, d.price = slices.Clone(next), price
-				} else {
-					search(i+1, price, next)
-				}
-				for name, n := range h.commit {
-					if pool := r.m.pools[name]; pool != nil {
-						pool.slack -= n
-					}
+		// Memory alone must suffice. Keep cores, exclusive devices and
+		// concurrency slots charged even in this optimistic check.
+		credit := func(h *holder, sign int64) {
+			for name, n := range h.commit {
+				if pool := r.m.pools[name]; pool != nil {
+					pool.slack += sign * n
 				}
 			}
 		}
-		search(0, 0, nil)
+		for _, h := range idle {
+			credit(h, 1)
+		}
+		_, possible := r.m.fit(r, leaving)
+		for _, h := range idle {
+			credit(h, -1)
+		}
+		if !possible {
+			continue
+		}
+
+		// Equal memory commitments are interchangeable. Require the
+		// cheapest prefix of each profile, with job ID breaking ties.
+		previous := make([]int, len(idle))
+		selected := make([]bool, len(idle))
+		for i, h := range idle {
+			if !d.current() {
+				return
+			}
+			previous[i] = -1
+			for k := i - 1; k >= 0; k-- {
+				if maps.Equal(h.commit, idle[k].commit) {
+					previous[i] = k
+					break
+				}
+			}
+		}
+		// Valid individual int64 measurements can overflow when summed.
+		var search func(int, *big.Int, []contract.AttemptRef)
+		search = func(start int, cost *big.Int, set []contract.AttemptRef) {
+			var price big.Int
+			for i := start; i < len(idle); i++ {
+				if !d.current() {
+					return
+				}
+				if k := previous[i]; k >= 0 && !selected[k] {
+					continue
+				}
+				h := idle[i]
+				price.SetInt64(d.cost[h.a.Ref])
+				price.Add(&price, cost)
+				if d.best != nil && price.Cmp(&d.price) >= 0 {
+					return
+				}
+				credit(h, 1)
+				selected[i] = true
+				next := append(set, h.a.Ref)
+				if _, ok := r.m.fit(r, leaving); ok {
+					d.best = slices.Clone(next)
+					d.price.Set(&price)
+				} else {
+					search(i+1, &price, next)
+				}
+				selected[i] = false
+				credit(h, -1)
+			}
+		}
+		search(0, new(big.Int), nil)
 	}
 }
