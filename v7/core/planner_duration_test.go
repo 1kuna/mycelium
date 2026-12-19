@@ -97,6 +97,9 @@ func replayWindow(t *testing.T, dir string, first paged.Root, from time.Time, ba
 		if !until.After(from) {
 			return errors.New("replay end must follow the starting clock")
 		}
+		if err := replayOpportunities(t, v, from, until); err != nil {
+			return err
+		}
 		var end replayCursor
 		if err := end.read(v); err != nil {
 			return err
