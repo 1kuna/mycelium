@@ -288,6 +288,7 @@ Implementation, [#3027](https://github.com/1kuna/mycelium/issues/3027). Dedicate
 
 - Every NAS input is copied to the executing machine's local disk and processed there, so the network is never the bottleneck. (MY-36)
 - Finished jobs' files are kept for 3 days, then reclaimed. (MY-47)
+- Exclude the managed job-file folder from the storage server's recycle bin so expiry can release space. Zach, 2026-11-26, relayed by the Mycelium orchestrator, “lets just exclude mycelium's job file folder from the recycle bin”. [#3757](https://github.com/1kuna/mycelium/issues/3757)
 - The queue keeps a finished job's records for 7 days, then deletes them: the job, its attempts, logs, ledger and observations. Learning keeps only what the planner reads, as compact folded totals. (2026-12-14)
   - Implementer's reading, 2026-12-14. A job goes 7 days after it finishes, once every attempt's release is confirmed and its deletion receipt is 7 days old, and while no live job names it. The commit journal (change log, events, event receipts), which nothing in production reads, keeps 24 hours. Capacity misses keep their 24-hour window and completion deliveries their 72 hours.
 - Mycelium is bandwidth, processing and storage efficient. Storage works in any fleet: on a NAS when there is one, on fleet machines' disks near where content is used when there isn't, or on machines the owner designates. It keeps redundant copies so data survives a storage machine going offline. Zero configuration by default, with as much owner control as wanted (#3244). (MY-40, 2026-12-13)
