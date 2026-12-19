@@ -47,7 +47,7 @@ func checkNotify(target string) error {
 
 // Apply scheduling choices after deriving the entry key.
 func applyPriority(spec *contract.Spec, o contract.Overrides) {
-	if o.JobPriority != "normal" {
+	if o.JobPriority != "" {
 		spec.JobPriority = o.JobPriority
 	}
 	spec.Preemptible = spec.Preemptible || o.Preemptible
@@ -116,8 +116,11 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if !contract.ValidPriority(*priority) {
 		return fail(exitUsage, "--priority must be urgent, normal or low")
 	}
-	o := contract.Overrides{JobPriority: *priority, Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
+	o := contract.Overrides{Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
 		Supersedes: explicit(f, "supersedes", supersedes), Key: *key}
+	if isSet(f, "priority") {
+		o.JobPriority = *priority
+	}
 	if *adapter != "" || *entry != "" || f.NArg() == 0 {
 		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
 			if isSet(f, opt) {

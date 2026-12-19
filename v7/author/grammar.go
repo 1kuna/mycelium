@@ -57,6 +57,7 @@ type spec struct {
 	Name                string                   `json:"name" yaml:"name"`
 	Project             string                   `json:"project" yaml:"project"`
 	Priority            string                   `json:"priority" yaml:"priority"`
+	JobPriority         string                   `json:"job_priority,omitempty" yaml:"job_priority,omitempty"`
 	Class               string                   `json:"class,omitempty" yaml:"class,omitempty"`
 	Logs                string                   `json:"logs,omitempty" yaml:"logs,omitempty"`
 	Deadline            *time.Time               `json:"deadline,omitempty" yaml:"deadline,omitempty"`

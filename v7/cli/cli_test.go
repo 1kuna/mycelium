@@ -306,6 +306,24 @@ func TestJobPriorityCLI(t *testing.T) {
 	if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs/"+id+"/priority"]), &r) != nil || r.Project != "p" || r.Priority != "urgent" {
 		t.Fatalf("update %d: %s %+v", code, err, r)
 	}
+	dir := project(t)
+	t.Chdir(dir)
+	adapter := "project: example\nentries:\n  report:\n    job_priority: urgent\n    run: {command: [true]}\n"
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(adapter), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	for _, level := range []string{"urgent", "normal"} {
+		args := []string{"run", "--id-only", "--entry", "report", "--key", "entry-" + level}
+		if level == "normal" {
+			args = append(args, "--priority", level)
+		}
+		out, stderr, code := runCLI(t, url, "", args...)
+		j := f.jobs[strings.TrimSpace(out)]
+		if code != 0 || j == nil || j.Spec.JobPriority != level {
+			t.Fatalf("entry priority %s: exit %d, %s %s", level, code, out, stderr)
+		}
+	}
 }
 
 func TestWaitSurfacesShowTheWholeHold(t *testing.T) {

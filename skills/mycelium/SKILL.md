@@ -66,7 +66,7 @@ Size inference from the nearest measured job with comparable model, precision, c
 
 ## Set priority when needed
 
-Ordinary jobs use `normal`. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services. [Classes and preemption](references/waiting.md#classes-and-preemption)
+Ordinary jobs use `normal`. Set `job_priority` on a job, project entry or whole pipeline in YAML. An explicit `myce run --priority` overrides the entry for a new submission. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services. [Classes and preemption](references/waiting.md#classes-and-preemption)
 
 ## Save progress
 
