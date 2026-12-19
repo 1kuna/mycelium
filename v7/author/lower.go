@@ -16,7 +16,7 @@ import (
 
 func (s spec) contract() contract.Spec {
 	out := contract.Spec{
-		Name: s.Name, Project: s.Project, Priority: s.Priority, Class: s.Class, SubmissionKey: s.SubmissionKey, Supersedes: s.Supersedes,
+		Name: s.Name, Project: s.Project, Priority: s.Priority, JobPriority: s.JobPriority, Class: s.Class, SubmissionKey: s.SubmissionKey, Supersedes: s.Supersedes,
 		Run: s.Run.contract(), Needs: s.Needs.contract(), Args: s.Args,
 		Environment: contract.Environment{Backend: s.Environment.Backend, Name: s.Environment.Name, LockFile: s.Environment.LockFile,
 			Python: s.Environment.Python, Platforms: s.Environment.Platforms, Files: s.Environment.Files},

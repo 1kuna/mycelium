@@ -22,7 +22,7 @@ func TestPipelineExampleLowersForSubmit(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := sub.Spec.Pipeline
-	if p == nil || len(p.Stages) != 2 || len(p.Tasks) != 1 || sub.Spec.SubmissionKey == "" {
+	if sub.Spec.JobPriority != "low" || p == nil || len(p.Stages) != 2 || len(p.Tasks) != 1 || sub.Spec.SubmissionKey == "" {
 		t.Fatalf("incorrect pipeline envelope: %+v", p)
 	}
 	decode, format := p.Stages[0], p.Stages[1]
@@ -30,5 +30,9 @@ func TestPipelineExampleLowersForSubmit(t *testing.T) {
 		decode.Batch.MaxItems != 4 || format.From["upstream.json"] != "decoded.json" ||
 		p.Tasks[0].Inputs[0].File.SHA256 == "" {
 		t.Fatalf("pipeline stage or item bindings did not lower: %+v", p)
+	}
+	stagePriority := strings.Replace(example, "job:\n", "job:\n        job_priority: urgent\n", 1)
+	if _, err := decodeBatch([]byte(stagePriority), path); err == nil || !strings.Contains(err.Error(), "set job_priority on the pipeline") {
+		t.Fatalf("ignored stage priority: %v", err)
 	}
 }

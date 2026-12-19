@@ -24,6 +24,9 @@ type pipelineStage struct {
 func (p *pipelineSpec) lower(path string) (*contract.PipelineSpec, error) {
 	out := &contract.PipelineSpec{Tasks: p.Tasks}
 	for _, stage := range p.Stages {
+		if stage.Job.JobPriority != "" {
+			return nil, fmt.Errorf("pipeline stage %q: set job_priority on the pipeline", stage.Name)
+		}
 		if stage.Job.Pipeline != nil {
 			return nil, fmt.Errorf("pipeline stage %q contains a pipeline", stage.Name)
 		}

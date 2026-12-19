@@ -20,6 +20,7 @@ below and selects its stage from its command argument.
 name: recording batch
 project: example
 class: batch
+job_priority: low
 submission_key: recordings-001
 pipeline:
   stages:
@@ -65,6 +66,7 @@ fetch a successful batch under `DIR/TASK_KEY/STAGE_NAME/`. For individual
 items, run `myce status PIPELINE_ID --json` and look up
 each job ID in `pipeline_tasks[TASK_KEY][STAGE_NAME]`. Use `myce wait`,
 `myce result ID --out DIR` and `myce cancel ID` with the corresponding IDs.
+Set `job_priority` once on the pipeline. Its tasks and residents inherit that priority.
 The parent settles after every task-stage job settles. Cancel the parent to
 stop the whole batch. A repeat with the same project, key and specification
 adopts the existing submission.
