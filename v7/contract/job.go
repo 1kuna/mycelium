@@ -203,14 +203,27 @@ type Hold struct {
 
 // Cause is a typed, public cause for an attempt end. Never a private error text.
 type Cause struct {
-	Operation    string `json:"operation"`
-	Class        string `json:"class"`
-	Code         string `json:"code,omitempty"`
-	DetailCode   string `json:"detail_code,omitempty"`    // classified detail, independent of the retry policy in Code
-	ExitCode     *int   `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
-	Reason       string `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
-	RAMAtReserve bool   `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
-	BuildRepair  bool   `json:"build_repair,omitempty"`   // worker requests repair instead of a timed build retry
+	Operation    string   `json:"operation"`
+	Class        string   `json:"class"`
+	Code         string   `json:"code,omitempty"`
+	DetailCode   string   `json:"detail_code,omitempty"`    // classified detail, independent of the retry policy in Code
+	ExitCode     *int     `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
+	Reason       string   `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
+	RAMAtReserve bool     `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
+	BuildSeconds *float64 `json:"build_seconds,omitempty"`  // worker elapsed time on a failed prewarm receipt
+	BuildRepair  bool     `json:"build_repair,omitempty"`   // worker requests repair instead of a timed build retry
+}
+
+// BuildTiming qualifies a failed preparation only when its worker reported a duration.
+func (c *Cause) BuildTiming() string {
+	if c.BuildSeconds == nil {
+		return ""
+	}
+	elapsed := time.Duration(*c.BuildSeconds * float64(time.Second))
+	if elapsed >= time.Millisecond {
+		elapsed = elapsed.Round(time.Millisecond)
+	}
+	return " after " + elapsed.String()
 }
 
 // LaunchFaultCode identifies a refusal that another route cannot repair.

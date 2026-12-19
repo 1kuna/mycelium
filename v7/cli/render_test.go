@@ -42,16 +42,17 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 func TestStatusShowsPrewarmErrorBeforeFirstAttempt(t *testing.T) {
 	f, url := newFake(t)
 	const tail = "Timeout (300s) when waiting for lock"
+	seconds := 2.5
 	cause := &contract.Cause{
 		Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
-		DetailCode: contract.BuildDiagnosticLockTimeout,
-		Reason:     contract.BuildDiagnosticReason(contract.BuildDiagnosticLockTimeout) + " (exit 1)",
+		DetailCode: contract.BuildDiagnosticLockTimeout, BuildSeconds: &seconds,
+		Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticLockTimeout) + " (exit 1)",
 	}
 	f.add(contract.Job{ID: "demo", State: contract.StateQueued, ExecutionCause: cause,
 		Hold: &contract.Hold{Kind: contract.ReasonWaitingForRoom, Owner: contract.OwnerMycelium}})
 	f.logs["demo"] = []contract.Log{{Seq: 1, Text: tail}}
 	out, diagnostic, code := runCLI(t, url, "", "status", "demo")
-	if code != 0 || !strings.Contains(out, cause.DetailCode) || !strings.Contains(out, cause.Reason) || strings.Contains(out, tail) {
+	if code != 0 || !strings.Contains(out, cause.DetailCode) || !strings.Contains(out, cause.Reason) || !strings.Contains(out, "2.5s") || strings.Contains(out, tail) {
 		t.Fatalf("prewarm status exit %d: %s %s", code, out, diagnostic)
 	}
 	out, diagnostic, code = runCLI(t, url, "", "logs", "demo")

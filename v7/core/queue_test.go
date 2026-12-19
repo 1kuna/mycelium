@@ -2502,8 +2502,9 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	fail := func(host, id string, losses int) {
 		t.Helper()
 		retry := e.clock.Now().Add(time.Minute)
+		elapsed := time.Duration(losses)*time.Second + 500*time.Millisecond
 		reports[host] = contract.EnvironmentPreparation{
-			State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: id,
+			State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: id, BuildElapsed: &elapsed,
 			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: detail, Reason: reason},
 		}
 		check(host)
@@ -2536,6 +2537,8 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	}
 	if got := e.job(j.ID); got.Losses != 1 {
 		t.Fatalf("replayed background failure charged a retry after restart: %+v", got)
+	} else if c := got.ExecutionCause; c == nil || c.BuildSeconds == nil || *c.BuildSeconds != 1.5 {
+		t.Fatalf("lost failed build time after restart: %+v", c)
 	}
 	if got := e.job(later.ID); got.Losses != 0 {
 		t.Fatalf("a later job inherited an unrelated failure: %+v", got)
@@ -2544,7 +2547,7 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 		t.Fatalf("a later job inherited another receipt's output: %+v, %v", logs, err)
 	}
 	if logs, err := e.q.Logs(e.ctx, j.ID, 0); err != nil || len(logs) != 1 || logs[0].Attempt != 0 ||
-		!strings.Contains(logs[0].Text, tail) || !strings.Contains(logs[0].Text, detail) {
+		!strings.Contains(logs[0].Text, tail) || !strings.Contains(logs[0].Text, detail) || !strings.Contains(logs[0].Text, "1.5s") {
 		t.Fatalf("expected one retained installer log after replay: %+v, %v", logs, err)
 	}
 	if got := e.job(disabled.ID); got.Losses != 1 {
@@ -2557,7 +2560,7 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	staleFor = id
 	fail(host, id, 2)
 	if logs, err := e.q.Logs(e.ctx, j.ID, 0); err != nil || len(logs) != 2 ||
-		strings.Contains(logs[1].Text, tail) || !strings.Contains(logs[1].Text, detail) {
+		strings.Contains(logs[1].Text, tail) || !strings.Contains(logs[1].Text, detail) || !strings.Contains(logs[1].Text, "2.5s") {
 		t.Fatalf("incorrect log receipt match: %+v, %v", logs, err)
 	}
 	host, id = selectBuild()
@@ -2575,7 +2578,7 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 		}
 	}
 	if err != nil || !slices.ContainsFunc(history.Entries, func(entry contract.LedgerEntry) bool {
-		return entry.Attempt == 0 && entry.State == "queued" && strings.Contains(entry.Reason, detail+": "+reason)
+		return entry.Attempt == 0 && entry.State == "queued" && strings.Contains(entry.Reason, detail+": "+reason) && strings.Contains(entry.Reason, "3.5s")
 	}) {
 		t.Fatalf("missing prewarm finding in attempt-0 history: %+v, %v", history, err)
 	}

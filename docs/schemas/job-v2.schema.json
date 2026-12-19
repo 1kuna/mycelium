@@ -5461,6 +5461,17 @@
     },
     "RuntimeCause": {
       "properties": {
+        "build_seconds": {
+          "description": "Worker elapsed seconds from the start of background preparation to its failure.",
+          "minimum": 0,
+          "type": "number"
+        },
+        "code": {
+          "type": "string"
+        },
+        "detail_code": {
+          "type": "string"
+        },
         "admission": {
           "$ref": "#/$defs/AdmissionDetail"
         },

@@ -302,7 +302,7 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, caus
 		finding = cause.DetailCode + ": " + finding
 	}
 	recordLoss(j)
-	q.requeue(w, j, "environment build failed on "+machine+": "+finding)
+	q.requeue(w, j, "environment build failed on "+machine+cause.BuildTiming()+": "+finding)
 }
 
 func launchFailureStep(cause *contract.Cause) string {
