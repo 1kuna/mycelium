@@ -976,9 +976,7 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 	stager, ok := w.cfg.Stager.(interface {
 		Prefetch(context.Context, contract.Launch) error
 	})
-	jobs, known := w.cfg.API.(interface {
-		Job(ctx context.Context, id, view string) (contract.Job, error)
-	})
+	jobs, known := w.cfg.API.(contract.PrefetchSource)
 	if !ok || !known || job == "" {
 		return
 	}
@@ -992,11 +990,12 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 	}
 	run, stop := context.WithCancel(ctx)
 	w.prefetchJob, w.prefetchStop = job, stop
+	req := contract.PrefetchRequest{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Job: job}
 	go func() {
 		defer stop()
-		j, err := jobs.Job(run, job, "")
+		inputs, err := jobs.FetchPrefetch(run, req)
 		if err == nil {
-			err = stager.Prefetch(run, prefetchInputs(j.Spec))
+			err = stager.Prefetch(run, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
 		}
 		if err == nil {
 			return
@@ -1013,19 +1012,6 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
 	}()
-}
-
-// prefetchInputs names a spec's cached inputs as a launch would.
-func prefetchInputs(s contract.Spec) contract.Launch {
-	l := contract.Launch{SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, WorkerData: s.WorkerData, Inputs: contract.FileManifest{}}
-	for name, ref := range s.Files {
-		if name == contract.SourceBundle {
-			l.Source = &ref
-			continue
-		}
-		l.Inputs[name] = ref
-	}
-	return l
 }
 
 // lend applies a changed storage reservation from the installed config

@@ -23,6 +23,7 @@ const RequestBodyLimit = 64 << 20
 // Blobs.Stat before taking the lock and recheck the attempt inside it.
 type Queue interface {
 	WorkerAPI
+	PrefetchSource
 
 	// Consumer.
 	Submit(ctx context.Context, r SubmitRequest) (Job, error) // idempotent by (project, submission_key)

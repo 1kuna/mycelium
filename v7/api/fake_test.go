@@ -309,6 +309,10 @@ func (f *fakeQueue) Events(ctx context.Context, after uint64) (contract.EventStr
 
 func (f *fakeQueue) Tick(ctx context.Context) error { return f.enter("Tick") }
 
+func (f *fakeQueue) FetchPrefetch(context.Context, contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	return contract.PrefetchInputs{}, f.enter("FetchPrefetch")
+}
+
 func (f *fakeQueue) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
 	return contract.CheckinReply{Period: time.Second}, f.enter("Checkin")
 }

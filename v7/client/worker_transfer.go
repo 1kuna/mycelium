@@ -28,6 +28,12 @@ func (c *Client) workerStream(ctx context.Context, path string, in any, dst io.W
 		return err
 	})
 }
+func (c *Client) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	var inputs contract.PrefetchInputs
+	err := c.worker(ctx, "/api/workers/prefetch", r, &inputs)
+	return inputs, err
+}
+
 func (c *Client) FetchLaunch(ctx context.Context, r contract.LaunchRequest, dst io.Writer) error {
 	return c.workerStream(ctx, "/api/workers/launch", r, dst)
 }

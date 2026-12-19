@@ -48,6 +48,7 @@ const (
 
 	// Worker (v7 protocol; WorkerProtocolHeader required).
 	RouteEvidence       = "POST /api/workers/evidence"
+	RoutePrefetch       = "POST /api/workers/prefetch"
 	RouteLaunch         = "POST /api/workers/launch"
 	RouteDetails        = "POST /api/workers/details"
 	RouteDemand         = "POST /api/workers/demand"

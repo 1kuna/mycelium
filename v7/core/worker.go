@@ -1445,17 +1445,62 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	}
 }
 
+func (q *Queue) prefetchAllowed(r contract.PrefetchRequest, host *store.Machine) bool {
+	return r.Job != "" && q.plan.Prefetch[r.Machine] == r.Job && q.currentTransferPlan() &&
+		r.Session != "" && host.Session == r.Session && r.Ledger != "" && host.Ledger == r.Ledger &&
+		host.Off == "" && !host.Leaving && host.Inventory.RetainsData(host.InteractiveReserveGB)
+}
+
+func (q *Queue) prefetchable(j *store.Job, machine string) bool {
+	return j != nil && j.State == contract.StateQueued && j.Spec.WorkerData != contract.WorkerDataEphemeral && q.policyAllows(j.Spec, machine)
+}
+
+// FetchPrefetch snapshots the selected job. Copy its manifest outside the queue lock.
+func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	q.mu.Lock()
+	m, j := q.machines[r.Machine], q.jobs[r.Job]
+	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || !q.prefetchable(j, r.Machine) {
+		q.mu.Unlock()
+		return contract.PrefetchInputs{}, contract.ErrStale
+	}
+	spec, dep := j.Spec, j.Dependency
+	q.mu.Unlock()
+	return launchInputs(spec, dep), nil
+}
+
+func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.PrefetchInputs {
+	l := contract.PrefetchInputs{SharedInputs: s.SharedInputs, Models: s.ModelSnapshots}
+	if len(s.Files) > 0 || dep != nil {
+		l.Inputs = contract.FileManifest{}
+		for k, v := range s.Files {
+			if k == contract.SourceBundle {
+				src := v
+				l.Source = &src // unpacked into the work folder, never copied as a file
+				continue
+			}
+			l.Inputs[k] = v
+		}
+		if dep != nil {
+			for k, v := range dep.Files {
+				l.Inputs[k] = v
+			}
+		}
+	}
+	return l
+}
+
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
 	placement := contract.JobView{LegacyPlan: q.legacyPlacement}
 	v = placement.VariantForInventory(v, mv.Inventory)
 	s := j.Spec
+	inputs := launchInputs(s, j.Dependency)
 	l := contract.Launch{
 		CacheOutputs: a.CacheOutputs,
 		PlannedOn:    a.PlannedOn,
 		Ref:          a.Ref, Project: s.Project, Class: s.Class, Priority: j.Priority, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, DeviceIdentities: a.DeviceIdentities, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
-		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
+		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
@@ -1490,22 +1535,6 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	l.CheckpointGrace, _ = time.ParseDuration(s.CheckpointGrace)
 	if d, err := time.ParseDuration(s.WallTime); err == nil {
 		l.WallTime = d
-	}
-	if len(s.Files) > 0 || j.Dependency != nil {
-		l.Inputs = contract.FileManifest{}
-		for k, v := range s.Files {
-			if k == contract.SourceBundle {
-				src := v
-				l.Source = &src // unpacked into the work folder, never copied as a file
-				continue
-			}
-			l.Inputs[k] = v
-		}
-		if j.Dependency != nil {
-			for k, v := range j.Dependency.Files {
-				l.Inputs[k] = v
-			}
-		}
 	}
 	if c := j.Checkpoint; c != nil {
 		l.Resume = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}

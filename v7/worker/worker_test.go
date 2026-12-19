@@ -4827,6 +4827,18 @@ func TestStorageReservationChangesWithoutRestart(t *testing.T) {
 	}
 }
 
+type prefetchAPI struct {
+	*fakeAPI
+	inputs contract.PrefetchInputs
+}
+
+func (a prefetchAPI) FetchPrefetch(_ context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	if r.Job == "waiting" {
+		return a.inputs, nil
+	}
+	return contract.PrefetchInputs{}, nil
+}
+
 type prefetchStager struct {
 	fakeStager
 	fetch func(context.Context, contract.Launch) error
@@ -4841,8 +4853,8 @@ func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
 		h := newHarness(t)
 		model := h.xfer.ref("model")
 		source := h.xfer.ref("source")
-		spec := contract.Spec{Files: contract.FileManifest{"model.bin": model, contract.SourceBundle: source}}
-		h.api.jobs = map[string]contract.Job{"waiting": {ID: "waiting", Spec: spec}}
+		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"model.bin": model}, Source: &source}
+		h.w.cfg.API = prefetchAPI{h.api, inputs}
 		var calls []context.Context
 		finishFirst := make(chan struct{})
 		h.w.cfg.Stager = prefetchStager{fetch: func(ctx context.Context, l contract.Launch) error {
@@ -4899,8 +4911,8 @@ func TestPrefetchRecoversPartialTransfer(t *testing.T) {
 		model := h.xfer.ref(data)
 		config := h.xfer.ref("config")
 		delete(h.xfer.blobs, model.SHA256)
-		spec := contract.Spec{Files: contract.FileManifest{"config": config, "model": model}}
-		h.api.jobs = map[string]contract.Job{"waiting": {ID: "waiting", Spec: spec}}
+		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"config": config, "model": model}}
+		h.w.cfg.API = prefetchAPI{h.api, inputs}
 		hint := contract.CheckinReply{Prefetch: "waiting"}
 		h.api.push(hint, hint)
 		h.cycle()
@@ -4911,7 +4923,7 @@ func TestPrefetchRecoversPartialTransfer(t *testing.T) {
 		h.xfer.ref(data)
 		h.cycle()
 		synctest.Wait()
-		staged, err := stager.Stage(t.Context(), prefetchInputs(spec), t.TempDir())
+		staged, err := stager.Stage(t.Context(), contract.Launch{Inputs: inputs.Inputs}, t.TempDir())
 		if err != nil || staged.Bytes != 0 {
 			t.Fatalf("launch fetched %d bytes after a second hint: %v", staged.Bytes, err)
 		}

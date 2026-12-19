@@ -45,6 +45,19 @@ func (s *workerStream) finish(err error) {
 	fail(s.w, err)
 }
 
+func (s *server) prefetch(w http.ResponseWriter, r *http.Request) {
+	var req contract.PrefetchRequest
+	if !decodeWorker(w, r, &req) {
+		return
+	}
+	inputs, err := s.q.FetchPrefetch(r.Context(), req)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	reply(w, inputs)
+}
+
 func (s *server) launch(w http.ResponseWriter, r *http.Request) {
 	var req contract.LaunchRequest
 	if decodeWorker(w, r, &req) {
