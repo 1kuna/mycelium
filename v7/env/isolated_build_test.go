@@ -238,6 +238,89 @@ func sourceLockFixture(t *testing.T, kind string) contract.EnvironmentRecipe {
 	return r
 }
 
+func addSourceLockWheels(t *testing.T, r contract.EnvironmentRecipe, wheels ...string) {
+	t.Helper()
+	raw := string(r.Files["uv.lock"])
+	const root = "\n\n[[package]]\nname = \"environment-fixture\""
+	before, after, ok := strings.Cut(raw, root)
+	if !ok {
+		t.Fatal("source lock fixture has no root package")
+	}
+	r.Files["uv.lock"] = []byte(before + "\nwheels = [\n" + strings.Join(wheels, ",\n") + "\n]" + root + after)
+}
+
+func sourceLockWheel(tag, size string) string {
+	return `{ url = "https://example.org/docopt-0.6.2-py3-none-` + tag +
+		`.whl?download=1", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491"` + size + " }"
+}
+
+func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
+	r := sourceLockFixture(t, "registry")
+	addSourceLockWheels(t, r,
+		sourceLockWheel("manylinux2014_x86_64.manylinux_2_17_x86_64", ", size = 6442450944"),
+		sourceLockWheel("musllinux_1_2_aarch64", ", size = 1073741824"),
+		sourceLockWheel("win_amd64", ", size = 2147483648"),
+		sourceLockWheel("macosx_11_0_universal2", ", size = 1048576"),
+		sourceLockWheel("macosx_11_0_arm64", ", size = 2097152"),
+		sourceLockWheel("any", ", size = 3145728"),
+		sourceLockWheel("win_arm64.unfamiliar", ", size = 4194304"),
+		sourceLockWheel("macosx_12_0_x86_64", ""),
+	)
+	variants, err := Variants(contract.Spec{Project: "fixture",
+		Environment: contract.Environment{Backend: r.Backend, LockFile: r.LockFile, Python: r.Python, Files: r.Files}}, nil)
+	if err != nil || len(variants) != 1 {
+		t.Fatalf("compile wildcard variant: %v, %v", variants, err)
+	}
+	v := variants[0]
+	v.SidecarEnvironments = []contract.EnvironmentRecipe{*v.Environment}
+	key := isolatedImageKey(r, "fixture")
+	const common = 25901 + 7<<20
+	const all = common + 9<<30 + 3<<20
+	for _, tc := range []struct {
+		os, arch string
+		archives uint64
+	}{
+		{"darwin", "arm64", common + 3<<20},
+		{"darwin", "amd64", common + 1<<20},
+		{"linux", "arm64", common + 1<<30},
+		{"linux", "amd64", common + 6<<30},
+		{"windows", "amd64", common + 2<<30},
+		{"", "arm64", all},
+		{"darwin", "unknown", all},
+	} {
+		t.Run(tc.os+"/"+tc.arch, func(t *testing.T) {
+			inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", StorageRole: contract.NoRetainedData,
+				Kind: contract.MachineKind{OS: tc.os, Arch: tc.arch, Platforms: []string{"cpu"}}}
+			selected := v.ForInventory(inv)
+			want := uint64(512<<20) + 3*tc.archives
+			for _, got := range []*contract.EnvironmentRecipe{selected.Environment, &selected.SidecarEnvironments[0]} {
+				if !got.IsolatedImage() || got.Key != key || got.StagingEstimate != want {
+					t.Fatalf("image = %s, estimate = %d, want %s and %d", got.Key, got.StagingEstimate, key, want)
+				}
+			}
+			var disk contract.DiskNeeds
+			m := &contract.MachineView{Inventory: inv}
+			if got, want := disk.DiskDemand(v, m, true), 4*selected.Environment.IsolatedStagingBytes(0); got != want {
+				t.Fatalf("private disk admission = %d, want %d", got, want)
+			}
+			legacy := contract.JobView{LegacyPlan: true}
+			if got, want := legacy.DiskDemand(v, m, true), 4*v.Environment.IsolatedStagingBytes(0); got != want {
+				t.Fatalf("legacy private disk admission = %d, want %d", got, want)
+			}
+			m.BuildStaging = map[string]uint64{key: 1 << 30}
+			if got := disk.DiskDemand(v, m, true); got != 4<<30 {
+				t.Fatalf("measured private disk admission = %d, want 4 GiB", got)
+			}
+			old := legacy.VariantForInventory(v, inv)
+			if want := uint64(512<<20 + 3*all); old.Environment.StagingEstimate != want || old.SidecarEnvironments[0].StagingEstimate != want ||
+				v.Environment.StagingEstimate != want || v.SidecarEnvironments[0].StagingEstimate != want {
+				t.Fatalf("legacy replay or compiled recipe lost its all-platform estimate of %d", want)
+			}
+		})
+	}
+	t.Logf("all-platform staging estimate %d bytes, darwin/arm64 %d bytes", 512<<20+3*all, 512<<20+3*(common+3<<20))
+}
+
 func TestUVSourceLocksSelectProjectImages(t *testing.T) {
 	// These locks were produced by uv lock from the adjacent manifests.
 	for _, kind := range []string{"direct", "registry", "git"} {

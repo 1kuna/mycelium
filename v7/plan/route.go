@@ -215,7 +215,7 @@ func (r *route) sizeHost() {
 	if r.cores <= 0 {
 		r.cores = float64(v.CPUCores)
 	}
-	r.scratch = clampBytes(r.j.v.PrivateDisk.DiskDemand(*v, r.m.v, true))
+	r.scratch = clampBytes(r.j.v.DiskDemand(*v, r.m.v, true))
 	if r.m.volumes.space != nil {
 		r.writes = setupDemand(r.j.v, *v, r.m.v, nil, 0)
 		r.scratch = clampBytes(r.writes.state)
@@ -275,7 +275,7 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 // admission. The ceiling explanation depends on live shared reservations.
 func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate, checkDiskCeiling bool) *route {
 	if v.Environment != nil || len(v.SidecarEnvironments) != 0 {
-		selected := v.ForInventory(m.v.Inventory)
+		selected := j.v.VariantForInventory(*v, m.v.Inventory)
 		v = &selected
 	}
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
@@ -820,8 +820,12 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 		findings = append(findings, "too few cores")
 	}
 	room := newDiskRoom(mv)
-	if room.space != nil && !room.fits(setupDemand(j, *v, mv, nil, 0), true) || room.space == nil && slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
-		return j.PrivateDisk.DiskDemand(*v, mv, true) > vol.LentBytes
+	diskVariant := *v
+	if !j.LegacyPlan && room.space != nil {
+		diskVariant = j.VariantForInventory(diskVariant, mv.Inventory)
+	}
+	if room.space != nil && !room.fits(setupDemand(j, diskVariant, mv, nil, 0), true) || room.space == nil && slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
+		return j.DiskDemand(*v, mv, true) > vol.LentBytes
 	}) {
 		findings = append(findings, "storage reservation too small")
 	}

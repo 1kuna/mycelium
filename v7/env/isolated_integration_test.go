@@ -45,18 +45,18 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 		PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root),
 		EnvironmentCache: root, EnvironmentEntryParents: EnvironmentEntryParents(root),
 	})
-	c := NewWithProjectWheels(root, nil, run, nil, nil).(*Cache)
-	c.project.fixedStaging = 768 << 20
+	c := NewWithProjectWheels(root, files.NewSweeper(0), run, nil, nil).(*Cache)
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Fatal(reason)
 	}
-	for _, kind := range []string{"registry", "git", "direct", "bad hash"} {
+	for _, kind := range []string{"registry", "git", "direct", "bad hash", "multi-platform"} {
 		t.Run(kind, func(t *testing.T) {
 			fixture := kind
-			if kind == "bad hash" {
+			if kind == "bad hash" || kind == "multi-platform" {
 				fixture = "registry"
 			}
 			r := sourceLockFixture(t, fixture)
+			c.project.fixedStaging = 768 << 20
 			if kind == "bad hash" {
 				digest := []byte("49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491")
 				if !bytes.Contains(r.Files["uv.lock"], digest) {
@@ -64,10 +64,17 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 				}
 				r.Files["uv.lock"] = bytes.ReplaceAll(r.Files["uv.lock"], digest, []byte(strings.Repeat("0", 64)))
 			}
-			r.ImageKey = isolatedImageKey(r, "fixture")
-			r.Key = r.ImageKey
-			if r.Key == "" {
+			if kind == "multi-platform" {
+				c.project.fixedStaging = 0
+				addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 6442450944"),
+					sourceLockWheel("win_arm64", ", size = 2147483648"))
+			}
+			r = nativeIsolatedSourceRecipe(t, r)
+			if !r.IsolatedImage() {
 				t.Fatal("frozen lock did not select an isolated image")
+			}
+			if kind == "multi-platform" && r.IsolatedStagingBytes(0) != 513<<20 {
+				t.Fatalf("expected a 513 MiB native staging volume, got %d bytes", r.IsolatedStagingBytes(0))
 			}
 			built, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 4 << 30, OOMScoreAdj: 1000})
 			var cause *contract.CauseError
@@ -86,6 +93,15 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.Release(built.Key)
+			if kind == "multi-platform" {
+				all := r
+				selectIsolatedRecipe(&all, "fixture")
+				if _, err := os.Stat(filepath.Join(c.project.root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("build left its stage: %v", err)
+				}
+				t.Logf("all-platform estimate %d bytes, native staging and publication %d bytes each, learned %d bytes",
+					all.IsolatedStagingBytes(0), r.IsolatedStagingBytes(0), c.project.measuredBytes(r.Key))
+			}
 			// A grant for a published image can activate it after the
 			// staging tools disappear. Only cold builds need those tools.
 			t.Setenv("PATH", t.TempDir())
@@ -100,6 +116,18 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 			}
 		})
 	}
+}
+
+func nativeIsolatedSourceRecipe(t *testing.T, r contract.EnvironmentRecipe) contract.EnvironmentRecipe {
+	t.Helper()
+	variants, err := Variants(contract.Spec{Project: "fixture",
+		Environment: contract.Environment{Backend: r.Backend, LockFile: r.LockFile, Python: r.Python, Files: r.Files}}, nil)
+	if err != nil || len(variants) != 1 {
+		t.Fatalf("compile native build variant: %v, %v", variants, err)
+	}
+	inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready",
+		Kind: contract.MachineKind{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platforms: []string{"cpu"}}}
+	return *variants[0].ForInventory(inv).Environment
 }
 
 func TestCapableWorkerSharesPublicImageAcrossProjects(t *testing.T) {
@@ -586,8 +614,12 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 	root := t.TempDir()
 	c := newCacheAt(root, nil, runner, contract.SystemClock{})
 	r := sourceLockFixture(t, "registry")
-	selectIsolatedRecipe(&r, "fixture")
-	r = r.SelectImage()
+	addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 6442450944"),
+		sourceLockWheel("win_arm64", ", size = 2147483648"))
+	r = nativeIsolatedSourceRecipe(t, r)
+	if cold := r.IsolatedStagingBytes(0); cold != 513<<20 {
+		t.Fatalf("expected a 513 MiB native staging volume, got %d bytes", cold)
+	}
 	req := contract.EnvRequest{Recipe: r}
 	_, err := c.preparePublic(t.Context(), req)
 	var failure *contract.CauseError
@@ -619,6 +651,11 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 	if err != nil || p.Size() != payloadBytes {
 		t.Fatalf("retry did not publish full payload: %v, %v", p, err)
 	}
+	if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("successful retry left its stage: %v", err)
+	}
+	t.Logf("cold staging %d bytes, retry staging %d bytes, retry total reservation %d bytes",
+		r.IsolatedStagingBytes(0), r.IsolatedStagingBytes(measured), sweep.first)
 }
 
 func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {

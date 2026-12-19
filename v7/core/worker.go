@@ -1416,7 +1416,8 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
-	v = v.ForInventory(mv.Inventory)
+	placement := contract.JobView{LegacyPlan: q.legacyPlacement}
+	v = placement.VariantForInventory(v, mv.Inventory)
 	s := j.Spec
 	l := contract.Launch{
 		PlannedOn: a.PlannedOn,

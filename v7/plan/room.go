@@ -222,10 +222,10 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
 			variant = &h.job.v.Variants[a.Variant]
 			if m.volumes.space != nil && !a.Exited {
-				demand := setupDemand(h.job.v, variant.ForInventory(mv.Inventory), mv, a, m.volumes.private[a.Ref])
+				demand := setupDemand(h.job.v, h.job.v.VariantForInventory(*variant, mv.Inventory), mv, a, m.volumes.private[a.Ref])
 				m.volumes = m.volumes.charge(demand)
 			} else if (a.Launching || !mv.Inventory.RetainsData(0)) && !a.Exited && m.disk > 0 {
-				need := h.job.v.PrivateDisk.DiskDemand(*variant, mv, a.Launching)
+				need := h.job.v.DiskDemand(*variant, mv, a.Launching)
 				m.disk -= clampBytes(need)
 			}
 		}

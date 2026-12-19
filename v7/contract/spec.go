@@ -431,6 +431,8 @@ type EnvironmentRecipe struct {
 	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
 	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
+
+	TargetStaging map[ExecutionTarget]uint64 `json:"-" yaml:"-"` // derived estimates keyed by OS and architecture
 }
 
 func (r *EnvironmentRecipe) LockedWheels() bool {

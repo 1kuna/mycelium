@@ -87,12 +87,13 @@ production attempt within the last seven days.
 The build can use system tools, read-only build tools, the network and a
 private writable volume. The worker sizes it from the same recipe's last
 measurement when available. Otherwise it uses 512 MiB for Python, tools
-and filesystem overhead plus three times the wheel and source archive
-sizes recorded in `uv.lock`, including wheels for other platforms.
-The factor covers downloading, unpacking and building. Locks without sizes
-start with 1 GiB. Admission reserves room above the disk floor for the build
-volume and a verified copy of the same size. Only the host's room above
-its floor, or its storage reservation, bounds them.
+and filesystem overhead plus three times the source archive sizes and
+the sizes of wheels that could run on the worker's OS and architecture.
+The estimate includes wheels with unfamiliar platform tags. The factor
+covers downloading, unpacking and building. When `uv.lock` supplies no
+usable sizes, staging starts with 1 GiB. Admission reserves room above the
+disk floor for the build volume and a verified copy of the same size. Only
+the host's room above its floor, or its storage reservation, bounds them.
 The worker holds that room until the build and its staging cleanup finish,
 so competing admissions share the same disk budget.
 Status gives the required and available bytes when the build is waiting for

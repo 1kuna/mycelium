@@ -533,22 +533,42 @@ func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
 
-// ForInventory selects a cache identity only when the worker proved its
-// build and view capabilities. The alternate identity cannot match an old
-// ordinary environment on a worker that just acquired those capabilities.
+// ForInventory selects the isolated image and its cold staging estimate
+// only when the worker proved its build and view capabilities.
 func (v Variant) ForInventory(inv Inventory) Variant {
+	return v.forInventory(inv, false)
+}
+
+func (v Variant) forInventory(inv Inventory, legacy bool) Variant {
 	if inv.IsolatedEnvironmentBuilds != "ready" {
 		return v
 	}
+	target := v.isolatedBuildTarget(inv, legacy)
 	if v.Environment != nil {
-		selected := v.Environment.SelectImage()
+		selected := v.Environment.SelectImage().withTargetStaging(target)
 		v.Environment = &selected
 	}
 	v.SidecarEnvironments = slices.Clone(v.SidecarEnvironments)
 	for i := range v.SidecarEnvironments {
-		v.SidecarEnvironments[i] = v.SidecarEnvironments[i].SelectImage()
+		v.SidecarEnvironments[i] = v.SidecarEnvironments[i].SelectImage().withTargetStaging(target)
 	}
 	return v
+}
+
+func (v Variant) isolatedBuildTarget(inv Inventory, legacy bool) ExecutionTarget {
+	if legacy {
+		return ExecutionTarget{}
+	}
+	t := v.Target.On(inv.KindFor(v.Target))
+	return ExecutionTarget{OS: t.OS, Arch: t.Arch}
+}
+
+func (r EnvironmentRecipe) withTargetStaging(target ExecutionTarget) EnvironmentRecipe {
+	if estimate, ok := r.TargetStaging[target]; ok {
+		r.StagingEstimate = estimate
+	}
+	r.TargetStaging = nil
+	return r
 }
 
 func (v Variant) UsesWheelImages() bool {
@@ -836,6 +856,15 @@ type SetupDisk struct {
 	Cache        map[string]uint64
 }
 
+// VariantForInventory preserves the all-platform estimate during legacy replay.
+func (j *JobView) VariantForInventory(v Variant, inv Inventory) Variant {
+	return v.forInventory(inv, j.LegacyPlan)
+}
+
+func (j *JobView) DiskDemand(v Variant, m *MachineView, launching bool) uint64 {
+	return j.PrivateDisk.diskDemand(v, m, launching, j.LegacyPlan)
+}
+
 // AddBytes caps independent file estimates at the representable maximum.
 func AddBytes(a, b uint64) uint64 { return a + min(b, math.MaxUint64-a) }
 
@@ -856,6 +885,10 @@ func (r *EnvironmentRecipe) BuildDisk(staging map[string]uint64) uint64 {
 // every byte per attempt. Once started, the free-space sample already pays
 // for the installed environment and inputs. Keep room for job writes.
 func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 {
+	return d.diskDemand(v, m, launching, false)
+}
+
+func (d DiskNeeds) diskDemand(v Variant, m *MachineView, launching, legacy bool) uint64 {
 	if m.Inventory.RetainsData(0) {
 		return v.MinScratch
 	}
@@ -865,12 +898,14 @@ func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 
 	add(d.CheckpointBytes)
 	if launching {
 		add(d.InputBytes)
+		target := v.isolatedBuildTarget(m.Inventory, legacy)
 		build := func(recipe *EnvironmentRecipe) {
 			if recipe == nil {
 				return
 			}
 			if recipe.ImageKey != "" && m.Inventory.IsolatedEnvironmentBuilds == "ready" {
-				add(2 * recipe.IsolatedStagingBytes(m.BuildStaging[recipe.ImageKey]))
+				selected := recipe.withTargetStaging(target)
+				add(2 * selected.IsolatedStagingBytes(m.BuildStaging[recipe.ImageKey]))
 			} else {
 				add(max(recipe.StagingEstimate, m.BuildStaging[recipe.Key]))
 			}

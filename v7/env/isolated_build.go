@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -78,6 +79,7 @@ func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
 type isolatedSelection struct {
 	key      string
 	estimate uint64
+	targets  map[contract.ExecutionTarget]uint64
 }
 
 var (
@@ -102,7 +104,7 @@ func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
 	if !ok {
 		c := *r
 		selectIsolatedRecipeUncached(&c, project)
-		s = isolatedSelection{c.ImageKey, c.StagingEstimate}
+		s = isolatedSelection{c.ImageKey, c.StagingEstimate, c.TargetStaging}
 		isolatedMu.Lock()
 		if len(isolatedCache) >= 4096 {
 			clear(isolatedCache)
@@ -110,7 +112,7 @@ func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
 		isolatedCache[id] = s
 		isolatedMu.Unlock()
 	}
-	r.ImageKey, r.StagingEstimate = s.key, s.estimate
+	r.ImageKey, r.StagingEstimate, r.TargetStaging = s.key, s.estimate, s.targets
 }
 
 func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string) {
@@ -122,27 +124,108 @@ func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string)
 	if toml.Unmarshal(r.Files["uv.lock"], &lock) != nil {
 		return
 	}
-	// Charge all recorded artifacts, including alternative platform wheels.
-	// Three times the archive bytes allows for download, unpack and build
-	// files. The base covers managed Python, uv and filesystem overhead.
-	const base = 512 << 20
-	var archives uint64
-	add := func(a uvImageArtifact) {
-		if a.Size > 0 {
-			archives = contract.AddBytes(archives, uint64(a.Size))
+	all, targets := uvLockStaging(lock)
+	if all != 0 {
+		r.StagingEstimate, r.TargetStaging = all, targets
+	}
+}
+
+var uvStagingTargets = [...]contract.ExecutionTarget{
+	{OS: "darwin", Arch: "arm64"}, {OS: "darwin", Arch: "amd64"},
+	{OS: "linux", Arch: "arm64"}, {OS: "linux", Arch: "amd64"},
+	{OS: "windows", Arch: "arm64"}, {OS: "windows", Arch: "amd64"},
+}
+
+func uvLockStaging(lock uvImageLock) (uint64, map[contract.ExecutionTarget]uint64) {
+	var all uint64
+	var archives [len(uvStagingTargets)]uint64
+	add := func(a uvImageArtifact, platforms []contract.ExecutionTarget) {
+		if a.Size <= 0 {
+			return
+		}
+		size := uint64(a.Size)
+		all = contract.AddBytes(all, size)
+		for i, target := range uvStagingTargets {
+			if len(platforms) == 0 || slices.ContainsFunc(platforms, func(p contract.ExecutionTarget) bool {
+				return p.OS == target.OS && (p.Arch == "" || p.Arch == target.Arch)
+			}) {
+				archives[i] = contract.AddBytes(archives[i], size)
+			}
 		}
 	}
 	for _, p := range lock.Package {
 		if p.SDist != nil {
-			add(*p.SDist)
+			add(*p.SDist, nil)
 		}
 		for _, wheel := range p.Wheels {
-			add(wheel)
+			add(wheel, wheelPlatforms(wheel.URL))
 		}
 	}
-	if archives > 0 {
-		r.StagingEstimate = contract.AddBytes(base, contract.AddBytes(archives, contract.AddBytes(archives, archives)))
+	// Three times the archives covers download, unpack and build files.
+	// The base covers managed Python, uv and filesystem overhead.
+	estimate := func(bytes uint64) uint64 {
+		if bytes == 0 {
+			return 0
+		}
+		return contract.AddBytes(512<<20, contract.AddBytes(bytes, contract.AddBytes(bytes, bytes)))
 	}
+	var targets map[contract.ExecutionTarget]uint64
+	for i, target := range uvStagingTargets {
+		if archives[i] == all {
+			continue
+		}
+		if targets == nil {
+			targets = make(map[contract.ExecutionTarget]uint64, len(uvStagingTargets))
+		}
+		targets[target] = estimate(archives[i])
+	}
+	return estimate(all), targets
+}
+
+var macWheelTag = regexp.MustCompile(`^macosx_[0-9]+_[0-9]+_(arm64|x86_64|universal2)$`)
+var linuxWheelTag = regexp.MustCompile(`^(?:linux|manylinux(?:1|2010|2014|_[0-9]+_[0-9]+)|musllinux_[0-9]+_[0-9]+)_(x86_64|aarch64|i686|armv7l|ppc64le|s390x|riscv64)$`)
+
+// Only rule out wheels with wholly recognized, incompatible platform tags.
+// Keep universal and unfamiliar tags, and leave Python, ABI, OS versions
+// and Linux libc compatibility to uv.
+func wheelPlatforms(raw string) []contract.ExecutionTarget {
+	u := networkArtifact(raw)
+	if u == nil {
+		return nil
+	}
+	name, ok := strings.CutSuffix(path.Base(u.Path), ".whl")
+	parts := strings.Split(name, "-")
+	if !ok || (len(parts) != 5 && len(parts) != 6) || slices.Contains(parts, "") {
+		return nil
+	}
+	var platforms []contract.ExecutionTarget
+	for tag := range strings.SplitSeq(parts[len(parts)-1], ".") {
+		var os, arch string
+		switch {
+		case tag == "win32":
+			os, arch = "windows", "386"
+		case tag == "win_amd64" || tag == "win_arm64":
+			os, arch = "windows", strings.TrimPrefix(tag, "win_")
+		default:
+			if m := macWheelTag.FindStringSubmatch(tag); m != nil {
+				os, arch = "darwin", m[1]
+			} else if m := linuxWheelTag.FindStringSubmatch(tag); m != nil {
+				os, arch = "linux", m[1]
+			} else {
+				return nil
+			}
+		}
+		switch arch {
+		case "x86_64":
+			arch = "amd64"
+		case "aarch64":
+			arch = "arm64"
+		case "universal2":
+			arch = ""
+		}
+		platforms = append(platforms, contract.ExecutionTarget{OS: os, Arch: arch})
+	}
+	return platforms
 }
 
 var fullCommit = regexp.MustCompile(`(?i)^[a-f0-9]{40}$`)
