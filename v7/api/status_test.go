@@ -183,7 +183,7 @@ func TestStatusDocument(t *testing.T) {
 			room = j
 		}
 	}
-	if !strings.HasPrefix(room.Reason, "waiting_for_room (owner mycelium) on m1: room frees by ") || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
+	if room.Reason != "waiting_for_room (owner mycelium) on m1: room frees (expected to clear by 2026-12-08T12:10:00Z)" || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
 		t.Errorf("waiting job = %+v", room)
 	}
 	if s.Detail != "attention: m2 ended 2 retained jobs with host faults; next: inspect m2 with myce host status m2 --history" {
