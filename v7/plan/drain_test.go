@@ -1,7 +1,9 @@
 package plan
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +45,45 @@ func TestIdleRelease(t *testing.T) {
 	jobs[0].Variants[0].CPUCores = 1
 	s.Machines[0].Fresh = false
 	check("stale", s, engines[1:])
+}
+
+func TestIdleReleaseForPinnedCard(t *testing.T) {
+	m := node("local", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	head := cardJob("head", "cuda", 1, 1, 4, 16)
+	head.PinDevice = "cuda:1"
+	jobs := []contract.JobView{head}
+	var idle []contract.IdleEngine
+	add := func(j contract.JobView, cost int64, devices ...string) {
+		j.Class, j.Replica, j.ReplicaDrain = "interactive", true, time.Minute
+		run(&m, &j, t0, devices...)
+		jobs = append(jobs, j)
+		idle = append(idle, contract.IdleEngine{AttemptRef: j.Running.Ref, ReloadMS: cost})
+	}
+	// These engines cannot free the pinned card. Enumerating their
+	// subsets alone used to exhaust the search before reaching model.
+	for i := range 12 {
+		add(cpuJob(fmt.Sprintf("cpu-%d", i), 1, 1), 1)
+	}
+	add(cardJob("sibling", "cuda", 1, 1, 4, 16), 1, "cuda:0")
+	add(cardJob("model", "cuda", 1, 1, 4, 16), 100, "cuda:1")
+	// Host memory fits only after a finite job exits.
+	finite := cpuJob("finite", 1, 106)
+	run(&m, &finite, t0)
+	s := snapshot([]contract.MachineView{m}, append(jobs, finite)...)
+	if detail := planChecked(t, s).Reasons[head.ID].Detail; !strings.Contains(detail, "held by interactive model") ||
+		strings.Contains(detail, "cpu-") || strings.Contains(detail, "sibling") {
+		t.Errorf("wrong blockers: %s", detail)
+	}
+	if got := IdleRelease(s, idle); got.Head != head.ID || !reflect.DeepEqual(got.Engines, []contract.AttemptRef{idle[len(idle)-1].AttemptRef}) {
+		t.Errorf("expected only the pinned card's idle engine: %+v", got)
+	}
+	// When host RAM also binds, an engine on another card can help.
+	s.Machines[0].Sample.Pools[0].FreeBytes = gb
+	s.Jobs[0].Variants[0].FirstRunHost = 114 * gb
+	pair := idle[len(idle)-2:]
+	if got := IdleRelease(s, pair); !reflect.DeepEqual(got.Engines, []contract.AttemptRef{pair[0].AttemptRef, pair[1].AttemptRef}) {
+		t.Errorf("expected both idle engines for host and device memory: %+v", got)
+	}
 }
 
 func TestIdleReleasePreservesExclusiveCard(t *testing.T) {

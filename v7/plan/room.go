@@ -723,9 +723,21 @@ func (p *pass) immovableInteractive(r *route, h *holder) bool {
 	return !movable
 }
 
+// When the host already fits, only holders on candidate devices can
+// affect the remaining device shortage. Host memory can span all cards.
+func (r *route) usesCandidateDevice(h *holder) bool {
+	return slices.ContainsFunc(r.cands, func(d *device) bool {
+		return slices.Contains(h.devices, d.d.ID)
+	})
+}
+
 func (p *pass) interactiveResidents(r *route) []string {
 	var ids []string
+	deviceOnly := !r.j.v.LegacyPlan && r.m.fitsHost(r, p.releasable(r))
 	for _, h := range r.m.holders {
+		if deviceOnly && !r.usesCandidateDevice(h) {
+			continue
+		}
 		if p.immovableInteractive(r, h) {
 			if id := h.jobID(); id != "" && !slices.Contains(ids, id) {
 				ids = append(ids, id)

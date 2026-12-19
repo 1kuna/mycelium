@@ -39,13 +39,20 @@ func (p *pass) considerDrain(j *job, routes []*route) {
 		if !(r.open() || r.residentBlock) || r.prepare || r.missing != nil || r.fence != nil {
 			continue
 		}
-		refs := p.releasesFor(r)
-		if _, ok := p.fitsOpening(r, refs); ok {
+		leaving, ok := p.openingReleases(r, p.releasesFor(r))
+		if !ok {
+			continue
+		}
+		if _, ok := r.m.fit(r, leaving); ok {
 			d.best = nil // a one-shot exit on a peer is enough
 			return
 		}
 		var idle []*holder
+		deviceOnly := r.m.fitsHost(r, leaving)
 		for _, h := range r.m.holders {
+			if deviceOnly && !r.usesCandidateDevice(h) {
+				continue
+			}
 			a := h.a
 			if a == nil || d.cost[a.Ref] == 0 || h.stopping || a.Launching || a.Exited || a.Inactive || a.UnconfirmedCustody ||
 				h.job == nil || !h.job.v.Replica || h.job.v.ReplicaDrain <= 0 || h.job.v.Running == nil || h.job.v.Running.Ref != a.Ref {
@@ -73,7 +80,7 @@ func (p *pass) considerDrain(j *job, routes []*route) {
 					}
 				}
 				next := append(set, h.a.Ref)
-				if _, ok := p.fitsOpening(r, refs); ok {
+				if _, ok := r.m.fit(r, leaving); ok {
 					d.best, d.price = slices.Clone(next), price
 				} else {
 					search(i+1, price, next)
