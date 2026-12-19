@@ -86,7 +86,11 @@ func (db *demandDB) Close() error {
 }
 
 func openDemand(path string) (*demandDB, error) {
-	db := &demandDB{dir: filepath.Dir(path), temporary: path == "", usage: localfs.Usage}
+	return openDemandWithUsage(path, localfs.Usage)
+}
+
+func openDemandWithUsage(path string, usage func(string) (uint64, uint64, error)) (*demandDB, error) {
+	db := &demandDB{dir: filepath.Dir(path), temporary: path == "", usage: usage}
 	if db.temporary {
 		dir, err := os.MkdirTemp("", "myce-demand-*")
 		if err != nil {
@@ -102,19 +106,48 @@ func openDemand(path string) (*demandDB, error) {
 	u := url.URL{Scheme: "file", Path: name}
 	db.DB = quietsql.Open(u.String() + "?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=cache_size(-2048)")
 	db.SetMaxOpenConns(1)
-	if err := db.init(); err != nil {
+	if err := db.init(path); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
 }
 
-func (db *demandDB) init() error {
+func (db *demandDB) init(path string) error {
 	// Existing snapshots can be served or retired at the floor. Only a
 	// writer needs a budget, including a first-time schema installation.
 	var err error
 	db.block, err = localfs.AllocationBlockSize(db.dir)
 	if err != nil {
 		return err
+	}
+	if db.block == 0 {
+		return errors.New("demand scratch volume has a zero allocation block size")
+	}
+	// A previous worker-page build may have crashed with committed frames
+	// still in its WAL. Opening SQLite can itself trigger recovery on close.
+	// Check before the first connection, including space to recreate the WAL
+	// index (32 KiB regions, each covering thousands of database pages).
+	wal, err := os.Stat(path + "-wal")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil && wal.Size() > 0 {
+		free, total, err := db.usage(db.dir)
+		if err != nil {
+			return err
+		}
+		room := free - min(free, localfs.DiskFloor(total))
+		size := uint64(wal.Size())
+		if room < 2*size+(32<<10)+3*db.block {
+			return fmt.Errorf("demand scratch WAL recovery: %w", syscall.ENOSPC)
+		}
+	}
+	var mode string
+	if err := db.QueryRow("PRAGMA journal_mode=TRUNCATE").Scan(&mode); err != nil {
+		return err
+	}
+	if mode != "truncate" {
+		return fmt.Errorf("demand scratch journal mode %q", mode)
 	}
 	// Recipes is the final table in both the previous and current schema.
 	var ready bool
@@ -137,7 +170,7 @@ func (db *demandDB) init() error {
 
 // A single private writer uses a rollback journal so each original page
 // is copied at most once, even on cache spills. Refresh the available
-// growth on the same connection as the write. Older scratch may use WAL.
+// growth after recovery and on the same connection as the write.
 func (db *demandDB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
 	free, total, err := db.usage(db.dir)
 	if err != nil {
@@ -146,13 +179,6 @@ func (db *demandDB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, 
 	floor := localfs.DiskFloor(total)
 	if free <= floor {
 		return nil, syscall.ENOSPC
-	}
-	var mode string
-	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=TRUNCATE").Scan(&mode); err != nil {
-		return nil, err
-	}
-	if mode != "truncate" {
-		return nil, fmt.Errorf("demand scratch journal mode %q", mode)
 	}
 	tx, err := db.DB.BeginTx(ctx, opts)
 	if err != nil {

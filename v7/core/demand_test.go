@@ -399,6 +399,60 @@ func TestDemandEqualRank(t *testing.T) {
 	}
 }
 
+func TestDemandWALRecoveryBudget(t *testing.T) {
+	// Copy the database and WAL before the final connection checkpoints
+	// them. The next process must account for recovery before touching either.
+	source := filepath.Join(t.TempDir(), "demand.db")
+	db, err := openDemand(source)
+	must(t, err)
+	defer db.Close()
+	_, err = db.Exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO pages VALUES(0,zeroblob(65536))")
+	must(t, err)
+	path := filepath.Join(t.TempDir(), "demand.db")
+	for _, suffix := range []string{"", "-wal"} {
+		raw, err := os.ReadFile(source + suffix)
+		must(t, err)
+		must(t, os.WriteFile(path+suffix, raw, 0600))
+	}
+	before, err := os.Stat(path)
+	must(t, err)
+	const total = 1 << 40
+	floor := localfs.DiskFloor(total)
+	low := func(string) (uint64, uint64, error) { return floor + 1, total, nil }
+	if failed, err := openDemandWithUsage(path, low); !errors.Is(err, syscall.ENOSPC) {
+		if failed != nil {
+			failed.Close()
+		}
+		t.Fatalf("unbudgeted recovery: %v", err)
+	}
+	after, err := os.Stat(path)
+	must(t, err)
+	if after.Size() != before.Size() {
+		t.Fatal("failed recovery grew the database")
+	}
+	samples := 0
+	recovered, err := openDemandWithUsage(path, func(dir string) (uint64, uint64, error) {
+		samples++
+		if samples == 1 {
+			return total, total, nil
+		}
+		return low(dir)
+	})
+	must(t, err)
+	defer recovered.Close()
+	var size int
+	must(t, recovered.QueryRow("SELECT length(data) FROM pages WHERE n=0").Scan(&size))
+	if size != 65536 {
+		t.Fatal(size)
+	}
+	if tx, err := recovered.BeginTx(t.Context(), nil); !errors.Is(err, syscall.ENOSPC) {
+		if tx != nil {
+			tx.Rollback()
+		}
+		t.Fatalf("reused pre-checkpoint room: %v", err)
+	}
+}
+
 // A partially reduced version must survive a restart. The sealed suffix
 // remains readable across later writes, including a new registration.
 func TestDemandResumeAndConfirm(t *testing.T) {
@@ -426,9 +480,7 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 		if cursor.Page != 1 {
 			t.Fatal("did not interrupt a shared range")
 		}
-		// Exercise reopening the WAL format left by older queues.
-		_, err = db.Exec("PRAGMA journal_mode=WAL")
-		return err
+		return nil
 	}))
 	// Interrupt again after converting claims into the first page. Reopen
 	// after rollback and commit to check both sides of the handoff.
