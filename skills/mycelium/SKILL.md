@@ -16,7 +16,7 @@ On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/d
 | Work | Command |
 | --- | --- |
 | One-off using tools already on the workers | `myce run --wait -- COMMAND ARGS` |
-| v8 preview, clean Git project without an adapter | `myce run --portable --wait -- COMMAND ARGS` sends committed source and detects uv or Pixi locks |
+| v8 preview, clean Git project without an adapter | `myce run --portable --wait -- COMMAND ARGS` sends committed source and detects uv or Pixi locks. Check live targets first with `myce run --resolve -- COMMAND ARGS` |
 | Existing project, from its root | `myce run --wait` for its default or sole entry, or `myce run --wait --entry NAME` to select an entry |
 | Project or script without an entry | [Create one with `myce init`](setup-project.md#try-a-fresh-project-on-a-laptop) |
 

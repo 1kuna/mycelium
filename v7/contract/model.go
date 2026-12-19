@@ -904,6 +904,75 @@ type SetupDisk struct {
 	Cache        map[string]uint64
 }
 
+// StagingDisk accounts for downloads and writable copies in both live
+// preflight and queue admission. Only known content can share a download.
+// Pass a fresh setup to request the per-volume breakdown.
+func (s *Spec) StagingDisk(pagedBytes uint64, dependencies FileManifest, setup *SetupDisk) DiskNeeds {
+	var d DiskNeeds
+	if s.Disk != nil {
+		d = *s.Disk
+	}
+	inputs := AddBytes(pagedBytes, pagedBytes)
+	if setup != nil {
+		setup.Copies, setup.UnkeyedCache = pagedBytes, pagedBytes
+	}
+	cache := func(key string, size uint64) {
+		inputs = AddBytes(inputs, size)
+		if setup != nil {
+			if setup.Cache == nil {
+				setup.Cache = map[string]uint64{}
+			}
+			setup.Cache[key] = max(setup.Cache[key], size)
+		}
+	}
+	copies := func(files FileManifest) {
+		for _, f := range files {
+			size := uint64(max(0, f.SizeBytes))
+			inputs = AddBytes(inputs, size)
+			if setup != nil {
+				setup.Copies = AddBytes(setup.Copies, size)
+			}
+			cache(FileKey(f), size)
+		}
+	}
+	copies(s.Files)
+	copies(dependencies)
+	for _, in := range s.SharedInputs {
+		var size uint64
+		if len(in.Manifest) > 0 {
+			for _, f := range in.Manifest {
+				size = AddBytes(size, uint64(max(0, f.SizeBytes)))
+			}
+		} else {
+			size = AddBytes(uint64(max(0, in.SizeBytes)), uint64(max(0, in.UnpackedBytes)))
+		}
+		key := SharedInputKey(in)
+		cache(key, size)
+		if setup != nil && in.Archive != "" {
+			if setup.ArchiveBytes == nil {
+				setup.ArchiveBytes = map[string]uint64{}
+			}
+			setup.ArchiveBytes[key] = uint64(max(0, in.SizeBytes))
+		}
+	}
+	if setup != nil && d.InputBytes > inputs {
+		extra := d.InputBytes - inputs
+		switch len(s.ModelSnapshots) {
+		case 0:
+			setup.Copies = AddBytes(setup.Copies, extra)
+		case 1:
+			for _, model := range s.ModelSnapshots {
+				cache(ModelKey(model), extra)
+			}
+		default:
+			// An aggregate declaration gives no per-model sizes.
+			setup.UnkeyedCache = AddBytes(setup.UnkeyedCache, extra)
+		}
+	}
+	d.InputBytes = max(inputs, d.InputBytes)
+	return d
+}
+
 // VariantForInventory preserves the all-platform estimate during legacy replay.
 func (j *JobView) VariantForInventory(v Variant, inv Inventory) Variant {
 	return v.forInventory(inv, j.LegacyPlan)

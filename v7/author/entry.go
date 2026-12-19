@@ -80,9 +80,17 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	return lockSelected(ctx, root, p, o)
 }
 
-// LockPortable freezes an ordinary command as an in-memory project entry.
+type PortableOptions struct {
+	Command, Outputs    []string
+	Project, GPU, Needs string
+	CPU                 int
+	Resolve             bool
+}
+
+// Portable freezes an ordinary command as an in-memory project entry.
 // Never widen a project's declared source or ignore its placement policy.
-func LockPortable(ctx context.Context, command, outputs []string, project, gpu string, cpu int, o contract.Overrides) (contract.Submission, func(), error) {
+func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (contract.Submission, func(), error) {
+	command := cmd.Command
 	if len(command) == 0 {
 		return contract.Submission{}, nil, refusal(64, "--portable requires a command")
 	}
@@ -97,12 +105,12 @@ func LockPortable(ctx context.Context, command, outputs []string, project, gpu s
 	if _, err := os.Lstat(filepath.Join(root, ".mycelium", "adapter.yaml")); !errors.Is(err, os.ErrNotExist) {
 		return contract.Submission{}, nil, refusal(64, "check .mycelium/adapter.yaml and use myce run --entry NAME to honor project settings")
 	}
-	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: outputs})
+	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs})
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+"; use myce init for explicit settings")
 	}
-	if project == "" {
-		project = inferred
+	if cmd.Project == "" {
+		cmd.Project = inferred
 	}
 	if lock := e.Environment.LockFile; lock != "" {
 		files, err := LockFiles(e.Environment.Backend, lock)
@@ -119,20 +127,21 @@ func LockPortable(ctx context.Context, command, outputs []string, project, gpu s
 			return contract.Submission{}, nil, refusal(64, "portable command: commit the environment files "+strings.Join(files, ", "))
 		}
 	}
-	e.Needs.CPUCores = cpu
-	if gpu != "" {
-		e.Needs.Platform.Required = []string{gpu}
-	}
-	if e.Environment.LockFile == "" && !strings.ContainsAny(command[0], "/\\") {
-		e.Needs.Tools = []string{command[0]}
+	if err := cmd.applyNeeds(&e); err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	if err := e.validate(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
-	a := adapterFile{Project: project, Entries: map[string]entry{"command": e}}
+	a := adapterFile{Project: cmd.Project, Entries: map[string]entry{"command": e}}
 	p, err := a.selectEntry("command", "")
 	if err != nil {
 		return contract.Submission{}, nil, err
+	}
+	p.portableCommand = true
+	if cmd.Resolve {
+		sub, err := preview(ctx, root, p, o)
+		return sub, nil, err
 	}
 	return lockSelected(ctx, root, p, o)
 }
@@ -335,7 +344,11 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 	if err != nil {
 		return sub, err
 	}
-	pl, err := newPlan(ctx, root, p, contract.Overrides{Platform: platform})
+	return preview(ctx, root, p, contract.Overrides{Platform: platform})
+}
+
+func preview(ctx context.Context, root string, p selected, o contract.Overrides) (sub contract.Submission, err error) {
+	pl, err := newPlan(ctx, root, p, o)
 	if err != nil {
 		return sub, err
 	}

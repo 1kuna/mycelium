@@ -456,70 +456,11 @@ func attemptDisk(j *store.Job) contract.DiskNeeds {
 // Price both the download and each writable copy. Only a known content
 // identity can share a download. Never page in a manifest for admission.
 func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
-	var d contract.DiskNeeds
-	if j.Spec.Disk != nil {
-		d = *j.Spec.Disk
-	}
-	inputs := contract.AddBytes(j.PagedFileBytes, j.PagedFileBytes)
-	if setup != nil {
-		setup.Copies, setup.UnkeyedCache = j.PagedFileBytes, j.PagedFileBytes
-	}
-	cache := func(key string, size uint64) {
-		inputs = contract.AddBytes(inputs, size)
-		if setup != nil {
-			if setup.Cache == nil {
-				setup.Cache = map[string]uint64{}
-			}
-			setup.Cache[key] = max(setup.Cache[key], size)
-		}
-	}
-	copies := func(files contract.FileManifest) {
-		for _, f := range files {
-			size := uint64(max(0, f.SizeBytes))
-			inputs = contract.AddBytes(inputs, size)
-			if setup != nil {
-				setup.Copies = contract.AddBytes(setup.Copies, size)
-			}
-			cache(contract.FileKey(f), size)
-		}
-	}
-	copies(j.Spec.Files)
+	var deps contract.FileManifest
 	if j.Dependency != nil {
-		copies(j.Dependency.Files)
+		deps = j.Dependency.Files
 	}
-	for _, in := range j.Spec.SharedInputs {
-		var size uint64
-		if len(in.Manifest) > 0 {
-			for _, f := range in.Manifest {
-				size = contract.AddBytes(size, uint64(max(0, f.SizeBytes)))
-			}
-		} else {
-			size = contract.AddBytes(uint64(max(0, in.SizeBytes)), uint64(max(0, in.UnpackedBytes)))
-		}
-		key := contract.SharedInputKey(in)
-		cache(key, size)
-		if setup != nil && in.Archive != "" {
-			if setup.ArchiveBytes == nil {
-				setup.ArchiveBytes = map[string]uint64{}
-			}
-			setup.ArchiveBytes[key] = uint64(max(0, in.SizeBytes))
-		}
-	}
-	if setup != nil && d.InputBytes > inputs {
-		extra := d.InputBytes - inputs
-		switch len(j.Spec.ModelSnapshots) {
-		case 0:
-			setup.Copies = contract.AddBytes(setup.Copies, extra)
-		case 1:
-			for _, model := range j.Spec.ModelSnapshots {
-				cache(contract.ModelKey(model), extra)
-			}
-		default:
-			// An aggregate declaration gives no per-model sizes.
-			setup.UnkeyedCache = contract.AddBytes(setup.UnkeyedCache, extra)
-		}
-	}
-	d.InputBytes = max(inputs, d.InputBytes)
+	d := j.Spec.StagingDisk(j.PagedFileBytes, deps, setup)
 	if j.Checkpoint != nil {
 		restore := j.PagedCheckpointBytes
 		for _, f := range j.Checkpoint.Files {

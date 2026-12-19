@@ -84,13 +84,14 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
 	}
+	job := previewJob(s)
 	for _, m := range v.Machines {
 		listed := false
 		for _, vt := range variants {
 			if !offers(m, vt.Target) {
 				continue
 			}
-			ok, why := admission(m, vt, s, v.Policy)
+			ok, why := admission(m, vt, job, v.Policy)
 			t := concrete(vt.Target, m)
 			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
 			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
@@ -173,13 +174,23 @@ func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.Execu
 	return t.On(m.Inventory.KindFor(t))
 }
 
+// Build the input map once per preview, outside the machine and variant loops.
+func previewJob(s contract.Spec) contract.JobView {
+	j := adviceJob(s)
+	j.Project, j.Class = s.Project, s.EffectiveClass()
+	j.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
+	j.SetupDisk = &contract.SetupDisk{}
+	j.PrivateDisk = s.StagingDisk(0, nil, j.SetupDisk)
+	return j
+}
+
 // admission explains policy exclusions in the live reports. JobPortability
 // measures coverage only within the project's permitted fleet.
-func admission(m contract.MachineView, v contract.Variant, s contract.Spec, p contract.Policy) (bool, string) {
-	if why := p.MachineRestriction(s.Project, s.EffectiveClass(), m.ID); why != "" {
+func admission(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy) (bool, string) {
+	if why := p.MachineRestriction(j.Project, j.Class, m.ID); why != "" {
 		return false, why
 	}
-	return fits(m, v, adviceJob(s), p)
+	return fits(m, v, j, p)
 }
 
 // fits uses submission's hardware rules, then checks live availability
@@ -488,6 +499,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 	if req.SourceUnverified {
 		report.Notes = append(report.Notes, "source not verified locally; the frozen source is checked at submission")
 	}
+	job := previewJob(s)
 	for _, vt := range variants {
 		pt := PortabilityTarget{Target: vt.Target, Declared: vt.Target.OS != "" || len(s.Targets) > 0, Runtime: "native", Environments: []PortabilityEnvironment{}, Hosts: []PortabilityHost{}, Actions: []string{}}
 		if x != nil && x.ProductionParityRequired {
@@ -508,7 +520,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			if !offers(m, vt.Target) {
 				continue
 			}
-			ok, why := admission(m, vt, s, v.Policy)
+			ok, why := admission(m, vt, job, v.Policy)
 			pt.Observed = true
 			h := PortabilityHost{Host: fmt.Sprintf("host-%d", i+1), LastSeen: m.Sample.At, Freshness: freshness(m), LogicalCPUs: m.Inventory.LogicalCPUs,
 				FreeCPUCores: int(m.Sample.FreeCPUs), Builds: map[string]string{}, Prepared: "nothing to prepare", Qualification: "not needed", Admission: why}

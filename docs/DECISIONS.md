@@ -15,6 +15,18 @@ requirements, prepare native implementations, compare their results and
 explain any remaining constraints. This reduces the compatibility work per
 job (MY-26). Track design and verification in [#3694](https://github.com/1kuna/mycelium/issues/3694).
 
+Zach, 2026-12-19: “portable execution is a core feature i'd want.”
+“its cpu, gpu, ram, whatever is needed”
+“shared inference is part of "intelligence" because it makes more sense
+than creating copies of the same thing.” “the best part is no part”
+
+Implementer's reading: start with the ordinary command. Keep preparation and
+placement inside Mycelium. Independent agents and short-lived workers can
+share one suitable loaded model while keeping separate sessions. Drain a
+workflow after its last outstanding request. Give chat a defined idle window
+and release the model when no consumer still needs it. Smarter scheduling is
+desirable and secondary to portability and simple access.
+
 ### Environment preparation and start windows
 
 - Zach, 2026-12-14: "why is there a 16gb limit? there shouldnt be a limit

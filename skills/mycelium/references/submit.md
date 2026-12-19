@@ -6,9 +6,21 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
 
 - **v8 preview** — From a clean Git root without an adapter, run
   `myce run --portable --output result.txt --out ../accepted -- python3 measure.py`.
-  This sends committed project source and uses a tracked uv or Pixi lock.
+  To check first, use `myce run --resolve -- python3 measure.py` with the
+  same input, output and GPU requirements. This asks the queue about live
+  targets without uploading the source archive, creating a job or running
+  the command. The queue receives spec metadata, arguments and lock data.
+  Direct project executables are checked in the frozen archive. Linux ELF
+  and thin macOS binaries narrow placement by OS and CPU architecture.
+  A matching target still needs compatible libraries and drivers.
+  Submission sends committed project source and uses a tracked uv or Pixi lock.
   With neither lock, a bare executable becomes a required worker tool.
-  The default target is CPU. Use an adapter for multiple native variants,
+  Use `--needs` for requirements the command cannot reveal. For example,
+  `myce run --resolve --needs '{platform: [cuda, xpu], cpu_cores: 4, host_memory_gb: 8, min_device_memory_gb: 16}' -- python3 measure.py`.
+  Replace `--resolve` with `--portable --wait` to run. List only backends
+  the command supports. The same map accepts resource requirements including
+  tools and sharding, plus `disk` for storage. The default is CPU.
+  Use an adapter for multiple native variants,
   explicit source selection or production. Keep outputs outside the checkout
   or ignored. Repeating the same command and inputs adopts the same job.
   Runtime dependency tracing and automatic accelerator porting are pending.

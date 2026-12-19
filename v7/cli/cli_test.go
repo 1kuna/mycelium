@@ -889,20 +889,88 @@ func TestInit(t *testing.T) {
 }
 
 func TestPortableCommand(t *testing.T) {
-	_, url := newFake(t)
+	f, url := newFake(t)
 	dir := t.TempDir()
 	t.Chdir(dir)
 	if err := os.WriteFile("measure.py", []byte("print(42)"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	// Linux arm64 executable header. Neither resolution nor submission
+	// should try executing this file on the submitting machine.
+	header := make([]byte, 64)
+	copy(header, "\x7fELF\x02\x01\x01")
+	header[16], header[18] = 2, 183
+	if err := os.WriteFile("worker", header, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".gitattributes", []byte("excluded.py export-ignore\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("excluded.py", []byte("raise Exception()"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	commitProject(t, dir)
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--", "python3", "excluded.py"); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
+		t.Fatalf("excluded script: %d %q", code, diagnostic)
+	}
+	if out, _, code := runCLI(t, url, "", "run", "--resolve", "--gpu", "cuda", "--", "./worker"); code != 1 || !strings.Contains(out, `"eligible": false`) {
+		t.Fatalf("missing target: %d %s", code, out)
+	}
+	f.mu.Lock()
+	body, jobs := f.bodies["POST /api/resolve"], len(f.keys)
+	f.mu.Unlock()
+	var req adviceRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil || req.Spec == nil || jobs != 0 || strings.Contains(body, dir) {
+		t.Fatalf("resolve: %v, %d submissions, %s", err, jobs, body)
+	}
+	if len(req.Spec.Targets) != 1 || req.Spec.Targets[0].OS != "linux" || req.Spec.Targets[0].Arch != "arm64" || !slices.Equal(req.Spec.Needs.Platform.Required, []string{"cuda"}) {
+		t.Fatalf("wrong native target: %+v", req.Spec)
+	}
+	for _, invalid := range []string{"{platform: cpu, min_device_memory_gb: 2}", "{host_memory_gb: -1}", "{unknown: 42}", "null"} {
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--needs", invalid, "--", "python3", "measure.py"); code != 64 {
+			t.Fatalf("invalid requirements %q: %d %s", invalid, code, diagnostic)
+		}
+	}
+	const resources = "{platform: [cuda, xpu], min_cpu_cores: 3, host_memory_gb: 8, min_device_memory_gb: 16, tools: [tar], disk: {min_scratch_bytes: 2048}}"
+	f.resolveEligible = true
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--needs", resources, "--", "python3", "measure.py"); code != 0 {
+		t.Fatalf("resource check: %d %q", code, diagnostic)
+	}
+	f.mu.Lock()
+	body = f.bodies["POST /api/resolve"]
+	f.mu.Unlock()
+	var preview adviceRequest
+	if err := json.Unmarshal([]byte(body), &preview); err != nil || preview.Spec == nil {
+		t.Fatalf("preview: %v %s", err, body)
+	}
 	run := func() (string, string, int) {
-		return runCLI(t, url, "", "run", "--portable", "--id-only", "--", "python3", "measure.py")
+		return runCLI(t, url, "", "run", "--portable", "--needs", resources, "--id-only", "--", "python3", "measure.py")
 	}
 	for range 2 {
 		if out, diagnostic, code := run(); code != 0 || out != jobID+"\n" {
 			t.Fatalf("portable replay: %d %q %q", code, out, diagnostic)
 		}
+	}
+	f.mu.Lock()
+	submitted := f.jobs[jobID].Spec
+	f.mu.Unlock()
+	for _, spec := range []contract.Spec{*preview.Spec, submitted} {
+		n := spec.Needs
+		if !slices.Equal(n.Platform.Required, []string{"cuda", "xpu"}) || n.MinCPUCores != 3 || n.HostMemoryGB != 8 ||
+			n.MinDeviceMemoryGB != 16 || !slices.Equal(n.Tools, []string{"tar", "python3"}) || spec.Disk == nil || spec.Disk.MinScratchBytes != 2048 {
+			t.Fatalf("lost requirements: %+v %+v", n, spec.Disk)
+		}
+	}
+	if preview.Spec.SubmissionKey != submitted.SubmissionKey {
+		t.Fatal("preview and submission keys differ")
+	}
+	var defaultID string
+	for i := range 2 {
+		out, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--id-only", "--", "python3", "measure.py")
+		if code != 0 || out == "" || out == jobID+"\n" || (i > 0 && out != defaultID) {
+			t.Fatalf("default portable replay: %d %q %q", code, out, diagnostic)
+		}
+		defaultID = out
 	}
 	if err := os.WriteFile("measure.py", []byte("print(43)"), 0644); err != nil {
 		t.Fatal(err)

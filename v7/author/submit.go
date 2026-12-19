@@ -309,6 +309,14 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		return frozen{}, refusal(65, "entry_source_changed: source changed while freezing")
 	}
 	s := p.spec
+	if p.portableCommand {
+		if err := inspectCommand(&s, tarPath); err != nil {
+			return frozen{}, refusal(64, "portable command: "+err.Error())
+		}
+		if _, err := env.Variants(s.contract(), nil); err != nil {
+			return frozen{}, refusal(64, "portable command: "+err.Error())
+		}
+	}
 	s.SharedInputs = maps.Clone(s.SharedInputs)
 	s.AuthoringOrigin = "adapter"
 	s.RequireTarget = p.Native == nil

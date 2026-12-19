@@ -56,6 +56,8 @@ func applyPriority(spec *contract.Spec, o contract.Overrides) {
 func run(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "run")
 	portable := f.Bool("portable", false, "preview: send committed Git source and infer a uv or Pixi environment for COMMAND")
+	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
+	resolve := f.Bool("resolve", false, "check a portable project command against live targets without submitting")
 	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
 	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
 	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
@@ -81,7 +83,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
 	target := notifyFlag(f)
 	var inputArgs []string
-	f.Func("input", "per-submission file DEST=PATH (repeatable; requires an adapter entry)", func(v string) error {
+	f.Func("input", "per-submission file DEST=PATH (repeatable; adapter entry or portable command)", func(v string) error {
 		inputArgs = append(inputArgs, v)
 		return nil
 	})
@@ -99,6 +101,13 @@ func run(ctx context.Context, s stdio, args []string) error {
 		inputs[dest] = local
 	}
 	waiting := *waitFlag || *summary || *outDir != ""
+	if *resolve {
+		if waiting || *detach || *idOnly || isSet(f, "notify") || isSet(f, "key") || isSet(f, "supersedes") {
+			return fail(exitUsage, "--resolve checks a project command without submission, completion or recovery options")
+		}
+		*portable = true
+		*target = ""
+	}
 	if (waiting || *idOnly) && !isSet(f, "notify") {
 		*target = ""
 	}
@@ -119,6 +128,12 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	o := contract.Overrides{Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
 		Supersedes: explicit(f, "supersedes", supersedes), Key: *key}
+	if isSet(f, "needs") {
+		if strings.TrimSpace(*needs) == "" {
+			return fail(exitUsage, "--needs requires a resource map")
+		}
+		*portable = true
+	}
 	if *portable && (*adapter != "" || *entry != "" || *name != "" || f.NArg() == 0) {
 		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter, --entry or --name")
 	}
@@ -138,7 +153,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	case isSet(f, "platform"):
 		return errors.New("--platform requires an adapter entry")
 	case len(inputs) > 0 && !*portable:
-		return errors.New("--input requires an adapter entry")
+		return errors.New("--input requires an adapter entry or --portable")
 	case *outDir != "" && len(outputs) == 0:
 		return fail(exitUsage, "--out requires --output for inline commands: myce run --out DIR --output NAME -- <command>")
 	case isSet(f, "cpu") && *cpu <= 0:
@@ -156,9 +171,20 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if !isSet(f, "project") {
 			*project = ""
 		}
-		sub, unlock, err := author.LockPortable(ctx, f.Args(), outputs, *project, *gpu, *cpu, o)
+		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project,
+			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve}
+		sub, unlock, err := author.Portable(ctx, cmd, o)
 		if err != nil {
 			return err
+		}
+		if *resolve {
+			applyPriority(&sub.Spec, o)
+			label := "portable command"
+			if len(sub.Spec.Targets) == 1 {
+				t := sub.Spec.Targets[0]
+				label += " (" + t.OS + "/" + t.Arch + ")"
+			}
+			return resolveSubmission(ctx, s, a, sub, false, label)
 		}
 		return submitEntry(ctx, s, a, sub, unlock, o, *target, waiting, *idOnly || *detach, *summary, *outDir)
 	}

@@ -297,16 +297,20 @@ func spec(ctx context.Context, s stdio, args []string) error {
 	if err := batchInputs(&sub, *filesFrom); err != nil {
 		return err
 	}
+	return resolveSubmission(ctx, s, a, sub, *inspectNAS, path)
+}
+
+func resolveSubmission(ctx context.Context, s stdio, a *authority, sub contract.Submission, inspectNAS bool, path string) error {
 	sub.Spec.Inputs = nil // local paths belong only to the submitter
 	var report struct {
 		Targets []target `json:"targets"`
 	}
-	body := adviceRequest{Spec: &sub.Spec, Recipe: sub.Extension, InspectNAS: *inspectNAS}
+	body := adviceRequest{Spec: &sub.Spec, Recipe: sub.Extension, InspectNAS: inspectNAS}
 	if err := advise(ctx, s, a, "/api/resolve", body, &report); err != nil {
 		return err
 	}
 	if !slices.ContainsFunc(report.Targets, func(t target) bool { return t.Eligible }) {
-		return fmt.Errorf("%s: no eligible target; see findings", path)
+		return fmt.Errorf("%s: no eligible target; check targets[].reason and findings", path)
 	}
 	return nil
 }

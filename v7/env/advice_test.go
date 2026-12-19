@@ -48,6 +48,33 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 	}
 }
 
+func TestResolveIncludesFrozenInputsAndScratch(t *testing.T) {
+	v := fleet()
+	v.Machines = v.Machines[:1]
+	volume := contract.DiskVolume{ID: "root", StateRoot: true, CacheRoot: true, LentBytes: 30 << 30}
+	v.Machines[0].Sample.Disk = []contract.DiskVolume{volume}
+	spec := contract.Spec{
+		Files: contract.FileManifest{"input": {SizeBytes: 10 << 30, SHA256: strings.Repeat("b", 64)}},
+		Disk:  &contract.DiskNeeds{ScratchBytes: 10 << 30},
+	}
+	// One cached download, one working copy, plus scratch.
+	for _, fits := range []bool{true, false} {
+		body, err := json.Marshal(resolveRequest{Spec: spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := Resolve(t.Context(), body, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := out.(ResolveReport)
+		if len(report.Targets) != 1 || report.Targets[0].Eligible != fits {
+			t.Fatalf("scratch %d: %+v", spec.Disk.ScratchBytes, report)
+		}
+		spec.Disk.ScratchBytes++
+	}
+}
+
 func TestResolveRequiresRequestedVariantCores(t *testing.T) {
 	v := fleet()
 	v.Machines = v.Machines[:1]
