@@ -41,6 +41,14 @@ func (s JobState) Terminal() bool {
 	return s == StateSucceeded || s == StateFailed || s == StateCancelled
 }
 
+// WorkerSetup splits the worker's local interval from grant receipt to
+// recording process custody. It excludes queue delivery and sidecar readiness.
+type WorkerSetup struct {
+	StagingSeconds     float64 `json:"staging_seconds"`
+	PreparationSeconds float64 `json:"preparation_seconds"`
+	StagedBytes        uint64  `json:"staged_bytes"`
+}
+
 // Job is the reply of GET /api/jobs/{id} and of a submit. Its wire schema
 // lives in docs/schemas/job-v2.schema.json. The queue computes the reply from
 // stored facts and the latest plan when asked.
@@ -95,6 +103,7 @@ type Job struct {
 
 	ExitCode        *int             `json:"exit_code,omitempty"`
 	ExecutionCause  *Cause           `json:"execution_cause,omitempty"`
+	WorkerSetup     *WorkerSetup     `json:"worker_setup,omitempty"`
 	EnvironmentView *EnvironmentView `json:"environment_view,omitempty"`
 	OutputRefs      FileManifest     `json:"output_refs,omitempty"`
 	FilesExpired    bool             `json:"files_expired,omitempty"`

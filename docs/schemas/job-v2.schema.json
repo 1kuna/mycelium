@@ -3530,6 +3530,30 @@
           "$ref": "#/$defs/WorkerDataCleanup",
           "x-contract": "diagnostic"
         },
+        "worker_setup": {
+          "description": "Worker time from grant receipt through recording process custody, split at the end of input staging.",
+          "properties": {
+            "preparation_seconds": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "staged_bytes": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "staging_seconds": {
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "required": [
+            "staging_seconds",
+            "preparation_seconds",
+            "staged_bytes"
+          ],
+          "type": "object",
+          "x-contract": "diagnostic"
+        },
         "yield_generation": {
           "type": "integer",
           "x-contract": "diagnostic"

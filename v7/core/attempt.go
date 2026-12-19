@@ -103,6 +103,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
 		o.Prepared = !q.legacyPlacement && !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
 		a.Peaks = res.Peaks
+		if !q.legacyPlacement && res.Setup > 0 && res.Staging >= 0 && res.Staging <= res.Setup {
+			a.WorkerSetup = &contract.WorkerSetup{
+				StagingSeconds:     res.Staging.Seconds(),
+				PreparationSeconds: (res.Setup - res.Staging).Seconds(),
+				StagedBytes:        res.StagedBytes,
+			}
+		}
 		if !q.legacyPlacement && max(len(a.Devices), a.DeviceCount) == 1 && !a.Whole && res.DeviceOverlap != nil &&
 			*res.DeviceOverlap >= 0 && *res.DeviceOverlap <= res.Run {
 			o.DeviceOverlap = res.DeviceOverlap

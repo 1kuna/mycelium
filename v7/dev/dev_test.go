@@ -23,6 +23,7 @@ import (
 	"mycelium/v7/api"
 	"mycelium/v7/cli"
 	"mycelium/v7/contract"
+	"mycelium/v7/contract/pinned"
 	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
@@ -208,12 +209,31 @@ myce run --adapter adapter.yaml --entry storage > receipt.json
 job=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' receipt.json)
 myce status "$job" --json >/dev/null
 myce wait "$job" --timeout 30s
+myce status "$job" --json > finished.json
 myce result "$job" --out verified
 cat verified/r.txt
 `}, nil, &out, &errOut)
 	if code != 0 || !strings.Contains(out.String(), "Simulated storage domains · single") ||
 		!strings.Contains(out.String(), "kept\n") || strings.Count(errOut.String(), "One copy · no failover") < 3 {
 		t.Fatalf("single-copy run, status and fetch: exit %d\n%s\n%s", code, &out, &errOut)
+	}
+	body, err := os.ReadFile("finished.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pinned.Check(pinned.Job, body); err != nil {
+		t.Fatal(err)
+	}
+	incomplete := bytes.Replace(body, []byte(`"preparation_seconds"`), []byte(`"other_seconds"`), 1)
+	if pinned.Check(pinned.Job, incomplete) == nil {
+		t.Fatal("job schema accepted incomplete worker setup")
+	}
+	var finished contract.Job
+	if err := json.Unmarshal(body, &finished); err != nil {
+		t.Fatal(err)
+	}
+	if setup := finished.WorkerSetup; setup == nil || setup.StagingSeconds+setup.PreparationSeconds <= 0 {
+		t.Fatalf("missing worker timing in finished status: %+v", setup)
 	}
 }
 

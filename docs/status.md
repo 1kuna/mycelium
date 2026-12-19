@@ -48,6 +48,15 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
   charged cores), `runtime`, `application_progress`, findings and attempt
   history. A field the queue doesn't return is unknown, not false.
 
+After the current attempt reports a result, `worker_setup` splits the worker's
+own elapsed time at the end of input staging. `staging_seconds` covers grant
+receipt through checkpoint restore and input staging, including local waits.
+`staged_bytes` counts restored and staged bytes. `preparation_seconds` covers
+the remaining setup through recording process custody, including any
+foreground environment work. The sum excludes queue delivery and subsequent
+sidecar readiness. Older records and attempts without valid timing omit the
+object.
+
 The same hold appears on batch and single-job waits, in health’s `waiting`
 rows and on `give_up_at` completions. A parent’s `piece_holds` pairs each
 distinct hold with its `count`. The job’s own time limit is independent of
