@@ -71,18 +71,9 @@ type demandBuild struct {
 
 type demandDB struct {
 	*sql.DB
-	dir       string
-	temporary bool
-	block     uint64
-	usage     func(string) (uint64, uint64, error)
-}
-
-func (db *demandDB) Close() error {
-	err := db.DB.Close()
-	if db.temporary {
-		err = errors.Join(err, os.RemoveAll(db.dir))
-	}
-	return err
+	dir   string
+	block uint64
+	usage func(string) (uint64, uint64, error)
 }
 
 func openDemand(path string) (*demandDB, error) {
@@ -90,21 +81,21 @@ func openDemand(path string) (*demandDB, error) {
 }
 
 func openDemandWithUsage(path string, usage func(string) (uint64, uint64, error)) (*demandDB, error) {
-	db := &demandDB{dir: filepath.Dir(path), temporary: path == "", usage: usage}
-	if db.temporary {
-		dir, err := os.MkdirTemp("", "myce-demand-*")
-		if err != nil {
-			return nil, err
+	db := &demandDB{dir: filepath.Dir(path), usage: usage}
+	// An empty SQLite filename keeps confirmation and audit scratch private
+	// and delete-on-close, including abnormal process exit.
+	dsn := ""
+	if path == "" {
+		db.dir = demandTempDir()
+	} else {
+		name := filepath.ToSlash(path)
+		if filepath.VolumeName(path) != "" {
+			name = "/" + name
 		}
-		db.dir = dir
-		path = filepath.Join(dir, "demand.db")
+		u := url.URL{Scheme: "file", Path: name}
+		dsn = u.String() + "?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
 	}
-	name := filepath.ToSlash(path)
-	if filepath.VolumeName(path) != "" {
-		name = "/" + name
-	}
-	u := url.URL{Scheme: "file", Path: name}
-	db.DB = quietsql.Open(u.String() + "?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=cache_size(-2048)")
+	db.DB = quietsql.Open(dsn)
 	db.SetMaxOpenConns(1)
 	if err := db.init(path); err != nil {
 		return nil, errors.Join(err, db.Close())
@@ -123,6 +114,34 @@ func (db *demandDB) init(path string) error {
 	if db.block == 0 {
 		return errors.New("demand scratch volume has a zero allocation block size")
 	}
+	if path != "" {
+		if err := db.recoverJournal(path); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec("PRAGMA cache_size=-2048"); err != nil {
+		return err
+	}
+	// Recipes is the final table in both the previous and current schema.
+	var ready bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='recipes')").Scan(&ready); err != nil {
+		return err
+	}
+	if ready {
+		return nil
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(demandSchema); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (db *demandDB) recoverJournal(path string) error {
 	// A previous worker-page build may have crashed with committed frames
 	// still in its WAL. Opening SQLite can itself trigger recovery on close.
 	// Check before the first connection, including space to recreate the WAL
@@ -149,23 +168,7 @@ func (db *demandDB) init(path string) error {
 	if mode != "truncate" {
 		return fmt.Errorf("demand scratch journal mode %q", mode)
 	}
-	// Recipes is the final table in both the previous and current schema.
-	var ready bool
-	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='recipes')").Scan(&ready); err != nil {
-		return err
-	}
-	if ready {
-		return nil
-	}
-	tx, err := db.BeginTx(context.Background(), nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(demandSchema); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return nil
 }
 
 // A single private writer uses a rollback journal so each original page

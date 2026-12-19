@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
@@ -451,6 +454,22 @@ func TestDemandWALRecoveryBudget(t *testing.T) {
 		}
 		t.Fatalf("reused pre-checkpoint room: %v", err)
 	}
+	// Enough space to begin, but too little for the attempted growth.
+	recovered.usage = func(string) (uint64, uint64, error) { return floor + 4<<20, total, nil }
+	tx, err := recovered.BeginTx(t.Context(), nil)
+	must(t, err)
+	_, err = tx.Exec("INSERT INTO pages VALUES(1,zeroblob(8388608))")
+	tx.Rollback()
+	var full *sqlite.Error
+	if !errors.As(err, &full) || full.Code()&0xff != sqlite3.SQLITE_FULL {
+		t.Fatalf("expected SQLITE_FULL, got %v", err)
+	}
+	recovered.usage = func(string) (uint64, uint64, error) { return total, total, nil }
+	tx, err = recovered.BeginTx(t.Context(), nil)
+	must(t, err)
+	_, err = tx.Exec("INSERT INTO pages VALUES(1,zeroblob(8388608))")
+	must(t, err)
+	must(t, tx.Commit())
 }
 
 // A partially reduced version must survive a restart. The sealed suffix
