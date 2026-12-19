@@ -495,6 +495,74 @@ func TestWaitAcrossProtocolBatches(t *testing.T) {
 	if code != 0 || polls != 3 || out != "257 succeeded, 0 failed or cancelled\n" || diagnostic != "" {
 		t.Fatalf("exit %d, polls %d: %q %q", code, polls, out, diagnostic)
 	}
+	for _, first := range []int{1, 2} {
+		t.Run(fmt.Sprintf("hold-in-batch-%d", first), func(t *testing.T) {
+			var calls atomic.Int64
+			var repaired atomic.Bool
+			held := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req contract.WaitRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+				}
+				n := int(calls.Add(1))
+				if !repaired.Load() && n > first && req.Seconds != 0 {
+					t.Error("intervention waited for another revision")
+				}
+				if !repaired.Load() && n > first+1 {
+					t.Error("repeated intervention scan")
+					w.WriteHeader(400)
+					return
+				}
+				var reply contract.WaitReply
+				for _, id := range req.IDs {
+					row := contract.WaitState{ID: id, State: contract.StateQueued, Revision: uint64(n)}
+					if repaired.Load() {
+						row.State = contract.StateSucceeded
+					} else if n >= first && (id == ids[0] || id == ids[len(ids)-1]) {
+						row.Hold = contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Next: "repair " + id}.Hold()
+					}
+					reply.Jobs = append(reply.Jobs, row)
+				}
+				send(w, reply)
+			}))
+			defer held.Close()
+			out, diagnostic, code := runCLI(t, held.URL, "", append([]string{"wait"}, ids...)...)
+			if code != 5 || out != "" || strings.Count(diagnostic, "Action needed") != 1 || strings.Count(diagnostic, "repair job-0000") != 1 || strings.Count(diagnostic, "repair job-0256") != 1 {
+				t.Fatalf("exit %d after %d calls: %q %q", code, calls.Load(), out, diagnostic)
+			}
+			repaired.Store(true)
+			out, diagnostic, code = runCLI(t, held.URL, "", append([]string{"wait"}, ids...)...)
+			if code != 0 || diagnostic != "" || out != "257 succeeded, 0 failed or cancelled\n" {
+				t.Fatalf("reattach exit %d: %q %q", code, out, diagnostic)
+			}
+		})
+	}
+	t.Run("unreachable peer batch", func(t *testing.T) {
+		f, _ := newFake(t)
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch calls.Add(1) {
+			case 1:
+				f.ServeHTTP(w, r)
+			case 2:
+				refuse(w, http.StatusServiceUnavailable, "queue_restarting")
+			default:
+				refuse(w, http.StatusNotFound, contract.CodeJobUnknown)
+			}
+		}))
+		defer srv.Close()
+		for _, id := range ids[:len(ids)-1] {
+			j := contract.Job{ID: id, State: contract.StateQueued}
+			if id == ids[0] {
+				j.Hold = contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Next: "repair input"}.Hold()
+			}
+			f.add(j)
+		}
+		_, diagnostic, code := runCLI(t, srv.URL, "", append([]string{"wait"}, ids...)...)
+		if calls.Load() != 2 || code != 5 || !strings.Contains(diagnostic, "repair input") || !strings.Contains(diagnostic, "Could not check all remaining jobs") {
+			t.Fatalf("exit %d: %q", code, diagnostic)
+		}
+	})
 }
 
 func TestWaitPrefix(t *testing.T) {

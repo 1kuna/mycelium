@@ -51,12 +51,22 @@ const WaitSeconds = 25
 
 // Wait long-polls for any listed job's revision to pass its After value.
 func (c *Client) Wait(ctx context.Context, w contract.WaitRequest) (contract.WaitReply, error) {
+	return c.wait(ctx, w, false)
+}
+
+// WaitSnapshot reads current job states once. A supplementary read must
+// not delay an already actionable result through a queue outage.
+func (c *Client) WaitSnapshot(ctx context.Context, ids []string) (contract.WaitReply, error) {
+	return c.wait(ctx, contract.WaitRequest{IDs: ids}, true)
+}
+
+func (c *Client) wait(ctx context.Context, w contract.WaitRequest, once bool) (contract.WaitReply, error) {
 	var reply contract.WaitReply
 	body, err := json.Marshal(w)
 	if err != nil {
 		return reply, err
 	}
-	r := request{method: http.MethodPost, path: "/api/wait", body: body, replay: true, hold: time.Duration(w.Seconds) * time.Second}
+	r := request{method: http.MethodPost, path: "/api/wait", body: body, replay: true, singleAttempt: once, hold: time.Duration(w.Seconds) * time.Second}
 	return reply, c.do(ctx, r, &reply)
 }
 
