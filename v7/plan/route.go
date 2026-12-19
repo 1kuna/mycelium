@@ -500,14 +500,29 @@ func (r *route) priceDevice(g gone, start time.Time) {
 		r.est = deviceEstimate(r.est, r.peers)
 		return
 	}
-	first, peers := r.m.commandPeers(r.devices[0], nil, g, start)
-	r.peers = peers
-	r.est = deviceEstimate(r.est, peers)
-	if peers == 0 || r.est.Setup == contract.Unknown {
+	command := start
+	if r.est.Setup != contract.Unknown {
+		command = start.Add(r.est.Setup)
+	}
+	var first time.Time
+	r.peers = 0
+	for _, h := range r.m.holders {
+		if g != nil && g(h) || !h.usesDevice(r.devices[0]) {
+			continue
+		}
+		r.peers++
+		if !h.end.IsZero() && !h.end.After(command) {
+			continue
+		}
+		if at := h.commandStart(command); first.IsZero() || at.Before(first) {
+			first = at
+		}
+	}
+	r.est = deviceEstimate(r.est, r.peers)
+	if r.est.Setup == contract.Unknown {
 		return
 	}
-	command := start.Add(r.est.Setup)
-	if !first.Before(command.Add(r.est.DeviceTiming.Solo)) {
+	if first.IsZero() || !first.Before(command.Add(r.est.DeviceTiming.Solo)) {
 		r.est = deviceEstimate(r.est, 0)
 	} else if first.After(command) {
 		h := holder{start: command}
