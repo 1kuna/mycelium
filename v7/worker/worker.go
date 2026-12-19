@@ -166,7 +166,7 @@ type worker struct {
 	diskReady         []string
 	diskCached        []string
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
-	prefetchJob       string            // the waiting job whose inputs this worker last began staging
+	prefetchJob       string            // the job currently staging or successfully prefetched
 	prefetchStop      context.CancelFunc
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
@@ -901,6 +901,10 @@ func (w *worker) cycle(ctx context.Context) {
 	previous := w.noRetainedData
 	w.noRetainedData = reply.NoRetainedData || !w.inventory.RetainsData(0)
 	private := w.noRetainedData
+	if private && w.prefetchStop != nil {
+		w.prefetchStop()
+		w.prefetchJob, w.prefetchStop = "", nil
+	}
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
 	w.mu.Unlock()
 	if w.cfg.Cluster != "" && !c.Retry && !c.Sample.MemoryStale {
@@ -964,8 +968,6 @@ func (w *worker) cycle(ctx context.Context) {
 	w.mu.Unlock()
 }
 
-// requestDisk runs after the queue has supplied current cache custody. A
-// stable shortage does not rescan the caches on every check-in.
 // prefetch stages the inputs of the waiting job the queue expects here
 // next, so it starts with nothing to fetch (#3378). One runs at a time; a
 // different job replaces it, and a job that leaves the plan finishes its
@@ -996,7 +998,18 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		if err == nil {
 			err = stager.Prefetch(run, prefetchInputs(j.Spec))
 		}
-		if err != nil && run.Err() == nil {
+		if err == nil {
+			return
+		}
+		w.mu.Lock()
+		// Replacement cancels run under this lock, even if the queue
+		// has since selected the same job again.
+		current := run.Err() == nil
+		if current {
+			w.prefetchJob, w.prefetchStop = "", nil
+		}
+		w.mu.Unlock()
+		if current {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
 	}()
@@ -1036,6 +1049,8 @@ func (w *worker) lend() bool {
 	return true
 }
 
+// requestDisk runs after the queue has supplied current cache custody. A
+// stable shortage does not rescan the caches on every check-in.
 func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint64) {
 	for _, vol := range volumes {
 		if vol.RoomBytes == 0 {
