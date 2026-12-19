@@ -33,6 +33,46 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 	reports := make(map[string]env.PortabilityReport)
 	approvals := make(map[string][]contract.ParityApproval)
 	var failures []error
+	// Group identical rendered advice in first-entry order. Each entry
+	// still gets an independent admission check and JSON report.
+	type advice struct {
+		text string
+		code int
+	}
+	var order []advice
+	labels := make(map[advice][]string)
+	causes := make(map[advice]error)
+	add := func(name, text string, cause error) {
+		key := advice{text: text}
+		if cause != nil {
+			key.code = exitCode(cause)
+			causes[key] = cause
+		}
+		if len(labels[key]) == 0 {
+			order = append(order, key)
+		}
+		labels[key] = append(labels[key], name)
+	}
+	// Preserve completed summaries if a later request fails.
+	finish := func(requestErr error) error {
+		for _, key := range order {
+			label := strings.Join(labels[key], ", ")
+			if cause := causes[key]; cause != nil {
+				failures = append(failures, fmt.Errorf("%s %s: %w", path, label, cause))
+			} else if _, err := fmt.Fprintf(s.out, "%s  %s\n", label, key.text); err != nil {
+				return errors.Join(requestErr, err)
+			}
+		}
+		if requestErr != nil {
+			return requestErr
+		}
+		if !summary {
+			if err := printJSON(s.out, reports); err != nil {
+				return err
+			}
+		}
+		return errors.Join(failures...)
+	}
 	for _, name := range names {
 		body := base
 		body.Coverage = true
@@ -42,13 +82,17 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 			sub, err := author.Advice(ctx, path, name, nil)
 			if err != nil {
 				if ctx.Err() != nil {
-					return ctx.Err()
+					return finish(ctx.Err())
 				}
-				failures = append(failures, fmt.Errorf("%s %s: %w", path, name, err))
+				if summary {
+					add(name, err.Error(), err)
+				} else {
+					failures = append(failures, fmt.Errorf("%s %s: %w", path, name, err))
+				}
 				continue
 			}
 			if sub.Spec.AuthoringOrigin != "adapter" {
-				return errors.New("--adapter requires an adapter file")
+				return finish(errors.New("--adapter requires an adapter file"))
 			}
 			body.Spec, body.Recipe = &sub.Spec, sub.Extension
 			project, extension = sub.Spec.Project, sub.Spec.Extension
@@ -59,13 +103,13 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 		}
 		var report env.PortabilityReport
 		if err := c.Call(ctx, http.MethodPost, "/api/portability", body, &report); err != nil {
-			return fmt.Errorf("%s: %w", label, err)
+			return finish(fmt.Errorf("%s: %w", label, err))
 		}
 		if extension != "" {
 			rows, loaded := approvals[project]
 			if project != "" && !loaded {
 				if err := c.Call(ctx, http.MethodGet, "/api/parity?project="+url.QueryEscape(project), nil, &rows); err != nil {
-					return fmt.Errorf("%s: read parity: %w", label, err)
+					return finish(fmt.Errorf("%s: read parity: %w", label, err))
 				}
 				approvals[project] = rows
 			}
@@ -73,19 +117,12 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 			showParity(&report, project, "extension:"+extensionName, rows)
 		}
 		if summary {
-			if _, err := fmt.Fprintf(s.out, "%s  %s\n", label, portabilitySummary(report)); err != nil {
-				return err
-			}
+			add(label, portabilitySummary(report), nil)
 		} else {
 			reports[label] = report
 		}
 	}
-	if !summary {
-		if err := printJSON(s.out, reports); err != nil {
-			return err
-		}
-	}
-	return errors.Join(failures...)
+	return finish(nil)
 }
 
 var plainProjectArg = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
