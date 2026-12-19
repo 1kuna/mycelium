@@ -43,6 +43,10 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 	labels := make(map[advice][]string)
 	causes := make(map[advice]error)
 	add := func(name, text string, cause error) {
+		if cause != nil && !summary {
+			failures = append(failures, fmt.Errorf("%s %s: %w", path, name, cause))
+			return
+		}
 		key := advice{text: text}
 		if cause != nil {
 			key.code = exitCode(cause)
@@ -84,11 +88,7 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 				if ctx.Err() != nil {
 					return finish(ctx.Err())
 				}
-				if summary {
-					add(name, err.Error(), err)
-				} else {
-					failures = append(failures, fmt.Errorf("%s %s: %w", path, name, err))
-				}
+				add(name, err.Error(), err)
 				continue
 			}
 			if sub.Spec.AuthoringOrigin != "adapter" {
@@ -103,6 +103,12 @@ func projectPortability(ctx context.Context, s stdio, a *authority, base adviceR
 		}
 		var report env.PortabilityReport
 		if err := c.Call(ctx, http.MethodPost, "/api/portability", body, &report); err != nil {
+			var api *contract.APIError
+			if all && errors.As(err, &api) && (api.Status == http.StatusBadRequest ||
+				api.Status == http.StatusNotFound && api.Code == "extension_unknown") {
+				add(label, err.Error(), err)
+				continue
+			}
 			return finish(fmt.Errorf("%s: %w", label, err))
 		}
 		if extension != "" {
@@ -188,9 +194,12 @@ func portabilitySummary(r env.PortabilityReport) string {
 		for _, h := range t.Hosts {
 			key := targetLabel(*cmp.Or(h.Target, &t.Target))
 			state := h.Admission
+			if strings.HasSuffix(state, " missing from this execution target's PATH") {
+				actions = append(actions, "bundle the tool or provide it on PATH and keep needs.tools for host dependencies")
+			}
 			if strings.HasPrefix(state, "refused: machine is off:") {
 				state = "offline"
-			} else if h.Qualification == "failed" {
+			} else if h.Qualification == "failed" && !strings.HasPrefix(state, "refused") {
 				state = "qualification failed: inspect myce extension check"
 			} else if !strings.HasPrefix(state, "refused") {
 				if h.Freshness != "fresh" {

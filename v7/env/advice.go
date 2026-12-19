@@ -179,13 +179,12 @@ func admission(m contract.MachineView, v contract.Variant, s contract.Spec, p co
 	if why := p.MachineRestriction(s.Project, s.EffectiveClass(), m.ID); why != "" {
 		return false, why
 	}
-	return fits(m, v, s, p)
+	return fits(m, v, adviceJob(s), p)
 }
 
 // fits uses submission's hardware rules, then checks live availability
 // and the tools already verified by this worker.
-func fits(m contract.MachineView, v contract.Variant, s contract.Spec, p contract.Policy) (bool, string) {
-	j := adviceJob(s)
+func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy) (bool, string) {
 	// Only usable cards count toward a live route. The view shares the
 	// queue's inventory, so never filter its backing slice in place.
 	unavailable := func(d contract.Device) bool {
@@ -263,7 +262,7 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 		available := m.Fresh && m.Off == "" && !m.Silent
 		m.Off, m.Silent = "", false
 		if slices.ContainsFunc(variants, func(v contract.Variant) bool {
-			ok, _ := fits(m, v, s, view.Policy)
+			ok, _ := fits(m, v, adviceJob(s), view.Policy)
 			return ok
 		}) {
 			report.EligibleMachines++
@@ -284,7 +283,7 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 func fittingTargets(p contract.Policy, m contract.MachineView, variants []contract.Variant, s contract.Spec) []contract.ExecutionTarget {
 	var targets []contract.ExecutionTarget
 	for _, v := range variants {
-		if ok, _ := fits(m, v, s, p); ok {
+		if ok, _ := fits(m, v, adviceJob(s), p); ok {
 			targets = append(targets, concrete(v.Target, m))
 		}
 	}
@@ -608,10 +607,20 @@ func deviceChecks(m contract.MachineView, v contract.Variant, s contract.Spec, p
 		case slices.Contains(m.Ready, contract.ReadyKey(v)+"/"+d.ID):
 			state = "qualified"
 		}
-		if !m.Fresh || m.Off != "" || m.DevicesOff[d.ID] != "" || d.Fault != "" {
+		if !m.Fresh || m.Silent || m.Off != "" || m.DevicesOff[d.ID] != "" || d.Fault != "" {
 			state += " (unavailable)"
 		} else if policy.MachineRestriction(s.Project, s.EffectiveClass(), m.ID) != "" || policy.DeviceHeld(m.ID, d, &j, &v) {
 			state += " (policy hold)"
+		} else {
+			// A recheck can replace a failed receipt, but the selected
+			// card must still fit this entry, including its host selectors.
+			check := j
+			check.Recheck, check.PinDevice = true, d.ID
+			selected := m
+			selected.Inventory.Devices = []contract.Device{d}
+			if ok, why := fits(selected, v, check, policy); !ok {
+				state += " (blocked: " + why + ")"
+			}
 		}
 		checks[d.ID] = state
 	}
