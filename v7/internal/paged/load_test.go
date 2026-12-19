@@ -89,7 +89,7 @@ func TestPagedForwardLogs(t *testing.T) {
 		}
 		h := sha256.New()
 		length := 0
-		cursor, err = ConsumeLogs(body, cursor, func(seq, attempt int64, text string, complete bool) error {
+		cursor, err = consumeLogs(body, cursor, func(seq, attempt int64, text string, complete bool) error {
 			if seq != completed+1 || attempt != seq%3+1 || len(text) > PageSize {
 				return ErrCorrupt
 			}
