@@ -80,6 +80,7 @@ type Inventory struct {
 	WheelImageProbePending    bool   `json:"wheel_image_probe_pending,omitempty"`   // has a wheel image runtime, proof in progress
 	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
+	TargetedIsolatedStaging   bool   `json:"targeted_isolated_staging,omitempty"`   // can recover from a reduced cold staging estimate
 	ProjectNPM                bool   `json:"project_npm,omitempty"`                 // worker supports the current locked npm cache and project links
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
@@ -87,6 +88,10 @@ type Inventory struct {
 }
 
 const NoRetainedData = "no-retained-data"
+
+func (inv Inventory) SupportsTargetedStaging() bool {
+	return inv.TargetedIsolatedStaging && inv.IsolatedEnvironmentBuilds == "ready"
+}
 
 // StorageMachine is the storage role of a machine its operator set aside
 // to keep the fleet's files: the queue prefers it for kept copies.
@@ -552,7 +557,7 @@ func (v Variant) forInventory(inv Inventory, legacy bool) Variant {
 // ForPrewarmStage persists the estimate for this worker while leaving
 // recipe selection to delivery's fresh inventory check.
 func (v Variant) ForPrewarmStage(inv Inventory) Variant {
-	if inv.IsolatedEnvironmentBuilds != "ready" {
+	if !inv.SupportsTargetedStaging() {
 		return v
 	}
 	target := v.isolatedBuildTarget(inv, false)
@@ -577,7 +582,7 @@ func (v Variant) mapRecipes(fn func(EnvironmentRecipe) EnvironmentRecipe) Varian
 }
 
 func (v Variant) isolatedBuildTarget(inv Inventory, legacy bool) ExecutionTarget {
-	if legacy {
+	if legacy || !inv.SupportsTargetedStaging() {
 		return ExecutionTarget{}
 	}
 	kind := inv.KindFor(v.Target)

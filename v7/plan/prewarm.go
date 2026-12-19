@@ -102,7 +102,7 @@ func addDemand(d contract.PrewarmDemand, j *contract.JobView, inv contract.Inven
 		d.DiskWeight = contract.DiskWeight(j.Class, j.Priority)
 		d.Stage = &contract.JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk,
 			Ephemeral: j.Ephemeral, LegacyPlan: j.LegacyPlan}
-		if !j.LegacyPlan && inv.IsolatedEnvironmentBuilds == "ready" {
+		if !j.LegacyPlan && inv.SupportsTargetedStaging() {
 			d.Stage.Variants = slices.Clone(j.Variants)
 			for i, v := range d.Stage.Variants {
 				d.Stage.Variants[i] = v.ForPrewarmStage(inv)

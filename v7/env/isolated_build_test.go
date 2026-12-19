@@ -290,7 +290,7 @@ func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
 		{"darwin", "unknown", all},
 	} {
 		t.Run(tc.os+"/"+tc.arch, func(t *testing.T) {
-			inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", StorageRole: contract.NoRetainedData,
+			inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true, StorageRole: contract.NoRetainedData,
 				Kind: contract.MachineKind{OS: tc.os, Arch: tc.arch, Platforms: []string{"cpu"}}}
 			saved, err := json.Marshal(v.ForPrewarmStage(inv))
 			if err != nil {
@@ -324,6 +324,14 @@ func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
 			m.BuildStaging = map[string]uint64{key: 1 << 30}
 			if got := disk.DiskDemand(v, m, true); got != 4<<30 {
 				t.Fatalf("measured private disk admission = %d, want 4 GiB", got)
+			}
+			m.Inventory.TargetedIsolatedStaging = false
+			if got, want := disk.DiskDemand(v, m, true), uint64(4<<30); got != want {
+				t.Fatalf("older worker lost its measured size: %d, want %d", got, want)
+			}
+			m.BuildStaging = nil
+			if got, want := disk.DiskDemand(v, m, true), 4*v.Environment.IsolatedStagingBytes(0); got != want {
+				t.Fatalf("older worker got reduced admission: %d, want %d", got, want)
 			}
 			old := legacy.VariantForInventory(v, inv)
 			if want := uint64(512<<20 + 3*all); old.Environment.StagingEstimate != want || old.SidecarEnvironments[0].StagingEstimate != want ||

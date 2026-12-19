@@ -198,6 +198,9 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 		slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments {
 		return "", nil
 	}
+	if r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging() {
+		return "", nil // The selected build budget belonged to a capable worker.
+	}
 	state := c.Environments[r.Key]
 	if state.WaitingToRetry(w.now, c.Sample) {
 		return "", nil

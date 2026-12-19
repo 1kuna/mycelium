@@ -710,6 +710,12 @@ func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 	jobCommandAt(t, e, command.Request{Op: command.Submit}, s, workerChoices(e, 2))
 	report()
 	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	if reply := report(); reply.Recipe != nil {
+		t.Fatalf("ready worker without recovery support got a %d MiB staging estimate", reply.Recipe.IsolatedStagingBytes(0)>>20)
+	}
+	c.Inventory.TargetedIsolatedStaging = true
+	report()
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
 	var persisted planHistory
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		return readJSON(v, workerKey(workerPlan, c.Machine), &persisted)
@@ -723,6 +729,15 @@ func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 	if reply := report(); reply.PrepareID != "" {
 		t.Fatalf("delivery ignored the worker's reduced disk room: %q", reply.PrepareID)
 	}
+	c.PreviousSession, c.Session = c.Session, "replacement"
+	inv := c.Inventory
+	c.Inventory = nil
+	c.Sample.Disk[0].RoomBytes = 12 * gib
+	if reply := report(); reply.Recipe != nil || reply.PrepareID != "" {
+		t.Fatalf("replacement inherited target staging support before publishing inventory: %+v", reply.Recipe)
+	}
+	c.PreviousSession = ""
+	c.Inventory = inv
 	c.Sample.Disk[0].RoomBytes = 8 * gib
 	reply := report()
 	if reply.PrepareID == "" || reply.Recipe == nil || reply.Recipe.Key != recipe.Key || reply.Recipe.BuildDisk(nil) != 2*gib {
@@ -734,6 +749,20 @@ func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 		t.Fatalf("delivery dropped the all-platform recovery estimate: %d", full)
 	}
 	t.Log("persisted check-in delivered the 2 GiB reservation with 8 GiB room and withheld it with 1 GiB")
+
+	c.PreviousSession, c.Session = c.Session, "older-binary"
+	c.Inventory.TargetedIsolatedStaging = false
+	c.Sample.Disk[0].RoomBytes = 12 * gib
+	if stale := report(); stale.Recipe != nil {
+		t.Fatalf("older binary received the predecessor's target staging estimate: %+v", stale.Recipe)
+	}
+	c.PreviousSession = ""
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	full := report()
+	if full.Recipe == nil || full.Recipe.Key != recipe.Key || full.Recipe.BuildDisk(nil) != 10*gib ||
+		full.Recipe.AllPlatformStagingEstimate != 0 {
+		t.Fatalf("older binary did not receive the same image at the 10 GiB reservation: %+v", full.Recipe)
+	}
 }
 
 func TestCommandPlanActiveHistory(t *testing.T) {

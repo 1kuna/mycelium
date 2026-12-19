@@ -2661,6 +2661,7 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 			inv := inventory
 			inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
 			inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+			inv.TargetedIsolatedStaging = true
 			req := contract.Checkin{Machine: "mac", Session: "session", Inventory: &inv, Prewarm: true,
 				PrewarmReceipts: true, BuildStaging: map[string]uint64{},
 				Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}},
@@ -3378,6 +3379,7 @@ func TestHostProfilePreparation(t *testing.T) {
 	inv := inventory
 	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
 	inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+	inv.TargetedIsolatedStaging = true
 	req := contract.Checkin{Machine: "mac", Session: "s", Inventory: &inv, Prewarm: true, PrewarmReceipts: true, SupportsSharedHost: true,
 		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
 			{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},

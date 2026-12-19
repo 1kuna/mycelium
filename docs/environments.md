@@ -88,25 +88,26 @@ The build can use system tools, read-only build tools, the network and a
 private writable volume. The worker sizes it from the same recipe's last
 measurement when available. Otherwise it uses 512 MiB for Python, tools
 and filesystem overhead plus three times the source archive sizes and
-the sizes of wheels that could run on the worker's OS and architecture.
-The estimate includes wheels with unfamiliar platform tags. The factor
-covers downloading, unpacking and building. When `uv.lock` supplies no
-usable sizes, staging starts with 1 GiB. Admission reserves room above the
-disk floor for the build volume and a verified copy of the same size. Only
-the host's room above its floor, or its storage reservation, bounds them.
+the sizes of wheels that could run on the worker's OS and architecture
+when that worker advertises support for the smaller estimate. Other
+workers count every wheel. The estimate includes wheels with unfamiliar
+platform tags. The factor covers downloading, unpacking and building.
+When `uv.lock` supplies no usable sizes, staging starts with 1 GiB.
+Admission reserves room above the disk floor for the build volume and a
+verified copy of the same size. Only the host's room above its floor, or
+its storage reservation, bounds them.
 The worker holds that room until the build and its staging cleanup finish,
 so competing admissions share the same disk budget.
 Status gives the required and available bytes when the build is waiting for
 disk. When a build outgrows its reservation, it reports `build_disk_limit`
-and retries when the worker can increase the reservation. A first complete
+and retries when the worker can increase the reservation. A complete
 image that is too large to publish gives the next build an exact copy
 requirement. If the installer fills the volume before finishing, the
 worker grows the staging budget fourfold, stopping at the all-platform
-estimate if that is between the current and proposed sizes. A later copy
-that outgrows the reservation raises it to at least four times its current
-size. Growth never counts against the build retry budget. When the host
-cannot hold the larger build, the build waits for disk
-like any other write and status says the worker needs more disk space.
+estimate if that is between the current and proposed sizes. Growth never
+counts against the build retry budget. When the host cannot hold the
+larger build, it waits for disk like any other write and status says the
+worker needs more disk space.
 Linux uses bubblewrap and an ext4 backing
 file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
 access to `/dev/fuse`. A missing tool such as `fuse2fs` appears by name in

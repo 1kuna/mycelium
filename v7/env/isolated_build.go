@@ -636,13 +636,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 	}
 	if copyBytes > staging {
-		next := copyBytes
-		if measured != 0 {
-			// A first complete image gives an exact copy requirement.
-			// Keep further corrections bounded even if successive builds grow.
-			next = max(next, 4*staging)
-		}
-		return marker{}, c.recordDiskOverage(r.Key, staging, next, errIsolatedImageBudget)
+		// The completed image gives the exact copy requirement, regardless
+		// of how the installer obtained its current staging budget.
+		return marker{}, c.recordDiskOverage(r.Key, staging, copyBytes, errIsolatedImageBudget)
 	}
 	if c.sweep != nil {
 		// Recheck physical room in case something outside the sweeper wrote
