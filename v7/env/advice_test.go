@@ -141,7 +141,37 @@ func TestPortabilityByMachineKind(t *testing.T) {
 	m.Inventory.Devices = append(m.Inventory.Devices, contract.Device{ID: "fake:1", Platform: "fake", MemoryBytes: 8 << 30})
 	vt := contract.Variant{Extension: x.Digest, Target: x.Variants[0].Target, Cards: 1}
 	m.Ready = []string{contract.ReadyKey(vt), contract.ReadyKey(vt) + "/fake:0"}
+	// A check submitted on this host would bypass the entry's placement
+	// rules. Keep the receipt visible without recommending that action.
+	for _, spec := range []contract.Spec{
+		{Extension: "fixture@1", ExcludedMachines: []string{m.ID}},
+		{Extension: "fixture@1", Advanced: &contract.Advanced{Pin: &contract.Pin{Host: "elsewhere", Reason: "architecture: special hardware"}}},
+	} {
+		body, _ = json.Marshal(portabilityRequest{Spec: &spec, Coverage: true})
+		out, err := Portability(t.Context(), body, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := out.(PortabilityReport).Targets[0]
+		if target.NativeCheck != "" || !strings.HasPrefix(target.Hosts[0].DeviceChecks["fake:0"], "qualified (blocked:") {
+			t.Fatalf("excluded host: %+v", target)
+		}
+	}
 	body, _ = json.Marshal(map[string]any{"extension": "fixture@1", "coverage": true})
+	// The qualified card can run the entry, but the unchecked sibling
+	// cannot fit it. Check the proposed card's own capacity.
+	x.Variants[0].Needs.MinDeviceMemoryGB = 4
+	m.Inventory.Devices[1].MemoryBytes = 2 << 30
+	out, err = Portability(t.Context(), body, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := out.(PortabilityReport).Targets[0]
+	if target.NativeCheck != "" || target.Hosts[0].Admission != "eligible" ||
+		!strings.Contains(target.Hosts[0].DeviceChecks["fake:1"], "device memory exceeds") {
+		t.Fatalf("undersized sibling: %+v", target)
+	}
+	m.Inventory.Devices[1].MemoryBytes = 8 << 30
 	for _, want := range []string{"unchecked", "failed", "failed (unavailable)", "failed (policy hold)"} {
 		out, err := Portability(t.Context(), body, v)
 		if err != nil {

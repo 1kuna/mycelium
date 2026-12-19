@@ -1099,12 +1099,26 @@ entries:
 		Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}},
 		LogicalCPUs: 4, Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}},
 	}}
+	live := m
+	live.ID, live.Off = "online-host", ""
+	live.Inventory.ToolsAsked = []string{"zip"}
+	var rejectTrain atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/portability" {
 			t.Errorf("unexpected route %s", r.URL.Path)
 		}
 		body, _ := io.ReadAll(r.Body)
-		report, err := env.Portability(r.Context(), body, contract.View{Machines: []contract.MachineView{m, m}})
+		var req adviceRequest
+		if err := json.Unmarshal(body, &req); err != nil || req.Spec == nil {
+			t.Errorf("bad request: %v", err)
+			return
+		}
+		if rejectTrain.Load() && req.Spec.Name == "train" {
+			w.WriteHeader(http.StatusBadRequest)
+			send(w, contract.APIError{Code: "job_placement_invalid", Message: "invalid placement"})
+			return
+		}
+		report, err := env.Portability(r.Context(), body, contract.View{Machines: []contract.MachineView{m, live, live}})
 		if err != nil {
 			t.Error(err)
 		}
@@ -1122,7 +1136,18 @@ entries:
 		len(reports["verify"].FleetTargets) != 2 || len(reports["train"].Targets) != 1 {
 		t.Fatalf("exit %d: %s %s", code, out, stderr)
 	}
-	adapter += `  analyze:
+	rejectTrain.Store(true)
+	for _, format := range []string{"--summary", "--json"} {
+		out, stderr, code = runCLI(t, server.URL, "", "portability", "--all", format)
+		if code == 0 || !strings.Contains(stderr, "train") || !strings.Contains(out, "verify") || strings.Contains(out, "train") {
+			t.Fatalf("entry refusal %s: exit %d: %s %s", format, code, out, stderr)
+		}
+	}
+	rejectTrain.Store(false)
+	adapter += `  archive:
+    run: {command: [zip, -h]}
+    needs: {tools: [zip]}
+  analyze:
     run: {command: [python, analyze.py]}
     environment: {lock_file: tools/uv.lock, python: "3.12"}
   inspect:
@@ -1134,7 +1159,8 @@ entries:
 	}
 	out, stderr, code = runCLI(t, server.URL, "", "portability", "--all", "--summary")
 	if code != 64 || !strings.Contains(stderr, "analyze, inspect") || strings.Count(stderr, filepath.Join("tools", "uv.lock")) != 1 ||
-		!strings.Contains(stderr, "uv lock") || strings.Contains(stderr, root) || strings.Count(out, "offline") != 2 {
+		!strings.Contains(out, "zip missing") || strings.Count(out, "bundle the tool") != 1 ||
+		!strings.Contains(stderr, "uv lock") || strings.Contains(stderr, root) || strings.Count(out, "offline") != 3 {
 		t.Fatalf("missing lock should leave the other reports visible, exit %d: %s %s", code, out, stderr)
 	}
 }

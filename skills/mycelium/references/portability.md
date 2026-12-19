@@ -12,7 +12,8 @@ myce spec check --resolve --entry NAME    # eligible targets and tools still to 
 The summary lists entries with identical advice together. Use `--all --json` for separate reports.
 If an entry reports a missing lock, check its path from the project root.
 Run `uv lock` beside `pyproject.toml` or `pixi lock` beside `pixi.toml` as appropriate.
-Check the other entries in the same report, then repeat `myce portability --all --summary`.
+An invalid entry makes the command exit nonzero. Read its error on stderr and
+the other entries on stdout, then repeat `myce portability --all --summary`.
 
 These commands are read-only. The entry checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to portability or append `FILE` to the resolve command. Fix variant and lock gaps on machines the project permits. An owner can restrict classes such as `production` and `deadline` to approved machines while allowing experiments to use other eligible machines. Resolve reports the rule that excluded each host. Verify an entry with the project and class you intend to submit. [Project placement policy](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#job-priority-and-owner-policy)
 
@@ -22,7 +23,10 @@ A pending build can be the main environment or a sidecar. For a registered
 extension, use the reported native check command with a fresh key and an
 available host from `myce status`. Keep that key for a retry. CPU checks
 use `--gpu cpu`. For an accelerator, supply the matching device ordinal
-from that host. Skip unavailable devices and policy holds.
+from that host. Skip unavailable devices, policy holds and blocked cards.
+A qualified card can still be blocked by an entry's pin or resource needs.
+If a tool is missing, package it with the variant or ask the host owner to
+provide it on PATH. Keep `needs.tools` for tools the worker must supply.
 
 For registered extensions and adapter variants, the summary and `--all --json`
 show parity per observed OS, architecture and platform. `recorded` means the
