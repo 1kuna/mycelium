@@ -970,7 +970,8 @@ func TestStartupCleansAcknowledgedReceipts(t *testing.T) {
 }
 
 func TestProjectPortability(t *testing.T) {
-	t.Chdir(project(t))
+	root := project(t)
+	t.Chdir(root)
 	adapter := `project: example
 entries:
   report:
@@ -1007,6 +1008,18 @@ entries:
 	var reports map[string]env.PortabilityReport
 	if code != 0 || json.Unmarshal([]byte(out), &reports) != nil || len(reports["report"].FleetTargets) != 2 || len(reports["train"].Targets) != 1 {
 		t.Fatalf("exit %d: %s %s", code, out, stderr)
+	}
+	adapter += `  analyze:
+    run: {command: [python, analyze.py]}
+    environment: {lock_file: tools/uv.lock, python: "3.12"}
+`
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(adapter), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code = runCLI(t, server.URL, "", "portability", "--all", "--summary")
+	if code != 64 || !strings.Contains(stderr, "analyze") || !strings.Contains(stderr, filepath.Join("tools", "uv.lock")) ||
+		!strings.Contains(stderr, "uv lock") || strings.Contains(stderr, root) || strings.Count(out, "offline") != 2 {
+		t.Fatalf("missing lock should leave both other reports visible, exit %d: %s %s", code, out, stderr)
 	}
 }
 
