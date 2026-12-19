@@ -151,9 +151,17 @@ func TestReplicaDrainOnPriorityReclaim(t *testing.T) {
 	}
 	child := queueReplica(t, f, s).FanOut.Children[0]
 	f.until("engine starts", m.runsAny(child))
-	f.submit(xpuJob("batch", "experiment", ""))
+	batch := f.submit(xpuJob("batch", "experiment", ""))
 	f.step()
-	if m.stopped(child) != nil {
+	ref := contract.AttemptRef{Job: child, Attempt: f.job(child).Attempt}
+	status, body := f.call("POST", "/api/idle-release", []contract.IdleEngine{{AttemptRef: ref, ReloadMS: 86400001}})
+	var advice contract.IdleRelease
+	if status != 200 || json.Unmarshal(body, &advice) != nil || advice.Head != batch.ID ||
+		len(advice.Engines) != 1 || advice.Engines[0] != ref {
+		t.Fatalf("voluntary handoff: %d %s", status, body)
+	}
+	f.step()
+	if m.runs(batch.ID) || m.stopped(child) != nil {
 		t.Fatal("lower tier drained replica")
 	}
 	incoming := f.submit(xpuJob("incoming", "production", ""))

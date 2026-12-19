@@ -115,27 +115,37 @@ func TestIdleReleaseManyResidents(t *testing.T) {
 	jobs := []contract.JobView{cpuJob("head", 1, 48)}
 	var idle []contract.IdleEngine
 	var want []contract.AttemptRef
+	// Only the largest 16 can fit the head at minimum cost.
+	jobs[0].Variants[0].FirstRunHost -= 120 // sum of 0..15 bytes
 	for i := range 32 {
 		j := cpuJob(fmt.Sprintf("model-%02d", i), 1, 1)
+		j.Variants[0].FirstRunHost += uint64(i)
 		j.Class, j.Replica, j.ReplicaDrain = "interactive", true, time.Minute
 		run(&m, &j, t0)
 		jobs = append(jobs, j)
 		idle = append(idle, contract.IdleEngine{AttemptRef: j.Running.Ref, ReloadMS: 1})
-		if i < 16 {
+		if i >= 16 {
 			want = append(want, j.Running.Ref)
 		}
 	}
 	s := snapshot([]contract.MachineView{m}, jobs...)
-	if got := IdleRelease(s, idle, func() bool { return true }); !reflect.DeepEqual(got.Engines, want) {
-		t.Fatalf("expected the first 16 tied residents, got %+v", got)
+	checks := 0
+	// The old search ran out of probes even with this many checks available.
+	got := IdleRelease(s, idle, func() bool {
+		checks++
+		return checks <= 4096
+	})
+	t.Logf("snapshot checks: %d", checks)
+	if !reflect.DeepEqual(got.Engines, want) {
+		t.Fatalf("expected the largest 16 residents, got %+v after %d checks", got, checks)
 	}
 	// Invalidate the snapshot during the search. Do not use a partial minimum.
 	calls := 0
-	got := IdleRelease(s, idle, func() bool {
+	got = IdleRelease(s, idle, func() bool {
 		calls++
-		return calls <= len(idle)*2
+		return calls < checks/2
 	})
-	if got.Head != "" || len(got.Engines) != 0 || calls <= len(idle)*2 {
+	if got.Head != "" || len(got.Engines) != 0 || calls < checks/2 {
 		t.Fatalf("stale snapshot after %d checks: %+v", calls, got)
 	}
 }

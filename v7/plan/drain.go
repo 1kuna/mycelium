@@ -2,7 +2,6 @@ package plan
 
 import (
 	"cmp"
-	"maps"
 	"math/big"
 	"slices"
 
@@ -70,72 +69,78 @@ func (p *pass) considerDrain(j *job, routes []*route) {
 		slices.SortFunc(idle, func(a, b *holder) int {
 			return cmp.Or(cmp.Compare(d.cost[a.a.Ref], d.cost[b.a.Ref]), cmp.Compare(a.a.Ref.Job, b.a.Ref.Job))
 		})
-		// Memory alone must suffice. Keep cores, exclusive devices and
-		// concurrency slots charged even in this optimistic check.
-		credit := func(h *holder, sign int64) {
-			for name, n := range h.commit {
-				if pool := r.m.pools[name]; pool != nil {
-					pool.slack += sign * n
-				}
-			}
-		}
-		for _, h := range idle {
-			credit(h, 1)
-		}
-		_, possible := r.m.fit(r, leaving)
-		for _, h := range idle {
-			credit(h, -1)
-		}
-		if !possible {
-			continue
-		}
+		d.search(r, leaving, idle, new(big.Int), nil)
+	}
+}
 
-		// Equal memory commitments are interchangeable. Require the
-		// cheapest prefix of each profile, with job ID breaking ties.
-		previous := make([]int, len(idle))
-		selected := make([]bool, len(idle))
+// Credit memory alone. Cores, exclusive devices and slots remain charged.
+func (m *machine) creditMemory(commit map[string]int64, sign int64) {
+	for name, n := range commit {
+		if pool := m.pools[name]; pool != nil {
+			pool.slack += sign * n
+		}
+	}
+}
+
+// The cheapest k remaining engines bound how many can improve the best
+// price. Give each pool its largest k credits independently. Even if
+// those credits require different engines, failure rules out the entire
+// branch. Only an actual subset can become the answer.
+func (d *drainSearch) possible(r *route, leaving gone, idle []*holder, cost *big.Int) bool {
+	k := len(idle)
+	if d.best != nil {
+		var price big.Int
+		price.Set(cost)
 		for i, h := range idle {
-			if !d.current() {
-				return
-			}
-			previous[i] = -1
-			for k := i - 1; k >= 0; k-- {
-				if maps.Equal(h.commit, idle[k].commit) {
-					previous[i] = k
-					break
-				}
+			price.Add(&price, big.NewInt(d.cost[h.a.Ref]))
+			if price.Cmp(&d.price) >= 0 {
+				k = i
+				break
 			}
 		}
-		// Valid individual int64 measurements can overflow when summed.
-		var search func(int, *big.Int, []contract.AttemptRef)
-		search = func(start int, cost *big.Int, set []contract.AttemptRef) {
-			var price big.Int
-			for i := start; i < len(idle); i++ {
-				if !d.current() {
-					return
-				}
-				if k := previous[i]; k >= 0 && !selected[k] {
-					continue
-				}
-				h := idle[i]
-				price.SetInt64(d.cost[h.a.Ref])
-				price.Add(&price, cost)
-				if d.best != nil && price.Cmp(&d.price) >= 0 {
-					return
-				}
-				credit(h, 1)
-				selected[i] = true
-				next := append(set, h.a.Ref)
-				if _, ok := r.m.fit(r, leaving); ok {
-					d.best = slices.Clone(next)
-					d.price.Set(&price)
-				} else {
-					search(i+1, &price, next)
-				}
-				selected[i] = false
-				credit(h, -1)
-			}
+	}
+	if k == 0 {
+		return false
+	}
+	credits := make(map[string][]int64)
+	for _, h := range idle {
+		for name, n := range h.commit {
+			credits[name] = append(credits[name], n)
 		}
-		search(0, new(big.Int), nil)
+	}
+	upper := make(map[string]int64, len(credits))
+	for name, values := range credits {
+		if len(values) > k {
+			slices.Sort(values)
+			values = values[len(values)-k:]
+		}
+		for _, n := range values {
+			upper[name] += n
+		}
+	}
+	r.m.creditMemory(upper, 1)
+	_, ok := r.m.fit(r, leaving)
+	r.m.creditMemory(upper, -1)
+	return ok
+}
+
+func (d *drainSearch) search(r *route, leaving gone, idle []*holder, cost *big.Int, set []contract.AttemptRef) {
+	// Valid individual int64 measurements can overflow when summed.
+	var price big.Int
+	for i, h := range idle {
+		if !d.current() || !d.possible(r, leaving, idle[i:], cost) {
+			return
+		}
+		price.SetInt64(d.cost[h.a.Ref])
+		price.Add(&price, cost)
+		r.m.creditMemory(h.commit, 1)
+		next := append(set, h.a.Ref)
+		if _, ok := r.m.fit(r, leaving); ok {
+			d.best = slices.Clone(next)
+			d.price.Set(&price)
+		} else {
+			d.search(r, leaving, idle[i+1:], &price, next)
+		}
+		r.m.creditMemory(h.commit, -1)
 	}
 }
