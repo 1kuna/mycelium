@@ -40,11 +40,6 @@ func (id ReplicaID) Validate() error {
 
 func (id ReplicaID) Valid() bool { return id.Validate() == nil }
 
-// Position records the last applied index and term on a bound queue copy. The sequence beside it binds both cursors on recovery.
-type Position struct {
-	Index, Term uint64
-}
-
 var errSeedBound = errors.New("store: seed already bound to a Raft member")
 
 // Keep the seed application ID so standalone startup stays fenced. Check
@@ -238,45 +233,4 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([3
 		return errors.New("store: log publisher skipped seed binding")
 	}
 	return err
-}
-
-// OpenReplica resumes a bound copy without running any local migrations.
-func OpenReplica(path string, id ReplicaID, clock contract.Clock) (*DB, Position, error) {
-	root, err := os.OpenRoot(filepath.Dir(path))
-	if err != nil {
-		return nil, Position{}, err
-	}
-	defer root.Close()
-	return OpenReplicaAt(root, filepath.Base(path), id, clock)
-}
-
-// OpenReplicaAt resumes the queue through the root probed by the coordinator.
-func OpenReplicaAt(root *os.Root, name string, id ReplicaID, clock contract.Clock) (*DB, Position, error) {
-	if err := id.Validate(); err != nil {
-		return nil, Position{}, err
-	}
-	if clock == nil {
-		return nil, Position{}, errors.New("store: replica requires a valid identity and clock")
-	}
-	d, err := openMemberAt(root, name, clock, replica)
-	if err != nil {
-		return nil, Position{}, err
-	}
-	custody, err := memberfs.Custody(root, "queue", name, d.seed.identity)
-	if err != nil {
-		return nil, Position{}, errors.Join(err, d.Close())
-	}
-	var p Position
-	var original bool
-	err = d.w.QueryRow(`SELECT idx,term,custody=? FROM raft_applied WHERE id=1 AND idx>0 AND term>0
-		AND cluster=? AND member=? AND generation=? AND manifest=? AND sealed_seq=? AND seq=?`,
-		custody, id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq).Scan(&p.Index, &p.Term, &original)
-	if err == nil && !original {
-		err = memberfs.CopyHold("queue")
-	}
-	if err != nil {
-		d.Close()
-		return nil, Position{}, err
-	}
-	return d, p, nil
 }

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -20,6 +21,38 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
 )
+
+// completePiece stores a successful child's manifest once. The parent's
+// ordered output index and retained change both own immutable references.
+func (t *PagedTx) completePiece(child Job, ordinal uint64, size int64, manifest io.Reader, project string, finished int64) error {
+	if child.State != contract.StateSucceeded || child.Parent == "" || child.Piece == "" || child.ID == child.Parent || child.ID == "" || len(child.Outputs) != 0 || ordinal >= 256 {
+		return t.fail(paged.ErrBase)
+	}
+	parent, err := findRow(t.b.View(), Jobs, "id", child.Parent)
+	if err != nil {
+		return t.fail(err)
+	}
+	raw, err := json.Marshal(child)
+	if err != nil {
+		return t.fail(err)
+	}
+	if err := t.Put(Jobs, child.ID, int64(len(raw)), bytes.NewReader(raw), project, int64(0), finished); err != nil {
+		return err
+	}
+	row, err := findRow(t.b.View(), Jobs, "id", child.ID)
+	if err != nil {
+		return t.fail(err)
+	}
+	key := paged.Key{Space: paged.Piece, Owner: uint64(row) ^ signBit}
+	if err := t.b.Put(key, 0, size, manifest); err != nil {
+		return t.fail(err)
+	}
+	link := paged.Key{Space: paged.Piece, Owner: uint64(parent) ^ signBit, Seq: ordinal + 1}
+	if err := t.b.Link(link, row, key); err != nil {
+		return t.fail(err)
+	}
+	return t.fail(t.b.Link(paged.Key{Space: paged.History, Owner: uint64(parent) ^ signBit, Seq: uint64(t.seq), Ordinal: uint64(t.ordinal - 1)}, row, key))
+}
 
 func TestBridgeFanout(t *testing.T) {
 	ctx := t.Context()
@@ -66,7 +99,7 @@ func TestBridgeFanout(t *testing.T) {
 				t.Fatal("invalid output manifest")
 			}
 			expected[i] = sha256.Sum256(data)
-			if err := tx.CompletePiece(child, uint64(i), size, bytes.NewReader(data), "project", 2); err != nil {
+			if err := tx.completePiece(child, uint64(i), size, bytes.NewReader(data), "project", 2); err != nil {
 				return err
 			}
 			if i%16 == 0 {
@@ -84,10 +117,10 @@ func TestBridgeFanout(t *testing.T) {
 	}
 	root := src.Current()
 	dir := t.TempDir()
-	if err := ExportStandalone(ctx, src, dir, limits, root, paged.Format+1); !errors.Is(err, paged.ErrBase) {
+	if err := exportStandalone(ctx, src, dir, limits, root, paged.Format+1); !errors.Is(err, paged.ErrBase) {
 		t.Fatalf("incompatible writer sealed: %v", err)
 	}
-	if err := ExportStandalone(ctx, src, dir, limits, root, paged.Format); err != nil {
+	if err := exportStandalone(ctx, src, dir, limits, root, paged.Format); err != nil {
 		t.Fatal(err)
 	}
 	t.Log("export verified")
@@ -115,7 +148,8 @@ func TestBridgeFanout(t *testing.T) {
 		}
 		for i, sum := range expected {
 			h := sha256.New()
-			if err := CopyPiece(v, parent.ID, uint64(i), h); err != nil {
+			key := paged.Key{Space: paged.Piece, Owner: uint64(row) ^ signBit, Seq: uint64(i) + 1}
+			if err := v.Copy(key, h); err != nil {
 				return err
 			}
 			if sum != [32]byte(h.Sum(nil)) {
@@ -124,7 +158,7 @@ func TestBridgeFanout(t *testing.T) {
 		}
 		return nil
 	}
-	if err := w.Read(ctx, verify); err != nil {
+	if err := w.data.Read(ctx, verify); err != nil {
 		t.Fatal(err)
 	}
 	parent.Revision++
