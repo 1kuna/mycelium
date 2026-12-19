@@ -759,15 +759,18 @@ func TestHealthSummaryKeepsActionableWaits(t *testing.T) {
 
 func TestHealthPrintsRetryingWebhooks(t *testing.T) {
 	var out bytes.Buffer
-	report := contract.HealthReport{Webhooks: &contract.WebhookFailures{SubmissionRetrying: 2, CompletionRetrying: 1,
-		SubmissionCauses: contract.WebhookRetries{"receiver_unreachable": 2}, CompletionCauses: contract.WebhookRetries{"receiver_http_503": 1}}}
+	report := contract.HealthReport{Webhooks: &contract.WebhookFailures{
+		SubmissionRetrying: 2, CompletionRetrying: 4,
+		SubmissionCauses: contract.WebhookRetries{"receiver_unreachable": 2},
+		CompletionCauses: contract.WebhookRetries{"receiver_http_409": 3, "receiver_http_503": 1},
+	}}
 	if err := printHealth(&out, report, false); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Webhook delivery retrying after failure (2 submission, 1 completion)") {
+	if !strings.Contains(out.String(), "Webhook delivery retrying after failure (2 submission, 4 completion)") {
 		t.Fatalf("missing webhook failures in %q", out.String())
 	}
-	for _, want := range []string{"2 submission (receiver_unreachable)", "DNS", "1 completion (receiver_http_503)", "2xx"} {
+	for _, want := range []string{"2 submission (receiver_unreachable)", "DNS", "1 completion (receiver_http_503)", "3 completion (receiver_http_409)", "delivery_id", "2xx"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %s in %q", want, out.String())
 		}
