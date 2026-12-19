@@ -581,23 +581,21 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 }
 
 // IdleRelease offers a voluntary drain, never an advance on freed capacity.
-func (q *Queue) IdleRelease(engines []contract.IdleEngine) contract.IdleRelease {
+func (q *Queue) IdleRelease(ctx context.Context, engines []contract.IdleEngine) contract.IdleRelease {
+	return q.idleRelease(ctx, engines, nil)
+}
+
+func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, current func() bool) contract.IdleRelease {
 	q.mu.Lock()
 	s, est := q.snapshot(), q.estimator
-	q.evmu.Lock()
-	seq := q.lastSeq
-	q.evmu.Unlock()
+	version := q.placementVersion.Load()
 	q.mu.Unlock()
 	if est != nil {
 		fillEstimates(&s, est)
 	}
-	advice := plan.IdleRelease(s, engines)
-	q.evmu.Lock()
-	defer q.evmu.Unlock()
-	if q.lastSeq != seq {
-		return contract.IdleRelease{}
-	}
-	return advice
+	return plan.IdleRelease(s, engines, func() bool {
+		return ctx.Err() == nil && q.placementVersion.Load() == version && (current == nil || current())
+	})
 }
 
 // View is a consistent read of current facts and the latest plan, plus

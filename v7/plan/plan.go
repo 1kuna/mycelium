@@ -35,7 +35,7 @@ func (p *pass) placeRanked() {
 	p.stopForMemory()
 	for _, j := range p.order {
 		p.place(j)
-		if p.drain != nil && (p.drain.probes < 0 || len(p.drain.best) > 0) {
+		if p.drain != nil && (!p.drain.current() || len(p.drain.best) > 0) {
 			p.drain.head = j.v.ID
 			return
 		}
