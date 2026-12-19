@@ -158,16 +158,21 @@ func (q *Queue) settleBuilds(w *txn) {
 				j = w.job(jid)
 				j.Cause = failure
 				q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+failure.BuildTiming()+". Fix and resubmit.")
+			case failure.Code == contract.CauseIsolatedBuildUnavailable || failure.BuildDiskReservationGrew():
+				// A corrected reservation or withdrawn capability changes the
+				// next placement without consuming an infrastructure retry.
+				if q.legacyPlacement && failure.BuildDiskReservationGrew() {
+					continue
+				}
+				w.job(jid).Cause = failure
+				w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
 			case failure.Code == contract.CauseEnvironmentBuildFailed:
 				if detail := failure.BuildRepairDetail(); detail != "" {
 					w.job(jid).Cause = failure
 					w.note(jid, detail+failure.BuildTiming())
-				} else if !failure.BuildDiskReservationGrew() {
+				} else {
 					q.retryEnvironmentBuild(w, w.job(jid), id, failure)
 				}
-			case failure.Code == contract.CauseIsolatedBuildUnavailable:
-				w.job(jid).Cause = failure
-				w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
 			}
 		}
 	}

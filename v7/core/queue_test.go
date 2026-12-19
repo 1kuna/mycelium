@@ -2865,15 +2865,30 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 				if tc.targeted && (reply.Recipe == nil || reply.Recipe.StagingEstimate != gib) {
 					t.Fatalf("preparation did not carry the worker's cold estimate: %+v", reply.Recipe)
 				}
+				elapsed := 3500 * time.Millisecond
 				req.BuildStaging = map[string]uint64{"isolated": 5 * gib}
 				req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {
-					State: contract.EnvironmentFailed, PrepareID: reply.PrepareID,
+					State: contract.EnvironmentFailed, PrepareID: reply.PrepareID, BuildElapsed: &elapsed,
 					Cause: &contract.Cause{Operation: "environment", Class: contract.BuildReservationGrew,
-						Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticDiskLimit},
+						Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticDiskLimit),
+						Code:   contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticDiskLimit},
 				}}
 				check()
 				e.tick()
 				reply = check()
+				got := e.job(j.ID)
+				cause := got.ExecutionCause
+				if !cause.BuildDiskReservationGrew() || cause.BuildSeconds == nil || *cause.BuildSeconds != elapsed.Seconds() ||
+					got.Attempt != 0 || got.InfrastructureRetries != 0 {
+					t.Fatalf("lost reservation correction or charged a retry: %+v", got)
+				}
+				history, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
+				must(t, err)
+				if !slices.ContainsFunc(history.Entries, func(entry contract.LedgerEntry) bool {
+					return entry.Attempt == 0 && strings.Contains(entry.Reason, cause.DetailCode) && strings.Contains(entry.Reason, "3.5s")
+				}) {
+					t.Fatalf("missing disk correction in history: %+v", history.Entries)
+				}
 			}
 			if reply.PrepareID != "" || reply.DiskNeed["root"] != 10*gib {
 				t.Fatalf("large reservation should wait for disk: %+v", reply)
