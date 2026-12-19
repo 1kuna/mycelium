@@ -221,9 +221,17 @@ space, shrink the input or ask the host operator to free disk.
 Use `fan_out.pieces` in a `myce submit` job file and `pieces` on a
 `myce run` adapter entry. Wait once with `myce wait --out DIR PARENT`.
 The queue stores up to 256 pieces per family. Use unique lowercase keys.
-Each piece's `args` follow the base command. Adapter entries also allow
-per-piece `inputs`. A `max_concurrency` above the piece
-count allows the whole family to run as capacity permits.
+Keep the executable and environment in the base entry. For example, run
+`python score.py` with `args: [--slot, a]` on one piece and
+`args: [--slot, b]` on another. Each piece's arguments follow the base
+command. Adapter entries also allow per-piece `inputs`.
+
+Group pieces with comparable runtimes. Mycelium uses accepted runs to
+estimate later pieces on the same machine or a compatible platform. A new
+base command or source archive starts a separate timing history. Memory
+learning also tracks each piece's exact arguments and frozen inputs.
+
+Use `max_concurrency` to limit how many pieces run at once.
 Pieces run in parallel across every machine that fits, and a failed piece
 doesn't stop the others. `after:` starts a stage when its parent's outputs are
 accepted and receives them by digest. A failed producer fails waiting
