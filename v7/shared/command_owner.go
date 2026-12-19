@@ -1,16 +1,12 @@
 package shared
 
 import (
-	"context"
 	"crypto/sha256"
-	"errors"
-	"io"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 
 	"mycelium/v7/internal/command"
-	"mycelium/v7/internal/paged"
 )
 
 // Only the owner calls RawNode. A completed bulk transfer carries the
@@ -21,16 +17,6 @@ type commandOwner struct {
 	raw     *raft.RawNode
 	pending *reservation
 	lanes   map[uint64]*bulkLane
-}
-
-func newCommandOwner(ctx context.Context, id uint64, log *logStore, m *preparedMember) (*commandOwner, error) {
-	if log.segments == nil || m.files != log.segments || m.replay == nil {
-		return nil, ErrInvalidBootstrap
-	}
-	if err := log.recoverApplied(ctx, m.data); err != nil {
-		return nil, err
-	}
-	return makeCommandOwner(id, log, m, log, false)
 }
 
 func makeCommandOwner(id uint64, log *logStore, m *preparedMember, storage raft.Storage, async bool) (*commandOwner, error) {
@@ -66,23 +52,6 @@ func (o *commandOwner) reserve(descriptor []byte) error {
 	return nil
 }
 
-func (o *commandOwner) order(fence func() error) error {
-	r := o.pending
-	status := o.raw.BasicStatus()
-	if r == nil || status.RaftState != raft.StateLeader || status.Commit != o.log.last {
-		return ErrUnavailable
-	}
-	if r.resolved {
-		return ErrUnavailable
-	}
-	pin, err := o.member.files.pin(r.descriptor)
-	if err != nil {
-		return err
-	}
-	defer pin.Close()
-	return o.orderPinned(pin, fence)
-}
-
 func (o *commandOwner) orderPinned(pin *segmentPin, fence func() error) error {
 	r := o.pending
 	status := o.raw.BasicStatus()
@@ -102,18 +71,6 @@ func (o *commandOwner) abandon() error {
 	return o.raw.Propose(nil)
 }
 
-func (o *commandOwner) change(change pb.ConfChangeV2, verified map[uint64]paged.Root) error {
-	root := o.member.data.Current()
-	status := o.raw.BasicStatus()
-	if o.pending != nil || status.RaftState != raft.StateLeader || root.Term != status.Term || root.Index != status.Commit || status.Commit != o.log.last {
-		return ErrUnavailable
-	}
-	if err := o.checkChange(change, root, verified); err != nil {
-		return err
-	}
-	return o.raw.ProposeConfChange(change)
-}
-
 // Before stepping an append, require the exact completed transfer from
 // the current lane. A staging acknowledgement is never a Raft response.
 func (o *commandOwner) append(msg pb.Message, id transferID, pin *segmentPin) error {
@@ -128,26 +85,6 @@ func (o *commandOwner) append(msg pb.Message, id transferID, pin *segmentPin) er
 		return command.ErrIntegrity
 	}
 	return o.raw.Step(msg)
-}
-
-func (o *commandOwner) apply(ctx context.Context, e pb.Entry) error {
-	base := o.member.data.Current()
-	if e.Index != base.Index+1 || e.Index > o.log.hard.Commit {
-		return paged.ErrBase
-	}
-	var err error
-	if e.Type == pb.EntryNormal && len(e.Data) > 0 {
-		err = o.member.applyCommitted(ctx, e)
-	} else {
-		err = o.log.applyMetadata(ctx, o.member.data, e, o.raw.ApplyConfChange)
-	}
-	if err != nil {
-		return err
-	}
-	if r := o.pending; r != nil && e.Index >= r.want.Index {
-		o.pending = nil
-	}
-	return nil
 }
 
 // Only authenticated connection state can supply boot and incarnation.
@@ -171,53 +108,6 @@ func transferFor(cluster, boot, connection [16]byte, msg pb.Message) (transferID
 		return transferID{}, command.ErrIntegrity
 	}
 	return id, nil
-}
-
-// The owner fences the recipient for snapshot admission. Consume this
-// Ready before stepping another message, so a later append cannot share
-// the snapshot's durability acknowledgement. The authenticated metadata
-// and bulk reader come from separate lanes.
-func (o *commandOwner) acceptSnapshot(ctx context.Context, msg pb.Message, src io.Reader, send func(pb.Message) error) error {
-	status := o.raw.BasicStatus()
-	if msg.Type != pb.MsgSnap || msg.Snapshot == nil || msg.To != status.ID || msg.From == 0 || msg.Term < status.Term || o.raw.HasReady() {
-		return ErrUnavailable
-	}
-	boundary, err := checkpointRoot(*msg.Snapshot)
-	if err != nil || boundary.Cluster != o.member.data.Current().Cluster || boundary.Term > msg.Term {
-		return errors.Join(err, paged.ErrBase)
-	}
-	if err := o.raw.Step(msg); err != nil {
-		return err
-	}
-	if !o.raw.HasReady() {
-		return nil
-	}
-	rd := o.raw.Ready()
-	if raft.IsEmptySnap(rd.Snapshot) {
-		// A matching suffix or a redundant snapshot can advance commit
-		// without installing a new generation.
-		if err := o.log.persist(rd); err != nil {
-			return err
-		}
-	} else {
-		if err := o.log.installCheckpoint(ctx, o.member.data, rd, boundary, src); err != nil {
-			return err
-		}
-		o.log.conf = rd.Snapshot.Metadata.ConfState
-		o.pending = nil
-	}
-	for _, entry := range rd.CommittedEntries {
-		if err := o.apply(ctx, entry); err != nil {
-			return err
-		}
-	}
-	for _, response := range rd.Messages {
-		if err := send(response); err != nil {
-			return err
-		}
-	}
-	o.raw.Advance(rd)
-	return nil
 }
 
 // One immutable staged handle per peer. A reconnect discards the handle
