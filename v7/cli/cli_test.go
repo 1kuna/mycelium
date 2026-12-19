@@ -627,13 +627,27 @@ func TestAgentWaitReturnsOneInterventionAndCanReattach(t *testing.T) {
 		!strings.Contains(diagnostic, "next: fix the inputs") || strings.Contains(diagnostic, "retrying") {
 		t.Fatalf("exit %d: %q %q", code, out, diagnostic)
 	}
+	parentFile, peerFile := f.put("first"), f.put("second")
 	f.mu.Lock()
+	f.jobs["parent"].OutputRefs = contract.FileManifest{"proof.txt": parentFile}
+	f.jobs["peer"].OutputRefs = contract.FileManifest{"proof.txt": peerFile}
 	f.jobs["parent"].State, f.jobs["parent"].PieceHolds = contract.StateSucceeded, nil
 	f.jobs["peer"].State, f.jobs["peer"].Hold = contract.StateSucceeded, nil
 	f.mu.Unlock()
 	out, diagnostic, code = runCLI(t, url, "", "wait", "parent", "peer")
 	if code != 0 || diagnostic != "" || out != "2 succeeded, 0 failed or cancelled\n" {
 		t.Fatalf("reattach exit %d: %q %q", code, out, diagnostic)
+	}
+	dir := t.TempDir()
+	out, diagnostic, code = runCLI(t, url, "", "wait", "--out", dir, "parent", "peer")
+	if code != 0 || diagnostic != "" || out != "2 succeeded. Verified 2 files.\n" {
+		t.Fatalf("download exit %d: %q %q", code, out, diagnostic)
+	}
+	for id, want := range map[string]string{"parent": "first", "peer": "second"} {
+		got, err := os.ReadFile(filepath.Join(dir, id, "proof.txt"))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s output: %q, %v", id, got, err)
+		}
 	}
 }
 
