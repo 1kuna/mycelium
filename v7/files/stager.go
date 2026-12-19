@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/confine"
@@ -46,9 +47,10 @@ type Stager struct {
 	hub     hub
 	moved   *meter
 
-	staging sync.RWMutex
-	mu      sync.Mutex
-	locks   map[string]*sync.Mutex
+	evictions atomic.Uint64
+	staging   sync.RWMutex
+	mu        sync.Mutex
+	locks     map[string]*sync.Mutex
 }
 
 // StagerOption configures NewStager.
@@ -831,8 +833,13 @@ func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.Cac
 	if err := os.RemoveAll(filepath.Join(s.root, key)); err != nil {
 		return err
 	}
+	s.evictions.Add(1)
 	return os.RemoveAll(s.usesDir(key))
 }
+
+// Evictions invalidates completed prefetch hints even if the queue never
+// saw the entry between publication and removal.
+func (s *Stager) Evictions() uint64 { return s.evictions.Load() }
 
 // Cached lists the entry keys this machine holds (contract.Checkin.Cached).
 func (s *Stager) Cached() []string {

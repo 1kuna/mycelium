@@ -166,8 +166,9 @@ type worker struct {
 	diskReady         []string
 	diskCached        []string
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
-	prefetchHint      string            // coalesce an uninterrupted series of successful hints
-	prefetchActive    string            // may still be finishing after a hint was withdrawn
+	prefetchEvictions uint64
+	prefetchHint      string // coalesce an uninterrupted series of successful hints
+	prefetchActive    string // may still be finishing after a hint was withdrawn
 	prefetchStop      context.CancelFunc
 	darwinRepair      contract.DarwinRepair
 	repairAccounts    []contract.AttemptRef
@@ -979,6 +980,7 @@ func (w *worker) cycle(ctx context.Context) {
 func (w *worker) prefetch(ctx context.Context, job string) {
 	stager, ok := w.cfg.Stager.(interface {
 		Prefetch(context.Context, contract.Launch) error
+		Evictions() uint64
 	})
 	jobs, known := w.cfg.API.(contract.PrefetchSource)
 	if !ok || !known {
@@ -986,15 +988,22 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	previous := w.prefetchHint
-	w.prefetchHint = job
-	if job == "" || job == previous || job == w.prefetchActive {
+	if job == "" {
+		w.prefetchHint = ""
+		return
+	}
+	if job == w.prefetchActive {
+		return
+	}
+	evictions := stager.Evictions()
+	if job == w.prefetchHint && evictions == w.prefetchEvictions {
 		return
 	}
 	if w.prefetchStop != nil {
 		w.prefetchStop()
 	}
 	run, stop := context.WithCancel(ctx)
+	w.prefetchHint, w.prefetchEvictions = job, evictions
 	w.prefetchActive, w.prefetchStop = job, stop
 	req := contract.PrefetchRequest{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Job: job}
 	w.wg.Go(func() {

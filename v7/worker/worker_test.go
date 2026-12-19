@@ -4844,6 +4844,8 @@ type prefetchStager struct {
 	fetch func(context.Context, contract.Launch) error
 }
 
+func (prefetchStager) Evictions() uint64 { return 0 }
+
 func (s prefetchStager) Prefetch(ctx context.Context, l contract.Launch) error {
 	return s.fetch(ctx, l)
 }
@@ -4934,15 +4936,23 @@ func TestPrefetchRecoversPartialTransfer(t *testing.T) {
 		if !slices.Contains(stager.Cached(), contract.FileKey(model)) {
 			t.Fatal("second hint did not complete the partial transfer")
 		}
-		// The queue withdraws its hint once the inputs are present. A
-		// subsequent eviction can put the same job back in the plan.
-		h.api.push(contract.CheckinReply{}, hint)
-		h.cycle()
-		if err := stager.Remove(t.Context(), contract.FileKey(model)); err != nil {
-			t.Fatal(err)
+		// Eviction can precede the next cache report, or happen after
+		// the queue sees the complete cache and withdraws the hint.
+		for _, withdrawn := range []bool{false, true} {
+			if withdrawn {
+				h.api.push(contract.CheckinReply{})
+				h.cycle()
+			}
+			if err := stager.Remove(t.Context(), contract.FileKey(model)); err != nil {
+				t.Fatal(err)
+			}
+			h.api.push(hint)
+			h.cycle()
+			synctest.Wait()
+			if !slices.Contains(stager.Cached(), contract.FileKey(model)) {
+				t.Fatalf("evicted input still missing after hint (withdrawn=%t)", withdrawn)
+			}
 		}
-		h.cycle()
-		synctest.Wait()
 		staged, err := stager.Stage(t.Context(), contract.Launch{Inputs: inputs.Inputs}, t.TempDir())
 		if err != nil || staged.Bytes != 0 {
 			t.Fatalf("launch fetched %d bytes after eviction and a renewed hint: %v", staged.Bytes, err)
