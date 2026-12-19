@@ -496,7 +496,13 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 		}
 		n := s.Needs
 		pt.Needs = &PortabilityResources{CPUCores: vt.CPUCores, MemoryGB: gbOf(vt.FirstRunDevice), HostMemoryGB: gbOf(vt.FirstRunHost), AutomaticMemory: n.Memory == "auto"}
-		if r := vt.Environment; r != nil {
+		var hasCheck bool
+		if req.Coverage && x != nil {
+			variant, _ := variantFor(x, vt.Target)
+			hasCheck = len(variant.Check) > 0
+		}
+		recipes := portabilityRecipes(vt)
+		for _, r := range recipes {
 			pt.Environments = append(pt.Environments, PortabilityEnvironment{Name: r.Environment, Backend: backend(r.Backend), Key: r.Key, Inputs: "bundled", LockCoverage: "exact lock"})
 		}
 		for i, m := range v.Machines {
@@ -521,16 +527,26 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 					h.FreeAcceleratorMemoryGB += gbOf(p.FreeBytes)
 				}
 			}
-			if r := vt.Environment; r != nil {
-				h.Prepared, h.Builds[r.Key] = "builds on first use", "absent"
-				if slices.Contains(m.Ready, r.Key) {
-					h.Prepared, h.Builds[r.Key] = "ready", "ready"
+			// Keep report keys stable across hosts while checking each
+			// worker's selected image, including sidecar environments.
+			if len(recipes) > 0 {
+				h.Prepared = "ready"
+				for i, selected := range portabilityRecipes(vt.ForInventory(m.Inventory)) {
+					key := recipes[i].Key
+					if slices.Contains(m.Ready, selected.Key) {
+						h.Builds[key] = "ready"
+					} else {
+						h.Builds[key] = "absent"
+						h.Prepared = "builds on first use"
+					}
 				}
 			}
 			if req.Coverage && vt.Extension != "" && vt.Cards == 1 {
 				// A host-wide cache hit cannot attest to a particular card.
 				h.DeviceChecks = deviceChecks(m, vt, s, v.Policy)
 				h.Qualification = "see device checks"
+			} else if req.Coverage && x != nil && !hasCheck {
+				h.Qualification = "no check defined"
 			} else if vt.Extension != "" {
 				h.Qualification = "checks on first use"
 				if slices.Contains(m.Ready, contract.ReadyKey(vt)) {
@@ -544,15 +560,18 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			}
 			pt.Hosts = append(pt.Hosts, h)
 		}
-		if req.Coverage && x != nil && vt.Cards == 1 {
-			variant, _ := variantFor(x, vt.Target)
-			if len(variant.Check) == 0 {
+		if req.Coverage && x != nil {
+			if !hasCheck {
 				pt.NativeCheck = vt.Target.Platform + ": add a native check to the extension variant"
-			} else if needsDeviceCheck(pt.Hosts) {
+			} else if needsNativeCheck(pt.Hosts) {
 				if req.Recipe != nil {
 					pt.NativeCheck = vt.Target.Platform + ": run the entry on native hardware with synthetic inputs to register and check this recipe"
 				} else {
-					pt.NativeCheck = fmt.Sprintf("myce extension check --host HOST --gpu %s --device DEVICE --digest %s --key NEW_ID %s@%s", vt.Target.Platform, x.Digest, x.Name, x.Version)
+					device := ""
+					if vt.Cards > 0 {
+						device = " --device DEVICE"
+					}
+					pt.NativeCheck = fmt.Sprintf("myce extension check --host HOST --gpu %s%s --digest %s --key NEW_ID %s@%s", vt.Target.Platform, device, x.Digest, x.Name, x.Version)
 				}
 			}
 		}
@@ -599,8 +618,19 @@ func deviceChecks(m contract.MachineView, v contract.Variant, s contract.Spec, p
 	return checks
 }
 
-func needsDeviceCheck(hosts []PortabilityHost) bool {
+func portabilityRecipes(v contract.Variant) []contract.EnvironmentRecipe {
+	if v.Environment == nil {
+		return v.SidecarEnvironments
+	}
+	return append([]contract.EnvironmentRecipe{*v.Environment}, v.SidecarEnvironments...)
+}
+
+func needsNativeCheck(hosts []PortabilityHost) bool {
 	for _, h := range hosts {
+		if h.Freshness == "fresh" && !strings.HasPrefix(h.Admission, "refused:") &&
+			(h.Qualification == "checks on first use" || h.Qualification == "failed") {
+			return true
+		}
 		for _, state := range h.DeviceChecks {
 			if state == "failed" || state == "unchecked" {
 				return true

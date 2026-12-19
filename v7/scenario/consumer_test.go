@@ -444,6 +444,33 @@ func TestCancel(t *testing.T) {
 	})
 }
 
+func TestPortabilityCPUCheckCommand(t *testing.T) {
+	t.Parallel()
+	l := newLive(t)
+	if registered, err := l.node.Queue.AddExtension(l.ctx, fixtureExtension()); err != nil || !registered.OK {
+		t.Fatalf("register: %+v %v", registered, err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		var out, diagnostic bytes.Buffer
+		args = append(args, "--queue", l.srv.URL, "--token", "live-token")
+		if code := cli.Main(args, nil, &out, &diagnostic); code != 0 {
+			t.Fatalf("exit %d: %s %s", code, out.String(), diagnostic.String())
+		}
+		return out.String()
+	}
+	summary := run("portability", "--extension", "fixture@1", "--summary")
+	_, action, ok := strings.Cut(summary, "myce extension check ")
+	action, _, _ = strings.Cut(action, "\n")
+	if !ok || !strings.Contains(action, "--gpu cpu --digest ") || strings.Contains(action, "--device") {
+		t.Fatalf("missing CPU qualification command: %s", summary)
+	}
+	args := strings.NewReplacer("HOST", "fake-1", "NEW_ID", "cpu-check").Replace(action)
+	if out := run(append([]string{"extension", "check"}, strings.Fields(args)...)...); !strings.Contains(out, "PASS check fixture@1") {
+		t.Fatalf("check output: %s", out)
+	}
+}
+
 // Completion webhooks (spec §3.2) come from the queue's own retained view:
 // a finished job has left the live set, and its --notify receiver still
 // gets exactly one delivery, also when the queue restarts afterwards.
