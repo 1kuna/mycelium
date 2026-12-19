@@ -256,7 +256,18 @@ func waitExitOf(t *testing.T, proc contract.Process, within time.Duration) contr
 	case e := <-proc.Done():
 		return e
 	case <-time.After(within):
-		t.Fatalf("attempt still running after %s", within)
+		if p, ok := proc.(*process); ok {
+			if p.TreeExitAt().IsZero() {
+				t.Fatalf("tree exit unconfirmed after %s (supervisor live: %t)", within, p.LiveTree())
+			}
+			select {
+			case <-p.finished:
+				t.Fatalf("exit delivery pending after %s", within)
+			default:
+				t.Fatalf("tree exited, log drain pending after %s", within)
+			}
+		}
+		t.Fatalf("attempt exit unconfirmed after %s", within)
 	}
 	return contract.Exit{}
 }
