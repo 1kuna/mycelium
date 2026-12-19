@@ -280,6 +280,20 @@ func TestConcurrentReceipts(t *testing.T) {
 	}
 }
 
+func TestAttachNotifyCLI(t *testing.T) {
+	f, url := newFake(t)
+	out, stderr, status := runCLI(t, url, "", "run", "--project", "p", "--id-only", "--", "true")
+	if status != 0 {
+		t.Fatal(stderr)
+	}
+	id := strings.TrimSpace(out)
+	_, stderr, status = runCLI(t, url, "", "notify", "attach", id[:8], "done")
+	var r contract.AttachNotifyRequest
+	if status != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs/"+id+"/notify"]), &r) != nil || r.Project != "p" || r.Target != "done" {
+		t.Fatalf("attach %d: %s %+v", status, stderr, r)
+	}
+}
+
 func TestJobPriorityCLI(t *testing.T) {
 	f, url := newFake(t)
 	out, err, code := runCLI(t, url, "", "run", "--project", "p", "--priority", "low", "--preemptible", "--detach", "--", "echo", "ready")

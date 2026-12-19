@@ -24,6 +24,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteJob, s.job)
 	m.HandleFunc(contract.RouteJobLedger, s.ledger)
 	m.HandleFunc(contract.RouteJobLogs, s.logs)
+	m.HandleFunc(contract.RouteAttachNotify, s.attachNotify)
 	m.HandleFunc(contract.RoutePriority, s.priority)
 	m.HandleFunc(contract.RoutePause, s.pause)
 	m.HandleFunc(contract.RouteResume, s.resume)
@@ -98,7 +99,6 @@ func (s *server) ping(w http.ResponseWriter, r *http.Request) {
 
 var (
 	submissionKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
-	targetPattern        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 )
 
 // validKey decodes a raw submission_key: absent is allowed; anything present
@@ -133,7 +133,7 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 	req.QueueReplicas = r.URL.Path == contract.RouteQueueReplicas[len("POST "):]
 	if r.URL.Path == contract.RouteSubmitNotify[len("POST "):] {
 		req.NotifyTarget = r.Header.Get(contract.HeaderCompletionTarget)
-		if !targetPattern.MatchString(req.NotifyTarget) {
+		if !contract.ValidReceiverName(req.NotifyTarget) {
 			fail(w, refusal(http.StatusBadRequest, "completion_target_invalid"))
 			return
 		}
@@ -233,6 +233,24 @@ func (s *server) logs(w http.ResponseWriter, r *http.Request) {
 		logs = []contract.Log{}
 	}
 	reply(w, logs)
+}
+
+func (s *server) attachNotify(w http.ResponseWriter, r *http.Request) {
+	var body contract.AttachNotifyRequest
+	if !decode(w, r, &body) {
+		return
+	}
+	if !contract.ValidReceiverName(body.Target) {
+		fail(w, refusal(http.StatusBadRequest, "completion_target_invalid"))
+		return
+	}
+	id := r.PathValue("id")
+	delivery, err := s.q.AttachNotify(r.Context(), id, body)
+	if err != nil {
+		s.failJob(w, err, id)
+		return
+	}
+	reply(w, map[string]string{"delivery_id": delivery})
 }
 
 func (s *server) priority(w http.ResponseWriter, r *http.Request) {
@@ -384,7 +402,7 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project, name := r.PathValue("project"), r.PathValue("name")
-	if project == "" || strings.ContainsAny(project, "/\r\n\x00") || !targetPattern.MatchString(name) || !body.ValidSubscription() || s.dest.check(body.URL) != nil {
+	if project == "" || strings.ContainsAny(project, "/\r\n\x00") || !contract.ValidReceiverName(name) || !body.ValidSubscription() || s.dest.check(body.URL) != nil {
 		fail(w, refusal(http.StatusBadRequest, "notify_receiver_invalid"))
 		return
 	}

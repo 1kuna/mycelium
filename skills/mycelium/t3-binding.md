@@ -40,8 +40,7 @@ successful job separately with `myce result JOB_ID --out DIR`.
 
 Jobs already bound to a completion receiver keep that binding when you
 wait or replay their key. A new, independent job needs a new key.
-Project-wide submission listeners keep receiving their events. For an accepted
-job without a receiver, use the saved ID with the local command runner.
+Project-wide submission listeners keep receiving their events.
 
 ## Opt in to per-job completion wakes
 
@@ -86,6 +85,15 @@ In Python, pass `notify="ORCHESTRATOR_TARGET"` to `client.submit(...)` or
 Register the name as a completion receiver in the job's project before
 submitting. The queue reports `completion_target_unregistered` if the
 target has no completion registration.
+
+### Attach to an accepted job
+
+Run `myce notify attach JOB_ID ORCHESTRATOR_TARGET` with the parent job ID
+and a completion receiver registered in its project. The queue schedules an
+eligible finished job immediately. The original finish time sets the retry
+deadline. Repeating the command returns the same `delivery_id` and preserves
+any acknowledgement. A different receiver is refused.
+If a job was superseded, attach to the replacement job for its completion.
 
 ### On a wake
 

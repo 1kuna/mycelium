@@ -73,6 +73,8 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "GET", path: "/api/jobs/example-job-id/ledger?after=2&limit=5"}, status: 200},
 		{call: call{method: "GET", path: "/api/jobs/example-job-id/logs?after=x"}, status: 400, code: "job_logs_invalid_cursor"},
 		{call: call{method: "GET", path: "/api/jobs/example-job-id/logs?after=4"}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs/example-job-id/notify", body: `{"project":"p","target":"agent-1"}`}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs/example-job-id/notify", body: `{"project":"p","target":"x/y"}`}, status: 400, code: "completion_target_invalid"},
 		{call: call{method: "POST", path: "/api/jobs/example-job-id/pause", body: `{"reason":"later"}`}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs/example-job-id/resume", body: `{"if_revision":3}`}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs/example-job-id/cancel"}, status: 200, example: "cancel-queued.json"},
@@ -308,7 +310,7 @@ func allRoutes() []string {
 	out := []string{}
 	for _, r := range []string{
 		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmitNotify, contract.RouteReplicas, contract.RouteJob, contract.RouteJobLedger,
-		contract.RouteJobLogs, contract.RoutePriority, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteCancelKey,
+		contract.RouteJobLogs, contract.RouteAttachNotify, contract.RoutePriority, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteCancelKey,
 		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability,
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
 		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteComplete,

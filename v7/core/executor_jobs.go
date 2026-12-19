@@ -287,6 +287,8 @@ func (s *jobStep) submission() store.Submission {
 
 func (s *jobStep) start() error {
 	switch v := s.req.value.(type) {
+	case attachNotifyInput:
+		return s.checkAttachment(v)
 	case *submissionInput:
 		if err := contract.ValidationErrors(v.foldErr, v.keyErr); err != nil {
 			return err
@@ -444,9 +446,47 @@ func (s *jobStep) labels() error {
 	return nil
 }
 
-func (s *jobStep) target() error {
+func (s *jobStep) checkAttachment(r attachNotifyInput) error {
+	j, err := loadControl(s.v, s.req.key)
+	if errors.Is(err, paged.ErrMissing) {
+		return apiErr(404, contract.CodeJobUnknown, "job is unknown")
+	}
+	if err != nil {
+		return err
+	}
+	matches, err := j.projectMatches(s.v, r.Project)
+	if err != nil {
+		return err
+	}
+	bound := j.Notify != "" || j.TargetRef != 0
+	same := j.Notify == r.Target
+	if matches && j.TargetRef != 0 {
+		same, err = s.v.EqualInput(paged.Key{Space: paged.Target, Owner: j.TargetRef}, []byte(r.Project+"/"+r.Target))
+		if err != nil {
+			return err
+		}
+	}
+	if err := checkAttachment(&j.Job, r.AttachNotifyRequest, matches, bound, same, s.now, r.Retention); err != nil {
+		return err
+	}
+	if bound {
+		s.Phase = jobFinish
+		return s.reply(contract.CompletionID(j.ID))
+	}
+	s.Phase = jobTarget
+	return nil
+}
+
+func (s *jobStep) completionReceiver() (string, string) {
+	if r, ok := s.req.value.(attachNotifyInput); ok {
+		return r.Project, r.Target
+	}
 	input := s.req.value.(*submissionInput)
-	project, name := input.spec.Project, input.request.NotifyTarget
+	return input.spec.Project, input.request.NotifyTarget
+}
+
+func (s *jobStep) target() error {
+	project, name := s.completionReceiver()
 	if name == "" {
 		s.Phase = jobNotify
 		return nil
@@ -475,23 +515,41 @@ func (s *jobStep) target() error {
 }
 
 func (s *jobStep) notify() error {
-	input := s.req.value.(*submissionInput)
-	spec := input.spec
-
-	if target := input.request.NotifyTarget; target != "" {
+	project, target := s.completionReceiver()
+	if target != "" {
 		if s.TargetRow == 0 {
-			return completionTarget(spec.Project, target, contract.Receiver{}, false)
+			return completionTarget(project, target, contract.Receiver{}, false)
 		}
 		r, digest, done, err := readReceiver(s.v, s.c, store.Column(store.Receivers, s.TargetRow, "data"))
 		if err != nil || !done {
 			return err
 		}
-		if err := completionTarget(spec.Project, target, r, digest != ""); err != nil {
+		if err := completionTarget(project, target, r, digest != ""); err != nil {
 			return err
 		}
 	}
+	if s.req.op == command.AttachNotify {
+		j, err := loadControl(s.v, s.req.key)
+		if err != nil {
+			return err
+		}
+		if len(project) > store.ProjectInlineLimit || len(target) > store.ProjectInlineLimit {
+			j.TargetRef = s.f.Sequence + 1
+		} else {
+			j.Notify = target
+		}
+		// Retire a migrated job's seed projection before publishing its new control row.
+		if _, err := s.tx.StageJob((*store.PagedJob)(j)); err != nil {
+			return err
+		}
+		if err := s.persist(*j, versionOf(&j.Job), "", nil, j.PauseRef); err != nil {
+			return err
+		}
+		s.Phase = jobFinish
+		return s.reply(contract.CompletionID(j.ID))
+	}
 	s.Phase = jobSpec
-	if spec.After != nil {
+	if s.req.value.(*submissionInput).spec.After != nil {
 		s.Phase = jobProducerProject
 	}
 	return nil

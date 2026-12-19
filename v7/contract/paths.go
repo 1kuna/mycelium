@@ -14,6 +14,7 @@ const (
 	RouteJob          = "GET /api/jobs/{id}"        // ?view=wait|status -> Job (spec.run emptied)
 	RouteJobLedger    = "GET /api/jobs/{id}/ledger" // ?after=&high_water=&limit=
 	RouteJobLogs      = "GET /api/jobs/{id}/logs"   // ?after=SEQ -> []Log
+	RouteAttachNotify = "POST /api/jobs/{id}/notify"
 	RoutePriority     = "POST /api/jobs/{id}/priority"
 	RoutePause        = "POST /api/jobs/{id}/pause"  // PauseJobRequest -> Job
 	RouteResume       = "POST /api/jobs/{id}/resume" // ResumeJobRequest -> Job

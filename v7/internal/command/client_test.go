@@ -83,7 +83,7 @@ func TestCommandHTTPRoutes(t *testing.T) {
 		})
 	}
 	mux.HandleFunc(contract.RouteJob, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"id":"job","state":"paused","pause_revision":2}`)
+		io.WriteString(w, `{"id":"job","state":"paused","pause_revision":2,"spec":{"project":"p"}}`)
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -95,7 +95,8 @@ func TestCommandHTTPRoutes(t *testing.T) {
 		{"run", "--detach", "--", "true"}, {"run", "--notify", "hook", "--", "true"},
 		{"cancel", "job"}, {"cancel", "--project", "p", "--key", "key"},
 		{"pause", "job", "--reason", "<>&\x00"}, {"resume", "job"}, {"priority", "job", "--project", "p", "--priority", "urgent"},
-		{"notify", "set", "hook", "--project", "p"}, {"host", "off", "worker", "--reason", "service"},
+		{"notify", "set", "hook", "--project", "p"}, {"notify", "attach", "job", "hook"},
+		{"host", "off", "worker", "--reason", "service"},
 		{"policy", "set", "policy.yaml", "--if-revision", "2"},
 		{"parity", "add", "--project", "p", "--work", "extension:demo", "--kind", "cpu", "--evidence", "job"},
 		{"parity", "remove", "--project", "p", "--work", "extension:demo", "--kind", "cpu"},

@@ -3,6 +3,7 @@ package contract
 import (
 	"cmp"
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -376,6 +377,15 @@ type PriorityRequest struct {
 
 type ResumeJobRequest struct {
 	IfRevision uint64 `json:"if_revision"`
+}
+
+var receiverName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+func ValidReceiverName(name string) bool { return receiverName.MatchString(name) }
+
+type AttachNotifyRequest struct {
+	Project string `json:"project"`
+	Target  string `json:"target"`
 }
 
 // SubmitRequest is a decoded POST /api/jobs (or /api/jobs/notify, whose

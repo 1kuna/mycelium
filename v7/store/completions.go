@@ -122,6 +122,13 @@ func completionLane(target string, supersedesCutoff time.Time) webhookLane {
 const completionNotSuperseded = `NOT EXISTS (SELECT 1 FROM jobs
 	WHERE ` + supersedesJob + ` = +completion_deliveries.id AND (live = 1 OR finished >= :supersedes_cutoff))`
 
+// CompletionSuperseded uses the same indexed replacement lookup as delivery.
+func (t *Tx) CompletionSuperseded(id string, cutoff time.Time) (bool, error) {
+	var found bool
+	err := t.tx.QueryRow("SELECT EXISTS (SELECT 1 FROM jobs WHERE "+supersedesJob+" = ? AND (live = 1 OR finished >= ?))", id, cutoff.UnixNano()).Scan(&found)
+	return found, err
+}
+
 type CompletionHead struct {
 	Job     Job
 	Outcome contract.WebhookOutcome

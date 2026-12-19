@@ -892,18 +892,47 @@ func batchInputs(sub *contract.Submission, folder string) error {
 
 const notifyUsage = "usage: myce notify set NAME --project PROJECT < URL_FILE  (the receiver URL is read from stdin, never from arguments)"
 
+const attachUsage = "usage: myce notify attach JOB_ID TARGET"
+
+func attachNotify(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "notify attach")
+	if err := positionals(f, args, 2, attachUsage); err != nil {
+		return err
+	}
+	if !contract.ValidReceiverName(f.Arg(1)) {
+		return errors.New(attachUsage)
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	j, err := c.Job(ctx, f.Arg(0), "")
+	if err != nil {
+		return err
+	}
+	req := contract.AttachNotifyRequest{Project: j.Spec.Project, Target: f.Arg(1)}
+	var raw []byte
+	if err := c.Call(ctx, http.MethodPost, client.JobPath(j.ID, "/notify"), req, &raw); err != nil {
+		return err
+	}
+	return printRaw(s.out, raw)
+}
+
 // notify registers or rotates a project's completion receiver. The URL is a
 // secret: it comes from stdin and is never printed.
 func notify(ctx context.Context, s stdio, args []string) error {
+	if len(args) > 0 && args[0] == "attach" {
+		return attachNotify(ctx, s, args[1:])
+	}
 	if len(args) == 0 || args[0] != "set" {
-		return errors.New(notifyUsage)
+		return errors.New(notifyUsage + "\n" + attachUsage)
 	}
 	f, a := newFlags(s, "notify set")
 	project := f.String("project", "", "project that owns the receiver")
 	if err := parseMixed(f, args[1:]); err != nil {
 		return err
 	}
-	if f.NArg() != 1 || *project == "" || !targetPattern.MatchString(f.Arg(0)) {
+	if f.NArg() != 1 || *project == "" || !contract.ValidReceiverName(f.Arg(0)) {
 		return errors.New(notifyUsage)
 	}
 	line, err := bufio.NewReader(io.LimitReader(s.in, 4096)).ReadString('\n')
