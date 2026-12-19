@@ -821,9 +821,13 @@ cold-only blobs with your storage backup if the share's underlying volume can
 be lost.
 
 When setting up or moving the cold store, check the server's recycle policy
-for the new job blob directory. Scope the exclusion to the managed
-job blobs. A rule matching every directory named `blobs` can affect other
-projects. Test through the queue's mounted share with disposable files.
+for the managed job-file directory. If the server matches individual
+directory names, use a dedicated store name unique across the share.
+Check that everything beneath it belongs to the job store, including
+temporary files and upload staging. Keep backups, checkpoint mirrors and
+recovery databases outside it. A rule matching every directory named
+`blobs` can affect other projects. Test through the queue's mounted share
+with disposable files.
 Verify that a nested test file under the exclusion bypasses recycling and
 that a control elsewhere on the share still reaches the bin. Recheck the
 effective rule after the storage server regenerates its configuration.
