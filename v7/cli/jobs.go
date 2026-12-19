@@ -358,48 +358,27 @@ func resultRecovery(id string, err error) string {
 
 // waitJobs follows revisions until every job has ended. observe sees each
 // reply, with changed set when its status line changed. A compact waiter
-// collects actionable holds from the current batch before returning.
+// collects actionable holds across the whole wait before returning.
 func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction bool, observe func(contract.WaitState, bool) error) (failed bool, err error) {
 	pending := map[string]uint64{}
 	for _, id := range ids {
 		pending[id] = 0
 	}
 	shown, ended := map[string]string{}, map[string]bool{}
-	var last string
-	for len(pending) > 0 {
-		ids := slices.Sorted(maps.Keys(pending))
-		batches := 1 + (len(ids)-1)/contract.WaitBatchSize
-		start, found := slices.BinarySearch(ids, last)
-		if found {
-			start++
-		}
-		if start == len(ids) {
-			start = 0
-		}
-		ids = ids[start:min(len(ids), start+contract.WaitBatchSize)]
-		last = ids[len(ids)-1]
-		after := map[string]uint64{}
-		for _, id := range ids {
-			if pending[id] != 0 {
-				after[id] = pending[id]
-			}
-		}
-		reply, err := c.Wait(ctx, contract.WaitRequest{IDs: ids, After: after, Seconds: max(1, client.WaitSeconds/batches)})
-		if err != nil {
-			return failed, err
-		}
+	var actions []string
+	observeBatch := func(ids []string, reply contract.WaitReply) error {
 		if len(reply.Jobs) != len(ids) {
-			return failed, fmt.Errorf("wait reply names %d jobs for %d IDs", len(reply.Jobs), len(ids))
+			return fmt.Errorf("wait reply names %d jobs for %d IDs", len(reply.Jobs), len(ids))
 		}
-		var actions []string
+
 		for i, w := range reply.Jobs {
 			if !strings.HasPrefix(w.ID, ids[i]) {
-				return failed, fmt.Errorf("wait reply names %q for requested ID %q", w.ID, ids[i])
+				return fmt.Errorf("wait reply names %q for requested ID %q", w.ID, ids[i])
 			}
 			if !ended[w.ID] { // a prefix and the full ID can name one job
 				line := waitLine(w)
 				if err := observe(w, shown[w.ID] != line); err != nil {
-					return failed, err
+					return err
 				}
 				shown[w.ID], ended[w.ID] = line, w.State.Terminal()
 				if stopForAction {
@@ -414,7 +393,48 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 			delete(pending, ids[i])
 			failed = failed || w.State != contract.StateSucceeded
 		}
+		return nil
+	}
+	var last string
+	for len(pending) > 0 {
+		ids := slices.Sorted(maps.Keys(pending))
+		batches := 1 + (len(ids)-1)/contract.WaitBatchSize
+		start, found := slices.BinarySearch(ids, last)
+		if found {
+			start++
+		}
+		if start == len(ids) {
+			start = 0
+		}
+		end := min(len(ids), start+contract.WaitBatchSize)
+		last = ids[end-1]
+		after := map[string]uint64{}
+		for _, id := range ids[start:end] {
+			if pending[id] != 0 {
+				after[id] = pending[id]
+			}
+		}
+		reply, err := c.Wait(ctx, contract.WaitRequest{IDs: ids[start:end], After: after, Seconds: max(1, client.WaitSeconds/batches)})
+		if err != nil {
+			return failed, err
+		}
+		if err := observeBatch(ids[start:end], reply); err != nil {
+			return failed, err
+		}
 		if len(actions) > 0 {
+			// Earlier batches may have changed while we waited. Read each
+			// other pending ID once without waiting for a revision.
+			for batch := range slices.Chunk(slices.Delete(ids, start, end), contract.WaitBatchSize) {
+				snapshot, err := c.WaitSnapshot(ctx, batch)
+				if err == nil {
+					err = observeBatch(batch, snapshot)
+				}
+				if err != nil {
+					// Keep the known intervention even if another job expired.
+					actions = append(actions, "Could not check all remaining jobs: "+oneLine(err.Error()))
+					break
+				}
+			}
 			slices.Sort(actions)
 			return failed, &waitIntervention{details: slices.Compact(actions)}
 		}

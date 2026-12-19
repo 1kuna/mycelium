@@ -33,9 +33,10 @@ status and retry notices through holds.
 
 Exit codes are 0 for all succeeded, 1 for failed or cancelled, 2 for usage,
 API or download errors, 3 for timeout, 4 for interruption and 5 for a submitter
-hold that needs a fix. After a hold, timeout or interruption, repeat the wait
-with the saved IDs. You can retrieve a successful job separately with
-`myce result JOB_ID --out DIR`.
+hold that needs a fix. The compact wait checks the other pending jobs for
+additional fixes before returning one report. After a hold, timeout or
+interruption, repeat the wait with the saved IDs. You can retrieve a
+successful job separately with `myce result JOB_ID --out DIR`.
 
 Jobs already bound to a completion receiver keep that binding when you
 wait or replay their key. A new, independent job needs a new key.
