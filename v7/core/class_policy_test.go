@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
 
@@ -244,8 +248,31 @@ func checkStagingWithdrawal(t *testing.T, parity bool) {
 	}
 
 	must(t, m.FetchDetails(ctx, *offer.Details, io.Discard))
+	request := contract.PrefetchRequest{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Job: job.ID}
+	server := httptest.NewServer(api.Handler(m, e.blobs, api.Options{Token: "test"}))
+	defer server.Close()
+	c, err := client.New(client.Config{Queue: server.URL, Token: "test"})
+	must(t, err)
+	public, err := c.Job(ctx, job.ID, "")
+	must(t, err)
+	if len(public.Spec.Files) != 0 {
+		t.Fatal("input manifest exposed in public job")
+	}
+	inputs, err := c.FetchPrefetch(ctx, request)
+	must(t, err)
+	if len(inputs.Inputs) != 1 || inputs.Inputs["source"] != ref(1) {
+		t.Fatalf("worker inputs: %+v", inputs)
+	}
+	denied := func() {
+		t.Helper()
+		got, err := m.FetchPrefetch(ctx, request)
+		if !errors.Is(err, contract.ErrStale) || len(got.Inputs) != 0 {
+			t.Fatalf("withdrawn prefetch: %+v %v", got, err)
+		}
+	}
 	if parity {
 		must(t, m.SetParity(ctx, approval, true))
+		denied()
 		var stale bytes.Buffer
 		if err := m.FetchDetails(ctx, *offer.Details, &stale); !errors.Is(err, contract.ErrStale) || stale.Len() != 0 {
 			t.Fatalf("recipe after parity removal: bytes=%d err=%v", stale.Len(), err)
@@ -308,6 +335,7 @@ func checkStagingWithdrawal(t *testing.T, parity bool) {
 	}
 	_, err = m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
 	must(t, err)
+	denied()
 	// Replicated plans omit the stamp without class restrictions. Their
 	// oversized recipes must follow the same gate as inline preparation.
 	replicated := &executor{data: m.exec.data}
@@ -425,5 +453,55 @@ func TestReturnedProductionParity(t *testing.T) {
 	experiment := submit("experiment")
 	if p := replan(); len(p.Starts) != 1 || p.Starts[0].Job != experiment || p.Reasons[id].Code != contract.ReasonParityRequired {
 		t.Fatalf("restart or non-production eligibility: %+v", p)
+	}
+}
+
+func TestStandalonePrefetchInputs(t *testing.T) {
+	e := newEnv(t)
+	e.blobs.add(ref(1), ref(2), ref(3))
+	producer := spec("produce")
+	producer.Outputs = map[string]string{"out": "out"}
+	parent := e.submit(producer)
+	active := e.start("m1", "s1")
+	must(t, e.complete("m1", "s1", active, true, "", contract.FileManifest{"out": ref(3)}))
+	consumer := spec("consume")
+	consumer.After = &contract.PieceDependency{Job: parent.ID, Outputs: map[string]string{"bound": "out"}}
+	consumer.Files = contract.FileManifest{contract.SourceBundle: ref(1), "data": ref(2)}
+	consumer.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "fixture", Manifest: contract.FileManifest{"record": ref(1)}}}
+	consumer.ModelSnapshots = map[string]contract.ModelSnapshot{"model": {Repo: "fixture/tiny", Revision: strings.Repeat("a", 40), Files: []string{"model.bin"}}}
+	job := e.submit(consumer)
+	report := workerRound(1)
+	report.Sample.At = e.clock.Now()
+	_, err := e.q.Checkin(t.Context(), report)
+	must(t, err)
+	e.q.mu.Lock()
+	e.q.plan.Prefetch = map[string]string{report.Machine: job.ID}
+	e.q.mu.Unlock()
+	r := contract.PrefetchRequest{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Job: job.ID}
+	inputs, err := e.q.FetchPrefetch(t.Context(), r)
+	must(t, err)
+	if inputs.Source == nil || *inputs.Source != ref(1) || len(inputs.Inputs) != 2 || inputs.Inputs["data"] != ref(2) || inputs.Inputs["bound"] != ref(3) ||
+		inputs.SharedInputs["archive"].Manifest["record"] != ref(1) || inputs.Models["model"].Repo != "fixture/tiny" {
+		t.Fatalf("wrong launch inputs: %+v", inputs)
+	}
+	for _, change := range []func(*contract.PrefetchRequest){
+		func(r *contract.PrefetchRequest) { r.Job = parent.ID },
+		func(r *contract.PrefetchRequest) { r.Session = "old" },
+		func(r *contract.PrefetchRequest) { r.Ledger = "old" },
+		func(r *contract.PrefetchRequest) { r.Machine = "peer" },
+	} {
+		stale := r
+		change(&stale)
+		if got, err := e.q.FetchPrefetch(t.Context(), stale); !errors.Is(err, contract.ErrStale) || got.Source != nil || len(got.Inputs) != 0 {
+			t.Fatalf("unexpected prefetch %+v: %+v %v", stale, got, err)
+		}
+	}
+
+	report.Inventory.StorageRole = contract.NoRetainedData
+	report.Round++
+	_, err = e.q.Checkin(t.Context(), report)
+	must(t, err)
+	if _, err = e.q.FetchPrefetch(t.Context(), r); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("nonretaining worker fetched inputs: %v", err)
 	}
 }

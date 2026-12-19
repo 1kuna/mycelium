@@ -77,7 +77,7 @@ type server struct {
 // other than the queue (long-polls and byte streams). Counting them would
 // make a quiet download look like a stalled queue to the client's
 // queue_stalled rule.
-var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteLaunch, contract.RouteDetails, filesPrefix, contract.RouteFeedback}
+var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, filesPrefix, contract.RouteFeedback}
 
 // filesPrefix is every file route; package files serves them all.
 const filesPrefix = "/api/files/"

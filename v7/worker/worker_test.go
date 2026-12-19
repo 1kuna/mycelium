@@ -4827,51 +4827,137 @@ func TestStorageReservationChangesWithoutRestart(t *testing.T) {
 	}
 }
 
+type prefetchAPI struct {
+	*fakeAPI
+	inputs contract.PrefetchInputs
+}
+
+func (a prefetchAPI) FetchPrefetch(_ context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	if r.Job == "waiting" {
+		return a.inputs, nil
+	}
+	return contract.PrefetchInputs{}, nil
+}
+
 type prefetchStager struct {
 	fakeStager
-	fetched chan contract.Launch
+	fetch func(context.Context, contract.Launch) error
 }
 
-func (s prefetchStager) Prefetch(_ context.Context, l contract.Launch) error {
-	s.fetched <- l
-	return nil
+func (prefetchStager) Evictions() uint64 { return 0 }
+
+func (s prefetchStager) Prefetch(ctx context.Context, l contract.Launch) error {
+	return s.fetch(ctx, l)
 }
 
-type jobAPI struct {
-	*fakeAPI
-	spec contract.Spec
-}
-
-func (a jobAPI) Job(_ context.Context, id, _ string) (contract.Job, error) {
-	return contract.Job{ID: id, Spec: a.spec}, nil
-}
-
-// The queue names a waiting job expected here; the worker stages its
-// inputs once, not again on the next check-in naming the same job.
 func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
-	h := newHarness(t)
-	model := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 7}
-	source := contract.FileRef{SHA256: strings.Repeat("b", 64), SizeBytes: 9}
-	stager := prefetchStager{fetched: make(chan contract.Launch, 4)}
-	h.w.cfg.Stager = stager
-	h.w.cfg.API = jobAPI{h.api, contract.Spec{Files: contract.FileManifest{"model.bin": model, contract.SourceBundle: source}}}
-	h.api.push(contract.CheckinReply{Prefetch: "waiting"})
-	h.api.push(contract.CheckinReply{Prefetch: "waiting"})
-	h.cycle()
-	select {
-	case l := <-stager.fetched:
-		if l.Inputs["model.bin"] != model || l.Source == nil || *l.Source != source || len(l.Inputs) != 1 {
-			t.Fatalf("prefetch staged %+v", l)
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		model := h.xfer.ref("model")
+		source := h.xfer.ref("source")
+		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"model.bin": model}, Source: &source}
+		h.w.cfg.API = prefetchAPI{h.api, inputs}
+		var calls []context.Context
+		finishFirst := make(chan struct{})
+		h.w.cfg.Stager = prefetchStager{fetch: func(ctx context.Context, l contract.Launch) error {
+			calls = append(calls, ctx)
+			switch len(calls) {
+			case 1:
+				<-finishFirst
+				return ctx.Err()
+			case 3:
+				if l.Inputs["model.bin"] != model || l.Source == nil || *l.Source != source || len(l.Inputs) != 1 {
+					t.Errorf("prefetch staged %+v", l)
+				}
+				return nil
+			default:
+				<-ctx.Done()
+				return ctx.Err()
+			}
+		}}
+		check := func(job string, private bool, want int) {
+			t.Helper()
+			h.api.push(contract.CheckinReply{Prefetch: job, NoRetainedData: private})
+			h.cycle()
+			synctest.Wait()
+			if len(calls) != want {
+				t.Fatalf("hint %q private=%t started %d transfers, want %d", job, private, len(calls), want)
+			}
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the check-in started no prefetch")
-	}
-	h.cycle()
-	select {
-	case l := <-stager.fetched:
-		t.Fatalf("prefetched the same job again: %+v", l)
-	case <-time.After(100 * time.Millisecond):
-	}
+		check("waiting", false, 1)
+		check("", false, 1)
+		check("waiting", false, 1)
+		check("other", false, 2)
+		check("waiting", false, 3)
+		// The first transfer fails after the replacement has succeeded.
+		close(finishFirst)
+		synctest.Wait()
+		if calls[0].Err() == nil || calls[1].Err() == nil {
+			t.Fatal("superseded transfers were not cancelled")
+		}
+		check("waiting", false, 3)
+		check("other", false, 4)
+		check("other", true, 4)
+		if calls[3].Err() == nil {
+			t.Fatal("private worker continued prefetch")
+		}
+		check("other", false, 5)
+		h.api.push(contract.CheckinReply{Off: "maintenance", Prefetch: "other"})
+		h.cycle()
+		synctest.Wait()
+		if len(calls) != 5 || calls[4].Err() == nil {
+			t.Fatal("worker in maintenance continued prefetch")
+		}
+	})
+}
+
+func TestPrefetchRecoversPartialTransfer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		sweep := files.NewSweeper(0)
+		stager := files.NewStager(t.TempDir(), "", h.xfer, sweep)
+		h.w.cfg.Sweeper, h.w.cfg.Stager = sweep, stager
+		data := strings.Repeat("x", 1<<20)
+		model := h.xfer.ref(data)
+		config := h.xfer.ref("config")
+		delete(h.xfer.blobs, model.SHA256)
+		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"config": config, "model": model}}
+		h.w.cfg.API = prefetchAPI{h.api, inputs}
+		hint := contract.CheckinReply{Prefetch: "waiting"}
+		h.api.push(hint, hint)
+		h.cycle()
+		synctest.Wait()
+		if got := stager.Cached(); !slices.Equal(got, []string{contract.FileKey(config)}) {
+			t.Fatalf("partial transfer cached %v", got)
+		}
+		h.xfer.ref(data)
+		h.cycle()
+		synctest.Wait()
+		if !slices.Contains(stager.Cached(), contract.FileKey(model)) {
+			t.Fatal("second hint did not complete the partial transfer")
+		}
+		// Eviction can precede the next cache report, or happen after
+		// the queue sees the complete cache and withdraws the hint.
+		for _, withdrawn := range []bool{false, true} {
+			if withdrawn {
+				h.api.push(contract.CheckinReply{})
+				h.cycle()
+			}
+			if err := stager.Remove(t.Context(), contract.FileKey(model)); err != nil {
+				t.Fatal(err)
+			}
+			h.api.push(hint)
+			h.cycle()
+			synctest.Wait()
+			if !slices.Contains(stager.Cached(), contract.FileKey(model)) {
+				t.Fatalf("evicted input still missing after hint (withdrawn=%t)", withdrawn)
+			}
+		}
+		staged, err := stager.Stage(t.Context(), contract.Launch{Inputs: inputs.Inputs}, t.TempDir())
+		if err != nil || staged.Bytes != 0 {
+			t.Fatalf("launch fetched %d bytes after eviction and a renewed hint: %v", staged.Bytes, err)
+		}
+	})
 }
 
 type laneProber struct {

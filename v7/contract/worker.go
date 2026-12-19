@@ -402,6 +402,26 @@ type CheckinBinding struct {
 	Replayed   bool   `json:"replayed,omitempty"`
 }
 
+// PrefetchRequest binds a speculative read to the worker selected by the queue.
+type PrefetchRequest struct {
+	Machine string `json:"machine"`
+	Session string `json:"session"`
+	Ledger  string `json:"ledger"`
+	Job     string `json:"job"`
+}
+
+// PrefetchInputs contains only the cacheable part of a launch.
+type PrefetchInputs struct {
+	Inputs       FileManifest             `json:"inputs,omitempty"`
+	Source       *FileRef                 `json:"source,omitempty"`
+	SharedInputs map[string]SharedInput   `json:"shared_inputs,omitempty"`
+	Models       map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+}
+
+type PrefetchSource interface {
+	FetchPrefetch(context.Context, PrefetchRequest) (PrefetchInputs, error)
+}
+
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
 	Demand         *DemandVersion  `json:"demand,omitempty"`
