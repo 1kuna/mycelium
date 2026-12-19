@@ -1693,6 +1693,7 @@ func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
 			t.Fatal("missing fan-out")
 		}
 		baseInputs := projected.byID[family.Children[0]].inputs
+		sharedWork := siblingRecipe(s)
 		for i, id := range family.Children {
 			piece := s.FanOut.Pieces[i]
 			entry := projected.byID[id]
@@ -1703,6 +1704,15 @@ func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
 			}
 			if shared := entry.inputs.setup == baseInputs.setup; shared != (piece.Key != "overlay") {
 				t.Fatalf("mounted disk sharing for %s = %t", piece.Key, shared)
+			}
+			// Placement and retained observations must agree on the duration
+			// history even when a piece overrides arguments or input files.
+			recipes, err := readObservationRecipes(v, id)
+			if err != nil {
+				return err
+			}
+			if q.work(q.jobs[id]) != sharedWork || recipes.work != sharedWork {
+				t.Errorf("piece %s lost its parent’s duration history", piece.Key)
 			}
 			want := pieceSpec(family.Spec, piece)
 			want.Files = pieceFiles(s.Files, piece.Key)
