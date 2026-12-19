@@ -1596,7 +1596,13 @@ func (w *worker) checkin() contract.Checkin {
 	for _, a := range w.attempts {
 		report := a.report()
 		if report.StartedAt != nil && report.Phase == contract.PhaseRunning {
-			report.RunBeforeReport = max(0, w.clock.Now().Sub(*report.StartedAt))
+			// The queue uses only the first report. Advancing the clock here
+			// would invalidate a large evidence upload on every heartbeat.
+			if a.firstRunReport == nil {
+				elapsed := max(0, w.clock.Now().Sub(*report.StartedAt))
+				a.firstRunReport = &elapsed
+			}
+			report.RunBeforeReport = *a.firstRunReport
 		}
 		c.Attempts = append(c.Attempts, report)
 		if !a.cleanupSince.IsZero() {

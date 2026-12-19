@@ -1527,7 +1527,7 @@ type cachedStager struct {
 func (s cachedStager) Cached() []string { return s.keys }
 
 func TestReplicatedBulkyEvidence(t *testing.T) {
-	t.Run("changing build clock", func(t *testing.T) {
+	t.Run("changing build and command clocks", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h, api := replicatedWorker(t)
 			keys := make([]string, 1024)
@@ -1538,6 +1538,10 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(h.ctx)
 			defer cancel(nil)
 			began := h.clock.Now()
+			a := h.w.newAttempt(*start(ref1).Launch, record{})
+			defer a.cancel()
+			a.phase, a.mainAt = contract.PhaseRunning, &began
+			h.w.attempts[ref1] = a
 			h.w.preparation = &preparation{key: "build", id: "active", started: began, ctx: ctx, cancel: cancel, running: true}
 			var uploads int
 			h.w.cfg.PublishEvidence = func(_ context.Context, data []byte) (contract.WorkerVersion, error) {
@@ -1561,6 +1565,9 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 					t.Fatal(err)
 				}
 				elapsed := c.Environments["build"].BuildElapsed
+				if len(c.Attempts) != 1 || c.Attempts[0].RunBeforeReport != time.Second {
+					t.Fatal("lost command age at first report")
+				}
 				if len(c.Cached) != len(keys) || elapsed == nil || *elapsed != h.clock.Now().Sub(began) {
 					t.Fatal("heartbeat carried stale evidence")
 				}
