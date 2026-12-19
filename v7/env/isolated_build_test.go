@@ -256,6 +256,16 @@ func sourceLockWheel(tag, size string) string {
 }
 
 func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
+	t.Run("only foreign sizes", func(t *testing.T) {
+		r := sourceLockFixture(t, "registry")
+		r.Files["uv.lock"] = []byte(strings.ReplaceAll(string(r.Files["uv.lock"]), "size = 25901", "size = 0"))
+		addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 1048576"))
+		selectIsolatedRecipe(&r, "fixture")
+		target := contract.ExecutionTarget{OS: "darwin", Arch: "arm64"}
+		if got := r.TargetStaging[target]; got != 512<<20 || r.StagingEstimate != 515<<20 {
+			t.Fatalf("foreign wheel: target %d, all %d", got, r.StagingEstimate)
+		}
+	})
 	r := sourceLockFixture(t, "registry")
 	addSourceLockWheels(t, r,
 		sourceLockWheel("manylinux2014_x86_64.manylinux_2_17_x86_64", ", size = 6442450944"),
@@ -485,7 +495,7 @@ func TestIsolatedStagingGrowsWithoutCeiling(t *testing.T) {
 	const key = "fixture"
 	staging := uint64(512 << 20)
 	for _, want := range []uint64{2 << 30, 8 << 30, 32 << 30, 128 << 30} {
-		err := c.recordDiskOverage(key, staging, 4*staging, errIsolatedImageBudget)
+		err := c.recordDiskOverage(contract.EnvironmentRecipe{Key: key}, staging, 4*staging, errIsolatedImageBudget)
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || failure.Cause.Class != contract.BuildReservationGrew || c.measuredBytes(key) != want {
 			t.Fatalf("staging %d should grow to %d: measured %d, error %v", staging, want, c.measuredBytes(key), err)

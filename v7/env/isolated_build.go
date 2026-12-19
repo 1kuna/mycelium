@@ -164,7 +164,7 @@ func uvLockStaging(lock uvImageLock) (uint64, map[contract.ExecutionTarget]uint6
 	// Three times the archives covers download, unpack and build files.
 	// The base covers managed Python, uv and filesystem overhead.
 	estimate := func(bytes uint64) uint64 {
-		if bytes == 0 {
+		if all == 0 {
 			return 0
 		}
 		return contract.AddBytes(512<<20, contract.AddBytes(bytes, contract.AddBytes(bytes, bytes)))
@@ -562,8 +562,14 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 				if all := r.IsolatedStagingBytes(r.AllPlatformStagingEstimate); all > staging {
 					next = min(next, all)
 				}
+				// Fit both copies in the room observed before allocating the
+				// backing file. When already at capacity, wait for at least
+				// one more allocation unit instead of repeating a known failure.
+				const mib = 1 << 20
+				room := files.AdmissionRoom(hold, contract.AddBytes(next, next))
+				next = min(next, max(contract.AddBytes(staging, mib), room/(2*mib)*mib))
 			}
-			return marker{}, c.recordDiskOverage(r.Key, staging, next, err)
+			return marker{}, c.recordDiskOverage(r, staging, next, err)
 		}
 		return marker{}, err
 	}
@@ -638,7 +644,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if copyBytes > staging {
 		// The completed image gives the exact copy requirement, regardless
 		// of how the installer obtained its current staging budget.
-		return marker{}, c.recordDiskOverage(r.Key, staging, copyBytes, errIsolatedImageBudget)
+		return marker{}, c.recordDiskOverage(r, staging, copyBytes, errIsolatedImageBudget)
 	}
 	if c.sweep != nil {
 		// Recheck physical room in case something outside the sweeper wrote
@@ -696,7 +702,11 @@ func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, sour
 	return localfs.CopyDiskTree(ctx, dest, os.DirFS(source), replacements, allocate)
 }
 
-func (c *Cache) recordDiskOverage(key string, staging, need uint64, err error) error {
+func (c *Cache) recordDiskOverage(r contract.EnvironmentRecipe, staging, need uint64, err error) error {
+	key := r.Key
+	if r.AllPlatformStagingEstimate != 0 {
+		key = stagingRetryPrefix + key
+	}
 	failure := buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
 	if need > staging && c.recordBytes(key, need) == nil {
 		failure.Cause.Class = contract.BuildReservationGrew

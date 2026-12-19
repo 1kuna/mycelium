@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -658,14 +659,14 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 		r.IsolatedStagingBytes(0), r.IsolatedStagingBytes(measured), sweep.first)
 }
 
-func stagingFillRunner() *stepRunner {
+func stagingFillRunner(scratch int64) *stepRunner {
 	runner := &stepRunner{}
 	runner.install = func(spec contract.ProcessSpec) error {
 		f, err := os.Create(filepath.Join(spec.Workdir, "installer-scratch"))
 		if err != nil {
 			return err
 		}
-		_, err = io.CopyN(f, zeroes{}, 1100<<20)
+		_, err = io.CopyN(f, zeroes{}, scratch)
 		if err = errors.Join(err, f.Close()); errors.Is(err, syscall.ENOSPC) {
 			// uv removes its partial extraction before exiting, so the
 			// volume looks nearly empty afterwards.
@@ -689,7 +690,7 @@ func stagingFillRunner() *stepRunner {
 func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
-	c := newCacheAt(t.TempDir(), nil, stagingFillRunner(), contract.SystemClock{})
+	c := newCacheAt(t.TempDir(), nil, stagingFillRunner(1100<<20), contract.SystemClock{})
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")
 	r = r.SelectImage()
@@ -711,6 +712,47 @@ func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
 	}
 }
 
+func TestIsolatedFilteredRetryWithinLoan(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	r := sourceLockFixture(t, "registry")
+	addSourceLockWheels(t, r, sourceLockWheel("win_amd64", ", size = 894758000"))
+	r = nativeIsolatedSourceRecipe(t, r)
+	root := t.TempDir()
+	const lent = 1536 << 20
+	cache := func() *Cache {
+		return newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(700<<20), contract.SystemClock{})
+	}
+	req := contract.EnvRequest{Recipe: r}
+	_, err := cache().preparePublic(t.Context(), req)
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
+		t.Fatalf("expected installer overflow, got %v", err)
+	}
+	// A previous worker reads sizes.json directly by image key.
+	raw, err := os.ReadFile(filepath.Join(root, "sizes.json"))
+	var legacy map[string]uint64
+	if err != nil || json.Unmarshal(raw, &legacy) != nil || legacy[r.Key] != 0 {
+		t.Errorf("old worker inherited provisional budget %d, read error %v", legacy[r.Key], err)
+	}
+	c := cache()
+	if got := c.IsolatedStaging()[r.Key]; got != lent/2 {
+		t.Fatalf("retry needs %d MiB per copy, want 768", got>>20)
+	}
+	act, err := c.preparePublic(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Release(act.Key)
+	sizes, err := c.readStoredSizes()
+	if err != nil || sizes[r.Key] == 0 || sizes[stagingRetryPrefix+r.Key] != 0 {
+		t.Fatalf("successful publication did not replace provisional sizing: %v, %v", sizes, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retry left a stage: %v", err)
+	}
+}
+
 func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
@@ -724,14 +766,14 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 	if all.Key != r.Key || all.IsolatedStagingBytes(0) != 1172<<20 || r.IsolatedStagingBytes(0) != 513<<20 {
 		t.Fatalf("expected the same image at 1172 MiB all-platform and 513 MiB native")
 	}
-	baseline := newCacheAt(t.TempDir(), files.NewSweeper(lent), stagingFillRunner(), contract.SystemClock{})
+	baseline := newCacheAt(t.TempDir(), files.NewSweeper(lent), stagingFillRunner(1100<<20), contract.SystemClock{})
 	act, err := baseline.preparePublic(t.Context(), contract.EnvRequest{Recipe: all})
 	if err != nil {
 		t.Fatalf("the all-platform build must fit the reservation: %v", err)
 	}
 	baseline.Release(act.Key)
 	root := t.TempDir()
-	c := newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(), contract.SystemClock{})
+	c := newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(1100<<20), contract.SystemClock{})
 	req := contract.EnvRequest{Recipe: r}
 	_, err = c.preparePublic(t.Context(), req)
 	var failure *contract.CauseError
@@ -743,7 +785,7 @@ func TestIsolatedFilteredBuildRecoversAtAllPlatformBudget(t *testing.T) {
 	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("overflow left its stage: %v", err)
 	}
-	c = newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(), contract.SystemClock{})
+	c = newCacheAt(root, files.NewSweeper(lent), stagingFillRunner(1100<<20), contract.SystemClock{})
 	corrected := r.IsolatedStagingBytes(c.measuredBytes(r.Key))
 	act, err = c.preparePublic(t.Context(), req)
 	if err != nil || act.Key != r.Key {
@@ -771,7 +813,7 @@ func TestIsolatedBuildUsesExactCopyAfterInstallerGrowth(t *testing.T) {
 		t.Fatalf("cold staging = %d bytes, want 1 GiB", first)
 	}
 	root := t.TempDir()
-	runner := stagingFillRunner()
+	runner := stagingFillRunner(1100 << 20)
 	install := runner.install
 	const mib = 1 << 20
 	var payload int64

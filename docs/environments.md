@@ -103,8 +103,12 @@ disk. When a build outgrows its reservation, it reports `build_disk_limit`
 and retries when the worker can increase the reservation. A complete
 image that is too large to publish gives the next build an exact copy
 requirement. If the installer fills the volume before finishing, the
-worker grows the staging budget fourfold, stopping at the all-platform
-estimate if that is between the current and proposed sizes. Growth never
+worker normally grows the staging budget fourfold. For a target-specific
+build it tries the all-platform estimate first if smaller, and allows
+both copies to fit within the room observed at admission. If the full
+volume already used that allowance, the worker waits for more space.
+Each retry reserves both copies again. Older workers use the original
+estimate until a successful build records a learned size. Growth never
 counts against the build retry budget. When the host cannot hold the
 larger build, it waits for disk like any other write and status says the
 worker needs more disk space.
