@@ -57,7 +57,8 @@ type attempt struct {
 	rec             record
 	phase           contract.AttemptPhase
 	deviceUse       deviceUse
-	mainAt          *time.Time // when the command itself began (Process.Started); nil until it has
+	mainAt          *time.Time     // when the command itself began (Process.Started); nil until it has
+	firstRunReport  *time.Duration // command age in this worker's first running report
 	cause           *contract.Cause
 	refusalLog      []byte
 	proc            contract.Process

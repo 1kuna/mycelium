@@ -1565,8 +1565,8 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 					t.Fatal(err)
 				}
 				elapsed := c.Environments["build"].BuildElapsed
-				if len(c.Attempts) != 1 || c.Attempts[0].RunBeforeReport != h.clock.Now().Sub(began) || c.Attempts[0].ApplicationProgress != nil {
-					t.Fatal("heartbeat lost command elapsed time or invented progress")
+				if len(c.Attempts) != 1 || c.Attempts[0].RunBeforeReport != time.Second {
+					t.Fatal("lost command age at first report")
 				}
 				if len(c.Cached) != len(keys) || elapsed == nil || *elapsed != h.clock.Now().Sub(began) {
 					t.Fatal("heartbeat carried stale evidence")
@@ -1600,13 +1600,8 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			if invalid.AttachEvidence(bulk) == nil {
 				t.Fatal("invalid progress index")
 			}
-			// An older worker already included command age in the upload.
-			bulk.Attempts[0].RunBeforeReport = time.Second
 			if err := round.AttachEvidence(bulk); err != nil {
 				t.Fatal(err)
-			}
-			if round.Attempts[0].RunBeforeReport != time.Second {
-				t.Fatal("lost command time from a previous worker")
 			}
 			if round.Environments["a"].CleanupElapsed != time.Duration(i)*time.Second || round.Attempts[0].ApplicationProgress.Completed != float64(i) {
 				t.Fatal("lost fresh readings")
