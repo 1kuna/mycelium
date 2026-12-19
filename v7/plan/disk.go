@@ -232,14 +232,14 @@ func (p *pass) reclaim(r *route) {
 func (m *machine) withDiskRoom(j *contract.JobView, v contract.Variant) (*machine, uint64) {
 	on := *m
 	if m.volumes.space == nil {
-		need := clampBytes(j.PrivateDisk.DiskDemand(v, m.v, true))
+		need := clampBytes(j.DiskDemand(v, m.v, true))
 		if m.disk >= need || need > m.diskCeil {
 			return m, 0
 		}
 		on.disk = m.diskCeil
 		return &on, uint64(need - m.disk)
 	}
-	demand := setupDemand(j, v.ForInventory(m.v.Inventory), m.v, nil, 0)
+	demand := setupDemand(j, j.VariantForInventory(v, m.v.Inventory), m.v, nil, 0)
 	if m.volumes.fits(demand, false) || !m.volumes.fits(demand, true) {
 		return m, 0
 	}

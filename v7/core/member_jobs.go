@@ -692,7 +692,6 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 		}
 		cfg := m.config
 		cfg.Clock = m.clock
-		cfg.Variants = environment.Variants
 		q = queueImage(cfg)
 		if err := readPolicy(v, q); err != nil {
 			return err
@@ -705,6 +704,11 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 	if err != nil || q == nil {
 		return seq, err
 	}
+	q.cfg.Variants = q.submissionCompiler(func(keys []string) error {
+		return m.exec.data.Read(ctx, func(v *paged.View) error {
+			return materializeStagingKeys(v, q, keys, nil)
+		})
+	})
 	if r.Spec.Pipeline != nil {
 		_, files, findings := q.preparePipeline(ctx, a, func(int) string { return "" })
 		return seq, contract.ValidationErrors(findings, q.statAll(ctx, "pipeline.files", false, files))

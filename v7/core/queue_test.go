@@ -2633,28 +2633,70 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 	}
 }
 
+func TestIsolatedSubmissionUsesWorkerDiskEvidence(t *testing.T) {
+	const gib = 1 << 30
+	e := newEnv(t)
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
+			Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: 6 * gib},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+	c := contract.Checkin{Machine: "mac", Session: "session", Inventory: &inv,
+		Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), FreeCPUs: 8,
+			Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
+				TotalBytes: 50 * gib, FreeBytes: 50 * gib, RoomBytes: 10 * gib, LentBytes: 10 * gib}}}}
+	report := func() {
+		t.Helper()
+		if _, err := e.q.Checkin(e.ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report()
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: spec("cold")}); err == nil || !strings.Contains(err.Error(), "storage reservation too small") {
+		t.Fatalf("cold image requires 12 GiB: %v", err)
+	}
+	c.Ready = []string{"isolated"}
+	report()
+	e.submit(spec("cached"))
+	c.Ready = nil
+	c.BuildStaging = map[string]uint64{"isolated": 4 * gib}
+	report()
+	e.submit(spec("measured"))
+}
+
 func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {
 		name     string
 		estimate uint64
+		targeted bool
 	}{
 		{name: "small"},
 		{name: "large", estimate: 5 * gib},
+		{name: "target-aware", estimate: 5 * gib, targeted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
 			e.cfg.Planner = plan.New()
 			e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+				target := contract.ExecutionTarget{OS: "darwin", Arch: "arm64"}
+				r := &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: tc.estimate}
+				if tc.targeted {
+					r.TargetStaging = map[contract.ExecutionTarget]uint64{target: gib}
+				}
 				return []contract.Variant{{
-					Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, CPUCores: 1,
-					Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: tc.estimate},
+					Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, Environment: r,
 				}}, nil
 			}
 			e.reopen()
 			inv := inventory
 			inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
 			inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+			inv.TargetedIsolatedStaging = true
 			req := contract.Checkin{Machine: "mac", Session: "session", Inventory: &inv, Prewarm: true,
 				PrewarmReceipts: true, BuildStaging: map[string]uint64{},
 				Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}},
@@ -2674,9 +2716,12 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 			j := e.submit(s)
 			e.tick()
 			reply := check()
-			if tc.estimate == 0 {
+			if tc.estimate == 0 || tc.targeted {
 				if reply.PrepareID == "" || reply.PrepareKey != "isolated" {
 					t.Fatalf("small recipe did not get a build receipt with 8 GiB above the floor: %+v", reply)
+				}
+				if tc.targeted && (reply.Recipe == nil || reply.Recipe.StagingEstimate != gib) {
+					t.Fatalf("preparation did not carry the worker's cold estimate: %+v", reply.Recipe)
 				}
 				req.BuildStaging = map[string]uint64{"isolated": 5 * gib}
 				req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {
@@ -3360,14 +3405,16 @@ func TestHostProfilePreparation(t *testing.T) {
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{
-			Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, CPUCores: 1,
-			Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"},
+			Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
+			Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: 5 << 30,
+				TargetStaging: map[contract.ExecutionTarget]uint64{{OS: "darwin", Arch: "arm64"}: 2 << 30}},
 		}}, nil
 	}
 	e.reopen()
 	inv := inventory
 	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
 	inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+	inv.TargetedIsolatedStaging = true
 	req := contract.Checkin{Machine: "mac", Session: "s", Inventory: &inv, Prewarm: true, PrewarmReceipts: true, SupportsSharedHost: true,
 		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
 			{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
@@ -3395,7 +3442,6 @@ func TestHostProfilePreparation(t *testing.T) {
 	req.Ready = []string{"isolated"}
 	req.Cached = []string{"old"}
 	req.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 64 << 30, FreeBytes: 44 << 30, RoomBytes: 4 << 30, LentBytes: 24 << 30}}
-	req.BuildStaging = map[string]uint64{"isolated": 2 << 30}
 	check()
 	s := spec("x")
 	s.Class = "production"
@@ -3422,7 +3468,8 @@ func TestHostProfilePreparation(t *testing.T) {
 	r := check()
 	d := find(r, contract.ActStart)
 	if !r.NoRetainedData || d == nil || !d.Launch.NoRetainedData || d.Launch.WorkerData != contract.WorkerDataEphemeral ||
-		d.Launch.CacheOnly || d.Launch.RetainEnvironment || d.Launch.Variant.MinScratch != 4<<30 || !d.Launch.Variant.UsesIsolatedImages() {
+		d.Launch.CacheOnly || d.Launch.RetainEnvironment || d.Launch.Variant.MinScratch != 4<<30 || !d.Launch.Variant.UsesIsolatedImages() ||
+		d.Launch.Variant.Environment.StagingEstimate != 2<<30 {
 		t.Fatalf("wanted a private, on-demand build: %+v", r)
 	}
 	// The installer learned a larger staging requirement on this grant.

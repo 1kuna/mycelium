@@ -80,6 +80,7 @@ type Inventory struct {
 	WheelImageProbePending    bool   `json:"wheel_image_probe_pending,omitempty"`   // has a wheel image runtime, proof in progress
 	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
+	TargetedIsolatedStaging   bool   `json:"targeted_isolated_staging,omitempty"`   // can recover from a reduced cold staging estimate
 	ProjectNPM                bool   `json:"project_npm,omitempty"`                 // worker supports the current locked npm cache and project links
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
@@ -87,6 +88,10 @@ type Inventory struct {
 }
 
 const NoRetainedData = "no-retained-data"
+
+func (inv Inventory) SupportsTargetedStaging() bool {
+	return inv.TargetedIsolatedStaging && inv.IsolatedEnvironmentBuilds == "ready"
+}
 
 // StorageMachine is the storage role of a machine its operator set aside
 // to keep the fleet's files: the queue prefers it for kept copies.
@@ -533,22 +538,69 @@ func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
 
-// ForInventory selects a cache identity only when the worker proved its
-// build and view capabilities. The alternate identity cannot match an old
-// ordinary environment on a worker that just acquired those capabilities.
+// ForInventory selects the isolated image and its cold staging estimate
+// only when the worker proved its build and view capabilities.
 func (v Variant) ForInventory(inv Inventory) Variant {
+	return v.forInventory(inv, false)
+}
+
+func (v Variant) forInventory(inv Inventory, legacy bool) Variant {
 	if inv.IsolatedEnvironmentBuilds != "ready" {
 		return v
 	}
+	target := v.isolatedBuildTarget(inv, legacy)
+	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
+		return r.SelectImage().withTargetStaging(target)
+	})
+}
+
+// ForPrewarmStage persists the estimate for this worker while leaving
+// recipe selection to delivery's fresh inventory check.
+func (v Variant) ForPrewarmStage(inv Inventory) Variant {
+	if !inv.SupportsTargetedStaging() {
+		return v
+	}
+	target := v.isolatedBuildTarget(inv, false)
+	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
+		if estimate, ok := r.TargetStaging[target]; ok {
+			r.StagingHint = &TargetStagingEstimate{Target: target, Bytes: estimate}
+		}
+		return r
+	})
+}
+
+func (v Variant) mapRecipes(fn func(EnvironmentRecipe) EnvironmentRecipe) Variant {
 	if v.Environment != nil {
-		selected := v.Environment.SelectImage()
+		selected := fn(*v.Environment)
 		v.Environment = &selected
 	}
 	v.SidecarEnvironments = slices.Clone(v.SidecarEnvironments)
 	for i := range v.SidecarEnvironments {
-		v.SidecarEnvironments[i] = v.SidecarEnvironments[i].SelectImage()
+		v.SidecarEnvironments[i] = fn(v.SidecarEnvironments[i])
 	}
 	return v
+}
+
+func (v Variant) isolatedBuildTarget(inv Inventory, legacy bool) ExecutionTarget {
+	if legacy || !inv.SupportsTargetedStaging() {
+		return ExecutionTarget{}
+	}
+	kind := inv.KindFor(v.Target)
+	return ExecutionTarget{OS: kind.OS, Arch: kind.Arch}
+}
+
+func (r EnvironmentRecipe) withTargetStaging(target ExecutionTarget) EnvironmentRecipe {
+	estimate, ok := r.TargetStaging[target]
+	if hint := r.StagingHint; !ok && hint != nil && hint.Target == target {
+		estimate, ok = hint.Bytes, true
+	}
+	if ok {
+		r.AllPlatformStagingEstimate = r.StagingEstimate
+		r.StagingEstimate = estimate
+	}
+	r.TargetStaging = nil
+	r.StagingHint = nil
+	return r
 }
 
 func (v Variant) UsesWheelImages() bool {
@@ -836,6 +888,15 @@ type SetupDisk struct {
 	Cache        map[string]uint64
 }
 
+// VariantForInventory preserves the all-platform estimate during legacy replay.
+func (j *JobView) VariantForInventory(v Variant, inv Inventory) Variant {
+	return v.forInventory(inv, j.LegacyPlan)
+}
+
+func (j *JobView) DiskDemand(v Variant, m *MachineView, launching bool) uint64 {
+	return j.PrivateDisk.diskDemand(v, m, launching, j.LegacyPlan)
+}
+
 // AddBytes caps independent file estimates at the representable maximum.
 func AddBytes(a, b uint64) uint64 { return a + min(b, math.MaxUint64-a) }
 
@@ -856,6 +917,10 @@ func (r *EnvironmentRecipe) BuildDisk(staging map[string]uint64) uint64 {
 // every byte per attempt. Once started, the free-space sample already pays
 // for the installed environment and inputs. Keep room for job writes.
 func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 {
+	return d.diskDemand(v, m, launching, false)
+}
+
+func (d DiskNeeds) diskDemand(v Variant, m *MachineView, launching, legacy bool) uint64 {
 	if m.Inventory.RetainsData(0) {
 		return v.MinScratch
 	}
@@ -865,12 +930,14 @@ func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 
 	add(d.CheckpointBytes)
 	if launching {
 		add(d.InputBytes)
+		target := v.isolatedBuildTarget(m.Inventory, legacy)
 		build := func(recipe *EnvironmentRecipe) {
 			if recipe == nil {
 				return
 			}
 			if recipe.ImageKey != "" && m.Inventory.IsolatedEnvironmentBuilds == "ready" {
-				add(2 * recipe.IsolatedStagingBytes(m.BuildStaging[recipe.ImageKey]))
+				selected := recipe.withTargetStaging(target)
+				add(2 * selected.IsolatedStagingBytes(m.BuildStaging[recipe.ImageKey]))
 			} else {
 				add(max(recipe.StagingEstimate, m.BuildStaging[recipe.Key]))
 			}

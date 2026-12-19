@@ -76,15 +76,16 @@ func TestIsolatedBuildProbeDoesNotBlockWorkerStartup(t *testing.T) {
 		return w.isolatesBuilds
 	}, false)
 	w.setWheelViewsProven(true)
+	w.refreshInventory(ctx)
 	h.runner.proc(0).exit(contract.Exit{Code: 0})
 	h.until(h.phase(ref1, contract.PhaseExited), false)
 	h.cycle()
 	h.api.mu.Lock()
 	defer h.api.mu.Unlock()
 	if !slices.ContainsFunc(h.api.checkins, func(c contract.Checkin) bool {
-		return c.Session == w.session && c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == "ready"
+		return c.Session == w.session && c.Inventory != nil && c.Inventory.SupportsTargetedStaging()
 	}) {
-		t.Fatal("worker never sent ready inventory after the probe and wheel views passed")
+		t.Fatal("worker never advertised support for target staging after refreshing its ready inventory")
 	}
 }
 

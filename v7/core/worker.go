@@ -551,6 +551,8 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		switch {
 		case c.Session != rec.Session:
 			rec.RAMFloor = 0
+			// A replacement worker must advertise its own staging recovery.
+			rec.Inventory.TargetedIsolatedStaging = false
 			rec.Leaving, rec.Previous = false, nil
 			// The new session has no build. End the receipt rather than drop
 			// it, so a paused start window keeps its credit. A recorded
@@ -1416,7 +1418,8 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
-	v = v.ForInventory(mv.Inventory)
+	placement := contract.JobView{LegacyPlan: q.legacyPlacement}
+	v = placement.VariantForInventory(v, mv.Inventory)
 	s := j.Spec
 	l := contract.Launch{
 		PlannedOn: a.PlannedOn,

@@ -30,6 +30,9 @@ func (e *executor) preparePipelineSubmission(v *paged.View, a *adminCommand, inp
 	if err := e.extensions.read(v, q); err != nil {
 		return err
 	}
+	q.cfg.Variants = q.submissionCompiler(func(keys []string) error {
+		return materializeStagingKeys(v, q, keys, state.staging)
+	})
 	jobs, _, err := q.preparePipeline(v.Context(), input.admission, func(n int) string {
 		return derivedID(f.Seed, "job", uint64(n))
 	})

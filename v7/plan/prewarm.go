@@ -86,7 +86,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 				lane, _ := m.Inventory.Lane(r.v.Target)
 				p.out.PrewarmTargets[j.v.ID] = r.v.Target.On(lane.Kind)
 			}
-			demand := addDemand(p.out.PrewarmDemand[m.ID], j.v, r.v.MinScratch)
+			demand := addDemand(p.out.PrewarmDemand[m.ID], j.v, m.Inventory, r.v.MinScratch)
 			demand.Replaces = contract.OtherPreparation(m.Environments, r.missing.Key)
 			p.out.PrewarmDemand[m.ID] = demand
 		}
@@ -96,11 +96,18 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 
 // Jobs join in rank order, so the first is the lead. The lead keeps only
 // the fields a check-in needs to recheck its setup on the worker's volumes.
-func addDemand(d contract.PrewarmDemand, j *contract.JobView, scratch uint64) contract.PrewarmDemand {
+func addDemand(d contract.PrewarmDemand, j *contract.JobView, inv contract.Inventory, scratch uint64) contract.PrewarmDemand {
 	if d.Lead == "" {
 		d.Lead = j.ID
 		d.DiskWeight = contract.DiskWeight(j.Class, j.Priority)
-		d.Stage = &contract.JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral}
+		d.Stage = &contract.JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk,
+			Ephemeral: j.Ephemeral, LegacyPlan: j.LegacyPlan}
+		if !j.LegacyPlan && inv.SupportsTargetedStaging() {
+			d.Stage.Variants = slices.Clone(j.Variants)
+			for i, v := range d.Stage.Variants {
+				d.Stage.Variants[i] = v.ForPrewarmStage(inv)
+			}
+		}
 	}
 
 	d.Logs = d.Logs || j.Logs

@@ -46,7 +46,7 @@ func (d *Delivery) ReservePeer(st contract.Start) {
 }
 
 func grantRoute(m *machine, j *job, st *contract.Start) *route {
-	v := j.v.Variants[st.Variant].ForInventory(m.v.Inventory)
+	v := j.v.VariantForInventory(j.v.Variants[st.Variant], m.v.Inventory)
 	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
 		jobSlot: m.usesDarwinJobSlot(j, &v), grant: st, devices: st.Devices}
 	r.sizeHost()
@@ -68,7 +68,7 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 		return false
 	}
 	for _, variant := range j.Variants {
-		v := variant.ForInventory(m.Inventory)
+		v := j.VariantForInventory(variant, m.Inventory)
 		if launchFailure(&j, m, v) != "" {
 			continue
 		}

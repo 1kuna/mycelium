@@ -83,7 +83,7 @@ func (p *pass) capacityRoutes(j *job, m *machine) {
 func (p *pass) capacityRAM(j *job, vi int, m *machine) {
 	pl := m.pools["ram"]
 	v := &j.v.Variants[vi]
-	if pl == nil || m.volumes.space == nil && m.disk < clampBytes(j.v.PrivateDisk.DiskDemand(*v, m.v, true)) {
+	if pl == nil || m.volumes.space == nil && m.disk < clampBytes(j.v.DiskDemand(*v, m.v, true)) {
 		return
 	}
 	e := p.estimate(j, vi, m)
