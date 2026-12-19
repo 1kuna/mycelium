@@ -71,8 +71,14 @@ func (p *pass) idle(opportunities map[*machine]map[string]contract.IdleSlot) ([]
 	return ledger, reports
 }
 
+// The first defect wins in rank order, even on an occupied card with
+// spare room. Legacy plans stopped at the first physically fitting job.
+func (s *idleSlot) ledgerFinal(legacy bool) bool {
+	return s.ledger.Job != "" && (legacy || !s.ledger.Legitimate)
+}
+
 func (p *pass) inspectSlot(s *idleSlot, j *job, routes []*route) {
-	if len(routes) == 0 || s.ledger.Job != "" && (!s.idle || s.report.Job != "") {
+	if len(routes) == 0 || s.ledgerFinal(j.v.LegacyPlan) && (!s.idle || s.report.Job != "") {
 		return
 	}
 	m := routes[0].m
@@ -176,11 +182,14 @@ func (p *pass) inspectFit(s *idleSlot, r *route, physical bool) {
 		}
 	}
 	s.addObstacle(j, kind, code, detail)
-	if physical && s.ledger.Job == "" {
+	if physical && !s.ledgerFinal(j.v.LegacyPlan) {
 		if r.block != nil {
 			reason = *r.block
 		}
 		legitimate := kind != contract.DeviceDefect && (reason.Owner != contract.OwnerMycelium || reason.By != nil && reason.By.After(p.now))
+		if s.ledger.Job != "" && legitimate {
+			return
+		}
 		s.ledger = contract.IdleSlot{Machine: s.report.Machine, Slot: s.report.Slot, Job: j.v.ID, Code: code, Legitimate: legitimate}
 	}
 }
