@@ -256,13 +256,14 @@ type AttemptCopy struct {
 }
 
 // DependencyState is an `after:` job's binding to its producer. The queue
-// stores State, Execution and Files; a reply adds Job and Piece, the
+// stores State, ReadyAt, Execution and Files; a reply adds Job and Piece, the
 // producer the spec names (r6.77's PieceBinding), since spec.after itself
 // is never in a reply.
 type DependencyState struct {
 	Job       string       `json:"job"`
 	Piece     string       `json:"piece"`
-	State     string       `json:"state"` // blocked | ready
+	State     string       `json:"state"`              // blocked | ready
+	ReadyAt   *time.Time   `json:"ready_at,omitempty"` // queue binding time, absent on older records
 	Execution AttemptRef   `json:"execution"`
 	Files     FileManifest `json:"files,omitempty"`
 }

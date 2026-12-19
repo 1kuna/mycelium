@@ -726,6 +726,9 @@ func (q *Queue) resolve(w *txn, id string) {
 	}
 	cj := w.job(id)
 	dep := &contract.DependencyState{State: "ready", Execution: u.exec, Files: files}
+	if !q.legacyPlacement {
+		dep.ReadyAt = tptr(w.now)
+	}
 	w.see = append(w.see, refs(files)...)
 	if len(cj.Children) == 0 {
 		q.follow(w, cj, dep)

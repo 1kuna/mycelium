@@ -257,7 +257,7 @@ func testReturnedMemberPipeline(t *testing.T, failures bool) {
 	must(t, m.SettlePipeline(ctx, r))
 	next, err := m.Job(ctx, parent.PipelineTasks[inFlight.Key]["second"])
 	must(t, err)
-	if next.Dependency == nil || next.Dependency.State != "ready" {
+	if next.Dependency == nil || next.Dependency.State != "ready" || next.Dependency.ReadyAt == nil || !next.Dependency.ReadyAt.Equal(e.clock.Now()) {
 		t.Fatalf("handoff did not become ready: %+v", next)
 	}
 	if !failures {
