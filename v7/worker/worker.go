@@ -523,6 +523,9 @@ func (w *worker) watchingMemory() bool {
 func (w *worker) start(ctx context.Context) error {
 	w.ctx = ctx
 	if w.cfg.Cluster != "" {
+		if err := w.chargeDemand(); err != nil {
+			return err
+		}
 		if sweep, ok := w.cfg.Sweeper.(contract.GuardedSweeper); ok {
 			sweep.SetEvictionGuard(w.guardEviction)
 		}

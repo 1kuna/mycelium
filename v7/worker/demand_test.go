@@ -1,10 +1,13 @@
 package worker
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -108,6 +111,67 @@ func TestDemandDownload(t *testing.T) {
 	w.acceptDemand(contract.Checkin{Demand: w.demandProof()}, contract.CheckinReply{Binding: &contract.CheckinBinding{Round: 1}, Demand: &m.Version, Period: time.Second}, false)
 	if !w.demandNeeded("file/00000") || !w.demandNeeded("file/00002") || w.demandNeeded("absent") {
 		t.Fatal("wrong installed keys")
+	}
+}
+
+func TestDemandReplacementPressure(t *testing.T) {
+	root := t.TempDir()
+	sweep := files.NewSweeper(1 << 30)
+	loan := sweep.(interface{ Lend(uint64) })
+	cfg := Config{Sweeper: sweep, Node: contract.NodeConfig{StateRoot: root}}
+	w := &worker{cfg: cfg}
+	m, pages := demandFixture(t, 1)
+	w.cfg.FetchDemand = func(context.Context, contract.DemandVersion, int64) (contract.DemandReply, error) {
+		return contract.DemandReply{Manifest: m, Page: &pages[0]}, nil
+	}
+	if err := w.downloadDemand(t.Context(), m.Version); err != nil {
+		t.Fatal(err)
+	}
+	old := m.DemandProof
+	m, pages = demandFixture(t, 3)
+	m.Version.Root = "replacement"
+	m.Digest = contract.DemandDigest(m.Version)
+	for i := range pages {
+		pages[i].Checksum = pages[i].Digest(m.Digest)
+		m.Digest = pages[i].Checksum
+	}
+	w.cfg.FetchDemand = func(_ context.Context, _ contract.DemandVersion, n int64) (contract.DemandReply, error) {
+		if n == 1 {
+			loan.Lend(1)
+		}
+		return contract.DemandReply{Manifest: m, Page: &pages[n]}, nil
+	}
+	if err := w.downloadDemand(t.Context(), m.Version); !errors.Is(err, files.ErrNoRoom) {
+		t.Fatal(err)
+	}
+	if proof := w.demandProof(); proof == nil || *proof != old || !w.demand.holds("file/00000", "") || w.demand.holds("file/00001", "") {
+		t.Fatal("failed replacement changed prior installation")
+	}
+	w.closeDemand()
+	f, err := os.OpenFile(filepath.Join(root, "demand.next"), os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("interrupted record")
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	loan.Lend(1 << 30)
+	w = &worker{cfg: cfg}
+	defer w.closeDemand()
+	next := int64(1)
+	w.cfg.FetchDemand = func(_ context.Context, _ contract.DemandVersion, n int64) (contract.DemandReply, error) {
+		if n != next {
+			t.Fatalf("requested %d, want %d", n, next)
+		}
+		next++
+		return contract.DemandReply{Manifest: m, Page: &pages[n]}, nil
+	}
+	if err := w.downloadDemand(t.Context(), m.Version); err != nil {
+		t.Fatal(err)
+	}
+	if proof := w.demandProof(); proof == nil || *proof != m.DemandProof || !w.demand.holds("absent", "file/00002") {
+		t.Fatal("incomplete replacement")
 	}
 }
 
@@ -295,29 +359,45 @@ func TestDemandInstallEnvelope(t *testing.T) {
 	if proof == nil || *proof != m.DemandProof {
 		t.Fatal("bad installation")
 	}
-	rows, err := w.demand.db.Query("SELECT key,class FROM installed ORDER BY key")
+	idx := w.demand.index
+	f, err := os.Open(idx.path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
-	var n int
-	for rows.Next() {
-		var got contract.DemandEntry
-		if err := rows.Scan(&got.Key, &got.Class); err != nil || got != entry(n) {
-			t.Fatalf("entry %d: %v %v", n, got, err)
+	defer f.Close()
+	if _, err := f.Seek(idx.start, 0); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReaderSize(f, demandLine)
+	n := 0
+	for i := int64(0); i < m.Pages; i++ {
+		var p contract.DemandPage
+		if _, err := readFrame(reader, &p); err != nil || p.Ordinal != i {
+			t.Fatal(i, err)
 		}
-		n++
+		for _, got := range p.Entries {
+			if got != entry(n) {
+				t.Fatalf("entry %d: %v", n, got)
+			}
+			n++
+		}
 	}
-	if n != count || rows.Err() != nil {
-		t.Fatal(n, rows.Err())
+	if n != count {
+		t.Fatal(n)
 	}
+	for i := 0; i < count; i += perPage {
+		if !idx.contains(f, entry(i).Key) || idx.contains(f, entry(i).Key+"!") {
+			t.Fatal(i)
+		}
+	}
+
 }
 
 func (w *worker) demandNeeded(key string) bool {
 	d := &w.demand
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.current || d.db == nil || !w.clock.Now().Before(d.expires) || d.target.Next != 0 && w.clock.Now().UnixNano() >= d.target.Next {
+	if !d.current || d.index.path == "" || !w.clock.Now().Before(d.expires) || d.target.Next != 0 && w.clock.Now().UnixNano() >= d.target.Next {
 		return false
 	}
 	return d.holds(key, "")
