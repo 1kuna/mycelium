@@ -107,7 +107,11 @@ reservation until the custodian confirms release. See the
 
 `myce status --sections idle` shows the latest placement plan. `idle.slots`
 lists cards and CPU pools beside a waiting job, the planner's classification
-and an estimate of the current wait's duration. `idle.devices` diagnoses
+and an estimate of the current wait's duration. Each slot names the `owner`
+and `next` action. A matching wait reason adds its clearing condition
+(`clears`) and deadline (`by`) when available. A suggested authoring change
+matches the job, machine, slot and cause. When the plan lacks a matching
+action, `next` points to the job's status. `idle.devices` diagnoses
 unoccupied cards and CPU pools with free cores. A card in use can also appear
 in `idle.slots` when its remaining share can fit more work.
 

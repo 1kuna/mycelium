@@ -564,14 +564,18 @@ type idleSection struct {
 }
 
 type idleSlot struct {
-	Machine     string    `json:"machine"`
-	Slot        string    `json:"slot"`
-	Job         string    `json:"job"`
-	Code        string    `json:"code"`
-	Legitimate  bool      `json:"legitimate"`
-	Opportunity bool      `json:"opportunity,omitempty"`
-	Since       time.Time `json:"since"`
-	Hours       float64   `json:"hours"`
+	Owner       contract.Owner `json:"owner"`
+	Next        string         `json:"next,omitempty"`
+	Clears      string         `json:"clears,omitempty"`
+	By          *time.Time     `json:"by,omitempty"`
+	Machine     string         `json:"machine"`
+	Slot        string         `json:"slot"`
+	Job         string         `json:"job"`
+	Code        string         `json:"code"`
+	Legitimate  bool           `json:"legitimate"`
+	Opportunity bool           `json:"opportunity,omitempty"`
+	Since       time.Time      `json:"since"`
+	Hours       float64        `json:"hours"`
 }
 
 // jobsPage describes the rows a status read returned (r6.77's
@@ -640,12 +644,58 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 func idleOf(v contract.View) *idleSection {
 	spells := idleSpells(v)
 	out := &idleSection{Slots: []idleSlot{}, Devices: v.Plan.DeviceFits}
+	waiting := map[string]*contract.Job{}
+	for i := range v.Jobs {
+		if j := &v.Jobs[i]; j.State == contract.StateQueued {
+			waiting[j.ID] = j
+		}
+	}
 	for _, s := range v.Plan.Idle {
 		i := slices.IndexFunc(spells, func(p spell) bool { return p.machine == s.Machine && p.slot == s.Slot })
-		out.Slots = append(out.Slots, idleSlot{Machine: s.Machine, Slot: s.Slot, Job: s.Job, Code: s.Code,
-			Legitimate: s.Legitimate, Opportunity: s.Opportunity, Since: spells[i].start, Hours: spells[i].hours})
+		row := idleSlot{Machine: s.Machine, Slot: s.Slot, Job: s.Job, Code: s.Code,
+			Legitimate: s.Legitimate, Opportunity: s.Opportunity, Since: spells[i].start, Hours: spells[i].hours}
+		row.explain(&v, waiting[s.Job])
+		out.Slots = append(out.Slots, row)
 	}
 	return out
+}
+
+// The job's nearest start can be on another machine. Only report a repair
+// for this slot when the plan actually associates it with the same route.
+func (s *idleSlot) explain(v *contract.View, j *contract.Job) {
+	s.Next = "myce status " + s.Job
+	s.Owner, _ = contract.ReasonOwner(s.Code)
+	if s.Opportunity {
+		s.Owner = contract.OwnerYou
+	} else if s.Owner == "" {
+		s.Owner = contract.OwnerMycelium
+	}
+	if j == nil {
+		return
+	}
+	if !s.Opportunity {
+		if h := j.Hold; h != nil && h.Code == s.Code && (h.Scope == "" || h.Scope == s.Machine) {
+			s.Clears, s.By = h.Clears, h.By
+			s.Next = cmp.Or(h.Next, s.Next)
+		}
+		return
+	}
+	if v.Policy.MachineRestriction(j.Spec.Project, j.Spec.EffectiveClass(), s.Machine) != "" {
+		return
+	}
+	available := slices.ContainsFunc(v.Machines, func(m contract.MachineView) bool {
+		_, off := m.DevicesOff[s.Slot]
+		return m.ID == s.Machine && m.Fresh && !m.Silent && m.Off == "" && !off
+	})
+	if !available {
+		return
+	}
+	for _, a := range v.Plan.Capacity {
+		if a.Job == s.Job && a.Machine == s.Machine && a.Cause == s.Code && slices.Contains(a.Slots, s.Slot) {
+			s.Next = cmp.Or(a.Action, s.Next)
+			return
+		}
+	}
 }
 
 // selectJobs pages the view's jobs for jobs=, project=, since=, limit= and

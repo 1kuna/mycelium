@@ -220,7 +220,9 @@ every piece settles and lists each distinct piece error.
 `myce status --sections idle` shows the latest plan's cards and CPU pools
 with room beside waiting jobs, including occupied cards with usable shares.
 `opportunity: true` marks room a job could use after an authoring change.
-Use `myce status JOB_ID` for the suggested change. The fleet summary shows
+Read the slot's `owner` and `next`. For Mycelium waits, check `clears` and
+`by` when present. Use `myce status JOB_ID` if the queue omits the action.
+The fleet summary shows
 only the first action and may be reporting a different job or host.
 
 - `missing_variant` — Run `myce portability --all --summary` from the project

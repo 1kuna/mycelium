@@ -69,6 +69,24 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 			t.Fatalf("missing corroborated idle capacity: %+v", block)
 		}
 	}
+	rawIdle, _ := call("status", "--sections", "idle")
+	var report struct {
+		Idle struct {
+			Slots []struct{ Machine, Slot, Job, Owner, Next string }
+		}
+	}
+	if err := json.Unmarshal([]byte(rawIdle), &report); err != nil {
+		t.Fatal(err)
+	}
+	actions := map[string]string{}
+	for _, slot := range report.Idle.Slots {
+		if slot.Job == j.ID && slot.Owner == "consumer" {
+			actions[slot.Machine+"/"+slot.Slot] = slot.Next
+		}
+	}
+	if !strings.Contains(actions["cpu-b/cpu"], "targeting cpu") || !strings.Contains(actions["mac-c/metal:0"], "targeting metal") {
+		t.Fatalf("idle slot guidance: %s", rawIdle)
+	}
 	statusText, _ := call("status", j.ID)
 	wait, err := f.c.Wait(f.ctx, contract.WaitRequest{IDs: []string{j.ID}})
 	if err != nil || len(wait.Jobs) != 1 || !slices.Equal(wait.Jobs[0].VariantAdvice, got.VariantAdvice) {
