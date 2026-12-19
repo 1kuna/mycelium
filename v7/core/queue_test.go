@@ -569,6 +569,7 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 	e.clock.Advance(time.Second)
 	r := running(other)
 	r.ApplicationProgress = &contract.ProgressReport{Completed: 2, Total: 5, UpdatedAt: e.clock.Now()}
+	beforeHeartbeat := q.placementVersion.Load()
 	var beat contract.CheckinReply
 	var beatErr error
 	go func() {
@@ -580,6 +581,9 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 		affected, affectedErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Attempts: []contract.AttemptReport{running(ref)}})
 	}()
 	synctest.Wait()
+	if q.placementVersion.Load() == beforeHeartbeat {
+		t.Error("volatile worker sample left idle release advice current")
+	}
 	if affected.Period != 0 {
 		t.Error("answered before cancellation settled")
 	}

@@ -388,6 +388,8 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 }
 
 func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
+	// Heartbeats can change available memory without a durable commit.
+	q.placementVersion.Add(1)
 	// Speculative transfers belong to the policy snapshot that selected them.
 	if q.currentTransferPlan() {
 		reply.Prefetch = q.plan.Prefetch[c.Machine]

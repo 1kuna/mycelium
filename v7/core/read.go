@@ -588,20 +588,13 @@ func (q *Queue) IdleRelease(ctx context.Context, engines []contract.IdleEngine) 
 func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, current func() bool) contract.IdleRelease {
 	q.mu.Lock()
 	s, est := q.snapshot(), q.estimator
-	q.evmu.Lock()
-	seq := q.lastSeq
-	q.evmu.Unlock()
+	version := q.placementVersion.Load()
 	q.mu.Unlock()
 	if est != nil {
 		fillEstimates(&s, est)
 	}
 	return plan.IdleRelease(s, engines, func() bool {
-		if ctx.Err() != nil || current != nil && !current() {
-			return false
-		}
-		q.evmu.Lock()
-		defer q.evmu.Unlock()
-		return q.lastSeq == seq
+		return ctx.Err() == nil && q.placementVersion.Load() == version && (current == nil || current())
 	})
 }
 
