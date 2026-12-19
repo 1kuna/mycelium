@@ -179,14 +179,30 @@ func earlierWebhookTime(a, b time.Time) time.Time {
 }
 
 // FailedSubmissions counts failed obligations the current registrations can retry.
-func (t *Tx) FailedSubmissions(cutoff time.Time) (int, error) {
-	var count int
-	err := t.tx.QueryRow(`SELECT count(*) FROM (
-		SELECT `+submissionTarget+` AS target, `+submissionClass+` AS class
+func (t *Tx) FailedSubmissions(cutoff time.Time) (contract.WebhookRetries, error) {
+	return t.retryCauses(`SELECT d.cause, count(*) FROM (
+  SELECT coalesce(json_extract(data, '$.outcome.error'), '') AS cause, `+submissionTarget+` AS target, `+submissionClass+` AS class
 		FROM `+SubmissionDeliveries+` WHERE `+submissionFailed+` AND `+submissionTime+` > ?
 	) AS d JOIN `+Receivers+` AS r ON r.id = d.target
 	WHERE json_extract(r.data, '$.event') = ?
-		AND (coalesce(json_extract(r.data, '$.class'), '') = '' OR json_extract(r.data, '$.class') = d.class)`,
-		webhookTimeKey(cutoff), contract.EventSubmitted).Scan(&count)
-	return count, err
+		AND (coalesce(json_extract(r.data, '$.class'), '') = '' OR json_extract(r.data, '$.class') = d.class) GROUP BY d.cause`,
+		webhookTimeKey(cutoff), contract.EventSubmitted)
+}
+
+func (t *Tx) retryCauses(query string, args ...any) (contract.WebhookRetries, error) {
+	rows, err := t.tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var causes contract.WebhookRetries
+	for rows.Next() {
+		var code string
+		var count int
+		if err := rows.Scan(&code, &count); err != nil {
+			return nil, err
+		}
+		causes.Add(code, count)
+	}
+	return causes, rows.Err()
 }

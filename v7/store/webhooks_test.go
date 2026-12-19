@@ -26,6 +26,7 @@ func TestSubmissionHeadsUseReceiverClassAndExactUTCExpiry(t *testing.T) {
 			ReceiverName: "watch", Outcome: contract.WebhookOutcome{Failures: 5},
 		}
 		newer := legacy
+		newer.Outcome.Error = "receiver_http_503 https://private.example/token"
 		newer.Payload.ID, newer.Payload.Class = "newer", "production"
 		newer.Payload.SubmittedAt = cutoff.Add(time.Nanosecond)
 		if err := tx.Put(SubmissionDeliveries, newer.Payload.ID, newer); err != nil {
@@ -47,9 +48,9 @@ func TestSubmissionHeadsUseReceiverClassAndExactUTCExpiry(t *testing.T) {
 		if len(heads) != 1 || heads[0].Payload.ID != "newer" || oldest == nil || oldest.Payload.ID != "legacy" {
 			t.Fatalf("heads=%+v oldest=%+v", heads, oldest)
 		}
-		n, err := tx.FailedSubmissions(cutoff)
-		if err == nil && n != 1 {
-			t.Fatalf("counted %d retrying submissions after cutoff, want 1", n)
+		causes, err := tx.FailedSubmissions(cutoff)
+		if err == nil && (causes.Total() != 1 || causes["unknown"] != 1) {
+			t.Fatal("expected one retry with private error text suppressed")
 		}
 		return err
 	}); err != nil {

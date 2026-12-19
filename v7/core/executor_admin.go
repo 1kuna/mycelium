@@ -961,9 +961,9 @@ func (a *adminCommand) delivery(v *paged.View, t *store.PagedTx, c *paged.Cursor
 	}
 	var failure string
 	if event.Success == 0 {
-		failure, err = deliveryFailure(event.Phase)
-		if err != nil {
-			return false, err
+		failure = contract.DeliveryFailure(event.Phase)
+		if failure == "" {
+			return false, command.ErrFormat
 		}
 		if outcome.Receiver == digest && outcome.Failures >= math.MaxInt32 {
 			return false, command.ErrLimit
@@ -990,23 +990,6 @@ func deliveryBinding(id, data, target, finished, receiver string) [32]byte {
 		io.WriteString(h, field)
 	}
 	return [32]byte(h.Sum(nil))
-}
-
-func deliveryFailure(phase uint64) (string, error) {
-	switch phase {
-	case 1:
-		return "receiver_not_registered", nil
-	case 2:
-		return "receiver_unreachable", nil
-	case 3:
-		return "webhook_payload_invalid", nil
-	case 4:
-		return "receiver_destination_denied", nil
-	}
-	if phase >= 100 && phase <= 999 {
-		return fmt.Sprintf("receiver_http_%d", phase), nil
-	}
-	return "", command.ErrFormat
 }
 
 func readReceiver(v *paged.View, c *paged.Cursor, key paged.Key) (contract.Receiver, string, bool, error) {

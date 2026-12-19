@@ -1114,6 +1114,14 @@ func TestPartialDelivery(t *testing.T) {
 	if len(heads) != 2 || heads[1].Payload.JobID != "failed" || strings.Contains(heads[1].Payload.Next, "myce logs") || heads[0].Payload.JobID != "pending" || heads[0].ReceiverName != "done" || heads[0].Payload.ResultReference["out"] != ref(2) {
 		t.Fatalf("heads: %+v", heads)
 	}
+	for _, head := range heads {
+		must(t, m.RecordCompletionDelivery(t.Context(), head.Payload.JobID, contract.WebhookOutcome{Fence: head.Outcome.Fence, Error: "receiver_unreachable"}))
+	}
+	causes, err := m.FailedCompletions(t.Context(), t0)
+	must(t, err)
+	if causes.Total() != 2 || causes["receiver_unreachable"] != 2 {
+		t.Fatalf("completion failure causes: %v", causes)
+	}
 	_, err = m.View(t.Context())
 	must(t, err)
 }
@@ -1460,12 +1468,22 @@ func TestPruneSubmissionOwnership(t *testing.T) {
 	}))
 	out := contract.WebhookOutcome{Fence: heads[0].Outcome.Fence, Error: "receiver_http_503"}
 	must(t, m.RecordSubmissionDelivery(t.Context(), fresh.Payload.ID, out))
+	causes, err := m.FailedSubmissions(t.Context())
+	must(t, err)
+	if causes.Total() != 1 || causes["receiver_http_503"] != 1 {
+		t.Fatalf("submission failure causes: %v", causes)
+	}
 	heads, _, _, err = m.SubmissionHeads(t.Context(), t0.Add(time.Hour))
 	must(t, err)
 	if len(heads) != 1 || heads[0].Outcome.Failures != 1 {
 		t.Fatal("delivery did not record the failure")
 	}
 	must(t, m.RecordSubmissionDelivery(t.Context(), fresh.Payload.ID, contract.WebhookOutcome{Fence: heads[0].Outcome.Fence, Delivered: true}))
+	causes, err = m.FailedSubmissions(t.Context())
+	must(t, err)
+	if len(causes) != 0 {
+		t.Fatalf("settled delivery still counted: %v", causes)
+	}
 	heads, oldest, _, err := m.SubmissionHeads(t.Context(), t0.Add(time.Hour))
 	must(t, err)
 	if len(heads) != 0 || oldest != nil {

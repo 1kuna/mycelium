@@ -184,13 +184,11 @@ func (t *Tx) CompletionHeads(now time.Time, retention time.Duration) ([]Completi
 	return heads, next, rows.Err()
 }
 
-func (t *Tx) FailedCompletions(now time.Time, retention time.Duration) (int, error) {
-	var count int
-	err := t.tx.QueryRow("SELECT count(*) FROM "+CompletionDeliveries+" WHERE "+completionPending+
-		" AND "+completionFailed+" AND finished > :cutoff AND "+completionNotSuperseded,
+func (t *Tx) FailedCompletions(now time.Time, retention time.Duration) (contract.WebhookRetries, error) {
+	return t.retryCauses("SELECT coalesce(json_extract(data, '$.error'), ''), count(*) FROM "+CompletionDeliveries+" WHERE "+completionPending+
+		" AND "+completionFailed+" AND finished > :cutoff AND "+completionNotSuperseded+" GROUP BY 1",
 		sql.Named("cutoff", webhookTimeKey(now.Add(-min(retention, contract.WebhookRetention)))),
-		sql.Named("supersedes_cutoff", now.Add(-retention).UnixNano())).Scan(&count)
-	return count, err
+		sql.Named("supersedes_cutoff", now.Add(-retention).UnixNano()))
 }
 
 // RetainsCompletion protects receipts for reopened jobs and completions
