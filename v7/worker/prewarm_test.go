@@ -662,6 +662,9 @@ func TestIsolatedPreparationPressure(t *testing.T) {
 			}
 			sample.Pools[0].Pressure = true
 			w.applyLocked(sample, false, false)
+			if !strings.Contains(w.preparation.stopEvidence, "reason=renewed_pressure") {
+				t.Fatalf("lost pressure evidence: %s", w.preparation.stopEvidence)
+			}
 			if context.Cause(ctx) != errPreparationPressure {
 				t.Fatal("renewed pressure did not stop preparation")
 			}
@@ -773,7 +776,7 @@ func (b cleanupBuilder) Prepare(ctx context.Context, _ contract.EnvRequest) (con
 }
 
 func TestPreparationCleanupHold(t *testing.T) {
-	for _, mode := range []string{"prewarm", "attempt-only", "retained"} {
+	for _, mode := range []string{"prewarm", "pressure", "attempt-only", "retained"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
@@ -784,7 +787,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 			reportKey := "preparation/build"
 			reserved := w.preparationRAM(w.sample)
 			var grant uint64
-			if mode != "prewarm" {
+			if mode == "attempt-only" || mode == "retained" {
 				reportKey, reserved, grant = "attempt/job-1/1", 0, 1<<30
 				h.api.push(contract.CheckinReply{NoRetainedData: mode == "attempt-only", Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 					l.Variant.Environment = recipe
@@ -795,9 +798,30 @@ func TestPreparationCleanupHold(t *testing.T) {
 				h.api.push(contract.CheckinReply{NoRetainedData: mode == "attempt-only", Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop}}})
 				h.cycle()
 				h.until(func() bool { return w.checkin().BuildCleanup }, false)
-			} else {
+			} else if mode == "prewarm" {
 				w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: "env", PrepareID: "build"})
 				w.stopPreparation()
+			} else {
+				var logged bytes.Buffer
+				previous := log.Writer()
+				log.SetOutput(&logged)
+				defer log.SetOutput(previous)
+				w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: "env", PrepareID: "build"})
+				w.mu.Lock()
+				p := w.preparation
+				p.phase = "publish"
+				sample := w.sample
+				sample.Pools = slices.Clone(sample.Pools)
+				sample.Pools[0].Pressure = true
+				w.checkPreparation(sample, true)
+				w.mu.Unlock()
+				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}})
+				<-p.done
+				log.SetOutput(previous)
+				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=%d reserve_bytes=0 pressure=true", reserved, reserved)
+				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "cleanup_pending=true") {
+					t.Fatalf("initial stop lost during cleanup: %s", logged.String())
+				}
 			}
 			h.clock.Advance(6 * time.Minute)
 			c := w.checkin()
@@ -813,7 +837,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				t.Fatal("released before kill returned")
 			}
 			close(killed)
-			if mode != "prewarm" {
+			if mode == "attempt-only" || mode == "retained" {
 				h.until(h.phase(ref1, contract.PhaseReleased), false)
 			}
 			if c := w.checkin(); h.freeSetups() != 2 || c.BuildCleanup || c.BuildRAM != 0 || len(c.Environments) != 0 {

@@ -439,7 +439,13 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	start := time.Now()
 	m := marker{Key: r.Key, RecipeKey: RecipeKey(r), Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
 		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
+	phase := func(name string) {
+		if req.BuildPhase != nil {
+			req.BuildPhase(name)
+		}
+	}
 	run := func(args ...string) error {
+		phase("install")
 		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
@@ -470,6 +476,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, err
 	}
+	phase("verify")
 	free, _, err := localfs.Usage(volume)
 	if err != nil {
 		return marker{}, err
@@ -489,6 +496,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err != nil {
 		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
+	phase("relocate")
 	dst := c.envDir(r.Key)
 	copySize := func(relocated map[string][]byte) (uint64, error) {
 		return isolatedPublishBytes(ctx, image, relocated)
@@ -556,6 +564,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, syscall.ENOSPC
 		}
 	}
+	phase("publish")
 	if err := os.Mkdir(publish, 0777); err != nil {
 		return marker{}, err
 	}
