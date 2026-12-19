@@ -18,6 +18,45 @@ import (
 var bridgeCluster = [16]byte{8, 9}
 var bridgeLimits = paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 112 << 20, PinnedBytes: 1 << 30, Lifetime: 12 * time.Minute}
 
+// exportStandalone checks the target reader/writer before spending the
+// terminal seal. The coordinator supplies that same independent root on
+// reopen. A seed alone has no local writer authorization.
+func exportStandalone(ctx context.Context, source *paged.Store, dir string, limits paged.Limits, expected paged.Root, writer uint16) error {
+	if writer != paged.Format || writer != expected.Version {
+		return paged.ErrBase
+	}
+	if err := CopyPagedSeed(ctx, source, dir, limits, expected); err != nil {
+		// A crash may have committed the writer marker before the caller
+		// learned the result. Only that exact, still unused export can retry.
+		if !errors.Is(err, paged.ErrBase) || source.Current() != expected {
+			return err
+		}
+		prior, openErr := paged.OpenWriter(dir, limits, expected)
+		if openErr != nil {
+			return errors.Join(err, openErr)
+		}
+		defer prior.Close()
+		if prior.Current() != expected {
+			return paged.ErrBase
+		}
+		return prior.Read(ctx, func(v *paged.View) error { return v.Verify() })
+	}
+	dst, err := paged.Open(dir, expected.Cluster, limits)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	return source.Freeze(ctx, func(v *paged.View, check func() error) error {
+		if v.Root() != expected {
+			return paged.ErrBase
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		return dst.BindWriter(ctx, expected)
+	})
+}
+
 func projection(t *testing.T, dir string, limits paged.Limits) *paged.Store {
 	t.Helper()
 	p, err := paged.Open(dir, bridgeCluster, limits)
@@ -323,7 +362,7 @@ func TestBridgeStandaloneCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir, seal := t.TempDir(), src.Current()
-	if err := ExportStandalone(ctx, src, dir, limits, seal, paged.Format); err != nil {
+	if err := exportStandalone(ctx, src, dir, limits, seal, paged.Format); err != nil {
 		t.Fatal(err)
 	}
 	open := func() *PagedStandalone {
@@ -362,7 +401,7 @@ func TestBridgeStandaloneCollection(t *testing.T) {
 		return v.Verify()
 	}
 	put(1)
-	if err := w.Read(ctx, func(v *paged.View) error {
+	if err := w.data.Read(ctx, func(v *paged.View) error {
 		for n := byte(2); n <= 24; n++ {
 			put(n)
 		}
@@ -374,7 +413,7 @@ func TestBridgeStandaloneCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 	w = open()
-	if err := w.Read(ctx, func(v *paged.View) error { return check(v, 24) }); err != nil {
+	if err := w.data.Read(ctx, func(v *paged.View) error { return check(v, 24) }); err != nil {
 		t.Fatal(err)
 	}
 	db, err := sql.Open("sqlite", sqliteDSN(filepath.Join(dir, "projection.db"), "mode=ro"))
@@ -393,7 +432,7 @@ func TestBridgeStandaloneCollection(t *testing.T) {
 	for n := byte(25); n <= 48; n++ {
 		put(n)
 	}
-	if err := w.Read(ctx, func(v *paged.View) error { return check(v, 48) }); err != nil {
+	if err := w.data.Read(ctx, func(v *paged.View) error { return check(v, 48) }); err != nil {
 		t.Fatal(err)
 	}
 }

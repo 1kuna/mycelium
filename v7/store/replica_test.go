@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,48 @@ import (
 
 func seedPaths(path string) memberfs.Paths {
 	return memberfs.Paths{Queue: path, Log: filepath.Join(filepath.Dir(path), "raft.db")}
+}
+
+// The sealed sequence binds both cursors on recovery.
+type replicaPosition struct {
+	Index, Term uint64
+}
+
+// Reopen a bound fixture without running standalone migrations.
+func openReplica(path string, id ReplicaID, clock contract.Clock) (*DB, replicaPosition, error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, replicaPosition{}, err
+	}
+	defer root.Close()
+	name := filepath.Base(path)
+	if err := id.Validate(); err != nil {
+		return nil, replicaPosition{}, err
+	}
+	if clock == nil {
+		return nil, replicaPosition{}, errors.New("store: replica requires a valid identity and clock")
+	}
+	d, err := openMemberAt(root, name, clock, replica)
+	if err != nil {
+		return nil, replicaPosition{}, err
+	}
+	custody, err := memberfs.Custody(root, "queue", name, d.seed.identity)
+	if err != nil {
+		return nil, replicaPosition{}, errors.Join(err, d.Close())
+	}
+	var p replicaPosition
+	var original bool
+	err = d.w.QueryRow(`SELECT idx,term,custody=? FROM raft_applied WHERE id=1 AND idx>0 AND term>0
+		AND cluster=? AND member=? AND generation=? AND manifest=? AND sealed_seq=? AND seq=?`,
+		custody, id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq).Scan(&p.Index, &p.Term, &original)
+	if err == nil && !original {
+		err = memberfs.CopyHold("queue")
+	}
+	if err != nil {
+		d.Close()
+		return nil, replicaPosition{}, err
+	}
+	return d, p, nil
 }
 
 func replicaID() ReplicaID {
@@ -78,21 +121,21 @@ func TestBoundReplicaRejectsStandaloneWrites(t *testing.T) {
 	if _, err := Open(path, clock); err == nil {
 		t.Fatal("opened a standalone writer")
 	}
-	if _, _, err := OpenReplica(path, wrong, clock); err == nil {
+	if _, _, err := openReplica(path, wrong, clock); err == nil {
 		t.Fatal("reopened with another sealed sequence")
 	}
 	wrong = replicaID()
 	wrong.Cluster = "other"
-	if _, _, err := OpenReplica(path, wrong, clock); err == nil {
+	if _, _, err := openReplica(path, wrong, clock); err == nil {
 		t.Fatal("reused member across clusters")
 	}
 	wrong = replicaID()
 	wrong.Member++
-	if _, _, err := OpenReplica(path, wrong, clock); err == nil {
+	if _, _, err := openReplica(path, wrong, clock); err == nil {
 		t.Fatal("reused another member's copy")
 	}
-	d, pos, err := OpenReplica(path, replicaID(), clock)
-	if err != nil || pos != (Position{1, 1}) {
+	d, pos, err := openReplica(path, replicaID(), clock)
+	if err != nil || pos != (replicaPosition{1, 1}) {
 		t.Fatalf("opened at %+v: %v", pos, err)
 	}
 	defer d.Close()
@@ -167,8 +210,8 @@ func TestInterruptedReplicaBinding(t *testing.T) {
 		if err := j.StopJournal(); err != nil {
 			t.Fatal(err)
 		}
-		replica, pos, err := OpenReplica(path, id, contract.NewFakeClock(now))
-		if err != nil || pos != (Position{1, 1}) {
+		replica, pos, err := openReplica(path, id, contract.NewFakeClock(now))
+		if err != nil || pos != (replicaPosition{1, 1}) {
 			t.Fatalf("%s: restart at %+v: %v", point, pos, err)
 		}
 		replica.Close()
@@ -277,7 +320,7 @@ func TestBindingWaitsForCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	startJournal(t, d)
-	replica, _, err := OpenReplica(path, replicaID(), contract.NewFakeClock(now))
+	replica, _, err := openReplica(path, replicaID(), contract.NewFakeClock(now))
 	if err != nil {
 		t.Fatalf("recovery lost the bound replica: %v", err)
 	}
@@ -399,7 +442,7 @@ func TestReplicaIdentityLimit(t *testing.T) {
 	if err := j.bindFixture(seedPaths(path), id); !errors.Is(err, ErrIdentityLimit) {
 		t.Fatalf("lost bind limit cause: %v", err)
 	}
-	if _, _, err := OpenReplica(path, id, contract.NewFakeClock(time.Unix(1000, 0))); !errors.Is(err, ErrIdentityLimit) {
+	if _, _, err := openReplica(path, id, contract.NewFakeClock(time.Unix(1000, 0))); !errors.Is(err, ErrIdentityLimit) {
 		t.Fatalf("lost open limit cause: %v", err)
 	}
 }
