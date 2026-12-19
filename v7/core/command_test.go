@@ -1522,9 +1522,13 @@ func TestCommandJobResolution(t *testing.T) {
 			child.After.Outputs[fmt.Sprintf("input_%04d", i)] = fmt.Sprintf("out%03d", i*12)
 		}
 		standalone := e.stored(e.submit(child).ID)
-		if standalone.Dependency == nil || len(standalone.Dependency.Files) != 64 {
-			t.Fatal("standalone did not resolve all inputs")
+		if standalone.Dependency == nil || len(standalone.Dependency.Files) != 64 ||
+			standalone.Dependency.ReadyAt == nil || !standalone.Dependency.ReadyAt.Equal(standalone.Queued) {
+			t.Fatal("standalone did not bind all inputs at submission")
 		}
+		// Legacy replicated commands predate the optional binding timestamp.
+		wantDependency := *standalone.Dependency
+		wantDependency.ReadyAt = nil
 		receipt, _ := jobCommand(t, replica, command.Request{Op: command.Submit}, child)
 		var consumer string
 		if err := json.Unmarshal(receipt.Result, &consumer); err != nil {
@@ -1535,7 +1539,7 @@ func TestCommandJobResolution(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if !reflect.DeepEqual(got.Dependency, standalone.Dependency) {
+			if !reflect.DeepEqual(got.Dependency, &wantDependency) {
 				t.Fatal("selected inputs differ")
 			}
 			return nil
@@ -1579,6 +1583,8 @@ func TestCommandJobResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.reopen()
+			// Compare current binding metadata on both sides at the same clock.
+			replica.returned = true
 			f := testChoices(replica)
 			f.Clock = e.clock.Now().UnixNano()
 			in, err := (command.Event{Op: command.ResolveOpened}).Input()
