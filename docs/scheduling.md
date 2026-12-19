@@ -115,9 +115,15 @@ At equal priority, projects with less recent use go first. Fair share
 alone never interrupts work. Higher-priority jobs reclaim the room they
 need immediately from saving or restartable lower work. Running production
 keeps its room regardless of the priority of a waiting job. A planned move
-spends no retry. On a unified-memory GPU, a work
-family runs one attempt at a time once measured overlap lowers its throughput;
-measured single-card work on discrete cards can share a card ([GPU work](../skills/mycelium/references/gpu.md)).
+spends no retry.
+
+For shareable single-card work, the planner compares solo and shared
+run times on the same machine. When the slowdown exceeds the measured
+variation, it prefers fewer neighbors if the same ranked jobs can start.
+Two jobs can still share the only eligible GPU, including a unified-memory
+GPU. The placement reason reports both timings and the peer count at
+placement. See [GPU work](../skills/mycelium/references/gpu.md).
+
 New production offers on unified CUDA reserve at least the observed peak of
 comparable completed work. A partial measurement can raise the reservation
 without qualifying the work for concurrent use of the card.

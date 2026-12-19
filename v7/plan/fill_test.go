@@ -3,6 +3,7 @@ package plan
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,15 +119,45 @@ func TestPlacementPreservesHostRoomForNextRank(t *testing.T) {
 func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 	m := node("gpu", 8, 64, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
 	m.SetupPermits = 5 // make device room the binding constraint
-	var jobs []contract.JobView
-	for i := range 5 {
-		j := cardJob(fmt.Sprintf("projection-%d", i), "cuda", 1, 1, 2, 6)
+	measured := func(i int, cardGiB uint64) contract.JobView {
+		j := cardJob(fmt.Sprintf("projection-%d", i), "cuda", 1, 1, 2, cardGiB)
 		known(&j, m.ID, 0, 20*time.Second, time.Second, 1)
 		key := contract.RouteKey{Machine: m.ID}
 		e := j.Estimates[key]
 		e.DeviceTiming = contract.DeviceTiming{Solo: 8 * time.Second, Shared: 32 * time.Second, SoloSpread: time.Second, SharedSpread: 3 * time.Second}
 		j.Estimates[key] = e
-		jobs = append(jobs, j)
+		return j
+	}
+	// Even a slowdown that reduces aggregate throughput cannot remove a
+	// ranked start when only one unified device is available (MY-70).
+	t.Run("unified", func(t *testing.T) {
+		u := node(m.ID, 8, 64)
+		u.Inventory.Kind.MemoryLayout = "unified"
+		u.Inventory.Kind.Platforms = append(u.Inventory.Kind.Platforms, "cuda")
+		u.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+		u.SetupPermits = 3
+		pair := []contract.JobView{measured(0, 0), measured(1, 0)}
+		pair[1].Work = pair[0].Work
+		cpu := cpuJob("cpu", 1, 2)
+		p := planChecked(t, snapshot([]contract.MachineView{u}, pair[0], pair[1], cpu))
+		if len(p.Starts) != 3 || startOf(p, cpu.ID) == nil {
+			t.Fatalf("expected both GPU jobs and CPU work: %+v, %+v", p.Starts, p.Reasons)
+		}
+		for _, job := range pair {
+			st := startOf(p, job.ID)
+			if st == nil || st.Whole || st.Expected["ram"] != 2*gb || len(st.Expected) != 1 {
+				t.Fatalf("expected one unified memory charge: %+v", st)
+			}
+		}
+		if !slices.ContainsFunc(p.Starts, func(s contract.Start) bool {
+			return strings.Contains(s.Why, "8s solo, 32s shared (peers at placement: 1)")
+		}) {
+			t.Fatalf("missing contention evidence: %+v", p.Starts)
+		}
+	})
+	var jobs []contract.JobView
+	for i := range 5 {
+		jobs = append(jobs, measured(i, 6))
 	}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
 	if len(p.Starts) != 4 || p.Starts[0].Devices[0] == p.Starts[1].Devices[0] || startOf(p, jobs[4].ID) != nil {
