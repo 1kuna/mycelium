@@ -328,7 +328,7 @@ func BuildCommitted(prior *State, obs []contract.Observation) contract.Estimator
 }
 
 func build(prior *State, obs []contract.Observation, include func(*contract.Observation) bool) contract.Estimator {
-	e := &estimator{State: prior.Clone()}
+	e := prior.Clone()
 	sorted := make([]*contract.Observation, 0, len(obs))
 	for i := range obs {
 		if include == nil || include(&obs[i]) {
@@ -343,8 +343,6 @@ func build(prior *State, obs []contract.Observation, include func(*contract.Obse
 	}
 	return e
 }
-
-type estimator struct{ *State }
 
 func (s *State) route(k string) *route {
 	r := s.Routes[k]
@@ -505,7 +503,7 @@ func (w *window) current() uint64 {
 // Estimate answers the one estimate for a route. Each term takes the exact
 // machine's evidence when it has any, then the same work and variant on the
 // same platform, then the no-history value the design's table gives.
-func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m contract.MachineView) contract.Estimate {
+func (e *State) Estimate(input contract.EstimateInput, v contract.Variant, m contract.MachineView) contract.Estimate {
 	job, work, memoryWork := input.Job, input.Work, input.MemoryWork
 	kind := m.Inventory.KindFor(v.Target)
 	vk := contract.VariantKeyOn(v, kind)
@@ -561,7 +559,7 @@ func secs(s float64) time.Duration { return time.Duration(s * float64(time.Secon
 // else its mean on the other machines of the platform, else it is unknown.
 // A fingerprint change resets the machine's own term: its evidence is keyed
 // by fingerprint and never returns through the platform.
-func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m contract.MachineView, exact, plat *route) time.Duration {
+func (e *State) setup(input contract.EstimateInput, v contract.Variant, m contract.MachineView, exact, plat *route) time.Duration {
 	var staging time.Duration
 	bytes := float64(input.MissingBytes)
 	if !input.CompleteSizes {
@@ -608,7 +606,7 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 //  5. platform family median (RAM only, capped at live reach);
 //  6. cold unknown live reach (capacity: live RAM reach, or zero until the
 //     planner sizes the selected discrete card from its own readings).
-func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, maxCap, reach, typed uint64, useMedian bool) (uint64, contract.MemorySource) {
+func (e *State) peak(memoryWork, work contract.WorkKey, fam, pool string, maxCap, reach, typed uint64, useMedian bool) (uint64, contract.MemorySource) {
 	if w := e.Windows[string(memoryWork)+"\x00"+fam+"\x00"+pool]; w != nil {
 		if w.Raised > 0 {
 			if capped := min(w.Raised, maxCap); capped > w.From {

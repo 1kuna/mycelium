@@ -10,6 +10,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/learn"
 	"mycelium/v7/plan"
 )
 
@@ -29,6 +30,8 @@ func TestPlannerReplay(t *testing.T) {
 		}
 	}
 	var snapshot contract.Snapshot
+	var root paged.Root
+	var baseline contract.Estimator
 	var policy string
 	front := map[string]int{}
 	var recorded int
@@ -62,6 +65,8 @@ func TestPlannerReplay(t *testing.T) {
 			return err
 		}
 		t.Logf("replicated placement: %t", q.legacyPlacement)
+		root = v.Root()
+		baseline = q.estimator
 		snapshot = q.snapshot()
 		fillEstimates(&snapshot, q.estimator)
 		policy, recorded = q.policyDoc.YAML, len(history.Plan.Starts)
@@ -78,6 +83,15 @@ func TestPlannerReplay(t *testing.T) {
 	p := plan.New().Plan(snapshot)
 	for _, err := range plan.Check(snapshot, p) {
 		t.Error(err)
+	}
+	if end := os.Getenv("MYCE_PLANNER_REPLAY_END_DIR"); end != "" {
+		history, ok := baseline.(*learn.State)
+		if !ok {
+			t.Fatalf("cannot replay history from %T", baseline)
+		}
+		if err := replayDurations(t, end, root, snapshot.Now, history); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if path := os.Getenv("MYCE_PLANNER_REPLAY_EXPORT"); path != "" {
 		// Contains real scheduling facts. Open exclusively so the output

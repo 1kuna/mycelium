@@ -1254,6 +1254,20 @@ only because the projection also contains the effects of those grants.
 rank fields to a new private file for comparing revisions. Treat that file
 and any replay errors as private queue data.
 
+To measure command duration prediction, also set
+`MYCE_PLANNER_REPLAY_END_DIR` to a later closed projection of the same
+cluster. Use a pair a day apart, within record retention. The test reports
+mean absolute error in seconds for accepted attempts granted in the window.
+It compares opening history with history updated from observations ending
+strictly before each grant. Both use the recorded route. Newly predictable
+runs have a separate count and error. Attempts already granted at the
+opening can teach later predictions and are counted separately.
+
+This evaluates the learner's base command duration. Device overlap
+adjustments, staging, queue delay and alternative placements require
+separate measurements. Use the retained observation count to check coverage
+before drawing conclusions about the full window.
+
 For CI, reproduce the smallest failing arrangement in `v7/plan` using the
 fixture builders from `cases_test.go`. Keep only the variants, resource
 relationships, fences and attempt state needed to reproduce the choice.
