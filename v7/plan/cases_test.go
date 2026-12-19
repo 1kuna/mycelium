@@ -656,13 +656,15 @@ func TestTailRule(t *testing.T) {
 		holder.Running.Launching = true
 		host.Running[0] = *holder.Running
 		known(&holder, host.ID, 0, 10*time.Minute, time.Minute, 1)
-		key := contract.RouteKey{Machine: host.ID}
 		dependent := cpuJob("dependent", 1, 1)
 		dependent.Ready, dependent.Upstream = false, holder.ID
 		plan := func(setup time.Duration) contract.Plan {
-			e := holder.Estimates[key]
-			e.Setup = setup
-			holder.Estimates[key] = e
+			// Current inventory is warm. Use only the setup priced at grant.
+			holder.Running.ForecastStart = time.Time{}
+			if setup != contract.Unknown {
+				holder.Running.ForecastStart = holder.Running.StartedAt.Add(setup)
+			}
+			host.Running[0] = *holder.Running
 			return planChecked(t, snapshot([]contract.MachineView{host, slow}, holder, dependent, work("j")))
 		}
 		// The grant is one minute old. Nine more minutes of setup and ten
@@ -673,7 +675,7 @@ func TestTailRule(t *testing.T) {
 				t.Errorf("%s: wrong opening during setup: %+v", id, r)
 			}
 		}
-		for _, setup := range []time.Duration{time.Hour, contract.Unknown} {
+		for _, setup := range []time.Duration{time.Hour, contract.Unknown, 30 * time.Second} {
 			p = plan(setup)
 			if start := startOf(p, "j"); start == nil || start.Machine != slow.ID {
 				t.Errorf("setup %v: left free peer idle: %+v", setup, p.Reasons["j"])

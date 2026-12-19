@@ -743,6 +743,7 @@ type RunningAttempt struct {
 	Cores              float64
 	Expected           map[string]uint64 // pool -> E at start
 	StartedAt          time.Time         // grant time while launching, then the observed start
+	ForecastStart      time.Time         `json:",omitzero"` // fixed at grant until the command starts
 	Launching          bool              // the worker has not reported a command start
 	Exited             bool              `json:",omitempty"` // the worker has reported that the process tree is gone
 	HoldExitedCompute  bool              `json:",omitempty"` // legacy replicated decisions hold compute through settlement
@@ -1053,8 +1054,9 @@ const (
 )
 
 type Start struct {
-	AfterOpenings []string `json:",omitempty"` // preceding protected heads on this machine
-	AfterPrewarm  string   `json:",omitempty"` // recipe selected before this start on the same machine
+	ForecastStart time.Time `json:"-"`          // passed directly to the grant writer
+	AfterOpenings []string  `json:",omitempty"` // preceding protected heads on this machine
+	AfterPrewarm  string    `json:",omitempty"` // recipe selected before this start on the same machine
 	Job           string
 	Machine       string
 	Variant       int

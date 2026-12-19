@@ -63,6 +63,7 @@ type job struct {
 	rank     rankKey
 	yield    *fence // room owed to the named waiter while choosing this job's route
 	started  *route
+	active   *holder  // current attempt supplying downstream forecasts
 	shadow   []*route // qualified routes, independent of provisional charges
 	position int
 }
@@ -188,14 +189,10 @@ func (p *pass) upstreamBy(j *job) time.Time {
 		return p.next
 	}
 	if !pj.v.LegacyPlan {
-		if m := p.byID[pj.v.Running.Machine]; m != nil {
-			for _, h := range m.holders {
-				if h.a != nil && h.a.Ref == pj.v.Running.Ref {
-					return maxTime(p.next, h.end)
-				}
-			}
+		if pj.active == nil {
+			return p.next
 		}
-		return p.next
+		return maxTime(p.next, pj.active.end)
 	}
 	best := contract.Unknown
 	for k, e := range pj.v.Estimates {
