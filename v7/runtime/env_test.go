@@ -113,7 +113,9 @@ func TestJobEnvironmentReachesOnlyTheConfinement(t *testing.T) {
 				if strings.Contains(logs.String(), "init internal/") {
 					t.Errorf("a runtime process ran with the job's GODEBUG: %q", logs.String())
 				}
-				proc.Kill()
+				if err := proc.Kill(); err != nil {
+					t.Fatalf("stop confined job: %v", err)
+				}
 				waitExitOf(t, proc, 10*time.Second)
 			})
 		}
