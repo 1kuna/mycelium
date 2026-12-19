@@ -51,6 +51,7 @@ type machineRoom struct {
 
 type pool struct {
 	ceil, slack int64
+	reclaimable int64 // part of slack that requires RAM reclaim
 	reach       int64 // usable bytes after releasing all holders in the snapshot
 }
 
@@ -95,10 +96,10 @@ type holder struct {
 // about to launch. An exited peer has no commitment. Its bytes still count
 // against measured free until the allocator returns them. The planner's
 // extra wait for a post-release reading applies only to new placements.
-func ReservationFits(sample contract.Sample, running []contract.RunningAttempt, guestRAM string) bool {
-	m := accountMemory(&contract.MachineView{Sample: sample, Running: running})
+func ReservationFits(mv *contract.MachineView, guestRAM string, devices []string) bool {
+	m := accountMemory(mv)
 	ram := m.pools["ram"]
-	if ram == nil || m.startHeld || ram.slack < 0 {
+	if ram == nil || m.startHeld || ram.slack < 0 || !m.heldCUDAFits(devices) {
 		return false
 	}
 	guest := m.pools[guestRAM]
@@ -109,7 +110,11 @@ func ReservationFits(sample contract.Sample, running []contract.RunningAttempt, 
 func accountMemory(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}}
 	for _, pl := range mv.Sample.Pools {
-		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.AdmissionReserve())}
+		m.pools[pl.Name] = &pool{
+			ceil:        clampBytes(pl.Ceiling()),
+			slack:       clampBytes(pl.FreeBytes) - clampBytes(pl.AdmissionReserve()),
+			reclaimable: clampBytes(min(pl.ReclaimableBytes, pl.FreeBytes)),
+		}
 		m.startHeld = m.startHeld || pl.BlocksStart()
 		m.atReserve = m.atReserve || pl.AtReserve()
 	}
@@ -169,7 +174,11 @@ func accountMemory(mv *contract.MachineView) *machine {
 	}
 	m.released = len(readings) > 0
 	for name, pl := range m.pools {
+		// Apply the slice ceiling independently to both readings. Holds
+		// and modeled releases move both by the same amount thereafter.
+		immediate := pl.slack - pl.reclaimable
 		pl.slack = min(pl.slack, pl.ceil-commits[name])
+		pl.reclaimable = max(0, pl.slack-immediate)
 		pl.reach = max(0, pl.slack+commits[name])
 	}
 	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs-unlisted)
@@ -718,10 +727,44 @@ func (r *route) cardSets(cards []*device) iter.Seq[[]*device] {
 	}
 }
 
+// A shared CUDA start cannot rely on reclaiming the host file cache.
+// A solitary command can still use the normal available-RAM budget.
+func (m *machine) cudaSlack(g gone) int64 {
+	ram := m.pools["ram"]
+	if ram == nil {
+		return 0
+	}
+	return m.slack("ram", g) - ram.reclaimable
+}
+
+// A resend or local launch is already in holders and charged to slack.
+func (m *machine) heldCUDAFits(devices []string) bool {
+	if len(devices) == 0 || m.cudaSlack(nil) >= 0 {
+		return true
+	}
+	for _, d := range m.v.Inventory.Devices {
+		if !d.UnifiedCUDA() || !slices.Contains(devices, d.ID) {
+			continue
+		}
+		count := 0
+		for _, h := range m.holders {
+			if slices.Contains(h.devices, d.ID) {
+				count++
+			}
+		}
+		if count > 1 {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
 	for _, h := range m.holders {
-		if (g == nil || !g(h)) && !contract.SharesDevice(h.wholeDev, r.wholeDev) && slices.Contains(h.devices, d.d.ID) {
-			return false
+		if (g == nil || !g(h)) && slices.Contains(h.devices, d.d.ID) {
+			if !contract.SharesDevice(h.wholeDev, r.wholeDev) || d.d.UnifiedCUDA() && m.cudaSlack(g) < r.host {
+				return false
+			}
 		}
 	}
 	need := r.cardPeak(d.pool)

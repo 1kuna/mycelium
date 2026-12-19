@@ -360,6 +360,15 @@ func short(r *route) string {
 	case slices.ContainsFunc(m.holders, func(h *holder) bool { return h.wholeHost || r.wholeHost }):
 		return "exclusive use of the host"
 	case r.width > 0:
+		if !r.wholeDev && m.pools["ram"] != nil && m.cudaSlack(nil) < r.host {
+			for _, d := range r.cands {
+				if d.d.UnifiedCUDA() && slices.ContainsFunc(m.holders, func(h *holder) bool {
+					return !h.wholeDev && slices.Contains(h.devices, d.d.ID)
+				}) {
+					return fmt.Sprintf("shared CUDA memory: needs %s, %s immediately free after reservations", gib(r.host), gib(max(0, m.cudaSlack(nil))))
+				}
+			}
+		}
 		if r.m.unified {
 			return "exclusive use of the " + r.v.Target.Platform + " device"
 		}

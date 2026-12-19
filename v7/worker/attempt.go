@@ -1171,12 +1171,18 @@ func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
 // The grant already accounts for its own sample. A successor session starts
 // its sequence over, so its readings always supersede inherited grants.
 func (w *worker) admitStart(a *attempt) error {
-	if w.cfg.Cluster == "" && !w.sharedHost(a) {
-		return nil
-	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.cfg.Cluster == "" && !w.sharedHost(a) && !w.sharedCUDA(a) {
+		return nil
+	}
 	return w.admitStartLocked(a)
+}
+
+func (w *worker) sharedCUDA(a *attempt) bool {
+	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
+		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
+	})
 }
 
 func (w *worker) admitStartLocked(a *attempt) error {
@@ -1189,18 +1195,19 @@ func (w *worker) admitStartLocked(a *attempt) error {
 		return contract.ErrLaunchRAM
 	}
 	planned := a.launch.PlannedOn
-	if !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence {
+	if !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
 		return nil
 	}
 	var running []contract.RunningAttempt
 	for ref, held := range w.attempts {
 		if held.holdsResources() {
-			running = append(running, contract.RunningAttempt{Ref: ref, Expected: held.launch.Expected})
+			running = append(running, contract.RunningAttempt{Ref: ref, Expected: held.launch.Expected, Devices: held.launch.Devices})
 		}
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	sample := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB)
-	if !plan.ReservationFits(sample, running, lane.RAMPool) {
+	mv := contract.MachineView{Sample: sample, Running: running, Inventory: w.inventory}
+	if !plan.ReservationFits(&mv, lane.RAMPool, a.launch.Devices) {
 		a.refusedSequence = w.sample.Sequence
 		return contract.ErrLaunchRAM
 	}

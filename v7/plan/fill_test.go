@@ -116,6 +116,47 @@ func TestPlacementPreservesHostRoomForNextRank(t *testing.T) {
 	}
 }
 
+func TestUnifiedCUDAOverlapNeedsFreeRAM(t *testing.T) {
+	m := node("gpu", 16, 120)
+	m.Inventory.Kind.MemoryLayout = "unified"
+	m.Inventory.Kind.Platforms = append(m.Inventory.Kind.Platforms, "cuda")
+	m.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+	m.SetupPermits = 3
+	job := cardJob("next", "cuda", 1, 6, 44, 0)
+	peer := cardJob("peer", "cuda", 1, 1, 30, 0)
+	ram := &m.Sample.Pools[0]
+	ram.ReserveBytes = 4 * gb
+	ram.ReclaimableBytes = 54 * gb
+	// Each fits alone. A new grant must count even before a heartbeat.
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, job, peer)); len(p.Starts) != 1 {
+		t.Fatalf("overlapping grants in one pass: %+v", p.Starts)
+	}
+	run(&m, &peer, t0.Add(-time.Minute), "cuda:0")
+	other := cardJob("other", "cuda", 1, 1, 31, 0)
+	run(&m, &other, t0.Add(-time.Minute), "cuda:0")
+	s := snapshot([]contract.MachineView{m}, peer, other, job, cpuJob("cpu", 1, 2))
+	if p := planChecked(t, s); startOf(p, job.ID) != nil || startOf(p, "cpu") == nil {
+		t.Fatalf("59 available, 5 immediately free: %+v, %+v", p.Starts, p.Reasons)
+	}
+	ram.ReclaimableBytes = 11 * gb // 48 free, including the 4 GiB reserve
+	s.Jobs = s.Jobs[:3]
+	p := planChecked(t, s)
+	st := startOf(p, job.ID)
+	if st == nil {
+		t.Fatalf("exact fit after reclaim: %+v", p.Reasons)
+	}
+	ram.ReclaimableBytes++
+	if why, _ := NewDelivery(t0, s.Policy, m, s.Jobs).Check(*st); !strings.Contains(why, "immediately free") {
+		t.Fatalf("stale offer: %q", why)
+	}
+	m.Running = append(m.Running, contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: job.ID, Attempt: 1}, Devices: st.Devices, Expected: st.Expected,
+	})
+	if NewDelivery(t0, s.Policy, m, s.Jobs).ResendFits(st.Expected, st.Whole, st.Devices) {
+		t.Fatal("resent a grant after immediate RAM fell below its reservation")
+	}
+}
+
 func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 	m := node("gpu", 8, 64, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
 	m.SetupPermits = 5 // make device room the binding constraint

@@ -151,7 +151,7 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 // subtracting another copy of the grant or requiring a second free slot.
 func (d *Delivery) ResendFits(expected map[string]uint64, whole bool, devices []string) bool {
 	m := d.m
-	if m.startHeld || m.released || m.pools["ram"] == nil {
+	if m.startHeld || m.released || m.pools["ram"] == nil || !m.heldCUDAFits(devices) {
 		return false
 	}
 	for name := range expected {

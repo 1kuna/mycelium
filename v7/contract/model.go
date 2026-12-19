@@ -210,8 +210,14 @@ type Device struct {
 	Fault       string `json:"fault,omitempty"` // worker-quarantined device names its fault
 }
 
+func (d Device) UnifiedCUDA() bool { return d.Unified && d.Platform == "cuda" }
+
 // Pool is one memory pool (memory v2): host RAM, or one discrete card.
 type Pool struct {
+	// Available RAM requiring reclaim on a unified CUDA host. Older
+	// samples omit this and retain their original admission behavior.
+	ReclaimableBytes uint64 `json:"reclaimable_bytes,omitempty"`
+
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
 
