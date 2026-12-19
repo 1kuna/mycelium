@@ -200,6 +200,7 @@ type Cause struct {
 	ExitCode     *int   `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
 	Reason       string `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
 	RAMAtReserve bool   `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
+	BuildRepair  bool   `json:"build_repair,omitempty"`   // worker requests repair instead of a timed build retry
 }
 
 // LaunchFaultCode identifies a refusal that another route cannot repair.
