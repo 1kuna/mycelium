@@ -815,7 +815,7 @@ type AttemptResult struct {
 	Kept            FileManifest        `json:"kept,omitempty"` // keep_on_failure files
 	Peaks           map[string]PoolPeak `json:"peaks,omitempty"`
 	Run             time.Duration       `json:"run"`
-	Setup           time.Duration       `json:"setup"`   // grant to command start: staging + build + check
+	Setup           time.Duration       `json:"setup"`   // worker grant receipt to process custody
 	Staging         time.Duration       `json:"staging"` // the staging part of Setup; StagedBytes over it is the machine's staging rate
 	StagedBytes     uint64              `json:"staged_bytes"`
 	EnvironmentView *EnvironmentView    `json:"environment_view,omitempty"`

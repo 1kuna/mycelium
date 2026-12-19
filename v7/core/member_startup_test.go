@@ -526,6 +526,7 @@ func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
 		_, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
 		must(t, err)
 	}
+	var lastJob string
 	for i := range 8 {
 		submit()
 		e.clock.Advance(time.Second)
@@ -541,10 +542,21 @@ func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
 			overlap, duration = 30*time.Second, 32*time.Second
 		}
 		exit := 0
-		must(t, m.Complete(ctx, contract.AttemptResult{Ref: start.Ref, Machine: report.Machine, Session: report.Session, Released: true, Success: true, Outcome: contract.OutcomeAccepted, ExitCode: &exit, Run: duration, DeviceOverlap: &overlap}))
+		lastJob = start.Ref.Job
+		must(t, m.Complete(ctx, contract.AttemptResult{
+			Ref: start.Ref, Machine: report.Machine, Session: report.Session, Released: true,
+			Success: true, Outcome: contract.OutcomeAccepted, ExitCode: &exit, Run: duration, DeviceOverlap: &overlap,
+			Setup: 1500 * time.Millisecond, Staging: time.Second, StagedBytes: 42,
+		}))
 	}
 	closeMember()
 	m, _ = open()
+	job, err := m.Job(ctx, lastJob)
+	must(t, err)
+	want := contract.WorkerSetup{StagingSeconds: 1, PreparationSeconds: 0.5, StagedBytes: 42}
+	if got := job.WorkerSetup; got == nil || *got != want {
+		t.Fatalf("returned worker setup after restart: %+v, want %+v", got, want)
+	}
 	check()
 	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
 	submit()

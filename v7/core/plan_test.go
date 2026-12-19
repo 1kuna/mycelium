@@ -26,6 +26,10 @@ func TestPreparedLaunchSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.reopen()
+	want := contract.WorkerSetup{StagingSeconds: 5, PreparationSeconds: 30}
+	if got := e.job(ref.Job).WorkerSetup; got == nil || *got != want {
+		t.Fatalf("worker setup after restart: %+v, want %+v", got, want)
+	}
 	if o := e.lastObs(); !o.Prepared || o.Setup-o.Staging != 30*time.Second {
 		t.Fatalf("lost prepared launch cost: %+v", o)
 	}
