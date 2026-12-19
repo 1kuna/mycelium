@@ -206,6 +206,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			w.withdrawIsolatedBuildsLocked(failure.Reason)
 		default:
 			report.Cause = environmentFailure(failure, err)
+			if report.Cause.DetailCode == contract.BuildDiagnosticLockVersion {
+				report.Cause.BuildRepair = true
+			}
 		}
 		if report.Cause.BuildDiskReservationGrew() {
 			// The larger reservation, published with the next evidence,
