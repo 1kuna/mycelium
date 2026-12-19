@@ -14,6 +14,17 @@ Mycelium sets `MYCE_DEVICE`, `MYCE_DEVICES`, `MYCE_GPU_COUNT`, `CUDA_VISIBLE_DEV
 
 ## One card: batch through a resident model
 
+For finite inputs that share expensive setup, use a [resident stage](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md)
+when the program can reset between items. Compare it with serial jobs on the
+same device using the same inputs, memory settings and `isolation: sandboxed`
+in both arms. Verify results and measure submission through download.
+
+On macOS, time first Metal device creation separately from model loading
+and inference. Plain jobs on dedicated workers can use a separate account,
+and first device creation can dominate a short run. Test sandboxed execution
+when the job can use declared files and needs no nested sandbox.
+[macOS isolation requirements](https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md)
+
 For a [shared model](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat),
 send a chat request. Mycelium loads the model and shares it across turns.
 If the gateway returns HTTP 503 `not_ready`, retry the complete turn after
