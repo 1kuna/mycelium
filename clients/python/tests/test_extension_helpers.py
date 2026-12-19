@@ -350,7 +350,7 @@ class ExtensionClientTests(unittest.TestCase):
                 cancel.assert_not_called()
                 self.assertEqual(job["state"], "queued")
 
-    def test_wait_and_log_follow_render_identical_holds(self):
+    def test_verbose_wait_and_log_follow_render_identical_holds(self):
         for code, owner in (("darwin_job_repair", "mycelium"), ("darwin_job_cleanup", "operator"),
                             ("cant_run_anywhere", "consumer")):
             client = Client(token="fixture")
@@ -363,12 +363,14 @@ class ExtensionClientTests(unittest.TestCase):
             if deadline:
                 want += f" by {deadline}"
             want += "; next: fixture action"
-            with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)), \
-                 patch("sys.stderr", new_callable=io.StringIO) as err:
-                with self.assertRaises(TimeoutError) as caught:
-                    client.wait(job["id"], timeout=1)
-                self.assertIn(want, str(caught.exception))
-                self.assertEqual(err.getvalue(), f"example queued. {want}\n")
+            for verbose in (False, True):
+                with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)), \
+                     patch("sys.stderr", new_callable=io.StringIO) as err:
+                    with self.assertRaises(TimeoutError) as caught:
+                        client.wait(job["id"], timeout=1, verbose=verbose)
+                    self.assertIn(want, str(caught.exception))
+                    expected = f"example queued. {want}\n" if verbose or owner == "consumer" else ""
+                    self.assertEqual(err.getvalue(), expected)
             parent = dict(id="example", state="queued", piece_holds=[dict(count=2, hold=hold)])
             with patch.object(client, "_read_job", side_effect=[job, job, parent, dict(id="example", state="succeeded")]), \
                  patch.object(client, "_call", return_value=[]), patch("sys.stderr", new_callable=io.StringIO) as err:
@@ -384,6 +386,8 @@ class ExtensionClientTests(unittest.TestCase):
             with patch.object(client, "_wait_batch", return_value=[job]), patch.object(client, "_read_job", return_value=job), \
                  patch("sys.stderr", new_callable=io.StringIO) as err:
                 self.assertEqual(client.wait(job["id"]), job)
+                self.assertEqual(err.getvalue(), "")
+                self.assertEqual(client.wait(job["id"], verbose=True), job)
                 self.assertIn(hold["code"], err.getvalue())
                 self.assertIn(job["next"], err.getvalue())
                 self.assertNotIn(hold["next"], err.getvalue())

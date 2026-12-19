@@ -1,7 +1,9 @@
 """The profile supplies a timeout, permits overrides and preserves Go's exit.
-Gate and test runs keep the shared Go build cache bounded (#2655)."""
+Gate and test runs keep the shared Go build cache bounded (#2655) and report
+test cost: slowest tests and, on Linux, each package's disk writes (#3352)."""
 import fcntl
 import os
+import re
 from pathlib import Path
 import select
 import shutil
@@ -324,6 +326,7 @@ signal.pause()
             env = dict(os.environ, GOCACHE=str(root / 'go-build'), **CACHE_ENV)
             use_selected = r"""
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -353,6 +356,79 @@ subprocess.run([exe], check=True)
                     output, _ = owner.communicate('x', timeout=30)
             self.assertEqual(owner.returncode, 0, output)
             self.assertFalse(selected.exists(), output)
+
+
+FIXTURE = {
+    'go.mod': 'module mycelium\n\ngo 1.25\n',
+    'disk/disk_test.go': '''package disk
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestWrites(t *testing.T) {
+	file, err := os.Create(filepath.Join(t.TempDir(), "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.Write(make([]byte, 8<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFails(t *testing.T) { t.Fatal("named failure") }
+''',
+    'slow/slow_test.go': '''package slow
+
+import (
+	"testing"
+	"time"
+)
+
+func TestSlow(t *testing.T) { time.Sleep(300 * time.Millisecond) }
+''',
+}
+
+
+class GateTestCostTests(unittest.TestCase):
+    def test_real_go_run_reports_slowest_tests_and_package_writes(self):
+        scripts = Path(__file__).resolve().parent
+        linux = Path('/proc/self/io').exists()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, text in FIXTURE.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            report, step = root / 'failures.txt', root / 'step.md'
+            wrapper = ['-exec', str(scripts / 'gate-test-io.py')] if linux else []
+            go = subprocess.Popen(['go', 'test', '-json', '-count=1', *wrapper, './disk', './slow'],
+                                  cwd=root, stdout=subprocess.PIPE)
+            env = dict(os.environ, GATE_FAILURE_REPORT=str(report), GITHUB_STEP_SUMMARY=str(step))
+            proof = subprocess.run([sys.executable, scripts / 'gate-test-output.py', './disk', './slow'],
+                                   stdin=go.stdout, env=env, capture_output=True, text=True, timeout=300)
+            go.stdout.close()
+            self.assertEqual(go.wait(timeout=60), 1)
+            self.assertEqual(proof.returncode, 1, proof.stderr)
+            self.assertEqual(report.read_text(), 'mycelium/disk: failed (TestFails)\n')
+            self.assertNotIn('gate-test-io:', proof.stdout)
+            summary = proof.stdout.split('\n== test cost ==\n')[1].splitlines()
+            self.assertEqual(step.read_text(), '```\n' + '\n'.join(summary) + '\n```\n')
+            self.assertEqual(summary[0], 'slowest 3 of 3 top-level tests (wall seconds; parallel tests overlap):')
+            self.assertRegex(summary[1], r'^ +0\.[3-9]\d?s  mycelium/slow TestSlow$')
+            if not linux:
+                self.assertEqual(len(summary), 4, proof.stdout)
+                return
+            self.assertIn('largest disk writes for 2 of 2 packages', summary[4])
+            disk, slow = summary[5:]
+            written = re.match(r' *([\d.]+) MiB written, .* mycelium/disk$', disk)
+            self.assertTrue(written and float(written[1]) >= 8, disk)
+            self.assertRegex(slow, r' 0\.\d MiB written, .* mycelium/slow$')
 
 
 if __name__ == '__main__':

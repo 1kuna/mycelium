@@ -109,6 +109,7 @@ submissions, keep the [job key](jobs.md#keyed-submission-and-cancellation).
 | One reusable instruction file per project | [Adapter](adapter.md) |
 | Software environments prepared on each machine | [Environments](environments.md) |
 | Input and output files, checkpoints | [Files](files.md) |
+| Reuse compiled Go packages across jobs | [Warm Go build cache](../skills/mycelium/references/go-cache.md) |
 | Model servers and helper processes | [Services](services.md) |
 | Priority, fairness and placement | [Scheduling](scheduling.md) |
 | Install as services, add machines, upgrade, recover | [Operations](operations.md) |

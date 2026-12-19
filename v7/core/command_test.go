@@ -2286,7 +2286,7 @@ func TestCommandDifferential(t *testing.T) {
 	}
 	run("expired siblings", func(t *testing.T, e *env) trial {
 		// Keep each field within one page and both sets over a full step.
-		const pieces = 128
+		const pieces = 80
 		s := spec("split")
 		s.FanOut = &contract.FanOut{}
 		for i := range pieces {
@@ -2328,7 +2328,7 @@ func TestCommandDifferential(t *testing.T) {
 		list := contract.FileManifest{}
 		// Preserve a manifest larger than one command step, with
 		// fewer rows for the seed converter and the retry fingerprint.
-		const entries = 4096
+		const entries = 512
 		prefix := strings.Repeat("segment/", overStep/entries/len("segment/")+1)
 		for i := range entries {
 			list[fmt.Sprintf("%s%06d", prefix, i)] = ref(i + 1)

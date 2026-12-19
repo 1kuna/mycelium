@@ -241,6 +241,11 @@ func TestReturnedCheckinMeasuresStaging(t *testing.T) {
 	large, small := putEvidence(20<<30), putEvidence(1<<30)
 	report.Evidence = &large
 
+	// Save the same committed grant once. Each returned writer installs
+	// it into an independent store before retiring and reopening.
+	snapshot := t.TempDir()
+	_, err := e.data.Save(ctx, snapshot)
+	must(t, err)
 	for _, tc := range []struct {
 		name             string
 		warm, fits, stop bool
@@ -252,7 +257,7 @@ func TestReturnedCheckinMeasuresStaging(t *testing.T) {
 		{name: "legacy-checkpoint", stop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := planCopy(t, e)
+			r := installPlanSnapshot(t, snapshot)
 			base, path := r.data.Current(), r.scratch
 			must(t, r.data.RetireWriter(ctx, base))
 			must(t, r.data.Close())

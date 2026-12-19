@@ -86,4 +86,4 @@ Test a restore before declaring `resumable`. A resume stays on the target that w
 
 [Holds and failure recovery](references/waiting.md) · [Pause, resume or cancel](references/control.md) · [Execution and ephemeral data](references/execution.md)
 
-[CLI and skill setup](setup-project.md) · [Model services](https://github.com/1kuna/mycelium/blob/main/docs/services.md) · [Fleet operations](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
+[CLI and skill setup](setup-project.md) · [Warm Go build cache](references/go-cache.md) · [Model services](https://github.com/1kuna/mycelium/blob/main/docs/services.md) · [Fleet operations](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)

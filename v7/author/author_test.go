@@ -315,6 +315,34 @@ func TestSmokeRunsTheFrozenEntryOffline(t *testing.T) {
 	}
 }
 
+func TestSmokeStagesSharedArchive(t *testing.T) {
+	smoketest.Require(t)
+	t.Chdir(project(t, "quickstart", false))
+	t.Setenv("COPYFILE_DISABLE", "1") // Keep macOS extended attributes out of the fixture.
+	if err := exec.Command("tar", "-czf", "seed.tar.gz", "-C", "examples/quickstart-input", "hello.txt").Run(); err != nil {
+		t.Fatal(err)
+	}
+	const adapter = "examples/quickstart.yaml"
+	b, err := os.ReadFile(adapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const shared = "        shared_inputs:\n            gocache: {local: seed.tar.gz, archive: tar.gz, unpacked_bytes: 64}\n"
+	entry := strings.Replace(string(b), "        checks:", shared+"        checks:", 1)
+	if err := os.WriteFile(adapter, []byte(entry), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Smoke(t.Context(), adapter, "", "", []string{"sh", "-c", `cmp hello.txt "$MYCE_INPUT_GOCACHE/hello.txt"`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(adapter, []byte(strings.Replace(entry, "unpacked_bytes: 64", "unpacked_bytes: 1", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Smoke(t.Context(), adapter, "", "", []string{"true"}); err == nil {
+		t.Fatal("smoke ignored the shared archive size limit")
+	}
+}
+
 func TestConcurrentFreezeReconcilesKey(t *testing.T) {
 	t.Chdir(project(t, "synth", true))
 	type result struct {
