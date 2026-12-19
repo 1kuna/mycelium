@@ -1258,16 +1258,17 @@ To measure command duration prediction, also set
 `MYCE_PLANNER_REPLAY_END_DIR` to a later closed projection of the same
 cluster. Use a pair a day apart, within record retention. The test reports
 mean absolute error in seconds for accepted attempts granted in the window.
-It compares opening history with history updated from observations ending
-strictly before each grant. Both use the recorded route. Newly predictable
+It compares opening history with history updated in queue ledger order.
+Only acceptances committed before a grant can teach that grant, even when
+timestamps arrive out of order. Both use the recorded route. Newly predictable
 runs have a separate count and error. Attempts already granted at the
 opening can teach later predictions and are counted separately.
 
 This evaluates the learner's base command duration. Device overlap
 adjustments, staging, queue delay and alternative placements require
-separate measurements. The replay checks the change in total observations
-against the rows in the requested window, including the durable count of
-folded records. An incomplete window fails before reporting error rates.
+separate measurements. The replay checks the observation sequence between
+the two projections and matches each accepted result to its grant and
+acceptance in the job ledger. Missing records fail the comparison.
 
 For CI, reproduce the smallest failing arrangement in `v7/plan` using the
 fixture builders from `cases_test.go`. Keep only the variants, resource

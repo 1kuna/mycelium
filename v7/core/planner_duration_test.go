@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -14,13 +15,48 @@ import (
 	"mycelium/v7/store"
 )
 
-// Use the grant's route and queue clock for prediction. The worker duration
-// is the label, never a feature. A first-root grant has no available prefix
-// at grant time, but its result can still teach later grants.
+// Queue-wide append counters survive retention. A completion can enter
+// writer admission with a timestamp older than an already committed grant.
+type replayCursor struct {
+	observations, ledger int64
+}
+
+func (c *replayCursor) read(v *paged.View) error {
+	for table, dest := range map[string]*int64{store.Observations: &c.observations, store.Ledger: &c.ledger} {
+		err := store.LookupRows(v, "sqlite_sequence", "name", table, func(row int64) error {
+			n, err := readInt(v, "sqlite_sequence", row, "seq")
+			*dest = n
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type replayRun struct {
-	at      time.Time
-	variant contract.Variant
-	result  contract.Observation
+	grant, accepted int64
+	variant         contract.Variant
+	result          contract.Observation
+}
+
+func (r *replayRun) readOrder(v *paged.View, a *store.Attempt) error {
+	return store.LookupRows(v, store.Ledger, "job", a.Ref.Job, func(row int64) error {
+		var e contract.LedgerEntry
+		if err := readWorkerJSON(v, store.Column(store.Ledger, row, "data"), &e); err != nil {
+			return err
+		}
+		if e.Attempt == a.Ref.Attempt && e.Kind == "state" {
+			switch {
+			case e.State == string(contract.StateRunning) && e.At.Equal(a.GrantedAt) && strings.HasPrefix(e.Reason, "granted:"):
+				r.grant = row
+			case e.State == string(contract.StateSucceeded) && e.At.Equal(r.result.At):
+				r.accepted = row
+			}
+		}
+		return nil
+	})
 }
 
 type durationErrors struct {
@@ -42,7 +78,7 @@ func (e durationErrors) String() string {
 	return fmt.Sprintf("%d known, MAE %.3fs", e.known, e.absolute/float64(e.known))
 }
 
-func replayDurations(t *testing.T, dir string, first paged.Root, from time.Time, baseline *learn.State, openingCount int) error {
+func replayDurations(t *testing.T, dir string, first paged.Root, from time.Time, baseline *learn.State, opening replayCursor) error {
 	return paged.ReadBackup(t.Context(), dir, func(v *paged.View) error {
 		last := v.Root()
 		if last.Cluster != first.Cluster || last.Sequence <= first.Sequence {
@@ -57,7 +93,7 @@ func replayDurations(t *testing.T, dir string, first paged.Root, from time.Time,
 			return errors.New("replay end must follow the starting clock")
 		}
 		var report durationReport
-		if err := report.read(v, from, until, baseline, openingCount); err != nil {
+		if err := report.read(v, baseline, opening); err != nil {
 			return err
 		}
 		t.Logf("duration window %s to %s, accepted %d, already granted %d, eligible %d, matched opening %s, matched rolling %s, newly predictable %s",
@@ -71,29 +107,22 @@ type durationReport struct {
 	frozen, rolling, newlyKnown durationErrors
 }
 
-func (r *durationReport) read(v *paged.View, from, until time.Time, baseline *learn.State, openingCount int) error {
-	var observations []contract.Observation
-	var runs []replayRun
-	var state struct{ Folded int64 }
-	if _, err := pagedRow(v, store.Settings, learnedSetting, &state); err != nil {
+func (r *durationReport) read(v *paged.View, baseline *learn.State, opening replayCursor) error {
+	var end replayCursor
+	if err := end.read(v); err != nil {
 		return err
 	}
-	total := state.Folded
-	err := planRows(v, store.Observations, func(pin *paged.View, row int64) error {
-		total++
-		// Skip historical recipes without opening their immutable records.
-		at, err := readInt(pin, store.Observations, row, "at")
-		if err != nil || at <= from.UnixNano() || at > until.UnixNano() {
-			return err
+	var runs []replayRun
+	seen := opening.observations
+	err := planRowsAfter(v, store.Observations, store.AfterRow(store.Observations, seen), func(pin *paged.View, row int64) error {
+		if row != seen+1 {
+			return fmt.Errorf("incomplete replay window: missing observation %d", seen+1)
 		}
+		seen = row
 		o, err := readObservation(v, pin, row)
 		if err != nil {
 			return err
 		}
-		if o.At.UnixNano() != at {
-			return fmt.Errorf("observation %d disagrees with its recorded time", row)
-		}
-		observations = append(observations, o)
 		if o.Outcome != contract.OutcomeAccepted {
 			return nil
 		}
@@ -110,52 +139,54 @@ func (r *durationReport) read(v *paged.View, from, until time.Time, baseline *le
 			a.Machine != o.Machine || a.VariantKey != o.Variant || a.GrantedAt.After(o.At) || a.GrantedAt.IsZero() {
 			return fmt.Errorf("observation %d has no matching accepted grant", row)
 		}
-		if !a.GrantedAt.After(from) {
-			r.earlier++
-			return nil
-		}
 		variant := contract.Variant{Target: a.Target, Cards: max(len(a.Devices), a.DeviceCount)}
 		if contract.VariantKeyOn(variant, o.Platform) != o.Variant || o.Work == "" || o.Run < 0 {
 			return fmt.Errorf("observation %d lacks comparable route timing", row)
 		}
-		runs = append(runs, replayRun{a.GrantedAt, variant, o})
+		run := replayRun{variant: variant, result: o}
+		if err := run.readOrder(v, &a.Attempt); err != nil {
+			return err
+		}
+		if run.grant <= 0 || run.accepted <= max(run.grant, opening.ledger) || run.accepted > end.ledger {
+			return fmt.Errorf("observation %d lacks ordered grant and acceptance evidence", row)
+		}
+		runs = append(runs, run)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	// Retention transfers a row to Folded in the same commit. Timestamp
-	// filtering alone cannot detect missing rows inside the replay window.
-	if delta := total - int64(openingCount); delta != int64(len(observations)) {
-		return fmt.Errorf("incomplete replay window: observation count changed by %d, found %d in range", delta, len(observations))
+	if seen != end.observations || end.ledger < opening.ledger {
+		return errors.New("incomplete replay window: counters disagree with retained history")
 	}
-	r.compare(baseline, runs, observations)
+	r.compare(baseline, runs, opening.ledger)
 	return nil
 }
 
-func (r *durationReport) compare(baseline *learn.State, runs []replayRun, observations []contract.Observation) {
-	slices.SortStableFunc(observations, func(a, b contract.Observation) int { return a.At.Compare(b.At) })
-	slices.SortStableFunc(runs, func(a, b replayRun) int { return a.at.Compare(b.at) })
+func (r *durationReport) compare(baseline *learn.State, runs []replayRun, opening int64) {
+	// Only accepted results advance the learner's command duration.
+	results := slices.Clone(runs)
+	slices.SortFunc(results, func(a, b replayRun) int { return cmp.Compare(a.accepted, b.accepted) })
+	slices.SortFunc(runs, func(a, b replayRun) int { return cmp.Compare(a.grant, b.grant) })
 	rolling := baseline.Clone()
 	for _, run := range runs {
-		// An equal timestamp cannot prove which transaction committed first.
-		n := 0
-		for n < len(observations) && observations[n].At.Before(run.at) {
-			n++
+		if run.grant <= opening {
+			r.earlier++
+			continue
 		}
-		if n > 0 {
-			rolling.Fold(observations[:n], nil)
-			observations = observations[n:]
+		for len(results) > 0 && results[0].accepted < run.grant {
+			rolling.Fold([]contract.Observation{results[0].result}, nil)
+			results = results[1:]
 		}
 		o := run.result
 		input := contract.EstimateInput{Job: o.Job, Work: o.Work}
 		m := contract.MachineView{ID: o.Machine, Inventory: contract.Inventory{Kind: o.Platform}}
-		opening := baseline.Estimate(input, run.variant, m).Duration
+		initial := baseline.Estimate(input, run.variant, m).Duration
 		latest := rolling.Estimate(input, run.variant, m).Duration
-		if opening == contract.Unknown {
+		if initial == contract.Unknown {
 			r.newlyKnown.add(latest, o.Run)
 		} else {
-			r.frozen.add(opening, o.Run)
+			r.frozen.add(initial, o.Run)
 			r.rolling.add(latest, o.Run)
 		}
 	}
@@ -164,24 +195,33 @@ func (r *durationReport) compare(baseline *learn.State, runs []replayRun, observ
 func TestReplayDurationCausality(t *testing.T) {
 	v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}}
 	run := func(job string, grant, end int) replayRun {
-		return replayRun{t0.Add(time.Duration(grant) * time.Second), v, contract.Observation{
+		return replayRun{int64(grant), int64(end), v, contract.Observation{
 			At: t0.Add(time.Duration(end) * time.Second), Job: job, Work: "same", Variant: contract.VariantKey(v),
 			Machine: "host", Outcome: contract.OutcomeAccepted, Run: time.Duration(end-grant) * time.Second,
 		}}
 	}
-	first, concurrent, later := run("a", 1, 11), run("b", 11, 30), run("c", 12, 26)
+	first, concurrent, later := run("a", 1, 11), run("b", 10, 30), run("c", 12, 26)
 	base := new(learn.State)
 	var report durationReport
-	report.compare(base, []replayRun{later, concurrent, first},
-		[]contract.Observation{concurrent.result, later.result, first.result})
+	// The first result was stamped before the concurrent grant, but
+	// committed after it. Only the later grant may learn from it.
+	first.result.At = t0.Add(9 * time.Second)
+	report.compare(base, []replayRun{later, concurrent, first}, 0)
 	if report.frozen.known != 0 || report.newlyKnown.known != 1 || report.newlyKnown.absolute != 4 || len(base.Routes) != 0 {
 		t.Fatalf("report %+v prior routes %d", report, len(base.Routes))
+	}
+	// A grant from the opening projection can teach later grants but
+	// cannot be scored using the history after its own grant.
+	report = durationReport{}
+	report.compare(base, []replayRun{first, later}, first.grant)
+	if report.earlier != 1 || report.newlyKnown.known != 1 || report.newlyKnown.absolute != 4 {
+		t.Fatalf("already running at opening: %+v", report)
 	}
 	// Compare both estimators on the same jobs once history exists.
 	prior := run("prior", -30, -10)
 	base.Fold([]contract.Observation{prior.result}, nil)
 	report = durationReport{}
-	report.compare(base, []replayRun{first, later}, []contract.Observation{first.result, later.result})
+	report.compare(base, []replayRun{first, later}, 0)
 	if report.frozen.known != 2 || report.rolling.known != 2 || report.frozen.absolute != 16 ||
 		report.rolling.absolute >= report.frozen.absolute || report.newlyKnown.known != 0 {
 		t.Fatalf("matched forecasts: %+v", report)
@@ -198,33 +238,40 @@ func TestReplayDurationProjection(t *testing.T) {
 	source.clock.Advance(time.Second)
 	from := source.clock.Now()
 	must(t, source.q.foldObservations(source.q.db, from))
-	for i := range 2 {
-		source.clock.Advance(time.Second)
-		source.submit(spec("compute"))
-		ref := source.start("m1", "s1")
-		if i == 1 {
-			must(t, source.complete("m1", "s1", ref, false, contract.OutcomeHostFault, nil))
-			source.clock.Advance(time.Second)
-			ref = source.start("m1", "s1")
-			if ref.Attempt != 2 {
-				t.Fatalf("want retried grant, got %+v", ref)
-			}
-		}
-		source.clock.Advance(time.Minute)
-		must(t, source.complete("m1", "s1", ref, true, contract.OutcomeAccepted, nil))
+	source.submit(spec("compute"))
+	first := source.start("m1", "s1")
+	source.clock.Advance(time.Minute)
+	source.submit(spec("compute"))
+	source.clock.Advance(time.Second)
+	second := source.start("m2", "s2")
+	// Recreate a completion stamped before the second grant but committed
+	// afterward. Neither of these commands could see a completed sibling.
+	source.clock.Advance(-time.Second)
+	must(t, source.complete("m1", "s1", first, true, contract.OutcomeAccepted, nil))
+	source.clock.Advance(time.Minute + time.Second)
+	must(t, source.complete("m2", "s2", second, true, contract.OutcomeAccepted, nil))
+	source.submit(spec("compute"))
+	ref := source.start("m1", "s1")
+	must(t, source.complete("m1", "s1", ref, false, contract.OutcomeHostFault, nil))
+	source.clock.Advance(time.Second)
+	ref = source.start("m1", "s1")
+	if ref.Attempt != 2 {
+		t.Fatalf("want retried grant, got %+v", ref)
 	}
+	source.clock.Advance(time.Minute)
+	must(t, source.complete("m1", "s1", ref, true, contract.OutcomeAccepted, nil))
 	e, _, _ := migrateCommands(t, source)
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		var report durationReport
 		var incomplete durationReport
-		err := incomplete.read(v, t0, source.clock.Now(), new(learn.State), 0)
+		err := incomplete.read(v, new(learn.State), replayCursor{})
 		if err == nil || !strings.Contains(err.Error(), "incomplete replay window") {
 			t.Fatalf("window missing a folded result: %v", err)
 		}
-		if err := report.read(v, from, source.clock.Now(), source.q.learned, 1); err != nil {
+		if err := report.read(v, source.q.learned, replayCursor{observations: 1}); err != nil {
 			return err
 		}
-		if report.accepted != 2 || report.earlier != 0 || report.newlyKnown.known != 1 || report.newlyKnown.absolute != 0 {
+		if report.accepted != 3 || report.earlier != 0 || report.newlyKnown.known != 1 || report.newlyKnown.absolute != 0 {
 			t.Fatalf("migrated history: %+v", report)
 		}
 		return nil

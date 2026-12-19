@@ -31,10 +31,11 @@ func TestPlannerReplay(t *testing.T) {
 	}
 	var snapshot contract.Snapshot
 	var root paged.Root
+	var opening replayCursor
 	var baseline contract.Estimator
 	var policy string
 	front := map[string]int{}
-	var recorded, openingCount int
+	var recorded int
 	err := paged.ReadBackup(t.Context(), dir, func(v *paged.View) error {
 		var history planHistory
 		if err := readJSON(v, planKey, &history); err != nil && !errors.Is(err, paged.ErrMissing) {
@@ -60,12 +61,17 @@ func TestPlannerReplay(t *testing.T) {
 		}
 		term := max(v.Root().Term, ready.Term, history.Term)
 		f := command.Facts{Term: term, Clock: now.UnixNano(), OpenedAt: ready.OpenedAt}
-		q, count, err := replayPlacement(v, f, os.Getenv("MYCE_PLANNER_REPLAY_MODE"))
+		q, err := replayPlacement(v, f, os.Getenv("MYCE_PLANNER_REPLAY_MODE"))
 		if err != nil {
 			return err
 		}
 		t.Logf("replicated placement: %t", q.legacyPlacement)
-		root, openingCount = v.Root(), count
+		root = v.Root()
+		if os.Getenv("MYCE_PLANNER_REPLAY_END_DIR") != "" {
+			if err := opening.read(v); err != nil {
+				return err
+			}
+		}
 		baseline = q.estimator
 		snapshot = q.snapshot()
 		fillEstimates(&snapshot, q.estimator)
@@ -89,7 +95,7 @@ func TestPlannerReplay(t *testing.T) {
 		if !ok {
 			t.Fatalf("cannot replay history from %T", baseline)
 		}
-		if err := replayDurations(t, end, root, snapshot.Now, history, openingCount); err != nil {
+		if err := replayDurations(t, end, root, snapshot.Now, history, opening); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -119,14 +125,14 @@ func TestPlannerReplay(t *testing.T) {
 		snapshot.Now.UTC().Format(time.RFC3339), fresh, len(snapshot.Machines), len(snapshot.Jobs), len(p.Ranked), len(p.Starts), len(p.Stops), recorded)
 }
 
-func replayPlacement(v *paged.View, f command.Facts, mode string) (*Queue, int, error) {
+func replayPlacement(v *paged.View, f command.Facts, mode string) (*Queue, error) {
 	if mode != "" && mode != "returned" && mode != "replicated" {
-		return nil, 0, errors.New("MYCE_PLANNER_REPLAY_MODE must be returned or replicated")
+		return nil, errors.New("MYCE_PLANNER_REPLAY_MODE must be returned or replicated")
 	}
 	e := &executor{returned: mode != "replicated"}
 	state, err := e.plannerAt(v, f.Term, true)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	// Use the same clock for machine freshness and resident preparation.
 	for _, m := range state.hosts {
@@ -140,14 +146,14 @@ func replayPlacement(v *paged.View, f command.Facts, mode string) (*Queue, int, 
 	q, execution, _ := e.controlPlanImage(state, f)
 	q.buildTiers = state.tiers
 	if err := materializeStagingKeys(v, q, state.keys, state.staging); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if e.returned {
 		if _, err := execution.prepareResidents(v, q, f, state.staging); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 	}
-	return q, state.observationCount, nil
+	return q, nil
 }
 
 func TestReplayPlacementMode(t *testing.T) {
@@ -157,7 +163,7 @@ func TestReplayPlacementMode(t *testing.T) {
 	f := workerChoices(e, 2)
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		for _, mode := range []string{"", "replicated"} {
-			q, _, err := replayPlacement(v, f, mode)
+			q, err := replayPlacement(v, f, mode)
 			if err != nil {
 				return err
 			}
