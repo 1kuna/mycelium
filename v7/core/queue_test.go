@@ -982,6 +982,17 @@ func TestPlannedStopsChargeNothing(t *testing.T) {
 	if e.stored(j.ID).PlannedStops != 4 {
 		t.Fatal("planned stops not counted")
 	}
+	page, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
+	must(t, err)
+	var stops int
+	for _, entry := range page.Entries {
+		if entry.State == string(contract.StateQueued) && entry.Reason == "planned: stop: rank" {
+			stops++
+		}
+	}
+	if stops != 4 {
+		t.Fatalf("retained %d rank stops, want 4", stops)
+	}
 }
 
 func TestScarceYieldSurvivesRestart(t *testing.T) {
@@ -1619,6 +1630,21 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 			if want {
 				offers++
 				continue
+			}
+			if short && limit == 2 {
+				page, err := e.q.Ledger(e.ctx, st.Job, 0, -1, 10)
+				must(t, err)
+				last := page.Entries[len(page.Entries)-1]
+				want := "cores: needs"
+				switch change {
+				case "ram-first":
+					want = "RAM is short"
+				case "ineligible-first":
+					want = "no variant"
+				}
+				if last.Attempt != 1 || !strings.Contains(last.Reason, want) {
+					t.Fatalf("withdrawal lost %q: %+v", want, last)
+				}
 			}
 			hs, err := e.q.HostState(e.ctx, st.Machine)
 			j := e.job(st.Job)

@@ -273,7 +273,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 			j.YieldTo = yieldedTo(a)
 		}
-		q.requeue(w, j, string(outcome)+": "+causeText(cause))
+		detail := causeText(cause)
+		if !q.legacyPlacement && cause == nil && a.Stop != nil {
+			detail = "stop: " + string(a.Stop.Cause)
+		}
+		q.requeue(w, j, string(outcome)+": "+detail)
 	}
 }
 

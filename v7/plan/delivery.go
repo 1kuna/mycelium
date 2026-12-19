@@ -90,21 +90,29 @@ func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64) bool 
 
 // Check charges only feasible first offers. The queue withdraws a refused
 // grant in the same transaction, leaving its room for the next grant.
+// The deficit goes into job history. Keep free-form worker diagnostics
+// out of that entry, including text retained from an earlier refusal.
 func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
 	r := grantRoute(m, j, &st)
 	v := *r.v
 	if detail := launchFailure(j.v, m.v, v); detail != "" {
-		return detail, false
+		return contract.ReasonLaunchFailure, false
 	}
 	if why := ruleOut(j.v, &v, m); why != "" {
 		return why, false
 	}
 	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
-		return retry.Reason, true
+		if j.v.LegacyPlan {
+			return retry.Reason, true
+		}
+		return contract.CauseDiskHeadroom, true
 	}
 	if retry, ok := j.v.RAMRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
-		return retry.Reason, false
+		if j.v.LegacyPlan {
+			return retry.Reason, false
+		}
+		return contract.CauseMemoryHeadroom, false
 	}
 	// Grants written before separate peaks were recorded still have
 	// their declared minimum, even though Expected holds the whole card.

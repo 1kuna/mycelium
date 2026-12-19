@@ -94,6 +94,10 @@ awaiting release under `release_pending`.
 
 ## Why an attempt ended
 
+Use `myce status JOB_ID --history` to trace repeated grants. A grant
+withdrawn before delivery spent no execution retry. Read its reason before
+attributing time to setup or the command.
+
 `execution_cause` names the operation, class and `code`, and `reason` says
 what happened in words.
 
