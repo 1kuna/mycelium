@@ -708,6 +708,15 @@ func TestCheckinAcknowledgementsDuringCommit(t *testing.T) {
 			!slices.Equal(replay.DeletionAcks, reply.DeletionAcks) || e.q.db.Seq() != base+2 {
 			t.Fatalf("replay: %+v %v, writes: %d", replay, err, e.q.db.Seq()-base)
 		}
+		// The worker drops both acknowledged receipts. Give the planner
+		// one busy round to refill, then resume idle check-ins.
+		c.Attempts = nil
+		for _, want := range []time.Duration{busyPeriod, idlePeriod} {
+			beat, err := e.q.Checkin(e.ctx, c)
+			if err != nil || beat.Period != want {
+				t.Fatalf("after release: period %v, want %v, err %v", beat.Period, want, err)
+			}
+		}
 	})
 }
 
