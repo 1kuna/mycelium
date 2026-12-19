@@ -79,6 +79,13 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 		p.admitPreparation(r.m, r.missing.Key, r.preparationDisk(), true)
 		if p.out.Prewarm[m.ID].Key == r.missing.Key {
 			p.out.PrewarmJobs[m.ID] = append(p.out.PrewarmJobs[m.ID], j.v.ID)
+			if j.v.ParityKinds != nil {
+				if p.out.PrewarmTargets == nil {
+					p.out.PrewarmTargets = make(map[string]contract.ExecutionTarget)
+				}
+				lane, _ := m.Inventory.Lane(r.v.Target)
+				p.out.PrewarmTargets[j.v.ID] = r.v.Target.On(lane.Kind)
+			}
 			demand := addDemand(p.out.PrewarmDemand[m.ID], j.v, r.v.MinScratch)
 			demand.Replaces = contract.OtherPreparation(m.Environments, r.missing.Key)
 			p.out.PrewarmDemand[m.ID] = demand

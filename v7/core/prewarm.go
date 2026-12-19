@@ -135,6 +135,14 @@ func (q *Queue) settleBuilds(w *txn) {
 			if (!q.legacyPlacement || len(q.policy.ClassAllow) > 0) && !q.policyAllows(j.Spec, id) {
 				continue
 			}
+			// Several jobs can share this build. Check the lane each selected
+			// before charging a retry, retaining logs or failing the job.
+			if !q.legacyPlacement && len(j.Spec.ExtensionCheck) == 0 {
+				kinds := productionKinds(q.approvals, j.Spec.Project, j.Spec.EffectiveClass(), q.extensionFor(j.Spec))
+				if !q.plan.PrewarmTargets[jid].ApprovedBy(kinds) {
+					continue
+				}
+			}
 			switch {
 			case fault != "":
 				j = w.job(jid)

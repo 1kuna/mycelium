@@ -266,14 +266,44 @@ func checkStagingWithdrawal(t *testing.T, parity bool) {
 		check()
 		must(t, m.memberOwner.(*terminalOwner).restoreProjections())
 		must(t, m.SetParity(ctx, approval, false))
+		s.Class = "experiment"
+		peer, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
+		must(t, err)
 		e.clock.Advance(time.Second)
 		must(t, m.Tick(ctx))
+		view, err := m.View(ctx)
+		must(t, err)
+		if target := view.Plan.PrewarmTargets[job.ID]; !target.MatchesKind(approval.Kind) {
+			t.Fatalf("missing approved build lane: %+v", target)
+		}
 		previous := offer.Details
 		offer = check()
 		if offer.Details == nil || *offer.Details == *previous || offer.Prefetch != job.ID {
 			t.Fatalf("missing staging after approval: %+v", offer)
 		}
 		must(t, m.FetchDetails(ctx, *offer.Details, io.Discard))
+		// A failed build can arrive before withdrawal and settle afterward.
+		if offer.PrepareID == "" || offer.PrepareKey == "" {
+			t.Fatal("missing build receipt")
+		}
+		report.Environments = map[string]contract.EnvironmentPreparation{
+			offer.PrepareKey: {PrepareID: offer.PrepareID, State: contract.EnvironmentFailed,
+				Cause: &contract.Cause{Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticHashMismatch}},
+		}
+		check()
+		must(t, m.SetParity(ctx, approval, true))
+		e.clock.Advance(time.Second)
+		must(t, m.Tick(ctx))
+		waiting, err := m.Job(ctx, job.ID)
+		must(t, err)
+		if waiting.Losses != 0 || waiting.State != contract.StateQueued {
+			t.Fatalf("withdrawn route spent a retry: state=%s losses=%d", waiting.State, waiting.Losses)
+		}
+		other, err := m.Job(ctx, peer.ID)
+		must(t, err)
+		if other.Losses != 1 {
+			t.Fatalf("shared failure should charge eligible peer exactly once: losses=%d", other.Losses)
+		}
 		return
 	}
 	_, err = m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
