@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	buildenv "mycelium/v7/env"
+	"mycelium/v7/internal/command"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -149,6 +150,50 @@ func TestAttachNotifyDuringFinish(t *testing.T) {
 	must(t, err)
 	if len(heads) != 1 || heads[0].Payload.JobID != j.ID || heads[0].Payload.State != "succeeded" {
 		t.Fatalf("delivery: %+v", heads)
+	}
+}
+
+func TestWaitAndCompletionPointToRetainedFailure(t *testing.T) {
+	e := newEnv(t)
+	e.blobs.add(ref(7))
+	s := spec("render")
+	s.KeepOnFailure = []contract.KeepFile{{Path: "diagnostic.txt"}}
+	j := e.submit(s)
+	attempt := e.start("m", "s")
+	exit := 1
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: attempt, Machine: "m", Session: "s",
+		ExitCode: &exit, Released: true, Run: time.Minute, Kept: contract.FileManifest{"diagnostic.txt": ref(7)}}))
+	must(t, e.q.SetReceiver(e.ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/hook"}))
+	_, err := e.q.AttachNotify(e.ctx, j.ID, contract.AttachNotifyRequest{Project: "p", Target: "done"})
+	must(t, err)
+	// A declaration alone does not prove a file was retained.
+	empty := e.submit(s)
+	must(t, e.complete("m", "s", e.start("m", "s"), false, "", nil))
+	e.reopen()
+	want := e.job(j.ID).KeptFileAction()
+	if want == "" {
+		t.Fatal("expected retained failure evidence")
+	}
+	exec, _, _ := migrateCommands(t, e)
+	applyEvent(t, exec, command.Event{Op: command.Plan}, workerChoices(exec, 2))
+	queues := []contract.Queue{e.q, readMember(t, e, exec)}
+	req := contract.WaitRequest{IDs: []string{empty.ID, j.ID}}
+	for _, q := range queues {
+		w, err := q.Wait(t.Context(), req)
+		must(t, err)
+		heads, _, err := q.CompletionHeads(t.Context(), e.clock.Now())
+		must(t, err)
+		if len(heads) != 1 || heads[0].Payload.Next != want || w.Jobs[1].Next != want || strings.Contains(w.Jobs[0].Next, "--attempt") {
+			t.Errorf("%T wait %+v, heads %+v, want %q only for %s", q, w.Jobs, heads, want, j.ID)
+		}
+	}
+	e.clock.Advance(e.cfg.FileRetention + time.Second)
+	for _, q := range queues {
+		w, err := q.Wait(t.Context(), req)
+		must(t, err)
+		if strings.Contains(w.Jobs[1].Next, "--attempt") {
+			t.Errorf("%T offered expired files: %+v", q, w.Jobs[1])
+		}
 	}
 }
 

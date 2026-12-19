@@ -800,7 +800,7 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	seq := q.lastSeq
 	q.evmu.Unlock()
 	q.mu.Unlock()
-	ids, err := waitForJobs(ctx, q.clock, q.Events, seq, r, reply)
+	ids, err := waitForJobs(ctx, q.clock, q.Events, seq, r, reply.WaitReply)
 	if err != nil {
 		return contract.WaitReply{}, err
 	}
@@ -809,9 +809,27 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	return q.finishWait(reply, err)
 }
 
-func (q *Queue) finishWait(reply contract.WaitReply, err error) (contract.WaitReply, error) {
+type waitSnapshot struct {
+	contract.WaitReply
+	// Only standalone waits defer attempt reads until after releasing q.mu.
+	diagnostics map[int]contract.AttemptRef
+}
+
+func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, error) {
 	ports := q.portAdvice
 	q.mu.Unlock()
+	if len(reply.diagnostics) > 0 {
+		err = q.db.Read(func(tx *store.Tx) error {
+			for i, ref := range reply.diagnostics {
+				action, err := retainedAction(tx, ref)
+				if err != nil {
+					return err
+				}
+				reply.Jobs[i].Next = action
+			}
+			return nil
+		})
+	}
 	if ports != nil {
 		for i := range reply.Jobs {
 			j := &reply.Jobs[i]
@@ -820,18 +838,38 @@ func (q *Queue) finishWait(reply contract.WaitReply, err error) (contract.WaitRe
 			}
 		}
 	}
-	return reply, err
+	return reply.WaitReply, err
 }
 
-func (q queueView) waitStates(ids []string, after map[string]uint64) (contract.WaitReply, bool, error) {
-	reply := contract.WaitReply{Jobs: []contract.WaitState{}}
+func (q *Queue) checkDiagnostics(j *store.Job) bool {
+	return j.State == contract.StateFailed && j.Diagnostic == "command_failed" && j.Attempt > 0 && !q.expired(j)
+}
+
+func retainedAction(tx *store.Tx, ref contract.AttemptRef) (string, error) {
+	var a store.Attempt
+	ok, err := tx.Get(store.Attempts, store.AttemptID(ref), &a)
+	if err != nil || !ok || len(a.Kept) == 0 {
+		return "", err
+	}
+	return ref.KeptFileAction(), nil
+}
+
+func (q queueView) waitStates(ids []string, after map[string]uint64) (waitSnapshot, bool, error) {
+	var reply waitSnapshot
+	reply.Jobs = make([]contract.WaitState, 0, len(ids))
 	moved := false
 	for _, id := range ids {
 		j, err := q.find(id)
 		if err != nil {
-			return contract.WaitReply{}, false, err
+			return waitSnapshot{}, false, err
 		}
 		s := q.waitState(j)
+		if q.pin == nil && s.Next == "" && len(j.Spec.KeepOnFailure) > 0 && q.checkDiagnostics(j) {
+			if reply.diagnostics == nil {
+				reply.diagnostics = make(map[int]contract.AttemptRef)
+			}
+			reply.diagnostics[len(reply.Jobs)] = contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
+		}
 		s.Spec = &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}
 		if a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]; a != nil {
 			s.StartedAt = a.StartedAt

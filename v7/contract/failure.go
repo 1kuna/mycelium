@@ -7,7 +7,12 @@ func (j Job) KeptFileAction() string {
 	if j.State != StateFailed || j.Attempt <= 0 || j.FilesExpired || len(j.KeptFiles[j.Attempt]) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("fetch retained diagnostics with myce result %s --attempt %d --out DIR", j.ID, j.Attempt)
+	return (AttemptRef{Job: j.ID, Attempt: j.Attempt}).KeptFileAction()
+}
+
+// KeptFileAction formats the retrieval command after a retained file is confirmed.
+func (ref AttemptRef) KeptFileAction() string {
+	return fmt.Sprintf("fetch retained diagnostics with myce result %s --attempt %d --out DIR", ref.Job, ref.Attempt)
 }
 
 // FailureAction is the recovery step shown in the CLI and delivered to the

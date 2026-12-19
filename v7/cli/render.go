@@ -179,7 +179,8 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 		}
 	}
 	for _, h := range slices.Sorted(maps.Keys(s.Hosts)) {
-		attention("host "+h+" is "+s.Hosts[h], "myce host status "+h)
+		host, _, _ := strings.Cut(h, "/")
+		attention("host "+h+" is "+s.Hosts[h], "myce host status "+host)
 	}
 	if d := s.Numbers.IdleWhileWaitingDefectSlotHours; d > 0 {
 		attention(fmt.Sprintf("idle while waiting: %.1f device or CPU pool hours with no legitimate reason", d), "myce status --sections idle")

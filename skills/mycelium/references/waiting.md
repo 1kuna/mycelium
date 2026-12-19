@@ -109,8 +109,9 @@ what happened in words.
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
   input, source, lock or working folder is the job's: it ends `failed`.
 - **Your command's exit:** Check `exit_code`. A command that redirects its
-  output can leave `myce logs` empty. If the failed attempt kept diagnostics,
-  follow the printed `myce result JOB_ID --attempt N --out DIR` command and
+  output can leave `myce logs` empty. When the failed command kept diagnostics,
+  `myce wait` and the completion webhook give the same next step. Run
+  `myce result JOB_ID --attempt N --out DIR` for that attempt and
   inspect [the files under kept/](results.md#keep-files-on-failure).
 
 ## Classes and preemption
