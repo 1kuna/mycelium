@@ -270,6 +270,17 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	return v
 }
 
+func needsProductionParity(class string, x *contract.Extension) bool {
+	return class == "production" && x != nil && x.ProductionParityRequired
+}
+
+func productionKinds(rows []contract.ParityApproval, project, class string, x *contract.Extension) []string {
+	if !needsProductionParity(class, x) {
+		return nil
+	}
+	return contract.ApprovedKinds(rows, project, "extension:"+x.Name)
+}
+
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
@@ -280,6 +291,9 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.Recheck = len(s.ExtensionCheck) > 0
 	v.CheckIdentity = s.CheckIdentity()
 	v.LegacyPlan = q.legacyPlacement
+	if !v.LegacyPlan && !v.Recheck {
+		v.ParityKinds = productionKinds(q.approvals, s.Project, s.EffectiveClass(), q.extensionFor(s))
+	}
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
 	// A save resumes on the target that wrote it and those its

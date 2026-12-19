@@ -309,6 +309,12 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 			return r
 		}
 	}
+	if target, missing := missingApproval(j.v, v, m); missing {
+		detail := fmt.Sprintf("missing production approval for %s/%s/%s", target.OS, target.Arch, target.Platform)
+		b := p.reason(contract.ReasonParityRequired, m.v.ID, nil, detail)
+		r.block = &b
+		return r
+	}
 	if v.UsesWheelImages() && !m.v.Inventory.WheelImages {
 		by := p.soon(m)
 		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for the worker to verify wheel image support")
@@ -697,12 +703,27 @@ func (r *route) startOr(t time.Time) time.Time {
 
 func clampBytes(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
+// Approval follows the concrete execution lane, including guest OS and architecture.
+func missingApproval(j *contract.JobView, v *contract.Variant, m *machine) (contract.ExecutionTarget, bool) {
+	if j.ParityKinds == nil {
+		return contract.ExecutionTarget{}, false
+	}
+	lane, ok := m.v.Inventory.Lane(v.Target)
+	target := v.Target.On(lane.Kind)
+	return target, !ok || !target.ApprovedBy(j.ParityKinds)
+}
+
 // ruleOut is the hard-fact veto list that rules a machine out for a variant
 // for good (spec §2.4 item 2), or, for a failed qualification check, until a
 // fingerprint, the digest or an explicit check decides it again. Withheld machines (off, silent, lending off,
 // owner pressure, a short disk) are blocks, not rule-outs.
 func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 	why, _ := requirements(jv, v, m, false)
+	if why == "" {
+		if _, missing := missingApproval(jv, v, m); missing {
+			return contract.ReasonParityRequired
+		}
+	}
 	return why
 }
 

@@ -791,6 +791,7 @@ type JobView struct {
 	MemoryWork    WorkKey
 	RAMLimit      uint64 `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
+	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
 	LegacyPlan    bool          `json:"-"`          // preserve committed replicated placement decisions
 	PriceInputs   bool          `json:",omitempty"` // false during replay of legacy placement decisions
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie

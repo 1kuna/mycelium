@@ -437,6 +437,7 @@ type CheckinReply struct {
 // WorkerDetails can be fetched ahead of the next check-in. A start,
 // stop, release or preparation order always comes from a bound reply.
 type WorkerDetails struct {
+	ParityGeneration    uint64             `json:"parity_generation,omitempty"`
 	PolicyRevision      uint64             `json:"policy_revision,omitempty"` // plan that authorized the deferred recipe
 	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
 	Machine             string             `json:"machine"`

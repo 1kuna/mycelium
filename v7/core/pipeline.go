@@ -290,7 +290,11 @@ func (d decision) pullPipeline(ctx context.Context, r contract.PipelinePull) (co
 	}
 	reply.Drain = reply.Drain || !unfinished
 	// Finish leases already issued here before retiring the resident.
-	reply.Drain = reply.Drain || !held && !q.policyAllows(resident.Spec, r.Machine)
+	if !held && !reply.Drain {
+		s := resident.Spec
+		kinds := productionKinds(q.approvals, s.Project, s.EffectiveClass(), q.extensionFor(s))
+		reply.Drain = !q.policyAllows(s, r.Machine) || !a.Target.ApprovedBy(kinds)
+	}
 	if r.Observe || reply.Drain || len(reply.Tasks) > 0 {
 		return reply, nil
 	}

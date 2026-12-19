@@ -180,10 +180,15 @@ func TestReturnedMemberProjectClassPolicy(t *testing.T) {
 }
 
 func TestReturnedMemberProjectClassStaging(t *testing.T) {
+	t.Run("policy", func(t *testing.T) { checkStagingWithdrawal(t, false) })
+	t.Run("parity", func(t *testing.T) { checkStagingWithdrawal(t, true) })
+}
+
+func checkStagingWithdrawal(t *testing.T, parity bool) {
 	ctx := t.Context()
 	e := newEnv(t)
 	open, generation := returnedMemberFixture(t, e.cfg)
-	m, _ := open()
+	m, closeMember := open()
 	report := workerRound(1)
 	report.Prewarm, report.PrewarmReceipts = true, true
 	report.ControlBytes, report.TerminalGeneration = contract.ControlBytes, generation.Generation
@@ -211,6 +216,11 @@ func TestReturnedMemberProjectClassStaging(t *testing.T) {
 	// Force recipe delivery through the deferred details endpoint.
 	bundle.Files["requirements.txt"] = bytes.Repeat([]byte("# synthetic dependency metadata\n"), contract.ControlBytes/24)
 	bundle.Files["extension.yaml"] = bytes.ReplaceAll(bundle.Files["extension.yaml"], []byte("platform: cpu"), []byte("platform: cuda"))
+	approval := contract.ParityApproval{Project: "p", Work: "extension:shared", Kind: "cuda", Evidence: "comparison"}
+	if parity {
+		addAlternateArchitecture(bundle)
+		must(t, m.SetParity(ctx, approval, false))
+	}
 	_, err := m.AddExtension(ctx, bundle)
 	must(t, err)
 	s := spec()
@@ -234,6 +244,38 @@ func TestReturnedMemberProjectClassStaging(t *testing.T) {
 	}
 
 	must(t, m.FetchDetails(ctx, *offer.Details, io.Discard))
+	if parity {
+		must(t, m.SetParity(ctx, approval, true))
+		var stale bytes.Buffer
+		if err := m.FetchDetails(ctx, *offer.Details, &stale); !errors.Is(err, contract.ErrStale) || stale.Len() != 0 {
+			t.Fatalf("recipe after parity removal: bytes=%d err=%v", stale.Len(), err)
+		}
+		if old := check(); old.PrepareKey != "" || old.Prefetch != "" || old.Recipe != nil {
+			t.Fatalf("stale staging after parity removal: %+v", old)
+		}
+		e.clock.Advance(time.Second)
+		must(t, m.Tick(ctx))
+		if blocked := check(); blocked.PrepareKey != "" || blocked.Prefetch != "" || blocked.Recipe != nil {
+			t.Fatalf("unapproved staging after replan: %+v", blocked)
+		}
+		closeMember()
+		m, _ = open()
+		if err := m.FetchDetails(ctx, *offer.Details, io.Discard); !errors.Is(err, contract.ErrStale) {
+			t.Fatalf("stale recipe after restart: %v", err)
+		}
+		check()
+		must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+		must(t, m.SetParity(ctx, approval, false))
+		e.clock.Advance(time.Second)
+		must(t, m.Tick(ctx))
+		previous := offer.Details
+		offer = check()
+		if offer.Details == nil || *offer.Details == *previous || offer.Prefetch != job.ID {
+			t.Fatalf("missing staging after approval: %+v", offer)
+		}
+		must(t, m.FetchDetails(ctx, *offer.Details, io.Discard))
+		return
+	}
 	_, err = m.SetPolicy(ctx, []byte(classMachinePolicy), 0)
 	must(t, err)
 	// Replicated plans omit the stamp without class restrictions. Their
@@ -271,5 +313,87 @@ func TestReturnedMemberProjectClassStaging(t *testing.T) {
 	must(t, replicated.streamDetails(ctx, *offer.Details, io.Discard))
 	if err := m.FetchDetails(ctx, *offer.Details, io.Discard); !errors.Is(err, contract.ErrStale) {
 		t.Fatalf("returned queue accepted unstamped recipe after policy change: %v", err)
+	}
+}
+
+func addAlternateArchitecture(bundle contract.Extension) {
+	doc := bundle.Files["extension.yaml"]
+	variant := doc[bytes.Index(doc, []byte("  - target:")):]
+	bundle.Files["extension.yaml"] = append(doc, bytes.ReplaceAll(variant, []byte("amd64"), []byte("arm64"))...)
+}
+
+func TestReturnedProductionParity(t *testing.T) {
+	ctx := t.Context()
+	e := newEnv(t)
+	open, generation := returnedMemberFixture(t, e.cfg)
+	m, closeMember := open()
+	worker := workerRound(1)
+	worker.ControlBytes, worker.TerminalGeneration = contract.ControlBytes, generation.Generation
+	check := func() contract.CheckinReply {
+		t.Helper()
+		worker.Sample.At, worker.Sample.Sequence = e.clock.Now(), worker.Round
+		reply, err := m.Checkin(ctx, worker)
+		must(t, err)
+		worker.Round++
+		worker.Inventory = nil
+		return reply
+	}
+	check()
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	bundle := demandBundle(1)
+	addAlternateArchitecture(bundle)
+	_, err := m.AddExtension(ctx, bundle)
+	must(t, err)
+	submit := func(class string) string {
+		t.Helper()
+		s := spec()
+		s.Class, s.Extension = class, "shared@1"
+		s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
+		j, err := m.Submit(ctx, contract.SubmitRequest{Spec: s})
+		must(t, err)
+		return j.ID
+	}
+	id := submit("production")
+	replan := func() contract.Plan {
+		t.Helper()
+		e.clock.Advance(time.Second)
+		must(t, m.Tick(ctx))
+		view, err := m.View(ctx)
+		must(t, err)
+		return view.Plan
+	}
+	approval := contract.ParityApproval{Project: "p", Work: "extension:shared", Kind: "arm", Evidence: "comparison"}
+	must(t, m.SetParity(ctx, approval, false))
+	if p := replan(); p.Reasons[id].Code != contract.ReasonParityRequired || len(p.Starts) != 0 {
+		t.Fatalf("wrong architecture admitted: %+v", p)
+	}
+	approval.Kind = "linux,x86,cpu"
+	must(t, m.SetParity(ctx, approval, false))
+	if p := replan(); len(p.Starts) != 1 || p.Starts[0].Job != id {
+		t.Fatalf("approval failed to wake queued work: %+v", p)
+	}
+	offer := check()
+	if len(offer.Offers) != 1 || offer.Offers[0].Ref.Job != id {
+		t.Fatalf("missing launch offer: %+v", offer)
+	}
+	must(t, m.SetParity(ctx, approval, true))
+	fetch := contract.LaunchRequest{Machine: worker.Machine, Session: worker.Session, Ledger: worker.Ledger, Version: offer.Offers[0]}
+	if err := m.FetchLaunch(ctx, fetch, io.Discard); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("launch fetched after parity withdrawal: %v", err)
+	}
+	replicated := &executor{data: m.exec.data}
+	must(t, replicated.streamLaunch(ctx, fetch.Machine, fetch.Session, fetch.Ledger, fetch.Version, 0, io.Discard))
+	worker.Staged = offer.Offers
+	if start := find(check(), contract.ActStart); start != nil {
+		t.Fatalf("stale start after withdrawal: %+v", start)
+	}
+	worker.Staged = nil
+	closeMember()
+	m, _ = open()
+	check()
+	must(t, m.memberOwner.(*terminalOwner).restoreProjections())
+	experiment := submit("experiment")
+	if p := replan(); len(p.Starts) != 1 || p.Starts[0].Job != experiment || p.Reasons[id].Code != contract.ReasonParityRequired {
+		t.Fatalf("restart or non-production eligibility: %+v", p)
 	}
 }

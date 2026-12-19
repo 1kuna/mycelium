@@ -386,7 +386,7 @@ func (f *readerAudit) readTransfer(v *paged.View, rec paged.Record, id string) {
 			return
 		}
 		read := func(fn func(*paged.View) error) error { return fn(v) }
-		err = readLaunch(read, h.Machine, h.Session, h.Ledger, version, 0, io.Discard)
+		err = readLaunch(read, h.Machine, h.Session, h.Ledger, version, 0, io.Discard, true)
 		// A stop, completion or rebind invalidates the advertisement.
 		if err != nil && !errors.Is(err, contract.ErrStale) {
 			f.add(version.Ref.Job, "FetchLaunch", err)

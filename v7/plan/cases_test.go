@@ -2102,6 +2102,42 @@ func TestOpaquePreparationFailureWaitsForWorkerRepair(t *testing.T) {
 	}
 }
 
+func TestProductionParityOnConcreteKind(t *testing.T) {
+	m := node("a", 8, 32, card{"cuda:0", "cuda", 16})
+	j := cardJob("render", "cuda", 1, 1, 1, 4)
+	j.Class = "production"
+	j.Variants[0].Target.Arch = ""
+	s := snapshot([]contract.MachineView{m}, j)
+	s.Jobs[0].ParityKinds = []string{"linux,x86,cuda"}
+	st := startOf(planChecked(t, s), j.ID)
+	if st == nil {
+		t.Fatal("approved execution kind did not start")
+	}
+	for _, kinds := range [][]string{{}, {"linux/arm64/cuda", "cpu"}} {
+		s.Jobs[0].ParityKinds = kinds
+		p := planChecked(t, s)
+		r := p.Reasons[j.ID]
+		if len(p.Starts) != 0 || r.Code != contract.ReasonParityRequired || r.Owner != contract.OwnerYou ||
+			!strings.Contains(r.Detail, "linux/amd64/cuda") || !strings.Contains(r.Next, "myce parity add") {
+			t.Fatalf("missing production approval: %+v", r)
+		}
+		if why, _ := NewDelivery(t0, s.Policy, m, s.Jobs).Check(*st); why != contract.ReasonParityRequired {
+			t.Fatalf("withdrawn approval before first delivery: %q", why)
+		}
+	}
+	peer := node("b", 8, 32, card{"cuda:0", "cuda", 16})
+	peer.Inventory.Kind.Arch = "arm64"
+	peer.Off = "maintenance"
+	s.Machines = append(s.Machines, peer)
+	if r := planChecked(t, s).Reasons[j.ID]; r.Code != contract.ReasonMachineOff || r.Machine != peer.ID {
+		t.Fatalf("approval request hid maintenance on approved machine: %+v", r)
+	}
+	s.Machines[1].Off = ""
+	if st := startOf(planChecked(t, s), j.ID); st == nil || st.Machine != peer.ID {
+		t.Fatalf("expected start on approved peer, got %+v", st)
+	}
+}
+
 func TestExtensionDeviceHold(t *testing.T) {
 	m := node("a", 8, 32, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
 	m.Inventory.Devices[0].Identity = "left"

@@ -73,6 +73,7 @@ type Queue struct {
 	machines     map[string]*machine
 	exts         map[string]contract.Extension // by digest
 	latestExt    map[string]string             // extension name -> most recently registered digest
+	approvals    []contract.ParityApproval
 	policy       contract.Policy
 	policyDoc    store.PolicyDoc
 	usage        map[string]store.Use
@@ -430,6 +431,11 @@ func (q *Queue) load(tx *store.Tx) error {
 	if err := q.loadObservations(tx); err != nil {
 		return err
 	}
+	approvals, err := loadApprovals(tx)
+	if err != nil {
+		return err
+	}
+	q.approvals = approvals
 	var doc store.PolicyDoc
 	if _, err := tx.Get(store.Policies, "policy", &doc); err != nil {
 		return err

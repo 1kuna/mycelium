@@ -1,5 +1,11 @@
 package plan
 
+import (
+	"slices"
+
+	"mycelium/v7/contract"
+)
+
 // prefetch names, for each worker, the highest-ranked waiting job the plan
 // expects there, fenced or most likely, whose cached inputs the worker
 // lacks. The worker stages them while the job waits, so it starts with
@@ -23,6 +29,12 @@ func (p *pass) prefetch() {
 		// During retry cleanup the reason names the previous custodian,
 		// which may no longer be eligible to stage this job.
 		if p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" {
+			continue
+		}
+		if j.v.ParityKinds != nil && !slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool {
+			_, missing := missingApproval(j.v, &v, m)
+			return !missing
+		}) {
 			continue
 		}
 		have := cached[m]

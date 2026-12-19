@@ -407,16 +407,27 @@ func (m *Member) SetParity(ctx context.Context, p contract.ParityApproval, remov
 func (m *Member) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
 	out := []contract.ParityApproval{}
 	err := m.read(ctx, func(v *paged.View) error {
-		return planRows(v, store.Parity, func(pin *paged.View, row int64) error {
-			var p contract.ParityApproval
-			if err := readWorkerJSON(pin, store.Column(store.Parity, row, "data"), &p); err != nil {
-				return err
-			}
-			out = append(out, p)
-			return nil
-		})
+		var err error
+		out, err = readApprovals(v)
+		return err
 	})
 	return out, err
+}
+
+func readApprovals(v *paged.View) ([]contract.ParityApproval, error) {
+	out := []contract.ParityApproval{}
+	for after := (paged.Key{}); ; {
+		row, more, err := store.NextRow(v, store.Parity, after)
+		if err != nil || !more {
+			return out, err
+		}
+		var p contract.ParityApproval
+		if err := readWorkerJSON(v, store.Column(store.Parity, row, "data"), &p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+		after = store.AfterRow(store.Parity, row)
+	}
 }
 
 var _ contract.WorkerAPI = (*Member)(nil)
