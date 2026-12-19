@@ -183,6 +183,18 @@ func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 	if len(mixed.Starts) != 2 || mixed.Starts[0].Machine != peer.ID {
 		t.Fatalf("expected fastest placement preserving both starts: %+v", mixed.Starts)
 	}
+	// The peer on card zero should finish before the urgent job's
+	// command begins. Setup plus a solo run beats the other host.
+	known(&resident, occupied.ID, 0, 8*time.Second, time.Second, 1)
+	known(&urgent, peer.ID, 0, 26*time.Second, time.Second, 1)
+	key := contract.RouteKey{Machine: occupied.ID}
+	estimate := urgent.Estimates[key]
+	estimate.Setup = 10 * time.Second
+	urgent.Estimates[key] = estimate
+	mixed = planChecked(t, snapshot([]contract.MachineView{occupied, peer}, resident, urgent, scarce))
+	if len(mixed.Starts) != 2 || mixed.Starts[0].Machine != occupied.ID || mixed.Starts[0].Devices[0] != "cuda:0" || startOf(mixed, scarce.ID) == nil {
+		t.Fatalf("lost faster route or pinned start during setup: %+v", mixed.Starts)
+	}
 	// Snapshot after a restart. One process finished, leaving its peer on card zero.
 	for i := 1; i < 4; i++ {
 		run(&m, &jobs[i], t0, p.Starts[i].Devices...)
@@ -347,6 +359,71 @@ func TestHolderAfterSharedPeerLeaves(t *testing.T) {
 			i := slices.IndexFunc(holders, func(h *holder) bool { return h.a.Ref.Job == running.ID })
 			if i < 0 || !holders[i].end.Equal(t0.Add(tc.want)) {
 				t.Errorf("wrong remaining duration for %+v: %+v", tc, holders)
+			}
+		}
+	})
+	t.Run("short peer finishes during setup", func(t *testing.T) {
+		for _, delay := range []time.Duration{8 * time.Second, 10 * time.Second} {
+			for _, reverse := range []bool{false, true} {
+				host := node("a", 8, 64, card{"cuda:0", "cuda", 24})
+				host.SetupPermits = 3
+				slow := cardJob("slow", "cuda", 1, 1, 2, 6)
+				setup := e
+				setup.Setup = delay
+				slow.Estimates = map[contract.RouteKey]contract.Estimate{key: setup}
+				jobs := []contract.JobView{j, slow}
+				if reverse {
+					slices.Reverse(jobs)
+				}
+				s := snapshot([]contract.MachineView{host}, slices.Clone(jobs)...)
+				p := newPass(&s)
+				room := p.byID[host.ID]
+				for i := range jobs {
+					job := &jobs[i]
+					r := p.routeNow(p.jobs[job.ID], 0, room)
+					if r.est.Duration != e.DeviceTiming.Solo {
+						t.Errorf("%s setup %v: priced %v with no command overlap", job.ID, delay, r.est.Duration)
+					}
+					p.take(r, r.devices)
+					run(&host, job, t0, "cuda:0")
+					if job.ID == slow.ID {
+						job.Running.Launching = true
+						job.Running.ForecastStart = t0.Add(delay)
+						host.Running[i] = *job.Running
+					}
+				}
+				replan := snapshot([]contract.MachineView{host}, jobs...)
+				for _, m := range []*machine{room, newPass(&replan).byID[host.ID]} {
+					for _, h := range m.holders {
+						if got := h.end.Sub(h.start); got != e.DeviceTiming.Solo {
+							t.Errorf("%s setup %v reverse %v: forecast %v, want solo", h.jobID(), delay, reverse, got)
+						}
+					}
+				}
+			}
+		}
+	})
+	t.Run("third grant extends the first command into the next", func(t *testing.T) {
+		host := node("a", 8, 64, card{"cuda:0", "cuda", 24})
+		host.SetupPermits = 3
+		slow := cardJob("slow", "cuda", 1, 1, 2, 6)
+		setup := e
+		setup.Setup = 10 * time.Second
+		slow.Estimates = map[contract.RouteKey]contract.Estimate{key: setup}
+		third := cardJob("third", "cuda", 1, 1, 2, 6)
+		known(&third, host.ID, 0, 6*time.Second, time.Second, 1)
+		s := snapshot([]contract.MachineView{host}, slow, j, third)
+		p := newPass(&s)
+		room := p.byID[host.ID]
+		for _, job := range s.Jobs {
+			r := p.routeNow(p.jobs[job.ID], 0, room)
+			p.take(r, r.devices)
+		}
+		// The third command ends before slow starts, but it slows
+		// the first one enough to overlap slow's launch.
+		for _, h := range room.holders {
+			if h.jobID() == slow.ID && h.end.Sub(h.start) != e.DeviceTiming.Shared {
+				t.Fatalf("later command missed its revised peer: %+v", h)
 			}
 		}
 	})
