@@ -113,6 +113,9 @@ func (q queueView) completionHeads(now time.Time) (completionBatch, error) {
 	var out completionBatch
 	err := q.read(func(tx *store.Tx) error {
 		selected, next, err := tx.CompletionHeads(now, retention)
+		if err != nil {
+			return err
+		}
 		out.nextRetry = next
 		for _, head := range selected {
 			job := q.record(&head.Job)
@@ -124,7 +127,7 @@ func (q queueView) completionHeads(now time.Time) (completionBatch, error) {
 			}
 			out.heads = append(out.heads, job.Completion(head.Outcome, head.Job.FinishedAt.Add(min(retention, contract.WebhookRetention))))
 		}
-		return err
+		return nil
 	})
 	return out, err
 }
