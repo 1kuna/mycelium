@@ -122,6 +122,10 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 			r.card = clampBytes(1 + (need-1)/uint64(r.width))
 		}
 	}
+	r.loadFailedSets()
+	if r.failedSet(st.Devices) {
+		return contract.CauseQualificationFailed, false
+	}
 	lane, _ := m.v.Inventory.Lane(v.Target)
 	for _, dev := range m.devices {
 		if dev.off == "" && lane.DeviceFor(v, *dev.d, j.v.PinDevice) && slices.Contains(st.Devices, dev.d.ID) {

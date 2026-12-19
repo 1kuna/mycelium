@@ -940,6 +940,17 @@ func TestQualificationAcrossActivations(t *testing.T) {
 	}
 	verify(true)
 
+	other.Devices, other.PrivateRoot = []contract.Device{peer, card}, t.TempDir()
+	if _, err := c.Prepare(t.Context(), other); !errors.Is(err, ErrQualification) {
+		t.Fatalf("collective check: %v", err)
+	}
+	collective := variant
+	collective.Cards = 2
+	wantPair := contract.FailedKey(collective) + `/["fake:0","fake:1"]`
+	if got := c.AttemptFailures(inv); !slices.Equal(got, []string{wantFailure, wantPair}) {
+		t.Fatalf("single and collective failures: %v", got)
+	}
+
 	// Concurrent first uses of another activation share a single verdict.
 	before := len(runner.started())
 	activation := contract.Activation{Dir: t.TempDir()}

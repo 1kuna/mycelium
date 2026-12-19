@@ -1794,6 +1794,9 @@ func (ch check) readyKey(prefix string) string {
 			return key + "/" + id
 		}
 	}
+	if len(ch.Devices) > 1 && prefix == "check_failed:" {
+		return key + "/" + contract.CheckDeviceSet(slices.Collect(maps.Keys(ch.Devices)))
+	}
 	return key
 }
 

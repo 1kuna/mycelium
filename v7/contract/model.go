@@ -490,6 +490,14 @@ func FailedKey(v Variant) string {
 	return "check_failed:" + v.Extension + "/" + VariantKey(v)
 }
 
+// CheckDeviceSet identifies a collective check regardless of allocation order.
+func CheckDeviceSet(ids []string) string {
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	key, _ := json.Marshal(sorted)
+	return string(key)
+}
+
 // FailedDevice applies only to single-card checks. An explicit recheck
 // can replace the failed receipt.
 func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
