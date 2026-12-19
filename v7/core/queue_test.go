@@ -1090,11 +1090,12 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	consumer := spec("use")
 	consumer.After = &contract.PieceDependency{Job: pj.ID, Piece: "a", Outputs: map[string]string{"in.txt": "out.txt"}}
 	cj := e.submit(consumer)
-	if got := e.job(cj.ID); got.Dependency == nil || got.Dependency.State != "blocked" {
+	if got := e.job(cj.ID); got.Dependency == nil || got.Dependency.State != "blocked" || got.Dependency.ReadyAt != nil {
 		t.Fatalf("consumer not blocked: %+v", got.Dependency)
 	}
 	e.blobs.add(ref(7))
 	pieceA := pj.FanOut.Children[0]
+	e.clock.Advance(time.Second)
 	for i := 0; i < 3 && e.job(pj.ID).State != contract.StateSucceeded; i++ {
 		r := e.start("m1", "s1")
 		code := 0
@@ -1120,6 +1121,12 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 		if got.Dependency.State == "ready" && got.Dependency.Files["in.txt"] != ref(7) {
 			t.Fatalf("mapped files %+v", got.Dependency.Files)
 		}
+	}
+	e.clock.Advance(time.Second)
+	e.reopen()
+	accepted := e.job(pieceA).FinishedAt
+	if ready := e.job(cj.ID).Dependency.ReadyAt; ready == nil || accepted == nil || !ready.Equal(*accepted) {
+		t.Fatalf("dependency ready at %v, piece accepted at %v", ready, accepted)
 	}
 	if got := e.job(pj.ID); got.State != contract.StateSucceeded || len(got.OutputRefs) != 2 || got.OutputRefs["a/out.txt"] != ref(7) {
 		t.Fatalf("parent %s outputs %v", got.State, got.OutputRefs)
@@ -4700,6 +4707,11 @@ func TestEphemeralDependentPieceAbandonedAttemptReceipt(t *testing.T) {
 	e.blobs.add(ref(7))
 	up := e.start("m1", "s")
 	must(t, e.complete("m1", "s", up, true, "", contract.FileManifest{"out.txt": ref(7)}))
+	for _, id := range []string{pj.ID, child} {
+		if ready := e.job(id).Dependency.ReadyAt; ready == nil || !ready.Equal(e.clock.Now()) {
+			t.Fatalf("%s missing inherited binding time: %v", id, ready)
+		}
+	}
 	e.checkin("m1", "s")
 	e.tick()
 	d := find(e.checkin("m1", "s"), contract.ActStart)

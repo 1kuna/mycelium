@@ -591,7 +591,7 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		ResumeFiles: &contract.FileCheckpoint{Generation: gen, Files: contract.FileManifest{"generation-2/w": ref}},
 		Checkpoint:  "", Pause: &contract.JobPause{Reason: "hold", Until: &at, Parent: "p"}, PauseRevision: 1,
 		Copies:            []contract.AttemptCopy{{Attempt: 1, Machine: "m0", Session: "s0", Progress: 1, ReleaseConfirmed: true}},
-		Dependency:        &contract.DependencyState{Job: "producer", Piece: "a", State: "ready", Execution: contract.AttemptRef{Job: "producer", Attempt: 1}, Files: contract.FileManifest{"in": ref}},
+		Dependency:        &contract.DependencyState{Job: "producer", Piece: "a", State: "ready", ReadyAt: &at, Execution: contract.AttemptRef{Job: "producer", Attempt: 1}, Files: contract.FileManifest{"in": ref}},
 		FanOut:            &contract.FanOutState{Next: 1, Children: []string{"c1"}},
 		Batch:             &contract.BatchState{Parent: "p", Pieces: []contract.FanOutPiece{{Key: "a"}}, Concurrency: 1},
 		Cancellation:      &contract.Cancellation{JobID: &id, Project: "p", SubmissionKey: &key, State: "cancelled", WillNotRun: true, Release: &release, AcknowledgedAt: &at},

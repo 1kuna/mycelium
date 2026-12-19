@@ -722,6 +722,7 @@ func (s *jobStep) resolve(j *pagedJob, validate bool) (string, error) {
 	}
 	var missing *paged.Key
 	q := s.local(&j.Job)
+	q.legacyPlacement = !s.req.returned
 	w, err := s.stage(q, func(w *txn) error {
 		w.rows = rows
 		if validate {

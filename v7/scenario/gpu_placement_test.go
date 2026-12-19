@@ -78,7 +78,7 @@ func TestGPUPlacement(t *testing.T) {
 		head := f.submit(big)
 		f.until("big job waits for both cards", func() bool {
 			h := f.job(head.ID).Hold
-			return h != nil && h.Kind == contract.ReasonWaitingForRoom && strings.Contains(h.Detail, "2 free cuda cards")
+			return h != nil && h.Kind == contract.ReasonWaitingForRoom && strings.Contains(h.Detail, "needs capacity on 2 cuda cards")
 		})
 		for _, name := range []string{"backfill-1", "backfill-2", "backfill-3"} {
 			f.clock.Advance(time.Second)
