@@ -726,6 +726,12 @@ func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return 
 // It must be able to exit normally after the stale tree has been drained.
 func unrelatedSession(t *testing.T) int {
 	t.Helper()
+	pid, _ := sessionLeader(t)
+	return pid
+}
+
+func sessionLeader(t *testing.T) (int, func()) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, "cat")
@@ -737,13 +743,47 @@ func unrelatedSession(t *testing.T) int {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	finish := sync.OnceFunc(func() {
 		input.Close()
 		if err := cmd.Wait(); err != nil {
 			t.Errorf("unrelated session interrupted: %v", err)
 		}
 	})
-	return cmd.Process.Pid
+	t.Cleanup(finish)
+	return cmd.Process.Pid, finish
+}
+
+func TestSessionLeaderExitsDuringScan(t *testing.T) {
+	for _, survivor := range []bool{false, true} {
+		pid, finish := sessionLeader(t)
+		birth, err := birthOf(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Mark lookups happen after enumeration and before the final
+		// leader check. Reap the real leader in that exact interval.
+		g := newSessionGroup(pid, func(int) (bool, bool) {
+			finish()
+			return false, true
+		})
+		g.birth = birth
+		if survivor {
+			child := unrelatedSession(t)
+			b, err := birthOf(child)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.known[child] = b
+		}
+		members, err := g.members()
+		if survivor {
+			if !errors.Is(err, errUnprovenSession) {
+				t.Fatalf("lost custody of a surviving member: %v, %v", members, err)
+			}
+		} else if err != nil || len(members) != 0 {
+			t.Fatalf("leader exited during enumeration: %v, %v", members, err)
+		}
+	}
 }
 
 func TestSessionSignalRechecksScannedBirth(t *testing.T) {

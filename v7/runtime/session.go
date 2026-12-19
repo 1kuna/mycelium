@@ -74,11 +74,7 @@ func (g *sessionGroup) scan() ([]int, error) {
 	if g.sid == 0 || g.done {
 		return nil, nil
 	}
-	table, err := procTable()
-	if err != nil {
-		return nil, err
-	}
-	pids, err := g.liveMembers(table)
+	pids, err := g.readMembers()
 	if err != nil {
 		return nil, err
 	}
@@ -88,10 +84,27 @@ func (g *sessionGroup) scan() ([]int, error) {
 			return nil, custodyError(err)
 		}
 		if !alive {
-			return nil, custodyError(errUnprovenSession)
+			// The supervisor can exit between enumeration and this check,
+			// especially after the last kill pass. Discard the stale targets.
+			// Keep their births so a surviving member still needs proof.
+			pids, err = g.readMembers()
+			if err != nil {
+				return nil, err
+			}
+			if g.known[g.sid] != "" {
+				return nil, custodyError(errUnprovenSession)
+			}
 		}
 	}
 	return pids, nil
+}
+
+func (g *sessionGroup) readMembers() ([]int, error) {
+	table, err := procTable()
+	if err != nil {
+		return nil, err
+	}
+	return g.liveMembers(table)
 }
 
 var errUnprovenSession = errors.New("session has live members without a verified supervisor")
