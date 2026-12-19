@@ -32,6 +32,7 @@ func TestPlannerReplay(t *testing.T) {
 	var root paged.Root
 	var opening replayCursor
 	var baseline replayHistory
+	var live replayCohort
 	var policy string
 	front := map[string]int{}
 	var recorded int
@@ -67,6 +68,10 @@ func TestPlannerReplay(t *testing.T) {
 		t.Logf("replicated placement: %t", q.legacyPlacement)
 		root = v.Root()
 		if os.Getenv("MYCE_PLANNER_REPLAY_END_DIR") != "" {
+			live, err = openingCohort(v)
+			if err != nil {
+				return err
+			}
 			var history Queue
 			if _, err := new(executor).readObservations(v, &history, true); err != nil {
 				return err
@@ -94,7 +99,7 @@ func TestPlannerReplay(t *testing.T) {
 		t.Error(err)
 	}
 	if end := os.Getenv("MYCE_PLANNER_REPLAY_END_DIR"); end != "" {
-		if err := replayDurations(t, end, root, snapshot.Now, baseline, opening); err != nil {
+		if err := replayWindow(t, end, root, snapshot.Now, baseline, opening, live); err != nil {
 			t.Fatal(err)
 		}
 	}

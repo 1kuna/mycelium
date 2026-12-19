@@ -1254,9 +1254,15 @@ only because the projection also contains the effects of those grants.
 rank fields to a new private file for comparing revisions. Treat that file
 and any replay errors as private queue data.
 
-To measure command duration prediction, also set
+To measure queue completion and command duration prediction, also set
 `MYCE_PLANNER_REPLAY_END_DIR` to a later closed projection of the same
-cluster. Use a pair a day apart, within record retention. The test reports
+cluster. Use a pair a day apart, within record retention. The observed queue
+completion time runs from the opening clock to the last successful finish of
+all submissions live at opening or admitted before the closing snapshot.
+Each pipeline or fan-out counts once. Empty windows and windows containing
+pending, cancelled or failed submissions report completion as unavailable.
+
+The test also reports
 mean absolute error in seconds for accepted attempts granted in the window.
 It compares opening history with history updated at each grant.
 Only acceptances committed before a grant can teach that grant, even when

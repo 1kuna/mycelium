@@ -83,7 +83,7 @@ type replayHistory struct {
 	retained []contract.Observation
 }
 
-func replayDurations(t *testing.T, dir string, first paged.Root, from time.Time, baseline replayHistory, opening replayCursor) error {
+func replayWindow(t *testing.T, dir string, first paged.Root, from time.Time, baseline replayHistory, opening replayCursor, live replayCohort) error {
 	return paged.ReadBackup(t.Context(), dir, func(v *paged.View) error {
 		last := v.Root()
 		if last.Cluster != first.Cluster || last.Sequence <= first.Sequence {
@@ -97,8 +97,18 @@ func replayDurations(t *testing.T, dir string, first paged.Root, from time.Time,
 		if !until.After(from) {
 			return errors.New("replay end must follow the starting clock")
 		}
+		var end replayCursor
+		if err := end.read(v); err != nil {
+			return err
+		}
+		var observed completionReport
+		if err := observed.read(v, live, opening.ledger, end.ledger); err != nil {
+			return err
+		}
+		t.Logf("observed submissions: opening %d, arrivals %d, accepted %d, pending %d, failed %d, cancelled %d, completion %s",
+			observed.opening, observed.arrivals, observed.succeeded, observed.pending, observed.failed, observed.cancelled, observed.elapsed(from))
 		var report durationReport
-		if err := report.read(v, baseline, opening); err != nil {
+		if err := report.read(v, baseline, opening, end); err != nil {
 			return err
 		}
 		t.Logf("duration window %s to %s, accepted %d, already granted %d, eligible %d, matched opening %s, matched rolling %s, newly predictable %s",
@@ -112,11 +122,7 @@ type durationReport struct {
 	frozen, rolling, newlyKnown durationErrors
 }
 
-func (r *durationReport) read(v *paged.View, baseline replayHistory, opening replayCursor) error {
-	var end replayCursor
-	if err := end.read(v); err != nil {
-		return err
-	}
+func (r *durationReport) read(v *paged.View, baseline replayHistory, opening, end replayCursor) error {
 	var runs []replayRun
 	seen := opening.observations
 	err := planRowsAfter(v, store.Observations, store.AfterRow(store.Observations, seen), func(pin *paged.View, row int64) error {
@@ -295,12 +301,14 @@ func TestReplayDurationProjection(t *testing.T) {
 	e, _, _ := migrateCommands(t, source)
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		var report durationReport
+		var end replayCursor
+		must(t, end.read(v))
 		var incomplete durationReport
-		err := incomplete.read(v, replayHistory{}, replayCursor{})
+		err := incomplete.read(v, replayHistory{}, replayCursor{}, end)
 		if err == nil || !strings.Contains(err.Error(), "incomplete replay window") {
 			t.Fatalf("window missing a folded result: %v", err)
 		}
-		if err := report.read(v, replayHistory{prior: source.q.learned}, replayCursor{observations: 1}); err != nil {
+		if err := report.read(v, replayHistory{prior: source.q.learned}, replayCursor{observations: 1}, end); err != nil {
 			return err
 		}
 		if report.accepted != 3 || report.earlier != 0 || report.newlyKnown.known != 1 || report.newlyKnown.absolute != 0 {
