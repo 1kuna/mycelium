@@ -242,16 +242,6 @@ func (s *logStore) installCheckpoint(ctx context.Context, data *paged.Store, rd 
 	})
 }
 
-// Save verifies and syncs the file before returning. Pin that exact
-// generation by name before the prefix can disappear from the log.
-func (s *logStore) compact(ctx context.Context, data *paged.Store) error {
-	snap, err := s.saveCheckpoint(ctx, data)
-	if err != nil {
-		return err
-	}
-	return s.recordCheckpoint(snap, s.hard, false)
-}
-
 func (s *logStore) saveCheckpoint(ctx context.Context, data *paged.Store) (pb.Snapshot, error) {
 	dir := s.segments.root
 	var conf pb.ConfState
@@ -275,21 +265,4 @@ func (s *logStore) saveCheckpoint(ctx context.Context, data *paged.Store) (pb.Sn
 		return pb.Snapshot{}, err
 	}
 	return snap, nil
-}
-
-// repairCommitted runs only with the owner stopped. Raft ignores a
-// MsgSnap at or below commit. Verify the peer's image against the
-// recipient's own committed prefix and preserve its vote and log.
-func (s *logStore) repairCommitted(ctx context.Context, data *paged.Store, snap pb.Snapshot, src io.Reader) error {
-	expected, err := checkpointRoot(snap)
-	if err != nil {
-		return err
-	}
-	if err := s.conf.Equivalent(snap.Metadata.ConfState); err != nil {
-		return err
-	}
-	if err := s.matchCommitted(expected); err != nil {
-		return err
-	}
-	return data.InstallCommitted(ctx, src, expected)
 }
