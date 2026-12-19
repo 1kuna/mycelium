@@ -520,14 +520,19 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 			r.Key = isolatedImageKey(r, "fixture")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			var phase string
 			c.publish = func(_ context.Context, _ string, rename func() error) error {
+				if phase != "publish" {
+					t.Errorf("installer reported phase %q at publication", phase)
+				}
 				cancel()
 				if tc.publish {
 					return rename()
 				}
 				return errors.New("signal: killed")
 			}
-			_, err := c.buildIsolated(ctx, contract.EnvRequest{Recipe: r}, io.Discard)
+			req := contract.EnvRequest{Recipe: r, BuildPhase: func(name string) { phase = name }}
+			_, err := c.buildIsolated(ctx, req, io.Discard)
 			if ctx.Err() == nil || err != context.Canceled {
 				t.Errorf("publication did not return cancellation: %v (context: %v)", err, ctx.Err())
 			}
