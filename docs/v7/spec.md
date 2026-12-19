@@ -1352,7 +1352,7 @@ type InitOptions struct {
 	Command             []string
 }
 
-func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, error)
+func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) // release after upload and receipt recording
 func Batch(path string) (contract.Submission, error)
 func Command(o contract.Overrides, cmd []string, gpu string, cpu int, project, class, name string) (contract.Spec, error) // myce run -- CMD
 func Init(dir string, o InitOptions) error

@@ -69,19 +69,6 @@ func decodeEntry(data []byte, adapterPath, name string, narrow *string) (selecte
 	return p, root, nil
 }
 
-// Entry lowers one adapter entry to a frozen submission: the wire spec with
-// its content-derived key, the source bundle and inputs staged under
-// .mycelium/receipts, and the receipt that records the job once accepted.
-// A repeat with the same code, arguments and inputs returns the same key
-// and receipt, so the queue returns the same job.
-func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, error) {
-	sub, unlock, err := LockEntry(ctx, adapterPath, entry, o)
-	if err == nil {
-		unlock()
-	}
-	return sub, err
-}
-
 // LockEntry freezes source and inputs privately, then adopts or publishes
 // a receipt under the checkout lock. The upload pin protects those bytes
 // until the caller finishes, independently of later submissions.
