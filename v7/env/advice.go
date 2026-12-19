@@ -429,6 +429,7 @@ type PortabilityEnvironment struct {
 
 // PortabilityHost names a host by an opaque ordinal, never its identity.
 type PortabilityHost struct {
+	Parity                  string                    `json:"parity,omitempty"`
 	DeviceChecks            map[string]string         `json:"device_checks,omitempty"`
 	Target                  *contract.ExecutionTarget `json:"target,omitempty"`
 	Host                    string                    `json:"host"`
