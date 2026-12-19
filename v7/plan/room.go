@@ -281,9 +281,36 @@ func (p *pass) describe(m *machine, h *holder) {
 		if through.IsZero() || through.After(p.now) {
 			through = p.now
 		}
-		e = h.progress(e, through, m.devicePeers(h.devices[0], nil) > 1)
+		e = m.deviceProgress(h, e, through, p.now)
 	}
 	h.forecastEnd(e, p.now)
+}
+
+// The worker measures overlap between commands. A peer holds memory
+// during setup, but the current command can still make solo progress.
+func (m *machine) deviceProgress(h *holder, e contract.Estimate, through, now time.Time) contract.Estimate {
+	if h.job.v.LegacyPlan {
+		return h.progress(e, through, m.devicePeers(h.devices[0], nil) > 1)
+	}
+	var first time.Time
+	for _, peer := range m.holders {
+		if peer == h || !slices.Contains(peer.devices, h.devices[0]) || peer.a.Exited {
+			continue
+		}
+		// Without a future start we cannot count on any solo time.
+		start := peer.a.ForecastStart
+		if !peer.a.Launching || !start.After(now) {
+			return h.progress(e, through, true)
+		}
+		if first.IsZero() || start.Before(first) {
+			first = start
+		}
+	}
+	solo := h.progress(e, through, false)
+	if first.IsZero() || !first.Before(h.start.Add(solo.Duration)) {
+		return solo
+	}
+	return h.progress(e, first, true)
 }
 
 // Convert only the time spent at the other speed. A change in occupancy

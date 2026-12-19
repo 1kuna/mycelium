@@ -316,6 +316,40 @@ func TestHolderAfterSharedPeerLeaves(t *testing.T) {
 	e := j.Estimates[key]
 	e.DeviceTiming = contract.DeviceTiming{Solo: 8 * time.Second, Shared: 32 * time.Second}
 	j.Estimates[key] = e
+	t.Run("setup does not count as shared execution on replan", func(t *testing.T) {
+		// Four solo seconds remain. With two more solo seconds,
+		// the last quarter takes eight seconds at the shared rate.
+		for _, tc := range []struct {
+			setup, overlap, want time.Duration
+			legacy               bool
+		}{
+			{2 * time.Second, 0, 10 * time.Second, false},
+			{6 * time.Second, 0, 4 * time.Second, false},
+			{2 * time.Second, 2 * time.Second, 16 * time.Second, false},
+			{0, 0, 16 * time.Second, false},
+			{2 * time.Second, 0, 16 * time.Second, true},
+		} {
+			host := node("a", 8, 64, card{"cuda:0", "cuda", 16})
+			running := j
+			running.LegacyPlan = tc.legacy
+			run(&host, &running, t0.Add(-4*time.Second), "cuda:0")
+			host.Sample.Attempts[0].DeviceOverlap = tc.overlap
+			peer := cardJob("peer", "cuda", 1, 1, 2, 6)
+			known(&peer, host.ID, 0, time.Minute, time.Second, 1)
+			run(&host, &peer, t0, "cuda:0")
+			host.Running[1].Launching = true
+			if tc.setup > 0 {
+				host.Running[1].ForecastStart = t0.Add(tc.setup)
+			}
+			peer.Running = &host.Running[1]
+			s := snapshot([]contract.MachineView{host}, running, peer)
+			holders := newPass(&s).byID[host.ID].holders
+			i := slices.IndexFunc(holders, func(h *holder) bool { return h.a.Ref.Job == running.ID })
+			if i < 0 || !holders[i].end.Equal(t0.Add(tc.want)) {
+				t.Errorf("wrong remaining duration for %+v: %+v", tc, holders)
+			}
+		}
+	})
 	t.Run("peer joins after seven solo seconds", func(t *testing.T) {
 		host := node("a", 8, 64, card{"cuda:0", "cuda", 16})
 		running := j
