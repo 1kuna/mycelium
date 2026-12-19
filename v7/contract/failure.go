@@ -1,5 +1,15 @@
 package contract
 
+import "fmt"
+
+// KeptFileAction names only diagnostics from the failed attempt itself.
+func (j Job) KeptFileAction() string {
+	if j.State != StateFailed || j.Attempt <= 0 || j.FilesExpired || len(j.KeptFiles[j.Attempt]) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("fetch retained diagnostics with myce result %s --attempt %d --out DIR", j.ID, j.Attempt)
+}
+
 // FailureAction is the recovery step shown in the CLI and delivered to the
 // submitting agent. A failure before the first attempt has no launch log.
 func (j Job) FailureAction() string {
@@ -35,6 +45,9 @@ func (j Job) FailureAction() string {
 		return "if this work is still needed, rerun the cancelled upstream job and resubmit using its accepted outputs"
 	case "start_deadline_exceeded":
 		return "review the time limit and resubmit with a new window"
+	}
+	if action := j.KeptFileAction(); action != "" {
+		return action
 	}
 	if j.Attempt > 0 && j.Spec.Logs != "none" {
 		return "read myce logs " + j.ID + ", fix the reported cause and resubmit"

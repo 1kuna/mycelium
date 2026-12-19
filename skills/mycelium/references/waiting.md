@@ -108,8 +108,10 @@ what happened in words.
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
   input, source, lock or working folder is the job's: it ends `failed`.
-- **Your command's exit:** `exit_code`, and any `keep_on_failure` files
-  ([results](results.md#keep-files-on-failure)).
+- **Your command's exit:** Check `exit_code`. A command that redirects its
+  output can leave `myce logs` empty. If the failed attempt kept diagnostics,
+  follow the printed `myce result JOB_ID --attempt N --out DIR` command and
+  inspect [the files under kept/](results.md#keep-files-on-failure).
 
 ## Classes and preemption
 
