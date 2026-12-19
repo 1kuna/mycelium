@@ -768,9 +768,14 @@ func TestSharedProfileRetiresOutstandingPreparation(t *testing.T) {
 type cleanupBuilder struct {
 	fakeEnvs
 	pending *env.BuildCleanupPending
+	started chan struct{}
 }
 
-func (b cleanupBuilder) Prepare(ctx context.Context, _ contract.EnvRequest) (contract.Activation, error) {
+func (b cleanupBuilder) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.BuildPhase != nil {
+		req.BuildPhase("publish")
+	}
+	close(b.started)
 	<-ctx.Done()
 	return contract.Activation{}, errors.Join(ctx.Err(), b.pending)
 }
@@ -781,7 +786,8 @@ func TestPreparationCleanupHold(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
 			killed, exit := make(chan struct{}), make(chan contract.Exit, 1)
-			w.cfg.Envs = cleanupBuilder{pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exit}}
+			started := make(chan struct{})
+			w.cfg.Envs = cleanupBuilder{started: started, pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exit}}
 			w.sample = contract.Sample{FreeCPUs: 2, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}}
 			recipe := &contract.EnvironmentRecipe{Key: "env"}
 			reportKey := "preparation/build"
@@ -807,9 +813,13 @@ func TestPreparationCleanupHold(t *testing.T) {
 				log.SetOutput(&logged)
 				defer log.SetOutput(previous)
 				w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: "env", PrepareID: "build"})
+				select {
+				case <-started:
+				case <-time.After(time.Second):
+					t.Fatal("preparation did not reach the builder")
+				}
 				w.mu.Lock()
 				p := w.preparation
-				p.phase = "publish"
 				sample := w.sample
 				sample.Pools = slices.Clone(sample.Pools)
 				sample.Pools[0].Pressure = true
