@@ -1225,6 +1225,10 @@ MYCE_PLANNER_REPLAY_DIR="$PRIVATE_PROJECTION" \
   go test ./v7/core -run '^TestPlannerReplay$' -count=1 -v
 ```
 
+The default replay uses returned queue placement, including resident preparation.
+Set `MYCE_PLANNER_REPLAY_MODE=replicated` for a legacy replicated projection.
+Compare revisions in the same mode. The test prints the selected mode.
+
 The test checks rank, memory, production protection and the validity of
 wait reasons. Compare the starts from both planner revisions on the same
 input to evaluate MY-71. The previously published start count is context
