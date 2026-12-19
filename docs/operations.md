@@ -1265,8 +1265,9 @@ opening can teach later predictions and are counted separately.
 
 This evaluates the learner's base command duration. Device overlap
 adjustments, staging, queue delay and alternative placements require
-separate measurements. Use the retained observation count to check coverage
-before drawing conclusions about the full window.
+separate measurements. The replay checks the change in total observations
+against the rows in the requested window, including the durable count of
+folded records. An incomplete window fails before reporting error rates.
 
 For CI, reproduce the smallest failing arrangement in `v7/plan` using the
 fixture builders from `cases_test.go`. Keep only the variants, resource

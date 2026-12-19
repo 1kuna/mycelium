@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,7 +42,7 @@ func (e durationErrors) String() string {
 	return fmt.Sprintf("%d known, MAE %.3fs", e.known, e.absolute/float64(e.known))
 }
 
-func replayDurations(t *testing.T, dir string, first paged.Root, from time.Time, baseline *learn.State) error {
+func replayDurations(t *testing.T, dir string, first paged.Root, from time.Time, baseline *learn.State, openingCount int) error {
 	return paged.ReadBackup(t.Context(), dir, func(v *paged.View) error {
 		last := v.Root()
 		if last.Cluster != first.Cluster || last.Sequence <= first.Sequence {
@@ -56,7 +57,7 @@ func replayDurations(t *testing.T, dir string, first paged.Root, from time.Time,
 			return errors.New("replay end must follow the starting clock")
 		}
 		var report durationReport
-		if err := report.read(v, from, until, baseline); err != nil {
+		if err := report.read(v, from, until, baseline, openingCount); err != nil {
 			return err
 		}
 		t.Logf("duration window %s to %s, accepted %d, already granted %d, eligible %d, matched opening %s, matched rolling %s, newly predictable %s",
@@ -70,16 +71,27 @@ type durationReport struct {
 	frozen, rolling, newlyKnown durationErrors
 }
 
-func (r *durationReport) read(v *paged.View, from, until time.Time, baseline *learn.State) error {
+func (r *durationReport) read(v *paged.View, from, until time.Time, baseline *learn.State, openingCount int) error {
 	var observations []contract.Observation
 	var runs []replayRun
+	var state struct{ Folded int64 }
+	if _, err := pagedRow(v, store.Settings, learnedSetting, &state); err != nil {
+		return err
+	}
+	total := state.Folded
 	err := planRows(v, store.Observations, func(pin *paged.View, row int64) error {
+		total++
+		// Skip historical recipes without opening their immutable records.
+		at, err := readInt(pin, store.Observations, row, "at")
+		if err != nil || at <= from.UnixNano() || at > until.UnixNano() {
+			return err
+		}
 		o, err := readObservation(v, pin, row)
 		if err != nil {
 			return err
 		}
-		if !o.At.After(from) || o.At.After(until) {
-			return nil
+		if o.At.UnixNano() != at {
+			return fmt.Errorf("observation %d disagrees with its recorded time", row)
 		}
 		observations = append(observations, o)
 		if o.Outcome != contract.OutcomeAccepted {
@@ -111,6 +123,11 @@ func (r *durationReport) read(v *paged.View, from, until time.Time, baseline *le
 	})
 	if err != nil {
 		return err
+	}
+	// Retention transfers a row to Folded in the same commit. Timestamp
+	// filtering alone cannot detect missing rows inside the replay window.
+	if delta := total - int64(openingCount); delta != int64(len(observations)) {
+		return fmt.Errorf("incomplete replay window: observation count changed by %d, found %d in range", delta, len(observations))
 	}
 	r.compare(baseline, runs, observations)
 	return nil
@@ -173,18 +190,38 @@ func TestReplayDurationCausality(t *testing.T) {
 
 func TestReplayDurationProjection(t *testing.T) {
 	source := newEnv(t)
+	// One result predates the window and has since been folded.
+	source.submit(spec("earlier"))
+	prior := source.start("m1", "s1")
+	source.clock.Advance(time.Minute)
+	must(t, source.complete("m1", "s1", prior, true, contract.OutcomeAccepted, nil))
+	source.clock.Advance(time.Second)
 	from := source.clock.Now()
-	for range 2 {
+	must(t, source.q.foldObservations(source.q.db, from))
+	for i := range 2 {
 		source.clock.Advance(time.Second)
 		source.submit(spec("compute"))
 		ref := source.start("m1", "s1")
+		if i == 1 {
+			must(t, source.complete("m1", "s1", ref, false, contract.OutcomeHostFault, nil))
+			source.clock.Advance(time.Second)
+			ref = source.start("m1", "s1")
+			if ref.Attempt != 2 {
+				t.Fatalf("want retried grant, got %+v", ref)
+			}
+		}
 		source.clock.Advance(time.Minute)
 		must(t, source.complete("m1", "s1", ref, true, contract.OutcomeAccepted, nil))
 	}
 	e, _, _ := migrateCommands(t, source)
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		var report durationReport
-		if err := report.read(v, from, source.clock.Now(), new(learn.State)); err != nil {
+		var incomplete durationReport
+		err := incomplete.read(v, t0, source.clock.Now(), new(learn.State), 0)
+		if err == nil || !strings.Contains(err.Error(), "incomplete replay window") {
+			t.Fatalf("window missing a folded result: %v", err)
+		}
+		if err := report.read(v, from, source.clock.Now(), source.q.learned, 1); err != nil {
 			return err
 		}
 		if report.accepted != 2 || report.earlier != 0 || report.newlyKnown.known != 1 || report.newlyKnown.absolute != 0 {
