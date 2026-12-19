@@ -1,13 +1,13 @@
 # Model servers and sidecars
 
-A job runs its helper processes, model servers included, as **native
-sidecars** that live and die with its attempt. Model weights come in through
-`model_snapshots` ([files](files.md#inputs)).
+For agent prompts, use [shared chat](#shared-agent-chat) or
+[run Codex on the shared model](#run-codex-on-the-shared-model).
+The gateway runs the inference engine for all authorized projects.
+Use its HTTPS origin for chat. The job queue has a separate address.
 
-The queue-hosted model catalog, its `/v1` and `/models/NAME` endpoints, the
-`myce model` commands and `needs.model` were removed (MY-69). Input that still
-names one receives the generic unknown-route, field or command error. Run the
-server as a sidecar instead, as below.
+For a job that needs its own server, use a [native sidecar](#native-job-sidecars).
+It lives and dies with the attempt. Supply weights through
+`model_snapshots` ([files](files.md#inputs)).
 
 ## Plan one qualified engine per machine
 
@@ -57,6 +57,11 @@ origin, its trusted certificate and a caller bearer. Set the OpenAI base URL
 to the origin plus `/v1` and the API key to the caller bearer. Every
 authorized client uses the same model name and pool; Mycelium chooses
 placement and sizing.
+
+Send one request per independent prompt. For example, eight agents can
+submit eight conversations at once. The gateway shares a pending load
+and limits simultaneous generation to the engine's capacity. A single
+`messages` array describes one conversation.
 
 Send an authenticated `POST /v1/chat/completions` with a body like this:
 
