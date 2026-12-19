@@ -18,6 +18,7 @@ type route struct {
 	greedy        *bool
 	available     []uint8
 	residentBlock bool
+	failedSets    map[string]bool // exact collective checks at the selected width
 
 	writes         diskDemand
 	j              *job
@@ -194,6 +195,9 @@ func (p *pass) startOptions(r *route) []*route {
 			on.devices = slices.Clone(r.devices)
 			on.devices[i] = d.d.ID
 			slices.Sort(on.devices)
+			if on.failedSet(on.devices) {
+				continue
+			}
 			check := p.checkFences(&on, p.now, nil)
 			if check.refused == nil {
 				on.backfill = check.backfill
@@ -366,6 +370,13 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 				return r
 			}
 		}
+		r.loadFailedSets()
+		if !r.hasCardSet(r.cands) {
+			checked := *v
+			checked.Cards = r.width
+			r.ruled = failedCheck(j.v, &checked)
+			return r
+		}
 		var held string
 		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool {
 			if !p.s.Policy.DeviceHeld(m.v.ID, *d.d, j.v, v) {
@@ -374,7 +385,7 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 			held = d.d.ID
 			return true
 		})
-		if len(r.cands) < r.width {
+		if !r.hasCardSet(r.cands) {
 			b := p.reason(contract.ReasonExtensionDeviceHold, m.v.ID, nil, fmt.Sprintf("extension %.12s held on %s", v.Extension, held))
 			if j.v.CheckIdentity != "" {
 				b.Clears = "the reserved card returns to its original selector and policy permits the check"
@@ -384,20 +395,18 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 			return r
 		}
 		var off string
-		live := 0
-		for _, d := range r.cands {
-			if d.off == "" {
-				live++
-			} else if off == "" {
+		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool {
+			if off == "" {
 				off = d.off
 			}
-		}
-		if live < r.width {
+			return d.off != ""
+		})
+		if !r.hasCardSet(r.cands) {
 			b := p.reason(contract.ReasonMachineOff, m.v.ID, nil, r.placement(nil)+" needs more available cards: "+off)
 			r.block = &b
 		} else {
-			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.off != "" || !d.d.Unified && d.pool == nil })
-			if len(r.cands) < r.width {
+			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return !d.d.Unified && d.pool == nil })
+			if !r.hasCardSet(r.cands) {
 				by := p.soon(m)
 				b := p.reason(contract.ReasonMemoryReading, m.v.ID, &by, r.placement(nil)+" needs current card memory readings")
 				r.block = &b
@@ -527,6 +536,29 @@ func (p *pass) custodyBlock(r *route, other gone) *contract.Reason {
 	return &b
 }
 
+// Collective receipts use the actual shard count, which is learned only
+// after sizing. A failed pair says nothing about either member in isolation.
+func (r *route) loadFailedSets() {
+	if r.width < 2 || r.v.Extension == "" || r.j.v.Recheck || r.j.v.LegacyPlan {
+		return
+	}
+	v := *r.v
+	v.Cards = r.width
+	prefix := contract.FailedKey(v) + "/"
+	for _, key := range r.m.v.Ready {
+		if set, ok := strings.CutPrefix(key, prefix); ok {
+			if r.failedSets == nil {
+				r.failedSets = make(map[string]bool)
+			}
+			r.failedSets[set] = true
+		}
+	}
+}
+
+func (r *route) failedSet(ids []string) bool {
+	return len(r.failedSets) != 0 && r.failedSets[contract.CheckDeviceSet(ids)]
+}
+
 // sizeDevices determines the viable width and physical candidates before
 // looking at free room, off switches, or sample freshness.
 func (r *route) sizeDevices() string {
@@ -597,7 +629,7 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	if first.backfill {
 		bfSet = tried
 	}
-	for set := range cardSets(m.freeCards(r, g), r.width) {
+	for set := range r.cardSets(m.freeCards(r, g)) {
 		r.devices = cardIDs(set)
 		if slices.Equal(r.devices, tried) {
 			continue

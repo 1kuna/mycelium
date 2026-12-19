@@ -243,6 +243,12 @@ packages. They skip prewarming and shared image reuse. After process exit,
 the worker keeps pending results until the queue accepts or abandons them.
 Cleanup resumes from the custody record after a restart.
 
+A failed native check blocks the matching route for the worker process's
+lifetime. The worker keeps only the digest, variant and host and device
+fingerprints in memory. A successful explicit recheck clears the block.
+A new worker process or a changed fingerprint gets a fresh check. Every
+attempt still runs its own check before using the device.
+
 On workers that retain data, the job can request the following policy.
 
 `advanced: {worker_data: ephemeral}` deletes the worker's private attempt

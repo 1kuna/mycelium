@@ -538,11 +538,28 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	if r.width == 0 {
 		return nil, true
 	}
-	cards := m.freeCards(r, g)
-	if len(cards) < r.width {
-		return nil, false
+	ids := r.selectCards(m.freeCards(r, g))
+	return ids, ids != nil
+}
+
+func (r *route) hasCardSet(cards []*device) bool {
+	if len(r.failedSets) == 0 {
+		return len(cards) >= r.width
 	}
-	return cardIDs(cards[:r.width]), true
+	return r.selectCards(cards) != nil
+}
+
+func (r *route) selectCards(cards []*device) []string {
+	if len(cards) < r.width {
+		return nil
+	}
+	if len(r.failedSets) == 0 {
+		return cardIDs(cards[:r.width])
+	}
+	for set := range r.cardSets(cards) {
+		return cardIDs(set)
+	}
+	return nil
 }
 
 func (m *machine) fitsHost(r *route, g gone) bool {
@@ -572,6 +589,9 @@ func (m *machine) fitsAfterHostRAM(r *route, g gone) bool {
 
 // A fence only needs to know whether enough cards fit, not their pack order.
 func (m *machine) hasCards(r *route, g gone) bool {
+	if len(r.failedSets) != 0 {
+		return r.selectCards(m.freeCards(r, g)) != nil
+	}
 	needed := r.width
 	for _, d := range r.cands {
 		if m.cardFree(d, r, g) {
@@ -618,12 +638,16 @@ func (m *machine) freeCards(r *route, g gone) []*device {
 
 // cardSets tries alternative sets when a rank fence or a release decision
 // distinguishes the otherwise interchangeable fitting cards.
-func cardSets(cards []*device, width int) iter.Seq[[]*device] {
+func (r *route) cardSets(cards []*device) iter.Seq[[]*device] {
+	width := r.width
 	return func(yield func([]*device) bool) {
 		set := make([]*device, width)
 		var walk func(int, int) bool
 		walk = func(from, chosen int) bool {
 			if chosen == width {
+				if len(r.failedSets) != 0 && r.failedSet(cardIDs(set)) {
+					return true
+				}
 				return yield(set)
 			}
 			for i := from; i <= len(cards)-(width-chosen); i++ {
@@ -852,7 +876,7 @@ func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	var best []*holder
 	found := false
 	on := *r
-	for set := range cardSets(m.freeCards(r, all), r.width) {
+	for set := range r.cardSets(m.freeCards(r, all)) {
 		on.cands = set
 		got, ok := m.releaseOn(&on, g, hs)
 		if ok && (!found || cmp.Or(cmp.Compare(top(best), top(got)), cmp.Compare(len(got), len(best)),

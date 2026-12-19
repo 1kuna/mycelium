@@ -1482,7 +1482,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if retain && w.sample.HasVolumeLedger() {
+	if !retain {
+		ready = w.cfg.Envs.AttemptFailures(w.inventory)
+	} else if w.sample.HasVolumeLedger() {
 		ready, cached = w.diskReady, w.diskCached
 	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {

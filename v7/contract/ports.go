@@ -620,7 +620,8 @@ type Environments interface {
 	RecoverBuilds(ctx context.Context) error   // settle incomplete verified image builds at startup
 	HoldRecovered(publicKeys ...string) func() // protect paths a recovered attempt may still open
 	PruneRetired(ctx context.Context) error
-	Ready(inv Inventory) []string // keys present, and checks passed on inv's current fingerprints
+	Ready(inv Inventory) []string           // keys present and current check verdicts
+	AttemptFailures(inv Inventory) []string // in-memory negative verdicts only, no disk access
 	Evictable
 }
 

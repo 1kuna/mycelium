@@ -2138,6 +2138,37 @@ func TestProductionParityOnConcreteKind(t *testing.T) {
 	}
 }
 
+func TestFailedQualificationOnShardSet(t *testing.T) {
+	m := node("a", 8, 32, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16}, card{"cuda:2", "cuda", 16})
+	j := cardJob("shards", "cuda", 1, 1, 1, 24)
+	j.Variants[0].Extension = strings.Repeat("a", 64)
+	j.Variants[0].Shardable = true
+	s := snapshot([]contract.MachineView{m}, j)
+	first := startOf(planChecked(t, s), j.ID)
+	if first == nil || !slices.Equal(first.Devices, []string{"cuda:0", "cuda:1"}) {
+		t.Fatalf("baseline: %+v", first)
+	}
+	checked := j.Variants[0]
+	checked.Cards = 2
+	key := contract.FailedKey(checked) + "/"
+	s.Machines[0].Ready = []string{key + `["cuda:0","cuda:1"]`}
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*first); why != contract.CauseQualificationFailed {
+		t.Fatalf("stale offer: %q", why)
+	}
+	s.Machines[0].Ready = append(s.Machines[0].Ready, key+`["cuda:0","cuda:2"]`)
+	if st := startOf(planChecked(t, s), j.ID); st == nil || !slices.Equal(st.Devices, []string{"cuda:1", "cuda:2"}) {
+		t.Fatalf("remaining pair: %+v", st)
+	}
+	s.Machines[0].Ready = append(s.Machines[0].Ready, key+`["cuda:1","cuda:2"]`)
+	if got := planChecked(t, s).Reasons[j.ID]; got.Code != contract.ReasonCantRunAnywhere || !strings.Contains(got.Detail, "qualification") {
+		t.Fatalf("all pairs failed: %+v", got)
+	}
+	s.Jobs[0].Recheck = true
+	if st := startOf(planChecked(t, s), j.ID); st == nil {
+		t.Fatal("explicit recheck blocked")
+	}
+}
+
 func TestExtensionDeviceHold(t *testing.T) {
 	m := node("a", 8, 32, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16})
 	t.Run("resident requires an identifiable card", func(t *testing.T) {
