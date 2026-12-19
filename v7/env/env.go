@@ -377,6 +377,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		}
 		// A cold image can replace a cold shared install after its usual admission.
 	}
+	// Private installations share the route verdict but keep their files
+	// private. AttemptOnly already selected an entirely local cache above.
+	routes := c
 	if r.PrivateRoot != "" && !image && !imageSidecar {
 		c = c.privateCache(r.PrivateRoot)
 		r.PrivateRoot = ""
@@ -423,7 +426,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 				if !r.Recheck {
 					checkLogs = struct{ io.Writer }{&output}
 				}
-				err = c.qualify(ctx, r, act, checkLogs)
+				err = c.qualify(ctx, routes, r, act, checkLogs)
 				if err != nil && qualificationFailure(err) {
 					err = &qualificationError{err: fmt.Errorf("%w: %w", ErrQualification, err), tail: output.tail}
 				} else if len(output.tail) > 0 {
@@ -1452,7 +1455,7 @@ func qualificationFailure(err error) bool {
 
 // qualify runs the variant's check against its bundled baseline on exactly
 // req.Devices, unless a passed check already matches their fingerprints.
-func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
+func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
 	x := r.Extension
 	v, ok := variantFor(x, r.Target)
 	if !ok {
@@ -1472,7 +1475,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	id := checkID(x.Digest, key, devices, r.HostFingerprint)
 	// Activations have separate pass files but share this route's failure.
 	// Serialize decisions for the same fingerprint across those activations.
-	unlock, err := c.lockKeyContext(ctx, "check/"+id)
+	unlock, err := routes.lockKeyContext(ctx, "check/"+id)
 	if err != nil {
 		return err
 	}
@@ -1494,7 +1497,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 			recorded = filepath.Join(r.ExtensionCache, ".myce-checks", id+".json")
 		}
 	}
-	failed := filepath.Join(c.root, failedDir, id+".json")
+	failed := filepath.Join(routes.root, failedDir, id+".json")
 	if r.Recheck {
 		// Keep a prior failure authoritative through cancellation or a
 		// resource refusal. Only a completed recheck can replace it.
@@ -1514,7 +1517,12 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	}
 	fail := func(err error) error {
 		if ctx.Err() == nil && qualificationFailure(err) {
-			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: err.Error()})
+			// Private diagnostics can include paths or command output.
+			reason := "see the earlier check's log"
+			if c == routes && r.PrivateRoot == "" {
+				reason = err.Error()
+			}
+			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: reason})
 			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
 				_ = writeFile(failed, rec)
 			}
