@@ -149,3 +149,36 @@ func TestIdleReleaseManyResidents(t *testing.T) {
 		t.Fatalf("stale snapshot after %d checks: %+v", calls, got)
 	}
 }
+
+func TestIdleReleaseJointPools(t *testing.T) {
+	m := node("local", 64, 64, card{"cuda:0", "cuda", 64})
+	jobs := []contract.JobView{cardJob("head", "cuda", 1, 1, 56, 56)}
+	var idle []contract.IdleEngine
+	var want []contract.AttemptRef
+	for i := range 32 {
+		id := fmt.Sprintf("model-%02d", i)
+		j := cpuJob(id, 1, 1)
+		var devices []string
+		if i >= 16 {
+			j = cardJob(id, "cuda", 1, 1, 0, 1)
+			devices = []string{"cuda:0"}
+		}
+		j.Class, j.Replica, j.ReplicaDrain = "interactive", true, time.Minute
+		run(&m, &j, t0, devices...)
+		jobs = append(jobs, j)
+		idle = append(idle, contract.IdleEngine{AttemptRef: j.Running.Ref, ReloadMS: 1})
+		if i%16 < 8 {
+			want = append(want, j.Running.Ref)
+		}
+	}
+	s := snapshot([]contract.MachineView{m}, jobs...)
+	checks := 0
+	got := IdleRelease(s, idle, func() bool {
+		checks++
+		return checks <= 4096
+	})
+	t.Logf("snapshot checks: %d", checks)
+	if !reflect.DeepEqual(got.Engines, want) {
+		t.Fatalf("expected eight engines per pool, got %+v", got)
+	}
+}

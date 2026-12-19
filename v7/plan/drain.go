@@ -102,17 +102,42 @@ func (d *drainSearch) possible(r *route, leaving gone, idle []*holder, cost *big
 	if k == 0 {
 		return false
 	}
+	// A host-only release cannot also fund a card. Even if all
+	// device holders return their RAM, reserve enough of the k choices
+	// for the remaining host shortfall before pricing any device.
+	free := r.m.slack("ram", leaving)
+	var hostOnly []int64
 	credits := make(map[string][]int64)
 	for _, h := range idle {
+		if len(h.commit) == 1 && h.commit["ram"] > 0 {
+			hostOnly = append(hostOnly, h.commit["ram"])
+		} else {
+			free += h.commit["ram"]
+		}
 		for name, n := range h.commit {
 			credits[name] = append(credits[name], n)
 		}
 	}
+	deviceSlots := k
+	if r.width > 0 && free < r.host {
+		slices.Sort(hostOnly)
+		for i := len(hostOnly) - 1; i >= 0 && free < r.host; i-- {
+			free += hostOnly[i]
+			deviceSlots--
+		}
+		if deviceSlots < 0 || free < r.host {
+			return false
+		}
+	}
 	upper := make(map[string]int64, len(credits))
 	for name, values := range credits {
-		if len(values) > k {
+		limit := k
+		if name != "ram" {
+			limit = deviceSlots
+		}
+		if len(values) > limit {
 			slices.Sort(values)
-			values = values[len(values)-k:]
+			values = values[len(values)-limit:]
 		}
 		for _, n := range values {
 			upper[name] += n
