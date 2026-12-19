@@ -88,6 +88,34 @@ func TestFailedJobGuidance(t *testing.T) {
 	if strings.Contains(j.FailureAction(), "logs") {
 		t.Fatal(j.FailureAction())
 	}
+	j = contract.Job{ID: "redirected", State: contract.StateRunning, Attempt: 2}
+	f.add(j)
+	f.finish = func(job *contract.Job) {
+		job.State = contract.StateFailed
+		job.KeptFiles = map[int]contract.FileManifest{2: {"trace.txt": f.put("detail")}}
+	}
+	const recovery = "myce result redirected --attempt 2 --out DIR"
+	for _, args := range [][]string{{"logs", j.ID, "--follow"}, {"logs", j.ID}, {"status", j.ID}} {
+		out, diagnostic, code := runCLI(t, url, "", args...)
+		if code != 0 || strings.Count(diagnostic, recovery) != 1 || args[0] == "logs" && out != "" {
+			t.Fatalf("%v exit %d: %q %q", args, code, out, diagnostic)
+		}
+	}
+	if _, diagnostic, code := runCLI(t, url, "", "logs", j.ID, "--after", "4"); code != 0 || diagnostic != "" {
+		t.Fatalf("resume exit %d: %q", code, diagnostic)
+	}
+	f.logs[j.ID] = []contract.Log{{Seq: 1, Attempt: 2, Text: "details"}}
+	if out, diagnostic, code := runCLI(t, url, "", "logs", j.ID); code != 0 || diagnostic != "" || out != "[attempt 2]\ndetails\n" {
+		t.Fatalf("logs exit %d: %q %q", code, out, diagnostic)
+	}
+	f.jobs[j.ID].Spec.Logs = "none"
+	if out, diagnostic, code := runCLI(t, url, "", "logs", j.ID); code != 0 || !strings.Contains(diagnostic, recovery) || strings.Contains(out, "details") {
+		t.Fatalf("disabled exit %d: %q %q", code, out, diagnostic)
+	}
+	f.jobs[j.ID].FilesExpired = true
+	if _, diagnostic, code := runCLI(t, url, "", "logs", j.ID); code != 0 || diagnostic != "" {
+		t.Fatalf("expired exit %d: %q", code, diagnostic)
+	}
 }
 
 func TestAttachedFailureShowsCauseOnceAndKeepsExitCode(t *testing.T) {

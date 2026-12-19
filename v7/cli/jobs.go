@@ -582,8 +582,14 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
+	showKept := func(job contract.Job) {
+		if action := job.KeptFileAction(); action != "" && *after == 0 {
+			fmt.Fprintln(s.err, "next:", action)
+		}
+	}
 	if j.Spec.Logs == "none" {
 		_, err := fmt.Fprintln(s.out, "logs are disabled for this job (logs: none)")
+		showKept(j)
 		return err
 	}
 	cursor := *after
@@ -600,8 +606,9 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	err = drainLogs(ctx, c, j.ID, &cursor, print)
+	var failed bool
 	if err == nil && *followFlag {
-		_, err = waitJobs(ctx, c, []string{j.ID}, false, func(w contract.WaitState, changed bool) error {
+		failed, err = waitJobs(ctx, c, []string{j.ID}, false, func(w contract.WaitState, changed bool) error {
 			if err := reportHold(s, w, changed); err != nil {
 				return err
 			}
@@ -611,6 +618,18 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return fmt.Errorf("%w; resume with: myce logs %s --after %d", err, j.ID, cursor)
 	}
+	if cursor != 0 {
+		return nil
+	}
+	// Follow may predate publication. An optional hint must not turn a
+	// successful log read into a failure if the job expires meanwhile.
+	if failed && !j.State.Terminal() {
+		if ended, err := c.Job(ctx, j.ID, "status"); err == nil {
+			showKept(ended)
+		}
+		return nil
+	}
+	showKept(j)
 	return nil
 }
 
