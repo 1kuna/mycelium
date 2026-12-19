@@ -589,7 +589,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	// remap a selector on first delivery or a lost-reply retry.
 	if identity := wj.Spec.CheckIdentity(); identity != "" && len(st.Devices) == 1 {
 		a.DeviceIdentities = map[string]string{st.Devices[0]: identity}
-	} else if len(w.q.policy.ExtensionDeviceHolds) != 0 && len(st.Devices) != 0 {
+	} else if len(st.Devices) != 0 && (len(w.q.policy.ExtensionDeviceHolds) != 0 || !w.q.legacyPlacement && pipelineResident(wj)) {
 		a.DeviceIdentities = make(map[string]string, len(st.Devices))
 		for _, d := range m.rec.Inventory.Devices {
 			if slices.Contains(st.Devices, d.ID) {

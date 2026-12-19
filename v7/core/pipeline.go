@@ -293,7 +293,7 @@ func (d decision) pullPipeline(ctx context.Context, r contract.PipelinePull) (co
 	if !held && !reply.Drain {
 		s := resident.Spec
 		kinds := productionKinds(q.approvals, s.Project, s.EffectiveClass(), q.extensionFor(s))
-		reply.Drain = !q.policyAllows(s, r.Machine) || !a.Target.ApprovedBy(kinds)
+		reply.Drain = !q.policyAllows(s, r.Machine) || !a.Target.ApprovedBy(kinds) || !q.residentRouteAvailable(a, s)
 	}
 	if r.Observe || reply.Drain || len(reply.Tasks) > 0 {
 		return reply, nil
@@ -380,6 +380,33 @@ func pipelineInputRoom(sample contract.Sample) uint64 {
 	// Older workers lack volume roles. Keep the worker's own admission
 	// check authoritative for those reports.
 	return math.MaxUint64
+}
+
+// A resident can outlive its original placement. Check new batches against
+// current maintenance and holds, keeping issued leases in the same custody.
+func (q *Queue) residentRouteAvailable(a *store.Attempt, s contract.Spec) bool {
+	if q.legacyPlacement {
+		return true
+	}
+	m := q.machines[a.Machine]
+	if m.rec.Off != "" {
+		return false
+	}
+	// Pipeline stages cannot be qualification jobs.
+	v := contract.Variant{Extension: s.ExtensionDigest}
+	for _, id := range a.Devices {
+		identity, bound := a.DeviceIdentities[id]
+		if !bound || m.rec.DevicesOff[id] != "" {
+			return false
+		}
+		if !slices.ContainsFunc(m.rec.Inventory.Devices, func(d contract.Device) bool {
+			return d.ID == id && d.Identity == identity && d.Fault == "" &&
+				!q.policy.DeviceHeld(a.Machine, d, &contract.JobView{}, &v)
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func pipelineLease(j *store.Job) contract.PipelineLease {
