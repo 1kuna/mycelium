@@ -194,10 +194,11 @@ func webhookFailures(ctx context.Context, q contract.Queue, v contract.View) (*c
 	if err != nil {
 		return nil, err
 	}
-	if submissions == 0 && completions == 0 {
+	if len(submissions) == 0 && len(completions) == 0 {
 		return nil, nil
 	}
-	return &contract.WebhookFailures{SubmissionRetrying: submissions, CompletionRetrying: completions}, nil
+	return &contract.WebhookFailures{SubmissionRetrying: submissions.Total(), CompletionRetrying: completions.Total(),
+		SubmissionCauses: submissions, CompletionCauses: completions}, nil
 }
 
 func saveSetting(ctx context.Context, q contract.Queue, key string, value any) error {

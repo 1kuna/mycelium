@@ -61,11 +61,11 @@ func (q queueView) submissionHeads(now time.Time) (out submissionBatch, err erro
 	return
 }
 
-func (q *Queue) FailedSubmissions(_ context.Context) (int, error) {
+func (q *Queue) FailedSubmissions(_ context.Context) (contract.WebhookRetries, error) {
 	return q.local().failedSubmissions()
 }
 
-func (q queueView) failedSubmissions() (n int, err error) {
+func (q queueView) failedSubmissions() (n contract.WebhookRetries, err error) {
 	cutoff := q.clock.Now().Add(-contract.WebhookRetention)
 	err = q.read(func(tx *store.Tx) error {
 		n, err = tx.FailedSubmissions(cutoff)
@@ -122,11 +122,11 @@ func (q queueView) completionHeads(now time.Time) (completionBatch, error) {
 	return out, err
 }
 
-func (q *Queue) FailedCompletions(_ context.Context, now time.Time) (int, error) {
+func (q *Queue) FailedCompletions(_ context.Context, now time.Time) (contract.WebhookRetries, error) {
 	return q.local().failedCompletions(now)
 }
 
-func (q queueView) failedCompletions(now time.Time) (count int, err error) {
+func (q queueView) failedCompletions(now time.Time) (count contract.WebhookRetries, err error) {
 	err = q.read(func(tx *store.Tx) error {
 		count, err = tx.FailedCompletions(now, q.resultRetention())
 		return err

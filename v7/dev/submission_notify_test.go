@@ -243,6 +243,9 @@ func TestWebhookFailuresAreVisibleAndExpireAcrossRestart(t *testing.T) {
 	if report.Webhooks == nil || report.Webhooks.SubmissionRetrying != 1 || report.Webhooks.CompletionRetrying != 1 {
 		t.Fatalf("health report missed both webhook failures: %+v", report.Webhooks)
 	}
+	if report.Webhooks.SubmissionCauses["receiver_http_503"] != 1 || report.Webhooks.CompletionCauses["receiver_http_503"] != 1 {
+		t.Fatalf("missing public delivery causes: %+v", report.Webhooks)
+	}
 	if body := status(n, "/api/status"); !bytes.Contains(body, []byte("webhook_retrying")) {
 		t.Fatal("status missed the webhook failures")
 	}

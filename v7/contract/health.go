@@ -3,6 +3,8 @@ package contract
 import (
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -171,10 +173,65 @@ type OpeningProgress struct {
 	LastFinish   *time.Time `json:"last_finish,omitempty"`
 }
 
+// The indexes are persisted event phases. HTTP failures use the status itself.
+var deliveryFailures = [...]string{
+	1: "receiver_not_registered",
+	2: "receiver_unreachable",
+	3: "webhook_payload_invalid",
+	4: "receiver_destination_denied",
+}
+
+func DeliveryFailure(phase uint64) string {
+	if phase < uint64(len(deliveryFailures)) {
+		return deliveryFailures[phase]
+	}
+	if phase >= 100 && phase <= 999 {
+		return "receiver_http_" + strconv.FormatUint(phase, 10)
+	}
+	return ""
+}
+
+func DeliveryPhase(code string) uint64 {
+	for phase, name := range deliveryFailures {
+		if name == code {
+			return uint64(phase)
+		}
+	}
+	status, err := strconv.ParseUint(strings.TrimPrefix(code, "receiver_http_"), 10, 64)
+	if err != nil || status < 100 || status > 999 {
+		return 0
+	}
+	return status
+}
+
+// WebhookRetries groups outstanding deliveries by their last public failure code.
+// Older receipts can contain arbitrary text. Never forward it to health clients.
+type WebhookRetries map[string]int
+
+func (r *WebhookRetries) Add(code string, count int) {
+	if code == "" || DeliveryFailure(DeliveryPhase(code)) != code {
+		code = "unknown"
+	}
+	if *r == nil {
+		*r = make(WebhookRetries)
+	}
+	(*r)[code] += count
+}
+
+func (r WebhookRetries) Total() int {
+	total := 0
+	for _, count := range r {
+		total += count
+	}
+	return total
+}
+
 // WebhookFailures counts obligations still owed after a failed attempt.
 type WebhookFailures struct {
-	SubmissionRetrying int `json:"submission_retrying"`
-	CompletionRetrying int `json:"completion_retrying"`
+	SubmissionRetrying int            `json:"submission_retrying"`
+	CompletionRetrying int            `json:"completion_retrying"`
+	SubmissionCauses   WebhookRetries `json:"submission_causes,omitempty"`
+	CompletionCauses   WebhookRetries `json:"completion_causes,omitempty"`
 }
 
 type MachineHealth struct {

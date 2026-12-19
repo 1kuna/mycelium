@@ -377,8 +377,8 @@ func (f *fakeQueue) CompletionHeads(_ context.Context, now time.Time) ([]contrac
 	return result, next, nil
 }
 
-func (f *fakeQueue) FailedCompletions(context.Context, time.Time) (int, error) {
-	return 0, f.enter("FailedCompletions")
+func (f *fakeQueue) FailedCompletions(context.Context, time.Time) (contract.WebhookRetries, error) {
+	return nil, f.enter("FailedCompletions")
 }
 
 func (f *fakeQueue) RecordCompletionDelivery(_ context.Context, id string, outcome contract.WebhookOutcome) error {
@@ -401,8 +401,8 @@ func (f *fakeQueue) SubmissionHeads(context.Context, time.Time) ([]contract.Subm
 	return nil, nil, time.Time{}, f.enter("SubmissionHeads")
 }
 
-func (f *fakeQueue) FailedSubmissions(context.Context) (int, error) {
-	return 0, f.enter("FailedSubmissions")
+func (f *fakeQueue) FailedSubmissions(context.Context) (contract.WebhookRetries, error) {
+	return nil, f.enter("FailedSubmissions")
 }
 
 func (f *fakeQueue) RecordSubmissionDelivery(context.Context, string, contract.WebhookOutcome) error {

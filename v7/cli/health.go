@@ -82,6 +82,27 @@ func addLocalProcesses(report *contract.HealthReport, config, queue string) {
 	}
 }
 
+func printRetryCauses(out io.Writer, event string, causes contract.WebhookRetries) {
+	for _, code := range slices.Sorted(maps.Keys(causes)) {
+		action := "check the receiver and its registration"
+		switch code {
+		case "receiver_not_registered":
+			action = "register the project's receiver with myce notify set"
+		case "receiver_destination_denied":
+			action = "check the receiver address against the queue destination policy"
+		case "receiver_unreachable":
+			action = "check DNS, TLS and connectivity from the queue"
+		case "webhook_payload_invalid":
+			action = "report the invalid event with myce feedback"
+		default:
+			if strings.HasPrefix(code, "receiver_http_") {
+				action = "check the receiver response and restore a 2xx acknowledgement"
+			}
+		}
+		fmt.Fprintf(out, "  %d %s (%s) — %s.\n", causes[code], event, code, action)
+	}
+}
+
 func printHealth(out io.Writer, report contract.HealthReport, summary bool) error {
 	var text strings.Builder
 	window := report.Now.Sub(report.From).Hours()
@@ -99,6 +120,8 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
 			w.SubmissionRetrying, w.CompletionRetrying)
+		printRetryCauses(&text, "submission", w.SubmissionCauses)
+		printRetryCauses(&text, "completion", w.CompletionCauses)
 	}
 	if r := report.RecordRetention; r != nil {
 		fmt.Fprintf(&text, "Record retention %s, %d families detached, %d jobs left to scan, %d families deferred",
