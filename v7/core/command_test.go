@@ -2025,6 +2025,9 @@ func TestCommandDifferential(t *testing.T) {
 			// its durable write and the matching in-memory installation.
 			source.q.mu.Lock()
 			source.q.planning = true
+			// The migrated executor replays legacy commands. Generate the
+			// reference writes with the same version of the decision rules.
+			source.q.legacyPlacement = true
 			source.q.mu.Unlock()
 			tc := seed(t, source)
 			engine, journal, _ := migrateCommands(t, source)
