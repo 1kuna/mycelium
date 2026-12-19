@@ -119,3 +119,9 @@ webhooks retry until the earlier of 72 hours from finish or the end of the
 job's result retention.
 Duplicates and out-of-order delivery are possible, so deduplicate by
 `delivery_id`.
+
+For `receiver_http_409`, check the receiver's durable record for the same
+`delivery_id`. If it already accepted that event, return 2xx on replay
+without triggering another wake. Otherwise resolve the conflict and let
+the queue retry. Use `myce wait --summary JOB_ID` to get the result while
+the receiver recovers.

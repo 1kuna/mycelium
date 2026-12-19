@@ -92,6 +92,8 @@ func printRetryCauses(out io.Writer, event string, causes contract.WebhookRetrie
 			action = "check the receiver address against the queue destination policy"
 		case "receiver_unreachable":
 			action = "check DNS, TLS and connectivity from the queue"
+		case "receiver_http_409":
+			action = "check the receiver's record for delivery_id and return 2xx for an already accepted event"
 		case "webhook_payload_invalid":
 			action = "report the invalid event with myce feedback"
 		default:

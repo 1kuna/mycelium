@@ -91,7 +91,11 @@ func TestWebhooksRecoverAfterFiveFailures(t *testing.T) {
 			t.Errorf("decode webhook: %v", err)
 		}
 		if !up.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			if e.Event == contract.EventCompleted {
+				w.WriteHeader(http.StatusConflict)
+			} else {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
 		}
 		got <- e
 	}))
@@ -121,6 +125,10 @@ func TestWebhooksRecoverAfterFiveFailures(t *testing.T) {
 			delete(want, e.Event)
 		}
 		stop() // flush both HTTP results before advancing the fake clock
+		failures, err := n.Queue.FailedCompletions(ctx, clock.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
 		completions, completionRetry, err := n.Queue.CompletionHeads(ctx, clock.Now())
 		if err != nil || len(completions) != 0 {
 			t.Fatalf("attempt %d: completions due=%d, err=%v", attempt+1, len(completions), err)
@@ -130,10 +138,16 @@ func TestWebhooksRecoverAfterFiveFailures(t *testing.T) {
 			t.Fatalf("attempt %d: submissions due=%d, err=%v", attempt+1, len(submissions), err)
 		}
 		if attempt == 5 {
+			if failures.Total() != 0 {
+				t.Fatalf("acknowledged conflict still counted: %v", failures)
+			}
 			if oldest != nil || !completionRetry.IsZero() || !submissionRetry.IsZero() {
 				t.Fatalf("acknowledged webhooks still pending")
 			}
 			break
+		}
+		if failures.Total() != 1 || failures["receiver_http_409"] != 1 {
+			t.Fatalf("attempt %d: expected one pending conflict, got %v", attempt+1, failures)
 		}
 		backoff := 5 * time.Second << attempt
 		retryAt := clock.Now().Add(backoff)
