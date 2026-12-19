@@ -1071,6 +1071,38 @@ func TestLegacyJobReads(t *testing.T) {
 	read()
 }
 
+func TestSupersededCompletionRetryWindow(t *testing.T) {
+	env := newEnv(t)
+	env.cfg.FileRetention = time.Hour
+	env.reopen()
+	// The replacement finished before the original. Only the original is
+	// inside result retention, but both are inside the webhook window.
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		original := &store.Job{ID: "original", Spec: spec("original"), State: contract.StateSucceeded, FinishedAt: tptr(t0), Notify: "done"}
+		if err := tx.PutJob(original); err != nil {
+			return err
+		}
+		if err := tx.RecordCompletion(original.ID, contract.WebhookOutcome{Failures: 1, Error: "receiver_unreachable"}); err != nil {
+			return err
+		}
+		replacement := spec("replacement")
+		replacement.Supersedes = original.ID
+		return tx.PutJob(&store.Job{ID: "replacement", Spec: replacement, State: contract.StateSucceeded, FinishedAt: tptr(t0.Add(-2 * time.Hour))})
+	})
+	must(t, err)
+	e, _, _ := migrateCommands(t, env)
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	for name, q := range map[string]contract.Queue{"standalone": env.q, "member": readMember(t, env, e)} {
+		heads, _, err := q.CompletionHeads(t.Context(), t0)
+		must(t, err)
+		causes, err := q.FailedCompletions(t.Context(), t0)
+		must(t, err)
+		if len(heads) != 0 || causes.Total() != 0 {
+			t.Errorf("%s: superseded completion has %d heads, retries %v", name, len(heads), causes)
+		}
+	}
+}
+
 func TestPartialDelivery(t *testing.T) {
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {

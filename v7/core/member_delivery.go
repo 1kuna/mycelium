@@ -367,11 +367,7 @@ func (s *deliveryScan) reader(table string, now time.Time, retention time.Durati
 				if err != nil {
 					return err
 				}
-				window := max(retention, contract.WebhookRetention)
-				if countOnly {
-					window = retention
-				}
-				cutoff := now.Add(-window)
+				cutoff := now.Add(-max(retention, contract.WebhookRetention))
 				superseded = map[string]bool{}
 				for _, link := range links {
 					if link.finished == nil || !link.finished.Before(cutoff) {
