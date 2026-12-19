@@ -19,20 +19,20 @@ type memoryStatus struct {
 	TotalPhysical, AvailablePhysical, TotalCommit, AvailableCommit, TotalVirtual, AvailableVirtual, ExtendedVirtual uint64
 }
 
-func hostMemory() (uint64, uint64, error) {
+func hostMemory() (contract.Pool, error) {
 	m := memoryStatus{Length: uint32(unsafe.Sizeof(memoryStatus{}))}
 	r, _, err := globalMemoryStatus.Call(uintptr(unsafe.Pointer(&m)))
 	if r == 0 {
-		return 0, 0, err
+		return contract.Pool{}, err
 	}
 	// Windows Job Objects charge committed bytes. Either physical RAM or the
 	// commit budget can run out before the other.
-	return m.TotalPhysical, min(m.AvailablePhysical, m.AvailableCommit), nil
+	return contract.Pool{CapacityBytes: m.TotalPhysical, FreeBytes: min(m.AvailablePhysical, m.AvailableCommit)}, nil
 }
 
 func totalRAM() (uint64, error) {
-	total, _, err := hostMemory()
-	return total, err
+	ram, err := hostMemory()
+	return ram.CapacityBytes, err
 }
 
 func readCPU() (uint64, uint64, error) {

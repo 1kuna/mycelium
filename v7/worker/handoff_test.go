@@ -605,6 +605,34 @@ func qualificationStart() contract.Directive {
 	})
 }
 
+func TestUnifiedCUDARechecksLaunch(t *testing.T) {
+	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
+	w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+	w.sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 120 << 30, FreeBytes: 59 << 30, ReclaimableBytes: 54 << 30, ReserveBytes: 4 << 30}}
+	add := func(ref contract.AttemptRef, gb uint64) *attempt {
+		d := start(ref)
+		d.Launch.Expected["ram"] = gb << 30
+		d.Launch.Devices = []string{"cuda:0"}
+		a := &attempt{ref: ref, launch: *d.Launch, launchCtx: t.Context()}
+		w.attempts[ref] = a
+		return a
+	}
+	a := add(ref1, 44)
+	peer := add(contract.AttemptRef{Job: "peer", Attempt: 1}, 8)
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("shared launch after loss of immediately free RAM: %v", err)
+	}
+	w.sample.Pools[0].ReclaimableBytes = 3 << 30
+	if err := w.admitStart(a); err != nil {
+		t.Fatalf("exact fit including both unobserved commitments: %v", err)
+	}
+	peer.phase = contract.PhaseExited
+	w.sample.Pools[0].ReclaimableBytes = 54 << 30
+	if err := w.admitStart(a); err != nil {
+		t.Fatalf("solitary launch: %v", err)
+	}
+}
+
 func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
 	builder := start(contract.AttemptRef{Job: "builder", Attempt: 1})

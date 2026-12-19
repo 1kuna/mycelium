@@ -154,16 +154,16 @@ import (
 
 func totalRAM() (uint64, error) { return unix.SysctlUint64("hw.memsize") }
 
-func hostMemory() (uint64, uint64, error) {
+func hostMemory() (contract.Pool, error) {
 	total, err := totalRAM()
 	if err != nil {
-		return 0, 0, err
+		return contract.Pool{}, err
 	}
 	var avail C.ulonglong
 	if C.myce_memory(&avail) != 0 {
-		return 0, 0, errors.New("probe: host_statistics64 failed")
+		return contract.Pool{}, errors.New("probe: host_statistics64 failed")
 	}
-	return total, uint64(avail), nil
+	return contract.Pool{CapacityBytes: total, FreeBytes: uint64(avail)}, nil
 }
 
 func readCPU() (uint64, uint64, error) {
