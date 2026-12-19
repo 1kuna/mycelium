@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"slices"
 	"time"
@@ -23,6 +24,8 @@ type preparation struct {
 	ramAt        time.Time // evidence paired with the installer memory limit
 	admittedRAM  uint64
 	confirmPSI   <-chan time.Time
+	phase        string
+	stopEvidence string
 	disk         contract.BuildDiskWait
 	boundedDisk  bool
 	running      bool // inside the installer after disk admission and key acquisition
@@ -30,6 +33,28 @@ type preparation struct {
 	ctx          context.Context
 	cancel       context.CancelCauseFunc
 	done         chan struct{}
+}
+
+// Capture the first stop request under w.mu. Later probes and cleanup can
+// change both the active phase and the pressure evidence before Prepare returns.
+func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, reason string, cause error) {
+	if p.ctx.Err() != nil {
+		return
+	}
+	var ram contract.Pool
+	for _, pool := range sample.Pools {
+		if pool.Name == "ram" {
+			ram = pool
+			break
+		}
+	}
+	phase := p.phase
+	if p.registryWait {
+		phase = "registry_wait"
+	}
+	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d free_bytes=%d reserve_bytes=%d pressure=%t stale=%t attempts=%d",
+		reason, phase, p.admittedRAM, ram.FreeBytes, ram.AdmissionReserve(), ram.Pressure, sample.MemoryStale || ram.Name == "", len(w.attempts))
+	p.cancel(cause)
 }
 
 type preparationCleanup struct {
@@ -93,7 +118,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		id, release := reply.ReleasePreparations[p.key]
 		if w.noRetainedData || release && id == p.id || reply.Off != "" || reply.Leaving ||
 			reply.PrepareKey != "" && reply.PrepareKey != p.key {
-			p.cancel(context.Canceled)
+			w.interruptPreparation(p, w.sample, "offer_withdrawn", context.Canceled)
 		}
 		return
 	}
@@ -126,7 +151,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, diskWeight: reply.PrepareDiskWeight,
-		started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
+		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
@@ -139,6 +164,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	isolated := recipe.IsolatedImage()
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		DiskWeight: p.diskWeight,
+		BuildPhase: func(phase string) {
+			w.mu.Lock()
+			p.phase = phase
+			w.mu.Unlock()
+		},
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
 			p.running = running
@@ -165,6 +195,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		w.buildCleanup = append(w.buildCleanup, preparationCleanup{p.id, ram, w.clock.Now(), pending})
 	}
 	w.preparation = nil
+	if p.stopEvidence != "" {
+		defer log.Printf("worker: environment %.12q stop requested: %s cleanup_pending=%t", p.key, p.stopEvidence, pending != nil)
+	}
 	if cancellation := context.Cause(ctx); err != nil && pending == nil && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
 		// Keep a completed failure when cancellation or cleanup races with it.
@@ -325,21 +358,33 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	// attempt in physical usage without its matching footprint. Keep
 	// responding to actual host pressure, and wait for paired evidence
 	// before using the attempt commitments to stop a build.
-	var memoryPressure bool
+	var reason string
 	if p.confirmPSI != nil {
 		// A renewed alert, lost evidence or competing work ends the grace
 		// period. Only a paired probe after the kernel window clears it.
-		memoryPressure = s.MemoryStale || !hasRAM || len(w.attempts) != 0 || w.preparationRAM(s) < p.admittedRAM
+		switch {
+		case s.MemoryStale || !hasRAM:
+			reason = "missing_confirmation"
+		case len(w.attempts) != 0:
+			reason = "competing_attempt"
+		case w.preparationRAM(s) < p.admittedRAM:
+			reason = "reduced_headroom"
+			if slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" && pool.Pressure }) {
+				reason = "renewed_pressure"
+			}
+		}
 		if w.setupPSIUntil.IsZero() {
 			p.confirmPSI = nil
 		}
 	} else if s.MemoryStale {
-		memoryPressure = slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool {
+		if slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool {
 			return pool.Name == "ram" && pool.BlocksStart()
-		})
-	} else {
-		memoryPressure = hasRAM && w.preparationRAM(s) == 0
-		if memoryPressure && w.canConfirmPressure(s, p) {
+		}) {
+			reason = "ram"
+		}
+	} else if hasRAM && w.preparationRAM(s) == 0 {
+		reason = "ram"
+		if w.canConfirmPressure(s, p) {
 			timeout := w.clock.After(contract.LinuxPressureWindow + w.period)
 			p.confirmPSI = timeout
 			go func() {
@@ -347,8 +392,8 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 				case <-p.ctx.Done():
 				case <-timeout:
 					w.mu.Lock()
-					if p.confirmPSI == timeout {
-						p.cancel(errPreparationPressure)
+					if p.confirmPSI == timeout && w.preparation == p {
+						w.interruptPreparation(p, w.sample, "confirmation_timeout", errPreparationPressure)
 					}
 					w.mu.Unlock()
 				}
@@ -358,10 +403,12 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	}
 	// Ordinary installers can outgrow their estimate. Isolated installers
 	// write into backing allocated by the sweeper before they run.
-	if memoryPressure || !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
+	if reason != "" {
+		w.interruptPreparation(p, s, reason, errPreparationPressure)
+	} else if !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
 	}) {
-		p.cancel(errPreparationPressure)
+		w.interruptPreparation(p, s, "disk", errPreparationPressure)
 	}
 }
 
