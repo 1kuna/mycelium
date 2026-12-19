@@ -217,6 +217,7 @@ func LegacySubmissionJSON(s contract.Spec) ([]byte, error) {
 		r.Files = manifest{runOutputManifest: runOutputs(r.Outputs)}
 	}
 	r.SubmissionKey, r.AuthoringOrigin = "", ""
+	r.JobPriority = "" // r6.77 had only the legacy priority class.
 	return json.Marshal(r)
 }
 

@@ -1759,6 +1759,7 @@ func TestCommandMigratedJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, _, _ := migrateCommands(t, source)
+	s.JobPriority = "urgent" // v7 scheduling choice on a keyed r6.77 retry
 	receipt, decision := jobCommand(t, e, command.Request{Op: command.Submit}, s)
 	op := requestDigest(t, "submit", contract.SubmitRequest{Spec: s})
 	if op != decision.Semantic || string(receipt.Result) != fmt.Sprintf("%q", id) {
