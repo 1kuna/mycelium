@@ -270,26 +270,34 @@ esac
                 else:
                     self.assertIn("go vet", log)
 
-    def test_release_requires_each_package_to_pass(self):
+    def parse_gate_events(self, events, *args, expected_report=""):
         parser = Path(__file__).with_name("gate-test-output.py")
+        # The enclosing fleet gate keeps its own report for real failures.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "failures.txt"
+            proof = subprocess.run([sys.executable, parser, *args],
+                                   input="".join(json.dumps(e) + "\n" for e in events),
+                                   env=dict(os.environ, GATE_FAILURE_REPORT=str(report)),
+                                   text=True, capture_output=True)
+            self.assertEqual(report.read_text(), expected_report, proof.stderr)
+            return proof
+
+    def test_release_requires_each_package_to_pass(self):
         events = []
         for name, expected in (("plan", 1), ("wsl", 0)):
             event = {"Action": "pass", "Package": "mycelium/v7/" + name}
             events.extend([dict(event, Test="TestFixture"), event])
-            proof = subprocess.run([sys.executable, parser, "./v7/plan", "./v7/wsl"],
-                                   input="".join(json.dumps(e) + "\n" for e in events),
-                                   text=True, capture_output=True)
+            proof = self.parse_gate_events(events, "./v7/plan", "./v7/wsl")
             self.assertEqual(proof.returncode, expected, proof.stderr)
 
     def test_common_pass_cannot_substitute_for_linux_test(self):
-        parser = Path(__file__).with_name("gate-test-output.py")
         package = {"Action": "pass", "Package": "mycelium/v7/probe"}
         for linux, common, expected in (("skip", "pass", 1), ("pass", "pass", 0), ("pass", "fail", 1)):
             events = [dict(package, Test="TestFloor", Action=common),
                       dict(package, Test="TestLinuxPressureNotification", Action=linux), package]
-            proof = subprocess.run([sys.executable, parser, "./v7/probe", "--linux-files", "host_linux_test.go"],
-                                   input="".join(json.dumps(e) + "\n" for e in events),
-                                   text=True, capture_output=True)
+            report = "mycelium/v7/probe: failed (TestFloor)\n" if common == "fail" else ""
+            proof = self.parse_gate_events(events, "./v7/probe", "--linux-files", "host_linux_test.go",
+                                           expected_report=report)
             self.assertEqual(proof.returncode, expected, proof.stderr)
             if linux == "skip":
                 self.assertIn("Linux-only files host_linux_test.go", proof.stderr)

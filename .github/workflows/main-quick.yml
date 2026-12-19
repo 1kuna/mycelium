@@ -15,6 +15,7 @@ on:
       - 'scripts/gate-checks.sh'
       - 'scripts/gate-related.py'
       - 'scripts/gate-test-*'
+      - 'scripts/test-v7-deploy.py'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
       - go.sum
@@ -129,6 +130,16 @@ jobs:
           go-version-file: go.mod
       - if: matrix.name == 'core'
         run: python3 scripts/test-gate-related.py
+      - name: Check that release parser fixtures leave the outer failure report clean
+        if: matrix.name == 'core'
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- scripts/test-v7-deploy.py scripts/gate-test-output.py scripts/gate-test-names.go; then
+            exit 0
+          fi
+          export GATE_FAILURE_REPORT="$RUNNER_TEMP/parser-fixture-report"
+          : > "$GATE_FAILURE_REPORT"
+          python3 scripts/test-v7-deploy.py ReleaseTests.test_release_requires_each_package_to_pass ReleaseTests.test_common_pass_cannot_substitute_for_linux_test
+          test ! -s "$GATE_FAILURE_REPORT"
       - name: Run affected packages in this shard
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
