@@ -29,6 +29,10 @@ func TestPlannerReplay(t *testing.T) {
 		}
 	}
 	var snapshot contract.Snapshot
+	var root paged.Root
+	var opening replayCursor
+	var baseline replayHistory
+	var live replayCohort
 	var policy string
 	front := map[string]int{}
 	var recorded int
@@ -62,6 +66,21 @@ func TestPlannerReplay(t *testing.T) {
 			return err
 		}
 		t.Logf("replicated placement: %t", q.legacyPlacement)
+		root = v.Root()
+		if os.Getenv("MYCE_PLANNER_REPLAY_END_DIR") != "" {
+			live, err = openingCohort(v)
+			if err != nil {
+				return err
+			}
+			var history Queue
+			if _, err := new(executor).readObservations(v, &history, true); err != nil {
+				return err
+			}
+			baseline = replayHistory{history.learned, history.obs}
+			if err := opening.read(v); err != nil {
+				return err
+			}
+		}
 		snapshot = q.snapshot()
 		fillEstimates(&snapshot, q.estimator)
 		policy, recorded = q.policyDoc.YAML, len(history.Plan.Starts)
@@ -78,6 +97,11 @@ func TestPlannerReplay(t *testing.T) {
 	p := plan.New().Plan(snapshot)
 	for _, err := range plan.Check(snapshot, p) {
 		t.Error(err)
+	}
+	if end := os.Getenv("MYCE_PLANNER_REPLAY_END_DIR"); end != "" {
+		if err := replayWindow(t, end, root, snapshot.Now, baseline, opening, live); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if path := os.Getenv("MYCE_PLANNER_REPLAY_EXPORT"); path != "" {
 		// Contains real scheduling facts. Open exclusively so the output

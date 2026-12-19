@@ -1254,6 +1254,29 @@ only because the projection also contains the effects of those grants.
 rank fields to a new private file for comparing revisions. Treat that file
 and any replay errors as private queue data.
 
+To measure queue completion and command duration prediction, also set
+`MYCE_PLANNER_REPLAY_END_DIR` to a later closed projection of the same
+cluster. Use a pair a day apart, within record retention. The observed queue
+completion time runs from the opening clock to the last successful finish of
+all submissions live at opening or admitted before the closing snapshot.
+Each pipeline or fan-out counts once. Empty windows and windows containing
+pending, cancelled or failed submissions report completion as unavailable.
+
+The test also reports
+mean absolute error in seconds for accepted attempts granted in the window.
+It compares opening history with history updated at each grant.
+Only acceptances committed before a grant can teach that grant, even when
+timestamps arrive out of order. The production learner weights visible samples
+by timestamp with commit order breaking ties. Both use the recorded route. Newly predictable
+runs have a separate count and error. Attempts already granted at the
+opening can teach later predictions and are counted separately.
+
+This evaluates the learner's base command duration. Device overlap
+adjustments, staging, queue delay and alternative placements require
+separate measurements. The replay checks the observation sequence between
+the two projections and matches each accepted result to its grant and
+acceptance in the job ledger. Missing records fail the comparison.
+
 For CI, reproduce the smallest failing arrangement in `v7/plan` using the
 fixture builders from `cases_test.go`. Keep only the variants, resource
 relationships, fences and attempt state needed to reproduce the choice.
