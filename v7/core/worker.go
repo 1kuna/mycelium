@@ -407,6 +407,10 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 			m.gaps = m.gaps[1:]
 		}
 	}
+	// A worker can drop acknowledged attempts just before the planner
+	// grants their replacements. Keep the next check-in on the busy
+	// cadence even when this report itself writes no custody changes.
+	fewerAttempts := !q.legacyPlacement && len(c.Attempts) < m.reported
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
@@ -419,7 +423,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		}
 	}
 	reply.Period = idlePeriod
-	if changed || c.Incomplete || len(reply.Directives) > 0 || len(reply.Offers) > 0 || len(reply.Stale) > 0 {
+	if changed || fewerAttempts || c.Incomplete || len(reply.Directives) > 0 || len(reply.Offers) > 0 || len(reply.Stale) > 0 {
 		reply.Period = busyPeriod
 	}
 	reply.CustodyProofs = true
