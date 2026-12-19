@@ -1077,6 +1077,8 @@ entries:
   train:
     run: {command: ["true"]}
     needs: {platform: cuda}
+  verify:
+    run: {command: [sh, -c, echo verify]}
 `
 	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(adapter), 0644); err != nil {
 		t.Fatal(err)
@@ -1098,26 +1100,30 @@ entries:
 	}))
 	defer server.Close()
 	out, stderr, code := runCLI(t, server.URL, "", "portability", "--all", "--summary")
-	if code != 0 || !strings.HasPrefix(out, "report  linux/amd64/cpu") || !strings.Contains(out, "train  linux/amd64/cuda") ||
+	if code != 0 || !strings.HasPrefix(out, "report, verify  linux/amd64/cpu") || !strings.Contains(out, "train  linux/amd64/cuda") ||
 		strings.Count(out, "uncovered") != 2 || strings.Count(out, "offline") != 2 || strings.Contains(out, m.ID) {
 		t.Fatalf("exit %d: %s %s", code, out, stderr)
 	}
 	out, stderr, code = runCLI(t, server.URL, "", "portability", "--all", "--json")
 	var reports map[string]env.PortabilityReport
-	if code != 0 || json.Unmarshal([]byte(out), &reports) != nil || len(reports["report"].FleetTargets) != 2 || len(reports["train"].Targets) != 1 {
+	if code != 0 || json.Unmarshal([]byte(out), &reports) != nil || len(reports["report"].FleetTargets) != 2 ||
+		len(reports["verify"].FleetTargets) != 2 || len(reports["train"].Targets) != 1 {
 		t.Fatalf("exit %d: %s %s", code, out, stderr)
 	}
 	adapter += `  analyze:
     run: {command: [python, analyze.py]}
+    environment: {lock_file: tools/uv.lock, python: "3.12"}
+  inspect:
+    run: {command: [python, inspect.py]}
     environment: {lock_file: tools/uv.lock, python: "3.12"}
 `
 	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(adapter), 0644); err != nil {
 		t.Fatal(err)
 	}
 	out, stderr, code = runCLI(t, server.URL, "", "portability", "--all", "--summary")
-	if code != 64 || !strings.Contains(stderr, "analyze") || !strings.Contains(stderr, filepath.Join("tools", "uv.lock")) ||
+	if code != 64 || !strings.Contains(stderr, "analyze, inspect") || strings.Count(stderr, filepath.Join("tools", "uv.lock")) != 1 ||
 		!strings.Contains(stderr, "uv lock") || strings.Contains(stderr, root) || strings.Count(out, "offline") != 2 {
-		t.Fatalf("missing lock should leave both other reports visible, exit %d: %s %s", code, out, stderr)
+		t.Fatalf("missing lock should leave the other reports visible, exit %d: %s %s", code, out, stderr)
 	}
 }
 

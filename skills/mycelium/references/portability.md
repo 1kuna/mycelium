@@ -9,6 +9,7 @@ myce portability --entry NAME             # which machine kinds this entry cover
 myce spec check --resolve --entry NAME    # eligible targets and tools still to verify
 ```
 
+The summary lists entries with identical advice together. Use `--all --json` for separate reports.
 If an entry reports a missing lock, check its path from the project root.
 Run `uv lock` beside `pyproject.toml` or `pixi lock` beside `pixi.toml` as appropriate.
 Check the other entries in the same report, then repeat `myce portability --all --summary`.
