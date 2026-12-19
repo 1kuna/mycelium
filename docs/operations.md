@@ -1262,8 +1262,13 @@ all submissions live at opening or admitted before the closing snapshot.
 Each pipeline or fan-out counts once. Empty windows and windows containing
 pending, cancelled or failed submissions report completion as unavailable.
 
-The test also reports
-mean absolute error in seconds for accepted attempts granted in the window.
+The replay also totals recorded opportunities to run work by adding a variant
+or changing a pin. Overlapping project intervals count once per machine and
+slot. The reported span covers at most the last 24 hours of the window, from
+the first to the last plan observing each opportunity. This history excludes
+scheduling defects and legitimate waits. Those require a timed simulation.
+
+The test reports mean absolute error in seconds for accepted attempts granted in the window.
 It compares opening history with history updated at each grant.
 Only acceptances committed before a grant can teach that grant, even when
 timestamps arrive out of order. The production learner weights visible samples

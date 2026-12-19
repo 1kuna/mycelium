@@ -3,6 +3,7 @@ package contract
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -119,6 +120,49 @@ type CapacityMiss struct {
 	Bytes   uint64    `json:"bytes,omitempty"`
 	Slot    string    `json:"slot,omitempty"`
 	Since   time.Time `json:"since,omitzero"`
+}
+
+// OpportunityHours unions observed project opportunities on each physical
+// slot. An empty project counts a shared slot once across the whole fleet.
+// A gap between observations contributes no time.
+func (v *View) OpportunityHours(project string, from time.Time) map[string]float64 {
+	type slot struct{ machine, id string }
+	type span struct{ start, end time.Time }
+	spans := map[slot][]span{}
+	for _, evidence := range [][]CapacityMiss{v.CapacityHistory, v.CapacitySpells} {
+		for _, e := range evidence {
+			if (project != "" && e.Project != project) || e.Slot == "" || e.Since.IsZero() {
+				continue
+			}
+			start, end := e.Since, e.At
+			if start.Before(from) {
+				start = from
+			}
+			if end.After(v.At) {
+				end = v.At
+			}
+			if end.After(start) {
+				key := slot{e.Machine, e.Slot}
+				spans[key] = append(spans[key], span{start, end})
+			}
+		}
+	}
+	hours := map[string]float64{}
+	for key, intervals := range spans {
+		slices.SortFunc(intervals, func(a, b span) int { return a.start.Compare(b.start) })
+		var through time.Time
+		for _, interval := range intervals {
+			start := interval.start
+			if through.After(start) {
+				start = through
+			}
+			if interval.end.After(start) {
+				hours[key.machine] += interval.end.Sub(start).Hours()
+				through = interval.end
+			}
+		}
+	}
+	return hours
 }
 
 type HealthReport struct {

@@ -118,6 +118,12 @@ func TestFleetHealthDeduplicatesRecordedIdleObservations(t *testing.T) {
 			spell("m1", "alpha", "cuda:0", 4, -1),
 		},
 	}
+	// The first two projects overlap on one card. The hour between
+	// the closed and open spells was never observed as an opportunity.
+	hours := v.OpportunityHours("", t0.Add(-contract.CapacityWindow))
+	if len(hours) != 1 || hours["m1"] != 23 {
+		t.Fatalf("fleet opportunity hours %v", hours)
+	}
 	out := healthOf(v, "")
 	want := []contract.IdleObservation{
 		{Slot: "cpu", First: ago(10), Last: ago(10)},
