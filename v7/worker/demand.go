@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -243,12 +244,29 @@ func resumeDemand(ctx context.Context, f *os.File, v contract.DemandVersion) (do
 	return c, end, nil
 }
 
+// The worker holds the exclusive state-root custody lock. Installed
+// proofs are session-local, so only a verified download prefix survives
+// restart. A rolled-back SQLite worker will rebuild its own derived index.
+var retiredDemandFiles = []string{"demand.db-wal", "demand.db-shm", "demand.db-journal", "demand.db", "demand.index"}
+
+func (w *worker) startDemand() {
+	for _, name := range retiredDemandFiles {
+		path := filepath.Join(w.cfg.Node.StateRoot, name)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("worker: cannot reclaim %s: %v", name, err)
+		}
+	}
+	if err := w.chargeDemand(); err != nil {
+		log.Printf("worker: cannot measure demand scratch: %v", err)
+	}
+}
+
 func demandSize(root string) (uint64, error) {
 	b, err := localfs.NewWriteBudget(root)
 	if err != nil {
 		return 0, err
 	}
-	for _, name := range []string{"demand.index", "demand.next", "demand.db", "demand.db-wal", "demand.db-shm"} {
+	for _, name := range append([]string{"demand.next"}, retiredDemandFiles...) {
 		info, err := os.Stat(filepath.Join(root, name))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -271,28 +289,42 @@ func (w *worker) chargeDemand() error {
 	return err
 }
 
-func (w *worker) appendDemand(ctx context.Context, f *os.File, end int64, data []byte) error {
+func (w *worker) appendDemand(ctx context.Context, path string, end int64, data []byte) error {
 	if w.cfg.Sweeper != nil {
-		b, err := localfs.NewWriteBudget(f.Name())
+		b, err := localfs.NewWriteBudget(path)
 		if err != nil {
 			return err
 		}
 		previous := b
-		if err := previous.Add("demand.next", uint64(end)); err != nil {
-			return err
+		if end != 0 {
+			if err := previous.Add("demand.next", uint64(end)); err != nil {
+				return err
+			}
 		}
 		if err := b.Add("demand.next", uint64(end)+uint64(len(data))); err != nil {
 			return err
 		}
-		hold, err := w.cfg.Sweeper.Need(files.WithBackground(ctx), f.Name(), b.Bytes-previous.Bytes)
+		hold, err := w.cfg.Sweeper.Need(files.WithBackground(ctx), path, b.Bytes-previous.Bytes)
 		if err != nil {
 			return err
 		}
 		defer hold.Release()
 	}
-	_, err := f.WriteAt(data, end)
+	flags := os.O_WRONLY
+	if end == 0 {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	f, err := os.OpenFile(path, flags, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteAt(data, end)
 	if err == nil {
 		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil && end == 0 {
+		err = localfs.SyncParent(path)
 	}
 	return errors.Join(err, w.chargeDemand())
 }
@@ -300,16 +332,23 @@ func (w *worker) appendDemand(ctx context.Context, f *os.File, end int64, data [
 func (w *worker) downloadDemand(ctx context.Context, version contract.DemandVersion) error {
 	root := w.cfg.Node.StateRoot
 	path := filepath.Join(root, "demand.next")
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	c, end, err := resumeDemand(ctx, f, version)
-	if err != nil {
-		return err
-	}
-	if err := f.Truncate(end); err != nil {
+	var c downloadCursor
+	var end int64
+	f, err := os.Open(path)
+	if err == nil {
+		c, end, err = resumeDemand(ctx, f, version)
+		if err := errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		if end == 0 {
+			err = os.Remove(path)
+		} else {
+			err = os.Truncate(path, end)
+		}
+		if err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := w.chargeDemand(); err != nil {
@@ -347,16 +386,13 @@ func (w *worker) downloadDemand(ctx context.Context, version contract.DemandVers
 		if last && (c.Bytes != m.Bytes || c.Digest != m.Digest) {
 			return contract.ErrStale
 		}
-		if err := w.appendDemand(ctx, f, end, data); err != nil {
+		if err := w.appendDemand(ctx, path, end, data); err != nil {
 			return err
 		}
 		end += int64(len(data))
 		if last {
 			break
 		}
-	}
-	if err := f.Close(); err != nil {
-		return err
 	}
 	header, _ := json.Marshal(c.Manifest)
 	idx := demandIndex{path: filepath.Join(root, "demand.index"), start: int64(len(demandFrame(header))), end: end}

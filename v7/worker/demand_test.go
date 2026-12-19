@@ -156,8 +156,21 @@ func TestDemandReplacementPressure(t *testing.T) {
 	if err := errors.Join(err, f.Close()); err != nil {
 		t.Fatal(err)
 	}
-	loan.Lend(1 << 30)
+	// The previous process may have been an older SQLite worker. Its
+	// derived index cannot consume the loan needed to finish the new one.
+	for _, name := range []string{"demand.db", "demand.db-wal", "demand.db-shm"} {
+		if err := os.WriteFile(filepath.Join(root, name), make([]byte, 1<<20), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loan.Lend(1 << 20)
 	w = &worker{cfg: cfg}
+	w.startDemand()
+	for _, name := range retiredDemandFiles {
+		if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(name, err)
+		}
+	}
 	defer w.closeDemand()
 	next := int64(1)
 	w.cfg.FetchDemand = func(_ context.Context, _ contract.DemandVersion, n int64) (contract.DemandReply, error) {
