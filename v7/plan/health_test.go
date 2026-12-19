@@ -183,17 +183,41 @@ func TestIdleDeviceSeparatesPolicyAndDependenciesFromMissingBackends(t *testing.
 }
 
 func TestIdleDeviceNamesFirstFeasibleMissedStart(t *testing.T) {
-	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24})
+	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
+	holder := cardJob("holder", "xpu", 1, 1, 2, 4)
+	run(&m, &holder, t0.Add(-time.Minute), "xpu:1")
+	limited := cardJob("limited", "xpu", 1, 1, 2, 4)
+	limited.Project, limited.Priority = "limited", "urgent"
 	high := cardJob("high", "xpu", 1, 1, 2, 4)
-	high.Priority = "urgent"
 	low := cardJob("low", "xpu", 1, 1, 2, 4)
-	s := snapshot([]contract.MachineView{m}, low, high)
+	low.Priority = "low"
+	s := snapshot([]contract.MachineView{m}, holder, low, high, limited)
+	s.Policy.Limits = map[string]int{limited.Project: 0}
 	p := newPass(&s)
-	// Inject a scheduler omission by skipping the rank loop.
-	_, reports := p.idle(nil)
+	// Inject a scheduler omission after the highest-ranked job hits its limit.
+	p.place(p.jobs[limited.ID])
+	ledger, reports := p.idle(nil)
 	card := reports[1]
-	if card.Job != high.ID || len(card.Obstacles) != 1 || card.Obstacles[0].Kind != contract.DeviceDefect ||
-		card.Obstacles[0].Job != high.ID {
+	if card.Job != high.ID || len(card.Obstacles) != 2 || card.Obstacles[0].Code != contract.ReasonProjectLimit ||
+		card.Obstacles[1].Kind != contract.DeviceDefect || card.Obstacles[1].Job != high.ID {
 		t.Fatalf("omitted start should name the highest-ranked feasible job: %+v", card)
+	}
+	if len(ledger) != 2 {
+		t.Fatalf("expected idle and shareable slots: %+v", ledger)
+	}
+	for _, slot := range ledger {
+		if slot.Job != high.ID || slot.Legitimate {
+			t.Errorf("project limit hid missed start on %s: %+v", slot.Slot, slot)
+		}
+	}
+
+	for i := range s.Jobs {
+		s.Jobs[i].LegacyPlan = true
+	}
+	p = newPass(&s)
+	p.place(p.jobs[limited.ID])
+	legacy, _ := p.idle(nil)
+	if len(legacy) != 2 || legacy[0].Job != limited.ID || legacy[1].Job != limited.ID {
+		t.Fatalf("legacy replay changed the first fitting wait: %+v", legacy)
 	}
 }
