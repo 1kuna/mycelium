@@ -1,6 +1,7 @@
 package files
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -50,6 +51,15 @@ func serveQueueSide(t *testing.T, s *Store) *queueSide {
 	}))
 	t.Cleanup(srv.Close)
 	return &queueSide{store: s, srv: srv, t: NewTransfer(srv.URL, "secret-token", srv.Client())}
+}
+
+func (q *queueSide) storeBytes(t *testing.T, data []byte) contract.FileRef {
+	t.Helper()
+	ref := refOf(data)
+	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
+		t.Fatal(err)
+	}
+	return ref
 }
 
 func refOf(data []byte) contract.FileRef {

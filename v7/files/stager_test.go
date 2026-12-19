@@ -222,25 +222,29 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 	}
 }
 
+func (q *queueSide) uploadedLaunch(t *testing.T, csv []byte) contract.Launch {
+	t.Helper()
+	var src bytes.Buffer
+	tw := tar.NewWriter(&src)
+	if err := tw.WriteHeader(&tar.Header{Name: "train.py", Typeflag: tar.TypeReg, Mode: 0o755, Size: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("print")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return contract.Launch{
+		Source: ptr(q.storeBytes(t, src.Bytes())),
+		Inputs: contract.FileManifest{"data/in.csv": q.storeBytes(t, csv), "cfg.json": q.storeBytes(t, []byte("{}"))},
+	}
+}
+
 func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSide(t)
-	put := func(data []byte) contract.FileRef {
-		ref := refOf(data)
-		if err := q.store.Put(ctx, bytes.NewReader(data), ref); err != nil {
-			t.Fatal(err)
-		}
-		return ref
-	}
-	var src bytes.Buffer
-	tw := tar.NewWriter(&src)
-	tw.WriteHeader(&tar.Header{Name: "train.py", Typeflag: tar.TypeReg, Mode: 0o755, Size: 5})
-	tw.Write([]byte("print"))
-	tw.Close()
-	launch := contract.Launch{
-		Source: ptr(put(src.Bytes())),
-		Inputs: contract.FileManifest{"data/in.csv": put([]byte("a,b\n")), "cfg.json": put([]byte("{}"))},
-	}
+	launch := q.uploadedLaunch(t, []byte("a,b\n"))
 	s := NewStager(t.TempDir(), "", q.t, nil)
 	reserved := contract.Launch{Inputs: contract.FileManifest{".myce-inputs.json": launch.Inputs["cfg.json"]}}
 	if _, err := s.Stage(ctx, reserved, t.TempDir()); err == nil || !strings.Contains(causeCode(t, err).Reason, "inputs.json") {
@@ -287,9 +291,9 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		add(manifest.Shared, contract.SourceBundle, *launch.Source)
 		add(manifest.Shared, "cfg.json", launch.Inputs["cfg.json"])
 		add(manifest.Shared, "data/in.csv", launch.Inputs["data/in.csv"])
-		add(manifest.Overlay, "cfg.json", put([]byte("piece")))
-		add(manifest.Overlay, "data/in.csv", put([]byte("shadow")))
-		add(manifest.Dependency, "data/in.csv", put([]byte("dependency")))
+		add(manifest.Overlay, "cfg.json", q.storeBytes(t, []byte("piece")))
+		add(manifest.Overlay, "data/in.csv", q.storeBytes(t, []byte("shadow")))
+		add(manifest.Dependency, "data/in.csv", q.storeBytes(t, []byte("dependency")))
 		version, header, err := desc.Encode()
 		if err != nil {
 			t.Fatal(err)
@@ -629,22 +633,7 @@ func TestCrashDuringExtraction(t *testing.T) {
 func TestPrefetchedJobStartsWithNothingToFetch(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSide(t)
-	put := func(data []byte) contract.FileRef {
-		ref := refOf(data)
-		if err := q.store.Put(ctx, bytes.NewReader(data), ref); err != nil {
-			t.Fatal(err)
-		}
-		return ref
-	}
-	var src bytes.Buffer
-	tw := tar.NewWriter(&src)
-	tw.WriteHeader(&tar.Header{Name: "train.py", Typeflag: tar.TypeReg, Mode: 0o755, Size: 5})
-	tw.Write([]byte("print"))
-	tw.Close()
-	launch := contract.Launch{
-		Source: ptr(put(src.Bytes())),
-		Inputs: contract.FileManifest{"data/in.csv": put(make([]byte, mib)), "cfg.json": put([]byte("{}"))},
-	}
+	launch := q.uploadedLaunch(t, make([]byte, mib))
 	sweep := NewSweeper(0)
 	s := NewStager(t.TempDir(), "", q.t, sweep)
 	if err := s.Prefetch(ctx, launch); err != nil {

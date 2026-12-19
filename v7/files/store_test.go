@@ -266,10 +266,7 @@ func TestCorruptedByteFailsVerificationAndLeavesNoBlob(t *testing.T) {
 func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	q := newQueueSide(t)
 	data := pattern(100_000)
-	ref := refOf(data)
-	if err := q.store.Put(context.Background(), bytes.NewReader(data), ref); err != nil {
-		t.Fatal(err)
-	}
+	ref := q.storeBytes(t, data)
 	head := rawRequest(t, q, http.MethodHead, blobsPath+ref.SHA256, nil, nil)
 	if head.StatusCode != 200 || head.ContentLength != ref.SizeBytes || head.Header.Get("ETag") != `"`+ref.SHA256+`"` {
 		t.Fatalf("HEAD %s length %d etag %q", head.Status, head.ContentLength, head.Header.Get("ETag"))
@@ -314,10 +311,7 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 func TestFullDownloadReplacesFailedPartialBeforePublishing(t *testing.T) {
 	q := newQueueSide(t)
 	data := pattern(4096)
-	ref := refOf(data)
-	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
-		t.Fatal(err)
-	}
+	ref := q.storeBytes(t, data)
 	for _, name := range []string{"sync", "full partial", "write"} {
 		t.Run(name, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "blob")
@@ -396,10 +390,7 @@ func checkDownloadFailures(t *testing.T, cases []downloadFailure) {
 	t.Helper()
 	q := newQueueSide(t)
 	data := pattern(4096)
-	ref := refOf(data)
-	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
-		t.Fatal(err)
-	}
+	ref := q.storeBytes(t, data)
 	for _, tc := range cases {
 		t.Run(tc.op+"/"+tc.class, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -471,10 +462,7 @@ func checkDownloadFailures(t *testing.T, cases []downloadFailure) {
 func TestFullDownloadDiscardsLastFailedPartial(t *testing.T) {
 	q := newQueueSide(t)
 	data := pattern(4096)
-	ref := refOf(data)
-	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
-		t.Fatal(err)
-	}
+	ref := q.storeBytes(t, data)
 	dest := filepath.Join(t.TempDir(), "blob")
 	attempts := 0
 	q.t.(*transfer).syncPart = func(*os.File) error {
