@@ -311,15 +311,19 @@ func TestJobPriorityCLI(t *testing.T) {
 func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	deadline := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	for _, reason := range []contract.Reason{
+		{Code: contract.ReasonWaitingForRoom, Owner: contract.OwnerMycelium, By: &deadline, Detail: "RAM is short"},
 		{Code: contract.ReasonDarwinRepair, Owner: contract.OwnerMycelium, By: &deadline},
 		{Code: contract.ReasonDarwinJobCleanup, Owner: contract.OwnerOperator},
 		{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou},
 	} {
-		reason.Detail, reason.Next, reason.Machine = "fixture detail", "fixture action", "fixture scope"
+		if reason.Detail == "" {
+			reason.Detail = "fixture detail"
+		}
+		reason.Next, reason.Machine = "fixture action", "fixture scope"
 		h := reason.Hold()
-		want := h.Code + " (owner " + string(h.Owner) + ") on fixture scope: fixture detail"
+		want := h.Code + " (owner " + string(h.Owner) + ") on fixture scope: " + reason.Detail
 		if h.Deadline != nil {
-			want += " by 2026-01-02T03:04:05Z"
+			want += " (expected to clear by 2026-01-02T03:04:05Z)"
 		}
 		want += "; next: fixture action"
 		for _, args := range [][]string{

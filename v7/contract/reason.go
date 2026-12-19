@@ -141,7 +141,7 @@ func (h Hold) Summary() string {
 	}
 	text += ": " + h.Detail
 	if h.Deadline != nil {
-		text += " by " + h.Deadline.Format(time.RFC3339Nano)
+		text += " (expected to clear by " + h.Deadline.Format(time.RFC3339Nano) + ")"
 	}
 	return text
 }
