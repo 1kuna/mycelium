@@ -838,7 +838,7 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 	var bestCeil uint64
 	matched := false
 	for _, m := range q.machines {
-		mv := staticMachine(m)
+		mv := q.staticMachine(m)
 		for i := range variants {
 			if ceil, why := plan.StaticFit(&jv, &variants[i], &mv); why == "" {
 				matched = true

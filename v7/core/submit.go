@@ -840,9 +840,15 @@ func (q *Queue) staticJob(s contract.Spec) contract.JobView {
 	return v
 }
 
-func staticMachine(m *machine) contract.MachineView {
+func (q *Queue) staticMachine(m *machine) contract.MachineView {
 	inv := admissionInventory(&m.rec)
-	return contract.MachineView{ID: m.rec.ID, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role}
+	mv := contract.MachineView{ID: m.rec.ID, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role}
+	// Use the same image evidence as placement when checking the storage
+	// ceiling. Legacy replay predates the isolated image selection here.
+	if !q.legacyPlacement {
+		mv.Ready, mv.BuildStaging = m.ready, m.buildStaging
+	}
+	return mv
 }
 
 func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) error {
@@ -859,7 +865,7 @@ func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) erro
 		reasons["no worker registered with verified wheel image support"] = true
 	}
 	for _, m := range q.machines {
-		mv := staticMachine(m)
+		mv := q.staticMachine(m)
 		for i := range variants {
 			_, why := plan.StaticFit(&j, &variants[i], &mv)
 			if why == "" {

@@ -2633,6 +2633,41 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 	}
 }
 
+func TestIsolatedSubmissionUsesWorkerDiskEvidence(t *testing.T) {
+	const gib = 1 << 30
+	e := newEnv(t)
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
+			Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: 6 * gib},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+	c := contract.Checkin{Machine: "mac", Session: "session", Inventory: &inv,
+		Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), FreeCPUs: 8,
+			Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
+				TotalBytes: 50 * gib, FreeBytes: 50 * gib, RoomBytes: 10 * gib, LentBytes: 10 * gib}}}}
+	report := func() {
+		t.Helper()
+		if _, err := e.q.Checkin(e.ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report()
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: spec("cold")}); err == nil || !strings.Contains(err.Error(), "storage reservation too small") {
+		t.Fatalf("cold image requires 12 GiB: %v", err)
+	}
+	c.Ready = []string{"isolated"}
+	report()
+	e.submit(spec("cached"))
+	c.Ready = nil
+	c.BuildStaging = map[string]uint64{"isolated": 4 * gib}
+	report()
+	e.submit(spec("measured"))
+}
+
 func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {
