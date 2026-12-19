@@ -48,6 +48,12 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
   charged cores), `runtime`, `application_progress`, findings and attempt
   history. A field the queue doesn't return is unknown, not false.
 
+For physical attempts, `started_at` records when the queue first learned the
+command had started. `worker_started_at` records command start on the worker
+clock when available. Clocks can differ. Use queue timestamps for queue
+latency and worker durations for setup. A short command may first report
+its start with its result.
+
 After the current attempt reports a result, `worker_setup` splits the worker's
 own elapsed time at the end of input staging. `staging_seconds` covers grant
 receipt through checkpoint restore and input staging, including local waits.

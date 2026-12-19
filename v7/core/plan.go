@@ -215,6 +215,9 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
+		if !q.legacyPlacement {
+			v.RunBeforeReport = a.RunBeforeReport
+		}
 	} else {
 		v.ForecastStart = a.ForecastStart
 	}

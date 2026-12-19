@@ -664,7 +664,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		wa := w.attempt(id)
 		wa.Reported, wa.Phase = true, r.Phase
 		if r.StartedAt != nil {
-			q.started(w, wa, *r.StartedAt)
+			q.started(w, wa, *r.StartedAt, r.RunBeforeReport)
 		}
 		a = wa
 	}
@@ -1217,7 +1217,7 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 			a.Released = true
 		}
 		if r.StartedAt != nil {
-			q.started(w, a, *r.StartedAt) // the command began and ended between two check-ins
+			q.started(w, a, *r.StartedAt, 0) // the command began and ended between two check-ins
 		}
 		w.see = append(w.see, refs(r.Kept)...)
 		j := w.job(r.Ref.Job)
@@ -1418,11 +1418,19 @@ func (q decision) sleep(n contract.SleepNotice) error {
 // began, never by when the report arrived: a production start after its
 // cutoff fails the job start_deadline_exceeded, and finish stops the
 // attempt; its result is not accepted.
-func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
+func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Duration) {
 	if a.StartedAt != nil {
 		return
 	}
 	a.StartedAt = tptr(w.now)
+	if !q.legacyPlacement {
+		a.WorkerStartedAt = tptr(at)
+		// Compare durations, never absolute times from different machines.
+		// A clock jump cannot establish more execution than the grant age.
+		if elapsed > 0 && elapsed <= w.now.Sub(a.GrantedAt) {
+			a.RunBeforeReport = elapsed
+		}
+	}
 	j := w.job(a.Ref.Job)
 	late := j.Starts == 0 && j.StartBy != nil && at.After(*q.startBy(j, w.now))
 	if j.Attempt == a.Ref.Attempt {

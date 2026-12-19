@@ -14,6 +14,44 @@ import (
 	"mycelium/v7/store"
 )
 
+func TestCommandAgeAtFirstReport(t *testing.T) {
+	for _, elapsed := range []time.Duration{0, 4 * time.Second, -time.Second, time.Hour} {
+		t.Run(elapsed.String(), func(t *testing.T) {
+			e := newEnv(t)
+			j := e.submit(spec("compute"))
+			e.checkin("m1", "s1")
+			e.tick()
+			d := find(e.checkin("m1", "s1"), contract.ActStart)
+			if d == nil {
+				t.Fatal("no grant")
+			}
+			e.clock.Advance(6 * time.Second)
+			receipt := e.clock.Now()
+			began := receipt.Add(time.Hour) // worker clock is ahead
+			r := running(d.Ref)
+			r.StartedAt, r.RunBeforeReport = &began, elapsed
+			e.checkin("m1", "s1", r)
+			e.clock.Advance(time.Second)
+			r.RunBeforeReport = 5 * time.Second
+			e.checkin("m1", "s1", r)
+			e.reopen()
+			got := e.job(j.ID)
+			if got.Starts != 1 || got.StartedAt == nil || !got.StartedAt.Equal(receipt) ||
+				got.WorkerStartedAt == nil || !got.WorkerStartedAt.Equal(began) {
+				t.Fatalf("start count %d receipt %v worker %v", got.Starts, got.StartedAt, got.WorkerStartedAt)
+			}
+			want := time.Duration(0)
+			if elapsed == 4*time.Second {
+				want = elapsed
+			}
+			active := e.q.snapshot().Machines[0].Running[0]
+			if !active.StartedAt.Equal(receipt) || active.RunBeforeReport != want {
+				t.Fatalf("active start %s age %s, want %s age %s", active.StartedAt, active.RunBeforeReport, receipt, want)
+			}
+		})
+	}
+}
+
 func TestPreparedLaunchSurvivesRestart(t *testing.T) {
 	e := newEnv(t)
 	e.submit(spec("compute"))
@@ -30,7 +68,7 @@ func TestPreparedLaunchSurvivesRestart(t *testing.T) {
 	if got := e.job(ref.Job).WorkerSetup; got == nil || *got != want {
 		t.Fatalf("worker setup after restart: %+v, want %+v", got, want)
 	}
-	if o := e.lastObs(); !o.Prepared || o.Setup-o.Staging != 30*time.Second {
+	if o := e.lastObs(); !o.Prepared || o.Run != time.Minute || o.Setup-o.Staging != 30*time.Second {
 		t.Fatalf("lost prepared launch cost: %+v", o)
 	}
 	// The worker has the same prepared route. Preserve its measured launch

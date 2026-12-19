@@ -266,6 +266,9 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	e := p.estimate(h.job, vi, m)
 	start := h.a.StartedAt
+	if !h.a.Launching && !h.job.v.LegacyPlan {
+		start = start.Add(-h.a.RunBeforeReport)
+	}
 	// A grant's timestamp includes no execution. Cache reports during
 	// staging can change the next job's setup estimate, not this grant's.
 	if h.a.Launching && !h.job.v.LegacyPlan {

@@ -543,8 +543,10 @@ func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
 		}
 		exit := 0
 		lastJob = start.Ref.Job
+		began := e.clock.Now()
 		must(t, m.Complete(ctx, contract.AttemptResult{
-			Ref: start.Ref, Machine: report.Machine, Session: report.Session, Released: true,
+			StartedAt: &began,
+			Ref:       start.Ref, Machine: report.Machine, Session: report.Session, Released: true,
 			Success: true, Outcome: contract.OutcomeAccepted, ExitCode: &exit, Run: duration, DeviceOverlap: &overlap,
 			Setup: 1500 * time.Millisecond, Staging: time.Second, StagedBytes: 42,
 		}))
@@ -553,6 +555,9 @@ func TestReturnedMemberLearnsDeviceOverlap(t *testing.T) {
 	m, _ = open()
 	job, err := m.Job(ctx, lastJob)
 	must(t, err)
+	if job.WorkerStartedAt == nil || !job.WorkerStartedAt.Equal(e.clock.Now()) {
+		t.Fatalf("result-only start after member reopen: %v", job.WorkerStartedAt)
+	}
 	want := contract.WorkerSetup{StagingSeconds: 1, PreparationSeconds: 0.5, StagedBytes: 42}
 	if got := job.WorkerSetup; got == nil || *got != want {
 		t.Fatalf("returned worker setup after restart: %+v, want %+v", got, want)

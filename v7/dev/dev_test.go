@@ -228,9 +228,16 @@ cat verified/r.txt
 	if pinned.Check(pinned.Job, incomplete) == nil {
 		t.Fatal("job schema accepted incomplete worker setup")
 	}
+	badStart := bytes.Replace(body, []byte(`"worker_started_at":`), []byte(`"worker_started_at":42,"unused":`), 1)
+	if pinned.Check(pinned.Job, badStart) == nil {
+		t.Fatal("job schema accepted a numeric worker start")
+	}
 	var finished contract.Job
 	if err := json.Unmarshal(body, &finished); err != nil {
 		t.Fatal(err)
+	}
+	if finished.WorkerStartedAt == nil || finished.StartedAt == nil {
+		t.Fatal("missing worker command start or queue receipt")
 	}
 	if setup := finished.WorkerSetup; setup == nil || setup.StagingSeconds+setup.PreparationSeconds <= 0 {
 		t.Fatalf("missing worker timing in finished status: %+v", setup)

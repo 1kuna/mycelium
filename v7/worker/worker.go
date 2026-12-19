@@ -1594,7 +1594,11 @@ func (w *worker) checkin() contract.Checkin {
 		c.Inventory = &inv
 	}
 	for _, a := range w.attempts {
-		c.Attempts = append(c.Attempts, a.report())
+		report := a.report()
+		if report.StartedAt != nil && report.Phase == contract.PhaseRunning {
+			report.RunBeforeReport = max(0, w.clock.Now().Sub(*report.StartedAt))
+		}
+		c.Attempts = append(c.Attempts, report)
 		if !a.cleanupSince.IsZero() {
 			c.BuildCleanup = true
 			key := fmt.Sprintf("attempt/%s/%d", a.ref.Job, a.ref.Attempt)

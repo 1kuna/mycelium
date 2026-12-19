@@ -256,9 +256,10 @@ type AttemptReport struct {
 	SaveProgress    SaveProgress       `json:"save_progress,omitzero"` // advancing checkpoint observations on this stop
 	StopKind        StopCause          `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading `json:"memory_at_stop,omitempty"`
-	Stopping        bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
-	Started         bool               `json:"started"`              // the command itself began; the queue reads StartedAt
-	StartedAt       *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
+	Stopping        bool               `json:"stopping,omitempty"`          // the worker already initiated a stop
+	RunBeforeReport time.Duration      `json:"run_before_report,omitempty"` // elapsed on the worker clock at check-in
+	Started         bool               `json:"started"`                     // the command itself began; the queue reads StartedAt
+	StartedAt       *time.Time         `json:"started_at,omitempty"`        // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
 	Cause           *Cause             `json:"cause,omitempty"`
 	RefusalLog      []byte             `json:"refusal_log,omitempty"`  // job output committed with a pre-start refusal
 	Checkpoint      *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted

@@ -804,7 +804,8 @@ type RunningAttempt struct {
 	Cores              float64
 	Expected           map[string]uint64 // pool -> E at start
 	StartedAt          time.Time         // grant time while launching, then the observed start
-	ForecastStart      time.Time         `json:",omitzero"` // fixed at grant until the command starts
+	RunBeforeReport    time.Duration     `json:",omitempty"` // worker elapsed at first start report, for forecast progress only
+	ForecastStart      time.Time         `json:",omitzero"`  // fixed at grant until the command starts
 	Launching          bool              // the worker has not reported a command start
 	Exited             bool              `json:",omitempty"` // the worker has reported that the process tree is gone
 	HoldExitedCompute  bool              `json:",omitempty"` // legacy replicated decisions hold compute through settlement
