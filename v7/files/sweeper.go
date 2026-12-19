@@ -36,6 +36,8 @@ type sweeper struct {
 	reserved  map[uint64]map[*diskReservation]struct{}
 	disk      func(string) (free, total uint64, err error)
 
+	demandBytes uint64 // non-evictable worker demand index and verified prefix, protected by spaceMu
+
 	learnMu sync.Mutex
 	assets  learn.Assets // what reads taught about each entry's value (#3373)
 	learned string       // where assets persist; "" keeps them in memory
@@ -47,6 +49,16 @@ type sweeper struct {
 // reads no clock.
 func NewSweeper(lent uint64) contract.Sweeper {
 	return &sweeper{lent: lent, disk: usage, reserved: make(map[uint64]map[*diskReservation]struct{})}
+}
+
+// SetDemandBytes accounts for the worker's private indexes across cache
+// recounts. The downloader holds any growth until this charge takes over.
+func SetDemandBytes(sweep contract.Sweeper, size uint64) {
+	if s, ok := sweep.(*sweeper); ok {
+		s.spaceMu.Lock()
+		s.demandBytes = size
+		s.spaceMu.Unlock()
+	}
 }
 
 // Learn loads what earlier reads taught from path and keeps it there.
@@ -330,7 +342,7 @@ func (s *sweeper) roomLocked(dev uint64, free, total uint64) (room, lent uint64,
 // usedLocked is what the store holds against the reservation, leaving
 // out the pending part of the writes held on dev.
 func (s *sweeper) usedLocked(dev uint64) uint64 {
-	used := s.stored
+	used := contract.AddBytes(s.stored, s.demandBytes)
 	for d, holds := range s.reserved {
 		for hold := range holds {
 			used = contract.AddBytes(used, hold.receipt.Peak)

@@ -1,25 +1,31 @@
 package worker
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
-	"database/sql"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net/url"
+	"io"
+	"log"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
-	_ "modernc.org/sqlite"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 )
 
 type demandState struct {
 	mu        sync.Mutex
-	db        *sql.DB
+	index     demandIndex
 	fetching  bool
 	installed contract.DemandProof
 	current   bool
@@ -41,10 +47,8 @@ func (w *worker) closeDemand() {
 	d := &w.demand
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.db != nil {
-		d.db.Close()
-		d.db = nil
-	}
+	d.index = demandIndex{}
+	d.installed = contract.DemandProof{}
 }
 
 func (w *worker) invalidateDemand() {
@@ -103,204 +107,310 @@ func (w *worker) acceptDemand(c contract.Checkin, r contract.CheckinReply, priva
 	})
 }
 
-func (d *demandState) holds(key, protection string) bool {
-	var held bool
-	err := d.db.QueryRow("SELECT EXISTS(SELECT 1 FROM installed WHERE key IN (?,?))", key, protection).Scan(&held)
-	return err != nil || held
+// Sorted frames let the worker search the wire index on disk. Every line
+// has a local checksum for random reads, in addition to the ordered chain
+// verified on download and restart. JSON escapes embedded newlines.
+const demandLine = sha256.Size*2 + contract.DemandPageLimit + 1
+
+type demandIndex struct {
+	path       string
+	start, end int64
 }
 
-const downloadSchema = `
-CREATE TABLE IF NOT EXISTS installed(key TEXT PRIMARY KEY,class TEXT) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS incoming(key TEXT PRIMARY KEY,class TEXT,page INTEGER) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS cursor(id INTEGER PRIMARY KEY,raw BLOB);`
+func demandFrame(raw []byte) []byte {
+	h := sha256.Sum256(raw)
+	frame := make([]byte, 0, 2*sha256.Size+len(raw)+1)
+	frame = hex.AppendEncode(frame, h[:])
+	frame = append(frame, raw...)
+	return append(frame, '\n')
+}
 
-func (w *worker) demandDB() (*sql.DB, error) {
-	d := &w.demand
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.db != nil {
-		return d.db, nil
+func readFrame(r *bufio.Reader, out any) (int64, error) {
+	line, err := r.ReadSlice('\n')
+	if errors.Is(err, io.EOF) || errors.Is(err, bufio.ErrBufferFull) {
+		return 0, contract.ErrStale
 	}
-	path := filepath.Join(w.cfg.Node.StateRoot, "demand.db")
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	db, err := sql.Open("sqlite", u.String()+"?_pragma=journal_mode(WAL)&_pragma=cache_size(-1024)&_pragma=synchronous(FULL)&_pragma=max_page_count(32768)")
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	db.SetMaxOpenConns(2)
-	if _, err := db.Exec(downloadSchema); err != nil {
-		db.Close()
-		return nil, err
+	if len(line) <= 2*sha256.Size+1 {
+		return 0, contract.ErrStale
 	}
-	d.db = db
-	return db, nil
+	raw := line[2*sha256.Size : len(line)-1]
+	h := sha256.Sum256(raw)
+	if !bytes.Equal(line[:2*sha256.Size], hex.AppendEncode(nil, h[:])) || json.Unmarshal(raw, out) != nil {
+		return 0, contract.ErrStale
+	}
+	return int64(len(line)), nil
+}
+
+func (d *demandState) holds(key, protection string) bool {
+	f, err := os.Open(d.index.path)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	return d.index.contains(f, key) || protection != "" && d.index.contains(f, protection)
+}
+
+// Search by byte offset. Read back at most one frame to find the start
+// of the page containing mid. An unreadable index cannot authorize eviction.
+func (idx demandIndex) contains(f *os.File, key string) bool {
+	lo, hi := idx.start, idx.end
+	buf := make([]byte, demandLine)
+	r := bufio.NewReaderSize(f, demandLine)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		start := max(lo, mid-demandLine)
+		prev := buf[:mid-start]
+		if _, err := f.ReadAt(prev, start); err != nil {
+			return true
+		}
+		start += int64(bytes.LastIndexByte(prev, '\n') + 1)
+		r.Reset(io.NewSectionReader(f, start, hi-start))
+		var p contract.DemandPage
+		n, err := readFrame(r, &p)
+		if err != nil || len(p.Entries) == 0 || start+n <= mid {
+			return true
+		}
+		switch {
+		case key < p.Entries[0].Key:
+			hi = start
+		case key > p.Entries[len(p.Entries)-1].Key:
+			lo = start + n
+		default:
+			_, ok := slices.BinarySearchFunc(p.Entries, key, func(e contract.DemandEntry, k string) int { return strings.Compare(e.Key, k) })
+			return ok
+		}
+	}
+	return false
+}
+
+func (c *downloadCursor) advance(p *contract.DemandPage) ([]byte, error) {
+	if p == nil || p.Ordinal != c.Page || c.Page >= c.Manifest.Pages || len(p.Entries) == 0 {
+		return nil, contract.ErrStale
+	}
+	raw, err := json.Marshal(p)
+	if err != nil || len(raw) > contract.DemandPageLimit || int64(len(raw)) > c.Manifest.Bytes-c.Bytes || p.Checksum != p.Digest(c.Digest) {
+		return nil, contract.ErrStale
+	}
+	for _, e := range p.Entries {
+		if e.Key <= c.Last || !slices.Contains(contract.JobClasses(), e.Class) {
+			return nil, contract.ErrStale
+		}
+		c.Last = e.Key
+	}
+	c.Bytes += int64(len(raw))
+	c.Digest = p.Checksum
+	c.Page++
+	return raw, nil
+}
+
+// Regenerate the cursor from complete, verified frames. Leave the last
+// page for the leader so it always confirms the manifest before install.
+func resumeDemand(ctx context.Context, f *os.File, v contract.DemandVersion) (downloadCursor, int64, error) {
+	var c downloadCursor
+	r := bufio.NewReaderSize(f, demandLine)
+	end, err := readFrame(r, &c.Manifest)
+	if err != nil && !errors.Is(err, contract.ErrStale) {
+		return c, 0, err
+	}
+	if err != nil || c.Manifest.Version != v {
+		return downloadCursor{}, 0, nil
+	}
+	c.Digest = contract.DemandDigest(v)
+	for c.Page+1 < c.Manifest.Pages {
+		if err := ctx.Err(); err != nil {
+			return c, end, err
+		}
+		var p contract.DemandPage
+		n, err := readFrame(r, &p)
+		if err != nil {
+			if !errors.Is(err, contract.ErrStale) {
+				return c, end, err
+			}
+			break
+		}
+		next := c
+		if _, err := next.advance(&p); err != nil {
+			break
+		}
+		c = next
+		end += n
+	}
+	if c.Page == 0 {
+		return downloadCursor{}, 0, nil
+	}
+	return c, end, nil
+}
+
+// The worker holds the exclusive state-root custody lock. Installed
+// proofs are session-local, so only a verified download prefix survives
+// restart. A rolled-back SQLite worker will rebuild its own derived index.
+var retiredDemandFiles = []string{"demand.db-wal", "demand.db-shm", "demand.db-journal", "demand.db", "demand.index"}
+
+func (w *worker) startDemand() {
+	for _, name := range retiredDemandFiles {
+		path := filepath.Join(w.cfg.Node.StateRoot, name)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("worker: cannot reclaim %s: %v", name, err)
+		}
+	}
+	if err := w.chargeDemand(); err != nil {
+		log.Printf("worker: cannot measure demand scratch: %v", err)
+	}
+}
+
+func demandSize(root string) (uint64, error) {
+	b, err := localfs.NewWriteBudget(root)
+	if err != nil {
+		return 0, err
+	}
+	for _, name := range append([]string{"demand.next"}, retiredDemandFiles...) {
+		info, err := os.Stat(filepath.Join(root, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if err := b.Add(name, uint64(info.Size())); err != nil {
+			return 0, err
+		}
+	}
+	return b.Bytes, nil
+}
+
+func (w *worker) chargeDemand() error {
+	size, err := demandSize(w.cfg.Node.StateRoot)
+	if err == nil {
+		files.SetDemandBytes(w.cfg.Sweeper, size)
+	}
+	return err
+}
+
+func (w *worker) appendDemand(ctx context.Context, path string, end int64, data []byte) error {
+	if w.cfg.Sweeper != nil {
+		b, err := localfs.NewWriteBudget(path)
+		if err != nil {
+			return err
+		}
+		previous := b
+		if end != 0 {
+			if err := previous.Add("demand.next", uint64(end)); err != nil {
+				return err
+			}
+		}
+		if err := b.Add("demand.next", uint64(end)+uint64(len(data))); err != nil {
+			return err
+		}
+		hold, err := w.cfg.Sweeper.Need(files.WithBackground(ctx), path, b.Bytes-previous.Bytes)
+		if err != nil {
+			return err
+		}
+		defer hold.Release()
+	}
+	flags := os.O_WRONLY
+	if end == 0 {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	f, err := os.OpenFile(path, flags, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteAt(data, end)
+	if err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil && end == 0 {
+		err = localfs.SyncParent(path)
+	}
+	return errors.Join(err, w.chargeDemand())
 }
 
 func (w *worker) downloadDemand(ctx context.Context, version contract.DemandVersion) error {
-	db, err := w.demandDB()
-	if err != nil {
-		return err
-	}
+	root := w.cfg.Node.StateRoot
+	path := filepath.Join(root, "demand.next")
 	var c downloadCursor
-	var raw []byte
-	err = db.QueryRowContext(ctx, "SELECT raw FROM cursor WHERE id=1").Scan(&raw)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var end int64
+	f, err := os.Open(path)
+	if err == nil {
+		c, end, err = resumeDemand(ctx, f, version)
+		if err := errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		if end == 0 {
+			err = os.Remove(path)
+		} else {
+			err = os.Truncate(path, end)
+		}
+		if err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if len(raw) > 0 {
-		if json.Unmarshal(raw, &c) != nil || c.Manifest.Version != version || verifyPrefix(ctx, db, c) != nil {
-			c = downloadCursor{}
-		}
+	if err := w.chargeDemand(); err != nil {
+		return err
 	}
 	for {
-		reply, err := w.cfg.FetchDemand(ctx, version, c.Page)
+		r, err := w.cfg.FetchDemand(ctx, version, c.Page)
 		if err != nil {
 			return err
 		}
-		if reply.Pending {
+		m := r.Manifest
+		if r.Pending || m.Version != version || m.Pages < 0 || m.Bytes < 0 || m.Pages > m.Bytes ||
+			m.Pages == 0 && r.Page != nil || m.Bytes > 0 && (m.Bytes-1)/contract.DemandPageLimit >= m.Pages {
 			return contract.ErrStale
 		}
-		if err := w.acceptPage(ctx, db, &c, version, reply); err != nil {
-			return err
-		}
-		if c.Page == c.Manifest.Pages {
-			return nil
-		}
-	}
-}
-
-// A durable cursor is only a hint after a restart. Recompute its chain
-// from the private index before requesting a suffix from the leader.
-func verifyPrefix(ctx context.Context, db *sql.DB, c downloadCursor) error {
-	if c.Page <= 0 || c.Page >= c.Manifest.Pages {
-		return contract.ErrStale
-	}
-	rows, err := db.QueryContext(ctx, "SELECT key,class,page FROM incoming ORDER BY key")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	digest := contract.DemandDigest(c.Manifest.Version)
-	var last string
-	var size int64
-	var page contract.DemandPage
-	finish := func() error {
-		if len(page.Entries) == 0 {
-			return contract.ErrStale
-		}
-		page.Checksum = page.Digest(digest)
-		raw, err := json.Marshal(page)
-		if err != nil || len(raw) > contract.DemandPageLimit {
-			return contract.ErrStale
-		}
-		size += int64(len(raw))
-		digest = page.Checksum
-		page = contract.DemandPage{Ordinal: page.Ordinal + 1}
-		return nil
-	}
-	for rows.Next() {
-		var entry contract.DemandEntry
-		var ordinal int64
-		if err := rows.Scan(&entry.Key, &entry.Class, &ordinal); err != nil {
-			return err
-		}
-		if ordinal != page.Ordinal {
-			if err := finish(); err != nil {
-				return err
-			}
-		}
-		if ordinal != page.Ordinal || entry.Key <= last || len(page.Entries) >= 2048 {
-			return contract.ErrStale
-		}
-		page.Entries = append(page.Entries, entry)
-		last = entry.Key
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if err := finish(); err != nil {
-		return err
-	}
-	if digest != c.Digest || last != c.Last || size != c.Bytes || page.Ordinal != c.Page {
-		return contract.ErrStale
-	}
-	return nil
-}
-
-func (w *worker) acceptPage(ctx context.Context, db *sql.DB, c *downloadCursor, version contract.DemandVersion, r contract.DemandReply) error {
-	m := r.Manifest
-	// The manifest total is an integrity claim. Admit the actual pages
-	// under the frame and scratch database bounds as they arrive.
-	if m.Version != version || m.Pages < 0 || m.Bytes < 0 || m.Pages > m.Bytes ||
-		m.Pages == 0 && r.Page != nil || m.Bytes > 0 && (m.Bytes-1)/contract.DemandPageLimit >= m.Pages {
-		return contract.ErrStale
-	}
-	first := c.Page == 0
-	if first {
-		*c = downloadCursor{Manifest: m, Digest: contract.DemandDigest(version)}
-	} else if m != c.Manifest {
-		return contract.ErrStale
-	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if first {
-		if _, err := tx.Exec("DELETE FROM incoming; DELETE FROM cursor"); err != nil {
-			return err
-		}
-	}
-	if m.Pages != 0 {
-		p := r.Page
-		if p == nil || p.Ordinal != c.Page || c.Page >= m.Pages || len(p.Entries) == 0 || len(p.Entries) > 2048 {
-			return contract.ErrStale
-		}
-		raw, err := json.Marshal(p)
-		if err != nil || len(raw) > contract.DemandPageLimit || int64(len(raw)) > m.Bytes-c.Bytes || p.Checksum != p.Digest(c.Digest) {
-			return contract.ErrStale
-		}
-		for _, entry := range p.Entries {
-			if entry.Key <= c.Last {
+		var data []byte
+		if c.Page == 0 {
+			c = downloadCursor{Manifest: m, Digest: contract.DemandDigest(version)}
+			header, err := json.Marshal(m)
+			if err != nil || len(header) > contract.DemandPageLimit {
 				return contract.ErrStale
 			}
-			if !slices.Contains(contract.JobClasses(), entry.Class) {
-				return contract.ErrStale
-			}
-			if _, err := tx.Exec("INSERT INTO incoming VALUES(?,?,?)", entry.Key, entry.Class, p.Ordinal); err != nil {
+			data = demandFrame(header)
+		} else if c.Manifest != m {
+			return contract.ErrStale
+		}
+		if m.Pages != 0 {
+			raw, err := c.advance(r.Page)
+			if err != nil {
 				return err
 			}
-			c.Last = entry.Key
+			data = append(data, demandFrame(raw)...)
 		}
-		c.Page++
-		c.Bytes += int64(len(raw))
-		c.Digest = p.Checksum
-	}
-	if c.Page < m.Pages {
-		raw, err := json.Marshal(c)
-		if err != nil {
+		last := c.Page == m.Pages
+		if last && (c.Bytes != m.Bytes || c.Digest != m.Digest) {
+			return contract.ErrStale
+		}
+		if err := w.appendDemand(ctx, path, end, data); err != nil {
 			return err
 		}
-		if _, err := tx.Exec("INSERT OR REPLACE INTO cursor VALUES(1,?)", raw); err != nil {
-			return err
+		end += int64(len(data))
+		if last {
+			break
 		}
-		return tx.Commit()
 	}
-	if c.Bytes != m.Bytes || c.Digest != m.Digest {
-		return contract.ErrStale
-	}
+	header, _ := json.Marshal(c.Manifest)
+	idx := demandIndex{path: filepath.Join(root, "demand.index"), start: int64(len(demandFrame(header))), end: end}
 	d := &w.demand
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if _, err := tx.Exec("DROP TABLE installed; ALTER TABLE incoming RENAME TO installed; DELETE FROM cursor;" + downloadSchema); err != nil {
+	if err := ctx.Err(); err != nil {
+		d.mu.Unlock()
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := os.Rename(path, idx.path); err != nil {
+		d.mu.Unlock()
 		return err
 	}
-	d.installed = m.DemandProof
+	d.index = idx
+	d.installed = c.Manifest.DemandProof
 	d.current = false
-	return nil
+	d.mu.Unlock()
+	return errors.Join(localfs.SyncParent(idx.path), w.chargeDemand())
 }
 
 // An ordinary check-in can advance the round while an admitted read is
@@ -339,7 +449,7 @@ func (w *worker) guardEviction(ctx context.Context, pairs []contract.DemandPair)
 			return nil
 		}
 		pair := pairs[i]
-		if !private && d.db != nil && d.installed.Version == d.target && d.target != answer.Version && d.binding.Round > binding.Round && d.holds(pair.Key, pair.ProtectionKey) {
+		if !private && d.index.path != "" && d.installed.Version == d.target && d.target != answer.Version && d.binding.Round > binding.Round && d.holds(pair.Key, pair.ProtectionKey) {
 			return nil
 		}
 		return remove()
