@@ -264,7 +264,7 @@ func (p *pass) start(j *job, r *route, why string) {
 		why = placement + "; " + why
 	}
 	if d := r.est.DeviceTiming; d.Shared > 0 && len(cards) == 1 && !r.wholeDev {
-		why += fmt.Sprintf("; measured run %s solo, %s shared (%d peers)", d.Solo.Round(time.Millisecond), d.Shared.Round(time.Millisecond), r.peers)
+		why += fmt.Sprintf("; measured run %s solo, %s shared (peers at placement: %d)", d.Solo.Round(time.Millisecond), d.Shared.Round(time.Millisecond), r.peers)
 	}
 	h := p.take(r, cards)
 	expected := map[string]uint64{}
