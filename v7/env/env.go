@@ -944,17 +944,21 @@ func (c *Cache) measuredSizes() map[string]uint64 {
 
 // A previous worker looks up the image key directly. Keep target-specific
 // retries out of that slot until publication proves the build fits.
-const stagingRetryPrefix = "staging-retry/"
+const (
+	stagingRetryPrefix = "staging-retry/"
+	stagingBasePrefix  = "staging-base/"
+)
 
 func (c *Cache) readSizes() (map[string]uint64, error) {
 	sizes, err := c.readStoredSizes()
 	for key, n := range sizes {
 		if image, ok := strings.CutPrefix(key, stagingRetryPrefix); ok {
 			// An older worker may have published the image after a rollback.
-			if _, published := sizes[image]; !published {
+			if sizes[image] == sizes[stagingBasePrefix+image] {
 				sizes[image] = n
 			}
 			delete(sizes, key)
+			delete(sizes, stagingBasePrefix+image)
 		}
 	}
 	return sizes, err
@@ -990,9 +994,12 @@ func (c *Cache) recordBytes(key string, n uint64) error {
 		sizes = map[string]uint64{}
 	}
 	if image, retry := strings.CutPrefix(key, stagingRetryPrefix); retry {
-		delete(sizes, image)
+		// Preserve the last published budget for workers that ignore retries.
+		// Bind the correction to that measurement in the same atomic write.
+		sizes[stagingBasePrefix+image] = sizes[image]
 	} else {
 		delete(sizes, stagingRetryPrefix+key)
+		delete(sizes, stagingBasePrefix+key)
 	}
 	sizes[key] = n
 	b, err := json.Marshal(sizes)

@@ -489,6 +489,33 @@ func (s *buildAdmission) Reserve(_ context.Context, writes ...contract.DiskWrite
 	return fakeDiskReservation{}, s.err
 }
 
+func TestTargetedRetryPreservesLearnedSizeAcrossRollback(t *testing.T) {
+	root := t.TempDir()
+	c := newCacheAt(root, nil, nil, nil)
+	r := contract.EnvironmentRecipe{Key: "fixture", AllPlatformStagingEstimate: 3 << 30}
+	if err := c.recordBytes(r.Key, 768<<20); err != nil {
+		t.Fatal(err)
+	}
+	c.recordDiskOverage(r, 768<<20, 1<<30, errIsolatedImageBudget)
+	c = newCacheAt(root, nil, nil, nil)
+	raw, err := c.readStoredSizes()
+	if err != nil || raw[r.Key] != 768<<20 || c.IsolatedStaging()[r.Key] != 1<<30 {
+		t.Fatalf("old and current workers need their respective budgets: %v, %v", raw, err)
+	}
+	// The old worker publishes successfully and updates only the image key.
+	raw[r.Key] = 800 << 20
+	data, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(root, "sizes.json"), data); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.IsolatedStaging(); len(got) != 1 || got[r.Key] != 800<<20 {
+		t.Fatalf("stale retry masked the newer measurement: %v", got)
+	}
+}
+
 // Each corrective build grows the volume fourfold, past any fixed size.
 func TestIsolatedStagingGrowsWithoutCeiling(t *testing.T) {
 	c := newCacheAt(t.TempDir(), nil, nil, nil)
