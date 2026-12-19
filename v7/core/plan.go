@@ -298,6 +298,14 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	if !inv.RetainsData(0) {
 		v.Prewarm, v.PublicEnvironments = false, false
 		v.Ready, v.Cached = nil, nil
+		// Negative check evidence excludes a route and grants no cache credit.
+		if !q.legacyPlacement {
+			for _, key := range m.ready {
+				if strings.HasPrefix(key, "check_failed:") {
+					v.Ready = append(v.Ready, key)
+				}
+			}
+		}
 	}
 	if v.Off == "" && m.rec.InteractiveReserveGB > 0 && !m.supportsSharedHost {
 		v.Off = "worker upgrade required for shared host profile"

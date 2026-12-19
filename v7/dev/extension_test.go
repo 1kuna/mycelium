@@ -107,11 +107,18 @@ if reserved; then exit 1; fi`
 // explicit `myce extension check` still runs it again.
 func TestDevExtensionFailedCheckDecidedOncePerRoute(t *testing.T) {
 	dir := extensionFixture(t, "exit 1")
+	// Exercise both attempt-only storage and a retaining peer.
 	script := `set -e
+myce host off fake-1 --reason fixture
+myce host profile fake-1 --shared=true --interactive-reserve-gb 1
+myce host on fake-1
 d=$(myce extension add fixture | cut -d' ' -f3)
 printf 'name: by-digest\nproject: p\nextension: fixture@1\nextension_digest: %s\nneeds: {platform: fake}\n' "$d" > job.yaml
 id=$(myce submit job.yaml)
-until myce status "$id" > status.log && grep -q 'cant_run_anywhere' status.log; do sleep 0.25; done
+until myce status "$id" > status.log && grep -q 'cant_run_anywhere' status.log; do
+  if [ -f checks.log ] && [ "$(wc -l < checks.log)" -gt 2 ]; then echo repeated-qualification; exit 1; fi
+  sleep 0.25
+done
 cat status.log
 wc -l < checks.log > held.count
 myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1 || true`

@@ -77,6 +77,8 @@ type Cache struct {
 	buildTools   *Cache // worker-owned pinned tools for scoped builds
 	measurements *Cache // attempt-only builds keep size estimates outside the attempt
 
+	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
+
 	viewMu      sync.Mutex // serializes capability proofs
 	viewStorage []viewStorage
 }
@@ -317,7 +319,7 @@ func (c *Cache) privateCache(root string) *Cache {
 // An attempt owns all its package managers, image scopes, extension files
 // and checks. Use the host disk budget without registering any of these
 // directories for eviction. Only size observations and pinned worker tools
-// can outlive this cache.
+// outlive this cache on disk. A failed route stays in memory.
 func (c *Cache) attemptCache(root string) *Cache {
 	scoped := func(path string, parent *Cache) *Cache {
 		cache := newCacheAt(path, nil, c.run, c.clock)
@@ -341,6 +343,7 @@ func (c *Cache) attemptCache(root string) *Cache {
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	ctx = procenv.WithBackground(ctx, r.SharedHost)
+	routes := c
 	if r.AttemptOnly {
 		if r.PrivateRoot == "" {
 			return contract.Activation{}, errors.New("attempt environment needs its own root")
@@ -377,9 +380,6 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		}
 		// A cold image can replace a cold shared install after its usual admission.
 	}
-	// Private installations share the route verdict but keep their files
-	// private. AttemptOnly already selected an entirely local cache above.
-	routes := c
 	if r.PrivateRoot != "" && !image && !imageSidecar {
 		c = c.privateCache(r.PrivateRoot)
 		r.PrivateRoot = ""
@@ -1504,6 +1504,10 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		if err := os.Remove(recorded); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
+	} else if r.AttemptOnly {
+		if _, failed := routes.attemptFailures.Load(id); failed {
+			return errors.New("qualification check failed on this machine")
+		}
 	} else if b, err := os.ReadFile(failed); err == nil {
 		// Decided once: the route stays unqualified until a fingerprint, the
 		// digest or an explicit check changes (#2913).
@@ -1517,6 +1521,10 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	}
 	fail := func(err error) error {
 		if ctx.Err() == nil && qualificationFailure(err) {
+			if r.AttemptOnly {
+				routes.attemptFailures.Store(id, check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint})
+				return err
+			}
 			// Private diagnostics can include paths or command output.
 			reason := "see the earlier check's log"
 			if c == routes && r.PrivateRoot == "" {
@@ -1592,7 +1600,9 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	if err := writeFile(recorded, rec); err != nil {
 		return err
 	}
-	if r.Recheck {
+	if r.Recheck && r.AttemptOnly {
+		routes.attemptFailures.Delete(id)
+	} else if r.Recheck {
 		if err := os.Remove(failed); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
@@ -1691,6 +1701,21 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 	blocked := map[string]bool{}
 	out := c.collectReady(inv, blocked)
 	out = slices.DeleteFunc(out, func(key string) bool { return blocked[key] })
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+// AttemptFailures reports only the failed routes for the current inventory.
+// Attempt-only workers never consult the host cache or reuse a pass.
+func (c *Cache) AttemptFailures(inv contract.Inventory) []string {
+	var out []string
+	c.attemptFailures.Range(func(_, value any) bool {
+		ch := value.(check)
+		if fingerprintsMatch(ch, inv) {
+			out = append(out, ch.readyKey("check_failed:"))
+		}
+		return true
+	})
 	sort.Strings(out)
 	return slices.Compact(out)
 }

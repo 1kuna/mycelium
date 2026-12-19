@@ -906,6 +906,40 @@ func TestQualificationAcrossActivations(t *testing.T) {
 	}
 	verify(true)
 
+	if err := os.RemoveAll(other.PrivateRoot); err != nil {
+		t.Fatal(err)
+	}
+	wantFailure := contract.FailedKey(variant) + "/" + card.ID
+	if got := c.AttemptFailures(inv); !slices.Equal(got, []string{wantFailure}) {
+		t.Fatalf("after attempt cleanup: %v", got)
+	}
+	replacement := card
+	replacement.Identity = "replacement"
+	if got := c.AttemptFailures(contract.Inventory{Devices: []contract.Device{replacement}}); len(got) != 0 {
+		t.Fatalf("replacement inherited a failure: %v", got)
+	}
+	if got := New(c.root, nil, runner).AttemptFailures(inv); len(got) != 0 {
+		t.Fatalf("attempt-only failure survived worker restart: %v", got)
+	}
+	retry := req
+	retry.AttemptOnly, retry.PrivateRoot = true, t.TempDir()
+	if _, err := c.Prepare(t.Context(), retry); !errors.Is(err, ErrQualification) {
+		t.Fatalf("stale offer bypassed failure: %v", err)
+	}
+	retry.Recheck, retry.PrivateRoot = true, t.TempDir()
+	if _, err := c.Prepare(t.Context(), retry); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.AttemptFailures(inv); len(got) != 0 {
+		t.Fatalf("successful recheck left a failure: %v", got)
+	}
+	// A successful explicit check allows the next job to check for itself.
+	other.PrivateRoot = t.TempDir()
+	if _, err := c.Prepare(t.Context(), other); !errors.Is(err, ErrQualification) {
+		t.Fatalf("attempt reused another attempt's pass: %v", err)
+	}
+	verify(true)
+
 	// Concurrent first uses of another activation share a single verdict.
 	before := len(runner.started())
 	activation := contract.Activation{Dir: t.TempDir()}
