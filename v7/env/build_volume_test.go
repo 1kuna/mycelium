@@ -160,7 +160,15 @@ func TestIsolatedPublishChargesSparseFilesAtLogicalSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The copy writes every byte, so admission must charge the logical size.
-	if n, err := isolatedPublishBytes(t.Context(), image, nil); err != nil || n < logical {
-		t.Fatalf("sparse copy measured %d bytes, error %v", n, err)
+	reservation, payload, err := isolatedPublishBytes(t.Context(), image, nil)
+	if err != nil || reservation < logical || payload != logical {
+		t.Fatalf("sparse copy reserved %d for %d bytes, error %v", reservation, payload, err)
+	}
+	// The marker counts only file contents, while the reservation includes
+	// metadata and rounds the final relocated file up to a block.
+	changes := map[string][]byte{"sparse": []byte("new")}
+	resized, payload, err := isolatedPublishBytes(t.Context(), image, changes)
+	if err != nil || resized != reservation-logical+(16<<10) || payload != 3 {
+		t.Fatalf("relocated copy reserved %d for %d bytes, error %v", resized, payload, err)
 	}
 }
