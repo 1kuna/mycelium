@@ -820,6 +820,15 @@ unavailable. Both tiers follow the same default 72-hour retention. Protect
 cold-only blobs with your storage backup if the share's underlying volume can
 be lost.
 
+When setting up or moving the cold store, check the server's recycle policy
+for the new job blob directory. A successful unlink can otherwise leave
+the bytes in the share's recycle bin. Scope the exclusion to the managed
+job blobs. A rule matching every directory named `blobs` can affect other
+projects. Test through the queue's mounted share with disposable files.
+Verify that a nested test file under the exclusion bypasses recycling and
+that a control elsewhere on the share still reaches the bin. Recheck the
+effective rule after the storage server regenerates its configuration.
+
 Create `file-store.pause` beside the database to defer new demotions,
 interrupt a preparing copy at its next read, and fence local reclamation.
 The pause can't interrupt an outstanding kernel I/O request. Keep it
