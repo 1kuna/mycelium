@@ -99,9 +99,19 @@ type Spec struct {
 
 // PlacementCost estimates service after setup. A resident may live long
 // past the request being priced, so this never supplies a wall time.
+// Version 1 is advisory. Version 2 binds one exclusive card and covers each
+// allowed number of other host holders, starting at zero in ascending order.
 type PlacementCost struct {
 	Version int             `json:"version"`
 	Rows    []PlacementTime `json:"rows"`
+}
+
+// HostLimit includes the resident itself. Zero leaves sharing unrestricted.
+func (c *PlacementCost) HostLimit() int {
+	if c != nil && c.Version == 2 {
+		return len(c.Rows)
+	}
+	return 0
 }
 
 // HostPeers counts other holders on the machine, including DevicePeers.
@@ -180,7 +190,7 @@ var SpecOmitted = []string{
 	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
-	"pipeline", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
+	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
 	"run", "shared_inputs", "size_hint", "supersedes", "targets", "verified_only", "wall_time",
 }
 

@@ -46,6 +46,11 @@ class ApprovedServingTests(unittest.TestCase):
         def slower_shared_turns(manifest, candidate, hardware, policy, rounds):
             for row in rounds:
                 for batch in row["batches"]:
+                    if row["competitor"] and batch["mode"] == "warm":
+                        batch["elapsed_us"] = 120
+                        for turn in batch["turns"]:
+                            turn.update(elapsed_us=120, decode_us=110)
+                        continue
                     if (batch["mode"] == "warm" and batch["occupancy"] == 2
                             and batch["turns"][0]["prompt_tokens"] > 1024):
                         batch["elapsed_us"] = 90

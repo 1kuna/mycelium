@@ -893,6 +893,16 @@ func failedCheck(j *contract.JobView, v *contract.Variant) string {
 
 func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.MachineView) string {
 	inv := &m.Inventory
+	if jv.PlacementCost.HostLimit() > 0 {
+		row := jv.PlacementCost.Rows[0]
+		if len(jv.Variants) != 1 || !v.Exclusive || v.Cards != 1 || jv.PinDevice != row.Device ||
+			m.ID != row.Machine || inv.Fingerprint != row.Inventory ||
+			!slices.ContainsFunc(inv.Devices, func(d contract.Device) bool {
+				return d.ID == row.Device && d.Fingerprint == row.Fingerprint
+			}) {
+			return "qualified placement changed: refresh the measured machine and exclusive device"
+		}
+	}
 	lane, ok := inv.Lane(v.Target)
 	switch {
 	case jv.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
@@ -1022,7 +1032,7 @@ type cost struct {
 // individual request never changes the resident's expected release.
 func (p *pass) serviceTime(r *route) *contract.PlacementTime {
 	table := r.j.v.PlacementCost
-	if table == nil || table.Version != 1 || !r.j.v.Replica || len(r.devices) > 1 {
+	if table == nil || (table.Version != 1 && table.Version != 2) || !r.j.v.Replica || len(r.devices) > 1 {
 		return nil
 	}
 	key := contract.PlacementTime{Variant: r.vi, Machine: r.m.v.ID, Inventory: r.m.v.Inventory.Fingerprint}

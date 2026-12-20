@@ -22,16 +22,25 @@ func replicaSet(j *store.Job) bool {
 }
 
 func validPlacementCost(table *contract.PlacementCost) bool {
-	if table.Version != 1 || len(table.Rows) == 0 || len(table.Rows) > 256 {
+	if (table.Version != 1 && table.Version != 2) || len(table.Rows) == 0 || len(table.Rows) > 256 {
 		return false
 	}
 	seen := make(map[contract.PlacementTime]bool)
-	for _, row := range table.Rows {
+	for i, row := range table.Rows {
 		if row.Variant < 0 || row.Machine == "" || row.Inventory == "" ||
 			(row.Device == "") != (row.Fingerprint == "") || row.Device == "" && row.DevicePeers != 0 ||
 			row.DevicePeers < 0 || row.HostPeers < row.DevicePeers ||
 			row.LowUS <= 0 || row.HighUS < row.LowUS || row.HighUS >= math.MaxInt64/int64(time.Microsecond) {
 			return false
+		}
+		if table.Version == 2 {
+			// The same exclusive card must cover every level down to solo.
+			want := table.Rows[0]
+			want.HostPeers, want.LowUS, want.HighUS = i, row.LowUS, row.HighUS
+			if row.Device == "" || row.DevicePeers != 0 || row.Variant != 0 || row != want {
+				return false
+			}
+			continue
 		}
 		row.LowUS, row.HighUS = 0, 0
 		if seen[row] {

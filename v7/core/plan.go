@@ -365,6 +365,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	s := j.Spec
 	v.Allowed, v.Excluded = q.policy.AllowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
+	v.PlacementCost = s.PlacementCost
 	v.Recheck = len(s.ExtensionCheck) > 0
 	v.VerifiedOnly = s.VerifiedOnly
 	v.CheckIdentity = s.CheckIdentity()
@@ -396,7 +397,6 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
-	v.PlacementCost = s.PlacementCost
 	if limit := s.MemoryLimitGB; !q.legacyPlacement && limit != nil && *limit > 0 && *limit*(1<<30) < 1<<64 {
 		v.RAMLimit = uint64(*limit * (1 << 30))
 	}

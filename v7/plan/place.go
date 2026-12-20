@@ -386,6 +386,8 @@ func short(r *route) string {
 		return fmt.Sprintf("guest memory: needs %s, %s free", gib(r.host), gib(max(0, m.slack(r.guestRAM, nil))))
 	case slices.ContainsFunc(m.holders, func(h *holder) bool { return h.wholeHost || r.wholeHost }):
 		return "exclusive use of the host"
+	case !m.fitsSharing(r, nil):
+		return "qualified host sharing limit"
 	case r.width > 0:
 		if !r.wholeDev && m.pools["ram"] != nil && m.cudaSlack(nil) < r.host {
 			for _, d := range r.cands {

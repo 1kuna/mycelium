@@ -404,6 +404,64 @@ func TestReplicaAdmission(t *testing.T) {
 	}
 }
 
+func TestQualifiedReplicaSharingAcrossRestart(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.machine("xpu-a")
+	s := replicaSpec("bound")
+	s.FanOut.Pieces = s.FanOut.Pieces[:1]
+	s.Needs.GPU = &contract.GPUSelection{Devices: []string{"xpu:0"}}
+	s.RequirementReasons = map[string]string{"device": "architecture: measured card"}
+	s.ExclusiveDevice, s.ReplicaDrainSeconds = true, 1800
+	row := contract.PlacementTime{Machine: m.id, Inventory: "fp-" + m.id, Device: "xpu:0",
+		Fingerprint: xpuHost.devices[0].Fingerprint, LowUS: 10, HighUS: 20}
+	peer := row
+	peer.HostPeers, peer.HighUS = 1, 40
+	for _, change := range []func(*contract.PlacementTime){
+		func(r *contract.PlacementTime) { r.HostPeers = 2 },
+		func(r *contract.PlacementTime) { r.DevicePeers = 1 },
+		func(r *contract.PlacementTime) { r.Fingerprint = "other" },
+	} {
+		bad := peer
+		change(&bad)
+		s.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{row, bad}}
+		if status, body := f.call("POST", "/api/jobs/replicas/queue", s); status != 400 {
+			t.Fatalf("invalid sharing grid: %d %s", status, body)
+		}
+	}
+	s.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{row, peer}}
+	child := queueReplica(t, f, s).FanOut.Children[0]
+	f.until("qualified load", m.runsAny(child))
+	if reply := f.job(child); reply.ReplicaHostLimit != 2 || reply.Spec.PlacementCost != nil {
+		t.Fatal("public reply must confirm only the enforced limit")
+	}
+	cpu := f.submit(sized(command("cpu"), 1))
+	f.until("first host peer", m.runsAny(cpu.ID))
+	f.restart()
+	other := f.submit(sized(command("other"), 1))
+	f.step()
+	if m.runs(other.ID) || !m.runs(child) || !m.runs(cpu.ID) {
+		t.Fatal("lost a live sharing commitment on restart")
+	}
+	if err := m.exit(cpu.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("next peer after release", m.runsAny(other.ID))
+	if !m.runs(child) || f.job(child).Attempt != 1 {
+		t.Fatal("unnecessarily replaced the resident")
+	}
+	// Production can still reclaim over the sharing limit, but only
+	// after the resident's actual release.
+	head := f.submit(sized(class(command("production"), "production"), 1))
+	f.until("production requests drain", func() bool { return m.stopped(child) != nil })
+	if m.runs(head.ID) {
+		t.Fatal("counted a draining replica as released")
+	}
+	if err := m.exit(child, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("production after drain", m.runsAny(head.ID))
+}
+
 func TestReplicaAdmissionRepricesAfterPreview(t *testing.T) {
 	t.Parallel()
 	for _, layout := range []string{"one host", "two hosts"} {

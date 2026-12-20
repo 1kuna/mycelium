@@ -629,8 +629,10 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		WorkerDataPending: map[int]string{1: "m0"},
 		ReleasedAttempts:  map[int]string{2: "m1", 3: "m0"},
 		SpecProjection:    &contract.SpecProjection{Projected: true, Omitted: []string{"run"}},
+		ReplicaHostLimit:  2,
 		CompletionTarget:  "receiver",
 		Spec: contract.Spec{Name: "n", Project: "p", JobPriority: "urgent", Priority: "experiment", Class: "experiment", SubmissionKey: key, Resumable: true,
+			PlacementCost:  &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{{}, {HostPeers: 1}}},
 			Needs:          contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 1},
 			ExtensionCheck: json.RawMessage(`{"work":"extension:x","directory":"private/dir","timeout":"1h"}`)},
 	}

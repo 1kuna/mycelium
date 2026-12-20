@@ -50,10 +50,17 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.client.upload_file.side_effect = self.upload
         self.client.preview_replicas.side_effect = self.preview
         self.client.submit.side_effect = self.submit
-        self.client.get.side_effect = lambda job: deepcopy(self.jobs[job])
+        self.client.get.side_effect = self.public_job
         self.client.cancel.side_effect = self.cancel
         self.client.withdraw_replica.side_effect = self.withdraw
         self.client.cancel_submission.side_effect = self.cancel_submission
+
+    def public_job(self, job):
+        current = deepcopy(self.jobs[job])
+        table = current["spec"].pop("placement_cost", {})
+        if table.get("version") == 2:
+            current["replica_host_limit"] = len(table["rows"])
+        return current
 
     def write_artifacts(self):
         blobs = {}
@@ -795,6 +802,34 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await live).status, 200)
                 self.assertEqual(seen, ["first"])
                 self.assertFalse(gateway.waiting)
+
+    async def test_measured_host_sharing_at_launch_and_dispatch(self):
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            child = "child-1"
+            table = self.jobs[child]["spec"]["placement_cost"]
+            self.assertEqual(table["version"], 2)
+            self.assertEqual([r["host_peers"] for r in table["rows"]], [0, 1])
+            worker = self.machines[0]
+            peer = dict(Ref=dict(id="compute", attempt=1))
+            worker["running"].extend([peer, dict(Ref=dict(id="extra", attempt=1))])
+            self.assertEqual((await self.launch(gateway, http, child)).status, 409)
+            worker["running"].pop()
+            self.assertEqual((await self.launch(gateway, http, child)).status, 204)
+            async with self.worker(gateway, http, child):
+                pool, = gateway.pools()
+                self.assertTrue(await gateway.ready([pool]))
+                self.assertEqual(pool.route["cost"]["elapsed_us"]["median"], 120)
+                peer["Exited"] = True
+                worker["sample"]["attempts"] = [dict(ref=peer["Ref"])]
+                self.assertTrue(await gateway.ready([pool]))
+                self.assertEqual(pool.route["cost"]["elapsed_us"]["median"], 120)
+                worker["sample"]["attempts"].clear()
+                self.assertTrue(await gateway.ready([pool]))
+                self.assertLess(pool.route["cost"]["elapsed_us"]["median"], 120)
+                worker["running"].append(dict(Ref=dict(id="new", attempt=1)))
+                peer["Inactive"] = True
+                self.assertFalse(await gateway.ready([pool]))
 
     async def test_retry_requires_the_present_launch_on_both_connections(self):
         async with self.server() as (gateway, http):

@@ -50,6 +50,53 @@ func TestReplicaPlacementCost(t *testing.T) {
 	}
 }
 
+func TestQualifiedHostSharing(t *testing.T) {
+	m := node("a", 16, 64, card{"cuda:0", "cuda", 48})
+	m.SetupPermits = 4
+	m.Inventory.Devices[0].Fingerprint = "gpu"
+	a := cardJob("model", "cuda", 1, 1, 2, 16)
+	a.Replica, a.Class, a.Group, a.PinDevice = true, "interactive", "set", "cuda:0"
+	a.Variants[0].Exclusive = true
+	row := contract.PlacementTime{Machine: m.ID, Inventory: "fp", Device: "cuda:0", Fingerprint: "gpu",
+		LowUS: 1000, HighUS: 2000}
+	busy := row
+	busy.HostPeers, busy.HighUS = 1, 4000
+	a.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{row, busy}}
+	b, c := cpuJob("b", 1, 1), cpuJob("c", 1, 1)
+	s := snapshot([]contract.MachineView{m}, a, b, c)
+	pl := planChecked(t, s)
+	if len(pl.Starts) != 2 || startOf(pl, a.ID) == nil {
+		t.Fatalf("want one model and one peer in the same pass, got %v", pl.Starts)
+	}
+	// The first-offer replay uses the same limit, including other unsent starts.
+	room := NewDelivery(t0, s.Policy, m, s.Jobs)
+	for _, start := range pl.Starts {
+		if why, _ := room.Check(start); why != "" {
+			t.Fatalf("lost a qualified start: %s", why)
+		}
+	}
+	if why, _ := room.Check(contract.Start{Job: c.ID, Machine: m.ID, Cores: 1}); why != "qualified host sharing limit" {
+		t.Fatalf("offered an extra CPU job: %q", why)
+	}
+	run(&m, &b, t0)
+	s = snapshot([]contract.MachineView{m}, b, a)
+	s.AdmitReplicas = "set"
+	if quote := PreviewReplicas(s, 1)[0]; !quote.Ready || quote.Service == nil || *quote.Service != busy {
+		t.Fatalf("did not price the measured peer: %+v", quote)
+	}
+	run(&m, &c, t0)
+	s = snapshot([]contract.MachineView{m}, b, c, a)
+	if p := planChecked(t, s); len(p.Starts) > 0 {
+		t.Fatal("loaded a new model above its measured limit")
+	}
+	// A replacement with the same selector cannot borrow the old proof.
+	m.Inventory.Devices[0].Fingerprint = "other"
+	m.Running, m.Sample.Attempts = nil, nil
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, a)); len(p.Starts) != 0 {
+		t.Fatal("started a qualified replica on a replacement card")
+	}
+}
+
 func TestReplicaPricesPreparationBeforeStarting(t *testing.T) {
 	gpu := card{"cuda:0", "cuda", 24}
 	warm, cold := node("ready", 8, 16, gpu), node("build", 8, 16, gpu)

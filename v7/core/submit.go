@@ -87,7 +87,7 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 	foldErr := submitted.FoldAdvanced(nil)
 	if table := submitted.PlacementCost; table != nil && (!(r.Replicas || r.QueueReplicas) || !validPlacementCost(table)) {
 		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_spec_invalid", "placement_cost",
-			"replicas accept a version 1 table of distinct measured placement ranges in microseconds"))
+			"replicas require distinct measured ranges in microseconds (v1), or one exclusive card with consecutive host peer counts from zero (v2)"))
 	}
 	if seconds := submitted.ReplicaDrainSeconds; seconds != 0 &&
 		(!(r.Replicas || r.QueueReplicas) || submitted.Resumable || seconds < 0 || seconds > 1800) {

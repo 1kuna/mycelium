@@ -126,7 +126,8 @@ type Job struct {
 	ReleasedAttempts    map[int]string          `json:"released_attempts,omitempty"`   // settled and released attempt -> custodial machine
 	KeptFiles           map[int]FileManifest    `json:"kept_files,omitempty"`          // failed attempt -> its keep_on_failure files (myce result --attempt N)
 
-	SpecProjection *SpecProjection `json:"spec_projection,omitempty"` // set by Public
+	SpecProjection   *SpecProjection `json:"spec_projection,omitempty"`    // set by Public
+	ReplicaHostLimit int             `json:"replica_host_limit,omitempty"` // includes this replica, without revealing its timings
 
 	CompletionTarget string `json:"-"` // --notify receiver name; read by completion delivery, never in a reply
 
@@ -176,6 +177,7 @@ type SpecProjection struct {
 // carries the command, arguments, environment values, sidecars, files or
 // inputs that were submitted.
 func (j Job) Public() Job {
+	j.ReplicaHostLimit = j.Spec.PlacementCost.HostLimit()
 	j.Spec = j.Spec.public()
 	j.SpecProjection = &SpecProjection{Projected: true, Omitted: slices.Clone(SpecOmitted)}
 	return j

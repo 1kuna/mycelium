@@ -641,6 +641,13 @@ func (m *machine) fitsAfterHostRAM(r *route, g gone) bool {
 	if r.guestRAM != "" && (m.pools[r.guestRAM] == nil || m.slack(r.guestRAM, g) < r.host) {
 		return false
 	}
+	return m.fitsSharing(r, g)
+}
+
+// A later grant must respect each resident's measured limit as well as its
+// own. Use the same holders for current fit, protected openings and delivery.
+func (m *machine) fitsSharing(r *route, g gone) bool {
+	limit, count := r.j.v.PlacementCost.HostLimit(), 1
 	for _, h := range m.holders {
 		if g != nil && g(h) {
 			continue
@@ -648,8 +655,14 @@ func (m *machine) fitsAfterHostRAM(r *route, g gone) bool {
 		if h.wholeHost || r.wholeHost {
 			return false
 		}
+		count++
+		if h.job != nil {
+			if n := h.job.v.PlacementCost.HostLimit(); n > 0 && (limit == 0 || n < limit) {
+				limit = n
+			}
+		}
 	}
-	return true
+	return limit == 0 || count <= limit
 }
 
 // A fence only needs to know whether enough cards fit, not their pack order.

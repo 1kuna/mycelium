@@ -577,7 +577,7 @@ def _placement_cost(route, record, turn):
                          host_peers=int(competitor), device_peers=0,
                          low_us=cost["load_us"]["low"] + math.floor(timing["low_us"]),
                          high_us=cost["load_us"]["high"] + math.ceil(timing["high_us"])))
-    return dict(version=1, rows=rows)
+    return dict(version=2, rows=rows)
 
 
 def _cold_order(choices, turn, concurrency):
@@ -1083,6 +1083,9 @@ class QualificationStore:
                                   ("machine", "device", "inventory", "device_fingerprints", "execution",
                                    "window", "slots", "target", "engine", "artifacts", "job")):
                 raise Refusal(409, "stale_qualification", stale)
+            record = recipes[expected["recipe"]]
+            if record["receipt"]["policy"]["compute"] and len(workers[expected["machine"]].get("running") or []) > 1:
+                choices[0]["shared_cost"] = _serving_cost(record, context, concurrency, competitor=True)
             return choices
         if not max_context or max_context < context or max_slots < concurrency:
             raise Refusal(409, "no_qualified_recipe", "approve a launchable recipe covering this context and occupancy",

@@ -53,6 +53,7 @@ class QualifiedPool(Gateway):
                 or current.get("allocated_devices") != [route["device"]]
                 or current.get("device_exclusive") is not True
                 or spec.get("project") != self.gateway.project or spec.get("class") != "interactive"
+                or current.get("replica_host_limit") != len(route.get("placement_cost", {}).get("rows", ()))
                 or spec.get("name") != self.job["name"]):
             raise custody_changed()
         worker, verified = self.gateway.verify_route(route, machines=machines)
@@ -61,6 +62,17 @@ class QualifiedPool(Gateway):
         if (not run or run.get("Devices") != [route["device"]] or run.get("Whole") is not True
                 or any(run.get(flag) for flag in ("Inactive", "Exited", "Stopping", "UnconfirmedCustody"))):
             raise custody_changed()
+        # Match the queue's compute holders. Result-only custody ends its
+        # charge once the worker no longer sees a footprint.
+        readings = (worker.get("sample") or {}).get("attempts") or []
+        peers = [r for r in worker["running"] if r is not run and (
+            not r.get("Exited") or r.get("HoldExitedCompute") or r.get("Inactive")
+            or any(a["ref"] == r["Ref"] for a in readings))]
+        if peers:
+            if (len(peers) != 1 or "shared_cost" not in verified
+                    or route["device"] in (peers[0].get("Devices") or [])):
+                raise Refusal(409, "unqualified_sharing", "host sharing exceeds the measured placement")
+            verified["cost"] = verified["shared_cost"]
         return [child, attempt, current["session"], run.get("launch_proof_sha256")], verified
 
     @staticmethod
@@ -125,8 +137,7 @@ class QualifiedPool(Gateway):
         if not self.published:
             return
         try:
-            _, current = await asyncio.to_thread(self.gateway.verify_route, self.route)
-            self.route["cost"] = current["cost"]
+            await asyncio.to_thread(self.gateway.verify_route, self.route)
         except Refusal:
             self.fence(self.published.copy())
             self.wake.set()
@@ -320,6 +331,8 @@ class QualifiedGateway:
                 route["availability"]["enabled"] = False
 
     def verify_route(self, route, *, machines=None):
+        if route.get("placement_cost", {}).get("version") != 2:
+            raise Refusal(409, "stale_qualification", "reload with a qualified sharing limit")
         if machines is None:
             machines = self.client.status(sections="machines")["machines"]
         request = route["request"]

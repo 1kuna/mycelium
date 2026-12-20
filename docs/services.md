@@ -91,8 +91,9 @@ turn protocol v4. On caller disconnect the relay drops work before dispatch.
 Once generation has started it discards the response and holds the slot
 through engine completion. A missing acknowledgement closes admission
 on that connection while other active turns finish. The relay must reconnect
-before it can take new requests. Upgrade the queue and workers to the version
-that supports launch proofs before enabling qualified serving. The worker
+before it can take new requests. Qualified serving requires a queue that
+enforces version 2 placement tables and workers that support launch proofs.
+Drain older qualified replicas before switching gateway versions. The worker
 issues a fresh proof for each launch and reports its SHA-256 digest with
 the grant. The gateway verifies the proof before engine startup and on
 every relay connection, along with the approval, job, attempt, machine,
@@ -145,9 +146,16 @@ the resident before sending the turn.
 
 Callers share a pending load. Before uploading a new engine, the
 gateway previews the alternatives against one queue snapshot. It compares
-queue wait, preparation, load and service times, using measured contention
-when available. The queue checks the grant again against current demand,
-rank, resource reserves and exclusive card use. Send independent
+queue wait, preparation, load and service times. The queue checks the grant
+again against current demand, rank, resource reserves and exclusive card use.
+Each engine holds its card exclusively. A solo qualification requires an
+otherwise idle host. Passing the competing compute trial permits **one**
+other job on that host, including a job on a different card. The limit
+also applies to jobs that arrive later. Job replies expose the total
+`replica_host_limit`, including the engine, and omit the timing table.
+A draining attempt keeps its place until release. The gateway rechecks
+sharing before launch and each turn and uses the corresponding measured
+speed. Send independent
 conversations as separate requests. [Workflow scopes](#shared-inference-for-a-workflow),
 [readiness](#readiness), and [resident-only turns](#resident-only-turns)
 use the same endpoints and headers. While callers wait, the gateway
