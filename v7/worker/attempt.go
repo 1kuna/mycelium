@@ -815,7 +815,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		// Confirm a recent Linux pressure event before serializing custody.
 		// Record still checks the latest reservations after the journal sync.
 		w.mu.Lock()
-		pending := !w.setupPSIUntil.IsZero() && (w.cfg.Cluster != "" || w.sharedHost(a))
+		pending := !w.setupPSIUntil.IsZero() && w.checksLaunchRAM(a)
 		w.mu.Unlock()
 		if pending {
 			if err := w.admitSetup(startCtx, a); err != nil {
@@ -1202,13 +1202,19 @@ func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
 	return w.admitStartLocked(a)
 }
 
+// Every launch subject to a final RAM check must also confirm a recent
+// pressure event while its supervisor is still suspended. Caller holds w.mu.
+func (w *worker) checksLaunchRAM(a *attempt) bool {
+	return w.cfg.Cluster != "" || w.sharedHost(a) || w.sharedCUDA(a)
+}
+
 // Record calls this with custody on disk and the supervisor still suspended.
 // The grant already accounts for its own sample. A successor session starts
 // its sequence over, so its readings always supersede inherited grants.
 func (w *worker) admitStart(a *attempt) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.cfg.Cluster == "" && !w.sharedHost(a) && !w.sharedCUDA(a) {
+	if !w.checksLaunchRAM(a) {
 		return nil
 	}
 	return w.admitStartLocked(a)

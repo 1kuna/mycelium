@@ -779,38 +779,64 @@ func TestReplicatedQualificationRAM(t *testing.T) {
 
 func TestReplicatedLaunchPressure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
-		h.w.cfg.Stager = samplingStager{sample: func() {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
-			h.w.observe(h.ctx, false)
-		}}
-		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-		h.cycle()
-		synctest.Wait()
-		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
-		h.w.observe(h.ctx, false)
-		synctest.Wait()
-		if h.phase(ref1, contract.PhaseRefused)() || !h.w.startMu.TryLock() {
-			t.Fatal("discarded a staged attempt or blocked other launches during confirmation")
-		}
-		h.w.startMu.Unlock()
-		if h.phase(ref1, contract.PhaseRunning)() {
-			t.Fatal("empty poll inside the pressure window released the supervisor")
-		}
-		if !h.w.checkin().Sample.Pools[0].Pressure {
-			t.Fatal("empty poll advertised room while launch was still blocked by pressure")
-		}
-		h.clock.Advance(contract.LinuxPressureWindow)
-		synctest.Wait()
-		h.w.observe(h.ctx, false)
-		synctest.Wait()
-		if h.runner.count() != 1 {
-			t.Fatal("expected one launch on the original grant after pressure cleared")
-		}
-		if h.w.checkin().Sample.Pools[0].Pressure {
-			t.Fatal("paired reading after the pressure window did not reopen admission")
-		}
+		h, _ := replicatedWorker(t)
+		checkLaunchPressure(t, h, start(ref1))
 	})
+}
+
+func TestUnifiedCUDALaunchPressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := makeHarness(t)
+		h.prober.inv = &contract.Inventory{
+			Kind:        contract.MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu", "cuda"}},
+			LogicalCPUs: 8,
+			Devices:     []contract.Device{{ID: "cuda:0", Platform: "cuda", Selector: "0", Unified: true}},
+		}
+		h.prober.set(func(s *contract.Sample) {
+			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 120 << 30, FreeBytes: 90 << 30, ReserveBytes: 4 << 30}}
+		})
+		h.boot()
+		checkLaunchPressure(t, h, start(ref1, func(l *contract.Launch) {
+			l.Devices = []string{"cuda:0"}
+			l.Variant.Target.Arch, l.Variant.Target.Platform = "arm64", "cuda"
+			l.Variant.Cards = 1
+			l.Expected["ram"] = 40 << 30
+		}))
+	})
+}
+
+func checkLaunchPressure(t *testing.T, h *harness, directive contract.Directive) {
+	t.Helper()
+	h.w.cfg.Stager = samplingStager{sample: func() {
+		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
+		h.w.observe(h.ctx, false)
+	}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{directive}})
+	h.cycle()
+	synctest.Wait()
+	h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
+	h.w.observe(h.ctx, false)
+	synctest.Wait()
+	if h.phase(ref1, contract.PhaseRefused)() || !h.w.startMu.TryLock() {
+		t.Fatal("discarded a staged attempt or blocked other launches during confirmation")
+	}
+	h.w.startMu.Unlock()
+	if h.phase(ref1, contract.PhaseRunning)() {
+		t.Fatal("empty poll inside the pressure window released the supervisor")
+	}
+	if !h.w.checkin().Sample.Pools[0].Pressure {
+		t.Fatal("empty poll advertised room while launch was still blocked by pressure")
+	}
+	h.clock.Advance(contract.LinuxPressureWindow)
+	synctest.Wait()
+	h.w.observe(h.ctx, false)
+	synctest.Wait()
+	if h.runner.count() != 1 {
+		t.Fatal("expected one launch on the original grant after pressure cleared")
+	}
+	if h.w.checkin().Sample.Pools[0].Pressure {
+		t.Fatal("paired reading after the pressure window did not reopen admission")
+	}
 }
 
 func TestStartDeadlineDuringPressure(t *testing.T) {
