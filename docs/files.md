@@ -118,6 +118,12 @@ next one, resuming at the same byte offset. Bytes are verified by SHA-256
 before the file appears; a holder whose bytes fail is not used again for
 that file.
 
+On v8 workers, staging an individual cached file or retaining it for
+the queue checks its full SHA-256 again, including after restart. Jobs
+on one worker share a download on a miss. If a file is damaged, the
+worker tries a verified local copy before downloading it again. A read
+error or interrupted check leaves the file in place.
+
 Peers authenticate as the queue's file routes do: the caller sends the fleet
 token, and trusts only the certificate pin the queue handed it. Each worker
 makes that certificate when it starts. A machine that reports to the queue over

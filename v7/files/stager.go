@@ -39,7 +39,7 @@ import (
 // and nothing has to remember to release it.
 type Stager struct {
 	private bool
-	keeps   bool // this machine keeps files for the queue (Keep)
+	keeper  *Keeper
 	root    string
 	nas     string
 	t       contract.Transfer
@@ -533,8 +533,63 @@ func (s *Stager) reserve(ctx context.Context, path string, bytes uint64) (func()
 	return hold.Release, nil
 }
 
+// verifiedFile runs under the file key lock. An unreadable file or a
+// conflicting size in a request is not proof of corruption. Only withdraw
+// a name after reading the entire file and finding a different digest.
+func (s *Stager) verifiedFile(ctx context.Context, name string, ref contract.FileRef) (bool, error) {
+	info, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, ErrIntegrity
+	}
+	f, err := os.Open(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil // the queue released the kept name
+	}
+	if err != nil {
+		return false, err
+	}
+	got, err := hashContent(contextReader{ctx, f})
+	if err = errors.Join(err, f.Close()); err != nil {
+		return false, err
+	}
+	if got.SHA256 != ref.SHA256 {
+		if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		s.evictions.Add(1)
+		if s.keeper != nil {
+			s.keeper.changed.Store(true)
+		}
+		return false, nil
+	}
+	if got.SizeBytes != ref.SizeBytes {
+		return false, ErrIntegrity
+	}
+	return true, nil
+}
+
+// A kept copy can outlive eviction of the cache link. Use the ordinary
+// cache name to pin it for the reader even if the queue drops its copy.
+func (s *Stager) cachedFile(ctx context.Context, path string, ref contract.FileRef) (bool, error) {
+	if ok, err := s.verifiedFile(ctx, path, ref); ok || err != nil {
+		return ok, err
+	}
+	kept := keptPath(s.root, ref.SHA256)
+	ok, err := s.verifiedFile(ctx, kept, ref)
+	return ok && os.Link(kept, path) == nil, err
+}
+
 // file returns the cached file for ref, fetching it on a miss.
 func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fetch func(string) error) (string, uint64, error) {
+	if !validRef(ref) {
+		return "", 0, fail("input_staging", "invalid", "", ErrIntegrity)
+	}
 	key := contract.FileKey(ref)
 	lock := s.keyLock(key)
 	lock.Lock()
@@ -543,7 +598,15 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 		return "", 0, err
 	}
 	path := filepath.Join(s.root, key)
-	if info, err := os.Stat(path); err == nil && info.Size() == ref.SizeBytes {
+	if ok, err := s.cachedFile(ctx, path, ref); err != nil {
+		if errors.Is(err, ErrIntegrity) {
+			return "", 0, fail("input_staging", "integrity", "", err)
+		}
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err()
+		}
+		return "", 0, fail("input_staging", "io_error", "", err)
+	} else if ok {
 		touch(path)
 		s.moved.hits.Add(1)
 		s.read(ctx, key, 0, uint64(ref.SizeBytes))
@@ -782,7 +845,7 @@ func (s *Stager) Entries() []contract.CacheEntry {
 			if err != nil {
 				continue
 			}
-			if _, err := os.Lstat(keptPath(s.root, item.Name())); kind == "files" && err == nil {
+			if kept, err := os.Lstat(keptPath(s.root, item.Name())); kind == "files" && err == nil && os.SameFile(kept, info) {
 				continue // the kept name counts these bytes
 			}
 			bytes := uint64(info.Size())

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -177,6 +178,31 @@ func (f *fleet) publish(machine string, data []byte) contract.FileRef {
 
 const lent = 1 << 30
 
+func TestKeeperCoalescesWorkAcrossReports(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k := &Keeper{fetching: make(map[string]contract.FileRef)}
+		a, b := refOf([]byte("a")), refOf([]byte("b"))
+		release := make(chan struct{})
+		var started []contract.FileRef
+		run := func(ctx context.Context, ref contract.FileRef) {
+			started = append(started, ref)
+			<-release
+		}
+		k.schedule(t.Context(), k.fetching, []contract.FileRef{a}, run)
+		synctest.Wait()
+		k.schedule(t.Context(), k.fetching, []contract.FileRef{a, b, b}, run)
+		synctest.Wait()
+		if !slices.Equal(started, []contract.FileRef{a}) {
+			t.Errorf("concurrent reads: %v", started)
+		}
+		close(release)
+		synctest.Wait()
+		if !slices.Equal(started, []contract.FileRef{a, b}) || len(k.fetching) != 0 {
+			t.Fatalf("reads %v, pending %v", started, k.fetching)
+		}
+	})
+}
+
 func TestKeepDuringStagingSharesOneTransfer(t *testing.T) {
 	f := newFleet(t)
 	f.join("producer", lent, false)
@@ -216,6 +242,19 @@ func TestKeepDuringStagingSharesOneTransfer(t *testing.T) {
 	kept, err := os.Stat(keptPath(w.cache, ref.SHA256))
 	if err != nil || !os.SameFile(cached, kept) {
 		t.Fatalf("kept copy does not share the staged file: %v", err)
+	}
+	// A later request to retain the cache must not certify a damaged
+	// shard as an independent durable copy, even if its length matches.
+	w.keeper.drop(ref.SHA256)
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, make([]byte, ref.SizeBytes))
+	if err := w.keeper.fetch(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := hashFile(keptPath(w.cache, ref.SHA256)); err != nil || got != ref {
+		t.Fatalf("kept unverified bytes: %v, %v", got, err)
 	}
 }
 

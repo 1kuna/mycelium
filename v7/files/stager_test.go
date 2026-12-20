@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -626,6 +627,79 @@ func TestCrashDuringExtraction(t *testing.T) {
 	if readEnvFile(t, got.Env, "MYCE_INPUT_CORPUS", "data/a.txt") != "a" || readEnvFile(t, got.Env, "MYCE_INPUT_CORPUS", "data/b.txt") != "b" || len(sw.reserved) != 0 {
 		t.Fatal("retry failed to publish exactly the clean tree and release its holds")
 	}
+}
+
+func TestConcurrentStageRepairsCorruptShard(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(128 << 10)
+	ref := q.storeBytes(t, data)
+	job := contract.Launch{Inputs: contract.FileManifest{"target/weights.gguf": ref}}
+	cache := t.TempDir()
+	s := NewStager(cache, "", q.t, NewSweeper(0))
+	stage := func(want int64) {
+		t.Helper()
+		before := q.store.index.served.Load()
+		var group sync.WaitGroup
+		for range 3 {
+			dir := t.TempDir()
+			group.Go(func() {
+				if _, err := s.Stage(t.Context(), job, dir); err != nil {
+					t.Error(err)
+					return
+				}
+				if got, err := hashFile(filepath.Join(dir, "target/weights.gguf")); err != nil || got != ref {
+					t.Errorf("wrong staged shard %v, %v", got, err)
+				}
+			})
+		}
+		group.Wait()
+		if got := q.store.index.served.Load() - before; got != want {
+			t.Fatalf("served %d bytes, want %d", got, want)
+		}
+	}
+	stage(ref.SizeBytes)
+	stage(0)
+	path := filepath.Join(cache, contract.FileKey(ref))
+	kept := keptPath(cache, ref.SHA256)
+	if err := os.MkdirAll(filepath.Dir(kept), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, kept); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data[0] ^= 1
+	writeFile(t, path, data)
+	// The queue sees the same paths and lengths even after a restart.
+	s = NewStager(cache, "", q.t, NewSweeper(0))
+	stage(ref.SizeBytes)
+	if got, err := hashFile(kept); !os.IsNotExist(err) && (err != nil || got != ref) {
+		t.Fatalf("corrupt kept link remains %v, %v", got, err)
+	}
+	// A good kept copy can outlive cache eviction. Never discard it
+	// because a launch got the size wrong or a hash was cancelled.
+	if err := os.Link(path, kept); err != nil && !os.IsExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	wrong := ref
+	wrong.SizeBytes++
+	if _, err := s.Stage(t.Context(), contract.Launch{Inputs: contract.FileManifest{"bad": wrong}}, t.TempDir()); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("inconsistent length: %v", err)
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.Stage(cancelled, job, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled stage: %v", err)
+	}
+	if got, err := hashFile(kept); err != nil || got != ref {
+		t.Fatalf("lost good kept copy %v, %v", got, err)
+	}
+	stage(0)
 }
 
 // The acceptance for #3378: a waiting job's inputs fetched ahead of its

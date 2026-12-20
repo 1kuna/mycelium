@@ -145,7 +145,7 @@ func TestACheckThatCannotReadKeepsTheFile(t *testing.T) {
 	if err := os.Chmod(kept, 0); err != nil { // stands in for a share that errors on read
 		t.Fatal(err)
 	}
-	a.keeper.check(ref)
+	a.keeper.check(t.Context(), ref)
 	if ok, _ := exists(kept); !ok {
 		t.Fatal("a whole kept file was unlinked because reading it failed once")
 	}

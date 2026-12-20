@@ -29,18 +29,18 @@ type Keeper struct {
 	lent uint64
 
 	mu       sync.Mutex
-	fetching map[string]struct{}
+	fetching map[string]contract.FileRef
 	failed   []string
-	sound    []string            // files hashed again and found whole, for the next report
-	checking map[string]struct{} // files being hashed again
-	changed  atomic.Bool         // a kept name appeared or went since the reporter last listed them
+	sound    []string                    // files hashed again and found whole, for the next report
+	checking map[string]contract.FileRef // files being hashed again
+	changed  atomic.Bool                 // a kept name appeared or went since the reporter last listed them
 }
 
 // Keep lets the queue ask this machine to keep files inside the lent
 // bytes of its reservation. With nothing lent it keeps none.
 func (s *Stager) Keep(lent uint64) *Keeper {
-	k := &Keeper{s: s, lent: lent, fetching: map[string]struct{}{}, checking: map[string]struct{}{}}
-	s.keeps = lent > 0
+	k := &Keeper{s: s, lent: lent, fetching: map[string]contract.FileRef{}, checking: map[string]contract.FileRef{}}
+	s.keeper = k
 	if err := os.MkdirAll(filepath.Join(s.root, "kept"), 0o755); err != nil {
 		log.Printf("files: no kept files: %v", err)
 	}
@@ -79,8 +79,8 @@ func (k *Keeper) room() (room, short int64) {
 }
 
 // apply carries out one holdings reply. Drops finish before it returns, so
-// the next report never lists a file the queue was told is gone. Keeps that
-// need a transfer run on their own and report when they fail.
+// the next report never lists a file the queue was told is gone. Hashes
+// and transfers run off the reporter's path.
 func (k *Keeper) apply(ctx context.Context, reply contract.HoldingsReply) {
 	// A folder's modification time can be too coarse to show a change made
 	// just after a listing, so every keep and drop asks for a new one.
@@ -92,49 +92,47 @@ func (k *Keeper) apply(ctx context.Context, reply contract.HoldingsReply) {
 			k.drop(sha)
 		}
 	}
-	for _, ref := range reply.Check {
-		k.mu.Lock()
-		_, busy := k.checking[ref.SHA256]
-		k.checking[ref.SHA256] = struct{}{}
-		k.mu.Unlock()
-		if validRef(ref) && !busy {
-			go k.check(ref)
-		}
-	}
-	for _, ref := range reply.Keep {
-		if !validRef(ref) {
-			continue
-		}
-		if done, err := k.link(ref); done || err != nil {
-			k.fail(ref.SHA256, err)
-			continue
-		}
-		k.mu.Lock()
-		_, busy := k.fetching[ref.SHA256]
-		k.fetching[ref.SHA256] = struct{}{}
-		k.mu.Unlock()
-		if busy {
-			continue
-		}
-		go func() {
-			err := k.fetch(ctx, ref)
-			k.changed.Store(true)
+	k.schedule(ctx, k.checking, reply.Check, k.check)
+	k.schedule(ctx, k.fetching, reply.Keep, func(ctx context.Context, ref contract.FileRef) {
+		if err := k.fetch(ctx, ref); err != nil {
+			log.Printf("files: could not keep %s: %v", ref.SHA256, err)
 			k.mu.Lock()
-			delete(k.fetching, ref.SHA256)
+			k.failed = append(k.failed, ref.SHA256)
 			k.mu.Unlock()
-			k.fail(ref.SHA256, err)
-		}()
-	}
+		}
+	})
 }
 
-func (k *Keeper) fail(sha string, err error) {
-	if err == nil {
+// A reply can name the entire cache. Use one background reader for
+// checks and one for keeps, coalescing repeated requests across reports.
+func (k *Keeper) schedule(ctx context.Context, pending map[string]contract.FileRef, refs []contract.FileRef, run func(context.Context, contract.FileRef)) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	idle := len(pending) == 0
+	for _, ref := range refs {
+		if validRef(ref) {
+			pending[ref.SHA256] = ref
+		}
+	}
+	if !idle || len(pending) == 0 {
 		return
 	}
-	log.Printf("files: could not keep %s: %v", sha, err)
-	k.mu.Lock()
-	k.failed = append(k.failed, sha)
-	k.mu.Unlock()
+	go func() {
+		defer localfs.BackgroundIO()()
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		for len(pending) != 0 {
+			for sha, ref := range pending {
+				k.mu.Unlock()
+				run(ctx, ref)
+				k.changed.Store(true)
+				k.mu.Lock()
+				if pending[sha] == ref {
+					delete(pending, sha)
+				}
+			}
+		}
+	}()
 }
 
 // takeFailed is the keeps that failed, and the files found whole, since
@@ -147,84 +145,57 @@ func (k *Keeper) takeFailed() (failed, sound []string) {
 	return failed, sound
 }
 
-// check hashes a file a fetcher could not verify from this machine. Only a
-// hash that ran to the end and differs proves the bytes are not the file
-// they are named for: then the name goes. A file that could not be read
-// stays, unreported, and is hashed again when the queue next asks. A whole
-// file is reported sound.
-func (k *Keeper) check(ref contract.FileRef) {
-	whole := true
+// check hashes a file a fetcher could not verify from this machine. Leave
+// unreadable files unreported for another check when the queue next asks.
+func (k *Keeper) check(ctx context.Context, ref contract.FileRef) {
+	// A repair must not publish a replacement between hashing and
+	// unlinking a bad generation.
+	lock := k.s.keyLock(contract.FileKey(ref))
+	lock.Lock()
+	defer lock.Unlock()
+	whole, failed := false, false
 	for _, path := range []string{keptPath(k.s.root, ref.SHA256), filepath.Join(k.s.root, contract.FileKey(ref))} {
-		got, err := hashFile(path)
-		switch {
-		case missing(err):
-		case err != nil:
-			whole = false
+		ok, err := k.s.verifiedFile(ctx, path, ref)
+		whole = whole || ok
+		if err != nil {
+			failed = true
 			log.Printf("files: could not check %s: %v", path, err)
-		case got != ref:
-			whole = false
-			log.Printf("files: %s does not match its digest; removing it", path)
-			_ = os.Remove(path)
 		}
 	}
 	k.mu.Lock()
-	delete(k.checking, ref.SHA256)
-	if whole {
+	if whole && !failed {
 		k.sound = append(k.sound, ref.SHA256)
 	}
 	k.mu.Unlock()
-	k.changed.Store(true)
 }
 
-// link handles a cache hit synchronously. If a job is filling the cache,
-// let the background fetch wait for it instead of blocking the reporter.
-func (k *Keeper) link(ref contract.FileRef) (bool, error) {
-	lock := k.s.keyLock(contract.FileKey(ref))
-	if !lock.TryLock() {
-		return false, nil
-	}
-	defer lock.Unlock()
-	return k.linkLocked(ref)
-}
-
-// Both names must be checked under the same lock as a staging miss.
-func (k *Keeper) linkLocked(ref contract.FileRef) (bool, error) {
-	kept := keptPath(k.s.root, ref.SHA256)
-	if info, err := os.Lstat(kept); err == nil && info.Size() == ref.SizeBytes {
-		return true, nil
-	}
-	key := contract.FileKey(ref)
-	cached := filepath.Join(k.s.root, key)
-	if info, err := os.Stat(cached); err != nil || info.Size() != ref.SizeBytes {
-		return false, nil
-	}
-	if err := os.Link(cached, kept); err != nil {
-		if k.s.inUse(key) {
-			return false, err
-		}
-		// A volume without hard links: the kept name takes the bytes.
-		if err := os.Rename(cached, kept); err != nil {
-			return false, err
-		}
-	}
-	return true, localfs.SyncParent(kept)
-}
-
-// fetch downloads a file from a machine that holds it, verified and synced
-// before the kept name appears, then shares the bytes with the cache.
+// fetch verifies existing files off the reporter's path. A staging miss
+// and a keep for the same shard share the download and the file key lock.
 func (k *Keeper) fetch(ctx context.Context, ref contract.FileRef) error {
 	key := contract.FileKey(ref)
 	lock := k.s.keyLock(key)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if done, err := k.linkLocked(ref); done || err != nil {
-		return err
-	}
 	ctx = WithBackground(ctx)
 	kept := keptPath(k.s.root, ref.SHA256)
+	if ok, err := k.s.verifiedFile(ctx, kept, ref); ok || err != nil {
+		return err
+	}
+	cached := filepath.Join(k.s.root, key)
+	if ok, err := k.s.verifiedFile(ctx, cached, ref); err != nil {
+		return err
+	} else if ok {
+		if err := os.Link(cached, kept); err != nil {
+			if k.s.inUse(key) {
+				return err
+			}
+			// A volume without hard links: the kept name takes the bytes.
+			if err := os.Rename(cached, kept); err != nil {
+				return err
+			}
+		}
+		return localfs.SyncParent(kept)
+	}
 	if err := k.s.installFile(ctx, ref, kept, k.s.fromQueue(ctx, ref)); err != nil {
 		return err
 	}
@@ -258,7 +229,7 @@ func (k *Keeper) drop(sha string) {
 // Adopt returns the cached content identity, or a zero reference on a miss.
 func (s *Stager) Adopt(ctx context.Context, f *os.File, wanted bool) contract.FileRef {
 	info, err := f.Stat()
-	if !s.keeps && !wanted || err != nil || !info.Mode().IsRegular() {
+	if !wanted && (s.keeper == nil || s.keeper.lent == 0) || err != nil || !info.Mode().IsRegular() {
 		return contract.FileRef{}
 	}
 	ctx = WithBackground(ctx)
@@ -288,7 +259,9 @@ func (s *Stager) Adopt(ctx context.Context, f *os.File, wanted bool) contract.Fi
 	lock.Lock()
 	defer lock.Unlock()
 	path := filepath.Join(s.root, key)
-	if info, err := os.Stat(path); err == nil && info.Size() == n {
+	if ok, err := s.verifiedFile(ctx, path, ref); err != nil {
+		return contract.FileRef{}
+	} else if ok {
 		return ref
 	}
 	if err := os.Rename(tmp, path); err != nil {
