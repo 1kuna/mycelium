@@ -571,7 +571,7 @@ func (w *worker) start(ctx context.Context) error {
 	})
 	inv.TargetedIsolatedStaging = probesBuilds
 	if probesBuilds {
-		inv.IsolatedEnvironmentBuilds = "pending isolated build probe"
+		inv.IsolatedEnvironmentBuilds = contract.IsolatedBuildProbePending
 	}
 	w.inventory = inv
 	w.noRetainedData = !inv.RetainsData(0)
@@ -620,7 +620,7 @@ func (w *worker) start(ctx context.Context) error {
 				if failure != nil && failure.Headroom(nil) != nil {
 					retry = w.clock.After(w.currentPeriod())
 				}
-				reason := "waiting for protected copy-on-write views"
+				reason := contract.IsolatedViewsPending
 				if failure != nil {
 					reason = failure.Reason
 				}
@@ -1522,7 +1522,7 @@ func (w *worker) checkin() contract.Checkin {
 		w.inventory.WheelImages, w.inventory.WheelImageProbePending, w.sentInv = viewsReady, proofPending, false
 	}
 	if w.isolatesBuilds {
-		state := "waiting for protected copy-on-write views"
+		state := contract.IsolatedViewsPending
 		if w.inventory.WheelImageViewFailure != "" {
 			state = w.inventory.WheelImageViewFailure
 		} else if w.inventory.WheelImages {

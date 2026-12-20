@@ -402,7 +402,7 @@ func (s *server) advice(route string, f contract.AdviceFunc) {
 			if deadline == nil {
 				allowance := contract.SilentPeriods * contract.IdlePeriod
 				for _, m := range v.Machines {
-					if len(v.ToolChecks[m.ID]) > 0 {
+					if _, waiting := v.ToolChecks[m.ID]; waiting {
 						allowance = max(allowance, m.Allowance)
 					}
 				}
@@ -505,7 +505,7 @@ func (s *server) checkTools(machine string, out *contract.CheckinReply) {
 	}
 	var extra []string
 	s.probes.Range(func(key, entry any) bool {
-		if names := entry.(map[string][]string)[machine]; len(names) > 0 {
+		if names, waiting := entry.(map[string][]string)[machine]; waiting {
 			extra = append(extra, names...)
 			select {
 			case key.(chan struct{}) <- struct{}{}:

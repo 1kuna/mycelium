@@ -296,7 +296,21 @@ func TestVerifiedSetupCost(t *testing.T) {
 		if changed.Eligible || changed.Comparison != "unverified" || changed.Revision == target.Revision {
 			t.Errorf("a different preparation inherited the image trial: %+v", changed)
 		}
+		// On a newly registered worker an in-flight probe can change
+		// the implementation between submission and the first result.
+		s.VerifiedOnly = false
+		body, _ = json.Marshal(resolveRequest{Spec: s})
+		view.ToolChecks = make(map[string][]string)
+		m.Inventory.IsolatedEnvironmentBuilds = "pending isolated build probe"
+		pending := resolve()
+		if _, waits := view.ToolChecks[m.ID]; !waits || pending.Eligible || !strings.Contains(pending.Reason, "probe") {
+			t.Errorf("could run a needless trial before the worker selected its environment: %+v", pending)
+		}
+		clear(view.ToolChecks)
 		m.Inventory.IsolatedEnvironmentBuilds = "ready"
+		if got := resolve(); !got.Eligible || got.Comparison != "matched" || len(view.ToolChecks) != 0 {
+			t.Errorf("pending probe prevented reuse once ready: %+v", got)
+		}
 	}
 }
 

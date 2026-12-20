@@ -198,6 +198,12 @@ func TestPreflightToolsStayWithinWorkerReply(t *testing.T) {
 	if !reply.FitsControl() || !slices.Equal(reply.Tools, []string{"cc", "sh"}) {
 		t.Fatal("preflight displaced the committed tool list")
 	}
+	s.probes.Store(first, map[string][]string{"three": nil})
+	<-first
+	s.checkTools("three", &reply)
+	if len(first) != 1 || !slices.Equal(reply.Tools, []string{"cc", "sh"}) {
+		t.Fatal("worker inventory alone must wake preflight without requesting an executable")
+	}
 }
 
 func TestParityBindsEvidenceToGrantedKind(t *testing.T) {

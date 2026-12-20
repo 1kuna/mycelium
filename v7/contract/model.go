@@ -116,6 +116,11 @@ type Inventory struct {
 
 const NoRetainedData = "no-retained-data"
 
+const (
+	IsolatedBuildProbePending = "pending isolated build probe"
+	IsolatedViewsPending      = "waiting for protected copy-on-write views"
+)
+
 func (inv Inventory) SupportsTargetedStaging() bool {
 	return inv.TargetedIsolatedStaging && inv.IsolatedEnvironmentBuilds == "ready"
 }

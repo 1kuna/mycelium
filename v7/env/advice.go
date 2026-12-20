@@ -160,6 +160,19 @@ func (report *ResolveReport) compare(verifiedOnly bool, job contract.JobView, m 
 			})
 		}
 		ok, why := admission(selected, vt, job, &view)
+		// The initial worker check-in need not wait for the image probe.
+		// Qualification must wait, or it can execute an extra trial for
+		// a temporary fallback before the image becomes available.
+		if ok && m.Fresh && view.ToolChecks != nil && vt.Environment != nil && vt.Environment.ImageKey != "" {
+			inv := m.Inventory
+			if inv.IsolatedEnvironmentBuilds == contract.IsolatedBuildProbePending ||
+				inv.IsolatedEnvironmentBuilds == contract.IsolatedViewsPending && inv.WheelImageProbePending {
+				if _, waiting := view.ToolChecks[m.ID]; !waiting {
+					view.ToolChecks[m.ID] = nil
+				}
+				ok, why = false, "waiting for the worker's environment probe, retry after its next check-in"
+			}
+		}
 		target := ResolveTarget{Machine: m.ID, Target: t, Devices: devices, Freshness: freshness(m),
 			Eligible: ok, Reason: why, Revision: m.Inventory.WorkerRevision(), Comparison: "unverified"}
 		evidence := estimate.Comparisons.For(devices)
