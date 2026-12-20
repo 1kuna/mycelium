@@ -156,6 +156,9 @@ newly available card once the queue confirms the new grant and withdraws
 the old one. If every suitable card is occupied, a different model
 can reclaim an idle chat engine. A workflow can upgrade its own idle engine
 for a larger window. Active turns and other workflow leases protect a load.
+When production reclaims a card, the current turn can finish there while
+new unpinned turns use another qualified device under the same model name.
+Repeat resident preflight if the previous allocation returns HTTP 409.
 Clients that omit `context` use the largest ready window, or the largest
 approved window on a cold start.
 

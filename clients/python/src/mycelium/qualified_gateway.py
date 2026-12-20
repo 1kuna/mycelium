@@ -614,12 +614,16 @@ class QualifiedGateway:
             child = next(iter(pool.published - pool.live().keys()), None)
             if child is None:
                 continue
+            current = await asyncio.to_thread(self.client.get, child)
+            if current["state"] == "stopping":
+                # The queue still owns the drain and charges this card.
+                # New demand can use a qualified peer during the last turn.
+                continue
             if workflow is not None:
                 demand.bind(workflow, child)
             elif child in pool.state.workflow_only:
                 pool.state.save(workflow_only=pool.state.workflow_only - {child},
                                 activity={**pool.state.activity, child: pool.clock()})
-            current = await asyncio.to_thread(self.client.get, child)
             if current["state"] != "queued":
                 return
             if queued is None:

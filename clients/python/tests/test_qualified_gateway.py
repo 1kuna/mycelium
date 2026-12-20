@@ -930,6 +930,44 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.chat(http, headers=scoped)).status, 200)
                 self.assertEqual(len(self.submissions), 2)
 
+    async def test_production_drain_keeps_the_turn_and_routes_new_work_to_a_spare(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def engine(request):
+            started.set()
+            await finish.wait()
+            return web.json_response({"model": "Chat", "answer": "original"})
+
+        async with self.server() as (gateway, http):
+            scope = await (await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).json()
+            scoped = dict(AUTH, **{WORKFLOW_HEADER: scope["id"]})
+            self.assertEqual((await self.chat(http, headers=scoped)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine):
+                row, = await self.status(http)
+                pinned = dict(AUTH, **{"X-Mycelium-Resident-Only": row["resident_allocation"]})
+                turn = asyncio.create_task(self.chat(http, headers=scoped))
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    # Production needs this whole device. The second slot
+                    # is still free, but the queue has ordered a drain.
+                    self.jobs["child-1"]["state"] = "stopping"
+                    self.assertEqual((await self.chat(http, headers=pinned)).status, 409)
+                    self.assertEqual(len(self.submissions), 1)
+                    self.assertEqual((await self.chat(http, headers=scoped)).status, 503)
+                    self.assertEqual([j["allowed_machines"] for j in self.submissions], [["worker"], ["peer"]])
+                    self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+                    async with self.worker(gateway, http, "child-2"):
+                        reply = await self.chat(http, headers=scoped)
+                        self.assertEqual((await reply.json())["model"], "Chat")
+                        self.assertEqual(reply.headers["X-Mycelium-Recipe"], self.fixture.peer)
+                        self.assertEqual(gateway.demand("Chat").child(scope["id"]), "child-2")
+                        self.assertFalse(turn.done())
+                        self.client.cancel.assert_not_called()
+                finally:
+                    finish.set()
+                    self.assertEqual((await (await turn).json())["answer"], "original")
+
     async def test_different_model_can_use_warm_card_only_after_active_turn(self):
         other = self.additional_recipe("Other")
         store = self.fixture.store

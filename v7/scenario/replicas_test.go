@@ -182,6 +182,66 @@ func TestReplicaDrainOnPriorityReclaim(t *testing.T) {
 	}
 }
 
+func TestReplicaPreviewDuringExclusiveReclaim(t *testing.T) {
+	t.Parallel()
+	spare := xpuHost
+	spare.devices = []contract.Device{xpuHost.devices[0]}
+	spare.devices[0].MemoryBytes = 32 * gib
+	f := newFleet(t, largeGPU, spare)
+	cuda, xpu := f.machine("large-gpu-a"), f.machine("xpu-b")
+	model := func(backend string) contract.Spec {
+		s := replicaSpec("serve-" + backend)
+		s.FanOut.Pieces = s.FanOut.Pieces[:1]
+		s.Needs.Platform.Required = []string{backend}
+		s.Needs.MemoryGB, s.ExclusiveDevice, s.ReplicaDrainSeconds = 25.2, true, 1800
+		return s
+	}
+	request := contract.ReplicaPreviewRequest{Sets: []contract.Spec{model("cuda"), model("xpu")}}
+	check := func(cudaReady, xpuReady bool) {
+		t.Helper()
+		status, body := f.call("POST", "/api/resolve?replica_preview=1", request)
+		var q contract.ReplicaPreview
+		if status != 200 || json.Unmarshal(body, &q) != nil || len(q.Sets) != 2 ||
+			len(q.Sets[0]) != 1 || len(q.Sets[1]) != 1 || q.Sets[0][0].Ready != cudaReady || q.Sets[1][0].Ready != xpuReady {
+			t.Fatalf("want CUDA ready %v, XPU ready %v, got %d %s", cudaReady, xpuReady, status, body)
+		}
+	}
+	check(true, true)
+	engine := queueReplica(t, f, model("cuda")).FanOut.Children[0]
+	f.until("CUDA resident", cuda.runsAny(engine))
+	f.step()
+	job := sized(class(gpu("exclusive", 36.8), "production"), 8)
+	job.ExclusiveDevice = true
+	head := f.submit(job)
+	check(false, true)
+	f.until("drain while production waits", func() bool { return cuda.stopped(engine) != nil })
+	f.restart()
+	f.step()
+	check(false, true)
+	peer := queueReplica(t, f, model("xpu")).FanOut.Children[0]
+	f.until("XPU serving during drain", xpu.runsAny(peer))
+	if cuda.runs(head.ID) || !cuda.runs(engine) {
+		t.Fatal("reused the exclusive card before handback")
+	}
+	if err := cuda.exit(engine, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("production takes CUDA", cuda.runsAny(head.ID))
+	if err := xpu.exit(peer, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	check(false, true)
+	if err := cuda.exit(head.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	check(true, true)
+	if f.state(engine) != contract.StateCancelled || f.job(engine).Attempt != 1 {
+		t.Fatal("released resident restarted without demand")
+	}
+}
+
 func TestReplicaResizeBeforeRelease(t *testing.T) {
 	t.Parallel()
 	single := xpuHost
