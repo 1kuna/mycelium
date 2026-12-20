@@ -418,16 +418,24 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
             pool, = gateway.pools()
             async with self.worker(gateway, http, "child-1", engine=engine):
-                with patch.object(pool.state, "save", side_effect=OSError):
+                with patch("mycelium.checkpoint.os.fsync", side_effect=OSError):
                     self.assertEqual((await self.chat(http)).status, 503)
                 self.assertEqual(calls, [])
                 self.assertEqual(pool.state.workflow_only, {"child-1"})
+                self.assertFalse(list(gateway.directory.glob("*.tmp")))
 
                 self.assertEqual((await self.chat(http)).status, 200)
                 self.assertFalse(pool.state.workflow_only)
                 now = pool.clock() + 10
                 pool.clock = lambda: now
-                with patch.object(pool.state, "save", side_effect=OSError):
+                save = pool.state.save
+
+                def fail_completion(**changes):
+                    if len(calls) == 2:
+                        raise OSError
+                    save(**changes)
+
+                with patch.object(pool.state, "save", side_effect=fail_completion):
                     reply = await self.chat(http)
                 self.assertEqual(reply.status, 200)
                 self.assertEqual((await reply.json())["messages"], BODY["messages"])
@@ -435,6 +443,53 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(pool.state.activity["child-1"], now)
                 await pool.expire()
                 self.assertEqual(json.loads(pool.state.path.read_bytes())["activity"]["child-1"], now)
+
+    async def test_recover_one_idle_window_when_last_chat_timestamp_was_lost(self):
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            pool, = gateway.pools()
+            completed = pool.clock()
+            started, finish = asyncio.Event(), asyncio.Event()
+
+            async def engine(request):
+                if not started.is_set():
+                    started.set()
+                    await finish.wait()
+                    pool.clock = lambda: completed
+                return web.json_response({"model": "Chat"})
+
+            async with self.worker(gateway, http, "child-1", engine=engine):
+                pool.clock = lambda: completed - 2 * pool.idle
+                pool.state.save(activity={"child-1": pool.clock()})
+                save = pool.state.save
+
+                def fail_completion(**changes):
+                    if pool.clock() == completed:
+                        raise OSError
+                    save(**changes)
+
+                with patch.object(pool.state, "save", side_effect=fail_completion):
+                    first = asyncio.create_task(self.chat(http))
+                    try:
+                        await asyncio.wait_for(started.wait(), 2)
+                        self.assertEqual((await self.chat(http)).status, 200)
+                        self.assertEqual(len(self.submissions), 1)
+                    finally:
+                        finish.set()
+                    self.assertEqual((await first).status, 200)
+        async with self.server() as (gateway, http):
+            pool, = gateway.pools()
+            await pool.expire_idle()
+            self.assertEqual(self.jobs["child-1"]["state"], "running")
+            recovered = pool.state.activity["child-1"]
+            self.assertGreaterEqual(recovered, completed)
+        async with self.server() as (gateway, http):
+            pool, = gateway.pools()
+            self.assertEqual(pool.state.activity["child-1"], recovered)
+            pool.clock = lambda: recovered + pool.idle
+            await pool.expire_idle()
+            self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
 
     async def test_unused_workflows_expire_without_a_card(self):
         async with self.server() as (gateway, http):

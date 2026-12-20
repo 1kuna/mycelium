@@ -75,6 +75,7 @@ class PoolState:
         self.high_water = {}
         self.activity = {}
         self.activity_pending = False
+        self.chatting = {}
         self.workflow_only = set()
         self.workflow_leases = {}
         self.reload_ms = {}
@@ -89,6 +90,7 @@ class PoolState:
                 raise ValueError("gateway state belongs to another queue or project")
             self.keys = saved["keys"]
             self.activity = saved.get("activity", {})
+            self.chatting = saved.get("chatting", {})
             self.workflow_only = set(saved.get("workflow_only", ()))
             self.workflow_leases = saved.get("workflow_leases", {})
             # Earlier journals recorded one binding for the entire model.
@@ -126,7 +128,7 @@ class PoolState:
             "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity,
             "retiring": self.retiring, "holds": self.holds,
             "workflow_only": self.workflow_only, "workflow_leases": self.workflow_leases,
-            "slots": self.slots,
+            "slots": self.slots, "chatting": self.chatting,
         }
         record.update(changes)
         for name in ("workflow_only", "retiring"):
@@ -134,6 +136,14 @@ class PoolState:
         _atomic_local(self.path, json.dumps(record).encode())
         vars(self).update(changes)
         self.activity_pending = False
+
+    def record_idle(self, children, now):
+        # A completed turn can't be repeated. Preserve its reply and retry
+        # the timestamp on the next journal write or maintenance pass.
+        self.activity.update(dict.fromkeys(children, now))
+        self.activity_pending = True
+        with contextlib.suppress(OSError):
+            self.save()
 
     def forget(self, key=None, *, children=()):
         # A cancellation can succeed just before a disk error. Keep its fence
@@ -151,6 +161,7 @@ class PoolState:
                     del keys[name]
         self.save(keys=keys, retiring=self.retiring - removed, workflow_only=self.workflow_only - removed,
                   activity={k: v for k, v in self.activity.items() if k not in removed},
+                  chatting={k: v for k, v in self.chatting.items() if k not in removed},
                   reload_ms={k: v for k, v in self.reload_ms.items() if k not in removed})
 
     def recover(self, client):
@@ -653,6 +664,12 @@ class Gateway:
         self.releasing = set()
         self.closing = False
         self.published = {job for children in self.sets.values() for job in children}
+        if state.chatting:
+            # A lost completion time should cost at most one idle window.
+            # Consume the marker so another restart cannot extend it.
+            recovered = state.chatting.keys() & self.published
+            state.chatting.clear()
+            state.record_idle(recovered, clock())
         self.connected = {}
         self.changed = asyncio.Event()
 
@@ -1022,10 +1039,28 @@ class Gateway:
         if not chat:
             self.wake.set()
 
-    def keep_warm(self, children):
+    def keep_warm(self, children, **changes):
         # Only a durable transition can turn workflow demand into chat.
         self.state.save(workflow_only=self.state.workflow_only - children,
-                        activity={**self.state.activity, **dict.fromkeys(children, self.clock())})
+                        activity={**self.state.activity, **dict.fromkeys(children, self.clock())}, **changes)
+
+    def begin_chat(self, child):
+        if child in self.state.chatting:
+            self.state.chatting[child] += 1
+        else:
+            self.keep_warm({child}, chatting={**self.state.chatting, child: 1})
+
+    def end_chat(self, child):
+        if child not in self.state.chatting:
+            return
+        self.state.chatting[child] -= 1
+        if self.state.chatting[child]:
+            return
+        del self.state.chatting[child]
+        if child in self.published:
+            self.state.record_idle((child,), self.clock())
+        elif child in self.state.retiring:
+            self.wake.set()
 
     async def chat(self, request):
         body = await self.read(request)
@@ -1408,8 +1443,8 @@ async def answer_turn(request, body, pool, child, replica, workflow, *, context=
     demand = pool.workflows
     if workflow is not None:
         demand.bind(workflow, child)
-    elif child in pool.state.workflow_only:
-        pool.keep_warm({child})
+    else:
+        pool.begin_chat(child)
     try:
         if context is None:
             return await replica.answer(request, body)
@@ -1425,15 +1460,8 @@ async def answer_turn(request, body, pool, child, replica, workflow, *, context=
             # Another workflow can still need the same model on a peer.
             if not demand.keeps(pool, child):
                 pool.wake.set()
-        elif child in pool.published:
-            # The turn already ran. Retry the idle timestamp on the next
-            # journal write or maintenance pass without losing the reply.
-            pool.state.activity[child] = pool.clock()
-            pool.state.activity_pending = True
-            with contextlib.suppress(OSError):
-                pool.state.save()
-        elif child in pool.state.retiring:
-            pool.wake.set()
+        else:
+            pool.end_chat(child)
 
 
 def prepare(client, path, origin, cert, relay_key):
