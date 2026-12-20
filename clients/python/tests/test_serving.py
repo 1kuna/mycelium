@@ -696,25 +696,29 @@ class QualificationTests(unittest.TestCase):
         try:
             args.origin = f"https://localhost:{server.port}"
             url = args.origin + "/v1"
-            async with ClientSession(connector=TCPConnector(ssl=trust),
-                                     headers={"Authorization": "Bearer caller"}) as http:
+            async with ClientSession(connector=TCPConnector(ssl=trust)) as http:
                 async with Workflow(http, url, "caller", "Chat") as scope:
+                    def messages(word):
+                        return [dict(role="system", content="4"), dict(role="user", content=word)]
+
+                    # A raw request that opts out of waiting initiates the load.
+                    body = dict(model="Chat", context=262144, max_tokens=8, stream=True, messages=messages("first"))
+                    headers = {"Authorization": "Bearer caller", **scope.headers}
+                    async with http.post(url + "/chat/completions", headers=headers, json=body) as reply:
+                        self.assertEqual(reply.status, 503)
+                        self.assertEqual(reply.headers["X-Mycelium-Admission"], "waiting")
+
                     async def ask(word):
-                        body = dict(model="Chat", context=262144, max_tokens=8, stream=True,
-                                    messages=[dict(role="system", content="4"), dict(role="user", content=word)])
-                        async with http.post(url + "/chat/completions", headers=scope.headers, json=body) as reply:
+                        async with scope.chat(messages(word), context=262144, max_tokens=8, stream=True) as reply:
                             data = await reply.text()
-                            if reply.status == 200:
-                                self.assertEqual(reply.headers["X-Mycelium-Recipe"], recipe)
-                                self.assertIn(f'"content":"{word}"', data)
-                                self.assertTrue(data.endswith("data: [DONE]\n\n"))
+                            self.assertEqual(reply.headers["X-Mycelium-Recipe"], recipe)
+                            self.assertIn(f'"content":"{word}"', data)
+                            self.assertTrue(data.endswith("data: [DONE]\n\n"))
                             return reply.status
 
-                    self.assertEqual(await ask("first"), 503)
                     pool, = gateway.pools()
-                    await asyncio.wait_for(pool.ready(), 90)
                     child, = pool.published
-                    self.assertEqual(await asyncio.gather(ask("alpha"), ask("bravo")), [200, 200])
+                    self.assertEqual(await asyncio.wait_for(asyncio.gather(ask("alpha"), ask("bravo")), 90), [200, 200])
                     self.assertEqual(pool.published, {child})
                     self.assertEqual(await ask("next"), 200)
                 job = await asyncio.to_thread(store.client.wait, child, timeout=30)

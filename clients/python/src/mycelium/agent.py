@@ -2,9 +2,8 @@
 
 import argparse
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack
 import json
-from math import ceil
 import os
 from pathlib import Path
 import secrets
@@ -19,8 +18,8 @@ from aiohttp import web
 import tomli_w
 from yarl import URL
 
-from .serving import ADMISSION_HEADER, REQUEST_SECONDS, unavailable
-from .workflow import Workflow
+from .serving import REQUEST_SECONDS, unavailable
+from .workflow import Workflow, complete, deployment
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -296,92 +295,6 @@ async def stream_response(request, reply, names, model):
     failed = dict(id=response.id, status="failed", error=error)
     await output.write(event("failed", response=failed).encode())
     return output
-
-
-async def deployment(client, model, context):
-    async with client.get("/v1/deployments?resident_only=1", allow_redirects=False) as reply:
-        if reply.status == 503:
-            raise web.HTTPServiceUnavailable(headers={"Retry-After": reply.headers.get("Retry-After", "5")})
-        if reply.status != 200:
-            raise ValueError(f"Gateway readiness HTTP {reply.status}. Check access and retry later.")
-        rows = (await reply.json())["data"]
-    matches = [row for row in rows if row["model"] == model]
-    if not matches:
-        raise ValueError(f"Model alias {model!r} is absent from the gateway.")
-    row = next((row for row in matches if row["context"] >= context), None)
-    if row is None:
-        largest = max(row["context"] for row in matches)
-        raise ValueError(f"Model alias {model!r} has a maximum context of {largest} tokens. "
-                         f"This session requests {context}.")
-    if row.get("state") == "draining":
-        raise web.HTTPServiceUnavailable()
-    return row
-
-
-@asynccontextmanager
-async def complete(client, payload, workflow=None):
-    context = payload["context"]
-    row = await deployment(client, payload["model"], context)
-    on_demand = workflow is not None or row.get("on_demand") is True
-    if on_demand or row.get("state") in {"not_loaded", "released", "loading"}:
-        headers = {}
-    elif row.get("resident_allocation"):
-        headers = {"X-Mycelium-Resident-Only": row["resident_allocation"]}
-    else:
-        raise ValueError("No ready allocation. Back off before retrying.")
-    # Only the serving engine can count the rendered prompt and tools against
-    # the model context. Generation is open-ended unless Codex set a limit.
-    limit = payload.get("max_tokens")
-    if limit is not None:
-        if type(limit) is not int or limit <= 0:
-            raise ValueError("Expected a positive integer output token limit.")
-        payload["max_tokens"] = min(context, limit)
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + REQUEST_SECONDS
-    options = {}
-    while True:
-        if workflow is not None:
-            try:
-                headers = workflow.headers
-            except RuntimeError:
-                raise ValueError("Batch workflow expired. Start a fresh batch.") from None
-        if on_demand:
-            # Keep our place behind long generations for the full admission
-            # budget. The gateway caps this at its own startup deadline.
-            remaining = ceil(deadline - loop.time())
-            if remaining <= 0:
-                raise web.HTTPServiceUnavailable()
-            headers["Prefer"] = f"wait={remaining}"
-            if "max_turn_seconds" in row:
-                # Admission and generation have independent budgets. The
-                # gateway tightens this ceiling after selecting the engine.
-                options["timeout"] = aiohttp.ClientTimeout(total=remaining + row["max_turn_seconds"])
-        async with client.post("/v1/chat/completions", headers=headers, json=payload,
-                               allow_redirects=False, **options) as reply:
-            if reply.status == 200:
-                yield reply
-                return
-            if reply.status == 409:
-                if workflow is not None:
-                    if (reply.content_type == "application/json"
-                            and (await reply.json())["error"]["code"] == "workflow_conflict"):
-                        raise ValueError("Another workflow holds the required capacity. Retry after it closes.")
-                    raise ValueError("Workflow or qualification changed. Start a fresh batch.")
-                raise ValueError("Allocation changed. Retry to refresh readiness.")
-            if reply.status == 422:
-                code = (await reply.json())["error"]["code"]
-                if code in {"context_overflow", "context_too_large"}:
-                    raise ValueError("Check the approved context, rendered prompt and output limit.")
-                raise ValueError("The qualified engine does not support this turn's options.")
-            if reply.status != 503:
-                raise ValueError(f"Gateway chat HTTP {reply.status}.")
-            delay = reply.headers.get("Retry-After", "5")
-            # A timeout or failure after dispatch might have produced a result.
-            # Only retry a turn the gateway explicitly held before admission.
-            if (not on_demand or reply.headers.get(ADMISSION_HEADER) != "waiting"
-                    or not delay.isdecimal() or not 0 < int(delay) < deadline - loop.time()):
-                raise web.HTTPServiceUnavailable(headers={"Retry-After": delay})
-        await asyncio.sleep(int(delay))
 
 
 def endpoint(client, token, model=MODEL, context=CONTEXT, workflow=None):

@@ -258,29 +258,38 @@ between turns is still using it. The next ordinary chat can reload it.
 
 ### Shared inference for a workflow
 
-Open one scope per workflow and model alias. Keep it open across dispatches
-and give each agent the scope header. Send each conversation in its own
-OpenAI chat request. The gateway shares one compatible resident engine,
-including one already serving chat, and forwards concurrent turns separately
-for continuous batching within the engine's capacity.
+Open one scope per workflow and model alias. Keep it open across dispatches.
+Each call carries its own conversation. The gateway can batch independent
+turns on one compatible engine, including one already serving chat.
+With the Python client's `serving` extra, use the gateway's `/v1` base URL
+and caller key.
 
 ```python
+import asyncio
 from aiohttp import ClientSession
-from openai import AsyncOpenAI
 from mycelium.workflow import Workflow
 
-async def run_workflow(base_url, api_key, model, dispatch):
-    async with ClientSession() as session, AsyncOpenAI(base_url=base_url, api_key=api_key) as chat:
+async def run_workflow(base_url, api_key, model, prompts):
+    async with ClientSession() as session:
         async with Workflow(session, base_url, api_key, model) as scope:
-            await dispatch(chat, model, scope.headers)
+            async def ask(text):
+                messages = [{"role": "user", "content": text}]
+                async with scope.chat(messages, context=262144) as reply:
+                    return await reply.json()
+
+            return await asyncio.gather(*(ask(text) for text in prompts))
 ```
 
-Use the same `/v1` base URL and bearer for both clients. `dispatch` can
-call `chat.chat.completions.create(model=model, messages=messages,
-extra_headers=headers)` for each agent, or pass the headers to other
-processes. Finish consuming streams before leaving the scope. The coordinator
-keeps the scope renewed even when no agent is sending requests. For an HTTPS
-origin with its own trusted certificate, configure both clients to trust it.
+`scope.chat` waits for admission and retries a 503 only when the gateway
+confirms the turn is still waiting. It uses the gateway's measured turn
+budget. For streaming, pass `stream=True` and read `reply.content` through
+`[DONE]` inside the request scope. Finish all turns before leaving the
+workflow. The coordinator renews the lease between dispatches.
+
+Other clients can use the same base URL and key with `scope.headers`.
+For example, pass `extra_headers=scope.headers` to an OpenAI chat request
+and set `max_retries=0` on the client to prevent replay after an uncertain
+delivery. Configure each client to trust the gateway's certificate.
 
 With any HTTP client, authenticate each scope operation and send
 `{"model":"chat"}` with the alias in its JSON body.

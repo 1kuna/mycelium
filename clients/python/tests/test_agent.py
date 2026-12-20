@@ -51,6 +51,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             payload = await request.json()
             self.waits.append(request.headers.get("Prefer"))
             if scope := request.headers.get("X-Mycelium-Workflow"):
+                self.assertEqual(request.headers["Authorization"], "Bearer fixture-caller")
                 self.scope_ids.append(scope)
                 if len(self.scope_ids) == 1:
                     return web.Response(status=503, headers={"Retry-After": "1", "X-Mycelium-Admission": "waiting"})
@@ -76,6 +77,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.gateway = gateway
         client = TestClient(TestServer(gateway))
         await client.start_server()
+        self.base_url = str(client.make_url("/v1"))
         self.addAsyncCleanup(client.close)
         app = web.Application()
         directory = tempfile.TemporaryDirectory()
@@ -530,6 +532,31 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("model_mismatch", body)
         self.assertNotIn("wrong model", body)
         self.assertNotIn("response.completed", body)
+
+    async def test_workflow_chat_waits_for_admission_without_replaying_an_uncertain_turn(self):
+        from aiohttp import ClientSession, web
+        from mycelium.workflow import Workflow
+
+        self.row.update(on_demand=True, max_turn_seconds=4800)
+        async with ClientSession() as client:
+            async with Workflow(client, self.base_url, "fixture-caller", self.row["model"]) as scope:
+                messages = [dict(role="user", content="one turn")]
+                async with scope.chat(messages, context=262144, max_tokens=80) as reply:
+                    self.assertEqual((await reply.json())["model"], self.row["model"])
+                self.assertEqual(self.calls, [(None, dict(model=self.row["model"], messages=messages,
+                                                         context=262144, max_tokens=80))])
+                self.assertEqual(self.scope_ids, ["batch", "batch"])
+                self.assertTrue(all(value.startswith("wait=") for value in self.waits))
+                self.status = 503
+                with self.assertRaises(web.HTTPServiceUnavailable):
+                    async with scope.chat(messages, context=262144):
+                        self.fail("uncertain delivery")
+                self.assertEqual(len(self.calls), 2)
+            self.assertEqual(self.leases, ["POST", "DELETE"])
+            with self.assertRaisesRegex(RuntimeError, "closed or expired"):
+                async with scope.chat(messages, context=262144):
+                    self.fail("closed workflow")
+            self.assertEqual(len(self.calls), 2)
 
     async def test_no_implicit_retries(self):
         for on_demand in (False, True):
