@@ -34,7 +34,7 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 		return err
 	}
 	ids := []string{}
-	var trials []env.ResolveTarget
+	trials := make(map[string]env.ResolveTarget)
 	for _, route := range report.Targets {
 		if !route.Eligible || route.Freshness != "fresh" {
 			continue
@@ -66,13 +66,19 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 			return fmt.Errorf("qualify %s/%s after jobs %v, repeat the same command to recover: %w", route.Machine, route.Target.Platform, ids, err)
 		}
 		ids = append(ids, job.ID)
-		trials = append(trials, route)
+		trials[job.ID] = route
 	}
-	failed := 0
+	failures := make(map[string]any)
 	if len(ids) != 0 {
 		_, err = waitJobs(ctx, c, ids, true, func(w contract.WaitState, _ bool) error {
 			if w.State.Terminal() && w.State != contract.StateSucceeded {
-				failed++
+				route := trials[w.ID]
+				detail := map[string]any{"state": w.State, "machine": route.Machine, "target": route.Target,
+					"reason": oneLine(w.Reason), "next": failureNext(w)}
+				if len(route.Devices) == 1 {
+					detail["devices"] = route.Devices
+				}
+				failures[w.ID] = detail
 				fmt.Fprintln(s.err, waitFailure(w))
 			}
 			return nil
@@ -99,16 +105,22 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 		matched++
 		// A shard trial lets the planner select the fitting set. A
 		// single-card trial must have succeeded on that exact card.
-		trials = slices.DeleteFunc(trials, func(trial env.ResolveTarget) bool {
-			return trial.Machine == target.Machine && trial.Target == target.Target &&
-				(len(trial.Devices) == 0 || slices.Equal(trial.Devices, target.Devices))
-		})
+		for id, trial := range trials {
+			if trial.Machine == target.Machine && trial.Target == target.Target &&
+				(len(trial.Devices) == 0 || slices.Equal(trial.Devices, target.Devices)) {
+				delete(trials, id)
+			}
+		}
 	}
+	failed := len(failures)
 	qualified := failed == 0 && matched > 0 && mismatched == 0 && len(trials) == 0 && len(report.Findings) == 0
 	if qualified && sub.Spec.VerifiedOnly {
 		return nil
 	}
 	result := map[string]any{"matched": matched, "mismatched": mismatched, "failed": failed, "jobs": ids}
+	if failed != 0 {
+		result["failures"] = failures
+	}
 	if !opts.summary || !qualified {
 		result["targets"] = report.Targets
 		result["findings"] = report.Findings

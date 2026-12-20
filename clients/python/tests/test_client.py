@@ -818,6 +818,9 @@ else:
                 with self.assertRaises(EntryPreparationError) as failed:
                     client.run_command(args, mode="qualify", key="wrong", out=home / "wrong", **options)
                 self.assertEqual(failed.exception.receipt["mismatched"], 1)
+                failure, = failed.exception.receipt["failures"].values()
+                self.assertEqual(failure["target"]["platform"], "cpu")
+                self.assertTrue(failure["machine"] and failure["reason"] and failure["next"])
                 self.assertFalse((home / "wrong").exists())
                 self.assertEqual(len(client.list(project=project.name)), 3)  # rejected after one trial
                 plain = client.run_command(["sh", "-c", "exit 0"], root=project, myce=cli, timeout=60)

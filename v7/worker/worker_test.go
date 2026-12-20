@@ -2464,6 +2464,45 @@ func TestRetentionRefusalResendsOutputs(t *testing.T) {
 
 // Outputs the command left broken are the job's fault; a file store that
 // refuses them for good is Mycelium's, a host fault the queue requeues.
+func TestCommandExitGuidance(t *testing.T) {
+	const missing = "ModuleNotFoundError: No module named 'private_name'\n"
+	// The spool can also contain preparation output from an older worker.
+	spool, err := openSpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spool.close()
+	if _, err := io.WriteString(spool, missing+"ordinary exit\n"); err != nil || spool.commandHint(int64(len(missing))) != "" {
+		t.Fatalf("consulted preparation output: %v", err)
+	}
+	for _, c := range []struct{ log, output, want string }{
+		{"", missing, "Python"},
+		{"", "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'private_name'\n", "Node"},
+		{"", "./private_name: error while loading shared libraries: private.so\n", "libraries"},
+		{"", "RuntimeError: CUDA error: no kernel image is available for execution on the device\n", "accelerator"},
+		{"none", missing, ""},
+		{"", missing + strings.Repeat("x", 16384) + "\nexit 1\n", ""},
+		{"", "other error in private_name\n", ""},
+	} {
+		h := newHarness(t)
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Logs = c.log })}})
+		h.cycle()
+		h.until(h.phase(ref1, contract.PhaseRunning), false)
+		if _, err := io.WriteString(h.runner.spec(0).Logs, c.output); err != nil {
+			t.Fatal(err)
+		}
+		h.runner.proc(0).exit(contract.Exit{Code: 1})
+		h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+		r, _ := h.api.result()
+		cause := r.Cause
+		if r.Success || r.Outcome != contract.OutcomeJobFault || cause == nil || cause.Class != "command_exit" ||
+			cause.ExitCode == nil || *cause.ExitCode != 1 || strings.Contains(cause.Reason, "private") ||
+			(c.want == "") != (cause.Reason == "") || !strings.Contains(cause.Reason, c.want) {
+			t.Fatalf("logs=%q want %q: %+v", c.log, c.want, cause)
+		}
+	}
+}
+
 func TestOutputFaultsNameWhoseFault(t *testing.T) {
 	for _, c := range []struct {
 		name    string

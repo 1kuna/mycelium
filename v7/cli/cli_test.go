@@ -1336,6 +1336,33 @@ func TestPortableQualification(t *testing.T) {
 	if data, err := os.ReadFile(onlyReceipt(t)); err != nil || !bytes.Contains(data, []byte(final.ID)) {
 		t.Fatalf("failed requalification replaced receipt: %s, %v", data, err)
 	}
+
+	// The SDK consumes the JSON report, not individual stderr lines.
+	phase.Store(0)
+	f.finish = func(j *contract.Job) {
+		j.State, j.Reason, j.Next = contract.StateFailed, "check native libraries", "inspect the failed attempt"
+	}
+	for range 2 {
+		out := run(1, 10, "--key", "missing-libraries", "--summary")
+		var report struct {
+			Failures map[string]struct {
+				Machine, State, Reason, Next string
+				Devices                      []string
+				Target                       contract.ExecutionTarget
+			}
+		}
+		if err := json.Unmarshal([]byte(out), &report); err != nil || len(report.Failures) != 3 {
+			t.Fatalf("missing failure diagnostics: %s", out)
+		}
+		for id, failure := range report.Failures {
+			job := f.jobs[id]
+			if job == nil || failure.Machine != job.Spec.AllowedMachines[0] || failure.Target != job.Spec.Targets[0] ||
+				failure.State != "failed" || failure.Reason != job.Reason || failure.Next != job.Next ||
+				job.Spec.Needs.GPU != nil && !slices.Equal(failure.Devices, job.Spec.Needs.GPU.Devices) {
+				t.Fatalf("trial %s on wrong route or missing diagnosis: %+v", id, failure)
+			}
+		}
+	}
 }
 
 func TestPortableNativeVariants(t *testing.T) {

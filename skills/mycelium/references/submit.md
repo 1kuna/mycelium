@@ -115,7 +115,8 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   Supply `needs` and `inputs` as dictionaries. Use `mode="resolve"` for
   read-only advice, `mode="verified"` to require a prior match or the
   default mode to run once. On refusal read `EntryPreparationError.reason`
-  and any report in `.receipt`.
+  and any report in `.receipt`. For a failed trial, `failures[JOB_ID]`
+  gives the target, machine, any single-card pin, reason and next step.
   Inspect `targets` for missing tools, mismatches and measured costs.
   Each `ready_cost_seconds` estimates time to a result with no queue wait,
   including setup and transfer of missing inputs. A matched route can

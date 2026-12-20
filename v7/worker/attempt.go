@@ -1484,6 +1484,12 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		}
 	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
+		if !exit.Signaled && a.launch.Logs != "none" {
+			if hint := a.spool.commandHint(a.rec.LogBase); hint != "" {
+				res.Cause.Code = "command_failed"
+				res.Cause.Reason = fmt.Sprintf("the command exited with code %d. The log suggests you %s", exit.Code, hint)
+			}
+		}
 	}
 	if res.Cause != nil && res.Cause.Code == contract.CauseMemoryHeadroom {
 		res.RefusedRAM = ramAtExit

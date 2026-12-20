@@ -92,6 +92,41 @@ func (s *spool) length() int64 {
 	return s.size
 }
 
+// Only a fixed hint may enter the job receipt. A command's output is
+// untrusted and never establishes eligibility, retry policy or evidence.
+func (s *spool) commandHint(start int64) string {
+	if s == nil || start < s.base {
+		return ""
+	}
+	end := s.length()
+	start = max(start, end-8192)
+	if start >= end {
+		return ""
+	}
+	f, err := os.Open(s.path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	tail := make([]byte, end-start)
+	if _, err := f.ReadAt(tail, start); err != nil {
+		return ""
+	}
+	has := func(marker string) bool { return bytes.Contains(tail, []byte(marker)) }
+	switch {
+	case has("ModuleNotFoundError: No module named "):
+		return "check that the missing Python module is committed or installed by the project lock"
+	case has("Error [ERR_MODULE_NOT_FOUND]:"), has("Error: Cannot find module '"):
+		return "check the Node import path and commit the dependency in package.json and package-lock.json"
+	case has("error while loading shared libraries:"), has("cannot open shared object file:"), has("Library not loaded:"):
+		return "check the native libraries for the selected OS, architecture and backend"
+	case has("no kernel image is available for execution on the device"), has("CUDA error: invalid device function"),
+		has("is not currently implemented for the MPS device"), has("with arguments from the 'XPU' backend"):
+		return "check accelerator support for this operation and build for the selected device"
+	}
+	return ""
+}
+
 func (s *spool) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
