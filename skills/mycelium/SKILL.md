@@ -54,6 +54,8 @@ saved on this client. A later report also attempts delivery, or run
 
 ## Make the job portable
 
+For a portable command such as `./measure`, commit one matching source per supported backend. For example, `measure.c` supplies CPU, `measure.cu` supplies CUDA and `measure.sycl.cpp` supplies XPU. Use `myce run --resolve -- ./measure` to see the build and missing tools for each route. Use `--gpu` or `--needs` for hard accelerator requirements. [Native builds and references](references/submit.md#ways-to-submit)
+
 Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant on native hardware and record justified exclusions.
 
 For a registered extension, run `myce portability --extension NAME@VERSION --project PROJECT --summary`. Read each device's native check separately. Use `myce status --sections machines` to match HOST and DEVICE before running the suggested check with a fresh key. An unavailable device must wait. If automatic qualification fails after a pass, compare runtime paths in the job environment before rechecking. Ephemeral jobs have a private home directory. On no-retained-data workers a failed route stays blocked in memory until a successful recheck, fingerprint change or worker restart. `parity recorded` covers the project, extension name and machine kind. For missing parity, compare verified outputs before running the suggested `myce parity add` command.

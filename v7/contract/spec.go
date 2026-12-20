@@ -168,6 +168,9 @@ type RunSpec struct {
 	Env      map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Sidecars []Sidecar         `json:"sidecars,omitempty" yaml:"sidecars,omitempty"`
 	MemoryGB float64           `json:"memory_gb,omitempty" yaml:"memory_gb,omitempty"`
+
+	// PlatformTools augments the common tools for each native build route.
+	PlatformTools map[string][]string `json:"platform_tools,omitempty" yaml:"-"`
 }
 
 type Sidecar struct {

@@ -128,6 +128,8 @@ type runSpec struct {
 	Workdir  string            `json:"workdir,omitempty" yaml:"workdir,omitempty"`
 	Env      map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Sidecars []sidecar         `json:"sidecars,omitempty" yaml:"sidecars,omitempty"`
+
+	PlatformTools map[string][]string `json:"platform_tools,omitempty" yaml:"-"`
 }
 
 type sidecar struct {

@@ -1056,19 +1056,36 @@ func TestPortableQualification(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	want := filepath.Join(t.TempDir(), "answer")
-	for _, name := range []string{"measure.py", want} {
+	for _, name := range []string{"measure.c", "measure.sycl.cpp", want} {
 		if err := os.WriteFile(name, []byte("42"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	commitProject(t, dir)
 	var phase atomic.Int32
+	var work atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/resolve" {
 			f.ServeHTTP(w, r)
 			return
 		}
-		report := env.ResolveReport{ReferenceChecked: true}
+		var req adviceRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Spec == nil {
+			t.Errorf("invalid qualification resolve request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		work.Store(req.Spec.ComparisonWork())
+		report := env.ResolveReport{ReferenceChecked: true, Targets: []env.ResolveTarget{{
+			Machine: "two", Target: contract.ExecutionTarget{Platform: "cpu"},
+			Revision: "image", Freshness: "fresh", Eligible: true, Comparison: "unverified",
+		}}}
+		if phase.Load() > 0 {
+			report.Targets[0].Comparison = "matched"
+		}
+		if phase.Load() == 2 {
+			report.Targets[0].Freshness = "stale"
+		}
 		for _, id := range []string{"gpu-0", "gpu-1", "offline"} {
 			route := env.ResolveTarget{Machine: "one", Target: contract.ExecutionTarget{Platform: "xpu"},
 				Devices: []string{id}, Revision: "image", Freshness: "fresh", Eligible: true, Comparison: "unverified"}
@@ -1088,8 +1105,8 @@ func TestPortableQualification(t *testing.T) {
 	defer server.Close()
 	run := func(wantCode int) {
 		t.Helper()
-		out, diagnostic, code := runCLI(t, server.URL, "", "run", "--qualify", "--gpu", "xpu", "--reference", "out="+want, "--", "python3", "measure.py")
-		if code != wantCode || len(f.jobs) != 2 {
+		out, diagnostic, code := runCLI(t, server.URL, "", "run", "--qualify", "--reference", "out="+want, "--", "./measure", "arg")
+		if code != wantCode || len(f.jobs) != 3 {
 			t.Fatalf("qualification: %d jobs, exit %d: %s %s", len(f.jobs), code, diagnostic, out)
 		}
 	}
@@ -1103,7 +1120,21 @@ func TestPortableQualification(t *testing.T) {
 	run(0) // adopt both jobs after interrupted wait
 	run(0) // each card already has evidence
 	for _, job := range f.jobs {
-		if job.Spec.Needs.GPU == nil || len(job.Spec.Needs.GPU.Devices) != 1 || !slices.Equal(job.Spec.AllowedMachines, []string{"one"}) {
+		spec := job.Spec
+		if len(spec.Targets) != 1 || spec.ComparisonWork() != work.Load() ||
+			spec.Files[".myce-source.tar"].SHA256 == "" || spec.Run.Command[len(spec.Run.Command)-1] != "arg" {
+			t.Fatalf("qualification changed work identity: %+v", spec)
+		}
+		variants, err := env.Variants(spec, nil)
+		if err != nil || len(variants) != 1 || variants[0].Target != spec.Targets[0] {
+			t.Fatalf("trial target: %+v %v", variants, err)
+		}
+		if spec.Targets[0].Platform == "cpu" {
+			if !slices.Equal(spec.AllowedMachines, []string{"two"}) || spec.Needs.GPU != nil || !slices.Equal(variants[0].Tools, []string{"sh", "cc"}) {
+				t.Fatalf("unbound CPU trial: %+v", spec)
+			}
+		} else if spec.Needs.GPU == nil || len(spec.Needs.GPU.Devices) != 1 ||
+			!slices.Equal(spec.AllowedMachines, []string{"one"}) || !slices.Equal(variants[0].Tools, []string{"sh", "icpx"}) {
 			t.Fatalf("unbound qualification trial: %+v", job.Spec)
 		}
 	}
@@ -1111,6 +1142,149 @@ func TestPortableQualification(t *testing.T) {
 	run(1) // all matches are stale
 	phase.Store(3)
 	run(1) // another working card cannot hide a mismatch
+}
+
+func TestPortableNativeVariants(t *testing.T) {
+	f, url := newFake(t)
+	dir, bin, build := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Chdir(dir)
+	for _, name := range []string{
+		"measure job.c", "measure job.cu", "measure job.sycl.cpp",
+		"ambiguous.c", "ambiguous.cc", "ambiguous.cu", "explicit.c", "explicit.cu",
+	} {
+		if err := os.WriteFile(name, []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(name, "measure job.") {
+			if err := os.WriteFile(filepath.Join(build, name), []byte(name), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.WriteFile("explicit", []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"cc", "nvcc", "icpx"} {
+		// Stand in for accelerator toolchains. Check the exact unit compiled
+		// and have the resulting executable print the original argument.
+		suffix := map[string]string{"cc": ".c", "nvcc": ".cu", "icpx": ".sycl.cpp"}[tool]
+		prefix := ""
+		if tool == "icpx" {
+			prefix = "test \"$1\" = -fsycl\nshift\n"
+		}
+		script := "#!/bin/sh\nset -eu\n" + prefix + "test \"$1\" = -o\ntest \"$3\" = \"$2\"" + suffix +
+			"\ntest -f \"$3\"\ncat > \"$2\" <<'EOF'\n#!/bin/sh\nprintf '%s\\n' \"$1\"\nEOF\nchmod +x \"$2\"\n"
+		if err := os.WriteFile(filepath.Join(bin, tool), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitProject(t, dir)
+	f.resolveEligible = true
+	const literal = "$(exit 3); *"
+	resolve := func(options ...string) contract.Spec {
+		t.Helper()
+		args := append([]string{"run", "--resolve"}, options...)
+		out, diagnostic, code := runCLI(t, url, "", append(args, "--", "./measure job", literal)...)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var request adviceRequest
+		if code != 0 || !strings.Contains(out, `"native_builds"`) ||
+			json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &request) != nil || request.Spec == nil {
+			t.Fatalf("resolve: %d %s %s", code, diagnostic, out)
+		}
+		return *request.Spec
+	}
+	base := resolve()
+	body, err := json.Marshal(adviceRequest{Spec: &base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := env.Resolve(t.Context(), body, contract.View{Machines: []contract.MachineView{{
+		ID: "fixture", Fresh: true, Inventory: contract.Inventory{
+			Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda", "xpu"}},
+			LogicalCPUs: 8, RAMBytes: 16 << 30,
+			Tools: []string{"sh", "cc", "nvcc"}, ToolsAsked: []string{"sh", "cc", "nvcc", "icpx"},
+			Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}, {ID: "xpu:0", Platform: "xpu", MemoryBytes: 8 << 30}},
+		},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := report.(env.ResolveReport).Targets
+	if len(targets) != 3 || !targets[0].Eligible || !targets[1].Eligible || targets[2].Eligible ||
+		targets[2].Target.Platform != "xpu" || !strings.Contains(targets[2].Reason, "icpx missing") {
+		t.Fatalf("missing compiler should affect only XPU: %+v", targets)
+	}
+	for _, tc := range []struct {
+		options   []string
+		platforms []string
+	}{
+		{nil, []string{"cpu", "cuda", "xpu"}},
+		{[]string{"--gpu", "xpu"}, []string{"xpu"}},
+		{[]string{"--needs", "{platform: cpu}"}, []string{"cpu"}},
+		{[]string{"--needs", "{platform: {preferred: [xpu]}}"}, []string{"xpu", "cuda"}},
+		{[]string{"--needs", "{platform: [cpu, cuda, xpu], min_device_memory_gb: 2}"}, []string{"cuda", "xpu"}},
+		{[]string{"--needs", "{gpu: {shardable: true}}"}, []string{"cuda", "xpu"}},
+		{[]string{"--needs", "{memory_gb: 2}"}, []string{"cpu", "cuda", "xpu"}},
+	} {
+		spec := base
+		if len(tc.options) > 0 {
+			spec = resolve(tc.options...)
+		}
+		variants, err := env.Variants(spec, nil)
+		if err != nil || len(variants) != len(tc.platforms) || spec.ComparisonWork() != base.ComparisonWork() {
+			t.Fatalf("variants for %v: %+v %v", tc.options, variants, err)
+		}
+		for i, v := range variants {
+			platform := tc.platforms[i]
+			tool := map[string]string{"cpu": "cc", "cuda": "nvcc", "xpu": "icpx"}[platform]
+			if v.Target.Platform != platform || !slices.Equal(v.Tools, []string{"sh", tool}) {
+				t.Fatalf("wrong route for %v: %+v", tc.options, v)
+			}
+			if len(tc.options) == 0 {
+				cmd := exec.Command(spec.Run.Command[0], spec.Run.Command[1:]...)
+				cmd.Dir = build
+				cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), contract.EnvPlatform+"="+platform)
+				if out, err := cmd.CombinedOutput(); err != nil || string(out) != literal+"\n" {
+					t.Fatalf("%s build and run: %v %q", platform, err, out)
+				}
+			}
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--gpu", "metal", "--", "./measure job"}, "leave no way to run"},
+		{[]string{"--gpu", "cuda", "--", "./ambiguous"}, "ambiguous build for ambiguous on cpu"},
+	} {
+		_, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, tc.args...)...)
+		if code != 64 || !strings.Contains(diagnostic, tc.want) {
+			t.Fatalf("incompatible %v: %d %s", tc.args, code, diagnostic)
+		}
+	}
+	if out, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "./explicit"); code != 0 || strings.Contains(out, "native_build") {
+		t.Fatalf("committed executable: %d %s %s", code, diagnostic, out)
+	}
+	want := filepath.Join(t.TempDir(), "answer")
+	if err := os.WriteFile(want, []byte("42"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.resolveReferenceChecked = true
+	preview := resolve("--reference", "out="+want)
+	for range 2 {
+		out, diagnostic, code := runCLI(t, url, "", "run", "--verified", "--reference", "out="+want, "--key", "native-variants", "--id-only", "--", "./measure job", literal)
+		if code != 0 || out != jobID+"\n" {
+			t.Fatalf("verified replay: %d %s %s", code, diagnostic, out)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	submitted := f.jobs[jobID].Spec
+	if len(f.jobs) != 1 || submitted.SubmissionKey != "native-variants" || !submitted.VerifiedOnly ||
+		submitted.ComparisonWork() != preview.ComparisonWork() {
+		t.Fatalf("verified submission changed work identity: %+v", submitted)
+	}
 }
 
 func TestPortableNativeBuild(t *testing.T) {

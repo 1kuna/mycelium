@@ -39,6 +39,16 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		findings = append(findings, invalid("job_capacity_invalid", "needs figures must be finite and nonnegative"))
 	}
 	platforms, cpuOnly := platformsOf(n)
+	for _, p := range slices.Sorted(maps.Keys(s.Run.PlatformTools)) {
+		if p != "cpu" && !slices.Contains(accelerators, p) {
+			findings = append(findings, invalid("job_platform_invalid", "run.platform_tools names an unknown platform"))
+		}
+		for _, tool := range s.Run.PlatformTools[p] {
+			if strings.TrimSpace(tool) == "" {
+				findings = append(findings, invalid("job_platform_invalid", "each required tool in run.platform_tools must have a name"))
+			}
+		}
+	}
 	if cpuOnly && (n.GPU != nil || n.MinDeviceMemoryGB > 0) {
 		findings = append(findings, invalid("job_platform_invalid", "CPU work cannot select a GPU or require device memory"))
 	}
@@ -79,6 +89,14 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(max(n.HostMemoryGB, s.SizeHint.HostMemoryGB)), Network: n.Network,
 			Isolation: s.Isolation, Tools: n.Tools, Sidecars: len(s.Run.Sidecars) != 0 || s.Execution != nil && len(s.Execution.Sidecars) != 0}
+		if tools := s.Run.PlatformTools[t.Platform]; len(tools) > 0 {
+			v.Tools = slices.Clone(v.Tools)
+			for _, tool := range tools {
+				if !slices.Contains(v.Tools, tool) {
+					v.Tools = append(v.Tools, tool)
+				}
+			}
+		}
 		if s.Disk != nil {
 			v.MinScratch = s.Disk.MinScratchBytes
 		}

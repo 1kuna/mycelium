@@ -73,10 +73,11 @@ type Discovery struct {
 		Tools       []string `json:"declared_tools,omitempty"`
 	} `json:"observed"`
 	Inferred struct {
-		Tools   []string `json:"tools,omitempty"`
-		Imports []string `json:"imports,omitempty"`
-		Build   []string `json:"native_build,omitempty"`
-		Network bool     `json:"network,omitempty"`
+		Tools   []string            `json:"tools,omitempty"`
+		Imports []string            `json:"imports,omitempty"`
+		Build   []string            `json:"native_build,omitempty"`
+		Builds  map[string][]string `json:"native_builds,omitempty"`
+		Network bool                `json:"network,omitempty"`
 	} `json:"inferred"`
 }
 
@@ -292,10 +293,10 @@ func (d *Discovery) inspect(s *spec, archive string) error {
 		if len(sources) == 0 {
 			return fmt.Errorf("%s missing from frozen source, commit it or check Git export rules", name)
 		}
-		if len(sources) != 1 || input {
+		if input {
 			return fmt.Errorf("ambiguous build for %s, select an implementation in the project entry", name)
 		}
-		if err := d.build(s, name, sources[0]); err != nil {
+		if err := d.build(s, name, sources); err != nil {
 			return err
 		}
 	}
@@ -309,18 +310,67 @@ func requireTool(s *spec, name string) {
 	}
 }
 
-var compilers = map[string][]string{
-	".c": {"cc"}, ".cc": {"c++"}, ".cpp": {"c++"}, ".go": {"go", "build"},
-	".cu": {"nvcc"}, ".sycl.cpp": {"icpx", "-fsycl"},
+var compilers = map[string]struct {
+	platform string
+	command  []string
+}{
+	".c":        {"cpu", []string{"cc"}},
+	".cc":       {"cpu", []string{"c++"}},
+	".cpp":      {"cpu", []string{"c++"}},
+	".go":       {"cpu", []string{"go", "build"}},
+	".cu":       {"cuda", []string{"nvcc"}},
+	".sycl.cpp": {"xpu", []string{"icpx", "-fsycl"}},
 }
 
-// Compile a single translation unit on the awarded target. File names
-// and application arguments stay in argv, outside the shell program.
-func (d *Discovery) build(s *spec, name, source string) error {
+func (d *Discovery) build(s *spec, name string, sources []string) error {
+	if len(sources) == 1 {
+		return d.buildSingle(s, name, sources[0])
+	}
+	byPlatform := map[string]string{}
+	for _, source := range sources {
+		suffix := strings.TrimPrefix(source, name)
+		platform := compilers[suffix].platform
+		if previous, exists := byPlatform[platform]; exists {
+			return fmt.Errorf("ambiguous build for %s on %s (%s and %s), select an implementation in the project entry", name, platform, name+previous, source)
+		}
+		byPlatform[platform] = suffix
+	}
+	// Keep every implementation in the command, even if the caller narrows
+	// placement. A trial and the original submission have the same recipe.
+	var script strings.Builder
+	script.WriteString("case \"${MYCE_PLATFORM:-}\" in\n")
+	d.Inferred.Builds = make(map[string][]string, len(byPlatform))
+	s.Run.PlatformTools = make(map[string][]string, len(byPlatform))
+	n := &s.Needs
+	hardGPU := n.GPU != nil || n.MinDeviceMemoryGB > 0
+	for _, platform := range slices.Sorted(maps.Keys(byPlatform)) {
+		suffix := byPlatform[platform]
+		compiler := compilers[suffix].command
+		fmt.Fprintf(&script, "%s) %s -o \"$1\" \"$1\"%s ;;\n", platform, strings.Join(compiler, " "), suffix)
+		d.Inferred.Builds[platform] = append(slices.Clone(compiler), "-o", "./"+name, "./"+name+suffix)
+		s.Run.PlatformTools[platform] = []string{compiler[0]}
+		if platform != "cpu" || !hardGPU {
+			s.Targets = append(s.Targets, target{Platform: platform})
+		}
+	}
+	// A source for each backend opts in to those backends when the normal
+	// resource grammar would have defaulted to CPU.
+	if !d.platformDeclared && !hardGPU {
+		n.Platform.Required = slices.Sorted(maps.Keys(byPlatform))
+	}
+	script.WriteString("*) echo 'no native implementation for the awarded platform' >&2; exit 1 ;;\nesac\nexec \"$@\"")
+	requireTool(s, "sh")
+	s.Run.Command = append([]string{"sh", "-ec", script.String(), "myce-build", "./" + name}, s.Run.Command[1:]...)
+	return nil
+}
+
+// Keep single-unit recipes compatible with the original command form.
+// File names and application arguments stay in argv.
+func (d *Discovery) buildSingle(s *spec, name, source string) error {
 	suffix := strings.TrimPrefix(source, name)
-	compiler := compilers[suffix]
-	platform := map[string]string{".cu": "cuda", ".sycl.cpp": "xpu"}[suffix]
-	if platform != "" {
+	compiler := compilers[suffix].command
+	platform := compilers[suffix].platform
+	if platform != "cpu" {
 		if allowed := s.Needs.Platform.Required; d.platformDeclared && len(allowed) > 0 && !slices.Contains(allowed, platform) {
 			return fmt.Errorf("%s requires %s, choose a compatible platform or supply another native implementation", source, platform)
 		}

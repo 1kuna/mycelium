@@ -22,16 +22,24 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   It detects uv and Pixi locks, npm locks for Node commands, and Python
   pylock.toml or requirements.txt with a project Python version. Without a
   lock a bare executable becomes a required worker tool.
-  For a missing `./compute`, commit one matching `compute.c`, `.cc`, `.cpp`,
-  `.go`, `.cu` or `.sycl.cpp` source. The awarded worker compiles it with
-  its native toolchain. CUDA and SYCL sources select CUDA and XPU respectively.
+  For a missing `./compute`, commit one matching translation unit per backend.
+  CPU takes one of `compute.c`, `compute.cc`, `compute.cpp` or `compute.go`.
+  CUDA takes `compute.cu` and XPU takes `compute.sycl.cpp`. With multiple
+  backends, each awarded worker builds its matching source and requires only
+  that route's compiler plus `sh` and any tools you declare. The resolve
+  report lists the inferred recipes under `discovery.inferred.native_builds`.
+  Competing units for one backend require an explicit implementation in an
+  adapter. A committed executable takes precedence over matching source files.
   Use `--needs` for requirements the command cannot reveal. For example,
   `myce run --resolve --needs '{platform: [cuda, xpu], cpu_cores: 4, host_memory_gb: 8, min_device_memory_gb: 16}' -- python3 measure.py`.
   Replace `--resolve` with `--portable --wait` to run. List only backends
   the command supports. The same map accepts resource requirements including
-  tools and sharding, plus `disk` for storage. The default is CPU.
-  Use an adapter for multiple native variants,
-  explicit source selection or production. Keep outputs outside the checkout
+  tools and sharding, plus `disk` for storage. Ordinary commands default to
+  CPU. Multiple matching native implementations offer the backends supplied
+  by source and allowed by your requirements. Use `--gpu cuda` to require CUDA,
+  or `--needs '{platform: [cuda, xpu]}'` to allow either accelerator.
+  Use an adapter for explicit source selection, custom builds or production.
+  Keep outputs outside the checkout
   or ignored. Repeating the same command and inputs adopts the same job.
   For exact output checks use `myce run --reference result.txt=../expected.txt --out ../accepted -- python3 measure.py`.
   Only the reference digest and size travel. Keep the reference outside the

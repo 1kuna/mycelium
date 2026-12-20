@@ -86,7 +86,7 @@ func (s spec) contract() contract.Spec {
 }
 
 func (r runSpec) contract() contract.RunSpec {
-	return contract.RunSpec{Command: r.Command, Workdir: r.Workdir, Env: r.Env, Sidecars: sidecars(r.Sidecars), MemoryGB: r.MemoryGB}
+	return contract.RunSpec{Command: r.Command, Workdir: r.Workdir, Env: r.Env, Sidecars: sidecars(r.Sidecars), MemoryGB: r.MemoryGB, PlatformTools: r.PlatformTools}
 }
 
 func (e execution) contract() contract.ExecutionSpec {
