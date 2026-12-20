@@ -343,6 +343,8 @@ async def complete(client, payload, workflow=None):
                 headers = workflow.headers
             except RuntimeError:
                 raise ValueError("Batch workflow expired. Start a fresh batch.") from None
+        if on_demand:
+            headers["Prefer"] = "wait=5"
         async with client.post("/v1/chat/completions", headers=headers, json=payload,
                                allow_redirects=False) as reply:
             if reply.status == 200:

@@ -14,6 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import test_qualification_serving
 from mycelium.client import APIError, _normalize
+from mycelium.gguf import pool_room
 from mycelium.qualification import digest, sidecar_command
 from mycelium.qualified_gateway import QualifiedGateway
 from mycelium.relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, relay
@@ -45,6 +46,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.jobs = {}
         self.submissions = []
         self.client.upload_file.side_effect = self.upload
+        self.client.preview_replicas.side_effect = self.preview
         self.client.submit.side_effect = self.submit
         self.client.get.side_effect = lambda job: deepcopy(self.jobs[job])
         self.client.cancel.side_effect = self.cancel
@@ -64,6 +66,20 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((project, class_), ("consumer", "interactive"))
         data = path.read_bytes()
         return dict(sha256=sha256(data).hexdigest(), size_bytes=len(data))
+
+    def preview(self, jobs):
+        sets = []
+        for job in jobs:
+            machine, = job["allowed_machines"]
+            worker = next(m for m in self.machines if m["id"] == machine)
+            sample = worker["sample"]
+            needs = job["needs"]
+            ready = (not worker.get("running") and sample["free_cpus"] >= needs["cpu_cores"]
+                     and pool_room(sample)["ram"] >= needs["min_host_memory_gb"] * 2**30)
+            sets.append([dict(machine=machine, devices=needs["gpu"]["devices"], ready=ready,
+                              reason=dict(code="starting" if ready else "waiting_for_room"),
+                              wait_us=0 if ready else None, setup_us=0, service=job["placement_cost"]["rows"][0])])
+        return dict(sequence=123, sets=sets)
 
     def submit(self, job, *, replicas, queue_replicas=False):
         self.assertEqual(replicas, 1)
@@ -463,6 +479,111 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                     await http.ws_connect("/replica/child-2/1", headers=self.worker_headers(gateway, "child-2"))
                 self.assertEqual(ended.exception.status, 410)
 
+    async def test_waiting_turns_resume_on_slot_release_and_observe_workflow_close(self):
+        self.config["allowed_machines"] = ["peer"]  # one measured slot
+        self.args.qualified_config.write_text(json.dumps(self.config))
+        started, finish = asyncio.Event(), asyncio.Event()
+        seen = []
+
+        async def engine(request):
+            body = await request.json()
+            seen.append(body["messages"][0]["content"])
+            started.set()
+            await finish.wait()
+            return web.json_response(dict(model=body["model"], messages=body["messages"]))
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine):
+                first = asyncio.create_task(self.chat(http))
+                await asyncio.wait_for(started.wait(), 2)
+                try:
+                    scope = await (await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).json()
+                    headers = dict(AUTH, Prefer="wait=5")
+                    queued = asyncio.Event()
+                    original = gateway.capacity
+
+                    async def capacity(*args):
+                        task = await original(*args)
+                        queued.set()
+                        return task
+
+                    gateway.capacity = capacity
+                    closed = asyncio.create_task(self.chat(http, headers=dict(headers, **{WORKFLOW_HEADER: scope["id"]})))
+                    await asyncio.wait_for(queued.wait(), 2)
+
+                    async def enqueue(text):
+                        queued.clear()
+                        turn = asyncio.create_task(self.chat(http, headers=headers,
+                                                             messages=[dict(role="user", content=text)]))
+                        await asyncio.wait_for(queued.wait(), 2)
+                        return turn
+
+                    gone = await enqueue("disconnected")
+                    handler = next(reversed(gateway.waiting))
+                    gone.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await gone
+                    await asyncio.wait_for(asyncio.gather(handler, return_exceptions=True), 2)
+                    self.assertNotIn(handler, gateway.waiting)
+                    second = await enqueue("second")
+                    third = await enqueue("third")
+                    row, = await self.status(http)
+                    self.assertEqual(row["requests_waiting"], 3)
+                    await http.delete("/v1/workflows/" + scope["id"], headers=AUTH, json={"model": "Chat"})
+                    self.assertEqual((await asyncio.wait_for(closed, 2)).status, 409)
+                    self.assertEqual(seen, ["first"])
+                finally:
+                    finish.set()
+                    self.assertEqual((await first).status, 200)
+                for queued_turn in (second, third):
+                    self.assertEqual((await asyncio.wait_for(queued_turn, 2)).status, 200)
+                self.assertEqual(seen, ["first", "second", "third"])
+                self.assertEqual(len(self.submissions), 1)
+                self.assertEqual((await self.status(http))[0]["requests_waiting"], 0)
+
+    async def test_wait_budget_includes_custody_recheck_but_ends_before_generation(self):
+        started, checked, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        seen = []
+
+        async def engine(request):
+            body = await request.json()
+            seen.append(body["messages"][0]["content"])
+            started.set()
+            await resume.wait()
+            return web.json_response(dict(model=body["model"], messages=body["messages"]))
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine):
+                ready = gateway.ready
+                headers = dict(AUTH, Prefer="wait=1")
+                self.args.startup_timeout = 0.25
+
+                async def slow_check(pools):
+                    checked.set()
+                    await resume.wait()
+                    return await ready(pools)
+
+                try:
+                    live = asyncio.create_task(self.chat(http, headers=headers))
+                    await asyncio.wait_for(started.wait(), 2)
+                    gateway.ready = slow_check
+                    late = asyncio.create_task(self.chat(http, headers=headers,
+                                                         messages=[dict(role="user", content="late")]))
+                    await asyncio.wait_for(checked.wait(), 2)
+                    response = await asyncio.wait_for(late, 1)
+                    self.assertEqual(response.status, 503)
+                    self.assertEqual(response.headers["X-Mycelium-Admission"], "waiting")
+                finally:
+                    resume.set()
+                    gateway.ready = ready
+                self.assertEqual((await live).status, 200)
+                self.assertEqual(seen, ["first"])
+                self.assertFalse(gateway.waiting)
+
     async def test_retry_requires_the_present_launch_on_both_connections(self):
         async with self.server() as (gateway, http):
             self.assertEqual((await self.chat(http)).status, 503)
@@ -670,6 +791,49 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 drain = dict(model, engine="child-1", only_if_idle=True)
                 self.assertEqual((await http.post("/v1/drain", headers=AUTH, json=drain)).status, 200)
                 self.assertEqual((await self.chat(http, headers=b, context=32000)).status, 200)
+
+    async def test_cold_admission_prices_setup_and_queue_before_upload(self):
+        def quote(jobs):
+            self.client.upload_file.assert_not_called()
+            preview = self.preview(jobs)
+            for job, (piece,) in zip(jobs, preview["sets"], strict=True):
+                self.assertIn(".myce-source.tar", job["files"])
+                self.assertIn("relay.py", job["files"])
+                self.assertNotIn("private request", json.dumps(job))
+                if piece["machine"] == "worker":
+                    piece["setup_us"] = 30_000_000
+                else:
+                    # Waiting briefly for the peer still beats a cold
+                    # preparation on the immediately available worker.
+                    piece.update(ready=False, wait_us=1_000_000, reason=dict(code="waiting_for_room"))
+            return preview
+
+        self.client.preview_replicas.side_effect = quote
+        async with self.server() as (gateway, http):
+            reply = await self.chat(http, messages=[{"role": "user", "content": "private request"}])
+            self.assertEqual(reply.status, 503)
+            self.client.preview_replicas.assert_called_once()
+            job, = self.submissions
+            self.assertEqual(job["allowed_machines"], ["peer"])
+            self.assertEqual(self.jobs["child-1"]["state"], "queued")
+            offered, = [j for j in self.client.preview_replicas.call_args.args[0] if j["allowed_machines"] == ["peer"]]
+            self.assertEqual(job["placement_cost"], offered["placement_cost"])
+            self.assertEqual(job["run"], offered["run"])
+
+    async def test_missing_competition_measurement_is_not_idle_speed(self):
+        def quote(jobs):
+            preview = self.preview(jobs)
+            for (piece,) in preview["sets"]:
+                if piece["machine"] == "worker":
+                    del piece["service"]
+                else:
+                    piece["setup_us"] = 100
+            return preview
+
+        self.client.preview_replicas.side_effect = quote
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual(self.jobs["child-1"]["machine"], "peer")
 
     async def test_unstarted_load_moves_to_a_newly_available_card_unless_original_started(self):
         for racing in (True, False):

@@ -636,6 +636,9 @@ class Gateway:
             raise web.HTTPBadRequest(text="unknown model")
         return body
 
+    def notify_change(self):
+        self.changed.set()
+
     async def connect(self, request, *, verify=None):
         authorize(request, self.state.relay_key)
         job = request.match_info["job"]
@@ -683,7 +686,7 @@ class Gateway:
             self.state.activity[job] = self.clock()
             self.state.save()
         replica = self.connected[job] = Replica(ws, attempt, self.engine_model)
-        self.changed.set()
+        self.notify_change()
         try:
             if previous:
                 await previous.ws.close()
@@ -691,7 +694,7 @@ class Gateway:
         finally:
             if self.connected.get(job) is replica:
                 del self.connected[job]
-                self.changed.set()
+                self.notify_change()
         return ws
 
     async def ready(self):
@@ -732,7 +735,7 @@ class Gateway:
                 replica = self.connected.pop(job, None)
                 if replica:
                     await replica.ws.close()
-            self.changed.set()
+            self.notify_change()
 
     async def release(self):
         await self.cancel_replacement()
@@ -936,7 +939,7 @@ class Gateway:
                 if key is not None:
                     with contextlib.suppress(web.HTTPServiceUnavailable):
                         await self.stop(key)
-            self.changed.set()
+            self.notify_change()
             self.wake.set()
 
     def publish(self, key, *, chat=True):
@@ -1004,7 +1007,7 @@ class Gateway:
         replica = self.connected.pop(child, None)
         if replica:
             await replica.ws.close()
-        self.changed.set()
+        self.notify_change()
 
     async def expire(self, *, restoring=False):
         if self.replacement == "starting":
@@ -1391,17 +1394,21 @@ def stage(client, job, directory, origin, cert, relay_key, *, relay=True, qualif
     job["preemptible"] = True
     job.setdefault("needs", {})["network"] = True
     if relay:
-        run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
-        # engine_pool.py sizes the shared KV pool to the engine's device grant.
-        if qualified:
-            run.setdefault("env", {})["MYCE_ATTEMPT_PROOF"] = "required"
-            engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
-            engine["command"] = [*run["command"], "launch", *engine["command"]]
-            run["command"].append("qualified")
-        elif "memory_gb" in job["needs"]:
-            engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
-            engine.setdefault("env", {})["ENGINE_MEMORY_GB"] = str(job["needs"]["memory_gb"])
+        configure_relay(job, origin, qualified)
     return job
+
+
+def configure_relay(job, origin, qualified):
+    run = job["run"]
+    run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
+    engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
+    if qualified:
+        run.setdefault("env", {})["MYCE_ATTEMPT_PROOF"] = "required"
+        engine["command"] = [*run["command"], "launch", *engine["command"]]
+        run["command"].append("qualified")
+    elif "memory_gb" in job["needs"]:
+        # engine_pool.py sizes the shared KV pool to the engine's device grant.
+        engine.setdefault("env", {})["ENGINE_MEMORY_GB"] = str(job["needs"]["memory_gb"])
 
 
 def recipe(job, model, slots):

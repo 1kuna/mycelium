@@ -124,10 +124,12 @@ bytes of the messages, tools and response format. Older measurements
 estimate four bytes per prompt token. Only the selected engine receives
 the prompt. When the elapsed ranges overlap, the faster first token wins,
 then an existing workflow binding breaks ties.
-It shares a pending load, and can add capacity on another approved card
-when the resident slots are busy. Cold selection prefers immediate room
-and then measured load, preparation and service time. The queue enforces
-rank, resource reserves, and exclusive card use. Send independent
+It shares a pending load and can add capacity on another approved card
+when the resident slots are busy. Before uploading a new engine, the
+gateway previews the alternatives against one queue snapshot. It compares
+queue wait, preparation, load and service times, using measured contention
+when available. The queue checks the grant again against current demand,
+rank, resource reserves and exclusive card use. Send independent
 conversations as separate requests. [Workflow scopes](#shared-inference-for-a-workflow),
 [readiness](#readiness), and [resident-only turns](#resident-only-turns)
 use the same endpoints and headers. A retry can move a queued load to a
@@ -142,9 +144,16 @@ An unknown exact model returns HTTP 404 `model_not_found`. HTTP 422
 recipe. Qualify a workload that exercises those features together. A context
 above the approved window returns HTTP 422 `context_too_large` with
 `max_context`. Unavailable proof or placement returns an error without
-substituting another model. A 503 with `X-Mycelium-Admission: waiting`
-means the gateway has yet to dispatch the turn. Retry the complete turn
-after `Retry-After`. Other failures can happen after dispatch.
+substituting another model.
+
+Send `Prefer: wait=5` to let the gateway wait up to five seconds for
+admission. The agent sends this automatically on demand. The gateway caps
+the wait at its startup timeout and keeps up to 8 MiB of waiting request
+bodies in memory across callers. The first compatible waiter gets the
+next free slot. Resident-only requests skip the wait. The wait ends at
+dispatch, so generation can take longer. Retry the complete turn after
+`Retry-After` only on a 503 with `X-Mycelium-Admission: waiting`.
+Other failures can happen after dispatch.
 
 <a id="immediate-replica-admission"></a>
 <a id="queued-replica-admission"></a>

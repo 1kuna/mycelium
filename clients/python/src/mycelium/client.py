@@ -747,6 +747,15 @@ class Client:
             wait = max(RECOVERY_PERIOD, min(window / 4, window - quiet))
         return True
 
+    def preview_replicas(self, jobs, *, replicas=1, queue_replicas=False):
+        """Compare alternative replica sets on one snapshot, without binding a key."""
+        if type(replicas) is not int or not 1 <= replicas <= 256:
+            raise ValueError("replicas requires an integer from 1 to 256")
+        pieces = [{"key": str(i)} for i in range(replicas)]
+        sets = [dict(_normalize(job), submission_key="preview", fan_out={"pieces": pieces}) for job in jobs]
+        return self._call("POST", "/api/resolve?replica_preview=1",
+                          dict(sets=sets, queued=queue_replicas), replay_safe=True)
+
     def submit(self, job: Mapping[str, Any] | str | Path, *, timeout: float | None = None,
                notify: str | None = None, replicas: int | None = None,
                queue_replicas: bool = False) -> dict[str, Any]:

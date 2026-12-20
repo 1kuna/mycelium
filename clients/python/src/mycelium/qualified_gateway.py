@@ -1,5 +1,6 @@
 """Serve exact models from an operator's approved qualification store."""
 import asyncio
+from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
 import hmac
@@ -9,6 +10,11 @@ import time
 
 from aiohttp import web
 
+try:
+    from asyncio import timeout
+except ImportError:  # aiohttp on Python 3.10
+    from async_timeout import timeout
+
 from .client import ModelNotLoadedError
 from .gguf import Refusal
 from .performance import TurnProfile, prompt_bytes
@@ -16,8 +22,8 @@ from .qualification import QualificationStore, _execution, _parse, _sha, digest
 from .qualification_gguf import MEASURED_OPTIONS
 from .relay import TURN_REFUSALS, output_limit
 from .serving import (
-    ADMISSION_HEADER, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand, allocation, answer_turn, authorize,
-    control_workflow, drain_engines, error, expired_workflow, handle_errors, maintain, residency,
+    ADMISSION_HEADER, REQUEST_SECONDS, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand, allocation, answer_turn, authorize,
+    configure_relay, control_workflow, drain_engines, error, expired_workflow, handle_errors, maintain, residency,
     stage, targets, unavailable, workflow_routes,
 )
 
@@ -35,6 +41,10 @@ class QualifiedPool(Gateway):
         self.wake = gateway.wake
         self.launchable = asyncio.Event()
         self.launchable.set()
+
+    def notify_change(self):
+        super().notify_change()
+        self.gateway.notify_waiters()
 
     def verify_attempt(self, child, attempt, current=None, *, machines=None):
         if current is None:
@@ -205,6 +215,19 @@ class Load:
             self.workflows.add(workflow)
 
 
+@dataclass
+class WaitingTurn:
+    model: str
+    context: int | None
+    turn: TurnProfile
+    size: int
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def fits(self, pool):
+        return (self.model == pool.model and (self.context or 1) <= pool.route["window"]
+                and self.turn.fits(pool.route["cost"]))
+
+
 class QualifiedGateway:
     """An authenticated origin for one operator-authorized project and scope."""
 
@@ -228,6 +251,7 @@ class QualifiedGateway:
         self.directory.mkdir(mode=0o700, exist_ok=True)
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
+        self.waiting = {}
         self.cards = {}
         self.pending = {}
         self.workflows = {}
@@ -250,7 +274,34 @@ class QualifiedGateway:
     def routes(self, model, context, *, expected=None, machines=None, turn=None):
         return self.store.serving_routes(self.scope, model, context, self.classes(),
                                          project=self.project, allowed_machines=self.allowed,
-                                         expected=expected, machines=machines, turn=turn)
+                                         expected=expected, machines=machines, turn=turn, preview=self.preview)
+
+    def preview(self, routes):
+        """Ask about all eligible recipes before selecting one to upload."""
+        relay = {}
+        for name, path in (("relay.py", Path(__file__).with_name("relay.py")), ("relay.crt", self.args.cert)):
+            data = path.read_bytes()
+            relay[name] = dict(sha256=sha256(data).hexdigest(), size_bytes=len(data))
+        # Account for a fresh credential with no cache credit. Nothing
+        # from the actual credential or request body enters the preview.
+        relay["relay.key"] = dict(sha256=secrets.token_hex(32), size_bytes=64)
+        jobs = []
+        for route in routes:
+            job = dict(deepcopy(route["job"]), replica_drain_seconds=REQUEST_SECONDS,
+                       placement_cost=route["placement_cost"], files=route.pop("preview_files") | relay)
+            configure_relay(job, self.args.origin, True)
+            jobs.append(job)
+        reply = self.client.preview_replicas(jobs)
+        for route, (quote,) in zip(routes, reply["sets"], strict=True):
+            code = quote["reason"]["code"]
+            if quote["ready"] and (quote["machine"] != route["machine"] or quote["devices"] != [route["device"]]):
+                raise custody_changed()
+            route["forecast"] = dict(sequence=reply["sequence"], ready=quote["ready"], wait_us=quote["wait_us"],
+                                     setup_us=quote["setup_us"], missing_bytes=quote.get("missing_bytes"),
+                                     service=quote.get("service"))
+            route["availability"].update(ready=quote["ready"], reason=None if quote["ready"] else code)
+            if code in ("cant_run_anywhere", "machine_off", "owner_busy"):
+                route["availability"]["enabled"] = False
 
     def verify_route(self, route, *, machines=None):
         if machines is None:
@@ -306,6 +357,7 @@ class QualifiedGateway:
 
     async def shutdown(self, app):
         self.closing = True
+        self.notify_waiters()
         await asyncio.gather(*(task for _, task in self.pending.values()), return_exceptions=True)
         async with self.lock:
             await asyncio.gather(*(pool.shutdown(app) for pool in self.pools()))
@@ -352,6 +404,7 @@ class QualifiedGateway:
                     if resident_only:
                         row["resident_allocation"] = None
                 ready_context = max((pool.route["window"] for pool, _, _ in ready), default=0)
+                row["requests_waiting"] += sum(w.model == model for w in self.waiting.values())
                 rows.append(dict(row, context=context, resident_context=ready_context, on_demand=True))
         return web.json_response({"data": rows})
 
@@ -372,7 +425,10 @@ class QualifiedGateway:
         demand = self.demand(model, existing=request.method != "POST")
         if demand is None:
             return web.Response(status=204) if request.method == "DELETE" else expired_workflow()
-        return control_workflow(request, demand, self.wake, self.closing)
+        response = control_workflow(request, demand, self.wake, self.closing)
+        if request.method == "DELETE":
+            self.notify_waiters()
+        return response
 
     async def ready(self, pools):
         for pool in pools:
@@ -415,6 +471,7 @@ class QualifiedGateway:
                 _sha(sha)
             paths = {sha: self.artifact_map.parent / path for sha, path in artifacts.items()}
             job = self.store.stage_serving_artifacts(route, paths)
+            job["placement_cost"] = route["placement_cost"]
         except (OSError, TypeError, ValueError, KeyError):
             raise Refusal(503, "artifact_unavailable", "cannot stage the pinned serving artifacts") from None
         return stage(self.client, job, self.artifact_map.parent, self.args.origin, self.args.cert,
@@ -562,9 +619,6 @@ class QualifiedGateway:
             raise
         if not any(route["availability"]["enabled"] for route in routes):
             raise Refusal(503, "model_not_loaded", "no approved device is on and lending")
-        if queued and any(self.cards.get((r["machine"], r["device"])) is queued[0]
-                          and r["availability"]["ready"] for r in routes):
-            return
         resident = any(pool.live() for pool in compatible)
         waiting = None
         replaceable = None
@@ -577,6 +631,9 @@ class QualifiedGateway:
                 all_leased = False
                 continue
             pool = self.cards.get(card)
+            if queued and pool is queued[0]:
+                if route["availability"]["ready"] or route["forecast"]["wait_us"] is not None:
+                    return
             if pool and (pool.requested or pool.releasing or pool.reload_held() or pool.state.keys):
                 child = next(iter(pool.published), None)
                 if not child or not pool.leased_by_other(child, model, workflow):
@@ -589,6 +646,8 @@ class QualifiedGateway:
                 # queued engine that still owes a larger window.
                 move = queued if movable and covers(route, queued[0].route) else None
                 return self.spawn(route, workflow, queue=False, wait_if_busy=not (resident or queued), queued=move)
+            if not resident and not queued and route["forecast"]["wait_us"] is not None:
+                return self.spawn(route, workflow, queue=True)
             if waiting is None:
                 waiting = route
         if replaceable:
@@ -600,19 +659,76 @@ class QualifiedGateway:
             raise Refusal(409, "workflow_conflict",
                           "retry after the other workflow releases the compatible devices")
 
+    def notify_waiters(self):
+        for waiter in self.waiting.values():
+            waiter.changed.set()
+
+    def next_for(self, pool):
+        task = asyncio.current_task()
+        for other, waiter in self.waiting.items():
+            if other is task:
+                break
+            if waiter.fits(pool):
+                return False
+        return True
+
     async def chat(self, request):
         body = await self.read(request)
-        model = body["model"]
-        explicit_context = "context" in body
-        context = body.pop("context", None)
-        if explicit_context and (type(context) is not int or context < 1):
+        context = body.get("context")
+        if "context" in body and (type(context) is not int or context < 1):
             raise Refusal(400, "invalid_context", "supply a positive context length")
+        body.pop("context", None)
         turn = turn_profile(body)
         pins = request.headers.getall("X-Mycelium-Resident-Only", [])
         workflows = request.headers.getall(WORKFLOW_HEADER, [])
         if len(workflows) > 1:
             return error(400, "supply one workflow ID", code="invalid_workflow")
         workflow = workflows[0] if workflows else None
+        preference, _, value = request.headers.get("Prefer", "").partition("=")
+        wait = 0
+        if not pins and preference.lower() == "wait" and value.isdecimal() and len(value) <= 9:
+            wait = min(self.args.startup_timeout, int(value))
+        task = asyncio.current_task()
+        waiter = None
+        if wait:
+            # Keep at most one request envelope across all waiting bodies.
+            size = len(await request.read())
+            if sum(w.size for w in self.waiting.values()) + size <= request.client_max_size:
+                waiter = self.waiting[task] = WaitingTurn(body["model"], context, turn, size)
+        admission = None
+        try:
+            # The budget covers the lock, custody checks and pending load.
+            # Once admitted the turn owns its slot through the final token.
+            async with timeout(wait or None):
+                admission = await self.admit(body, turn, context, workflow, pins)
+                while admission is None and waiter:
+                    await waiter.changed.wait()
+                    waiter.changed.clear()
+                    admission = await self.admit(body, turn, context, workflow, pins, retry=True)
+        except asyncio.TimeoutError:
+            if not wait:
+                raise
+        finally:
+            if self.waiting.pop(task, None):
+                self.notify_waiters()
+        if isinstance(admission, web.StreamResponse):
+            return admission
+        if admission:
+            pool, child, replica, context = admission
+            try:
+                return await answer_turn(request, body, pool, child, replica, workflow, context=context)
+            except (ConnectionError, asyncio.TimeoutError):
+                return unavailable()
+            finally:
+                self.notify_waiters()
+        response = unavailable()
+        # Only this path guarantees that no replica received the turn.
+        if not pins:
+            response.headers[ADMISSION_HEADER] = "waiting"
+        return response
+
+    async def admit(self, body, turn, context, workflow, pins, *, retry=False):
+        model = body["model"]
 
         async with self.lock:
             if self.closing:
@@ -621,10 +737,14 @@ class QualifiedGateway:
             if workflow is not None and (not demand or not (lease := demand.lease(workflow))):
                 return expired_workflow()
             pools = self.pools(model)
+            if retry:
+                waiter = self.waiting[asyncio.current_task()]
+                if not any(r.active < p.slots and waiter.fits(p) and self.next_for(p) for p, _, r in targets(pools)):
+                    return
             ready = await self.ready(pools)
             if pins and pins != [allocation(ready)]:
                 return error(409, "repeat resident preflight", code="resident_unavailable")
-            if not explicit_context:
+            if context is None:
                 if ready:
                     context = max(pool.route["window"] for pool, _, _ in ready)
                 else:
@@ -637,13 +757,13 @@ class QualifiedGateway:
                 raise Refusal(422, code, message, max_context=context)
             compatible = [pool for pool in pools if pool.route["window"] >= context and turn.fits(pool.route["cost"])]
             available = [(pool, child, replica) for pool, child, replica in ready
-                         if pool in compatible and replica.active < pool.slots]
+                         if pool in compatible and replica.active < pool.slots and self.next_for(pool)]
             if demand and not demand.lease(workflow):
                 return expired_workflow()
             if pins and not any(pool in compatible for pool, _, _ in ready):
                 return error(409, "repeat resident preflight", code="resident_unavailable")
             if not available:
-                loading = None if pins else await self.capacity(model, context, demand, workflow, compatible, turn)
+                loading = None if pins or retry else await self.capacity(model, context, demand, workflow, compatible, turn)
             else:
                 bound = demand.child(workflow) if demand else None
                 pool, child, replica = resident_choice(available, turn, bound)
@@ -657,12 +777,5 @@ class QualifiedGateway:
         if not available:
             if loading:
                 await asyncio.shield(loading)
-            response = unavailable()
-            # Only this path guarantees that no replica received the turn.
-            if not pins:
-                response.headers[ADMISSION_HEADER] = "waiting"
-            return response
-        try:
-            return await answer_turn(request, body, pool, child, replica, workflow, context=context)
-        except (ConnectionError, asyncio.TimeoutError):
-            return unavailable()
+            return
+        return pool, child, replica, context

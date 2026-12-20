@@ -496,12 +496,12 @@ def _serving_job(project, manifest, candidate, record, launch):
     }
 
 
-def _serving_cost(record, context, concurrency):
-    points = record["report"]["curves"]
-    cold = next(p for p in points if p["mode"] == "cold" and p["replicas"] == 1 and not p["competitor"])
+def _serving_cost(record, context, concurrency, *, competitor=False):
+    points = [p for p in record["report"]["curves"] if p["replicas"] == 1 and p["competitor"] == competitor]
+    cold = next(p for p in points if p["mode"] == "cold")
     # A later turn can request a different window or join a busy engine.
     # Keep only the measured timing ranges needed at dispatch.
-    samples = sorted((p for p in points if p["mode"] == "warm" and p["replicas"] == 1 and not p["competitor"]),
+    samples = sorted((p for p in points if p["mode"] == "warm"),
                      key=lambda p: (p["prompt_tokens"]["median"] + p["output_tokens"]["median"], p["workload"]))
     warm = next(p for p in samples if p["occupancy"] == concurrency
                 and p["prompt_tokens"]["median"] + p["output_tokens"]["median"] >= context)
@@ -517,6 +517,59 @@ def _serving_cost(record, context, concurrency):
                       low_us=point["elapsed_us"]["low"], high_us=point["elapsed_us"]["high"])
         cost["warm"].append(sample)
     return cost
+
+
+def _placement_cost(route, record, turn):
+    # Serving holds its card exclusively. Only use another host-holder
+    # measurement when the operator also ran the competing compute trial.
+    rows = []
+    for competitor in (False, True):
+        if competitor and not record["receipt"]["policy"]["compute"]:
+            continue
+        request = route["request"]
+        cost = (_serving_cost(record, request["context"], request["concurrency"], competitor=True)
+                if competitor else route["cost"])
+        timing = turn.timing(cost, request["concurrency"])
+        rows.append(dict(machine=route["machine"], inventory=route["inventory"], variant=0,
+                         device=route["device"], fingerprint=route["device_fingerprints"][0],
+                         host_peers=int(competitor), device_peers=0,
+                         low_us=cost["load_us"]["low"] + math.floor(timing["low_us"]),
+                         high_us=cost["load_us"]["high"] + math.ceil(timing["high_us"])))
+    return dict(version=1, rows=rows)
+
+
+def _cold_order(choices, turn, concurrency):
+    """Rank comparable finish intervals together, then prefer earlier first tokens."""
+    estimates = {}
+    earliest = {}
+    for route in choices:
+        cost, availability = route["cost"], route["availability"]
+        quote = route.get("forecast", {})
+        wait = quote.get("wait_us", 0 if availability["ready"] else None)
+        setup = quote.get("setup_us")
+        service = quote.get("service")
+        # An unmeasured holder count cannot inherit an idle service price.
+        # Use the isolated trial only to break ties among unknowns.
+        group = (not availability["enabled"], wait is None, bool(quote) and service is None)
+        fixed = (wait or 0) + (setup if setup is not None else cost["preparation_us"]["median"])
+        first = cost["first_us"]["median"]
+        if turn:
+            timing = turn.timing(cost, concurrency)
+            first = timing["first_us"]
+            low = cost["load_us"]["low"] + timing["low_us"]
+            high = cost["load_us"]["high"] + timing["high_us"]
+        else:
+            low = high = cost["load_us"]["median"] + cost["elapsed_us"]["median"]
+        if service:
+            low, high = service["low_us"], service["high_us"]
+        estimates[route["recipe"]] = group, fixed + low, fixed + first + cost["load_us"]["median"]
+        earliest[group] = min(earliest.get(group, math.inf), fixed + high)
+
+    def rank(route):
+        group, low, first = estimates[route["recipe"]]
+        return group, max(0, low - earliest[group]), first, not route["availability"]["ready"], -route["slots"], route["recipe"]
+
+    return sorted(choices, key=rank)
 
 
 def _serving_availability(worker, device, limits):
@@ -887,7 +940,7 @@ class QualificationStore:
         return generation, eligible
 
     def serving_routes(self, scope, model, context, classes, *, project, concurrency=1,
-                       allowed_machines=None, expected=None, machines=None, turn=None):
+                       allowed_machines=None, expected=None, machines=None, turn=None, preview=None):
         """Rank one model recipe per witnessed card. Availability is advisory.
 
         classes maps (inventory fingerprint, ordered device fingerprints) to a
@@ -964,18 +1017,19 @@ class QualificationStore:
                           "no current approved placement, refresh the execution probes or qualify an allowed card",
                           max_context=max_context, available=0)
 
-        def rank(route):
-            cost = route["cost"]
-            elapsed, first = cost["estimate_us"], cost["first_us"]["median"]
-            if turn:
-                timing = turn.timing(cost, concurrency)
-                elapsed = (cost["load_us"]["median"] + cost["preparation_us"]["median"]
-                           + (timing["low_us"] + timing["high_us"]) / 2)
-                first = timing["first_us"]
-            return not route["availability"]["ready"], elapsed, first, -route["slots"], route["recipe"]
+        if preview and turn:
+            enabled = [r for r in choices if r["availability"]["enabled"]]
+            for route in enabled:
+                record = recipes[route["recipe"]]
+                route["placement_cost"] = _placement_cost(route, record, turn)
+                sidecar = record["receipt"]["rounds"][0]["engines"][0]["launch"]["sidecar"]
+                route["preview_files"] = {name: sidecar["source"] if name == ".myce-source.tar" else sidecar["files"][name]
+                                          for name in route["artifacts"]}
+            if enabled:
+                preview(enabled)
 
         ranked = {}
-        for route in sorted(choices, key=rank):
+        for route in _cold_order(choices, turn, concurrency):
             ranked.setdefault((route["machine"], route["device"]), route)
         return list(ranked.values())
 
