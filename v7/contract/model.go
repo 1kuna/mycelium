@@ -527,23 +527,19 @@ func (cs Comparisons) For(devices []string) Comparison {
 	return Comparison{}
 }
 
-// Inventory.Fingerprint covers the OS, hardware identities and drivers.
-// A worker upgrade can also change preparation and launch behavior.
-func (i Inventory) WorkerRevision() string {
-	if i.Fingerprint == "" {
-		return ""
-	}
-	return i.Fingerprint + "/" + i.BinarySHA256
-}
-
 // Only include the tools used by this implementation on its execution
 // lane. Installing a compiler for another backend must not erase a pass.
 func (i Inventory) ComparisonFingerprint(v Variant) string {
-	base := i.WorkerRevision()
+	// Inventory covers OS, hardware and drivers. A worker upgrade can
+	// also change preparation and launch behavior.
+	if i.Fingerprint == "" {
+		return ""
+	}
+	base := i.Fingerprint + "/" + i.BinarySHA256
 	// The same lock can run as an isolated image or as a local
 	// installation. Worker capability selects the implementation.
 	// Eviction alone only changes the cost of preparing it again.
-	if r := v.Environment; base != "" && r != nil && r.ImageKey != "" {
+	if r := v.Environment; r != nil && r.ImageKey != "" {
 		key := r.Key
 		if i.IsolatedEnvironmentBuilds == "ready" {
 			key = r.ImageKey
@@ -553,7 +549,7 @@ func (i Inventory) ComparisonFingerprint(v Variant) string {
 		sum := sha256.Sum256([]byte(key))
 		base += "/env-" + hex.EncodeToString(sum[:])
 	}
-	if base == "" || len(v.Tools) == 0 {
+	if len(v.Tools) == 0 {
 		return base
 	}
 	lane, ok := i.Lane(v.Target)

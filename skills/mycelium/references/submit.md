@@ -109,6 +109,8 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   To get the verified job receipt and handle the download separately, use
   `--qualify --verified` without wait or output directory flags.
   Repeat the same invocation after an interruption to adopt its jobs.
+  If a failed trial's compiler, interpreter or selected image changes,
+  the next qualification uses a fresh trial on that target.
   For trials alone, add `--summary` for just the counts and job IDs on success.
   Failed comparisons still include the full report.
   In Python use `client.run_command(["python3", "measure.py"], mode="qualify", references={"result.txt": "../expected.txt"}, out="../accepted")`.

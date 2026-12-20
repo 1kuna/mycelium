@@ -165,9 +165,8 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 		}
 		return out.(ResolveReport).Targets[0]
 	}
-	first := resolve()
-	if !first.Eligible {
-		t.Fatalf("preview lost a route before a tool probe: %+v", first)
+	if pending := resolve(); !pending.Eligible || pending.Revision != "" {
+		t.Fatalf("preview must show the route without a trial key before the tool probe: %+v", pending)
 	}
 	view.ToolChecks = map[string][]string{}
 	if got := resolve(); got.Eligible || !strings.Contains(got.Reason, "cc") || strings.Join(view.ToolChecks[m.ID], ",") != "cc" {
@@ -183,9 +182,17 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 		t.Fatalf("presence alone qualified the compiler: %+v", got)
 	}
 	lane.ToolVersions = map[string]string{"cc": "a"}
+	first := resolve()
 	if got := resolve(); !got.Eligible || got.Revision != first.Revision || got.Revision == "" {
-		t.Fatalf("a PATH answer would duplicate the first trial: %+v, %+v", first, got)
+		t.Fatalf("a repeated PATH answer would duplicate the first trial: %+v, %+v", first, got)
 	}
+	// A command exit leaves no output comparison. Repairing its compiler
+	// must still produce a new trial, even when the worker is unchanged.
+	lane.ToolVersions["cc"] = "repaired"
+	if got := resolve(); !got.Eligible || got.Revision == first.Revision {
+		t.Fatalf("a replacement would adopt the failed first trial: %+v", got)
+	}
+	lane.ToolVersions["cc"] = "a"
 	record := func(job string, devices ...string) {
 		t.Helper()
 		variants, err := Variants(spec, nil)
@@ -210,6 +217,10 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 	changed := resolve()
 	if changed.Eligible || changed.Comparison != "unverified" || changed.Revision == first.Revision || strings.Contains(changed.Revision, "private-first") {
 		t.Fatalf("replacement inherited the old trial: %+v", changed)
+	}
+	lane.ToolVersions["cc"] = "c"
+	if got := resolve(); got.Revision == changed.Revision {
+		t.Fatalf("two replacements after one pass shared a failed trial: %+v", got)
 	}
 	record("private-second")
 	lane.ToolVersions["cc"] = "a"
@@ -364,6 +375,15 @@ func TestVerifiedSetupCost(t *testing.T) {
 		if got := resolve(); !got.Eligible || got.Comparison != "matched" || len(view.ToolChecks) != 0 {
 			t.Errorf("pending probe prevented reuse once ready: %+v", got)
 		}
+		estimator := view.Estimator
+		view.Estimator = nil
+		image := resolve()
+		m.Inventory.IsolatedEnvironmentBuilds = "unavailable"
+		if local := resolve(); local.Revision == image.Revision || image.Revision != target.Revision {
+			t.Errorf("unverified trial ignored selected preparation: image %+v, local %+v", image, local)
+		}
+		m.Inventory.IsolatedEnvironmentBuilds = "ready"
+		view.Estimator = estimator
 	}
 }
 

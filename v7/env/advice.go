@@ -183,8 +183,11 @@ func (report *ResolveReport) compare(verifiedOnly bool, job contract.JobView, m 
 				ok, why = false, "waiting for the worker's environment probe, retry after its next check-in"
 			}
 		}
+		// A trial can fail before producing a comparison. Key even the
+		// first attempt by the selected tools and environment, so repairs
+		// don't recover a failed job from the previous implementation.
 		target := ResolveTarget{Machine: m.ID, Target: t, Devices: devices, Freshness: freshness(m),
-			Eligible: ok, Reason: why, Revision: m.Inventory.WorkerRevision(), Comparison: "unverified"}
+			Eligible: ok, Reason: why, Revision: m.Inventory.ComparisonFingerprint(vt), Comparison: "unverified"}
 		evidence := estimate.Comparisons.For(devices)
 		if evidence.Fingerprint != "" {
 			target.Revision = evidence.Fingerprint
