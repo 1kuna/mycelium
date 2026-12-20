@@ -68,15 +68,22 @@ func (m *moments) spreadFor(samples float64) float64 {
 // machine, or one platform (the variant's OS, arch and backend plus the
 // machine's memory layout).
 type route struct {
-	Comparisons contract.Comparisons `json:"comparisons,omitempty"`
-	Device      *deviceRuns          `json:"device,omitempty"`
-	Run         moments              `json:"run"`
-	Cores       moments              `json:"cores"`
-	Save        moments              `json:"save"`
-	OK          float64              `json:"ok"`   // decayed accepted ends
-	Ends        float64              `json:"ends"` // decayed attributed ends
-	Setup       setupTimes           `json:"setup,omitempty"`
-	Prepared    setupTimes           `json:"prepared,omitempty"`
+	Comparisons []comparison `json:"comparisons,omitempty"`
+	Device      *deviceRuns  `json:"device,omitempty"`
+	Run         moments      `json:"run"`
+	Cores       moments      `json:"cores"`
+	Save        moments      `json:"save"`
+	OK          float64      `json:"ok"`   // decayed accepted ends
+	Ends        float64      `json:"ends"` // decayed attributed ends
+	Setup       setupTimes   `json:"setup,omitempty"`
+	Prepared    setupTimes   `json:"prepared,omitempty"`
+}
+
+// Keep timing and validity together. A replacement proof starts a fresh
+// sample for that card set. Older folded records have no Run yet.
+type comparison struct {
+	contract.Comparison
+	Run moments `json:"run,omitzero"`
 }
 
 // Keep two decayed summaries per exact work/machine route. A short
@@ -86,12 +93,12 @@ type deviceRuns struct {
 	Solo, Shared moments
 }
 
-func (r *route) observeDevice(o *contract.Observation) {
+func (r *route) observeDevice(o *contract.Observation, fingerprint string) {
 	if o.DeviceOverlap == nil || o.Run <= 0 || *o.DeviceOverlap < 0 || *o.DeviceOverlap > o.Run {
 		return
 	}
-	if r.Device == nil || r.Device.Fingerprint != o.Fingerprint {
-		r.Device = &deviceRuns{Fingerprint: o.Fingerprint}
+	if r.Device == nil || r.Device.Fingerprint != fingerprint {
+		r.Device = &deviceRuns{Fingerprint: fingerprint}
 	}
 	d := r.Device
 	if *o.DeviceOverlap == 0 {
@@ -410,21 +417,29 @@ func (s *State) fold(o *contract.Observation) {
 	}
 	layout := o.Platform.MemoryLayout
 	exact, plat := s.route(machineKey(o.Work, o.Variant, o.Machine)), s.route(platformKey(o.Work, o.Variant, layout))
+	accepted := o.Outcome == contract.OutcomeAccepted
 	// A failed comparison closes this implementation on this worker even
 	// if an overlapping attempt later reports success on the same image.
 	if c := o.Comparison; c.Fingerprint != "" {
 		c.Trial = o.Job
-		old := exact.Comparisons.For(c.Devices)
-		if old.Fingerprint != c.Fingerprint || old.Invalidated || !c.Matched {
-			exact.Comparisons = slices.DeleteFunc(exact.Comparisons, func(previous contract.Comparison) bool {
-				return slices.Equal(previous.Devices, c.Devices)
-			})
-			exact.Comparisons = append(exact.Comparisons, c)
+		c.Duration, c.Spread, c.Samples = 0, 0, 0
+		i := slices.IndexFunc(exact.Comparisons, func(previous comparison) bool {
+			return slices.Equal(previous.Devices, c.Devices)
+		})
+		if i < 0 {
+			i = len(exact.Comparisons)
+			exact.Comparisons = append(exact.Comparisons, comparison{})
 		}
-	}
-	accepted := o.Outcome == contract.OutcomeAccepted
-	if accepted {
-		exact.observeDevice(o)
+		proof := &exact.Comparisons[i]
+		if proof.Fingerprint != c.Fingerprint || proof.Invalidated || !c.Matched {
+			*proof = comparison{Comparison: c}
+		}
+		if proof.Matched && c.Matched && !c.Invalidated && accepted && o.Run > 0 {
+			proof.Run.add(o.Run.Seconds())
+			exact.observeDevice(o, c.Fingerprint)
+		}
+	} else if accepted {
+		exact.observeDevice(o, o.Fingerprint)
 	}
 	scopes := []*route{exact, plat}
 	if o.Job != "" {
@@ -535,11 +550,17 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	out := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1,
 		Cores: float64(v.CPUCores), SaveTime: contract.Unknown}
+	deviceRevision := m.Inventory.Fingerprint
 	if exact != nil && len(exact.Comparisons) > 0 {
 		current := m.Inventory.ComparisonFingerprint(v)
-		for _, c := range exact.Comparisons {
+		deviceRevision = current
+		for _, proof := range exact.Comparisons {
+			c := proof.Comparison
 			if c.Fingerprint == current && !c.Invalidated {
 				c.Trial = ""
+				if proof.Run.known() && (own == nil || !own.Run.known()) {
+					c.Duration, c.Spread, c.Samples = secs(proof.Run.mean()), secs(proof.Run.spread()), proof.Run.samples()
+				}
 				out.Comparisons = append(out.Comparisons, c)
 			} else if job == "" {
 				out.Superseded = append(out.Superseded, c)
@@ -561,7 +582,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.SaveTime = secs(r.Save.mean())
 	}
 	if exact != nil && exact.Device != nil && v.Cards == 1 && !v.Exclusive && comparableCards(m.Inventory.Devices, v.Target.Platform) {
-		out.DeviceTiming = exact.Device.timing(m.Inventory.Fingerprint)
+		out.DeviceTiming = exact.Device.timing(deviceRevision)
 	}
 	out.Setup = e.setup(input, v, m, exact, plat)
 	out.MissingBytes = input.MissingBytes

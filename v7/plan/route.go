@@ -189,22 +189,33 @@ func (p *pass) startOptions(r *route) []*route {
 	if r.width == 0 || !r.startable() && !pricedBuild {
 		return out
 	}
+	consider := func(ids []string) {
+		on := *r
+		on.devices = ids
+		if check := p.checkFences(&on, p.now, nil); check.refused == nil {
+			on.backfill = check.backfill
+			out = append(out, &on)
+		}
+	}
+	if r.verifiedSets != nil {
+		// Disjoint verified groups cannot be reached by swapping one card.
+		for set := range r.cardSets(r.m.freeCards(r, nil)) {
+			if ids := cardIDs(set); !slices.Equal(ids, r.devices) {
+				consider(ids)
+			}
+		}
+		return out
+	}
 	for _, d := range r.cands {
 		if slices.Contains(r.devices, d.d.ID) || !r.m.cardFree(d, r, nil) {
 			continue
 		}
 		for i := range r.devices {
-			on := *r
-			on.devices = slices.Clone(r.devices)
-			on.devices[i] = d.d.ID
-			slices.Sort(on.devices)
-			if on.failedSet(on.devices) {
-				continue
-			}
-			check := p.checkFences(&on, p.now, nil)
-			if check.refused == nil {
-				on.backfill = check.backfill
-				out = append(out, &on)
+			ids := slices.Clone(r.devices)
+			ids[i] = d.d.ID
+			slices.Sort(ids)
+			if !r.failedSet(ids) {
+				consider(ids)
 			}
 		}
 	}
@@ -1085,7 +1096,7 @@ func (p *pass) routeWait(r *route) time.Duration {
 
 func (p *pass) cost(r *route) cost {
 	wait := p.routeWait(r)
-	e := r.est
+	e := r.est.OnDevices(r.devices)
 	service := r.j.v.Replica && r.j.v.PlacementCost != nil
 	if service {
 		e.Duration, e.Spread = contract.Unknown, contract.Unknown

@@ -493,6 +493,10 @@ type Comparison struct {
 	Devices     []string `json:"devices,omitempty"`
 	Matched     bool     `json:"matched"`
 	Invalidated bool     `json:"invalidated,omitempty"` // implementation changed during execution
+	// Estimates only, derived from accepted commands on this implementation.
+	Duration time.Duration `json:"duration,omitempty"`
+	Spread   time.Duration `json:"spread,omitempty"`
+	Samples  float64       `json:"samples,omitempty"`
 }
 
 // Comparisons are specific to the sorted set of awarded cards. A pass on
@@ -810,6 +814,17 @@ type Estimate struct {
 	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
 	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
 	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
+}
+
+// OnDevices prices the selected cards without changing the estimate used
+// to try another set. Keep measured solo/shared timing when it applies.
+func (e Estimate) OnDevices(devices []string) Estimate {
+	if len(e.Comparisons) > 0 && e.DeviceTiming.Shared == 0 {
+		if c := e.Comparisons.For(devices); c.Matched && c.Duration > 0 {
+			e.Duration, e.Spread, e.Samples = c.Duration, c.Spread, c.Samples
+		}
+	}
+	return e
 }
 
 // T is the expected time to an accepted result for a route that starts

@@ -162,7 +162,7 @@ func (report *ResolveReport) compare(s contract.Spec, job contract.JobView, m co
 		}
 		if evidence.Matched {
 			target.Comparison = "matched"
-			if cost := estimate.T(0); cost != contract.Unknown {
+			if cost := estimate.OnDevices(devices).T(0); cost != contract.Unknown {
 				seconds := cost.Seconds()
 				target.ReadyCost = &seconds
 			}

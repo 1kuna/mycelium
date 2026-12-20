@@ -233,6 +233,76 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 	}
 }
 
+func TestVerifiedCardCosts(t *testing.T) {
+	view := fleet()
+	view.Machines = view.Machines[:1]
+	m := &view.Machines[0]
+	m.Role, m.Lending = "node", true
+	m.Inventory.Fingerprint, m.Inventory.Kind.MemoryLayout = "rig", "discrete"
+	m.Inventory.Devices[0].Fingerprint = "older"
+	m.Inventory.Devices = append(m.Inventory.Devices, contract.Device{ID: "cuda:1", Platform: "cuda", Fingerprint: "faster", MemoryBytes: 48 << 30})
+	m.Sample = contract.Sample{At: view.At, FreeCPUs: 32,
+		Pools: []contract.Pool{{Name: "ram", FreeBytes: 128 << 30, CapacityBytes: 128 << 30}},
+		Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 << 30, FreeBytes: 500 << 30, RoomBytes: 460 << 30, LentBytes: 960 << 30}}}
+	spec := contract.Spec{Project: "p", Class: "experiment", VerifiedOnly: true,
+		Needs:     contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 4, HostMemoryGB: 2},
+		Reference: contract.FileManifest{"answer": {SHA256: strings.Repeat("a", 64)}}}
+	variants, err := Variants(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := variants[0]
+	durations := []time.Duration{40 * time.Second, 2 * time.Second}
+	var history []contract.Observation
+	for i, d := range m.Inventory.Devices {
+		m.Sample.Pools = append(m.Sample.Pools, contract.Pool{Name: d.ID, FreeBytes: d.MemoryBytes, CapacityBytes: d.MemoryBytes})
+		for range 12 {
+			history = append(history, contract.Observation{
+				Work: spec.ComparisonWork(), Machine: m.ID, Platform: m.Inventory.Kind, Run: durations[i],
+				Variant: contract.VariantKeyOn(v, m.Inventory.Kind), Outcome: contract.OutcomeAccepted,
+				Comparison: contract.Comparison{Matched: true, Devices: []string{d.ID}, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
+			})
+		}
+	}
+	var state learn.State
+	state.Fold(history, nil)
+	data, err := json.Marshal(&state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored learn.State
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	view.Estimator = learn.BuildCommitted(&restored, nil)
+	body, _ := json.Marshal(resolveRequest{Spec: spec})
+	raw, err := Resolve(t.Context(), body, view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := raw.(ResolveReport)
+	if len(report.Targets) != 2 {
+		t.Fatalf("want both measured cards: %+v", report)
+	}
+	for i, target := range report.Targets {
+		if !target.Eligible || target.ReadyCost == nil || *target.ReadyCost != durations[i].Seconds() {
+			t.Errorf("card %v: want %v, got %v", target.Devices, durations[i], target)
+		}
+	}
+	j := contract.JobView{ID: "j", Project: "p", Class: spec.Class, State: contract.StateQueued, VerifiedOnly: true,
+		Ready: true, Queued: view.At, Work: spec.ComparisonWork(), Variants: variants}
+	e := view.Estimator.Estimate(contract.EstimateInput{Work: j.Work}, v, *m)
+	j.Estimates = map[contract.RouteKey]contract.Estimate{{Machine: m.ID}: e}
+	for _, want := range []string{"cuda:1", "cuda:0"} {
+		s := contract.Snapshot{Now: view.At, Machines: view.Machines, Jobs: []contract.JobView{j}}
+		p := planner.New().Plan(s)
+		if len(p.Starts) != 1 || strings.Join(p.Starts[0].Devices, ",") != want {
+			t.Fatalf("expected %s, got %v, %v", want, p.Starts, p.Reasons)
+		}
+		m.DevicesOff = map[string]string{"cuda:1": "maintenance"}
+	}
+}
+
 func TestPortabilityByMachineKind(t *testing.T) {
 	x := fixtureExtension(t, "true")
 	v := fleet()

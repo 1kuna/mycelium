@@ -9,6 +9,28 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestVerifiedShardCost(t *testing.T) {
+	m := node("one", 8, 32, card{"a", "cuda", 16}, card{"b", "cuda", 16}, card{"c", "cuda", 16}, card{"d", "cuda", 16})
+	job := cardJob("compare", "cuda", 1, 1, 2, 24)
+	job.Variants[0].Shardable = true
+	job.VerifiedOnly = true
+	known(&job, m.ID, 0, 5*time.Second, 0, 1)
+	key := contract.RouteKey{Machine: m.ID}
+	e := job.Estimates[key]
+	e.Comparisons = contract.Comparisons{
+		{Fingerprint: "fp", Devices: []string{"a", "b"}, Matched: true, Duration: 9 * time.Second},
+		{Fingerprint: "fp", Devices: []string{"c", "d"}, Matched: true, Duration: time.Second},
+	}
+	job.Estimates[key] = e
+	for _, want := range [][]string{{"c", "d"}, {"a", "b"}} {
+		p := planChecked(t, snapshot([]contract.MachineView{m}, job))
+		if len(p.Starts) != 1 || !slices.Equal(p.Starts[0].Devices, want) {
+			t.Fatalf("wanted %v, got %+v, reasons %+v", want, p.Starts, p.Reasons)
+		}
+		m.DevicesOff = map[string]string{"d": "maintenance"}
+	}
+}
+
 func TestReferenceRoutes(t *testing.T) {
 	m := node("one", 8, 32, card{"a", "cuda", 16}, card{"b", "cuda", 24}, card{"c", "cuda", 24})
 	for _, devices := range [][]string{{"b"}, {"a", "c"}} {

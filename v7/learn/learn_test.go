@@ -286,6 +286,58 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 	}
 }
 
+func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
+	m := machine("a", "fp1")
+	m.Inventory.ToolVersions = map[string]string{"cc": "first"}
+	v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, Tools: []string{"cc"}}
+	ids := []string{"cuda:0"}
+	var state State
+	record := func(k int, run time.Duration) contract.Observation {
+		o := obs(k, "a", contract.OutcomeAccepted, run)
+		o.Variant = contract.VariantKey(v)
+		o.Comparison = contract.Comparison{Devices: ids, Matched: true, Fingerprint: m.Inventory.ComparisonFingerprint(v)}
+		return o
+	}
+	price := func(extra ...contract.Observation) contract.Estimate {
+		return BuildCommitted(&state, extra).Estimate(workInput(""), v, m).OnDevices(ids)
+	}
+	for k := range 12 {
+		o := record(k, 10*time.Second)
+		overlap := time.Duration(0)
+		if k%2 == 1 {
+			o.Run, overlap = time.Minute, time.Minute
+		}
+		o.DeviceOverlap = &overlap
+		state.Fold([]contract.Observation{o}, nil)
+	}
+	if e := price(); e.DeviceTiming.Shared == 0 || !e.Comparisons.For(ids).Matched {
+		t.Fatalf("missing original shared evidence: %+v", e)
+	}
+	m.Inventory.ToolVersions["cc"] = "second"
+	if e := price(); e.DeviceTiming.Shared != 0 || len(e.Comparisons) != 0 {
+		t.Fatalf("new compiler inherited old evidence: %+v", e)
+	}
+	fresh := record(12, time.Second)
+	if e := price(fresh); e.Duration != time.Second || e.Spread != time.Second {
+		t.Fatalf("original times leaked into new proof: %+v", e)
+	}
+	bad := fresh
+	bad.Outcome, bad.Comparison.Matched = contract.OutcomeJobFault, false
+	if c := price(bad, fresh).Comparisons.For(ids); c.Matched || c.Duration != 0 {
+		t.Fatalf("overlapping success priced a mismatch: %+v", c)
+	}
+	state.Fold([]contract.Observation{fresh}, nil)
+	m.Inventory.BinarySHA256 = "changed"
+	invalid := record(13, time.Minute)
+	invalid.Comparison.Invalidated = true
+	if e := price(invalid); len(e.Comparisons) != 0 || !e.Superseded.For(ids).Invalidated {
+		t.Fatalf("in-flight change left a usable proof: %+v", e)
+	}
+	if e := price(invalid, record(14, 2*time.Second)); e.Duration != 2*time.Second {
+		t.Fatalf("requalification inherited invalidated run: %+v", e)
+	}
+}
+
 func TestDeviceOverlapRequiresMatchedEvidence(t *testing.T) {
 	v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1}
 	m := machine("a", "fp1")
