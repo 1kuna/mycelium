@@ -199,7 +199,7 @@ func legacyDiskSample(sample contract.Sample) contract.Sample {
 	return sample
 }
 
-// Reconciliation builds directives in private. Deletion acknowledgements
+// Reconciliation builds directives in private. Retained acknowledgements
 // are filled in by the transaction when it checks the retained attempt.
 func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *contract.CheckinReply) (bool, error) {
 	q := d.Queue
@@ -323,12 +323,12 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			// A deletion receipt settles a released attempt. One the queue
 			// still holds live (ended without a result: abandoned) is
 			// released first; the worker repeats the receipt until acked.
-			if r.PrivateData && a == nil && (r.Phase != contract.PhaseReleased || r.Deletion != nil) {
+			if a == nil && retainedReport(r, !q.legacyPlacement) && (r.Phase != contract.PhaseReleased || r.Deletion != nil) {
 				if w.custody != nil {
-					w.custody.Deletions = append(w.custody.Deletions, r)
+					w.custody.retained = append(w.custody.retained, r)
 				} else {
 					w.extra = append(w.extra, func(tx *store.Tx) error {
-						return reconcileDeletion(tx, c, r, reply)
+						return reconcileRetained(tx, c, r, reply)
 					})
 				}
 				continue
@@ -1263,19 +1263,24 @@ func matchesReference(want, got contract.FileManifest) bool {
 	return true
 }
 
-// reconcileDeletion reads the retained attempt, which leaves the live set
-// as soon as Complete commits. Only a bound worker reconciles its records.
-func reconcileDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply) error {
+// Complete can release the attempt before its reply reaches the worker.
+// Confirm that transfer from the retained record, just like private cleanup.
+func retainedReport(r contract.AttemptReport, current bool) bool {
+	return r.PrivateData || current && r.Phase == contract.PhaseExited
+}
+
+func reconcileRetained(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply) error {
 	var a store.Attempt
 	ok, err := tx.Get(store.Attempts, store.AttemptID(r.Ref), &a)
 	if err != nil {
 		return err
 	}
-	return acknowledgeDeletion(&a, ok, c.Machine, r, reply, tx.PutAttempt)
+	return acknowledgeRetained(&a, ok, c, r, reply, tx.PutAttempt)
 }
 
-func acknowledgeDeletion(a *store.Attempt, ok bool, machine string, r contract.AttemptReport, reply *contract.CheckinReply, save func(*store.Attempt) error) error {
-	if !ok || a.Machine != machine || a.Live() || a.EndedAt == nil {
+func acknowledgeRetained(a *store.Attempt, ok bool, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply, save func(*store.Attempt) error) error {
+	if !ok || a.Ref != r.Ref || a.Machine != c.Machine || a.Live() || a.EndedAt == nil ||
+		!r.PrivateData && (a.Session != c.Session || !a.ResultTransferred || a.Phase != contract.PhaseExited) {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
@@ -1293,7 +1298,7 @@ func acknowledgeDeletion(a *store.Attempt, ok bool, machine string, r contract.A
 		return nil
 	}
 	d := r.Deletion
-	if !d.Verified || d.Machine != machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
+	if !d.Verified || d.Machine != c.Machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
 		return nil
 	}
 	if a.Deletion == nil {

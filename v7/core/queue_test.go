@@ -3993,6 +3993,15 @@ func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
 	if err := e.complete("m1", "s4", r, true, "", nil); err != nil {
 		t.Fatalf("held result refused: %v", err)
 	}
+	// Complete committed, but the worker still has the result. Only its
+	// own attempt can settle it, even when a peer reports the same ref.
+	ack, err := checkin("s4", "", exited)
+	if d := find(ack, contract.ActRelease); err != nil || len(ack.Stale) != 0 || d == nil || !d.ResultAccepted {
+		t.Fatalf("lost completion reply: %+v %v", ack, err)
+	}
+	if peer := e.checkin("m2", "other", exited); !slices.Equal(peer.Stale, []contract.AttemptRef{r}) || find(peer, contract.ActRelease) != nil {
+		t.Fatalf("wrong worker confirmed transfer: %+v", peer)
+	}
 	if got := e.job(j.ID); got.State != contract.StateSucceeded {
 		t.Fatalf("%s", got.State)
 	}

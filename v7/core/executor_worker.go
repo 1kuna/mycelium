@@ -463,7 +463,7 @@ type custodyEffects struct {
 	slots        []peerSlot
 	authorize    func(*contract.Directive, *contract.CheckinReply) (bool, error)
 	seed         [32]byte
-	Deletions    []contract.AttemptReport
+	retained     []contract.AttemptReport
 	Misses       []capacityRow
 	Logs         []store.LogRow
 }
@@ -929,7 +929,7 @@ func (s *custodyStep) scanDeletions() error {
 	for s.Deletion < uint64(len(reports)) {
 		r := reports[s.Deletion]
 		s.Deletion++
-		if !r.PrivateData {
+		if !retainedReport(r, s.req.returned) {
 			continue
 		}
 		a, ok, err := readCustodyAttempt(s.v, r.Ref)
@@ -1212,9 +1212,9 @@ func (s *custodyStep) decide() error {
 		if err != nil {
 			return err
 		}
-		for _, r := range effects.Deletions {
+		for _, r := range effects.retained {
 			row, found := s.retained[r.Ref]
-			if err := acknowledgeDeletion(&row.Attempt, found, s.machine, r, &reply, func(*store.Attempt) error {
+			if err := acknowledgeRetained(&row.Attempt, found, report, r, &reply, func(*store.Attempt) error {
 				if err := s.enqueueEdit(custodyEdit{Grant: &row}); err != nil {
 					return err
 				}
