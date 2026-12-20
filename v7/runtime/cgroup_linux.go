@@ -3,6 +3,7 @@ package runtime
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -295,12 +296,12 @@ func (r *Runner) LegacyQualificationExited(ctx context.Context, root string) boo
 	return err == nil && groups[group]
 }
 
-// PriorBootBuildExited verifies an installer whose journal lost its contents
-// before a reboot. Timestamps alone cannot prove exit. The surviving plan must
-// identify a kernel-contained installer, and its group must be empty everywhere.
+// PriorBootBuildExited verifies an operator's independent reboot evidence for
+// a torn private journal. An installer can write its own working directory,
+// so neither the plan nor file timestamps establish exit on their own.
 func (r *Runner) PriorBootBuildExited(ctx context.Context, step string, grant time.Time) bool {
 	var info unix.Sysinfo_t
-	if r.checkManagedCgroup() != nil || unix.Sysinfo(&info) != nil || info.Uptime <= 0 {
+	if !r.cfg.Installed || r.checkManagedCgroup() != nil || unix.Sysinfo(&info) != nil || info.Uptime <= 0 {
 		return false
 	}
 	boot := time.Now().Add(-time.Duration(info.Uptime+1) * time.Second)
@@ -308,6 +309,26 @@ func (r *Runner) PriorBootBuildExited(ctx context.Context, step string, grant ti
 }
 
 func (r *Runner) priorBuildExited(ctx context.Context, groupsRoot, step string, grant, boot time.Time) bool {
+	proof := filepath.Join(r.cfg.StateRoot, "verified-installer-exit")
+	var evidence struct {
+		BootID string    `json:"boot_id"`
+		Step   string    `json:"step"`
+		Grant  time.Time `json:"granted"`
+		Plan   string    `json:"plan_sha256"`
+	}
+	var owner unix.Stat_t
+	if unix.Lstat(proof, &owner) != nil || owner.Mode&unix.S_IFMT != unix.S_IFREG ||
+		owner.Uid != uint32(os.Geteuid()) || owner.Mode&0o077 != 0 || owner.Nlink != 1 {
+		return false
+	}
+	raw, err := os.ReadFile(proof)
+	if err != nil || json.Unmarshal(raw, &evidence) != nil || evidence.Step != step || !evidence.Grant.Equal(grant) {
+		return false
+	}
+	id, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil || evidence.BootID == "" || strings.TrimSpace(string(id)) != evidence.BootID {
+		return false
+	}
 	root := filepath.Dir(step)
 	if path, err := filepath.EvalSymlinks(root); err != nil || path != root || grant.IsZero() || !grant.Before(boot) {
 		return false
@@ -325,7 +346,8 @@ func (r *Runner) priorBuildExited(ctx context.Context, groupsRoot, step string, 
 	}
 	data, err := os.ReadFile(planPath(root))
 	var p plan
-	if err != nil || json.Unmarshal(data, &p) != nil || !p.KernelGroup || p.Dirs.Root != root ||
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != evidence.Plan ||
+		json.Unmarshal(data, &p) != nil || !p.KernelGroup || p.Dirs.Root != root ||
 		p.Dirs.Work != root || p.Ref.Attempt != 0 || !strings.HasPrefix(p.Ref.Job, "env-") || unsafeName.MatchString(p.Ref.Job) {
 		return false
 	}
@@ -334,8 +356,8 @@ func (r *Runner) priorBuildExited(ctx context.Context, groupsRoot, step string, 
 	}
 	group := attemptCgroup(p.Ref)
 	groups := map[string]bool{group: true}
-	_, err = scanLegacyCgroups(ctx, groupsRoot, groups)
-	return err == nil && groups[group]
+	unknown, err := scanLegacyCgroups(ctx, groupsRoot, groups)
+	return err == nil && !unknown && groups[group]
 }
 
 func (r *Runner) checkManagedCgroup() error {

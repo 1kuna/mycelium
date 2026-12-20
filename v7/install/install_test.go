@@ -100,9 +100,6 @@ func TestInstallIntoRoot(t *testing.T) {
 	// On Dec 14 a worker write cap parked gigabytes in throttled writeback,
 	// and every queue commit waited for it. The queue wins by weight instead.
 	queue := Setup{Layout: Layout{OS: "linux", Role: "queue"}}.UnitText()
-	if !strings.Contains(queue, "Restart=on-failure\nRestartSec=5\n") || !strings.Contains(linux, "RestartSec=1\n") {
-		t.Fatalf("queue must keep retrying through delayed network startup: %s\nworker unit %s", queue, linux)
-	}
 	if !strings.Contains(queue, "IOWeight=1000\n") || strings.Contains(linux, "IOWeight") {
 		t.Fatalf("queue unit %s\nworker unit %s", queue, linux)
 	}

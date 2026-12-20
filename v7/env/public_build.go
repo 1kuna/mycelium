@@ -803,13 +803,13 @@ func (c *Cache) recoverWheelBuilds(ctx context.Context) error {
 // SettlePrivateBuilds accounts for supervised installers that outlived the
 // worker, including a fallback installer whose attempt will not be replayed.
 // Only a pre-start grant recovered under the worker ledger lock has a replay time.
-func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, replayGrant time.Time) error {
-	c := Cache{root: root, run: run}
-	if err := c.settle(ctx, root, true, io.Discard); err != nil {
+func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, logs io.Writer, replayGrant time.Time) error {
+	c := Cache{root: root, run: run, replayGrant: replayGrant}
+	if err := c.settle(ctx, root, true, logs); err != nil {
 		return err
 	}
 	for _, dir := range []string{filepath.Join(root, publicCacheDir), ProjectWheelCache(root)} {
-		cache := Cache{root: dir, run: run}
+		cache := Cache{root: dir, run: run, replayGrant: replayGrant}
 		if err := cache.recoverWheelBuilds(ctx); err != nil {
 			return err
 		}
@@ -824,20 +824,7 @@ func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, 
 	}
 	for _, dir := range dirs {
 		if dir.IsDir() && wheelDigest.MatchString(strings.TrimPrefix(dir.Name(), npmCachePrefix)) {
-			path := filepath.Join(parent, dir.Name())
-			err := c.settle(ctx, path, true, io.Discard)
-			if errors.Is(err, errEmptyBuildCustody) && !replayGrant.IsZero() {
-				// A power loss could leave the renamed installer journal empty.
-				// Only the runtime can establish exit without a supervisor ID.
-				step := filepath.Join(path, stepFile)
-				proof, ok := run.(interface {
-					PriorBootBuildExited(context.Context, string, time.Time) bool
-				})
-				if ok && proof.PriorBootBuildExited(ctx, step, replayGrant) {
-					err = os.Remove(step)
-				}
-			}
-			if err != nil {
+			if err := c.settle(ctx, filepath.Join(parent, dir.Name()), true, logs); err != nil {
 				return err
 			}
 		}

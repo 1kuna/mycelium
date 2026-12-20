@@ -279,7 +279,7 @@ func queueRole(args []string) error {
 		}
 	}
 	if memberDir == "" {
-		plain, err := net.Listen("tcp", n.Listen)
+		plain, err := listenQueue(ctx, n.Listen, net.Listen)
 		if err != nil {
 			return err
 		}
@@ -287,7 +287,7 @@ func queueRole(args []string) error {
 		go serve(plain)
 	}
 	if n.JoiningListen != "" {
-		l, err := net.Listen("tcp", n.JoiningListen)
+		l, err := listenQueue(ctx, n.JoiningListen, net.Listen)
 		if err != nil {
 			return err
 		}
@@ -318,6 +318,25 @@ func queueRole(args []string) error {
 			return errUpgraded
 		}
 		return err
+	}
+}
+
+// The service manager can start the queue before DHCP assigns its address.
+// Keep the same process through that gap so it cannot exhaust the restart burst.
+func listenQueue(ctx context.Context, address string, listen func(string, string) (net.Listener, error)) (net.Listener, error) {
+	for first := true; ; first = false {
+		listener, err := listen("tcp", address)
+		if !errors.Is(err, syscall.EADDRNOTAVAIL) {
+			return listener, err
+		}
+		if first {
+			fmt.Fprintln(os.Stderr, "myce queue: waiting for the configured network address:", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
 	}
 }
 

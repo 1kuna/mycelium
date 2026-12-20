@@ -2,12 +2,38 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
 )
+
+func TestQueueListenerWaitsOnlyForAddressAssignment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		bind := func(network, address string) (net.Listener, error) {
+			attempts++
+			if attempts < 8 {
+				return nil, &net.OpError{Op: "listen", Net: network, Err: syscall.EADDRNOTAVAIL}
+			}
+			return nil, syscall.EADDRINUSE
+		}
+		if _, err := listenQueue(t.Context(), "192.0.2.1:1", bind); !errors.Is(err, syscall.EADDRINUSE) || attempts != 8 {
+			t.Fatalf("bind after delayed address assignment: %d attempts, %v", attempts, err)
+		}
+		ctx, stop := context.WithCancel(t.Context())
+		attempts = 0
+		stop()
+		if _, err := listenQueue(ctx, "192.0.2.1:1", bind); !errors.Is(err, context.Canceled) || attempts != 1 {
+			t.Fatalf("shutdown during bind: %d attempts, %v", attempts, err)
+		}
+	})
+}
 
 func TestQueueCheckFileStoreUsesStartupValidation(t *testing.T) {
 	for _, tc := range []struct {

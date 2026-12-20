@@ -3,8 +3,10 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -300,7 +302,7 @@ func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
 		}
 	}
 	writePlan()
-	r := &Runner{}
+	r := &Runner{cfg: Config{StateRoot: t.TempDir()}}
 	boot := time.Now().Add(time.Minute)
 	check := func(want bool) {
 		t.Helper()
@@ -308,6 +310,30 @@ func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
 			t.Fatalf("exit proof = %v, want %v", got, want)
 		}
 	}
+	check(false)
+	id, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	attest := func(bootID string) {
+		t.Helper()
+		data, err := os.ReadFile(planPath(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"boot_id": bootID, "granted": grant, "step": step, "plan_sha256": fmt.Sprintf("%x", sha256.Sum256(data)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(r.cfg.StateRoot, "verified-installer-exit"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attest("different-boot")
+	check(false)
+	attest(strings.TrimSpace(string(id)))
 	check(true)
 	if r.priorBuildExited(t.Context(), groups, step, grant, grant.Add(time.Second)) {
 		t.Fatal("accepted a same-boot journal")
@@ -322,15 +348,31 @@ func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
 		}
 		check(state == "0")
 	}
+	other := filepath.Join(groups, "attempt-env-unattributed-0")
+	if err := os.Mkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "cgroup.events"), []byte("populated 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.RemoveAll(other); err != nil {
+		t.Fatal(err)
+	}
 	p.KernelGroup = false
 	writePlan()
+	check(false)
+	attest(strings.TrimSpace(string(id)))
 	check(false)
 	p.KernelGroup = true
 	p.Dirs.Root = t.TempDir()
 	writePlan()
+	attest(strings.TrimSpace(string(id)))
 	check(false)
 	p.Dirs.Root = root
 	writePlan()
+	attest(strings.TrimSpace(string(id)))
+	check(true)
 	if err := os.WriteFile(step, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}

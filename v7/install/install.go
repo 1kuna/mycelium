@@ -587,7 +587,6 @@ func (s Setup) UnitText() string {
 	log := filepath.Join(filepath.Dir(s.Config()), "service.log")
 	if s.OS == "linux" {
 		extra := ""
-		restartSec := 1
 		if s.Role == "worker" {
 			// The worker runs in the unit's "worker" subgroup and puts each
 			// attempt in a cgroup beside it. Stopping or restarting the worker
@@ -596,9 +595,6 @@ func (s Setup) UnitText() string {
 			extra = "Delegate=memory cpu io\nDelegateSubgroup=worker\nKillMode=process\nTimeoutStopSec=45s\n"
 		}
 		if s.Role == "queue" {
-			// The user manager can start before DHCP assigns the listener's
-			// address. Stay below systemd's five starts per ten seconds.
-			restartSec = 5
 			// Weight, not a bandwidth cap, puts the queue's commits ahead of
 			// workers sharing its disk. A cap parks the worker's dirty data in
 			// throttled writeback, and on ext4 every journal commit, the
@@ -612,8 +608,8 @@ func (s Setup) UnitText() string {
 		if s.Node.UnitEnv != "" {
 			extra += "EnvironmentFile=" + strings.ReplaceAll(s.Node.UnitEnv, "%", "%%") + "\n"
 		}
-		return fmt.Sprintf("[Unit]\nDescription=Mycelium %s\nAfter=network-online.target\n\n[Service]\nExecStart=%q %s --config %q\nRestart=on-failure\nRestartSec=%d\n%s\n[Install]\nWantedBy=default.target\n",
-			s.Role, s.Binary(), s.command(), s.Config(), restartSec, extra)
+		return fmt.Sprintf("[Unit]\nDescription=Mycelium %s\nAfter=network-online.target\n\n[Service]\nExecStart=%q %s --config %q\nRestart=on-failure\nRestartSec=1\n%s\n[Install]\nWantedBy=default.target\n",
+			s.Role, s.Binary(), s.command(), s.Config(), extra)
 	}
 	// SuccessfulExit implies RunAtLoad. A personal machine, which its owner's
 	// switch starts, doesn't start at login and restarts only after a crash.

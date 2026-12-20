@@ -1478,6 +1478,27 @@ for a settled grant the worker no longer reports. Verify the release in
 the queue before removing the file. This procedure never needs to signal an
 attempt or change the queue database directly.
 
+## Recover an empty private installer journal after a Linux reboot
+
+An interrupted installation can leave an empty `.myce-build-step.json`
+on older workers. Keep the attempt reserved while investigating. Verify
+the previous and current boots in the host journal, the original private
+grant, the worker installation and its managed cgroup containment.
+Require independent evidence that the installer ran before the reboot,
+the attempt never started its payload, and no tree or mount still uses
+the directory. Keep custody if any evidence is uncertain.
+
+For that exact grant, publish one owner-only JSON object atomically at
+`<worker-state>/verified-installer-exit` outside the attempt tree. Set
+`boot_id` to the current kernel boot ID, `granted` to the original
+grant timestamp from the worker record, `step` to the absolute empty
+journal path and `plan_sha256` to the SHA-256 of the adjacent
+`.myce-plan.json`. The worker checks the evidence on its regular
+reconciliation pass, including all live installer groups. A running
+installer or ambiguous kernel evidence defers recovery. Normal queue
+reconciliation controls replay and release. Verify both the attempt
+outcome and cleanup receipts before removing the evidence file.
+
 ## Native cleanup custody
 
 If an installed worker retains a finished native attempt after a transient process
