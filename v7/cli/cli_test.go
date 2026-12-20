@@ -1400,12 +1400,17 @@ func TestPortableNativeBuild(t *testing.T) {
 	if err := os.MkdirAll("app/util", 0755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Mkdir("lib", 0755); err != nil {
+		t.Fatal(err)
+	}
 	for name, data := range map[string]string{
 		"report job.c":      "#include <stdio.h>\nint main(int argc, char **argv) { puts(argv[1]); }",
 		"reduce.cu":         "int main() {}",
 		"package.json":      `{"main":"./analysis"}`,
 		"app/package.json":  `{"main":"main.js"}`,
 		"app/main.js":       "throw Error()",
+		"lib/package.json":  `{"main":"missing.js"}`,
+		"lib/index.js":      "require('node:fs')",
 		"app/util/index.js": "require('node:path')",
 		"package-lock.json": `{"lockfileVersion":3}`,
 		".python-version":   "3.12\n",
@@ -1489,6 +1494,10 @@ await import('https://example.org/private')`,
 	resolve("node", "app/util")
 	if !slices.Equal(discovery.Observed.Files, []string{"app/util/index.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"node:path"}) {
 		t.Fatalf("Node directory index: %+v", discovery)
+	}
+	resolve("node", "lib")
+	if !slices.Equal(discovery.Observed.Files, []string{"lib/index.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"node:fs"}) {
+		t.Fatalf("Node package index fallback: %+v", discovery)
 	}
 	for _, name := range []string{"./count", "./unbuffered"} {
 		spec := resolve(name)

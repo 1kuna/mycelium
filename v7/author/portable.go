@@ -315,20 +315,26 @@ func nodeEntry(name, archive string, files map[string]bool, inputs map[string]st
 			return file, nil
 		}
 	}
-	base := dir
+	index := func(base string) string {
+		return find(path.Join(base, "index"), ".js", ".json", ".node")
+	}
 	if manifest := path.Join(dir, "package.json"); files[manifest] {
 		main, err := nodeMain(archive, manifest)
 		if err != nil {
 			return "", err
 		}
 		if main != "" {
-			base = path.Join(dir, main)
+			base := path.Join(dir, main)
 			if file := find(base, "", ".js", ".json", ".node"); file != "" {
+				return file, nil
+			}
+			if file := index(base); file != "" {
 				return file, nil
 			}
 		}
 	}
-	if file := find(path.Join(base, "index"), ".js", ".json", ".node"); file != "" {
+	// Node still tries the package's own index if a declared main is missing.
+	if file := index(dir); file != "" {
 		return file, nil
 	}
 	return "", fmt.Errorf("Node entry for %s missing from frozen source, check package.json and Git export rules", dir)
