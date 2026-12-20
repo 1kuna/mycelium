@@ -1,12 +1,29 @@
 """Keep a shared chat model resident across an async workflow's dispatches."""
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from math import ceil
+from weakref import WeakKeyDictionary
 
 import aiohttp
 from aiohttp import ClientError, web
 
 from .serving import ADMISSION_HEADER, REQUEST_SECONDS, WORKFLOW_HEADER
+
+
+# Long responses and admission waits can occupy every connection past
+# lease expiry. All workflows using a connector leave one for control.
+_turn_limits = WeakKeyDictionary()
+
+
+def _turn_capacity(connector):
+    limits = [limit for limit in (connector.limit, connector.limit_per_host) if limit]
+    if not limits:
+        return nullcontext()
+    if min(limits) == 1:
+        raise ValueError("Workflow chat needs two HTTP connections for turns and lease renewal.")
+    if connector not in _turn_limits:
+        _turn_limits[connector] = asyncio.Semaphore(min(limits) - 1)
+    return _turn_limits[connector]
 
 
 class Workflow:
@@ -112,11 +129,18 @@ async def deployment(client, model, context, *, base_url="/v1", headers=None):
 
 @asynccontextmanager
 async def complete(client, payload, workflow=None, *, lease=None):
+    if workflow is not None and lease is None:
+        lease = workflow.key
+    capacity = _turn_capacity(client.connector) if workflow else nullcontext()
+    async with capacity, _admit(client, payload, workflow, lease) as reply:
+        yield reply
+
+
+@asynccontextmanager
+async def _admit(client, payload, workflow, lease):
     context = payload["context"]
     base_url = workflow.base_url if workflow else "/v1"
     auth = workflow.authorization if workflow else {}
-    if workflow is not None and lease is None:
-        lease = workflow.key
     row = await deployment(client, payload["model"], context, base_url=base_url, headers=auth)
     on_demand = workflow is not None or row.get("on_demand") is True
     if on_demand or row.get("state") in {"not_loaded", "released", "loading"}:

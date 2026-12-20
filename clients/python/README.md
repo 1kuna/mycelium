@@ -162,9 +162,12 @@ When you pass a `Path`, the client reads each job or pipeline stage's
 `environment.lock_file` and its companions relative to the YAML file.
 Mappings and YAML strings must carry their own environment files.
 
-- For [shared chat](../../docs/services.md#readiness), send the model name
-  to `POST /v1/chat/completions`. Mycelium loads the model on demand. On
-  HTTP 503 `not_ready`, wait the `Retry-After` interval and retry the full turn.
+- For [shared chat](../../docs/services.md#shared-inference-for-a-workflow),
+  open one `mycelium.workflow.Workflow` per model and use
+  `async with scope.chat(messages, context=262144) as reply` for each turn.
+  The client renews the lease and waits for admission. On direct v8 HTTP
+  requests, retry a 503 after `Retry-After` only when the gateway returns
+  `X-Mycelium-Admission: waiting`.
 - For general interactive jobs, `client.submit(job, replicas=N)` requests
   all-or-nothing admission of identical copies of a preemptible job with a
   `submission_key`. A copy may wait for lower-priority work to release its

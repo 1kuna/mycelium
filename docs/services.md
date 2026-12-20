@@ -277,14 +277,16 @@ async def run_workflow(base_url, api_key, model, prompts):
                 async with scope.chat(messages, context=262144) as reply:
                     return await reply.json()
 
-            return await asyncio.gather(*(ask(text) for text in prompts))
+            return await asyncio.gather(*(ask(text) for text in prompts), return_exceptions=True)
 ```
 
+The example returns one reply or exception per prompt, in input order.
 `scope.chat` waits for admission and retries a 503 only when the gateway
 confirms the turn is still waiting. It uses the gateway's measured turn
 budget. For streaming, pass `stream=True` and read `reply.content` through
 `[DONE]` inside the request scope. Finish all turns before leaving the
-workflow. The coordinator renews the lease between dispatches.
+workflow. The client reserves one connection for lease renewal. Use the
+default connector or allow at least two connections to the gateway.
 
 Other clients can use the same base URL and key with `scope.headers`.
 For example, pass `extra_headers=scope.headers` to an OpenAI chat request

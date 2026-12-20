@@ -29,6 +29,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.status = 200
         self.reply_model = None
         self.leases = []
+        self.lease_seconds = 120
+        self.renewed = asyncio.Event()
         self.scope_ids = []
         self.waits = []
         self.function = dict(name="mcp__catalog__find", arguments='{"id": 3}')
@@ -45,7 +47,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.leases.append(request.method)
             if request.method == "DELETE":
                 return web.Response(status=204)
-            return web.json_response(dict(id="batch", expires_in=120))
+            if request.method == "PUT":
+                self.renewed.set()
+            key = "batch" if self.leases.count("POST") == 1 else "next"
+            return web.json_response(dict(id=key, expires_in=self.lease_seconds))
 
         async def chat(request):
             payload = await request.json()
@@ -72,7 +77,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         gateway = web.Application()
         gateway.router.add_get("/v1/deployments", ready)
         gateway.router.add_post("/v1/workflows", lease)
-        gateway.router.add_delete("/v1/workflows/batch", lease)
+        gateway.router.add_put("/v1/workflows/{key}", lease)
+        gateway.router.add_delete("/v1/workflows/{key}", lease)
         gateway.router.add_post("/v1/chat/completions", chat)
         self.gateway = gateway
         client = TestClient(TestServer(gateway))
@@ -552,11 +558,42 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     async with scope.chat(messages, context=262144):
                         self.fail("uncertain delivery")
                 self.assertEqual(len(self.calls), 2)
+                deferred = scope.chat(messages, context=262144)
             self.assertEqual(self.leases, ["POST", "DELETE"])
             with self.assertRaisesRegex(RuntimeError, "closed or expired"):
                 async with scope.chat(messages, context=262144):
                     self.fail("closed workflow")
+            async with scope:
+                with self.assertRaisesRegex(ValueError, "expired"):
+                    async with deferred:
+                        self.fail("request crossed into a new workflow")
             self.assertEqual(len(self.calls), 2)
+
+    async def test_workflow_renews_under_connection_pressure(self):
+        from aiohttp import ClientSession, TCPConnector
+        from mycelium.workflow import Workflow
+
+        self.lease_seconds = 6
+        async with ClientSession(connector=TCPConnector(limit_per_host=2)) as client:
+            async with Workflow(client, self.base_url, "fixture-caller", self.row["model"]) as scope:
+                messages = [dict(role="user", content="long turn")]
+                async with scope.chat(messages, context=262144) as reply:
+                    await reply.read()
+                self.renewed.clear()
+
+                async def stream():
+                    async with scope.chat(messages, context=262144, stream=True) as reply:
+                        await reply.read()
+
+                # Hold every available stream open until a renewal gets through.
+                turns = asyncio.gather(stream(), stream())
+                try:
+                    await asyncio.wait_for(self.renewed.wait(), 4)
+                finally:
+                    self.frames.put_nowait(None)
+                    self.frames.put_nowait(None)
+                    await asyncio.wait_for(turns, 2)
+                self.assertEqual(len(self.calls), 3)
 
     async def test_no_implicit_retries(self):
         for on_demand in (False, True):
