@@ -1280,6 +1280,17 @@ class QualificationTests(unittest.TestCase):
         for group in score["groups"].values():
             self.assertEqual((group["completed"], group["wins"], group["known_length_wins"]), (20, 10, 20))
             self.assertEqual(group["known_length_errors"]["p90"], 0)
+        for invalid in (float("nan"), float("inf")):
+            # A valid chosen route cannot turn a missing comparison into a win.
+            bad = [(a, dict(r, elapsed_us=dict(r["elapsed_us"], b=invalid))) for a, r in turns]
+            with self.subTest(elapsed=invalid), self.assertRaisesRegex(ValueError, "elapsed"):
+                replay(training, bad)
+            with patch.dict(turns[0][0]["routes"]["b"], wait_us=invalid), self.assertRaisesRegex(ValueError, "arrival"):
+                replay(training, turns)
+            with patch.dict(training[1], decode_us=invalid), self.assertRaisesRegex(ValueError, "training"):
+                replay(training, turns)
+            with patch.dict(turns[0][1], output_tokens=invalid), self.assertRaisesRegex(ValueError, "output"):
+                replay(training, turns)
         # The predicted completion for A remains accurate while B finishes much earlier.
         for factor, expected in ((None, False), (1 / 3, False), (.99, True)):
             paired = []

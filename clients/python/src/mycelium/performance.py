@@ -273,8 +273,6 @@ def _replay_curves(training):
     for row in training:
         if row["id"] in seen:
             raise ValueError("repeated training turn")
-        if any(row[k] <= 0 for k in ("prompt_tokens", "output_tokens", "prefill_us", "decode_us")):
-            raise ValueError("invalid training sample")
         seen.add(row["id"])
         target, features = _target_features(row["bucket"])
         cell = row.get("workload", (row["prompt_tokens"], row["output_tokens"]))
@@ -283,6 +281,9 @@ def _replay_curves(training):
         turn.setdefault("features", features)
         turn.setdefault("first_us", row["prefill_us"])
         turn.setdefault("elapsed_us", turn["first_us"] + row["decode_us"])
+        if any(not 0 < turn[k] < inf for k in ("prompt_tokens", "output_tokens", "prefill_us",
+                                               "decode_us", "first_us", "elapsed_us")):
+            raise ValueError("invalid training sample")
         cells[target, row["route"], tuple(turn["features"]), cell].append(turn)
     curves = defaultdict(list)
     for (target, route, _, cell), rows in cells.items():
@@ -306,7 +307,8 @@ def replay(training, holdout, *, output_lengths=None):
     groups = {(size, shared): [] for size in ("short", "long") for shared in (False, True)}
     for arrival, result in holdout:
         budget = arrival.get("budget")
-        if (budget is not None and (type(budget) is not int or budget <= 0)) or arrival["prompt_tokens"] <= 0:
+        if ((budget is not None and (type(budget) is not int or budget <= 0))
+                or not 0 < arrival["prompt_tokens"] < inf):
             raise ValueError("invalid arrival")
         if arrival["id"] in seen:
             raise ValueError("holdout overlaps training or repeats a turn")
@@ -316,7 +318,7 @@ def replay(training, holdout, *, output_lengths=None):
         _, profile = profile.with_history(arrival.get("model", target), lengths)
         estimates = {}
         for route, setup in arrival["routes"].items():
-            if setup["wait_us"] < 0 or setup["setup_us"] < 0:
+            if not (0 <= setup["wait_us"] < inf and 0 <= setup["setup_us"] < inf):
                 raise ValueError("invalid arrival costs")
             cost = frozen.get((target, route))
             if cost and profile.fits(cost):
@@ -338,8 +340,10 @@ def replay(training, holdout, *, output_lengths=None):
         # Only now read outcomes. The oracle-length replay is diagnostic.
         actual = result["elapsed_us"]
         observed = actual.get(choice)
-        if any(v is not None and v <= 0 for v in actual.values()):
+        if any(v is not None and not 0 < v < inf for v in actual.values()):
             raise ValueError("invalid elapsed time")
+        if result.get("output_tokens") is not None and not 0 <= result["output_tokens"] < inf:
+            raise ValueError("invalid output count")
         paired = len(arrival["routes"]) >= 2 and all(actual.get(r) for r in arrival["routes"])
         error = known = inf
         win = oracle_win = False
