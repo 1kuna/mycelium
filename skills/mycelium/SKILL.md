@@ -22,6 +22,7 @@ Check that one `coverage` entry in `GET /v1/models` covers the whole window and 
 | One-off using tools already on the workers | `myce run --wait -- COMMAND ARGS` |
 | v8 preview, clean Git project without an adapter | `myce run --portable --wait -- COMMAND ARGS` sends committed source and detects project locks and native builds. Preview requirements and live targets with `myce run --resolve -- COMMAND ARGS` |
 | Existing project, from its root | `myce run --wait` for its default or sole entry, or `myce run --wait --entry NAME` to select an entry |
+| Job file | `myce spec check --resolve job.yaml` then `myce submit job.yaml`. Set `environment.lock_file` relative to the job file. For local inputs add `--files-from DIR` to both commands |
 | Project or script without an entry | [Create one with `myce init`](setup-project.md#try-a-fresh-project-on-a-laptop) |
 
 A one-off runs in an empty job directory and is CPU-only by default. Use an entry for project files or dependencies. Entries normally send committed Git `HEAD` with the project's lock and output declarations. [Runnable examples](references/quickstart.md) · [Inputs, arguments and pieces](references/submit.md)

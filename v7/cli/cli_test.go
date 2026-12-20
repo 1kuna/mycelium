@@ -1835,11 +1835,40 @@ func TestResolveBatchInputsBeforeUpload(t *testing.T) {
 		reject("inputs: {data: outside}", "escapes")
 	}
 	write(filepath.Join(root, "private-source"), "abc")
-	write("job.yaml", job+"inputs: {data: private-source}")
+	const locked = "inputs: {data: private-source}\nenvironment: {python: '3.12', lock_file: requirements.txt}"
+	write(filepath.Join(root, "requirements.txt"), "different input root")
+	reject(locked, "missing requirements.txt")
+	reject(strings.Replace(locked, "requirements.txt", "../requirements.txt", 1), "lock_file")
+	if err := os.Symlink(root, "outside"); err == nil {
+		reject(strings.Replace(locked, "requirements.txt", "outside/requirements.txt", 1), "lock_file")
+	}
+	if err := os.Mkdir("uv.lock", 0700); err != nil {
+		t.Fatal(err)
+	}
+	reject(strings.Replace(locked, "requirements.txt", "uv.lock", 1), "regular file")
+	write("package-lock.json", "{}")
+	reject("environment: {backend: npm, lock_file: package-lock.json}", "missing package.json")
+	write("requirements.txt", strings.Repeat("a", (1<<20)+1))
+	reject(locked, "exceeds 1 MiB")
+	if len(f.requests) != 0 {
+		t.Fatalf("invalid batch reached the queue: %v", f.requests)
+	}
+	const lock = "anyio==4.8.0\n"
+	write("requirements.txt", lock)
+	write("job.yaml", job+locked)
 	if _, err, code := runCLI(t, url, "", resolve...); code != 0 || len(f.blobs) != 0 || len(f.jobs) != 0 || f.bodies[contract.RouteResolve] == "" || strings.Contains(f.bodies[contract.RouteResolve], "private-source") {
 		t.Fatalf("read-only resolve: %s %v", err, f.requests)
 	}
 	if _, err, code := runCLI(t, url, "", submit...); code != 0 || f.jobs[jobID] == nil || f.jobs[jobID].Spec.Files["data"].SizeBytes != 3 {
 		t.Fatalf("mapped submit: %s", err)
+	}
+	var resolved adviceRequest
+	if err := json.Unmarshal([]byte(f.bodies[contract.RouteResolve]), &resolved); err != nil || resolved.Spec == nil {
+		t.Fatalf("resolve request missing spec: %v", err)
+	}
+	for _, spec := range []*contract.Spec{resolved.Spec, &f.jobs[jobID].Spec} {
+		if got := spec.Environment.Files; len(got) != 1 || string(got["requirements.txt"]) != lock {
+			t.Fatalf("did not freeze the job's lock: %q", got)
+		}
 	}
 }

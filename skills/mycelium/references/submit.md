@@ -153,10 +153,11 @@ Without an environment the command uses the worker's installed tools; list
 them in `needs.tools` so placement skips machines without them. For exact
 versions, use a lock. `myce init` picks up `pixi.lock` or `uv.lock`.
 
-A relative `lock_file` is read from the project root (the folder holding
-`.mycelium/`) and uploaded with its companion (`pixi.toml`, `pyproject.toml`
-or `package.json`). The queue freezes both into the job, so later edits need
-a new run. Each file is limited to 1 MiB.
+Entries resolve `lock_file` from the project root (the folder holding
+`.mycelium/`). For `myce submit`, place it beside the job file or in a
+subdirectory, even when `--files-from` points elsewhere. Mycelium freezes
+the lock and its companions (`pixi.toml`, `pyproject.toml` or `package.json`)
+into the job, so later edits need a new run. Each file is limited to 1 MiB.
 
 ```sh
 # env/pixi.toml and env/pixi.lock come from `pixi lock` in your project.

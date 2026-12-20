@@ -177,20 +177,28 @@ func LockFiles(backend, lockFile string) ([]string, error) {
 // attachLock reads a relative inline lock and its companions from the
 // project root; an npm lock may bring its Pixi Node layer (both files).
 func attachLock(e *environment, root string) error {
-	if e.LockFile == "" || filepath.IsAbs(e.LockFile) || e.Files != nil {
+	if e.LockFile == "" || e.Files != nil {
 		return nil
+	}
+	if !filepath.IsLocal(e.LockFile) {
+		return errors.New("environment.lock_file must be a relative path inside the project or job directory")
 	}
 	names, err := LockFiles(e.Backend, e.LockFile)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(filepath.Join(root, e.LockFile))
+	project, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer project.Close()
+	dir := filepath.Dir(e.LockFile)
 	files := map[string][]byte{}
-	read := func(n string, optional bool) (bool, error) {
-		b, err := os.ReadFile(filepath.Join(dir, n))
+	read := func(n string, optional bool) error {
+		b, err := readLockFile(project, filepath.Join(dir, n))
 		switch {
 		case optional && errors.Is(err, os.ErrNotExist):
-			return false, nil
+			return nil
 		case errors.Is(err, os.ErrNotExist):
 			action := "restore the file or correct environment.lock_file"
 			switch n {
@@ -199,34 +207,49 @@ func attachLock(e *environment, root string) error {
 			case "pixi.lock":
 				action = "run pixi lock beside pixi.toml or correct environment.lock_file"
 			}
-			return false, fmt.Errorf("missing %s: %s", filepath.Join(filepath.Dir(e.LockFile), n), action)
-		case err == nil && len(b) > maxDocument:
-			err = errors.New("exceeds 1 MiB")
+			return fmt.Errorf("missing %s: %s", filepath.Join(dir, n), action)
 		}
 		if err != nil {
-			return false, fmt.Errorf("environment.lock_file %s: %s: %w", e.LockFile, n, err)
+			return fmt.Errorf("environment.lock_file %s: %s: %w", e.LockFile, n, err)
 		}
 		files[n] = b
-		return true, nil
+		return nil
+	}
+	var findings []error
+	for _, n := range names {
+		if err := read(n, false); err != nil {
+			findings = append(findings, err)
+		}
 	}
 	if e.Backend == "npm" {
-		var findings []error
-		for _, n := range append(names, "pixi.lock", "pixi.toml") {
-			if _, err := read(n, true); err != nil {
+		for _, n := range []string{"pixi.lock", "pixi.toml"} {
+			if err := read(n, true); err != nil {
 				findings = append(findings, err)
-			}
-		}
-		e.Files = files
-		return errors.Join(findings...)
-	} else {
-		for _, n := range names {
-			if _, err := read(n, false); err != nil {
-				return err
 			}
 		}
 	}
 	e.Files = files
-	return nil
+	return errors.Join(findings...)
+}
+
+func readLockFile(project *os.Root, name string) ([]byte, error) {
+	info, err := project.Stat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("expected a regular file")
+	}
+	f, err := project.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxDocument+1))
+	if len(data) > maxDocument {
+		return nil, errors.New("exceeds 1 MiB")
+	}
+	return data, err
 }
 
 // identify resolves the source and inputs and derives the default key.

@@ -17,9 +17,11 @@ environment: {backend: pixi, lock_file: pixi.lock}                # Pixi (with p
 environment: {backend: npm, lock_file: package-lock.json}         # npm (with package.json)
 ```
 
-The file name must be exactly one of those. A **relative** path, with
-`myce run --entry`, is read from the project root and uploaded
-with its companion. The queue freezes the submitted bytes into the job.
+Use one of these filenames. Entries resolve `lock_file` from the project
+root. For `myce spec check --resolve` and `myce submit`, jobs and pipeline
+stages resolve it from the directory containing the job file. Keep the lock
+and its companions inside that directory. `--files-from` sets the base for
+`inputs` only. The queue freezes the submitted bytes into the job.
 Each file is limited to 1 MiB. Optional
 `platforms: [cpu, cuda]` limits which platforms the environment serves.
 
