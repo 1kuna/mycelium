@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 import json
+from math import ceil
 import os
 from pathlib import Path
 import secrets
@@ -344,7 +345,12 @@ async def complete(client, payload, workflow=None):
             except RuntimeError:
                 raise ValueError("Batch workflow expired. Start a fresh batch.") from None
         if on_demand:
-            headers["Prefer"] = "wait=5"
+            # Keep our place behind long generations for the full admission
+            # budget. The gateway caps this at its own startup deadline.
+            remaining = ceil(deadline - loop.time())
+            if remaining <= 0:
+                raise web.HTTPServiceUnavailable()
+            headers["Prefer"] = f"wait={remaining}"
         async with client.post("/v1/chat/completions", headers=headers, json=payload,
                                allow_redirects=False) as reply:
             if reply.status == 200:

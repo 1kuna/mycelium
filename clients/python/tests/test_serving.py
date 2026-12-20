@@ -503,6 +503,7 @@ class QualificationTests(unittest.TestCase):
         from copy import deepcopy
         import hashlib
         import tarfile
+        import time
         import urllib.request
         from mycelium import Client
         from mycelium.qualification import QualificationStore, digest, sidecar_command
@@ -643,6 +644,17 @@ class QualificationTests(unittest.TestCase):
         self.assertNotIn("needle", json.dumps(recipes))
         self.assertEqual(len(recipes[recipe]["receipt"]["rounds"]), 9)
         asyncio.run(self.serve_approved(reopened, recipe, plan))
+        # Final release can precede filesystem cleanup. A delayed heartbeat
+        # must not strand the transferred result as an unconfirmed exit.
+        from mycelium.qualification_run import _directory_changes
+        attempts = custody.parent / "attempts"
+        deadline = time.monotonic() + 15
+        with _directory_changes(attempts) as changed:
+            while any(attempts.iterdir()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not changed(remaining):
+                    self.fail(f"unreleased attempt trees: {list(attempts.iterdir())}")
+        self.assertEqual(list((custody.parent / "preserved").glob("*.json")), [])
 
     async def serve_approved(self, store, recipe, plan):
         """Use the sealed grid through discovery, staging, relay and handback."""

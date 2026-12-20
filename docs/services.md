@@ -147,7 +147,8 @@ above the approved window returns HTTP 422 `context_too_large` with
 substituting another model.
 
 Send `Prefer: wait=5` to let the gateway wait up to five seconds for
-admission. The agent sends this automatically on demand. The gateway caps
+admission. The agent requests its remaining time budget so it keeps its
+place behind long generations. The gateway caps
 the wait at its startup timeout and keeps up to 8 MiB of waiting request
 bodies in memory across callers. The first compatible waiter gets the
 next free slot. Resident-only requests skip the wait. The wait ends at

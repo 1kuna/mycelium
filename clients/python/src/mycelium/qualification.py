@@ -940,7 +940,7 @@ class QualificationStore:
         return generation, eligible
 
     def serving_routes(self, scope, model, context, classes, *, project, concurrency=1,
-                       allowed_machines=None, expected=None, machines=None, turn=None, preview=None):
+                       allowed_machines=None, expected=None, machines=None, turn=None, preview=None, occupied=()):
         """Rank one model recipe per witnessed card. Availability is advisory.
 
         classes maps (inventory fingerprint, ordered device fingerprints) to a
@@ -1018,7 +1018,8 @@ class QualificationStore:
                           max_context=max_context, available=0)
 
         if preview and turn:
-            enabled = [r for r in choices if r["availability"]["enabled"]]
+            enabled = [r for r in choices if r["availability"]["enabled"]
+                       and (r["machine"], r["device"]) not in occupied]
             for route in enabled:
                 record = recipes[route["recipe"]]
                 route["placement_cost"] = _placement_cost(route, record, turn)

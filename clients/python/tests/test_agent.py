@@ -30,6 +30,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.reply_model = None
         self.leases = []
         self.scope_ids = []
+        self.waits = []
         self.function = dict(name="mcp__catalog__find", arguments='{"id": 3}')
         self.content = ""
         self.frames = asyncio.Queue()
@@ -48,6 +49,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
         async def chat(request):
             payload = await request.json()
+            self.waits.append(request.headers.get("Prefer"))
             if scope := request.headers.get("X-Mycelium-Workflow"):
                 self.scope_ids.append(scope)
                 if len(self.scope_ids) == 1:
@@ -494,6 +496,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                          ("local/Other", 64000, "medium"))
 
     async def test_on_demand_session_can_outgrow_resident_or_use_another_card(self):
+        from mycelium.serving import REQUEST_SECONDS
+
         self.row.update(model="local/Other", state="loaded", on_demand=True, resident_context=32000)
         self.body.update(model="local/Other", max_output_tokens=80000)
         for resident_context in (32000, 128000):
@@ -501,6 +505,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.send("/alternate")).status, 200)
             pin, payload = self.calls[-1]
             self.assertIsNone(pin)
+            self.assertEqual(self.waits[-1], f"wait={REQUEST_SECONDS}")
             self.assertEqual((payload["context"], payload["max_tokens"]), (64000, 64000))
 
     async def test_gateway_cannot_substitute_model(self):

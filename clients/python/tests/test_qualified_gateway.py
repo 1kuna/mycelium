@@ -541,6 +541,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await asyncio.wait_for(queued_turn, 2)).status, 200)
                 self.assertEqual(seen, ["first", "second", "third"])
                 self.assertEqual(len(self.submissions), 1)
+                self.client.preview_replicas.assert_called_once()
                 self.assertEqual((await self.status(http))[0]["requests_waiting"], 0)
 
     async def test_wait_budget_includes_custody_recheck_but_ends_before_generation(self):

@@ -271,10 +271,11 @@ class QualifiedGateway:
             raise Refusal(503, "execution_proof_unavailable", "cannot verify current execution probes") from None
         return classes
 
-    def routes(self, model, context, *, expected=None, machines=None, turn=None):
+    def routes(self, model, context, *, expected=None, machines=None, turn=None, occupied=()):
         return self.store.serving_routes(self.scope, model, context, self.classes(),
                                          project=self.project, allowed_machines=self.allowed,
-                                         expected=expected, machines=machines, turn=turn, preview=self.preview)
+                                         expected=expected, machines=machines, turn=turn,
+                                         preview=self.preview, occupied=occupied)
 
     def preview(self, routes):
         """Ask about all eligible recipes before selecting one to upload."""
@@ -610,7 +611,8 @@ class QualifiedGateway:
             raise Refusal(503, "model_not_loaded", "model reload is paused by the operator")
 
         try:
-            routes = await asyncio.to_thread(self.routes, model, context, turn=turn)
+            occupied = {card for card, pool in self.cards.items() if pool in compatible and pool.live()}
+            routes = await asyncio.to_thread(self.routes, model, context, turn=turn, occupied=occupied)
         except Refusal as exc:
             limit = exc.details.get("max_context", 0)
             if exc.details["code"] == "no_qualified_recipe" and 0 < limit < context:
