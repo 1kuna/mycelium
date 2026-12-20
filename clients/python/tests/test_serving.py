@@ -2706,7 +2706,6 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_witnesses_qualified_sidecar_before_it_can_serve(self):
         from mycelium.qualified_gateway import QualifiedGateway
-        from mycelium.serving import stage
 
         # The dev queue simulates cards. Substitute only the approved recipe
         # and engine, keeping real worker reports, HTTPS and both launch gates.
@@ -2717,19 +2716,28 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
                                                         probes=["fake"], artifacts="fake")))
         gateway = QualifiedGateway(self.client, args, "caller")
         gateway.store.serving_models = lambda scope: {"demo": 4096}
+        machines = await asyncio.to_thread(self.client.status, sections="machines")
+        inventory = next(m["inventory"] for m in machines["machines"] if m["id"] == "fake-1")
+        card = next(d for d in inventory["devices"] if d["id"] == "fake:0")
+        quote = dict(version=2, rows=[dict(machine="fake-1", inventory=inventory["fingerprint"],
+                                          device=card["id"], fingerprint=card["fingerprint"], variant=0,
+                                          host_peers=0, device_peers=0, low_us=1000, high_us=2000)])
         cost = dict(warm=[dict(features=["chat", "stream"])],
                     turn_budget=dict(first_us=1_000_000, token_us=50_000, grace_us=15_000_000))
         route = dict(machine="fake-1", device="fake:0", generation=gateway.store.generation,
                      slots=2, window=4096, request=dict(model="demo", context=4096),
                      target="a" * 64, recipe="b" * 64, cost=cost,
-                     availability=dict(enabled=True, ready=True))
+                     placement_cost=quote, host_costs=[cost], availability=dict(enabled=True, ready=True))
         gateway.routes = lambda *a, **kw: [route]
+        reason = "architecture: simulated device fixture"
+        self.spec["needs"]["gpu"] = dict(devices=[card["id"]])
         self.spec.update(exclusive_device=True, allowed_machines=["fake-1"],
-                         requirement_reasons={"host": "architecture: simulated device fixture"})
-        gateway.staged_job = lambda route, key: stage(self.client, self.spec, args.job.parent,
-                                                     args.origin, args.cert, key, qualified=True)
+                         requirement_reasons={"host": reason, "device": reason})
+        gateway.artifact_map.write_text("{}")
+        gateway.store.stage_serving_artifacts = lambda route, paths: self.spec
         await self.launch(gateway=gateway)
-        self.assertEqual((await self.chat("load"))[0], 503)
+        status, reply = await self.chat("load")
+        self.assertEqual((status, reply["error"]["code"]), (503, "not_ready"))
         pool, = gateway.pools()
         self.assertEqual(pool.requested, 1)
         await asyncio.wait_for(pool.ready(), timeout=30)
@@ -2737,6 +2745,9 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([status for status, _ in turns], [200, 200])
         self.assertEqual([body["choices"][0]["message"]["content"] for _, body in turns], ["left", "right"])
         self.assertEqual({body["id"] for _, body in turns}, pool.published)
+        running = await asyncio.to_thread(self.client.get, turns[0][1]["id"])
+        self.assertEqual(running["replica_host_limit"], 1)
+        self.assertNotIn("placement_cost", running["spec"])
         await pool.release()
 
     async def test_reclaim(self):
