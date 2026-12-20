@@ -1084,7 +1084,7 @@ async def handoff(pools):
 
 
 @contextlib.asynccontextmanager
-async def maintain(lock, pools, wake, *, interval=None):
+async def maintain(lock, pools, wake, *, interval=None, refresh=None):
     async def run():
         loop = asyncio.get_running_loop()
         period = min(30, pools()[0].idle) if interval is None else interval
@@ -1107,6 +1107,8 @@ async def maintain(lock, pools, wake, *, interval=None):
                 if periodic:
                     with contextlib.suppress(OSError, RuntimeError, web.HTTPServiceUnavailable):
                         await handoff(pools())
+                    if refresh:
+                        refresh()
                     next_check = loop.time() + period
 
     task = asyncio.create_task(run())

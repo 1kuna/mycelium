@@ -135,8 +135,10 @@ when available. The queue checks the grant again against current demand,
 rank, resource reserves and exclusive card use. Send independent
 conversations as separate requests. [Workflow scopes](#shared-inference-for-a-workflow),
 [readiness](#readiness), and [resident-only turns](#resident-only-turns)
-use the same endpoints and headers. A retry can move a queued load to a
-newly available card. If every suitable card is occupied, a different model
+use the same endpoints and headers. While callers wait, the gateway
+rechecks capacity during maintenance. An unstarted load can move to a
+newly available card once the queue confirms the new grant and withdraws
+the old one. If every suitable card is occupied, a different model
 can reclaim an idle chat engine. A workflow can upgrade its own idle engine
 for a larger window. Active turns and other workflow leases protect a load.
 Clients that omit `context` use the largest ready window, or the largest

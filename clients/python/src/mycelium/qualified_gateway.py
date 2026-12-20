@@ -238,6 +238,7 @@ class WaitingTurn:
     turn: TurnProfile
     size: int
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    replan: bool = False
 
     def fits(self, pool):
         return (self.model == pool.model and (self.context or 1) <= pool.route["window"]
@@ -369,7 +370,8 @@ class QualifiedGateway:
             card = route["machine"], route["device"]
             pool = self.cards[card] = QualifiedPool(self, state)
             await pool.expire(restoring=True)
-        async with maintain(self.lock, self.pools, self.wake, interval=min(30, self.args.idle_seconds)):
+        async with maintain(self.lock, self.pools, self.wake, interval=min(30, self.args.idle_seconds),
+                            refresh=self.refresh_capacity):
             yield
 
     async def shutdown(self, app):
@@ -682,6 +684,18 @@ class QualifiedGateway:
         for waiter in self.waiting.values():
             waiter.changed.set()
 
+    def refresh_capacity(self):
+        # A queued launch can lose its worker or gain a faster peer without
+        # a relay event. Reconsider one caller per compatible request group
+        # on the existing maintenance pass, keeping everyone in FIFO order.
+        seen = set()
+        for waiter in self.waiting.values():
+            group = waiter.model, waiter.context, waiter.turn.features
+            if group not in seen:
+                seen.add(group)
+                waiter.replan = True
+                waiter.changed.set()
+
     def next_for(self, pool):
         task = asyncio.current_task()
         for other, waiter in self.waiting.items():
@@ -745,7 +759,8 @@ class QualifiedGateway:
                 while admission is None and waiter:
                     await waiter.changed.wait()
                     waiter.changed.clear()
-                    admission = await self.admit(body, turn, context, workflow, pins, retry=True)
+                    replan, waiter.replan = waiter.replan, False
+                    admission = await self.admit(body, turn, context, workflow, pins, retry=not replan)
         except asyncio.TimeoutError:
             if not wait:
                 raise

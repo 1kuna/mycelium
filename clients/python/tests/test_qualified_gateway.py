@@ -942,6 +942,40 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((await self.chat(http)).status, 200)
                     await next(pool for pool in gateway.pools() if winner in pool.published).retire(winner)
 
+    async def test_waiting_turn_moves_when_capacity_returns_without_a_second_request(self):
+        self.args.idle_seconds = 1  # also sets the maintenance interval
+        for machine in self.machines:
+            machine["sample"]["free_cpus"] = 0
+        async with self.server() as (gateway, http):
+            published = asyncio.Queue()
+            original = gateway.publish_load
+
+            async def publish(load, pool, key):
+                await original(load, pool, key)
+                published.put_nowait(next(iter(pool.published)))
+
+            gateway.publish_load = publish
+            scope = await (await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).json()
+            headers = dict(AUTH, Prefer="wait=8", **{WORKFLOW_HEADER: scope["id"]})
+            turn = asyncio.create_task(self.chat(http, headers=headers))
+            try:
+                first = await asyncio.wait_for(published.get(), 2)
+                self.assertEqual(self.jobs[first]["state"], "queued")
+                spare = next(m for m in self.machines if m["id"] != self.jobs[first]["machine"])
+                spare["sample"]["free_cpus"] = 2
+                second = await asyncio.wait_for(published.get(), 3)
+                self.assertEqual(self.jobs[first]["state"], "cancelled")
+                self.assertEqual(self.jobs[second]["machine"], spare["id"])
+                self.assertEqual((await self.launch(gateway, http, second)).status, 204)
+                async with self.worker(gateway, http, second):
+                    response = await asyncio.wait_for(turn, 2)
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual((await response.json())["messages"], BODY["messages"])
+                self.assertEqual(len(self.submissions), 2)
+            finally:
+                turn.cancel()
+                await asyncio.gather(turn, return_exceptions=True)
+
     async def test_requeued_grant_can_use_spare_without_withdrawing_previous_attempt(self):
         async with self.server() as (gateway, http):
             self.assertEqual((await self.chat(http)).status, 503)
