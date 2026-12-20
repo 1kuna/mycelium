@@ -91,6 +91,16 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 		report.Findings = append(report.Findings, finding(err))
 	}
 	job := previewJob(s)
+	// Plain variants share one lock. Explain an unavoidable private install
+	// once, without echoing the submitter's package sources or credentials.
+	if job.Ephemeral && len(variants) != 0 && variants[0].Extension == "" {
+		r := variants[0].Environment
+		if r != nil && r.ImageKey == "" && !r.PublicPackages && len(r.Files["requirements.txt"]) != 0 {
+			if why := publicWheelFinding(*r); why != "" {
+				report.Notes = append(report.Notes, "Each attempt installs privately because "+why+". To prepare before a grant on workers with isolated builds, specify the Python version and pin every package with a SHA-256 hash.")
+			}
+		}
+	}
 	if len(s.Reference) != 0 {
 		job.Work = s.ComparisonWork()
 		job.Inputs = contract.InputKeys(s.Files, s.SharedInputs, s.ModelSnapshots)
@@ -687,13 +697,20 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			// worker's selected image, including sidecar environments.
 			if len(recipes) > 0 {
 				h.Prepared = "ready"
-				for i, selected := range portabilityRecipes(vt.ForInventory(m.Inventory)) {
+				chosen := vt.ForInventory(m.Inventory)
+				for i, selected := range portabilityRecipes(chosen) {
 					key := recipes[i].Key
-					if slices.Contains(m.Ready, selected.Key) {
+					switch {
+					case !chosen.ReusesRecipe(&selected, job.Ephemeral, &m):
+						h.Builds[key] = "attempt"
+						h.Prepared = "prepares each attempt"
+					case slices.Contains(m.Ready, selected.Key):
 						h.Builds[key] = "ready"
-					} else {
+					default:
 						h.Builds[key] = "absent"
-						h.Prepared = "builds on first use"
+						if h.Prepared == "ready" {
+							h.Prepared = "builds on first use"
+						}
 					}
 				}
 			}

@@ -643,7 +643,7 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 			return contract.Unknown
 		}
 	}
-	prepared := contract.Prepared(v, m.Ready)
+	prepared := v.Prepared(input.Ephemeral, &m)
 	if s := exact.setupTimes(prepared)[m.Inventory.Fingerprint]; s.known() {
 		return staging + secs(s.mean())
 	}

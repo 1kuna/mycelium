@@ -208,8 +208,11 @@ func portabilitySummary(r env.PortabilityReport) string {
 				if len(h.DeviceChecks) == 0 && h.Qualification != "not needed" {
 					state += ", " + h.Qualification
 				}
-				if h.Prepared == "builds on first use" {
+				switch h.Prepared {
+				case "builds on first use":
 					state += ", build pending"
+				case "prepares each attempt":
+					state += ", " + h.Prepared
 				}
 			}
 			for _, id := range slices.Sorted(maps.Keys(h.DeviceChecks)) {

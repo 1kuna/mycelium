@@ -203,7 +203,7 @@ func (p *pass) opportunities(j, candidate *job, m *machine) []opportunity {
 		for vi, source := range j.v.Variants {
 			target := contract.ExecutionTarget{OS: kind.OS, Arch: kind.Arch, Platform: platform}
 			v := ported(source, target)
-			e := coldEstimate(&v, m)
+			e := coldEstimate(j.v, v, m)
 			on := m
 			if platform != "cpu" {
 				on, _ = m.withDiskRoom(j.v, v)

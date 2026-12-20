@@ -284,7 +284,7 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &b
 		return r
 	}
-	r.prepare = !contract.Prepared(*r.v, m.v.Ready)
+	r.prepare = !r.v.Prepared(j.v.PrivateSetup(), m.v)
 	return r
 }
 
@@ -1011,10 +1011,13 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 		}
 		return e
 	}
-	return coldEstimate(&j.v.Variants[vi], m)
+	return coldEstimate(j.v, j.v.Variants[vi], m)
 }
 
-func coldEstimate(v *contract.Variant, m *machine) contract.Estimate {
+func coldEstimate(j *contract.JobView, v contract.Variant, m *machine) contract.Estimate {
+	if !j.LegacyPlan {
+		v = v.ForInventory(m.v.Inventory)
+	}
 	host, device := v.DeclaredMemory(m.v.Inventory.KindFor(v.Target).MemoryLayout)
 	e := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1, Cores: float64(v.CPUCores),
 		SaveTime: contract.Unknown, PeakHost: host, PeakCard: device}
@@ -1029,7 +1032,7 @@ func coldEstimate(v *contract.Variant, m *machine) contract.Estimate {
 	if e.DeclaredHost {
 		e.HostSource = contract.MemoryDeclared
 	}
-	if !contract.Prepared(*v, m.v.Ready) {
+	if !v.Prepared(j.PrivateSetup(), m.v) {
 		e.Setup = contract.Unknown
 	}
 	return e

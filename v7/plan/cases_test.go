@@ -458,6 +458,17 @@ func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID {
 		t.Fatalf("unused warm route did not start: %+v", p)
 	}
+	private := j
+	private.Ephemeral = true
+	p = planChecked(t, snapshot([]contract.MachineView{warm}, private))
+	if st := startOf(p, j.ID); st == nil || !st.Prepare {
+		t.Fatalf("a private install cannot attach the retained job's recipe: %+v", st)
+	}
+	private.LegacyPlan = true
+	p = planChecked(t, snapshot([]contract.MachineView{warm}, private))
+	if st := startOf(p, j.ID); st == nil || st.Prepare {
+		t.Fatalf("legacy grant changed during replay: %+v", st)
+	}
 	j.Refused = map[string]int{warm.ID: 1}
 	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
 	if st := startOf(p, j.ID); st != nil || p.Prewarm[cold.ID] != j.Variants[0].Environment {

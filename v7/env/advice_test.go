@@ -238,6 +238,59 @@ func TestVerifiedCardCosts(t *testing.T) {
 	t.Run("same model with sharing", func(t *testing.T) { verifiedCardCosts(t, true) })
 }
 
+func TestPrivateEnvironmentSetup(t *testing.T) {
+	view := fleet()
+	view.Machines = view.Machines[:1]
+	m := &view.Machines[0]
+	m.Inventory.Fingerprint = "worker"
+	s := contract.Spec{Project: "p", WorkerData: contract.WorkerDataEphemeral,
+		Environment: contract.Environment{LockFile: "requirements.txt", Python: "3.12",
+			Files: map[string][]byte{"requirements.txt": []byte("--extra-index-url https://packages.example.org/simple\nidna==3.10\n")}},
+		Reference: contract.FileManifest{"result": {SHA256: strings.Repeat("d", 64)}}}
+	variants, err := Variants(s, nil)
+	if err != nil || len(variants) != 1 {
+		t.Fatalf("variants: %v %v", variants, err)
+	}
+	v := variants[0]
+	m.Ready = []string{v.Environment.Key} // a retained job built the same lock
+	view.Estimator = learn.Build(nil, []contract.Observation{{
+		At: view.At, Work: s.ComparisonWork(), Machine: m.ID, Platform: m.Inventory.Kind,
+		Variant: contract.VariantKeyOn(v, m.Inventory.Kind), Outcome: contract.OutcomeAccepted,
+		Fingerprint: m.Inventory.Fingerprint, Run: 3 * time.Second, Setup: 820 * time.Second,
+		Comparison: contract.Comparison{Matched: true, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
+	}}, view.At)
+	body, _ := json.Marshal(resolveRequest{Spec: s})
+	raw, err := Resolve(t.Context(), body, view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := raw.(ResolveReport)
+	r := report.Targets[0]
+	if !r.Eligible || r.ReadyCost == nil {
+		t.Errorf("missing measured private route: %+v", r)
+	} else if *r.ReadyCost != 823 {
+		t.Errorf("private install plus run cost %gs, want 823s", *r.ReadyCost)
+	}
+	if len(report.Notes) != 1 || !strings.Contains(report.Notes[0], "SHA-256") || strings.Contains(report.Notes[0], "packages.example.org") {
+		t.Errorf("want a private, actionable setup note, got %q", report.Notes)
+	}
+	raw, err = Portability(t.Context(), body, view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := raw.(PortabilityReport).Targets[0].Hosts[0]
+	if h.Prepared != "prepares each attempt" || h.Builds[v.Environment.Key] != "attempt" {
+		t.Errorf("unexpected cache credit: %+v", h)
+	}
+	// An exact default-registry pin can still acquire verified wheels
+	// after grant. Never recommend changing a usable lock.
+	s.Environment.Files["requirements.txt"] = []byte("idna==3.10\n")
+	body, _ = json.Marshal(resolveRequest{Spec: s})
+	if raw, err = Resolve(t.Context(), body, view); err != nil || len(raw.(ResolveReport).Notes) != 0 {
+		t.Errorf("unexpected reuse warning: %v %v", raw, err)
+	}
+}
+
 func TestVerifiedSetupCost(t *testing.T) {
 	view := fleet()
 	view.Machines = view.Machines[:1]

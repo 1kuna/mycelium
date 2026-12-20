@@ -1888,6 +1888,10 @@ func TestStartupCleansAcknowledgedReceipts(t *testing.T) {
 func TestProjectPortability(t *testing.T) {
 	root := project(t)
 	t.Chdir(root)
+	if err := os.WriteFile("requirements.txt", []byte("idna==3.10\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, root)
 	adapter := `project: example
 entries:
   report:
@@ -1895,6 +1899,7 @@ entries:
   train:
     run: {command: ["true"]}
     needs: {platform: cuda}
+    environment: {lock_file: requirements.txt, python: "3.12"}
   verify:
     run: {command: [sh, -c, echo verify]}
 `
@@ -1908,6 +1913,7 @@ entries:
 	live := m
 	live.ID, live.Off = "online-host", ""
 	live.Inventory.ToolsAsked = []string{"zip"}
+	live.Inventory.StorageRole = contract.NoRetainedData
 	var rejectTrain atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/portability" {
@@ -1933,7 +1939,7 @@ entries:
 	defer server.Close()
 	out, stderr, code := runCLI(t, server.URL, "", "portability", "--all", "--summary")
 	if code != 0 || !strings.HasPrefix(out, "report, verify  linux/amd64/cpu") || !strings.Contains(out, "train  linux/amd64/cuda") ||
-		strings.Count(out, "uncovered") != 2 || strings.Count(out, "offline") != 2 || strings.Contains(out, m.ID) {
+		!strings.Contains(out, "prepares each attempt") || strings.Count(out, "uncovered") != 2 || strings.Count(out, "offline") != 2 || strings.Contains(out, m.ID) {
 		t.Fatalf("exit %d: %s %s", code, out, stderr)
 	}
 	out, stderr, code = runCLI(t, server.URL, "", "portability", "--all", "--json")

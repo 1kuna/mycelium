@@ -229,6 +229,11 @@ dependencies to full commits and use a SHA-256 pin on each archive. In
 Workers with `no-retained-data` build each recipe inside the attempt.
 The reuse rules below apply to workers that retain data.
 
+Check `myce spec check --resolve --files-from . job.yaml` before a long
+private install. Its notes flag requirements that force a fresh install
+on every attempt. A matching lock in another job's cache only saves
+setup time if the worker can share it under this job's data policy.
+
 Workers with isolated build support prepare frozen recipes before a grant.
 Source builds and private packages reuse images within the project. Public
 wheel recipes use shared images.

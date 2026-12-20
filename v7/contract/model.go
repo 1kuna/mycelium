@@ -638,22 +638,29 @@ func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
 	return !j.Recheck && v.Extension != "" && v.Cards == 1 && slices.Contains(ready, FailedKey(v)+"/"+id)
 }
 
-// Prepared reports a variant that needs no environment build or
-// qualification check on a machine whose Ready list is ready.
-func Prepared(v Variant, ready []string) bool {
-	if v.MissingEnvironment(ready) != nil {
-		return false
-	}
-	return v.Extension == "" || slices.Contains(ready, ReadyKey(v))
+// ReusesRecipe is the boundary between an attempt-owned install and a
+// retained recipe. Only the latter can use a Ready key or share build space.
+func (v Variant) ReusesRecipe(r *EnvironmentRecipe, ephemeral bool, m *MachineView) bool {
+	return m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
 }
 
-// MissingEnvironment is the first absent recipe, in main and sidecar order.
-func (v Variant) MissingEnvironment(ready []string) *EnvironmentRecipe {
-	if v.Environment != nil && v.Environment.Key != "" && !slices.Contains(ready, v.Environment.Key) {
+// Prepared reports that this launch needs no build or qualification.
+func (v Variant) Prepared(ephemeral bool, m *MachineView) bool {
+	if v.missingEnvironment(ephemeral, m, m.Ready) != nil {
+		return false
+	}
+	return v.Extension == "" || slices.Contains(m.Ready, ReadyKey(v))
+}
+
+func (v Variant) missingEnvironment(ephemeral bool, m *MachineView, ready []string) *EnvironmentRecipe {
+	missing := func(r *EnvironmentRecipe) bool {
+		return !slices.Contains(ready, r.Key) || !v.ReusesRecipe(r, ephemeral, m)
+	}
+	if v.Environment != nil && v.Environment.Key != "" && missing(v.Environment) {
 		return v.Environment
 	}
 	for i := range v.SidecarEnvironments {
-		if r := &v.SidecarEnvironments[i]; !slices.Contains(ready, r.Key) {
+		if r := &v.SidecarEnvironments[i]; missing(r) {
 			return r
 		}
 	}
@@ -780,7 +787,7 @@ func (v Variant) MissingBeforeGrant(ephemeral bool, m *MachineView, ready []stri
 		return nil
 	}
 	if !ephemeral || !(v.UsesIsolatedImages() || v.UsesWheelImages()) {
-		return v.MissingEnvironment(ready)
+		return v.missingEnvironment(ephemeral, m, ready)
 	}
 	missingImage := func(r *EnvironmentRecipe) bool {
 		return (r.LockedWheels() || r.IsolatedImage()) && !slices.Contains(ready, r.Key)
@@ -870,6 +877,7 @@ type EstimateInput struct {
 	Work, MemoryWork          WorkKey
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
+	Ephemeral                 bool
 }
 
 // TransferHints combines the reported cache and recent producer outputs
@@ -889,7 +897,7 @@ func (m *MachineView) TransferHints() map[string]bool {
 // EstimateInput prices known files even if a model has no declared size.
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
-	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork}
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Ephemeral: j.PrivateSetup()}
 	d := j.SetupDisk
 	if !j.PriceInputs || d == nil {
 		return input
@@ -1163,6 +1171,9 @@ func (s *Spec) StagingDisk(pagedBytes uint64, dependencies FileManifest, setup *
 	d.InputBytes = max(inputs, d.InputBytes)
 	return d
 }
+
+// Old plan records used the worker's entire ready list for setup credit.
+func (j *JobView) PrivateSetup() bool { return j.Ephemeral && !j.LegacyPlan }
 
 // VariantForInventory preserves the all-platform estimate during legacy replay.
 func (j *JobView) VariantForInventory(v Variant, inv Inventory) Variant {

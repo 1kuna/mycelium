@@ -1,9 +1,6 @@
 package plan
 
-import (
-	"mycelium/v7/contract"
-	"slices"
-)
+import "slices"
 
 // Compare the work that can start after either placement. The first rank
 // that can start in only one replay decides. Counting lost routes equates
@@ -212,7 +209,7 @@ func (p *pass) indexShadow() {
 				if !r.open() || r.missing != nil {
 					continue
 				}
-				r.prepare = !contract.Prepared(*r.v, m.v.Ready)
+				r.prepare = !r.v.Prepared(j.v.PrivateSetup(), m.v)
 				j.shadow = append(j.shadow, r)
 				room := p.shadowRoom[m]
 				if room == nil {
