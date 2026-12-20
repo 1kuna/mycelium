@@ -124,7 +124,10 @@ core_tests() {
   local latency='^TestMember(TickControlTurnLatency|DueTimerAfterPlanUsesFinishedIndex)$'
   step core-latency go_tests -vet=off -run "$latency" ./v7/core
   step core-members go_tests -vet=off -run '^TestMember' -skip "$latency" ./v7/core
-  step core-other go_tests -vet=off -skip '^Test(Command|Member)' ./v7/core
+  # Reading returned-member history alone took 34 minutes under -race.
+  step core-returned go_tests -vet=off -run '^TestReturnedMember' ./v7/core
+  step core-retention go_tests -vet=off -run '^Test(Detached|Retention)' ./v7/core
+  step core-other go_tests -vet=off -skip '^Test(Command|Member|ReturnedMember|Detached|Retention)' ./v7/core
 }
 other_packages() {
   local packages=() package
