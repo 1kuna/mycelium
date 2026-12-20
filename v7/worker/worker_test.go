@@ -2199,17 +2199,18 @@ func (r *installerRecoveryRunner) PriorBootBuildExited(_ context.Context, step s
 }
 
 func TestRestartReplaysPrivateAttemptWithoutLegacyInstallerLogs(t *testing.T) {
-	t.Run("installer", func(t *testing.T) { restartPrivateInstall(t, false) })
-	t.Run("extension setup", func(t *testing.T) { restartPrivateInstall(t, true) })
+	for _, stage := range []string{"installer", "extension setup", "local qualification"} {
+		t.Run(stage, func(t *testing.T) { restartPrivateInstall(t, stage) })
+	}
 }
 
-func restartPrivateInstall(t *testing.T, setup bool) {
+func restartPrivateInstall(t *testing.T, stage string) {
 	h := newHarness(t)
 	h.cycle()
 	l := *start(ref1, func(l *contract.Launch) {
 		l.WorkerData = contract.WorkerDataEphemeral
 		l.Variant.Environment = &contract.EnvironmentRecipe{}
-		l.Check = setup
+		l.Check = stage == "extension setup"
 	}).Launch
 	dirs := attemptDirs(h.root, "job-1-1")
 	if err := makeDirs(dirs); err != nil {
@@ -2220,13 +2221,16 @@ func restartPrivateInstall(t *testing.T, setup bool) {
 	if err := os.WriteFile(logPath, []byte(private), 0600); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Ref: ref1, Session: h.w.session, Launch: l, Dirs: dirs, Granted: h.clock.Now(), PrivateData: true, JournalsQualification: setup}
+	rec := record{Ref: ref1, Session: h.w.session, Launch: l, Dirs: dirs, Granted: h.clock.Now(), PrivateData: true, JournalsQualification: true}
 	if err := writeRecord(h.root, rec); err != nil {
 		t.Fatal(err)
 	}
 	step := filepath.Join(privateEnvironmentRoot(dirs), "envs-v2", strings.Repeat("a", 64), ".myce-build-step.json")
-	if setup {
+	switch stage {
+	case "extension setup":
 		step = filepath.Join(environmentViewsRoot(dirs), ".myce-build-step.json")
+	case "local qualification":
+		step = filepath.Join(qualificationRoot(dirs), ".myce-build-step.json")
 	}
 	if err := os.MkdirAll(filepath.Dir(step), 0700); err != nil {
 		t.Fatal(err)
