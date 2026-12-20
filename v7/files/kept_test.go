@@ -177,6 +177,48 @@ func (f *fleet) publish(machine string, data []byte) contract.FileRef {
 
 const lent = 1 << 30
 
+func TestKeepDuringStagingSharesOneTransfer(t *testing.T) {
+	f := newFleet(t)
+	f.join("producer", lent, false)
+	w := f.join("reader", lent, false)
+	ref := f.publish("producer", pattern(1<<20))
+	served := f.q.store.index.served.Load()
+	ctx := t.Context()
+	// The holdings reporter must stay responsive while the job owns the miss.
+	path, _, err := w.stager.file(ctx, ref, t.TempDir(), func(tmp string) error {
+		reported := make(chan struct{})
+		go func() {
+			w.keeper.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{ref}})
+			close(reported)
+		}()
+		select {
+		case <-reported:
+		case <-time.After(2 * time.Second):
+			t.Fatal("holdings reply blocked on an input transfer")
+		}
+		return w.stager.t.Get(ctx, ref, tmp)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "kept copy", func() bool {
+		w.keeper.mu.Lock()
+		defer w.keeper.mu.Unlock()
+		return len(w.keeper.fetching) == 0
+	})
+	if sent := f.q.store.index.served.Load() - served; sent != ref.SizeBytes {
+		t.Fatalf("origin served %d bytes for a %d byte file", sent, ref.SizeBytes)
+	}
+	cached, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, err := os.Stat(keptPath(w.cache, ref.SHA256))
+	if err != nil || !os.SameFile(cached, kept) {
+		t.Fatalf("kept copy does not share the staged file: %v", err)
+	}
+}
+
 // A result is safe as soon as its producer is asked to keep the bytes it
 // already has: the queue's store sends nothing for the second copy.
 func TestAResultIsKeptTwiceWithNothingSent(t *testing.T) {

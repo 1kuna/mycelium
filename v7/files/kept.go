@@ -176,16 +176,24 @@ func (k *Keeper) check(ref contract.FileRef) {
 	k.changed.Store(true)
 }
 
-// link keeps a file the cache already holds, without copying it.
+// link handles a cache hit synchronously. If a job is filling the cache,
+// let the background fetch wait for it instead of blocking the reporter.
 func (k *Keeper) link(ref contract.FileRef) (bool, error) {
+	lock := k.s.keyLock(contract.FileKey(ref))
+	if !lock.TryLock() {
+		return false, nil
+	}
+	defer lock.Unlock()
+	return k.linkLocked(ref)
+}
+
+// Both names must be checked under the same lock as a staging miss.
+func (k *Keeper) linkLocked(ref contract.FileRef) (bool, error) {
 	kept := keptPath(k.s.root, ref.SHA256)
 	if info, err := os.Lstat(kept); err == nil && info.Size() == ref.SizeBytes {
 		return true, nil
 	}
 	key := contract.FileKey(ref)
-	lock := k.s.keyLock(key)
-	lock.Lock()
-	defer lock.Unlock()
 	cached := filepath.Join(k.s.root, key)
 	if info, err := os.Stat(cached); err != nil || info.Size() != ref.SizeBytes {
 		return false, nil
@@ -205,35 +213,24 @@ func (k *Keeper) link(ref contract.FileRef) (bool, error) {
 // fetch downloads a file from a machine that holds it, verified and synced
 // before the kept name appears, then shares the bytes with the cache.
 func (k *Keeper) fetch(ctx context.Context, ref contract.FileRef) error {
+	key := contract.FileKey(ref)
+	lock := k.s.keyLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if done, err := k.linkLocked(ref); done || err != nil {
+		return err
+	}
 	ctx = WithBackground(ctx)
-	release, err := k.s.reserveFile(ctx, k.s.root, "tmp/keep/data", uint64(ref.SizeBytes))
-	if err != nil {
-		return err
-	}
-	defer release()
-	work, err := os.MkdirTemp(filepath.Join(k.s.root, "tmp"), "keep-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(work)
-	tmp := filepath.Join(work, "data")
-	if err := k.s.t.Get(ctx, ref, tmp); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0o444); err != nil {
-		return err
-	}
 	kept := keptPath(k.s.root, ref.SHA256)
-	if err := os.Rename(tmp, kept); err != nil {
+	if err := k.s.installFile(ctx, ref, kept, k.s.fromQueue(ctx, ref)); err != nil {
 		return err
 	}
 	if err := localfs.SyncParent(kept); err != nil {
 		return err
 	}
-	key := contract.FileKey(ref)
-	lock := k.s.keyLock(key)
-	lock.Lock()
-	defer lock.Unlock()
 	if err := os.Link(kept, filepath.Join(k.s.root, key)); err != nil && !errors.Is(err, os.ErrExist) {
 		log.Printf("files: kept %s is not in the cache: %v", ref.SHA256, err)
 	}

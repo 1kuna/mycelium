@@ -551,28 +551,33 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 	}
 	s.moved.misses.Add(1)
 	start := time.Now()
-	release, err := s.reserveFile(s.content(ctx, key), s.root, "tmp/file/data", uint64(ref.SizeBytes))
-	if err != nil {
-		return "", 0, err
-	}
-	defer release()
-	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "file-")
-	if err != nil {
-		return "", 0, err
-	}
-	defer os.RemoveAll(work) // includes the transfer's .myce-part on error
-	tmp := filepath.Join(work, "data")
-	if err := fetch(tmp); err != nil {
-		return "", 0, err
-	}
-	if err := os.Chmod(tmp, 0o444); err != nil {
-		return "", 0, err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := s.installFile(ctx, ref, path, fetch); err != nil {
 		return "", 0, err
 	}
 	s.read(ctx, key, time.Since(start), uint64(ref.SizeBytes))
 	return path, uint64(ref.SizeBytes), nil
+}
+
+// installFile publishes one verified copy under the caller's file key lock.
+func (s *Stager) installFile(ctx context.Context, ref contract.FileRef, path string, fetch func(string) error) error {
+	release, err := s.reserveFile(s.content(ctx, contract.FileKey(ref)), s.root, "tmp/file/data", uint64(ref.SizeBytes))
+	if err != nil {
+		return err
+	}
+	defer release()
+	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "file-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work) // includes the transfer's .myce-part on error
+	tmp := filepath.Join(work, "data")
+	if err := fetch(tmp); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o444); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // read teaches the sweep what a shared cache entry is worth. A fetch ahead
