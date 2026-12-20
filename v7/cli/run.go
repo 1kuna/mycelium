@@ -59,6 +59,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	resolve := f.Bool("resolve", false, "check a portable project command against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
+	qualify := f.Bool("qualify", false, "repeat a safe command on each unverified live target and compare with --reference")
 	references := map[string]string{}
 	f.Func("reference", "require exact result against a local OUTPUT=FILE (repeatable, implies --portable and --output)", func(value string) error {
 		dest, local, ok := strings.Cut(value, "=")
@@ -111,6 +112,12 @@ func run(ctx context.Context, s stdio, args []string) error {
 		inputs[dest] = local
 	}
 	waiting := *waitFlag || *summary || *outDir != ""
+	if *qualify {
+		if len(references) == 0 || *verified || *resolve || *outDir != "" || *idOnly || *detach || isSet(f, "notify") || isSet(f, "supersedes") {
+			return fail(exitUsage, "--qualify runs repeatable trials and waits for the results, use --reference OUTPUT=FILE with a safe test input")
+		}
+		*target = ""
+	}
 	if *resolve {
 		if waiting || *detach || *idOnly || isSet(f, "notify") || isSet(f, "key") || isSet(f, "supersedes") {
 			return fail(exitUsage, "--resolve checks a project command without submission, completion or recovery options")
@@ -185,7 +192,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			*project = ""
 		}
 		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project, References: references, VerifiedOnly: *verified,
-			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Discovery: &author.Discovery{}}
+			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Qualify: *qualify, Discovery: &author.Discovery{}}
 		sub, unlock, err := author.Portable(ctx, cmd, o)
 		if err != nil {
 			return err
@@ -198,6 +205,11 @@ func run(ctx context.Context, s stdio, args []string) error {
 				label += " (" + t.OS + "/" + t.Arch + ")"
 			}
 			return resolveSubmission(ctx, s, a, sub, false, label, cmd.Discovery)
+		}
+		if *qualify {
+			defer unlock()
+			applyPriority(&sub.Spec, o)
+			return qualifyCommand(ctx, s, a, sub, o.Key)
 		}
 		return submitEntry(ctx, s, a, sub, unlock, o, *target, waiting, *idOnly || *detach, *summary, *outDir)
 	}

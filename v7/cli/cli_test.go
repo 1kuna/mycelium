@@ -1006,6 +1006,22 @@ func TestPortableReference(t *testing.T) {
 	if _, _, code := call("measure.py", "--id-only"); code != 64 {
 		t.Fatal("accepted a reference included in the source archive")
 	}
+	credentialDir := filepath.Join(t.TempDir(), ".aws")
+	if err := os.Mkdir(credentialDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(credentialDir, "credentials"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "data")
+	if err := os.Symlink(credentialDir, alias); err == nil {
+		if _, diagnostic, code := call(filepath.Join(alias, "credentials"), "--id-only"); code != 64 || !strings.Contains(diagnostic, "credential") {
+			t.Fatalf("alias resolved to restricted reference: %d %q", code, diagnostic)
+		}
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--input", "item="+filepath.Join(alias, "credentials"), "--", "python3", "measure.py"); code != 64 || !strings.Contains(diagnostic, "credential") {
+			t.Fatalf("alias resolved to restricted input: %d %q", code, diagnostic)
+		}
+	}
 	for i, value := range []string{"answer-one", "answer-two"} {
 		if err := os.WriteFile(want, []byte(value), 0600); err != nil {
 			t.Fatal(err)
@@ -1033,6 +1049,68 @@ func TestPortableReference(t *testing.T) {
 			t.Fatalf("jobs=%d leaked=%t body=%s", jobs, leaked, body)
 		}
 	}
+}
+
+func TestPortableQualification(t *testing.T) {
+	f, _ := newFake(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	want := filepath.Join(t.TempDir(), "answer")
+	for _, name := range []string{"measure.py", want} {
+		if err := os.WriteFile(name, []byte("42"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitProject(t, dir)
+	var phase atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/resolve" {
+			f.ServeHTTP(w, r)
+			return
+		}
+		report := env.ResolveReport{ReferenceChecked: true}
+		for _, id := range []string{"gpu-0", "gpu-1", "offline"} {
+			route := env.ResolveTarget{Machine: "one", Target: contract.ExecutionTarget{Platform: "xpu"},
+				Devices: []string{id}, Revision: "image", Freshness: "fresh", Eligible: true, Comparison: "unverified"}
+			if phase.Load() > 0 {
+				route.Comparison = "matched"
+			}
+			if id == "offline" || phase.Load() == 2 {
+				route.Freshness = "stale"
+			}
+			if id == "gpu-0" && phase.Load() == 3 {
+				route.Comparison, route.Eligible = "mismatch", false
+			}
+			report.Targets = append(report.Targets, route)
+		}
+		send(w, report)
+	}))
+	defer server.Close()
+	run := func(wantCode int) {
+		t.Helper()
+		out, diagnostic, code := runCLI(t, server.URL, "", "run", "--qualify", "--gpu", "xpu", "--reference", "out="+want, "--", "python3", "measure.py")
+		if code != wantCode || len(f.jobs) != 2 {
+			t.Fatalf("qualification: %d jobs, exit %d: %s %s", len(f.jobs), code, diagnostic, out)
+		}
+	}
+	f.waitFailure = http.StatusInternalServerError
+	run(1)
+	f.waitFailure = 0
+	f.finish = func(j *contract.Job) {
+		j.State = contract.StateSucceeded
+		phase.Store(1)
+	}
+	run(0) // adopt both jobs after interrupted wait
+	run(0) // each card already has evidence
+	for _, job := range f.jobs {
+		if job.Spec.Needs.GPU == nil || len(job.Spec.Needs.GPU.Devices) != 1 || !slices.Equal(job.Spec.AllowedMachines, []string{"one"}) {
+			t.Fatalf("unbound qualification trial: %+v", job.Spec)
+		}
+	}
+	phase.Store(2)
+	run(1) // all matches are stale
+	phase.Store(3)
+	run(1) // another working card cannot hide a mismatch
 }
 
 func TestPortableNativeBuild(t *testing.T) {

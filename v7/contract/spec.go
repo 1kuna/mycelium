@@ -158,8 +158,8 @@ var SpecOmitted = []string{
 	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
-	"pipeline", "prepare_source", "profile_memory", "reason", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
-	"run", "shared_inputs", "size_hint", "supersedes", "targets", "wall_time",
+	"pipeline", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
+	"run", "shared_inputs", "size_hint", "supersedes", "targets", "verified_only", "wall_time",
 }
 
 type RunSpec struct {

@@ -83,6 +83,7 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 type PortableOptions struct {
 	References          map[string]string
 	VerifiedOnly        bool
+	Qualify             bool
 	Command, Outputs    []string
 	Project, GPU, Needs string
 	CPU                 int
@@ -108,6 +109,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if _, err := os.Lstat(filepath.Join(root, ".mycelium", "adapter.yaml")); !errors.Is(err, os.ErrNotExist) {
 		return contract.Submission{}, nil, refusal(64, "check .mycelium/adapter.yaml and use myce run --entry NAME to honor project settings")
 	}
+	o.Inputs = maps.Clone(o.Inputs)
 	if err := checkPortableArgs(command, o.Inputs); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
@@ -137,12 +139,12 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 				return contract.Submission{}, nil, refusal(64, "--reference requires a single result name and a local reference file")
 			}
 			local := under(root, file)
+			if err := cmd.Discovery.keepLocal(root, local, dest, o.Inputs); err != nil {
+				return contract.Submission{}, nil, refusal(64, "--reference: "+err.Error())
+			}
 			ref, err := identifyFile(ctx, local)
 			if err != nil {
 				return contract.Submission{}, nil, refusal(64, "--reference: cannot read the reference for "+dest)
-			}
-			if err := cmd.Discovery.keepLocal(root, local, dest, o.Inputs); err != nil {
-				return contract.Submission{}, nil, refusal(64, "--reference: "+err.Error())
 			}
 			e.Reference[dest], e.Outputs[dest] = ref, "results"
 		}
@@ -182,7 +184,43 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		sub, err := preview(ctx, root, p, o)
 		return sub, nil, err
 	}
+	if cmd.Qualify {
+		return trialInputs(ctx, root, p, o)
+	}
 	return lockSelected(ctx, root, p, o)
+}
+
+// Trials share one frozen snapshot and have independent queue keys. They
+// have no single job ID to record against the ordinary command's receipt.
+func trialInputs(ctx context.Context, root string, p selected, o contract.Overrides) (contract.Submission, func(), error) {
+	if o.Key != "" && !keyRule.MatchString(o.Key) {
+		return contract.Submission{}, nil, refusal(64, "entry_invalid: invalid submission key")
+	}
+	pl, err := newPlan(ctx, root, p, o)
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	key, err := pl.identify(ctx, "")
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	dir, err := os.MkdirTemp("", "myce-trials-")
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	release := func() { os.RemoveAll(dir) }
+	f, err := pl.freeze(ctx, dir, key)
+	if err != nil {
+		release()
+		return contract.Submission{}, nil, err
+	}
+	sub, err := stagedSubmission(dir, receipt{Spec: f.spec.contract(), Uploads: f.uploads})
+	if err != nil {
+		release()
+		return contract.Submission{}, nil, err
+	}
+	sub.Receipt = ""
+	return sub, release, nil
 }
 
 func lockSelected(ctx context.Context, root string, p selected, o contract.Overrides) (contract.Submission, func(), error) {

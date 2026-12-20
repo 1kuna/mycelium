@@ -47,11 +47,6 @@ func (p *pass) place(j *job) {
 		}
 		return
 	}
-	// Prefer routes with a matching reference while they are immediately
-	// usable. A first run elsewhere still has to pass the same result check.
-	if slices.ContainsFunc(routes, func(r *route) bool { return r.est.Comparison.Matched && r.startable() }) {
-		routes = slices.DeleteFunc(routes, func(r *route) bool { return !r.est.Comparison.Matched })
-	}
 	only := onlyCapableMachine(routes)
 	routes = preferIsolatedRoutes(routes)
 	open := gateShared(routes)
@@ -104,6 +99,12 @@ func (p *pass) place(j *job) {
 		}
 	}
 	if len(now) > 0 {
+		// First respect isolation, interactive reserves and protected starts.
+		// Only then prefer a route that already passed the result check.
+		if slices.ContainsFunc(now, (*route).matched) {
+			now = slices.DeleteFunc(now, func(r *route) bool { return !r.matched() })
+			wait = slices.DeleteFunc(wait, func(r *route) bool { return !r.matched() })
+		}
 		b, why := p.best(append(now, wait...))
 		if !b.startable() {
 			f, fwhy := p.best(now)

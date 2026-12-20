@@ -41,6 +41,9 @@ type ResolveReport struct {
 
 type ResolveTarget struct {
 	Comparison     string                   `json:"comparison,omitempty"`
+	Devices        []string                 `json:"devices,omitempty"`
+	Revision       string                   `json:"comparison_revision,omitempty"`
+	ReadyCost      *float64                 `json:"ready_cost_seconds,omitempty"`
 	DeviceIdentity string                   `json:"device_identity,omitempty"`
 	Machine        string                   `json:"machine"`
 	Target         contract.ExecutionTarget `json:"target"`
@@ -97,24 +100,14 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 			if !offers(m, vt.Target) {
 				continue
 			}
+			if report.ReferenceChecked {
+				report.compare(s, job, m, vt, v)
+				listed = true
+				continue
+			}
 			ok, why := admission(m, vt, job, v.Policy)
 			t := concrete(vt.Target, m)
 			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
-			if len(s.Reference) != 0 {
-				var evidence contract.Comparison
-				if v.Estimator != nil {
-					evidence = v.Estimator.Estimate(contract.EstimateInput{Work: job.Work}, vt, m).Comparison
-				}
-				target.Comparison = "unverified"
-				if evidence.Matched {
-					target.Comparison = "matched"
-				} else if evidence.Fingerprint != "" {
-					target.Comparison = "mismatch"
-				}
-				if why := evidence.Blocker(s.VerifiedOnly); why != "" && ok {
-					target.Eligible, target.Reason, ok = false, why, false
-				}
-			}
 			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 				for _, d := range m.Inventory.Devices {
 					if d.ID == s.Needs.GPU.Devices[0] {
@@ -138,6 +131,76 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 			Clears: "a machine with a fitting variant joins, or the spec is relaxed", Next: "read targets[].reason; add a variant or relax a requirement"}
 	}
 	return report, nil
+}
+
+func (report *ResolveReport) compare(s contract.Spec, job contract.JobView, m contract.MachineView, vt contract.Variant, view contract.View) {
+	var estimate contract.Estimate
+	if view.Estimator != nil {
+		estimate = view.Estimator.Estimate(contract.EstimateInput{Work: job.Work}, vt, m)
+	}
+	t := concrete(vt.Target, m)
+	for _, devices := range comparisonTargets(m, vt, job, estimate) {
+		selected := m
+		if len(devices) == 1 {
+			job.PinDevice = devices[0]
+		} else if len(devices) > 1 {
+			selected.Inventory.Devices = slices.DeleteFunc(slices.Clone(m.Inventory.Devices), func(d contract.Device) bool {
+				return !slices.Contains(devices, d.ID)
+			})
+		}
+		ok, why := admission(selected, vt, job, view.Policy)
+		target := ResolveTarget{Machine: m.ID, Target: t, Devices: devices, Freshness: freshness(m),
+			Eligible: ok, Reason: why, Revision: m.Inventory.ComparisonFingerprint(), Comparison: "unverified"}
+		evidence := estimate.Comparisons.For(devices)
+		if evidence.Matched {
+			target.Comparison = "matched"
+			if cost := estimate.T(0); cost != contract.Unknown {
+				seconds := cost.Seconds()
+				target.ReadyCost = &seconds
+			}
+		} else if evidence.Fingerprint != "" {
+			target.Comparison = "mismatch"
+		}
+		if why := evidence.Blocker(s.VerifiedOnly); why != "" && ok {
+			target.Eligible, target.Reason = false, why
+		}
+		report.Targets = append(report.Targets, target)
+		if target.Eligible {
+			report.Resolved = append(report.Resolved, m.ID+" "+t.OS+"/"+t.Arch+"/"+t.Platform)
+		}
+	}
+}
+
+// A trial can name a single card. The planner chooses a shard set. Show
+// only measured groups of the current width, or the untested route.
+func comparisonTargets(m contract.MachineView, v contract.Variant, j contract.JobView, e contract.Estimate) [][]string {
+	if v.Cards == 0 {
+		return [][]string{nil}
+	}
+	lane, _ := m.Inventory.Lane(v.Target)
+	var devices [][]string
+	var capacities []uint64
+	for _, d := range m.Inventory.Devices {
+		if lane.DeviceFor(v, d, j.PinDevice) {
+			devices = append(devices, []string{d.ID})
+			capacities = append(capacities, d.MemoryBytes)
+		}
+	}
+	_, declared := v.DeclaredMemory(lane.Kind.MemoryLayout)
+	width, _ := contract.DeviceWidth(capacities, max(declared, e.PeakCard, v.MinDeviceBytes), v.Shardable)
+	if width == 1 {
+		return devices
+	}
+	var sets [][]string
+	for _, c := range e.Comparisons {
+		if len(c.Devices) == width && width > 1 {
+			sets = append(sets, c.Devices)
+		}
+	}
+	if len(sets) == 0 {
+		return [][]string{nil}
+	}
+	return sets
 }
 
 func finding(err error) ResolveFinding {

@@ -68,15 +68,15 @@ func (m *moments) spreadFor(samples float64) float64 {
 // machine, or one platform (the variant's OS, arch and backend plus the
 // machine's memory layout).
 type route struct {
-	Comparison contract.Comparison `json:"comparison,omitzero"`
-	Device     *deviceRuns         `json:"device,omitempty"`
-	Run        moments             `json:"run"`
-	Cores      moments             `json:"cores"`
-	Save       moments             `json:"save"`
-	OK         float64             `json:"ok"`   // decayed accepted ends
-	Ends       float64             `json:"ends"` // decayed attributed ends
-	Setup      setupTimes          `json:"setup,omitempty"`
-	Prepared   setupTimes          `json:"prepared,omitempty"`
+	Comparisons contract.Comparisons `json:"comparisons,omitempty"`
+	Device      *deviceRuns          `json:"device,omitempty"`
+	Run         moments              `json:"run"`
+	Cores       moments              `json:"cores"`
+	Save        moments              `json:"save"`
+	OK          float64              `json:"ok"`   // decayed accepted ends
+	Ends        float64              `json:"ends"` // decayed attributed ends
+	Setup       setupTimes           `json:"setup,omitempty"`
+	Prepared    setupTimes           `json:"prepared,omitempty"`
 }
 
 // Keep two decayed summaries per exact work/machine route. A short
@@ -236,6 +236,7 @@ func (s *State) Clone() *State {
 		out.Routes = make(map[string]*route, len(s.Routes))
 		for k, r := range s.Routes {
 			c := *r
+			c.Comparisons = slices.Clone(r.Comparisons)
 			c.Setup = maps.Clone(r.Setup)
 			c.Prepared = maps.Clone(r.Prepared)
 			if r.Device != nil {
@@ -411,8 +412,14 @@ func (s *State) fold(o *contract.Observation) {
 	exact, plat := s.route(machineKey(o.Work, o.Variant, o.Machine)), s.route(platformKey(o.Work, o.Variant, layout))
 	// A failed comparison closes this implementation on this worker even
 	// if an overlapping attempt later reports success on the same image.
-	if c := o.Comparison; c.Fingerprint != "" && (exact.Comparison.Fingerprint != c.Fingerprint || !c.Matched) {
-		exact.Comparison = c
+	if c := o.Comparison; c.Fingerprint != "" {
+		old := exact.Comparisons.For(c.Devices)
+		if old.Fingerprint != c.Fingerprint || !c.Matched {
+			exact.Comparisons = slices.DeleteFunc(exact.Comparisons, func(previous contract.Comparison) bool {
+				return slices.Equal(previous.Devices, c.Devices)
+			})
+			exact.Comparisons = append(exact.Comparisons, c)
+		}
 	}
 	accepted := o.Outcome == contract.OutcomeAccepted
 	if accepted {
@@ -527,8 +534,12 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	out := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1,
 		Cores: float64(v.CPUCores), SaveTime: contract.Unknown}
-	if exact != nil && exact.Comparison.Fingerprint != "" && exact.Comparison.Fingerprint == m.Inventory.ComparisonFingerprint() {
-		out.Comparison = exact.Comparison
+	if exact != nil && len(exact.Comparisons) > 0 {
+		for _, c := range exact.Comparisons {
+			if c.Fingerprint == m.Inventory.ComparisonFingerprint() {
+				out.Comparisons = append(out.Comparisons, c)
+			}
+		}
 	}
 	if r := pick(func(r *route) bool { return r.Run.known() }); r != nil {
 		out.Duration, out.Spread, out.Samples = secs(r.Run.mean()), secs(r.Run.spread()), r.Run.samples()

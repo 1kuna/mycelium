@@ -2,6 +2,7 @@ package learn
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func TestOnlyAttributedEndsTeach(t *testing.T) {
 	noisy := append(append([]contract.Observation{}, base...),
 		obs(1, "a", contract.OutcomePlanned, time.Minute), obs(2, "a", contract.OutcomeCancelled, time.Minute))
 	m := machine("a", "fp1")
-	if a, b := Build(nil, base, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m), Build(nil, noisy, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m); a != b {
+	if a, b := Build(nil, base, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m), Build(nil, noisy, t0.Add(time.Hour)).Estimate(workInput(""), cpuVariant, m); !reflect.DeepEqual(a, b) {
 		t.Fatalf("planned or cancelled ends changed the estimate:\n%+v\n%+v", a, b)
 	}
 	failed := Build(nil, []contract.Observation{obs(0, "a", contract.OutcomeHostFault, 0)}, t0.Add(time.Hour))
@@ -270,7 +271,7 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 	full, folded := Build(nil, series, now), Build(&restored, series[60:], now)
 	for _, m := range []contract.MachineView{machine("a", "fp1"), machine("b", "fp1"), machine("c", "fp2")} {
 		for _, job := range []string{"", "live"} {
-			if a, b := full.Estimate(workInput(job), cpuVariant, m), folded.Estimate(workInput(job), cpuVariant, m); a != b {
+			if a, b := full.Estimate(workInput(job), cpuVariant, m), folded.Estimate(workInput(job), cpuVariant, m); !reflect.DeepEqual(a, b) {
 				t.Fatalf("job %q on %s: raw %+v, folded %+v", job, m.ID, a, b)
 			}
 		}

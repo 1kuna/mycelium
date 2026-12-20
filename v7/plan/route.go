@@ -19,6 +19,7 @@ type route struct {
 	available     []uint8
 	residentBlock bool
 	failedSets    map[string]bool // exact collective checks at the selected width
+	verifiedSets  [][]string      // only these sets may start a verified multi-card job
 
 	writes         diskDemand
 	j              *job
@@ -53,6 +54,7 @@ type route struct {
 
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
 func (r *route) startable() bool { return r.open() && r.fits && r.fence == nil && r.missing == nil }
+func (r *route) matched() bool   { return r.est.Comparisons.For(r.devices).Matched }
 
 func (r *route) cardPeak(pl *pool) int64 {
 	if r.est.CardSource == contract.MemoryCapacity && pl != nil {
@@ -285,8 +287,8 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
 	var pending string
 	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyPlan)
-	if r.ruled == "" {
-		r.ruled = e.Comparison.Blocker(j.v.VerifiedOnly)
+	if r.ruled == "" && v.Cards == 0 {
+		r.ruled = e.Comparisons.For(nil).Blocker(j.v.VerifiedOnly)
 	}
 	if r.ruled != "" {
 		return r
@@ -590,7 +592,57 @@ func (r *route) loadFailedSets() {
 }
 
 func (r *route) failedSet(ids []string) bool {
+	if r.verifiedSets != nil {
+		return !r.est.Comparisons.For(ids).Matched
+	}
 	return len(r.failedSets) != 0 && r.failedSets[contract.CheckDeviceSet(ids)]
+}
+
+func (r *route) restrictedSets() bool {
+	return r.verifiedSets != nil || len(r.failedSets) != 0
+}
+
+// A single-card result identifies that card. A sharded result identifies
+// the whole group. Apply this before checking availability so a busy proven
+// device is a wait, and an unproven replacement cannot take its place.
+func (r *route) compareCards() string {
+	required := r.j.v.VerifiedOnly
+	if !required && len(r.est.Comparisons) == 0 {
+		return ""
+	}
+	var blocker string
+	if r.width == 1 {
+		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool {
+			c := r.est.Comparisons.For([]string{d.d.ID})
+			why := c.Blocker(required)
+			if why != "" {
+				blocker = why
+			}
+			return why != ""
+		})
+	} else if required {
+		r.verifiedSets = [][]string{}
+		for _, c := range r.est.Comparisons {
+			if c.Matched && len(c.Devices) == r.width {
+				r.verifiedSets = append(r.verifiedSets, c.Devices)
+			}
+		}
+		blocker = (contract.Comparison{}).Blocker(true)
+	} else {
+		for _, c := range r.est.Comparisons {
+			if !c.Matched && len(c.Devices) == r.width {
+				if r.failedSets == nil {
+					r.failedSets = map[string]bool{}
+				}
+				r.failedSets[contract.CheckDeviceSet(c.Devices)] = true
+				blocker = c.Blocker(false)
+			}
+		}
+	}
+	if !r.hasCardSet(r.cands) {
+		return blocker
+	}
+	return ""
 }
 
 // sizeDevices determines the viable width and physical candidates before
@@ -646,7 +698,7 @@ func (r *route) sizeDevices() string {
 	}
 	r.width, r.card = width, clampBytes(share)
 	r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.d.MemoryBytes < share })
-	return ""
+	return r.compareCards()
 }
 
 // Try another fitting card set only if the cards caused the refusal or

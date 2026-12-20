@@ -75,6 +75,20 @@ func TestPortableReferencePlacement(t *testing.T) {
 			t.Fatalf("%s change reused verification: %+v", change, got)
 		}
 	}
+	// Restoring the original driver makes the last waiting job eligible.
+	a = e.start("b", "two")
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: a, Machine: "b", Session: "two", Released: true,
+		Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Class: "job", Operation: "outputs", Code: "output_contract"}}))
+	if got := e.job(a.Job); got.State != contract.StateFailed {
+		t.Fatalf("missing output: %+v", got)
+	}
+	e.reopen()
+	e.checkin("b", "two")
+	j = e.submit(s)
+	e.tick()
+	if got := e.job(j.ID); got.Attempt != 0 {
+		t.Fatalf("missing output did not withdraw evidence: %+v", got)
+	}
 }
 
 func TestCommandAgeAtFirstReport(t *testing.T) {

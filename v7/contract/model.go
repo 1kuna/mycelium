@@ -460,8 +460,22 @@ type Observation struct {
 // Comparison records only an actual comparison of the accepted output
 // manifest with a project reference. A command exit alone proves nothing.
 type Comparison struct {
-	Fingerprint string `json:"fingerprint"`
-	Matched     bool   `json:"matched"`
+	Fingerprint string   `json:"fingerprint"`
+	Devices     []string `json:"devices,omitempty"`
+	Matched     bool     `json:"matched"`
+}
+
+// Comparisons are specific to the sorted set of awarded cards. A pass on
+// a pair proves neither card alone, and CPU evidence has an empty set.
+type Comparisons []Comparison
+
+func (cs Comparisons) For(devices []string) Comparison {
+	for _, c := range cs {
+		if slices.Equal(c.Devices, devices) {
+			return c
+		}
+	}
+	return Comparison{}
 }
 
 // Inventory.Fingerprint covers the OS, hardware identities and drivers.
@@ -719,7 +733,7 @@ type DeviceTiming struct {
 
 // Estimate is the one estimate per (work, variant, machine).
 type Estimate struct {
-	Comparison   Comparison    `json:"comparison,omitzero"`
+	Comparisons  Comparisons   `json:"comparisons,omitempty"`
 	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
 	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history

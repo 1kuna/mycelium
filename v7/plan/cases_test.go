@@ -9,6 +9,44 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestReferenceRoutes(t *testing.T) {
+	m := node("one", 8, 32, card{"a", "cuda", 16}, card{"b", "cuda", 24}, card{"c", "cuda", 24})
+	for _, devices := range [][]string{{"b"}, {"a", "c"}} {
+		job := cardJob("compare", "cuda", 1, 1, 2, 8)
+		job.VerifiedOnly = true
+		if len(devices) == 2 {
+			job.Variants[0].FirstRunDevice = 30 * gb
+			job.Variants[0].Shardable = true
+		}
+		known(&job, m.ID, 0, time.Second, 0, 1)
+		key := contract.RouteKey{Machine: m.ID}
+		e := job.Estimates[key]
+		e.Comparisons = contract.Comparisons{{Fingerprint: "fp", Devices: devices, Matched: true}}
+		job.Estimates[key] = e
+		p := planChecked(t, snapshot([]contract.MachineView{m}, job))
+		if len(p.Starts) != 1 || !slices.Equal(p.Starts[0].Devices, devices) {
+			t.Fatalf("wanted only %v, got %+v, reasons %+v", devices, p.Starts, p.Reasons)
+		}
+		unavailable := m
+		unavailable.DevicesOff = map[string]string{devices[0]: "maintenance"}
+		if p := planChecked(t, snapshot([]contract.MachineView{unavailable}, job)); len(p.Starts) != 0 {
+			t.Fatalf("proof for %v transferred to %+v", devices, p.Starts)
+		}
+	}
+	interactive := node("shared", 8, 32)
+	interactive.Role = "interactive"
+	job := cpuJob("compute", 1, 1)
+	key := contract.RouteKey{Machine: interactive.ID}
+	known(&job, interactive.ID, 0, time.Second, 0, 1)
+	e := job.Estimates[key]
+	e.Comparisons = contract.Comparisons{{Fingerprint: "fp", Matched: true}}
+	job.Estimates[key] = e
+	p := planChecked(t, snapshot([]contract.MachineView{interactive, m}, job))
+	if len(p.Starts) != 1 || p.Starts[0].Machine != m.ID {
+		t.Fatalf("reference preference took interactive reserve: %+v", p.Starts)
+	}
+}
+
 func TestColdHardRAMLimitEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name string

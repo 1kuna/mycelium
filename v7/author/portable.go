@@ -96,6 +96,9 @@ func (d *Discovery) keepLocal(root, local, dest string, inputs map[string]string
 	if rootErr != nil || fileErr != nil {
 		return errors.New("cannot identify reference")
 	}
+	if credentialFile(filepath.ToSlash(file)) {
+		return errors.New("keep credentials local, choose a different reference")
+	}
 	if rel, err := filepath.Rel(project, file); err == nil && filepath.IsLocal(rel) {
 		d.localReferences = append(d.localReferences, filepath.ToSlash(rel))
 	}
@@ -125,7 +128,8 @@ func commandLock(root, tool string) string {
 }
 
 func credentialFile(name string) bool {
-	base := strings.ToLower(path.Base(name))
+	name = strings.ToLower(name)
+	base := path.Base(name)
 	switch base {
 	case ".env", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", ".git-credentials", "credentials.json":
 		return true
@@ -152,9 +156,15 @@ func checkPortableArgs(cmd []string, inputs map[string]string) error {
 		}
 	}
 	for dest, local := range inputs {
-		if credentialFile(dest) || credentialFile(filepath.ToSlash(local)) {
+		parent, err := filepath.EvalSymlinks(filepath.Dir(local))
+		if err != nil {
+			return fmt.Errorf("cannot find input directory for %s", dest)
+		}
+		resolved := filepath.Join(parent, filepath.Base(local))
+		if credentialFile(dest) || credentialFile(filepath.ToSlash(local)) || credentialFile(filepath.ToSlash(resolved)) {
 			return errors.New("keep credential files out of --input")
 		}
+		inputs[dest] = resolved
 	}
 	return nil
 }

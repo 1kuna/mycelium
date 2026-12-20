@@ -608,7 +608,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 }
 
 func (r *route) hasCardSet(cards []*device) bool {
-	if len(r.failedSets) == 0 {
+	if !r.restrictedSets() {
 		return len(cards) >= r.width
 	}
 	return r.selectCards(cards) != nil
@@ -618,7 +618,7 @@ func (r *route) selectCards(cards []*device) []string {
 	if len(cards) < r.width {
 		return nil
 	}
-	if len(r.failedSets) == 0 {
+	if !r.restrictedSets() {
 		return cardIDs(cards[:r.width])
 	}
 	for set := range r.cardSets(cards) {
@@ -654,7 +654,7 @@ func (m *machine) fitsAfterHostRAM(r *route, g gone) bool {
 
 // A fence only needs to know whether enough cards fit, not their pack order.
 func (m *machine) hasCards(r *route, g gone) bool {
-	if len(r.failedSets) != 0 {
+	if r.restrictedSets() {
 		return r.selectCards(m.freeCards(r, g)) != nil
 	}
 	needed := r.width
@@ -707,6 +707,25 @@ func (r *route) cardSets(cards []*device) iter.Seq[[]*device] {
 	width := r.width
 	return func(yield func([]*device) bool) {
 		set := make([]*device, width)
+		if r.verifiedSets != nil {
+			// Walk just the witnessed sets, never the power set of a host.
+			available := make(map[string]*device, len(cards))
+			for _, d := range cards {
+				available[d.d.ID] = d
+			}
+		next:
+			for _, ids := range r.verifiedSets {
+				for i, id := range ids {
+					if set[i] = available[id]; set[i] == nil {
+						continue next
+					}
+				}
+				if !yield(set) {
+					break
+				}
+			}
+			return
+		}
 		var walk func(int, int) bool
 		walk = func(from, chosen int) bool {
 			if chosen == width {

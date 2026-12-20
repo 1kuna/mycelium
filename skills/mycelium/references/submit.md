@@ -41,6 +41,13 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   require a previous match on the current worker image for the same command,
   environment, source, inputs and references. Mycelium checks each new
   result again. Production parity requires separate approval.
+  For a repeatable fixture, `myce run --qualify --reference result.txt=../expected.txt -- python3 measure.py`
+  runs one trial per eligible untested machine and target, including each
+  compatible card for single-card jobs. The planner chooses a fitting group
+  for sharded jobs. Use this only when repeating the command is safe.
+  Repeat the same invocation after an interruption to adopt its jobs.
+  Inspect `targets` for missing tools, mismatches and measured costs.
+  Correct a mismatch before qualifying that implementation again.
   The command can read `MYCE_DEVICE` and `MYCE_PLATFORM` for framework
   selection. Dynamic dependencies need an explicit declaration.
 

@@ -255,7 +255,7 @@ func (p *pass) addOpportunities(out []opportunity, r *route, code, action string
 // unless a higher-ranked head distinguishes between the cards.
 func (p *pass) opportunityCards(r *route) []*device {
 	cards := r.m.freeCards(r, nil)
-	if len(r.failedSets) == 0 && len(p.claims) == 0 && !slices.ContainsFunc(r.m.fences, func(f *fence) bool { return f.head.rank.compare(r.j.rank) < 0 }) {
+	if !r.restrictedSets() && len(p.claims) == 0 && !slices.ContainsFunc(r.m.fences, func(f *fence) bool { return f.head.rank.compare(r.j.rank) < 0 }) {
 		return cards
 	}
 	alternative := *r
