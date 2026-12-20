@@ -23,7 +23,11 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   private files. Myce refuses common credential files and arguments.
   It detects uv and Pixi locks, npm locks for Node commands, and Python
   pylock.toml or requirements.txt with a project Python version. Without a
-  lock a bare executable becomes a required worker tool.
+  lock a bare executable becomes a required worker tool. Direct scripts
+  with `#!/usr/bin/env python3` or `#!/usr/bin/env node` use the same locks
+  as the interpreter command. For flags use `#!/usr/bin/env -S python3 -u`.
+  If a script hardcodes `/usr/bin/python3`, run `python3 script` so the
+  worker can select the locked interpreter.
   For a missing `./compute`, commit one matching translation unit per backend.
   CPU takes one of `compute.c`, `compute.cc`, `compute.cpp` or `compute.go`.
   CUDA takes `compute.cu` and XPU takes `compute.sycl.cpp`. For Metal,

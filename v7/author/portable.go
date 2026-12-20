@@ -66,6 +66,7 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 type Discovery struct {
 	platformDeclared bool
 	localReferences  []string
+	tool             string
 	Observed         struct {
 		SourceFiles int      `json:"source_files"`
 		Files       []string `json:"command_files,omitempty"`
@@ -105,6 +106,52 @@ func (d *Discovery) keepLocal(root, local, dest string, inputs map[string]string
 		d.localReferences = append(d.localReferences, filepath.ToSlash(rel))
 	}
 	return nil
+}
+
+// Locks participate in the submission key, before the full archive exists.
+// Read only a committed header, without following a checkout symlink. The
+// archive check below also covers an export substitution or a moving HEAD.
+func commandTool(ctx context.Context, root, command string) string {
+	if !strings.Contains(command, "/") {
+		return command
+	}
+	name := strings.TrimPrefix(command, "./")
+	if !inputName(name) || credentialFile(name) {
+		return ""
+	}
+	cmd := git(offline(ctx), root, "cat-file", "blob", "HEAD:"+name)
+	out, err := cmd.StdoutPipe()
+	if err != nil || cmd.Start() != nil {
+		return ""
+	}
+	// Closing after the header can give Git a broken pipe on a large binary.
+	header, err := io.ReadAll(io.LimitReader(out, 256))
+	out.Close()
+	cmd.Wait()
+	if err != nil {
+		return ""
+	}
+	return scriptTool(header)
+}
+
+func scriptTool(data []byte) string {
+	if !bytes.HasPrefix(data, []byte("#!")) {
+		return ""
+	}
+	line, _, _ := bytes.Cut(data[2:], []byte{'\n'})
+	fields := strings.Fields(string(line))
+	if len(fields) > 0 && path.Base(fields[0]) == "env" {
+		fields = fields[1:]
+		if len(fields) > 0 && fields[0] == "-S" {
+			fields = fields[1:]
+		} else if len(fields) > 1 {
+			return "" // Linux passes the whole remainder to env as one argument.
+		}
+	}
+	if len(fields) == 0 || strings.HasPrefix(fields[0], "-") || strings.ContainsAny(fields[0], "='$\"\\") {
+		return ""
+	}
+	return fields[0]
 }
 
 func commandLock(root, tool string) string {
@@ -343,21 +390,24 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string) error {
 			if err := executableTarget(s, bytes.NewReader(data)); err != nil {
 				return err
 			}
+			if scriptTool(data) != d.tool {
+				return errors.New("interpreter differs from committed source, check Git export rules and retry")
+			}
 			if bytes.HasPrefix(data, []byte("#!")) {
-				line, _, _ := strings.Cut(string(data[2:]), "\n")
-				fields := strings.Fields(line)
-				if len(fields) > 1 && path.Base(fields[0]) == "env" {
-					fields = fields[1:]
-				}
-				if len(fields) == 0 || strings.HasPrefix(fields[0], "-") {
+				if d.tool == "" {
 					return errors.New("invoke the script with an explicit interpreter")
 				}
+				base := path.Base(d.tool)
+				if path.IsAbs(d.tool) && (base == "python" || base == "python3" || base == "node") &&
+					(s.Environment.LockFile != "" || commandLock(pl.root, base) != "") {
+					return fmt.Errorf("absolute interpreter bypasses the project lock, invoke %s %s or use #!/usr/bin/env %s", base, name, base)
+				}
 				if s.Environment.LockFile == "" {
-					requireTool(s, path.Base(fields[0]))
+					requireTool(s, base)
 				}
 			}
 		}
-		if strings.HasSuffix(name, ".py") {
+		if d.tool == "python" || d.tool == "python3" || strings.HasSuffix(name, ".py") {
 			for _, match := range pythonImport.FindAllStringSubmatch(string(data), -1) {
 				for item := range strings.SplitSeq(match[2], ",") {
 					if pkg := pythonName.FindString(strings.TrimSpace(item)); pkg != "" {
@@ -375,7 +425,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string) error {
 		return errors.New("environment files missing from frozen source, commit them and check Git export rules")
 	}
 	if _, input := s.Inputs[name]; name != "" && !found && (direct || !input) {
-		if len(sources) == 0 {
+		if len(sources) == 0 || d.tool != "" {
 			return fmt.Errorf("%s missing from frozen source, commit it or check Git export rules", name)
 		}
 		if input {

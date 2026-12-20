@@ -1402,26 +1402,62 @@ func TestPortableNativeBuild(t *testing.T) {
 		"reduce.cu":         "int main() {}",
 		"package.json":      "{}",
 		"package-lock.json": `{"lockfileVersion":3}`,
+		".python-version":   "3.12\n",
+		"requirements.txt":  "# standard library only\n",
+		".gitattributes":    "omitted export-ignore\n",
+		"omitted.c":         "int main() {}",
 	} {
 		if err := os.WriteFile(name, []byte(data), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
+	for name, header := range map[string]string{
+		"count":      "#!/usr/bin/env python3\nimport csv\n",
+		"unbuffered": "#!/usr/bin/env -S python3 -u\nimport csv\n",
+		"report":     "#!/usr/bin/env node\n",
+		"system":     "#!/usr/bin/python3\n",
+		"omitted":    "#!/usr/bin/env python3\n",
+		"unsplit":    "#!/usr/bin/env python3 -u\n",
+	} {
+		if err := os.WriteFile(name, []byte(header), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	commitProject(t, dir)
 	f.resolveEligible = true
+	var discovery author.Discovery
 	resolve := func(args ...string) contract.Spec {
 		t.Helper()
 		out, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve", "--"}, args...)...)
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		var r adviceRequest
-		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &r) != nil || r.Spec == nil || len(f.keys) != 0 {
+		var report struct{ Discovery author.Discovery }
+		if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
+			json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &r) != nil || r.Spec == nil || len(f.keys) != 0 {
 			t.Fatalf("resolve: %d %s %s", code, diagnostic, out)
 		}
+		discovery = report.Discovery
 		return *r.Spec
 	}
-	if spec := resolve("npm", "test"); spec.Environment.Backend != "npm" || len(spec.Environment.Files) != 2 {
-		t.Fatalf("missing npm recipe: %v", spec.Environment)
+	for _, args := range [][]string{{"npm", "test"}, {"./report"}} {
+		if spec := resolve(args...); spec.Environment.Backend != "npm" || len(spec.Environment.Files) != 2 || !slices.Equal(spec.Run.Command, args) {
+			t.Fatalf("missing npm recipe for %v: %v", args, spec.Environment)
+		}
+	}
+	for _, name := range []string{"./count", "./unbuffered"} {
+		spec := resolve(name)
+		if spec.Environment.LockFile != "requirements.txt" || spec.Environment.Python != "3.12" || !slices.Equal(spec.Run.Command, []string{name}) ||
+			len(spec.Needs.Tools) != 0 || !slices.Equal(discovery.Inferred.Imports, []string{"csv"}) {
+			t.Fatalf("script %s: %+v %+v", name, spec.Environment, discovery)
+		}
+	}
+	for name, want := range map[string]string{
+		"./system": "python3 system", "./omitted": "missing from frozen source", "./unsplit": "explicit interpreter",
+	} {
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", name); code != 64 || !strings.Contains(diagnostic, want) {
+			t.Fatalf("script %s: %d %s", name, code, diagnostic)
+		}
 	}
 	if spec := resolve("./reduce"); !slices.Equal(spec.Needs.Platform.Required, []string{"cuda"}) || !slices.Contains(spec.Needs.Tools, "nvcc") {
 		t.Fatalf("wrong CUDA build: %v", spec)

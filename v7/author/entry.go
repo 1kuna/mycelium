@@ -114,7 +114,8 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err := checkPortableArgs(command, o.Inputs); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
-	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs, Lock: commandLock(root, command[0])})
+	tool := commandTool(ctx, root, command[0])
+	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs, Lock: commandLock(root, tool)})
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+"; use myce init for explicit settings")
 	}
@@ -127,6 +128,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err := cmd.applyNeeds(&e); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
+	cmd.Discovery.tool = tool
 	if cmd.VerifiedOnly && len(cmd.References) == 0 {
 		return contract.Submission{}, nil, refusal(64, "--verified requires --reference OUTPUT=FILE")
 	}
