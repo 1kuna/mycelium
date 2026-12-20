@@ -348,14 +348,15 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_fragmented_stream_checks_model_before_releasing_each_event(self):
         first_event = b'data: {"model":\r\ndata: "Chat", "text": "valid"}\r\n\r\n'
         bad_event = b'data: {"model": "Other", "content": "engine echo: first"}\n\n'
+        usage = (b'data: {"choices":[{"finish_reason":"stop"}]}\n\n'
+                 b'data: {"choices":[],"usage":{"completion_tokens":12}}\n\n')
         done = b"data: [DONE]\n\n"
 
         async def engine(request):
             body = await request.json()
             response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await response.prepare(request)
-            events = {"first": bad_event, "late": first_event + bad_event,
-                      "valid": first_event + b'data: {"usage": {}}\n\n'}
+            events = {"first": bad_event, "late": first_event + usage + bad_event, "valid": first_event + usage}
             for byte in events[body["messages"][0]["content"]] + done:
                 await response.write(bytes([byte]))
             return response
@@ -368,7 +369,8 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.headers["X-Mycelium-Context"], str(BODY["context"]))
                 self.assertEqual(await response.read(),
-                                 first_event.replace(b"\r", b"") + b'data: {"usage": {}}\n\n' + done)
+                                 first_event.replace(b"\r", b"") + usage + done)
+                self.assertEqual(list(gateway.output_lengths.values()), [(12, 1)])
 
                 response = await self.chat(http, stream=True)
                 self.assertEqual(response.status, 503)
@@ -389,6 +391,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(task, 2)
                 self.assertEqual(ws.close_code, MODEL_MISMATCH_CLOSE)
                 self.assertIsNone((await self.status(http))[0]["resident_allocation"])
+                self.assertEqual(list(gateway.output_lengths.values()), [(12, 1)])
 
     async def test_concurrent_workflow_warm_chat_scale_out_and_restart(self):
         two_started = asyncio.Event()
@@ -1100,9 +1103,21 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(started.wait(), 2)
                     self.assertEqual(self.jobs["child-2"]["machine"], "peer")
                     self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
-                    async with self.worker(gateway, http, "child-2"):
+                    # A capped reply tells us nothing about natural length.
+                    # An uncapped four-token answer favors fast prefill on
+                    # the next request, even with a 1024-token budget.
+                    replies = iter([("length", 1024), ("stop", 4)])
+
+                    async def peer(request):
+                        self.assertEqual((await request.json())["max_tokens"], 1024)
+                        reason, count = next(replies, ("stop", 4))
+                        return web.json_response(dict(model="Chat", choices=[dict(finish_reason=reason)],
+                                                      usage=dict(completion_tokens=count)))
+
+                    async with self.worker(gateway, http, "child-2", engine=peer):
                         self.assertEqual((await waiting).headers["X-Mycelium-Recipe"], self.fixture.peer)
-                        for data, recipe in ((short, self.fixture.peer), (long, self.fixture.wide)):
+                        for data, recipe in ((short, self.fixture.peer), (long, self.fixture.wide),
+                                             (short, self.fixture.wide)):
                             response = await self.chat(http, **data)
                             self.assertEqual(response.headers["X-Mycelium-Recipe"], recipe)
                     self.assertEqual(len(self.submissions), 2)

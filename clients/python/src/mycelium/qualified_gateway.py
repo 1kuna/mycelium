@@ -1,7 +1,7 @@
 """Serve exact models from an operator's approved qualification store."""
 import asyncio
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import hmac
 from pathlib import Path
@@ -22,7 +22,8 @@ from .qualification import QualificationStore, _execution, _parse, _sha, digest
 from .qualification_gguf import MEASURED_OPTIONS
 from .relay import TURN_REFUSALS, output_limit
 from .serving import (
-    ADMISSION_HEADER, REQUEST_SECONDS, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand, allocation, answer_turn, authorize,
+    ADMISSION_HEADER, COMPLETION_TOKENS, REQUEST_SECONDS, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand,
+    allocation, answer_turn, authorize,
     configure_relay, control_workflow, drain_engines, error, expired_workflow, handle_errors, maintain, residency,
     stage, targets, unavailable, workflow_routes,
 )
@@ -273,6 +274,7 @@ class QualifiedGateway:
         self.wake = asyncio.Event()
         self.waiting = {}
         self.in_flight = {}
+        self.output_lengths = {}
         self.cards = {}
         self.pending = {}
         self.workflows = {}
@@ -780,6 +782,12 @@ class QualifiedGateway:
             raise Refusal(400, "invalid_context", "supply a positive context length")
         body.pop("context", None)
         turn = turn_profile(body)
+        # The model ID is permanently bound to its target in this scope.
+        # Keep only aggregate counts for similar requests in this process.
+        bucket = body["model"], turn.features, turn.input_bytes.bit_length()
+        if bucket in self.output_lengths:
+            total, count = self.output_lengths[bucket]
+            turn = replace(turn, expected_tokens=total / count)
         pins = request.headers.getall("X-Mycelium-Resident-Only", [])
         workflows = request.headers.getall(WORKFLOW_HEADER, [])
         if len(workflows) > 1:
@@ -819,7 +827,12 @@ class QualifiedGateway:
             pool, child, replica, context = admission
             self.in_flight[task] = turn, time.monotonic()
             try:
-                return await answer_turn(request, body, pool, child, replica, workflow, context=context)
+                response = await answer_turn(request, body, pool, child, replica, workflow, context=context)
+                tokens = response.get(COMPLETION_TOKENS)
+                if tokens and (turn.output_limit is None or tokens <= turn.output_limit):
+                    total, count = self.output_lengths.get(bucket, (0, 0))
+                    self.output_lengths[bucket] = total + tokens, count + 1
+                return response
             except (ConnectionError, asyncio.TimeoutError):
                 return unavailable()
             finally:

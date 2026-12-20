@@ -27,6 +27,7 @@ class TurnProfile:
     features: frozenset[str]
     input_bytes: int
     output_limit: int | None
+    expected_tokens: float | None = None
 
     def fits(self, cost):
         return any(self.features.issubset(p["features"]) for p in cost["warm"])
@@ -52,9 +53,11 @@ class TurnProfile:
         fewest = min(len(p["features"]) for p in points)
         matched = [p for p in points if len(p["features"]) == fewest]
         features = {frozenset(p["features"]) for p in matched}
-        if self.output_limit is None:
+        if self.output_limit is None and self.expected_tokens is None:
             return {key: median(p[key] for p in matched) for key in ("low_us", "high_us", "first_us")}, features
-        output = min(self.output_limit, median(p["output_tokens"] for p in matched))
+        output = self.expected_tokens or median(p["output_tokens"] for p in matched)
+        if self.output_limit is not None:
+            output = min(self.output_limit, output)
         point = min(matched, key=lambda p: (abs(p["output_tokens"] - output), -p["output_tokens"]))
         # Account for a short requested reply even on a long prompt.
         adjustment = point["decode_us"] * (output / point["output_tokens"] - 1)

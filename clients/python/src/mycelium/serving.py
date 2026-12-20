@@ -32,6 +32,7 @@ REQUEST_SECONDS = 1800
 WORKFLOW_LEASE_SECONDS = 120
 WORKFLOW_HEADER = "X-Mycelium-Workflow"
 ADMISSION_HEADER = "X-Mycelium-Admission"
+COMPLETION_TOKENS = web.ResponseKey("completion_tokens", int) if hasattr(web, "ResponseKey") else "completion_tokens"
 
 
 def unavailable(code="not_ready"):
@@ -313,22 +314,31 @@ def unique_fields(pairs):
     return fields
 
 
-def verify_model(payload, model, *, required):
-    try:
-        value = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
-    except (ValueError, RecursionError):
-        raise InvalidEngineResponse() from None
-    if (not isinstance(value, dict) or "error" in value
-            or ((required or "model" in value) and value.get("model") != model)):
-        raise InvalidEngineResponse()
-
-
 class QualifiedEvents:
     def __init__(self, model):
         self.model = model
         self.buffer = bytearray()
         self.identified = False
         self.done = False
+        self.stopped = False
+        self.tokens = None
+
+    def observe(self, payload):
+        try:
+            value = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError):
+            raise InvalidEngineResponse() from None
+        if (not isinstance(value, dict) or "error" in value
+                or ((not self.identified or "model" in value) and value.get("model") != self.model)):
+            raise InvalidEngineResponse()
+        self.identified = True
+        # Streaming engines can send usage separately after the final choice.
+        choices = value.get("choices")
+        if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+            self.stopped = choices[0].get("finish_reason") in ("stop", "tool_calls")
+        usage = value.get("usage")
+        if isinstance(usage, dict):
+            self.tokens = usage.get("completion_tokens")
 
     def feed(self, chunk):
         self.buffer.extend(chunk)
@@ -353,8 +363,7 @@ class QualifiedEvents:
                     raise InvalidEngineResponse()
                 self.done = True
                 continue
-            verify_model(payload, self.model, required=not self.identified)
-            self.identified = True
+            self.observe(payload)
             yield b"\n".join(b"data: " + line for line in data) + b"\n\n"
 
     def finish(self):
@@ -515,15 +524,18 @@ class Replica:
                             for line in public_events(chunks + b"\n", self.engine_model, alias):
                                 await stream.write(line)
                         await stream.write_eof()
-                        return stream
-                    if qualified:
+                    elif qualified:
                         if streaming:
                             raise InvalidEngineResponse()
-                        verify_model(chunks, alias, required=True)
+                        events.observe(chunks)
                     elif translate and status == 200:
                         chunks = public_model(chunks, self.engine_model, alias)
-                    return web.Response(body=bytes(chunks), status=status, content_type="application/json",
-                                        headers=response_headers)
+                    if stream is None:
+                        stream = web.Response(body=bytes(chunks), status=status, content_type="application/json",
+                                              headers=response_headers)
+                    if qualified and events.stopped and type(events.tokens) is int and 0 < events.tokens < context:
+                        stream[COMPLETION_TOKENS] = events.tokens
+                    return stream
                 else:
                     status = frame["status"]
                     streaming = frame["stream"]

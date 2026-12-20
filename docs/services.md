@@ -127,7 +127,10 @@ turns and assigns earlier callers to the next compatible slots in arrival
 order. It prices the next turn at the expected occupancy after those
 assignments. Once a turn exceeds its measured range, that slot has an
 unknown release time. Only completion or confirmed cancellation frees a slot.
-Estimates use measured turns with similar input sizes, accounting for the
+Estimates start with qualification measurements. As replies finish,
+the gateway averages reported output lengths by model, features and
+input size. It keeps only token totals and counts in memory. Interrupted
+and length-limited replies contribute no samples. Estimates respect the
 output limit and occupancy including this turn. Input size uses UTF-8
 bytes of the messages, tools and response format. Older measurements
 estimate four bytes per prompt token. Only the selected engine receives
