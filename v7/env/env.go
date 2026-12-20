@@ -1189,14 +1189,8 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	if errors.Is(err, errEmptyBuildCustody) && !c.replayGrant.IsZero() {
-		step := filepath.Join(dir, stepFile)
-		proof, ok := c.run.(interface {
-			PriorBootBuildExited(context.Context, string, time.Time) bool
-		})
-		if ok && proof.PriorBootBuildExited(ctx, step, c.replayGrant) {
-			return os.Remove(step)
-		}
+	if c.priorBootExit(ctx, dir, err) {
+		return os.Remove(filepath.Join(dir, stepFile))
 	}
 	if err != nil {
 		return err

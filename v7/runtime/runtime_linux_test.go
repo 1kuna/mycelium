@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"mycelium/v7/contract"
 )
 
@@ -284,6 +286,18 @@ func TestLegacyReleaseCgroupProof(t *testing.T) {
 }
 
 func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
+	owner := unix.Stat_t{Gid: uint32(os.Getegid()), Mode: unix.S_IFREG | 0640, Nlink: 1}
+	if !operatorProof(owner) {
+		t.Fatal("rejected a private operator attestation")
+	}
+	owner.Uid = 1000
+	if operatorProof(owner) {
+		t.Fatal("accepted an installer-owned attestation")
+	}
+	owner.Uid, owner.Mode = 0, unix.S_IFREG|0660
+	if operatorProof(owner) {
+		t.Fatal("accepted an installer-writable attestation")
+	}
 	groups, root := t.TempDir(), t.TempDir()
 	grant := time.Now().Add(-time.Minute)
 	step := filepath.Join(root, ".myce-build-step.json")
@@ -302,11 +316,12 @@ func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
 		}
 	}
 	writePlan()
-	r := &Runner{cfg: Config{StateRoot: t.TempDir()}}
+	r := &Runner{}
+	var proof []byte
 	boot := time.Now().Add(time.Minute)
 	check := func(want bool) {
 		t.Helper()
-		if got := r.priorBuildExited(t.Context(), groups, step, grant, boot); got != want {
+		if got := r.priorBuildExited(t.Context(), groups, step, grant, boot, proof); got != want {
 			t.Fatalf("exit proof = %v, want %v", got, want)
 		}
 	}
@@ -327,15 +342,13 @@ func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(r.cfg.StateRoot, "verified-installer-exit"), raw, 0600); err != nil {
-			t.Fatal(err)
-		}
+		proof = raw
 	}
 	attest("different-boot")
 	check(false)
 	attest(strings.TrimSpace(string(id)))
 	check(true)
-	if r.priorBuildExited(t.Context(), groups, step, grant, grant.Add(time.Second)) {
+	if r.priorBuildExited(t.Context(), groups, step, grant, grant.Add(time.Second), proof) {
 		t.Fatal("accepted a same-boot journal")
 	}
 	group := filepath.Join(groups, "old-slice", attemptCgroup(p.Ref))
@@ -382,6 +395,15 @@ func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
 	checkLayout(true, root, false)
 	checkLayout(true, filepath.Dir(wheel), false)
 	checkLayout(true, wheel, true)
+	for _, work := range []string{filepath.Join(root, "main-extension-cache"), filepath.Join(root, "envs-v2", "key", ".myce-extension", "example@1")} {
+		p.Members = []member{{Dir: work, Env: []string{contract.EnvExtensionCache + "=" + work}}}
+		checkLayout(false, work, true)
+		checkLayout(false, work+"-other", false)
+	}
+	outside := t.TempDir()
+	p.Members = []member{{Dir: outside, Env: []string{contract.EnvExtensionCache + "=" + outside}}}
+	checkLayout(false, outside, false)
+	p.Members = nil
 	checkLayout(false, root, true)
 	if err := os.WriteFile(step, []byte("{"), 0600); err != nil {
 		t.Fatal(err)

@@ -248,10 +248,11 @@ func (w *worker) prepareReplay(a *attempt) bool {
 					return err
 				}
 			}
-			if err := env.FinishRecoveredPreparation(qualificationRoot(a.dirs), w.cfg.Runner); err != nil {
+			grant := w.privateReplayGrant(a)
+			if err := env.FinishRecoveredPreparation(w.ctx, qualificationRoot(a.dirs), w.cfg.Runner, grant); err != nil {
 				return err
 			}
-			return env.FinishRecoveredPreparation(environmentViewsRoot(a.dirs), w.cfg.Runner)
+			return env.FinishRecoveredPreparation(w.ctx, environmentViewsRoot(a.dirs), w.cfg.Runner, grant)
 		}) {
 			return false
 		}

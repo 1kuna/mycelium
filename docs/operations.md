@@ -1488,8 +1488,10 @@ Require independent evidence that the installer ran before the reboot,
 the attempt never started its payload, and no tree or mount still uses
 the directory. Keep custody if any evidence is uncertain.
 
-For that exact grant, publish one owner-only JSON object atomically at
-`<worker-state>/verified-installer-exit` outside the attempt tree. Set
+For that exact grant, a host administrator can publish one JSON object
+atomically at `/run/myce-verified-installer-exit`. Use root ownership,
+the unprivileged worker's primary group and mode `0640`. Keep this file
+in the root-controlled run directory, outside worker storage. Set
 `boot_id` to the current kernel boot ID, `granted` to the original
 grant timestamp from the worker record, `step` to the absolute empty
 journal path and `plan_sha256` to the SHA-256 of the adjacent
