@@ -23,7 +23,7 @@ def gateway_tls(chain):
 
 # Draft and batch tokens beyond the counted ones.
 MARGIN = 4096
-QUALIFIED_TURN_PROTOCOL = "mycelium.qualified-turns.v3"
+QUALIFIED_TURN_PROTOCOL = "mycelium.qualified-turns.v4"
 MODEL_MISMATCH_CLOSE = 4001
 
 # The qualified GGUF engine owns its renderer, context and slot settings.
@@ -42,6 +42,28 @@ TURN_REFUSALS = {
     "output": ("context_overflow", "the output limit exceeds the remaining context"),
     "generation": ("unsupported_feature", "the qualified engine rejected the chat request"),
 }
+
+
+class TurnDeadline:
+    """Use relative budgets across hosts and a monotonic clock on each."""
+
+    def __init__(self, budget):
+        self.clock = asyncio.get_running_loop().time
+        self.grace = budget["grace_us"] / 1e6
+        self.until = self.clock() + self.grace + budget["first_us"] / 1e6
+        self.token_us = budget["token_us"]
+
+    def allow_output(self, tokens, *, streaming=False):
+        # A buffered response includes prefill. A stream has already delivered
+        # its first event, so unused prefill time cannot extend generation.
+        start = self.clock() if streaming else self.until
+        self.until = start + self.grace + tokens * self.token_us / 1e6
+
+    def remaining(self):
+        remaining = self.until - self.clock()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        return remaining
 
 
 class Turn:
@@ -201,19 +223,28 @@ async def complete(session, ws, engine, headers, request, pool, *, qualified, st
     request_id = request["id"]
     body = request["body"]
     turn = None
-    dispatched = False
     try:
+        timeout = session.timeout
         if qualified:
             context = request.get("context")
             if type(context) is not int or context < 1:
                 await ws.send_json({"id": request_id, "error": True})
                 return
-            refusal, body = await qualified_body(session, engine, headers, body, context)
+            deadline = TurnDeadline(request["budget"])
+            refusal, body = await asyncio.wait_for(qualified_body(session, engine, headers, body, context),
+                                                   deadline.remaining())
             if request.get("cancel") or ws.closed:
                 return
             if refusal:
                 await ws.send_json({"id": request_id, "refusal": refusal})
                 return
+            # The gateway enforces the first event and decode separately.
+            # Also bound the complete engine call if the gateway disappears.
+            await ws.send_json({"id": request_id, "limit": body["max_tokens"]})
+            if request.get("cancel") or ws.closed:
+                return
+            deadline.allow_output(body["max_tokens"])
+            timeout = ClientTimeout(total=deadline.remaining())
         elif pool is not None:
             status, prompt = await count(session, engine, headers, body)
             if status != 200:
@@ -225,9 +256,9 @@ async def complete(session, ws, engine, headers, request, pool, *, qualified, st
             limit = body.get("max_completion_tokens") or body.get("max_tokens")
             turn = Turn(prompt, limit if isinstance(limit, int) and limit > 0 else None, pool.window)
             await pool.admit(turn)
-        dispatched = True
+        request["dispatched"] = True
         async with session.post(engine + "/v1/chat/completions", headers=headers,
-                                json=body, allow_redirects=False) as response:
+                                json=body, timeout=timeout, allow_redirects=False) as response:
             # The GGUF endpoint has no per-turn cancellation receipt. A
             # closed client socket alone cannot prove the engine is idle.
             if not request.get("cancel") and not ws.closed:
@@ -246,7 +277,7 @@ async def complete(session, ws, engine, headers, request, pool, *, qualified, st
             if not request.get("cancel") and not ws.closed:
                 await ws.send_json({"id": request_id, "done": True})
     except (ClientError, OSError, asyncio.TimeoutError, ValueError, KeyError):
-        if qualified and dispatched:
+        if qualified and request.get("dispatched"):
             # A broken engine response leaves its occupancy unknowable.
             # Finish siblings, then let the worker retire this engine.
             stopping.set()
@@ -293,6 +324,10 @@ async def relay(session, ws, engine, headers, stopping, *, qualified=False):
                     original, task = active[request_id]
                     if qualified:
                         original["cancel"] = True
+                        if request.get("expired"):
+                            if original.get("dispatched"):
+                                stopping.set()
+                            task.cancel()
                     else:
                         task.cancel()
                 elif qualified and not stopping.is_set():
@@ -366,7 +401,8 @@ async def main(origin, *, qualified=False):
 
     signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(stop))
     delay = 0.25
-    async with ClientSession(timeout=ClientTimeout(total=1800), trust_env=False) as session:
+    timeout = ClientTimeout(total=None if qualified else 1800, connect=1800)
+    async with ClientSession(timeout=timeout, trust_env=False) as session:
         # A socket loss is not a command failure. Keep the same engine and
         # attempt until the worker requests a stop, even across gateway restarts.
         while not stopping.is_set():

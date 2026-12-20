@@ -29,6 +29,9 @@ from .performance import warm_point
 # Earlier grids could silently run on the CPU after device initialization failed.
 GRID_SCHEMA = 4
 
+# A relay heartbeat covers prompt counting and transport per phase.
+TRANSPORT_SECONDS = 15
+
 # The relay runs on the awarded worker. Freeze the serving extra from
 # clients/python/uv.lock for Python 3.12 independently of the engine bundle.
 RELAY_REQUIREMENTS = b"""aiohappyeyeballs==2.7.1
@@ -528,6 +531,18 @@ def _serving_job(project, manifest, candidate, record, launch):
     }
 
 
+def _turn_budget(curves):
+    # A turn can gain a neighbour during generation. Cover every measured
+    # occupancy and host load on the dedicated card, including observed jitter.
+    def upper(times):
+        return times["high"] + (times["high"] - times["low"])
+
+    warm = [p for p in curves if p["replicas"] == 1 and p["mode"] == "warm"]
+    return dict(grace_us=TRANSPORT_SECONDS * 1_000_000,
+                first_us=max(upper(p["first_us"]) for p in warm),
+                token_us=max(math.ceil(upper(p["decode_us"]) / p["output_tokens"]["low"]) for p in warm))
+
+
 def _serving_cost(record, context, concurrency, *, competitor=False):
     points = [p for p in record["report"]["curves"] if p["replicas"] == 1 and p["competitor"] == competitor]
     cold = next(p for p in points if p["mode"] == "cold")
@@ -542,6 +557,7 @@ def _serving_cost(record, context, concurrency, *, competitor=False):
     cost.update({key: cold[key] for key in ("load_us", "preparation_us", "staging_us", "build_us")})
     cost["estimate_us"] = sum(cost[key]["median"] for key in ("load_us", "preparation_us", "elapsed_us"))
     cost["warm"] = [warm_point(point) for point in samples]
+    cost["turn_budget"] = _turn_budget(record["report"]["curves"])
     return cost
 
 
@@ -949,6 +965,7 @@ class QualificationStore:
         models = {}
         for model, recipes in index["active"].get(scope, {}).items():
             windows = {}
+            max_turn_us = 0
             for recipe in recipes:
                 record = self.read(recipe)
                 if record["report"]["schema"] != GRID_SCHEMA:
@@ -956,12 +973,16 @@ class QualificationStore:
                 candidate = next(c for c in record["manifest"]["candidates"]
                                  if digest(c) == record["report"]["candidate"])
                 if candidate["cards"] == 1 and _bounded_slots(candidate):
+                    budget = _turn_budget(record["report"]["curves"])
+                    max_turn_us = max(max_turn_us, budget["first_us"] + candidate["window"] * budget["token_us"]
+                                      + 2 * budget["grace_us"])
                     for point in record["report"]["curves"]:
                         if point["mode"] == "warm" and point["replicas"] == 1 and not point["competitor"]:
                             features = tuple(point["features"])
                             windows[features] = max(windows.get(features, 0), candidate["window"])
             if windows:
                 models[model] = dict(target=index["targets"][model], context=max(windows.values()),
+                                     max_turn_seconds=math.ceil(max_turn_us / 1e6),
                                      coverage=[dict(features=list(f), context=w) for f, w in sorted(windows.items())])
         if self.generation != index["generation"]:
             raise Refusal(409, "stale_qualification", "qualification changed during discovery")

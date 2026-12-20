@@ -87,7 +87,7 @@ Use one owner for a state file and retain its adjacent `.qualified`
 directory across restarts. The worker needs HTTPS access to the gateway
 using its supplied certificate. It prepares the relay in a Python 3.12
 environment with pinned dependencies. Restage older qualified relays for
-turn protocol v3. On caller disconnect the relay drops work before dispatch.
+turn protocol v4. On caller disconnect the relay drops work before dispatch.
 Once generation has started it discards the response and holds the slot
 through engine completion. A missing acknowledgement closes admission
 on that connection while other active turns finish. The relay must reconnect
@@ -173,6 +173,14 @@ dispatch, so generation can take longer. Retry the complete turn after
 `Retry-After` only on a 503 with `X-Mycelium-Admission: waiting`.
 Other failures can happen after dispatch.
 
+For client timeouts, add the deployment's `max_turn_seconds` to your
+admission wait and allow for network latency. The agent applies the
+generation allowance automatically. The gateway uses measured prefill
+and decode times, including variation under load. The relay counts the
+prompt and caps the time for generation at the allowed output length.
+Stream keepalives never restart either clock. A timeout before a reply
+returns 503. An interrupted stream ends without `[DONE]`.
+
 <a id="immediate-replica-admission"></a>
 <a id="queued-replica-admission"></a>
 
@@ -215,7 +223,8 @@ limit returns HTTP 422 with `error.max_context`.
 
 - **Context:** each request has 256K usable context (262,144 tokens). Keep
   the rendered prompt, reasoning and output within 272,000 tokens total.
-- **Time:** allow 1,800 seconds for a long request.
+- **Time:** use the qualified deployment's `max_turn_seconds` plus admission
+  and transport time. The legacy gateway allows 1,800 seconds.
 - **Reasoning:** set `reasoning_effort` to `none` to disable reasoning, or
   to `low`, `high` or `xhigh`.
 

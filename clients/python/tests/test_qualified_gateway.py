@@ -602,7 +602,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             headers = self.worker_headers(gateway, "child-1")
             path = "/replica/child-1/1"
             with self.assertRaises(WSServerHandshakeError) as stale:
-                await http.ws_connect(path, headers=headers, protocols=("mycelium.qualified-turns.v2",))
+                await http.ws_connect(path, headers=headers, protocols=("mycelium.qualified-turns.v3",))
             self.assertEqual(stale.exception.status, 410)
             async with http.ws_connect(path, headers=headers, protocols=(QUALIFIED_TURN_PROTOCOL,)) as ws:
                 first = asyncio.create_task(self.chat(http))
@@ -647,6 +647,92 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             async with self.worker(gateway, http, "child-1"):
                 self.assertEqual((await self.chat(http)).status, 200)
                 self.assertEqual(len(self.submissions), 1)
+
+    async def test_turn_deadline_covers_contended_prefill_and_actual_generation_limit(self):
+        from mycelium.qualification import _turn_budget
+        from mycelium.relay import TurnDeadline
+
+        idle = dict(mode="warm", replicas=1, competitor=False, first_us=dict(low=100, high=200),
+                    decode_us=dict(low=500_000, high=600_000), output_tokens=dict(low=64))
+        busy = dict(idle, competitor=True, first_us=dict(low=310_000_000, high=355_000_000),
+                    decode_us=dict(low=1_000_000, high=1_200_000))
+        budget = _turn_budget([idle, busy])
+        self.assertEqual(budget["first_us"], 400_000_000)
+        self.assertEqual(budget["token_us"], 21875)
+        buffered = TurnDeadline(budget)
+        buffered.allow_output(100000)
+        self.assertGreater(buffered.remaining(), 1800)
+        streaming = TurnDeadline(budget)
+        streaming.allow_output(64, streaming=True)
+        self.assertAlmostEqual(streaming.remaining(), 16.4, delta=.1)
+
+    async def test_long_buffered_response_uses_qualified_budget_after_counting(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def engine(request):
+            self.assertEqual((await request.json())["max_tokens"], 7)
+            started.set()
+            await release.wait()
+            return web.json_response(dict(model="Chat"))
+
+        async with self.server() as (gateway, http):
+            row, = await self.status(http)
+            self.assertGreater(row["max_turn_seconds"], 30)
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine):
+                with patch("mycelium.serving.REQUEST_SECONDS", .03):
+                    call = asyncio.create_task(self.chat(http, context=10))
+                    try:
+                        await asyncio.wait_for(started.wait(), 2)
+                        await asyncio.wait({call}, timeout=.12)
+                    finally:
+                        release.set()
+                    self.assertEqual((await call).status, 200)
+
+    async def test_keepalives_cannot_extend_first_event_or_decode_budget(self):
+        release = asyncio.Event()
+        sibling_ready = asyncio.Event()
+        event = b'data: {"model":"Chat","choices":[{"delta":{"content":"visible"}}]}\n\n'
+
+        async def engine(request):
+            if not (await request.json()).get("stream"):
+                sibling_ready.set()
+                await release.wait()
+                return web.json_response(dict(model="Chat"))
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            if visible:
+                await response.write(event)
+            while not release.is_set():
+                await response.write(b": prefill\n\n")
+                await asyncio.sleep(.025)
+            return response
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            for visible in (False, True):
+                release.clear()
+                sibling_ready.clear()
+                async with self.worker(gateway, http, "child-1", engine=engine):
+                    sibling = asyncio.create_task(self.chat(http))
+                    try:
+                        await asyncio.wait_for(sibling_ready.wait(), 2)
+                        with patch("mycelium.qualification.TRANSPORT_SECONDS", .15):
+                            reply = await asyncio.wait_for(self.chat(http, context=10, stream=True), 2)
+                            if visible:
+                                self.assertEqual(await reply.content.readexactly(len(event)), event)
+                                with self.assertRaises(ClientPayloadError):
+                                    await asyncio.wait_for(reply.read(), 2)
+                            else:
+                                self.assertEqual(reply.status, 503)
+                                self.assertNotIn("X-Mycelium-Admission", reply.headers)
+                            self.assertFalse(gateway.pools()[0].live())
+                    finally:
+                        release.set()
+                        self.assertEqual((await asyncio.wait_for(sibling, 2)).status, 200)
+            self.assertEqual(len(self.submissions), 1)
 
     async def test_wait_budget_includes_custody_recheck_but_ends_before_generation(self):
         started, checked, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()

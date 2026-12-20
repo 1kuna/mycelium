@@ -497,12 +497,17 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_on_demand_session_can_outgrow_resident_or_use_another_card(self):
         from mycelium.serving import REQUEST_SECONDS
+        from unittest.mock import patch
+        import aiohttp
 
-        self.row.update(model="local/Other", state="loaded", on_demand=True, resident_context=32000)
+        self.row.update(model="local/Other", state="loaded", on_demand=True, resident_context=32000,
+                        max_turn_seconds=4800)
         self.body.update(model="local/Other", max_output_tokens=80000)
         for resident_context in (32000, 128000):
             self.row["resident_context"] = resident_context
-            self.assertEqual((await self.send("/alternate")).status, 200)
+            with patch("mycelium.agent.aiohttp.ClientTimeout", wraps=aiohttp.ClientTimeout) as timeout:
+                self.assertEqual((await self.send("/alternate")).status, 200)
+                timeout.assert_called_with(total=REQUEST_SECONDS + 4800)
             pin, payload = self.calls[-1]
             self.assertIsNone(pin)
             self.assertEqual(self.waits[-1], f"wait={REQUEST_SECONDS}")

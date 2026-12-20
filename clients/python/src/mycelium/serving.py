@@ -20,14 +20,14 @@ from aiohttp import web, WSMsgType
 from .checkpoint import _atomic_local
 from .gguf import Refusal
 from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL, environment_files
-from .relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, TURN_REFUSALS
+from .relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, TURN_REFUSALS, TurnDeadline
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
 # An agent between turns is still using its engine: tool calls and review
 # leave gaps of minutes. Queue handoff waits at least this long after a turn.
 ACTIVE_SECONDS = 10 * 60
-# Covers the relay's total HTTP deadline, including prefill.
+# Legacy request budget and worker stop grace. Qualified turns use measured timings.
 REQUEST_SECONDS = 1800
 WORKFLOW_LEASE_SECONDS = 120
 WORKFLOW_HEADER = "X-Mycelium-Workflow"
@@ -319,6 +319,7 @@ class QualifiedEvents:
         self.model = model
         self.buffer = bytearray()
         self.identified = False
+        self.generated = False
         self.done = False
         self.stopped = False
         self.tokens = None
@@ -336,6 +337,9 @@ class QualifiedEvents:
         choices = value.get("choices")
         if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
             self.stopped = choices[0].get("finish_reason") in ("stop", "tool_calls")
+            delta = choices[0].get("delta")
+            if isinstance(delta, dict):
+                self.generated |= any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls"))
         usage = value.get("usage")
         if isinstance(usage, dict):
             self.tokens = usage.get("completion_tokens")
@@ -447,7 +451,7 @@ class Replica:
             if self.cancelling.pop(key, None):
                 self.drain_started.set()
 
-    async def answer(self, request, body, *, context=None, response_headers=None):
+    async def answer(self, request, body, *, context=None, budget=None, response_headers=None):
         alias = body.get("model")
         qualified = context is not None
         if qualified and not self.available:
@@ -464,10 +468,12 @@ class Replica:
         status = None
         streaming = False
         finished = False
+        limit = None
         try:
             relay_request = {"id": key, "body": body}
             if qualified:
-                relay_request["context"] = context
+                deadline = TurnDeadline(budget)
+                relay_request.update(context=context, budget=budget)
             else:
                 # Legacy engines ignore explicit reasoning budgets.
                 relay_request["body"] = {name: value for name, value in body.items() if name not in REASONING_BUDGETS}
@@ -477,10 +483,14 @@ class Replica:
             chunks = bytearray()
             events = QualifiedEvents(alias) if qualified else None
             while True:
-                frame = await asyncio.wait_for(queue.get(), timeout=REQUEST_SECONDS)
+                remaining = deadline.remaining() if qualified else REQUEST_SECONDS
+                frame = await asyncio.wait_for(queue.get(), timeout=remaining)
                 if isinstance(frame, bytes):
                     if qualified and streaming:
                         for event in events.feed(frame):
+                            if limit is not None and events.generated:
+                                deadline.allow_output(limit, streaming=True)
+                                limit = None
                             if stream is None:
                                 stream = web.StreamResponse(status=status, headers={
                                     **(response_headers or {}), "Content-Type": "text/event-stream"})
@@ -503,6 +513,13 @@ class Replica:
                     continue
                 elif frame.get("error"):
                     raise ConnectionError("engine lost")
+                elif qualified and "limit" in frame:
+                    if (status is not None or limit is not None or type(frame["limit"]) is not int
+                            or not 0 < frame["limit"] < context):
+                        raise InvalidEngineResponse()
+                    limit = frame["limit"]
+                    if not is_stream:
+                        deadline.allow_output(limit)
                 elif qualified and "refusal" in frame:
                     if stream is not None:
                         raise ConnectionError("engine rejected the request")
@@ -541,7 +558,7 @@ class Replica:
                     streaming = frame["stream"]
                     if qualified and status != 200:
                         raise ConnectionError("engine rejected the request")
-                    if qualified and streaming is not is_stream:
+                    if qualified and (limit is None or streaming is not is_stream):
                         raise InvalidEngineResponse()
                     if streaming and not is_stream:
                         is_stream = True
@@ -555,7 +572,15 @@ class Replica:
             if stream is None:
                 raise ConnectionError("qualified engine response contract failed") from None
             return stream
-        except (ConnectionError, asyncio.TimeoutError):
+        except (ConnectionError, asyncio.TimeoutError) as exc:
+            if qualified and isinstance(exc, asyncio.TimeoutError):
+                # The caller's clock has expired. Fence the uncertain engine
+                # immediately and let its relay finish any sibling requests.
+                self.drain_started.set()
+                finished = True
+                if not self.ws.closed:
+                    with contextlib.suppress(ConnectionError, asyncio.TimeoutError):
+                        await self.ws.send_json({"id": key, "cancel": True, "expired": True})
             if stream is None:
                 raise
             # A visible stream cannot switch generations. Signal truncation.
@@ -1373,11 +1398,13 @@ async def answer_turn(request, body, pool, child, replica, workflow, *, context=
     try:
         if context is None:
             return await replica.answer(request, body)
-        return await replica.answer(request, body, context=context, response_headers={
+        headers = {
             "X-Mycelium-Context": str(context),
             "X-Mycelium-Target": pool.route["target"],
             "X-Mycelium-Recipe": pool.route["recipe"],
-        })
+        }
+        return await replica.answer(request, body, context=context, budget=pool.route["cost"]["turn_budget"],
+                                    response_headers=headers)
     finally:
         if workflow is not None:
             # Another workflow can still need the same model on a peer.

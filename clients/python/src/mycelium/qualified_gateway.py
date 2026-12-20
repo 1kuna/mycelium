@@ -413,9 +413,9 @@ class QualifiedGateway:
         authorize(request, self.token)
         resident_only = request.query.get("resident_only") == "1"
         async with self.lock:
-            models = await asyncio.to_thread(self.store.serving_models, self.scope)
+            models = await asyncio.to_thread(self.store.serving_catalog, self.scope)
             rows = []
-            for model, context in sorted(models.items()):
+            for model, info in sorted(models.items()):
                 pools = self.pools(model)
                 ready = await self.ready(pools)
                 if pools:
@@ -427,7 +427,8 @@ class QualifiedGateway:
                         row["resident_allocation"] = None
                 ready_context = max((pool.route["window"] for pool, _, _ in ready), default=0)
                 row["requests_waiting"] += sum(w.model == model for w in self.waiting.values())
-                rows.append(dict(row, context=context, resident_context=ready_context, on_demand=True))
+                rows.append(dict(row, context=info["context"], resident_context=ready_context, on_demand=True,
+                                 max_turn_seconds=info["max_turn_seconds"]))
         return web.json_response({"data": rows})
 
     async def drain(self, request):

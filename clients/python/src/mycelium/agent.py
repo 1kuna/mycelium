@@ -321,8 +321,8 @@ async def deployment(client, model, context):
 @asynccontextmanager
 async def complete(client, payload, workflow=None):
     context = payload["context"]
-    row = await deployment(client, payload["model"], context) if workflow is None else {"on_demand": True}
-    on_demand = row.get("on_demand") is True
+    row = await deployment(client, payload["model"], context)
+    on_demand = workflow is not None or row.get("on_demand") is True
     if on_demand or row.get("state") in {"not_loaded", "released", "loading"}:
         headers = {}
     elif row.get("resident_allocation"):
@@ -338,6 +338,7 @@ async def complete(client, payload, workflow=None):
         payload["max_tokens"] = min(context, limit)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + REQUEST_SECONDS
+    options = {}
     while True:
         if workflow is not None:
             try:
@@ -351,8 +352,12 @@ async def complete(client, payload, workflow=None):
             if remaining <= 0:
                 raise web.HTTPServiceUnavailable()
             headers["Prefer"] = f"wait={remaining}"
+            if "max_turn_seconds" in row:
+                # Admission and generation have independent budgets. The
+                # gateway tightens this ceiling after selecting the engine.
+                options["timeout"] = aiohttp.ClientTimeout(total=remaining + row["max_turn_seconds"])
         async with client.post("/v1/chat/completions", headers=headers, json=payload,
-                               allow_redirects=False) as reply:
+                               allow_redirects=False, **options) as reply:
             if reply.status == 200:
                 yield reply
                 return
