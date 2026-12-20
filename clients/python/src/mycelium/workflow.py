@@ -122,7 +122,9 @@ async def deployment(client, model, context, *, base_url="/v1", headers=None):
         largest = max(row["context"] for row in matches)
         raise ValueError(f"Model alias {model!r} has a maximum context of {largest} tokens. "
                          f"This session requests {context}.")
-    if row.get("state") == "draining":
+    # A stopping replica cannot serve a pinned turn. An on-demand gateway
+    # can still admit a fresh turn on a different qualified device.
+    if row.get("state") == "draining" and (row.get("on_demand") is not True or row.get("reload_held")):
         raise web.HTTPServiceUnavailable()
     return row
 
