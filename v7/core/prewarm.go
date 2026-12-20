@@ -36,7 +36,7 @@ func (q *Queue) activeBuildWait(w *txn, p contract.Plan, j *store.Job) *store.Bu
 // start window ends at the plan pass with credit up to this instant.
 func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin, allowance time.Duration) {
 	p := m.Preparation
-	if p == nil || p.Fault != nil || p.Ended {
+	if p == nil || p.Fault != nil || p.Ended || p.Recovering {
 		return
 	}
 	report := c.Environments[p.Key]
@@ -84,12 +84,13 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 		return true
 	}
 	report := c.Environments[p.Key]
-	if report.State != contract.EnvironmentFailed || report.PrepareID != p.ID {
+	if p.Recovering || report.State != contract.EnvironmentFailed || report.PrepareID != p.ID {
 		ready := slices.Contains(c.Ready, p.Key)
-		if ready || m.Leaving || m.Off != "" {
+		if p.Recovering || ready || m.Leaving || m.Off != "" {
 			ended := p.End(w.now)
 			if ready && report.State == contract.EnvironmentReady && report.PrepareID == p.ID &&
 				report.BuildElapsed != nil && *report.BuildElapsed > 0 && *report.BuildElapsed != contract.Unknown &&
+				(!p.Recovering || c.Inventory != nil && c.LedgerComplete) &&
 				p.Fingerprint != "" && p.Fingerprint == m.Inventory.Fingerprint {
 				ended.BuildElapsed = *report.BuildElapsed
 			}

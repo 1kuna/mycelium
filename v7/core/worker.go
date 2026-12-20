@@ -571,11 +571,14 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 			// A replacement worker must advertise its own staging recovery.
 			rec.Inventory.TargetedIsolatedStaging = false
 			rec.Leaving, rec.Previous = false, nil
-			// The new session has no build. End the receipt rather than drop
-			// it, so a paused start window keeps its credit. A recorded
-			// failure stays for the plan to charge.
+			// The installer is gone. Stop start-window credit immediately,
+			// but let a successor deliver a published marker even if its
+			// first contact arrives while the cache inventory is uploading.
 			if p := rec.Preparation; p != nil && p.Fault == nil {
 				rec.Preparation = p.End(w.now)
+				if !q.legacyPlacement && !p.Ended && p.Fingerprint != "" && m.succeeds(c.PreviousSession) {
+					rec.Preparation.Ended, rec.Preparation.Recovering = false, true
+				}
 			}
 			if m.succeeds(c.PreviousSession) {
 				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)

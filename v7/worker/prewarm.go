@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"time"
 
@@ -168,8 +169,12 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, diskWeight: reply.PrepareDiskWeight,
 		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{})}
-	// An offer can be repeated before the full disk sample includes the
-	// newly published key. A cache hit must not erase the first timing.
+	// Only one offer can be outstanding. Forget an unreported success
+	// after eviction when a different offer replaces it.
+	maps.DeleteFunc(w.prepReports, func(key string, r contract.EnvironmentPreparation) bool {
+		return r.State == contract.EnvironmentReady && (key != p.key || r.PrepareID != p.id)
+	})
+	// A repeated offer can hit the cache before the next disk sample.
 	if report.State != contract.EnvironmentReady || report.PrepareID != p.id {
 		delete(w.prepReports, p.key)
 	}
@@ -182,8 +187,14 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	defer p.cancel(context.Canceled)
 	isolated := recipe.IsolatedImage()
 	var installed, registryDelay bool
+	receipt := func() string {
+		if installed && !registryDelay && ctx.Err() == nil {
+			return p.id
+		}
+		return ""
+	}
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
-		DiskWeight: p.diskWeight,
+		DiskWeight: p.diskWeight, BuildReceipt: receipt,
 		BuildPhase: func(phase string) {
 			w.mu.Lock()
 			p.phase = phase
@@ -223,7 +234,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	}
 	// Cached activations also carry the original build duration. Report
 	// it only when this receipt actually ran the installer.
-	if err == nil && ctx.Err() == nil && installed && !registryDelay && p.id != "" && act.Key == p.key && act.Build > 0 {
+	if err == nil && receipt() != "" && act.Key == p.key && act.Build > 0 {
 		elapsed := act.Build
 		w.recordPreparation(p.key, contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: p.id, BuildElapsed: &elapsed})
 		w.requestSample()
@@ -328,6 +339,18 @@ func (w *worker) recordPreparation(key string, report contract.EnvironmentPrepar
 		w.prepReports = map[string]contract.EnvironmentPreparation{}
 	}
 	w.prepReports[key] = report
+}
+
+// On a session handoff the old installer may have published its image
+// without reporting success. Recover the receipt in the same disk scan.
+func (w *worker) readyInventory(inv contract.Inventory, recoverBuilds bool) ([]string, map[string]contract.EnvironmentPreparation) {
+	if cache, ok := w.cfg.Envs.(interface {
+		ReadyWithBuilds(contract.Inventory, map[string]contract.EnvironmentPreparation) []string
+	}); ok && recoverBuilds {
+		builds := make(map[string]contract.EnvironmentPreparation)
+		return cache.ReadyWithBuilds(inv, builds), builds
+	}
+	return w.cfg.Envs.Ready(inv), nil
 }
 
 // The caller holds w.mu. Only the cache volume's physical floor is

@@ -195,6 +195,7 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	key := RecipeKey(req.Recipe)
 	warm := req
 	warm.BackgroundRAM = 2 << 30
+	warm.BuildReceipt = func() string { return "prewarm" }
 	launch := req
 	launch.CacheOnly = true
 	if _, err := c.Prepare(t.Context(), launch); err == nil || len(r.started()) != 0 {
@@ -276,6 +277,11 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	c.Release(foreground.act.Key)
 
 	restarted := newCacheWithClock(c.root, nil, r, contract.SystemClock{})
+	receipts := map[string]contract.EnvironmentPreparation{}
+	restarted.ReadyWithBuilds(contract.Inventory{}, receipts)
+	if got := receipts[act.Key]; len(receipts) != 1 || got.PrepareID != "prewarm" || got.BuildElapsed == nil || *got.BuildElapsed != act.Build {
+		t.Fatalf("lost the original install duration after restart: %+v", got)
+	}
 	again, err := restarted.Prepare(t.Context(), launch)
 	if err != nil || again.Dir != act.Dir || len(r.started()) != builds {
 		t.Fatalf("published environment rebuilt after restart: %v", err)
@@ -304,7 +310,8 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(legacy, markerFile)); err != nil {
 		t.Fatalf("legacy environment was touched: %v", err)
 	}
-	if slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
+	clear(receipts)
+	if slices.Contains(c.ReadyWithBuilds(contract.Inventory{}, receipts), act.Key) || len(receipts) != 0 {
 		t.Fatal("evicted environment still ready")
 	}
 	if _, err := c.Prepare(t.Context(), launch); err == nil || len(r.started()) != builds {

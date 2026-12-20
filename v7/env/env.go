@@ -110,6 +110,7 @@ type marker struct {
 	Variables           map[string]string `json:"variables,omitempty"` // exact values; {root} is the environment dir
 	Bytes               uint64            `json:"bytes"`
 	Build               time.Duration     `json:"build"`
+	PrepareID           string            `json:"prepare_id,omitempty"`
 	PeakBytes           uint64            `json:"peak_bytes"`
 	CPUSeconds          float64           `json:"cpu_seconds"`
 	Public              bool              `json:"public,omitempty"`
@@ -307,6 +308,15 @@ func readMarker(dir string) (marker, error) {
 		err = json.Unmarshal(b, &m)
 	}
 	return m, err
+}
+
+// The cache marker is the commit point. A crash after publication must
+// leave the receipt and its duration together, including for wheel images.
+func (m *marker) measure(req contract.EnvRequest, start time.Time) {
+	m.Build = time.Since(start)
+	if req.BuildReceipt != nil && m.Key == req.Recipe.Key {
+		m.PrepareID = req.BuildReceipt()
+	}
 }
 
 // Attempt-owned installers use the same disk admission without adding
@@ -1167,7 +1177,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			}
 		}
 	}
-	m.Build = time.Since(start)
+	m.measure(req, start)
 	m.Bytes = treeBytes(dir)
 	b, _ := json.Marshal(m)
 	if err = c.publishEnvironment(ctx, dir, func() error {
@@ -1702,8 +1712,14 @@ func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
 // A check recorded on a device or host whose fingerprint has since changed
 // no longer counts, passed or failed.
 func (c *Cache) Ready(inv contract.Inventory) []string {
+	return c.ReadyWithBuilds(inv, nil)
+}
+
+// ReadyWithBuilds recovers receipts during the first inventory after
+// rebind. Only the queue knows which offer might still be outstanding.
+func (c *Cache) ReadyWithBuilds(inv contract.Inventory, builds map[string]contract.EnvironmentPreparation) []string {
 	blocked := map[string]bool{}
-	out := c.collectReady(inv, blocked)
+	out := c.collectReady(inv, blocked, builds)
 	out = slices.DeleteFunc(out, func(key string) bool { return blocked[key] })
 	sort.Strings(out)
 	return slices.Compact(out)
@@ -1724,13 +1740,13 @@ func (c *Cache) AttemptFailures(inv contract.Inventory) []string {
 	return slices.Compact(out)
 }
 
-func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool) []string {
+func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, builds map[string]contract.EnvironmentPreparation) []string {
 	var out []string
 	if c.public != nil {
-		out = append(out, c.public.collectReady(inv, blocked)...)
+		out = append(out, c.public.collectReady(inv, blocked, builds)...)
 	}
 	if c.project != nil {
-		out = append(out, c.project.collectReady(inv, blocked)...)
+		out = append(out, c.project.collectReady(inv, blocked, builds)...)
 	}
 	failures, _ := filepath.Glob(filepath.Join(c.root, failedDir, "*.json"))
 	for _, f := range failures {
@@ -1746,8 +1762,13 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool) []
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
-		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() || !m.currentBuild() {
+		m, err := readMarker(dir)
+		if err != nil || m.Key != d.Name() || m.needsWheelCheck() || !m.currentBuild() {
 			continue
+		}
+		if builds != nil && m.PrepareID != "" && m.Build > 0 {
+			elapsed := m.Build
+			builds[m.Key] = contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: m.PrepareID, BuildElapsed: &elapsed}
 		}
 		out = append(out, d.Name())
 		files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))

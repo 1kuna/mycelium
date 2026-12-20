@@ -642,7 +642,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := os.Mkdir(publish, 0777); err != nil {
 		return marker{}, err
 	}
-	m.Build = time.Since(start)
+	m.measure(req, start)
 	// Convert only file payloads to physical space. The remaining hold
 	// covers filesystem metadata, including recursive publication ACLs.
 	var allocatePublication func(int64, func() (bool, error)) (bool, error)

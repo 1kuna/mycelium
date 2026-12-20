@@ -876,9 +876,17 @@ func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 	if measured.Recipe == nil || measured.Recipe.Key != recipe.Key || measured.PrepareID == "" {
 		t.Fatalf("delivery lost the measured 6 GiB reservation: %+v", measured.Recipe)
 	}
+	// Restart after publication but before delivery. The contact-only
+	// round while uploading the inventory must not lose the timing.
+	c.PreviousSession, c.Session = c.Session, "after-publication"
+	c.Incomplete, c.LedgerComplete, c.Evidence = true, false, nil
+	report()
+	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	c.Incomplete, c.LedgerComplete, c.Evidence = false, true, &version
 	// Both successful check-ins refer to the same installer, even when
 	// its detached report survives a lost reply and a second plan.
 	elapsed := 17 * time.Second
+	bulk.Session = c.Session
 	bulk.Ready = []string{recipe.Key}
 	bulk.Environments = map[string]contract.EnvironmentPreparation{recipe.Key: {
 		State: contract.EnvironmentReady, PrepareID: measured.PrepareID, BuildElapsed: &elapsed,

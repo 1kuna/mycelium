@@ -168,6 +168,7 @@ type worker struct {
 	wheelViewsChecked bool
 	sample            contract.Sample
 	diskReady         []string
+	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	prefetchEvictions uint64
@@ -852,6 +853,12 @@ func (w *worker) cycle(ctx context.Context) {
 	if w.prepLog == c.PreparationLog {
 		w.prepLog = nil
 	}
+	for key, r := range c.Environments {
+		if pending := w.prepReports[key]; r.State == contract.EnvironmentReady && pending.State == r.State && pending.PrepareID == r.PrepareID {
+			delete(w.prepReports, key)
+		}
+	}
+	w.diskBuilds = nil
 	// A build can withdraw its capability while the old inventory is in flight.
 	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
 		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageProbePending == w.inventory.WheelImageProbePending &&
@@ -1183,7 +1190,9 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	w.mu.Lock()
 	idle, generation := len(w.attempts) == 0, w.owners.generation
 	inv, retain := w.inventory, !w.noRetainedData
+	recoverBuilds := !w.saved && w.prevSession != ""
 	var ready, cached []string
+	var builds map[string]contract.EnvironmentPreparation
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	setupRead := w.setupRead
 	began := w.clock.Now()
@@ -1224,6 +1233,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		if full && probeGeneration == w.probeGeneration && (w.cfg.Cluster == "" || !s.MemoryStale) {
 			w.diskReady, w.diskCached = ready, cached
+			w.diskBuilds = builds
 		}
 		if !s.MemoryStale && !began.Before(w.setupPSIUntil) {
 			w.setupPSIUntil = time.Time{}
@@ -1272,7 +1282,8 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		// Only credit content published before this free-space reading.
 		// Inventory and receipts advance together on a full sample.
 		if retain {
-			ready, cached = w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+			ready, builds = w.readyInventory(inv, recoverBuilds)
+			cached = w.cfg.Stager.Cached()
 		}
 		s.Disk = files.SampleWrites(w.cfg.Sweeper, s.Disk)
 		s.DiskAt = w.clock.Now()
@@ -1480,10 +1491,13 @@ func (w *worker) wheelImagesReadyLocked() bool {
 func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
 	inv, retain, pairedDisk := w.inventory, !w.noRetainedData, w.sample.HasVolumeLedger()
+	recoverBuilds := !w.saved && w.prevSession != ""
 	w.mu.Unlock()
 	var ready, cached []string
+	var builds map[string]contract.EnvironmentPreparation
 	if retain && !pairedDisk {
-		ready, cached = w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+		ready, builds = w.readyInventory(inv, recoverBuilds)
+		cached = w.cfg.Stager.Cached()
 	}
 	var buildStaging map[string]uint64
 	if cache, ok := w.cfg.Envs.(interface{ IsolatedStaging() map[string]uint64 }); ok {
@@ -1507,7 +1521,7 @@ func (w *worker) checkin() contract.Checkin {
 	if !retain {
 		ready = w.cfg.Envs.AttemptFailures(w.inventory)
 	} else if w.sample.HasVolumeLedger() {
-		ready, cached = w.diskReady, w.diskCached
+		ready, cached, builds = w.diskReady, w.diskCached, w.diskBuilds
 	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
@@ -1555,12 +1569,23 @@ func (w *worker) checkin() contract.Checkin {
 	maps.DeleteFunc(c.Environments, func(key string, r contract.EnvironmentPreparation) bool {
 		return r.State == contract.EnvironmentReady && (!retain || !slices.Contains(ready, key))
 	})
+	if retain && recoverBuilds && len(builds) != 0 {
+		if c.Environments == nil {
+			c.Environments = make(map[string]contract.EnvironmentPreparation)
+		}
+		maps.Copy(c.Environments, builds)
+	}
 	for _, cleanup := range w.buildCleanup {
 		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
 			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)
 	}
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
+		// An installer publishes the cache marker before returning to
+		// this lock. Keep its final receipt and readiness in one round.
+		if i := slices.Index(ready, prep.key); i >= 0 {
+			c.Ready = slices.Delete(slices.Clone(ready), i, i+1)
+		}
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}

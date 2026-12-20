@@ -267,6 +267,7 @@ type Preparation struct {
 	ID            string        `json:"id"`
 	Key           string        `json:"key"`
 	ProgressUntil time.Time     `json:"progress_until,omitzero"` // end of the latest installer progress
+	Recovering    bool          `json:"recovering,omitempty"`    // waiting for the successor's first complete cache inventory
 	Fault         *BuildFault   `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
 	Ended         bool          `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
 }
@@ -278,6 +279,7 @@ func (p Preparation) End(now time.Time) *Preparation {
 		p.ProgressUntil = now
 	}
 	p.Ended = true
+	p.Recovering = false
 	return &p
 }
 

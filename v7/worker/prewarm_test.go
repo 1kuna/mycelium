@@ -727,10 +727,10 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 
 type completedBuild struct {
 	fakeEnvs
-	mode string
+	mode, published string
 }
 
-func (b completedBuild) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
+func (b *completedBuild) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
 	if b.mode != "cached" {
 		req.BuildRunning(true)
 		if b.mode == "registry recovery" {
@@ -738,17 +738,35 @@ func (b completedBuild) Prepare(_ context.Context, req contract.EnvRequest) (con
 			req.BuildRegistryWait(false)
 		}
 		req.BuildRunning(false)
+		b.published = req.BuildReceipt()
 	}
 	return contract.Activation{Key: req.Recipe.Key, Build: 17 * time.Second}, nil
+}
+
+func (b *completedBuild) ReadyWithBuilds(inv contract.Inventory, builds map[string]contract.EnvironmentPreparation) []string {
+	if b.published != "" {
+		elapsed := 17 * time.Second
+		builds["env"] = contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: b.published, BuildElapsed: &elapsed}
+	}
+	return b.Ready(inv)
 }
 
 func TestSuccessfulPreparationReceipt(t *testing.T) {
 	for _, mode := range []string{"build", "cached", "registry recovery"} {
 		t.Run(mode, func(t *testing.T) {
-			w := newHarness(t).w
-			w.cfg.Envs = completedBuild{mode: mode}
+			h := makeHarness(t)
+			h.envs = &completedBuild{mode: mode}
+			h.boot()
+			h.cycle()
+			w := h.w
 			ctx, cancel := context.WithCancelCause(t.Context())
 			p := &preparation{key: "env", id: "receipt", ctx: ctx, cancel: cancel, done: make(chan struct{})}
+			w.preparation = p
+			// The cache marker can appear just before Prepare returns.
+			// Don't settle the receipt as an untimed cache hit in that gap.
+			if c := w.checkin(); slices.Contains(c.Ready, p.key) || c.Environments[p.key].State != contract.EnvironmentBuilding {
+				t.Fatal("published the cache key ahead of the installer's final report")
+			}
 			w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key}, 1<<30)
 			check := w.checkin()
 			bulk := check.DetachEvidence()
@@ -758,9 +776,11 @@ func TestSuccessfulPreparationReceipt(t *testing.T) {
 			if err := check.AttachEvidence(bulk); err != nil {
 				t.Fatal(err)
 			}
+			h.restart()
+			resumed := h.w.checkin().Environments[p.key]
 			r, ok := check.Environments[p.key]
 			if mode != "build" {
-				if ok {
+				if ok || resumed.BuildElapsed != nil {
 					t.Fatalf("unexpected timing for %s: %+v", mode, r)
 				}
 				return
@@ -768,8 +788,11 @@ func TestSuccessfulPreparationReceipt(t *testing.T) {
 			if !ok || r.State != contract.EnvironmentReady || r.PrepareID != p.id || r.BuildElapsed == nil || *r.BuildElapsed != 17*time.Second {
 				t.Fatalf("missing completed build: %+v", r)
 			}
-			w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{p.key: p.id}})
-			if len(w.checkin().Environments) != 0 {
+			if resumed.PrepareID != r.PrepareID || resumed.State != r.State || resumed.BuildElapsed == nil || *resumed.BuildElapsed != *r.BuildElapsed {
+				t.Fatalf("successor did not recover the install: %+v", resumed)
+			}
+			h.cycle()
+			if len(h.w.checkin().Environments) != 0 {
 				t.Fatal("retained acknowledged receipt")
 			}
 		})
