@@ -1,5 +1,6 @@
 """One operator runs on the measured worker, outside all attempt sandboxes."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import hashlib
@@ -401,7 +402,16 @@ def _measure(engines, custody, plan, candidate, grid, repeat):
     import psutil
     processes = [psutil.Process(c["custody"]["leader"]).children(recursive=True) for c in custody]
     before = _probe(custody, processes)
-    checked = set()
+    # Keep concurrent engines a full slot width apart. Advance through the
+    # references across batches so a solo run and a pair cover three needles.
+    used = Counter()
+
+    def next_case(i, name):
+        cases = plan["suite"][name]
+        index = (repeat + i * candidate["slots"] + used[i, name]) % len(cases)
+        used[i, name] += 1
+        return cases[index]
+
     for mode, width, names in _schedule(grid, candidate["slots"], replicas):
         with ThreadPoolExecutor(len(names) * replicas) as pool:
             first = Event()
@@ -409,13 +419,8 @@ def _measure(engines, custody, plan, candidate, grid, repeat):
             for i, engine in enumerate(engines):
                 if mode == "stagger" and i == 1 and not first.wait(plan["timeout"]):
                     raise ValueError("missing peer decode")
-                for slot, name in enumerate(names):
-                    cases = plan["suite"][name]
-                    ordinal = slot // 2 if mode == "burst" else slot
-                    index = (repeat + i * width + ordinal) % len(cases)
-                    case = cases[index]
-                    checked.add((i, name, index))
-                    pending.append((i, name, pool.submit(engine.generate, case, grid[name], first)))
+                for name in names:
+                    pending.append((i, name, pool.submit(engine.generate, next_case(i, name), grid[name], first)))
             turns = []
             for i, name, future in pending:
                 try:
@@ -452,9 +457,8 @@ def _measure(engines, custody, plan, candidate, grid, repeat):
     # when a cell has more cases than the timed grid has independent slots.
     for i, engine in enumerate(engines):
         for name, cases in plan["suite"].items():
-            for index, case in enumerate(cases):
-                if (i, name, index) not in checked:
-                    engine.generate(case, grid[name], Event())
+            for _ in range(used[i, name], len(cases)):
+                engine.generate(next_case(i, name), grid[name], Event())
     return batches
 
 

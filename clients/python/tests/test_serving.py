@@ -970,6 +970,30 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             check()
 
+    def test_timed_turns_cover_independent_references_before_extra_requests(self):
+        from mycelium.qualification_run import _measure
+
+        cases = self.plan()["suite"]["long"]
+        grid = {"long": self.manifest["workloads"]["long"]}
+        schedule = [("warm", 1, ["long"]), ("warm", 2, ["long", "long"])]
+        for replicas, count in ((1, 3), (2, 4)):
+            engines = [Mock() for _ in range(replicas)]
+            for engine in engines:
+                engine.generate.side_effect = lambda *_: dict(start_us=0, first_us=10, elapsed_us=20)
+            custody = [dict(custody=dict(leader=1))] * replicas
+            sample = dict(cpu=[5] * replicas, rss=[1] * replicas, disk_bytes=1, scratch_bytes=0)
+            plan = dict(suite={"long": cases[:count]})
+            with (patch.dict(sys.modules, psutil=Mock()),
+                  patch("mycelium.qualification_run._schedule", return_value=schedule),
+                  patch("mycelium.qualification_run._probe", return_value=sample)):
+                _measure(engines, custody, plan, dict(slots=2), grid, 1)
+            paired = []
+            for engine in engines:
+                seen = [call.args[0]["expected"] for call in engine.generate.call_args_list]
+                self.assertCountEqual(seen, [case["expected"] for case in cases[:count]])
+                paired.extend(seen[1:3])
+            self.assertEqual(len(set(paired)), 2 * replicas)
+
     def test_serialized_pair_stops_before_the_next_measurement(self):
         from mycelium.qualification_run import _measure
 
