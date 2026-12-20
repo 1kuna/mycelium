@@ -348,7 +348,16 @@ func (r *Runner) priorBuildExited(ctx context.Context, groupsRoot, step string, 
 	var p plan
 	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != evidence.Plan ||
 		json.Unmarshal(data, &p) != nil || !p.KernelGroup || p.Dirs.Root != root ||
-		p.Dirs.Work != root || p.Ref.Attempt != 0 || !strings.HasPrefix(p.Ref.Job, "env-") || unsafeName.MatchString(p.Ref.Job) {
+		p.Ref.Attempt != 0 || !strings.HasPrefix(p.Ref.Job, "env-") || unsafeName.MatchString(p.Ref.Job) {
+		return false
+	}
+	work := root
+	if p.Policy.IsolatedBuild {
+		// Only the build directory on the bounded volume is writable.
+		// The volume may already have disappeared across the reboot.
+		work = filepath.Join(root, "work", "build")
+	}
+	if p.Dirs.Work != work {
 		return false
 	}
 	if err := r.OverlayViewsIdle(root); err != nil {

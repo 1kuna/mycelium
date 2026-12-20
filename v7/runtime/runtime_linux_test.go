@@ -370,9 +370,19 @@ func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
 	attest(strings.TrimSpace(string(id)))
 	check(false)
 	p.Dirs.Root = root
-	writePlan()
-	attest(strings.TrimSpace(string(id)))
-	check(true)
+	checkLayout := func(isolated bool, work string, want bool) {
+		t.Helper()
+		p.Policy.IsolatedBuild, p.Dirs.Work = isolated, work
+		writePlan()
+		attest(strings.TrimSpace(string(id)))
+		check(want)
+	}
+	wheel := filepath.Join(root, "work", "build")
+	checkLayout(false, wheel, false)
+	checkLayout(true, root, false)
+	checkLayout(true, filepath.Dir(wheel), false)
+	checkLayout(true, wheel, true)
+	checkLayout(false, root, true)
 	if err := os.WriteFile(step, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}

@@ -278,21 +278,28 @@ func queueRole(args []string) error {
 			errs <- err
 		}
 	}
+	// Keep the API closed while either listener waits for the network.
+	var plain, joining net.Listener
 	if memberDir == "" {
-		plain, err := listenQueue(ctx, n.Listen, net.Listen)
+		plain, err = listenQueue(ctx, n.Listen, net.Listen)
 		if err != nil {
 			return err
 		}
+		defer plain.Close()
+	}
+	if n.JoiningListen != "" {
+		joining, err = listenQueue(ctx, n.JoiningListen, net.Listen)
+		if err != nil {
+			return err
+		}
+	}
+	if plain != nil {
 		q.StartServing()
 		go serve(plain)
 	}
-	if n.JoiningListen != "" {
-		l, err := listenQueue(ctx, n.JoiningListen, net.Listen)
-		if err != nil {
-			return err
-		}
-		go serve(tls.NewListener(l, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
-		if unadvertise, err := install.Advertise(l.Addr().(*net.TCPAddr).Port, pin); err == nil {
+	if joining != nil {
+		go serve(tls.NewListener(joining, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
+		if unadvertise, err := install.Advertise(joining.Addr().(*net.TCPAddr).Port, pin); err == nil {
 			defer unadvertise()
 		} else {
 			fmt.Fprintln(os.Stderr, "myce queue: mDNS announcement unavailable:", err)
