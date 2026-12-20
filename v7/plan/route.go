@@ -292,7 +292,7 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 // placements share this template and check actual disk headroom at
 // admission. The ceiling explanation depends on live shared reservations.
 func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate, checkDiskCeiling bool) *route {
-	if v.Environment != nil || len(v.SidecarEnvironments) != 0 {
+	if v.HasEnvironment() {
 		selected := j.v.VariantForInventory(*v, m.v.Inventory)
 		v = &selected
 	}
@@ -1015,7 +1015,7 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 }
 
 func coldEstimate(j *contract.JobView, v contract.Variant, m *machine) contract.Estimate {
-	if !j.LegacyPlan {
+	if !j.LegacyPlan && v.HasEnvironment() {
 		v = v.ForInventory(m.v.Inventory)
 	}
 	host, device := v.DeclaredMemory(m.v.Inventory.KindFor(v.Target).MemoryLayout)

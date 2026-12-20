@@ -483,7 +483,7 @@ func (s *State) fold(o *contract.Observation) {
 	// Attaching a prepared environment and starting sidecars still cost time.
 	// Keep those samples separate from launches that had to build or qualify.
 	if launch := o.Setup - o.Staging; timed && launch > 0 {
-		if o.RetainedInstall {
+		if o.ReadyEnvironment {
 			exact.Retained.add(o.Fingerprint, launch)
 			plat.Retained.add(o.Machine, launch)
 		} else if o.Prepared {
@@ -654,7 +654,7 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 	prepared := v.Prepared(input.Ephemeral, &m)
 	// Old prepared observations can include attempt-private builds when a
 	// different job had this lock cached. Their run times remain usable.
-	retained := prepared && !input.LegacyPlan && v.RetainedInstall()
+	retained := prepared && !input.LegacyPlan && v.HasEnvironment()
 	if s := exact.setupTimes(prepared, retained)[m.Inventory.Fingerprint]; s.known() {
 		return staging + secs(s.mean())
 	}

@@ -113,7 +113,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
 		o.Prepared = !q.legacyPlacement && !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
-		o.RetainedInstall = o.Prepared && a.RetainedInstall
+		o.ReadyEnvironment = o.Prepared && a.ReadyEnvironment
 		a.Peaks = res.Peaks
 		if !q.legacyPlacement && res.Setup > 0 && res.Staging >= 0 && res.Staging <= res.Setup {
 			a.WorkerSetup = &contract.WorkerSetup{

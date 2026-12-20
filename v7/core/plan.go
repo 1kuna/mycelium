@@ -552,7 +552,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 			}
 			input := j.EstimateInput(cached)
 			for vi, v := range j.Variants {
-				if !j.LegacyPlan && (v.Environment != nil || len(v.SidecarEnvironments) > 0) {
+				if !j.LegacyPlan && v.HasEnvironment() {
 					v = v.ForInventory(m.Inventory)
 				}
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(input, v, m)
@@ -577,9 +577,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	if len(wj.Spec.Reference) > 0 {
 		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
 	}
-	if !w.q.legacyPlacement && !st.Prepare && (v.Environment != nil || len(v.SidecarEnvironments) > 0) {
-		a.RetainedInstall = v.ForInventory(m.rec.Inventory).RetainedInstall()
-	}
+	a.ReadyEnvironment = !w.q.legacyPlacement && !st.Prepare && v.HasEnvironment()
 	if !w.q.legacyPlacement && st.ForecastStart.After(w.now) {
 		a.ForecastStart = st.ForecastStart
 	}

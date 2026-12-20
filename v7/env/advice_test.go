@@ -318,7 +318,7 @@ func TestVerifiedSetupCost(t *testing.T) {
 		view.Estimator = learn.Build(nil, []contract.Observation{{
 			At: view.At, Work: s.ComparisonWork(), Machine: m.ID, Platform: m.Inventory.Kind,
 			Variant: contract.VariantKeyOn(v, m.Inventory.Kind), Outcome: contract.OutcomeAccepted,
-			Fingerprint: m.Inventory.Fingerprint, Prepared: true, Run: 3 * time.Second,
+			Fingerprint: m.Inventory.Fingerprint, Prepared: true, ReadyEnvironment: true, Run: 3 * time.Second,
 			Setup: 2 * time.Second, Staging: time.Second, StagedBytes: 100 << 20,
 			Comparison: contract.Comparison{Matched: true, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
 		}}, view.At)

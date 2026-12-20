@@ -287,7 +287,7 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 	if got := e.job(ref.Job).WorkerSetup; got == nil || *got != want {
 		t.Fatalf("worker setup after restart: %+v, want %+v", got, want)
 	}
-	if o := e.lastObs(); !o.Prepared || o.RetainedInstall != retained || o.Run != time.Minute || o.Setup-o.Staging != 30*time.Second {
+	if o := e.lastObs(); !o.Prepared || o.ReadyEnvironment != retained || o.Run != time.Minute || o.Setup-o.Staging != 30*time.Second {
 		t.Fatalf("lost prepared launch cost: %+v", o)
 	}
 	// The worker has the same prepared route. Preserve its measured launch
@@ -398,6 +398,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	warm := contract.Snapshot{Jobs: []contract.JobView{j}, Machines: []contract.MachineView{a}}
 	warm.Jobs[0].Variants = []contract.Variant{image}
 	warm.Machines[0].Inventory.IsolatedEnvironmentBuilds = "ready"
+	launches[0].ReadyEnvironment = true
 	for _, key := range []string{"image", "plain"} {
 		warm.Machines[0].Ready = []string{key}
 		fillEstimates(&warm, learn.Build(nil, launches[:1], t0))

@@ -467,8 +467,8 @@ type Variant struct {
 
 // Observation is one ended attempt, the only input to learning.
 type Observation struct {
-	Comparison      Comparison `json:"comparison,omitzero"`
-	RetainedInstall bool       `json:"retained_install,omitempty"` // prepared using a retained, non-image install
+	Comparison       Comparison `json:"comparison,omitzero"`
+	ReadyEnvironment bool       `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
@@ -645,15 +645,8 @@ func (v Variant) ReusesRecipe(r *EnvironmentRecipe, ephemeral bool, m *MachineVi
 	return m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
 }
 
-// RetainedInstall distinguishes ordinary cached packages from images that
-// even an attempt with private data can attach. Use the selected variant.
-func (v Variant) RetainedInstall() bool {
-	ordinary := func(r *EnvironmentRecipe) bool {
-		return r != nil && r.Key != "" && !r.IsolatedImage() && !r.LockedWheels() && !r.PublicPackages
-	}
-	return ordinary(v.Environment) || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
-		return ordinary(&r)
-	})
+func (v Variant) HasEnvironment() bool {
+	return v.Environment != nil || len(v.SidecarEnvironments) != 0
 }
 
 // Prepared reports that this launch needs no build or qualification.
