@@ -37,6 +37,101 @@ type ToolCheck struct {
 type ToolProbe struct {
 	mu    sync.Mutex
 	files map[string]toolFile
+	sdks  map[string][]compilerSDK
+}
+
+type compilerSDK struct {
+	bin, libraries string
+}
+
+// Native workers can use installed GPU SDKs even when the service starts
+// with a minimal PATH. A guest lane supplies its own execution environment.
+func NativeToolProbe() ToolProbe {
+	if runtime.GOOS == "linux" {
+		return linuxToolProbe(
+			[]string{os.Getenv("CUDA_HOME"), os.Getenv("CUDA_PATH"), "/usr/local/cuda"},
+			[]string{os.Getenv("ONEAPI_ROOT"), "/opt/intel/oneapi"},
+		)
+	}
+	return ToolProbe{}
+}
+
+func linuxToolProbe(cuda, intel []string) ToolProbe {
+	sdks := make(map[string][]compilerSDK)
+	for _, root := range cuda {
+		sdks["nvcc"] = append(sdks["nvcc"], compilerSDK{filepath.Join(root, "bin"), filepath.Join(root, "lib64")})
+	}
+	for _, root := range intel {
+		compiler := filepath.Join(root, "compiler/latest")
+		libs := joinPath(filepath.Join(compiler, "lib"), filepath.Join(root, "umf/latest/lib"), filepath.Join(root, "tbb/latest/lib"))
+		sdks["icpx"] = append(sdks["icpx"], compilerSDK{filepath.Join(compiler, "bin"), libs})
+	}
+	return ToolProbe{sdks: sdks}
+}
+
+func (p *ToolProbe) lookup(name string) (string, compilerSDK) {
+	path, err := exec.LookPath(name)
+	if err == nil {
+		return path, compilerSDK{}
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		for _, sdk := range p.sdks[name] {
+			if !filepath.IsAbs(sdk.bin) || strings.Contains(sdk.bin, ":") {
+				continue
+			}
+			if path, err := exec.LookPath(filepath.Join(sdk.bin, name)); err == nil {
+				return path, sdk
+			}
+		}
+	}
+	return "", compilerSDK{}
+}
+
+// Activate adds only the fallback used for a requested compiler. Keep
+// the worker's explicit paths first and other attempts independent.
+func (p *ToolProbe) Activate(job map[string]string, tools []string) {
+	for _, name := range tools {
+		if _, ok := p.sdks[name]; !ok {
+			continue
+		}
+		if _, sdk := p.lookup(name); sdk.bin != "" {
+			job["PATH"] = joinPath(job["PATH"], sdk.bin)
+			job["LD_LIBRARY_PATH"] = joinPath(job["LD_LIBRARY_PATH"], sdk.libraries)
+		}
+	}
+}
+
+// Host programs looked up by GPU compiler drivers.
+var hostTools = map[string]string{"nvcc": "g++", "icpx": "ld"}
+
+// A job or locked environment can put a different executable before the
+// one in inventory. Never publish that job's PATH as a worker capability.
+func (p *ToolProbe) PathConflict(path string, tools []string) string {
+	if runtime.GOOS == "windows" {
+		return "" // Windows and WSL resolve each lane separately.
+	}
+	dirs := filepath.SplitList(path)
+	matches := func(name string, optional bool) bool {
+		expected, _ := p.lookup(name)
+		for _, dir := range dirs {
+			if !filepath.IsAbs(dir) {
+				return false
+			}
+			if file, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+				return file == expected
+			}
+		}
+		return optional && expected == ""
+	}
+	for _, name := range tools {
+		if !matches(name, false) {
+			return name
+		}
+		if host := hostTools[name]; host != "" && !matches(host, true) {
+			return host
+		}
+	}
+	return ""
 }
 
 type toolFile struct {
@@ -60,8 +155,8 @@ func (p *ToolProbe) Versions(ctx context.Context, req ToolCheck) map[string]stri
 		if name == "" || name != filepath.Base(name) || filepath.VolumeName(name) != "" {
 			continue
 		}
-		path, err := exec.LookPath(name)
-		if err != nil {
+		path, _ := p.lookup(name)
+		if path == "" {
 			continue
 		}
 		found[name] = p.version(ctx, name, path, req.Verify)
@@ -91,6 +186,11 @@ func (p *ToolProbe) version(ctx context.Context, name, path string, verify bool)
 // paths without invoking any worker executable on a submitter's behalf.
 func toolParts(name, path string) []string {
 	files := []string{path}
+	if host := hostTools[name]; host != "" {
+		if tool, err := exec.LookPath(host); err == nil {
+			files = append(files, toolParts(host, tool)...)
+		}
+	}
 	root := filepath.Dir(filepath.Dir(path))
 	var patterns []string
 	switch name {
@@ -114,13 +214,17 @@ func toolParts(name, path string) []string {
 				"Toolchains/XcodeDefault.xctoolchain/usr/bin/ld", "usr/bin/clang", "usr/bin/ld"}
 		}
 		if name == "nvcc" {
-			patterns = append(patterns, "bin/cudafe++", "bin/fatbinary", "bin/ptxas", "bin/nvlink", "nvvm/bin/cicc")
-			if host, err := exec.LookPath("g++"); err == nil {
-				files = append(files, toolParts("g++", host)...)
-			}
+			patterns = append(patterns, "bin/nvcc.profile", "bin/cudafe++", "bin/fatbinary", "bin/ptxas",
+				"bin/nvlink", "nvvm/bin/cicc", "lib64/libcudart_static.a")
 		}
 	case "icpx":
-		patterns = []string{"bin/compiler/clang*", "bin/compiler/sycl-post-link", "bin/compiler/llvm-spirv"}
+		// The clang aliases point at the same frontend. Exclude IDE and
+		// formatting tools, and cover the SYCL link and offload stages.
+		patterns = []string{"bin/icpx.cfg", "bin/compiler/clang", "bin/compiler/clang-offload-*",
+			"bin/compiler/clang-linker-wrapper", "bin/compiler/llvm-offload-binary", "bin/compiler/spirv-to-ir-wrapper",
+			"bin/compiler/sycl-post-link", "bin/compiler/llvm-spirv", "bin/compiler/llvm-link",
+			"bin/compiler/llvm-foreach", "bin/compiler/file-table-tform", "lib/libsycl*.bc",
+			"lib/libsycl.so", "lib/libur_loader.so", "lib/libur_adapter_level_zero*.so"}
 	case "go":
 		dir := "pkg/tool/" + runtime.GOOS + "_" + runtime.GOARCH + "/"
 		patterns = []string{dir + "compile", dir + "link", dir + "asm", dir + "cgo"}

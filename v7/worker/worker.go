@@ -226,6 +226,7 @@ func newWorker(cfg Config) (*worker, error) {
 		clock:       cfg.Clock,
 		session:     hex.EncodeToString(id[:]),
 		environ:     os.Environ(),
+		tools:       env.NativeToolProbe(),
 		wake:        make(chan struct{}, 1),
 		sampleWake:  make(chan struct{}, 1),
 		diskWake:    make(chan struct{}, 1),

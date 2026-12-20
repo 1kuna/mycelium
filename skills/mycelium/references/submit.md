@@ -27,8 +27,13 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   CUDA takes `compute.cu` and XPU takes `compute.sycl.cpp`. For Metal,
   `compute.metal.mm` is Objective-C++ with Metal and Foundation linked.
   Each worker builds its matching source and requires only that route’s
-  compiler plus `sh` and any tools you declare. The resolve
-  report lists the inferred recipes under `discovery.inferred.native_builds`.
+  compiler plus `sh` and any tools you declare. Native Linux workers
+  check their service `PATH` first. They also find `nvcc` under `CUDA_HOME`,
+  `CUDA_PATH` or `/usr/local/cuda`, and `icpx` under `ONEAPI_ROOT` or
+  `/opt/intel/oneapi`. Only attempts requesting the compiler get its
+  extra paths. If `tool_path_conflict` names a tool, remove the job's
+  PATH override or the conflicting command in its locked environment.
+  The resolve report lists inferred recipes under `discovery.inferred.native_builds`.
   Competing units for one backend require an explicit implementation in an
   adapter. A committed executable takes precedence over matching source files.
   Use `--needs` for requirements the command cannot reveal. For example,

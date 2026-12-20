@@ -3250,6 +3250,39 @@ func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 	}
 }
 
+func TestToolReplacementOnJobPathCannotReuseServiceComparison(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix executable search")
+	}
+	service, project := t.TempDir(), t.TempDir()
+	const name = "trial-compiler"
+	for _, dir := range []string{service, project} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", service+":"+os.Getenv("PATH"))
+	h := newHarness(t)
+	h.w.inventory.Fingerprint = "machine"
+	req := env.ToolCheck{Names: []string{name}}
+	before := h.w.probeTools(h.ctx, req)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Env = map[string]string{"PATH": project + ":" + os.Getenv("PATH")}
+		l.Variant.Tools, l.Variant.CompareTools = req.Names, true
+		l.ComparisonFingerprint = before.ComparisonFingerprint(l.Variant)
+	})}})
+	h.cycle()
+	h.until(func() bool { return h.runner.count() != 0 || h.phase(ref1, contract.PhaseRefused)() }, false)
+	h.cycle()
+	report, ok := h.report(ref1)
+	if !ok || report.Cause == nil || report.Cause.Code != "tool_path_conflict" || h.runner.count() != 0 {
+		t.Fatalf("shadowed compiler ran or lost refusal: %+v", report)
+	}
+	if after := h.w.probeTools(h.ctx, req); after.ToolVersions[name] != before.ToolVersions[name] {
+		t.Fatal("job-specific compiler polluted the worker inventory")
+	}
+}
+
 func TestToolReplacementRefusesStaleComparisonBeforeStart(t *testing.T) {
 	dir := t.TempDir()
 	name := "trial-compiler"

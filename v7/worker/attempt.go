@@ -610,8 +610,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	l := &a.launch
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
-	attemptEnv := func(act contract.Activation) map[string]string {
-		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
+	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
+		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
+		w.tools.Activate(job, l.Variant.Tools)
+		return job
 	}
 	// A check that runs before an ordinary job's command keeps that job's
 	// models but never sees its inputs: the verdict is reused for later jobs
@@ -622,7 +624,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		maps.DeleteFunc(checkInputs, func(k, _ string) bool { return !strings.HasPrefix(k, contract.EnvModelPrefix) })
 	}
 	checkEnv := func(act contract.Activation) map[string]string {
-		return procenv.Attempt(w.environ, l, a.dirs, act, checkInputs, devices, w.cfg.Node.Host)
+		return attemptEnv(act, checkInputs)
 	}
 	var act contract.Activation
 	var err error
@@ -710,7 +712,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Dirs:            a.dirs,
 		Command:         command,
 		Workdir:         wd,
-		Env:             attemptEnv(act),
+		Env:             attemptEnv(act, st.Env),
 		Sidecars:        sidecars,
 		Devices:         devices,
 		Cores:           l.Cores,
@@ -909,6 +911,12 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 				return nil, nil, &contract.CauseError{Cause: contract.Cause{
 					Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
 					Reason: "the execution target or its tools changed after placement, resolve the command again",
+				}}
+			}
+			if name := w.tools.PathConflict(spec.Env["PATH"], l.Variant.Tools); name != "" {
+				return nil, nil, &contract.CauseError{Cause: contract.Cause{
+					Operation: "launch", Class: "job", Code: "tool_path_conflict",
+					Reason: "the job PATH hides the verified " + name + " executable, check run.env and the project lock",
 				}}
 			}
 		}
