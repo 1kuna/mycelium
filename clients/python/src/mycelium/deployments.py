@@ -14,7 +14,8 @@ from aiohttp import web
 from .client import ModelNotLoadedError
 from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project
 from .serving import (DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize, environment_files,
-                      drain_engines, error, handle_errors, maintain, reconcile_status, residency, restore, serve, stage, targets)
+                      drain_engines, error, handle_errors, maintain, reconcile_status, residency, restore, serve, stage,
+                      targets, workflow_control, workflow_routes)
 
 
 class Deployment:
@@ -24,6 +25,8 @@ class Deployment:
         self.args = args
         self.context = context
         self.pools = pools
+        for pool in pools[1:]:
+            pool.workflows = pools[0].workflows
 
     def targets(self):
         return [replica for _, _, replica in targets(self.pools)]
@@ -91,15 +94,16 @@ class Deployment:
                 status = await asyncio.to_thread(current.client.get, child)
                 if status["state"] != "queued" or current.connected:
                     return
+                chat = child not in current.state.workflow_only
                 await current.retire(child)
                 pool.state.persistent = True
-                pool.publish(key)
+                pool.publish(key, chat=chat)
                 return
             finally:
                 if pool.state.keys.get(key) is None:
                     await pool.stop(key)
 
-    async def reserve(self, *, reconsider=False):
+    async def reserve(self, *, reconsider=False, chat=True):
         """Admit one engine. A failed immediate fit leaves no demand behind."""
         if reconsider:
             await self.reconsider_wait()
@@ -132,10 +136,10 @@ class Deployment:
                 except ModelNotLoadedError:
                     continue
                 pool.state.persistent = True
-                pool.publish(key)
+                pool.publish(key, chat=chat)
                 return
         pool, job = candidates[0]
-        await pool.reserve(1, job)
+        await pool.reserve(1, job, chat=chat)
 
 
 def fit_order(pool, job, machines):
@@ -288,10 +292,17 @@ class Deployments:
         self.directory = Path(str(args.state_file) + ".models")
         self.directory.mkdir(mode=0o700, exist_ok=True)
         self.lock = asyncio.Lock()
+        self.wake = asyncio.Event()
         self.engine_model = pools[0].engine_model
-        self.aliases = {args.model: Deployment(args.deploy_context, pools)}
+        self.aliases = {}
+        self.register(args.model, Deployment(args.deploy_context, pools))
         platforms = {t["platform"] for pool in pools for t in pool.job["targets"]}
         self.targets = [t for t in TARGETS if t["platform"] in platforms]
+
+    def register(self, name, group):
+        for pool in group.pools:
+            pool.wake = self.wake
+        self.aliases[name] = group
 
     def app(self):
         app = web.Application(client_max_size=8 << 20, middlewares=[handle_errors])
@@ -302,6 +313,7 @@ class Deployments:
         app.router.add_put("/v1/deployments", self.deploy)
         app.router.add_get("/v1/models", self.models)
         app.router.add_post("/v1/chat/completions", self.chat)
+        workflow_routes(app, self.workflow)
         app.router.add_get("/replica/{job}/{attempt:[0-9]+}", self.connect)
         for group in self.aliases.values():
             for pool in group.pools:
@@ -321,7 +333,7 @@ class Deployments:
         def pools():
             return [pool for group in self.aliases.values() for pool in group.pools]
 
-        async with maintain(self.lock, pools):
+        async with maintain(self.lock, pools, self.wake):
             yield
 
     async def shutdown(self, app):
@@ -358,6 +370,10 @@ class Deployments:
             raise Refusal(400, "invalid_model", "supply a model alias")
         return body
 
+    async def workflow(self, request):
+        body = await self.read(request)
+        return workflow_control(request, self.lookup(body["model"]).pools[0])
+
     def lookup(self, name):
         if name == self.engine_model:
             name = self.args.model
@@ -390,7 +406,7 @@ class Deployments:
                 batch = await measure(self.client, self.args, state, self.targets, slots, deadline)
                 state.deployment["batch"] = batch
                 group = await engine(self.client, self.args, self.token, state, self.targets)
-                self.aliases[model.model] = group
+                self.register(model.model, group)
                 state.deployment["registered"] = True
                 state.save()
             return web.json_response(group.status())
@@ -431,7 +447,7 @@ async def restore_deployments(client, args, token):
             name = state.deployment["model"]
             if name in server.aliases or name == server.engine_model:
                 raise ValueError("saved deployment conflicts with the configured model")
-            server.aliases[name] = group
+            server.register(name, group)
         elif not state.deployment:
             path.unlink()
     return server

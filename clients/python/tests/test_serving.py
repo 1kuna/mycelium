@@ -1433,6 +1433,226 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 await second.close()
                 await relay.close()
 
+    async def test_workflow_batches_dispatches_and_drains_after_disconnect(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState, WORKFLOW_HEADER
+
+        client = self.one_worker()
+        client.submit.return_value = {"fan_out": {"children": ["engine"]}}
+        cancelled = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        client.cancel.side_effect = lambda _: loop.call_soon_threadsafe(cancelled.set)
+        auth = {"Authorization": "Bearer caller"}
+        body = {"model": "demo"}
+        path = "/v1/chat/completions"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 2)
+            async with TestClient(TestServer(pool.app())) as http:
+                async def open_scope():
+                    response = await http.post("/v1/workflows", headers=auth, json=body)
+                    self.assertEqual(response.status, 200)
+                    return "/v1/workflows/" + (await response.json())["id"]
+
+                self.assertEqual((await http.post("/v1/workflows", json=body)).status, 401)
+                first, second = await asyncio.gather(open_scope(), open_scope())
+                client.submit.assert_not_called()
+                headers = {**auth, WORKFLOW_HEADER: first.rsplit("/", 1)[1]}
+                other = {**auth, WORKFLOW_HEADER: second.rsplit("/", 1)[1]}
+                replies = await asyncio.gather(*(http.post(path, headers=headers, json=body) for _ in range(12)))
+                self.assertTrue(all((r.status, r.headers["Retry-After"]) == (503, "5") for r in replies))
+                client.submit.assert_called_once()
+                relay = await http.ws_connect("/replica/engine/1", headers={"Authorization": "Bearer " + state.relay_key})
+
+                # Independent contexts all enter the same relay while it is busy.
+                prompts = [f"request-{i}" for i in range(12)]
+                turns = [asyncio.create_task(http.post(path, headers=headers,
+                                                      json=dict(body, messages=[dict(role="user", content=prompt)])))
+                         for prompt in prompts]
+                frames = [await asyncio.wait_for(relay.receive_json(), 2) for _ in turns]
+                self.assertEqual({frame["body"]["messages"][0]["content"] for frame in frames}, set(prompts))
+                self.assertEqual(len({frame["id"] for frame in frames}), len(prompts))
+                for frame in reversed(frames):
+                    key = frame["id"]
+                    await relay.send_json(dict(id=key, status=200, stream=False))
+                    content = json.dumps(frame["body"]["messages"][0]["content"]).encode()
+                    await relay.send_bytes(key.to_bytes(8, "big") + content)
+                    await relay.send_json(dict(id=key, done=True))
+                self.assertEqual([await response.json() for response in await asyncio.gather(*turns)], prompts)
+
+                # A later dispatch and overlapping workflow keep the same engine.
+                turn = asyncio.create_task(http.post(path, headers=other, json=dict(body, stream=True)))
+                key = (await asyncio.wait_for(relay.receive_json(), 2))["id"]
+                await relay.send_json(dict(id=key, status=200, stream=True))
+                await relay.send_bytes(key.to_bytes(8, "big") + b"data: first\n\n")
+                stream = await turn
+                self.assertEqual(await stream.content.readline(), b"data: first\n")
+                buffered = asyncio.create_task(http.post(path, headers=other, json=body))
+                pending_id = (await asyncio.wait_for(relay.receive_json(), 2))["id"]
+                self.assertEqual((await http.delete(first, headers=auth, json=body)).status, 204)
+                client.cancel.assert_not_called()
+                self.assertEqual((await http.delete(second, headers=auth, json=body)).status, 204)
+                self.assertEqual((await http.delete(second, headers=auth, json=body)).status, 204)
+                late = await http.put(second, headers=auth, json=body)
+                self.assertEqual((late.status, (await late.json())["error"]["code"]), (409, "workflow_expired"))
+                stale = await http.post(path, headers=other, json=body)
+                self.assertEqual(stale.status, 409)
+                client.cancel.assert_not_called()
+                self.assertEqual(pool.connected["engine"].streams, 1)
+                stream.close()
+                self.assertEqual(await asyncio.wait_for(relay.receive_json(), 2), {"id": key, "cancel": True})
+                client.cancel.assert_not_called()
+                await relay.send_json(dict(id=pending_id, status=200, stream=False))
+                await relay.send_json(dict(id=pending_id, done=True))
+                self.assertEqual((await buffered).status, 200)
+                await asyncio.wait_for(cancelled.wait(), 2)
+                client.cancel.assert_called_once_with("engine")
+                client.submit.assert_called_once()
+                await relay.close()
+
+    async def test_workflow_cold_load_outlives_the_first_turn_connection(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState, WORKFLOW_HEADER
+
+        client = self.one_worker()
+        ready = asyncio.Event()
+        allow_submit = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def submit(*args, **kwargs):
+            loop.call_soon_threadsafe(ready.set)
+            self.assertTrue(allow_submit.wait(2))
+            return {"fan_out": {"children": ["engine"]}}
+
+        client.submit.side_effect = submit
+        auth = {"Authorization": "Bearer caller"}
+        body = {"model": "demo"}
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+            app = pool.app()
+            disconnected = asyncio.Event()
+
+            async def observe_disconnect(request, handler):
+                try:
+                    return await handler(request)
+                except asyncio.CancelledError:
+                    disconnected.set()
+                    raise
+
+            app.middlewares.append(web.middleware(observe_disconnect))
+            async with TestClient(TestServer(app)) as http:
+                scope = await (await http.post("/v1/workflows", headers=auth, json=body)).json()
+                headers = {**auth, WORKFLOW_HEADER: scope["id"]}
+                turn = asyncio.create_task(http.post("/v1/chat/completions", headers=headers, json=body))
+                try:
+                    await asyncio.wait_for(ready.wait(), 2)
+                    turn.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await turn
+                    await asyncio.wait_for(disconnected.wait(), 2)
+                    client.cancel_submission.assert_not_called()
+                finally:
+                    allow_submit.set()
+                await asyncio.wait_for(pool.workflows.loading, 2)
+                response = await http.post("/v1/chat/completions", headers=headers, json=body)
+                self.assertEqual(response.status, 503)
+                self.assertEqual(pool.published, {"engine"})
+                client.submit.assert_called_once()
+                client.cancel_submission.assert_not_called()
+
+    async def test_workflow_lease_survives_restart_and_releases_pending_load_on_expiry(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState, WORKFLOW_HEADER
+
+        client = self.one_worker()
+        client.submit.return_value = {"fan_out": {"children": ["queued"]}}
+        client.get.side_effect = lambda child: dict(id=child, state="queued")
+        auth = {"Authorization": "Bearer caller"}
+        body = {"model": "demo"}
+        now = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "state")
+
+            def restore():
+                return Gateway(client, {"project": "fixture"}, "demo", "caller", PoolState(path, client, "fixture"),
+                               1, clock=lambda: now)
+
+            pool = restore()
+            async with TestClient(TestServer(pool.app())) as http:
+                scope = await (await http.post("/v1/workflows", headers=auth, json=body)).json()
+                headers = {**auth, WORKFLOW_HEADER: scope["id"]}
+                lease_path = "/v1/workflows/" + scope["id"]
+                self.assertEqual((await http.post("/v1/chat/completions", headers=headers, json=body)).status, 503)
+            client.cancel.assert_not_called()
+            now = scope["expires_in"] // 2
+            pool = restore()
+            async with TestClient(TestServer(pool.app())) as http:
+                self.assertEqual((await http.put(lease_path, headers=auth, json=body)).status, 200)
+                self.assertEqual((await http.post("/v1/chat/completions", headers=headers, json=body)).status, 503)
+                client.cancel.assert_not_called()
+                client.submit.assert_called_once()
+                now += scope["expires_in"]
+                # A lost queue cancellation reply fences the exact child on disk.
+                client.cancel.side_effect = TimeoutError
+                with self.assertRaises(TimeoutError):
+                    await pool.expire()
+                self.assertEqual(PoolState(path, client, "fixture").retiring, {"queued"})
+                self.assertEqual((await http.put(lease_path, headers=auth, json=body)).status, 409)
+            client.cancel.side_effect = None
+            state = PoolState(path, client, "fixture")
+            state.recover(client)
+            self.assertEqual(state.keys, {})
+            self.assertEqual([call.args for call in client.cancel.call_args_list], [("queued",), ("queued",)])
+
+    async def test_workflow_borrows_chat_replica_and_preserves_its_chat_deadline(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.deployments import Deployments
+        from mycelium.serving import Gateway, PoolState
+        from mycelium.workflow import Workflow
+
+        client = self.one_worker()
+        now = 0
+        auth = {"Authorization": "Bearer caller"}
+        body = {"model": "demo"}
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(state_file=Path(tmp, "first"), model="demo", deploy_context=4096)
+            job = dict(project="fixture", targets=[dict(platform="metal")],
+                       model_snapshots={"chat": dict(repo="test/model", revision="r")})
+            first = Gateway(client, job, "demo", "caller", PoolState(args.state_file, client, "fixture"), 1)
+            second_state = PoolState(Path(tmp, "second"), client, "fixture")
+            second_state.keys = {"old": ["warm"]}
+            second = Gateway(client, job, "demo", "caller", second_state, 1, idle=90, clock=lambda: now)
+            server = Deployments(client, args, "caller", [first, second])
+            async with TestClient(TestServer(server.app())) as http:
+                relay = await http.ws_connect("/replica/warm/1",
+                                              headers={"Authorization": "Bearer " + second_state.relay_key})
+
+                async def chat(headers):
+                    turn = asyncio.create_task(http.post("/v1/chat/completions", headers=headers, json=body))
+                    key = (await asyncio.wait_for(relay.receive_json(), 2))["id"]
+                    await relay.send_json(dict(id=key, status=200, stream=False))
+                    await relay.send_json(dict(id=key, done=True))
+                    self.assertEqual((await turn).status, 200)
+
+                await chat(auth)
+                now = 40
+                async with Workflow(http.session, str(http.make_url("/v1")), "caller", "demo") as scope:
+                    await chat({**auth, **scope.headers})
+                    reply = await http.post("/v1/drain", headers=auth, json=dict(body, engine="warm", only_if_idle=True))
+                    self.assertEqual((reply.status, (await reply.json())["error"]["code"]), (409, "engine_not_idle"))
+                    now = 80
+                    await chat({**auth, **scope.headers})
+                now = 89
+                await second.expire()
+                client.cancel.assert_not_called()
+                now = 90
+                await second.expire()
+                client.cancel.assert_called_once_with("warm")
+                client.submit.assert_not_called()
+                await relay.close()
+
     async def test_queue_handoff_rechecks_the_entire_idle_set(self):
         from mycelium.serving import ACTIVE_SECONDS, Gateway, PoolState, handoff
 

@@ -76,6 +76,9 @@ class Pool:
     def wake(self):
         while self.waiting:
             turn, ready = self.waiting[0]
+            if ready.cancelled():
+                self.waiting.popleft()
+                continue
             if self.turns and (len(self.turns) >= self.parallel or self.reserved() + turn.allowed > self.tokens):
                 break
             self.waiting.popleft()

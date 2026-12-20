@@ -106,6 +106,57 @@ else can reclaim an idle engine sooner, but only once its last turn is at
 least ten minutes old, or its measured reload time if longer: an agent
 between turns is still using it. The next ordinary chat can reload it.
 
+### Shared inference for a workflow
+
+Open one scope per workflow and model alias. Keep it open across dispatches
+and give each agent the scope header. Send each conversation in its own
+OpenAI chat request. The gateway shares one compatible resident engine,
+including one already serving chat, and forwards concurrent turns separately
+for continuous batching within the engine's capacity.
+
+```python
+from aiohttp import ClientSession
+from openai import AsyncOpenAI
+from mycelium.workflow import Workflow
+
+async def run_workflow(base_url, api_key, model, dispatch):
+    async with ClientSession() as session, AsyncOpenAI(base_url=base_url, api_key=api_key) as chat:
+        async with Workflow(session, base_url, api_key, model) as scope:
+            await dispatch(chat, model, scope.headers)
+```
+
+Use the same `/v1` base URL and bearer for both clients. `dispatch` can
+call `chat.chat.completions.create(model=model, messages=messages,
+extra_headers=headers)` for each agent, or pass the headers to other
+processes. Finish consuming streams before leaving the scope. The coordinator
+keeps the scope renewed even when no agent is sending requests. For an HTTPS
+origin with its own trusted certificate, configure both clients to trust it.
+
+With any HTTP client, authenticate each scope operation and send
+`{"model":"chat"}` with the alias in its JSON body.
+
+| Operation | Request |
+| --- | --- |
+| Open | `POST /v1/workflows` returns `id` and `expires_in` in seconds. |
+| Join a dispatch | Send `X-Mycelium-Workflow: ID` on `POST /v1/chat/completions`. |
+| Renew | `PUT /v1/workflows/ID` extends the lease. Renew around one third of `expires_in`. |
+| Finish or cancel | `DELETE /v1/workflows/ID` returns 204 and is safe to repeat. |
+
+The first scoped turn creates demand. On HTTP 503, retry the complete turn
+with the same scope after `Retry-After`. If a stream breaks after output,
+restart the turn with its full conversation. Closing a scope stops future
+admission under its ID and lets accepted turns finish. Cancel a turn by
+closing its request. After the last workflow demand and accepted turn finish,
+the gateway drains a workflow-only engine, including an abandoned queued
+load. Ordinary chat keeps its own idle deadline based on ordinary turns.
+Workflow turns leave that deadline unchanged. Queue priorities still apply.
+
+A lost coordinator stops renewing and its lease expires automatically
+120 seconds after its last renewal. Leases survive gateway restart through their
+expiry. HTTP 409 `workflow_expired` means the ID is expired, closed, or for
+a different alias. Open a fresh scope before retrying. Renewing a closed or
+expired ID cannot resurrect it.
+
 ### Drain one engine
 
 Read the authenticated `GET /status` or `GET /v1/deployments`. Each model’s

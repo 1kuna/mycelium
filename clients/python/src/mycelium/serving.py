@@ -28,6 +28,8 @@ DEFAULT_IDLE_SECONDS = 2 * 60 * 60
 ACTIVE_SECONDS = 10 * 60
 # Covers the relay's total HTTP deadline, including prefill.
 REQUEST_SECONDS = 1800
+WORKFLOW_LEASE_SECONDS = 120
+WORKFLOW_HEADER = "X-Mycelium-Workflow"
 
 
 def unavailable(code="not_ready"):
@@ -69,6 +71,9 @@ class PoolState:
         self.deployment = None
         self.high_water = {}
         self.activity = {}
+        self.workflow_only = set()
+        self.workflow_leases = {}
+        self.workflow_child = None
         self.reload_ms = {}
         self.cold_ms = None  # the latest measured load, request to ready
         self.retiring = set()
@@ -81,6 +86,9 @@ class PoolState:
                 raise ValueError("gateway state belongs to another queue or project")
             self.keys = saved["keys"]
             self.activity = saved.get("activity", {})
+            self.workflow_only = set(saved.get("workflow_only", ()))
+            self.workflow_leases = saved.get("workflow_leases", {})
+            self.workflow_child = saved.get("workflow_child")
             self.reload_ms = saved.get("reload_ms", {})
             self.cold_ms = saved.get("cold_ms")
             self.holds = saved.get("holds", {})
@@ -109,6 +117,8 @@ class PoolState:
             "high_water": self.high_water,
             "persistent": self.persistent, "on_demand": True,
             "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
+            "workflow_only": sorted(self.workflow_only), "workflow_leases": self.workflow_leases,
+            "workflow_child": self.workflow_child,
             "slots": self.slots,
         }).encode())
 
@@ -116,13 +126,14 @@ class PoolState:
         del self.keys[key]
         self.save()
 
-    def commit_replacement(self, keys, recipe, slots):
-        previous = self.keys, self.recipe, self.slots, self.high_water
+    def commit_replacement(self, keys, recipe, slots, activity, workflow_only):
+        previous = self.keys, self.recipe, self.slots, self.high_water, self.activity, self.workflow_only
         self.keys, self.recipe, self.slots, self.high_water = keys, recipe, slots, {}
+        self.activity, self.workflow_only = activity, workflow_only
         try:
             self.save()
         except OSError:
-            self.keys, self.recipe, self.slots, self.high_water = previous
+            self.keys, self.recipe, self.slots, self.high_water, self.activity, self.workflow_only = previous
             raise
 
     def drop(self, child):
@@ -132,6 +143,7 @@ class PoolState:
                 if not children:
                     del self.keys[key]
         self.activity.pop(child, None)
+        self.workflow_only.discard(child)
         self.reload_ms.pop(child, None)
         self.retiring.discard(child)
         self.save()
@@ -147,6 +159,97 @@ class PoolState:
                 continue
             client.cancel_submission(self.owner[1], key)
             self.forget(key)
+
+
+class WorkflowDemand:
+    """Renewable demand shared by the compatible backends of one alias."""
+
+    def __init__(self, state, model, clock):
+        self.state = state
+        self.model = model
+        self.clock = clock
+        self.loading = None
+
+    def lease(self, key):
+        lease = self.state.workflow_leases.get(key)
+        if lease and lease["model"] == self.model and lease["until"] > self.clock():
+            return lease
+        return None
+
+    def active(self):
+        now = self.clock()
+        return any(lease["model"] == self.model and lease["used"] and lease["until"] > now
+                   for lease in self.state.workflow_leases.values())
+
+    def keeps(self, pool, child):
+        return (child == self.state.workflow_child or child in pool.state.workflow_only) and self.active()
+
+    def save_leases(self, leases):
+        previous = self.state.workflow_leases
+        self.state.workflow_leases = leases
+        try:
+            self.state.save()
+        except OSError:
+            self.state.workflow_leases = previous
+            raise
+
+    def update(self, key, lease):
+        leases = self.state.workflow_leases.copy()
+        if lease is None:
+            leases.pop(key, None)
+        else:
+            leases[key] = lease
+        self.save_leases(leases)
+
+    def expire(self):
+        now = self.clock()
+        leases = {key: lease for key, lease in self.state.workflow_leases.items() if lease["until"] > now}
+        if len(leases) != len(self.state.workflow_leases):
+            self.save_leases(leases)
+
+    def bind(self, child):
+        previous = self.state.workflow_child
+        if previous != child:
+            self.state.workflow_child = child
+            try:
+                self.state.save()
+            except OSError:
+                self.state.workflow_child = previous
+                raise
+
+
+def expired_workflow():
+    return error(409, "open a new workflow scope before retrying", code="workflow_expired")
+
+
+def workflow_control(request, pool):
+    demand = pool.workflows
+    key = request.match_info.get("workflow")
+    if request.method == "DELETE":
+        lease = demand.state.workflow_leases.get(key)
+        if lease and lease["model"] == demand.model:
+            demand.update(key, None)
+            pool.wake.set()
+        return web.Response(status=204)
+    if pool.closing:
+        return unavailable()
+    if request.method == "POST":
+        key = secrets.token_hex(16)
+        used = False
+    else:
+        lease = demand.lease(key)
+        if not lease:
+            return expired_workflow()
+        used = lease["used"]
+    demand.update(key, dict(model=demand.model, until=demand.clock() + WORKFLOW_LEASE_SECONDS, used=used))
+    return web.json_response(dict(id=key, expires_in=WORKFLOW_LEASE_SECONDS))
+
+
+def workflow_routes(app, handler):
+    app.router.add_post("/v1/workflows", handler)
+    path = "/v1/workflows/{workflow:[0-9a-f]{32}}"
+    app.router.add_put(path, handler)
+    app.router.add_delete(path, handler)
 
 
 async def admit(client, job, replicas, deadline):
@@ -352,6 +455,8 @@ class Gateway:
             for child in children:
                 state.activity.setdefault(child, clock())
         self.admission = asyncio.Lock()
+        self.workflows = WorkflowDemand(state, model, clock)
+        self.wake = asyncio.Event()
         self.loading = {}
         self.submitted = asyncio.Event()
         self.submitted.set()
@@ -371,6 +476,7 @@ class Gateway:
         app.router.add_post("/v1/resume", self.drain)
         app.cleanup_ctx.append(self.maintenance)
         app.router.add_post("/v1/chat/completions", self.chat)
+        workflow_routes(app, self.workflow)
         app.router.add_get("/replica/{job}/{attempt:[0-9]+}", self.connect)
         app.on_startup.append(self.start_replacement)
         app.on_shutdown.append(self.shutdown)
@@ -390,8 +496,12 @@ class Gateway:
             return await drain_engines([self], body, resume=request.path == "/v1/resume")
 
     async def maintenance(self, app):
-        async with maintain(self.admission, lambda: [self]):
+        async with maintain(self.admission, lambda: [self], self.wake):
             yield
+
+    async def workflow(self, request):
+        await self.read(request)
+        return workflow_control(request, self)
 
     async def models(self, request):
         authorize(request, self.token)
@@ -483,6 +593,8 @@ class Gateway:
             for child in children:
                 self.loading.pop(child, None)
                 self.state.reload_ms.pop(child, None)
+                self.state.activity.pop(child, None)
+                self.state.workflow_only.discard(child)
             self.state.forget(key)
             self.sets.pop(key, None)
             self.releasing.remove(key)
@@ -509,6 +621,7 @@ class Gateway:
         await self.drain_children(self.published | self.state.retiring)
         self.releasing.update(keys)
         self.state.activity.clear()
+        self.state.workflow_only.clear()
         self.state.retiring.clear()
         self.state.persistent = False
         self.state.keys = dict.fromkeys(keys)
@@ -558,6 +671,7 @@ class Gateway:
         self.published.difference_update(finished)
         for child in finished:
             self.state.activity.pop(child, None)
+            self.state.workflow_only.discard(child)
             self.state.reload_ms.pop(child, None)
             self.loading.pop(child, None)
         for key, children in list(self.sets.items()):
@@ -599,7 +713,7 @@ class Gateway:
         finally:
             self.submitted.set()
 
-    async def reserve(self, count, job):
+    async def reserve(self, count, job, *, chat=True):
         # Fan-out children have independent custody. Keep ready children in
         # place and remove each surplus child only after its cancellation ACK.
         delta = count - self.requested
@@ -612,12 +726,14 @@ class Gateway:
         new = await self.submit_set(job, delta, queue=True) if delta > 0 else None
         self.state.persistent = True
         if new:
-            self.publish(new)
+            self.publish(new, chat=chat)
         else:
             self.state.save()
 
     async def restore_sets(self):
-        await self.expire()
+        # Other backends share the primary journal's demand, attached by
+        # Deployments after all pools are restored.
+        await self.expire(restoring=True)
         current = recipe(self.job, self.engine_model or self.model, self.slots)
         if current != self.state.recipe and self.requested:
             self.slots = self.state.slots or self.slots
@@ -632,6 +748,10 @@ class Gateway:
         # restore() runs before the HTTPS listener exists. Relays must be
         # able to reconnect to the old set while its successor starts.
         if self.replacement == "starting":
+            if self.published <= self.state.workflow_only and not self.workflows.active():
+                self.replacement = "failed"
+                self.wake.set()
+                return
             if self.reload_held():
                 self.replacement = "failed"
                 return
@@ -658,10 +778,10 @@ class Gateway:
             # candidate. Afterwards the ready children own the service.
             updated = dict.fromkeys(old)
             updated[key] = self.sets[key]
+            workflow_only = children if self.published <= self.state.workflow_only else set()
             self.state.commit_replacement(updated, recipe(self.job, self.engine_model or self.model, self.configured_slots),
-                                          self.configured_slots)
+                                          self.configured_slots, dict.fromkeys(children, self.clock()), workflow_only)
             self.slots = self.configured_slots
-            self.state.activity = dict.fromkeys(children, self.clock())
             self.published = children
             try:
                 await wait_idle([r for job, r in self.connected.items() if job not in children])
@@ -678,13 +798,18 @@ class Gateway:
                     with contextlib.suppress(web.HTTPServiceUnavailable):
                         await self.stop(key)
             self.changed.set()
+            self.wake.set()
 
-    def publish(self, key):
+    def publish(self, key, *, chat=True):
         self.state.keys[key] = list(self.sets[key])
         for child in self.sets[key]:
             self.state.activity[child] = self.clock()
+            if not chat:
+                self.state.workflow_only.add(child)
         self.state.save()
         self.published.update(self.sets[key])
+        if not chat:
+            self.wake.set()
 
     async def chat(self, request):
         body = await self.read(request)
@@ -719,8 +844,10 @@ class Gateway:
             await replica.ws.close()
         self.changed.set()
 
-    async def expire(self):
+    async def expire(self, *, restoring=False):
         if self.replacement == "starting":
+            if not restoring:
+                await self.expire_idle()
             return
         expired = [key for key, until in self.state.holds.items() if until <= self.clock()]
         if expired:
@@ -732,11 +859,22 @@ class Gateway:
         for child in list(self.state.retiring):
             await self.retire(child)
         await self.remove_finished()
+        if not restoring:
+            self.workflows.expire()
+            await self.expire_idle()
+
+    async def expire_idle(self):
+        if self.replacement == "starting":
+            if self.published - self.state.workflow_only or self.workflows.active():
+                return
+            await self.cancel_replacement()
+            if self.replacement == "starting":
+                self.replacement = "failed"
         for child in list(self.published):
             replica = self.connected.get(child)
-            if replica and (replica.active or replica.draining):
+            if self.workflows.keeps(self, child) or (replica and (replica.active or replica.pending or replica.draining)):
                 continue
-            if self.clock() - self.state.activity[child] >= self.idle:
+            if child in self.state.workflow_only or self.clock() - self.state.activity[child] >= self.idle:
                 await self.retire(child)
         if not self.requested and self.replacement == "failed":
             await self.release()
@@ -749,6 +887,7 @@ async def handoff(pools):
                 for pool in pools if not (pool.replacement or pool.releasing or pool.closing)
                 for job, replica in pool.live().items()
                 if job in pool.published and job in pool.state.reload_ms
+                and not pool.workflows.keeps(pool, job)
                 and not (replica.active or replica.pending or replica.streams)
                 and pool.clock() - pool.state.activity.get(job, 0)
                 >= max(ACTIVE_SECONDS, pool.state.reload_ms[job] / 1000)}
@@ -782,21 +921,33 @@ async def handoff(pools):
 
 
 @contextlib.asynccontextmanager
-async def maintain(lock, pools):
+async def maintain(lock, pools, wake):
     async def run():
+        loop = asyncio.get_running_loop()
+        interval = min(30, pools()[0].idle)
+        next_check = loop.time() + interval
         while True:
-            await asyncio.sleep(min(30, pools()[0].idle))
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(wake.wait(), max(0, next_check - loop.time()))
+            wake.clear()
             async with lock:
+                periodic = loop.time() >= next_check
                 for pool in pools():
                     try:
-                        await pool.expire()
+                        if periodic:
+                            await pool.expire()
+                        else:
+                            await pool.expire_idle()
                     except (OSError, RuntimeError, web.HTTPServiceUnavailable):
                         # Retiring children stay fenced until the next pass.
                         continue
-                with contextlib.suppress(OSError, RuntimeError, web.HTTPServiceUnavailable):
-                    await handoff(pools())
+                if periodic:
+                    with contextlib.suppress(OSError, RuntimeError, web.HTTPServiceUnavailable):
+                        await handoff(pools())
+                    next_check = loop.time() + interval
 
     task = asyncio.create_task(run())
+    wake.set()  # Recover orphaned workflow-only children immediately.
     try:
         yield
     finally:
@@ -834,7 +985,7 @@ async def drain_engines(pools, body, *, resume=False):
     if any(p.replacement == "starting" for p in pools):
         return unavailable()
     replica = pool.live().get(engine)
-    if conditional and (not replica or replica.active):
+    if conditional and (not replica or replica.active or replica.pending or pool.workflows.keeps(pool, engine)):
         return error(409, "engine is busy or unavailable", code="engine_not_idle")
     if "hold_id" in body or "hold_until" in body:
         if not isinstance(hold, str) or not hold or type(until) is not int or until <= pool.clock():
@@ -913,16 +1064,18 @@ def residency(pools, resident_only=False):
     return row
 
 
-async def request_capacity(pools, load):
+async def request_capacity(pools, load, *, chat=True):
     # Another request may have started a load while we waited for admission.
     for pool in pools:
         await pool.remove_finished()
     if targets(pools):
         return
-    for pool in pools:
-        if pool.published:
-            pool.state.activity.update(dict.fromkeys(pool.published, pool.clock()))
-            pool.state.save()
+    if chat:
+        for pool in pools:
+            if pool.published:
+                pool.state.activity.update(dict.fromkeys(pool.published, pool.clock()))
+                pool.state.workflow_only.difference_update(pool.published)
+                pool.state.save()
     if any(pool.replacement or pool.releasing or pool.state.retiring or pool.reload_held() for pool in pools):
         return
     requested = sum(pool.requested for pool in pools)
@@ -931,15 +1084,30 @@ async def request_capacity(pools, load):
             await load(reconsider=True)
         return
     if load:
-        await load()
+        await load(chat=chat)
     else:
-        await pools[0].reserve(1, pools[0].job)
+        await pools[0].reserve(1, pools[0].job, chat=chat)
+
+
+async def request_turn_capacity(pools, lock, load, workflow):
+    async with lock:
+        if any(pool.closing for pool in pools) or (workflow is not None and not pools[0].workflows.lease(workflow)):
+            return
+        return await request_capacity(pools, load, chat=workflow is None)
 
 
 async def serve(request, body, pools, lock, load=None):
     if any(pool.closing for pool in pools):
         return unavailable()
     pins = request.headers.getall("X-Mycelium-Resident-Only", [])
+    workflows = request.headers.getall(WORKFLOW_HEADER, [])
+    if len(workflows) > 1:
+        return error(400, "supply one workflow ID", code="invalid_workflow")
+    workflow = workflows[0] if workflows else None
+    demand = pools[0].workflows
+    lease = demand.lease(workflow)
+    if workflow is not None and not lease:
+        return expired_workflow()
     ready = targets(pools)
     draining = any(pool.state.retiring or any(r.draining for r in pool.connected.values())
                    for pool in pools)
@@ -948,25 +1116,52 @@ async def serve(request, body, pools, lock, load=None):
     if pins:
         if pins != [allocation(ready)]:
             return error(409, "repeat resident preflight", code="resident_unavailable")
-        ready = ready[:1]
-    elif not ready and not lock.locked():
+    if workflow is not None:
+        if not lease["used"]:
+            demand.update(workflow, dict(lease, used=True))
+        if not ready and demand.state.workflow_child not in {child for pool in pools for child in pool.published}:
+            # A pending chat load can also serve this workflow once ready.
+            child = next((child for pool in pools for child in sorted(pool.published)), None)
+            demand.bind(child)
+    if not pins and not ready and not lock.locked():
         try:
-            async with lock:
-                await request_capacity(pools, load)
+            if workflow is None:
+                await request_turn_capacity(pools, lock, load, workflow)
+            elif demand.loading is None or demand.loading.done():
+                # Once admitted, the load belongs to the workflow lease. A
+                # lost turn connection must not cancel the shared submission.
+                demand.loading = asyncio.create_task(request_turn_capacity(pools, lock, load, workflow))
+                demand.loading.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+                await asyncio.shield(demand.loading)
         except (Refusal, OSError, RuntimeError, web.HTTPServiceUnavailable) as exc:
             if isinstance(exc, APIError) and 400 <= exc.status < 500:
                 return error(exc.status, "queue rejected model load", code=exc.code)
             return unavailable("queue_unavailable")
         ready = targets(pools)
+    if workflow is not None:
+        if not demand.lease(workflow):
+            return expired_workflow()
+        ready.sort(key=lambda item: item[1] != demand.state.workflow_child)
+    if pins or workflow is not None:
+        ready = ready[:1]
     for pool, child, replica in ready:
         if not replica.available or child not in pool.published or pool.connected.get(child) is not replica:
             continue
+        if workflow is not None:
+            demand.bind(child)
+        elif child in pool.state.workflow_only:
+            pool.state.workflow_only.remove(child)
+            pool.state.activity[child] = pool.clock()
+            pool.state.save()
         try:
             return await replica.answer(request, body)
         except (ConnectionError, asyncio.TimeoutError):
             continue
         finally:
-            if child in pool.published:
+            if workflow is not None:
+                if not demand.active():
+                    pool.wake.set()
+            elif child in pool.published:
                 pool.state.activity[child] = pool.clock()
                 pool.state.save()
     return unavailable()
