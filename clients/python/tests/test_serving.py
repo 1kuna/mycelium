@@ -47,6 +47,12 @@ def engine(origin):
     async def health(request):
         return web.Response(text="ready")
 
+    async def template(request):
+        return web.json_response({"prompt": json.dumps((await request.json())["messages"])})
+
+    async def tokenize(request):
+        return web.json_response({"tokens": [1, 2, 3]})
+
     async def chat(request):
         if "MYCE_ATTEMPT_PROOF" in os.environ or "X-Mycelium-Attempt-Proof" in request.headers:
             raise web.HTTPForbidden()
@@ -72,13 +78,31 @@ def engine(origin):
             return response
         if data.get("stream"):
             return web.Response(body=b'data: {"choices":[]}\n\ndata: [DONE]\n\n', content_type="text/event-stream")
-        return web.json_response({"id": job, "choices": [{"message": {"role": "assistant", "content": text}}]})
+        return web.json_response({"id": job, "model": data["model"],
+                                  "choices": [{"message": {"role": "assistant", "content": text}}]})
 
     app = web.Application()
     app.router.add_get("/health", health)
+    app.router.add_post("/apply-template", template)
+    app.router.add_post("/tokenize", tokenize)
     app.router.add_post("/v1/chat/completions", chat)
     web.run_app(app, host=socket.gethostbyname("localhost"), port=int(os.environ["MYCE_SIDECAR_PORT"]),
                 access_log=None, shutdown_timeout=0.1)
+
+
+class QualifiedEventsTests(unittest.TestCase):
+    def test_valid_identity_precedes_output_across_all_chunk_boundaries(self):
+        from mycelium.serving import InvalidEngineResponse, QualifiedEvents
+
+        good = 'data: {"model":\r\ndata: "exact", "text": "é"}\r\n\r\n'.encode()
+        wrong = b'data: {"model": "exact", "model": "other"}\n\n'
+        for split in range(1, len(good)):
+            with self.subTest(split=split):
+                events = QualifiedEvents("exact")
+                self.assertEqual(list(events.feed(good[:split])), [])
+                self.assertEqual(list(events.feed(good[split:])), [good.replace(b"\r", b"")])
+                with self.assertRaises(InvalidEngineResponse):
+                    list(events.feed(wrong))
 
 
 @unittest.skipUnless(os.name == "posix", "gateway requires POSIX locks")
@@ -2323,7 +2347,8 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         gateway.store.serving_models = lambda scope: {"demo": 4096}
         route = dict(machine="fake-1", device="fake:0", generation=gateway.store.generation,
                      slots=2, window=4096, request=dict(model="demo", context=4096),
-                     availability=dict(enabled=True, ready=True), cost={})
+                     target="a" * 64, recipe="b" * 64, cost={},
+                     availability=dict(enabled=True, ready=True))
         gateway.routes = lambda *a, **kw: [route]
         self.spec.update(exclusive_device=True, allowed_machines=["fake-1"],
                          requirement_reasons={"host": "architecture: simulated device fixture"})

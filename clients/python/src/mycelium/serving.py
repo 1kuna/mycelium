@@ -9,6 +9,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import ssl
 import tempfile
@@ -20,6 +21,7 @@ from aiohttp import web, WSMsgType
 from .checkpoint import _atomic_local
 from .gguf import Refusal
 from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL
+from .relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, TURN_REFUSALS
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
@@ -297,6 +299,68 @@ def public_events(buffer, engine, alias):
 
 
 REASONING_BUDGETS = ("reasoning_budget_tokens", "thinking_budget_tokens")
+EVENT_END = re.compile(rb"\r?\n\r?\n")
+
+
+class InvalidEngineResponse(ValueError):
+    pass
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise InvalidEngineResponse()
+    return fields
+
+
+def verify_model(payload, model, *, required):
+    try:
+        value = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise InvalidEngineResponse() from None
+    if (not isinstance(value, dict) or "error" in value
+            or ((required or "model" in value) and value.get("model") != model)):
+        raise InvalidEngineResponse()
+
+
+class QualifiedEvents:
+    def __init__(self, model):
+        self.model = model
+        self.buffer = bytearray()
+        self.identified = False
+        self.done = False
+
+    def feed(self, chunk):
+        self.buffer.extend(chunk)
+        while end := EVENT_END.search(self.buffer):
+            event = bytes(self.buffer[:end.start()])
+            del self.buffer[:end.end()]
+            lines = event.split(b"\n")
+            data = []
+            for line in lines:
+                line = line.removesuffix(b"\r")
+                if line.startswith(b"data:"):
+                    data.append(line[5:].removeprefix(b" "))
+                elif line and not line.startswith(b":"):
+                    raise InvalidEngineResponse()
+            if not data:
+                continue
+            if self.done:
+                raise InvalidEngineResponse()
+            payload = b"\n".join(data).strip()
+            if payload == b"[DONE]":
+                if not self.identified:
+                    raise InvalidEngineResponse()
+                self.done = True
+                continue
+            verify_model(payload, self.model, required=not self.identified)
+            self.identified = True
+            yield b"\n".join(b"data: " + line for line in data) + b"\n\n"
+
+    def finish(self):
+        if self.buffer or not self.done:
+            raise InvalidEngineResponse()
+        return b"data: [DONE]\n\n"
 
 
 class Replica:
@@ -352,9 +416,12 @@ class Replica:
             for key in list(self.pending):
                 self.deliver(key, {"error": True})
 
-    async def answer(self, request, body):
+    async def answer(self, request, body, *, context=None, response_headers=None):
         alias = body.get("model")
-        translate = self.engine_model and alias and alias != self.engine_model
+        qualified = context is not None
+        if qualified and not self.available:
+            raise ConnectionError("engine lost")
+        translate = not qualified and self.engine_model and alias and alias != self.engine_model
         self.idle.clear()
         task = asyncio.current_task()
         self.clients[task] = request.transport
@@ -367,15 +434,28 @@ class Replica:
         streaming = False
         finished = False
         try:
-            # Reasoning is never budgeted here; the caller's context limit bounds a turn.
-            body = {name: value for name, value in body.items() if name not in REASONING_BUDGETS}
-            if translate:
-                body["model"] = self.engine_model
-            await self.ws.send_json({"id": key, "body": body})
+            relay_request = {"id": key, "body": body}
+            if qualified:
+                relay_request["context"] = context
+            else:
+                # Legacy engines ignore explicit reasoning budgets.
+                relay_request["body"] = {name: value for name, value in body.items() if name not in REASONING_BUDGETS}
+                if translate:
+                    relay_request["body"]["model"] = self.engine_model
+            await self.ws.send_json(relay_request)
             chunks = bytearray()
+            events = QualifiedEvents(alias) if qualified else None
             while True:
                 frame = await asyncio.wait_for(queue.get(), timeout=REQUEST_SECONDS)
                 if isinstance(frame, bytes):
+                    if qualified and streaming:
+                        for event in events.feed(frame):
+                            if stream is None:
+                                stream = web.StreamResponse(status=status, headers={
+                                    **(response_headers or {}), "Content-Type": "text/event-stream"})
+                                await stream.prepare(request)
+                            await stream.write(event)
+                        continue
                     if streaming and stream is None:
                         stream = web.StreamResponse(status=status, headers={"Content-Type": "text/event-stream"})
                         await stream.prepare(request)
@@ -392,25 +472,55 @@ class Replica:
                     continue
                 elif frame.get("error"):
                     raise ConnectionError("engine lost")
+                elif qualified and "refusal" in frame:
+                    if stream is not None:
+                        raise ConnectionError("engine rejected the request")
+                    refusal = frame["refusal"]
+                    if not isinstance(refusal, str) or refusal not in TURN_REFUSALS:
+                        raise ConnectionError("unknown engine refusal")
+                    code, message = TURN_REFUSALS[refusal]
+                    finished = True
+                    details = {"max_context": context} if code == "context_overflow" else {}
+                    return error(422, message, code=code, **details)
                 elif frame.get("done"):
                     if status is None:
                         raise ConnectionError("missing response headers")
                     finished = True
                     if stream is not None:
-                        if translate and chunks:
+                        if qualified:
+                            await stream.write(events.finish())
+                        elif translate and chunks:
                             for line in public_events(chunks + b"\n", self.engine_model, alias):
                                 await stream.write(line)
                         await stream.write_eof()
                         return stream
-                    if translate and status == 200:
+                    if qualified:
+                        if streaming:
+                            raise InvalidEngineResponse()
+                        verify_model(chunks, alias, required=True)
+                    elif translate and status == 200:
                         chunks = public_model(chunks, self.engine_model, alias)
-                    return web.Response(body=bytes(chunks), status=status, content_type="application/json")
+                    return web.Response(body=bytes(chunks), status=status, content_type="application/json",
+                                        headers=response_headers)
                 else:
                     status = frame["status"]
                     streaming = frame["stream"]
+                    if qualified and status != 200:
+                        raise ConnectionError("engine rejected the request")
+                    if qualified and streaming is not is_stream:
+                        raise InvalidEngineResponse()
                     if streaming and not is_stream:
                         is_stream = True
                         self.streams += 1
+        except InvalidEngineResponse:
+            # Stop admitting turns before closing the multiplexed connection.
+            self.drain_started.set()
+            if stream is not None and request.transport:
+                request.transport.abort()
+            await self.ws.close(code=MODEL_MISMATCH_CLOSE)
+            if stream is None:
+                raise ConnectionError("qualified engine response contract failed") from None
+            return stream
         except (ConnectionError, asyncio.TimeoutError):
             if stream is None:
                 raise
@@ -543,7 +653,12 @@ class Gateway:
                     or spec["name"] != self.job["name"] or not current.get("machine")):
                 raise web.HTTPConflict()
         confirm = await verify(job, attempt, current) if verify else None
-        ws = web.WebSocketResponse(heartbeat=15)
+        protocols = (QUALIFIED_TURN_PROTOCOL,) if verify else ()
+        ws = web.WebSocketResponse(heartbeat=15, protocols=protocols)
+        if verify and ws.can_prepare(request).protocol != QUALIFIED_TURN_PROTOCOL:
+            # An already staged relay must prove it will enforce the budget
+            # before this gateway can send it a qualified turn.
+            raise web.HTTPGone()
         await ws.prepare(request)
         if not any(job in children for children in self.sets.values()):
             await ws.close()
@@ -1206,7 +1321,7 @@ async def serve(request, body, pools, lock, load=None):
     return unavailable()
 
 
-async def answer_turn(request, body, pool, child, replica, workflow):
+async def answer_turn(request, body, pool, child, replica, workflow, *, context=None):
     demand = pool.workflows
     if workflow is not None:
         demand.bind(workflow, child)
@@ -1215,7 +1330,13 @@ async def answer_turn(request, body, pool, child, replica, workflow):
         pool.state.activity[child] = pool.clock()
         pool.state.save()
     try:
-        return await replica.answer(request, body)
+        if context is None:
+            return await replica.answer(request, body)
+        return await replica.answer(request, body, context=context, response_headers={
+            "X-Mycelium-Context": str(context),
+            "X-Mycelium-Target": pool.route["target"],
+            "X-Mycelium-Recipe": pool.route["recipe"],
+        })
     finally:
         if workflow is not None:
             if not demand.active():

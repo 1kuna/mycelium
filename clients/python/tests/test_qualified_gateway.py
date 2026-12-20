@@ -9,14 +9,14 @@ import threading
 from types import SimpleNamespace
 import unittest
 
-from aiohttp import WSServerHandshakeError, web
+from aiohttp import ClientPayloadError, WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer
 
 import test_qualification_serving
 from mycelium.client import APIError, _normalize
 from mycelium.qualification import digest, sidecar_command
 from mycelium.qualified_gateway import QualifiedGateway
-from mycelium.relay import relay
+from mycelium.relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, relay
 from mycelium.serving import WORKFLOW_HEADER
 
 
@@ -132,23 +132,177 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         return await http.post(f"/replica/{child}/{attempt}/launch", headers=self.worker_headers(gateway, child))
 
     @asynccontextmanager
-    async def worker(self, gateway, http, child, *, engine=None):
+    async def worker(self, gateway, http, child, *, engine=None, render=None, tokenize=None):
         async def echo(request):
             turn = await request.json()
             return web.json_response({"model": turn["model"], "messages": turn["messages"]})
 
+        async def template(request):
+            return web.json_response({"prompt": json.dumps(await request.json())})
+
+        async def tokens(request):
+            return web.json_response({"tokens": [10, 20, 30]})
+
         app = web.Application()
         app.router.add_post("/v1/chat/completions", engine or echo)
+        app.router.add_post("/apply-template", render or template)
+        app.router.add_post("/tokenize", tokenize or tokens)
         attempt = self.jobs[child]["attempt"]
         headers = self.worker_headers(gateway, child)
-        async with TestServer(app) as local, http.ws_connect(f"/replica/{child}/{attempt}", headers=headers) as ws:
+        protocols = (QUALIFIED_TURN_PROTOCOL,)
+        async with (TestServer(app) as local,
+                    http.ws_connect(f"/replica/{child}/{attempt}", headers=headers, protocols=protocols) as ws):
             task = asyncio.create_task(relay(http.session, ws, str(local.make_url("")).rstrip("/"),
                                              {"Authorization": headers["Authorization"]}, asyncio.Event(), qualified=True))
             try:
-                yield
+                yield ws, task
             finally:
                 await ws.close()
                 await asyncio.wait_for(task, 2)
+
+    async def test_turn_caps_output_at_remaining_requested_context(self):
+        turns = []
+        rendered = []
+        tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+
+        async def render(request):
+            body = await request.json()
+            self.assertNotIn("context", body)
+            rendered.append(body)
+            return web.json_response({"prompt": "rendered messages, tools and special tokens"})
+
+        async def tokenize(request):
+            self.assertEqual(await request.json(), {"content": "rendered messages, tools and special tokens",
+                                                    "add_special": True, "parse_special": True})
+            return web.json_response({"tokens": [1, 2, 3]})
+
+        async def engine(request):
+            turns.append(await request.json())
+            return web.json_response({"model": "Chat"})
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            with self.assertRaises(WSServerHandshakeError) as old:
+                await http.ws_connect("/replica/child-1/1", headers=self.worker_headers(gateway, "child-1"))
+            self.assertEqual(old.exception.status, 410)
+            async with self.worker(gateway, http, "child-1", engine=engine, render=render, tokenize=tokenize):
+                response = await self.chat(http, context=10, tools=[tool])
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers["X-Mycelium-Context"], "10")
+                route = gateway.pools()[0].route
+                self.assertEqual(response.headers["X-Mycelium-Target"], route["target"])
+                self.assertEqual(response.headers["X-Mycelium-Recipe"], route["recipe"])
+                self.assertEqual((await self.chat(http, context=10, max_completion_tokens=5)).status, 200)
+                self.assertEqual(turns[0], dict(rendered[0], max_tokens=7))
+                self.assertEqual(turns[0]["tools"], [tool])
+                self.assertEqual(turns[1], rendered[1])
+                self.assertEqual(turns[1]["max_tokens"], 5)
+                for context, limits in ((3, {}), (10, {"max_tokens": 8})):
+                    response = await self.chat(http, context=context, **limits)
+                    self.assertEqual(response.status, 422)
+                    failure = await response.json()
+                    self.assertEqual(failure["error"]["code"], "context_overflow")
+                    self.assertEqual(failure["error"]["max_context"], context)
+                for override in ({"max_tokens": True}, {"max_tokens": None},
+                                 {"max_tokens": 1, "max_completion_tokens": 1}, {"n_predict": -1},
+                                 {"chat_template_kwargs": {}}, {"n": 2}, {"reasoning_budget_tokens": 1}):
+                    response = await self.chat(http, context=10, **override)
+                    self.assertEqual(response.status, 422)
+                    self.assertEqual((await response.json())["error"]["code"], "unsupported_feature")
+                self.assertEqual(len(rendered), 4)
+                self.assertEqual(len(turns), 2)
+                self.assertEqual(len(self.submissions), 1)
+
+    async def test_count_and_engine_refusals_are_redacted(self):
+        token_reply = None
+        reached = 0
+
+        async def tokenize(request):
+            if token_reply is None:
+                return web.json_response({"error": "engine echo: first"}, status=400)
+            return web.json_response({"tokens": token_reply})
+
+        async def engine(request):
+            nonlocal reached
+            reached += 1
+            return web.json_response({"model": "Other", "error": "engine echo: first"}, status=400)
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine, tokenize=tokenize):
+                for token_reply in (None, "engine echo: first", [True], [1]):
+                    response = await self.chat(http)
+                    self.assertEqual(response.status, 422)
+                    failure = await response.text()
+                    self.assertIn("unsupported_feature", failure)
+                    self.assertNotIn("first", failure)
+                    self.assertNotIn("Other", failure)
+                self.assertEqual(reached, 1)
+
+    async def test_wrong_or_missing_model_quarantines_buffered_response(self):
+        async def wrong(request):
+            return web.json_response({"model": "chat", "content": "engine echo: first"})
+
+        async def missing(request):
+            return web.json_response({"content": "engine echo: first"})
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            for engine in (wrong, missing):
+                async with self.worker(gateway, http, "child-1", engine=engine) as (ws, task):
+                    response = await self.chat(http)
+                    self.assertEqual(response.status, 503)
+                    self.assertNotIn("first", await response.text())
+                    await asyncio.wait_for(task, 2)
+                    self.assertEqual(ws.close_code, MODEL_MISMATCH_CLOSE)
+                    self.assertIsNone((await self.status(http))[0]["resident_allocation"])
+
+    async def test_fragmented_stream_checks_model_before_releasing_each_event(self):
+        first_event = b'data: {"model":\r\ndata: "Chat", "text": "valid"}\r\n\r\n'
+        bad_event = b'data: {"model": "Other", "content": "engine echo: first"}\n\n'
+        done = b"data: [DONE]\n\n"
+
+        async def engine(request):
+            body = await request.json()
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            events = {"first": bad_event, "late": first_event + bad_event,
+                      "valid": first_event + b'data: {"usage": {}}\n\n'}
+            for byte in events[body["messages"][0]["content"]] + done:
+                await response.write(bytes([byte]))
+            return response
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine) as (ws, task):
+                response = await self.chat(http, stream=True, messages=[{"role": "user", "content": "valid"}])
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers["X-Mycelium-Context"], str(BODY["context"]))
+                self.assertEqual(await response.read(),
+                                 first_event.replace(b"\r", b"") + b'data: {"usage": {}}\n\n' + done)
+
+                response = await self.chat(http, stream=True)
+                self.assertEqual(response.status, 503)
+                failure = await response.text()
+                self.assertNotIn("Other", failure)
+                self.assertNotIn("first", failure)
+                await asyncio.wait_for(task, 2)
+                self.assertEqual(ws.close_code, MODEL_MISMATCH_CLOSE)
+
+            async with self.worker(gateway, http, "child-1", engine=engine) as (ws, task):
+                response = await self.chat(http, stream=True, messages=[{"role": "user", "content": "late"}])
+                self.assertEqual(response.status, 200)
+                self.assertEqual(await response.content.readexactly(len(first_event.replace(b"\r", b""))),
+                                 first_event.replace(b"\r", b""))
+                with self.assertRaises(ClientPayloadError):
+                    await response.content.read()
+                await asyncio.wait_for(task, 2)
+                self.assertEqual(ws.close_code, MODEL_MISMATCH_CLOSE)
+                self.assertIsNone((await self.status(http))[0]["resident_allocation"])
 
     async def test_concurrent_workflow_warm_chat_scale_out_and_restart(self):
         two_started = asyncio.Event()

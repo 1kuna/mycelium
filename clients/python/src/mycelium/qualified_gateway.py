@@ -612,6 +612,6 @@ class QualifiedGateway:
                 await asyncio.shield(loading)
             return unavailable()
         try:
-            return await answer_turn(request, body, pool, child, replica, workflow)
+            return await answer_turn(request, body, pool, child, replica, workflow, context=context)
         except (ConnectionError, asyncio.TimeoutError):
             return unavailable()
