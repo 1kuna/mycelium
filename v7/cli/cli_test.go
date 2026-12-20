@@ -1191,7 +1191,7 @@ func TestPortableQualification(t *testing.T) {
 			return
 		}
 		work.Store(req.Spec.ComparisonWork())
-		report := env.ResolveReport{ReferenceChecked: true, Targets: []env.ResolveTarget{{
+		report := env.ResolveReport{ReferenceChecked: true, TrialKeys: phase.Load() >= 0, Targets: []env.ResolveTarget{{
 			Machine: "two", Target: contract.ExecutionTarget{Platform: "cpu"},
 			Revision: "image", Freshness: "fresh", Eligible: true, Comparison: "unverified",
 		}}}
@@ -1228,6 +1228,9 @@ func TestPortableQualification(t *testing.T) {
 		return out
 	}
 	f.waitFailure = http.StatusInternalServerError
+	phase.Store(-1) // A worker-only revision cannot recover individual tool repairs.
+	run(1, 0)
+	phase.Store(0)
 	run(1, 3)
 	f.waitFailure = 0
 	f.finish = func(j *contract.Job) {

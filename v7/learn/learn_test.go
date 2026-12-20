@@ -410,6 +410,25 @@ func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 	}
 	bad := fresh
 	bad.Outcome, bad.Comparison.Matched = contract.OutcomeJobFault, false
+	exit := bad
+	exit.Comparison = contract.Comparison{Devices: ids, Failed: &contract.FailedTrial{Fingerprint: bad.Comparison.Fingerprint}}
+	for _, verdict := range []contract.Observation{fresh, bad} {
+		c := price(verdict, exit).Comparisons.For(ids)
+		if c.Fingerprint == "" || c.Matched != verdict.Comparison.Matched || c.Failed != nil {
+			t.Fatalf("command exit changed or disclosed comparison history: %+v", c)
+		}
+	}
+	// A shard trial has no card pin. Changing groups while trying a
+	// replacement must not rotate its key a second time after it exits.
+	first, second := exit, exit
+	first.Comparison = contract.Comparison{Devices: []string{"cuda:0", "cuda:1"}, Failed: &contract.FailedTrial{Fingerprint: "old"}}
+	second.Comparison.Devices = []string{"cuda:1", "cuda:2"}
+	first.Job, second.Job = "first", "second"
+	token := price(first).Superseded.For(first.Comparison.Devices).TrialRevision(exit.Comparison.Failed.Fingerprint)
+	tried := price(first, second).Superseded.For(second.Comparison.Devices)
+	if tried.TrialRevision(exit.Comparison.Failed.Fingerprint) != token || tried.TrialRevision("old") == "old" {
+		t.Fatalf("retry lost the last shard group: %+v", tried)
+	}
 	if c := price(bad, fresh).Comparisons.For(ids); c.Matched || c.Timing != nil {
 		t.Fatalf("overlapping success priced a mismatch: %+v", c)
 	}

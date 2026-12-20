@@ -193,6 +193,31 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 		t.Fatalf("a replacement would adopt the failed first trial: %+v", got)
 	}
 	lane.ToolVersions["cc"] = "a"
+	// Neither attempt produced an output. Keep retrying each failed job
+	// by its own key, until a different implementation has actually run.
+	variants, err := Variants(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := variants[0]
+	var failed learn.State
+	for _, version := range []string{"a", "b"} {
+		lane.ToolVersions["cc"] = version
+		before := resolve()
+		failed.Fold([]contract.Observation{{
+			Job: "private-" + version, Work: spec.ComparisonWork(), Machine: m.ID, Platform: lane.Kind,
+			Variant: contract.VariantKeyOn(v, lane.Kind), Outcome: contract.OutcomeJobFault,
+			Comparison: contract.Comparison{Failed: &contract.FailedTrial{Fingerprint: m.Inventory.ComparisonFingerprint(v)}},
+		}}, nil)
+		view.Estimator = learn.BuildCommitted(&failed, nil)
+		if after := resolve(); after.Revision != before.Revision || after.Comparison != "unverified" || !after.Eligible {
+			t.Fatalf("unchanged failure not recovered: %+v -> %+v", before, after)
+		}
+	}
+	lane.ToolVersions["cc"] = "a"
+	if got := resolve(); got.Revision == first.Revision || strings.Contains(got.Revision, "private-") || got.Comparison != "unverified" {
+		t.Fatalf("rollback adopted the original failed trial: %+v", got)
+	}
 	record := func(job string, devices ...string) {
 		t.Helper()
 		variants, err := Variants(spec, nil)

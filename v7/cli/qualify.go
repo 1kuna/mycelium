@@ -24,8 +24,8 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 	resolve := func() (env.ResolveReport, error) {
 		var report env.ResolveReport
 		err := c.Call(ctx, http.MethodPost, "/api/resolve?check_tools=1", adviceRequest{Spec: &base}, &report)
-		if err == nil && !report.ReferenceChecked {
-			err = errors.New("this queue did not check the reference, use a v8 queue")
+		if err == nil && (!report.ReferenceChecked || !report.TrialKeys) {
+			err = errors.New("qualification needs a v8 queue that checks the reference and identifies each trial's tools and environment, update the queue first")
 		}
 		return report, err
 	}

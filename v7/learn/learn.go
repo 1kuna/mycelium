@@ -427,12 +427,22 @@ func family(variant, layout string) string { return variant + "/" + layout }
 // Put new proofs last so an unpinned shard trial can find its latest key.
 func (r *route) comparison(o *contract.Observation) *comparison {
 	c := o.Comparison
-	for i := range r.Comparisons {
+	next := comparison{Comparison: c}
+	var retry string
+	for i := len(r.Comparisons) - 1; i >= 0; i-- {
 		old := &r.Comparisons[i]
-		if !slices.Equal(old.Devices, c.Devices) {
+		same := slices.Equal(old.Devices, c.Devices)
+		// A shard trial is unpinned. Its key follows the most recent
+		// group, even when the scheduler granted different cards.
+		if f := c.Failed; f != nil && retry == "" && (same || len(c.Devices) > 1 && len(old.Devices) > 1) {
+			retry = old.TrialRevision(f.Fingerprint)
+		}
+		if !same {
 			continue
 		}
-		if old.Fingerprint == c.Fingerprint && !old.Invalidated {
+		if c.Failed != nil {
+			next = *old // keep the actual verdict and timing
+		} else if old.Fingerprint == c.Fingerprint && !old.Invalidated {
 			if !old.Matched || c.Matched && !c.Invalidated {
 				return old
 			}
@@ -440,8 +450,12 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 		r.Comparisons = slices.Delete(r.Comparisons, i, i+1)
 		break
 	}
-	c.Trial, c.Timing = o.Job, nil
-	r.Comparisons = append(r.Comparisons, comparison{Comparison: c})
+	if f := c.Failed; f != nil {
+		next.Failed = &contract.FailedTrial{Fingerprint: f.Fingerprint, Job: o.Job, Revision: cmp.Or(retry, f.Fingerprint)}
+	} else {
+		next.Trial, next.Timing = o.Job, nil
+	}
+	r.Comparisons = append(r.Comparisons, next)
 	return &r.Comparisons[len(r.Comparisons)-1]
 }
 
@@ -459,7 +473,7 @@ func (s *State) fold(o *contract.Observation) {
 	// A matching output still counts as a success when the implementation
 	// changed, but its elapsed time cannot price either implementation.
 	timed := accepted && !o.Comparison.Invalidated
-	if o.Comparison.Fingerprint != "" {
+	if o.Comparison.Fingerprint != "" || o.Comparison.Failed != nil {
 		proof := exact.comparison(o)
 		if proof.Matched && timed && o.Run > 0 {
 			proof.Run.add(o.Run.Seconds())
@@ -589,8 +603,8 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		current := m.Inventory.ComparisonFingerprint(v)
 		for _, proof := range exact.Comparisons {
 			c := proof.Comparison
-			if c.Fingerprint == current && !c.Invalidated {
-				c.Trial = ""
+			if current != "" && c.Fingerprint == current && !c.Invalidated {
+				c.Trial, c.Failed = "", nil
 				if proof.Run.known() {
 					c.Timing = &contract.RunTiming{Duration: secs(proof.Run.mean()), Spread: secs(proof.Run.spread()), Samples: proof.Run.samples()}
 					if len(c.Devices) == 1 && !v.Exclusive {

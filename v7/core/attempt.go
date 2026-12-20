@@ -103,6 +103,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				Invalidated: a.ComparisonInvalidated || q.comparisonChanged(a, m.rec.Inventory),
 				Matched:     outcome == contract.OutcomeAccepted,
 			}
+		} else if a.ComparisonFingerprint != "" && outcome == contract.OutcomeJobFault && cause != nil && cause.Class == "command_exit" {
+			o.Comparison = contract.Comparison{Devices: a.Devices, Failed: &contract.FailedTrial{Fingerprint: a.ComparisonFingerprint}}
 		}
 		var stoppedAt time.Time
 		if res != nil {

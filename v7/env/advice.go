@@ -3,7 +3,6 @@ package env
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +31,7 @@ type resolveRequest struct {
 // ResolveReport is the /api/resolve body.
 type ResolveReport struct {
 	ReferenceChecked bool             `json:"reference_checked,omitempty"`
+	TrialKeys        bool             `json:"trial_keys,omitempty"` // includes selected tools and preparation
 	Hold             *contract.Hold   `json:"hold,omitempty"`
 	ObservedAt       time.Time        `json:"observed_at"`
 	Resolved         []string         `json:"resolved"`
@@ -106,6 +106,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 		job.Inputs = contract.InputKeys(s.Files, s.SharedInputs, s.ModelSnapshots)
 		job.PriceInputs = len(job.Inputs) > 0
 		report.ReferenceChecked = true
+		report.TrialKeys = v.ToolChecks != nil
 	}
 	for _, m := range v.Machines {
 		listed := false
@@ -191,10 +192,8 @@ func (report *ResolveReport) compare(verifiedOnly bool, job contract.JobView, m 
 		evidence := estimate.Comparisons.For(devices)
 		if evidence.Fingerprint != "" {
 			target.Revision = evidence.Fingerprint
-		} else if old := previousTrial(estimate.Superseded, vt, devices); old.Fingerprint != "" && target.Revision != "" {
-			// Distinguish a new trial even after rolling back a tool. Keep
-			// the previous job ID private and the key stable across probes.
-			target.Revision = fmt.Sprintf("%x", sha256.Sum256([]byte(target.Revision+"\x00"+old.Fingerprint+"\x00"+old.Trial)))
+		} else {
+			target.Revision = previousTrial(estimate.Superseded, vt, devices).TrialRevision(target.Revision)
 		}
 		if evidence.Matched {
 			target.Comparison = "matched"

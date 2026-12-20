@@ -495,15 +495,44 @@ type Observation struct {
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
 }
 
-// Comparison records only an actual comparison of the accepted output
-// manifest with a project reference. A command exit alone proves nothing.
+// A failed command consumes a trial key but gives no output verdict.
+// Remember only its most recent identity, separately from the comparison.
+type FailedTrial struct {
+	Fingerprint string `json:"fingerprint"`
+	Job         string `json:"job,omitempty"`
+	Revision    string `json:"revision,omitempty"`
+}
+
+// Fingerprint is set only for an output verdict. Failed is private to
+// qualification and never authorizes or rules out a placement.
 type Comparison struct {
-	Fingerprint string     `json:"fingerprint"`
-	Trial       string     `json:"trial,omitempty"`
-	Devices     []string   `json:"devices,omitempty"`
-	Matched     bool       `json:"matched"`
-	Invalidated bool       `json:"invalidated,omitempty"` // implementation changed during execution
-	Timing      *RunTiming `json:"timing,omitempty"`      // estimates only, never taken from a trial
+	Fingerprint string       `json:"fingerprint"`
+	Trial       string       `json:"trial,omitempty"`
+	Failed      *FailedTrial `json:"failed,omitempty"`
+	Devices     []string     `json:"devices,omitempty"`
+	Matched     bool         `json:"matched"`
+	Invalidated bool         `json:"invalidated,omitempty"` // implementation changed during execution
+	Timing      *RunTiming   `json:"timing,omitempty"`      // estimates only, never taken from a trial
+}
+
+// TrialRevision adopts a repeated failure, but rotates the key after a
+// different implementation ran, even on rollback. Don't expose job IDs.
+func (c Comparison) TrialRevision(current string) string {
+	if current == "" {
+		return ""
+	}
+	fingerprint, job := c.Fingerprint, c.Trial
+	if f := c.Failed; f != nil {
+		if f.Fingerprint == current {
+			return f.Revision
+		}
+		fingerprint, job = f.Fingerprint, f.Job
+	}
+	if fingerprint == "" {
+		return current
+	}
+	sum := sha256.Sum256([]byte(current + "\x00" + fingerprint + "\x00" + job))
+	return hex.EncodeToString(sum[:])
 }
 
 // RunTiming prices accepted commands on one implementation and card set.
