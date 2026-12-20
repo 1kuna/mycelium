@@ -85,6 +85,7 @@ type PortableOptions struct {
 	Project, GPU, Needs string
 	CPU                 int
 	Resolve             bool
+	Discovery           *Discovery
 }
 
 // Portable freezes an ordinary command as an in-memory project entry.
@@ -105,7 +106,10 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if _, err := os.Lstat(filepath.Join(root, ".mycelium", "adapter.yaml")); !errors.Is(err, os.ErrNotExist) {
 		return contract.Submission{}, nil, refusal(64, "check .mycelium/adapter.yaml and use myce run --entry NAME to honor project settings")
 	}
-	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs})
+	if err := checkPortableArgs(command, o.Inputs); err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+	}
+	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs, Lock: commandLock(root, command[0])})
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+"; use myce init for explicit settings")
 	}
@@ -117,6 +121,13 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if err != nil {
 			return contract.Submission{}, nil, err
 		}
+		if e.Environment.Backend == "npm" {
+			for _, file := range []string{"pixi.lock", "pixi.toml"} {
+				if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
+					files = append(files, file)
+				}
+			}
+		}
 		for _, name := range files {
 			info, err := os.Lstat(name)
 			if err != nil || !info.Mode().IsRegular() {
@@ -126,6 +137,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if err := git(ctx, root, append([]string{"ls-files", "--error-unmatch", "--"}, files...)...).Run(); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: commit the environment files "+strings.Join(files, ", "))
 		}
+	}
+	if cmd.Discovery == nil {
+		cmd.Discovery = &Discovery{}
 	}
 	if err := cmd.applyNeeds(&e); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
@@ -138,7 +152,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
-	p.portableCommand = true
+	p.discovery = cmd.Discovery
 	if cmd.Resolve {
 		sub, err := preview(ctx, root, p, o)
 		return sub, nil, err

@@ -55,7 +55,7 @@ func applyPriority(spec *contract.Spec, o contract.Overrides) {
 
 func run(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "run")
-	portable := f.Bool("portable", false, "preview: send committed Git source and infer a uv or Pixi environment for COMMAND")
+	portable := f.Bool("portable", false, "run committed Git source with its native tools and project lock")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	resolve := f.Bool("resolve", false, "check a portable project command against live targets without submitting")
 	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
@@ -172,7 +172,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			*project = ""
 		}
 		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project,
-			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve}
+			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Discovery: &author.Discovery{}}
 		sub, unlock, err := author.Portable(ctx, cmd, o)
 		if err != nil {
 			return err
@@ -184,7 +184,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 				t := sub.Spec.Targets[0]
 				label += " (" + t.OS + "/" + t.Arch + ")"
 			}
-			return resolveSubmission(ctx, s, a, sub, false, label)
+			return resolveSubmission(ctx, s, a, sub, false, label, cmd.Discovery)
 		}
 		return submitEntry(ctx, s, a, sub, unlock, o, *target, waiting, *idOnly || *detach, *summary, *outDir)
 	}

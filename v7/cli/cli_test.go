@@ -892,7 +892,7 @@ func TestPortableCommand(t *testing.T) {
 	f, url := newFake(t)
 	dir := t.TempDir()
 	t.Chdir(dir)
-	if err := os.WriteFile("measure.py", []byte("print(42)"), 0644); err != nil {
+	if err := os.WriteFile("measure.py", []byte("from math import sqrt\nprint(42)"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	// Linux arm64 executable header. Neither resolution nor submission
@@ -933,14 +933,24 @@ func TestPortableCommand(t *testing.T) {
 	}
 	const resources = "{platform: [cuda, xpu], min_cpu_cores: 3, host_memory_gb: 8, min_device_memory_gb: 16, tools: [tar], disk: {min_scratch_bytes: 2048}}"
 	f.resolveEligible = true
-	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--needs", resources, "--", "python3", "measure.py"); code != 0 {
-		t.Fatalf("resource check: %d %q", code, diagnostic)
+	out, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--needs", resources, "--", "python3", "measure.py")
+	var report struct {
+		Discovery struct {
+			Observed struct {
+				Files []string `json:"command_files"`
+			}
+			Inferred struct{ Imports []string }
+		}
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
+		!slices.Equal(report.Discovery.Observed.Files, []string{"measure.py"}) || !slices.Equal(report.Discovery.Inferred.Imports, []string{"math"}) {
+		t.Fatalf("resource check: %d %q %s", code, diagnostic, out)
 	}
 	f.mu.Lock()
 	body = f.bodies["POST /api/resolve"]
 	f.mu.Unlock()
 	var preview adviceRequest
-	if err := json.Unmarshal([]byte(body), &preview); err != nil || preview.Spec == nil {
+	if err := json.Unmarshal([]byte(body), &preview); err != nil || preview.Spec == nil || strings.Contains(body, "math") {
 		t.Fatalf("preview: %v %s", err, body)
 	}
 	run := func() (string, string, int) {
@@ -977,6 +987,58 @@ func TestPortableCommand(t *testing.T) {
 	}
 	if _, diagnostic, code := run(); code != 64 || !strings.Contains(diagnostic, "dirty HEAD") {
 		t.Fatalf("dirty source: %d %q", code, diagnostic)
+	}
+}
+
+func TestPortableNativeBuild(t *testing.T) {
+	f, url := newFake(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for name, data := range map[string]string{
+		"report job.c":      "#include <stdio.h>\nint main(int argc, char **argv) { puts(argv[1]); }",
+		"reduce.cu":         "int main() {}",
+		"package.json":      "{}",
+		"package-lock.json": `{"lockfileVersion":3}`,
+	} {
+		if err := os.WriteFile(name, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitProject(t, dir)
+	f.resolveEligible = true
+	resolve := func(args ...string) contract.Spec {
+		t.Helper()
+		out, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve", "--"}, args...)...)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var r adviceRequest
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &r) != nil || r.Spec == nil || len(f.keys) != 0 {
+			t.Fatalf("resolve: %d %s %s", code, diagnostic, out)
+		}
+		return *r.Spec
+	}
+	if spec := resolve("npm", "test"); spec.Environment.Backend != "npm" || len(spec.Environment.Files) != 2 {
+		t.Fatalf("missing npm recipe: %v", spec.Environment)
+	}
+	if spec := resolve("./reduce"); !slices.Equal(spec.Needs.Platform.Required, []string{"cuda"}) || !slices.Contains(spec.Needs.Tools, "nvcc") {
+		t.Fatalf("wrong CUDA build: %v", spec)
+	}
+	for _, args := range [][]string{{"--gpu", "xpu", "--", "./reduce"}, {"--", "npm", "--token=local-only"}} {
+		_, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, args...)...)
+		if code != 64 || strings.Contains(diagnostic, "local-only") {
+			t.Fatalf("invalid request: %d %s", code, diagnostic)
+		}
+	}
+	const literal = "$(exit 3); *"
+	spec := resolve("./report job", literal)
+	if _, err := os.Stat("report job"); !os.IsNotExist(err) {
+		t.Fatal("resolution created a binary")
+	}
+	if _, err := exec.LookPath("cc"); err == nil {
+		argv := spec.Run.Command
+		if out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput(); err != nil || string(out) != literal+"\n" {
+			t.Fatalf("native command: %v %s", err, out)
+		}
 	}
 }
 

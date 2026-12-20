@@ -123,7 +123,7 @@ func discoverCommand(dir string, o InitOptions) (entry, string, error) {
 	return e, project, nil
 }
 
-// detectLock finds the project's Pixi or uv lock (or the one named), or nil.
+// detectLock finds the project's default lock (or the one named), or nil.
 func detectLock(root, lock, python string) (*environment, error) {
 	has := func(name string) bool {
 		info, err := os.Stat(filepath.Join(root, name))
@@ -142,14 +142,19 @@ func detectLock(root, lock, python string) (*environment, error) {
 		}
 	}
 	switch lock {
+	case "package-lock.json":
+		if !has(lock) || !has("package.json") {
+			return nil, errors.New("init: npm needs package-lock.json and package.json in the project root")
+		}
+		return &environment{Backend: "npm", LockFile: lock}, nil
 	case "pixi.lock":
 		if !has("pixi.lock") || !has("pixi.toml") {
 			return nil, errors.New("init: a Pixi environment needs pixi.lock and pixi.toml in the project root")
 		}
 		return &environment{Backend: "pixi", LockFile: "pixi.lock"}, nil
-	case "uv.lock":
-		if !has("uv.lock") || !has("pyproject.toml") {
-			return nil, errors.New("init: a uv environment needs uv.lock and pyproject.toml in the project root")
+	case "uv.lock", "pylock.toml", "requirements.txt":
+		if !has(lock) || lock == "uv.lock" && !has("pyproject.toml") {
+			return nil, fmt.Errorf("init: restore %s and its project metadata", lock)
 		}
 		if python == "" {
 			python = projectPython(root)
@@ -157,9 +162,9 @@ func detectLock(root, lock, python string) (*environment, error) {
 		if python == "" {
 			return nil, errors.New("init: cannot tell the Python version from .python-version or requires-python; pass --python 3.X")
 		}
-		return &environment{LockFile: "uv.lock", Python: python}, nil
+		return &environment{LockFile: lock, Python: python}, nil
 	}
-	return nil, errors.New("init: --lock must be pixi.lock or uv.lock")
+	return nil, errors.New("init: --lock must be pixi.lock, uv.lock, pylock.toml, requirements.txt or package-lock.json")
 }
 
 var pythonMinor = regexp.MustCompile(`(\d+\.\d+)`)

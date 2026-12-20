@@ -206,7 +206,7 @@ func (s spec) production() bool { return s.Class == "production" || s.Priority =
 // a native recipe built for a variant entry, and the canonical authoring
 // bytes that become submission identity.
 type selected struct {
-	portableCommand bool
+	discovery *Discovery
 	spec
 	Source      source
 	Check       []string

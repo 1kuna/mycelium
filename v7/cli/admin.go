@@ -297,15 +297,15 @@ func spec(ctx context.Context, s stdio, args []string) error {
 	if err := batchInputs(&sub, *filesFrom); err != nil {
 		return err
 	}
-	return resolveSubmission(ctx, s, a, sub, *inspectNAS, path)
+	return resolveSubmission(ctx, s, a, sub, *inspectNAS, path, nil)
 }
 
-func resolveSubmission(ctx context.Context, s stdio, a *authority, sub contract.Submission, inspectNAS bool, path string) error {
+func resolveSubmission(ctx context.Context, s stdio, a *authority, sub contract.Submission, inspectNAS bool, path string, discovery *author.Discovery) error {
 	sub.Spec.Inputs = nil // local paths belong only to the submitter
 	var report struct {
 		Targets []target `json:"targets"`
 	}
-	body := adviceRequest{Spec: &sub.Spec, Recipe: sub.Extension, InspectNAS: inspectNAS}
+	body := adviceRequest{Spec: &sub.Spec, Recipe: sub.Extension, InspectNAS: inspectNAS, Discovery: discovery}
 	if err := advise(ctx, s, a, "/api/resolve", body, &report); err != nil {
 		return err
 	}
@@ -320,6 +320,7 @@ type target struct {
 }
 
 type adviceRequest struct {
+	Discovery  *author.Discovery   `json:"-"`
 	Coverage   bool                `json:"coverage,omitempty"`
 	Spec       *contract.Spec      `json:"spec,omitempty"`
 	Recipe     *contract.Extension `json:"recipe,omitempty"`
@@ -337,6 +338,20 @@ func advise(ctx context.Context, s stdio, a *authority, path string, body advice
 	var raw json.RawMessage
 	if err := c.Call(ctx, http.MethodPost, path, body, &raw); err != nil {
 		return err
+	}
+	if body.Discovery != nil {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			return errors.New("invalid resolve response")
+		}
+		fields["discovery"], err = json.Marshal(body.Discovery)
+		if err != nil {
+			return err
+		}
+		raw, err = json.Marshal(fields)
+		if err != nil {
+			return err
+		}
 	}
 	out, err := json.MarshalIndent(raw, "", "  ")
 	if err == nil {

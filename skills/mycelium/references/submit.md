@@ -13,8 +13,18 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   Direct project executables are checked in the frozen archive. Linux ELF
   and thin macOS binaries narrow placement by OS and CPU architecture.
   A matching target still needs compatible libraries and drivers.
-  Submission sends committed project source and uses a tracked uv or Pixi lock.
-  With neither lock, a bare executable becomes a required worker tool.
+  Review `discovery.observed` for files, inputs and locks. The CLI infers
+  tools, Python imports, network hints and native builds from the command
+  and frozen source. Imports are hints and can include local modules.
+  Submission sends the Git archive and explicit inputs. Keep credentials
+  outside that archive, lock data and argv. Use Git `export-ignore` to omit
+  private files. Myce refuses common credential files and arguments.
+  It detects uv and Pixi locks, npm locks for Node commands, and Python
+  pylock.toml or requirements.txt with a project Python version. Without a
+  lock a bare executable becomes a required worker tool.
+  For a missing `./compute`, commit one matching `compute.c`, `.cc`, `.cpp`,
+  `.go`, `.cu` or `.sycl.cpp` source. The awarded worker compiles it with
+  its native toolchain. CUDA and SYCL sources select CUDA and XPU respectively.
   Use `--needs` for requirements the command cannot reveal. For example,
   `myce run --resolve --needs '{platform: [cuda, xpu], cpu_cores: 4, host_memory_gb: 8, min_device_memory_gb: 16}' -- python3 measure.py`.
   Replace `--resolve` with `--portable --wait` to run. List only backends
@@ -23,7 +33,8 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   Use an adapter for multiple native variants,
   explicit source selection or production. Keep outputs outside the checkout
   or ignored. Repeating the same command and inputs adopts the same job.
-  Runtime dependency tracing and automatic accelerator porting are pending.
+  The command can read `MYCE_DEVICE` and `MYCE_PLATFORM` for framework
+  selection. Dynamic dependencies need an explicit declaration.
 
 - **Adapter entry** (the default for project work). From the project root
   use `myce run --wait` for the default or sole entry, or

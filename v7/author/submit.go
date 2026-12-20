@@ -309,8 +309,8 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		return frozen{}, refusal(65, "entry_source_changed: source changed while freezing")
 	}
 	s := p.spec
-	if p.portableCommand {
-		if err := inspectCommand(&s, tarPath); err != nil {
+	if p.discovery != nil {
+		if err := p.discovery.inspect(&s, tarPath); err != nil {
 			return frozen{}, refusal(64, "portable command: "+err.Error())
 		}
 		if _, err := env.Variants(s.contract(), nil); err != nil {
@@ -357,7 +357,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		Check  []string
 		Inputs manifest
 		Class  string
-	}{p.Run, p.Check, pl.commonRefs, p.MemoryClass})
+	}{s.Run, p.Check, pl.commonRefs, p.MemoryClass})
 	if len(s.SharedInputs) > 0 {
 		s.ProfileMemory = digest(struct {
 			Base   string
@@ -389,7 +389,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		e.Main.Command = checkedCommand(append(slices.Clone(e.Main.Command), pl.args...), p.Check)
 		s.Execution = &e
 	default:
-		s.Run.Command = checkedCommand(append(slices.Clone(p.Run.Command), pl.args...), p.Check)
+		s.Run.Command = checkedCommand(append(slices.Clone(s.Run.Command), pl.args...), p.Check)
 	}
 	s.SubmissionKey = key
 	out.spec = s

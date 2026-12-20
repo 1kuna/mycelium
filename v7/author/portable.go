@@ -2,17 +2,22 @@ package author
 
 import (
 	"archive/tar"
+	"bytes"
 	"debug/elf"
 	"debug/macho"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+	"maps"
 	"os"
 	"path"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+
+	"mycelium/v7/contract"
 )
 
 // Use the same resource grammar and placement rules as a project entry.
@@ -47,38 +52,123 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 	if n.GPU != nil && len(n.GPU.Devices) != 0 {
 		return errors.New("declare supported platforms and memory, or use an adapter for a reasoned device pin")
 	}
-	tool := cmd.Command[0]
-	if e.Environment.LockFile == "" && !strings.ContainsAny(tool, "/\\") && !slices.Contains(n.Tools, tool) {
-		n.Tools = append(n.Tools, tool)
+	*cmd.Discovery = Discovery{platformDeclared: !n.Platform.zero()}
+	cmd.Discovery.Observed.Tools = slices.Clone(n.Tools)
+	if tool := cmd.Command[0]; e.Environment.LockFile == "" && !strings.ContainsAny(tool, "/\\") {
+		requireTool(&e.spec, tool)
 	}
 	return nil
 }
 
-// Inspect the exact archive the worker will receive. Git export rules can
-// omit a file that exists in the checkout. Never run it to learn its ABI.
-func inspectCommand(s *spec, archive string) error {
-	cmd := s.Run.Command
-	name := cmd[0]
-	direct := strings.ContainsAny(name, "/\\")
-	if !direct {
-		switch name {
-		case "python", "python3", "sh", "bash":
-			if len(cmd) < 2 || strings.HasPrefix(cmd[1], "-") {
-				return nil
+// Discovery stays on the submitter. Report names from the approved snapshot,
+// never inferred contents, environment values or local input paths.
+type Discovery struct {
+	platformDeclared bool
+	Observed         struct {
+		SourceFiles int      `json:"source_files"`
+		Files       []string `json:"command_files,omitempty"`
+		Inputs      []string `json:"inputs,omitempty"`
+		Locks       []string `json:"environment_files,omitempty"`
+		Tools       []string `json:"declared_tools,omitempty"`
+	} `json:"observed"`
+	Inferred struct {
+		Tools   []string `json:"tools,omitempty"`
+		Imports []string `json:"imports,omitempty"`
+		Build   []string `json:"native_build,omitempty"`
+		Network bool     `json:"network,omitempty"`
+	} `json:"inferred"`
+}
+
+func commandLock(root, tool string) string {
+	has := func(file string) bool {
+		_, err := os.Lstat(filepath.Join(root, file))
+		return err == nil
+	}
+	switch tool {
+	case "node", "npm", "npx":
+		if has("package-lock.json") {
+			return "package-lock.json"
+		}
+	case "python", "python3":
+		if !has("uv.lock") && !has("pixi.lock") {
+			for _, lock := range []string{"pylock.toml", "requirements.txt"} {
+				if has(lock) {
+					return lock
+				}
 			}
+		}
+	}
+	return ""
+}
+
+func credentialFile(name string) bool {
+	base := strings.ToLower(path.Base(name))
+	switch base {
+	case ".env", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", ".git-credentials", "credentials.json":
+		return true
+	}
+	if strings.HasSuffix(name, ".aws/credentials") || strings.HasSuffix(name, ".kube/config") {
+		return true
+	}
+	return strings.HasPrefix(base, ".env.") && base != ".env.example" && base != ".env.sample"
+}
+
+var credentialArg = regexp.MustCompile(`(?i)(^|[[:space:]])--?(password|token|api[-_]key|access[-_]token|secret)(=|[[:space:]]|$)|://[^/[:space:]]+@|[?&](signature|token|key|x-amz-signature)=|authorization:\s*(bearer|basic)\s`)
+
+func checkPortableArgs(cmd []string, inputs map[string]string) error {
+	token := os.Getenv(contract.EnvToken)
+	for _, arg := range cmd {
+		if credentialArg.MatchString(arg) || token != "" && strings.Contains(arg, token) {
+			return errors.New("keep credentials local, use a project service or stage the authorized data with --input")
+		}
+		if _, value, ok := strings.Cut(arg, "="); ok && strings.HasPrefix(arg, "-") {
+			arg = value
+		}
+		if filepath.IsAbs(arg) || arg == ".." || strings.HasPrefix(filepath.Clean(arg), "../") {
+			return errors.New("stage external files with --input DEST=PATH and use their relative destinations")
+		}
+	}
+	for dest, local := range inputs {
+		if credentialFile(dest) || credentialFile(filepath.ToSlash(local)) {
+			return errors.New("keep credential files out of --input")
+		}
+	}
+	return nil
+}
+
+var pythonImport = regexp.MustCompile(`(?m)^[\t ]*(?:from|import)[\t ]+([A-Za-z_][A-Za-z0-9_]*)`)
+
+// Inspect the exact archive. Git export rules can omit a tracked file.
+// Never execute the command, source the environment or contact an external
+// dependency to discover a requirement.
+func (d *Discovery) inspect(s *spec, archive string) error {
+	cmd := s.Run.Command
+	direct := strings.ContainsAny(cmd[0], "/\\")
+	var name string
+	if direct {
+		name = cmd[0]
+	} else if len(cmd) > 1 && !strings.HasPrefix(cmd[1], "-") {
+		switch cmd[0] {
+		case "python", "python3", "sh", "bash", "node":
 			name = cmd[1]
-		default:
-			return nil
 		}
 	}
-	name = path.Clean(strings.ReplaceAll(name, "\\", "/"))
-	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, ":\x00") {
-		return errors.New("use a path inside the project or stage the file with --input")
-	}
-	if !direct {
-		if _, ok := s.Inputs[name]; ok {
-			return nil
+	if name != "" {
+		name = path.Clean(strings.ReplaceAll(name, "\\", "/"))
+		if !portable(name) || direct && cmd[0] != name && cmd[0] != "./"+name {
+			return errors.New("use a path inside the project or stage the file with --input")
 		}
+	}
+	d.Observed.Inputs = slices.Sorted(maps.Keys(s.Inputs))
+	args := map[string]bool{}
+	for _, arg := range cmd {
+		if _, value, ok := strings.Cut(arg, "="); ok && strings.HasPrefix(arg, "-") {
+			arg = value
+		}
+		if strings.HasPrefix(arg, "https://") || strings.HasPrefix(arg, "http://") {
+			d.Inferred.Network = true
+		}
+		args[path.Clean(arg)] = true
 	}
 	f, err := os.Open(archive)
 	if err != nil {
@@ -86,25 +176,129 @@ func inspectCommand(s *spec, archive string) error {
 	}
 	defer f.Close()
 	tr := tar.NewReader(f)
+	var sources []string
+	found := false
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
-			return fmt.Errorf("%s missing from frozen source, commit it or check Git export rules", name)
+			break
 		}
 		if err != nil {
 			return err
 		}
+		if credentialFile(h.Name) {
+			return errors.New("credential file in frozen source, exclude it with export-ignore in .gitattributes")
+		}
+		if _, collision := s.Inputs[h.Name]; collision {
+			return fmt.Errorf("--input %s overlaps frozen source, choose a different destination", h.Name)
+		}
+		d.Observed.SourceFiles++
+		if args[h.Name] {
+			d.Observed.Files = append(d.Observed.Files, h.Name)
+		}
+		if lock, ok := s.Environment.Files[h.Name]; ok {
+			data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
+			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
+				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)
+			}
+			if credentialArg.Match(data) {
+				return errors.New("remove embedded credentials from environment files")
+			}
+			d.Observed.Locks = append(d.Observed.Locks, h.Name)
+		}
+		if direct && h.Typeflag == tar.TypeReg && strings.HasPrefix(h.Name, name+".") {
+			if _, ok := compilers[strings.TrimPrefix(h.Name, name)]; ok {
+				sources = append(sources, h.Name)
+			}
+		}
 		if h.Name != name {
 			continue
 		}
-		if !direct {
-			return nil
-		}
-		if h.Typeflag != tar.TypeReg || h.Mode&0111 == 0 {
+		found = true
+		if direct && (h.Typeflag != tar.TypeReg || h.Mode&0111 == 0) {
 			return fmt.Errorf("%s must be a committed executable file, or invoke its interpreter directly", name)
 		}
-		return executableTarget(s, tr)
+		data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
+		if err != nil {
+			return err
+		}
+		if direct {
+			if err := executableTarget(s, bytes.NewReader(data)); err != nil {
+				return err
+			}
+			if bytes.HasPrefix(data, []byte("#!")) {
+				line, _, _ := strings.Cut(string(data[2:]), "\n")
+				fields := strings.Fields(line)
+				if len(fields) > 1 && path.Base(fields[0]) == "env" {
+					fields = fields[1:]
+				}
+				if len(fields) == 0 || strings.HasPrefix(fields[0], "-") {
+					return errors.New("invoke the script with an explicit interpreter")
+				}
+				if s.Environment.LockFile == "" {
+					requireTool(s, path.Base(fields[0]))
+				}
+			}
+		}
+		if strings.HasSuffix(name, ".py") {
+			imports := map[string]bool{}
+			for _, match := range pythonImport.FindAllSubmatch(data, -1) {
+				imports[string(match[1])] = true
+			}
+			d.Inferred.Imports = slices.Sorted(maps.Keys(imports))
+			d.Inferred.Network = d.Inferred.Network || bytes.Contains(data, []byte("https://")) || bytes.Contains(data, []byte("http://"))
+		}
 	}
+	if len(d.Observed.Locks) != len(s.Environment.Files) {
+		return errors.New("environment files missing from frozen source, commit them and check Git export rules")
+	}
+	if _, input := s.Inputs[name]; name != "" && !found && (direct || !input) {
+		if len(sources) == 0 {
+			return fmt.Errorf("%s missing from frozen source, commit it or check Git export rules", name)
+		}
+		if len(sources) != 1 || input {
+			return fmt.Errorf("ambiguous build for %s, select an implementation in the project entry", name)
+		}
+		if err := d.build(s, name, sources[0]); err != nil {
+			return err
+		}
+	}
+	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
+	return nil
+}
+
+func requireTool(s *spec, name string) {
+	if !slices.Contains(s.Needs.Tools, name) {
+		s.Needs.Tools = append(s.Needs.Tools, name)
+	}
+}
+
+var compilers = map[string][]string{
+	".c": {"cc"}, ".cc": {"c++"}, ".cpp": {"c++"}, ".go": {"go", "build"},
+	".cu": {"nvcc"}, ".sycl.cpp": {"icpx", "-fsycl"},
+}
+
+// Compile a single translation unit on the awarded target. File names
+// and application arguments stay in argv, outside the shell program.
+func (d *Discovery) build(s *spec, name, source string) error {
+	suffix := strings.TrimPrefix(source, name)
+	compiler := compilers[suffix]
+	platform := map[string]string{".cu": "cuda", ".sycl.cpp": "xpu"}[suffix]
+	if platform != "" {
+		if allowed := s.Needs.Platform.Required; d.platformDeclared && len(allowed) > 0 && !slices.Contains(allowed, platform) {
+			return fmt.Errorf("%s requires %s, choose a compatible platform or supply another native implementation", source, platform)
+		}
+		s.Needs.Platform.Required = []string{platform}
+		s.Needs.Platform.Any, s.Needs.Platform.Preferred = false, nil
+	}
+	requireTool(s, "sh")
+	requireTool(s, compiler[0])
+	d.Inferred.Build = append(slices.Clone(compiler), "-o", "./"+name, "./"+source)
+	script := fmt.Sprintf(`%s -o "$2" "$1"
+shift
+exec "$@"`, strings.Join(compiler, " "))
+	s.Run.Command = append([]string{"sh", "-ec", script, "myce-build", "./" + source, "./" + name}, s.Run.Command[1:]...)
+	return nil
 }
 
 // A header establishes a necessary machine kind, never proof of the
