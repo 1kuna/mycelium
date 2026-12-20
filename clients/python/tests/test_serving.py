@@ -748,7 +748,7 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already bound"):
             self.record()
 
-    def grid_recipe(self, trial="grid", machine="worker", peak_bytes=1 << 30):
+    def grid_recipe(self, trial="grid", machine="worker", peak_bytes=1 << 30, device="cuda:0"):
         from copy import deepcopy
         from mycelium.qualification import digest
         from mycelium.qualification_gguf import _features
@@ -760,6 +760,11 @@ class QualificationTests(unittest.TestCase):
         self.observe()
         self.accept()
         observed = json.loads(self.store._launch_path(self.client.get.return_value).read_bytes())["launch"]
+        worker, = self.client.status.return_value["machines"]
+        if device != "cuda:0":
+            plan["device_id"] = device
+            cards = worker["inventory"]["devices"]
+            cards.append(dict(cards[0], id=device))
 
         def run(store, plan, manifest, candidate, files, token, repeat, n, compute):
             engines = []
@@ -768,6 +773,7 @@ class QualificationTests(unittest.TestCase):
                 job = f"eval-{repeat}-{n}-{compute}-{i}"
                 launch["allocation"]["job"] = launch["sidecar"]["ref"]["id"] = job
                 launch["allocation"]["machine"] = machine
+                launch["allocation"]["devices"] = launch["sidecar"]["devices"] = [device]
                 launch["sidecar"].update(machine=machine, exec_us=100 + i * 20, ready_us=200 + i * 20)
                 engines.append(dict(launch=launch, staging_us=50,
                                     peak_bytes=dict(ram=peak_bytes), finished_at="finished"))
@@ -790,10 +796,36 @@ class QualificationTests(unittest.TestCase):
             return dict(repeat=repeat, engines=engines, competitor=competitor, batches=batches,
                         preparation_us=95, released_us=90, observed_ready_us=240, load_us=150)
 
-        with patch("mycelium.qualification_run._stage", return_value=({}, "key")), patch(
+        with patch.dict(worker, id=machine), patch("mycelium.qualification_run._stage", return_value=({}, "key")), patch(
                 "mycelium.qualification_run._round", run):
             recipe, = qualify(self.store, self.manifest, plan)
         return recipe
+
+    def test_matching_cards_keep_separate_trials_and_withdrawals(self):
+        from mycelium.client import _normalize
+        from mycelium.qualification_run import _spec, qualify
+
+        first = self.grid_recipe("first")
+        self.job_id = "twin-eval"
+        twin = self.grid_recipe("twin", device="cuda:1")
+        self.store.approve_all("scope", [first, twin], self.store.generation)
+        plan = dict(self.plan(), trial="first", device_id="cuda:1")
+        with self.assertRaisesRegex(ValueError, "another device"):
+            qualify(self.store, self.manifest, plan)
+        self.assertEqual(qualify(self.store, self.manifest, dict(plan, trial="twin")), [twin])
+        args = (plan, self.manifest, self.candidate, {}, 4321, "control")
+        engine = _normalize(_spec(*args, compute=False))
+        self.assertEqual(engine["needs"]["gpu"]["devices"], ["cuda:1"])
+        self.assertNotIn("gpu", _normalize(_spec(*args, compute=True))["needs"])
+        with patch("mycelium.qualification_run._stage") as stage:
+            with self.assertRaisesRegex(ValueError, "device"):
+                qualify(self.store, self.manifest, dict(plan, trial="other", device_id="cuda:2"))
+            stage.assert_not_called()
+            stage.return_value = ({}, "key")
+            with patch("mycelium.qualification_run._round", side_effect=ValueError("wrong answer")):
+                with self.assertRaisesRegex(ValueError, "wrong answer"):
+                    qualify(self.store, self.manifest, dict(plan, trial="recheck"))
+        self.assertEqual(list(self.reopen().active("scope", "Chat")[1]), [first])
 
     def test_slot_plan_fits_one_measured_engine_per_machine(self):
         from mycelium.qualification import sidecar_command

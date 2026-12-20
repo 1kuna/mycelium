@@ -43,6 +43,10 @@ The plan supplies the following inputs.
 - `project`, `trial` (unique run name), `timeout` in seconds per bounded
   eval, `machine`, `custody` directory, `inventory` fingerprint, ordered
   `devices` fingerprints and operator-probed `hardware` execution class.
+  The runner uses one matching enabled card for the whole grid. If several
+  cards have the same fingerprint, set `device_id` to measure a specific
+  one and use a distinct trial per card. A retry checks the original
+  allocation before it reuses the measurements.
 - `artifacts` maps each pinned SHA-256 to a local file, including the source
   tar, release archive and shards. `key` names the private engine key file.
 - `suite` maps each workload to reference cases with `messages`, exact

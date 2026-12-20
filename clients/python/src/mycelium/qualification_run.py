@@ -51,11 +51,30 @@ def _stage(client, plan, manifest, candidate):
     return files, key.decode().strip()
 
 
+def _measured_device(store, plan):
+    """Resolve the execution fingerprint to one card for the entire grid."""
+    machines = store.client.status(sections="machines")["machines"]
+    worker = next((m for m in machines if m["id"] == plan["machine"] and m["fresh"]), None)
+    if not worker or worker.get("disabled") or worker.get("lending") is False:
+        raise ValueError("measured worker is unavailable")
+    devices = worker["inventory"].get("devices") or []
+    for card in devices:
+        device = card["id"]
+        if (card.get("fault") or (worker.get("devices_off") or {}).get(device)
+                or plan.get("device_id", device) != device or plan["devices"] != [card["fingerprint"]]):
+            continue
+        classes = {(plan["inventory"], tuple(plan["devices"])): plan["hardware"]}
+        store._execution_class(dict(machine=plan["machine"], devices=[device]), classes, machines)
+        return device
+    raise ValueError("no enabled device matches the qualification plan")
+
+
 def _spec(plan, manifest, candidate, files, port, key, compute):
     hardware = plan["hardware"]
     limits = plan["policy"]["limits"]
     command = ["python3", "-I", "-c", _HOLD, str(port), "compute" if compute else "wait"]
     run = dict(command=command)
+    reasons = {"host": "architecture: measured execution class"}
     if compute:
         needs = dict(platform=["cpu"], cpu_cores=1, memory_gb=1, network=True)
     else:
@@ -63,7 +82,9 @@ def _spec(plan, manifest, candidate, files, port, key, compute):
         host = limits.get("host_bytes", 0)
         device = limits.get("combined_bytes", limits.get("device_bytes"))
         needs = dict(platform=[hardware["backend"]], cpu_cores=candidate["cores"],
-                     memory_gb=device / 2**30, host_memory_gb=host / 2**30, network=True)
+                     memory_gb=device / 2**30, host_memory_gb=host / 2**30, network=True,
+                     gpu=dict(devices=[plan["device_id"]]))
+        reasons["device"] = "architecture: measure every launch on the same card"
         run["sidecars"] = [dict(name="engine", port=0, command=sidecar_command(manifest, candidate),
                                 readiness=dict(path="/health", timeout=f"{plan['timeout']}s"))]
     cap = needs["host_memory_gb"] if needs.get("host_memory_gb") else needs["memory_gb"]
@@ -71,7 +92,7 @@ def _spec(plan, manifest, candidate, files, port, key, compute):
             "isolation": "sandboxed", "submission_key": key, "preemptible": True,
             "wall_time": f"{plan['timeout']}s", "logs": "none", "memory_limit_gb": cap,
             "run": run, "needs": needs,
-            "advanced": {"pin": {"host": plan["machine"], "reason": "architecture: measured execution class"}},
+            "allowed_machines": [plan["machine"]], "requirement_reasons": reasons,
             **({} if compute else {"prepare_source": True, "files": files})}
 
 
@@ -240,6 +261,9 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
             jobs = [client.get(j["id"]) for j in jobs]
             if any(j["attempt"] != 1 for j in jobs):
                 raise ValueError("interrupted eval")
+            if any(j["machine"] != plan["machine"] or j.get("allocated_devices") != [plan["device_id"]]
+                   for j in jobs[:replicas]):
+                raise ValueError("qualification device changed before launch")
             competitor = None
             with _unchanged_custody(plan, jobs), ExitStack() as witnesses:
                 if compute:
@@ -507,7 +531,7 @@ def qualify(store, manifest, plan):
         try:
             yield
         except BaseException:
-            store.failed_recheck(coverage[key])
+            store.failed_recheck(coverage[key], plan["device_id"])
             raise
 
     for candidate in candidates:
@@ -533,8 +557,13 @@ def qualify(store, manifest, plan):
             if (launch["inventory"] != plan["inventory"] or launch["allocation"]["machine"] != plan["machine"]
                     or launch["device_fingerprints"] != plan["devices"]):
                 raise ValueError("trial belongs to another machine")
+            device, = launch["allocation"]["devices"]
+            if plan.setdefault("device_id", device) != device:
+                raise ValueError("trial belongs to another device")
             completed[key] = recipe
     pending = [c for c in candidates if digest(c) not in completed]
+    if pending:
+        plan["device_id"] = _measured_device(store, plan)
     staged = {}
     for candidate in pending:
         key = digest(candidate)

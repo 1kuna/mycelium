@@ -877,12 +877,25 @@ class QualificationStore:
         index["generation"] += 1
         self._save(index)
 
-    def failed_recheck(self, coverage):
+    def failed_recheck(self, coverage, device):
         """Fence overlapping trials and retire all earlier passes, even dormant ones."""
         with self._writer():
             index = self._load()
+            # Identical cards can have the same execution fingerprint. The
+            # original launch binds the receipt to the measured device ID.
             recipes = index.get("coverage", {}).pop(coverage, [])
             affected = set(recipes).difference(index["revoked"])
+            for recipe in recipes:
+                if recipe not in affected:
+                    continue
+                try:
+                    launch = self.read(recipe)["receipt"]["rounds"][0]["engines"][0]["launch"]
+                except (OSError, ValueError, IndexError, KeyError, TypeError):
+                    # An unreadable sibling must not prevent withdrawal.
+                    continue
+                if launch["allocation"]["devices"] != [device]:
+                    affected.remove(recipe)
+                    index["coverage"].setdefault(coverage, []).append(recipe)
             index.setdefault("withdrawals", {})[coverage] = index["generation"] + 1
             self._withdraw(index, affected)
 
