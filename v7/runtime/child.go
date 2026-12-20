@@ -585,6 +585,7 @@ type launchMember struct {
 	cmd        *exec.Cmd
 	done       chan struct{}
 	observeErr error
+	checkExit  bool
 	pidfd      int
 }
 
@@ -605,7 +606,24 @@ func (r *launchMember) signal(sig syscall.Signal) error {
 	if err != nil && launchGroupGone(pgid, err) {
 		return nil
 	}
+	if err == syscall.EPERM && exitingLeader(pgid) {
+		// Finish signalling the other groups before checking the final
+		// state of a leader caught between exit and becoming waitable.
+		r.checkExit = true
+		return nil
+	}
 	return err
+}
+
+func (r *launchMember) confirmSignals() error {
+	if !r.checkExit {
+		return nil
+	}
+	r.checkExit = false
+	if !launchGroupGone(r.cmd.Process.Pid, syscall.EPERM) {
+		return syscall.EPERM
+	}
+	return nil
 }
 
 // launch runs inside the confinement. Sidecars start in order and must be
@@ -644,6 +662,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 	var controlErr error
 	report := func(st launchStatus) (int, error) {
 		for _, r := range started {
+			controlErr = errors.Join(controlErr, r.confirmSignals())
 			select {
 			case <-r.done:
 				controlErr = errors.Join(controlErr, r.observeErr)
@@ -813,6 +832,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 	if main.observeErr != nil {
 		return report(launchStatus{Code: 125, Fault: faultLauncher})
 	}
+	controlErr = errors.Join(controlErr, main.confirmSignals())
 	main.cmd.Wait()
 	st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause}
 	if cause != "" {

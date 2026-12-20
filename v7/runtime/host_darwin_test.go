@@ -51,12 +51,23 @@ func TestDarwinLaunchGroupPermissionError(t *testing.T) {
 	}
 	leader, exitLeader := startCat(0)
 	pgid := leader.cmd.Process.Pid
+	if exitingLeader(pgid) {
+		t.Fatal("signal denial on a live leader must fail immediately")
+	}
 	_, exitPeer := startCat(pgid)
 	exitLeader()
-	if launchGroupGone(pgid, syscall.EPERM) {
+	if exitingLeader(pgid) || launchGroupGone(pgid, syscall.EPERM) {
 		t.Fatal("ignored a permission failure with a live group member")
 	}
+	leader.checkExit = true
+	if !errors.Is(leader.confirmSignals(), syscall.EPERM) {
+		t.Fatal("a deferred denial needs proof that every member exited")
+	}
 	exitPeer()
+	leader.checkExit = true
+	if err := leader.confirmSignals(); err != nil {
+		t.Fatalf("zombie-only group failed deferred confirmation: %v", err)
+	}
 	if err := leader.signal(0); err != nil {
 		t.Fatalf("zombie-only group failed the final signal check: %v", err)
 	}
