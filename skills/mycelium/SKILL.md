@@ -15,6 +15,8 @@ In v8, send `context` with the total token window or launch `python -m mycelium.
 
 Check that one `coverage` entry in `GET /v1/models` covers the whole window and all requested features together, including sampling options. In Python, import `Workflow` from `mycelium.workflow`. Use `async with Workflow.open(base_url, api_key, model) as scope` across dispatches and `async with scope.chat(messages, context=262144) as reply` for each conversation. The client handles admission and renewal. Keep the same scope and model name when production reclaims a card. New unpinned turns can use another qualified device. Other clients can use `scope.headers` and should allow the admission wait plus `max_turn_seconds` from `GET /v1/deployments` and network time. Close the scope after the last turn. On 409 `workflow_conflict`, retry when the competing workflow releases capacity. [Workflow example](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-inference-for-a-workflow)
 
+While a scope is open, use `await asyncio.to_thread(client.run_command, command, **options)` for blocking project work so lease renewal continues. Keep gateway and queue credentials on the coordinator.
+
 If a job waits on a `qualified host sharing limit`, the model has reached the number of neighboring jobs tested on that host. Leave placement open to other eligible hosts. Independent requests to the same model can still share its slots.
 
 ## Submit and get the result

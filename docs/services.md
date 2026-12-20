@@ -298,6 +298,13 @@ workflow. The client uses a separate connection pool for lease renewal.
 For a private certificate authority, pass `ssl=ssl.create_default_context(cafile=path)`
 to `Workflow.open` after importing `ssl`.
 
+Keep the coordinator's event loop free to renew the lease while a project
+command runs between turns. With an installed Python `Client` and an
+[already qualified command](../clients/python/README.md#run-a-portable-command-v8-preview), run
+`result = await asyncio.to_thread(client.run_command, command, mode="verified", out="../accepted", **fixture)`
+inside the scope. Pass only the result fields needed by the next turn.
+Keep queue and model credentials on the coordinator.
+
 Other clients can use the same base URL and key with `scope.headers`.
 For example, pass `extra_headers=scope.headers` to an OpenAI chat request
 and set `max_retries=0` on the client to prevent replay after an uncertain
@@ -324,6 +331,9 @@ closing its request. After the last workflow demand and accepted turn finish,
 the gateway drains a workflow-only engine, including an abandoned queued
 load. Ordinary chat keeps its own idle deadline based on ordinary turns.
 Workflow turns leave that deadline unchanged. Queue priorities still apply.
+If the gateway restarts without a recorded end time for an admitted chat,
+it starts one idle window at recovery. Recording that recovery prevents
+later restarts from extending the window again.
 
 A lost coordinator stops renewing and its lease expires automatically
 120 seconds after its last renewal. Leases survive gateway restart through their
