@@ -74,6 +74,7 @@ class PoolState:
         self.deployment = None
         self.high_water = {}
         self.activity = {}
+        self.activity_pending = False
         self.workflow_only = set()
         self.workflow_leases = {}
         self.reload_ms = {}
@@ -132,6 +133,7 @@ class PoolState:
             record[name] = sorted(record[name])
         _atomic_local(self.path, json.dumps(record).encode())
         vars(self).update(changes)
+        self.activity_pending = False
 
     def forget(self, key=None, *, children=()):
         # A cancellation can succeed just before a disk error. Keep its fence
@@ -1020,6 +1022,11 @@ class Gateway:
         if not chat:
             self.wake.set()
 
+    def keep_warm(self, children):
+        # Only a durable transition can turn workflow demand into chat.
+        self.state.save(workflow_only=self.state.workflow_only - children,
+                        activity={**self.state.activity, **dict.fromkeys(children, self.clock())})
+
     async def chat(self, request):
         body = await self.read(request)
         return await serve(request, body, [self], self.admission)
@@ -1096,6 +1103,8 @@ class Gateway:
             if self.state.workflow_leases:
                 self.workflows.expire()
             await self.expire_idle()
+            if self.state.activity_pending:
+                self.state.save()
 
     async def expire_idle(self):
         if self.replacement == "starting":
@@ -1309,9 +1318,7 @@ async def request_capacity(pools, load, *, chat=True):
     if chat:
         for pool in pools:
             if pool.published:
-                pool.state.activity.update(dict.fromkeys(pool.published, pool.clock()))
-                pool.state.workflow_only.difference_update(pool.published)
-                pool.state.save()
+                pool.keep_warm(pool.published)
     if any(pool.replacement or pool.releasing or pool.state.retiring or pool.reload_held() for pool in pools):
         return
     requested = sum(pool.requested for pool in pools)
@@ -1402,9 +1409,7 @@ async def answer_turn(request, body, pool, child, replica, workflow, *, context=
     if workflow is not None:
         demand.bind(workflow, child)
     elif child in pool.state.workflow_only:
-        pool.state.workflow_only.remove(child)
-        pool.state.activity[child] = pool.clock()
-        pool.state.save()
+        pool.keep_warm({child})
     try:
         if context is None:
             return await replica.answer(request, body)
@@ -1421,8 +1426,12 @@ async def answer_turn(request, body, pool, child, replica, workflow, *, context=
             if not demand.keeps(pool, child):
                 pool.wake.set()
         elif child in pool.published:
+            # The turn already ran. Retry the idle timestamp on the next
+            # journal write or maintenance pass without losing the reply.
             pool.state.activity[child] = pool.clock()
-            pool.state.save()
+            pool.state.activity_pending = True
+            with contextlib.suppress(OSError):
+                pool.state.save()
         elif child in pool.state.retiring:
             pool.wake.set()
 

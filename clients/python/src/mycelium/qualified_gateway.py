@@ -647,8 +647,7 @@ class QualifiedGateway:
             if workflow is not None:
                 demand.bind(workflow, child)
             elif child in pool.state.workflow_only:
-                pool.state.save(workflow_only=pool.state.workflow_only - {child},
-                                activity={**pool.state.activity, child: pool.clock()})
+                pool.keep_warm({child})
             if current["state"] != "queued":
                 return
             if queued is None:

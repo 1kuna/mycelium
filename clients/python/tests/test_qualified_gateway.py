@@ -404,6 +404,38 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone((await self.status(http))[0]["resident_allocation"])
                 self.assertEqual(list(gateway.output_lengths.values()), [(12, 1)])
 
+    async def test_chat_journal_failure_before_and_after_dispatch(self):
+        calls = []
+
+        async def engine(request):
+            calls.append((await request.json())["messages"])
+            return web.json_response({"model": "Chat", "messages": calls[-1]})
+
+        async with self.server() as (gateway, http):
+            scope = await (await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).json()
+            scoped = dict(AUTH, **{WORKFLOW_HEADER: scope["id"]})
+            self.assertEqual((await self.chat(http, headers=scoped)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            pool, = gateway.pools()
+            async with self.worker(gateway, http, "child-1", engine=engine):
+                with patch.object(pool.state, "save", side_effect=OSError):
+                    self.assertEqual((await self.chat(http)).status, 503)
+                self.assertEqual(calls, [])
+                self.assertEqual(pool.state.workflow_only, {"child-1"})
+
+                self.assertEqual((await self.chat(http)).status, 200)
+                self.assertFalse(pool.state.workflow_only)
+                now = pool.clock() + 10
+                pool.clock = lambda: now
+                with patch.object(pool.state, "save", side_effect=OSError):
+                    reply = await self.chat(http)
+                self.assertEqual(reply.status, 200)
+                self.assertEqual((await reply.json())["messages"], BODY["messages"])
+                self.assertEqual(calls, [BODY["messages"]] * 2)
+                self.assertEqual(pool.state.activity["child-1"], now)
+                await pool.expire()
+                self.assertEqual(json.loads(pool.state.path.read_bytes())["activity"]["child-1"], now)
+
     async def test_unused_workflows_expire_without_a_card(self):
         async with self.server() as (gateway, http):
             demand = gateway.demand("Chat")
