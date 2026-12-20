@@ -365,7 +365,7 @@ def environment_files(environment, directory):
         return
     if not isinstance(environment["lock_file"], str):
         raise ValueError("environment.lock_file must be a relative path")
-    lock = Path(environment["lock_file"])
+    lock = Path(os.path.normpath(environment["lock_file"]))
     names = {
         "requirements.txt": ("requirements.txt",),
         "pylock.toml": ("pylock.toml",),

@@ -44,7 +44,7 @@ class AuthoringOriginTests(unittest.TestCase):
                     client.submit(path)
             call.assert_not_called()
             for prefix in ("", "pipeline:\n  stages:\n    - job:\n        "):
-                path.write_text(prefix + locked)
+                path.write_text(prefix + locked.replace("env/uv.lock", "env/../env/uv.lock"))
                 client.submit(path)
                 spec = call.call_args.args[2]
                 if prefix:
