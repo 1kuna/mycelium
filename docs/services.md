@@ -121,8 +121,12 @@ window. With no limit, generation can use the remainder. The gateway checks
 the model ID in each buffered reply or model-bearing stream event and
 disconnects a relay that substitutes an ID.
 
-The gateway compares free resident slots with new loads on spare cards.
-It uses measured turns with similar input sizes, accounting for the
+The gateway compares resident engines with new loads on spare cards.
+When every compatible slot is busy, it estimates the time left on active
+turns and assigns earlier callers to the next compatible slots in arrival
+order. Once a turn exceeds its measured range, that slot has an unknown
+release time. Only completion or confirmed cancellation frees a slot.
+Estimates use measured turns with similar input sizes, accounting for the
 output limit and occupancy including this turn. Input size uses UTF-8
 bytes of the messages, tools and response format. Older measurements
 estimate four bytes per prompt token. Only the selected engine receives

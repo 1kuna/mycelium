@@ -201,6 +201,12 @@ def resident_choice(available, turn, bound):
     return min(tied, key=lambda item: (timings[item[1]]["first_us"], item[1] != bound))
 
 
+def beats_resident(route, warm):
+    cold = route.get("forecast", {}).get("finish")
+    return (cold is not None and cold["low_us"] <= warm["high_us"]
+            and (cold["high_us"] < warm["low_us"] or cold["first_us"] < warm["first_us"]))
+
+
 def faster_start(routes, pool, replica, turn, context):
     if not routes:
         return None
@@ -209,10 +215,7 @@ def faster_start(routes, pool, replica, turn, context):
         if (not route["availability"]["enabled"] or route["window"] < context
                 or route["generation"] != pool.route["generation"]):
             continue
-        cold = route.get("forecast", {}).get("finish")
-        if not cold or cold["low_us"] > warm["high_us"]:
-            continue
-        if cold["high_us"] < warm["low_us"] or cold["first_us"] < warm["first_us"]:
+        if beats_resident(route, warm):
             return route
     return None
 
@@ -269,6 +272,7 @@ class QualifiedGateway:
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
         self.waiting = {}
+        self.in_flight = {}
         self.cards = {}
         self.pending = {}
         self.workflows = {}
@@ -629,15 +633,24 @@ class QualifiedGateway:
         if any(pool.reload_held() for pool in self.pools(model)):
             raise Refusal(503, "model_not_loaded", "model reload is paused by the operator")
 
+        occupied = {card for card, pool in self.cards.items() if pool in compatible and pool.live()}
+        loaded = {self.cards[card].route["recipe"] for card in occupied}
+        if loaded and not self.store.has_alternative(self.scope, model, loaded):
+            return
+        warm = self.busy_finish(compatible, turn) if occupied else None
         try:
-            occupied = {card for card, pool in self.cards.items() if pool in compatible and pool.live()}
-            routes = await asyncio.to_thread(self.routes, model, context, turn=turn, occupied=occupied)
+            routes = await asyncio.to_thread(self.routes, model, context, turn=turn, occupied=occupied,
+                                             finish_by=warm["high_us"] if warm else None)
         except Refusal as exc:
             limit = exc.details.get("max_context", 0)
             if exc.details["code"] == "no_qualified_recipe" and 0 < limit < context:
                 raise Refusal(422, "context_too_large", "requested context exceeds the approved window",
                               max_context=limit) from None
             raise
+        if warm:
+            routes = [r for r in routes if beats_resident(r, warm)]
+            if not routes:
+                return
         if not any(route["availability"]["enabled"] for route in routes):
             raise Refusal(503, "model_not_loaded", "no approved device is on and lending")
         resident = any(pool.live() for pool in compatible)
@@ -696,14 +709,47 @@ class QualifiedGateway:
                 waiter.replan = True
                 waiter.changed.set()
 
-    def next_for(self, pool):
+    def earlier_waiters(self):
         task = asyncio.current_task()
         for other, waiter in self.waiting.items():
             if other is task:
                 break
-            if waiter.fits(pool):
-                return False
-        return True
+            yield waiter
+
+    def next_for(self, pool):
+        return not any(waiter.fits(pool) for waiter in self.earlier_waiters())
+
+    def busy_finish(self, pools, turn):
+        """Forecast the queue in front of this turn without reserving a slot."""
+        now = time.monotonic()
+        slots = []
+        for pool, _, replica in targets(pools):
+            slots.extend([(pool, 0, 0)] * (pool.slots - replica.active))
+            for task in replica.clients:
+                active, start = self.in_flight[task]
+                timing = active.timing(pool.route["cost"], replica.active)
+                elapsed = (now - start) * 1e6
+                # Once past the measured range there is no known free time.
+                if elapsed < timing["high_us"]:
+                    slots.append((pool, max(0, timing["low_us"] - elapsed), timing["high_us"] - elapsed))
+        if not slots:
+            return None
+
+        for waiter in self.earlier_waiters():
+            eligible = (i for i, (pool, _, _) in enumerate(slots) if waiter.fits(pool))
+            index = min(eligible, key=lambda i: slots[i][1] + slots[i][2], default=None)
+            if index is not None:
+                pool, low, high = slots[index]
+                timing = waiter.turn.timing(pool.route["cost"], pool.slots)
+                slots[index] = pool, low + timing["low_us"], high + timing["high_us"]
+
+        finishes = []
+        for pool, low, high in slots:
+            timing = turn.timing(pool.route["cost"], pool.slots)
+            finishes.append(dict(low_us=low + timing["low_us"], high_us=high + timing["high_us"],
+                                 first_us=(low + high) / 2 + timing["first_us"]))
+        earliest = min(f["high_us"] for f in finishes)
+        return min((f for f in finishes if f["low_us"] <= earliest), key=lambda f: f["first_us"])
 
     async def alternatives(self, model, context, turn, pools):
         """Quote spare cards before the final resident custody check."""
@@ -771,11 +817,13 @@ class QualifiedGateway:
             return admission
         if admission:
             pool, child, replica, context = admission
+            self.in_flight[task] = turn, time.monotonic()
             try:
                 return await answer_turn(request, body, pool, child, replica, workflow, context=context)
             except (ConnectionError, asyncio.TimeoutError):
                 return unavailable()
             finally:
+                del self.in_flight[task]
                 self.notify_waiters()
         response = unavailable()
         # Only this path guarantees that no replica received the turn.

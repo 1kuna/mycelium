@@ -934,6 +934,68 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.chat(http)).status, 503)
             self.assertEqual(self.jobs["child-1"]["machine"], "peer")
 
+    async def test_busy_resident_beats_a_cold_load_until_the_backlog_grows(self):
+        # Five seconds per turn, eight seconds to load a second copy.
+        def costs(record, *args, **kwargs):
+            cost = _serving_cost(record, *args, **kwargs)
+            allocation = record["receipt"]["rounds"][0]["engines"][0]["launch"]["allocation"]
+            load = 0 if allocation["machine"] == "peer" else 8_000_000
+            cost["load_us"] = dict(low=load, median=load, high=load)
+            for sample in cost["warm"]:
+                sample.update(first_us=100_000, low_us=5_000_000, high_us=5_000_000)
+            return cost
+
+        started, finish, planned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def engine(request):
+            body = await request.json()
+            started.set()
+            await finish.wait()
+            return web.json_response(dict(model=body["model"], messages=body["messages"]))
+
+        with patch("mycelium.qualification._serving_cost", costs):
+            async with self.server() as (gateway, http):
+                self.assertEqual((await self.chat(http)).status, 503)
+                self.assertEqual(self.jobs["child-1"]["machine"], "peer")
+                self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+                async with self.worker(gateway, http, "child-1", engine=engine):
+                    first = asyncio.create_task(self.chat(http))
+                    await asyncio.wait_for(started.wait(), 2)
+                    capacity = gateway.capacity
+
+                    async def observe(*args):
+                        result = await capacity(*args)
+                        planned.set()
+                        return result
+
+                    gateway.capacity = observe
+                    self.client.preview_replicas.reset_mock()
+                    second = asyncio.create_task(self.chat(http, headers=dict(AUTH, Prefer="wait=5")))
+                    try:
+                        await asyncio.wait_for(planned.wait(), 2)
+                        self.assertEqual(len(self.submissions), 1)
+                        self.client.preview_replicas.assert_not_called()
+                        # Five seconds of staging makes the spare slower
+                        # than waiting behind the two turns already here.
+                        def staging(jobs):
+                            result = self.preview(jobs)
+                            for (quote,) in result["sets"]:
+                                quote["setup_us"] = 5_000_000
+                            return result
+
+                        self.client.preview_replicas.side_effect = staging
+                        self.assertEqual((await self.chat(http)).status, 503)
+                        self.assertEqual(len(self.submissions), 1)
+                        self.client.preview_replicas.side_effect = self.preview
+                        self.assertEqual((await self.chat(http)).status, 503)
+                        self.assertEqual(self.jobs["child-2"]["machine"], "worker")
+                        self.assertEqual((await self.chat(http)).status, 503)
+                        self.assertEqual(len(self.submissions), 2)
+                    finally:
+                        finish.set()
+                        replies = await asyncio.gather(first, second)
+                    self.assertEqual([reply.status for reply in replies], [200, 200])
+
     async def test_turn_cost_compares_a_free_resident_with_a_new_load(self):
         # Two measured workloads from the serving design. The second card
         # prefills more slowly but decodes faster after a four-second load.
