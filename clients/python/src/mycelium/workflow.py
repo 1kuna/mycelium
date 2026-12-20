@@ -1,8 +1,7 @@
 """Keep a shared chat model resident across an async workflow's dispatches."""
 import asyncio
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, suppress
 from math import ceil
-from weakref import WeakKeyDictionary
 
 import aiohttp
 from aiohttp import ClientError, web
@@ -10,27 +9,26 @@ from aiohttp import ClientError, web
 from .serving import ADMISSION_HEADER, REQUEST_SECONDS, WORKFLOW_HEADER
 
 
-# Long responses and admission waits can occupy every connection past
-# lease expiry. All workflows using a connector leave one for control.
-_turn_limits = WeakKeyDictionary()
-
-
-def _turn_capacity(connector):
-    limits = [limit for limit in (connector.limit, connector.limit_per_host) if limit]
-    if not limits:
-        return nullcontext()
-    if min(limits) == 1:
-        raise ValueError("Workflow chat needs two HTTP connections for turns and lease renewal.")
-    if connector not in _turn_limits:
-        _turn_limits[connector] = asyncio.Semaphore(min(limits) - 1)
-    return _turn_limits[connector]
-
-
 class Workflow:
     """Share a model across independent aiohttp turns and external clients."""
 
-    def __init__(self, session, base_url, api_key, model):
+    @classmethod
+    @asynccontextmanager
+    async def open(cls, base_url, api_key, model, *, ssl=True):
+        """Keep lease control independent even when all chat connections are busy."""
+        async with (
+            aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl)) as control,
+            aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl)) as turns,
+            cls(control, base_url, api_key, model, turns=turns) as scope,
+        ):
+            yield scope
+
+    def __init__(self, session, base_url, api_key, model, *, turns=None):
+        """Supply a dedicated lease session and optionally a separate chat session."""
+        if turns is not None and turns.connector is session.connector:
+            raise ValueError("Use separate connectors for workflow renewal and chat.")
         self.session = session
+        self.turns = turns
         self.base_url = base_url.rstrip("/")
         self.url = self.base_url + "/workflows"
         self.authorization = {"Authorization": "Bearer " + api_key}
@@ -48,8 +46,10 @@ class Workflow:
         """Open a buffered or streaming Chat Completions response with async with."""
         if type(context) is not int or context <= 0:
             raise ValueError("Expected a positive context length.")
+        if self.turns is None:
+            raise ValueError("Use Workflow.open or supply a separate turns session.")
         payload = dict(model=self.body["model"], context=context, messages=messages, **options)
-        return complete(self.session, payload, self, lease=self.headers[WORKFLOW_HEADER])
+        return complete(self.turns, payload, self, lease=self.headers[WORKFLOW_HEADER])
 
     async def __aenter__(self):
         if self.key is not None:
@@ -131,13 +131,6 @@ async def deployment(client, model, context, *, base_url="/v1", headers=None):
 async def complete(client, payload, workflow=None, *, lease=None):
     if workflow is not None and lease is None:
         lease = workflow.key
-    capacity = _turn_capacity(client.connector) if workflow else nullcontext()
-    async with capacity, _admit(client, payload, workflow, lease) as reply:
-        yield reply
-
-
-@asynccontextmanager
-async def _admit(client, payload, workflow, lease):
     context = payload["context"]
     base_url = workflow.base_url if workflow else "/v1"
     auth = workflow.authorization if workflow else {}

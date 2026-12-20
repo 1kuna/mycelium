@@ -266,18 +266,16 @@ and caller key.
 
 ```python
 import asyncio
-from aiohttp import ClientSession
 from mycelium.workflow import Workflow
 
 async def run_workflow(base_url, api_key, model, prompts):
-    async with ClientSession() as session:
-        async with Workflow(session, base_url, api_key, model) as scope:
-            async def ask(text):
-                messages = [{"role": "user", "content": text}]
-                async with scope.chat(messages, context=262144) as reply:
-                    return await reply.json()
+    async with Workflow.open(base_url, api_key, model) as scope:
+        async def ask(text):
+            messages = [{"role": "user", "content": text}]
+            async with scope.chat(messages, context=262144) as reply:
+                return await reply.json()
 
-            return await asyncio.gather(*(ask(text) for text in prompts), return_exceptions=True)
+        return await asyncio.gather(*(ask(text) for text in prompts), return_exceptions=True)
 ```
 
 The example returns one reply or exception per prompt, in input order.
@@ -285,13 +283,17 @@ The example returns one reply or exception per prompt, in input order.
 confirms the turn is still waiting. It uses the gateway's measured turn
 budget. For streaming, pass `stream=True` and read `reply.content` through
 `[DONE]` inside the request scope. Finish all turns before leaving the
-workflow. The client reserves one connection for lease renewal. Use the
-default connector or allow at least two connections to the gateway.
+workflow. The client uses a separate connection pool for lease renewal.
+For a private certificate authority, pass `ssl=ssl.create_default_context(cafile=path)`
+to `Workflow.open` after importing `ssl`.
 
 Other clients can use the same base URL and key with `scope.headers`.
 For example, pass `extra_headers=scope.headers` to an OpenAI chat request
 and set `max_retries=0` on the client to prevent replay after an uncertain
-delivery. Configure each client to trust the gateway's certificate.
+delivery. If you manage your own aiohttp sessions, dedicate the first
+session in `Workflow(control, base_url, api_key, model, turns=client)`
+and its connector to lease control. Use `client` for raw chat requests.
+Configure each client to trust the gateway's certificate.
 
 With any HTTP client, authenticate each scope operation and send
 `{"model":"chat"}` with the alias in its JSON body.

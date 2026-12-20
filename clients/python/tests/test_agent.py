@@ -544,8 +544,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         from mycelium.workflow import Workflow
 
         self.row.update(on_demand=True, max_turn_seconds=4800)
-        async with ClientSession() as client:
-            async with Workflow(client, self.base_url, "fixture-caller", self.row["model"]) as scope:
+        async with ClientSession() as control, ClientSession() as client:
+            with self.assertRaisesRegex(ValueError, "separate connectors"):
+                Workflow(client, self.base_url, "fixture-caller", self.row["model"], turns=client)
+            async with Workflow(control, self.base_url, "fixture-caller", self.row["model"], turns=client) as scope:
                 messages = [dict(role="user", content="one turn")]
                 async with scope.chat(messages, context=262144, max_tokens=80) as reply:
                     self.assertEqual((await reply.json())["model"], self.row["model"])
@@ -574,8 +576,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         from mycelium.workflow import Workflow
 
         self.lease_seconds = 6
-        async with ClientSession(connector=TCPConnector(limit_per_host=2)) as client:
-            async with Workflow(client, self.base_url, "fixture-caller", self.row["model"]) as scope:
+        async with ClientSession() as control, ClientSession(connector=TCPConnector(limit_per_host=2)) as client:
+            async with Workflow(control, self.base_url, "fixture-caller", self.row["model"], turns=client) as scope:
                 messages = [dict(role="user", content="long turn")]
                 async with scope.chat(messages, context=262144) as reply:
                     await reply.read()
@@ -585,8 +587,14 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     async with scope.chat(messages, context=262144, stream=True) as reply:
                         await reply.read()
 
-                # Hold every available stream open until a renewal gets through.
-                turns = asyncio.gather(stream(), stream())
+                async def raw():
+                    headers = {"Authorization": "Bearer fixture-caller", **scope.headers}
+                    payload = dict(model=self.row["model"], messages=messages, context=262144, stream=True)
+                    async with client.post(self.base_url + "/chat/completions", json=payload, headers=headers) as reply:
+                        await reply.read()
+
+                # A caller using the same transport can occupy the last connection.
+                turns = asyncio.gather(stream(), raw())
                 try:
                     await asyncio.wait_for(self.renewed.wait(), 4)
                 finally:

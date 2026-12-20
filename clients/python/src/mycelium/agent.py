@@ -398,7 +398,9 @@ async def launch(args, home):
             try:
                 row = await deployment(client, args.model, args.context)
                 if row.get("on_demand") is True:
-                    workflow = await stack.enter_async_context(Workflow(client, "/v1", bearer, args.model))
+                    control = await stack.enter_async_context(aiohttp.ClientSession(
+                        base_url=origin, connector=aiohttp.TCPConnector(ssl=tls)))
+                    workflow = await stack.enter_async_context(Workflow(control, "/v1", bearer, args.model, turns=client))
             except web.HTTPServiceUnavailable:
                 raise SystemExit("Gateway not ready. Retry the batch after backoff.") from None
             except PROTOCOL_ERRORS + (RuntimeError,):

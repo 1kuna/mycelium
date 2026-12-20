@@ -697,7 +697,7 @@ class QualificationTests(unittest.TestCase):
             args.origin = f"https://localhost:{server.port}"
             url = args.origin + "/v1"
             async with ClientSession(connector=TCPConnector(ssl=trust)) as http:
-                async with Workflow(http, url, "caller", "Chat") as scope:
+                async with Workflow.open(url, "caller", "Chat", ssl=trust) as scope:
                     def messages(word):
                         return [dict(role="system", content="4"), dict(role="user", content=word)]
 
