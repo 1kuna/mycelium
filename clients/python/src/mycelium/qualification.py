@@ -562,6 +562,9 @@ def _cold_order(choices, turn, concurrency):
             low = high = cost["load_us"]["median"] + cost["elapsed_us"]["median"]
         if service:
             low, high = service["low_us"], service["high_us"]
+            if wait is not None and setup is not None:
+                quote["finish"] = dict(low_us=fixed + low, high_us=fixed + high,
+                                       first_us=fixed + first + cost["load_us"]["median"])
         estimates[route["recipe"]] = group, fixed + low, fixed + first + cost["load_us"]["median"]
         earliest[group] = min(earliest.get(group, math.inf), fixed + high)
 
@@ -916,6 +919,10 @@ class QualificationStore:
     def serving_models(self, scope):
         return {model: info["context"] for model, info in self.serving_catalog(scope).items()}
 
+    def has_alternative(self, scope, model, loaded):
+        recipes = self._load()["active"].get(scope, {}).get(model, [])
+        return any(recipe not in loaded for recipe in recipes)
+
     def eligible(self, scope, model, classes):
         """Intersect published receipts with freshly probed machine and device classes."""
         machines = self.client.status(sections="machines")["machines"]
@@ -940,7 +947,8 @@ class QualificationStore:
         return generation, eligible
 
     def serving_routes(self, scope, model, context, classes, *, project, concurrency=1,
-                       allowed_machines=None, expected=None, machines=None, turn=None, preview=None, occupied=()):
+                       allowed_machines=None, expected=None, machines=None, turn=None, preview=None, occupied=(),
+                       finish_by=None):
         """Rank one model recipe per witnessed card. Availability is advisory.
 
         classes maps (inventory fingerprint, ordered device fingerprints) to a
@@ -1018,16 +1026,24 @@ class QualificationStore:
                           max_context=max_context, available=0)
 
         if preview and turn:
-            enabled = [r for r in choices if r["availability"]["enabled"]
-                       and (r["machine"], r["device"]) not in occupied]
-            for route in enabled:
+            enabled = []
+            for route in choices:
+                if not route["availability"]["enabled"] or (route["machine"], route["device"]) in occupied:
+                    continue
                 record = recipes[route["recipe"]]
                 route["placement_cost"] = _placement_cost(route, record, turn)
+                # Even zero wait and zero preparation cannot beat the
+                # resident if every measured service interval starts later.
+                if finish_by is not None and all(r["low_us"] > finish_by for r in route["placement_cost"]["rows"]):
+                    continue
                 sidecar = record["receipt"]["rounds"][0]["engines"][0]["launch"]["sidecar"]
                 route["preview_files"] = {name: sidecar["source"] if name == ".myce-source.tar" else sidecar["files"][name]
                                           for name in route["artifacts"]}
+                enabled.append(route)
             if enabled:
                 preview(enabled)
+            if finish_by is not None:
+                choices = enabled
 
         ranked = {}
         for route in _cold_order(choices, turn, concurrency):

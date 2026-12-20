@@ -117,15 +117,18 @@ window. With no limit, generation can use the remainder. The gateway checks
 the model ID in each buffered reply or model-bearing stream event and
 disconnects a relay that substitutes an ID.
 
-The gateway reuses a compatible resident engine with a free measured slot.
-It compares measured turns with similar input sizes, accounting for the
+The gateway compares free resident slots with new loads on spare cards.
+It uses measured turns with similar input sizes, accounting for the
 output limit and occupancy including this turn. Input size uses UTF-8
 bytes of the messages, tools and response format. Older measurements
 estimate four bytes per prompt token. Only the selected engine receives
 the prompt. When the elapsed ranges overlap, the faster first token wins,
-then an existing workflow binding breaks ties.
-It shares a pending load and can add capacity on another approved card
-when the resident slots are busy. Before uploading a new engine, the
+then an existing slot and its workflow binding break ties. A spare card
+can win when faster decoding pays for startup. An unknown start time
+favors the resident. If the spare loses admission, the gateway rechecks
+the resident before sending the turn.
+
+Callers share a pending load. Before uploading a new engine, the
 gateway previews the alternatives against one queue snapshot. It compares
 queue wait, preparation, load and service times, using measured contention
 when available. The queue checks the grant again against current demand,

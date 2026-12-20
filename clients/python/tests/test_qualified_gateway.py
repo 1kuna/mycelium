@@ -8,14 +8,16 @@ from pathlib import Path
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from aiohttp import ClientPayloadError, WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer
 
 import test_qualification_serving
-from mycelium.client import APIError, _normalize
+from mycelium.client import APIError, ModelNotLoadedError, _normalize
 from mycelium.gguf import pool_room
-from mycelium.qualification import digest, sidecar_command
+from mycelium.performance import prompt_bytes
+from mycelium.qualification import _serving_cost, digest, sidecar_command
 from mycelium.qualified_gateway import QualifiedGateway
 from mycelium.relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, relay
 from mycelium.serving import WORKFLOW_HEADER
@@ -835,6 +837,79 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         async with self.server() as (gateway, http):
             self.assertEqual((await self.chat(http)).status, 503)
             self.assertEqual(self.jobs["child-1"]["machine"], "peer")
+
+    async def test_turn_cost_compares_a_free_resident_with_a_new_load(self):
+        # Two measured workloads from the serving design. The second card
+        # prefills more slowly but decodes faster after a four-second load.
+        def request(tokens, output):
+            return dict(messages=[dict(role="user", content="x" * tokens)], max_tokens=output)
+
+        def costs(record, *args, **kwargs):
+            cost = _serving_cost(record, *args, **kwargs)
+            allocation = record["receipt"]["rounds"][0]["engines"][0]["launch"]["allocation"]
+            peer = allocation["machine"] == "peer"
+            load = 4_000_000 if peer else 0
+            cost["load_us"] = dict(low=load, median=load, high=load)
+            cost["warm"] = []
+            for tokens, output in [(32768, 64), (512, 1024)]:
+                first = tokens * 1_000_000 // (500 if peer else 1000)
+                decode = output * 1_000_000 // (50 if peer else 20)
+                cost["warm"].append(dict(occupancy=1, features=["chat"], first_us=first, decode_us=decode,
+                                         low_us=first + decode, high_us=first + decode, prompt_tokens=tokens,
+                                         input_bytes=prompt_bytes(request(tokens, output)), output_tokens=output))
+            return cost
+
+        wait = 0
+
+        def preview(jobs):
+            result = self.preview(jobs)
+            for (piece,) in result["sets"]:
+                if piece["machine"] == "peer":
+                    piece.update(wait_us=wait, ready=wait == 0)
+            return result
+
+        self.client.preview_replicas.side_effect = preview
+        long, short = request(32768, 64), request(512, 1024)
+        with patch("mycelium.qualification._serving_cost", costs):
+            async with self.server() as (gateway, http):
+                self.assertEqual((await self.chat(http, **long)).status, 503)
+                self.assertEqual(self.jobs["child-1"]["machine"], "worker")
+                self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+                async with self.worker(gateway, http, "child-1"):
+                    self.assertEqual((await self.chat(http, **long)).status, 200)
+                    for wait in (30_000_000, None):
+                        self.assertEqual((await self.chat(http, **short)).status, 200)
+                    wait = 0
+                    row, = await self.status(http)
+                    pin = dict(AUTH, **{"X-Mycelium-Resident-Only": row["resident_allocation"]})
+                    self.assertEqual((await self.chat(http, headers=pin, **short)).status, 200)
+                    self.assertEqual(len(self.submissions), 1)
+                    # A competing grant can take the spare after the quote.
+                    self.client.submit.side_effect = ModelNotLoadedError(APIError(409, '{"code":"model_not_loaded"}'),
+                                                                        "occupied")
+                    fallback = await self.chat(http, **short)
+                    self.assertEqual(fallback.status, 200)
+                    self.assertEqual(fallback.headers["X-Mycelium-Recipe"], self.fixture.wide)
+                    self.client.submit.side_effect = self.submit
+                    started = asyncio.Event()
+                    spawn = gateway.spawn
+
+                    def launch(*args, **kwargs):
+                        task = spawn(*args, **kwargs)
+                        task.add_done_callback(lambda _: started.set())
+                        return task
+
+                    gateway.spawn = launch
+                    waiting = asyncio.create_task(self.chat(http, headers=dict(AUTH, Prefer="wait=5"), **short))
+                    await asyncio.wait_for(started.wait(), 2)
+                    self.assertEqual(self.jobs["child-2"]["machine"], "peer")
+                    self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+                    async with self.worker(gateway, http, "child-2"):
+                        self.assertEqual((await waiting).headers["X-Mycelium-Recipe"], self.fixture.peer)
+                        for data, recipe in ((short, self.fixture.peer), (long, self.fixture.wide)):
+                            response = await self.chat(http, **data)
+                            self.assertEqual(response.headers["X-Mycelium-Recipe"], recipe)
+                    self.assertEqual(len(self.submissions), 2)
 
     async def test_unstarted_load_moves_to_a_newly_available_card_unless_original_started(self):
         for racing in (True, False):

@@ -15,7 +15,7 @@ try:
 except ImportError:  # aiohttp on Python 3.10
     from async_timeout import timeout
 
-from .client import ModelNotLoadedError
+from .client import APIError, ModelNotLoadedError
 from .gguf import Refusal
 from .performance import TurnProfile, prompt_bytes
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
@@ -201,6 +201,22 @@ def resident_choice(available, turn, bound):
     return min(tied, key=lambda item: (timings[item[1]]["first_us"], item[1] != bound))
 
 
+def faster_start(routes, pool, replica, turn, context):
+    if not routes:
+        return None
+    warm = turn.timing(pool.route["cost"], replica.active + 1)
+    for route in routes:
+        if (not route["availability"]["enabled"] or route["window"] < context
+                or route["generation"] != pool.route["generation"]):
+            continue
+        cold = route.get("forecast", {}).get("finish")
+        if not cold or cold["low_us"] > warm["high_us"]:
+            continue
+        if cold["high_us"] < warm["low_us"] or cold["first_us"] < warm["first_us"]:
+            return route
+    return None
+
+
 @dataclass
 class Load:
     route: dict
@@ -271,11 +287,11 @@ class QualifiedGateway:
             raise Refusal(503, "execution_proof_unavailable", "cannot verify current execution probes") from None
         return classes
 
-    def routes(self, model, context, *, expected=None, machines=None, turn=None, occupied=()):
+    def routes(self, model, context, *, expected=None, machines=None, turn=None, occupied=(), finish_by=None):
         return self.store.serving_routes(self.scope, model, context, self.classes(),
                                          project=self.project, allowed_machines=self.allowed,
                                          expected=expected, machines=machines, turn=turn,
-                                         preview=self.preview, occupied=occupied)
+                                         preview=self.preview, occupied=occupied, finish_by=finish_by)
 
     def preview(self, routes):
         """Ask about all eligible recipes before selecting one to upload."""
@@ -551,6 +567,7 @@ class QualifiedGateway:
                     return
                 key = await pool.submit_set(pool.job, 1, queue=True)
             await self.publish_load(load, pool, key)
+            return bool(pool.state.keys.get(key))
         finally:
             # A positive journal entry is the publication point. A retry of
             # the workflow binding must leave that child available.
@@ -568,7 +585,7 @@ class QualifiedGateway:
 
         async def run():
             try:
-                await self.start(load, workflow, queue=queue, wait_if_busy=wait_if_busy, idle=idle)
+                return await self.start(load, workflow, queue=queue, wait_if_busy=wait_if_busy, idle=idle)
             except ModelNotLoadedError:
                 # The queue owns the final admission decision. Retry the
                 # turn against a new availability snapshot.
@@ -674,6 +691,28 @@ class QualifiedGateway:
                 return False
         return True
 
+    async def alternatives(self, model, context, turn, pools):
+        """Quote spare cards before the final resident custody check."""
+        if (any(load.route["request"]["model"] == model for load, _ in self.pending.values())
+                or any(pool.reload_held() or pool.published - pool.live().keys() for pool in pools)):
+            return []
+        live = targets(pools)
+        window = context or max((p.route["window"] for p, _, _ in live), default=0)
+        free = [(p, r) for p, _, r in live if r.active < p.slots and p.route["window"] >= window
+                and turn.fits(p.route["cost"]) and self.next_for(p)]
+        if not free or not self.store.has_alternative(self.scope, model, {p.route["recipe"] for p, _ in free}):
+            return []
+        occupied = set(self.pending)
+        occupied.update(card for card, pool in self.cards.items()
+                        if pool.requested or pool.releasing or pool.reload_held() or pool.state.keys)
+        finish_by = min(turn.timing(p.route["cost"], r.active + 1)["high_us"] for p, r in free)
+        try:
+            return await asyncio.to_thread(self.routes, model, window, turn=turn, occupied=occupied,
+                                           finish_by=finish_by)
+        except (Refusal, APIError, OSError):
+            # An unavailable preview is no reason to discard a proven slot.
+            return []
+
     async def chat(self, request):
         body = await self.read(request)
         context = body.get("context")
@@ -739,10 +778,10 @@ class QualifiedGateway:
             if workflow is not None and (not demand or not (lease := demand.lease(workflow))):
                 return expired_workflow()
             pools = self.pools(model)
-            if retry:
-                waiter = self.waiting[asyncio.current_task()]
+            if retry and (waiter := self.waiting.get(asyncio.current_task())):
                 if not any(r.active < p.slots and waiter.fits(p) and self.next_for(p) for p, _, r in targets(pools)):
                     return
+            alternatives = [] if retry or pins else await self.alternatives(model, context, turn, pools)
             ready = await self.ready(pools)
             if pins and pins != [allocation(ready)]:
                 return error(409, "repeat resident preflight", code="resident_unavailable")
@@ -764,20 +803,33 @@ class QualifiedGateway:
                 return expired_workflow()
             if pins and not any(pool in compatible for pool, _, _ in ready):
                 return error(409, "repeat resident preflight", code="resident_unavailable")
-            if not available:
-                loading = None if pins or retry else await self.capacity(model, context, demand, workflow, compatible, turn)
-            else:
+            upgrade = None
+            loading = None
+            if available:
                 bound = demand.child(workflow) if demand else None
                 pool, child, replica = resident_choice(available, turn, bound)
                 if self.store.generation != pool.route["generation"]:
                     raise custody_changed()
+                upgrade = faster_start(alternatives, pool, replica, turn, context)
+                if upgrade:
+                    loading = self.spawn(upgrade, workflow, queue=not upgrade["availability"]["ready"])
+            elif not pins and not retry:
+                loading = await self.capacity(model, context, demand, workflow, compatible, turn)
             if demand and not lease["used"]:
                 current = demand.lease(workflow)
                 if not current:
                     return expired_workflow()
                 demand.update(workflow, dict(current, used=True))
-        if not available:
-            if loading:
-                await asyncio.shield(loading)
-            return
-        return pool, child, replica, context
+        if loading:
+            try:
+                published = await asyncio.shield(loading)
+            except Refusal as exc:
+                if not upgrade or exc.details["code"] != "artifact_unavailable":
+                    raise
+                published = False
+            if upgrade and not published:
+                # The spare lost admission. Recheck the resident before
+                # sending anything, without starting another load.
+                return await self.admit(body, turn, context, workflow, pins, retry=True)
+        elif available:
+            return pool, child, replica, context
