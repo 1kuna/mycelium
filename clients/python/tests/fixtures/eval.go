@@ -64,9 +64,21 @@ func main() {
 	http.HandleFunc("/props", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"total_slots":2}`)
 	})
+	http.HandleFunc("/apply-template", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"prompt":"four synthetic prompt tokens"}`)
+	})
+	http.HandleFunc("/tokenize", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"tokens":[1,2,3,4]}`)
+	})
+	key, err := os.ReadFile("relay.key")
+	if err != nil || len(key) == 0 {
+		panic("missing engine key")
+	}
 	slots := make(chan struct{}, 2)
 	http.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer relay.key" {
+		if r.Header.Get("Authorization") != "Bearer "+string(key) {
 			http.Error(w, "wrong key", 403)
 			return
 		}
@@ -85,6 +97,7 @@ func main() {
 		}
 		answer := strings.Fields(body.Messages[1].Content)[0]
 		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintf(w, "data: "+`{"model":"Chat","choices":[{"index":0,"delta":{"content":%q}}]}`+"\n\n", answer)
 		w.(http.Flusher).Flush()
 		time.Sleep(25 * time.Millisecond)

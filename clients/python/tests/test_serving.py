@@ -547,6 +547,7 @@ class QualificationTests(unittest.TestCase):
         self.manifest["draft_sources"].append(other)
         self.candidate.update(target=digest(target), weights=digest(target["reference"]),
                               slots=2, batch=128, microbatch=64)
+        self.candidate["flags"].update({"cont-batching": True, "kv-unified-per-slot": self.candidate["window"]})
         self.candidate["draft"]["source"] = digest(draft)
         self.candidate["engine"].update(binary=hashlib.sha256(binary.read_bytes()).hexdigest(),
                                         environment=source["sha256"], archive=files["engine/archive"]["sha256"])
@@ -640,6 +641,58 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(point["repeats"], 3)
         self.assertNotIn("needle", json.dumps(recipes))
         self.assertEqual(len(recipes[recipe]["receipt"]["rounds"]), 9)
+        asyncio.run(self.serve_approved(reopened, recipe, plan))
+
+    async def serve_approved(self, store, recipe, plan):
+        """Use the sealed grid through discovery, staging, relay and handback."""
+        from aiohttp import ClientSession, TCPConnector
+        from aiohttp.test_utils import TestServer
+        from mycelium.qualified_gateway import QualifiedGateway
+        from mycelium.workflow import Workflow
+
+        config = self.root / "gateway.json"
+        config.write_text(json.dumps(dict(project="fixture", scope="scope", store=str(store.root),
+                                          probes=["plan"], artifacts="artifacts.json")))
+        (self.root / "artifacts.json").write_text(json.dumps(plan["artifacts"]))
+        cert = certificates(self.root)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, self.root / "localhost.key")
+        trust = ssl.create_default_context(cafile=self.root / "root.pem")
+        args = SimpleNamespace(qualified_config=config, state_file=self.root / "gateway.state",
+                               cert=cert, startup_timeout=90, idle_seconds=7200)
+        gateway = QualifiedGateway(store.client, args, "caller")
+        server = TestServer(gateway.app(), handler_cancellation=True)
+        await server.start_server(ssl=tls)
+        try:
+            args.origin = f"https://localhost:{server.port}"
+            url = args.origin + "/v1"
+            async with ClientSession(connector=TCPConnector(ssl=trust),
+                                     headers={"Authorization": "Bearer caller"}) as http:
+                async with Workflow(http, url, "caller", "Chat") as scope:
+                    async def ask(word):
+                        body = dict(model="Chat", context=262144, max_tokens=8, stream=True,
+                                    messages=[dict(role="system", content="4"), dict(role="user", content=word)])
+                        async with http.post(url + "/chat/completions", headers=scope.headers, json=body) as reply:
+                            data = await reply.text()
+                            if reply.status == 200:
+                                self.assertEqual(reply.headers["X-Mycelium-Recipe"], recipe)
+                                self.assertIn(f'"content":"{word}"', data)
+                                self.assertTrue(data.endswith("data: [DONE]\n\n"))
+                            return reply.status
+
+                    self.assertEqual(await ask("first"), 503)
+                    pool, = gateway.pools()
+                    await asyncio.wait_for(pool.ready(), 90)
+                    child, = pool.published
+                    self.assertEqual(await asyncio.gather(ask("alpha"), ask("bravo")), [200, 200])
+                    self.assertEqual(pool.published, {child})
+                    self.assertEqual(await ask("next"), 200)
+                job = await asyncio.to_thread(store.client.wait, child, timeout=30)
+                self.assertEqual((job["state"], job["starts"], job["release_confirmed"]), ("cancelled", 1, True))
+                for path in gateway.directory.glob("*.json"):
+                    self.assertNotIn("bravo", path.read_text())
+        finally:
+            await server.close()
 
     def plan(self):
         from mycelium.qualification import digest

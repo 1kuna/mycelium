@@ -9,6 +9,7 @@ sidecar. Job outputs and first-generation single-launch observations are
 archival only. Publication requires the complete operator grid.
 """
 from collections.abc import Callable
+import base64
 from contextlib import contextmanager
 from copy import deepcopy
 import fcntl
@@ -26,6 +27,20 @@ from .gguf import Refusal, check_shards, pool_room
 
 # Earlier grids lack synchronized, launcher-witnessed cold starts.
 GRID_SCHEMA = 3
+
+# The relay runs on the awarded worker. Freeze the serving extra from
+# clients/python/uv.lock for Python 3.12 independently of the engine bundle.
+RELAY_REQUIREMENTS = b"""aiohappyeyeballs==2.7.1
+aiohttp==3.14.5
+aiosignal==1.4.0
+attrs==26.1.0
+frozenlist==1.8.0
+idna==3.22
+multidict==7.2.1
+propcache==0.5.4
+typing-extensions==4.16.0
+yarl==1.25.1
+"""
 
 
 def _unique(pairs):
@@ -465,6 +480,8 @@ def _serving_job(project, manifest, candidate, record, launch):
         "name": "qualified-serving", "class": "interactive", "project": project,
         "preemptible": True, "isolation": "sandboxed", "exclusive_device": True, "logs": "none",
         "prepare_source": True, "allowed_machines": [machine],
+        "environment": {"python": "3.12", "lock_file": "requirements.txt",
+                        "files": {"requirements.txt": base64.b64encode(RELAY_REQUIREMENTS).decode("ascii")}},
         "requirement_reasons": {"host": reason, "device": reason},
         "targets": [dict(os=hardware["os"], arch=hardware["arch"], platform=hardware["backend"])],
         "needs": dict(platform=[hardware["backend"]], network=True, cpu_cores=limits["cores"],

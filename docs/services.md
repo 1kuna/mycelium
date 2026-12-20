@@ -85,7 +85,9 @@ python -m mycelium.serving --qualified-config gateway.json \
 
 Use one owner for a state file and retain its adjacent `.qualified`
 directory across restarts. The worker needs HTTPS access to the gateway
-using its supplied certificate. Upgrade the queue and workers to the version
+using its supplied certificate. It prepares the relay in a Python 3.12
+environment with pinned dependencies. Restage older qualified relays to
+use the current turn protocol. Upgrade the queue and workers to the version
 that supports launch proofs before enabling qualified serving. The worker
 issues a fresh proof for each launch and reports its SHA-256 digest with
 the grant. The gateway verifies the proof before engine startup and on
@@ -107,7 +109,16 @@ as on any OpenAI chat request.
 }
 ```
 
+The relay uses the qualified engine's template and tokenizer to count the
+prompt, including tools. An explicit output limit must fit the remaining
+window. With no limit, generation can use the remainder. The gateway checks
+the model ID in each buffered reply or model-bearing stream event and
+disconnects a relay that substitutes an ID.
+
 The gateway reuses a compatible resident engine with a free measured slot.
+It compares measured elapsed times for the requested window at the
+occupancy including this turn. When the ranges overlap, the faster first
+token wins, then an existing workflow binding breaks ties.
 It shares a pending load, and can add capacity on another approved card
 when the resident slots are busy. Cold selection prefers immediate room
 and then measured load, preparation and service time. The queue enforces
