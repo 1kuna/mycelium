@@ -1142,6 +1142,19 @@ class QualificationTests(unittest.TestCase):
         for limit in (271999, 1048577, "272256", True):
             with patch.dict(flags, {"kv-unified-per-slot": limit}), self.assertRaisesRegex(ValueError, "slot"):
                 sidecar_command(self.manifest, self.candidate)
+        # A fixed partition still needs the measured headroom for drafts.
+        flags["kv-unified"] = False
+        self.job_id = "split-eval"
+        split = self.grid_recipe("split")
+        self.store.approve_all("split", [split], self.store.generation)
+        route, = self.store.serving_routes("split", "Chat", 272000, classes, project="fixture")
+        command = route["job"]["run"]["sidecars"][0]["command"]
+        self.assertIn("--no-kv-unified", command)
+        self.assertEqual(command[command.index("--ctx-size") + 1], "544512")
+        self.assertEqual(route["window"], 272000)
+        del flags["kv-unified"]
+        with self.assertRaisesRegex(ValueError, "slot"):
+            sidecar_command(self.manifest, self.candidate)
 
     def test_saved_tuning_sweep(self):
         from mycelium.performance import screen

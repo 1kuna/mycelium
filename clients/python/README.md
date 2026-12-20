@@ -42,10 +42,13 @@ local engine name (`CUDA0`, `MTL0` or `SYCL0`). If the driver fails to
 initialize, the engine must fail startup. Requalify older grids with a
 fresh trial ID before serving. Their measurements remain readable.
 Set `window` to the usable token budget for each simultaneous request.
-If speculative decoding needs extra KV space, set `kv-unified` to true
-and `kv-unified-per-slot` to the larger physical capacity within native
-context. The grid measures memory at that capacity and checks retrieval
-at the promised window. Only the tested window is offered to clients.
+For concurrent sessions set `cont-batching` to true, choose `kv-unified`
+explicitly (true for a shared cache, false for fixed partitions) and set
+`kv-unified-per-slot` to the physical capacity per session. Include any
+extra space needed for speculative decoding within the native context.
+Qualify each layout separately. The grid checks retrieval at the promised
+window and measures the entire allocation. Only the tested window is
+offered to clients.
 
 The plan supplies the following inputs.
 

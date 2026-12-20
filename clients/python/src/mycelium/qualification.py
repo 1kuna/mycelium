@@ -343,8 +343,8 @@ def _arguments(manifest: dict, candidate: dict, port: str, backend: str | None =
     flags = candidate["flags"]
     capacity = _slot_context(candidate)
     if (type(capacity) is not int or not candidate["window"] <= capacity <= target["native_window"]
-            or (capacity != candidate["window"] and flags.get("kv-unified") is not True)):
-        raise ValueError("expected a unified slot covering the tested window within native context")
+            or (capacity != candidate["window"] and type(flags.get("kv-unified")) is not bool)):
+        raise ValueError("expected an explicit KV layout and slot covering the tested window within native context")
     sources = _sources(manifest, candidate)
     args = {
         "engine.binary": ["engine/binary"],
@@ -482,7 +482,7 @@ def _queue_peaks(job: dict, allocation: dict, hardware: dict, limits: dict) -> d
 
 def _bounded_slots(candidate):
     flags = candidate["flags"]
-    return candidate["slots"] == 1 or (flags.get("kv-unified") is True
+    return candidate["slots"] == 1 or (type(flags.get("kv-unified")) is bool
                                       and flags.get("cont-batching") is True
                                       and "kv-unified-per-slot" in flags)
 
