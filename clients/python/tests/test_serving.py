@@ -619,6 +619,16 @@ class QualificationTests(unittest.TestCase):
         plan = self.plan()
         plan.update(machine=live["machine"], custody=str(custody), inventory=inventory["fingerprint"],
                     devices=[device["fingerprint"]], artifacts=artifacts, key=artifacts[files["relay.key"]["sha256"]])
+        # A valid tar with no engine fails before the launcher can reach
+        # its gate. The other attempts must not wait for the trial timeout.
+        empty = self.root / "empty.tar"
+        with tarfile.open(empty, "w"):
+            pass
+        missing = dict(files)
+        missing[".myce-source.tar"] = client.upload_file(empty, project="fixture", class_="eval")
+        with self.assertRaisesRegex(ValueError, "before eval launch"):
+            _round(store, dict(plan, device_id=device["id"], timeout=12), self.manifest, self.candidate,
+                   missing, "unused", 0, 1, True)
         # The launcher verifies the staged bytes, then the engine rejects
         # the wrong draft at startup. No main process can signal readiness.
         broken = dict(files)
@@ -959,6 +969,21 @@ class QualificationTests(unittest.TestCase):
         rounds.pop()
         with self.assertRaisesRegex(ValueError, "incomplete"):
             check()
+
+    def test_serialized_pair_stops_before_the_next_measurement(self):
+        from mycelium.qualification_run import _measure
+
+        engine = Mock()
+        engine.generate.side_effect = [dict(start_us=0, first_us=t, elapsed_us=t + 10) for t in (10, 25)]
+        custody = [dict(custody=dict(leader=1))]
+        sample = dict(cpu=[5], rss=[1], disk_bytes=1, scratch_bytes=0)
+        schedule = [("warm", 2, ["long", "long"]), ("warm", 1, ["short"])]
+        with (patch.dict(sys.modules, psutil=Mock()),
+              patch("mycelium.qualification_run._schedule", return_value=schedule),
+              patch("mycelium.qualification_run._probe", return_value=sample)):
+            with self.assertRaisesRegex(ValueError, "occupancy 2, long.*lost parallelism"):
+                _measure([engine], custody, self.plan(), dict(slots=2), self.manifest["workloads"], 0)
+        self.assertEqual(engine.generate.call_count, 2)
 
     def test_short_lived_neighbor_invalidates_measurement(self):
         from mycelium.qualification_run import _unchanged_custody

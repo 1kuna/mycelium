@@ -97,12 +97,12 @@ def _spec(plan, manifest, candidate, files, port, key, compute):
             **({} if compute else {"prepare_source": True, "files": files})}
 
 
-def _connection(stack, listener, expected, timeout, *, changed=None):
+def _connection(stack, listener, expected, timeout, *, changed):
     deadline = time.monotonic() + timeout
 
     def await_data(sock):
         remaining = max(0, deadline - time.monotonic())
-        if changed and changed(remaining, until=sock):
+        if changed(remaining, until=sock):
             raise ValueError("worker custody changed before engine readiness")
 
     await_data(listener)
@@ -161,6 +161,39 @@ def _directory_changes(directory):
             return False
 
         yield changed
+
+
+@contextmanager
+def _preparing(client, directory, jobs):
+    """Allow normal setup writes, but stop if any member exits before its gate."""
+    paths = {Path(directory) / f"{job['id']}-1.json": job["id"] for job in jobs}
+    seen = set()
+    with _directory_changes(directory) as changed:
+        def interrupted(timeout, *, until):
+            end = time.monotonic() + timeout
+            while True:
+                for path, job_id in paths.items():
+                    try:
+                        record = _parse(path.read_bytes())
+                    except FileNotFoundError:
+                        # A short failure may have been cleaned up while
+                        # we were still submitting the other jobs.
+                        if path not in seen:
+                            job = client._read_job(job_id, deadline=end)
+                            if (job["state"], job["attempt"]) in (("queued", 0), ("running", 1)):
+                                continue
+                    else:
+                        seen.add(path)
+                        if not record.get("released") and not record.get("result"):
+                            continue
+                    raise ValueError(f"attempt {job_id} ended before eval launch")
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("missing eval launch signal")
+                if not changed(remaining, until=until):
+                    return False
+
+        yield interrupted
 
 
 def _await_receipt(directory, timeout):
@@ -274,10 +307,12 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
                 jobs.append(client.submit(spec))
             # Submit every job before waiting for any. A gate is reached only
             # after confinement and hashing, immediately before sidecar exec.
-            gates = [_connection(stack, listener, b"G", plan["timeout"]) for listener in listeners[:replicas]]
             connections = []
-            if compute:
-                connections.append(_connection(stack, listeners[-1], b"C", plan["timeout"]))
+            with _preparing(client, plan["custody"], jobs) as preparing:
+                gates = [_connection(stack, listener, b"G", plan["timeout"], changed=preparing)
+                         for listener in listeners[:replicas]]
+                if compute:
+                    connections.append(_connection(stack, listeners[-1], b"C", plan["timeout"], changed=preparing))
             jobs = [client.get(j["id"]) for j in jobs]
             if any(j["attempt"] != 1 for j in jobs):
                 raise ValueError("interrupted eval")
@@ -405,6 +440,12 @@ def _measure(engines, custody, plan, candidate, grid, repeat):
                      simultaneous_rss_bytes=max(sum(before["rss"]), sum(after["rss"])),
                      disk_bytes=max(before["disk_bytes"], after["disk_bytes"]),
                      scratch_bytes=max(before["scratch_bytes"], after["scratch_bytes"]))
+        # A serialized pair disqualifies the trial. Release its resources
+        # before paying for further full-window requests and cold starts.
+        try:
+            _check_overlap(batch)
+        except ValueError as exc:
+            raise ValueError(f"trial {repeat + 1}, {mode}, occupancy {width}, {names[0]}: {exc}") from exc
         batches.append(batch)
         before = after
     # Check all remaining reference cases (including boundary needles) even
