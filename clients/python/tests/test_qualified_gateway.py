@@ -424,7 +424,8 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(job["allowed_machines"], ["worker"])
             self.assertTrue(job["exclusive_device"])
             self.assertEqual(job["needs"]["host_memory_gb"], 2)
-            self.assertEqual(job["run"]["sidecars"][0]["command"][4:], sidecar_command(record["manifest"], candidate))
+            self.assertEqual(job["run"]["sidecars"][0]["command"][4:],
+                             sidecar_command(record["manifest"], candidate, backend="cuda"))
             self.assertEqual({name: job["files"][name]["sha256"] for name in route["artifacts"]}, route["artifacts"])
             self.assertNotIn("engine_pool.py", job["files"])
 

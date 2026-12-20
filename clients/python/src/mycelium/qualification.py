@@ -25,8 +25,8 @@ from .checkpoint import _atomic_local
 from .gguf import Refusal, check_shards, pool_room
 
 
-# Earlier grids lack synchronized, launcher-witnessed cold starts.
-GRID_SCHEMA = 3
+# Earlier grids could silently run on the CPU after device initialization failed.
+GRID_SCHEMA = 4
 
 # The relay runs on the awarded worker. Freeze the serving extra from
 # clients/python/uv.lock for Python 3.12 independently of the engine bundle.
@@ -335,7 +335,7 @@ def _slot_context(candidate):
     return candidate["flags"].get("kv-unified-per-slot", candidate["window"])
 
 
-def _arguments(manifest: dict, candidate: dict, port: str) -> dict[str, list[str]]:
+def _arguments(manifest: dict, candidate: dict, port: str, backend: str | None = None) -> dict[str, list[str]]:
     """The direct GGUF adapter owns every option spelling and its position."""
     target = manifest["target"]
     if target["adapters"] or target["processors"]:
@@ -372,6 +372,14 @@ def _arguments(manifest: dict, candidate: dict, port: str) -> dict[str, list[str
             "draft.kv_k": ["--spec-draft-type-k", draft["kv_k"]],
             "draft.kv_v": ["--spec-draft-type-v", draft["kv_v"]],
         })
+    if backend:
+        # The worker presents the single granted GPU as ordinal zero. llama.cpp
+        # treats -ngl alone as a preference, but rejects an absent named device.
+        device = {"metal": "MTL", "xpu": "SYCL"}.get(backend, backend.upper()) + "0"
+        args["device"] = ["--device", device]
+        if draft:
+            args["draft.device"] = ["--spec-draft-device", device]
+            args["draft.offload"] = ["--spec-draft-ngl", candidate["offload"]]
     # No free-form aliases that could override a typed option later in argv.
     switches = {"kv-unified", "cont-batching", "jinja", "metrics", "webui", "slots", "mmproj"}
     values = {"fit", "flash-attn", "load-mode", "lazy-mode", "threads-http", "threads-batch",
@@ -390,12 +398,12 @@ def _arguments(manifest: dict, candidate: dict, port: str) -> dict[str, list[str
     return args
 
 
-def sidecar_command(manifest: dict, candidate: dict) -> list[str]:
+def sidecar_command(manifest: dict, candidate: dict, *, backend: str | None = None) -> list[str]:
     """Build the frozen eval's argv. The runtime expands its own port."""
     manifest = parse_manifest(_canonical(manifest))
     if candidate not in manifest["candidates"]:
         raise ValueError("unknown intended candidate")
-    return [word for words in _arguments(manifest, candidate, "{port}").values() for word in words]
+    return [word for words in _arguments(manifest, candidate, "{port}", backend).values() for word in words]
 
 
 def _allocation(job):
@@ -411,7 +419,8 @@ def _match(field: str, actual: Any, expected: Any) -> None:
         raise ValueError(f"launch mismatch: {field}")
 
 
-def _verify_launch(launch: dict, allocation: dict, hardware: dict, candidate: dict, manifest: dict) -> None:
+def _verify_launch(launch: dict, allocation: dict, hardware: dict, candidate: dict, manifest: dict,
+                   *, grid=False) -> None:
     if "sidecar" not in launch:
         raise ValueError("missing independent launcher receipt")
     for field, expected in allocation.items():
@@ -447,7 +456,9 @@ def _verify_launch(launch: dict, allocation: dict, hardware: dict, candidate: di
     _positive(sidecar, "port")
     argv = sidecar["argv"]
     offset = 0
-    for field, words in _arguments(manifest, candidate, str(sidecar["port"])).items():
+    # Single-launch observations predate device binding and are archival only.
+    backend = hardware["backend"] if grid or "--device" in argv else None
+    for field, words in _arguments(manifest, candidate, str(sidecar["port"]), backend).items():
         _match(field, argv[offset:offset + len(words)], words)
         offset += len(words)
     if len(argv) != offset:
@@ -500,7 +511,7 @@ def _serving_job(project, manifest, candidate, record, launch):
         "memory_limit_gb": cap.get("combined_bytes", cap.get("host_bytes")) / 2**30,
         "disk": dict(min_scratch_bytes=limits["scratch_bytes"]),
         "run": {"command": ["python3"], "sidecars": [
-            dict(name="engine", port=0, command=sidecar_command(manifest, candidate),
+            dict(name="engine", port=0, command=sidecar_command(manifest, candidate, backend=hardware["backend"]),
                  readiness=dict(path="/health", timeout=f"{timeout}s"))]},
     }
 
@@ -934,6 +945,8 @@ class QualificationStore:
             windows = {}
             for recipe in recipes:
                 record = self.read(recipe)
+                if record["report"]["schema"] != GRID_SCHEMA:
+                    continue
                 candidate = next(c for c in record["manifest"]["candidates"]
                                  if digest(c) == record["report"]["candidate"])
                 if candidate["cards"] == 1 and _bounded_slots(candidate):

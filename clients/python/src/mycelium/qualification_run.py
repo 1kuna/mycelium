@@ -85,7 +85,8 @@ def _spec(plan, manifest, candidate, files, port, key, compute):
                      memory_gb=device / 2**30, host_memory_gb=host / 2**30, network=True,
                      gpu=dict(devices=[plan["device_id"]]))
         reasons["device"] = "architecture: measure every launch on the same card"
-        run["sidecars"] = [dict(name="engine", port=0, command=sidecar_command(manifest, candidate),
+        sidecar = sidecar_command(manifest, candidate, backend=hardware["backend"])
+        run["sidecars"] = [dict(name="engine", port=0, command=sidecar,
                                 readiness=dict(path="/health", timeout=f"{plan['timeout']}s"))]
     cap = needs["host_memory_gb"] if needs.get("host_memory_gb") else needs["memory_gb"]
     return {"name": "qualification", "class": "eval", "project": plan["project"],
@@ -459,7 +460,7 @@ def _aggregate(manifest, candidate, hardware, policy, rounds):
                 raise ValueError("duplicate or unfinished attempt")
             ids.add(allocation["job"])
             if launch:
-                _verify_launch(launch, allocation, hardware, candidate, manifest)
+                _verify_launch(launch, allocation, hardware, candidate, manifest, grid=True)
                 actual = (allocation["machine"], allocation["devices"], launch["inventory"], launch["device_fingerprints"])
                 if identity is None:
                     identity = actual
@@ -547,7 +548,7 @@ def qualify(store, manifest, plan):
     for candidate in candidates:
         _design_cells(manifest["workloads"], candidate["window"])
         check_suite(manifest, candidate, plan["suite"], policy, hardware)
-        sidecar_command(manifest, candidate)
+        sidecar_command(manifest, candidate, backend=hardware["backend"])
         trials[digest(candidate)] = []
     if len(trials) != len(candidates):
         raise ValueError("duplicate candidate")
@@ -593,7 +594,7 @@ def qualify(store, manifest, plan):
         with recheck(key):
             points, limits = _aggregate(manifest, candidate, hardware, policy, trials[key])
         report = dict(schema=GRID_SCHEMA, manifest=digest(manifest), candidate=key, execution=digest(hardware),
-                      trial=plan["trial"], harness="gguf-grid-v3", disposition="pass",
+                      trial=plan["trial"], harness=f"gguf-grid-v{GRID_SCHEMA}", disposition="pass",
                       failures=[], curves=points, limits=limits)
         receipt = dict(policy=policy, rounds=trials[key], sha256=digest(report))
         record = dict(manifest=manifest, execution=hardware, receipt=receipt, report=report)

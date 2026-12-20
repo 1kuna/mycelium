@@ -37,6 +37,10 @@ Use one window per grid. The installed adapter uses `llama.cpp`,
 `gguf-v1`, one accelerator, full offload and a frozen source tar with
 `engine/binary`. Supply all effective flags. The launcher checks each
 candidate against the selected executable, argv and staged files.
+The runner binds the target and any draft to the awarded GPU using its
+local engine name (`CUDA0`, `MTL0` or `SYCL0`). If the driver fails to
+initialize, the engine must fail startup. Requalify older grids with a
+fresh trial ID before serving. Their measurements remain readable.
 Set `window` to the usable token budget for each simultaneous request.
 If speculative decoding needs extra KV space, set `kv-unified` to true
 and `kv-unified-per-slot` to the larger physical capacity within native

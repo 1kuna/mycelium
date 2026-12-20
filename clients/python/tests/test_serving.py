@@ -184,7 +184,7 @@ class QualificationTests(unittest.TestCase):
                        custody={"leader": 1, "ref": ref, "dirs": {"Root": str(attempt)}, "eval": True}, launch=launch)
         (self.root / f"{self.job_id}-1.json").write_text(json.dumps(custody))
         if argv is None:
-            argv = sidecar_command(self.manifest, self.candidate)
+            argv = sidecar_command(self.manifest, self.candidate, backend=device["platform"])
         sidecar = dict(ref=ref, leader=1, machine="worker", inventory="host",
                        session_sha256=hashlib.sha256(b"session").hexdigest(),
                        devices=["cuda:0"], device_fingerprints=["card"], cores=1, files=inputs,
@@ -816,6 +816,14 @@ class QualificationTests(unittest.TestCase):
         args = (plan, self.manifest, self.candidate, {}, 4321, "control")
         engine = _normalize(_spec(*args, compute=False))
         self.assertEqual(engine["needs"]["gpu"]["devices"], ["cuda:1"])
+        # The launcher exposes only the awarded card at process ordinal zero.
+        # -ngl all alone silently runs on CPU when CUDA initialization fails.
+        for backend, device in (("cuda", "CUDA0"), ("metal", "MTL0"), ("xpu", "SYCL0")):
+            with self.subTest(backend=backend), patch.dict(plan["hardware"], backend=backend):
+                command = _spec(*args, compute=False)["run"]["sidecars"][0]["command"]
+                self.assertEqual(command[command.index("--device") + 1], device)
+                self.assertEqual(command[command.index("--spec-draft-device") + 1], device)
+                self.assertEqual(command[command.index("--spec-draft-ngl") + 1], "all")
         self.assertNotIn("gpu", _normalize(_spec(*args, compute=True))["needs"])
         generation = self.store.generation
         coverage, = self.store._load()["coverage"]
@@ -915,6 +923,13 @@ class QualificationTests(unittest.TestCase):
         policy, rounds = receipt["policy"], receipt["rounds"]
         def check():
             _aggregate(self.manifest, self.candidate, self.hardware, policy, rounds)
+        sidecar = rounds[0]["engines"][0]["launch"]["sidecar"]
+        args = sidecar["argv"]
+        for flag in ("--device", "--spec-draft-device", "--spec-draft-ngl"):
+            start = args.index(flag)
+            with self.subTest(flag=flag), patch.dict(sidecar, argv=args[:start] + args[start + 2:]):
+                with self.assertRaisesRegex(ValueError, "device|draft.offload"):
+                    check()
         with patch.dict(policy["budget"], combined_bytes=(2 << 30) - 1), self.assertRaisesRegex(ValueError, "combined peak"):
             check()
         with patch.dict(rounds[3]["engines"][1]["launch"]["allocation"], devices=["cuda:1"]), self.assertRaises(ValueError):
@@ -988,6 +1003,23 @@ class QualificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "revoked"):
                 qualify(self.store, self.manifest, dict(plan, trial=f"pass-{i}"))
 
+    def test_prior_unbound_grid_stays_readable_but_cannot_serve(self):
+        from mycelium.qualification import digest
+        recipe = self.grid_recipe()
+        record = self.store.read(recipe)
+        record["report"].update(schema=3, harness="gguf-grid-v3", trial="older")
+        record["receipt"]["sha256"] = digest(record["report"])
+        old = self.store._commit(record)
+        index = self.store._load()
+        index["active"] = {"scope": {"Chat": [old]}}
+        self.store._save(index)
+        reopened = self.reopen()
+        self.assertEqual(reopened.read(old), record)
+        self.assertEqual(reopened.serving_models("scope"), {})
+        self.assertEqual(reopened.active("scope", "Chat")[1], {})
+        with self.assertRaisesRegex(ValueError, "passing recipe"):
+            reopened.approve("scope", old, reopened.generation)
+
     def test_backend_drift_and_second_model(self):
         from mycelium.qualification import digest
         first = self.grid_recipe()
@@ -1030,7 +1062,7 @@ class QualificationTests(unittest.TestCase):
                     Engine(1, "key", "Chat", self.candidate, 1)
         bucket = self.manifest["workloads"]["long"]
         case = dict(messages=[], expected="needle", finish="stop")
-        def check(delta, times=(1, 10001, 12001)):
+        def check(delta, times=(1, 10001, 12001), prefix=()):
             event = dict(model="Chat", choices=[dict(delta=delta, finish_reason=case["finish"], index=0)],
                          usage=dict(prompt_tokens=bucket["prompt_tokens"], completion_tokens=32),
                          timings=dict(prompt_n=bucket["prompt_tokens"], predicted_n=32, prompt_ms=10,
@@ -1039,8 +1071,11 @@ class QualificationTests(unittest.TestCase):
                     "mycelium.qualification_gguf.micros", side_effect=times):
                 response = conn.return_value.getresponse.return_value
                 response.status = 200
-                response.__iter__.return_value = [b"data: " + json.dumps(event).encode(), b"data: [DONE]"]
+                response.__iter__.return_value = [*prefix, b"data: " + json.dumps(event).encode(), b"data: [DONE]"]
                 return engine.generate(case, bucket, Event())
+        self.assertEqual(check(dict(content="needle"), prefix=[b":\n", b"\n", b": ping\r\n"])["first_us"], 10000)
+        with self.assertRaisesRegex(ValueError, "malformed stream"):
+            check(dict(content="needle"), prefix=[b"error: failed\n"])
         with self.assertRaisesRegex(ValueError, "answer"):
             check(dict(content="wrong retrieval"))
         for times in ((1, 5, 10), (1, 9000, 13001), (1, 10001, 11001)):

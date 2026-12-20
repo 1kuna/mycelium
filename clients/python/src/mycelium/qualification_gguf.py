@@ -128,7 +128,8 @@ class Engine:
             if response.status != 200:
                 raise ValueError("generation failed")
             for line in response:
-                if not line.strip():
+                # llama.cpp sends SSE comments during long prefill.
+                if line.startswith(b":") or not line.strip():
                     continue
                 if line.strip() == b"data: [DONE]":
                     break

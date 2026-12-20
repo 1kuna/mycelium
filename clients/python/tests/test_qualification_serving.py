@@ -115,7 +115,7 @@ class ApprovedServingTests(unittest.TestCase):
         record = self.store.read(self.wide)
         candidate, = record["manifest"]["candidates"]
         sidecar, = wide["job"]["run"]["sidecars"]
-        self.assertEqual(sidecar["command"], sidecar_command(record["manifest"], candidate))
+        self.assertEqual(sidecar["command"], sidecar_command(record["manifest"], candidate, backend="cuda"))
         self.assertEqual(wide["target"], digest(record["manifest"]["target"]))
         self.assertEqual(wide["window"], 272000)
         self.assertEqual(wide["cost"]["load_us"]["median"], 150)
