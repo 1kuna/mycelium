@@ -468,6 +468,7 @@ type Comparison struct {
 	Trial       string   `json:"trial,omitempty"`
 	Devices     []string `json:"devices,omitempty"`
 	Matched     bool     `json:"matched"`
+	Invalidated bool     `json:"invalidated,omitempty"` // implementation changed during execution
 }
 
 // Comparisons are specific to the sorted set of awarded cards. A pass on

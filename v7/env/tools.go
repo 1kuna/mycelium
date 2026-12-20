@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,7 +40,6 @@ type ToolProbe struct {
 }
 
 type toolFile struct {
-	path     string
 	info     os.FileInfo
 	revision string
 }
@@ -62,32 +62,99 @@ func (p *ToolProbe) Versions(ctx context.Context, req ToolCheck) map[string]stri
 		}
 		path, err := exec.LookPath(name)
 		if err != nil {
-			delete(p.files, name)
 			continue
 		}
-		found[name] = ""
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		// Include native change times where available. An installer can
-		// restore the old mtime after rewriting a file in place.
-		if old, ok := p.files[name]; ok && !req.Verify && path == old.path &&
-			os.SameFile(info, old.info) && reflect.DeepEqual(info.Sys(), old.info.Sys()) {
-			found[name] = old.revision
-			continue
-		}
-		sum := fileDigest(ctx, path)
-		after, err := os.Stat(path)
-		if sum == "" || err != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
-			delete(p.files, name)
-			continue
-		}
-		revision := sha256.Sum256([]byte(path + "\x00" + sum))
-		found[name] = hex.EncodeToString(revision[:])
-		p.files[name] = toolFile{path, after, found[name]}
+		found[name] = p.version(ctx, name, path, req.Verify)
 	}
 	return found
+}
+
+func (p *ToolProbe) version(ctx context.Context, name, path string, verify bool) string {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte(path + "\x00"))
+	for _, part := range toolParts(name, real) {
+		sum := p.digest(ctx, part, verify)
+		if sum == "" {
+			return ""
+		}
+		h.Write([]byte(part + "\x00" + sum + "\x00"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Compiler drivers can stay byte-identical when a package replaces the
+// frontend or linker they invoke. Inspect the conventional installation
+// paths without invoking any worker executable on a submitter's behalf.
+func toolParts(name, path string) []string {
+	files := []string{path}
+	root := filepath.Dir(filepath.Dir(path))
+	var patterns []string
+	switch name {
+	case "cc", "c++", "gcc", "g++", "nvcc":
+		frontend := "cc1"
+		if name == "c++" || name == "g++" || name == "nvcc" {
+			frontend = "cc1plus"
+		}
+		for _, dir := range []string{"lib/gcc/*/*/", "libexec/gcc/*/*/"} {
+			patterns = append(patterns, dir+frontend, dir+"collect2")
+		}
+		patterns = append(patterns, "bin/"+frontend, "bin/as", "bin/ld")
+		if runtime.GOOS == "darwin" && root == "/usr" {
+			// /usr/bin/cc is a system shim shared by many commands.
+			developer, err := filepath.EvalSymlinks("/var/db/xcode_select_link")
+			if err != nil {
+				developer = "/Library/Developer/CommandLineTools"
+			}
+			root = developer
+			patterns = []string{"Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+				"Toolchains/XcodeDefault.xctoolchain/usr/bin/ld", "usr/bin/clang", "usr/bin/ld"}
+		}
+		if name == "nvcc" {
+			patterns = append(patterns, "bin/cudafe++", "bin/fatbinary", "bin/ptxas", "bin/nvlink", "nvvm/bin/cicc")
+			if host, err := exec.LookPath("g++"); err == nil {
+				files = append(files, toolParts("g++", host)...)
+			}
+		}
+	case "icpx":
+		patterns = []string{"bin/compiler/clang*", "bin/compiler/sycl-post-link", "bin/compiler/llvm-spirv"}
+	case "go":
+		dir := "pkg/tool/" + runtime.GOOS + "_" + runtime.GOARCH + "/"
+		patterns = []string{dir + "compile", dir + "link", dir + "asm", dir + "cgo"}
+	default:
+		return files
+	}
+	for _, pattern := range patterns {
+		matches, _ := fs.Glob(os.DirFS(root), pattern)
+		for _, match := range matches {
+			files = append(files, filepath.Join(root, match))
+		}
+	}
+	return files
+}
+
+func (p *ToolProbe) digest(ctx context.Context, path string, verify bool) string {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	// Include native change times where available. An installer can
+	// restore the old mtime after rewriting a file in place.
+	if old, ok := p.files[path]; ok && !verify && os.SameFile(info, old.info) &&
+		reflect.DeepEqual(info.Sys(), old.info.Sys()) {
+		return old.revision
+	}
+	sum := fileDigest(ctx, path)
+	after, err := os.Stat(path)
+	if sum == "" || err != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+		delete(p.files, path)
+		return ""
+	}
+	p.files[path] = toolFile{after, sum}
+	return sum
 }
 
 // A worker started by launchd or systemd has the service manager's PATH,

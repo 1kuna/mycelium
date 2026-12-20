@@ -17,6 +17,38 @@ import (
 	"testing"
 )
 
+func TestToolProbeIncludesCompilerFrontend(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	lib := filepath.Join(root, "libexec", "gcc", "example", "13")
+	for _, dir := range []string{bin, lib} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	driver := "cc"
+	if runtime.GOOS == "windows" {
+		driver += ".exe"
+	}
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, driver), []byte("unchanged driver"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var probe ToolProbe
+	frontend := filepath.Join(lib, "cc1")
+	version := func(contents string) string {
+		t.Helper()
+		if err := os.WriteFile(frontend, []byte(contents), 0755); err != nil {
+			t.Fatal(err)
+		}
+		return probe.Versions(t.Context(), ToolCheck{Names: []string{"cc"}})["cc"]
+	}
+	first, second := version("first"), version("second")
+	if first == "" || second == "" || first == second {
+		t.Fatalf("compiler frontend change: %q -> %q", first, second)
+	}
+}
+
 // A worker under launchd or systemd has no uv on PATH: the build fetches
 // the pinned release once, refuses a wrong digest, and reuses the copy.
 func TestPinnedToolWhenPathLacksIt(t *testing.T) {

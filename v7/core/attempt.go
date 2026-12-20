@@ -97,8 +97,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			(cause.Code == "reference_mismatch" || cause.Code == "output_contract")
 		if a.ComparisonFingerprint != "" && (outcome == contract.OutcomeAccepted || badOutput) {
 			v, ok := grantedVariant(q.variants[j.ID], a)
-			if ok && a.ComparisonFingerprint == m.rec.Inventory.ComparisonFingerprint(v) {
-				o.Comparison = contract.Comparison{Fingerprint: a.ComparisonFingerprint, Devices: a.Devices, Matched: outcome == contract.OutcomeAccepted}
+			// A change during execution consumes the submission key even
+			// though it proves nothing about either implementation.
+			o.Comparison = contract.Comparison{
+				Fingerprint: a.ComparisonFingerprint, Devices: a.Devices,
+				Invalidated: !ok || a.ComparisonFingerprint != m.rec.Inventory.ComparisonFingerprint(v),
+				Matched:     outcome == contract.OutcomeAccepted,
 			}
 		}
 		var stoppedAt time.Time

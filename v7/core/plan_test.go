@@ -91,6 +91,50 @@ func TestPortableReferencePlacement(t *testing.T) {
 	}
 }
 
+func TestPortableTrialChangedInFlight(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.reopen()
+	s := spec("compile")
+	s.Needs.Tools = []string{"cc"}
+	s.Outputs = map[string]string{"result": "results"}
+	s.Reference = contract.FileManifest{"result": ref(1)}
+	e.blobs.add(ref(1))
+	job := e.submit(s)
+	inv := inventory
+	inv.Tools = s.Needs.Tools
+	inv.ToolVersions = map[string]string{"cc": "original"}
+	report := func(r ...contract.AttemptReport) contract.CheckinReply {
+		return e.checkinInventory(e.clock.Now(), "a", "one", inv, r...)
+	}
+	report()
+	e.tick()
+	start := find(report(), contract.ActStart)
+	if start == nil {
+		t.Fatal("missing trial")
+	}
+	inv.ToolVersions = map[string]string{"cc": "replacement"}
+	report(running(start.Ref))
+	must(t, e.complete("a", "one", start.Ref, true, "", s.Reference))
+	if e.job(job.ID).State != contract.StateSucceeded {
+		t.Fatal("a matching output must still complete its job")
+	}
+	e.reopen()
+	for _, version := range []string{"replacement", "original"} {
+		inv.ToolVersions = map[string]string{"cc": version}
+		report()
+		e.tick()
+		view, err := e.q.View(e.ctx)
+		must(t, err)
+		variants, err := cpuVariants(s, nil)
+		must(t, err)
+		estimate := view.Estimator.Estimate(contract.EstimateInput{Work: s.ComparisonWork()}, variants[0], view.Machines[0])
+		if len(estimate.Comparisons) != 0 || estimate.Superseded.For(nil).Trial != job.ID {
+			t.Fatalf("%s: result authorized an implementation or stranded the trial: %+v", version, estimate)
+		}
+	}
+}
+
 func TestCommandAgeAtFirstReport(t *testing.T) {
 	for _, elapsed := range []time.Duration{0, 4 * time.Second, -time.Second, time.Hour} {
 		t.Run(elapsed.String(), func(t *testing.T) {

@@ -174,16 +174,17 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 	if got := resolve(); !got.Eligible || got.Revision != first.Revision || got.Revision == "" {
 		t.Fatalf("a PATH answer would duplicate the first trial: %+v, %+v", first, got)
 	}
-	variants, err := Variants(spec, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v := variants[0]
-	record := func(job string) {
+	record := func(job string, devices ...string) {
+		t.Helper()
+		variants, err := Variants(spec, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := variants[0]
 		view.Estimator = learn.BuildCommitted(nil, []contract.Observation{{
 			Job: job, Work: spec.ComparisonWork(), Machine: m.ID, Platform: lane.Kind,
 			Variant: contract.VariantKeyOn(v, lane.Kind), Outcome: contract.OutcomeAccepted,
-			Comparison: contract.Comparison{Matched: true, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
+			Comparison: contract.Comparison{Matched: true, Devices: devices, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
 		}})
 	}
 	record("private-first")
@@ -202,6 +203,21 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 	lane.ToolVersions["cc"] = "a"
 	if got := resolve(); got.Eligible || got.Revision == changed.Revision || got.Revision == first.Revision {
 		t.Fatalf("rollback would adopt an obsolete trial: %+v", got)
+	}
+	spec.VerifiedOnly = false
+	spec.Needs.Platform.Required = []string{"cuda"}
+	spec.Needs.GPU = &contract.GPUSelection{Shardable: true}
+	spec.Needs.MemoryGB = 40
+	m.Inventory.Devices = append(m.Inventory.Devices, contract.Device{ID: "cuda:1", Platform: "cuda", MemoryBytes: 24 << 30})
+	view.Estimator = nil
+	initialPair := resolve()
+	record("pair", "cuda:0", "cuda:1")
+	if got := resolve(); got.Comparison != "matched" || len(got.Devices) != 2 {
+		t.Fatalf("expected a matching pair: %+v", got)
+	}
+	lane.ToolVersions["cc"] = "replacement"
+	if got := resolve(); !got.Eligible || got.Comparison != "unverified" || len(got.Devices) != 0 || got.Revision == initialPair.Revision {
+		t.Fatalf("a new shard trial would adopt the original job: %+v", got)
 	}
 }
 

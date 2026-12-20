@@ -415,7 +415,7 @@ func (s *State) fold(o *contract.Observation) {
 	if c := o.Comparison; c.Fingerprint != "" {
 		c.Trial = o.Job
 		old := exact.Comparisons.For(c.Devices)
-		if old.Fingerprint != c.Fingerprint || !c.Matched {
+		if old.Fingerprint != c.Fingerprint || old.Invalidated || !c.Matched {
 			exact.Comparisons = slices.DeleteFunc(exact.Comparisons, func(previous contract.Comparison) bool {
 				return slices.Equal(previous.Devices, c.Devices)
 			})
@@ -538,7 +538,8 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	if exact != nil && len(exact.Comparisons) > 0 {
 		current := m.Inventory.ComparisonFingerprint(v)
 		for _, c := range exact.Comparisons {
-			if c.Fingerprint == current {
+			if c.Fingerprint == current && !c.Invalidated {
+				c.Trial = ""
 				out.Comparisons = append(out.Comparisons, c)
 			} else if job == "" {
 				out.Superseded = append(out.Superseded, c)

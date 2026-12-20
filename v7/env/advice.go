@@ -155,7 +155,7 @@ func (report *ResolveReport) compare(s contract.Spec, job contract.JobView, m co
 		evidence := estimate.Comparisons.For(devices)
 		if evidence.Fingerprint != "" {
 			target.Revision = evidence.Fingerprint
-		} else if old := estimate.Superseded.For(devices); old.Fingerprint != "" && target.Revision != "" {
+		} else if old := previousTrial(estimate.Superseded, vt, devices); old.Fingerprint != "" && target.Revision != "" {
 			// Distinguish a new trial even after rolling back a tool. Keep
 			// the previous job ID private and the key stable across probes.
 			target.Revision = fmt.Sprintf("%x", sha256.Sum256([]byte(target.Revision+"\x00"+old.Fingerprint+"\x00"+old.Trial)))
@@ -177,6 +177,20 @@ func (report *ResolveReport) compare(s contract.Spec, job contract.JobView, m co
 			report.Resolved = append(report.Resolved, m.ID+" "+t.OS+"/"+t.Arch+"/"+t.Platform)
 		}
 	}
+}
+
+func previousTrial(stale contract.Comparisons, v contract.Variant, devices []string) contract.Comparison {
+	if v.Cards == 0 || len(devices) != 0 {
+		return stale.For(devices)
+	}
+	// A shard trial has no device pin at submission. Its receipt names
+	// the actual group, which may be different when it runs again.
+	for i := len(stale) - 1; i >= 0; i-- {
+		if len(stale[i].Devices) > 1 {
+			return stale[i]
+		}
+	}
+	return contract.Comparison{}
 }
 
 // A trial can name a single card. The planner chooses a shard set. Show
