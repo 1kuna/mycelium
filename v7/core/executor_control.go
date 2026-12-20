@@ -504,7 +504,7 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 		return nil, err
 	}
 	if j.Parent == "" {
-		j.WorkRecipe = siblingRecipe(j.Spec)
+		j.WorkRecipe = j.Spec.SiblingRecipe()
 	}
 	var extension *contract.Extension
 	q := queueImage(Config{Variants: environment.Variants})

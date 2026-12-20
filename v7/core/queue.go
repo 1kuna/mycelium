@@ -330,7 +330,7 @@ func claimStateRoot(dir, dbName string) error {
 
 func (q *Queue) load(tx *store.Tx) error {
 	if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
-		j.MemoryRecipe = memoryRecipe(j.Spec)
+		j.MemoryRecipe = j.Spec.MemoryRecipe()
 		q.jobs[j.ID] = j
 		return nil
 	}); err != nil {

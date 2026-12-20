@@ -1009,14 +1009,17 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 // the design's table gives when core has none.
 func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 	if e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]; ok {
-		v := j.v.Variants[vi]
-		if limit := j.v.RAMLimit; e.HostSource == contract.MemoryCapacity && limit > 0 &&
-			limit < e.PeakHost && limit >= v.MinHostBytes && m.v.Inventory.EnforcesColdRAMLimit(v) {
-			e.PeakHost, e.HostSource = limit, contract.MemoryHardLimit
-		}
-		return e
+		return limitEstimate(j.v, j.v.Variants[vi], m, e)
 	}
 	return coldEstimate(j.v, j.v.Variants[vi], m)
+}
+
+func limitEstimate(j *contract.JobView, v contract.Variant, m *machine, e contract.Estimate) contract.Estimate {
+	if limit := j.RAMLimit; e.HostSource == contract.MemoryCapacity && limit > 0 &&
+		limit < e.PeakHost && limit >= v.MinHostBytes && m.v.Inventory.EnforcesColdRAMLimit(v) {
+		e.PeakHost, e.HostSource = limit, contract.MemoryHardLimit
+	}
+	return e
 }
 
 func coldEstimate(j *contract.JobView, v contract.Variant, m *machine) contract.Estimate {

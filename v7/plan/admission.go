@@ -8,6 +8,40 @@ import (
 
 const setupDeficit = "waiting for a setup permit"
 
+// ResourceWait reports a current obstruction without ranking a hypothetical
+// submission, reserving a slot, or promising that it can start. An empty
+// result says only that this reading shows no resource deficit.
+func ResourceWait(view *contract.View, mv contract.MachineView, j contract.JobView, v contract.Variant, e contract.Estimate) string {
+	var held []contract.JobView
+	if view.Commitments != nil {
+		held = view.Commitments()[mv.ID]
+	}
+	d := NewDelivery(view.At, view.Policy, mv, held)
+	if b := d.m.block; b != nil {
+		return cmp.Or(b.Detail, b.Code)
+	}
+	if view.Estimator == nil {
+		e = coldEstimate(&j, v, d.m)
+	} else {
+		e = limitEstimate(&j, v, d.m, e)
+	}
+	r := d.p.eligibleRoute(&job{v: &j}, 0, d.m, &v, e)
+	switch {
+	case r.ruled != "":
+		return r.ruled
+	case r.block != nil:
+		return cmp.Or(r.block.Detail, r.block.Code)
+	}
+	if _, fits := d.m.fit(r, nil); !fits {
+		detail := short(r)
+		if ram := d.m.pools["ram"]; ram != nil && ram.ceil < r.host && ram.ceil < d.m.ramCapacity() {
+			detail += " (owner usage limits the worker to " + gib(ram.ceil) + ")"
+		}
+		return detail
+	}
+	return ""
+}
+
 func (r *route) startDeficit() string {
 	switch {
 	case !r.diskFits():

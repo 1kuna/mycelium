@@ -42,6 +42,7 @@ type ResolveReport struct {
 }
 
 type ResolveTarget struct {
+	ResourceWait   string                   `json:"resource_wait,omitempty"`
 	Comparison     string                   `json:"comparison,omitempty"`
 	Devices        []string                 `json:"devices,omitempty"`
 	Scope          string                   `json:"trial_scope,omitempty"`
@@ -70,7 +71,7 @@ func decode(body []byte, v any) error {
 	return nil
 }
 
-// Resolve answers which machines could run a spec now, and why not.
+// Resolve distinguishes eligible targets from current resource waits.
 func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	var req resolveRequest
 	if err := decode(body, &req); err != nil {
@@ -103,8 +104,11 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 			}
 		}
 	}
+	job.Work = s.SiblingRecipe()
+	if v.Estimator != nil {
+		job.MemoryWork = s.MemoryRecipe()
+	}
 	if len(s.Reference) != 0 {
-		job.Work = s.ComparisonWork()
 		job.Inputs = contract.InputKeys(s.Files, s.SharedInputs, s.ModelSnapshots)
 		job.PriceInputs = len(job.Inputs) > 0
 		report.ReferenceChecked = true
@@ -112,26 +116,30 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	}
 	for _, m := range v.Machines {
 		listed := false
-		var input contract.EstimateInput
-		if report.ReferenceChecked {
-			var cached map[string]bool
-			if job.PriceInputs && !job.Ephemeral {
-				cached = m.TransferHints()
-			}
-			input = job.EstimateInput(cached)
+		var cached map[string]bool
+		if job.PriceInputs && !job.Ephemeral {
+			cached = m.TransferHints()
 		}
+		input := job.EstimateInput(cached)
 		for _, vt := range variants {
 			if !offers(m, vt.Target) {
 				continue
 			}
+			var estimate contract.Estimate
+			if v.Estimator != nil {
+				estimate = v.Estimator.Estimate(input, vt.ForInventory(m.Inventory), m)
+			}
 			if report.ReferenceChecked {
-				report.compare(&s, job, m, vt, v, input)
+				report.compare(&s, job, m, vt, v, estimate)
 				listed = true
 				continue
 			}
 			ok, why := admission(m, vt, job, &v)
 			t := concrete(vt.Target, m)
 			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
+			if ok {
+				target.ResourceWait = planner.ResourceWait(&v, m, job, vt, estimate)
+			}
 			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 				for _, d := range m.Inventory.Devices {
 					if d.ID == s.Needs.GPU.Devices[0] {
@@ -176,13 +184,10 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	return report, nil
 }
 
-func (report *ResolveReport) compare(s *contract.Spec, job contract.JobView, m contract.MachineView, vt contract.Variant, view contract.View, input contract.EstimateInput) {
-	var estimate contract.Estimate
-	if view.Estimator != nil {
-		estimate = view.Estimator.Estimate(input, vt.ForInventory(m.Inventory), m)
-	}
+func (report *ResolveReport) compare(s *contract.Spec, job contract.JobView, m contract.MachineView, vt contract.Variant, view contract.View, estimate contract.Estimate) {
 	t := concrete(vt.Target, m)
 	for _, devices := range comparisonTargets(m, vt, job, estimate) {
+		job := job
 		selected := m
 		if len(devices) == 1 {
 			job.PinDevice = devices[0]
@@ -242,10 +247,12 @@ func (report *ResolveReport) compare(s *contract.Spec, job contract.JobView, m c
 		if why := evidence.Blocker(s.VerifiedOnly); why != "" && ok {
 			target.Eligible, target.Reason = false, why
 		}
-		report.Targets = append(report.Targets, target)
 		if target.Eligible {
+			job.VerifiedOnly = s.VerifiedOnly
+			target.ResourceWait = planner.ResourceWait(&view, selected, job, vt, estimate)
 			report.Resolved = append(report.Resolved, m.ID+" "+t.OS+"/"+t.Arch+"/"+t.Platform)
 		}
+		report.Targets = append(report.Targets, target)
 	}
 }
 
@@ -354,6 +361,8 @@ func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.Execu
 func previewJob(s contract.Spec) contract.JobView {
 	j := adviceJob(s)
 	j.Project, j.Class = s.Project, s.EffectiveClass()
+	j.Extension, j.PlacementCost = s.Extension, s.PlacementCost
+	j.RAMLimit = s.ColdRAMLimit()
 	j.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
 	j.SetupDisk = &contract.SetupDisk{}
 	j.PrivateDisk = s.StagingDisk(0, nil, j.SetupDisk)

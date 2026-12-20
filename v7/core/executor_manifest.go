@@ -1365,7 +1365,7 @@ func readObservationRecipes(v *paged.View, job string) (observationRecipes, erro
 		}
 	}
 	if j.Parent == "" {
-		return observationRecipes{siblingRecipe(j.Spec), memoryWork(&j.Job)}, nil
+		return observationRecipes{j.Spec.SiblingRecipe(), memoryWork(&j.Job)}, nil
 	}
 	memory := memoryWork(&j.Job)
 	parent, err := loadJob(v, j.Parent)
@@ -1378,7 +1378,7 @@ func readObservationRecipes(v *paged.View, job string) (observationRecipes, erro
 			return observationRecipes{}, err
 		}
 	}
-	return observationRecipes{siblingRecipe(parent.Spec), memory}, nil
+	return observationRecipes{parent.Spec.SiblingRecipe(), memory}, nil
 }
 
 func (e *executor) primeImportedRecipes(v *paged.View) error {

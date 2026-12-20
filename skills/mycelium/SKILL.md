@@ -71,7 +71,7 @@ For a registered extension, run `myce portability --extension NAME@VERSION --pro
 
 For production, list explicit OS, architecture and platform targets whose output parity you've accepted. If a multi-variant extension waits on `parity_required`, compare the indicated kind, record approval, then repeat `myce wait` with the original IDs. Use `advanced.pin` only for a hard architecture or data residency requirement and record why. [Locks, variants, parity and smoke tests](references/portability.md)
 
-Use the submit receipt or `myce status JOB_ID` to see what would widen placement. Use `myce spec check --resolve --entry NAME` with the intended project and class to see which hosts fit and which the queue's allow-lists exclude. [Placement advice](references/portability.md)
+Use `myce run --resolve -- COMMAND ARGS` or `myce spec check --resolve --entry NAME` with the intended project and class. Check `targets[].reason` for eligibility and `resource_wait` for current constraints on an eligible route. The submit receipt and `myce status JOB_ID` show what would widen placement. [Placement advice](references/portability.md)
 
 ## Declare GPU and memory needs
 

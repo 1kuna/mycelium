@@ -156,6 +156,14 @@ func (s Spec) ComparisonWork() WorkKey {
 	return WorkKey("sibling:" + hex.EncodeToString(sum[:]))
 }
 
+// ColdRAMLimit is the explicit cap eligible for first-run admission.
+func (s *Spec) ColdRAMLimit() uint64 {
+	if limit := s.MemoryLimitGB; limit != nil && *limit > 0 && *limit*(1<<30) < 1<<64 {
+		return uint64(*limit * (1 << 30))
+	}
+	return 0
+}
+
 // public keeps the spec fields r6.77's status projection kept: identity,
 // scheduling and placement, and an extension check's work and timeout.
 // Everything else is in SpecOmitted. An extension check keeps r6.77's

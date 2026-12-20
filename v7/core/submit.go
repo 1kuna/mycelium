@@ -477,14 +477,14 @@ func prepareJobs(spec contract.Spec, fp, notify string) []*store.Job {
 }
 
 func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) string) []*store.Job {
-	sib := siblingRecipe(spec)
+	sib := spec.SiblingRecipe()
 	j := submissionJob(spec, fp, notify, id)
-	j.WorkRecipe, j.MemoryRecipe = sib, memoryRecipe(spec)
+	j.WorkRecipe, j.MemoryRecipe = sib, spec.MemoryRecipe()
 	jobs := []*store.Job{j}
 	for i := range j.Children {
 		child := submissionPiece(spec, j.ID, j.Children[i], i)
 		child.Spec.Files = pieceFiles(spec.Files, child.Piece)
-		child.WorkRecipe, child.MemoryRecipe = sib, memoryRecipe(child.Spec)
+		child.WorkRecipe, child.MemoryRecipe = sib, child.Spec.MemoryRecipe()
 		jobs = append(jobs, child)
 	}
 	return jobs

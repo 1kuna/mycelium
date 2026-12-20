@@ -4724,6 +4724,34 @@ func (c viewClock) Now() time.Time {
 	return now
 }
 
+func TestResolveSeesActiveHostReservation(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, x)
+		vs[0].Exclusive = true
+		return vs, err
+	}
+	e.reopen()
+	e.submit(spec("private-command"))
+	ref := e.start("one", "session")
+	v, err := e.q.View(e.ctx)
+	must(t, err)
+	must(t, e.complete("one", "session", ref, true, contract.OutcomeAccepted, nil))
+	next, err := e.q.View(e.ctx)
+	must(t, err)
+	// Resolve the earlier snapshot after release. It must still account
+	// for the job and reveal only the obstruction.
+	for _, view := range []contract.View{v, next} {
+		reply, err := buildenv.Resolve(e.ctx, []byte(`{"spec":{"needs":{"platform":{"required":["cpu"]},"memory_gb":1}}}`), view)
+		must(t, err)
+		target := reply.(buildenv.ResolveReport).Targets[0]
+		wait := target.ResourceWait
+		if !target.Eligible || (view.Seq == v.Seq && wait != "exclusive use of the host") || (view.Seq == next.Seq && wait != "") {
+			t.Fatalf("at %d got %+v", view.Seq, target)
+		}
+	}
+}
+
 func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	e := newEnv(t)
 	if v, err := e.q.View(t.Context()); err != nil || v.Retained != 0 {

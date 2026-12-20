@@ -100,6 +100,8 @@ type View struct {
 	// Qualification waits for these workers' next inventory. A nonempty
 	// list also asks the worker to check specific executables.
 	ToolChecks map[string][]string `json:"-"`
+	// Active route and staging commitments by machine for local resolution.
+	Commitments func() map[string][]JobView `json:"-"`
 	// Immutable estimates as of the last plan, for read-only resolution.
 	Estimator       Estimator `json:"-"`
 	At              time.Time

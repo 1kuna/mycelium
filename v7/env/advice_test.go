@@ -52,8 +52,9 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 func TestResolveIncludesFrozenInputsAndScratch(t *testing.T) {
 	v := fleet()
 	v.Machines = v.Machines[:1]
-	volume := contract.DiskVolume{ID: "root", StateRoot: true, CacheRoot: true, LentBytes: 30 << 30}
-	v.Machines[0].Sample.Disk = []contract.DiskVolume{volume}
+	volume := contract.DiskVolume{ID: "root", StateRoot: true, CacheRoot: true, LentBytes: 30 << 30, RoomBytes: 29 << 30}
+	v.Machines[0].Sample = contract.Sample{Disk: []contract.DiskVolume{volume}, FreeCPUs: 8,
+		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 32 << 30}}}
 	spec := contract.Spec{
 		Files: contract.FileManifest{"input": {SizeBytes: 10 << 30, SHA256: strings.Repeat("b", 64)}},
 		Disk:  &contract.DiskNeeds{ScratchBytes: 10 << 30},
@@ -72,8 +73,72 @@ func TestResolveIncludesFrozenInputsAndScratch(t *testing.T) {
 		if len(report.Targets) != 1 || report.Targets[0].Eligible != fits {
 			t.Fatalf("scratch %d: %+v", spec.Disk.ScratchBytes, report)
 		}
+		if strings.Contains(report.Targets[0].ResourceWait, "storage") != fits {
+			t.Fatalf("temporary disk pressure confused with impossible loan: %+v", report)
+		}
 		spec.Disk.ScratchBytes++
 	}
+}
+
+func TestResolveDistinguishesEligibilityFromCurrentRoom(t *testing.T) {
+	v := fleet()
+	m := v.Machines[1]
+	m.Inventory.Kind.MemoryLayout = "unified"
+	m.Inventory.RAMBytes = 24 << 30
+	m.Inventory.Devices[0].MemoryBytes = 24 << 30
+	v.Machines = nil
+	for i, name := range []string{"full", "near", "fits"} {
+		m.ID = name
+		m.Sample.FreeCPUs = 6
+		m.Sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 24 << 30, FreeBytes: 12 << 30,
+			ReserveBytes: 3 << 30, OwnersPeakBytes: []uint64{21 << 30, 13<<30 + 512<<20, 13 << 30}[i]}}
+		v.Machines = append(v.Machines, m)
+	}
+	spec := contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"metal"}},
+		MemoryGB: 6, HostMemoryGB: 2, CPUCores: 3}}
+	check := func(want ...string) {
+		t.Helper()
+		body, err := json.Marshal(resolveRequest{Spec: spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := Resolve(t.Context(), body, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := out.(ResolveReport)
+		if report.Hold != nil || len(report.Resolved) != len(want) || len(report.Targets) != len(want) {
+			t.Fatalf("temporary contention changed eligibility: %+v", report)
+		}
+		for i, r := range report.Targets {
+			if !r.Eligible || (r.ResourceWait == "") != (want[i] == "") || !strings.Contains(r.ResourceWait, want[i]) {
+				t.Fatalf("%s: want wait containing %q, got %+v", r.Machine, want[i], r)
+			}
+		}
+	}
+	check("0.0 GiB allocatable", "7.5 GiB allocatable", "")
+	spec.Needs.MemoryGB = 5
+	v.Machines[2].Sample.MemoryStale = true
+	check("0.0 GiB allocatable", "", "no current RAM reading")
+	v.Machines[0].Sample.Pools[0].OwnersPeakBytes = 0
+	v.Machines[0].Sample.FreeCPUs = 2
+	v.Machines[1].Running = []contract.RunningAttempt{{Expected: map[string]uint64{"ram": 1 << 30}}}
+	check("cores", "6.5 GiB allocatable", "no current RAM reading")
+	v.Machines = v.Machines[1:2]
+	v.Machines[0].Running = nil
+	spec.Run.Command = []string{"measure"}
+	variants, err := Variants(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Even a fresh request with lower hints keeps the measured peak.
+	m = v.Machines[0]
+	v.Estimator = learn.Build(nil, []contract.Observation{{
+		At: v.At, Machine: m.ID, Platform: m.Inventory.Kind, Work: spec.SiblingRecipe(), MemoryWork: spec.MemoryRecipe(),
+		Variant: contract.VariantKeyOn(variants[0], m.Inventory.Kind), Outcome: contract.OutcomeAccepted,
+		Peaks: map[string]contract.PoolPeak{"ram": {Clean: true, Bytes: 9 << 30}},
+	}}, v.At)
+	check("needs 9.0 GiB")
 }
 
 func TestResolveRequiresRequestedVariantCores(t *testing.T) {
@@ -504,10 +569,21 @@ func verifiedCardCosts(t *testing.T, shared bool) {
 		t.Fatalf("want both measured cards: %+v", report)
 	}
 	for i, target := range report.Targets {
-		if !target.Eligible || target.ReadyCost == nil || *target.ReadyCost != durations[i].Seconds() {
+		if !target.Eligible || target.ReadyCost == nil || *target.ReadyCost != durations[i].Seconds() || target.ResourceWait != "" {
 			t.Errorf("card %v: want %v, got %v", target.Devices, durations[i], target)
 		}
 	}
+	m.Running = []contract.RunningAttempt{{Devices: []string{"cuda:1"}, Whole: true}}
+	busy, err := Resolve(t.Context(), body, view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := busy.(ResolveReport).Targets
+	if routes[0].ResourceWait != "" || !routes[1].Eligible || !strings.Contains(routes[1].ResourceWait, "cuda:1") ||
+		routes[1].Comparison != "matched" || routes[1].Revision != report.Targets[1].Revision {
+		t.Fatalf("device wait changed measured eligibility or leaked to its peer: %+v", routes)
+	}
+	m.Running = nil
 	j := contract.JobView{ID: "j", Project: "p", Class: spec.Class, State: contract.StateQueued, VerifiedOnly: true,
 		Ready: true, Queued: view.At, Work: spec.ComparisonWork(), Variants: variants}
 	e := view.Estimator.Estimate(contract.EstimateInput{Work: j.Work}, v, *m)

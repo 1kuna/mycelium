@@ -1796,7 +1796,7 @@ func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
 			t.Fatal("missing fan-out")
 		}
 		baseInputs := projected.byID[family.Children[0]].inputs
-		sharedWork := siblingRecipe(s)
+		sharedWork := s.SiblingRecipe()
 		for i, id := range family.Children {
 			piece := s.FanOut.Pieces[i]
 			entry := projected.byID[id]
@@ -1819,7 +1819,7 @@ func TestCommandFanoutPlanMemoryRecipes(t *testing.T) {
 			}
 			want := pieceSpec(family.Spec, piece)
 			want.Files = pieceFiles(s.Files, piece.Key)
-			expected := memoryRecipe(want)
+			expected := want.MemoryRecipe()
 			if got := q.jobs[id].MemoryRecipe; got != expected {
 				t.Errorf("replay recipe for %s = %s, want %s", piece.Key, got, expected)
 			}

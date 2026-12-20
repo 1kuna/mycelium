@@ -637,6 +637,26 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {
 	v, live := q.liveView(now, seq)
 	ports := q.portAdvice
+	if len(q.attempts) > 0 {
+		// Snapshot the same immutable rows as the readings. Only resolve
+		// needs the staging manifests, and only after releasing q.mu.
+		rows := make(map[string]*store.Job)
+		held := make(map[string][]contract.JobView)
+		for _, a := range q.attempts {
+			if j := q.jobs[a.Ref.Job]; j != nil {
+				rows[j.ID] = j
+				held[a.Machine] = append(held[a.Machine], q.capacityJob(j, q.jobs[j.Parent]))
+			}
+		}
+		v.Commitments = sync.OnceValue(func() map[string][]contract.JobView {
+			for _, jobs := range held {
+				for i := range jobs {
+					setDisk(&jobs[i], rows[jobs[i].ID])
+				}
+			}
+			return held
+		})
+	}
 	q.mu.Unlock()
 	if ports != nil {
 		for i := range v.Jobs {

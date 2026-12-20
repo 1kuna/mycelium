@@ -464,7 +464,7 @@ func (cache planManifests) mount(v *paged.View, j *pagedJob) (*planManifest, err
 		j.Spec.Files, base = files, shared
 	}
 	if base == nil {
-		j.MemoryRecipe = memoryRecipe(j.Spec)
+		j.MemoryRecipe = j.Spec.MemoryRecipe()
 		return nil, nil
 	}
 	// The source and the unchanged base manifest are immutable. Compare
@@ -475,7 +475,7 @@ func (cache planManifests) mount(v *paged.View, j *pagedJob) (*planManifest, err
 		base.inputs = nil
 	}
 	if j.SpecRef != base.source || !reflect.DeepEqual(spec, base.spec) {
-		base.source, base.spec, base.recipe = j.SpecRef, spec, memoryRecipe(j.Spec)
+		base.source, base.spec, base.recipe = j.SpecRef, spec, j.Spec.MemoryRecipe()
 	}
 	j.MemoryRecipe = base.recipe
 	return base, nil

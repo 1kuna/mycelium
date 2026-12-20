@@ -176,7 +176,7 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 		}
 		parent := submissionJob(a.spec, a.fp, "", func(i int) string { return fmt.Sprintf("preview-%03d", i) })
 		child := submissionPiece(a.spec, parent.ID, parent.Children[0], 0)
-		child.WorkRecipe = siblingRecipe(a.spec)
+		child.WorkRecipe = a.spec.SiblingRecipe()
 		image.initialize(&txn{now: base.Now}, child)
 		s := base
 		if !request.Queued {

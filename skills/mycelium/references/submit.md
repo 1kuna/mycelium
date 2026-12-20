@@ -123,6 +123,8 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   and any report in `.receipt`. For a failed trial, `failures[JOB_ID]`
   gives the target, machine, any single-card pin, reason and next step.
   Inspect `targets` for missing tools, mismatches and measured costs.
+  An eligible target can have a `resource_wait`. It describes current
+  contention or a missing reading. Preview reserves no resources.
   Each `ready_cost_seconds` estimates time to a result with no queue wait,
   including setup and transfer of missing inputs. A matched route can
   lack a price when the worker has no measured setup or transfer rate.

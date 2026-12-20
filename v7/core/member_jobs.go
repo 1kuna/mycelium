@@ -290,7 +290,7 @@ func statusRecipe(v *paged.View, recipes map[string]contract.WorkKey, id string)
 			return "", err
 		}
 	}
-	recipes[id] = siblingRecipe(spec)
+	recipes[id] = spec.SiblingRecipe()
 	return recipes[id], nil
 }
 
