@@ -64,9 +64,11 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             blobs[digest(value)] = path.name
         self.artifacts.write_text(json.dumps(blobs))
 
-    def upload(self, path, *, project, class_):
+    def upload(self, path, *, project, class_, expected_sha256=None):
         self.assertEqual((project, class_), ("consumer", "interactive"))
         data = path.read_bytes()
+        if expected_sha256 is not None:
+            self.assertEqual(sha256(data).hexdigest(), expected_sha256)
         return dict(sha256=sha256(data).hexdigest(), size_bytes=len(data))
 
     def preview(self, jobs):

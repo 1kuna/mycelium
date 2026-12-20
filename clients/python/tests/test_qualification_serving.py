@@ -5,10 +5,10 @@ import unittest
 from unittest.mock import patch
 
 import test_serving
-from mycelium.client import _normalize
+from mycelium.client import Client, _normalize
 from mycelium.gguf import Refusal
 from mycelium.qualification import digest, sidecar_command
-from mycelium.qualification_run import _aggregate
+from mycelium.qualification_run import _aggregate, _stage
 from mycelium.qualified_gateway import resident_choice, turn_profile
 
 
@@ -90,6 +90,22 @@ class ApprovedServingTests(unittest.TestCase):
         self.assertEqual(caught.exception.details["code"], code)
         return caught.exception.details
 
+    def test_wrong_local_artifact_stays_local_before_any_claim(self):
+        wide, _ = self.select()
+        manifest = self.store.read(wide["recipe"])["manifest"]
+        candidate, = manifest["candidates"]
+        path = self.fixture.root / "unrelated"
+        path.write_text("wrong local file")
+        paths = {sha: path for sha in wide["artifacts"].values()}
+        client = Client("http://127.0.0.1", token="fixture")
+        plan = dict(project="fixture", key=path, artifacts=paths)
+        with patch.object(self.client, "upload_file", client.upload_file), patch.object(
+                client, "_call", side_effect=AssertionError("claimed unverified bytes")):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                self.store.stage_serving_artifacts(wide, paths)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                _stage(client, plan, manifest, candidate)
+
     def test_rank_stage_and_pin_qualified_candidate(self):
         self.client.status.reset_mock()
         wide, peer = self.select()
@@ -128,8 +144,9 @@ class ApprovedServingTests(unittest.TestCase):
         self.assertEqual(len([name for name in staged["files"] if name.startswith("target/")]), 3)
         self.assertNotIn("relay.key", staged["files"])
         self.assertEqual(self.select(expected=wide), [wide])
-        self.client.upload_file.assert_called_with(paths[wide["artifacts"]["draft/Draft-BF16.gguf"]],
-                                                   project="fixture", class_="interactive")
+        draft = wide["artifacts"]["draft/Draft-BF16.gguf"]
+        self.client.upload_file.assert_called_with(paths[draft], project="fixture", class_="interactive",
+                                                   expected_sha256=draft)
         self.client.upload_file.side_effect = None
         self.client.upload_file.return_value = dict(sha256=digest("replacement"), size_bytes=100)
         with self.assertRaisesRegex(ValueError, "sha256"):

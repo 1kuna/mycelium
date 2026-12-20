@@ -179,6 +179,16 @@ class ExtensionClientTests(unittest.TestCase):
                     client.upload_file(source)
                 self.assertEqual(sent, [changed[:4]])
                 self.assertTrue(published)
+                # Qualification pins the bytes before the first request.
+                # The same race must fail before the changed bytes leave.
+                source.write_bytes(b"data")
+                published = False
+                sent.clear()
+                with patch.object(client, "_file_request", side_effect=request), \
+                     self.assertRaisesRegex(ValueError, "source size or SHA-256 mismatch"):
+                    client.upload_file(source, expected_sha256=digest)
+                self.assertFalse(sent)
+                self.assertFalse(published)
 
     def test_keyed_submit_wait_and_terminal_failure(self):
         client = Client(token="fixture")

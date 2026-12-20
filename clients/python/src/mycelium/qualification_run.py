@@ -45,7 +45,7 @@ def _stage(client, plan, manifest, candidate):
     files = {}
     for name, sha in pins.items():
         path = plan["key"] if name == "relay.key" else plan["artifacts"][sha]
-        ref = client.upload_file(path, project=plan["project"], class_="eval")
+        ref = client.upload_file(path, project=plan["project"], class_="eval", expected_sha256=sha)
         _match(name, ref["sha256"], sha)
         files[name] = ref
     return files, key.decode().strip()

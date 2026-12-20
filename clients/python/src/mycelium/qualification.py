@@ -1093,7 +1093,8 @@ class QualificationStore:
                 raise ValueError(f"missing local qualified artifact {name} ({sha})")
         job["files"] = {}
         for name, sha in pins.items():
-            ref = self.client.upload_file(artifacts[sha], project=job["project"], class_="interactive")
+            ref = self.client.upload_file(artifacts[sha], project=job["project"], class_="interactive",
+                                          expected_sha256=sha)
             _match(f"{name}.sha256", ref["sha256"], sha)
             job["files"][name] = ref
         if self.generation != route["generation"]:

@@ -1053,8 +1053,9 @@ class Client:
                 raise TransferStalledError("file transfer made no network progress") from None
             raise
 
-    def upload_file(self, source: str | Path, *, project: str = "", class_: str = "") -> dict[str, Any]:
-        """Upload a job input, eligible for retention if never submitted."""
+    def upload_file(self, source: str | Path, *, project: str = "", class_: str = "",
+                    expected_sha256: str | None = None) -> dict[str, Any]:
+        """Upload a job input. Check a supplied content pin before claiming or sending it."""
         timing = UploadTiming()
         last_body_read = 0.0
         end = None if self.transfer_timeout is None else self._clock.monotonic() + self.transfer_timeout
@@ -1063,10 +1064,18 @@ class Client:
         source = Path(source)
         digest = hashlib.sha256()
         size = 0
+
+        def identity(stream):
+            info = os.fstat(stream.fileno())
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
         with source.open("rb") as stream:
+            pinned = identity(stream) if expected_sha256 is not None else None
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
                 size += len(chunk)
+            if pinned and (digest.hexdigest() != expected_sha256 or identity(stream) != pinned):
+                raise ValueError("upload source size or SHA-256 mismatch")
         ref = {"sha256": digest.hexdigest(), "size_bytes": size}
         endpoint = "/api/files/uploads/" + ref["sha256"]
         headers = {"Tus-Resumable": "1.0.0"}
@@ -1137,6 +1146,10 @@ class Client:
                     if end is not None and self._clock.monotonic() >= end:
                         raise TransferStalledError("file transfer owner timeout")
                     chunk = stream.read(count)
+                    # A pinned path can be replaced between the initial hash
+                    # and a resumed PATCH. Check before handing bytes to HTTP.
+                    if pinned and identity(stream) != pinned:
+                        raise ValueError("upload source size or SHA-256 mismatch")
                     digest.update(chunk)
                     actual_size += len(chunk)
                     short_source = short_source or (len(chunk) < count and actual_size < size)

@@ -73,8 +73,8 @@ Example private configuration, with paths relative to this file unless absolute.
 - Keep `artifacts.json` private. It maps each pinned SHA-256 to a local
   path, relative to that map unless absolute. Include the frozen source
   bundle, engine archive, and every target and draft shard referenced by
-  the approved recipes. The gateway checks the uploaded content against
-  each pin.
+  the approved recipes. The gateway checks each local file against its
+  pin before claiming or sending it. It also checks the queue's receipt.
 
 ```sh
 python -m mycelium.serving --qualified-config gateway.json \
