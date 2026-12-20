@@ -195,6 +195,26 @@ class ApprovedServingTests(unittest.TestCase):
         large["features"] = ["chat", "tools"]
         self.assertEqual(estimate(mid), estimate(32768))
 
+    def test_long_agent_turn_keeps_tool_decode_and_prices_the_longer_prefill(self):
+        from mycelium.performance import TurnProfile
+
+        # This engine proved tool use on short prompts and long context on
+        # retrieval. Include first-event delay exactly once, keep the tool's
+        # output distribution and ignore the much faster single-user rate.
+        features = frozenset({"chat", "tools", "reasoning-high"})
+        tool = dict(features=sorted(features), occupancy=2, prompt_tokens=200, input_bytes=600,
+                    output_tokens=80, prefill_us=100, first_us=120, decode_us=800,
+                    low_us=900, median_us=920, high_us=940)
+        long = dict(tool, features=["chat", "schema"], prompt_tokens=200000, input_bytes=600000,
+                    output_tokens=512, prefill_us=100000, first_us=120000, decode_us=50000,
+                    low_us=150000, median_us=170000, high_us=180000)
+        cost = dict(warm=[tool, long, dict(long, occupancy=1, prefill_us=30000)])
+        turn = TurnProfile(features, 600000, 40)
+        self.assertEqual(turn.timing(cost, 2),
+                         dict(first_us=100020, low_us=100400, median_us=100420, high_us=100440, tokens=40))
+        self.assertEqual(TurnProfile(features, 300300, None).timing(cost, 2)["median_us"], 50870)
+        self.assertFalse(TurnProfile(features | {"schema"}, 600000, 40).fits(cost))
+
     def test_availability_drift_and_generation(self):
         wide, _ = self.select()
         for field in ("slots", "window"):

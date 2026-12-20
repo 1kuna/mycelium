@@ -133,8 +133,11 @@ input size. It keeps only token totals and counts in memory. Interrupted
 and length-limited replies contribute no samples. Estimates respect the
 output limit and occupancy including this turn. Input size uses UTF-8
 bytes of the messages, tools and response format. Older measurements
-estimate four bytes per prompt token. Only the selected engine receives
-the prompt. When the elapsed ranges overlap, the faster first token wins,
+estimate four bytes per prompt token. When feature probes cover only
+shorter prompts, the gateway adds the extra prefill time measured for
+longer prompts on the same recipe at the same occupancy and load. The
+requested features still need a joint passing probe. Only the selected
+engine receives the prompt. When the elapsed ranges overlap, the faster first token wins,
 then an existing slot and its workflow binding break ties. A spare card
 can win when faster decoding pays for startup. An unknown start time
 favors the resident. If the spare loses admission, the gateway rechecks

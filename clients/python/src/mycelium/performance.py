@@ -43,11 +43,26 @@ class TurnProfile:
         # Older records only have token counts. Use the byte estimate for
         # comparing speeds, never to qualify or admit the request.
         samples = defaultdict(list)
+        prefill = {}
         for point in cost["warm"]:
-            if point["occupancy"] == occupancy and self.features.issubset(point["features"]):
-                samples[point.get("input_bytes", 4 * point["prompt_tokens"])].append(point)
+            if point["occupancy"] != occupancy:
+                continue
+            size = point.get("input_bytes", 4 * point["prompt_tokens"])
+            if self.features.issubset(point["features"]):
+                samples[size].append(point)
+            if "prefill_us" in point:
+                prefill[size] = max(prefill.get(size, 0), point["prefill_us"])
         lower, upper, weight = _bracket(samples, self.input_bytes)
         left, features = self._at_length(samples[lower])
+        if self.input_bytes > upper and max(prefill, default=0) > upper and all("prefill_us" in p for p in samples[upper]):
+            # A tool or reasoning probe may only cover short prompts. Keep
+            # its decode and transport costs, adding only the extra prefill
+            # measured on this engine at the same occupancy and shared load.
+            start = median(p["prefill_us"] for p in samples[upper] if frozenset(p["features"]) in features)
+            prefill[upper] = start
+            lo, hi, fraction = _bracket(prefill, self.input_bytes)
+            extra = max(0, prefill[lo] + fraction * (prefill[hi] - prefill[lo]) - start)
+            return {key: value + extra if key.endswith("_us") else value for key, value in left.items()}
         if lower == upper:
             return left
         right, other = self._at_length(samples[upper])
@@ -148,7 +163,7 @@ def _turn_stats(turns):
 def warm_point(point):
     """The same dispatch inputs for a live engine and its frozen replay."""
     sample = {key: point[key]["median"] for key in
-              ("prompt_tokens", "output_tokens", "first_us", "decode_us", "input_bytes") if key in point}
+              ("prompt_tokens", "output_tokens", "first_us", "prefill_us", "decode_us", "input_bytes") if key in point}
     sample.update(occupancy=point["occupancy"], features=point["features"],
                   low_us=point["elapsed_us"]["low"], high_us=point["elapsed_us"]["high"])
     return sample
