@@ -1,0 +1,317 @@
+"""Exercise approved serving over HTTP and the actual reverse relay."""
+import asyncio
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from hashlib import sha256
+import json
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+import unittest
+
+from aiohttp import WSServerHandshakeError, web
+from aiohttp.test_utils import TestClient, TestServer
+
+import test_qualification_serving
+from mycelium.client import _normalize
+from mycelium.qualification import digest, sidecar_command
+from mycelium.qualified_gateway import QualifiedGateway
+from mycelium.relay import relay
+from mycelium.serving import WORKFLOW_HEADER
+
+
+AUTH = {"Authorization": "Bearer caller"}
+BODY = {"model": "Chat", "context": 262144, "messages": [{"role": "user", "content": "first"}]}
+
+
+class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        fixture = self.fixture = test_qualification_serving.ApprovedServingTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        root = fixture.fixture.root
+        config, probe, artifacts = [root / name for name in ("gateway.json", "probe.json", "artifacts.json")]
+        self.args = SimpleNamespace(qualified_config=config, state_file=root / "gateway.state",
+                                    cert=Path(__file__).parent / "fixtures/transfer-cert.pem",
+                                    origin="https://gateway.example", startup_timeout=10, idle_seconds=7200)
+        self.config = dict(project="consumer", scope="team", store=".", probes=[probe.name], artifacts=artifacts.name)
+        config.write_text(json.dumps(self.config))
+        probe.write_text(json.dumps(dict(inventory="host", devices=["card"], hardware=fixture.fixture.hardware)))
+        self.artifacts = artifacts
+        self.write_artifacts()
+
+        self.client = fixture.client
+        self.machines = fixture.machines
+        self.jobs = {}
+        self.submissions = []
+        self.client.upload_file.side_effect = self.upload
+        self.client.submit.side_effect = self.submit
+        self.client.get.side_effect = lambda job: deepcopy(self.jobs[job])
+        self.client.cancel.side_effect = self.cancel
+        self.client.cancel_submission.side_effect = self.cancel_submission
+
+    def write_artifacts(self):
+        blobs = {}
+        for value in ("archive", "lock", *(p.split("/")[-1] for p in self.fixture.fixture.files
+                                           if p.startswith(("target/", "draft/")))):
+            path = self.artifacts.parent / (digest(value) + ".blob")
+            path.write_text(json.dumps(value))
+            blobs[digest(value)] = path.name
+        self.artifacts.write_text(json.dumps(blobs))
+
+    def upload(self, path, *, project, class_):
+        self.assertEqual((project, class_), ("consumer", "interactive"))
+        data = path.read_bytes()
+        return dict(sha256=sha256(data).hexdigest(), size_bytes=len(data))
+
+    def submit(self, job, *, replicas, queue_replicas=False):
+        self.assertEqual(replicas, 1)
+        job = _normalize(job)
+        self.submissions.append(job)
+        child = "child-" + str(len(self.submissions))
+        machine, = job["allowed_machines"]
+        device, = job["needs"]["gpu"]["devices"]
+        self.jobs[child] = dict(id=child, state="queued", attempt=0, machine=machine, allocated_devices=[device],
+                                spec=job, device_exclusive=True, session="worker-session")
+        if not queue_replicas:
+            self.run_job(child)
+        return {"fan_out": {"children": [child]}}
+
+    def run_job(self, child):
+        job = self.jobs[child]
+        job.update(state="running", attempt=job["attempt"] + 1)
+        worker = next(m for m in self.machines if m["id"] == job["machine"])
+        worker.setdefault("running", []).append(dict(Ref=dict(id=child, attempt=job["attempt"]),
+                                                      Devices=job["allocated_devices"], Whole=True))
+
+    def cancel(self, child):
+        self.jobs[child]["state"] = "cancelled"
+        for worker in self.machines:
+            worker["running"] = [row for row in worker.get("running", []) if row["Ref"]["id"] != child]
+
+    def cancel_submission(self, project, key):
+        self.assertEqual(project, "consumer")
+        for child, job in self.jobs.items():
+            if job["spec"]["submission_key"] == key:
+                self.cancel(child)
+
+    @asynccontextmanager
+    async def server(self):
+        gateway = QualifiedGateway(self.client, self.args, "caller")
+        async with TestClient(TestServer(gateway.app(), handler_cancellation=True)) as http:
+            yield gateway, http
+
+    async def chat(self, http, *, headers=AUTH, **kwargs):
+        return await http.post("/v1/chat/completions", headers=headers, json=dict(BODY, **kwargs))
+
+    async def status(self, http):
+        response = await http.get("/v1/deployments?resident_only=1", headers=AUTH)
+        self.assertEqual(response.status, 200)
+        return (await response.json())["data"]
+
+    def worker_headers(self, gateway, child):
+        pool = next(p for p in gateway.pools() if child in p.published)
+        return {"Authorization": "Bearer " + pool.state.relay_key}
+
+    async def launch(self, gateway, http, child):
+        attempt = self.jobs[child]["attempt"]
+        return await http.post(f"/replica/{child}/{attempt}/launch", headers=self.worker_headers(gateway, child))
+
+    @asynccontextmanager
+    async def worker(self, gateway, http, child, *, engine=None):
+        async def echo(request):
+            turn = await request.json()
+            return web.json_response({"model": turn["model"], "messages": turn["messages"]})
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", engine or echo)
+        attempt = self.jobs[child]["attempt"]
+        headers = self.worker_headers(gateway, child)
+        async with TestServer(app) as local, http.ws_connect(f"/replica/{child}/{attempt}", headers=headers) as ws:
+            task = asyncio.create_task(relay(http.session, ws, str(local.make_url("")).rstrip("/"),
+                                             headers, asyncio.Event(), qualified=True))
+            try:
+                yield
+            finally:
+                await ws.close()
+                await asyncio.wait_for(task, 2)
+
+    async def test_concurrent_workflow_warm_chat_scale_out_and_restart(self):
+        two_started = asyncio.Event()
+        finish = asyncio.Event()
+        prompts = []
+
+        async def engine(request):
+            turn = await request.json()
+            self.assertNotIn("context", turn)
+            prompts.append(turn["messages"][0]["content"])
+            if len(prompts) == 2:
+                two_started.set()
+            await finish.wait()
+            return web.json_response({"model": turn["model"], "messages": turn["messages"]})
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http, headers={})).status, 401)
+            self.assertEqual((await self.chat(http, model="chat")).status, 404)
+            self.assertEqual((await self.chat(http, context=272001)).status, 422)
+            self.assertEqual((await self.chat(http, headers=dict(AUTH, **{"X-Mycelium-Resident-Only": "old"}))).status,
+                             409)
+            self.assertEqual(self.submissions, [])
+            scope = await (await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).json()
+            scoped = dict(AUTH, **{WORKFLOW_HEADER: scope["id"]})
+            replies = await asyncio.gather(*(self.chat(http, headers=scoped) for _ in range(3)))
+            self.assertEqual([reply.status for reply in replies], [503] * 3)
+            self.assertEqual(len(self.submissions), 1)
+            job, = self.submissions
+            route, _ = self.fixture.select(project="consumer")
+            record = self.fixture.store.read(self.fixture.wide)
+            candidate, = record["manifest"]["candidates"]
+            self.assertEqual(job["allowed_machines"], ["worker"])
+            self.assertTrue(job["exclusive_device"])
+            self.assertEqual(job["needs"]["host_memory_gb"], 2)
+            self.assertEqual(job["run"]["sidecars"][0]["command"][4:], sidecar_command(record["manifest"], candidate))
+            self.assertEqual({name: job["files"][name]["sha256"] for name in route["artifacts"]}, route["artifacts"])
+            self.assertNotIn("engine_pool.py", job["files"])
+
+            with self.assertRaises(WSServerHandshakeError) as rejected:
+                await http.ws_connect("/replica/child-1/1", headers=self.worker_headers(gateway, "child-1"))
+            self.assertEqual(rejected.exception.status, 409)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine):
+                first = asyncio.create_task(self.chat(http, headers=scoped))
+                second = asyncio.create_task(self.chat(http, headers=scoped,
+                                                       messages=[{"role": "user", "content": "second"}]))
+                try:
+                    await asyncio.wait_for(two_started.wait(), 2)
+                    self.assertEqual(set(prompts), {"first", "second"})
+                    self.assertEqual((await self.chat(http, headers=scoped)).status, 503)
+                    self.assertEqual([spec["allowed_machines"] for spec in self.submissions], [["worker"], ["peer"]])
+                    self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+                    async with self.worker(gateway, http, "child-2"):
+                        row, = await self.status(http)
+                        pinned = dict(AUTH, **{"X-Mycelium-Resident-Only": row["resident_allocation"]})
+                        # Only the peer has a free slot. This ordinary turn
+                        # keeps it warm after the workflow drains.
+                        self.assertEqual((await self.chat(http, headers=pinned)).status, 200)
+                    path = "/v1/workflows/" + scope["id"]
+                    self.assertEqual((await http.put(path, headers=AUTH, json={"model": "Chat"})).status, 200)
+                    self.assertEqual((await http.delete(path, headers=AUTH, json={"model": "Chat"})).status, 204)
+                    self.assertEqual((await self.chat(http, headers=scoped)).status, 409)
+                    self.assertEqual(self.jobs["child-1"]["state"], "running")
+                finally:
+                    finish.set()
+                    self.assertEqual([(await task).status for task in (first, second)], [200, 200])
+            # Run the same cleanup used by a workflow wake, with no clock sleeps.
+            await gateway.cards[("worker", "cuda:0")].expire_idle()
+            self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+            self.assertEqual(self.jobs["child-2"]["state"], "running")
+
+        async with self.server() as (gateway, http):
+            async with self.worker(gateway, http, "child-2"):
+                legacy = {name: value for name, value in BODY.items() if name != "context"}
+                reply = await http.post("/v1/chat/completions", headers=AUTH, json=legacy)
+                self.assertEqual(reply.status, 200)
+                self.assertEqual((await reply.json())["model"], "Chat")
+                self.assertEqual(len(self.submissions), 2)
+                self.jobs["child-2"]["session"] = "different-session"
+                self.assertEqual((await self.chat(http, headers=pinned)).status, 409)
+                self.assertEqual((await self.status(http))[0]["resident_allocation"], None)
+
+    async def test_artifacts_and_revocation_fence_submission_and_launch(self):
+        original = self.artifacts.read_text()
+        self.artifacts.write_text("{}")
+        async with self.server() as (gateway, http):
+            reply = await self.chat(http)
+            self.assertEqual(reply.status, 503)
+            self.assertEqual((await reply.json())["error"]["code"], "artifact_unavailable")
+            self.assertEqual(self.submissions, [])
+            self.artifacts.write_text(original)
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.fixture.store.revoke(self.fixture.wide)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 409)
+            pool = gateway.pools()[0]
+            await pool.expire()
+            self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+
+            def submit_then_drift(*args, **kwargs):
+                result = self.submit(*args, **kwargs)
+                machine, = self.submissions[-1]["allowed_machines"]
+                worker = next(m for m in self.machines if m["id"] == machine)
+                worker["inventory"]["devices"][0]["fingerprint"] = "changed"
+                return result
+
+            self.client.submit.side_effect = submit_then_drift
+            reply = await self.chat(http)
+            self.assertEqual(reply.status, 409)
+            self.assertEqual(self.jobs["child-2"]["state"], "cancelled")
+            self.assertFalse(any(pool.published for pool in gateway.pools()))
+
+    async def test_another_model_joins_through_scope_approval_and_revokes_while_ready(self):
+        fixture = self.fixture.fixture
+        fixture.manifest["target"]["model"] = "Other"
+        fixture.candidate["target"] = digest(fixture.manifest["target"])
+        fixture.job_id = "other-eval"
+        get_job = self.client.get.side_effect
+        self.client.get.side_effect = None
+        try:
+            other = fixture.grid_recipe("another-model", machine="peer")
+        finally:
+            self.client.get.side_effect = get_job
+        self.client.status.return_value = {"machines": self.machines}
+        store = self.fixture.store
+        store.approve("private-scope", other, store.generation)
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http, model="Other")).status, 404)
+            self.assertEqual(self.submissions, [])
+            store.approve("team", other, store.generation)
+            models = await (await http.get("/v1/models", headers=AUTH)).json()
+            self.assertEqual([row["id"] for row in models["data"]], ["Chat", "Other"])
+            reply = await self.chat(http, model="Other")
+            self.assertEqual(reply.status, 503, await reply.text())
+            self.assertEqual(self.submissions[0]["allowed_machines"], ["peer"])
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                reply = await self.chat(http, model="Other")
+                self.assertEqual((reply.status, (await reply.json())["model"]), (200, "Other"))
+                store.revoke(other)
+                self.assertEqual((await self.chat(http, model="Other")).status, 404)
+                self.assertEqual([row["model"] for row in await self.status(http)], ["Chat"])
+
+    async def test_workflow_load_outlives_disconnected_turn_and_uses_one_queue_key(self):
+        staged = asyncio.Event()
+        proceed = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def upload(*args, **kwargs):
+            loop.call_soon_threadsafe(staged.set)
+            if not proceed.wait(3):
+                raise RuntimeError("test staging gate timed out")
+            return self.upload(*args, **kwargs)
+
+        self.client.upload_file.side_effect = upload
+        self.machines[0]["sample"]["free_cpus"] = self.machines[1]["sample"]["free_cpus"] = 0
+        async with self.server() as (gateway, http):
+            scope = await (await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).json()
+            scoped = dict(AUTH, **{WORKFLOW_HEADER: scope["id"]})
+            turn = asyncio.create_task(self.chat(http, headers=scoped))
+            try:
+                await asyncio.wait_for(staged.wait(), 2)
+                turn.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await turn
+                self.assertEqual((await self.chat(http, headers=scoped)).status, 503)
+                self.assertEqual(self.submissions, [])
+                _, loading = next(iter(gateway.pending.values()))
+                proceed.set()
+                await asyncio.wait_for(loading, 2)
+            finally:
+                proceed.set()
+            self.assertEqual(len(self.submissions), 1)
+            self.assertEqual(self.jobs["child-1"]["state"], "queued")
+            self.assertEqual((await self.chat(http, headers=scoped)).status, 503)
+            self.assertEqual(len(self.submissions), 1)
+            self.assertEqual((await http.delete("/v1/workflows/" + scope["id"], json={"model": "Chat"},
+                                                headers=AUTH)).status, 204)
+            await gateway.pools()[0].expire_idle()
+            self.assertEqual(self.jobs["child-1"]["state"], "cancelled")

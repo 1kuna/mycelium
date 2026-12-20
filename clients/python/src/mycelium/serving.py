@@ -150,7 +150,11 @@ class PoolState:
 
     def recover(self, client):
         for child in list(self.retiring):
-            client.cancel(child)
+            try:
+                client.cancel(child)
+            except APIError as exc:
+                if exc.status != 404:
+                    raise
             self.drop(child)
         # None means the submit may have committed, or a release was in
         # progress. Cancellation by key also fences a late submit.
@@ -223,15 +227,18 @@ def expired_workflow():
 
 
 def workflow_control(request, pool):
-    demand = pool.workflows
+    return control_workflow(request, pool.workflows, pool.wake, pool.closing)
+
+
+def control_workflow(request, demand, wake, closing):
     key = request.match_info.get("workflow")
     if request.method == "DELETE":
         lease = demand.state.workflow_leases.get(key)
         if lease and lease["model"] == demand.model:
             demand.update(key, None)
-            pool.wake.set()
+            wake.set()
         return web.Response(status=204)
-    if pool.closing:
+    if closing:
         return unavailable()
     if request.method == "POST":
         key = secrets.token_hex(16)
@@ -518,7 +525,7 @@ class Gateway:
             raise web.HTTPBadRequest(text="unknown model")
         return body
 
-    async def connect(self, request):
+    async def connect(self, request, *, verify=None):
         authorize(request, self.state.relay_key)
         job = request.match_info["job"]
         attempt = int(request.match_info["attempt"])
@@ -535,11 +542,18 @@ class Gateway:
             if (current["id"] != job or spec["class"] != "interactive"
                     or spec["name"] != self.job["name"] or not current.get("machine")):
                 raise web.HTTPConflict()
+        confirm = await verify(job, attempt, current) if verify else None
         ws = web.WebSocketResponse(heartbeat=15)
         await ws.prepare(request)
         if not any(job in children for children in self.sets.values()):
             await ws.close()
             return ws
+        if confirm:
+            try:
+                confirm()
+            except Refusal:
+                await ws.close()
+                return ws
         previous = self.connected.get(job)
         if previous and (previous.attempt > attempt or previous.active):
             await ws.close()
@@ -664,7 +678,17 @@ class Gateway:
         missing = self.published - self.live().keys()
         if not missing:
             return
-        jobs = await asyncio.gather(*(asyncio.to_thread(self.client.get, job) for job in missing))
+        def current(job):
+            try:
+                return self.client.get(job)
+            except APIError as exc:
+                if exc.status != 404:
+                    raise
+                # The queue may have expired a terminal job while this
+                # gateway was offline.
+                return {"id": job, "state": "cancelled"}
+
+        jobs = await asyncio.gather(*(asyncio.to_thread(current, job) for job in missing))
         finished = {job["id"] for job in jobs if job["state"] in TERMINAL} - self.live().keys()
         if not finished:
             return
@@ -835,7 +859,11 @@ class Gateway:
 
     async def retire(self, child):
         await self.drain_children([child])
-        await asyncio.to_thread(self.client.cancel, child)
+        try:
+            await asyncio.to_thread(self.client.cancel, child)
+        except APIError as exc:
+            if exc.status != 404:
+                raise
         self.loading.pop(child, None)
         self.state.drop(child)
         self.sets = {key: list(ids) for key, ids in self.state.keys.items() if ids}
@@ -921,11 +949,11 @@ async def handoff(pools):
 
 
 @contextlib.asynccontextmanager
-async def maintain(lock, pools, wake):
+async def maintain(lock, pools, wake, *, interval=None):
     async def run():
         loop = asyncio.get_running_loop()
-        interval = min(30, pools()[0].idle)
-        next_check = loop.time() + interval
+        period = min(30, pools()[0].idle) if interval is None else interval
+        next_check = loop.time() + period
         while True:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(wake.wait(), max(0, next_check - loop.time()))
@@ -944,7 +972,7 @@ async def maintain(lock, pools, wake):
                 if periodic:
                     with contextlib.suppress(OSError, RuntimeError, web.HTTPServiceUnavailable):
                         await handoff(pools())
-                    next_check = loop.time() + interval
+                    next_check = loop.time() + period
 
     task = asyncio.create_task(run())
     wake.set()  # Recover orphaned workflow-only children immediately.
@@ -1024,8 +1052,9 @@ async def reconcile_status(pools, lock):
                     await pool.remove_finished()
 
 
-def residency(pools, resident_only=False):
-    ready = targets(pools)
+def residency(pools, resident_only=False, *, ready=None):
+    ready = targets(pools) if ready is None else ready
+    ready_ids = {child for _, child, _ in ready}
     requested = sum(pool.requested for pool in pools)
     engines = []
     waiting = 0
@@ -1035,7 +1064,7 @@ def residency(pools, resident_only=False):
             replica = pool.connected.get(job)
             if job in retiring or (replica and replica.draining):
                 phase = "draining"
-            elif replica and replica.available:
+            elif job in ready_ids:
                 phase = "loaded"
             else:
                 phase = "loading"
@@ -1147,24 +1176,32 @@ async def serve(request, body, pools, lock, load=None):
     for pool, child, replica in ready:
         if not replica.available or child not in pool.published or pool.connected.get(child) is not replica:
             continue
-        if workflow is not None:
-            demand.bind(child)
-        elif child in pool.state.workflow_only:
-            pool.state.workflow_only.remove(child)
-            pool.state.activity[child] = pool.clock()
-            pool.state.save()
         try:
-            return await replica.answer(request, body)
+            return await answer_turn(request, body, pool, child, replica, workflow)
         except (ConnectionError, asyncio.TimeoutError):
             continue
-        finally:
-            if workflow is not None:
-                if not demand.active():
-                    pool.wake.set()
-            elif child in pool.published:
-                pool.state.activity[child] = pool.clock()
-                pool.state.save()
     return unavailable()
+
+
+async def answer_turn(request, body, pool, child, replica, workflow):
+    demand = pool.workflows
+    if workflow is not None:
+        demand.bind(child)
+    elif child in pool.state.workflow_only:
+        pool.state.workflow_only.remove(child)
+        pool.state.activity[child] = pool.clock()
+        pool.state.save()
+    try:
+        return await replica.answer(request, body)
+    finally:
+        if workflow is not None:
+            if not demand.active():
+                pool.wake.set()
+        elif child in pool.published:
+            pool.state.activity[child] = pool.clock()
+            pool.state.save()
+        elif child in pool.state.retiring:
+            pool.wake.set()
 
 
 def prepare(client, path, origin, cert, relay_key):
@@ -1185,7 +1222,7 @@ def environment_files(environment, directory):
         }
 
 
-def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
+def stage(client, job, directory, origin, cert, relay_key, *, relay=True, qualified=False):
     if b"PRIVATE KEY" in cert.read_bytes():
         raise ValueError("supply the public certificate chain separately from the key")
     run = job["run"]
@@ -1199,8 +1236,9 @@ def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
         secret.write_text(relay_key)
         inputs["relay.key"] = secret
         if relay:
-            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert,
-                           "engine_pool.py": Path(__file__).with_name("engine_pool.py")})
+            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert})
+            if not qualified:
+                inputs["engine_pool.py"] = Path(__file__).with_name("engine_pool.py")
         for name, source in inputs.items():
             files[name] = client.upload_file(source, project=job["project"], class_="interactive")
     job["class"] = "interactive"
@@ -1209,7 +1247,11 @@ def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
     if relay:
         run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
         # engine_pool.py sizes the shared KV pool to the engine's device grant.
-        if "memory_gb" in job["needs"]:
+        if qualified:
+            engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
+            engine["command"] = ["python3", "relay.py", origin, "launch", *engine["command"]]
+            run["command"].append("qualified")
+        elif "memory_gb" in job["needs"]:
             engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
             engine.setdefault("env", {})["ENGINE_MEMORY_GB"] = str(job["needs"]["memory_gb"])
     return job
@@ -1259,8 +1301,10 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent-clients", type=Path, required=True, help="private agent interpreter inventory")
-    parser.add_argument("--job", type=Path, required=True)
-    parser.add_argument("--model", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--job", type=Path)
+    mode.add_argument("--qualified-config", type=Path, help="private approved-serving configuration")
+    parser.add_argument("--model")
     parser.add_argument("--deploy-context", type=int, help="enable GGUF deployments alongside this alias and context")
     parser.add_argument("--extra-job", type=Path, action="append", help="additional qualified backend for the same alias")
     parser.add_argument("--idle-seconds", type=int, default=DEFAULT_IDLE_SECONDS,
@@ -1273,6 +1317,10 @@ def main():
     parser.add_argument("--state-file", type=Path, help="private local engine recovery file")
     parser.add_argument("--engine-model", help="native name for the configured model alias")
     args = parser.parse_args()
+    if args.job and not args.model:
+        parser.error("use --model with --job")
+    if args.qualified_config and (args.model or args.deploy_context or args.extra_job or args.engine_model):
+        parser.error("qualified serving uses its own configuration and requires no static model options")
     if args.engine_model and not args.deploy_context:
         parser.error("use --engine-model with --deploy-context")
     if args.extra_job and not args.deploy_context:
@@ -1296,7 +1344,8 @@ def main():
         parser.error("empty access token")
     client = Client(timeout=60) if os.environ.get("MYCE_QUEUE") else Client.from_installed(timeout=60)
     if args.state_file is None:
-        name = hashlib.sha256(os.fsencode(args.job.resolve())).hexdigest()
+        source = args.qualified_config or args.job
+        name = hashlib.sha256(os.fsencode(source.resolve())).hexdigest()
         args.state_file = Path.home() / ".local/state/mycelium/serving" / (name + ".json")
     args.state_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with args.state_file.with_name(args.state_file.name + ".lock").open("a+b") as lock:
@@ -1304,7 +1353,10 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error("another gateway owns this state file")
-        if args.deploy_context:
+        if args.qualified_config:
+            from .qualified_gateway import QualifiedGateway
+            gateway = QualifiedGateway(client, args, token)
+        elif args.deploy_context:
             from .deployments import restore_deployments
             gateway = asyncio.run(restore_deployments(client, args, token))
         else:

@@ -142,9 +142,9 @@ async def complete(session, ws, engine, headers, request, pool=None):
             pool.release(turn)
 
 
-async def relay(session, ws, engine, headers, stopping):
+async def relay(session, ws, engine, headers, stopping, *, qualified=False):
     active = {}
-    pool = Pool.load("engine.json", lambda: report())
+    pool = None if qualified else Pool.load("engine.json", lambda: report())
     sent = None
 
     def report():
@@ -185,9 +185,24 @@ async def relay(session, ws, engine, headers, stopping):
         await asyncio.gather(*remaining, return_exceptions=True)
 
 
-async def main(origin):
+def gateway_identity():
     tls = gateway_tls(Path("relay.crt").read_text())
     headers = {"Authorization": "Bearer " + Path("relay.key").read_text().strip()}
+    return tls, headers
+
+
+async def authorize_launch(origin):
+    tls, headers = gateway_identity()
+    job, attempt = os.environ["MYCE_JOB_ID"], os.environ["MYCE_ATTEMPT"]
+    async with ClientSession(timeout=ClientTimeout(total=60), trust_env=False) as session:
+        async with session.post(f"{origin}/replica/{job}/{attempt}/launch", ssl=tls, headers=headers,
+                                allow_redirects=False) as response:
+            if response.status != 204:
+                raise RuntimeError("qualified engine launch refused")
+
+
+async def main(origin, *, qualified=False):
+    tls, headers = gateway_identity()
     engine = os.environ["MYCE_SIDECAR_ENGINE_URL"]
     job, attempt = os.environ["MYCE_JOB_ID"], os.environ["MYCE_ATTEMPT"]
     url = f"{origin}/replica/{job}/{attempt}"
@@ -213,7 +228,7 @@ async def main(origin):
                                               max_msg_size=16 << 20) as ws:
                     connecting = False
                     delay = 0.25
-                    await relay(session, ws, engine, headers, stopping)
+                    await relay(session, ws, engine, headers, stopping, qualified=qualified)
             except (ClientError, OSError, asyncio.TimeoutError):
                 pass
             except asyncio.CancelledError:
@@ -228,4 +243,9 @@ async def main(origin):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1]))
+    if sys.argv[2:3] == ["launch"]:
+        asyncio.run(authorize_launch(sys.argv[1]))
+        command = sys.argv[3:]
+        os.execv(command[0], command)
+    else:
+        asyncio.run(main(sys.argv[1], qualified=sys.argv[2:] == ["qualified"]))

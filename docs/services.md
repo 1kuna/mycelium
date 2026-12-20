@@ -38,6 +38,89 @@ measured limits. It reserves no resources and leaves the gateway running
 its configured jobs. Recheck generation, placement and queue admission
 before using a result.
 
+## Serve approved models on demand
+
+Run a gateway with `--qualified-config` to serve exact model names from a
+qualification scope. Existing `--job` gateways keep their configured models
+and launch behavior. A qualified origin serves the project and scope in its
+private config. Give its caller bearer only to clients authorized for both.
+Use a queue client with file staging, status, and interactive job access
+for that project.
+
+Example private configuration, with paths relative to this file unless absolute.
+
+```json
+{
+  "project": "example-project",
+  "scope": "team",
+  "store": "records",
+  "probes": ["probe-a.json", "probe-b.json"],
+  "artifacts": "artifacts.json"
+}
+```
+
+- Use the operator's existing qualification store for this queue. Approve
+  each candidate in the configured scope on every card that may serve it.
+  The gateway supports witnessed single-card GGUF recipes with independently
+  qualified windows and parallelism. Approving another model makes its exact
+  name available through `GET /v1/models`.
+- Supply current execution probes with the same `inventory`, `devices`,
+  and `hardware` fields used by the qualification plan. The gateway rereads
+  the probes and checks their fingerprints against fresh queue inventory.
+  Update probes after execution class changes and qualify changed cards
+  before using them. An optional `allowed_machines` array further restricts
+  placement.
+- Keep `artifacts.json` private. It maps each pinned SHA-256 to a local
+  path, relative to that map unless absolute. Include the frozen source
+  bundle, engine archive, and every target and draft shard referenced by
+  the approved recipes. The gateway checks the uploaded content against
+  each pin.
+
+```sh
+python -m mycelium.serving --qualified-config gateway.json \
+  --agent-clients agent-interpreters.json --origin https://gateway.example \
+  --cert gateway-chain.pem --key gateway-key.pem --token-file caller.token \
+  --state-file gateway.state
+```
+
+Use one owner for a state file and retain its adjacent `.qualified`
+directory across restarts. The worker needs HTTPS access to the gateway
+using its supplied certificate. Before executing the measured engine
+command, the worker asks the gateway to verify the current approval and
+its exclusive queue grant. A relay must match that job, attempt, machine,
+device, and worker session before it can accept a turn. A changed approval
+generation or missing execution proof closes admission against the old route.
+Previously accepted turns can finish while the engine drains. A later
+request can load from the current approvals.
+
+Send the exact approved `model` and minimum `context` in tokens to
+the normal authenticated chat endpoint. Include your prompt and output options
+as on any OpenAI chat request.
+
+```json
+{
+  "model": "example-model",
+  "context": 262144,
+  "messages": [{"role": "user", "content": "Summarize the attached notes."}]
+}
+```
+
+The gateway reuses a compatible resident engine with a free measured slot.
+It shares a pending load, and can add capacity on another approved card
+when the resident slots are busy. Cold selection prefers immediate room
+and then measured load, preparation and service time. The queue enforces
+rank, resource reserves, and exclusive card use. Send independent
+conversations as separate requests. [Workflow scopes](#shared-inference-for-a-workflow),
+[readiness](#readiness), and [resident-only turns](#resident-only-turns)
+use the same endpoints and headers. Existing chat clients that omit
+`context` use the advertised window.
+
+An unknown exact model returns HTTP 404 `model_not_found`. A context
+above the approved window returns HTTP 422 `context_too_large` with
+`max_context`. Unavailable proof or placement returns an error without
+substituting another model. While capacity is loading or busy, retry the
+complete turn after a 503 `Retry-After`.
+
 <a id="immediate-replica-admission"></a>
 <a id="queued-replica-admission"></a>
 

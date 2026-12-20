@@ -498,7 +498,9 @@ def _serving_cost(record, context, concurrency):
 def _serving_availability(worker, device, limits):
     sample = worker.get("sample") or {}
     room = pool_room(sample)
-    if worker.get("disabled") or not worker.get("lending") or (worker.get("devices_off") or {}).get(device):
+    enabled = not (worker.get("disabled") or not worker.get("lending") or
+                   (worker.get("devices_off") or {}).get(device))
+    if not enabled:
         reason = "worker or device is off or not lending"
     elif any(device in (attempt.get("Devices") or []) for attempt in worker.get("running") or []):
         reason = "device already holds an attempt"
@@ -513,7 +515,8 @@ def _serving_availability(worker, device, limits):
         reason = "waiting for fresh memory headroom above worker reserves"
     else:
         reason = None
-    return dict(ready=reason is None, reason=reason, room_bytes=room, free_cores=sample.get("free_cpus", 0))
+    return dict(enabled=enabled, ready=reason is None, reason=reason,
+                room_bytes=room, free_cores=sample.get("free_cpus", 0))
 
 
 class QualificationStore:
@@ -810,6 +813,21 @@ class QualificationStore:
         return index["generation"], {recipe: record for recipe in recipes
                                      if (record := self.read(recipe))["report"]["schema"] == GRID_SCHEMA}
 
+    def serving_models(self, scope):
+        """Advertise the maximum approved single-card window for each exact model."""
+        index = self._load()
+        models = {}
+        for model, recipes in index["active"].get(scope, {}).items():
+            for recipe in recipes:
+                record = self.read(recipe)
+                candidate = next(c for c in record["manifest"]["candidates"]
+                                 if digest(c) == record["report"]["candidate"])
+                if candidate["cards"] == 1 and _bounded_slots(candidate):
+                    models[model] = max(models.get(model, 0), candidate["window"])
+        if self.generation != index["generation"]:
+            raise Refusal(409, "stale_qualification", "qualification changed during discovery")
+        return models
+
     def eligible(self, scope, model, classes):
         """Intersect published receipts with freshly probed machine and device classes."""
         machines = self.client.status(sections="machines")["machines"]
@@ -834,7 +852,7 @@ class QualificationStore:
         return generation, eligible
 
     def serving_routes(self, scope, model, context, classes, *, project, concurrency=1,
-                       allowed_machines=None, expected=None):
+                       allowed_machines=None, expected=None, machines=None):
         """Rank one model recipe per witnessed card. Availability is advisory.
 
         classes maps (inventory fingerprint, ordered device fingerprints) to a
@@ -857,7 +875,8 @@ class QualificationStore:
         if not recipes:
             raise Refusal(404, "model_not_found", "no approved recipe for this model in this scope")
 
-        machines = self.client.status(sections="machines")["machines"]
+        if machines is None:
+            machines = self.client.status(sections="machines")["machines"]
         workers = {worker["id"]: worker for worker in machines}
         choices = []
         max_context = 0
