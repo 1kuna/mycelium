@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -530,6 +531,19 @@ func (i Inventory) WorkerRevision() string {
 // lane. Installing a compiler for another backend must not erase a pass.
 func (i Inventory) ComparisonFingerprint(v Variant) string {
 	base := i.WorkerRevision()
+	// The same lock can run as an isolated image or as a local
+	// installation. Worker capability selects the implementation.
+	// Eviction alone only changes the cost of preparing it again.
+	if r := v.Environment; base != "" && r != nil && r.ImageKey != "" {
+		key := r.Key
+		if i.IsolatedEnvironmentBuilds == "ready" {
+			key = r.ImageKey
+		} else if r.IsolatedImage() {
+			return "" // capability disappeared after delivery
+		}
+		sum := sha256.Sum256([]byte(key))
+		base += "/env-" + hex.EncodeToString(sum[:])
+	}
 	if base == "" || len(v.Tools) == 0 {
 		return base
 	}
@@ -851,6 +865,48 @@ type EstimateInput struct {
 	Work, MemoryWork          WorkKey
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
+}
+
+// TransferHints combines the reported cache and recent producer outputs
+// for transfer estimates only. Disk admission needs the reported cache.
+func (m *MachineView) TransferHints() map[string]bool {
+	if len(m.Cached) == 0 {
+		return m.RecentInputs
+	}
+	cached := make(map[string]bool, len(m.Cached)+len(m.RecentInputs))
+	maps.Copy(cached, m.RecentInputs)
+	for _, key := range m.Cached {
+		cached[key] = true
+	}
+	return cached
+}
+
+// EstimateInput prices known files even if a model has no declared size.
+// Private staging downloads every key, regardless of shared cache contents.
+func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork}
+	d := j.SetupDisk
+	if !j.PriceInputs || d == nil {
+		return input
+	}
+	input.CompleteSizes = d.UnkeyedCache == 0
+	input.MissingBytes = d.RestoreBytes
+	for _, key := range j.Inputs {
+		size, known := d.Cache[key]
+		if !known {
+			input.CompleteSizes = false
+			continue
+		}
+		if archive, ok := d.ArchiveBytes[key]; ok {
+			size = archive
+		}
+		if !j.Ephemeral && cached[key] {
+			input.CachedBytes = AddBytes(input.CachedBytes, size)
+		} else {
+			input.MissingBytes = AddBytes(input.MissingBytes, size)
+		}
+	}
+	return input
 }
 
 // Estimator answers estimates. Package learn builds it from Observations.

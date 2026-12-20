@@ -101,7 +101,11 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   For trials alone, add `--summary` for just the counts and job IDs on success.
   Failed comparisons still include the full report.
   Inspect `targets` for missing tools, mismatches and measured costs.
-  Each `ready_cost_seconds` estimates time to a result with no queue wait.
+  Each `ready_cost_seconds` estimates time to a result with no queue wait,
+  including setup and transfer of missing inputs. A matched route can
+  lack a price when the worker has no measured setup or transfer rate.
+  See `reason`. Evicting an image changes setup cost. Switching between
+  an isolated image and a local installation requires a new comparison.
   A measured run belongs to the implementation and exact card or shard
   group that matched. Placement also accounts for availability, sharing
   and uncertainty. A single fast trial may still tie another route.

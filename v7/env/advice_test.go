@@ -238,6 +238,68 @@ func TestVerifiedCardCosts(t *testing.T) {
 	t.Run("same model with sharing", func(t *testing.T) { verifiedCardCosts(t, true) })
 }
 
+func TestVerifiedSetupCost(t *testing.T) {
+	view := fleet()
+	view.Machines = view.Machines[:1]
+	m := &view.Machines[0]
+	m.Inventory.Fingerprint, m.Inventory.IsolatedEnvironmentBuilds = "worker", "ready"
+	m.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, LentBytes: 128 << 30}}
+	source := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 400 << 20}
+	data := contract.FileRef{SHA256: strings.Repeat("b", 64), SizeBytes: 200 << 20}
+	m.Cached = []string{contract.FileKey(source)}
+	for _, private := range []bool{false, true} {
+		s := contract.Spec{Project: "p", Class: "experiment", VerifiedOnly: true,
+			Environment: contract.Environment{LockFile: "requirements.txt", Python: "3.12",
+				Files: map[string][]byte{"requirements.txt": []byte("idna==3.10 --hash=sha256:" + strings.Repeat("c", 64))}},
+			Files:     contract.FileManifest{".myce-source.tar": source, "data": data, "copy": data},
+			Reference: contract.FileManifest{"result": {SHA256: strings.Repeat("d", 64)}}}
+		if private {
+			s.WorkerData = contract.WorkerDataEphemeral
+		}
+		variants, err := Variants(s, nil)
+		if err != nil || len(variants) != 1 || variants[0].Environment.ImageKey == "" {
+			t.Fatalf("expected one isolated image: %v %v", variants, err)
+		}
+		v := variants[0]
+		m.Ready = []string{v.Environment.ImageKey}
+		view.Estimator = learn.Build(nil, []contract.Observation{{
+			At: view.At, Work: s.ComparisonWork(), Machine: m.ID, Platform: m.Inventory.Kind,
+			Variant: contract.VariantKeyOn(v, m.Inventory.Kind), Outcome: contract.OutcomeAccepted,
+			Fingerprint: m.Inventory.Fingerprint, Prepared: true, Run: 3 * time.Second,
+			Setup: 2 * time.Second, Staging: time.Second, StagedBytes: 100 << 20,
+			Comparison: contract.Comparison{Matched: true, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
+		}}, view.At)
+		body, _ := json.Marshal(resolveRequest{Spec: s})
+		resolve := func() ResolveTarget {
+			t.Helper()
+			raw, err := Resolve(t.Context(), body, view)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw.(ResolveReport).Targets[0]
+		}
+		want := 6.0 // 3s run + 1s prepared launch + 2s missing data, once
+		if private {
+			want += 4 // must also fetch the source archive
+		}
+		target := resolve()
+		if !target.Eligible || target.ReadyCost == nil || *target.ReadyCost != want {
+			t.Errorf("private=%t: expected %gs from current files and prepared image, got %+v", private, want, target)
+		}
+		m.Ready = nil
+		cold := resolve()
+		if !cold.Eligible || cold.Comparison != "matched" || cold.ReadyCost != nil || !strings.Contains(cold.Reason, "setup") {
+			t.Errorf("an eviction affects setup cost, not correctness: %+v", cold)
+		}
+		m.Inventory.IsolatedEnvironmentBuilds = "unavailable"
+		changed := resolve()
+		if changed.Eligible || changed.Comparison != "unverified" || changed.Revision == target.Revision {
+			t.Errorf("a different preparation inherited the image trial: %+v", changed)
+		}
+		m.Inventory.IsolatedEnvironmentBuilds = "ready"
+	}
+}
+
 func verifiedCardCosts(t *testing.T, shared bool) {
 	view := fleet()
 	view.Machines = view.Machines[:1]

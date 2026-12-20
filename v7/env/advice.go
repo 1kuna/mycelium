@@ -93,16 +93,26 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	job := previewJob(s)
 	if len(s.Reference) != 0 {
 		job.Work = s.ComparisonWork()
+		job.Inputs = contract.InputKeys(s.Files, s.SharedInputs, s.ModelSnapshots)
+		job.PriceInputs = len(job.Inputs) > 0
 		report.ReferenceChecked = true
 	}
 	for _, m := range v.Machines {
 		listed := false
+		var input contract.EstimateInput
+		if report.ReferenceChecked {
+			var cached map[string]bool
+			if job.PriceInputs && !job.Ephemeral {
+				cached = m.TransferHints()
+			}
+			input = job.EstimateInput(cached)
+		}
 		for _, vt := range variants {
 			if !offers(m, vt.Target) {
 				continue
 			}
 			if report.ReferenceChecked {
-				report.compare(s, job, m, vt, v)
+				report.compare(s.VerifiedOnly, job, m, vt, v, input)
 				listed = true
 				continue
 			}
@@ -134,10 +144,10 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	return report, nil
 }
 
-func (report *ResolveReport) compare(s contract.Spec, job contract.JobView, m contract.MachineView, vt contract.Variant, view contract.View) {
+func (report *ResolveReport) compare(verifiedOnly bool, job contract.JobView, m contract.MachineView, vt contract.Variant, view contract.View, input contract.EstimateInput) {
 	var estimate contract.Estimate
 	if view.Estimator != nil {
-		estimate = view.Estimator.Estimate(contract.EstimateInput{Work: job.Work}, vt, m)
+		estimate = view.Estimator.Estimate(input, vt.ForInventory(m.Inventory), m)
 	}
 	t := concrete(vt.Target, m)
 	for _, devices := range comparisonTargets(m, vt, job, estimate) {
@@ -162,14 +172,23 @@ func (report *ResolveReport) compare(s contract.Spec, job contract.JobView, m co
 		}
 		if evidence.Matched {
 			target.Comparison = "matched"
-			if cost := estimate.OnDevices(devices).T(0); cost != contract.Unknown {
+			current := estimate.OnDevices(devices)
+			if cost := current.T(0); cost != contract.Unknown {
 				seconds := cost.Seconds()
 				target.ReadyCost = &seconds
+			} else if ok {
+				if current.Setup == contract.Unknown {
+					target.Reason += ", setup cost unknown for current inputs and environment"
+				} else {
+					target.Reason += ", no measured run time"
+				}
 			}
 		} else if evidence.Fingerprint != "" {
 			target.Comparison = "mismatch"
 		}
-		if why := evidence.Blocker(s.VerifiedOnly); why != "" && ok {
+		// StaticFit sees hardware only. Check the exact card group's
+		// comparison here, after selecting it from the measured routes.
+		if why := evidence.Blocker(verifiedOnly); why != "" && ok {
 			target.Eligible, target.Reason = false, why
 		}
 		report.Targets = append(report.Targets, target)

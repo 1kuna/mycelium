@@ -360,6 +360,21 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	if p := plan.New().Plan(s); len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
 		t.Fatalf("expected faster launch despite missing input: %+v", p.Starts)
 	}
+	// On isolated builders, only the image key is warm. A stale
+	// non-isolated environment must not hide a missing build.
+	image := v
+	image.Environment = &contract.EnvironmentRecipe{Key: "plain", ImageKey: "image"}
+	warm := contract.Snapshot{Jobs: []contract.JobView{j}, Machines: []contract.MachineView{a}}
+	warm.Jobs[0].Variants = []contract.Variant{image}
+	warm.Machines[0].Inventory.IsolatedEnvironmentBuilds = "ready"
+	for _, key := range []string{"image", "plain"} {
+		warm.Machines[0].Ready = []string{key}
+		fillEstimates(&warm, learn.Build(nil, launches[:1], t0))
+		got := warm.Jobs[0].Estimates[contract.RouteKey{Machine: "a"}].Setup
+		if key == "image" && got != 101*time.Second || key == "plain" && got != contract.Unknown {
+			t.Errorf("ready %s: setup %v", key, got)
+		}
+	}
 	s.Jobs[0].Inputs = append(j.Inputs, "unsized-model")
 	fillEstimates(&s, learn.Build(nil, history, t0))
 	if got := s.Jobs[0].Estimates[contract.RouteKey{Machine: "a"}].Setup; got != 100*time.Second {
@@ -381,7 +396,7 @@ func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
 	}}
 	j := contract.JobView{Inputs: inputKeys(source), PriceInputs: true}
 	setDisk(&j, source)
-	if got := estimateInput(&j, nil).MissingBytes; got != 100 {
+	if got := j.EstimateInput(nil).MissingBytes; got != 100 {
 		t.Fatalf("archive transfer includes expansion: %d", got)
 	}
 	// The prewarm stage embeds SetupDisk in the committed plan. Pricing

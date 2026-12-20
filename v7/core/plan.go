@@ -538,34 +538,6 @@ func coreReason(j *store.Job) *contract.Reason {
 	return nil
 }
 
-// Use the known part of the manifest even if a model has no declared size.
-// Private staging downloads every key, regardless of shared cache contents.
-func estimateInput(j *contract.JobView, cached map[string]bool) contract.EstimateInput {
-	input := contract.EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork}
-	d := j.SetupDisk
-	if !j.PriceInputs || d == nil {
-		return input
-	}
-	input.CompleteSizes = d.UnkeyedCache == 0
-	input.MissingBytes = d.RestoreBytes
-	for _, key := range j.Inputs {
-		size, known := d.Cache[key]
-		if !known {
-			input.CompleteSizes = false
-			continue
-		}
-		if archive, ok := d.ArchiveBytes[key]; ok {
-			size = archive
-		}
-		if !j.Ephemeral && cached[key] {
-			input.CachedBytes = contract.AddBytes(input.CachedBytes, size)
-		} else {
-			input.MissingBytes = contract.AddBytes(input.MissingBytes, size)
-		}
-	}
-	return input
-}
-
 // fillEstimates asks the estimator about every route.
 func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	for i := range s.Jobs {
@@ -575,15 +547,14 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 		var cached map[string]bool
 		for i := range s.Jobs {
 			j := &s.Jobs[i]
-			if cached == nil && j.PriceInputs && !j.Ephemeral && (len(m.Cached) > 0 || len(m.RecentInputs) > 0) {
-				cached = make(map[string]bool, len(m.Cached)+len(m.RecentInputs))
-				maps.Copy(cached, m.RecentInputs)
-				for _, key := range m.Cached {
-					cached[key] = true
-				}
+			if cached == nil && j.PriceInputs && !j.Ephemeral {
+				cached = m.TransferHints()
 			}
-			input := estimateInput(j, cached)
+			input := j.EstimateInput(cached)
 			for vi, v := range j.Variants {
+				if !j.LegacyPlan && (v.Environment != nil || len(v.SidecarEnvironments) > 0) {
+					v = v.ForInventory(m.Inventory)
+				}
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(input, v, m)
 			}
 		}
