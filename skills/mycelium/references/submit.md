@@ -17,7 +17,9 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   tools, Python and Node imports, network hints and native builds from the command
   and frozen source. Python discovery follows interpreter flags such as
   `python3 -u measure.py` and checks the exported entry point for a local
-  `python3 -m package.module`. For `node --enable-source-maps app.mjs`,
+  `python3 -m package.module`. Use `python3 .` or `python3 DIR` to run that
+  directory's `__main__.py`. With `-m`, a package with `__init__.py` takes
+  precedence over a same-named script. For `node --enable-source-maps app.mjs`,
   the CLI checks the exported script and reports package names from literal
   imports and `require` calls. For `node .` or `node DIR` it checks the
   package's `main` or default index file in the exported tree.

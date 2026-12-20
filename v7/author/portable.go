@@ -342,7 +342,7 @@ func nodeEntry(name, archive string, files map[string]bool, inputs map[string]st
 
 // Installed modules can come from the environment. For project modules,
 // check the committed tree so export-ignore cannot hide a missing entry.
-func (pl *plan) moduleFile(ctx context.Context, module string) (string, error) {
+func (pl *plan) moduleFile(ctx context.Context, module string, present func(string) bool) (string, error) {
 	base := strings.ReplaceAll(module, ".", "/")
 	script, main, init := base+".py", base+"/__main__.py", base+"/__init__.py"
 	files, err := git(ctx, pl.root, "--literal-pathspecs", "ls-tree", "--name-only", "-z", pl.Source.Git,
@@ -351,27 +351,43 @@ func (pl *plan) moduleFile(ctx context.Context, module string) (string, error) {
 		return "", errors.New("cannot identify the committed Python module")
 	}
 	names := strings.Split(string(files), "\x00")
-	if slices.Contains(names, main) && (slices.Contains(names, init) || !slices.Contains(names, script)) {
+	// An ordinary package wins over a sibling module. A namespace
+	// directory without __init__.py loses to that module.
+	if slices.Contains(names, init) && !present(init) {
+		return "", fmt.Errorf("%s missing from frozen source, check Python package export rules", init)
+	}
+	if present(init) {
 		return main, nil
 	}
-	if slices.Contains(names, script) {
+	if slices.Contains(names, script) || present(script) {
 		return script, nil
+	}
+	if slices.Contains(names, main) || present(main) {
+		return main, nil
 	}
 	return "", nil
 }
 
 // Stop at the interpreter entry point. Later arguments belong to the
 // program, and an unknown switch might consume the next argument.
-func (pl *plan) pythonSource(ctx context.Context, args []string, imports map[string]bool) (string, error) {
+func (pl *plan) pythonSource(ctx context.Context, args []string, imports map[string]bool, present func(string) bool) (string, error) {
 	local := true
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
-		if arg == "--" && len(args) > 0 {
-			return args[0], nil
-		}
-		if !strings.HasPrefix(arg, "-") {
-			return arg, nil
+		if !strings.HasPrefix(arg, "-") || arg == "--" && len(args) > 0 {
+			if arg == "--" {
+				arg = args[0]
+			}
+			if arg == "" || arg == "-" {
+				return "", nil
+			}
+			file := path.Clean(strings.ReplaceAll(arg, "\\", "/"))
+			main := path.Join(file, "__main__.py")
+			if file == "." || strings.HasSuffix(arg, "/") || present(main) {
+				return main, nil
+			}
+			return file, nil
 		}
 		flags := arg[1:]
 		opt := strings.TrimLeft(flags, "bBdEiIOPqRsStuvx")
@@ -401,7 +417,7 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, imports map[str
 			if !local {
 				return "", nil
 			}
-			return pl.moduleFile(ctx, module)
+			return pl.moduleFile(ctx, module, present)
 		default:
 			return "", nil
 		}
@@ -422,7 +438,10 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		name = cmd[0]
 	} else if cmd[0] == "python" || cmd[0] == "python3" {
 		var err error
-		name, err = pl.pythonSource(ctx, cmd[1:], imports)
+		name, err = pl.pythonSource(ctx, cmd[1:], imports, func(file string) bool {
+			_, staged := s.Inputs[file]
+			return staged || files[file]
+		})
 		if err != nil {
 			return err
 		}

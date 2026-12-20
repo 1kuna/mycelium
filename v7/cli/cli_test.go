@@ -896,11 +896,22 @@ func TestPortableCommand(t *testing.T) {
 	if err := os.WriteFile("measure.py", []byte("from math import sqrt\nprint(42)"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir("analysis", 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile("analysis/__main__.py", []byte("import os, sys as system\nurl = 'https://example.org'"), 0644); err != nil {
-		t.Fatal(err)
+	for file, src := range map[string]string{
+		"__main__.py":          "import decimal",
+		"analysis/__main__.py": "import os, sys as system\nurl = 'https://example.org'",
+		"dual.py":              "import random",
+		"dual/__init__.py":     "",              // The package shadows dual.py even without __main__.
+		"measure/__main__.py":  "import random", // A namespace directory loses to measure.py.
+		"hidden/__init__.py":   "",
+		"hidden/__main__.py":   "import random",
+		"hidden.py":            "import decimal",
+	} {
+		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Linux arm64 executable header. Neither resolution nor submission
 	// should try executing this file on the submitting machine.
@@ -910,14 +921,14 @@ func TestPortableCommand(t *testing.T) {
 	if err := os.WriteFile("worker", header, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(".gitattributes", []byte("excluded.py export-ignore\n"), 0644); err != nil {
+	if err := os.WriteFile(".gitattributes", []byte("excluded.py export-ignore\nhidden/__init__.py export-ignore\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile("excluded.py", []byte("raise Exception()"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	commitProject(t, dir)
-	for _, args := range [][]string{{"excluded.py"}, {"-u", "-W", "ignore", "--", "excluded.py"}, {"-m", "excluded"}} {
+	for _, args := range [][]string{{"excluded.py"}, {"-u", "-W", "ignore", "--", "excluded.py"}, {"-m", "excluded"}, {"-m", "dual"}, {"-m", "hidden"}} {
 		cmd := append([]string{"run", "--portable", "--", "python3"}, args...)
 		if _, diagnostic, code := runCLI(t, url, "", cmd...); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
 			t.Fatalf("excluded script %v: %d %q", args, code, diagnostic)
@@ -984,6 +995,8 @@ func TestPortableCommand(t *testing.T) {
 		{[]string{"-Iu", "-X", "dev", "-Wignore", "./measure.py"}, []string{"measure.py"}, []string{"math"}, false},
 		{[]string{"-m", "measure"}, []string{"measure.py"}, []string{"math", "measure"}, false},
 		{[]string{"-um", "analysis"}, []string{"analysis/__main__.py"}, []string{"analysis", "os", "sys"}, true},
+		{[]string{"analysis/"}, []string{"analysis/__main__.py"}, []string{"os", "sys"}, true},
+		{[]string{"-u", "--", "."}, []string{"__main__.py"}, []string{"decimal"}, false},
 		{[]string{"-m", "pytest", "missing.py"}, nil, []string{"pytest"}, false},
 		{[]string{"-I", "-m", "excluded"}, nil, []string{"excluded"}, false},
 		{[]string{"-u", "-c", "print(42)", "missing.py"}, nil, nil, false},
