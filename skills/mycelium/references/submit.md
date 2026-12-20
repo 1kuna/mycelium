@@ -154,7 +154,8 @@ them in `needs.tools` so placement skips machines without them. For exact
 versions, use a lock. `myce init` picks up `pixi.lock` or `uv.lock`.
 
 Entries resolve `lock_file` from the project root (the folder holding
-`.mycelium/`). For `myce submit`, place it beside the job file or in a
+`.mycelium/`). For `myce submit` or Python `client.submit(Path("job.yaml"))`,
+place it beside the job file or in a
 subdirectory, even when `--files-from` points elsewhere. Mycelium freezes
 the lock and its companions (`pixi.toml`, `pyproject.toml` or `package.json`)
 into the job, so later edits need a new run. Each file is limited to 1 MiB.

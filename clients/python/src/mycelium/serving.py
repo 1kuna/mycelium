@@ -1,7 +1,6 @@
 """Project-owned HTTPS endpoint for on-demand chat."""
 import argparse
 import asyncio
-import base64
 import contextlib
 import hashlib
 import hmac
@@ -20,7 +19,7 @@ from aiohttp import web, WSMsgType
 
 from .checkpoint import _atomic_local
 from .gguf import Refusal
-from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL
+from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL, environment_files
 from .relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, TURN_REFUSALS
 
 
@@ -1356,19 +1355,6 @@ async def answer_turn(request, body, pool, child, replica, workflow, *, context=
 def prepare(client, path, origin, cert, relay_key):
     job = json.loads(path.read_text())
     return stage(client, job, path.parent, origin, cert, relay_key)
-
-
-def environment_files(environment, directory):
-    if environment.get("lock_file") and "files" not in environment:
-        lock = directory / environment["lock_file"]
-        names = {
-            "uv.lock": ("uv.lock", "pyproject.toml"),
-            "pyproject.toml": ("uv.lock", "pyproject.toml"),
-            "pixi.lock": ("pixi.lock", "pixi.toml"),
-        }.get(lock.name, (lock.name,))
-        environment["files"] = {
-            name: base64.b64encode((lock.parent / name).read_bytes()).decode() for name in names
-        }
 
 
 def stage(client, job, directory, origin, cert, relay_key, *, relay=True, qualified=False):

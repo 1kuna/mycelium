@@ -11,9 +11,9 @@ import tempfile
 
 from aiohttp import web
 
-from .client import ModelNotLoadedError
+from .client import ModelNotLoadedError, environment_files
 from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project
-from .serving import (DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize, environment_files,
+from .serving import (DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize,
                       drain_engines, error, handle_errors, maintain, reconcile_status, residency, restore, serve, stage,
                       targets, workflow_control, workflow_routes)
 

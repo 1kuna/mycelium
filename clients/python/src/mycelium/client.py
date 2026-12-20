@@ -359,6 +359,42 @@ def _local_name(name: str) -> bool:
         part not in {"", ".", ".."} for part in name.split("/"))
 
 
+def environment_files(environment, directory):
+    """Freeze only the lock and its known companions beside a local job file."""
+    if not isinstance(environment, dict) or not environment.get("lock_file") or "files" in environment:
+        return
+    if not isinstance(environment["lock_file"], str):
+        raise ValueError("environment.lock_file must be a relative path")
+    lock = Path(environment["lock_file"])
+    names = {
+        "requirements.txt": ("requirements.txt",),
+        "pylock.toml": ("pylock.toml",),
+        "uv.lock": ("uv.lock", "pyproject.toml"),
+        "pyproject.toml": ("uv.lock", "pyproject.toml"),
+        "pixi.lock": ("pixi.lock", "pixi.toml"),
+        "package-lock.json": ("package-lock.json", "package.json"),
+    }.get(lock.name)
+    if not names or lock.anchor or ".." in lock.parts:
+        raise ValueError("environment.lock_file must name a supported lock inside the job directory")
+    root = directory.resolve(strict=True)
+    folder = (root / lock.parent).resolve(strict=True)
+    if not folder.is_relative_to(root):
+        raise ValueError("environment.lock_file must stay inside the job directory")
+    if lock.name == "package-lock.json" and any((folder / n).exists() for n in ("pixi.lock", "pixi.toml")):
+        names += ("pixi.lock", "pixi.toml")
+    files = {}
+    for name in names:
+        path = (folder / name).resolve(strict=True)
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError(f"environment.lock_file requires a regular {name} inside the job directory")
+        with path.open("rb") as f:
+            data = f.read((1 << 20) + 1)
+        if len(data) > 1 << 20:
+            raise ValueError(f"environment.lock_file {name} exceeds 1 MiB")
+        files[name] = base64.b64encode(data).decode("ascii")
+    environment["files"] = files
+
+
 def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(dict(spec))
     needs = result.get("needs", {})
@@ -823,7 +859,7 @@ class Client:
     def submit_yaml(self, source: str | Path, *, timeout: float | None = None,
                     notify: str | None = None, replicas: int | None = None,
                     queue_replicas: bool = False) -> dict[str, Any]:
-        """Load YAML safely. Pass Path for a file, str for YAML text."""
+        """Pass Path to freeze locks next to the job file, or str for self-contained YAML text."""
         try:
             import yaml
         except ImportError:
@@ -832,6 +868,13 @@ class Client:
         job = yaml.safe_load(text)
         if not isinstance(job, Mapping):
             raise ValueError("job YAML must contain one mapping")
+        if isinstance(source, Path):
+            if isinstance(pipeline := job.get("pipeline"), dict):
+                for stage in pipeline.get("stages", []):
+                    if isinstance(stage, dict) and isinstance(stage.get("job"), dict):
+                        environment_files(stage["job"].get("environment"), source.parent)
+            else:
+                environment_files(job.get("environment"), source.parent)
         return self.submit({**job, "authoring_origin": "job_spec"}, timeout=timeout, notify=notify,
                            replicas=replicas, queue_replicas=queue_replicas)
 

@@ -1,3 +1,4 @@
+import base64
 import os
 import subprocess
 import tempfile
@@ -20,6 +21,39 @@ class AuthoringOriginTests(unittest.TestCase):
         self.assertEqual(call.call_args.args[2]["authoring_origin"], "job_spec")
         self.assertEqual(call.call_args.args[1], "/api/jobs/notify")
         self.assertEqual(call.call_args.kwargs["headers"], {"X-Myce-Completion-Target": "orch"})
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(client, "_call", return_value={"id": "job"}) as call:
+            path = Path(folder) / "project" / "job.yaml"
+            path.parent.mkdir()
+            locked = "environment: {lock_file: env/uv.lock, python: '3.12'}"
+            path.write_text(locked)
+            env = path.parent / "env"
+            env.mkdir()
+            (env / "uv.lock").write_bytes(b"version = 1\n")
+            with self.assertRaisesRegex(FileNotFoundError, "pyproject.toml"):
+                client.submit(path)
+            (env / "pyproject.toml").write_bytes(b"[project]\n")
+            for invalid in ("../uv.lock", "env/unrelated.txt"):
+                path.write_text(locked.replace("env/uv.lock", invalid))
+                with self.assertRaisesRegex(ValueError, "lock_file"):
+                    client.submit(path)
+            if os.name != "nt":
+                (path.parent / "outside").symlink_to(folder, target_is_directory=True)
+                path.write_text(locked.replace("env/uv.lock", "outside/uv.lock"))
+                with self.assertRaisesRegex(ValueError, "lock_file"):
+                    client.submit(path)
+            call.assert_not_called()
+            for prefix in ("", "pipeline:\n  stages:\n    - job:\n        "):
+                path.write_text(prefix + locked)
+                client.submit(path)
+                spec = call.call_args.args[2]
+                if prefix:
+                    spec = spec["pipeline"]["stages"][0]["job"]
+                files = spec["environment"]["files"]
+                self.assertEqual({n: base64.b64decode(b) for n, b in files.items()},
+                                 {"uv.lock": b"version = 1\n", "pyproject.toml": b"[project]\n"})
+            client.submit(locked)
+            self.assertNotIn("files", call.call_args.args[2]["environment"])
 
         with tempfile.TemporaryDirectory() as folder:
             with patch.object(client, "submit_and_wait", return_value={

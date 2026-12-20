@@ -133,6 +133,10 @@ assert result["state"] == "succeeded", result.get("reason")
 client.download_results(job["id"], "accepted")  # verified {name: path}
 ```
 
+When you pass a `Path`, the client reads each job or pipeline stage's
+`environment.lock_file` and its companions relative to the YAML file.
+Mappings and YAML strings must carry their own environment files.
+
 - For [shared chat](../../docs/services.md#readiness), send the model name
   to `POST /v1/chat/completions`. Mycelium loads the model on demand. On
   HTTP 503 `not_ready`, wait the `Retry-After` interval and retry the full turn.
