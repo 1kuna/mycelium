@@ -700,6 +700,36 @@ func TestConcurrentStageRepairsCorruptShard(t *testing.T) {
 		t.Fatalf("lost good kept copy %v, %v", got, err)
 	}
 	stage(0)
+
+	// On a volume without hard links, keeping the shard moves the
+	// only local copy. It must still stage when the source is offline.
+	cache = t.TempDir()
+	sw := NewSweeper(0).(*sweeper)
+	s = NewStager(cache, "", offlineTransfer{}, sw)
+	s.link = func(string, string) error { return errors.ErrUnsupported }
+	k := s.Keep(lent)
+	data[0] ^= 1
+	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), data)
+	if err := k.fetch(t.Context(), ref); err != nil {
+		t.Fatal(err)
+	}
+	disk := sw.disk
+	sw.disk = func(string) (uint64, uint64, error) { return 0, 1000 * gib, nil }
+	_, err := s.Stage(t.Context(), job, t.TempDir())
+	if cause, ok := CauseOf(err); !ok || cause.Class != "storage_full" || len(s.Entries()) != 0 || len(sw.reserved) != 0 {
+		t.Fatalf("unbudgeted local copy or wrong refusal: %v, %v", cause, err)
+	}
+	sw.disk = disk
+	stage(0)
+	if len(k.Entries()) != 1 || len(s.Entries()) != 1 {
+		t.Fatal("separate kept and cache copies must both be charged")
+	}
+}
+
+type offlineTransfer struct{ contract.Transfer }
+
+func (offlineTransfer) Get(context.Context, contract.FileRef, string) error {
+	return errors.New("source is offline")
 }
 
 // The acceptance for #3378: a waiting job's inputs fetched ahead of its

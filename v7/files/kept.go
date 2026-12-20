@@ -212,7 +212,7 @@ func (k *Keeper) fetch(ctx context.Context, ref contract.FileRef) error {
 	}
 	// Only publication races a drop. Keep the reader scan, transfer
 	// and directory sync outside the critical section.
-	if err := k.publish(ctx, cached, kept, os.Link); err != nil {
+	if err := k.publish(ctx, cached, kept, k.s.link); err != nil {
 		if ctx.Err() != nil || k.s.inUse(key) {
 			return err
 		}

@@ -48,6 +48,7 @@ type Stager struct {
 	sweep   contract.Sweeper
 	hub     hub
 	moved   *meter
+	link    func(string, string) error
 
 	evictions atomic.Uint64
 	staging   sync.RWMutex
@@ -77,7 +78,7 @@ func WithHub(endpoint, tokenFile string, hc *http.Client) StagerOption {
 // inputs under nasRoot ("" = no NAS). It registers its cache with the sweep.
 func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper, opts ...StagerOption) *Stager {
 	moved := meterOf(t)
-	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*semaphore.Weighted{}, moved: moved,
+	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*semaphore.Weighted{}, moved: moved, link: os.Link,
 		hub: hub{idle: maxRetransmit, endpoint: defaultHub, hc: http.DefaultClient, moved: moved}}
 	for _, o := range opts {
 		o(st)
@@ -580,12 +581,30 @@ func (s *Stager) verifiedFile(ctx context.Context, name string, ref contract.Fil
 // A kept copy can outlive eviction of the cache link. Use the ordinary
 // cache name to pin it for the reader even if the queue drops its copy.
 func (s *Stager) cachedFile(ctx context.Context, path string, ref contract.FileRef) (bool, error) {
-	if ok, err := s.verifiedFile(ctx, path, ref); ok || err != nil {
+	if ok, err := s.verifiedFile(ctx, path, ref); s.private || ok || err != nil {
 		return ok, err
 	}
 	kept := keptPath(s.root, ref.SHA256)
-	ok, err := s.verifiedFile(ctx, kept, ref)
-	return ok && os.Link(kept, path) == nil, err
+	if ok, err := s.verifiedFile(ctx, kept, ref); !ok || err != nil {
+		return false, err
+	}
+	if s.link(kept, path) == nil {
+		return true, nil
+	}
+	// A volume without hard links needs room for a separate cache
+	// entry. Pin the source before admission in case a drop follows.
+	f, err := os.Open(kept)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	err = s.installFile(ctx, ref, path, func(dest string) error {
+		return copyVerifiedFile(contextReader{ctx, f}, dest, ref)
+	})
+	return err == nil, err
 }
 
 // file returns the cached file for ref, fetching it on a miss.
@@ -609,6 +628,9 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 		}
 		if ctx.Err() != nil {
 			return "", 0, ctx.Err()
+		}
+		if _, typed := CauseOf(err); typed {
+			return "", 0, err
 		}
 		return "", 0, fail("input_staging", "io_error", "", err)
 	} else if ok {
