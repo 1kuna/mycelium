@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log"
 	"maps"
@@ -1769,12 +1768,18 @@ func (w *worker) settlePrivateInstall(a *attempt) bool {
 	if a.dirs.Root == "" {
 		return true
 	}
+	var replayGrant time.Time
+	w.mu.Lock()
+	if a.replay && a.rec.PrivateData && a.rec.Ref == a.ref && a.rec.Custody == nil && a.rec.StartedAt.IsZero() {
+		replayGrant = a.rec.Granted
+	}
+	w.mu.Unlock()
 	return w.retryCustody(a, func() error {
-		if err := env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard); err != nil {
+		if err := env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, replayGrant); err != nil {
 			return err
 		}
 		if npmRecipe(&a.launch) != nil {
-			return env.SettlePrivateBuilds(w.ctx, privateNPMRoot(a.dirs), w.cfg.Runner, io.Discard)
+			return env.SettlePrivateBuilds(w.ctx, privateNPMRoot(a.dirs), w.cfg.Runner, replayGrant)
 		}
 		return nil
 	})

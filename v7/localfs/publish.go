@@ -6,6 +6,17 @@ import (
 	"path/filepath"
 )
 
+// WriteDurable publishes private data and persists the directory entry before
+// the caller releases a process that depends on this record for recovery.
+func WriteDurable(path string, data []byte) error {
+	return PublishTemp(path, filepath.Base(path)+".tmp-", func(f *os.File) error {
+		if _, err := f.Write(data); err != nil {
+			return err
+		}
+		return f.Sync()
+	}, RenameDurable)
+}
+
 // PublishTemp stages a file next to path and calls publish after write and
 // close succeed. The caller supplies any file sync, metadata changes, and
 // rename or link policy. The destination's parent must already exist.

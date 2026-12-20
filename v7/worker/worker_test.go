@@ -2185,6 +2185,19 @@ func testRestartResumesAdoptedLog(t *testing.T, legacy bool) {
 	}
 }
 
+type installerRecoveryRunner struct {
+	*fakeRunner
+	step    string
+	grant   time.Time
+	proved  atomic.Bool
+	checked atomic.Bool
+}
+
+func (r *installerRecoveryRunner) PriorBootBuildExited(_ context.Context, step string, grant time.Time) bool {
+	r.checked.Store(true)
+	return step == r.step && grant.Equal(r.grant) && r.proved.Load()
+}
+
 func TestRestartReplaysPrivateAttemptWithoutLegacyInstallerLogs(t *testing.T) {
 	h := newHarness(t)
 	h.cycle()
@@ -2205,9 +2218,29 @@ func TestRestartReplaysPrivateAttemptWithoutLegacyInstallerLogs(t *testing.T) {
 	if err := writeRecord(h.root, rec); err != nil {
 		t.Fatal(err)
 	}
-	h.restart()
+	step := filepath.Join(privateEnvironmentRoot(dirs), "envs-v2", strings.Repeat("a", 64), ".myce-build-step.json")
+	if err := os.MkdirAll(filepath.Dir(step), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(step, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.stop()
+	h.w.wg.Wait()
+	proof := &installerRecoveryRunner{fakeRunner: h.runner, step: step, grant: rec.Granted}
+	cfg := h.config()
+	cfg.Runner = proof
+	h.bootWith(cfg)
 	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.until(proof.checked.Load, true)
+	if _, err := os.Stat(step); err != nil || h.runner.count() != 0 {
+		t.Fatalf("replayed or cleared an unverified installer: %v", err)
+	}
+	proof.proved.Store(true)
+	h.until(h.phase(ref1, contract.PhaseRunning), true)
+	if _, err := os.Stat(step); !os.IsNotExist(err) || h.runner.count() != 1 {
+		t.Fatalf("installer journal after proven exit: %v, starts %d", err, h.runner.count())
+	}
 	if data, err := os.ReadFile(logPath); err != nil || !strings.HasPrefix(string(data), private) {
 		t.Fatalf("old bytes were not preserved locally: %q, %v", data, err)
 	}

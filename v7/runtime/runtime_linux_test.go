@@ -281,6 +281,62 @@ func TestLegacyReleaseCgroupProof(t *testing.T) {
 	}
 }
 
+func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
+	groups, root := t.TempDir(), t.TempDir()
+	grant := time.Now().Add(-time.Minute)
+	step := filepath.Join(root, ".myce-build-step.json")
+	if err := os.WriteFile(step, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := plan{Ref: contract.AttemptRef{Job: "env-ABCD1234"}, Dirs: contract.AttemptDirs{Root: root, Work: root}, KernelGroup: true}
+	writePlan := func() {
+		t.Helper()
+		b, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(planPath(root), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePlan()
+	r := &Runner{}
+	boot := time.Now().Add(time.Minute)
+	check := func(want bool) {
+		t.Helper()
+		if got := r.priorBuildExited(t.Context(), groups, step, grant, boot); got != want {
+			t.Fatalf("exit proof = %v, want %v", got, want)
+		}
+	}
+	check(true)
+	if r.priorBuildExited(t.Context(), groups, step, grant, grant.Add(time.Second)) {
+		t.Fatal("accepted a same-boot journal")
+	}
+	group := filepath.Join(groups, "old-slice", attemptCgroup(p.Ref))
+	if err := os.MkdirAll(group, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"1", "unknown", "0"} {
+		if err := os.WriteFile(filepath.Join(group, "cgroup.events"), []byte("populated "+state+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(state == "0")
+	}
+	p.KernelGroup = false
+	writePlan()
+	check(false)
+	p.KernelGroup = true
+	p.Dirs.Root = t.TempDir()
+	writePlan()
+	check(false)
+	p.Dirs.Root = root
+	writePlan()
+	if err := os.WriteFile(step, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
 func TestAttemptInheritsOOMScore(t *testing.T) {
 	for _, score := range []int{500, 1000} {
 		t.Run(strconv.Itoa(score), func(t *testing.T) {

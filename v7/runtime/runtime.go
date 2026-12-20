@@ -38,6 +38,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -205,7 +206,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	data, err := json.Marshal(p)
 	if err == nil {
-		err = writeFileAtomic(planPath(s.Dirs.Root), data)
+		err = localfs.WriteDurable(planPath(s.Dirs.Root), data)
 	}
 	if err == nil && p.Policy.JobUser != "" {
 		err = grantLaunchPlan(p)

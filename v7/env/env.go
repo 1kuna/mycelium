@@ -1268,7 +1268,7 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 		spec.Record = func(c contract.Custody) error {
 			b, err := json.Marshal(c)
 			if err == nil {
-				err = writeFile(custody, b)
+				err = localfs.WriteDurable(custody, b)
 			}
 			if err == nil && admit != nil {
 				err = admit(c)

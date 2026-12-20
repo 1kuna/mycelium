@@ -172,9 +172,14 @@ func (c *Cache) buildInactive(dir string) bool {
 	return stepExited(dir, inspect)
 }
 
+var errEmptyBuildCustody = errors.New("environment build custody is empty")
+
 func readBuildCustody(dir string) (contract.Custody, error) {
 	var custody contract.Custody
 	b, err := os.ReadFile(filepath.Join(dir, stepFile))
+	if err == nil && len(b) == 0 {
+		return custody, errEmptyBuildCustody
+	}
 	if err == nil && (json.Unmarshal(b, &custody) != nil || custody.Dirs.Root != dir) {
 		err = errors.New("environment build custody is unreadable or names another directory")
 	}

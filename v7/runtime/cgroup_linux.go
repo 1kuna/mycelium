@@ -3,6 +3,7 @@ package runtime
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -291,6 +292,49 @@ func (r *Runner) LegacyQualificationExited(ctx context.Context, root string) boo
 	group := attemptCgroup(ref)
 	groups := map[string]bool{group: true}
 	_, err = scanLegacyCgroups(ctx, cgroupRoot, groups)
+	return err == nil && groups[group]
+}
+
+// PriorBootBuildExited verifies an installer whose journal lost its contents
+// before a reboot. Timestamps alone cannot prove exit. The surviving plan must
+// identify a kernel-contained installer, and its group must be empty everywhere.
+func (r *Runner) PriorBootBuildExited(ctx context.Context, step string, grant time.Time) bool {
+	var info unix.Sysinfo_t
+	if r.checkManagedCgroup() != nil || unix.Sysinfo(&info) != nil || info.Uptime <= 0 {
+		return false
+	}
+	boot := time.Now().Add(-time.Duration(info.Uptime+1) * time.Second)
+	return r.priorBuildExited(ctx, cgroupRoot, step, grant, boot)
+}
+
+func (r *Runner) priorBuildExited(ctx context.Context, groupsRoot, step string, grant, boot time.Time) bool {
+	root := filepath.Dir(step)
+	if path, err := filepath.EvalSymlinks(root); err != nil || path != root || grant.IsZero() || !grant.Before(boot) {
+		return false
+	}
+	for _, path := range []string{step, planPath(root)} {
+		var st unix.Stat_t
+		if unix.Lstat(path, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG ||
+			st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Mode&0o022 != 0 || path == step && st.Size != 0 {
+			return false
+		}
+		changed := time.Unix(st.Ctim.Unix())
+		if changed.Before(grant) || !changed.Before(boot) {
+			return false
+		}
+	}
+	data, err := os.ReadFile(planPath(root))
+	var p plan
+	if err != nil || json.Unmarshal(data, &p) != nil || !p.KernelGroup || p.Dirs.Root != root ||
+		p.Dirs.Work != root || p.Ref.Attempt != 0 || !strings.HasPrefix(p.Ref.Job, "env-") || unsafeName.MatchString(p.Ref.Job) {
+		return false
+	}
+	if err := r.OverlayViewsIdle(root); err != nil {
+		return false
+	}
+	group := attemptCgroup(p.Ref)
+	groups := map[string]bool{group: true}
+	_, err = scanLegacyCgroups(ctx, groupsRoot, groups)
 	return err == nil && groups[group]
 }
 
