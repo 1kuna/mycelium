@@ -320,6 +320,7 @@ var compilers = map[string]struct {
 	".go":       {"cpu", []string{"go", "build"}},
 	".cu":       {"cuda", []string{"nvcc"}},
 	".sycl.cpp": {"xpu", []string{"icpx", "-fsycl"}},
+	".metal.mm": {"metal", []string{"clang++", "-std=c++17", "-fobjc-arc", "-framework", "Metal", "-framework", "Foundation"}},
 }
 
 func (d *Discovery) build(s *spec, name string, sources []string) error {

@@ -45,6 +45,43 @@ func TestReferenceRoutes(t *testing.T) {
 	if len(p.Starts) != 1 || p.Starts[0].Machine != m.ID {
 		t.Fatalf("reference preference took interactive reserve: %+v", p.Starts)
 	}
+
+	// The same command has passed its reference on CPU and CUDA. A faster
+	// kernel can still lose to setup cost or an unavailable device.
+	for _, tc := range []struct {
+		name     string
+		setup    time.Duration
+		disabled bool
+		wantCUDA bool
+	}{
+		{"warm", 0, false, true},
+		{"cold", 6 * time.Second, false, false},
+		{"unavailable", 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := node("mixed", 8, 32, card{"a", "cuda", 16})
+			if tc.disabled {
+				host.DevicesOff = map[string]string{"a": "maintenance"}
+			}
+			j := cpuJob("portable", 1, 1)
+			j.VerifiedOnly = true
+			j.Variants = append(j.Variants, cardJob(j.ID, "cuda", 1, 1, 2, 8).Variants[0])
+			known(&j, host.ID, 0, 5*time.Second, time.Millisecond, 1)
+			known(&j, host.ID, 1, time.Second, time.Millisecond, 1)
+			for key, e := range j.Estimates {
+				proof := contract.Comparison{Fingerprint: "fp", Matched: true}
+				if key.Variant == 1 {
+					proof.Devices, e.Setup = []string{"a"}, tc.setup
+				}
+				e.Comparisons = contract.Comparisons{proof}
+				j.Estimates[key] = e
+			}
+			p := planChecked(t, snapshot([]contract.MachineView{host}, j))
+			if len(p.Starts) != 1 || (len(p.Starts[0].Devices) == 1) != tc.wantCUDA {
+				t.Fatalf("want CUDA %v, got %+v, reasons %+v", tc.wantCUDA, p.Starts, p.Reasons)
+			}
+		})
+	}
 }
 
 func TestColdHardRAMLimitEvidence(t *testing.T) {

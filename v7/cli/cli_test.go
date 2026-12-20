@@ -1149,8 +1149,8 @@ func TestPortableNativeVariants(t *testing.T) {
 	dir, bin, build := t.TempDir(), t.TempDir(), t.TempDir()
 	t.Chdir(dir)
 	for _, name := range []string{
-		"measure job.c", "measure job.cu", "measure job.sycl.cpp",
-		"ambiguous.c", "ambiguous.cc", "ambiguous.cu", "explicit.c", "explicit.cu",
+		"measure job.c", "measure job.cu", "measure job.sycl.cpp", "measure job.metal.mm",
+		"other.c", "other.cu", "ambiguous.c", "ambiguous.cc", "ambiguous.cu", "explicit.c", "explicit.cu",
 	} {
 		if err := os.WriteFile(name, []byte(name), 0644); err != nil {
 			t.Fatal(err)
@@ -1164,13 +1164,15 @@ func TestPortableNativeVariants(t *testing.T) {
 	if err := os.WriteFile("explicit", []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, tool := range []string{"cc", "nvcc", "icpx"} {
+	for _, tool := range []string{"cc", "nvcc", "icpx", "clang++"} {
 		// Stand in for accelerator toolchains. Check the exact unit compiled
 		// and have the resulting executable print the original argument.
-		suffix := map[string]string{"cc": ".c", "nvcc": ".cu", "icpx": ".sycl.cpp"}[tool]
+		suffix := map[string]string{"cc": ".c", "nvcc": ".cu", "icpx": ".sycl.cpp", "clang++": ".metal.mm"}[tool]
 		prefix := ""
 		if tool == "icpx" {
 			prefix = "test \"$1\" = -fsycl\nshift\n"
+		} else if tool == "clang++" {
+			prefix = "test \"$1 $2 $3 $4 $5 $6\" = '-std=c++17 -fobjc-arc -framework Metal -framework Foundation'\nshift 6\n"
 		}
 		script := "#!/bin/sh\nset -eu\n" + prefix + "test \"$1\" = -o\ntest \"$3\" = \"$2\"" + suffix +
 			"\ntest -f \"$3\"\ncat > \"$2\" <<'EOF'\n#!/bin/sh\nprintf '%s\\n' \"$1\"\nEOF\nchmod +x \"$2\"\n"
@@ -1219,13 +1221,14 @@ func TestPortableNativeVariants(t *testing.T) {
 		options   []string
 		platforms []string
 	}{
-		{nil, []string{"cpu", "cuda", "xpu"}},
+		{nil, []string{"cpu", "cuda", "metal", "xpu"}},
 		{[]string{"--gpu", "xpu"}, []string{"xpu"}},
+		{[]string{"--gpu", "metal"}, []string{"metal"}},
 		{[]string{"--needs", "{platform: cpu}"}, []string{"cpu"}},
-		{[]string{"--needs", "{platform: {preferred: [xpu]}}"}, []string{"xpu", "cuda"}},
+		{[]string{"--needs", "{platform: {preferred: [xpu]}}"}, []string{"xpu", "cuda", "metal"}},
 		{[]string{"--needs", "{platform: [cpu, cuda, xpu], min_device_memory_gb: 2}"}, []string{"cuda", "xpu"}},
-		{[]string{"--needs", "{gpu: {shardable: true}}"}, []string{"cuda", "xpu"}},
-		{[]string{"--needs", "{memory_gb: 2}"}, []string{"cpu", "cuda", "xpu"}},
+		{[]string{"--needs", "{gpu: {shardable: true}}"}, []string{"cuda", "xpu", "metal"}},
+		{[]string{"--needs", "{memory_gb: 2}"}, []string{"cpu", "cuda", "metal", "xpu"}},
 	} {
 		spec := base
 		if len(tc.options) > 0 {
@@ -1237,7 +1240,7 @@ func TestPortableNativeVariants(t *testing.T) {
 		}
 		for i, v := range variants {
 			platform := tc.platforms[i]
-			tool := map[string]string{"cpu": "cc", "cuda": "nvcc", "xpu": "icpx"}[platform]
+			tool := map[string]string{"cpu": "cc", "cuda": "nvcc", "xpu": "icpx", "metal": "clang++"}[platform]
 			if v.Target.Platform != platform || !slices.Equal(v.Tools, []string{"sh", tool}) {
 				t.Fatalf("wrong route for %v: %+v", tc.options, v)
 			}
@@ -1255,7 +1258,7 @@ func TestPortableNativeVariants(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"--gpu", "metal", "--", "./measure job"}, "leave no way to run"},
+		{[]string{"--gpu", "metal", "--", "./other"}, "leave no way to run"},
 		{[]string{"--gpu", "cuda", "--", "./ambiguous"}, "ambiguous build for ambiguous on cpu"},
 	} {
 		_, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, tc.args...)...)

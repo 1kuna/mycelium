@@ -94,9 +94,9 @@ func toolParts(name, path string) []string {
 	root := filepath.Dir(filepath.Dir(path))
 	var patterns []string
 	switch name {
-	case "cc", "c++", "gcc", "g++", "nvcc":
+	case "cc", "c++", "gcc", "g++", "clang++", "nvcc":
 		frontend := "cc1"
-		if name == "c++" || name == "g++" || name == "nvcc" {
+		if name == "c++" || name == "g++" || name == "clang++" || name == "nvcc" {
 			frontend = "cc1plus"
 		}
 		for _, dir := range []string{"lib/gcc/*/*/", "libexec/gcc/*/*/"} {

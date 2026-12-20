@@ -24,9 +24,10 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   lock a bare executable becomes a required worker tool.
   For a missing `./compute`, commit one matching translation unit per backend.
   CPU takes one of `compute.c`, `compute.cc`, `compute.cpp` or `compute.go`.
-  CUDA takes `compute.cu` and XPU takes `compute.sycl.cpp`. With multiple
-  backends, each awarded worker builds its matching source and requires only
-  that route's compiler plus `sh` and any tools you declare. The resolve
+  CUDA takes `compute.cu` and XPU takes `compute.sycl.cpp`. For Metal,
+  `compute.metal.mm` is Objective-C++ with Metal and Foundation linked.
+  Each worker builds its matching source and requires only that route’s
+  compiler plus `sh` and any tools you declare. The resolve
   report lists the inferred recipes under `discovery.inferred.native_builds`.
   Competing units for one backend require an explicit implementation in an
   adapter. A committed executable takes precedence over matching source files.
