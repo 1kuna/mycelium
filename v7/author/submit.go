@@ -346,9 +346,6 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		if err := pl.inspect(ctx, &s, tarPath, names); err != nil {
 			return frozen{}, refusal(64, "portable command: "+err.Error())
 		}
-		if _, err := env.Variants(s.contract(), nil); err != nil {
-			return frozen{}, refusal(64, "portable command: "+err.Error())
-		}
 	}
 	s.SharedInputs = maps.Clone(s.SharedInputs)
 	s.AuthoringOrigin = "adapter"

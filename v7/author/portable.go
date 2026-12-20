@@ -23,6 +23,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 // Use the same resource grammar and placement rules as a project entry.
@@ -433,10 +434,15 @@ type uvRun struct{ script, check bool }
 // uv run normally ignores an activated environment outside .venv and
 // installs a second one. Use the Python we already prepared from uv.lock
 // only when the command needs the same environment as the builder.
-func prepareUV(s *spec) (mode uvRun, err error) {
+func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error) {
 	args := s.Run.Command
 	if len(args) < 2 || args[0] != "uv" || args[1] != "run" || s.Environment.LockFile != "uv.lock" {
 		return mode, nil
+	}
+	// uv.toml overrides pyproject.toml, but isn't part of the worker's
+	// locked environment. Even an ignored local file changes uv run.
+	if _, err := os.Lstat(filepath.Join(pl.root, "uv.toml")); !os.IsNotExist(err) || files["uv.toml"] || s.Inputs["uv.toml"] != "" {
+		return mode, errors.New("uv run uses uv.toml outside the locked pair, move its settings into [tool.uv] in pyproject.toml or use an adapter")
 	}
 	args = args[2:]
 	var noDev, frozen, locked bool
@@ -535,7 +541,7 @@ func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
 // dependency to discover a requirement.
 func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[string]bool) error {
 	d := pl.discovery
-	uv, err := prepareUV(s)
+	uv, err := pl.prepareUV(s, files)
 	if err != nil {
 		return err
 	}
@@ -696,6 +702,10 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	}
 	d.Inferred.Imports = slices.Sorted(maps.Keys(imports))
 	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
+	// Reject local dependency paths before invoking the lock checker.
+	if _, err := env.Variants(s.contract(), nil); err != nil {
+		return err
+	}
 	if uv.check {
 		return pl.checkUVLock(ctx, s.Environment)
 	}

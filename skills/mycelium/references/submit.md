@@ -40,7 +40,8 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   offline, including for `uv run --locked`. It checks only the frozen pair
   and disables builds and downloads. To use the committed lock as-is,
   request `uv run --frozen`. Use `uv run --no-dev` if a dev group exists
-  and the job can run without it.
+  and the job can run without it. Move standalone `uv.toml` settings
+  into `[tool.uv]` in the committed `pyproject.toml` or use an adapter.
   Move inline script dependencies into the project lock. For an editable
   install, extra groups or other uv options, use an explicit adapter.
   Without a lock a bare executable becomes a required worker tool. Direct scripts

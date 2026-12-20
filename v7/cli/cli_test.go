@@ -1630,6 +1630,13 @@ test -z "${MYCE_TOKEN:-}"
 		}
 	}
 	check([]string{"--frozen", "report.py"}, []string{"python", "report.py"})
+	if err := os.WriteFile("uv.lock", []byte(lock+"[[package]]\nname='other'\nsource={directory='../other'}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	if _, diag, code := resolve("report.py"); code != 64 || !strings.Contains(diag, "local filesystem paths") {
+		t.Fatalf("sent a local source to the uv checker: %d %s", code, diag)
+	}
 	if err := os.WriteFile("pyproject.toml", []byte(project), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -1641,12 +1648,27 @@ test -z "${MYCE_TOKEN:-}"
 		t.Fatalf("dropped the default dev group: %d %s", code, diag)
 	}
 	check([]string{"--locked", "--no-dev", "--", "python", "report.py"}, []string{"python", "report.py"})
+	if _, diag, code := runCLI(t, url, "", "run", "--resolve", "--input", "uv.toml=report.py", "--", "uv", "run", "--no-dev", "report.py"); code != 64 || !strings.Contains(diag, "uv.toml") {
+		t.Fatalf("ignored staged uv settings: %d %s", code, diag)
+	}
 	if err := os.WriteFile("uv.lock", []byte(strings.Replace(lock, "virtual", "editable", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	commitProject(t, dir)
 	if _, diag, code := resolve("report.py"); code != 64 || !strings.Contains(diag, "explicit build") {
 		t.Fatalf("omitted the project install: %d %s", code, diag)
+	}
+	if err := os.WriteFile("uv.lock", []byte(lock), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("uv.toml", []byte("required-version='>1000'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	for _, args := range [][]string{{"report.py"}, {"--frozen", "report.py"}} {
+		if _, diag, code := resolve(args...); code != 64 || !strings.Contains(diag, "uv.toml") {
+			t.Fatalf("ignored standalone settings %v: %d %s", args, code, diag)
+		}
 	}
 }
 
