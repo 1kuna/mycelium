@@ -331,7 +331,7 @@ type frozen struct {
 func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	p, root := pl.selected, pl.root
 	tarPath := filepath.Join(stage, "source.tar")
-	ref, err := freezeSource(ctx, root, p.Source, tarPath)
+	ref, names, err := freezeSource(ctx, root, p.Source, tarPath)
 	if err != nil {
 		return frozen{}, refusal(64, "entry_source_invalid: cannot snapshot declared source")
 	}
@@ -340,7 +340,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	}
 	s := p.spec
 	if p.discovery != nil {
-		if err := pl.inspect(ctx, &s, tarPath); err != nil {
+		if err := pl.inspect(ctx, &s, tarPath, names); err != nil {
 			return frozen{}, refusal(64, "portable command: "+err.Error())
 		}
 		if _, err := env.Variants(s.contract(), nil); err != nil {

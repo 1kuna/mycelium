@@ -1397,14 +1397,20 @@ func TestPortableNativeBuild(t *testing.T) {
 	f, url := newFake(t)
 	dir := t.TempDir()
 	t.Chdir(dir)
+	if err := os.MkdirAll("app/util", 0755); err != nil {
+		t.Fatal(err)
+	}
 	for name, data := range map[string]string{
 		"report job.c":      "#include <stdio.h>\nint main(int argc, char **argv) { puts(argv[1]); }",
 		"reduce.cu":         "int main() {}",
-		"package.json":      "{}",
+		"package.json":      `{"main":"./analysis"}`,
+		"app/package.json":  `{"main":"main.js"}`,
+		"app/main.js":       "throw Error()",
+		"app/util/index.js": "require('node:path')",
 		"package-lock.json": `{"lockfileVersion":3}`,
 		".python-version":   "3.12\n",
 		"requirements.txt":  "# standard library only\n",
-		".gitattributes":    "omitted export-ignore\nexcluded.mjs export-ignore\n",
+		".gitattributes":    "omitted export-ignore\nexcluded.mjs export-ignore\napp/main.js export-ignore\n",
 		"excluded.mjs":      "throw Error()",
 		"analysis.js":       "const x = require('csv-parse/sync')",
 		"run.mjs": `import {readFile} from 'node:fs/promises'
@@ -1470,10 +1476,19 @@ await import('https://example.org/private')`,
 	for _, flag := range []string{"--eval", "--print", "-", "--test", "--unknown-option"} {
 		resolve("node", flag, "excluded.mjs")
 	}
-	resolve("node", "--enable-source-maps", ".")
 	excluded := append([]string{"run", "--resolve", "--"}, node...)
-	if _, diagnostic, code := runCLI(t, url, "", append(excluded, "excluded.mjs")...); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
-		t.Fatalf("excluded Node module: %d %s", code, diagnostic)
+	for _, entry := range []string{"excluded.mjs", "app"} {
+		if _, diagnostic, code := runCLI(t, url, "", append(excluded, entry)...); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
+			t.Fatalf("excluded Node entry %s: %d %s", entry, code, diagnostic)
+		}
+	}
+	resolve("node", "--enable-source-maps", ".")
+	if !slices.Equal(discovery.Observed.Files, []string{"analysis.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"csv-parse"}) {
+		t.Fatalf("Node package main: %+v", discovery)
+	}
+	resolve("node", "app/util")
+	if !slices.Equal(discovery.Observed.Files, []string{"app/util/index.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"node:path"}) {
+		t.Fatalf("Node directory index: %+v", discovery)
 	}
 	for _, name := range []string{"./count", "./unbuffered"} {
 		spec := resolve(name)

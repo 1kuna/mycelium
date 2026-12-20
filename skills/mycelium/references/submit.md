@@ -19,7 +19,9 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   `python3 -u measure.py` and checks the exported entry point for a local
   `python3 -m package.module`. For `node --enable-source-maps app.mjs`,
   the CLI checks the exported script and reports package names from literal
-  imports and `require` calls. Imports are hints and can include local modules.
+  imports and `require` calls. For `node .` or `node DIR` it checks the
+  package's `main` or default index file in the exported tree.
+  Imports are hints and can include local modules.
   Use a lock to install dependencies. Inline code and unfamiliar options can
   prevent the CLI from identifying an entry file.
   Submission sends the Git archive and explicit inputs. Keep credentials

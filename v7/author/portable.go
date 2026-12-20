@@ -7,6 +7,7 @@ import (
 	"debug/elf"
 	"debug/macho"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -267,6 +268,72 @@ func nodeSource(args []string, imports map[string]bool) string {
 	return ""
 }
 
+func nodeMain(archive, manifest string) (string, error) {
+	f, err := os.Open(archive)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			return "", err
+		}
+		if h.Name != manifest {
+			continue
+		}
+		var pkg struct {
+			Main string `json:"main"`
+		}
+		data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
+		if err != nil || h.Typeflag != tar.TypeReg || len(data) > maxDocument || json.Unmarshal(data, &pkg) != nil || path.IsAbs(pkg.Main) {
+			return "", fmt.Errorf("cannot resolve %s, invoke the Node script directly", manifest)
+		}
+		return pkg.Main, nil
+	}
+}
+
+// A package manifest can survive export-ignore while its main script is
+// omitted. Read the frozen manifest only for a directory invocation.
+func nodeEntry(name, archive string, files map[string]bool, inputs map[string]string) (string, error) {
+	if name == "" {
+		return "", nil
+	}
+	find := func(base string, suffixes ...string) string {
+		for _, suffix := range suffixes {
+			file := base + suffix
+			if _, staged := inputs[file]; staged || files[file] {
+				return file
+			}
+		}
+		return ""
+	}
+	dir := path.Clean(strings.ReplaceAll(name, "\\", "/"))
+	if dir != "." && !strings.HasSuffix(name, "/") {
+		if file := find(dir, "", ".js", ".json", ".node"); file != "" {
+			return file, nil
+		}
+	}
+	base := dir
+	if manifest := path.Join(dir, "package.json"); files[manifest] {
+		main, err := nodeMain(archive, manifest)
+		if err != nil {
+			return "", err
+		}
+		if main != "" {
+			base = path.Join(dir, main)
+			if file := find(base, "", ".js", ".json", ".node"); file != "" {
+				return file, nil
+			}
+		}
+	}
+	if file := find(path.Join(base, "index"), ".js", ".json", ".node"); file != "" {
+		return file, nil
+	}
+	return "", fmt.Errorf("Node entry for %s missing from frozen source, check package.json and Git export rules", dir)
+}
+
 // Installed modules can come from the environment. For project modules,
 // check the committed tree so export-ignore cannot hide a missing entry.
 func (pl *plan) moduleFile(ctx context.Context, module string) (string, error) {
@@ -339,7 +406,7 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, imports map[str
 // Inspect the exact archive. Git export rules can omit a tracked file.
 // Never execute the command, source the environment or contact an external
 // dependency to discover a requirement.
-func (pl *plan) inspect(ctx context.Context, s *spec, archive string) error {
+func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[string]bool) error {
 	d := pl.discovery
 	cmd := s.Run.Command
 	direct := strings.ContainsAny(cmd[0], "/\\")
@@ -354,9 +421,10 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string) error {
 			return err
 		}
 	} else if cmd[0] == "node" {
-		name = nodeSource(cmd[1:], imports)
-		if path.Clean(name) == "." {
-			name = "" // Node resolves the package's main entry at runtime.
+		var err error
+		name, err = nodeEntry(nodeSource(cmd[1:], imports), archive, files, s.Inputs)
+		if err != nil {
+			return err
 		}
 	} else if (cmd[0] == "sh" || cmd[0] == "bash") && len(cmd) > 1 && !strings.HasPrefix(cmd[1], "-") {
 		name = cmd[1]
@@ -404,15 +472,6 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string) error {
 			return fmt.Errorf("--input %s overlaps frozen source, choose a different destination", h.Name)
 		}
 		d.Observed.SourceFiles++
-		// Node also accepts an omitted .js extension or a package directory.
-		// A literal file sorts before its suffixed alternative in a Git archive.
-		if cmd[0] == "node" && name != "" && !found {
-			if _, staged := s.Inputs[name]; !staged && h.Name == name+".js" {
-				name = h.Name
-			} else if h.Name == name+"/package.json" || h.Name == name+"/index.js" {
-				found = true
-			}
-		}
 		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)
 		}

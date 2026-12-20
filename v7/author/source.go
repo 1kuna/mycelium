@@ -263,14 +263,14 @@ func (b *bundle) link(n, target string) error {
 }
 
 // freezeSource writes the source bundle to dest (a new file) and returns
-// its identity. s is the resolved source from identifySource.
-func freezeSource(ctx context.Context, root string, s source, dest string) (fileRef, error) {
+// its identity and exported names. s is the resolved source from identifySource.
+func freezeSource(ctx context.Context, root string, s source, dest string) (fileRef, map[string]bool, error) {
 	if !s.valid() {
-		return fileRef{}, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
+		return fileRef{}, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
 	}
 	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return fileRef{}, err
+		return fileRef{}, nil, err
 	}
 	b := &bundle{tw: tar.NewWriter(out), names: map[string]bool{}, links: map[string]string{}}
 	switch {
@@ -307,9 +307,10 @@ func freezeSource(ctx context.Context, root string, s source, dest string) (file
 		err = validNames(b.names, b.links)
 	}
 	if err = errors.Join(err, b.tw.Close(), out.Sync(), out.Close()); err != nil {
-		return fileRef{}, err
+		return fileRef{}, nil, err
 	}
-	return identifyFile(ctx, dest)
+	ref, err := identifyFile(ctx, dest)
+	return ref, b.names, err
 }
 
 func copyTar(in io.Reader, s source, b *bundle) error {
