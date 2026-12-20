@@ -1056,7 +1056,28 @@ func TestPortableCommand(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		for _, pkg := range []string{"first", "second"} {
+			if err := os.Mkdir(pkg, 0755); err != nil {
+				t.Fatal(err)
+			}
+			manifest := strings.Repeat(" ", 600<<10) + "{\"main\":\"run.js\"}"
+			if err := os.WriteFile(filepath.Join(pkg, "package.json"), []byte(manifest), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pkg, "run.js"), []byte("require('"+pkg+"')"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		commitProject(t, dir)
+		for _, preload := range []string{"./first", "./second"} {
+			out, errOut, code := runCLI(t, url, "", "run", "--resolve", "--", "node", "-r", preload, "./second")
+			var report struct{ Discovery author.Discovery }
+			if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
+				report.Discovery.Inferred.Partial != (preload == "./first") ||
+				!slices.Equal(report.Discovery.Inferred.Imports, []string{"second"}) {
+				t.Fatalf("Node entry and preload metadata: %d %s %s", code, errOut, out)
+			}
+		}
 		input := filepath.Join(t.TempDir(), "local-only.py")
 		if err := os.WriteFile(input, []byte("import private_input_package"), 0600); err != nil {
 			t.Fatal(err)

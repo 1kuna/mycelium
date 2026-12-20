@@ -27,9 +27,11 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   in the exported snapshot, including Python package initializers. It
   checks local Node preloads such as `--require ./setup.cjs` before
   submission. The imports and network hints stay local. Discovery reads
-  up to 1 MiB across the import graph and leaves explicit input contents
-  out of that scan. `discovery.inferred.partial` flags a limited scan, for
-  example when an imported script comes from `--input`. Import names can
+  up to 1 MiB across scripts and Node package lookups and leaves explicit
+  input contents out of that scan. `discovery.inferred.partial` flags a
+  limited scan, for example when an imported script comes from `--input`
+  or the remaining budget cannot cover a preload's manifest. Use the
+  direct script path to skip that manifest lookup. Import names can
   include local modules. Dynamic and conditional imports may be missed.
   Use a lock to install dependencies. Inline code and unfamiliar options can
   prevent the CLI from identifying an entry file.

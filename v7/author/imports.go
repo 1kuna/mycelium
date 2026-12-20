@@ -17,7 +17,7 @@ type scriptTree struct {
 	inputs     map[string]string
 	imports    map[string]bool
 	mains      map[string]string
-	remaining  *int64 // shared by scripts and manifests during inference
+	remaining  int64  // shared by scripts and manifests, including Node preloads
 	pythonRoot string // empty for isolated or safe-path mode
 }
 
@@ -53,8 +53,6 @@ func (t *scriptTree) scan(ctx context.Context, d *Discovery, entries []string, n
 	for _, name := range entries {
 		add(name)
 	}
-	left := int64(maxDocument)
-	t.remaining = &left
 	for len(pending) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -62,18 +60,18 @@ func (t *scriptTree) scan(ctx context.Context, d *Discovery, entries []string, n
 		name := pending[0]
 		pending = pending[1:]
 		src := t.index[name]
-		if left == 0 {
+		if t.remaining == 0 {
 			d.Inferred.Partial = true
 			break
 		}
-		data, err := src.read(t.archive, min(src.size, left))
+		data, err := src.read(t.archive, min(src.size, t.remaining))
 		if err != nil {
 			return err
 		}
-		if src.size > left {
+		if src.size > t.remaining {
 			d.Inferred.Partial = true
 		}
-		left -= int64(len(data))
+		t.remaining -= int64(len(data))
 		d.Inferred.Network = d.Inferred.Network || bytes.Contains(data, []byte("https://")) || bytes.Contains(data, []byte("http://"))
 		if node {
 			for _, m := range nodeImport.FindAllStringSubmatch(string(data), -1) {

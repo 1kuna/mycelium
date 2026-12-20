@@ -242,8 +242,9 @@ func nodeDependency(imports map[string]bool, specifier string) {
 
 // Stop on eval, test, stdin or unfamiliar options. Their arguments need
 // not be file names, and discovery never invokes the local Node runtime.
-func (t *scriptTree) nodeSources(args []string) ([]string, error) {
-	var entries []string
+func (t *scriptTree) nodeSources(args []string, d *Discovery) ([]string, error) {
+	var entries, requires []string
+options:
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
@@ -258,7 +259,8 @@ func (t *scriptTree) nodeSources(args []string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			return append(entries, file), nil
+			entries = append(entries, file)
+			break
 		}
 		flag, value, attached := strings.Cut(arg, "=")
 		switch flag {
@@ -276,25 +278,40 @@ func (t *scriptTree) nodeSources(args []string) ([]string, error) {
 				nodeDependency(t.imports, value)
 				continue
 			}
-			file := path.Clean(value)
 			if flag == "-r" || flag == "--require" {
-				var err error
-				file, err = t.nodeEntry(value)
-				if err != nil {
-					return nil, err
-				}
-			} else if strings.ContainsAny(value, "%?#") {
+				requires = append(requires, value)
+				continue
+			}
+			if strings.ContainsAny(value, "%?#") {
+				d.Inferred.Partial = true
 				continue // ESM URL, not a literal path
-			} else if !t.present(file) {
+			}
+			file := path.Clean(value)
+			if !t.present(file) {
 				return nil, fmt.Errorf("Node preload %s missing from frozen source, check Git export rules", file)
 			}
 			entries = append(entries, file)
 		default:
-			return entries, nil
+			break options
 		}
+	}
+	// Reserve the entry's lookup first. Running out of metadata budget is
+	// not evidence that a preload is missing.
+	for _, value := range requires {
+		file, err := t.nodeEntry(value)
+		if errors.Is(err, errNodeBudget) {
+			d.Inferred.Partial = true
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, file)
 	}
 	return entries, nil
 }
+
+var errNodeBudget = errors.New("Node package metadata exceeds the discovery limit, invoke the script directly")
 
 func (t *scriptTree) nodeMain(manifest string) (string, error) {
 	if main, ok := t.mains[manifest]; ok {
@@ -304,12 +321,13 @@ func (t *scriptTree) nodeMain(manifest string) (string, error) {
 		Main string `json:"main"`
 	}
 	src, ok := t.index[manifest]
-	if !ok || src.size > maxDocument || t.remaining != nil && src.size > *t.remaining {
+	if !ok {
 		return "", fmt.Errorf("cannot resolve %s, invoke the Node script directly", manifest)
 	}
-	if t.remaining != nil {
-		*t.remaining -= src.size
+	if src.size > t.remaining {
+		return "", errNodeBudget
 	}
+	t.remaining -= src.size
 	data, err := src.read(t.archive, src.size)
 	if err != nil || json.Unmarshal(data, &pkg) != nil || path.IsAbs(pkg.Main) {
 		return "", fmt.Errorf("cannot resolve %s, invoke the Node script directly", manifest)
@@ -574,7 +592,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	node := path.Base(d.tool) == "node"
 	python := cmd[0] == "python" || cmd[0] == "python3"
 	var name string
-	tree := scriptTree{files: files, inputs: s.Inputs, index: map[string]scriptRange{}, imports: map[string]bool{}}
+	tree := scriptTree{files: files, inputs: s.Inputs, index: map[string]scriptRange{}, imports: map[string]bool{}, remaining: maxDocument}
 	if direct {
 		name = cmd[0]
 		python = path.Base(d.tool) == "python" || path.Base(d.tool) == "python3" || strings.HasSuffix(name, ".py")
@@ -701,7 +719,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	}
 	entries := []string{name}
 	if cmd[0] == "node" {
-		entries, err = tree.nodeSources(cmd[1:])
+		entries, err = tree.nodeSources(cmd[1:], d)
 		if err != nil {
 			return err
 		}
