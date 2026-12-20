@@ -35,8 +35,12 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   pylock.toml or requirements.txt with a project Python version. For a uv
   project that only installs dependencies, `uv run python measure.py`,
   `uv run measure.py` and `uv run -m package` use the interpreter Mycelium
-  prepared from the committed uv.lock. This avoids installing twice. Use
-  `uv run --no-dev` if a dev group exists and the job can run without it.
+  prepared from the committed uv.lock. This avoids installing twice.
+  Myce checks the lock against pyproject.toml with local `uv lock --check`
+  offline, including for `uv run --locked`. It checks only the frozen pair
+  and disables builds and downloads. To use the committed lock as-is,
+  request `uv run --frozen`. Use `uv run --no-dev` if a dev group exists
+  and the job can run without it.
   Move inline script dependencies into the project lock. For an editable
   install, extra groups or other uv options, use an explicit adapter.
   Without a lock a bare executable becomes a required worker tool. Direct scripts

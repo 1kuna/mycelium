@@ -13,6 +13,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -427,20 +428,28 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, imports map[str
 	return "", nil
 }
 
+type uvRun struct{ script, check bool }
+
 // uv run normally ignores an activated environment outside .venv and
 // installs a second one. Use the Python we already prepared from uv.lock
 // only when the command needs the same environment as the builder.
-func prepareUV(s *spec) (script bool, err error) {
+func prepareUV(s *spec) (mode uvRun, err error) {
 	args := s.Run.Command
 	if len(args) < 2 || args[0] != "uv" || args[1] != "run" || s.Environment.LockFile != "uv.lock" {
-		return false, nil
+		return mode, nil
 	}
 	args = args[2:]
-	noDev := false
-	for len(args) > 0 && (args[0] == "--no-dev" || args[0] == "--frozen") {
+	var noDev, frozen, locked bool
+	for len(args) > 0 && (args[0] == "--no-dev" || args[0] == "--frozen" || args[0] == "--locked") {
 		noDev = noDev || args[0] == "--no-dev"
+		frozen = frozen || args[0] == "--frozen"
+		locked = locked || args[0] == "--locked"
 		args = args[1:]
 	}
+	if frozen && locked {
+		return mode, errors.New("uv run accepts either --frozen or --locked")
+	}
+	mode.check = !frozen
 	if len(args) > 1 && args[0] == "--" && !strings.HasPrefix(args[1], "-") {
 		args = args[1:]
 	}
@@ -451,31 +460,74 @@ func prepareUV(s *spec) (script bool, err error) {
 		}
 	}
 	if toml.Unmarshal(s.Environment.Files["uv.lock"], &lock) != nil {
-		return false, errors.New("uv run needs a valid project lock, run uv lock and commit it")
+		return mode, errors.New("uv run needs a valid project lock, run uv lock and commit it")
 	}
 	for _, p := range lock.Package {
 		if p.Source.Virtual != "." {
 			continue
 		}
 		if !noDev && len(p.Groups.Dev) != 0 {
-			return false, errors.New("uv run would include development dependencies, use uv run --no-dev or add required packages to project.dependencies")
+			return mode, errors.New("uv run would include development dependencies, use uv run --no-dev or add required packages to project.dependencies")
 		}
 		switch {
 		case len(args) == 0:
-			return false, errors.New("uv run needs a Python command")
+			return mode, errors.New("uv run needs a Python command")
 		case args[0] == "python" || args[0] == "python3":
 			s.Run.Command = args
-			return false, nil
 		case (args[0] == "-m" || args[0] == "--module") && len(args) > 1 && pythonModule.MatchString(args[1]):
 			s.Run.Command = append([]string{"python", "-m"}, args[1:]...)
-			return false, nil
 		case !strings.HasPrefix(args[0], "-") && strings.HasSuffix(args[0], ".py"):
 			s.Run.Command = append([]string{"python"}, args...)
-			return true, nil
+			mode.script = true
+		default:
+			return mode, errors.New("use uv run python SCRIPT or uv run -m MODULE with the committed dependencies, or use an adapter for other uv options")
 		}
-		return false, errors.New("use uv run python SCRIPT or uv run -m MODULE with the committed dependencies, or use an adapter for other uv options")
+		return mode, nil
 	}
-	return false, errors.New("uv run would need to install this project or workspace, use an adapter with an explicit build")
+	return mode, errors.New("uv run would need to install this project or workspace, use an adapter with an explicit build")
+}
+
+// Only uv knows whether its lock still describes the project. Give it
+// the verified pair in an empty directory, without caller credentials,
+// project code, downloads, builds or a shared package cache.
+func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
+	root, err := filepath.EvalSymlinks(pl.root)
+	if err != nil {
+		return err
+	}
+	outside := func(name string) bool {
+		real, err := filepath.EvalSymlinks(name)
+		if err != nil || !filepath.IsAbs(real) {
+			return false
+		}
+		rel, err := filepath.Rel(root, real)
+		return err == nil && !filepath.IsLocal(rel)
+	}
+	uv, err := exec.LookPath("uv")
+	if err != nil || !outside(uv) {
+		return errors.New("checking uv.lock needs uv on PATH outside the project, or use uv run --frozen to request the committed lock as-is")
+	}
+	dir, err := os.MkdirTemp("", "myce-uv-check-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	for _, name := range []string{"pyproject.toml", "uv.lock"} {
+		if err := os.WriteFile(filepath.Join(dir, name), e.Files[name], 0600); err != nil {
+			return err
+		}
+	}
+	bins := slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(p string) bool { return !outside(p) })
+	check := exec.CommandContext(ctx, uv, "lock", "--check", "--offline", "--no-build", "--no-cache", "--no-python-downloads", "--no-config")
+	check.Dir = dir
+	check.Env = []string{"HOME=" + dir, "TMPDIR=" + dir, "GIT_ALLOW_PROTOCOL=", "PATH=" + strings.Join(bins, string(os.PathListSeparator))}
+	if err := check.Run(); err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return errors.New("could not verify uv.lock against pyproject.toml offline, run uv lock --check and commit the current lock")
+	}
+	return nil
 }
 
 // Inspect the exact archive. Git export rules can omit a tracked file.
@@ -483,7 +535,7 @@ func prepareUV(s *spec) (script bool, err error) {
 // dependency to discover a requirement.
 func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[string]bool) error {
 	d := pl.discovery
-	uvScript, err := prepareUV(s)
+	uv, err := prepareUV(s)
 	if err != nil {
 		return err
 	}
@@ -512,7 +564,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	}
 	if name != "" {
 		name = path.Clean(strings.ReplaceAll(name, "\\", "/"))
-		if uvScript && !files[name] {
+		if uv.script && !files[name] {
 			return fmt.Errorf("uv run script %s missing from frozen source, commit it or use python SCRIPT with --input", name)
 		}
 		if !portable(name) || direct && cmd[0] != name && cmd[0] != "./"+name {
@@ -582,7 +634,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		if err != nil {
 			return err
 		}
-		if uvScript && (h.Typeflag != tar.TypeReg || h.Size > maxDocument || bytes.Contains(data, []byte("# /// script"))) {
+		if uv.script && (h.Typeflag != tar.TypeReg || h.Size > maxDocument || bytes.Contains(data, []byte("# /// script"))) {
 			return errors.New("uv run cannot verify this script against uv.lock, move inline dependencies into the project and use python SCRIPT")
 		}
 		if direct {
@@ -644,6 +696,9 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	}
 	d.Inferred.Imports = slices.Sorted(maps.Keys(imports))
 	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
+	if uv.check {
+		return pl.checkUVLock(ctx, s.Environment)
+	}
 	return nil
 }
 

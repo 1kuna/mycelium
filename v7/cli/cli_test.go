@@ -1562,10 +1562,25 @@ func TestPortableUVRun(t *testing.T) {
 	f.resolveEligible = true
 	dir := t.TempDir()
 	t.Chdir(dir)
+	bin := t.TempDir()
+	// A metadata check may see the frozen pair, never job code or the caller's credentials.
+	const checker = `#!/bin/sh
+set -eu
+test "$*" = "lock --check --offline --no-build --no-cache --no-python-downloads --no-config"
+test -f uv.lock && test -f pyproject.toml && test ! -e report.py
+test -z "${MYCE_TOKEN:-}"
+! grep -q 'stale' pyproject.toml
+`
+	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(checker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MYCE_TOKEN", "local-test-credential")
 	const lock = "version = 1\n[[package]]\nname='report'\nversion='1'\nsource={virtual='.'}\n"
+	const project = "[project]\nname='report'\nversion='1'\nrequires-python='>=3.12'\n"
 	for name, data := range map[string]string{
 		"uv.lock":        lock,
-		"pyproject.toml": "[project]\nname='report'\nversion='1'\nrequires-python='>=3.12'\n",
+		"pyproject.toml": project,
 		"report.py":      "import csv\n",
 		".gitattributes": "hidden.py export-ignore\n",
 		"hidden.py":      "print(1)",
@@ -1599,11 +1614,24 @@ func TestPortableUVRun(t *testing.T) {
 	check([]string{"-m", "report"}, []string{"python", "-m", "report"})
 	for _, args := range [][]string{
 		{"hidden.py"}, {"python", "hidden.py"}, {"-m", "hidden"}, {"inline.py"},
-		{"--with", "extra", "report.py"}, {"--", "-m", "report"}, {"--locked", "report.py"},
+		{"--with", "extra", "report.py"}, {"--", "-m", "report"}, {"--locked", "--frozen", "report.py"},
 	} {
 		if _, diag, code := resolve(args...); code != 64 || !(strings.Contains(diag, "uv run") || strings.Contains(diag, "missing from frozen source")) {
 			t.Fatalf("unsafe uv run %v: %d %s", args, code, diag)
 		}
+	}
+	if err := os.WriteFile("pyproject.toml", []byte(project+"dependencies=['stale']\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	for _, args := range [][]string{{"report.py"}, {"--locked", "python", "report.py"}} {
+		if _, diag, code := resolve(args...); code != 64 || !strings.Contains(diag, "uv lock") {
+			t.Fatalf("accepted stale lock %v: %d %s", args, code, diag)
+		}
+	}
+	check([]string{"--frozen", "report.py"}, []string{"python", "report.py"})
+	if err := os.WriteFile("pyproject.toml", []byte(project), 0600); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile("uv.lock", []byte(lock+"[package.dev-dependencies]\ndev=[{name='pytest'}]\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -1612,7 +1640,7 @@ func TestPortableUVRun(t *testing.T) {
 	if _, diag, code := resolve("python", "report.py"); code != 64 || !strings.Contains(diag, "--no-dev") {
 		t.Fatalf("dropped the default dev group: %d %s", code, diag)
 	}
-	check([]string{"--no-dev", "--", "python", "report.py"}, []string{"python", "report.py"})
+	check([]string{"--locked", "--no-dev", "--", "python", "report.py"}, []string{"python", "report.py"})
 	if err := os.WriteFile("uv.lock", []byte(strings.Replace(lock, "virtual", "editable", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
