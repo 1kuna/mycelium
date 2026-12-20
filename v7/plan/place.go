@@ -468,6 +468,17 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 		// Other stops can be overdue or already owed to another set.
 		pending = func(h *holder) bool { return h.forAdmission && h.releasing() }
 	}
+	// A worker can send a stale reading while stopping this head's
+	// chosen holder. A fresh sample is required to start, but its brief
+	// absence must not displace a second host. Idle starts ran above.
+	if !admitting && !j.v.LegacyPlan && len(wait) > 0 {
+		for _, r := range routes {
+			if reason := p.resamplingRelease(r); reason != nil {
+				p.out.Reasons[j.v.ID] = *reason
+				return true
+			}
+		}
+	}
 	var on *machine
 	var cands []*holder
 	var causes []contract.StopCause
@@ -560,6 +571,27 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 		p.head(j, r, contract.ReasonReleasing, by, false, pending, "")
 	}
 	return true
+}
+
+func (p *pass) resamplingRelease(r *route) *contract.Reason {
+	if r.ruled != "" || r.block == nil || r.block.Code != contract.ReasonMemoryReading &&
+		!(r.block.Code == contract.ReasonWaitingForRoom && r.m.v.Sample.DiskStale) {
+		return nil
+	}
+	j := r.j.v
+	for _, h := range r.m.holders {
+		if !h.releasing() || h.a.StopFor != j.ID || !h.releaseBy.After(p.now) ||
+			j.StartBy != nil && !h.releaseBy.Before(*j.StartBy) ||
+			j.GiveUpAt != nil && !h.releaseBy.Before(*j.GiveUpAt) {
+			continue
+		}
+		reason := *r.block
+		if reason.By == nil || h.releaseBy.Before(*reason.By) {
+			reason.By = &h.releaseBy
+		}
+		return &reason
+	}
+	return nil
 }
 
 // overdueRoute identifies a replacement even while the original host is

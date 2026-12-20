@@ -1703,6 +1703,52 @@ func TestMakingRoomAcrossMachines(t *testing.T) {
 	}
 }
 
+func TestReclaimDuringWorkerResample(t *testing.T) {
+	a, b := node("a", 8, 64), node("b", 8, 64)
+	a.Allowance, b.Allowance = 3*time.Second, 3*time.Second
+	first, other, head := cpuJob("first", 8, 4), cpuJob("other", 8, 4), cpuJob("head", 8, 4)
+	first.Priority, head.Priority = "low", "urgent"
+	first.Preemptible, other.Preemptible = true, true
+	run(&a, &first, t0.Add(-time.Minute))
+	run(&b, &other, t0.Add(-time.Hour))
+	first.State = contract.StateStopping
+	first.Running.Stopping, first.Running.StopFor = true, head.ID
+	first.Running.ReleaseBy = t0.Add(2 * a.Allowance)
+	a.Running[0] = *first.Running
+	a.Sample.MemoryStale = true
+	s := snapshot([]contract.MachineView{a, b}, first, other, head)
+	if p := planChecked(t, s); len(p.Stops)+len(p.Starts) != 0 || p.Reasons[head.ID].Code != contract.ReasonMemoryReading {
+		t.Fatalf("one stale report interrupted a second host: %+v %+v", p.Stops, p.Reasons)
+	}
+	disk := s
+	disk.Machines = slices.Clone(s.Machines)
+	disk.Machines[0].Sample.MemoryStale, disk.Machines[0].Sample.DiskStale = false, true
+	if p := planChecked(t, disk); len(p.Stops)+len(p.Starts) != 0 || p.Reasons[head.ID].Machine != a.ID {
+		t.Fatalf("one stale disk report interrupted a second host: %+v %+v", p.Stops, p.Reasons)
+	}
+	idle := s
+	idle.Machines = append(slices.Clone(s.Machines), node("idle", 8, 64))
+	if p := planChecked(t, idle); len(p.Stops) != 0 || len(p.Starts) != 1 || p.Starts[0].Machine != "idle" {
+		t.Fatalf("idle room lost: %+v", p)
+	}
+	for _, change := range []func(*contract.Snapshot){
+		func(s *contract.Snapshot) { s.Now = first.Running.ReleaseBy },
+		func(s *contract.Snapshot) { s.Machines[0].Running[0].StopFor = "someone-else" },
+		func(s *contract.Snapshot) { s.Machines[0].Off = "maintenance" },
+		func(s *contract.Snapshot) { s.Jobs[2].StartBy = &first.Running.ReleaseBy },
+		func(s *contract.Snapshot) { s.Jobs[2].LegacyPlan = true },
+	} {
+		next := s
+		next.Jobs = slices.Clone(s.Jobs)
+		next.Machines = slices.Clone(s.Machines)
+		next.Machines[0].Running = slices.Clone(a.Running)
+		change(&next)
+		if p := planChecked(t, next); len(p.Stops) != 1 || p.Stops[0].Ref.Job != other.ID {
+			t.Fatalf("unavailable route delayed the head: %+v", p)
+		}
+	}
+}
+
 // Either card would fit after release. Keep the urgent job running.
 func TestMakingRoomKeepsTierOrderAcrossCards(t *testing.T) {
 	m := node("a", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})

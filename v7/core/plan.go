@@ -250,6 +250,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	}
 	if a.Stop != nil {
 		v.StopAt = a.Stop.At
+		v.StopFor = a.Stop.For
 	} else {
 		v.StopAt = a.WorkerStopAt
 	}

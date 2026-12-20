@@ -1053,6 +1053,7 @@ type RunningAttempt struct {
 	Class              string
 
 	ReleaseBy time.Time `json:"-"` // fixed release forecast from the queue's stop record
+	StopFor   string    `json:"-"` // waiter that already requested this release
 }
 
 // JobView is one schedulable job as the planner sees it.

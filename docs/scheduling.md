@@ -123,6 +123,11 @@ save and setup costs next. If those tie, it prefers to discard less
 observed command time on jobs that must restart. Time spent waiting
 for a command to start does not count.
 
+If the selected worker is refreshing memory or disk readings while
+giving up room, a temporary gap in those readings can delay a second
+stop for the same request. The original release deadline still applies.
+Fresh idle capacity remains available immediately.
+
 For shareable single-card work, the planner compares solo and shared
 run times on the same machine. When the slowdown exceeds the measured
 variation, it prefers fewer neighbors if the same ranked jobs can start.
