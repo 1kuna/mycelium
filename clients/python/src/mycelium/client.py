@@ -504,6 +504,7 @@ class Client:
         self._urlopen = urlopen
         # Waits for an in-flight call; tests substitute their clock.
         self._await = lambda event, seconds: event.wait(seconds)
+        self._pin_uploads: dict[tuple[str, str], threading.Event] = {}
         # Tests shorten the file transfer budgets; None uses the defaults.
         self._transfer_idle: float | None = None
 
@@ -559,6 +560,8 @@ class Client:
             return False
         if isinstance(error, APIError):
             if policy == "upload":
+                if error.status == 409:
+                    return error.code == "file_upload_offset_mismatch"
                 return error.status in {408, 429, 500, 502, 503, 504} and error.code in {
                     None, "", "request_failed", "queue_stopping", "client_rate_limited",
                     "observation_shed_control_pressure"}
@@ -1176,10 +1179,34 @@ class Client:
                         if missing.status not in (404, 410):
                             raise
                         raise _UploadPendingError(str(error)) from error
-                verify_source()
+                # A verified HEAD consumed no local bytes. For a pinned
+                # source the first full digest already checked this file.
+                if pinned and actual_size == 0 and not short_source:
+                    if identity(stream) != pinned:
+                        raise ValueError("upload source size or SHA-256 mismatch")
+                else:
+                    verify_source()
                 return result
 
-        return self._request(lambda remaining: reconciled_attempt(), policy="upload", end=end,
+        def send(remaining):
+            if expected_sha256 is None:
+                return reconciled_attempt()
+            # Coordinate only overlapping transfers by this client. Each
+            # caller checks its own file, obtains its own claim and verifies
+            # the blob with that claim, even if the first sender failed.
+            key = project, expected_sha256
+            done = threading.Event()
+            while (other := self._pin_uploads.setdefault(key, done)) is not done:
+                if not self._await(other, remaining):
+                    raise TransferStalledError("file transfer owner timeout")
+                remaining = None if end is None else end - self._clock.monotonic()
+            try:
+                return reconciled_attempt()
+            finally:
+                del self._pin_uploads[key]
+                done.set()
+
+        return self._request(send, policy="upload", end=end,
                              expired=lambda: TransferStalledError("file transfer owner timeout"),
                              progress=lambda: max(timing.progress or 0, last_body_read))
 
