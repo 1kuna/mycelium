@@ -607,7 +607,7 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "passing"):
             store.approve("scope", recipe, store.generation)
 
-        from mycelium.qualification_run import qualify
+        from mycelium.qualification_run import _round, qualify
         from mycelium.performance import measured
         artifacts = {source["sha256"]: str(bundle)}
         for name, ref in files.items():
@@ -619,6 +619,13 @@ class QualificationTests(unittest.TestCase):
         plan = self.plan()
         plan.update(machine=live["machine"], custody=str(custody), inventory=inventory["fingerprint"],
                     devices=[device["fingerprint"]], artifacts=artifacts, key=artifacts[files["relay.key"]["sha256"]])
+        # The launcher verifies the staged bytes, then the engine rejects
+        # the wrong draft at startup. No main process can signal readiness.
+        broken = dict(files)
+        broken["draft/Draft-BF16.gguf"] = files["draft/Other-BF16.gguf"]
+        with self.assertRaisesRegex(ValueError, "custody changed before engine readiness"):
+            _round(store, dict(plan, device_id=device["id"], timeout=12), self.manifest, self.candidate,
+                   broken, "unused", 0, 1, False)
         manifest_path = self.root / "manifest"
         plan_path = self.root / "plan"
         manifest_path.write_text(json.dumps(self.manifest))

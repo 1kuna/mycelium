@@ -97,10 +97,19 @@ def _spec(plan, manifest, candidate, files, port, key, compute):
             **({} if compute else {"prepare_source": True, "files": files})}
 
 
-def _connection(stack, listener, expected, timeout):
+def _connection(stack, listener, expected, timeout, *, changed=None):
+    deadline = time.monotonic() + timeout
+
+    def await_data(sock):
+        remaining = max(0, deadline - time.monotonic())
+        if changed and changed(remaining, until=sock):
+            raise ValueError("worker custody changed before engine readiness")
+
+    await_data(listener)
     conn, _ = listener.accept()
     stack.enter_context(conn)
     conn.settimeout(timeout)
+    await_data(conn)
     if conn.recv(1) != expected:
         raise ValueError("wrong eval rendezvous phase")
     return conn
@@ -119,8 +128,8 @@ def _directory_changes(directory):
             event = select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR, fflags=flags)
             events.control([event], 0)
 
-            def changed(timeout):
-                return bool(events.control([], 1, timeout))
+            def consume():
+                events.control([], 1, 0)
         elif sys.platform == "linux":
             import ctypes
             libc = ctypes.CDLL(None, use_errno=True)
@@ -134,13 +143,23 @@ def _directory_changes(directory):
             if libc.inotify_add_watch(events, os.fsencode(directory), mask) < 0:
                 raise OSError(ctypes.get_errno(), "cannot watch custody directory")
 
-            def changed(timeout):
-                if not select.select([events], [], [], timeout)[0]:
-                    return False
+            def consume():
                 os.read(events, 65536)
-                return True
         else:
             raise ValueError("unsupported custody monitor")
+
+        def changed(timeout, *, until=None):
+            # A failed sidecar can release custody without ever starting
+            # main. Wake for either event, giving invalidation priority.
+            readers = [events] if until is None else [events, until]
+            ready = select.select(readers, [], [], timeout)[0]
+            if events in ready:
+                consume()
+                return True
+            if until is not None and not ready:
+                raise TimeoutError("missing engine readiness signal")
+            return False
+
         yield changed
 
 
@@ -163,7 +182,7 @@ def _unchanged_custody(plan, jobs):
     # directory mutations from before the first snapshot through final witness.
     with _directory_changes(plan["custody"]) as changed:
         _isolated(plan, jobs)
-        yield
+        yield changed
         _isolated(plan, jobs)
         if changed(0):
             raise ValueError("worker custody changed during measurement")
@@ -266,7 +285,7 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
                    for j in jobs[:replicas]):
                 raise ValueError("qualification device changed before launch")
             competitor = None
-            with _unchanged_custody(plan, jobs), ExitStack() as witnesses:
+            with _unchanged_custody(plan, jobs) as changed, ExitStack() as witnesses:
                 if compute:
                     import psutil
                     competitor, neighbor = witnesses.enter_context(_competitor(store, jobs[-1], specs[-1], plan))
@@ -277,7 +296,7 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
                 for gate in gates:
                     gate.sendall(b"1")
                 for listener in listeners[:replicas]:
-                    connections.append(_connection(stack, listener, b"R", plan["timeout"]))
+                    connections.append(_connection(stack, listener, b"R", plan["timeout"], changed=changed))
                 group = dict(repeat=repeat, engines=engines, competitor=competitor, preparation_us=start - prepared,
                              released_us=released_us, load_us=micros() - start, observed_ready_us=time.time_ns() // 1000)
                 if compute:
