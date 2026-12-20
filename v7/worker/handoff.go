@@ -323,7 +323,8 @@ func (w *worker) resolveDetails(reply *contract.CheckinReply) bool {
 			return false
 		}
 		reply.ReleasePreparations = d.ReleasePreparations
-		reply.DiskNeed, reply.Tools, reply.Recipe = d.DiskNeed, d.Tools, d.Recipe
+		reply.DiskNeed, reply.Recipe = d.DiskNeed, d.Recipe
+		reply.Tools = append(reply.Tools, d.Tools...)
 		return true
 	}
 	if r.fetching == nil {

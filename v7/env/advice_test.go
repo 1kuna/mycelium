@@ -166,6 +166,18 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 		return out.(ResolveReport).Targets[0]
 	}
 	first := resolve()
+	if !first.Eligible {
+		t.Fatalf("preview lost a route before a tool probe: %+v", first)
+	}
+	view.ToolChecks = map[string][]string{}
+	if got := resolve(); got.Eligible || !strings.Contains(got.Reason, "cc") || strings.Join(view.ToolChecks[m.ID], ",") != "cc" {
+		t.Fatalf("trial could be pinned before the compiler check: %+v, %v", got, view.ToolChecks)
+	}
+	clear(view.ToolChecks)
+	lane.ToolsAsked = []string{"cc"}
+	if got := resolve(); got.Eligible || !strings.Contains(got.Reason, "cc missing") || len(view.ToolChecks) != 0 {
+		t.Fatalf("known missing tool should exclude only its route: %+v, %v", got, view.ToolChecks)
+	}
 	lane.Tools = []string{"cc"}
 	if got := resolve(); got.Eligible || !strings.Contains(got.Reason, "identify") {
 		t.Fatalf("presence alone qualified the compiler: %+v", got)

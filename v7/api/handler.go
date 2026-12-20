@@ -71,6 +71,8 @@ type server struct {
 	hub   *hub
 	dest  destinations
 	prog  progress
+
+	probes sync.Map // waiting resolve calls: chan struct{} -> machine -> unchecked tools
 }
 
 // untracked routes make no queue call, or hold a request open for reasons
@@ -119,7 +121,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, refusal(http.StatusUpgradeRequired, "worker_protocol_mismatch"))
 		return
 	}
-	if !slices.Contains(untracked, pattern) && r.URL.Path != contract.RouteArtifact[len("GET "):] {
+	if !slices.Contains(untracked, pattern) && !checkingTools(pattern, r) && r.URL.Path != contract.RouteArtifact[len("GET "):] {
 		done := s.prog.begin()
 		defer done()
 	}

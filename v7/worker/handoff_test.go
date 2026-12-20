@@ -1677,7 +1677,8 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			t.Fatal("restart lost the pending evidence version")
 		}
 		api.edit = nil
-		details := contract.WorkerDetails{Machine: h.w.cfg.Node.Host, Session: h.w.session, Ledger: h.w.ledger, DiskNeed: map[string]uint64{strings.Repeat("v", 80000): 1}}
+		details := contract.WorkerDetails{Machine: h.w.cfg.Node.Host, Session: h.w.session, Ledger: h.w.ledger,
+			DiskNeed: map[string]uint64{strings.Repeat("v", 80000): 1}, Tools: []string{"job-tool"}}
 		data, err := json.Marshal(details)
 		if err != nil {
 			t.Fatal(err)
@@ -1687,7 +1688,7 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			_, err := dst.Write(data)
 			return err
 		}
-		reply := contract.CheckinReply{Details: &version}
+		reply := contract.CheckinReply{Details: &version, Tools: []string{"preflight-tool"}}
 		h.api.push(reply, reply)
 		h.cycle()
 		synctest.Wait()
@@ -1697,6 +1698,10 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 		h.cycle()
 		if h.w.diskNeed[strings.Repeat("v", 80000)] != 1 {
 			t.Fatal("lost verified volume request")
+		}
+		synctest.Wait()
+		if got := strings.Join(h.w.inventory.ToolsAsked, ","); got != "job-tool,preflight-tool" {
+			t.Fatalf("lost tool request while attaching worker details: %s", got)
 		}
 	})
 }

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -345,6 +347,10 @@ func (s *server) failJob(w http.ResponseWriter, err error, id string) {
 
 // ---- reads and registrations --------------------------------------------
 
+func checkingTools(route string, r *http.Request) bool {
+	return route == contract.RouteResolve && r.URL.Query().Get("check_tools") == "1"
+}
+
 func (s *server) advice(route string, f contract.AdviceFunc) {
 	if f == nil {
 		return
@@ -354,17 +360,51 @@ func (s *server) advice(route string, f contract.AdviceFunc) {
 		if !ok {
 			return
 		}
-		v, err := s.q.View(r.Context())
-		if err != nil {
-			fail(w, err)
-			return
+		var changed chan struct{}
+		if checkingTools(route, r) {
+			// A cold qualification can wait for the next inventory without
+			// first creating a pinned job or uploading project files.
+			changed = make(chan struct{}, 1)
+			defer s.probes.Delete(changed)
 		}
-		out, err := f(r.Context(), body, v)
-		if err != nil {
-			fail(w, err)
-			return
+		var deadline <-chan time.Time
+		var expired bool
+		for {
+			v, err := s.q.View(r.Context())
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			if changed != nil {
+				v.ToolChecks = make(map[string][]string)
+			}
+			out, err := f(r.Context(), body, v)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			if len(v.ToolChecks) == 0 || expired {
+				reply(w, out)
+				return
+			}
+			if deadline == nil {
+				allowance := contract.SilentPeriods * contract.IdlePeriod
+				for _, m := range v.Machines {
+					if len(v.ToolChecks[m.ID]) > 0 {
+						allowance = max(allowance, m.Allowance)
+					}
+				}
+				deadline = time.After(allowance)
+			}
+			s.probes.Store(changed, v.ToolChecks)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-changed:
+			case <-deadline:
+				expired = true // one last snapshot, excluding unanswered routes
+			}
 		}
-		reply(w, out)
 	})
 }
 
@@ -441,7 +481,37 @@ func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	s.checkTools(c.Machine, &out)
 	reply(w, out)
+}
+
+// Hints never displace the committed reply. Only a subsequent queue
+// snapshot can establish that a worker has the requested executable.
+func (s *server) checkTools(machine string, out *contract.CheckinReply) {
+	if out.Binding != nil && out.Binding.Replayed {
+		return
+	}
+	var extra []string
+	s.probes.Range(func(key, entry any) bool {
+		if names := entry.(map[string][]string)[machine]; len(names) > 0 {
+			extra = append(extra, names...)
+			select {
+			case key.(chan struct{}) <- struct{}{}:
+			default:
+			}
+		}
+		return true
+	})
+	if len(extra) == 0 {
+		return
+	}
+	original := out.Tools
+	all := append(extra, original...)
+	slices.Sort(all)
+	out.Tools = slices.Compact(all)
+	if !out.FitsControl() {
+		out.Tools = original
+	}
 }
 
 func (s *server) complete(w http.ResponseWriter, r *http.Request) {

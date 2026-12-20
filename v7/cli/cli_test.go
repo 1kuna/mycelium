@@ -1075,6 +1075,9 @@ func TestPortableQualification(t *testing.T) {
 			f.ServeHTTP(w, r)
 			return
 		}
+		if r.URL.Query().Get("check_tools") != "1" {
+			t.Error("qualification must check required tools before staging trials")
+		}
 		var req adviceRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Spec == nil {
 			t.Errorf("invalid qualification resolve request: %v", err)

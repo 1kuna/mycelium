@@ -23,7 +23,7 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 	base.VerifiedOnly = false
 	resolve := func() (env.ResolveReport, error) {
 		var report env.ResolveReport
-		err := c.Call(ctx, http.MethodPost, "/api/resolve", adviceRequest{Spec: &base}, &report)
+		err := c.Call(ctx, http.MethodPost, "/api/resolve?check_tools=1", adviceRequest{Spec: &base}, &report)
 		if err == nil && !report.ReferenceChecked {
 			err = errors.New("this queue did not check the reference, use a v8 queue")
 		}
@@ -117,6 +117,9 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 		return err
 	}
 	if !qualified {
+		if len(ids) == 0 && mismatched == 0 && matched == 0 {
+			return fail(1, "no eligible target for qualification, check targets[].reason and findings before retrying")
+		}
 		return fail(1, "qualification produced %d matches, %d mismatches and %d failed jobs, %d trials lack a current match. Check targets and job diagnostics", matched, mismatched, failed, len(trials))
 	}
 	return nil

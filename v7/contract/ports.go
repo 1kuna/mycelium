@@ -96,6 +96,9 @@ type Queue interface {
 
 // View is a consistent read of current facts and the latest plan.
 type View struct {
+	// Only a qualification preflight collects unanswered tool checks.
+	// The HTTP handler forwards these names on the next worker check-in.
+	ToolChecks map[string][]string `json:"-"`
 	// Immutable estimates as of the last plan, for read-only resolution.
 	Estimator       Estimator `json:"-"`
 	At              time.Time

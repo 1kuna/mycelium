@@ -177,6 +177,29 @@ func TestCheckinDeliveryHeader(t *testing.T) {
 	}
 }
 
+func TestPreflightToolsStayWithinWorkerReply(t *testing.T) {
+	s := &server{}
+	first, second := make(chan struct{}, 1), make(chan struct{}, 1)
+	s.probes.Store(first, map[string][]string{"one": {"cc", "sh"}})
+	s.probes.Store(second, map[string][]string{"one": {"cc"}, "two": {"icpx"}})
+	reply := contract.CheckinReply{Tools: []string{"sh"}, Binding: &contract.CheckinBinding{Replayed: true}}
+	s.checkTools("one", &reply)
+	if !slices.Equal(reply.Tools, []string{"sh"}) || len(first) != 0 {
+		t.Fatal("preflight modified a replayed check-in")
+	}
+	reply.Binding.Replayed = false
+	s.checkTools("one", &reply)
+	if !slices.Equal(reply.Tools, []string{"cc", "sh"}) || len(first) != 1 || len(second) != 1 {
+		t.Fatalf("overlapping preflights: %+v", reply)
+	}
+	s.probes.Delete(first)
+	s.probes.Store(second, map[string][]string{"one": {strings.Repeat("x", contract.ControlBytes)}})
+	s.checkTools("one", &reply)
+	if !reply.FitsControl() || !slices.Equal(reply.Tools, []string{"cc", "sh"}) {
+		t.Fatal("preflight displaced the committed tool list")
+	}
+}
+
 func TestParityBindsEvidenceToGrantedKind(t *testing.T) {
 	f := newFake()
 	h := Handler(f, fakeBlobs{}, Options{Token: token})

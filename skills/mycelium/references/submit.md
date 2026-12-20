@@ -59,8 +59,11 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   identify a tool, check its service PATH and worker version. Mycelium checks
   each new result again. Production parity requires separate approval.
   For a repeatable fixture, `myce run --qualify --reference result.txt=../expected.txt -- python3 measure.py`
-  runs one trial per eligible untested machine and target, including each
-  compatible card for single-card jobs. The planner chooses a fitting group
+  asks eligible workers to check unknown tools before uploading trial inputs.
+  A missing tool excludes that route. If none qualify, check `targets[].reason`
+  and retry after fixing the missing prerequisite. It runs one trial per
+  eligible untested machine and target, including each compatible card for
+  single-card jobs. The planner chooses a fitting group
   for sharded jobs. Use this only when repeating the command is safe.
   To get the result in one call, use
   `myce run --qualify --summary --reference result.txt=../expected.txt --out ../accepted -- python3 measure.py`.

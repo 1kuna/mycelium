@@ -106,7 +106,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 				listed = true
 				continue
 			}
-			ok, why := admission(m, vt, job, v.Policy)
+			ok, why := admission(m, vt, job, &v)
 			t := concrete(vt.Target, m)
 			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
 			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
@@ -149,7 +149,7 @@ func (report *ResolveReport) compare(s contract.Spec, job contract.JobView, m co
 				return !slices.Contains(devices, d.ID)
 			})
 		}
-		ok, why := admission(selected, vt, job, view.Policy)
+		ok, why := admission(selected, vt, job, &view)
 		target := ResolveTarget{Machine: m.ID, Target: t, Devices: devices, Freshness: freshness(m),
 			Eligible: ok, Reason: why, Revision: m.Inventory.WorkerRevision(), Comparison: "unverified"}
 		evidence := estimate.Comparisons.For(devices)
@@ -292,16 +292,16 @@ func previewJob(s contract.Spec) contract.JobView {
 
 // admission explains policy exclusions in the live reports. JobPortability
 // measures coverage only within the project's permitted fleet.
-func admission(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy) (bool, string) {
-	if why := p.MachineRestriction(j.Project, j.Class, m.ID); why != "" {
+func admission(m contract.MachineView, v contract.Variant, j contract.JobView, view *contract.View) (bool, string) {
+	if why := view.Policy.MachineRestriction(j.Project, j.Class, m.ID); why != "" {
 		return false, why
 	}
-	return fits(m, v, j, p)
+	return fits(m, v, j, view.Policy, view.ToolChecks)
 }
 
 // fits uses submission's hardware rules, then checks live availability
 // and the tools already verified by this worker.
-func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy) (bool, string) {
+func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p contract.Policy, checks map[string][]string) (bool, string) {
 	// Only usable cards count toward a live route. The view shares the
 	// queue's inventory, so never filter its backing slice in place.
 	unavailable := func(d contract.Device) bool {
@@ -333,6 +333,10 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 		unchecked = append(unchecked, tool)
 	}
 	if len(unchecked) > 0 {
+		if checks != nil && v.CompareTools && m.Fresh {
+			checks[m.ID] = append(checks[m.ID], unchecked...)
+			return false, "waiting for the worker to verify " + strings.Join(unchecked, ", ") + ", repeat qualification after its next inventory report"
+		}
 		return true, "eligible; tools verified after submission: " + strings.Join(unchecked, ", ")
 	}
 	if why := m.Inventory.ToolBlocker(v); why != "" {
@@ -382,7 +386,7 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 		available := m.Fresh && m.Off == "" && !m.Silent
 		m.Off, m.Silent = "", false
 		if slices.ContainsFunc(variants, func(v contract.Variant) bool {
-			ok, _ := fits(m, v, adviceJob(s), view.Policy)
+			ok, _ := fits(m, v, adviceJob(s), view.Policy, nil)
 			return ok
 		}) {
 			report.EligibleMachines++
@@ -403,7 +407,7 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 func fittingTargets(p contract.Policy, m contract.MachineView, variants []contract.Variant, s contract.Spec) []contract.ExecutionTarget {
 	var targets []contract.ExecutionTarget
 	for _, v := range variants {
-		if ok, _ := fits(m, v, adviceJob(s), p); ok {
+		if ok, _ := fits(m, v, adviceJob(s), p, nil); ok {
 			targets = append(targets, concrete(v.Target, m))
 		}
 	}
@@ -629,7 +633,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			if !offers(m, vt.Target) {
 				continue
 			}
-			ok, why := admission(m, vt, job, v.Policy)
+			ok, why := admission(m, vt, job, &v)
 			pt.Observed = true
 			h := PortabilityHost{Host: fmt.Sprintf("host-%d", i+1), LastSeen: m.Sample.At, Freshness: freshness(m), LogicalCPUs: m.Inventory.LogicalCPUs,
 				FreeCPUCores: int(m.Sample.FreeCPUs), Builds: map[string]string{}, Prepared: "nothing to prepare", Qualification: "not needed", Admission: why}
@@ -739,7 +743,7 @@ func deviceChecks(m contract.MachineView, v contract.Variant, s contract.Spec, p
 			check.Recheck, check.PinDevice = true, d.ID
 			selected := m
 			selected.Inventory.Devices = []contract.Device{d}
-			if ok, why := fits(selected, v, check, policy); !ok {
+			if ok, why := fits(selected, v, check, policy, nil); !ok {
 				state += " (blocked: " + why + ")"
 			}
 		}
