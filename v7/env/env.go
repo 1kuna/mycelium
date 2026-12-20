@@ -54,6 +54,7 @@ type Cache struct {
 
 	root            string
 	run             contract.Runner
+	replayGrant     time.Time // only for a recovered attempt's private installers
 	sweep           contract.Sweeper
 	clock           contract.Clock
 	public          *Cache
@@ -1188,6 +1189,9 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
+	if c.priorBootExit(ctx, dir, err) {
+		return os.Remove(filepath.Join(dir, stepFile))
+	}
 	if err != nil {
 		return err
 	}
@@ -1268,7 +1272,7 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 		spec.Record = func(c contract.Custody) error {
 			b, err := json.Marshal(c)
 			if err == nil {
-				err = writeFile(custody, b)
+				err = localfs.WriteDurable(custody, b)
 			}
 			if err == nil && admit != nil {
 				err = admit(c)

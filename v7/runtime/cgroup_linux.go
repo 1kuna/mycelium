@@ -3,6 +3,8 @@ package runtime
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -292,6 +294,92 @@ func (r *Runner) LegacyQualificationExited(ctx context.Context, root string) boo
 	groups := map[string]bool{group: true}
 	_, err = scanLegacyCgroups(ctx, cgroupRoot, groups)
 	return err == nil && groups[group]
+}
+
+// PriorBootBuildExited verifies an operator's independent reboot evidence for
+// a torn private journal. An installer can write its own working directory,
+// so neither the plan nor file timestamps establish exit on their own.
+func (r *Runner) PriorBootBuildExited(ctx context.Context, step string, grant time.Time) bool {
+	var info unix.Sysinfo_t
+	if !r.cfg.Installed || os.Geteuid() == 0 || r.checkManagedCgroup() != nil || unix.Sysinfo(&info) != nil || info.Uptime <= 0 {
+		return false
+	}
+	// Non-isolated installers can share the worker UID. Only the host
+	// administrator can publish this evidence in the root-owned run directory.
+	const proof = "/run/myce-verified-installer-exit"
+	var st unix.Stat_t
+	if unix.Lstat(proof, &st) != nil || !operatorProof(st) {
+		return false
+	}
+	raw, err := os.ReadFile(proof)
+	if err != nil {
+		return false
+	}
+	boot := time.Now().Add(-time.Duration(info.Uptime+1) * time.Second)
+	return r.priorBuildExited(ctx, cgroupRoot, step, grant, boot, raw)
+}
+
+func operatorProof(st unix.Stat_t) bool {
+	return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Uid == 0 && st.Gid == uint32(os.Getegid()) &&
+		st.Mode&0o777 == 0o640 && st.Nlink == 1
+}
+
+func (r *Runner) priorBuildExited(ctx context.Context, groupsRoot, step string, grant, boot time.Time, raw []byte) bool {
+	var evidence struct {
+		BootID string    `json:"boot_id"`
+		Step   string    `json:"step"`
+		Grant  time.Time `json:"granted"`
+		Plan   string    `json:"plan_sha256"`
+	}
+	if json.Unmarshal(raw, &evidence) != nil || evidence.Step != step || !evidence.Grant.Equal(grant) {
+		return false
+	}
+	id, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil || evidence.BootID == "" || strings.TrimSpace(string(id)) != evidence.BootID {
+		return false
+	}
+	root := filepath.Dir(step)
+	if path, err := filepath.EvalSymlinks(root); err != nil || path != root || grant.IsZero() || !grant.Before(boot) {
+		return false
+	}
+	for _, path := range []string{step, planPath(root)} {
+		var st unix.Stat_t
+		if unix.Lstat(path, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG ||
+			st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Mode&0o022 != 0 || path == step && st.Size != 0 {
+			return false
+		}
+		changed := time.Unix(st.Ctim.Unix())
+		if changed.Before(grant) || !changed.Before(boot) {
+			return false
+		}
+	}
+	data, err := os.ReadFile(planPath(root))
+	var p plan
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != evidence.Plan ||
+		json.Unmarshal(data, &p) != nil || !p.KernelGroup || p.Dirs.Root != root ||
+		p.Ref.Attempt != 0 || !strings.HasPrefix(p.Ref.Job, "env-") || unsafeName.MatchString(p.Ref.Job) {
+		return false
+	}
+	work := p.Dirs.Work
+	if p.Policy.IsolatedBuild {
+		if work != filepath.Join(root, "work", "build") {
+			return false
+		}
+	} else if work != root {
+		// Extension setup journals at the cache or view root and runs
+		// inside its extension cache. The attested plan binds both paths.
+		if !within(root, work) || canonical(work) != work || len(p.Members) != 1 ||
+			p.Members[0].Dir != work || !slices.Contains(p.Members[0].Env, contract.EnvExtensionCache+"="+work) {
+			return false
+		}
+	}
+	if err := r.OverlayViewsIdle(root); err != nil {
+		return false
+	}
+	group := attemptCgroup(p.Ref)
+	groups := map[string]bool{group: true}
+	unknown, err := scanLegacyCgroups(ctx, groupsRoot, groups)
+	return err == nil && !unknown && groups[group]
 }
 
 func (r *Runner) checkManagedCgroup() error {

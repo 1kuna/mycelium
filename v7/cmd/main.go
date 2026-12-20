@@ -278,21 +278,28 @@ func queueRole(args []string) error {
 			errs <- err
 		}
 	}
+	// Keep the API closed while either listener waits for the network.
+	var plain, joining net.Listener
 	if memberDir == "" {
-		plain, err := net.Listen("tcp", n.Listen)
+		plain, err = listenQueue(ctx, n.Listen, net.Listen)
 		if err != nil {
 			return err
 		}
+		defer plain.Close()
+	}
+	if n.JoiningListen != "" {
+		joining, err = listenQueue(ctx, n.JoiningListen, net.Listen)
+		if err != nil {
+			return err
+		}
+	}
+	if plain != nil {
 		q.StartServing()
 		go serve(plain)
 	}
-	if n.JoiningListen != "" {
-		l, err := net.Listen("tcp", n.JoiningListen)
-		if err != nil {
-			return err
-		}
-		go serve(tls.NewListener(l, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
-		if unadvertise, err := install.Advertise(l.Addr().(*net.TCPAddr).Port, pin); err == nil {
+	if joining != nil {
+		go serve(tls.NewListener(joining, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
+		if unadvertise, err := install.Advertise(joining.Addr().(*net.TCPAddr).Port, pin); err == nil {
 			defer unadvertise()
 		} else {
 			fmt.Fprintln(os.Stderr, "myce queue: mDNS announcement unavailable:", err)
@@ -318,6 +325,25 @@ func queueRole(args []string) error {
 			return errUpgraded
 		}
 		return err
+	}
+}
+
+// The service manager can start the queue before DHCP assigns its address.
+// Keep the same process through that gap so it cannot exhaust the restart burst.
+func listenQueue(ctx context.Context, address string, listen func(string, string) (net.Listener, error)) (net.Listener, error) {
+	for first := true; ; first = false {
+		listener, err := listen("tcp", address)
+		if !errors.Is(err, syscall.EADDRNOTAVAIL) {
+			return listener, err
+		}
+		if first {
+			fmt.Fprintln(os.Stderr, "myce queue: waiting for the configured network address:", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
 	}
 }
 

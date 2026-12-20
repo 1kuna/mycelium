@@ -802,13 +802,14 @@ func (c *Cache) recoverWheelBuilds(ctx context.Context) error {
 
 // SettlePrivateBuilds accounts for supervised installers that outlived the
 // worker, including a fallback installer whose attempt will not be replayed.
-func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, logs io.Writer) error {
-	c := Cache{root: root, run: run}
+// Only a pre-start grant recovered under the worker ledger lock has a replay time.
+func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, logs io.Writer, replayGrant time.Time) error {
+	c := Cache{root: root, run: run, replayGrant: replayGrant}
 	if err := c.settle(ctx, root, true, logs); err != nil {
 		return err
 	}
 	for _, dir := range []string{filepath.Join(root, publicCacheDir), ProjectWheelCache(root)} {
-		cache := Cache{root: dir, run: run}
+		cache := Cache{root: dir, run: run, replayGrant: replayGrant}
 		if err := cache.recoverWheelBuilds(ctx); err != nil {
 			return err
 		}

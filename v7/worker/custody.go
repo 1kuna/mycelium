@@ -231,37 +231,30 @@ func environmentViewsRoot(d contract.AttemptDirs) string {
 	return filepath.Join(d.Scratch, "environment-views")
 }
 
-func hasImageSetup(l contract.Launch) bool {
-	return l.Extension != nil && (l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages())
-}
-
 func (w *worker) prepareReplay(a *attempt) bool {
-	if a.launch.Check || hasImageSetup(a.launch) {
-		release := a.recoveredHold
+	if release := a.recoveredHold; release != nil {
 		a.recoveredHold = nil
-		if release != nil {
-			defer release()
-		}
-		if !w.retryCustody(a, func() error {
-			if a.launch.Check && !a.rec.JournalsQualification {
-				if err := w.checkLegacyQualification(a); err != nil {
-					return err
-				}
-			}
-			if err := env.FinishRecoveredPreparation(qualificationRoot(a.dirs), w.cfg.Runner); err != nil {
-				return err
-			}
-			return env.FinishRecoveredPreparation(environmentViewsRoot(a.dirs), w.cfg.Runner)
-		}) {
-			return false
-		}
+		defer release()
 	}
+	grant := w.privateReplayGrant(a)
 	reset := a.dirs.Root
 	if a.rec.PrivateData {
 		// Keep the private installer journal until Prepare or end settles it.
 		reset = a.dirs.Work
 	}
 	return w.retryCustody(a, func() error {
+		// A GPU extension can qualify locally even when the queue last
+		// saw a warm host. Check both journals before removing any tree.
+		if !a.rec.JournalsQualification && (a.launch.Check || a.launch.Extension != nil && len(a.launch.Devices) > 0) {
+			if err := w.checkLegacyQualification(a); err != nil {
+				return err
+			}
+		}
+		for _, root := range []string{qualificationRoot(a.dirs), environmentViewsRoot(a.dirs)} {
+			if err := env.FinishRecoveredPreparation(w.ctx, root, w.cfg.Runner, grant); err != nil {
+				return err
+			}
+		}
 		if err := environmentViewsIdle(w.cfg.Runner, a.dirs.Root); err != nil {
 			return err
 		}
@@ -528,7 +521,7 @@ func (w *worker) recover(ctx context.Context) error {
 	w.reportOrphans(recs)
 	holds := map[contract.AttemptRef]func(){}
 	for _, rec := range recs {
-		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check || hasImageSetup(rec.Launch)) {
+		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check || rec.Launch.Extension != nil) {
 			images := appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews)
 			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)
