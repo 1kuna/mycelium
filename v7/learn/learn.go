@@ -441,9 +441,12 @@ func (s *State) fold(o *contract.Observation) {
 	layout := o.Platform.MemoryLayout
 	exact, plat := s.route(machineKey(o.Work, o.Variant, o.Machine)), s.route(platformKey(o.Work, o.Variant, layout))
 	accepted := o.Outcome == contract.OutcomeAccepted
+	// A matching output still counts as a success when the implementation
+	// changed, but its elapsed time cannot price either implementation.
+	timed := accepted && !o.Comparison.Invalidated
 	if o.Comparison.Fingerprint != "" {
 		proof := exact.comparison(o)
-		if proof.Matched && !proof.Invalidated && accepted && o.Run > 0 {
+		if proof.Matched && timed && o.Run > 0 {
 			proof.Run.add(o.Run.Seconds())
 			proof.Device.observe(o)
 		}
@@ -461,10 +464,12 @@ func (s *State) fold(o *contract.Observation) {
 		r.OK, r.Ends = r.OK*decay, r.Ends*decay+1
 		if accepted {
 			r.OK++
-			r.Run.add(o.Run.Seconds())
 			if o.CPUCores > 0 {
 				r.Cores.add(o.CPUCores)
 			}
+		}
+		if timed {
+			r.Run.add(o.Run.Seconds())
 		}
 		if o.SaveSeconds > 0 {
 			r.Save.add(o.SaveSeconds)
@@ -472,7 +477,7 @@ func (s *State) fold(o *contract.Observation) {
 	}
 	// Attaching a prepared environment and starting sidecars still cost time.
 	// Keep those samples separate from launches that had to build or qualify.
-	if launch := o.Setup - o.Staging; accepted && launch > 0 {
+	if launch := o.Setup - o.Staging; timed && launch > 0 {
 		if o.Prepared {
 			exact.Prepared.add(o.Fingerprint, launch)
 			plat.Prepared.add(o.Machine, launch)
@@ -568,7 +573,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 			c := proof.Comparison
 			if c.Fingerprint == current && !c.Invalidated {
 				c.Trial = ""
-				if proof.Run.known() && (own == nil || !own.Run.known()) {
+				if proof.Run.known() {
 					c.Timing = &contract.RunTiming{Duration: secs(proof.Run.mean()), Spread: secs(proof.Run.spread()), Samples: proof.Run.samples()}
 					if len(c.Devices) == 1 && !v.Exclusive {
 						c.Timing.DeviceTiming = proof.Device.timing(m.Inventory.Fingerprint)

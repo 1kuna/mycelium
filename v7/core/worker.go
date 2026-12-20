@@ -309,6 +309,13 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 				w.attempt(id).Session = c.Session
 			}
 			a := w.attemptOr(id)
+			// A rollback can make the launch and completion inventories
+			// identical. Remember a change on every affected live trial.
+			if c.Inventory != nil && !a.Unsent && a.EndedAt == nil && a.ComparisonFingerprint != "" &&
+				!a.ComparisonInvalidated && q.comparisonChanged(a, rec.Inventory) {
+				a = w.attempt(id)
+				a.ComparisonInvalidated = true
+			}
 			if present {
 				q.tryRecover(w, a, r)
 			} else if c.Ledger == "" || c.LedgerComplete || a.Unsent {
@@ -806,6 +813,11 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView, o
 	}
 	q.releaseAttempt(w, a, &contract.Cause{Operation: "worker", Class: "dropped"})
 	return nil
+}
+
+func (q *Queue) comparisonChanged(a *store.Attempt, inv contract.Inventory) bool {
+	v, ok := grantedVariant(q.variants[a.Ref.Job], a)
+	return !ok || a.ComparisonFingerprint != inv.ComparisonFingerprint(v)
 }
 
 // An unseen grant can only replay its saved route. If compilation no longer

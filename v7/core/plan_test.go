@@ -140,6 +140,11 @@ func TestPortableReferencePlacement(t *testing.T) {
 func TestPortableTrialChangedInFlight(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, ext)
+		vs[0].FirstRunHost = 1 << 30
+		return vs, err
+	}
 	e.reopen()
 	s := spec("compile")
 	s.Needs.Tools = []string{"cc"}
@@ -159,13 +164,28 @@ func TestPortableTrialChangedInFlight(t *testing.T) {
 	if start == nil {
 		t.Fatal("missing trial")
 	}
-	inv.ToolVersions = map[string]string{"cc": "replacement"}
 	report(running(start.Ref))
+	peer := e.submit(s)
+	e.tick()
+	second := find(report(running(start.Ref)), contract.ActStart)
+	if second == nil || second.Ref.Job != peer.ID {
+		t.Fatalf("missing overlapping trial: %+v", e.job(peer.ID))
+	}
+	inv.ToolVersions = map[string]string{"cc": "replacement"}
+	report(running(start.Ref), running(second.Ref))
 	must(t, e.complete("a", "one", start.Ref, true, "", s.Reference))
 	if e.job(job.ID).State != contract.StateSucceeded {
 		t.Fatal("a matching output must still complete its job")
 	}
 	e.reopen()
+	// The other trial spanned the same change, but its completion
+	// sees the original compiler after a restart and rollback.
+	inv.ToolVersions = map[string]string{"cc": "original"}
+	report(running(second.Ref))
+	must(t, e.complete("a", "one", second.Ref, true, "", s.Reference))
+	if e.job(peer.ID).State != contract.StateSucceeded {
+		t.Fatal("rollback must not discard a matching output")
+	}
 	for _, version := range []string{"replacement", "original"} {
 		inv.ToolVersions = map[string]string{"cc": version}
 		report()
@@ -175,7 +195,7 @@ func TestPortableTrialChangedInFlight(t *testing.T) {
 		variants, err := cpuVariants(s, nil)
 		must(t, err)
 		estimate := view.Estimator.Estimate(contract.EstimateInput{Work: s.ComparisonWork()}, variants[0], view.Machines[0])
-		if len(estimate.Comparisons) != 0 || estimate.Superseded.For(nil).Trial != job.ID {
+		if len(estimate.Comparisons) != 0 || estimate.Superseded.For(nil).Trial != peer.ID {
 			t.Fatalf("%s: result authorized an implementation or stranded the trial: %+v", version, estimate)
 		}
 	}

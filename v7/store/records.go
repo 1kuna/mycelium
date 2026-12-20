@@ -133,6 +133,7 @@ type AppProgress struct {
 type Attempt struct {
 	LaunchProofSHA256     string            `json:"launch_proof_sha256,omitempty"`
 	ComparisonFingerprint string            `json:"comparison_fingerprint,omitempty"`
+	ComparisonInvalidated bool              `json:"comparison_invalidated,omitempty"`
 	CacheOutputs          bool              `json:"cache_outputs,omitempty"`
 	DeviceIdentities      map[string]string `json:"device_identities,omitempty"`
 	PipelineFingerprints  map[string]string `json:"pipeline_fingerprints,omitempty"`

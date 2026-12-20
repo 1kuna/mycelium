@@ -338,6 +338,11 @@ func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 	m.Inventory.BinarySHA256 = "changed"
 	invalid := record(13, time.Minute)
 	invalid.Comparison.Invalidated = true
+	invalid.Job = "overlap"
+	repriced := BuildCommitted(&state, []contract.Observation{invalid, record(14, 2*time.Second)})
+	if got := repriced.Estimate(workInput("overlap"), v, m).OnDevices(ids); got.Duration != 2*time.Second {
+		t.Fatalf("job estimate reused invalidated evidence: %+v", got)
+	}
 	if e := price(invalid); len(e.Comparisons) != 0 || !e.Superseded.For(ids).Invalidated {
 		t.Fatalf("in-flight change left a usable proof: %+v", e)
 	}

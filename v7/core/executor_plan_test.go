@@ -532,6 +532,25 @@ func TestCommandReferencePlacement(t *testing.T) {
 	if p := replayPlan(t, r, 2); len(p.Starts) != 1 {
 		t.Fatalf("unrelated tool change lost reference evidence on restored member: %+v", p.Reasons)
 	}
+	c.Staged = report().Offers
+	next := find(report(), contract.ActStart)
+	if next == nil {
+		t.Fatal("missing verified launch permit")
+	}
+	c.Staged = nil
+	c.Attempts = []contract.AttemptReport{running(next.Ref)}
+	c.Inventory.ToolVersions = map[string]string{"cc": "temporary", "nvcc": "changed"}
+	report()
+	r = planCopy(t, r)
+	c.Inventory.ToolVersions = map[string]string{"cc": "first", "nvcc": "changed"}
+	report()
+	result.Ref = next.Ref
+	_, _, err = workerCommand(t, r, command.Complete, result, 2)
+	must(t, err)
+	c.Attempts = nil
+	if p := submit(); len(p.Starts) != 0 {
+		t.Fatalf("member forgot the tool change across a restart: %+v", p.Starts)
+	}
 }
 
 func TestCommandPlanning(t *testing.T) {
