@@ -87,8 +87,9 @@ Use one owner for a state file and retain its adjacent `.qualified`
 directory across restarts. The worker needs HTTPS access to the gateway
 using its supplied certificate. It prepares the relay in a Python 3.12
 environment with pinned dependencies. Restage older qualified relays for
-turn protocol v3. On caller disconnect the gateway holds the slot until
-the relay confirms cancellation. A missing acknowledgement closes admission
+turn protocol v3. On caller disconnect the relay drops work before dispatch.
+Once generation has started it discards the response and holds the slot
+through engine completion. A missing acknowledgement closes admission
 on that connection while other active turns finish. The relay must reconnect
 before it can take new requests. Upgrade the queue and workers to the version
 that supports launch proofs before enabling qualified serving. The worker

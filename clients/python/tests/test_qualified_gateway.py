@@ -546,43 +546,43 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.client.preview_replicas.assert_called_once()
                 self.assertEqual((await self.status(http))[0]["requests_waiting"], 0)
 
-    async def test_disconnect_holds_slot_until_the_relay_finishes_cancelling(self):
-        from mycelium.relay import complete
-
+    async def test_disconnect_holds_slot_until_engine_completion(self):
         started = asyncio.Event()
-        cancelling = asyncio.Event()
         released = asyncio.Event()
 
-        async def hold_first(session, ws, engine, headers, request, *args, **kwargs):
-            if request["id"] == 0:
+        async def engine(request):
+            body = await request.json()
+            if body["messages"] == BODY["messages"]:
                 started.set()
-                try:
-                    await asyncio.Future()
-                finally:
-                    cancelling.set()
-                    await released.wait()
-            else:
-                await complete(session, ws, engine, headers, request, *args, **kwargs)
+                await released.wait()
+            return web.json_response(dict(model=body["model"]))
 
         async with self.server() as (gateway, http):
             self.assertEqual((await self.chat(http)).status, 503)
             self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
-            handler = patch("mycelium.relay.complete", hold_first)
-            handler.start()
-            self.addCleanup(handler.stop)
-            async with self.worker(gateway, http, "child-1"):
+            async with self.worker(gateway, http, "child-1", engine=engine):
                 first = asyncio.create_task(self.chat(http))
                 await asyncio.wait_for(started.wait(), 2)
                 replica, = gateway.pools()[0].live().values()
+                sent = asyncio.Event()
+                send = replica.ws.send_json
+
+                async def observe(frame):
+                    await send(frame)
+                    if frame.get("cancel"):
+                        sent.set()
+
                 try:
-                    first.cancel()
-                    with self.assertRaises(asyncio.CancelledError):
-                        await first
-                    await asyncio.wait_for(cancelling.wait(), 2)
+                    with patch.object(replica.ws, "send_json", observe):
+                        first.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await first
+                        await asyncio.wait_for(sent.wait(), 2)
+                    # The relay receives this request after the cancellation.
+                    other = self.chat(http, messages=[dict(role="user", content="sibling")])
+                    self.assertEqual((await asyncio.wait_for(other, 2)).status, 200)
                     self.assertEqual(replica.active, 1)
                     self.assertFalse(replica.idle.is_set())
-                    self.assertEqual((await asyncio.wait_for(self.chat(http), 2)).status, 200)
-                    self.assertEqual(replica.active, 1)
                 finally:
                     released.set()
                 await asyncio.wait_for(replica.idle.wait(), 2)
@@ -611,6 +611,33 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                     await ws.send_json(dict(id=frame["id"] + 1, cancelled=True))
                     await asyncio.wait_for(replica.drain_started.wait(), 2)
                     self.assertFalse(replica.available)
+            async with self.worker(gateway, http, "child-1"):
+                self.assertEqual((await self.chat(http)).status, 200)
+                self.assertEqual(len(self.submissions), 1)
+
+    async def test_reconnect_waits_for_previous_engine_work_to_end(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def engine(request):
+            started.set()
+            await finish.wait()
+            return web.json_response(dict(model="Chat"))
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine) as (ws, task):
+                reply = asyncio.create_task(self.chat(http))
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    await ws.close()
+                    failure = await asyncio.wait_for(reply, 2)
+                    self.assertEqual(failure.status, 503)
+                    self.assertNotIn("X-Mycelium-Admission", failure.headers)
+                    self.assertFalse(task.done())
+                finally:
+                    finish.set()
+                await asyncio.wait_for(task, 2)
             async with self.worker(gateway, http, "child-1"):
                 self.assertEqual((await self.chat(http)).status, 200)
                 self.assertEqual(len(self.submissions), 1)

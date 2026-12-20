@@ -197,10 +197,11 @@ async def qualified_body(session, engine, headers, body, context):
     return None, body
 
 
-async def complete(session, ws, engine, headers, request, pool=None, *, qualified=False):
+async def complete(session, ws, engine, headers, request, pool, *, qualified, stopping):
     request_id = request["id"]
     body = request["body"]
     turn = None
+    dispatched = False
     try:
         if qualified:
             context = request.get("context")
@@ -208,6 +209,8 @@ async def complete(session, ws, engine, headers, request, pool=None, *, qualifie
                 await ws.send_json({"id": request_id, "error": True})
                 return
             refusal, body = await qualified_body(session, engine, headers, body, context)
+            if request.get("cancel") or ws.closed:
+                return
             if refusal:
                 await ws.send_json({"id": request_id, "refusal": refusal})
                 return
@@ -222,21 +225,31 @@ async def complete(session, ws, engine, headers, request, pool=None, *, qualifie
             limit = body.get("max_completion_tokens") or body.get("max_tokens")
             turn = Turn(prompt, limit if isinstance(limit, int) and limit > 0 else None, pool.window)
             await pool.admit(turn)
+        dispatched = True
         async with session.post(engine + "/v1/chat/completions", headers=headers,
                                 json=body, allow_redirects=False) as response:
-            if response.status >= 500 or 300 <= response.status < 400:
-                await ws.send_json({"id": request_id, "error": True})
-                return
-            if qualified and response.status != 200:
-                await ws.send_json({"id": request_id, "refusal": "generation"})
-                return
-            await ws.send_json({"id": request_id, "status": response.status,
-                                "stream": response.content_type == "text/event-stream"})
+            # The GGUF endpoint has no per-turn cancellation receipt. A
+            # closed client socket alone cannot prove the engine is idle.
+            if not request.get("cancel") and not ws.closed:
+                if response.status >= 500 or 300 <= response.status < 400:
+                    await ws.send_json({"id": request_id, "error": True})
+                    return
+                if qualified and response.status != 200:
+                    await ws.send_json({"id": request_id, "refusal": "generation"})
+                    return
+                await ws.send_json({"id": request_id, "status": response.status,
+                                    "stream": response.content_type == "text/event-stream"})
             prefix = request_id.to_bytes(8, "big")
             async for chunk in response.content.iter_chunked(65536):
-                await ws.send_bytes(prefix + chunk)
-            await ws.send_json({"id": request_id, "done": True})
+                if not request.get("cancel") and not ws.closed:
+                    await ws.send_bytes(prefix + chunk)
+            if not request.get("cancel") and not ws.closed:
+                await ws.send_json({"id": request_id, "done": True})
     except (ClientError, OSError, asyncio.TimeoutError, ValueError, KeyError):
+        if qualified and dispatched:
+            # A broken engine response leaves its occupancy unknowable.
+            # Finish siblings, then let the worker retire this engine.
+            stopping.set()
         if not ws.closed:
             await ws.send_json({"id": request_id, "error": True})
     finally:
@@ -246,7 +259,6 @@ async def complete(session, ws, engine, headers, request, pool=None, *, qualifie
 
 async def relay(session, ws, engine, headers, stopping, *, qualified=False):
     active = {}
-    confirmations = set()
     pool = None if qualified else Pool.load("engine.json", lambda: report())
     sent = None
 
@@ -261,18 +273,13 @@ async def relay(session, ws, engine, headers, stopping, *, qualified=False):
         await stopping.wait()
         # Keep reading cancellations while committed streams use their grace.
         await ws.send_json({"drain": True})
-        await asyncio.gather(*active.values(), return_exceptions=True)
+        await asyncio.gather(*(task for _, task in active.values()), return_exceptions=True)
         await ws.close()
 
-    async def confirm_cancel(key, task):
-        # The request may have completed just before the cancel arrived.
-        # Keep reading the other slots while this task closes its response.
-        if task:
-            await asyncio.gather(task, return_exceptions=True)
-        try:
-            await ws.send_json({"id": key, "cancelled": True})
-        except (ClientError, ConnectionError):
-            pass
+    async def forward(request):
+        await complete(session, ws, engine, headers, request, pool, qualified=qualified, stopping=stopping)
+        if request.get("cancel") and not ws.closed and not stopping.is_set():
+            await ws.send_json({"id": request["id"], "cancelled": True})
 
     shutdown = asyncio.create_task(drain())
     try:
@@ -282,25 +289,32 @@ async def relay(session, ws, engine, headers, stopping, *, qualified=False):
             request = message.json()
             request_id = request["id"]
             if request.get("cancel"):
-                task = active.get(request_id)
-                if task:
-                    task.cancel()
-                if qualified:
-                    reply = asyncio.create_task(confirm_cancel(request_id, task))
-                    confirmations.add(reply)
-                    reply.add_done_callback(confirmations.discard)
+                if request_id in active and not active[request_id][1].done():
+                    original, task = active[request_id]
+                    if qualified:
+                        original["cancel"] = True
+                    else:
+                        task.cancel()
+                elif qualified and not stopping.is_set():
+                    await ws.send_json({"id": request_id, "cancelled": True})
                 continue
             if stopping.is_set():
                 await ws.send_json({"id": request_id, "error": True})
                 continue
-            task = asyncio.create_task(complete(session, ws, engine, headers, request, pool, qualified=qualified))
-            active[request_id] = task
+            task = asyncio.create_task(forward(request))
+            active[request_id] = request, task
             task.add_done_callback(lambda _, key=request_id: active.pop(key, None))
     finally:
-        remaining = [shutdown, *active.values(), *confirmations]
-        for task in remaining:
-            task.cancel()
-        await asyncio.gather(*remaining, return_exceptions=True)
+        shutdown.cancel()
+        remaining = []
+        for request, task in active.values():
+            remaining.append(task)
+            if qualified:
+                request["cancel"] = True
+            else:
+                task.cancel()
+        # A reconnect must not advertise capacity from the previous socket.
+        await asyncio.gather(shutdown, *remaining, return_exceptions=True)
 
 
 def gateway_identity():
