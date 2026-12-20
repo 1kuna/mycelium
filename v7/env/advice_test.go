@@ -234,6 +234,11 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 }
 
 func TestVerifiedCardCosts(t *testing.T) {
+	t.Run("different cards", func(t *testing.T) { verifiedCardCosts(t, false) })
+	t.Run("same model with sharing", func(t *testing.T) { verifiedCardCosts(t, true) })
+}
+
+func verifiedCardCosts(t *testing.T, shared bool) {
 	view := fleet()
 	view.Machines = view.Machines[:1]
 	m := &view.Machines[0]
@@ -241,6 +246,10 @@ func TestVerifiedCardCosts(t *testing.T) {
 	m.Inventory.Fingerprint, m.Inventory.Kind.MemoryLayout = "rig", "discrete"
 	m.Inventory.Devices[0].Fingerprint = "older"
 	m.Inventory.Devices = append(m.Inventory.Devices, contract.Device{ID: "cuda:1", Platform: "cuda", Fingerprint: "faster", MemoryBytes: 48 << 30})
+	if shared {
+		m.Inventory.Devices[1] = m.Inventory.Devices[0]
+		m.Inventory.Devices[1].ID = "cuda:1"
+	}
 	m.Sample = contract.Sample{At: view.At, FreeCPUs: 32,
 		Pools: []contract.Pool{{Name: "ram", FreeBytes: 128 << 30, CapacityBytes: 128 << 30}},
 		Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 << 30, FreeBytes: 500 << 30, RoomBytes: 460 << 30, LentBytes: 960 << 30}}}
@@ -256,9 +265,19 @@ func TestVerifiedCardCosts(t *testing.T) {
 	var history []contract.Observation
 	for i, d := range m.Inventory.Devices {
 		m.Sample.Pools = append(m.Sample.Pools, contract.Pool{Name: d.ID, FreeBytes: d.MemoryBytes, CapacityBytes: d.MemoryBytes})
-		for range 12 {
+		for k := range 24 {
+			run := durations[i]
+			var overlap *time.Duration
+			if shared {
+				overlap = new(time.Duration)
+				if k%2 == 1 {
+					run *= 64
+					*overlap = run
+				}
+			}
 			history = append(history, contract.Observation{
-				Work: spec.ComparisonWork(), Machine: m.ID, Platform: m.Inventory.Kind, Run: durations[i],
+				Work: spec.ComparisonWork(), Machine: m.ID, Platform: m.Inventory.Kind, Run: run,
+				Fingerprint: m.Inventory.Fingerprint, DeviceOverlap: overlap,
 				Variant: contract.VariantKeyOn(v, m.Inventory.Kind), Outcome: contract.OutcomeAccepted,
 				Comparison: contract.Comparison{Matched: true, Devices: []string{d.ID}, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
 			})
@@ -293,6 +312,17 @@ func TestVerifiedCardCosts(t *testing.T) {
 		Ready: true, Queued: view.At, Work: spec.ComparisonWork(), Variants: variants}
 	e := view.Estimator.Estimate(contract.EstimateInput{Work: j.Work}, v, *m)
 	j.Estimates = map[contract.RouteKey]contract.Estimate{{Machine: m.ID}: e}
+	if shared {
+		// The 2s card would take 128s once occupied. A second command
+		// in the same pass should prefer the other card's 40s solo run.
+		m.SetupPermits = 2
+		next := j
+		next.ID = "next"
+		p := planner.New().Plan(contract.Snapshot{Now: view.At, Machines: view.Machines, Jobs: []contract.JobView{j, next}})
+		if len(p.Starts) != 2 || p.Starts[0].Devices[0] != "cuda:1" || p.Starts[1].Devices[0] != "cuda:0" {
+			t.Fatalf("selection did not account for the first start: %+v, %+v", p.Starts, p.Reasons)
+		}
+	}
 	for _, want := range []string{"cuda:1", "cuda:0"} {
 		s := contract.Snapshot{Now: view.At, Machines: view.Machines, Jobs: []contract.JobView{j}}
 		p := planner.New().Plan(s)

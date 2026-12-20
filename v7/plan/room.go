@@ -359,7 +359,7 @@ func (p *pass) forecastSharing(m *machine, id string) {
 			} else if i+1 < len(commands) {
 				peer = commands[i+1].commandStart(p.now)
 			}
-			e := p.estimate(h.job, h.variantIndex(), m)
+			e := p.estimate(h.job, h.variantIndex(), m).OnDevices(h.devices)
 			h.forecastEnd(h.deviceProgress(e, m.sampleThrough(p.now), p.now, peer), p.now)
 		}
 		unknown = unknown || h.end.IsZero()
@@ -904,7 +904,7 @@ func (p *pass) trackStart(r *route, h *holder) {
 	h.bound, h.bounded = r.upper(p.now)
 	if r.est.Setup != contract.Unknown {
 		h.start = p.now.Add(r.est.Setup)
-		h.forecastEnd(r.est.OnDevices(h.devices), p.now)
+		h.forecastEnd(r.est, p.now)
 		h.timed = !r.j.v.LegacyPlan && len(h.devices) == 1 && !h.wholeDev &&
 			r.est.DeviceTiming.Solo > 0 && r.est.DeviceTiming.Shared > 0
 	}
@@ -926,7 +926,7 @@ func (p *pass) legacySharing(m *machine, id string, added *holder) {
 		if h == added || len(h.devices) != 1 || h.devices[0] != id || h.wholeDev || !h.end.After(maxTime(p.now, added.start)) {
 			continue
 		}
-		e := p.estimate(h.job, h.variantIndex(), m)
+		e := p.estimate(h.job, h.variantIndex(), m).OnDevices(h.devices)
 		if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 {
 			h.forecastEnd(h.progress(e, added.start, true), p.now)
 		}
@@ -1121,7 +1121,7 @@ type fence struct {
 // fenceFor builds the fence for a head on route r: g marks what will have
 // released by its start.
 func (m *machine) fenceFor(r *route, until time.Time, known bool, g gone) *fence {
-	f := &fence{head: r.j, r: r, until: until, known: known, dur: r.est.OnDevices(r.devices).Duration, gone: map[*holder]bool{},
+	f := &fence{head: r.j, r: r, until: until, known: known, dur: r.est.Duration, gone: map[*holder]bool{},
 		seq: m.started, need: r.need(r.devices), cores: r.cores}
 	pending := func(h *holder) bool { return h.releasing() || h.backfill && !h.stopOverdue }
 	for _, h := range m.holders {
@@ -1168,8 +1168,8 @@ func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
 				return false
 			}
 		} else {
-			if e := r.est.OnDevices(r.devices); e.Duration != contract.Unknown && e.Setup != contract.Unknown {
-				if start.Add(e.Setup + e.Duration).After(f.until) {
+			if r.est.Duration != contract.Unknown && r.est.Setup != contract.Unknown {
+				if start.Add(r.est.Setup + r.est.Duration).After(f.until) {
 					return false
 				}
 			} else if !f.until.After(start.Add(r.m.v.Allowance)) {

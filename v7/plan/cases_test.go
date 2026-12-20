@@ -18,8 +18,8 @@ func TestVerifiedShardCost(t *testing.T) {
 	key := contract.RouteKey{Machine: m.ID}
 	e := job.Estimates[key]
 	e.Comparisons = contract.Comparisons{
-		{Fingerprint: "fp", Devices: []string{"a", "b"}, Matched: true, Duration: 9 * time.Second},
-		{Fingerprint: "fp", Devices: []string{"c", "d"}, Matched: true, Duration: time.Second},
+		{Fingerprint: "fp", Devices: []string{"a", "b"}, Matched: true, Timing: &contract.RunTiming{Duration: 9 * time.Second}},
+		{Fingerprint: "fp", Devices: []string{"c", "d"}, Matched: true, Timing: &contract.RunTiming{Duration: time.Second}},
 	}
 	job.Estimates[key] = e
 	for _, want := range [][]string{{"c", "d"}, {"a", "b"}} {

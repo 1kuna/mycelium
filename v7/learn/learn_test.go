@@ -313,6 +313,14 @@ func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 	if e := price(); e.DeviceTiming.Shared == 0 || !e.Comparisons.For(ids).Matched {
 		t.Fatalf("missing original shared evidence: %+v", e)
 	}
+	rolledBack := record(12, 5*time.Second)
+	rolledBack.Comparison.Invalidated = true
+	if e := price(rolledBack); e.DeviceTiming.Shared != 0 || len(e.Comparisons) != 0 {
+		t.Fatalf("rollback reused a proof displaced during execution: %+v", e)
+	}
+	if e := price(rolledBack, record(13, 3*time.Second)); e.Duration != 3*time.Second || e.DeviceTiming.Shared != 0 {
+		t.Fatalf("rollback kept superseded timing: %+v", e)
+	}
 	m.Inventory.ToolVersions["cc"] = "second"
 	if e := price(); e.DeviceTiming.Shared != 0 || len(e.Comparisons) != 0 {
 		t.Fatalf("new compiler inherited old evidence: %+v", e)
@@ -323,7 +331,7 @@ func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 	}
 	bad := fresh
 	bad.Outcome, bad.Comparison.Matched = contract.OutcomeJobFault, false
-	if c := price(bad, fresh).Comparisons.For(ids); c.Matched || c.Duration != 0 {
+	if c := price(bad, fresh).Comparisons.For(ids); c.Matched || c.Timing != nil {
 		t.Fatalf("overlapping success priced a mismatch: %+v", c)
 	}
 	state.Fold([]contract.Observation{fresh}, nil)

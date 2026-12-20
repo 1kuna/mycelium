@@ -508,7 +508,12 @@ func (m *machine) devicePeers(id string, gone gone) int {
 	return n
 }
 
-func (r *route) priceDevice(g gone, start time.Time) {
+func (p *pass) priceDevice(r *route, g gone, start time.Time) {
+	if len(r.est.Comparisons) != 0 {
+		// Another set may already have been tried on this route.
+		r.est = p.estimate(r.j, r.vi, r.m).OnDevices(r.devices)
+		r.peers = 0
+	}
 	if r.est.DeviceTiming.Shared == 0 || len(r.devices) != 1 || r.wholeDev {
 		return
 	}
@@ -742,11 +747,11 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	}
 	if bfSet != nil {
 		r.devices = bfSet
-		r.priceDevice(g, start)
+		p.priceDevice(r, g, start)
 		return nil, true
 	}
 	r.devices = tried
-	r.priceDevice(g, start)
+	p.priceDevice(r, g, start)
 	return first.refused, false
 }
 
@@ -759,7 +764,7 @@ type fenceCheck struct {
 // The selected cards already fit the route, now or after forecast
 // releases. Only a live start can compete with the opening prefix.
 func (p *pass) checkFences(r *route, start time.Time, g gone) fenceCheck {
-	r.priceDevice(g, start)
+	p.priceDevice(r, g, start)
 	m, yield := r.m, r.j.yield
 	openings := r.fits && len(p.claims) > 0 && p.limit(r.j) == ""
 	if !openings && len(m.fences) == 0 && yield == nil {
@@ -1096,7 +1101,7 @@ func (p *pass) routeWait(r *route) time.Duration {
 
 func (p *pass) cost(r *route) cost {
 	wait := p.routeWait(r)
-	e := r.est.OnDevices(r.devices)
+	e := r.est
 	service := r.j.v.Replica && r.j.v.PlacementCost != nil
 	if service {
 		e.Duration, e.Spread = contract.Unknown, contract.Unknown

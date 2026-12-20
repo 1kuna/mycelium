@@ -488,15 +488,20 @@ type Observation struct {
 // Comparison records only an actual comparison of the accepted output
 // manifest with a project reference. A command exit alone proves nothing.
 type Comparison struct {
-	Fingerprint string   `json:"fingerprint"`
-	Trial       string   `json:"trial,omitempty"`
-	Devices     []string `json:"devices,omitempty"`
-	Matched     bool     `json:"matched"`
-	Invalidated bool     `json:"invalidated,omitempty"` // implementation changed during execution
-	// Estimates only, derived from accepted commands on this implementation.
-	Duration time.Duration `json:"duration,omitempty"`
-	Spread   time.Duration `json:"spread,omitempty"`
-	Samples  float64       `json:"samples,omitempty"`
+	Fingerprint string     `json:"fingerprint"`
+	Trial       string     `json:"trial,omitempty"`
+	Devices     []string   `json:"devices,omitempty"`
+	Matched     bool       `json:"matched"`
+	Invalidated bool       `json:"invalidated,omitempty"` // implementation changed during execution
+	Timing      *RunTiming `json:"timing,omitempty"`      // estimates only, never taken from a trial
+}
+
+// RunTiming prices accepted commands on one implementation and card set.
+type RunTiming struct {
+	Duration     time.Duration `json:"duration,omitempty"`
+	Spread       time.Duration `json:"spread,omitempty"`
+	Samples      float64       `json:"samples,omitempty"`
+	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
 }
 
 // Comparisons are specific to the sorted set of awarded cards. A pass on
@@ -816,12 +821,15 @@ type Estimate struct {
 	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
 }
 
-// OnDevices prices the selected cards without changing the estimate used
-// to try another set. Keep measured solo/shared timing when it applies.
+// OnDevices starts from an unoccupied card. Placement can then apply
+// that card's measured contention for the expected command overlap.
 func (e Estimate) OnDevices(devices []string) Estimate {
-	if len(e.Comparisons) > 0 && e.DeviceTiming.Shared == 0 {
-		if c := e.Comparisons.For(devices); c.Matched && c.Duration > 0 {
-			e.Duration, e.Spread, e.Samples = c.Duration, c.Spread, c.Samples
+	c := e.Comparisons.For(devices)
+	if t := c.Timing; c.Matched && t != nil {
+		e.Duration, e.Spread, e.Samples = t.Duration, t.Spread, t.Samples
+		e.DeviceTiming = t.DeviceTiming
+		if d := t.DeviceTiming; d.Solo > 0 && d.Shared > 0 {
+			e.Duration, e.Spread = d.Solo, d.SoloSpread
 		}
 	}
 	return e
