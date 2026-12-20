@@ -1148,6 +1148,19 @@ class QualificationTests(unittest.TestCase):
         self.assertTrue(score["groups"]["long_shared"]["passed"])
         self.assertFalse(replay(training[:-1], turns)["groups"]["long_shared"]["passed"])
 
+    def test_replay_interpolates_between_measured_lengths(self):
+        from mycelium.performance import replay
+        training = [dict(id=prompt, bucket="case", route="worker", prompt_tokens=prompt, output_tokens=10,
+                         prefill_us=prefill, decode_us=decode)
+                    for prompt, prefill, decode in [(100, 100, 20), (300, 900, 60)]]
+        arrivals = []
+        for length in (50, 200, 400):
+            arrival = dict(id=length, bucket="case", size="short", shared=False, cold=False,
+                           burst=False, budget=5, prompt_tokens=length, routes=dict(worker=dict(wait_us=1, setup_us=2)))
+            arrivals.append((arrival, dict(output_tokens=5, elapsed_us={"worker": 100})))
+        report = replay(training, arrivals)["groups"]["short_solo"]
+        self.assertEqual([t["predicted_us"] for t in report["turns"]], [113, 523, 933])
+
 
     def test_scope_and_concurrent_revocation(self):
         from concurrent.futures import ThreadPoolExecutor

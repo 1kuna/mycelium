@@ -12,6 +12,14 @@ def prompt_bytes(body):
     return len(json.dumps(prompt, ensure_ascii=False, separators=(",", ":")).encode())
 
 
+def _bracket(sizes, requested):
+    """Clamp to tested lengths and weight the adjacent longer measurement."""
+    lower = max((size for size in sizes if size <= requested), default=min(sizes))
+    upper = min((size for size in sizes if size >= requested), default=max(sizes))
+    weight = (requested - lower) / (upper - lower) if upper > lower else 0
+    return lower, upper, weight
+
+
 @dataclass(frozen=True)
 class TurnProfile:
     """Ephemeral scheduling inputs. The relay enforces the exact token budget."""
@@ -24,26 +32,34 @@ class TurnProfile:
         return any(self.features.issubset(p["features"]) for p in cost["warm"])
 
     def timing(self, cost, occupancy):
-        # Each workload was measured at every occupancy. Match a tested
-        # combination, never the union of features from independent runs.
-        samples = [p for p in cost["warm"] if p["occupancy"] == occupancy
-                   and self.features.issubset(p["features"])]
-        # Older records only have token counts. The byte estimate is used
-        # for comparing speeds, never to qualify or admit the request.
-        def distance(p):
-            size = p.get("input_bytes", 4 * p["prompt_tokens"])
-            return abs(size - self.input_bytes), len(p["features"])
+        # Older records only have token counts. Use the byte estimate for
+        # comparing speeds, never to qualify or admit the request.
+        samples = defaultdict(list)
+        for point in cost["warm"]:
+            if point["occupancy"] == occupancy and self.features.issubset(point["features"]):
+                samples[point.get("input_bytes", 4 * point["prompt_tokens"])].append(point)
+        lower, upper, weight = _bracket(samples, self.input_bytes)
+        left, features = self._at_length(samples[lower])
+        if lower == upper:
+            return left
+        right, other = self._at_length(samples[upper])
+        if features != other:
+            # A cost difference may be due to features rather than length.
+            return {key: max(left[key], right[key]) for key in left}
+        return {key: left[key] + weight * (right[key] - left[key]) for key in left}
 
-        nearest = min(map(distance, samples))
-        matched = [p for p in samples if distance(p) == nearest]
+    def _at_length(self, points):
+        fewest = min(len(p["features"]) for p in points)
+        matched = [p for p in points if len(p["features"]) == fewest]
+        features = {frozenset(p["features"]) for p in matched}
         if self.output_limit is None:
-            return {key: median(p[key] for p in matched) for key in ("low_us", "high_us", "first_us")}
+            return {key: median(p[key] for p in matched) for key in ("low_us", "high_us", "first_us")}, features
         output = min(self.output_limit, median(p["output_tokens"] for p in matched))
         point = min(matched, key=lambda p: (abs(p["output_tokens"] - output), -p["output_tokens"]))
         # Account for a short requested reply even on a long prompt.
         adjustment = point["decode_us"] * (output / point["output_tokens"] - 1)
         return dict(first_us=point["first_us"], low_us=max(point["first_us"], point["low_us"] + adjustment),
-                    high_us=max(point["first_us"], point["high_us"] + adjustment))
+                    high_us=max(point["first_us"], point["high_us"] + adjustment)), features
 
 
 def _distribution(values):
@@ -160,7 +176,7 @@ def replay(training, holdout):
     The independent result maps those same routes to elapsed times through
     the final token. A missing result is a timeout. All durations are in us.
     """
-    rates, lengths = defaultdict(list), defaultdict(list)
+    rates, lengths = defaultdict(lambda: defaultdict(list)), defaultdict(list)
     seen = set()
     for row in training:
         if row["id"] in seen:
@@ -168,11 +184,13 @@ def replay(training, holdout):
         if any(row[k] <= 0 for k in ("prompt_tokens", "output_tokens", "prefill_us", "decode_us")):
             raise ValueError("invalid training sample")
         seen.add(row["id"])
-        rates[row["bucket"], row["route"]].append(row)
+        rates[row["bucket"], row["route"]][row["prompt_tokens"]].append(row)
         lengths[row["bucket"]].append(row["output_tokens"])
-    frozen = {key: (median(t["prefill_us"] / t["prompt_tokens"] for t in rows),
-                    median(t["decode_us"] / t["output_tokens"] for t in rows))
-              for key, rows in rates.items()}
+    frozen = {}
+    for key, samples in rates.items():
+        frozen[key] = {size: (median(t["prefill_us"] for t in rows),
+                              median(t["decode_us"] / t["output_tokens"] for t in rows))
+                       for size, rows in samples.items()}
     predicted = {key: median(values) for key, values in lengths.items()}
     groups = {(size, shared): [] for size in ("short", "long") for shared in (False, True)}
     for arrival, result in holdout:
@@ -186,10 +204,10 @@ def replay(training, holdout):
         for route, setup in arrival["routes"].items():
             if setup["wait_us"] < 0 or setup["setup_us"] < 0:
                 raise ValueError("invalid arrival costs")
-            if (bucket, route) in frozen:
-                prefill, decode = frozen[bucket, route]
-                fixed = setup["wait_us"] + setup["setup_us"] + arrival["prompt_tokens"] * prefill
-                estimates[route] = (fixed, decode)
+            if curve := frozen.get((bucket, route)):
+                lower, upper, weight = _bracket(curve, arrival["prompt_tokens"])
+                prefill, decode = (a + weight * (b - a) for a, b in zip(curve[lower], curve[upper]))
+                estimates[route] = (setup["wait_us"] + setup["setup_us"] + prefill, decode)
         def forecast(tokens):
             return {route: fixed + tokens * decode for route, (fixed, decode) in estimates.items()}
         output = min(predicted.get(bucket, 0), arrival["budget"])

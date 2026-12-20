@@ -152,6 +152,32 @@ class ApprovedServingTests(unittest.TestCase):
         self.assertIs(choose(large), peer)
         self.assertIs(choose("short"), wide)
 
+    def test_estimate_between_prompt_sizes_uses_only_matching_measurements(self):
+        from mycelium.performance import TurnProfile
+
+        def sample(size, first, **options):
+            return dict(dict(input_bytes=size, prompt_tokens=size // 4, output_tokens=100,
+                             occupancy=2, features=["chat"], first_us=first, decode_us=1000,
+                             low_us=first + 900, high_us=first + 1100), **options)
+
+        small = sample(512, 100)
+        large = sample(32768, 900)
+        mid = (512 + 32768) // 2
+        cost = dict(warm=[small, large, sample(mid, 1, occupancy=1)])
+
+        def estimate(size, limit=25):
+            return TurnProfile(frozenset({"chat"}), size, limit).timing(cost, 2)
+
+        self.assertEqual(estimate(mid), dict(first_us=500, low_us=650, high_us=850))
+        self.assertEqual(estimate(mid, None), dict(first_us=500, low_us=1400, high_us=1600))
+        self.assertEqual(estimate(mid, 1000), estimate(mid, None))
+        self.assertEqual(estimate(128), estimate(512))
+        self.assertEqual(estimate(50000), estimate(32768))
+        self.assertEqual(estimate(mid, 1)["low_us"], 500)
+        # A change in the measured feature mix can account for a timing gap.
+        large["features"] = ["chat", "tools"]
+        self.assertEqual(estimate(mid), estimate(32768))
+
     def test_availability_drift_and_generation(self):
         wide, _ = self.select()
         for field in ("slots", "window"):
