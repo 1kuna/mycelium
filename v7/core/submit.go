@@ -47,14 +47,17 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if r.Replicas {
 		q.planMu.Lock()
 		defer q.planMu.Unlock()
-		q.refreshEstimator()
 	}
 	for {
 		rows, err := local.producerRows(a.spec.After)
 		if err != nil {
 			return contract.Job{}, err
 		}
-		q.mu.Lock()
+		if r.Replicas {
+			q.lockForPlan()
+		} else {
+			q.mu.Lock()
+		}
 		j, err := local.admit(a, rows)
 		if err != errProducerChanged {
 			return local.readJob(j, err)

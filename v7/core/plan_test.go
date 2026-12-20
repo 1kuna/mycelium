@@ -23,11 +23,34 @@ func TestPortableReferencePlacement(t *testing.T) {
 	s.Outputs = map[string]string{"result": "results"}
 	s.Reference = contract.FileManifest{"result": ref(3)}
 	e.blobs.add(ref(1), ref(2), ref(3), ref(4))
+	// A waiter can resolve again as soon as completion commits, before
+	// the background planning pass has incorporated the trial.
+	complete := func(machine, session string, attempt contract.AttemptRef, result contract.FileRef) {
+		t.Helper()
+		e.q.planMu.Lock()
+		defer e.q.planMu.Unlock()
+		must(t, e.complete(machine, session, attempt, true, "", contract.FileManifest{"result": result}))
+		view, err := e.q.View(e.ctx)
+		must(t, err)
+		variants, err := cpuVariants(s, nil)
+		must(t, err)
+		for _, host := range view.Machines {
+			if host.ID == machine {
+				est := view.Estimator.Estimate(contract.EstimateInput{Work: s.ComparisonWork()}, variants[0], host)
+				got := est.Comparisons.For(nil)
+				if got.Fingerprint == "" || got.Matched != (result == s.Reference["result"]) {
+					t.Fatalf("stale comparison after completion on %s: %+v", machine, got)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing machine %s", machine)
+	}
 	// An exit of zero with the wrong bytes must not publish an accepted
 	// output, retry the command or qualify the machine.
 	j := e.submit(s)
 	a := e.start("a", "one")
-	must(t, e.complete("a", "one", a, true, "", contract.FileManifest{"result": ref(4)}))
+	complete("a", "one", a, ref(4))
 	if got := e.job(j.ID); got.State != contract.StateFailed ||
 		got.DiagnosticCode != "reference_mismatch" || len(got.OutputRefs) != 0 || got.Starts != 1 {
 		t.Fatalf("mismatch: %+v", got)
@@ -37,7 +60,7 @@ func TestPortableReferencePlacement(t *testing.T) {
 	e.checkin("b", "two")
 	j = e.submit(s)
 	a = e.start("b", "two")
-	must(t, e.complete("b", "two", a, true, "", s.Reference))
+	complete("b", "two", a, ref(3))
 	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.OutputRefs["result"] != ref(3) {
 		t.Fatalf("matched: %+v", got)
 	}
@@ -77,8 +100,31 @@ func TestPortableReferencePlacement(t *testing.T) {
 	}
 	// Restoring the original driver makes the last waiting job eligible.
 	a = e.start("b", "two")
-	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: a, Machine: "b", Session: "two", Released: true,
-		Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Class: "job", Operation: "outputs", Code: "output_contract"}}))
+	// A failure committed while a pass learns must invalidate its match
+	// before the next verified job can start, even without a restart.
+	q := e.q
+	var completeErr error
+	func() {
+		q.planMu.Lock()
+		defer q.planMu.Unlock()
+		j = e.submit(s)
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		q.estimator = nil
+		failOnce := sync.OnceFunc(func() {
+			completeErr = q.Complete(e.ctx, contract.AttemptResult{Ref: a, Machine: "b", Session: "two", Released: true,
+				Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Class: "job", Operation: "outputs", Code: "output_contract"}})
+		})
+		q.cfg.Learn = func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator {
+			failOnce()
+			return learn.Build(prior, obs, now)
+		}
+	}()
+	e.tick()
+	must(t, completeErr)
+	if got := e.job(j.ID); got.Attempt != 0 {
+		t.Fatalf("granted on a comparison revoked during planning: %+v", got)
+	}
 	if got := e.job(a.Job); got.State != contract.StateFailed {
 		t.Fatalf("missing output: %+v", got)
 	}

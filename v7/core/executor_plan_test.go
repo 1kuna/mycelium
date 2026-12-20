@@ -647,8 +647,7 @@ func TestCommandImmediateReplicas(t *testing.T) {
 	must(t, e.q.prepareSubmission(e.ctx, a))
 	// The planner breaks ties by ID. Freeze the same IDs in both inputs.
 	a.jobs = prepareJobsWithIDs(a.spec, a.fp, "", func(i int) string { return derivedID(choices.Seed, "job", uint64(i)) })
-	e.q.refreshEstimator()
-	e.q.mu.Lock()
+	e.q.lockForPlan()
 	_, err := e.q.local().admit(a, nil)
 	e.q.mu.Unlock()
 	must(t, err)

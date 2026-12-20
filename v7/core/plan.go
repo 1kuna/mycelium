@@ -4,6 +4,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -57,8 +58,7 @@ func (q *Queue) kickLocked() {
 func (q *Queue) planPass() error {
 	q.planMu.Lock()
 	defer q.planMu.Unlock()
-	q.refreshEstimator()
-	q.mu.Lock()
+	q.lockForPlan()
 	defer q.mu.Unlock()
 	if err := q.syncPipelineResidents(); err != nil {
 		return err
@@ -87,18 +87,43 @@ func (q decision) stagePlan() (func(), error) {
 	}, nil
 }
 
-// refreshEstimator learns without holding q.mu. The caller holds planMu.
-func (q *Queue) refreshEstimator() {
+// Views can see a completed trial before the next planning pass. Share
+// one build for that committed prefix, evaluated outside the queue lock.
+type pendingEstimator struct {
+	build func() contract.Estimator
+}
+
+func (p *pendingEstimator) Estimate(input contract.EstimateInput, variant contract.Variant, machine contract.MachineView) contract.Estimate {
+	return p.build().Estimate(input, variant, machine)
+}
+
+// The caller holds q.mu. Retention replaces both the prefix and its slice.
+// Member projections already supply the estimator at their committed root.
+func (q *Queue) estimatesAt(now time.Time) contract.Estimator {
+	if q.db != nil && q.cfg.Learn != nil && (q.estimator == nil || q.estAt != len(q.obs)) {
+		build, prior, obs := q.cfg.Learn, q.learned, slices.Clip(q.obs)
+		q.estimator = &pendingEstimator{sync.OnceValue(func() contract.Estimator { return build(prior, obs, now) })}
+		q.estAt = len(obs)
+	}
+	return q.estimator
+}
+
+// Return holding q.mu with current evidence. A later comparison can
+// revoke an earlier match while we learn, even during immediate admission.
+func (q *Queue) lockForPlan() {
 	q.mu.Lock()
-	est, n, now, prior := q.estimator, len(q.obs), q.clock.Now(), q.learned
-	obs := q.obs[:n:n]
-	learned := est == nil || q.estAt != n
-	q.mu.Unlock()
-	if learned && q.cfg.Learn != nil {
-		est = q.cfg.Learn(prior, obs, now)
-		q.mu.Lock()
-		q.estimator, q.estAt = est, n
+	for {
+		pending, ok := q.estimatesAt(q.clock.Now()).(*pendingEstimator)
+		if !ok {
+			return
+		}
 		q.mu.Unlock()
+		est := pending.build()
+		q.mu.Lock()
+		if q.estimator == pending && q.estAt == len(q.obs) {
+			q.estimator = est
+			return
+		}
 	}
 }
 
