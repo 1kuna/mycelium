@@ -61,7 +61,11 @@ class TurnProfile:
         matched = [p for p in points if len(p["features"]) == fewest]
         features = {frozenset(p["features"]) for p in matched}
         if self.output_limit is None and self.expected_tokens is None:
-            return {key: median(p[key] for p in matched) for key in ("low_us", "high_us", "first_us")}, features
+            timing = {key: median(p[key] for p in matched) for key in ("low_us", "high_us", "first_us")}
+            if "median_us" in matched[0]:
+                timing.update(median_us=median(p["median_us"] for p in matched),
+                              tokens=median(p["output_tokens"] for p in matched))
+            return timing, features
         output = self.expected_tokens or median(p["output_tokens"] for p in matched)
         if self.output_limit is not None:
             output = min(self.output_limit, output)
@@ -286,14 +290,14 @@ def replay(training, holdout, *, output_lengths=None):
     lengths = dict(output_lengths or {})
     groups = {(size, shared): [] for size in ("short", "long") for shared in (False, True)}
     for arrival, result in holdout:
-        if arrival["budget"] <= 0 or arrival["prompt_tokens"] <= 0:
+        budget = arrival.get("budget")
+        if (budget is not None and (type(budget) is not int or budget <= 0)) or arrival["prompt_tokens"] <= 0:
             raise ValueError("invalid arrival")
         if arrival["id"] in seen:
             raise ValueError("holdout overlaps training or repeats a turn")
         seen.add(arrival["id"])
         target, features = _target_features(arrival["bucket"])
-        profile = TurnProfile(frozenset(features), arrival.get("input_bytes", 4 * arrival["prompt_tokens"]),
-                              arrival["budget"])
+        profile = TurnProfile(frozenset(features), arrival.get("input_bytes", 4 * arrival["prompt_tokens"]), budget)
         _, profile = profile.with_history(arrival.get("model", target), lengths)
         estimates = {}
         for route, setup in arrival["routes"].items():

@@ -101,7 +101,8 @@ for the offline forecast gate. Supply each turn as an arrival and result
 pair with a distinct ID. The arrival gives the model digest, feature tuple
 and prompt size as `bucket`, the same size (`short` or `long`) as `size`,
 `shared`, `cold`, `burst`, `prompt_tokens`, `input_bytes`, output `budget`
-and `routes`. Capture `input_bytes` with `performance.prompt_bytes(body)`
+and `routes`. Omit `budget` when the caller supplied no output limit.
+Capture `input_bytes` with `performance.prompt_bytes(body)`
 at arrival. Older samples use four bytes per prompt token. To replay a
 gateway that has already learned reply lengths, include the public model
 ID as `model` and pass its aggregate `output_lengths` snapshot from

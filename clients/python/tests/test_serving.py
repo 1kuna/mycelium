@@ -1241,6 +1241,25 @@ class QualificationTests(unittest.TestCase):
         report = replay(training, arrivals)["groups"]["short_solo"]
         self.assertEqual([t["predicted_us"] for t in report["turns"]], [113, 523, 933])
 
+    def test_replay_preserves_an_omitted_output_limit(self):
+        from mycelium.performance import replay
+
+        # The two lengths have equal total service time on A. An explicit
+        # budget scales the longer measurement to a 55-token estimate.
+        training = [dict(id=i, bucket="chat", route=route, prompt_tokens=100, output_tokens=n,
+                         prefill_us=10, decode_us=decode)
+                    for i, (route, n, decode) in enumerate([("a", 10, 100), ("a", 100, 100), ("b", 55, 80)])]
+        arrival = dict(id="plain", bucket="chat", size="short", shared=False, cold=False,
+                       burst=False, prompt_tokens=100, routes={r: dict(wait_us=0, setup_us=0) for r in "ab"})
+        result = dict(output_tokens=55, elapsed_us=dict(a=65, b=90))
+        turns = [(arrival, result), (dict(arrival, id="null", budget=None), result),
+                 (dict(arrival, id="capped", budget=200), result)]
+        group = replay(training, turns)["groups"]["short_solo"]
+        self.assertEqual([(t["choice"], t["predicted_us"]) for t in group["turns"]],
+                         [("b", 90), ("b", 90), ("a", 65)])
+        with self.assertRaisesRegex(ValueError, "arrival"):
+            replay(training, [(dict(arrival, budget=0), result)])
+
     def test_replay_prices_the_same_turn_as_the_gateway(self):
         from mycelium.performance import replay
 
