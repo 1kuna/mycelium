@@ -870,9 +870,9 @@ func (s *custodyStep) scanFleet() error {
 		return err
 	}
 	inv := &m.rec.Inventory
-	inv.Tools, inv.ToolsAsked = nil, nil
+	inv.Tools, inv.ToolsAsked, inv.ToolVersions = nil, nil, nil
 	for i := range inv.Lanes {
-		inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked = nil, nil
+		inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked, inv.Lanes[i].ToolVersions = nil, nil, nil
 	}
 	return s.addInput(custodyInputRow{Peer: &custodyPeer{Record: m.rec, Sample: m.sample, LastSeen: m.lastSeen, Period: m.period, Lost: m.lost}})
 }

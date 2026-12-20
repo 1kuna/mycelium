@@ -874,6 +874,11 @@ func requirements(jv *contract.JobView, v *contract.Variant, m *machine, allowPe
 			pending = t
 		}
 	}
+	if pending == "" {
+		if why := m.v.Inventory.ToolBlocker(*v); why != "" {
+			return why, ""
+		}
+	}
 	if !jv.Recheck && v.Extension != "" && slices.Contains(m.v.Ready, contract.FailedKey(*v)) {
 		return failedCheck(jv, v), ""
 	}

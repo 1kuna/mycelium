@@ -413,6 +413,7 @@ func (s *State) fold(o *contract.Observation) {
 	// A failed comparison closes this implementation on this worker even
 	// if an overlapping attempt later reports success on the same image.
 	if c := o.Comparison; c.Fingerprint != "" {
+		c.Trial = o.Job
 		old := exact.Comparisons.For(c.Devices)
 		if old.Fingerprint != c.Fingerprint || !c.Matched {
 			exact.Comparisons = slices.DeleteFunc(exact.Comparisons, func(previous contract.Comparison) bool {
@@ -535,9 +536,12 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	out := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1,
 		Cores: float64(v.CPUCores), SaveTime: contract.Unknown}
 	if exact != nil && len(exact.Comparisons) > 0 {
+		current := m.Inventory.ComparisonFingerprint(v)
 		for _, c := range exact.Comparisons {
-			if c.Fingerprint == m.Inventory.ComparisonFingerprint() {
+			if c.Fingerprint == current {
 				out.Comparisons = append(out.Comparisons, c)
+			} else if job == "" {
+				out.Superseded = append(out.Superseded, c)
 			}
 		}
 	}

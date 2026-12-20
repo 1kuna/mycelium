@@ -896,6 +896,22 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 		if reexec {
 			return nil, nil, errLaunchReexec
 		}
+		// A compiler or interpreter can change during staging or a long
+		// process-capacity wait. Publish the new inventory before refusing.
+		if l := &a.launch; l.ComparisonFingerprint != "" {
+			w.mu.Lock()
+			inv := w.inventory
+			w.mu.Unlock()
+			if len(l.Variant.Tools) != 0 {
+				inv = w.probeTools(ctx, env.ToolCheck{Names: l.Variant.Tools, Verify: true})
+			}
+			if inv.ComparisonFingerprint(l.Variant) != l.ComparisonFingerprint {
+				return nil, nil, &contract.CauseError{Cause: contract.Cause{
+					Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
+					Reason: "the execution target or its tools changed after placement, resolve the command again",
+				}}
+			}
+		}
 		var untrack func()
 		if w.sharedHost(a) || w.cfg.Cluster != "" {
 			untrack = w.trackSupervisor(a, &spec)

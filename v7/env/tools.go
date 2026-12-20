@@ -16,13 +16,79 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 )
+
+// ToolCheck asks for the executables on a single execution lane. A launch
+// verifies the bytes again, even when an installer preserved timestamps.
+type ToolCheck struct {
+	Names  []string
+	Verify bool
+}
+
+type ToolProbe struct {
+	mu    sync.Mutex
+	files map[string]toolFile
+}
+
+type toolFile struct {
+	path     string
+	info     os.FileInfo
+	revision string
+}
+
+// Versions never executes the tool or publishes the worker's PATH. A name
+// with no revision can run an ordinary command but cannot support a proof.
+func (p *ToolProbe) Versions(ctx context.Context, req ToolCheck) map[string]string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.files == nil {
+		p.files = make(map[string]toolFile)
+	}
+	found := make(map[string]string)
+	for _, name := range req.Names {
+		if ctx.Err() != nil {
+			break
+		}
+		if name == "" || name != filepath.Base(name) || filepath.VolumeName(name) != "" {
+			continue
+		}
+		path, err := exec.LookPath(name)
+		if err != nil {
+			delete(p.files, name)
+			continue
+		}
+		found[name] = ""
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		// Include native change times where available. An installer can
+		// restore the old mtime after rewriting a file in place.
+		if old, ok := p.files[name]; ok && !req.Verify && path == old.path &&
+			os.SameFile(info, old.info) && reflect.DeepEqual(info.Sys(), old.info.Sys()) {
+			found[name] = old.revision
+			continue
+		}
+		sum := fileDigest(ctx, path)
+		after, err := os.Stat(path)
+		if sum == "" || err != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+			delete(p.files, name)
+			continue
+		}
+		revision := sha256.Sum256([]byte(path + "\x00" + sum))
+		found[name] = hex.EncodeToString(revision[:])
+		p.files[name] = toolFile{path, after, found[name]}
+	}
+	return found
+}
 
 // A worker started by launchd or systemd has the service manager's PATH,
 // which rarely holds a user's uv or pixi. A build whose tool is not on PATH

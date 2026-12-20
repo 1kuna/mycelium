@@ -47,8 +47,11 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   A mismatch fails the job and withholds the result. Use `--resolve` with
   the same reference to see each route's comparison. Add `--verified` to
   require a previous match on the current worker image for the same command,
-  environment, source, inputs and references. Mycelium checks each new
-  result again. Production parity requires separate approval.
+  environment, source, inputs and references. The worker checks the required
+  executables on the selected backend again before launch. A replacement
+  compiler or interpreter requires a fresh comparison. If the worker cannot
+  identify a tool, check its service PATH and worker version. Mycelium checks
+  each new result again. Production parity requires separate approval.
   For a repeatable fixture, `myce run --qualify --reference result.txt=../expected.txt -- python3 measure.py`
   runs one trial per eligible untested machine and target, including each
   compatible card for single-card jobs. The planner chooses a fitting group

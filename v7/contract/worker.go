@@ -245,6 +245,7 @@ func SetupLimit(configured int) int {
 }
 
 const CauseSetupBusy = "setup_busy"
+const CauseImplementationChanged = "implementation_changed"
 
 type AttemptReport struct {
 	// This digest travels in bulk evidence, outside the heartbeat budget.
@@ -764,8 +765,9 @@ type LaunchPermit struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
-	CacheOutputs bool            `json:"cache_outputs,omitempty"` // another job is waiting for these files
-	Pipeline     *PipelineLaunch `json:"pipeline,omitempty"`
+	ComparisonFingerprint string          `json:"comparison_fingerprint,omitempty"`
+	CacheOutputs          bool            `json:"cache_outputs,omitempty"` // another job is waiting for these files
+	Pipeline              *PipelineLaunch `json:"pipeline,omitempty"`
 	// Local to the worker. Only a verified pin can supply file paths.
 	InputFile            string         `json:"-"`
 	Pin                  *LaunchVersion `json:"-"`

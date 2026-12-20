@@ -95,9 +95,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		o.Platform, o.Fingerprint = m.rec.Inventory.KindFor(a.Target), m.rec.Inventory.Fingerprint
 		badOutput := outcome == contract.OutcomeJobFault && cause != nil && cause.Operation == "outputs" &&
 			(cause.Code == "reference_mismatch" || cause.Code == "output_contract")
-		if a.ComparisonFingerprint != "" && a.ComparisonFingerprint == m.rec.Inventory.ComparisonFingerprint() &&
-			(outcome == contract.OutcomeAccepted || badOutput) {
-			o.Comparison = contract.Comparison{Fingerprint: a.ComparisonFingerprint, Devices: a.Devices, Matched: outcome == contract.OutcomeAccepted}
+		if a.ComparisonFingerprint != "" && (outcome == contract.OutcomeAccepted || badOutput) {
+			v, ok := grantedVariant(q.variants[j.ID], a)
+			if ok && a.ComparisonFingerprint == m.rec.Inventory.ComparisonFingerprint(v) {
+				o.Comparison = contract.Comparison{Fingerprint: a.ComparisonFingerprint, Devices: a.Devices, Matched: outcome == contract.OutcomeAccepted}
+			}
 		}
 		var stoppedAt time.Time
 		if res != nil {

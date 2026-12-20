@@ -487,6 +487,8 @@ func TestCommandReferencePlacement(t *testing.T) {
 	r := testExecutor(t, t.TempDir())
 	commandBase(t, r)
 	c := workerRound(0)
+	c.Inventory.Tools = []string{"cc", "nvcc"}
+	c.Inventory.ToolVersions = map[string]string{"cc": "first", "nvcc": "other"}
 	c.ControlBytes = contract.ControlBytes
 	report := func() contract.CheckinReply {
 		c.Round++
@@ -496,6 +498,7 @@ func TestCommandReferencePlacement(t *testing.T) {
 	}
 	report()
 	s := spec("measure")
+	s.Needs.Tools = []string{"cc"}
 	s.Files = contract.FileManifest{".myce-source.tar": ref(2)}
 	s.Outputs = map[string]string{"result": "results"}
 	s.Reference = contract.FileManifest{"result": ref(3)}
@@ -520,8 +523,14 @@ func TestCommandReferencePlacement(t *testing.T) {
 	must(t, err)
 	r = planCopy(t, r)
 	s.VerifiedOnly = true
-	if p := submit(); len(p.Starts) != 1 {
-		t.Fatalf("restored member lost reference evidence: %+v", p.Reasons)
+	c.Inventory.ToolVersions = map[string]string{"cc": "changed", "nvcc": "other"}
+	if p := submit(); len(p.Starts) != 0 {
+		t.Fatal("replacement compiler inherited a comparison")
+	}
+	c.Inventory.ToolVersions = map[string]string{"cc": "first", "nvcc": "changed"}
+	report()
+	if p := replayPlan(t, r, 2); len(p.Starts) != 1 {
+		t.Fatalf("unrelated tool change lost reference evidence on restored member: %+v", p.Reasons)
 	}
 }
 

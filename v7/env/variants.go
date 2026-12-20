@@ -97,6 +97,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 				}
 			}
 		}
+		v.CompareTools = len(s.Reference) != 0 && len(v.Tools) != 0
 		if s.Disk != nil {
 			v.MinScratch = s.Disk.MinScratchBytes
 		}

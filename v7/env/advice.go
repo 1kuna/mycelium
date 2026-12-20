@@ -3,6 +3,7 @@ package env
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -150,8 +151,15 @@ func (report *ResolveReport) compare(s contract.Spec, job contract.JobView, m co
 		}
 		ok, why := admission(selected, vt, job, view.Policy)
 		target := ResolveTarget{Machine: m.ID, Target: t, Devices: devices, Freshness: freshness(m),
-			Eligible: ok, Reason: why, Revision: m.Inventory.ComparisonFingerprint(), Comparison: "unverified"}
+			Eligible: ok, Reason: why, Revision: m.Inventory.WorkerRevision(), Comparison: "unverified"}
 		evidence := estimate.Comparisons.For(devices)
+		if evidence.Fingerprint != "" {
+			target.Revision = evidence.Fingerprint
+		} else if old := estimate.Superseded.For(devices); old.Fingerprint != "" && target.Revision != "" {
+			// Distinguish a new trial even after rolling back a tool. Keep
+			// the previous job ID private and the key stable across probes.
+			target.Revision = fmt.Sprintf("%x", sha256.Sum256([]byte(target.Revision+"\x00"+old.Fingerprint+"\x00"+old.Trial)))
+		}
 		if evidence.Matched {
 			target.Comparison = "matched"
 			if cost := estimate.T(0); cost != contract.Unknown {
@@ -312,6 +320,9 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 	}
 	if len(unchecked) > 0 {
 		return true, "eligible; tools verified after submission: " + strings.Join(unchecked, ", ")
+	}
+	if why := m.Inventory.ToolBlocker(v); why != "" {
+		return false, why
 	}
 	return true, "eligible"
 }

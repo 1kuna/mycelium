@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/learn"
 	planner "mycelium/v7/plan"
 )
 
@@ -136,6 +137,72 @@ func TestResolveDistinguishesUncheckedToolsFromMissingTools(t *testing.T) {
 	check(false, "tar missing from")
 	inv.Lanes[0].Tools = []string{"tar", "zip"}
 	check(true, "eligible")
+}
+
+func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
+	view := fleet()
+	view.Machines = view.Machines[:1]
+	m := &view.Machines[0]
+	m.Inventory.Fingerprint = "hardware"
+	m.Inventory.Lanes = []contract.ExecutionLane{
+		{Kind: m.Inventory.Kind},
+		{Kind: contract.MachineKind{OS: "windows", Arch: "amd64", Platforms: []string{"cpu"}}, ToolVersions: map[string]string{"cc": "other-os"}},
+	}
+	lane := &m.Inventory.Lanes[0]
+	spec := contract.Spec{
+		Needs:     contract.ResourceNeeds{Tools: []string{"cc"}},
+		Reference: contract.FileManifest{"answer": {SHA256: strings.Repeat("a", 64)}},
+	}
+	resolve := func() ResolveTarget {
+		t.Helper()
+		body, err := json.Marshal(resolveRequest{Spec: spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := Resolve(t.Context(), body, view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(ResolveReport).Targets[0]
+	}
+	first := resolve()
+	lane.Tools = []string{"cc"}
+	if got := resolve(); got.Eligible || !strings.Contains(got.Reason, "identify") {
+		t.Fatalf("presence alone qualified the compiler: %+v", got)
+	}
+	lane.ToolVersions = map[string]string{"cc": "a"}
+	if got := resolve(); !got.Eligible || got.Revision != first.Revision || got.Revision == "" {
+		t.Fatalf("a PATH answer would duplicate the first trial: %+v, %+v", first, got)
+	}
+	variants, err := Variants(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := variants[0]
+	record := func(job string) {
+		view.Estimator = learn.BuildCommitted(nil, []contract.Observation{{
+			Job: job, Work: spec.ComparisonWork(), Machine: m.ID, Platform: lane.Kind,
+			Variant: contract.VariantKeyOn(v, lane.Kind), Outcome: contract.OutcomeAccepted,
+			Comparison: contract.Comparison{Matched: true, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
+		}})
+	}
+	record("private-first")
+	lane.ToolVersions["nvcc"] = "unrelated"
+	m.Inventory.Lanes[1].ToolVersions["cc"] = "other-os-changed"
+	spec.VerifiedOnly = true
+	if got := resolve(); !got.Eligible || got.Comparison != "matched" {
+		t.Fatalf("unrelated executable erased a match: %+v", got)
+	}
+	lane.ToolVersions["cc"] = "b"
+	changed := resolve()
+	if changed.Eligible || changed.Comparison != "unverified" || changed.Revision == first.Revision || strings.Contains(changed.Revision, "private-first") {
+		t.Fatalf("replacement inherited the old trial: %+v", changed)
+	}
+	record("private-second")
+	lane.ToolVersions["cc"] = "a"
+	if got := resolve(); got.Eligible || got.Revision == changed.Revision || got.Revision == first.Revision {
+		t.Fatalf("rollback would adopt an obsolete trial: %+v", got)
+	}
 }
 
 func TestPortabilityByMachineKind(t *testing.T) {

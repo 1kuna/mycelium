@@ -3180,26 +3180,35 @@ func TestRestartNamesTheSessionTheQueueHolds(t *testing.T) {
 // installed later is reported when a reply asks for it again.
 func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 	h := newHarness(t)
+	check := func() {
+		h.cycle()
+		h.w.mu.Lock()
+		done := h.w.toolCheck
+		h.w.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}
 	h.cycle()
 	if inv := h.api.last().Inventory; inv == nil || len(inv.Tools) != 0 || len(inv.ToolsAsked) != 0 {
 		t.Fatalf("first inventory %+v", inv)
 	}
 	h.api.push(contract.CheckinReply{Tools: []string{"myce-no-such-tool"}})
-	h.cycle()
+	check()
 	h.cycle()
 	if inv := h.api.last().Inventory; inv == nil || len(inv.Tools) != 0 || !slices.Equal(inv.ToolsAsked, []string{"myce-no-such-tool"}) {
 		t.Fatalf("negative answer %+v", inv)
 	}
 	asked := contract.CheckinReply{Tools: []string{"myce-no-such-tool", "sh"}}
 	h.api.push(asked)
-	h.cycle() // the queue asks
+	check()   // the queue asks
 	h.cycle() // the worker answers
 	if inv := h.api.last().Inventory; inv == nil || !slices.Equal(inv.Tools, []string{"sh"}) || !slices.Equal(inv.ToolsAsked, asked.Tools) {
 		t.Fatalf("answer %+v", inv)
 	}
 	h.api.push(asked, asked)
-	h.cycle()
-	h.cycle()
+	check()
+	check()
 	if inv := h.api.last().Inventory; inv != nil {
 		t.Fatalf("an unchanged answer was sent again: %+v", inv)
 	}
@@ -3209,16 +3218,71 @@ func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	h.api.push(asked)
-	h.cycle() // the queue asks again
+	check()   // the queue asks again
 	h.cycle() // the worker answers
 	if inv := h.api.last().Inventory; inv == nil || !slices.Equal(inv.Tools, []string{"myce-no-such-tool", "sh"}) {
 		t.Fatalf("a tool installed later: %+v", inv)
 	}
 }
 
-type laneToolResults map[string][]string
+func TestToolReplacementRefusesStaleComparisonBeforeStart(t *testing.T) {
+	dir := t.TempDir()
+	name := "trial-compiler"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	path := filepath.Join(dir, name)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(path, []byte("before"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t)
+	h.w.inventory.Fingerprint = "machine"
+	req := env.ToolCheck{Names: []string{name}}
+	before := h.w.probeTools(h.ctx, req)
+	if before.ToolVersions[name] == "" {
+		t.Fatal("no executable revision")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep identity, size and mtime. Metadata alone is insufficient at launch.
+	if err := os.WriteFile(path, []byte("update"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Variant.Tools, l.Variant.CompareTools = req.Names, true
+		l.ComparisonFingerprint = before.ComparisonFingerprint(l.Variant)
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	report, ok := h.report(ref1)
+	if !ok || report.Cause == nil || report.Cause.Code != contract.CauseImplementationChanged || h.runner.count() != 0 {
+		t.Fatalf("changed executable ran or lost refusal: %+v", report)
+	}
+	after := h.w.probeTools(h.ctx, req)
+	if after.ToolVersions[name] == "" || after.ToolVersions[name] == before.ToolVersions[name] {
+		t.Fatal("replacement was not published separately from the frozen inventory")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	removed := h.w.probeTools(h.ctx, req)
+	if slices.Contains(removed.Tools, name) || !slices.Contains(removed.ToolsAsked, name) || removed.ToolVersions[name] != "" {
+		t.Fatal("removed compiler remained eligible")
+	}
+}
 
-func (p laneToolResults) LaneTools(context.Context, []string) map[string][]string { return p }
+type laneToolResults map[string]map[string]string
+
+func (p laneToolResults) LaneTools(context.Context, env.ToolCheck) map[string]map[string]string {
+	return p
+}
 
 func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 	h := newHarness(t)
@@ -3228,7 +3292,7 @@ func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 	}
 	h.w.sentInv = true
 	asked := []string{"tar"}
-	h.w.answerLaneTools(laneToolResults{"windows": nil}, asked)
+	h.w.answerLaneTools(h.ctx, laneToolResults{"windows": nil}, env.ToolCheck{Names: asked})
 	lanes := h.w.inventory.Lanes
 	if h.w.sentInv || !slices.Equal(lanes[0].ToolsAsked, asked) || len(lanes[0].Tools) != 0 || len(lanes[1].ToolsAsked) != 0 {
 		t.Fatalf("one lane answered: %+v", lanes)
@@ -3237,7 +3301,7 @@ func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 		t.Fatalf("failed probe must identify only the unanswered lane: %+v", lanes)
 	}
 	h.w.sentInv = true
-	h.w.answerLaneTools(laneToolResults{"windows": nil, "linux": asked}, asked)
+	h.w.answerLaneTools(h.ctx, laneToolResults{"windows": nil, "linux": {"tar": "guest"}}, env.ToolCheck{Names: asked})
 	lanes = h.w.inventory.Lanes
 	if h.w.sentInv || lanes[1].ToolProbeFailed || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
 		t.Fatalf("both lanes answered: %+v", lanes)

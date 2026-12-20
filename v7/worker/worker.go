@@ -22,7 +22,6 @@ import (
 	"log"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -156,6 +155,11 @@ type worker struct {
 	attempts          map[contract.AttemptRef]*attempt
 	reclaiming        map[contract.AttemptRef]bool // prevents a delayed offer from opening a tree being removed
 	inventory         contract.Inventory
+	tools             env.ToolProbe
+	toolMu            sync.Mutex
+	toolCheck         chan struct{}
+	toolNames         []string
+	nextTools         time.Time
 	noRetainedData    bool // installed role or queue profile from the latest bound reply
 	sentInv           bool
 	readInv           bool // inventory refresh requested by the probe
@@ -850,7 +854,7 @@ func (w *worker) cycle(ctx context.Context) {
 	// A build can withdraw its capability while the old inventory is in flight.
 	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
 		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageProbePending == w.inventory.WheelImageProbePending &&
-		c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure {
+		c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure && sameTools(*c.Inventory, w.inventory) {
 		w.sentInv = true
 	}
 	if !w.saved {
@@ -1628,69 +1632,78 @@ func (w *worker) memoryStaleLocked() bool {
 	return w.refreshRAM || w.memoryFailed || w.memoryProbes != 0 || w.memoryGeneration != w.probeGeneration || w.unpaired != 0
 }
 
-// answerTools reports which requested tools were checked and which were found.
-// Missing tools are checked again while jobs request them, so a later install
-// becomes visible. Answers stay in inventory for the worker session.
+// Probe only tools named by jobs. Keep watching those names after a trial
+// ends so a subsequent resolution sees installations and replacements. The
+// initial executable reads and any guest RPC run outside the heartbeat.
 func (w *worker) answerTools(names []string) {
-	if probe, ok := w.cfg.Prober.(interface {
-		LaneTools(context.Context, []string) map[string][]string
-	}); ok {
-		w.answerLaneTools(probe, names)
-		return
-	}
-	w.mu.Lock()
-	var missing []string
-	for _, n := range names {
-		if !slices.Contains(w.inventory.Tools, n) {
-			missing = append(missing, n)
-		}
-	}
-	w.mu.Unlock()
-	if len(missing) == 0 {
-		return
-	}
-	found := onPath(missing) // file lookups, outside the lock
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if recordToolChecks(&w.inventory.ToolsAsked, &w.inventory.Tools, missing, found) {
+	for _, name := range names {
+		if !slices.Contains(w.toolNames, name) {
+			w.toolNames = append(w.toolNames, name)
+		}
+	}
+	if len(w.toolNames) == 0 || w.toolCheck != nil {
+		return
+	}
+	now := w.clock.Now()
+	if len(names) == 0 && now.Before(w.nextTools) {
+		return
+	}
+	w.nextTools = now.Add(w.period)
+	req := env.ToolCheck{Names: slices.Clone(w.toolNames)}
+	w.toolCheck = make(chan struct{})
+	w.wg.Go(func() {
+		w.probeTools(w.ctx, req)
+		w.mu.Lock()
+		close(w.toolCheck)
+		w.toolCheck = nil
+		w.mu.Unlock()
+	})
+}
+
+type laneToolProbe interface {
+	// A lane may be absent if the guest did not answer.
+	LaneTools(context.Context, env.ToolCheck) map[string]map[string]string
+}
+
+// Serialize answers with the last check immediately before a process start.
+// Only the inventory swap needs the worker lock.
+func (w *worker) probeTools(ctx context.Context, req env.ToolCheck) contract.Inventory {
+	w.toolMu.Lock()
+	defer w.toolMu.Unlock()
+	if probe, ok := w.cfg.Prober.(laneToolProbe); ok {
+		return w.answerLaneTools(ctx, probe, req)
+	}
+	found := w.tools.Versions(ctx, req)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx.Err() == nil && recordToolChecks(&w.inventory.ToolsAsked, &w.inventory.Tools, &w.inventory.ToolVersions, req.Names, found) {
 		w.sentInv = false
 		w.poke()
 	}
+	return w.inventory
 }
 
-func (w *worker) answerLaneTools(probe interface {
-	// Only lanes that completed the check appear, even if no tool was found.
-	LaneTools(context.Context, []string) map[string][]string
-}, names []string) {
-	w.mu.Lock()
-	var missing []string
-	for _, name := range names {
-		if slices.ContainsFunc(w.inventory.Lanes, func(l contract.ExecutionLane) bool {
-			return !slices.Contains(l.Tools, name)
-		}) {
-			missing = append(missing, name)
-		}
-	}
-	w.mu.Unlock()
-	if len(missing) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(w.ctx, time.Second)
+func (w *worker) answerLaneTools(ctx context.Context, probe laneToolProbe, req env.ToolCheck) contract.Inventory {
+	limited, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	found := probe.LaneTools(ctx, missing)
+	found := probe.LaneTools(limited, req)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if ctx.Err() != nil {
+		return w.inventory
+	}
 	lanes := slices.Clone(w.inventory.Lanes)
 	changed := false
 	for i := range lanes {
 		l := &lanes[i]
 		tools, checked := found[l.Kind.OS]
-		failed := !checked
-		if l.ToolProbeFailed != failed {
-			l.ToolProbeFailed = failed
+		if l.ToolProbeFailed == checked {
+			l.ToolProbeFailed = !checked
 			changed = true
 		}
-		if checked && recordToolChecks(&l.ToolsAsked, &l.Tools, missing, tools) {
+		if checked && recordToolChecks(&l.ToolsAsked, &l.Tools, &l.ToolVersions, req.Names, tools) {
 			changed = true
 		}
 	}
@@ -1698,42 +1711,33 @@ func (w *worker) answerLaneTools(probe interface {
 		w.inventory.Lanes, w.sentInv = lanes, false
 		w.poke()
 	}
+	return w.inventory
 }
 
-func recordToolChecks(asked, found *[]string, checked, present []string) bool {
-	// Replace the slices so a previously prepared check-in keeps its snapshot.
-	merge := func(dst *[]string, names []string) bool {
-		var added []string
-		for _, name := range names {
-			if !slices.Contains(*dst, name) {
-				added = append(added, name)
-			}
-		}
-		if len(added) == 0 {
-			return false
-		}
-		all := append(added, *dst...)
-		slices.Sort(all)
-		*dst = slices.Compact(all)
-		return true
+// Published slices and maps belong to earlier, possibly frozen check-ins.
+// A partial launch check can replace just the tools that launch uses.
+func recordToolChecks(asked, found *[]string, versions *map[string]string, checked []string, present map[string]string) bool {
+	next := slices.Clone(*asked)
+	revisions := make(map[string]string, len(*versions))
+	maps.Copy(revisions, *versions)
+	for _, name := range checked {
+		next = append(next, name)
+		delete(revisions, name)
 	}
-	askedChanged, foundChanged := merge(asked, checked), merge(found, present)
-	return askedChanged || foundChanged
+	maps.Copy(revisions, present)
+	slices.Sort(next)
+	next = slices.Compact(next)
+	if slices.Equal(*asked, next) && maps.Equal(*versions, revisions) {
+		return false
+	}
+	*asked, *found, *versions = next, slices.Sorted(maps.Keys(revisions)), revisions
+	return true
 }
 
-// onPath is the names found as executables on this worker's PATH.
-func onPath(names []string) []string {
-	var out []string
-	for _, n := range names {
-		if strings.ContainsRune(n, filepath.Separator) {
-			continue // a tool is a name on PATH, never a path
-		}
-		if _, err := exec.LookPath(n); err == nil {
-			out = append(out, n)
-		}
-	}
-	slices.Sort(out)
-	return out
+func sameTools(sent, current contract.Inventory) bool {
+	return slices.EqualFunc(sent.ExecutionLanes(), current.ExecutionLanes(), func(a, b contract.ExecutionLane) bool {
+		return a.ToolProbeFailed == b.ToolProbeFailed && slices.Equal(a.ToolsAsked, b.ToolsAsked) && maps.Equal(a.ToolVersions, b.ToolVersions)
+	})
 }
 
 // apply carries out a reply. Every directive is idempotent by Ref.
@@ -1815,7 +1819,8 @@ func (w *worker) refreshInventory(ctx context.Context) {
 		return
 	}
 	w.mu.Lock()
-	// This is a probe refresh; discovered tool names remain valid.
+	// PATH checks refresh independently of hardware.
+	inv.ToolVersions = w.inventory.ToolVersions
 	inv.BinarySHA256, inv.WorkerService = w.inventory.BinarySHA256, w.inventory.WorkerService
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
@@ -1830,7 +1835,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {
 				inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked = old.Tools, old.ToolsAsked
-				inv.Lanes[i].ToolProbeFailed = old.ToolProbeFailed
+				inv.Lanes[i].ToolVersions, inv.Lanes[i].ToolProbeFailed = old.ToolVersions, old.ToolProbeFailed
 			}
 		}
 	}

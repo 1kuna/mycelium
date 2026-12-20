@@ -578,7 +578,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
 	if len(wj.Spec.Reference) > 0 {
-		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint()
+		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
 	}
 	if !w.q.legacyPlacement && st.ForecastStart.After(w.now) {
 		a.ForecastStart = st.ForecastStart

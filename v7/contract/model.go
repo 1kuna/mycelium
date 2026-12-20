@@ -1,9 +1,10 @@
 package contract
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"math"
-
 	"slices"
 	"time"
 )
@@ -59,22 +60,23 @@ type Inventory struct {
 	BinarySHA256   string `json:"binary_sha256,omitempty"`
 	WorkerService  string `json:"worker_service,omitempty"`
 
-	Kind        MachineKind     `json:"kind"`
-	Lanes       []ExecutionLane `json:"lanes,omitempty"`
-	LogicalCPUs int             `json:"logical_cpus"`
-	RAMBytes    uint64          `json:"ram_bytes"`
-	Devices     []Device        `json:"devices"`
-	Chassis     string          `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
-	Personal    bool            `json:"personal,omitempty"`
-	Fingerprint string          `json:"fingerprint"`           // hardware + driver; a change resets setup estimates
-	Tools       []string        `json:"tools,omitempty"`       // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
-	ToolsAsked  []string        `json:"tools_asked,omitempty"` // names this worker has checked on PATH
-	Sandbox     []string        `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
-	Containment string          `json:"containment"`           // cgroup-v2 | none
-	Role        string          `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
-	StorageRole string          `json:"storage_role,omitempty"`
-	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
-	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
+	Kind         MachineKind       `json:"kind"`
+	Lanes        []ExecutionLane   `json:"lanes,omitempty"`
+	LogicalCPUs  int               `json:"logical_cpus"`
+	RAMBytes     uint64            `json:"ram_bytes"`
+	Devices      []Device          `json:"devices"`
+	Chassis      string            `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
+	Personal     bool              `json:"personal,omitempty"`
+	Fingerprint  string            `json:"fingerprint"`             // hardware + driver; a change resets setup estimates
+	Tools        []string          `json:"tools,omitempty"`         // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
+	ToolsAsked   []string          `json:"tools_asked,omitempty"`   // names this worker has checked on PATH
+	ToolVersions map[string]string `json:"tool_versions,omitempty"` // opaque identities of the executables found
+	Sandbox      []string          `json:"sandbox,omitempty"`       // bwrap | landlock | seatbelt
+	Containment  string            `json:"containment"`             // cgroup-v2 | none
+	Role         string            `json:"role,omitempty"`          // installed role: node | services | interactive (MY-45, MY-62)
+	StorageRole  string            `json:"storage_role,omitempty"`
+	SliceGB      float64           `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
+	SliceCores   float64           `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
 	WheelImages               bool   `json:"wheel_images,omitempty"`                // supports explicit wheel images and hides project caches from other jobs
 	WheelImageProbePending    bool   `json:"wheel_image_probe_pending,omitempty"`   // has a wheel image runtime, proof in progress
@@ -135,21 +137,22 @@ type DarwinUnmeasuredResidue struct {
 // ExecutionLane qualifies targets under one machine's physical ledger.
 // A guest can have an additional RAM ceiling within the host's shared RAM.
 type ExecutionLane struct {
-	Kind            MachineKind `json:"kind"`
-	Tools           []string    `json:"tools,omitempty"`
-	ToolsAsked      []string    `json:"tools_asked,omitempty"`       // names checked in this lane
-	ToolProbeFailed bool        `json:"tool_probe_failed,omitempty"` // last PATH request went unanswered
-	Sandbox         []string    `json:"sandbox,omitempty"`
-	RAMPool         string      `json:"ram_pool,omitempty"`
-	ExclusiveGPU    bool        `json:"exclusive_gpu,omitempty"`
-	PlainCommands   bool        `json:"plain_commands,omitempty"`
+	Kind            MachineKind       `json:"kind"`
+	Tools           []string          `json:"tools,omitempty"`
+	ToolsAsked      []string          `json:"tools_asked,omitempty"` // names checked in this lane
+	ToolVersions    map[string]string `json:"tool_versions,omitempty"`
+	ToolProbeFailed bool              `json:"tool_probe_failed,omitempty"` // last PATH request went unanswered
+	Sandbox         []string          `json:"sandbox,omitempty"`
+	RAMPool         string            `json:"ram_pool,omitempty"`
+	ExclusiveGPU    bool              `json:"exclusive_gpu,omitempty"`
+	PlainCommands   bool              `json:"plain_commands,omitempty"`
 }
 
 func (i Inventory) ExecutionLanes() []ExecutionLane {
 	if len(i.Lanes) != 0 {
 		return i.Lanes
 	}
-	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, Sandbox: i.Sandbox}}
+	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, ToolVersions: i.ToolVersions, Sandbox: i.Sandbox}}
 }
 
 func (i Inventory) Lane(t ExecutionTarget) (ExecutionLane, bool) {
@@ -409,6 +412,7 @@ type WorkKey string
 // environment and needs that go with it. Package env compiles a Spec (and
 // its Extension) into variants; nothing else does.
 type Variant struct {
+	CompareTools   bool               `json:"compare_tools,omitempty"`
 	Target         ExecutionTarget    `json:"target"`
 	Cards          int                `json:"cards"` // 0 = CPU only; GPU width is decided by placement
 	Shardable      bool               `json:"shardable,omitempty"`
@@ -461,6 +465,7 @@ type Observation struct {
 // manifest with a project reference. A command exit alone proves nothing.
 type Comparison struct {
 	Fingerprint string   `json:"fingerprint"`
+	Trial       string   `json:"trial,omitempty"`
 	Devices     []string `json:"devices,omitempty"`
 	Matched     bool     `json:"matched"`
 }
@@ -480,11 +485,40 @@ func (cs Comparisons) For(devices []string) Comparison {
 
 // Inventory.Fingerprint covers the OS, hardware identities and drivers.
 // A worker upgrade can also change preparation and launch behavior.
-func (i Inventory) ComparisonFingerprint() string {
+func (i Inventory) WorkerRevision() string {
 	if i.Fingerprint == "" {
 		return ""
 	}
 	return i.Fingerprint + "/" + i.BinarySHA256
+}
+
+// Only include the tools used by this implementation on its execution
+// lane. Installing a compiler for another backend must not erase a pass.
+func (i Inventory) ComparisonFingerprint(v Variant) string {
+	base := i.WorkerRevision()
+	if base == "" || len(v.Tools) == 0 {
+		return base
+	}
+	lane, ok := i.Lane(v.Target)
+	if !ok || lane.ToolProbeFailed {
+		return ""
+	}
+	h := sha256.New()
+	for _, name := range v.Tools {
+		revision := lane.ToolVersions[name]
+		if revision == "" {
+			return ""
+		}
+		h.Write([]byte(name + "\x00" + revision + "\x00"))
+	}
+	return base + "/" + hex.EncodeToString(h.Sum(nil))
+}
+
+func (i Inventory) ToolBlocker(v Variant) string {
+	if v.CompareTools && i.ComparisonFingerprint(v) == "" {
+		return "the worker could not identify the required executables, check its PATH and version"
+	}
+	return ""
 }
 
 func (c Comparison) Blocker(verifiedOnly bool) string {
@@ -733,7 +767,10 @@ type DeviceTiming struct {
 
 // Estimate is the one estimate per (work, variant, machine).
 type Estimate struct {
-	Comparisons  Comparisons   `json:"comparisons,omitempty"`
+	Comparisons Comparisons `json:"comparisons,omitempty"`
+	// Resolve uses the displaced trial to key a repeat. A fresh PATH
+	// answer during a first trial must not create a second submission.
+	Superseded   Comparisons   `json:"-"`
 	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
 	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
