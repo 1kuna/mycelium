@@ -261,12 +261,14 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt slot for a worker's one builder. It
 // describes the build only. The plan joins it to the jobs waiting on it.
 type Preparation struct {
-	DiskBytes     uint64      `json:"disk_bytes,omitempty"`
-	ID            string      `json:"id"`
-	Key           string      `json:"key"`
-	ProgressUntil time.Time   `json:"progress_until,omitzero"` // end of the latest installer progress
-	Fault         *BuildFault `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
-	Ended         bool        `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
+	Fingerprint   string        `json:"fingerprint,omitempty"`
+	BuildElapsed  time.Duration `json:"build_elapsed,omitempty"`
+	DiskBytes     uint64        `json:"disk_bytes,omitempty"`
+	ID            string        `json:"id"`
+	Key           string        `json:"key"`
+	ProgressUntil time.Time     `json:"progress_until,omitzero"` // end of the latest installer progress
+	Fault         *BuildFault   `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
+	Ended         bool          `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
 }
 
 // End stops the build's progress now. The receipt stays until the next plan

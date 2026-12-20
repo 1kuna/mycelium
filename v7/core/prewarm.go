@@ -85,8 +85,15 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 	}
 	report := c.Environments[p.Key]
 	if report.State != contract.EnvironmentFailed || report.PrepareID != p.ID {
-		if slices.Contains(c.Ready, p.Key) || m.Leaving || m.Off != "" {
-			w.machine(m.ID).Preparation = p.End(w.now)
+		ready := slices.Contains(c.Ready, p.Key)
+		if ready || m.Leaving || m.Off != "" {
+			ended := p.End(w.now)
+			if ready && report.State == contract.EnvironmentReady && report.PrepareID == p.ID &&
+				report.BuildElapsed != nil && *report.BuildElapsed > 0 && *report.BuildElapsed != contract.Unknown &&
+				p.Fingerprint != "" && p.Fingerprint == m.Inventory.Fingerprint {
+				ended.BuildElapsed = *report.BuildElapsed
+			}
+			w.machine(m.ID).Preparation = ended
 			return true
 		}
 		return false
@@ -128,6 +135,12 @@ func (q *Queue) settleBuilds(w *txn) {
 			continue
 		}
 		w.machine(id).Preparation = nil
+		if p.BuildElapsed > 0 {
+			// The plan retires this receipt once, even when several jobs
+			// share it or the successful check-in was delivered twice.
+			w.obs = append(w.obs, contract.Observation{Machine: id, At: w.now, Fingerprint: p.Fingerprint,
+				BuildRecipe: p.Key, Setup: p.BuildElapsed})
+		}
 		if r := q.plan.Prewarm[id]; p.Fault == nil || r == nil || r.Key != p.Key {
 			continue
 		}
@@ -260,6 +273,9 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, d
 			id = newID()
 		}
 		p = &store.Preparation{ID: id, Key: r.Key}
+		if !q.legacyPlacement {
+			p.Fingerprint = m.Inventory.Fingerprint
+		}
 		if c.Sample.HasVolumeLedger() {
 			p.DiskBytes = r.BuildDisk(c.BuildStaging)
 		}

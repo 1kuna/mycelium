@@ -872,9 +872,35 @@ func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 	report()
 	c.PreviousSession = ""
 	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
-	if measured := report(); measured.Recipe == nil || measured.Recipe.Key != recipe.Key {
+	measured := report()
+	if measured.Recipe == nil || measured.Recipe.Key != recipe.Key || measured.PrepareID == "" {
 		t.Fatalf("delivery lost the measured 6 GiB reservation: %+v", measured.Recipe)
 	}
+	// Both successful check-ins refer to the same installer, even when
+	// its detached report survives a lost reply and a second plan.
+	elapsed := 17 * time.Second
+	bulk.Ready = []string{recipe.Key}
+	bulk.Environments = map[string]contract.EnvironmentPreparation{recipe.Key: {
+		State: contract.EnvironmentReady, PrepareID: measured.PrepareID, BuildElapsed: &elapsed,
+	}}
+	raw, err = json.Marshal(bulk)
+	must(t, err)
+	version, err = upload(raw)
+	must(t, err)
+	for range 2 {
+		report()
+		applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
+	}
+	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+		q := new(Queue)
+		_, err := e.readObservations(v, q, true)
+		must(t, err)
+		if len(q.obs) != 1 || q.obs[0].BuildRecipe != recipe.Key || q.obs[0].Machine != c.Machine ||
+			q.obs[0].Fingerprint != inv.Fingerprint || q.obs[0].Setup != elapsed || q.obs[0].Job != "" {
+			t.Fatalf("expected one completed build and no payload timing, got %+v", q.obs)
+		}
+		return nil
+	}))
 }
 
 func TestCommandPlanActiveHistory(t *testing.T) {

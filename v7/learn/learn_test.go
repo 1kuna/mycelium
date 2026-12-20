@@ -95,6 +95,47 @@ func TestOnlyAttributedEndsTeach(t *testing.T) {
 	}
 }
 
+func TestPrewarmCostAfterEviction(t *testing.T) {
+	m := machine("a", "fp1")
+	m.Prewarm = true
+	v := cpuVariant
+	v.Environment = &contract.EnvironmentRecipe{Key: "image", ImageKey: "image"}
+	v.SidecarEnvironments = []contract.EnvironmentRecipe{*v.Environment, {Key: "other", ImageKey: "other"}}
+	in := workInput("")
+	in.CompleteSizes, in.Ephemeral = true, true
+	build := contract.Observation{At: t0, Machine: m.ID, Fingerprint: m.Inventory.Fingerprint,
+		BuildRecipe: "image", Setup: 20 * time.Second}
+	prior := &State{}
+	prior.Fold([]contract.Observation{build}, nil)
+	other := build
+	other.BuildRecipe, other.Setup = "other", 7*time.Second
+	est := BuildCommitted(prior, []contract.Observation{other})
+	cold := est.Estimate(in, v, m)
+	if cold.Setup != 27*time.Second || cold.Duration != contract.Unknown || cold.Samples != 0 || len(cold.Comparisons) != 0 {
+		t.Fatalf("build must price each absent image once without inventing execution: %+v", cold)
+	}
+	if got := BuildCommitted(prior, nil).Estimate(in, v, m).Setup; got != contract.Unknown {
+		t.Fatalf("missing price, or mutated folded history: %s", got)
+	}
+	warm := obs(1, "a", contract.OutcomeAccepted, time.Minute)
+	warm.Variant = contract.VariantKey(v)
+	warm.ReadyEnvironment, warm.Prepared, warm.Setup = true, true, 4*time.Second
+	est = BuildCommitted(prior, []contract.Observation{other, warm})
+	m.Ready = []string{"other"}
+	if got := est.Estimate(in, v, m).Setup; got != 24*time.Second {
+		t.Fatalf("one missing image plus warm launch: %s", got)
+	}
+	m.Ready = append(m.Ready, "image")
+	if got := est.Estimate(in, v, m).Setup; got != 4*time.Second {
+		t.Fatalf("billed a cached image: %s", got)
+	}
+	m.Ready = nil
+	m.Inventory.Fingerprint = "new"
+	if got := est.Estimate(in, v, m).Setup; got != contract.Unknown {
+		t.Fatalf("reused build across worker change: %s", got)
+	}
+}
+
 // Cold launches and prepared launches have separate costs. A fingerprint
 // change resets the machine's own term.
 func TestSetupAndFingerprintReset(t *testing.T) {

@@ -203,7 +203,7 @@ type worker struct {
 	preparation  *preparation
 	buildCleanup []preparationCleanup
 	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
-	prepFailures map[string]contract.EnvironmentPreparation
+	prepReports  map[string]contract.EnvironmentPreparation
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -1551,7 +1551,10 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = len(w.buildCleanup) > 0
-	c.Environments = maps.Clone(w.prepFailures)
+	c.Environments = maps.Clone(w.prepReports)
+	maps.DeleteFunc(c.Environments, func(key string, r contract.EnvironmentPreparation) bool {
+		return r.State == contract.EnvironmentReady && (!retain || !slices.Contains(ready, key))
+	})
 	for _, cleanup := range w.buildCleanup {
 		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
 			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)

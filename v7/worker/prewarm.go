@@ -125,8 +125,8 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for key, id := range reply.ReleasePreparations {
-		if failure, ok := w.prepFailures[key]; ok && failure.PrepareID == id {
-			delete(w.prepFailures, key)
+		if report, ok := w.prepReports[key]; ok && report.PrepareID == id {
+			delete(w.prepReports, key)
 		}
 	}
 	if p := w.preparation; p != nil {
@@ -143,11 +143,11 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
 	}
-	failure := w.prepFailures[r.Key]
+	report := w.prepReports[r.Key]
 	// Charged failures need a new receipt. Improved room can make a
 	// new offer eligible, but cannot revive a failed offer.
-	if failure.Cause != nil && failure.PrepareID != "" && failure.PrepareID == reply.PrepareID ||
-		failure.RetryDisk != nil && w.diskFailed || failure.WaitingToRetry(w.clock.Now(), w.sample) {
+	if report.Cause != nil && report.PrepareID != "" && report.PrepareID == reply.PrepareID ||
+		report.RetryDisk != nil && w.diskFailed || report.WaitingToRetry(w.clock.Now(), w.sample) {
 		return
 	}
 	if w.memoryStaleLocked() {
@@ -161,14 +161,18 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	ram := w.preparationRAM(w.sample)
 	if ram == 0 || w.sample.FreeCPUs < 1 ||
-		failure.WaitingForBuildRAM(w.sample, ram) {
+		report.WaitingForBuildRAM(w.sample, ram) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, diskWeight: reply.PrepareDiskWeight,
 		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{})}
-	delete(w.prepFailures, p.key)
+	// An offer can be repeated before the full disk sample includes the
+	// newly published key. A cache hit must not erase the first timing.
+	if report.State != contract.EnvironmentReady || report.PrepareID != p.id {
+		delete(w.prepReports, p.key)
+	}
 	w.preparation = p
 	go w.buildEnvironment(ctx, p, *r, ram)
 }
@@ -177,6 +181,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	defer close(p.done)
 	defer p.cancel(context.Canceled)
 	isolated := recipe.IsolatedImage()
+	var installed, registryDelay bool
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		DiskWeight: p.diskWeight,
 		BuildPhase: func(phase string) {
@@ -186,6 +191,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		},
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
+			installed = installed || running
 			p.running = running
 			w.mu.Unlock()
 			if running {
@@ -194,6 +200,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		},
 		BuildRegistryWait: func(waiting bool) {
 			w.mu.Lock()
+			registryDelay = registryDelay || waiting
 			p.registryWait = waiting
 			w.mu.Unlock()
 			w.poke()
@@ -214,7 +221,13 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	if p.stopEvidence != "" {
 		defer log.Printf("worker: environment %.12q stop requested: %s cleanup_pending=%t", p.key, p.stopEvidence, pending != nil)
 	}
-	if cancellation := context.Cause(ctx); err != nil && pending == nil && !errors.Is(cancellation, context.Canceled) {
+	// Cached activations also carry the original build duration. Report
+	// it only when this receipt actually ran the installer.
+	if err == nil && ctx.Err() == nil && installed && !registryDelay && p.id != "" && act.Key == p.key && act.Build > 0 {
+		elapsed := act.Build
+		w.recordPreparation(p.key, contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: p.id, BuildElapsed: &elapsed})
+		w.requestSample()
+	} else if cancellation := context.Cause(ctx); err != nil && pending == nil && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
 		// Keep a completed failure when cancellation or cleanup races with it.
 		buildFailed := failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode != "" || env.IsInstallerExit(err)
@@ -289,10 +302,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 				w.prepLog = &contract.PreparationLog{PrepareID: p.id, Tail: tail}
 			}
 		}
-		if w.prepFailures == nil {
-			w.prepFailures = map[string]contract.EnvironmentPreparation{}
-		}
-		w.prepFailures[p.key] = report
+		w.recordPreparation(p.key, report)
 		reported = report.Cause
 	}
 	w.mu.Unlock()
@@ -311,6 +321,13 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		log.Printf("worker: environment %.12q: %s: %s; error: %.1024q", p.key, reported.DetailCode, reported.Reason, environmentErrorText(err))
 	}
 	w.poke()
+}
+
+func (w *worker) recordPreparation(key string, report contract.EnvironmentPreparation) {
+	if w.prepReports == nil {
+		w.prepReports = map[string]contract.EnvironmentPreparation{}
+	}
+	w.prepReports[key] = report
 }
 
 // The caller holds w.mu. Only the cache volume's physical floor is

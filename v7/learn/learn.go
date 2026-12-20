@@ -1,10 +1,10 @@
-// Package learn folds ended attempts into the one estimate per (work,
+// Package learn folds attempts and builds into one estimate per (work,
 // variant, machine) the planner prices routes with (design-proposal.md,
 // "Never stuck: one estimate, one objective", and memory v2's R5 and R6).
 //
 // Build is pure: a learned State and observations in, an Estimator out. No benchmark, probe or
-// forecast feeds it (MY-49); only attempts that ended for a job or machine
-// cause teach it. Planned and cancelled ends teach nothing.
+// forecast feeds it (MY-49). Only job or machine causes and completed
+// background builds teach it. Planned and cancelled ends teach nothing.
 package learn
 
 import (
@@ -187,11 +187,12 @@ type PoolPeaks struct {
 	Card uint64 `json:"card,omitempty"`
 }
 
-// State is everything the queue learns from ended attempts. Folding an
+// State is everything the queue learns from attempts and builds. Folding an
 // observation into it is final: the raw record can then expire (7-day
 // record retention) without changing any estimate. Build starts from a
 // State and folds the observations still retained after it.
 type State struct {
+	Builds   setupTimes                    `json:"builds,omitempty"`
 	Routes   map[string]*route             `json:"routes,omitempty"`
 	Windows  map[string]*window            `json:"windows,omitempty"`
 	Siblings map[string]*window            `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
@@ -241,6 +242,7 @@ func (s *State) Clone() *State {
 	out := &State{}
 	if s != nil {
 		out.Folded = s.Folded
+		out.Builds = maps.Clone(s.Builds)
 		out.Routes = make(map[string]*route, len(s.Routes))
 		for k, r := range s.Routes {
 			c := *r
@@ -410,6 +412,10 @@ func machineKey(w contract.WorkKey, variant, machine string) string {
 	return string(w) + "\x00" + variant + "\x00m:" + machine
 }
 
+func buildKey(machine, fingerprint, recipe string) string {
+	return machine + "\x00" + fingerprint + "\x00" + recipe
+}
+
 func platformKey(w contract.WorkKey, variant, layout string) string {
 	return string(w) + "\x00" + variant + "\x00p:" + layout
 }
@@ -440,6 +446,10 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 }
 
 func (s *State) fold(o *contract.Observation) {
+	if o.BuildRecipe != "" {
+		s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
+		return
+	}
 	if o.Outcome != contract.OutcomeAccepted && o.Outcome != contract.OutcomeJobFault && o.Outcome != contract.OutcomeHostFault {
 		return // planned and cancelled ends teach nothing
 	}
@@ -651,12 +661,40 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 			return contract.Unknown
 		}
 	}
+	// A prewarm can serve many commands. Price each missing recipe once
+	// on this worker, then price the launch as it will be after publication.
+	if !input.LegacyPlan && v.HasEnvironment() {
+		m.Ready = slices.Clip(m.Ready)
+		for {
+			r := v.MissingBeforeGrant(input.Ephemeral, &m, m.Ready)
+			if r == nil {
+				break
+			}
+			s := e.Builds[buildKey(m.ID, m.Inventory.Fingerprint, r.Key)]
+			if !s.known() || !v.ReusesRecipe(r, input.Ephemeral, &m) {
+				return contract.Unknown
+			}
+			d := secs(s.mean())
+			if d < 0 || d >= contract.Unknown-staging {
+				return contract.Unknown
+			}
+			staging += d
+			m.Ready = append(m.Ready, r.Key)
+		}
+	}
 	prepared := v.Prepared(input.Ephemeral, &m)
 	// Old prepared observations can include attempt-private builds when a
 	// different job had this lock cached. Their run times remain usable.
 	retained := prepared && !input.LegacyPlan && v.HasEnvironment()
+	addLaunch := func(seconds float64) time.Duration {
+		d := secs(seconds)
+		if d < 0 || d >= contract.Unknown-staging {
+			return contract.Unknown
+		}
+		return staging + d
+	}
 	if s := exact.setupTimes(prepared, retained)[m.Inventory.Fingerprint]; s.known() {
-		return staging + secs(s.mean())
+		return addLaunch(s.mean())
 	}
 	var w, s1 float64
 	times := plat.setupTimes(prepared, retained)
@@ -666,7 +704,7 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 		}
 	}
 	if w > 0 {
-		return staging + secs(s1/w)
+		return addLaunch(s1 / w)
 	}
 	if prepared {
 		return staging

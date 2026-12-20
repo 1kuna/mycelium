@@ -4881,10 +4881,10 @@ variants:
 				reply.Needed = nil
 			}
 			w.mu.Lock()
-			w.prepFailures = map[string]contract.EnvironmentPreparation{"retry": {PrepareID: "failure"}}
+			w.prepReports = map[string]contract.EnvironmentPreparation{"retry": {PrepareID: "failure"}}
 			w.mu.Unlock()
 			w.applyPreparation(contract.CheckinReply{Demand: reply.Demand, ReleasePreparations: map[string]string{key: "older", "retry": "older"}})
-			if prep.ctx.Err() != nil || len(w.prepFailures) != 1 {
+			if prep.ctx.Err() != nil || len(w.prepReports) != 1 {
 				t.Fatal("stale release or pending download stopped a live preparation")
 			}
 			if reply.ReleasePreparations[key] != "request" {
@@ -4896,7 +4896,7 @@ variants:
 				t.Fatal("builder still occupied")
 			}
 			<-prep.done
-			if len(w.prepFailures) != 0 {
+			if len(w.prepReports) != 0 {
 				t.Fatal("retained released retry")
 			}
 			const gb = 1 << 30

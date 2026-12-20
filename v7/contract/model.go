@@ -465,8 +465,10 @@ type Variant struct {
 	SidecarEnvironments []EnvironmentRecipe `json:"sidecar_environments,omitempty"`
 }
 
-// Observation is one ended attempt, the only input to learning.
+// Observation records one ended attempt or one completed background build.
+// A build has no job or outcome and teaches only setup time.
 type Observation struct {
+	BuildRecipe      string     `json:"build_recipe,omitempty"`
 	Comparison       Comparison `json:"comparison,omitzero"`
 	ReadyEnvironment bool       `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
 	// Time with another running process tree on the same device. Nil when

@@ -104,8 +104,10 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   Each `ready_cost_seconds` estimates time to a result with no queue wait,
   including setup and transfer of missing inputs. A matched route can
   lack a price when the worker has no measured setup or transfer rate.
-  See `reason`. Evicting an image changes setup cost. Switching between
-  an isolated image and a local installation requires a new comparison.
+  See `reason`. After eviction, Mycelium adds the measured build time of
+  each missing image once. The measurement belongs to that worker,
+  fingerprint and recipe. Switching between an isolated image and a local
+  installation requires a new comparison.
   A measured run belongs to the implementation and exact card or shard
   group that matched. Placement also accounts for availability, sharing
   and uncertainty. A single fast trial may still tie another route.

@@ -440,7 +440,7 @@ func TestPreparationDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 		<-active.done
 	}
 	w.mu.Lock()
-	reading := w.prepFailures[recipe.Key].RetryDisk
+	reading := w.prepReports[recipe.Key].RetryDisk
 	w.mu.Unlock()
 	if reading == nil || reading.At != initial || reading.Room != 1 {
 		t.Fatalf("disk refusal was paired with a later reading: %+v", reading)
@@ -483,7 +483,7 @@ func TestPreparationInstallerOOMWaitsForHeadroom(t *testing.T) {
 	w.mu.Unlock()
 	if prep == nil {
 		w.mu.Lock()
-		report := w.prepFailures[recipe.Key]
+		report := w.prepReports[recipe.Key]
 		w.mu.Unlock()
 		if report.PrepareID != reply.PrepareID {
 			t.Fatalf("first preparation did not start: %+v", report)
@@ -720,6 +720,57 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 			w.mu.Unlock()
 			if tc.yield && cause != errPreparationPressure || !tc.yield && cause != nil {
 				t.Fatalf("preparation cancellation = %v, want yield %t", cause, tc.yield)
+			}
+		})
+	}
+}
+
+type completedBuild struct {
+	fakeEnvs
+	mode string
+}
+
+func (b completedBuild) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if b.mode != "cached" {
+		req.BuildRunning(true)
+		if b.mode == "registry recovery" {
+			req.BuildRegistryWait(true)
+			req.BuildRegistryWait(false)
+		}
+		req.BuildRunning(false)
+	}
+	return contract.Activation{Key: req.Recipe.Key, Build: 17 * time.Second}, nil
+}
+
+func TestSuccessfulPreparationReceipt(t *testing.T) {
+	for _, mode := range []string{"build", "cached", "registry recovery"} {
+		t.Run(mode, func(t *testing.T) {
+			w := newHarness(t).w
+			w.cfg.Envs = completedBuild{mode: mode}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			p := &preparation{key: "env", id: "receipt", ctx: ctx, cancel: cancel, done: make(chan struct{})}
+			w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key}, 1<<30)
+			check := w.checkin()
+			bulk := check.DetachEvidence()
+			if len(check.BuildTimes) != 0 {
+				t.Fatal("completed build consumed live heartbeat budget")
+			}
+			if err := check.AttachEvidence(bulk); err != nil {
+				t.Fatal(err)
+			}
+			r, ok := check.Environments[p.key]
+			if mode != "build" {
+				if ok {
+					t.Fatalf("unexpected timing for %s: %+v", mode, r)
+				}
+				return
+			}
+			if !ok || r.State != contract.EnvironmentReady || r.PrepareID != p.id || r.BuildElapsed == nil || *r.BuildElapsed != 17*time.Second {
+				t.Fatalf("missing completed build: %+v", r)
+			}
+			w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{p.key: p.id}})
+			if len(w.checkin().Environments) != 0 {
+				t.Fatal("retained acknowledged receipt")
 			}
 		})
 	}

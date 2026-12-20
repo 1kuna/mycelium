@@ -147,7 +147,9 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 		PreparationLog: c.PreparationLog, BuildStaging: c.BuildStaging}
 	for i, key := range slices.Sorted(maps.Keys(bulk.Environments)) {
 		env := bulk.Environments[key]
-		if env.BuildElapsed != nil || env.CleanupElapsed != 0 {
+		// A completed build's time is immutable. It belongs with the
+		// receipt, outside the bounded live readings on each heartbeat.
+		if env.State != EnvironmentReady && env.BuildElapsed != nil || env.CleanupElapsed != 0 {
 			c.BuildTimes = append(c.BuildTimes, BuildTime{i, env.BuildElapsed, env.CleanupElapsed})
 			env.BuildElapsed, env.CleanupElapsed = nil, 0
 			bulk.Environments[key] = env
@@ -496,7 +498,7 @@ type EnvironmentPreparation struct {
 	RetryDisk      *BuildDiskWait `json:"retry_disk,omitempty"`
 	CleanupRAM     uint64         `json:"cleanup_ram,omitempty"`     // already charged to the attempt grant
 	CleanupElapsed time.Duration  `json:"cleanup_elapsed,omitempty"` // time waiting for installer stop and exit on the worker
-	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // worker elapsed time for a live or failed build
+	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // worker elapsed time on this build receipt
 	RegistryWait   bool           `json:"registry_wait,omitempty"`
 	PrepareID      string         `json:"prepare_id,omitempty"` // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
