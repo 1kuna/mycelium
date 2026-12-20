@@ -523,13 +523,10 @@ func (c Comparison) TrialRevision(current string) string {
 	}
 	fingerprint, job := c.Fingerprint, c.Trial
 	if f := c.Failed; f != nil {
-		if f.Fingerprint == current {
+		if f.Fingerprint == current && f.Revision != "" {
 			return f.Revision
 		}
 		fingerprint, job = f.Fingerprint, f.Job
-	}
-	if fingerprint == "" {
-		return current
 	}
 	sum := sha256.Sum256([]byte(current + "\x00" + fingerprint + "\x00" + job))
 	return hex.EncodeToString(sum[:])

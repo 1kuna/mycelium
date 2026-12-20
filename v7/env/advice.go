@@ -3,6 +3,7 @@ package env
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,7 @@ type ResolveReport struct {
 type ResolveTarget struct {
 	Comparison     string                   `json:"comparison,omitempty"`
 	Devices        []string                 `json:"devices,omitempty"`
+	Scope          string                   `json:"trial_scope,omitempty"`
 	Revision       string                   `json:"comparison_revision,omitempty"`
 	ReadyCost      *float64                 `json:"ready_cost_seconds,omitempty"`
 	DeviceIdentity string                   `json:"device_identity,omitempty"`
@@ -123,7 +125,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 				continue
 			}
 			if report.ReferenceChecked {
-				report.compare(s.VerifiedOnly, job, m, vt, v, input)
+				report.compare(&s, job, m, vt, v, input)
 				listed = true
 				continue
 			}
@@ -148,6 +150,25 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 				Reason: "no variant for this machine's OS, architecture and devices"})
 		}
 	}
+	if report.TrialKeys {
+		// Another implementation can complete between submission and
+		// retry. Reuse the original key while this exact trial is live.
+		pending := make(map[string]string)
+		for i := range v.Jobs {
+			j := &v.Jobs[i]
+			if trial := j.Spec.Trial; trial != nil && !j.State.Terminal() && j.Spec.Project == s.Project {
+				if old := pending[trial.Scope]; old == "" || trial.Revision < old {
+					pending[trial.Scope] = trial.Revision
+				}
+			}
+		}
+		for i := range report.Targets {
+			t := &report.Targets[i]
+			if t.Scope != "" && pending[t.Scope] != "" {
+				t.Revision = pending[t.Scope]
+			}
+		}
+	}
 	if len(report.Resolved) == 0 {
 		report.Hold = &contract.Hold{Kind: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou, Reason: "no machine in the fleet can run this spec now",
 			Clears: "a machine with a fitting variant joins, or the spec is relaxed", Next: "read targets[].reason; add a variant or relax a requirement"}
@@ -155,7 +176,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	return report, nil
 }
 
-func (report *ResolveReport) compare(verifiedOnly bool, job contract.JobView, m contract.MachineView, vt contract.Variant, view contract.View, input contract.EstimateInput) {
+func (report *ResolveReport) compare(s *contract.Spec, job contract.JobView, m contract.MachineView, vt contract.Variant, view contract.View, input contract.EstimateInput) {
 	var estimate contract.Estimate
 	if view.Estimator != nil {
 		estimate = view.Estimator.Estimate(input, vt.ForInventory(m.Inventory), m)
@@ -188,12 +209,17 @@ func (report *ResolveReport) compare(verifiedOnly bool, job contract.JobView, m 
 		// first attempt by the selected tools and environment, so repairs
 		// don't recover a failed job from the previous implementation.
 		target := ResolveTarget{Machine: m.ID, Target: t, Devices: devices, Freshness: freshness(m),
-			Eligible: ok, Reason: why, Revision: m.Inventory.ComparisonFingerprint(vt), Comparison: "unverified"}
+			Eligible: ok, Reason: why, Comparison: "unverified"}
 		evidence := estimate.Comparisons.For(devices)
-		if evidence.Fingerprint != "" {
-			target.Revision = evidence.Fingerprint
-		} else {
-			target.Revision = previousTrial(estimate.Superseded, vt, devices).TrialRevision(target.Revision)
+		var prior contract.Comparison
+		if evidence.Fingerprint == "" {
+			prior = previousTrial(estimate.Superseded, vt, devices)
+		}
+		current := m.Inventory.ComparisonFingerprint(vt)
+		target.Revision = prior.TrialRevision(current)
+		if report.TrialKeys && current != "" && evidence.Fingerprint == "" {
+			data, _ := json.Marshal([]any{s.SubmissionKey, job.Work, m.ID, t, devices, current})
+			target.Scope = fmt.Sprintf("%x", sha256.Sum256(data))
 		}
 		if evidence.Matched {
 			target.Comparison = "matched"
@@ -213,7 +239,7 @@ func (report *ResolveReport) compare(verifiedOnly bool, job contract.JobView, m 
 		}
 		// StaticFit sees hardware only. Check the exact card group's
 		// comparison here, after selecting it from the measured routes.
-		if why := evidence.Blocker(verifiedOnly); why != "" && ok {
+		if why := evidence.Blocker(s.VerifiedOnly); why != "" && ok {
 			target.Eligible, target.Reason = false, why
 		}
 		report.Targets = append(report.Targets, target)

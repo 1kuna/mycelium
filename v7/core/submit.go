@@ -716,6 +716,10 @@ func validate(s contract.Spec) error {
 	if s.VerifiedOnly && len(s.Reference) == 0 {
 		findings = append(findings, fieldErr("job_reference_invalid", "verified_only", "supply a reference for the result"))
 	}
+	if t := s.Trial; t != nil && (!contract.ValidSHA(t.Scope) || !contract.ValidSHA(t.Revision) || len(s.Reference) == 0 || s.VerifiedOnly ||
+		len(s.AllowedMachines) != 1 || len(s.Targets) != 1 || s.SubmissionKey == "") {
+		findings = append(findings, fieldErr("job_reference_invalid", "trial", "use the identity from qualification for a keyed reference trial on one machine and target"))
+	}
 	if len(s.Reference) != 0 {
 		if extension || s.Execution != nil || s.After != nil || s.Pipeline != nil || s.FanOut != nil ||
 			len(s.Args) != 0 || len(s.SharedInputs) != 0 || len(s.ModelSnapshots) != 0 || s.Resumable || s.EffectiveClass() == "production" {

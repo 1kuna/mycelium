@@ -183,7 +183,7 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 	}
 	lane.ToolVersions = map[string]string{"cc": "a"}
 	first := resolve()
-	if got := resolve(); !got.Eligible || got.Revision != first.Revision || got.Revision == "" {
+	if got := resolve(); !got.Eligible || got.Revision != first.Revision || !contract.ValidSHA(got.Revision) {
 		t.Fatalf("a repeated PATH answer would duplicate the first trial: %+v, %+v", first, got)
 	}
 	// A command exit leaves no output comparison. Repairing its compiler
@@ -192,7 +192,6 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 	if got := resolve(); !got.Eligible || got.Revision == first.Revision {
 		t.Fatalf("a replacement would adopt the failed first trial: %+v", got)
 	}
-	lane.ToolVersions["cc"] = "a"
 	// Neither attempt produced an output. Keep retrying each failed job
 	// by its own key, until a different implementation has actually run.
 	variants, err := Variants(spec, nil)
@@ -201,17 +200,44 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 	}
 	v := variants[0]
 	var failed learn.State
-	for _, version := range []string{"a", "b"} {
-		lane.ToolVersions["cc"] = version
-		before := resolve()
+	// B was submitted while A was running. Committing A first must
+	// not change which job a retry of B adopts.
+	lane.ToolVersions["cc"] = "b"
+	second := resolve()
+	for _, trial := range []struct {
+		version string
+		target  ResolveTarget
+	}{{"a", first}, {"b", second}} {
+		lane.ToolVersions["cc"] = trial.version
+		id := "private-" + trial.version
 		failed.Fold([]contract.Observation{{
-			Job: "private-" + version, Work: spec.ComparisonWork(), Machine: m.ID, Platform: lane.Kind,
+			Job: id, Work: spec.ComparisonWork(), Machine: m.ID, Platform: lane.Kind,
 			Variant: contract.VariantKeyOn(v, lane.Kind), Outcome: contract.OutcomeJobFault,
-			Comparison: contract.Comparison{Failed: &contract.FailedTrial{Fingerprint: m.Inventory.ComparisonFingerprint(v)}},
+			Comparison: contract.Comparison{Failed: &contract.FailedTrial{Fingerprint: m.Inventory.ComparisonFingerprint(v), Revision: trial.target.Revision, Job: id}},
 		}}, nil)
 		view.Estimator = learn.BuildCommitted(&failed, nil)
-		if after := resolve(); after.Revision != before.Revision || after.Comparison != "unverified" || !after.Eligible {
-			t.Fatalf("unchanged failure not recovered: %+v -> %+v", before, after)
+		if after := resolve(); after.Revision != trial.target.Revision || after.Comparison != "unverified" || !after.Eligible {
+			t.Fatalf("unchanged failure not recovered: %+v -> %+v", trial.target, after)
+		}
+		if trial.version == "a" {
+			// A retry can also arrive before B completes.
+			lane.ToolVersions["cc"] = "b"
+			pending := spec
+			pending.Trial = &contract.TrialIdentity{Scope: second.Scope, Revision: second.Revision}
+			view.Jobs = []contract.Job{{Spec: pending, State: contract.StateRunning}}
+			if got := resolve(); got.Revision != second.Revision {
+				t.Fatalf("duplicate while B is running: %+v -> %+v", second, got)
+			}
+			spec.SubmissionKey = "other"
+			if got := resolve(); got.Scope == second.Scope || got.Revision == second.Revision {
+				t.Fatal("another invocation adopted B")
+			}
+			spec.SubmissionKey = ""
+			lane.ToolVersions["cc"] = "c"
+			if got := resolve(); got.Revision == second.Revision {
+				t.Fatal("adopted an unrelated active trial")
+			}
+			view.Jobs = nil
 		}
 	}
 	lane.ToolVersions["cc"] = "a"

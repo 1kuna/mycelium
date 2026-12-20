@@ -1193,7 +1193,7 @@ func TestPortableQualification(t *testing.T) {
 		work.Store(req.Spec.ComparisonWork())
 		report := env.ResolveReport{ReferenceChecked: true, TrialKeys: phase.Load() >= 0, Targets: []env.ResolveTarget{{
 			Machine: "two", Target: contract.ExecutionTarget{Platform: "cpu"},
-			Revision: "image", Freshness: "fresh", Eligible: true, Comparison: "unverified",
+			Scope: strings.Repeat("b", 64), Revision: strings.Repeat("a", 64), Freshness: "fresh", Eligible: true, Comparison: "unverified",
 		}}}
 		if phase.Load() > 0 {
 			report.Targets[0].Comparison = "matched"
@@ -1203,7 +1203,7 @@ func TestPortableQualification(t *testing.T) {
 		}
 		for _, id := range []string{"gpu-0", "gpu-1", "offline"} {
 			route := env.ResolveTarget{Machine: "one", Target: contract.ExecutionTarget{Platform: "xpu"},
-				Devices: []string{id}, Revision: "image", Freshness: "fresh", Eligible: true, Comparison: "unverified"}
+				Devices: []string{id}, Scope: strings.Repeat("b", 64), Revision: strings.Repeat("a", 64), Freshness: "fresh", Eligible: true, Comparison: "unverified"}
 			if phase.Load() > 0 {
 				route.Comparison = "matched"
 			}
@@ -1245,7 +1245,8 @@ func TestPortableQualification(t *testing.T) {
 	}
 	for _, job := range f.jobs {
 		spec := job.Spec
-		if len(spec.Targets) != 1 || spec.ComparisonWork() != work.Load() ||
+		if spec.Trial == nil || spec.Trial.Scope != strings.Repeat("b", 64) || spec.Trial.Revision != strings.Repeat("a", 64) ||
+			len(spec.Targets) != 1 || spec.ComparisonWork() != work.Load() ||
 			spec.Files[".myce-source.tar"].SHA256 == "" || spec.Run.Command[len(spec.Run.Command)-1] != "arg" {
 			t.Fatalf("qualification changed work identity: %+v", spec)
 		}
@@ -1313,7 +1314,7 @@ func TestPortableQualification(t *testing.T) {
 		}
 	}
 	final := f.jobs[f.keys["one-command"]]
-	if len(f.jobs) != 7 || final == nil || !final.Spec.VerifiedOnly || len(final.Spec.AllowedMachines) > 0 ||
+	if len(f.jobs) != 7 || final == nil || !final.Spec.VerifiedOnly || final.Spec.Trial != nil || len(final.Spec.AllowedMachines) > 0 ||
 		final.Spec.Needs.GPU != nil || len(final.Spec.Targets) != 2 || final.Spec.ComparisonWork() != work.Load() {
 		t.Fatalf("expected one verified, unpinned result, got %d jobs and %+v", len(f.jobs), final)
 	}

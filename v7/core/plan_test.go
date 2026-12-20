@@ -137,6 +137,45 @@ func TestPortableReferencePlacement(t *testing.T) {
 	}
 }
 
+func TestPortableTrialRetryAfterRestart(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.reopen()
+	s := spec("compile")
+	s.Outputs = map[string]string{"result": "results"}
+	s.Reference = contract.FileManifest{"result": ref(1)}
+	s.SubmissionKey = "one-trial"
+	s.Trial = &contract.TrialIdentity{Scope: ref(3).SHA256, Revision: ref(2).SHA256}
+	if validate(s) == nil {
+		t.Fatal("accepted an unpinned trial")
+	}
+	v, err := cpuVariants(s, nil)
+	must(t, err)
+	s.AllowedMachines, s.Targets = []string{"a"}, []contract.ExecutionTarget{v[0].Target}
+	s.RequirementReasons = map[string]string{"host": "architecture: compare native command"}
+	e.blobs.add(ref(1))
+	j := e.submit(s)
+	a := e.start("a", "one")
+	e.reopen()
+	e.checkin("a", "one", running(a))
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: a, Machine: "a", Session: "one", Released: true,
+		Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Class: "command_exit"}}))
+	e.reopen()
+	e.checkin("a", "one")
+	view, err := e.q.View(e.ctx)
+	must(t, err)
+	m := view.Machines[0]
+	got := view.Estimator.Estimate(contract.EstimateInput{Work: s.ComparisonWork()}, v[0], m)
+	failed := got.Superseded.For(nil)
+	if len(got.Comparisons) != 0 || failed.Failed == nil || failed.Failed.Job != j.ID ||
+		failed.TrialRevision(m.Inventory.ComparisonFingerprint(v[0])) != s.Trial.Revision {
+		t.Fatalf("failed trial changed identity or produced a verdict: %+v", got)
+	}
+	if again := e.submit(s); again.ID != j.ID || again.Public().Spec.Trial != nil || again.Starts != 1 {
+		t.Fatalf("unexpected recovery: %+v", again)
+	}
+}
+
 func TestPortableTrialChangedInFlight(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build

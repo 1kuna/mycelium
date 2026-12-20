@@ -428,16 +428,9 @@ func family(variant, layout string) string { return variant + "/" + layout }
 func (r *route) comparison(o *contract.Observation) *comparison {
 	c := o.Comparison
 	next := comparison{Comparison: c}
-	var retry string
 	for i := len(r.Comparisons) - 1; i >= 0; i-- {
 		old := &r.Comparisons[i]
-		same := slices.Equal(old.Devices, c.Devices)
-		// A shard trial is unpinned. Its key follows the most recent
-		// group, even when the scheduler granted different cards.
-		if f := c.Failed; f != nil && retry == "" && (same || len(c.Devices) > 1 && len(old.Devices) > 1) {
-			retry = old.TrialRevision(f.Fingerprint)
-		}
-		if !same {
+		if !slices.Equal(old.Devices, c.Devices) {
 			continue
 		}
 		if c.Failed != nil {
@@ -450,8 +443,10 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 		r.Comparisons = slices.Delete(r.Comparisons, i, i+1)
 		break
 	}
-	if f := c.Failed; f != nil {
-		next.Failed = &contract.FailedTrial{Fingerprint: f.Fingerprint, Job: o.Job, Revision: cmp.Or(retry, f.Fingerprint)}
+	if c.Failed != nil {
+		// A concurrent trial may have finished since submission. Only
+		// the revision actually used can recover this failed command.
+		next.Failed = c.Failed
 	} else {
 		next.Trial, next.Timing = o.Job, nil
 	}

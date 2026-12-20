@@ -21,9 +21,13 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 	// spec for the planner to select among current matches after refresh.
 	base := sub.Spec
 	base.VerifiedOnly = false
+	// A user-supplied key deliberately starts a separate set of trials.
+	// Scope live retries to that invocation without sending the key.
+	preview := base
+	preview.SubmissionKey = fmt.Sprintf("%x", sha256.Sum256([]byte(base.SubmissionKey+"\x00"+key)))
 	resolve := func() (env.ResolveReport, error) {
 		var report env.ResolveReport
-		err := c.Call(ctx, http.MethodPost, "/api/resolve?check_tools=1", adviceRequest{Spec: &base}, &report)
+		err := c.Call(ctx, http.MethodPost, "/api/resolve?check_tools=1", adviceRequest{Spec: &preview}, &report)
 		if err == nil && (!report.ReferenceChecked || !report.TrialKeys) {
 			err = errors.New("qualification needs a v8 queue that checks the reference and identifies each trial's tools and environment, update the queue first")
 		}
@@ -42,6 +46,9 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 		if route.Comparison != "unverified" || route.Revision == "" {
 			continue
 		}
+		if !contract.ValidSHA(route.Scope) || !contract.ValidSHA(route.Revision) {
+			return errors.New("missing or invalid trial identity, update the queue before qualification")
+		}
 		if len(ids) == 0 {
 			opts.uploads, err = upload(ctx, c, &base, sub.LocalInputs, sub.Source)
 			if err != nil {
@@ -49,6 +56,7 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 			}
 		}
 		spec := base
+		spec.Trial = &contract.TrialIdentity{Scope: route.Scope, Revision: route.Revision}
 		spec.AllowedMachines = []string{route.Machine}
 		spec.Targets = []contract.ExecutionTarget{route.Target}
 		spec.RequirementReasons = map[string]string{"host": "architecture: compare this native implementation with the project reference"}

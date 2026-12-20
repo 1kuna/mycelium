@@ -12,6 +12,13 @@ import (
 
 const WorkerDataEphemeral = "ephemeral"
 
+// TrialIdentity lets a retry find a pending or failed qualification.
+// Neither value is evidence about what the worker actually ran.
+type TrialIdentity struct {
+	Scope    string `json:"scope"`    // invocation, route and implementation
+	Revision string `json:"revision"` // changes on requalification after rollback
+}
+
 // Spec is the job submission body of POST /api/jobs, field for field the
 // r6.77 wire form. The queue decodes it with unknown fields refused
 // (generic code request_invalid, field named). Authoring YAML (adapter
@@ -48,6 +55,7 @@ type Spec struct {
 	// their identities travel. Reference bytes are never staged or retained.
 	Reference      FileManifest             `json:"reference,omitempty" yaml:"-"`
 	VerifiedOnly   bool                     `json:"verified_only,omitempty" yaml:"-"`
+	Trial          *TrialIdentity           `json:"trial,omitempty" yaml:"-"`
 	SharedInputs   map[string]SharedInput   `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 
@@ -191,7 +199,7 @@ var SpecOmitted = []string{
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
 	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
-	"run", "shared_inputs", "size_hint", "supersedes", "targets", "verified_only", "wall_time",
+	"run", "shared_inputs", "size_hint", "supersedes", "targets", "trial", "verified_only", "wall_time",
 }
 
 type RunSpec struct {

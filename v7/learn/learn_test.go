@@ -411,7 +411,7 @@ func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 	bad := fresh
 	bad.Outcome, bad.Comparison.Matched = contract.OutcomeJobFault, false
 	exit := bad
-	exit.Comparison = contract.Comparison{Devices: ids, Failed: &contract.FailedTrial{Fingerprint: bad.Comparison.Fingerprint}}
+	exit.Comparison = contract.Comparison{Devices: ids, Failed: &contract.FailedTrial{Fingerprint: bad.Comparison.Fingerprint, Job: exit.Job, Revision: "original"}}
 	for _, verdict := range []contract.Observation{fresh, bad} {
 		c := price(verdict, exit).Comparisons.For(ids)
 		if c.Fingerprint == "" || c.Matched != verdict.Comparison.Matched || c.Failed != nil {
@@ -421,12 +421,13 @@ func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 	// A shard trial has no card pin. Changing groups while trying a
 	// replacement must not rotate its key a second time after it exits.
 	first, second := exit, exit
-	first.Comparison = contract.Comparison{Devices: []string{"cuda:0", "cuda:1"}, Failed: &contract.FailedTrial{Fingerprint: "old"}}
+	first.Comparison = contract.Comparison{Devices: []string{"cuda:0", "cuda:1"}, Failed: &contract.FailedTrial{Fingerprint: "old", Job: "first", Revision: "before"}}
 	second.Comparison.Devices = []string{"cuda:1", "cuda:2"}
 	first.Job, second.Job = "first", "second"
 	token := price(first).Superseded.For(first.Comparison.Devices).TrialRevision(exit.Comparison.Failed.Fingerprint)
+	second.Comparison.Failed = &contract.FailedTrial{Fingerprint: exit.Comparison.Failed.Fingerprint, Job: second.Job, Revision: token}
 	tried := price(first, second).Superseded.For(second.Comparison.Devices)
-	if tried.TrialRevision(exit.Comparison.Failed.Fingerprint) != token || tried.TrialRevision("old") == "old" {
+	if tried.TrialRevision(exit.Comparison.Failed.Fingerprint) != token || tried.TrialRevision("old") == first.Comparison.Failed.Revision {
 		t.Fatalf("retry lost the last shard group: %+v", tried)
 	}
 	if c := price(bad, fresh).Comparisons.For(ids); c.Matched || c.Timing != nil {
