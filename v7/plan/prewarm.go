@@ -172,6 +172,7 @@ func (p *pass) readyEnvironment(j *job, r *route) {
 }
 
 func (p *pass) waitForEnvironment(j *job, r *route) {
+	p.quote(r)
 	if p.preparationDiskBlocked(r) {
 		p.reclaim(r)
 	}

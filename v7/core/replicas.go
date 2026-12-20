@@ -3,10 +3,14 @@ package core
 import (
 	"cmp"
 	"context"
+	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -15,6 +19,27 @@ const replicaPrefix = "replicas:"
 
 func replicaSet(j *store.Job) bool {
 	return strings.HasPrefix(j.Fingerprint, replicaPrefix)
+}
+
+func validPlacementCost(table *contract.PlacementCost) bool {
+	if table.Version != 1 || len(table.Rows) == 0 || len(table.Rows) > 256 {
+		return false
+	}
+	seen := make(map[contract.PlacementTime]bool)
+	for _, row := range table.Rows {
+		if row.Variant < 0 || row.Machine == "" || row.Inventory == "" ||
+			(row.Device == "") != (row.Fingerprint == "") || row.Device == "" && row.DevicePeers != 0 ||
+			row.DevicePeers < 0 || row.HostPeers < row.DevicePeers ||
+			row.LowUS <= 0 || row.HighUS < row.LowUS || row.HighUS >= math.MaxInt64/int64(time.Microsecond) {
+			return false
+		}
+		row.LowUS, row.HighUS = 0, 0
+		if seen[row] {
+			return false
+		}
+		seen[row] = true
+	}
+	return true
 }
 
 // WithdrawReplica lets a gateway move a waiting load. Check the original
@@ -63,6 +88,102 @@ func validateReplicas(s contract.Spec, preflight error) error {
 	return nil
 }
 
+// validateReplicas requires identical commands and inputs. Project the
+// shared manifest once, even for a large set of hypothetical children.
+func (q *Queue) replicaViews(parent, child *store.Job, variants []contract.Variant) []contract.JobView {
+	v := q.jobView(child, nil)
+	v.Variants = variants
+	v.Replica = true // the new parent is not in q.jobs until commit
+	v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
+	v.ReplicaDrain = time.Duration(child.Spec.ReplicaDrainSeconds) * time.Second
+	views := make([]contract.JobView, len(parent.Children))
+	for i, id := range parent.Children {
+		v.ID = id
+		views[i] = v
+	}
+	return views
+}
+
+// PreviewReplicas uses only the proposed manifest's sizes and identities.
+// The gateway need not upload weights, reserve a key or start a build.
+func (q *Queue) PreviewReplicas(ctx context.Context, request contract.ReplicaPreviewRequest) (contract.ReplicaPreview, error) {
+	return q.previewReplicas(ctx, request, 0)
+}
+
+func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPreviewRequest, sequence uint64) (contract.ReplicaPreview, error) {
+	var out contract.ReplicaPreview
+	// Bound the complete pass by the same fan-out as a single admission.
+	pieces := 0
+	for _, spec := range request.Sets {
+		if spec.FanOut != nil {
+			pieces += len(spec.FanOut.Pieces)
+		}
+	}
+	if len(request.Sets) == 0 || pieces > 256 {
+		return out, fieldErr(contract.CodeRequestInvalid, "sets", "preview 1 to 256 replicas across all alternatives")
+	}
+	var proposals []*admission
+	for _, spec := range request.Sets {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		a := foldSubmission(contract.SubmitRequest{Spec: spec, Replicas: !request.Queued, QueueReplicas: request.Queued})
+		s, err := prepare(a.submitted)
+		if err := validateReplicas(s, contract.ValidationErrors(a.foldErr, a.keyErr, err)); err != nil {
+			return out, err
+		}
+		q.mu.Lock()
+		ext, err := q.resolveExtension(&s)
+		q.mu.Unlock()
+		if err != nil {
+			return out, err
+		}
+		a.variants, err = q.cfg.Variants(s, ext)
+		if err != nil {
+			return out, err
+		}
+		a.spec = s
+		proposals = append(proposals, a)
+	}
+	q.mu.Lock()
+	if q.db != nil {
+		sequence = q.writerSeq()
+	}
+	base := q.snapshot()
+	est := q.estimatesAt(base.Now)
+	q.mu.Unlock()
+
+	out.Sequence = sequence
+	if est != nil {
+		fillEstimates(&base, est)
+	}
+	// Only the proposed children change between alternatives. Project them
+	// on a private image and reuse the immutable prefix and its estimates.
+	image := queueImage(Config{Clock: contract.NewFakeClock(base.Now)})
+	image.policy, image.legacyPlacement = base.Policy, q.legacyPlacement
+	for _, a := range proposals {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		parent := submissionJob(a.spec, a.fp, "", func(i int) string { return fmt.Sprintf("preview-%03d", i) })
+		child := submissionPiece(a.spec, parent.ID, parent.Children[0], 0)
+		child.WorkRecipe = siblingRecipe(a.spec)
+		image.initialize(&txn{now: base.Now}, child)
+		s := base
+		if !request.Queued {
+			s.AdmitReplicas = parent.ID
+		}
+		s.Jobs = image.replicaViews(parent, child, a.variants)
+		if est != nil {
+			fillEstimates(&s, est)
+		}
+		n := len(s.Jobs)
+		s.Jobs = append(slices.Clip(base.Jobs), s.Jobs...)
+		out.Sets = append(out.Sets, plan.PreviewReplicas(s, n))
+	}
+	return out, nil
+}
+
 // grantReplicas runs normal placement with the proposed children in the
 // snapshot. Commit the set's grants and checkpoint requests together.
 // A child waiting for a save gets no attempt until normal placement sees
@@ -71,14 +192,7 @@ func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Var
 	s := q.snapshot()
 	parent := jobs[0]
 	s.AdmitReplicas = parent.ID
-	for _, child := range jobs[1:] {
-		v := q.jobView(child, nil)
-		v.Variants = variants
-		v.Replica = true // the new parent is not in q.jobs until commit
-		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
-		v.ReplicaDrain = time.Duration(child.Spec.ReplicaDrainSeconds) * time.Second
-		s.Jobs = append(s.Jobs, v)
-	}
+	s.Jobs = append(s.Jobs, q.replicaViews(parent, jobs[1], variants)...)
 	if q.estimator != nil {
 		fillEstimates(&s, q.estimator)
 	}

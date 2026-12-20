@@ -193,6 +193,7 @@ func (p *pass) saveOpening(j *job, routes []*route) bool {
 	if o == nil {
 		return false
 	}
+	p.quote(r)
 	if p.out.Openings == nil {
 		p.out.Openings = map[string]*contract.Opening{}
 	}

@@ -225,6 +225,26 @@ func TestReplicaAdmission(t *testing.T) {
 	prod := f.submit(xpuJob("prod", "production", ""))
 	f.until("production holds one card", m.runsAny(prod.ID))
 	f.step()
+	preview := func() int {
+		t.Helper()
+		seq := f.node.Queue.EventSequence()
+		status, body := f.call("POST", "/api/resolve?replica_preview=1", contract.ReplicaPreviewRequest{Sets: []contract.Spec{s}})
+		var out contract.ReplicaPreview
+		if status != 200 || json.Unmarshal(body, &out) != nil || len(out.Sets) != 1 || len(out.Sets[0]) != 2 ||
+			out.Sequence != seq || f.node.Queue.EventSequence() != seq {
+			t.Fatalf("expected a read-only preview, got %d %s", status, body)
+		}
+		ready := 0
+		for _, piece := range out.Sets[0] {
+			if piece.Ready {
+				ready++
+			}
+		}
+		return ready
+	}
+	if n := preview(); n != 1 {
+		t.Fatalf("preview with production on one card: %d ready", n)
+	}
 	status, body := f.call("POST", path, s)
 	var refusal contract.APIError
 	if status != 409 || json.Unmarshal(body, &refusal) != nil || refusal.Code != "model_not_loaded" ||
@@ -239,6 +259,9 @@ func TestReplicaAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.step()
+	if n := preview(); n != 2 {
+		t.Fatalf("preview after release: %d ready", n)
+	}
 	submit := func() contract.Job {
 		status, body := f.call("POST", path, s)
 		var j contract.Job
@@ -318,6 +341,77 @@ func TestReplicaAdmission(t *testing.T) {
 	f.until("resident returns", both)
 	if j := f.job(victim); j.Attempt != 2 || j.Losses != 0 || j.InfrastructureRetries != 0 {
 		t.Fatalf("return attempt %d, losses %d, retries %d", j.Attempt, j.Losses, j.InfrastructureRetries)
+	}
+}
+
+func TestReplicaAdmissionRepricesAfterPreview(t *testing.T) {
+	t.Parallel()
+	for _, layout := range []string{"one host", "two hosts"} {
+		for _, path := range []string{"/api/jobs/replicas", "/api/jobs/replicas/queue"} {
+			t.Run(layout+path, func(t *testing.T) {
+				host := xpuHost
+				if layout == "two hosts" {
+					host.devices = host.devices[:1]
+				}
+				f := newFleet(t, host)
+				first := f.machine("xpu-a")
+				second := first
+				if layout == "two hosts" {
+					host.devices = xpuHost.devices[1:]
+					second = f.join(host, "xpu-b")
+				}
+				s := replicaSpec("priced")
+				s.FanOut.Pieces = s.FanOut.Pieces[:1]
+				s.Needs.MemoryGB = 6 // fits alongside the competitor on either card
+				s.PlacementCost = &contract.PlacementCost{Version: 1}
+				for i, device := range xpuHost.devices {
+					m := first
+					if i == 1 {
+						m = second
+					}
+					for peers := 0; peers <= 1; peers++ {
+						// 256,000 prompt tokens at 500/s solo or 250/s shared.
+						us := int64(512_000_000 * (1 + peers))
+						row := contract.PlacementTime{Machine: m.id, Inventory: "fp-" + m.id, Device: device.ID,
+							Fingerprint: device.Fingerprint, HostPeers: peers, DevicePeers: peers, LowUS: us, HighUS: us}
+						if first == second {
+							row.HostPeers = 1
+						}
+						s.PlacementCost.Rows = append(s.PlacementCost.Rows, row)
+					}
+				}
+				busy := f.submit(xpuJob("first", "experiment", "xpu:0"))
+				f.until("first card busy", first.runsAny(busy.ID))
+				f.step()
+				request := contract.ReplicaPreviewRequest{Sets: []contract.Spec{s}, Queued: path == "/api/jobs/replicas/queue"}
+				status, body := f.call("POST", "/api/resolve?replica_preview=1", request)
+				var preview contract.ReplicaPreview
+				if status != 200 || json.Unmarshal(body, &preview) != nil || len(preview.Sets) != 1 || len(preview.Sets[0]) != 1 {
+					t.Fatalf("preview %d %s", status, body)
+				}
+				q := preview.Sets[0][0]
+				if !q.Ready || q.Machine != second.id || len(q.Devices) != 1 || q.Devices[0] != "xpu:1" ||
+					q.Service == nil || q.Service.LowUS != 512_000_000 {
+					t.Fatalf("wrong forecast: %s", body)
+				}
+				if err := first.exit(busy.ID, 0, nil); err != nil {
+					t.Fatal(err)
+				}
+				busy = f.submit(xpuJob("second", "experiment", "xpu:1"))
+				f.until("second card busy", second.runsAny(busy.ID))
+				f.step()
+				status, body = f.call("POST", path, s)
+				var parent contract.Job
+				if status != 200 || json.Unmarshal(body, &parent) != nil || parent.FanOut == nil {
+					t.Fatalf("submit %d %s", status, body)
+				}
+				child := parent.FanOut.Children[0]
+				f.until("repriced grant", first.runsAny(child))
+				if cards := first.attempt(child).launch.Devices; len(cards) != 1 || cards[0] != "xpu:0" || !second.runs(busy.ID) {
+					t.Fatalf("expected the newly idle card, got %v", cards)
+				}
+			})
+		}
 	}
 }
 

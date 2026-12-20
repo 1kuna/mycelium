@@ -26,6 +26,30 @@ type IdleRelease struct {
 	Engines []AttemptRef `json:"engines,omitempty"`
 }
 
+// Each set is an alternative on the same snapshot. Pieces within one
+// set compete for room, just as they do on admission.
+type ReplicaPreviewRequest struct {
+	Sets   []Spec `json:"sets"`
+	Queued bool   `json:"queued,omitempty"`
+}
+
+type ReplicaPreview struct {
+	Sequence uint64           `json:"sequence"`
+	Sets     [][]ReplicaQuote `json:"sets"`
+}
+
+type ReplicaQuote struct {
+	Reason       Reason         `json:"reason"`
+	Ready        bool           `json:"ready"`
+	Machine      string         `json:"machine,omitempty"`
+	Devices      []string       `json:"devices,omitempty"`
+	Variant      int            `json:"variant"`
+	WaitUS       *int64         `json:"wait_us"` // nil means no known opening
+	SetupUS      *int64         `json:"setup_us"`
+	MissingBytes uint64         `json:"missing_bytes"`
+	Service      *PlacementTime `json:"service,omitempty"`
+}
+
 // ---- Machines ----------------------------------------------------------
 
 // MachineKind is what production approval and portability name (MY-51):
@@ -918,7 +942,8 @@ type LaunchFailure struct {
 }
 
 type JobView struct {
-	VerifiedOnly  bool `json:",omitempty"`
+	PlacementCost *PlacementCost `json:",omitempty"`
+	VerifiedOnly  bool           `json:",omitempty"`
 	ResidentStage bool
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`

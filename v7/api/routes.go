@@ -356,6 +356,18 @@ func (s *server) advice(route string, f contract.AdviceFunc) {
 		return
 	}
 	s.mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
+		if route == contract.RouteResolve && r.URL.Query().Get("replica_preview") == "1" {
+			var request contract.ReplicaPreviewRequest
+			if decode(w, r, &request) {
+				out, err := s.q.PreviewReplicas(r.Context(), request)
+				if err != nil {
+					fail(w, err)
+					return
+				}
+				reply(w, out)
+			}
+			return
+		}
 		body, ok := readBody(w, r)
 		if !ok {
 			return

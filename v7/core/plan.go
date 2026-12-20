@@ -396,6 +396,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
+	v.PlacementCost = s.PlacementCost
 	if limit := s.MemoryLimitGB; !q.legacyPlacement && limit != nil && *limit > 0 && *limit*(1<<30) < 1<<64 {
 		v.RAMLimit = uint64(*limit * (1 << 30))
 	}

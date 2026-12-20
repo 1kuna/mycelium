@@ -815,6 +815,21 @@ func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
 			_, err = q.Checkin(ctx, check)
 			must(t, err)
 			s.SubmissionKey = "granted"
+			s.PlacementCost = &contract.PlacementCost{Version: 1, Rows: []contract.PlacementTime{
+				{Machine: "worker", Inventory: "fp", LowUS: 100, HighUS: 200},
+			}}
+			before := q.EventSequence()
+			preview, err := q.PreviewReplicas(ctx, contract.ReplicaPreviewRequest{Sets: []contract.Spec{s, s}})
+			must(t, err)
+			if len(preview.Sets) != 2 || !reflect.DeepEqual(preview.Sets[0], preview.Sets[1]) ||
+				preview.Sequence != before || q.EventSequence() != before {
+				t.Fatalf("alternatives changed the queue or competed: %+v, before %d", preview, before)
+			}
+			first := preview.Sets[0][0]
+			if !first.Ready || first.Machine != "worker" || first.WaitUS == nil || *first.WaitUS != 0 ||
+				first.Service == nil || first.Service.LowUS != 100 {
+				t.Fatalf("preview did not price the available worker: %+v", first)
+			}
 			j, err = q.Submit(ctx, contract.SubmitRequest{Spec: s, Replicas: true})
 			must(t, err)
 			child = j.FanOut.Children[0]

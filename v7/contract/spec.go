@@ -86,14 +86,36 @@ type Spec struct {
 	Workload            *Workload            `json:"workload,omitempty" yaml:"workload,omitempty"`
 
 	// Client-set.
-	AuthoringOrigin     string `json:"authoring_origin,omitempty" yaml:"-"`
-	ReplicaDrainSeconds int    `json:"replica_drain_seconds,omitempty" yaml:"-"`
-	PrepareSource       bool   `json:"prepare_source,omitempty" yaml:"-"`
-	ProfileMemory       string `json:"profile_memory,omitempty" yaml:"-"`
+	AuthoringOrigin     string         `json:"authoring_origin,omitempty" yaml:"-"`
+	ReplicaDrainSeconds int            `json:"replica_drain_seconds,omitempty" yaml:"-"`
+	PlacementCost       *PlacementCost `json:"placement_cost,omitempty" yaml:"-"`
+	PrepareSource       bool           `json:"prepare_source,omitempty" yaml:"-"`
+	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"`
 
 	// Advanced is the authoring section. FoldAdvanced moves it onto the
 	// flat fields above before validation; stored specs never carry it.
 	Advanced *Advanced `json:"advanced,omitempty" yaml:"advanced,omitempty"`
+}
+
+// PlacementCost estimates service after setup. A resident may live long
+// past the request being priced, so this never supplies a wall time.
+type PlacementCost struct {
+	Version int             `json:"version"`
+	Rows    []PlacementTime `json:"rows"`
+}
+
+// HostPeers counts other holders on the machine, including DevicePeers.
+// A CPU route leaves Device and Fingerprint empty.
+type PlacementTime struct {
+	Machine     string `json:"machine"`
+	Inventory   string `json:"inventory"`
+	Variant     int    `json:"variant"`
+	Device      string `json:"device,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	HostPeers   int    `json:"host_peers"`
+	DevicePeers int    `json:"device_peers"`
+	LowUS       int64  `json:"low_us"`
+	HighUS      int64  `json:"high_us"`
 }
 
 // ComparisonWork binds the result policy to the complete frozen invocation.

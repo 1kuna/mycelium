@@ -62,6 +62,33 @@ func (m *Member) IdleRelease(ctx context.Context, engines []contract.IdleEngine)
 	return out
 }
 
+func (m *Member) PreviewReplicas(ctx context.Context, request contract.ReplicaPreviewRequest) (out contract.ReplicaPreview, err error) {
+	err = m.bulkRead(ctx, func(v *paged.View) error {
+		f, err := m.choices(v.Root().Term, 0)
+		if err != nil {
+			return err
+		}
+		f.Term = v.Root().Term
+		state, err := m.exec.plannerAt(v, f.Term, true)
+		if err != nil {
+			return err
+		}
+		q, _, _ := m.exec.controlPlanImage(state, f)
+		if err := m.exec.extensions.read(v, q); err != nil {
+			return err
+		}
+		if err := materializeStagingKeys(v, q, state.keys, state.staging); err != nil {
+			return err
+		}
+		q.cfg.Variants = q.submissionCompiler(func(keys []string) error {
+			return materializeStagingKeys(v, q, keys, state.staging)
+		})
+		out, err = q.previewReplicas(ctx, request, v.Root().Sequence)
+		return err
+	})
+	return out, err
+}
+
 func (m *Member) CapacityHistory(from, through time.Time) (out []contract.CapacityMiss, err error) {
 	err = m.bulkRead(context.Background(), func(v *paged.View) error {
 		var err error

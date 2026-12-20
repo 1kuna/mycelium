@@ -142,6 +142,7 @@ func (p *pass) place(j *job) {
 			return
 		}
 		b, _ := p.best(wait)
+		p.quote(b)
 		by := p.soon(b.m)
 		reason := p.reason(contract.ReasonWaitingForRoom, b.m.v.ID, &by, short(b))
 		reason.Next = "Mycelium rechecks capacity while other work can use the remaining room"
@@ -150,6 +151,7 @@ func (p *pass) place(j *job) {
 	}
 	if len(fenced) > 0 {
 		b, _ := p.best(fenced)
+		p.quote(b)
 		p.readyEnvironment(j, b)
 		f := b.fence
 		by := p.soon(b.m)
@@ -236,6 +238,11 @@ func gateShared(routes []*route) []*route {
 // comparable backlog behind it, first.
 func (p *pass) worthWaiting(j *job, fast, slow *route) bool {
 	c := p.cost(fast)
+	if c.service {
+		// Other requests can share a running engine. Its service time
+		// does not multiply by the number of jobs with this recipe.
+		return clearlyBetter(c, p.cost(slow))
+	}
 	if c.dur == contract.Unknown || !c.fixedKnown || c.s <= 0 {
 		return false
 	}
@@ -264,6 +271,7 @@ func (p *pass) backlog(j *job) int {
 }
 
 func (p *pass) start(j *job, r *route, why string) {
+	p.quote(r)
 	delete(p.out.Environments, j.v.ID)
 	cards := r.devices
 	if placement := r.placement(nil); placement != "" {
@@ -310,6 +318,7 @@ func (p *pass) start(j *job, r *route, why string) {
 // head makes j the head of r's room: its fence keeps that room until its
 // earliest start, and its reason is bounded by that start.
 func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, g gone, detail string) {
+	p.quote(r)
 	p.readyEnvironment(j, r)
 	p.fenceRoom(r, until, known, g)
 	if placement := r.placement(g); placement != "" {
@@ -514,6 +523,7 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 		// A forecast fence can be shared by successive waiters. Here every
 		// copy must fit concurrently. Charge its cards, RAM, cores and limits
 		// in this preview only. Actual starts still require measured release.
+		p.quote(r)
 		h := &holder{}
 		p.hold(r, cards, h, false)
 		p.trackStart(r, h)

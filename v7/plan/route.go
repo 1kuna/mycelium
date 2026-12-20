@@ -1014,9 +1014,49 @@ type cost struct {
 	t, fixed, dur, spread time.Duration
 	s                     float64
 	fixedKnown            bool
+	service               bool
 }
 
-func (p *pass) cost(r *route) cost {
+// Match at placement time, after earlier grants in this pass. Pricing an
+// individual request never changes the resident's expected release.
+func (p *pass) serviceTime(r *route) *contract.PlacementTime {
+	table := r.j.v.PlacementCost
+	if table == nil || table.Version != 1 || !r.j.v.Replica || len(r.devices) > 1 {
+		return nil
+	}
+	key := contract.PlacementTime{Variant: r.vi, Machine: r.m.v.ID, Inventory: r.m.v.Inventory.Fingerprint}
+	if len(r.devices) == 1 {
+		key.Device = r.devices[0]
+		for _, d := range r.m.devices {
+			if d.d.ID == key.Device {
+				key.Fingerprint = d.d.Fingerprint
+				break
+			}
+		}
+	}
+	var released gone
+	if !r.fits && r.known {
+		released = p.releasedBy(r, r.start)
+	}
+	for _, h := range r.m.holders {
+		if released != nil && released(h) {
+			continue
+		}
+		key.HostPeers++
+		if key.Device != "" && h.usesDevice(key.Device) {
+			key.DevicePeers++
+		}
+	}
+	for i, row := range table.Rows {
+		row.LowUS, row.HighUS = 0, 0
+		if row == key {
+			return &table.Rows[i]
+		}
+	}
+	return nil
+}
+
+func (p *pass) routeWait(r *route) time.Duration {
 	wait := time.Duration(0)
 	switch {
 	case r.fence != nil:
@@ -1029,8 +1069,25 @@ func (p *pass) cost(r *route) cost {
 	case !r.fits:
 		wait = contract.Unknown
 	}
+	return wait
+}
+
+func (p *pass) cost(r *route) cost {
+	wait := p.routeWait(r)
 	e := r.est
+	service := r.j.v.Replica && r.j.v.PlacementCost != nil
+	if service {
+		e.Duration, e.Spread = contract.Unknown, contract.Unknown
+		if row := p.serviceTime(r); row != nil {
+			half := time.Duration(row.HighUS-row.LowUS) * time.Microsecond / 2
+			e.Duration, e.Spread, e.Success = time.Duration(row.LowUS)*time.Microsecond+half, half, 1
+			if wait != contract.Unknown && e.Setup != contract.Unknown && e.Duration > math.MaxInt64-wait-e.Setup {
+				e.Duration = contract.Unknown
+			}
+		}
+	}
 	c := cost{t: e.T(wait), dur: e.Duration, s: e.Success, spread: contract.Unknown}
+	c.service = service
 	if e.Setup != contract.Unknown && wait != contract.Unknown {
 		c.fixed, c.fixedKnown = wait+e.Setup, true
 	}
@@ -1045,6 +1102,9 @@ func (p *pass) cost(r *route) cost {
 // clearly better only when it is no worse in its known fixed part (wait plus
 // setup) and in success, and better in one: then it wins for any duration.
 func clearlyBetter(a, b cost) bool {
+	if a.service && b.service && (a.t == contract.Unknown) != (b.t == contract.Unknown) {
+		return a.t != contract.Unknown
+	}
 	if a.t != contract.Unknown && b.t != contract.Unknown {
 		if a.spread == contract.Unknown || b.spread == contract.Unknown || a.spread > math.MaxInt64-b.spread {
 			return false

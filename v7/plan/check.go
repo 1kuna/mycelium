@@ -22,7 +22,8 @@ import (
 //     unless it waits for a clearly faster route, its project's limit or a
 //     preparable route with fewer host refusals, so
 //     no lower-ranked start takes room a higher-ranked job can use (MY-70);
-//   - a job with no history starts on the tie order's first route;
+//   - a job with no history starts on the tie order's first route unless
+//     a measured service range favors a different placement;
 //   - production is never stopped to make room for another job;
 //   - the fences are the heads' rooms and the idle slots are listed and
 //     classified.
@@ -143,7 +144,12 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 					first = x
 				}
 			}
-			if first != r {
+			if j.v.Replica && j.v.PlacementCost != nil {
+				now := slices.DeleteFunc(slices.Clone(open), func(x *route) bool { return !x.startable() })
+				if best, _ := p.best(now); best != r {
+					fail("replica %s starts on %s %v, want %s %v after service costs", id, r.m.v.ID, r.devices, best.m.v.ID, best.devices)
+				}
+			} else if first != r {
 				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
 			}
 		}

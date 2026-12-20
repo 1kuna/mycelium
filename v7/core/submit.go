@@ -85,6 +85,10 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 	// and check the key, answer a bound key, and only then validate.
 	submitted := r.Spec
 	foldErr := submitted.FoldAdvanced(nil)
+	if table := submitted.PlacementCost; table != nil && (!(r.Replicas || r.QueueReplicas) || !validPlacementCost(table)) {
+		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_spec_invalid", "placement_cost",
+			"replicas accept a version 1 table of distinct measured placement ranges in microseconds"))
+	}
 	if seconds := submitted.ReplicaDrainSeconds; seconds != 0 &&
 		(!(r.Replicas || r.QueueReplicas) || submitted.Resumable || seconds < 0 || seconds > 1800) {
 		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_spec_invalid", "replica_drain_seconds",

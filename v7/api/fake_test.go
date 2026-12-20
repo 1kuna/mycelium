@@ -190,6 +190,10 @@ func (f *fakeQueue) Ledger(ctx context.Context, id string, after, highWater, lim
 	return contract.LedgerPage{HighWater: highWater}, err
 }
 
+func (f *fakeQueue) PreviewReplicas(context.Context, contract.ReplicaPreviewRequest) (contract.ReplicaPreview, error) {
+	return contract.ReplicaPreview{}, nil
+}
+
 func (f *fakeQueue) IdleRelease(context.Context, []contract.IdleEngine) contract.IdleRelease {
 	return contract.IdleRelease{}
 }
