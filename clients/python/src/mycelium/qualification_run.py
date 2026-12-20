@@ -361,7 +361,17 @@ def _measure(engines, custody, plan, candidate, grid, repeat):
                     case = cases[index]
                     checked.add((i, name, index))
                     pending.append((i, name, pool.submit(engine.generate, case, grid[name], first)))
-            turns = [dict(f.result(), engine=i, workload=name) for i, name, f in pending]
+            turns = []
+            for i, name, future in pending:
+                try:
+                    result = future.result()
+                except ValueError as exc:
+                    bucket = grid[name]
+                    raise ValueError(
+                        f"trial {repeat + 1}, {mode}, engine {i}, occupancy {width}, "
+                        f"{bucket['prompt_tokens']} input / {bucket['output_tokens']} output tokens: {exc}"
+                    ) from exc
+                turns.append(dict(result, engine=i, workload=name))
         after = _probe(custody, processes)
         cpu = [b - a for a, b in zip(before["cpu"], after["cpu"])]
         if competing and cpu[-1] <= 0:
