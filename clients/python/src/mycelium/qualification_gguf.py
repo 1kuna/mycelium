@@ -44,7 +44,8 @@ def check_suite(manifest, candidate, suite, policy, hardware):
     positions = set()
     for name, cases in suite.items():
         bucket = grid[name]
-        if sum(bucket.values()) > candidate["window"]:
+        context = bucket["prompt_tokens"] + bucket["output_tokens"]
+        if context > candidate["window"]:
             raise ValueError("workload exceeds context")
         width = policy["replicas"] * candidate["slots"]
         if len({tuple(_features(c)) for c in cases}) != 1:
@@ -60,8 +61,13 @@ def check_suite(manifest, candidate, suite, policy, hardware):
             elif not case["expected"]:
                 raise ValueError("missing reference answer")
             position = case.get("retrieval")
+            if "min_output_tokens" in bucket:
+                effort = case.get("reasoning_effort")
+                if (position or case["finish"] == "length" or not isinstance(effort, str)
+                        or not effort.strip() or effort == "none"):
+                    raise ValueError("variable output requires a reasoning case with a natural stop")
             if position:
-                if sum(bucket.values()) != candidate["window"] or 8 * bucket["prompt_tokens"] < 7 * candidate["window"]:
+                if context != candidate["window"] or 8 * bucket["prompt_tokens"] < 7 * candidate["window"]:
                     raise ValueError("retrieval must reach the window boundary")
                 # Verify the needle's location in the actual submitted question.
                 question = case["messages"][-1]["content"]
@@ -74,6 +80,14 @@ def check_suite(manifest, candidate, suite, policy, hardware):
                 positions.add(position)
     if positions != {"start", "middle", "end"}:
         raise ValueError("missing boundary retrieval coverage")
+
+
+def check_counts(bucket, row):
+    limit = bucket["output_tokens"]
+    if (type(row["prompt_tokens"]) is not int or row["prompt_tokens"] != bucket["prompt_tokens"]
+            or type(row["output_tokens"]) is not int
+            or not bucket.get("min_output_tokens", limit) <= row["output_tokens"] <= limit):
+        raise ValueError("context count differs from declared workload")
 
 
 def check_phases(row):
@@ -184,16 +198,19 @@ class Engine:
             answer = _parse(answer)
         if digest(answer) != digest(case["expected"]):
             raise ValueError("reference answer or tool arguments differ")
-        if (usage["prompt_tokens"] != bucket["prompt_tokens"] or usage["completion_tokens"] != bucket["output_tokens"]
-                or timings["prompt_n"] != bucket["prompt_tokens"] or timings["predicted_n"] != bucket["output_tokens"]
+        row = dict(prompt_tokens=usage["prompt_tokens"], output_tokens=usage["completion_tokens"])
+        check_counts(bucket, row)
+        if (type(timings["prompt_n"]) is not int or timings["prompt_n"] != row["prompt_tokens"]
+                or type(timings["predicted_n"]) is not int or timings["predicted_n"] != row["output_tokens"]
                 or timings.get("cache_n", 0)):
             raise ValueError("context count or prompt reuse mismatch")
         draft, accepted = timings.get("draft_n", 0), timings.get("draft_n_accepted", 0)
         if bool(draft) != self.draft or not 0 <= accepted <= draft:
             raise ValueError("draft accounting mismatch")
-        row = dict(bucket, features=_features(case), input_bytes=prompt_bytes(case),
+        row.update(features=_features(case), input_bytes=prompt_bytes(case),
                    start_us=start, first_us=first-start, elapsed_us=end-start,
-                   prefill_us=round(timings["prompt_ms"] * 1000), decode_us=round(timings["predicted_ms"] * 1000),
+                   prefill_us=round(timings["prompt_ms"] * 1000),
+                   decode_us=round(timings["predicted_ms"] * 1000),
                    draft_tokens=draft, accepted_tokens=accepted)
         check_phases(row)
         return row

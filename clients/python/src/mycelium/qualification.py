@@ -183,8 +183,13 @@ def parse_manifest(data):
     # requires predeclared token counts, checked below for every occupancy.
     if isinstance(workloads, dict):
         for bucket in workloads.values():
-            _fields(bucket, "prompt_tokens output_tokens")
-            _positive(bucket, "prompt_tokens output_tokens")
+            fields = "prompt_tokens output_tokens"
+            if isinstance(bucket, dict) and "min_output_tokens" in bucket:
+                fields += " min_output_tokens"
+            _fields(bucket, fields)
+            _positive(bucket, fields)
+            if bucket.get("min_output_tokens", 0) >= bucket["output_tokens"]:
+                raise ValueError("minimum generation must be below the output limit")
     for candidate in manifest["candidates"]:
         _candidate(candidate, target, drafts)
     _canonical(manifest)
@@ -256,6 +261,10 @@ def _design_cells(grid: dict, window: int) -> None:
     full = False
     for bucket in grid.values():
         prompt, output = bucket["prompt_tokens"], bucket["output_tokens"]
+        if prompt + output > window:
+            raise ValueError("workload exceeds context")
+        if "min_output_tokens" in bucket:
+            continue
         full |= prompt + output == window
         if prompt <= min(512, window // 8):
             length = "short"
@@ -279,6 +288,8 @@ def _design_cells(grid: dict, window: int) -> None:
 def _coverage(grid, report, candidate, hardware):
     if not isinstance(grid, dict):
         raise ValueError("missing predeclared context buckets")
+    if any("min_output_tokens" in bucket for bucket in grid.values()):
+        raise ValueError("archival reports require fixed token counts")
     _design_cells(grid, candidate["window"])
     limits = report["limits"]
     if not isinstance(limits, dict):

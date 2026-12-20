@@ -734,6 +734,8 @@ class QualificationTests(unittest.TestCase):
                 question = " " * (i * 50) + answer + " " * (150 - i * 50)
                 case = dict(messages=[dict(role="system", content=str(bucket["prompt_tokens"])),
                                       dict(role="user", content=question)], expected=answer, finish="stop")
+                if "min_output_tokens" in bucket:
+                    case["reasoning_effort"] = "high"
                 if name == "long" and i < 3:
                     case["retrieval"] = ["start", "middle", "end"][i]
                     case["messages"][1]["content"] = " " * (i * 75) + answer + " " * (150 - i * 75)
@@ -774,6 +776,8 @@ class QualificationTests(unittest.TestCase):
         plan = self.plan()
         plan.update(trial=trial, machine=machine)
         self.bind_report()
+        # This archival observation supplies only the launcher witness.
+        self.report["disposition"] = "measured"
         self.observe()
         self.accept()
         observed = json.loads(self.store._launch_path(self.client.get.return_value).read_bytes())["launch"]
@@ -807,6 +811,9 @@ class QualificationTests(unittest.TestCase):
                               first_us=10, elapsed_us=30, draft_tokens=10, accepted_tokens=6,
                               start_us=12 if i and mode == "stagger" else 0)
                          for i in range(n) for name in names]
+                for turn in turns:
+                    if "min_output_tokens" in turn:
+                        turn["output_tokens"] = turn.pop("min_output_tokens") + repeat
                 batches.append(dict(mode=mode, occupancy=width, turns=turns, elapsed_us=turns[-1]["start_us"]+30,
                                     cpu_us=10*n, process_cpu_us=[10]*(n+int(compute)),
                                     simultaneous_rss_bytes=100, disk_bytes=1000, scratch_bytes=5))
@@ -817,6 +824,39 @@ class QualificationTests(unittest.TestCase):
                 "mycelium.qualification_run._round", run):
             recipe, = qualify(self.store, self.manifest, plan)
         return recipe
+
+    def test_reasoning_lengths_are_supplemental_and_measured_on_replay(self):
+        from mycelium.qualification import _design_cells, digest
+        from mycelium.qualification_gguf import check_suite
+        from mycelium.qualification_run import validate_grid
+
+        grid = self.manifest["workloads"]
+        grid["reason"] = dict(prompt_tokens=48, min_output_tokens=32, output_tokens=96)
+        with patch.dict(grid), self.assertRaisesRegex(ValueError, "short prompt × short"):
+            del grid["short"]
+            _design_cells(grid, self.candidate["window"])
+        self.bind_report()
+        with self.assertRaisesRegex(ValueError, "fixed"):
+            self.record()
+        plan = self.plan()
+        for change in (dict(reasoning_effort="none"), dict(finish="length"), dict(retrieval="start")):
+            with self.subTest(change=change):
+                for case in plan["suite"]["reason"]:
+                    case.update(change)
+                self.manifest["suite"] = digest(plan["suite"])
+                with self.assertRaisesRegex(ValueError, "reasoning"):
+                    check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware)
+                plan = self.plan()
+        recipe = self.grid_recipe()
+        record = self.reopen().read(recipe)
+        point, = [p for p in record["report"]["curves"]
+                  if p["workload"] == "reason" and p["replicas"] == 1 and not p["competitor"]]
+        self.assertEqual(point["output_tokens"], dict(low=32, median=33, high=34, count=3))
+        batches = record["receipt"]["rounds"][0]["batches"]
+        turn, = [t for b in batches for t in b["turns"] if t["workload"] == "reason"]
+        for count in (31, 97, 32.0):
+            with patch.dict(turn, output_tokens=count), self.assertRaisesRegex(ValueError, "context count"):
+                validate_grid(record)
 
     def test_matching_cards_keep_separate_trials_and_withdrawals(self):
         from mycelium.client import _normalize
@@ -1118,11 +1158,12 @@ class QualificationTests(unittest.TestCase):
                     Engine(1, "key", "Chat", self.candidate, 1)
         bucket = self.manifest["workloads"]["long"]
         case = dict(messages=[], expected="needle", finish="stop")
-        def check(delta, times=(1, 10001, 12001), prefix=()):
+        def check(delta, times=(1, 10001, 12001), prefix=(), **timings):
             event = dict(model="Chat", choices=[dict(delta=delta, finish_reason=case["finish"], index=0)],
                          usage=dict(prompt_tokens=bucket["prompt_tokens"], completion_tokens=32),
                          timings=dict(prompt_n=bucket["prompt_tokens"], predicted_n=32, prompt_ms=10,
                                       predicted_ms=2, draft_n=3, draft_n_accepted=1))
+            event["timings"].update(timings)
             with patch("mycelium.qualification_gguf.HTTPConnection") as conn, patch(
                     "mycelium.qualification_gguf.micros", side_effect=times):
                 response = conn.return_value.getresponse.return_value
@@ -1144,6 +1185,20 @@ class QualificationTests(unittest.TestCase):
             check(dict(tool_calls=[tool]))
         tool["function"]["arguments"] = '{"id":42}'
         self.assertEqual(check(dict(tool_calls=[tool]))["accepted_tokens"], 1)
+        case["reasoning_effort"] = "high"
+        delta = dict(tool_calls=[tool], reasoning_content="computed 42")
+        bucket = dict(prompt_tokens=224, output_tokens=64)
+        with self.assertRaisesRegex(ValueError, "context count"):
+            check(delta)
+        bucket.update(min_output_tokens=31)
+        row = check(delta)
+        self.assertEqual(row["output_tokens"], 32)
+        self.assertNotIn("min_output_tokens", row)
+        with self.assertRaisesRegex(ValueError, "missing reasoning"):
+            check(dict(tool_calls=[tool]))
+        for bad in (dict(predicted_n=33), dict(predicted_n=32.0), dict(cache_n=1)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "context count"):
+                check(delta, **bad)
 
     def test_slot_headroom_is_measured_but_never_offered_to_the_caller(self):
         from mycelium.gguf import Refusal

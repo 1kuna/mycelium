@@ -19,7 +19,7 @@ from .performance import summarize
 from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _artifact_pins, _canonical, _design_cells,
                             _execution, _fields, _match, _memory_fields, _parse, _positive, _queue_peaks,
                             _verify_launch, digest, parse_manifest, sidecar_command)
-from .qualification_gguf import Engine, check_phases, check_suite, micros
+from .qualification_gguf import Engine, check_counts, check_phases, check_suite, micros
 
 
 # Main holds the job open. Only the operator dials the attested engine.
@@ -380,9 +380,10 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
 
 
 def _schedule(grid, slots, replicas):
-    short = min((k for k in grid if grid[k]["output_tokens"] <= 128), key=lambda k: grid[k]["prompt_tokens"])
-    window = max(sum(v.values()) for v in grid.values())
-    full = max((k for k in grid if 8 * grid[k]["prompt_tokens"] >= 7 * window),
+    fixed = {k: v for k, v in grid.items() if "min_output_tokens" not in v}
+    short = min((k for k in fixed if grid[k]["output_tokens"] <= 128), key=lambda k: grid[k]["prompt_tokens"])
+    window = max(sum(v.values()) for v in fixed.values())
+    full = max((k for k in fixed if 8 * grid[k]["prompt_tokens"] >= 7 * window),
                key=lambda k: (sum(grid[k].values()), grid[k]["output_tokens"]))
     yield "cold", 1, [short]
     for width in range(1, slots + 1):
@@ -502,6 +503,7 @@ def _peaks(group, hardware, policy):
 
 def _aggregate(manifest, candidate, hardware, policy, rounds):
     grid = manifest["workloads"]
+    _design_cells(grid, candidate["window"])
     memory = _memory_fields(hardware)
     ids = set()
     samples = []
@@ -543,9 +545,9 @@ def _aggregate(manifest, candidate, hardware, policy, rounds):
                 raise ValueError("incomplete workload schedule")
             turns = batch["turns"]
             for index, (turn, name) in enumerate(zip(turns, names * n, strict=True)):
-                if (turn["engine"] != index // len(names) or turn["workload"] != name
-                        or any(turn[k] != v for k, v in grid[name].items())):
+                if turn["engine"] != index // len(names) or turn["workload"] != name:
                     raise ValueError("workload or occupancy mismatch")
+                check_counts(grid[name], turn)
                 check_phases(turn)
             _check_overlap(batch)
             _positive(batch, "elapsed_us simultaneous_rss_bytes disk_bytes")

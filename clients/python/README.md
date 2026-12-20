@@ -67,6 +67,11 @@ The plan supplies the following inputs.
   and `end` in a full-window bucket. For tool calls supply `tools`,
   `finish: tool_calls` and the expected name and parsed arguments.
   For structured output supply `response_format` and the parsed answer.
+  Keep `prompt_tokens` and `output_tokens` exact for the six required
+  workloads and every boundary probe. For additional reasoning cases
+  with a natural stop or tool call, set `min_output_tokens` in the
+  workload to allow a range through `output_tokens` inclusive. The runner
+  requires reasoning, checks both token counters and records actual lengths.
   Exercise features used together in one workload. Include each option
   the client needs, such as `reasoning_effort`, `temperature`, `top_p`,
   `tool_choice`, penalties and `stop`. Use a separate workload
