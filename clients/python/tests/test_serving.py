@@ -2323,7 +2323,7 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         gateway.store.serving_models = lambda scope: {"demo": 4096}
         route = dict(machine="fake-1", device="fake:0", generation=gateway.store.generation,
                      slots=2, window=4096, request=dict(model="demo", context=4096),
-                     availability=dict(enabled=True, ready=True))
+                     availability=dict(enabled=True, ready=True), cost={})
         gateway.routes = lambda *a, **kw: [route]
         self.spec.update(exclusive_device=True, allowed_machines=["fake-1"],
                          requirement_reasons={"host": "architecture: simulated device fixture"})

@@ -33,7 +33,7 @@ class QualifiedPool(Gateway):
         self.launchable = asyncio.Event()
         self.launchable.set()
 
-    def verify_attempt(self, child, attempt, current=None):
+    def verify_attempt(self, child, attempt, current=None, *, machines=None):
         if current is None:
             current = self.client.get(child)
         route = self.route
@@ -46,13 +46,13 @@ class QualifiedPool(Gateway):
                 or spec.get("project") != self.gateway.project or spec.get("class") != "interactive"
                 or spec.get("name") != self.job["name"]):
             raise custody_changed()
-        worker = self.gateway.verify_route(route)
+        worker, verified = self.gateway.verify_route(route, machines=machines)
         run = next((r for r in worker.get("running") or []
                     if r.get("Ref") == {"id": child, "attempt": attempt}), None)
         if (not run or run.get("Devices") != [route["device"]] or run.get("Whole") is not True
                 or any(run.get(flag) for flag in ("Inactive", "Exited", "Stopping", "UnconfirmedCustody"))):
             raise custody_changed()
-        return [child, attempt, current["session"], run.get("launch_proof_sha256")]
+        return [child, attempt, current["session"], run.get("launch_proof_sha256")], verified
 
     @staticmethod
     def verify_presenter(request, custody):
@@ -89,7 +89,7 @@ class QualifiedPool(Gateway):
         child, attempt = request.match_info["job"], int(request.match_info["attempt"])
         if not self.admits(child):
             raise custody_changed()
-        custody = await asyncio.to_thread(self.verify_attempt, child, attempt)
+        custody, _ = await asyncio.to_thread(self.verify_attempt, child, attempt)
         self.verify_presenter(request, custody)
         previous = self.state.deployment.get("launch")
         if (not self.admits(child) or self.gateway.store.generation != self.route["generation"]
@@ -101,7 +101,7 @@ class QualifiedPool(Gateway):
 
     async def connect(self, request):
         async def verify(child, attempt, current):
-            custody = await asyncio.to_thread(self.verify_attempt, child, attempt, current)
+            custody, _ = await asyncio.to_thread(self.verify_attempt, child, attempt, current)
             self.verify_presenter(request, custody)
             launch = self.state.deployment.get("launch")
             if launch and launch[:2] == [child, attempt] and launch != custody:
@@ -140,6 +140,21 @@ class QualifiedPool(Gateway):
 
 def custody_changed():
     return Refusal(409, "custody_changed", "current qualified engine custody could not be verified")
+
+
+def resident_choice(available, costs, context, bound):
+    """Compare measured warm turns at the occupancy after this admission."""
+    if len(available) == 1:
+        return available[0]
+    timings = {}
+    for _, child, replica in available:
+        timings[child] = next(p for p in costs[child]["warm"]
+                              if p["occupancy"] == replica.active + 1 and p["tokens"] >= context)
+    # Keep overlapping measurements tied. Prefer a faster first token,
+    # workflow affinity, then the existing load order.
+    earliest = min(p["high_us"] for p in timings.values())
+    tied = (item for item in available if timings[item[1]]["low_us"] <= earliest)
+    return min(tied, key=lambda item: (timings[item[1]]["first_us"], item[1] != bound))
 
 
 @dataclass
@@ -203,13 +218,14 @@ class QualifiedGateway:
                                          project=self.project, allowed_machines=self.allowed,
                                          expected=expected, machines=machines)
 
-    def verify_route(self, route):
-        machines = self.client.status(sections="machines")["machines"]
+    def verify_route(self, route, *, machines=None):
+        if machines is None:
+            machines = self.client.status(sections="machines")["machines"]
         request = route["request"]
         current, = self.routes(request["model"], request["context"], expected=route, machines=machines)
         if not current["availability"]["enabled"]:
             raise custody_changed()
-        return next(worker for worker in machines if worker["id"] == route["machine"])
+        return next(worker for worker in machines if worker["id"] == route["machine"]), current
 
     def demand(self, model, *, existing=False):
         if model not in self.workflows:
@@ -293,7 +309,7 @@ class QualifiedGateway:
             rows = []
             for model, context in sorted(models.items()):
                 pools = self.pools(model)
-                ready = await self.ready(pools)
+                ready, _ = await self.ready(pools)
                 if pools:
                     row = residency(pools, resident_only, ready=ready)
                 else:
@@ -327,10 +343,19 @@ class QualifiedGateway:
     async def ready(self, pools):
         for pool in pools:
             await pool.remove_finished()
+        live = targets(pools)
+        if not live:
+            return [], {}
+        # Check every session against the same fresh worker snapshot,
+        # including its device grant and launch proof.
+        jobs = await asyncio.gather(*(asyncio.to_thread(self.client.get, child) for _, child, _ in live))
+        machines = (await asyncio.to_thread(self.client.status, sections="machines"))["machines"]
         verified = []
-        for pool, child, replica in targets(pools):
+        costs = {}
+        for (pool, child, replica), job in zip(live, jobs, strict=True):
             try:
-                custody = await asyncio.to_thread(pool.verify_attempt, child, replica.attempt)
+                custody, route = await asyncio.to_thread(pool.verify_attempt, child, replica.attempt, job,
+                                                         machines=machines)
                 pool.check_connection(child, custody)
             except Refusal:
                 # An exiting attempt and a regrant can overlap in these
@@ -342,10 +367,11 @@ class QualifiedGateway:
                 await pool.check_route()
             else:
                 verified.append((pool, child, replica))
+                costs[child] = route["cost"]
         generation = self.store.generation if verified else None
         return [(pool, child, replica) for pool, child, replica in verified
                 if pool.route["generation"] == generation and pool.admits(child)
-                and pool.connected.get(child) is replica and replica.available]
+                and pool.connected.get(child) is replica and replica.available], costs
 
     def staged_job(self, route, relay_key):
         try:
@@ -554,7 +580,7 @@ class QualifiedGateway:
             if workflow is not None and (not demand or not (lease := demand.lease(workflow))):
                 return expired_workflow()
             pools = self.pools(model)
-            ready = await self.ready(pools)
+            ready, costs = await self.ready(pools)
             if pins and pins != [allocation(ready)]:
                 return error(409, "repeat resident preflight", code="resident_unavailable")
             if not explicit_context:
@@ -577,9 +603,8 @@ class QualifiedGateway:
             if not available:
                 loading = None if pins else await self.capacity(model, context, demand, workflow, compatible)
             else:
-                if demand:
-                    available.sort(key=lambda item: item[1] != demand.child(workflow))
-                pool, child, replica = available[0]
+                bound = demand.child(workflow) if demand else None
+                pool, child, replica = resident_choice(available, costs, context, bound)
                 if self.store.generation != pool.route["generation"]:
                     raise custody_changed()
         if not available:

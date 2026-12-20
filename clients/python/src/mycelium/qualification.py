@@ -482,16 +482,19 @@ def _serving_job(project, manifest, candidate, record, launch):
 def _serving_cost(record, context, concurrency):
     points = record["report"]["curves"]
     cold = next(p for p in points if p["mode"] == "cold" and p["replicas"] == 1 and not p["competitor"])
-    # Use the closest tested context that covers this request. These are
-    # measured workload proxies. The gateway can model the actual turn later.
-    warm = min((p for p in points if p["mode"] == "warm" and p["replicas"] == 1
-                and not p["competitor"] and p["occupancy"] == concurrency
-                and p["prompt_tokens"]["median"] + p["output_tokens"]["median"] >= context),
-               key=lambda p: (p["prompt_tokens"]["median"] + p["output_tokens"]["median"], p["workload"]))
+    # A later turn can request a different window or join a busy engine.
+    # Keep only the measured timing ranges needed at dispatch.
+    samples = sorted((p for p in points if p["mode"] == "warm" and p["replicas"] == 1 and not p["competitor"]),
+                     key=lambda p: (p["prompt_tokens"]["median"] + p["output_tokens"]["median"], p["workload"]))
+    warm = next(p for p in samples if p["occupancy"] == concurrency
+                and p["prompt_tokens"]["median"] + p["output_tokens"]["median"] >= context)
     cost = {key: warm[key] for key in ("workload", "features", "occupancy", "prompt_tokens", "output_tokens",
                                        "prefill_us", "decode_us", "first_us", "elapsed_us")}
     cost.update({key: cold[key] for key in ("load_us", "preparation_us", "staging_us", "build_us")})
     cost["estimate_us"] = sum(cost[key]["median"] for key in ("load_us", "preparation_us", "elapsed_us"))
+    cost["warm"] = [dict(tokens=p["prompt_tokens"]["median"] + p["output_tokens"]["median"],
+                         occupancy=p["occupancy"], first_us=p["first_us"]["median"],
+                         low_us=p["elapsed_us"]["low"], high_us=p["elapsed_us"]["high"]) for p in samples]
     return cost
 
 
@@ -806,12 +809,13 @@ class QualificationStore:
             index.setdefault("withdrawals", {})[coverage] = index["generation"] + 1
             self._withdraw(index, affected)
 
-    def active(self, scope, model):
+    def active(self, scope, model, *, only=None):
         """Read one snapshot. Recheck its generation before publishing a route."""
         index = self._load()
         recipes = index["active"].get(scope, {}).get(model, [])
         return index["generation"], {recipe: record for recipe in recipes
-                                     if (record := self.read(recipe))["report"]["schema"] == GRID_SCHEMA}
+                                     if (only is None or only == recipe)
+                                     and (record := self.read(recipe))["report"]["schema"] == GRID_SCHEMA}
 
     def serving_models(self, scope):
         """Advertise the maximum approved single-card window for each exact model."""
@@ -864,14 +868,12 @@ class QualificationStore:
         _strings(request, "scope model project")
         _positive(request, "context concurrency")
         allowed = None if allowed_machines is None else set(allowed_machines)
-        generation, recipes = self.active(scope, model)
+        generation, recipes = self.active(scope, model, only=expected["recipe"] if expected is not None else None)
         stale = "qualification changed, select an approved route again"
         if expected is not None:
             if (expected["generation"] != generation or expected["request"] != request
                     or expected["recipe"] not in recipes):
                 raise Refusal(409, "stale_qualification", stale)
-            recipe = expected["recipe"]
-            recipes = {recipe: recipes[recipe]}
         if not recipes:
             raise Refusal(404, "model_not_found", "no approved recipe for this model in this scope")
 
@@ -915,7 +917,7 @@ class QualificationStore:
         if expected is not None:
             if not choices or any(choices[0][key] != expected[key] for key in
                                   ("machine", "device", "inventory", "device_fingerprints", "execution",
-                                   "artifacts", "job")):
+                                   "window", "slots", "target", "engine", "artifacts", "job")):
                 raise Refusal(409, "stale_qualification", stale)
             return choices
         if not max_context or max_context < context or max_slots < concurrency:

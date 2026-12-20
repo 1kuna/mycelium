@@ -206,7 +206,9 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                         pinned = dict(AUTH, **{"X-Mycelium-Resident-Only": row["resident_allocation"]})
                         # Only the peer has a free slot. This ordinary turn
                         # keeps it warm after the workflow drains.
+                        self.client.status.reset_mock()
                         self.assertEqual((await self.chat(http, headers=pinned)).status, 200)
+                        self.client.status.assert_called_once_with(sections="machines")
                     path = "/v1/workflows/" + scope["id"]
                     self.assertEqual((await http.put(path, headers=AUTH, json={"model": "Chat"})).status, 200)
                     self.assertEqual((await http.delete(path, headers=AUTH, json={"model": "Chat"})).status, 204)

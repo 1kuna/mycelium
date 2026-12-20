@@ -1,5 +1,6 @@
 """Select and stage from sealed qualification grids without GPU or queue access."""
 from copy import deepcopy
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +9,7 @@ from mycelium.client import _normalize
 from mycelium.gguf import Refusal
 from mycelium.qualification import digest, sidecar_command
 from mycelium.qualification_run import _aggregate
+from mycelium.qualified_gateway import resident_choice
 
 
 class ApprovedServingTests(unittest.TestCase):
@@ -27,7 +29,18 @@ class ApprovedServingTests(unittest.TestCase):
             self.fixture.manifest["policy"] = digest(plan["policy"])
             return plan
 
-        with patch.object(self.fixture, "plan", wide_plan):
+        def slower_shared_turns(manifest, candidate, hardware, policy, rounds):
+            for row in rounds:
+                for batch in row["batches"]:
+                    if (batch["mode"] == "warm" and batch["occupancy"] == 2
+                            and batch["turns"][0]["prompt_tokens"] > 1024):
+                        batch["elapsed_us"] = 90
+                        for turn in batch["turns"]:
+                            turn.update(elapsed_us=90, decode_us=80)
+            return _aggregate(manifest, candidate, hardware, policy, rounds)
+
+        with patch.object(self.fixture, "plan", wide_plan), patch(
+                "mycelium.qualification_run._aggregate", slower_shared_turns):
             self.wide = self.fixture.grid_recipe("wide", peak_bytes=2 << 30)
         self.fixture.candidate.update(slots=1, draft=None)
         self.fixture.job_id = "narrow-eval"
@@ -108,8 +121,24 @@ class ApprovedServingTests(unittest.TestCase):
             self.store.stage_serving_artifacts(wide, paths)
         self.client.submit.assert_not_called()
 
+    def test_resident_cost_uses_new_window_and_post_admission_occupancy(self):
+        costs = {route["machine"]: route["cost"] for route in self.select()}
+        wide = (None, "worker", SimpleNamespace(active=0))
+        peer = (None, "peer", SimpleNamespace(active=0))
+        # Equally fast solo turns stay with their workflow. Only a second
+        # large request on the wide replica incurred the measured slowdown.
+        def choose(context):
+            return resident_choice([peer, wide], costs, context, "worker")
+
+        self.assertIs(choose(262144), wide)
+        wide[2].active = 1
+        self.assertIs(choose(262144), peer)
+        self.assertIs(choose(256), wide)
+
     def test_availability_drift_and_generation(self):
         wide, _ = self.select()
+        for field in ("slots", "window"):
+            self.assert_refused("stale_qualification", expected={**wide, field: wide[field] + 1})
         worker = self.machines[0]
         pool = worker["sample"]["pools"][0]
         pool["free_bytes"] = 2 << 30
