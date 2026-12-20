@@ -606,7 +606,7 @@ func (r *launchMember) signal(sig syscall.Signal) error {
 	if err != nil && launchGroupGone(pgid, err) {
 		return nil
 	}
-	if err == syscall.EPERM && exitingLeader(pgid) {
+	if err == syscall.EPERM && r.done != nil && exitingLeader(pgid) {
 		// Finish signalling the other groups before checking the final
 		// state of a leader caught between exit and becoming waitable.
 		r.checkExit = true
@@ -620,7 +620,9 @@ func (r *launchMember) confirmSignals() error {
 		return nil
 	}
 	r.checkExit = false
-	if !launchGroupGone(r.cmd.Process.Pid, syscall.EPERM) {
+	// Startup failure and supervisor EOF can skip the normal exit wait.
+	<-r.done
+	if r.observeErr != nil || !launchGroupGone(r.cmd.Process.Pid, syscall.EPERM) {
 		return syscall.EPERM
 	}
 	return nil

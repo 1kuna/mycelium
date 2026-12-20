@@ -38,24 +38,25 @@ func TestDarwinLaunchGroupPermissionError(t *testing.T) {
 		if err := r.start(); err != nil {
 			t.Fatal(err)
 		}
+		r.observeAsync()
 		t.Cleanup(func() {
 			stdin.Close()
+			<-r.done
+			if r.observeErr != nil {
+				t.Error(r.observeErr)
+			}
 			cmd.Wait()
 		})
-		return r, func() {
-			stdin.Close()
-			if err := r.observe(); err != nil {
-				t.Fatal(err)
-			}
-		}
+		return r, func() { stdin.Close() }
 	}
 	leader, exitLeader := startCat(0)
 	pgid := leader.cmd.Process.Pid
 	if exitingLeader(pgid) {
 		t.Fatal("signal denial on a live leader must fail immediately")
 	}
-	_, exitPeer := startCat(pgid)
+	peer, exitPeer := startCat(pgid)
 	exitLeader()
+	<-leader.done
 	if exitingLeader(pgid) || launchGroupGone(pgid, syscall.EPERM) {
 		t.Fatal("ignored a permission failure with a live group member")
 	}
@@ -64,12 +65,26 @@ func TestDarwinLaunchGroupPermissionError(t *testing.T) {
 		t.Fatal("a deferred denial needs proof that every member exited")
 	}
 	exitPeer()
+	<-peer.done
 	leader.checkExit = true
 	if err := leader.confirmSignals(); err != nil {
 		t.Fatalf("zombie-only group failed deferred confirmation: %v", err)
 	}
 	if err := leader.signal(0); err != nil {
 		t.Fatalf("zombie-only group failed the final signal check: %v", err)
+	}
+
+	// Early teardown can reach final confirmation before the observer.
+	last, exitLast := startCat(0)
+	last.checkExit = true
+	exitLast()
+	if err := last.confirmSignals(); err != nil {
+		t.Fatalf("confirmed before the leader became waitable: %v", err)
+	}
+	select {
+	case <-last.done:
+	default:
+		t.Fatal("confirmation returned before the exit observer")
 	}
 }
 
