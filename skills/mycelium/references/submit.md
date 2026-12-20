@@ -23,7 +23,14 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   the CLI checks the exported script and reports package names from literal
   imports and `require` calls. For `node .` or `node DIR` it checks the
   package's `main` or default index file in the exported tree.
-  Imports are hints and can include local modules.
+  The preview follows literal imports into local Python and Node helpers
+  in the exported snapshot, including Python package initializers. It
+  checks local Node preloads such as `--require ./setup.cjs` before
+  submission. The imports and network hints stay local. Discovery reads
+  up to 1 MiB across the import graph and leaves explicit input contents
+  out of that scan. `discovery.inferred.partial` flags a limited scan, for
+  example when an imported script comes from `--input`. Import names can
+  include local modules. Dynamic and conditional imports may be missed.
   Use a lock to install dependencies. Inline code and unfamiliar options can
   prevent the CLI from identifying an entry file.
   Submission sends the Git archive and explicit inputs. Give each

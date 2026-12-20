@@ -58,7 +58,7 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 	if n.GPU != nil && len(n.GPU.Devices) != 0 {
 		return errors.New("declare supported platforms and memory, or use an adapter for a reasoned device pin")
 	}
-	*cmd.Discovery = Discovery{platformDeclared: !n.Platform.zero()}
+	*cmd.Discovery = Discovery{platformDeclared: !n.Platform.zero(), preview: cmd.Resolve}
 	cmd.Discovery.Observed.Tools = slices.Clone(n.Tools)
 	if tool := cmd.Command[0]; e.Environment.LockFile == "" && !strings.ContainsAny(tool, "/\\") {
 		requireTool(&e.spec, tool)
@@ -70,6 +70,7 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 // never inferred contents, environment values or local input paths.
 type Discovery struct {
 	platformDeclared bool
+	preview          bool
 	localReferences  []string
 	tool             string
 	Observed         struct {
@@ -85,6 +86,7 @@ type Discovery struct {
 		Build   []string            `json:"native_build,omitempty"`
 		Builds  map[string][]string `json:"native_builds,omitempty"`
 		Network bool                `json:"network,omitempty"`
+		Partial bool                `json:"partial,omitempty"`
 	} `json:"inferred"`
 }
 
@@ -223,13 +225,13 @@ func checkPortableArgs(cmd []string, inputs map[string]string) error {
 	return nil
 }
 
-var pythonImport = regexp.MustCompile(`(?m)^[\t ]*(from|import)[\t ]+([^;\r\n#]+)`)
+var pythonImport = regexp.MustCompile(`(?m)^[\t ]*(?:from[\t ]+([.A-Za-z_0-9]+)[\t ]+)?import[\t ]+([^;\r\n#]+)`)
 var pythonName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
 var pythonModule = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
 
 // Only report literal package roots. Relative imports, URLs, subpaths and
 // JavaScript expressions can contain private data.
-var nodeImport = regexp.MustCompile(`(?m)(?:^|[;=])\s*(?:(?:await\s+)?(?:require|import)\s*\(\s*|import\s*|(?:import|export)\s+[^'";]+?\bfrom\s*)['"]([^'"\\\r\n]+)['"]`)
+var nodeImport = regexp.MustCompile(`(?m)(?:^|[;=])\s*(?:(?:await\s+)?(require|import)\s*\(\s*|import\s*|(?:import|export)\s+[^'";]+?\bfrom\s*)['"]([^'"\\\r\n]+)['"]`)
 var nodePackage = regexp.MustCompile(`^((?:node:|@[a-zA-Z0-9._-]+/)?[a-zA-Z0-9][a-zA-Z0-9._-]*)(?:/|$)`)
 
 func nodeDependency(imports map[string]bool, specifier string) {
@@ -240,20 +242,26 @@ func nodeDependency(imports map[string]bool, specifier string) {
 
 // Stop on eval, test, stdin or unfamiliar options. Their arguments need
 // not be file names, and discovery never invokes the local Node runtime.
-func nodeSource(args []string, imports map[string]bool) string {
+func (t *scriptTree) nodeSources(args []string) ([]string, error) {
+	var entries []string
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
-		if !strings.HasPrefix(arg, "-") {
-			return arg
+		if arg == "--" && len(args) > 0 || !strings.HasPrefix(arg, "-") {
+			if arg == "--" {
+				arg = args[0]
+			}
+			if arg == "-" || arg == "" {
+				break
+			}
+			file, err := t.nodeEntry(arg)
+			if err != nil {
+				return nil, err
+			}
+			return append(entries, file), nil
 		}
 		flag, value, attached := strings.Cut(arg, "=")
 		switch flag {
-		case "--":
-			if len(args) == 0 || args[0] == "-" {
-				return ""
-			}
-			return args[0]
 		case "--enable-source-maps", "--no-warnings", "--trace-warnings", "--trace-deprecation", "--no-deprecation":
 			continue
 		case "--conditions", "-C", "--max-old-space-size":
@@ -264,50 +272,62 @@ func nodeSource(args []string, imports map[string]bool) string {
 			if !attached && len(args) > 0 {
 				value, args = args[0], args[1:]
 			}
-			nodeDependency(imports, value)
+			if !strings.HasPrefix(value, "./") && !strings.HasPrefix(value, "../") {
+				nodeDependency(t.imports, value)
+				continue
+			}
+			file := path.Clean(value)
+			if flag == "-r" || flag == "--require" {
+				var err error
+				file, err = t.nodeEntry(value)
+				if err != nil {
+					return nil, err
+				}
+			} else if strings.ContainsAny(value, "%?#") {
+				continue // ESM URL, not a literal path
+			} else if !t.present(file) {
+				return nil, fmt.Errorf("Node preload %s missing from frozen source, check Git export rules", file)
+			}
+			entries = append(entries, file)
 		default:
-			return ""
+			return entries, nil
 		}
 	}
-	return ""
+	return entries, nil
 }
 
-func nodeMain(archive, manifest string) (string, error) {
-	f, err := os.Open(archive)
-	if err != nil {
-		return "", err
+func (t *scriptTree) nodeMain(manifest string) (string, error) {
+	if main, ok := t.mains[manifest]; ok {
+		return main, nil
 	}
-	defer f.Close()
-	tr := tar.NewReader(f)
-	for {
-		h, err := tr.Next()
-		if err != nil {
-			return "", err
-		}
-		if h.Name != manifest {
-			continue
-		}
-		var pkg struct {
-			Main string `json:"main"`
-		}
-		data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
-		if err != nil || h.Typeflag != tar.TypeReg || len(data) > maxDocument || json.Unmarshal(data, &pkg) != nil || path.IsAbs(pkg.Main) {
-			return "", fmt.Errorf("cannot resolve %s, invoke the Node script directly", manifest)
-		}
-		return pkg.Main, nil
+	var pkg struct {
+		Main string `json:"main"`
 	}
+	src, ok := t.index[manifest]
+	if !ok || src.size > maxDocument || t.remaining != nil && src.size > *t.remaining {
+		return "", fmt.Errorf("cannot resolve %s, invoke the Node script directly", manifest)
+	}
+	if t.remaining != nil {
+		*t.remaining -= src.size
+	}
+	data, err := src.read(t.archive, src.size)
+	if err != nil || json.Unmarshal(data, &pkg) != nil || path.IsAbs(pkg.Main) {
+		return "", fmt.Errorf("cannot resolve %s, invoke the Node script directly", manifest)
+	}
+	if t.mains == nil {
+		t.mains = make(map[string]string)
+	}
+	t.mains[manifest] = pkg.Main
+	return pkg.Main, nil
 }
 
 // A package manifest can survive export-ignore while its main script is
 // omitted. Read the frozen manifest only for a directory invocation.
-func nodeEntry(name, archive string, files map[string]bool, inputs map[string]string) (string, error) {
-	if name == "" {
-		return "", nil
-	}
+func (t *scriptTree) nodeEntry(name string) (string, error) {
 	find := func(base string, suffixes ...string) string {
 		for _, suffix := range suffixes {
 			file := base + suffix
-			if _, staged := inputs[file]; staged || files[file] {
+			if t.present(file) {
 				return file
 			}
 		}
@@ -322,8 +342,8 @@ func nodeEntry(name, archive string, files map[string]bool, inputs map[string]st
 	index := func(base string) string {
 		return find(path.Join(base, "index"), ".js", ".json", ".node")
 	}
-	if manifest := path.Join(dir, "package.json"); files[manifest] {
-		main, err := nodeMain(archive, manifest)
+	if manifest := path.Join(dir, "package.json"); t.files[manifest] {
+		main, err := t.nodeMain(manifest)
 		if err != nil {
 			return "", err
 		}
@@ -374,7 +394,7 @@ func (pl *plan) moduleFile(ctx context.Context, module string, present func(stri
 
 // Stop at the interpreter entry point. Later arguments belong to the
 // program, and an unknown switch might consume the next argument.
-func (pl *plan) pythonSource(ctx context.Context, args []string, imports map[string]bool, present func(string) bool) (string, error) {
+func (pl *plan) pythonSource(ctx context.Context, args []string, tree *scriptTree) (string, error) {
 	local := true
 	for len(args) > 0 {
 		arg := args[0]
@@ -388,8 +408,11 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, imports map[str
 			}
 			file := path.Clean(strings.ReplaceAll(arg, "\\", "/"))
 			main := path.Join(file, "__main__.py")
-			if file == "." || strings.HasSuffix(arg, "/") || present(main) {
-				return main, nil
+			if file == "." || strings.HasSuffix(arg, "/") || tree.present(main) {
+				file = main
+			}
+			if local {
+				tree.pythonRoot = path.Dir(file)
 			}
 			return file, nil
 		}
@@ -417,11 +440,12 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, imports map[str
 			if !pythonModule.MatchString(module) {
 				return "", nil
 			}
-			imports[pythonName.FindString(module)] = true
+			tree.imports[pythonName.FindString(module)] = true
 			if !local {
 				return "", nil
 			}
-			return pl.moduleFile(ctx, module, present)
+			tree.pythonRoot = "."
+			return pl.moduleFile(ctx, module, tree.present)
 		default:
 			return "", nil
 		}
@@ -547,21 +571,16 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	}
 	cmd := s.Run.Command
 	direct := strings.ContainsAny(cmd[0], "/\\")
+	node := path.Base(d.tool) == "node"
 	python := cmd[0] == "python" || cmd[0] == "python3"
 	var name string
-	imports := map[string]bool{}
+	tree := scriptTree{files: files, inputs: s.Inputs, index: map[string]scriptRange{}, imports: map[string]bool{}}
 	if direct {
 		name = cmd[0]
+		python = path.Base(d.tool) == "python" || path.Base(d.tool) == "python3" || strings.HasSuffix(name, ".py")
+		tree.pythonRoot = path.Dir(name)
 	} else if python {
-		name, err = pl.pythonSource(ctx, cmd[1:], imports, func(file string) bool {
-			_, staged := s.Inputs[file]
-			return staged || files[file]
-		})
-		if err != nil {
-			return err
-		}
-	} else if cmd[0] == "node" {
-		name, err = nodeEntry(nodeSource(cmd[1:], imports), archive, files, s.Inputs)
+		name, err = pl.pythonSource(ctx, cmd[1:], &tree)
 		if err != nil {
 			return err
 		}
@@ -593,6 +612,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		return err
 	}
 	defer f.Close()
+	tree.archive = f
 	tr := tar.NewReader(f)
 	var sources []string
 	found := false
@@ -611,6 +631,17 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 			return errors.New("keep reference files and expected output paths outside frozen source, use export-ignore in .gitattributes")
 		}
 		d.Observed.SourceFiles++
+		// Record offsets before reading any lock or executable bytes.
+		// Only a preview follows imports. Explicit Node entries may need
+		// the frozen package manifest during submission too.
+		if h.Typeflag == tar.TypeReg && (node && (d.preview || path.Base(h.Name) == "package.json") ||
+			d.preview && python && (h.Name == name || strings.HasSuffix(h.Name, ".py"))) {
+			offset, err := f.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return err
+			}
+			tree.index[h.Name] = scriptRange{offset, h.Size}
+		}
 		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)
 		}
@@ -635,6 +666,9 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		found = true
 		if direct && (h.Typeflag != tar.TypeReg || h.Mode&0111 == 0) {
 			return fmt.Errorf("%s must be a committed executable file, or invoke its interpreter directly", name)
+		}
+		if !uv.script && !direct {
+			continue
 		}
 		data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
 		if err != nil {
@@ -664,27 +698,23 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 				}
 			}
 		}
-		node := path.Base(d.tool) == "node"
-		python = python || d.tool == "python" || d.tool == "python3" || strings.HasSuffix(name, ".py")
-		if node {
-			for _, match := range nodeImport.FindAllStringSubmatch(string(data), -1) {
-				nodeDependency(imports, match[1])
+	}
+	entries := []string{name}
+	if cmd[0] == "node" {
+		entries, err = tree.nodeSources(cmd[1:])
+		if err != nil {
+			return err
+		}
+		for _, file := range entries {
+			if !portable(file) {
+				return errors.New("use a path inside the project or stage the file with --input")
 			}
-		} else if python {
-			for _, match := range pythonImport.FindAllStringSubmatch(string(data), -1) {
-				for item := range strings.SplitSeq(match[2], ",") {
-					if pkg := pythonName.FindString(strings.TrimSpace(item)); pkg != "" {
-						imports[pkg] = true
-					}
-					if match[1] == "from" {
-						break
-					}
-				}
+			if files[file] {
+				d.Observed.Files = append(d.Observed.Files, file)
 			}
 		}
-		if node || python {
-			d.Inferred.Network = d.Inferred.Network || bytes.Contains(data, []byte("https://")) || bytes.Contains(data, []byte("http://"))
-		}
+		slices.Sort(d.Observed.Files)
+		d.Observed.Files = slices.Compact(d.Observed.Files)
 	}
 	if len(d.Observed.Locks) != len(s.Environment.Files) {
 		return errors.New("environment files missing from frozen source, commit them and check Git export rules")
@@ -700,7 +730,12 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 			return err
 		}
 	}
-	d.Inferred.Imports = slices.Sorted(maps.Keys(imports))
+	if d.preview && (node || python) {
+		if err := tree.scan(ctx, d, entries, node); err != nil {
+			return err
+		}
+	}
+	d.Inferred.Imports = slices.Sorted(maps.Keys(tree.imports))
 	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
 	// Reject local dependency paths before invoking the lock checker.
 	if _, err := env.Variants(s.contract(), nil); err != nil {

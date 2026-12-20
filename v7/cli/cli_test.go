@@ -897,14 +897,21 @@ func TestPortableCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	for file, src := range map[string]string{
-		"__main__.py":          "import decimal",
-		"analysis/__main__.py": "import os, sys as system\nurl = 'https://example.org'",
-		"dual.py":              "import random",
-		"dual/__init__.py":     "",              // The package shadows dual.py even without __main__.
-		"measure/__main__.py":  "import random", // A namespace directory loses to measure.py.
-		"hidden/__init__.py":   "",
-		"hidden/__main__.py":   "import random",
-		"hidden.py":            "import decimal",
+		"__main__.py":             "import decimal",
+		"analysis/__main__.py":    "import os, sys as system\nurl = 'https://example.org'",
+		"dual.py":                 "import random",
+		"dual/__init__.py":        "",              // The package shadows dual.py even without __main__.
+		"measure/__main__.py":     "import random", // A namespace directory loses to measure.py.
+		"hidden/__init__.py":      "",
+		"hidden/__main__.py":      "import random",
+		"hidden.py":               "import decimal",
+		"checks/__init__.py":      "import fractions",
+		"checks/start.py":         "from . import helper\nfrom .nested import parser as p",
+		"checks/helper.py":        "from . import start\nimport httpx\nurl = 'https://example.org/local-only'",
+		"checks/nested/parser.py": "from ..helper import url\nimport orjson",
+		"checks/plain.py":         "import helper",
+		"helper.py":               "import wrong_search_path",
+		"unused.py":               "import unrelated",
 	} {
 		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
 			t.Fatal(err)
@@ -1008,6 +1015,9 @@ func TestPortableCommand(t *testing.T) {
 		{[]string{"-u", "--", "."}, []string{"__main__.py"}, []string{"decimal"}, false},
 		{[]string{"-m", "pytest", "missing.py"}, nil, []string{"pytest"}, false},
 		{[]string{"-I", "-m", "excluded"}, nil, []string{"excluded"}, false},
+		{[]string{"-m", "checks.start"}, []string{"checks/start.py"}, []string{"checks", "fractions", "httpx", "orjson"}, true},
+		{[]string{"checks/plain.py"}, []string{"checks/plain.py"}, []string{"helper", "httpx"}, true},
+		{[]string{"-P", "checks/plain.py"}, []string{"checks/plain.py"}, []string{"helper"}, false},
 		{[]string{"-u", "-c", "print(42)", "missing.py"}, nil, nil, false},
 	} {
 		cmd := append([]string{"run", "--resolve", "--", "python3"}, tc.args...)
@@ -1033,6 +1043,36 @@ func TestPortableCommand(t *testing.T) {
 	if _, diagnostic, code := run(); code != 64 || !strings.Contains(diagnostic, "dirty HEAD") {
 		t.Fatalf("dirty source: %d %q", code, diagnostic)
 	}
+	t.Run("bounded local hints", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		// Neither a large import graph nor an explicit input should lead
+		// to extra reads beyond the shared source budget.
+		for file, src := range map[string]string{
+			"start.py":  "import helper, staged\n#" + strings.Repeat("a", 600<<10),
+			"helper.py": "import numpy\n#" + strings.Repeat("b", 600<<10) + "\nimport past_limit",
+		} {
+			if err := os.WriteFile(file, []byte(src), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commitProject(t, dir)
+		input := filepath.Join(t.TempDir(), "local-only.py")
+		if err := os.WriteFile(input, []byte("import private_input_package"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, errOut, code := runCLI(t, url, "", "run", "--resolve", "--input", "staged.py="+input, "--", "python3", "start.py")
+		var preview struct{ Discovery author.Discovery }
+		if code != 0 || json.Unmarshal([]byte(out), &preview) != nil || !preview.Discovery.Inferred.Partial ||
+			!slices.Equal(preview.Discovery.Inferred.Imports, []string{"helper", "numpy", "staged"}) || strings.Contains(out, input) {
+			t.Fatalf("import limits: %d %s %s", code, errOut, out)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if strings.Contains(f.bodies["POST /api/resolve"], "numpy") {
+			t.Fatal("inferred package names reached the queue")
+		}
+	})
 }
 
 func TestPortableReference(t *testing.T) {
@@ -1453,7 +1493,9 @@ import 'dotenv/config'
 await import('@scope/pkg/internal')
 import './local.js'
 await import('https://example.org/private')`,
-		"local.js":  "",
+		"local.js":  "require('./run.mjs')\nrequire('transitive')",
+		"setup.cjs": "require('./app/util')\nrequire('preload')",
+		"unused.js": "require('unrelated')",
 		"omitted.c": "int main() {}",
 	} {
 		if err := os.WriteFile(name, []byte(data), 0644); err != nil {
@@ -1501,8 +1543,19 @@ await import('https://example.org/private')`,
 	args := append(slices.Clone(node), "run.mjs", "missing.cjs")
 	if spec := resolve(args...); spec.Environment.Backend != "npm" || !slices.Equal(spec.Run.Command, args) ||
 		!slices.Equal(discovery.Observed.Files, []string{"run.mjs"}) || !discovery.Inferred.Network ||
-		!slices.Equal(discovery.Inferred.Imports, []string{"@scope/pkg", "dotenv", "node:fs", "node:path"}) {
+		!slices.Equal(discovery.Inferred.Imports, []string{"@scope/pkg", "dotenv", "node:fs", "node:path", "transitive"}) {
 		t.Fatalf("Node module: %+v %+v", spec, discovery)
+	}
+	resolve("node", "-r", "./setup.cjs", "--import=./local.js", "analysis")
+	if !slices.Equal(discovery.Observed.Files, []string{"analysis.js", "local.js", "setup.cjs"}) ||
+		!slices.Equal(discovery.Inferred.Imports, []string{"@scope/pkg", "csv-parse", "dotenv", "node:fs", "node:path", "preload", "transitive"}) ||
+		!discovery.Inferred.Network {
+		t.Fatalf("Node preloads: %+v", discovery)
+	}
+	for _, flag := range []string{"--require", "--import", "--loader"} {
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--", "node", flag+"=./excluded.mjs", "analysis"); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
+			t.Fatalf("excluded preload %s: %d %s", flag, code, diagnostic)
+		}
 	}
 	resolve("node", "--no-warnings", "analysis")
 	if !slices.Equal(discovery.Observed.Files, []string{"analysis.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"csv-parse"}) {
