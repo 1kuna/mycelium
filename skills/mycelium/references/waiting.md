@@ -143,6 +143,13 @@ when needed and requeues without spending a retry. Production can also
 interrupt ordinary work that loses progress. Running production keeps its
 room regardless of a waiting job's priority. Disjoint work keeps running.
 
+In v8, read the `stopping` entry in `myce status JOB_ID --history` for the
+requesting class and priority at the time of the stop. A `checkpoint requested`
+entry records the request only. Verify the saved generation before counting
+progress. Repeated `stop: rank` entries with `restart from scratch` mean
+the command can lose progress on each interruption. Keep the queued ID
+and use [checkpoints](execution.md#checkpoints) for future long runs.
+
 The highest-ranked waiting job fences the room it needs. Lower work
 backfills that room only when it finishes first (a learned duration or
 `advanced.wall_time`) or can move; the head reclaims movable borrowers when

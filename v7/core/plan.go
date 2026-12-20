@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
@@ -633,7 +634,19 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 		}
 		wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
 		w.job(j.ID).State = contract.StateStopping
-		w.note(j.ID, "stop: "+string(sp.Cause))
+		reason := "stop: " + string(sp.Cause)
+		// Keep the requesting job's live tier at the decision, without
+		// copying its identity or command into another project's history.
+		if head := w.jobOr(sp.For); head != nil && priorityStop(sp.Cause) && !q.legacyPlacement {
+			recovery := "restart from scratch"
+			if wa.StartedAt == nil {
+				recovery = "start unconfirmed"
+			} else if wa.Stop.Save {
+				recovery = "checkpoint requested"
+			}
+			reason += " (" + cmp.Or(head.Priority, "normal") + " priority " + head.Spec.EffectiveClass() + ", " + recovery + ")"
+		}
+		w.note(j.ID, reason)
 	}
 }
 

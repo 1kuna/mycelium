@@ -1464,7 +1464,7 @@ type StopCause string
 
 const (
 	StopPreempt  StopCause = "preempt"      // higher tier needs the room (MY-56)
-	StopRank     StopCause = "rank"         // higher-ranked same-tier waiting work (MY-70)
+	StopRank     StopCause = "rank"         // higher priority in the same class band (MY-78)
 	StopYield    StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
 	StopMemory   StopCause = "memory"       // memory v2 R4
 	StopOwner    StopCause = "owner"        // owner return / pressure (worker freezes first)

@@ -117,6 +117,12 @@ need immediately from saving or restartable lower work. Running production
 keeps its room regardless of the priority of a waiting job. A planned move
 spends no retry.
 
+When several hosts can make room, the planner protects higher-priority
+holders first, just as it does between cards on one host. It compares
+save and setup costs next. If those tie, it prefers to discard less
+observed command time on jobs that must restart. Time spent waiting
+for a command to start does not count.
+
 For shareable single-card work, the planner compares solo and shared
 run times on the same machine. When the slowdown exceeds the measured
 variation, it prefers fewer neighbors if the same ranked jobs can start.

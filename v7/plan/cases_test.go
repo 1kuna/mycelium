@@ -1671,10 +1671,39 @@ func TestMakingRoomStopsTheFewestOnOneCard(t *testing.T) {
 	}
 }
 
-// MY-30: tier order comes before the count. Two experiment holders share
-// cuda:0 and one deadline holder is on cuda:1; stopping either set lets a
-// 20 GiB production job fit. It stops the two experiments, never the
-// higher-tier deadline job.
+// MY-30: protect a higher tier even if a cheaper move is available.
+func TestMakingRoomAcrossMachines(t *testing.T) {
+	for _, tc := range []struct {
+		name, priority, want string
+		age, setup           time.Duration
+		legacy, launching    bool
+	}{
+		{"protect higher priority", "normal", "second", time.Second, time.Minute, false, false},
+		{"protect longer unsaved run", "low", "second", time.Hour, 0, false, false},
+		{"reverse ages", "low", "first", time.Second, 0, false, false},
+		{"prefer cheaper move", "low", "first", time.Hour, time.Minute, false, false},
+		{"staging is not execution", "low", "first", time.Hour, 0, false, true},
+		{"legacy placement", "low", "first", time.Hour, 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := node("a", 8, 64), node("b", 8, 64)
+			first, second, head := cpuJob("first", 8, 4), cpuJob("second", 8, 4), cpuJob("head", 8, 4)
+			first.Priority, second.Priority, head.Priority = tc.priority, "low", "urgent"
+			first.Preemptible, second.Preemptible = true, true
+			first.LegacyPlan, second.LegacyPlan, head.LegacyPlan = tc.legacy, tc.legacy, tc.legacy
+			second.Estimates = map[contract.RouteKey]contract.Estimate{{Machine: a.ID}: {Setup: tc.setup}}
+			run(&a, &first, t0.Add(-tc.age))
+			run(&b, &second, t0.Add(-time.Minute))
+			a.Running[0].Launching, first.Running.Launching = tc.launching, tc.launching
+			p := planChecked(t, snapshot([]contract.MachineView{a, b}, first, second, head))
+			if len(p.Starts) != 0 || len(p.Stops) != 1 || p.Stops[0].Ref.Job != tc.want || p.Stops[0].Cause != contract.StopRank {
+				t.Fatalf("wanted only %s to yield, stops %+v starts %+v", tc.want, p.Stops, p.Starts)
+			}
+		})
+	}
+}
+
+// Either card would fit after release. Keep the urgent job running.
 func TestMakingRoomKeepsTierOrderAcrossCards(t *testing.T) {
 	m := node("a", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
 	a0, b0, d1 := cardJob("a0", "cuda", 1, 2, 8, 8), cardJob("b0", "cuda", 1, 2, 8, 8), cardJob("d1", "cuda", 1, 2, 8, 16)

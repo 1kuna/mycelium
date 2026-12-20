@@ -450,14 +450,16 @@ func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 // production releases lower-tier attempts on one chosen host when releasing
 // them would make it fit (memory v2 R2); higher-ranked work moves resumable
 // lower-ranked work; and portable work leaves the one machine that can run
-// a waiting job (MY-18, MY-26). It prefers the host whose release costs
-// least, and counts attempts still within their release forecast as room on its way.
+// a waiting job (MY-18, MY-26). Honor the same priority boundary across
+// hosts as across cards, then minimize move cost. Count attempts still
+// within their release forecast as room on its way.
 func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 	type option struct {
-		r       *route
-		victims []*holder
-		causes  []contract.StopCause
-		cost    time.Duration
+		r               *route
+		victims         []*holder
+		causes          []contract.StopCause
+		tier            int
+		cost, discarded time.Duration
 	}
 	var best *option
 	pending := (*holder).releasing
@@ -490,16 +492,28 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 			continue
 		}
 		o := &option{r: r, victims: victims}
+		if !j.v.LegacyPlan {
+			o.tier = top(victims)
+		}
 		for _, h := range victims {
 			o.causes = append(o.causes, causes[slices.Index(cands, h)])
 			o.cost += p.moveCost(h.job.v, h.a.Machine)
+			// Break equal move costs by how much command time a restart
+			// would discard. A grant in setup hasn't run the command.
+			if !j.v.LegacyPlan && !h.a.Resumable && !h.a.Launching && !h.a.StartedAt.IsZero() {
+				o.discarded += min(math.MaxInt64-o.discarded, max(0, p.now.Sub(h.a.StartedAt)))
+			}
 		}
 		if slices.Contains(o.causes, contract.StopYield) && !p.worthMoving(j, wait, o.cost) {
 			continue
 		}
-		if best == nil || o.cost < best.cost || o.cost == best.cost && p.tie(o.r, best.r) < 0 {
-			best = o
+		if best != nil {
+			c := cmp.Or(cmp.Compare(best.tier, o.tier), cmp.Compare(o.cost, best.cost), cmp.Compare(o.discarded, best.discarded))
+			if c > 0 || c == 0 && p.tie(o.r, best.r) >= 0 {
+				continue
+			}
 		}
+		best = o
 	}
 	if best == nil {
 		return false

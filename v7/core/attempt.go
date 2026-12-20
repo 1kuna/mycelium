@@ -23,7 +23,7 @@ func recordLoss(j *store.Job) {
 
 const usageHalfLife = 24 * time.Hour
 
-// priorityStop reports stops that count toward the two-stop guard.
+// priorityStop identifies planned stops that make room for another job.
 func priorityStop(c contract.StopCause) bool {
 	return c == contract.StopPreempt || c == contract.StopRank || c == contract.StopYield
 }
