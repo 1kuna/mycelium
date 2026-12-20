@@ -35,6 +35,22 @@ class Workflow:
         self.body = {"model": model}
         self.key = None
         self.deadline = 0
+        self._lookup = None
+        self._readers = 0
+
+    async def _readiness(self, client):
+        # One ongoing status request can cover a burst. Each turn checks
+        # its own context and still goes through independent admission.
+        if self._lookup is None or self._lookup.done():
+            self._lookup = asyncio.create_task(_deployments(client, self.base_url, self.authorization))
+        self._readers += 1
+        try:
+            return await asyncio.shield(self._lookup)
+        finally:
+            self._readers -= 1
+            if not self._readers:
+                self._lookup.cancel()
+                self._lookup = None
 
     @property
     def headers(self):
@@ -94,6 +110,8 @@ class Workflow:
 
     async def __aexit__(self, *exc):
         key, self.key = self.key, None
+        if self._lookup is not None:
+            self._lookup.cancel()
         self.renewal.cancel()
         with suppress(asyncio.CancelledError):
             await self.renewal
@@ -107,13 +125,20 @@ class Workflow:
                         return
 
 
-async def deployment(client, model, context, *, base_url="/v1", headers=None):
+async def _deployments(client, base_url, headers):
     async with client.get(base_url + "/deployments?resident_only=1", headers=headers, allow_redirects=False) as reply:
         if reply.status == 503:
             raise web.HTTPServiceUnavailable(headers={"Retry-After": reply.headers.get("Retry-After", "5")})
         if reply.status != 200:
             raise ValueError(f"Gateway readiness HTTP {reply.status}. Check access and retry later.")
-        rows = (await reply.json())["data"]
+        return (await reply.json())["data"]
+
+
+async def deployment(client, model, context, *, base_url="/v1", headers=None):
+    return _select(await _deployments(client, base_url, headers), model, context)
+
+
+def _select(rows, model, context):
     matches = [row for row in rows if row["model"] == model]
     if not matches:
         raise ValueError(f"Model alias {model!r} is absent from the gateway.")
@@ -136,7 +161,10 @@ async def complete(client, payload, workflow=None, *, lease=None):
     context = payload["context"]
     base_url = workflow.base_url if workflow else "/v1"
     auth = workflow.authorization if workflow else {}
-    row = await deployment(client, payload["model"], context, base_url=base_url, headers=auth)
+    if workflow is not None:
+        row = _select(await workflow._readiness(client), payload["model"], context)
+    else:
+        row = await deployment(client, payload["model"], context)
     on_demand = workflow is not None or row.get("on_demand") is True
     if on_demand or row.get("state") in {"not_loaded", "released", "loading"}:
         headers = {}

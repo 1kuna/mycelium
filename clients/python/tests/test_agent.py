@@ -31,6 +31,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.leases = []
         self.lease_seconds = 120
         self.renewed = asyncio.Event()
+        self.lookups = 0
+        self.checking = asyncio.Event()
+        self.ready = asyncio.Event()
+        self.ready.set()
         self.scope_ids = []
         self.waits = []
         self.function = dict(name="mcp__catalog__find", arguments='{"id": 3}')
@@ -39,6 +43,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
         async def ready(request):
             self.assertEqual(request.query["resident_only"], "1")
+            self.lookups += 1
+            self.checking.set()
+            await self.ready.wait()
             return web.json_response({"data": self.rows})
 
         async def lease(request):
@@ -578,6 +585,36 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     async with deferred:
                         self.fail("request crossed into a new workflow")
             self.assertEqual(len(self.calls), 2)
+
+    async def test_workflow_shares_only_inflight_discovery(self):
+        from mycelium.workflow import Workflow
+
+        self.row.update(on_demand=True, max_turn_seconds=120)
+        async with Workflow.open(self.base_url, "fixture-caller", self.row["model"]) as scope:
+            async def ask(context):
+                async with scope.chat([dict(role="user", content=str(context))], context=context) as reply:
+                    return reply.status
+
+            self.ready.clear()
+            first = asyncio.create_task(ask(64))
+            await asyncio.wait_for(self.checking.wait(), 2)
+            others = asyncio.gather(ask(128), ask(256), ask(300000), return_exceptions=True)
+            first.cancel()
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+            finally:
+                self.ready.set()
+            a, b, refused = await asyncio.wait_for(others, 5)
+            self.assertEqual((a, b), (200, 200))
+            self.assertIsInstance(refused, ValueError)
+            self.assertEqual(self.lookups, 1)
+            self.assertEqual(self.scope_ids, ["batch"] * 3)  # Includes one pre-dispatch retry.
+            self.assertCountEqual([turn["context"] for _, turn in self.calls], [128, 256])
+            self.row["context"] = 100
+            with self.assertRaisesRegex(ValueError, "maximum context"):
+                await ask(128)
+            self.assertEqual((self.lookups, len(self.calls)), (2, 2))
 
     async def test_workflow_renews_under_connection_pressure(self):
         from aiohttp import ClientSession, TCPConnector
