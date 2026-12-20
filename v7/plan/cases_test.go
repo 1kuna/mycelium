@@ -1704,13 +1704,15 @@ func TestMakingRoomAcrossMachines(t *testing.T) {
 }
 
 func TestReclaimDuringWorkerResample(t *testing.T) {
-	a, b := node("a", 8, 64), node("b", 8, 64)
+	gpu := card{"xpu:0", "xpu", 24}
+	a, b := node("a", 8, 64, gpu), node("b", 8, 64, gpu)
 	a.Allowance, b.Allowance = 3*time.Second, 3*time.Second
-	first, other, head := cpuJob("first", 8, 4), cpuJob("other", 8, 4), cpuJob("head", 8, 4)
+	job := func(id string) contract.JobView { return cardJob(id, "xpu", 1, 2, 4, 16) }
+	first, other, head := job("first"), job("other"), job("head")
 	first.Priority, head.Priority = "low", "urgent"
 	first.Preemptible, other.Preemptible = true, true
-	run(&a, &first, t0.Add(-time.Minute))
-	run(&b, &other, t0.Add(-time.Hour))
+	run(&a, &first, t0.Add(-time.Minute), "xpu:0")
+	run(&b, &other, t0.Add(-time.Hour), "xpu:0")
 	first.State = contract.StateStopping
 	first.Running.Stopping, first.Running.StopFor = true, head.ID
 	first.Running.ReleaseBy = t0.Add(2 * a.Allowance)
@@ -1727,7 +1729,7 @@ func TestReclaimDuringWorkerResample(t *testing.T) {
 		t.Fatalf("one stale disk report interrupted a second host: %+v %+v", p.Stops, p.Reasons)
 	}
 	idle := s
-	idle.Machines = append(slices.Clone(s.Machines), node("idle", 8, 64))
+	idle.Machines = append(slices.Clone(s.Machines), node("idle", 8, 64, gpu))
 	if p := planChecked(t, idle); len(p.Stops) != 0 || len(p.Starts) != 1 || p.Starts[0].Machine != "idle" {
 		t.Fatalf("idle room lost: %+v", p)
 	}
@@ -1735,6 +1737,7 @@ func TestReclaimDuringWorkerResample(t *testing.T) {
 		func(s *contract.Snapshot) { s.Now = first.Running.ReleaseBy },
 		func(s *contract.Snapshot) { s.Machines[0].Running[0].StopFor = "someone-else" },
 		func(s *contract.Snapshot) { s.Machines[0].Off = "maintenance" },
+		func(s *contract.Snapshot) { s.Machines[0].DevicesOff = map[string]string{"xpu:0": "maintenance"} },
 		func(s *contract.Snapshot) { s.Jobs[2].StartBy = &first.Running.ReleaseBy },
 		func(s *contract.Snapshot) { s.Jobs[2].LegacyPlan = true },
 	} {

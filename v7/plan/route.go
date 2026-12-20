@@ -421,6 +421,11 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		if !r.hasCardSet(r.cands) {
 			b := p.reason(contract.ReasonMachineOff, m.v.ID, nil, r.placement(nil)+" needs more available cards: "+off)
 			r.block = &b
+			// A new resource sample cannot restore a disabled card.
+			// Keep this veto visible when deciding whether to wait for a stop.
+			if !j.v.LegacyPlan {
+				return r
+			}
 		} else {
 			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return !d.d.Unified && d.pool == nil })
 			if !r.hasCardSet(r.cands) {
