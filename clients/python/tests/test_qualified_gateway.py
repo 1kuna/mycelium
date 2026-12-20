@@ -937,6 +937,41 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.chat(http)).status, 503)
             self.assertEqual(self.jobs["child-1"]["machine"], "peer")
 
+    async def test_backlog_prices_turns_at_their_projected_occupancy(self):
+        from mycelium.qualified_gateway import WaitingTurn, turn_profile
+
+        gateway = QualifiedGateway(self.client, self.args, "caller")
+        turn = turn_profile(dict(model="Chat", messages=BODY["messages"]))
+        # Two turns finish together in three seconds. After that, one
+        # caller costs two seconds, two simultaneous callers cost four.
+        cost = dict(warm=[dict(occupancy=n, features=["chat"], first_us=1000,
+                               prompt_tokens=100, low_us=n * 2_000_000, high_us=n * 2_000_000)
+                          for n in (1, 2)])
+        replica = SimpleNamespace(active=2, clients=["a", "b"], pending={})
+        pool = SimpleNamespace(model="Chat", slots=2, route=dict(cost=cost, window=262144),
+                               live=lambda: {"child": replica}, published={"child"})
+        gateway.in_flight = {"a": (turn, 9), "b": (turn, 9)}
+        with patch("mycelium.qualified_gateway.time") as clock:
+            clock.monotonic.return_value = 10
+            self.assertEqual(gateway.busy_finish([pool], turn)["high_us"], 5_000_000)
+            gateway.waiting["earlier"] = WaitingTurn("Chat", 262144, turn, 1)
+            self.assertEqual(gateway.busy_finish([pool], turn)["high_us"], 7_000_000)
+            gateway.waiting["second"] = WaitingTurn("Chat", 262144, turn, 1)
+            self.assertEqual(gateway.busy_finish([pool], turn)["high_us"], 9_000_000)
+            clock.monotonic.return_value = 14
+            self.assertIsNone(gateway.busy_finish([pool], turn))
+
+            # An earlier waiter takes the free slot. The current caller
+            # has half its work left at the new, two-turn rate.
+            replica.active = 1
+            replica.clients = ["a"]
+            del gateway.waiting["second"]
+            clock.monotonic.return_value = 10
+            self.assertEqual(gateway.busy_finish([pool], turn)["high_us"], 6_000_000)
+            # With an overdue peer only the earlier waiter has a known end.
+            clock.monotonic.return_value = 14
+            self.assertEqual(gateway.busy_finish([pool], turn)["high_us"], 8_000_000)
+
     async def test_busy_resident_beats_a_cold_load_until_the_backlog_grows(self):
         # Five seconds per turn, eight seconds to load a second copy.
         def costs(record, *args, **kwargs):

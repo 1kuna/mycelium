@@ -17,7 +17,7 @@ except ImportError:  # aiohttp on Python 3.10
 
 from .client import APIError, ModelNotLoadedError
 from .gguf import Refusal
-from .performance import TurnProfile, prompt_bytes
+from .performance import EngineBacklog, TurnProfile, prompt_bytes
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
 from .qualification_gguf import MEASURED_OPTIONS
 from .relay import TURN_REFUSALS, output_limit
@@ -722,32 +722,32 @@ class QualifiedGateway:
     def busy_finish(self, pools, turn):
         """Forecast the queue in front of this turn without reserving a slot."""
         now = time.monotonic()
-        slots = []
+        engines = []
         for pool, _, replica in targets(pools):
-            slots.extend([(pool, 0, 0)] * (pool.slots - replica.active))
+            active = []
             for task in replica.clients:
-                active, start = self.in_flight[task]
-                timing = active.timing(pool.route["cost"], replica.active)
-                elapsed = (now - start) * 1e6
-                # Once past the measured range there is no known free time.
-                if elapsed < timing["high_us"]:
-                    slots.append((pool, max(0, timing["low_us"] - elapsed), timing["high_us"] - elapsed))
-        if not slots:
-            return None
+                profile, start = self.in_flight[task]
+                active.append((profile, (now - start) * 1e6))
+            fast, slow = (EngineBacklog(pool.route["cost"], pool.slots, active, bound)
+                          for bound in ("low_us", "high_us"))
+            if slow.ready_us < float("inf"):
+                engines.append((pool, fast, slow))
 
         for waiter in self.earlier_waiters():
-            eligible = (i for i, (pool, _, _) in enumerate(slots) if waiter.fits(pool))
-            index = min(eligible, key=lambda i: slots[i][1] + slots[i][2], default=None)
-            if index is not None:
-                pool, low, high = slots[index]
-                timing = waiter.turn.timing(pool.route["cost"], pool.slots)
-                slots[index] = pool, low + timing["low_us"], high + timing["high_us"]
+            eligible = ((fast, slow) for pool, fast, slow in engines if waiter.fits(pool))
+            first = min(eligible, key=lambda pair: pair[0].ready_us + pair[1].ready_us, default=None)
+            if first:
+                for projection in first:
+                    projection.queue(waiter.turn)
 
         finishes = []
-        for pool, low, high in slots:
-            timing = turn.timing(pool.route["cost"], pool.slots)
-            finishes.append(dict(low_us=low + timing["low_us"], high_us=high + timing["high_us"],
-                                 first_us=(low + high) / 2 + timing["first_us"]))
+        for _, fast, slow in engines:
+            low, first_low = fast.estimate(turn)
+            high, first_high = slow.estimate(turn)
+            finishes.append(dict(low_us=min(low, high), high_us=max(low, high),
+                                 first_us=(first_low + first_high) / 2))
+        if not finishes:
+            return None
         earliest = min(f["high_us"] for f in finishes)
         return min((f for f in finishes if f["low_us"] <= earliest), key=lambda f: f["first_us"])
 

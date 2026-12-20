@@ -62,6 +62,42 @@ class TurnProfile:
                     high_us=max(point["first_us"], point["high_us"] + adjustment)), features
 
 
+class EngineBacklog:
+    """Project one measured time bound until the next slot opens on an engine."""
+
+    def __init__(self, cost, slots, active, bound):
+        self.cost, self.slots, self.bound = cost, slots, bound
+        self.ready_us = 0
+        # The queue clock advances only while every slot is occupied.
+        # Express remaining work in microseconds at that measured rate.
+        self.remaining = []
+        for turn, elapsed in active:
+            timing = turn.timing(cost, len(active))
+            # An overdue turn still occupies a slot but has no known end.
+            if elapsed >= timing["high_us"]:
+                self.remaining.append(inf)
+            else:
+                left = max(0, timing[bound] - elapsed)
+                if len(active) < slots:
+                    left *= turn.timing(cost, slots)[bound] / timing[bound]
+                self.remaining.append(left)
+        self._advance()
+
+    def _advance(self):
+        if len(self.remaining) == self.slots:
+            step = min(self.remaining)
+            self.ready_us += step
+            self.remaining = [end - step for end in self.remaining if end > step]
+
+    def queue(self, turn):
+        self.remaining.append(turn.timing(self.cost, self.slots)[self.bound])
+        self._advance()
+
+    def estimate(self, turn):
+        timing = turn.timing(self.cost, len(self.remaining) + 1)
+        return self.ready_us + timing[self.bound], self.ready_us + timing["first_us"]
+
+
 def _distribution(values):
     return dict(count=len(values), median=round(median(values)), low=min(values), high=max(values))
 

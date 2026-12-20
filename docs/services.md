@@ -124,8 +124,9 @@ disconnects a relay that substitutes an ID.
 The gateway compares resident engines with new loads on spare cards.
 When every compatible slot is busy, it estimates the time left on active
 turns and assigns earlier callers to the next compatible slots in arrival
-order. Once a turn exceeds its measured range, that slot has an unknown
-release time. Only completion or confirmed cancellation frees a slot.
+order. It prices the next turn at the expected occupancy after those
+assignments. Once a turn exceeds its measured range, that slot has an
+unknown release time. Only completion or confirmed cancellation frees a slot.
 Estimates use measured turns with similar input sizes, accounting for the
 output limit and occupancy including this turn. Input size uses UTF-8
 bytes of the messages, tools and response format. Older measurements
