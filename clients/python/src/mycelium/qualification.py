@@ -599,6 +599,12 @@ def _serving_availability(worker, device, limits):
                 room_bytes=room, free_cores=sample.get("free_cpus", 0))
 
 
+def _grid_device(record):
+    allocation = record["receipt"]["rounds"][0]["engines"][0]["launch"]["allocation"]
+    device, = allocation["devices"]
+    return device
+
+
 class QualificationStore:
     """One local directory per queue. Scope grants are independent of model identity."""
 
@@ -795,8 +801,12 @@ class QualificationStore:
         identity = digest(target)
         with self._writer():
             index = self._load()
-            if coverage and index.get("withdrawals", {}).get(coverage, 0) > started:
-                raise ValueError("qualification withdrawn during measurement")
+            if coverage:
+                withdrawals = index.get("withdrawals", {})
+                # Old fences covered every card with the fingerprint.
+                card = digest([coverage, _grid_device(record)])
+                if max(withdrawals.get(coverage, 0), withdrawals.get(card, 0)) > started:
+                    raise ValueError("qualification withdrawn during measurement")
             if index["targets"].setdefault(target["model"], identity) != identity:
                 raise ValueError("model ID already bound to another target")
             previous = index["trials"].get(trial)
@@ -889,14 +899,14 @@ class QualificationStore:
                 if recipe not in affected:
                     continue
                 try:
-                    launch = self.read(recipe)["receipt"]["rounds"][0]["engines"][0]["launch"]
+                    measured = _grid_device(self.read(recipe))
                 except (OSError, ValueError, IndexError, KeyError, TypeError):
                     # An unreadable sibling must not prevent withdrawal.
                     continue
-                if launch["allocation"]["devices"] != [device]:
+                if measured != device:
                     affected.remove(recipe)
                     index["coverage"].setdefault(coverage, []).append(recipe)
-            index.setdefault("withdrawals", {})[coverage] = index["generation"] + 1
+            index.setdefault("withdrawals", {})[digest([coverage, device])] = index["generation"] + 1
             self._withdraw(index, affected)
 
     def active(self, scope, model, *, only=None):

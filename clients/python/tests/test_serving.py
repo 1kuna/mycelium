@@ -817,6 +817,8 @@ class QualificationTests(unittest.TestCase):
         engine = _normalize(_spec(*args, compute=False))
         self.assertEqual(engine["needs"]["gpu"]["devices"], ["cuda:1"])
         self.assertNotIn("gpu", _normalize(_spec(*args, compute=True))["needs"])
+        generation = self.store.generation
+        coverage, = self.store._load()["coverage"]
         with patch("mycelium.qualification_run._stage") as stage:
             with self.assertRaisesRegex(ValueError, "device"):
                 qualify(self.store, self.manifest, dict(plan, trial="other", device_id="cuda:2"))
@@ -826,6 +828,10 @@ class QualificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "wrong answer"):
                     qualify(self.store, self.manifest, dict(plan, trial="recheck"))
         self.assertEqual(list(self.reopen().active("scope", "Chat")[1]), [first])
+        # A concurrent measurement on the unaffected card may still seal.
+        self.assertEqual(self.store._commit(self.store.read(first), coverage=coverage, started=generation), first)
+        with self.assertRaisesRegex(ValueError, "withdrawn during"):
+            self.store._commit(self.store.read(twin), coverage=coverage, started=generation)
 
     def test_slot_plan_fits_one_measured_engine_per_machine(self):
         from mycelium.qualification import sidecar_command
