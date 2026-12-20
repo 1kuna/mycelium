@@ -220,9 +220,10 @@ class Response:
     def done(self):
         response = dict(id=self.id)
         if self.usage:
-            response["usage"] = dict(input_tokens=self.usage["prompt_tokens"],
-                                     output_tokens=self.usage["completion_tokens"],
-                                     total_tokens=self.usage["total_tokens"])
+            prompt = self.usage["prompt_tokens"]
+            output = self.usage["completion_tokens"]
+            response["usage"] = dict(input_tokens=prompt, output_tokens=output,
+                                     total_tokens=self.usage.get("total_tokens", prompt + output))
         if self.finish == "length":
             # Codex treats response.incomplete as terminal. Never commit partial calls.
             response.update(status="incomplete", output=[], incomplete_details=dict(reason="max_output_tokens"))
@@ -349,6 +350,9 @@ async def complete(client, payload, workflow=None):
                 return
             if reply.status == 409:
                 if workflow is not None:
+                    if (reply.content_type == "application/json"
+                            and (await reply.json())["error"]["code"] == "workflow_conflict"):
+                        raise ValueError("Another workflow holds the required capacity. Retry after it closes.")
                     raise ValueError("Workflow or qualification changed. Start a fresh batch.")
                 raise ValueError("Allocation changed. Retry to refresh readiness.")
             if reply.status == 422:

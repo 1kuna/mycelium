@@ -22,7 +22,7 @@ class ApprovedServingTests(unittest.TestCase):
         self.fixture.candidate.update(slots=2)
         self.fixture.candidate["flags"].update({"cont-batching": True, "kv-unified-per-slot": 272000})
         grid = self.fixture.manifest["workloads"]
-        grid.update(tools=dict(grid["short"]), reasoning=dict(grid["middle"]))
+        grid.update(tools=dict(grid["short"]), reasoning=dict(grid["middle"]), sampling=dict(grid["short"]))
         original_plan = self.fixture.plan
 
         def agent_plan():
@@ -32,6 +32,8 @@ class ApprovedServingTests(unittest.TestCase):
                             finish="tool_calls", expected=dict(name="lookup", arguments={}))
             for case in plan["suite"]["reasoning"]:
                 case.update(reasoning_effort="high")
+            for case in plan["suite"]["sampling"]:
+                case.update(temperature=1)
             self.fixture.manifest["suite"] = digest(plan["suite"])
             return plan
 

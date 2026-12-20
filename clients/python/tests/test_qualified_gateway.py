@@ -171,8 +171,10 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             coverage = [set(row["features"]) for row in model["coverage"]]
             self.assertIn({"chat", "stream", "tools"}, coverage)
             self.assertIn({"chat", "reasoning-high", "stream"}, coverage)
+            self.assertIn({"chat", "sampling", "stream"}, coverage)
             for fields in (dict(n=2), dict(tools=[tool], reasoning_effort="high"),
-                           dict(reasoning_effort="unapproved"), dict(temperature=1),
+                           dict(reasoning_effort="unapproved"), dict(temperature=1, top_p=0.9),
+                           dict(frequency_penalty=1), dict(logit_bias={"12": -1}),
                            dict(response_format={"type": "json_schema"})):
                 response = await self.chat(http, **fields)
                 self.assertEqual(response.status, 422, fields)
@@ -191,6 +193,36 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                     reply = await self.chat(http, tools=[tool])
                     self.assertEqual(reply.headers["X-Mycelium-Recipe"], self.fixture.peer)
                     self.assertEqual(len(self.submissions), 2)
+
+    async def test_feature_upgrade_cannot_wait_on_another_workflow_sharing_the_only_card(self):
+        model = {"model": "Chat"}
+        self.machines[1]["lending"] = False
+        ram = self.machines[0]["sample"]["pools"][0]
+        ram["free_bytes"] = 2 << 30
+        async with self.server() as (gateway, http):
+            a = await (await http.post("/v1/workflows", json=model, headers=AUTH)).json()
+            b = await (await http.post("/v1/workflows", json=model, headers=AUTH)).json()
+            owner = dict(AUTH, **{WORKFLOW_HEADER: a["id"]})
+            borrower = dict(AUTH, **{WORKFLOW_HEADER: b["id"]})
+            self.assertEqual((await self.chat(http, headers=owner)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                self.assertEqual((await self.chat(http, headers=owner)).status, 200)
+                self.assertEqual((await self.chat(http, headers=borrower)).status, 200)
+                ram["free_bytes"] = 4 << 30
+                conflict = await self.chat(http, headers=borrower, reasoning_effort="high")
+                self.assertEqual((conflict.status, (await conflict.json())["error"]["code"]), (409, "workflow_conflict"))
+                self.assertNotIn("X-Mycelium-Admission", conflict.headers)
+                self.assertEqual((await self.chat(http, headers=owner)).status, 200)
+                await http.delete("/v1/workflows/" + a["id"], headers=AUTH, json=model)
+                response = await self.chat(http, headers=borrower, reasoning_effort="high")
+                self.assertEqual(response.headers["X-Mycelium-Admission"], "waiting")
+                self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+            self.run_job("child-2")
+            self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+            async with self.worker(gateway, http, "child-2"):
+                reply = await self.chat(http, headers=borrower, reasoning_effort="high")
+                self.assertEqual(reply.headers["X-Mycelium-Recipe"], self.fixture.wide)
 
     async def test_turn_caps_output_at_remaining_requested_context(self):
         turns = []

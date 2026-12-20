@@ -51,8 +51,9 @@ The plan supplies the following inputs.
   and `end` in a full-window bucket. For tool calls supply `tools`,
   `finish: tool_calls` and the expected name and parsed arguments.
   For structured output supply `response_format` and the parsed answer.
-  Exercise features used together in one workload, including
-  `reasoning_effort` and sampling when required. Use a separate workload
+  Exercise features used together in one workload. Include each option
+  the client needs, such as `reasoning_effort`, `temperature`, `top_p`,
+  `tool_choice`, penalties and `stop`. Use a separate workload
   for each combination. The gateway matches these measurements against
   incoming turns using prompt size, output budget and active requests.
 - `policy` gives `replicas` (maximum simultaneous engines), `compute`

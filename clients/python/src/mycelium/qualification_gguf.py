@@ -8,6 +8,8 @@ from .qualification import _match, _parse, _positive, digest
 
 
 BACKENDS = ("cuda", "metal", "xpu")
+MEASURED_OPTIONS = ("top_p", "frequency_penalty", "presence_penalty", "logit_bias",
+                    "tool_choice", "parallel_tool_calls", "stop")
 
 
 def micros():
@@ -24,6 +26,7 @@ def _features(case):
         features.append("tools")
     if case.get("response_format"):
         features.append("schema")
+    features.extend(option for option in MEASURED_OPTIONS if option in case)
     return features
 
 
@@ -109,7 +112,7 @@ class Engine:
         request = dict(model=self.model, seed=42, temperature=0, stream=True,
                        stream_options={"include_usage": True}, cache_prompt=False,
                        messages=case["messages"], max_tokens=bucket["output_tokens"])
-        for option in ("tools", "tool_choice", "response_format", "reasoning_effort", "temperature", "seed"):
+        for option in ("tools", "response_format", "reasoning_effort", "temperature", "seed", *MEASURED_OPTIONS):
             if option in case:
                 request[option] = case[option]
         body = json.dumps(request).encode()

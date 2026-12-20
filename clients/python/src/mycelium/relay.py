@@ -32,7 +32,7 @@ CHAT_FIELDS = frozenset("""
     model messages stream stream_options max_tokens max_completion_tokens
     tools tool_choice parallel_tool_calls response_format reasoning_effort
     temperature top_p seed stop frequency_penalty presence_penalty logit_bias
-    logprobs top_logprobs n user
+    n user
 """.split())
 TURN_REFUSALS = {
     "options": ("unsupported_feature", "use supported chat options and a single text completion"),

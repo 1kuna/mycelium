@@ -142,8 +142,9 @@ An unknown exact model returns HTTP 404 `model_not_found`. HTTP 422
 recipe. Qualify a workload that exercises those features together. A context
 above the approved window returns HTTP 422 `context_too_large` with
 `max_context`. Unavailable proof or placement returns an error without
-substituting another model. While capacity is loading or busy, retry the
-complete turn after a 503 `Retry-After`.
+substituting another model. A 503 with `X-Mycelium-Admission: waiting`
+means the gateway has yet to dispatch the turn. Retry the complete turn
+after `Retry-After`. Other failures can happen after dispatch.
 
 <a id="immediate-replica-admission"></a>
 <a id="queued-replica-admission"></a>
@@ -252,8 +253,8 @@ With any HTTP client, authenticate each scope operation and send
 | Renew | `PUT /v1/workflows/ID` extends the lease. Renew around one third of `expires_in`. |
 | Finish or cancel | `DELETE /v1/workflows/ID` returns 204 and is safe to repeat. |
 
-The first scoped turn creates demand. On HTTP 503, retry the complete turn
-with the same scope after `Retry-After`. If a stream breaks after output,
+The first scoped turn creates demand. Keep the same scope across
+admission retries. If a stream breaks after output,
 restart the turn with its full conversation. Closing a scope stops future
 admission under its ID and lets accepted turns finish. Cancel a turn by
 closing its request. After the last workflow demand and accepted turn finish,
@@ -266,6 +267,11 @@ A lost coordinator stops renewing and its lease expires automatically
 expiry. HTTP 409 `workflow_expired` means the ID is expired, closed, or for
 a different alias. Open a fresh scope before retrying. Renewing a closed or
 expired ID cannot resurrect it.
+
+HTTP 409 `workflow_conflict` means another workflow holds capacity on
+every eligible device for this turn. Close any finished scopes you own
+and retry once a device is available. For two workflows sharing an engine,
+request the largest required window and feature set up front.
 
 ### Drain one engine
 

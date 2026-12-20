@@ -13,6 +13,7 @@ from .client import ModelNotLoadedError
 from .gguf import Refusal
 from .performance import TurnProfile, prompt_bytes
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
+from .qualification_gguf import MEASURED_OPTIONS
 from .relay import TURN_REFUSALS, output_limit
 from .serving import (
     ADMISSION_HEADER, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand, allocation, answer_turn, authorize,
@@ -74,10 +75,11 @@ class QualifiedPool(Gateway):
         if (not replica or not self.admits(child) or self.reload_held() or self.releasing
                 or replica.active or replica.pending or replica.streams):
             return False
-        # A workflow can upgrade its own idle engine. Other leases still
-        # protect it, even between dispatches.
-        upgrading = workflow if model == self.model else None
-        return not self.workflows.keeps(self, child, excluding=upgrading)
+        return not self.leased_by_other(child, model, workflow)
+
+    def leased_by_other(self, child, model, workflow):
+        # A workflow can upgrade its own idle engine between dispatches.
+        return self.workflows.keeps(self, child, excluding=workflow if model == self.model else None)
 
     def check_connection(self, child, custody):
         if (not custody[3] or not self.admits(child) or self.state.deployment.get("launch") != custody
@@ -160,7 +162,8 @@ def turn_profile(body):
     features = {"chat"}
     if body.get("stream"):
         features.add("stream")
-    if body.get("temperature") or body.keys() & {"top_p", "frequency_penalty", "presence_penalty", "logit_bias"}:
+    features.update(body.keys() & MEASURED_OPTIONS)
+    if body.get("temperature"):
         features.add("sampling")
     if effort := body.get("reasoning_effort"):
         features.add("reasoning-" + effort)
@@ -547,7 +550,7 @@ class QualifiedGateway:
                 queued = pool, child
                 movable = not current.get("attempt") and not pool.connected
         if any(pool.reload_held() for pool in self.pools(model)):
-            return
+            raise Refusal(503, "model_not_loaded", "model reload is paused by the operator")
 
         try:
             routes = await asyncio.to_thread(self.routes, model, context, turn=turn)
@@ -565,15 +568,19 @@ class QualifiedGateway:
         resident = any(pool.live() for pool in compatible)
         waiting = None
         replaceable = None
+        all_leased = True
         for route in routes:
             if not route["availability"]["enabled"]:
                 continue
             card = route["machine"], route["device"]
             if card in self.pending:
+                all_leased = False
                 continue
             pool = self.cards.get(card)
             if pool and (pool.requested or pool.releasing or pool.reload_held() or pool.state.keys):
                 child = next(iter(pool.published), None)
+                if not child or not pool.leased_by_other(child, model, workflow):
+                    all_leased = False
                 if not replaceable and pool not in compatible and pool.can_yield(child, model, workflow):
                     replaceable = route, (pool, child)
                 continue
@@ -589,6 +596,9 @@ class QualifiedGateway:
             return self.spawn(route, workflow, queue=True, idle=idle)
         if not resident and not queued and waiting:
             return self.spawn(waiting, workflow, queue=True)
+        if not resident and not queued and all_leased and workflow is not None:
+            raise Refusal(409, "workflow_conflict",
+                          "retry after the other workflow releases the compatible devices")
 
     async def chat(self, request):
         body = await self.read(request)

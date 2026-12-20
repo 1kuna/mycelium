@@ -200,7 +200,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         send(dict(tool_calls=[dict(index=0, function=dict(arguments=" 3}"))]))
         self.assertEqual((await receive("function_call_arguments.delta"))["delta"], " 3}")
         send({}, "tool_calls")
-        self.frames.put_nowait(b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}\n\n')
+        self.frames.put_nowait(b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4}}\n\n')
         self.frames.put_nowait(b"data: [DONE]\n\n")
         self.frames.put_nowait(None)
         response = (await receive("completed"))["response"]
