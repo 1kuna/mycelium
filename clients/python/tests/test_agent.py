@@ -24,15 +24,17 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         from mycelium import agent
 
         self.row = dict(model=agent.MODEL, context=272000, resident_allocation="first")
+        self.rows = [self.row]
         self.calls = []
         self.status = 200
+        self.reply_model = None
         self.function = dict(name="mcp__catalog__find", arguments='{"id": 3}')
         self.content = ""
         self.frames = asyncio.Queue()
 
         async def ready(request):
             self.assertEqual(request.query["resident_only"], "1")
-            return web.json_response({"data": [self.row]})
+            return web.json_response({"data": self.rows})
 
         async def chat(request):
             payload = await request.json()
@@ -47,7 +49,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 return reply
             choice = dict(finish_reason="tool_calls", message=dict(content=self.content,
                                                                    tool_calls=[dict(function=self.function)]))
-            return web.json_response(dict(model=agent.MODEL, choices=[choice],
+            return web.json_response(dict(model=self.reply_model or payload["model"], choices=[choice],
                                           usage=dict(prompt_tokens=60, completion_tokens=7, total_tokens=67)))
 
         gateway = web.Application()
@@ -62,6 +64,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         app.router.add_post("/v1/responses", agent.endpoint(client, "session"))
+        app.router.add_post("/alternate", agent.endpoint(client, "session", "local/Other", 64000))
         self.provider = TestClient(TestServer(app))
         await self.provider.start_server()
         self.addAsyncCleanup(self.provider.close)
@@ -71,8 +74,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                          tools=[dict(type="namespace", name="mcp__catalog", tools=[tool])],
                          input=[dict(type="message", role="user", content=[dict(text="Find 3")])])
 
-    async def send(self):
-        return await self.provider.post("/v1/responses", json=self.body, headers=self.headers)
+    async def send(self, path="/v1/responses"):
+        return await self.provider.post(path, json=self.body, headers=self.headers)
 
     async def tool_call(self):
         reply = await self.send()
@@ -80,6 +83,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         return json.loads((await reply.text()).splitlines()[1].removeprefix("data: "))["item"]
 
     async def test_live_tool_schema_and_fresh_allocation(self):
+        from mycelium import agent
+
         call = await self.tool_call()
         self.assertEqual((call["namespace"], call["name"]), ("mcp__catalog", "find"))
         self.row["resident_allocation"] = "second"
@@ -87,6 +92,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.send()).status, 200)
         self.assertEqual([pin for pin, _ in self.calls], ["first", "second"])
         payload = self.calls[1][1]
+        self.assertEqual((payload["model"], payload["context"]), (agent.MODEL, agent.CONTEXT))
         self.assertEqual(payload["reasoning_effort"], "high")
         self.assertEqual(payload["tools"][0]["function"]["description"].strip(), "Find by ID")
         self.assertEqual(payload["messages"][-1]["tool_call_id"], call["call_id"])
@@ -299,17 +305,25 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             settings = ('[mcp_servers.catalog]\ncommand="catalog"\ndefault_tools_approval_mode="prompt"\n'
                         '[mcp_servers.other]\ncommand="other"\n')
             original.write_text(settings)
-            agent.configure(home, source, ["catalog"], "http://localhost", 7)
+            auth_file = home / "token"
+            agent.configure(home, source, ["catalog"], "http://localhost", auth_file)
             model, = json.loads((home / "models.json").read_text())["models"]
+            self.assertEqual((model["slug"], model["context_window"]), (agent.MODEL, agent.CONTEXT))
             self.assertNotIn("default_reasoning_level", model)
             self.assertEqual([level["effort"] for level in model["supported_reasoning_levels"]], list(agent.EFFORTS))
             config = agent.tomllib.loads((home / "config.toml").read_text())
             provider, = config["model_providers"].values()
-            self.assertEqual(provider["auth"]["args"], ["/dev/fd/7"])
+            self.assertEqual(provider["auth"]["args"], [str(auth_file)])
             self.assertEqual(original.read_text(), settings)
             self.assertEqual(list(config["mcp_servers"]), ["catalog"])
             self.assertEqual(config["mcp_servers"]["catalog"]["default_tools_approval_mode"], "prompt")
             self.assertEqual(set(config), {"mcp_servers", "model_providers"})
+            flags = agent.configure(home, source, ["catalog"], "http://localhost", auth_file, "local/Other", 64000)
+            model, = json.loads((home / "models.json").read_text())["models"]
+            self.assertEqual((model["slug"], model["context_window"]), ("local/Other", 64000))
+            self.assertIn("model_context_window=64000", flags)
+            self.assertEqual([level["description"] for level in model["supported_reasoning_levels"]],
+                             [effort.title() for effort in agent.EFFORTS])
 
     @unittest.skipUnless(shutil.which("codex") and shutil.which("openssl"), "requires Codex CLI and OpenSSL")
     async def test_batch_matches_native_permissions(self):
@@ -323,7 +337,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             return blocks[0]
 
         def stream(delta, finish):
-            chunk = dict(model=agent.MODEL, choices=[dict(delta=delta, finish_reason=finish)])
+            chunk = dict(model=self.row["model"], choices=[dict(delta=delta, finish_reason=finish)])
             self.frames.put_nowait(("data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode())
             self.frames.put_nowait(None)
 
@@ -345,6 +359,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             ("strict", "trusted", strict + 'model_reasoning_effort="medium"\n', ""),
             ("trusted override", "trusted", strict, 'sandbox_mode="workspace-write"\napproval_policy="on-request"\n'),
             ("untrusted override", "untrusted", "", strict),
+            ("explicit", "trusted", strict + 'model_reasoning_effort="medium"\n',
+             'model="other"\nmodel_context_window=12345\n'),
         ]
         for case, trust, caller, local in cases:
             with self.subTest(case=case):
@@ -374,27 +390,35 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 items = json.loads(await run(["codex", "--no-daemon", "debug", "prompt-input", "test"]))
                 native = permissions("\n".join(part["text"] for item in items if item.get("role") == "developer"
                                                for part in item.get("content", [])))
-                if case == "trusted":
+                model, context = agent.MODEL, agent.CONTEXT
+                flags = ["-c", "model_reasoning_effort=xhigh"] if case == "trusted" else []
+                if case == "explicit":
+                    model, context = "local/Other", 64000
+                    self.row.update(model=model, context=context)
+                    flags = ["--model", model, "--context", str(context)]
+                if case in {"trusted", "explicit"}:
                     probe = 'test -z "$MYCE_SESSION_KEY$CALLER_KEY_FILE" && test ! -e "$CODEX_HOME/session"'
                     function = dict(name="exec_command", arguments=json.dumps(dict(cmd=probe)))
                     stream(dict(tool_calls=[dict(index=0, id="probe", function=function)]), "tool_calls")
                 stream(dict(content="ok"), "stop")
                 self.calls.clear()
-                flags = ["-c", "model_reasoning_effort=xhigh"] if case == "trusted" else []
                 events = await run(launch + flags)
                 self.assertIn("turn.completed", events)
-                if case == "trusted":
+                if case in {"trusted", "explicit"}:
                     commands = [event["item"] for event in map(json.loads, events.splitlines())
                                 if event["type"] == "item.completed" and event["item"]["type"] == "command_execution"]
                     self.assertEqual([c["exit_code"] for c in commands], [0])
-                self.assertEqual(len(self.calls), 2 if case == "trusted" else 1)
+                self.assertEqual(len(self.calls), 2 if case in {"trusted", "explicit"} else 1)
+                for _, turn in self.calls:
+                    self.assertEqual((turn["model"], turn["context"]), (model, context))
                 self.assertFalse(key.read_text() in json.dumps(self.calls))
                 _, payload = self.calls[0]
-                expected = {"trusted": "xhigh", "untrusted": "none", "strict": "high"}
+                expected = {"trusted": "xhigh", "untrusted": "none", "strict": "high", "explicit": "medium"}
                 self.assertEqual(payload.get("reasoning_effort"), expected.get(case))
                 actual = permissions("\n".join(m["content"] for m in payload["messages"] if m["role"] == "system"))
                 self.assertEqual(actual, native)
                 self.assertEqual((source / "config.toml").read_text(), caller)
+                self.assertEqual(list(home.glob("myce-codex-*")), [])
 
     async def test_cold_turn_requests_load_then_refreshes_allocation(self):
         self.row.update(state="not_loaded", resident_allocation=None)
@@ -419,6 +443,53 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.body["model"] = "another"
         self.assertEqual((await self.send()).status, 400)
         self.assertFalse(self.calls)
+
+    async def test_explicit_session_requires_exact_alias_and_enough_context(self):
+        self.body.update(model="local/Other", reasoning=dict(effort="medium"))
+        alias = dict(self.row, model="local/other")
+        self.rows[:] = [self.row, alias]
+        reply = await self.send("/alternate")
+        self.assertEqual(reply.status, 400)
+        self.assertIn("'local/Other' is absent", await reply.text())
+        alias.update(model="local/Other", context=32000)
+        reply = await self.send("/alternate")
+        self.assertEqual(reply.status, 400)
+        message = await reply.text()
+        self.assertIn("maximum context of 32000", message)
+        self.assertIn("requests 64000", message)
+        self.body["model"] = "local/other"
+        reply = await self.send("/alternate")
+        self.assertEqual(reply.status, 400)
+        self.assertIn("requires model alias 'local/Other'", await reply.text())
+        self.assertFalse(self.calls)
+
+        self.body["model"] = "local/Other"
+        self.rows.append(dict(alias, context=64000, resident_allocation="selected"))
+        reply = await self.send("/alternate")
+        self.assertEqual(reply.status, 200)
+        self.assertIn("response.completed", await reply.text())
+        pin, payload = self.calls[0]
+        self.assertEqual(pin, "selected")
+        self.assertEqual((payload["model"], payload["context"], payload["reasoning_effort"]),
+                         ("local/Other", 64000, "medium"))
+
+    async def test_gateway_cannot_substitute_model(self):
+        self.row["model"] = self.body["model"] = "local/Other"
+        self.reply_model = "local/other"
+        reply = await self.send("/alternate")
+        self.assertEqual(reply.status, 400)
+        self.assertIn("'local/Other'", await reply.text())
+
+        self.body["stream"] = True
+        choice = dict(delta=dict(content="wrong model"), finish_reason="stop")
+        chunk = json.dumps(dict(model=self.reply_model, choices=[choice]))
+        self.frames.put_nowait(f"data: {chunk}\n\ndata: [DONE]\n\n".encode())
+        self.frames.put_nowait(None)
+        reply = await self.send("/alternate")
+        body = await reply.text()
+        self.assertIn("model_mismatch", body)
+        self.assertNotIn("wrong model", body)
+        self.assertNotIn("response.completed", body)
 
     async def test_no_implicit_retries(self):
         for count, status in enumerate((409, 503, 404, 302), 1):
