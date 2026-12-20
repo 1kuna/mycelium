@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
@@ -895,6 +896,12 @@ func TestPortableCommand(t *testing.T) {
 	if err := os.WriteFile("measure.py", []byte("from math import sqrt\nprint(42)"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Mkdir("analysis", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("analysis/__main__.py", []byte("import os, sys as system\nurl = 'https://example.org'"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	// Linux arm64 executable header. Neither resolution nor submission
 	// should try executing this file on the submitting machine.
 	header := make([]byte, 64)
@@ -910,8 +917,11 @@ func TestPortableCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	commitProject(t, dir)
-	if _, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--", "python3", "excluded.py"); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
-		t.Fatalf("excluded script: %d %q", code, diagnostic)
+	for _, args := range [][]string{{"excluded.py"}, {"-u", "-W", "ignore", "--", "excluded.py"}, {"-m", "excluded"}} {
+		cmd := append([]string{"run", "--portable", "--", "python3"}, args...)
+		if _, diagnostic, code := runCLI(t, url, "", cmd...); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
+			t.Fatalf("excluded script %v: %d %q", args, code, diagnostic)
+		}
 	}
 	if out, _, code := runCLI(t, url, "", "run", "--resolve", "--gpu", "cuda", "--", "./worker"); code != 1 || !strings.Contains(out, `"eligible": false`) {
 		t.Fatalf("missing target: %d %s", code, out)
@@ -934,14 +944,7 @@ func TestPortableCommand(t *testing.T) {
 	const resources = "{platform: [cuda, xpu], min_cpu_cores: 3, host_memory_gb: 8, min_device_memory_gb: 16, tools: [tar], disk: {min_scratch_bytes: 2048}}"
 	f.resolveEligible = true
 	out, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--needs", resources, "--", "python3", "measure.py")
-	var report struct {
-		Discovery struct {
-			Observed struct {
-				Files []string `json:"command_files"`
-			}
-			Inferred struct{ Imports []string }
-		}
-	}
+	var report struct{ Discovery author.Discovery }
 	if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
 		!slices.Equal(report.Discovery.Observed.Files, []string{"measure.py"}) || !slices.Equal(report.Discovery.Inferred.Imports, []string{"math"}) {
 		t.Fatalf("resource check: %d %q %s", code, diagnostic, out)
@@ -973,6 +976,26 @@ func TestPortableCommand(t *testing.T) {
 	}
 	if preview.Spec.SubmissionKey != submitted.SubmissionKey {
 		t.Fatal("preview and submission keys differ")
+	}
+	for _, tc := range []struct {
+		args, files, imports []string
+		network              bool
+	}{
+		{[]string{"-Iu", "-X", "dev", "-Wignore", "./measure.py"}, []string{"measure.py"}, []string{"math"}, false},
+		{[]string{"-m", "measure"}, []string{"measure.py"}, []string{"math", "measure"}, false},
+		{[]string{"-um", "analysis"}, []string{"analysis/__main__.py"}, []string{"analysis", "os", "sys"}, true},
+		{[]string{"-m", "pytest", "missing.py"}, nil, []string{"pytest"}, false},
+		{[]string{"-I", "-m", "excluded"}, nil, []string{"excluded"}, false},
+		{[]string{"-u", "-c", "print(42)", "missing.py"}, nil, nil, false},
+	} {
+		cmd := append([]string{"run", "--resolve", "--", "python3"}, tc.args...)
+		out, diagnostic, code := runCLI(t, url, "", cmd...)
+		var report struct{ Discovery author.Discovery }
+		if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
+			!slices.Equal(report.Discovery.Observed.Files, tc.files) ||
+			!slices.Equal(report.Discovery.Inferred.Imports, tc.imports) || report.Discovery.Inferred.Network != tc.network {
+			t.Fatalf("discovery %v: %d %q %s", tc.args, code, diagnostic, out)
+		}
 	}
 	var defaultID string
 	for i := range 2 {

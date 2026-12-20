@@ -340,7 +340,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	}
 	s := p.spec
 	if p.discovery != nil {
-		if err := p.discovery.inspect(&s, tarPath); err != nil {
+		if err := pl.inspect(ctx, &s, tarPath); err != nil {
 			return frozen{}, refusal(64, "portable command: "+err.Error())
 		}
 		if _, err := env.Variants(s.contract(), nil); err != nil {

@@ -15,7 +15,9 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   A matching target still needs compatible libraries and drivers.
   Review `discovery.observed` for files, inputs and locks. The CLI infers
   tools, Python imports, network hints and native builds from the command
-  and frozen source. Imports are hints and can include local modules.
+  and frozen source. Python discovery follows interpreter flags such as
+  `python3 -u measure.py` and checks the exported entry point for a local
+  `python3 -m package.module`. Imports are hints and can include local modules.
   Submission sends the Git archive and explicit inputs. Keep credentials
   outside that archive, lock data and argv. Use Git `export-ignore` to omit
   private files. Myce refuses common credential files and arguments.

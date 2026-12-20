@@ -3,6 +3,7 @@ package author
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"debug/elf"
 	"debug/macho"
 	"encoding/binary"
@@ -170,20 +171,99 @@ func checkPortableArgs(cmd []string, inputs map[string]string) error {
 	return nil
 }
 
-var pythonImport = regexp.MustCompile(`(?m)^[\t ]*(?:from|import)[\t ]+([A-Za-z_][A-Za-z0-9_]*)`)
+var pythonImport = regexp.MustCompile(`(?m)^[\t ]*(from|import)[\t ]+([^;\r\n#]+)`)
+var pythonName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
+var pythonModule = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
+
+// Installed modules can come from the environment. For project modules,
+// check the committed tree so export-ignore cannot hide a missing entry.
+func (pl *plan) moduleFile(ctx context.Context, module string) (string, error) {
+	base := strings.ReplaceAll(module, ".", "/")
+	script, main, init := base+".py", base+"/__main__.py", base+"/__init__.py"
+	files, err := git(ctx, pl.root, "--literal-pathspecs", "ls-tree", "--name-only", "-z", pl.Source.Git,
+		"--", script, main, init).Output()
+	if err != nil {
+		return "", errors.New("cannot identify the committed Python module")
+	}
+	names := strings.Split(string(files), "\x00")
+	if slices.Contains(names, main) && (slices.Contains(names, init) || !slices.Contains(names, script)) {
+		return main, nil
+	}
+	if slices.Contains(names, script) {
+		return script, nil
+	}
+	return "", nil
+}
+
+// Stop at the interpreter entry point. Later arguments belong to the
+// program, and an unknown switch might consume the next argument.
+func (pl *plan) pythonSource(ctx context.Context, args []string, imports map[string]bool) (string, error) {
+	local := true
+	for len(args) > 0 {
+		arg := args[0]
+		args = args[1:]
+		if arg == "--" && len(args) > 0 {
+			return args[0], nil
+		}
+		if !strings.HasPrefix(arg, "-") {
+			return arg, nil
+		}
+		flags := arg[1:]
+		opt := strings.TrimLeft(flags, "bBdEiIOPqRsStuvx")
+		if strings.ContainsAny(strings.TrimSuffix(flags, opt), "IP") {
+			local = false // isolated or safe-path mode omits the working directory
+		}
+		switch {
+		case arg == "-":
+			return "", nil
+		case opt == "":
+			continue
+		case opt == "W" || opt == "X" || arg == "--check-hash-based-pycs":
+			if len(args) > 0 {
+				args = args[1:]
+			}
+		case opt[0] == 'W' || opt[0] == 'X':
+			continue
+		case opt[0] == 'm':
+			module := opt[1:]
+			if module == "" && len(args) > 0 {
+				module = args[0]
+			}
+			if !pythonModule.MatchString(module) {
+				return "", nil
+			}
+			imports[pythonName.FindString(module)] = true
+			if !local {
+				return "", nil
+			}
+			return pl.moduleFile(ctx, module)
+		default:
+			return "", nil
+		}
+	}
+	return "", nil
+}
 
 // Inspect the exact archive. Git export rules can omit a tracked file.
 // Never execute the command, source the environment or contact an external
 // dependency to discover a requirement.
-func (d *Discovery) inspect(s *spec, archive string) error {
+func (pl *plan) inspect(ctx context.Context, s *spec, archive string) error {
+	d := pl.discovery
 	cmd := s.Run.Command
 	direct := strings.ContainsAny(cmd[0], "/\\")
 	var name string
+	imports := map[string]bool{}
 	if direct {
 		name = cmd[0]
+	} else if cmd[0] == "python" || cmd[0] == "python3" {
+		var err error
+		name, err = pl.pythonSource(ctx, cmd[1:], imports)
+		if err != nil {
+			return err
+		}
 	} else if len(cmd) > 1 && !strings.HasPrefix(cmd[1], "-") {
 		switch cmd[0] {
-		case "python", "python3", "sh", "bash", "node":
+		case "sh", "bash", "node":
 			name = cmd[1]
 		}
 	}
@@ -230,7 +310,7 @@ func (d *Discovery) inspect(s *spec, archive string) error {
 			return fmt.Errorf("--input %s overlaps frozen source, choose a different destination", h.Name)
 		}
 		d.Observed.SourceFiles++
-		if args[h.Name] {
+		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)
 		}
 		if lock, ok := s.Environment.Files[h.Name]; ok {
@@ -278,11 +358,16 @@ func (d *Discovery) inspect(s *spec, archive string) error {
 			}
 		}
 		if strings.HasSuffix(name, ".py") {
-			imports := map[string]bool{}
-			for _, match := range pythonImport.FindAllSubmatch(data, -1) {
-				imports[string(match[1])] = true
+			for _, match := range pythonImport.FindAllStringSubmatch(string(data), -1) {
+				for item := range strings.SplitSeq(match[2], ",") {
+					if pkg := pythonName.FindString(strings.TrimSpace(item)); pkg != "" {
+						imports[pkg] = true
+					}
+					if match[1] == "from" {
+						break
+					}
+				}
 			}
-			d.Inferred.Imports = slices.Sorted(maps.Keys(imports))
 			d.Inferred.Network = d.Inferred.Network || bytes.Contains(data, []byte("https://")) || bytes.Contains(data, []byte("http://"))
 		}
 	}
@@ -300,6 +385,7 @@ func (d *Discovery) inspect(s *spec, archive string) error {
 			return err
 		}
 	}
+	d.Inferred.Imports = slices.Sorted(maps.Keys(imports))
 	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
 	return nil
 }
