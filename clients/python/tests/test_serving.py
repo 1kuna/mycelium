@@ -1022,6 +1022,12 @@ class QualificationTests(unittest.TestCase):
             with patch.dict(self.candidate, slots=2), self.assertRaisesRegex(ValueError, "parallelism"):
                 Engine(1, "key", "Chat", self.candidate, 1)
             engine = Engine(1, "key", "Chat", self.candidate, 1)
+            with patch.dict(self.candidate, window=262144), patch.dict(
+                    self.candidate["flags"], {"kv-unified-per-slot": 272000}):
+                Engine(1, "key", "Chat", self.candidate, 1)
+                self.candidate["flags"]["kv-unified-per-slot"] += 1
+                with self.assertRaisesRegex(ValueError, "window"):
+                    Engine(1, "key", "Chat", self.candidate, 1)
         bucket = self.manifest["workloads"]["long"]
         case = dict(messages=[], expected="needle", finish="stop")
         def check(delta, times=(1, 10001, 12001)):
@@ -1047,6 +1053,28 @@ class QualificationTests(unittest.TestCase):
             check(dict(tool_calls=[tool]))
         tool["function"]["arguments"] = '{"id":42}'
         self.assertEqual(check(dict(tool_calls=[tool]))["accepted_tokens"], 1)
+
+    def test_slot_headroom_is_measured_but_never_offered_to_the_caller(self):
+        from mycelium.gguf import Refusal
+        from mycelium.qualification import sidecar_command
+
+        self.candidate.update(slots=2)
+        flags = self.candidate["flags"]
+        flags.update({"cont-batching": True, "kv-unified-per-slot": 272256})
+        recipe = self.grid_recipe("padded")
+        self.store.approve_all("team", [recipe], self.store.generation)
+        classes = {("host", ("card",)): self.hardware}
+        route, = self.store.serving_routes("team", "Chat", 272000, classes, project="fixture")
+        self.assertEqual(route["window"], 272000)
+        with self.assertRaises(Refusal) as raised:
+            self.store.serving_routes("team", "Chat", 272001, classes, project="fixture")
+        self.assertEqual(raised.exception.details["max_context"], 272000)
+        command = route["job"]["run"]["sidecars"][0]["command"]
+        self.assertEqual(command[command.index("--ctx-size") + 1], "544512")
+        self.assertEqual(command[command.index("--kv-unified-per-slot") + 1], "272256")
+        for limit in (271999, 1048577, "272256", True):
+            with patch.dict(flags, {"kv-unified-per-slot": limit}), self.assertRaisesRegex(ValueError, "slot"):
+                sidecar_command(self.manifest, self.candidate)
 
     def test_saved_tuning_sweep(self):
         from mycelium.performance import screen

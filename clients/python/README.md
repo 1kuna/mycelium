@@ -37,6 +37,11 @@ Use one window per grid. The installed adapter uses `llama.cpp`,
 `gguf-v1`, one accelerator, full offload and a frozen source tar with
 `engine/binary`. Supply all effective flags. The launcher checks each
 candidate against the selected executable, argv and staged files.
+Set `window` to the usable token budget for each simultaneous request.
+If speculative decoding needs extra KV space, set `kv-unified` to true
+and `kv-unified-per-slot` to the larger physical capacity within native
+context. The grid measures memory at that capacity and checks retrieval
+at the promised window. Only the tested window is offered to clients.
 
 The plan supplies the following inputs.
 

@@ -330,11 +330,21 @@ def _artifact_pins(manifest, candidate):
     return pins
 
 
+def _slot_context(candidate):
+    """Physical KV capacity. A speculative decoder may need room beyond the last promised token."""
+    return candidate["flags"].get("kv-unified-per-slot", candidate["window"])
+
+
 def _arguments(manifest: dict, candidate: dict, port: str) -> dict[str, list[str]]:
     """The direct GGUF adapter owns every option spelling and its position."""
     target = manifest["target"]
     if target["adapters"] or target["processors"]:
         raise ValueError("unverified adapters or processors")
+    flags = candidate["flags"]
+    capacity = _slot_context(candidate)
+    if (type(capacity) is not int or not candidate["window"] <= capacity <= target["native_window"]
+            or (capacity != candidate["window"] and flags.get("kv-unified") is not True)):
+        raise ValueError("expected a unified slot covering the tested window within native context")
     sources = _sources(manifest, candidate)
     args = {
         "engine.binary": ["engine/binary"],
@@ -344,7 +354,7 @@ def _arguments(manifest: dict, candidate: dict, port: str) -> dict[str, list[str
         "port": ["--port", port],
         "api-key-file": ["--api-key-file", "relay.key"],
         "slots": ["--parallel", str(candidate["slots"])],
-        "window": ["--ctx-size", str(candidate["window"] * candidate["slots"])],
+        "window": ["--ctx-size", str(capacity * candidate["slots"])],
         "kv_k": ["-ctk", candidate["kv_k"]],
         "kv_v": ["-ctv", candidate["kv_v"]],
         "batch": ["--batch-size", str(candidate["batch"])],
@@ -367,9 +377,8 @@ def _arguments(manifest: dict, candidate: dict, port: str) -> dict[str, list[str
     values = {"fit", "flash-attn", "load-mode", "lazy-mode", "threads-http", "threads-batch",
               "spec-draft-threads", "spec-draft-threads-batch", "cache-ram", "ctx-checkpoints",
               "reasoning-format", "kv-unified-per-slot"}
-    flags = candidate["flags"]
-    if flags.get("fit") != "off" or flags.get("kv-unified-per-slot", candidate["window"]) != candidate["window"]:
-        raise ValueError("expected fit off and matching kv-unified-per-slot")
+    if flags.get("fit") != "off":
+        raise ValueError("expected fit off")
     for name, value in sorted(flags.items()):
         if name in switches and type(value) is bool:
             option = [("--" if value else "--no-") + name]
@@ -464,7 +473,7 @@ def _bounded_slots(candidate):
     flags = candidate["flags"]
     return candidate["slots"] == 1 or (flags.get("kv-unified") is True
                                       and flags.get("cont-batching") is True
-                                      and flags.get("kv-unified-per-slot") == candidate["window"])
+                                      and "kv-unified-per-slot" in flags)
 
 
 def _serving_job(project, manifest, candidate, record, launch):

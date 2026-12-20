@@ -4,7 +4,7 @@ import json
 from time import monotonic_ns
 
 from .performance import prompt_bytes
-from .qualification import _match, _parse, _positive, digest
+from .qualification import _match, _parse, _positive, _slot_context, digest
 
 
 BACKENDS = ("cuda", "metal", "xpu")
@@ -90,9 +90,10 @@ class Engine:
         self.headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
         models = self._get("/v1/models")["data"]
         props = self._get("/props")
+        capacity = _slot_context(candidate)
         if (len(models) != 1 or models[0]["id"] != model
-                or models[0]["meta"]["n_ctx"] != candidate["window"]
-                or models[0]["meta"]["n_ctx_train"] < candidate["window"]
+                or models[0]["meta"]["n_ctx"] != capacity
+                or models[0]["meta"]["n_ctx_train"] < capacity
                 or props["total_slots"] != candidate["slots"]):
             raise ValueError("wrong model, window or parallelism")
         self.draft = candidate["draft"] is not None
