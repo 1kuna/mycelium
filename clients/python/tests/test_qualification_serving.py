@@ -1,0 +1,147 @@
+"""Select and stage from sealed qualification grids without GPU or queue access."""
+from copy import deepcopy
+import unittest
+from unittest.mock import patch
+
+import test_serving
+from mycelium.client import _normalize
+from mycelium.gguf import Refusal
+from mycelium.qualification import digest, sidecar_command
+from mycelium.qualification_run import _aggregate
+
+
+class ApprovedServingTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = test_serving.QualificationTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.store = self.fixture.store
+        self.client = self.fixture.client
+        self.fixture.candidate.update(slots=2)
+        self.fixture.candidate["flags"].update({"cont-batching": True, "kv-unified-per-slot": 272000})
+        original_plan = self.fixture.plan
+
+        def wide_plan():
+            plan = original_plan()
+            plan["policy"]["limits"]["combined_bytes"] = 2 << 30
+            self.fixture.manifest["policy"] = digest(plan["policy"])
+            return plan
+
+        with patch.object(self.fixture, "plan", wide_plan):
+            self.wide = self.fixture.grid_recipe("wide", peak_bytes=2 << 30)
+        self.fixture.candidate.update(slots=1, draft=None)
+        self.fixture.job_id = "narrow-eval"
+
+        def slower_cold_load(manifest, candidate, hardware, policy, rounds):
+            for row in rounds:
+                row["load_us"] = 850
+            return _aggregate(manifest, candidate, hardware, policy, rounds)
+
+        with patch("mycelium.qualification_run._aggregate", slower_cold_load):
+            self.narrow = self.fixture.grid_recipe("narrow")
+        self.fixture.job_id = "peer-eval"
+        self.peer = self.fixture.grid_recipe("peer", machine="peer")
+        self.classes = {("host", ("card",)): self.fixture.hardware}
+        self.machines = self.client.status.return_value["machines"]
+        self.machines[0].update(lending=True, sample=dict(free_cpus=2, pools=[
+            dict(pool="ram", free_bytes=4 << 30, capacity_bytes=64 << 30, interactive_reserve_bytes=1 << 30)
+        ]))
+        self.machines.append(dict(deepcopy(self.machines[0]), id="peer"))
+        devices = self.machines[0]["inventory"]["devices"]
+        devices.append(dict(devices[0], id="cuda:1", fingerprint="spare"))
+        self.classes[("host", ("spare",))] = self.fixture.hardware
+        self.store.approve_all("team", [self.narrow, self.wide, self.peer], self.store.generation)
+
+    def select(self, **kwargs):
+        request = dict(scope="team", model="Chat", context=262144, classes=self.classes, project="fixture")
+        return self.store.serving_routes(**dict(request, **kwargs))
+
+    def assert_refused(self, code, **kwargs):
+        with self.assertRaises(Refusal) as caught:
+            self.select(**kwargs)
+        self.assertEqual(caught.exception.details["code"], code)
+        return caught.exception.details
+
+    def test_rank_stage_and_pin_qualified_candidate(self):
+        self.client.status.reset_mock()
+        wide, peer = self.select()
+        self.client.status.assert_called_once_with(sections="machines")
+        self.assertEqual([(r["machine"], r["device"], r["recipe"]) for r in (wide, peer)],
+                         [("worker", "cuda:0", self.wide), ("peer", "cuda:0", self.peer)])
+        record = self.store.read(self.wide)
+        candidate, = record["manifest"]["candidates"]
+        sidecar, = wide["job"]["run"]["sidecars"]
+        self.assertEqual(sidecar["command"], sidecar_command(record["manifest"], candidate))
+        self.assertEqual(wide["target"], digest(record["manifest"]["target"]))
+        self.assertEqual(wide["window"], 272000)
+        self.assertEqual(wide["cost"]["load_us"]["median"], 150)
+        self.assertEqual(wide["cost"]["prefill_us"]["median"], 10)
+        self.assertEqual(wide["cost"]["decode_us"]["median"], 20)
+        self.assertGreaterEqual(wide["cost"]["prompt_tokens"]["median"], 262144)
+        self.assertEqual(self.select(concurrency=2)[0]["cost"]["occupancy"], 2)
+        job = _normalize(wide["job"])
+        self.assertEqual(job["class"], "interactive")
+        self.assertTrue(job["exclusive_device"] and job["prepare_source"] and job["preemptible"])
+        self.assertEqual(job["allowed_machines"], ["worker"])
+        self.assertEqual(job["needs"]["gpu"], {"devices": ["cuda:0"]})
+        self.assertEqual(job["needs"]["min_host_memory_gb"], 2)
+        self.assertEqual(job["needs"]["min_device_memory_gb"], 0)
+        self.assertEqual(job["disk"]["min_scratch_bytes"], 5)
+
+        paths = {sha: sha for sha in wide["artifacts"].values()}
+        with self.assertRaisesRegex(ValueError, "missing local qualified artifact"):
+            self.store.stage_serving_artifacts(wide, {})
+        self.client.upload_file.assert_not_called()
+        self.client.upload_file.side_effect = lambda sha, **_: dict(sha256=sha, size_bytes=100)
+        staged = self.store.stage_serving_artifacts(wide, paths)
+        self.assertEqual({name: ref["sha256"] for name, ref in staged["files"].items()}, wide["artifacts"])
+        self.assertEqual(staged["files"][".myce-source.tar"]["sha256"], candidate["engine"]["environment"])
+        self.assertIn("draft/Draft-BF16.gguf", staged["files"])
+        self.assertEqual(len([name for name in staged["files"] if name.startswith("target/")]), 3)
+        self.assertNotIn("relay.key", staged["files"])
+        self.assertEqual(self.select(expected=wide), [wide])
+        self.client.upload_file.assert_called_with(paths[wide["artifacts"]["draft/Draft-BF16.gguf"]],
+                                                   project="fixture", class_="interactive")
+        self.client.upload_file.side_effect = None
+        self.client.upload_file.return_value = dict(sha256=digest("replacement"), size_bytes=100)
+        with self.assertRaisesRegex(ValueError, "sha256"):
+            self.store.stage_serving_artifacts(wide, paths)
+        self.client.submit.assert_not_called()
+
+    def test_availability_drift_and_generation(self):
+        wide, _ = self.select()
+        worker = self.machines[0]
+        pool = worker["sample"]["pools"][0]
+        pool["free_bytes"] = 2 << 30
+        routes = self.select()
+        self.assertEqual({route["recipe"] for route in routes}, {self.narrow, self.peer})
+        self.assertEqual(routes[0]["recipe"], self.peer)
+        self.assertGreater(routes[1]["cost"]["estimate_us"], routes[0]["cost"]["estimate_us"])
+        self.assertFalse(self.select(expected=wide)[0]["availability"]["ready"])
+        worker["running"] = [{"Devices": ["cuda:0"]}]
+        self.assertEqual(self.select()[0]["recipe"], self.peer)
+        busy, = self.select(allowed_machines={"worker"})
+        self.assertEqual(busy["availability"]["reason"], "device already holds an attempt")
+        worker["devices_off"] = {"cuda:0": "maintenance"}
+        self.assertIn("off", self.select(expected=wide)[0]["availability"]["reason"])
+
+        self.assert_refused("model_not_found", model="chat")
+        self.assert_refused("model_not_found", scope="other")
+        self.assertEqual(self.assert_refused("no_qualified_recipe", context=272001)["max_context"], 272000)
+        self.assert_refused("no_qualified_recipe", concurrency=3)
+        self.assert_refused("model_not_loaded", allowed_machines=set())
+        self.assert_refused("model_not_loaded", classes={("host", ("card",)): dict(self.fixture.hardware, driver="drift")})
+        worker["inventory"]["devices"][0]["fingerprint"] = "drift"
+        self.assert_refused("stale_qualification", expected=wide)
+        self.assertEqual([r["recipe"] for r in self.select()], [self.peer])
+        worker["inventory"]["devices"][0]["fingerprint"] = "card"
+        status = self.client.status.return_value
+
+        def revoke_during_snapshot(**_):
+            self.store.revoke(self.wide)
+            return status
+
+        with patch.object(self.client.status, "side_effect", revoke_during_snapshot):
+            self.assert_refused("stale_qualification", expected=wide)
+        self.assert_refused("stale_qualification", expected=wide)
+        self.assertEqual({route["recipe"] for route in self.select()}, {self.narrow, self.peer})

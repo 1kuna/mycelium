@@ -10,6 +10,7 @@ archival only. Publication requires the complete operator grid.
 """
 from collections.abc import Callable
 from contextlib import contextmanager
+from copy import deepcopy
 import fcntl
 import hashlib
 import json
@@ -20,7 +21,7 @@ import re
 from typing import Any
 
 from .checkpoint import _atomic_local
-from .gguf import check_shards, pool_room
+from .gguf import Refusal, check_shards, pool_room
 
 
 # Earlier grids lack synchronized, launcher-witnessed cold starts.
@@ -305,6 +306,15 @@ def _sources(manifest: dict, candidate: dict) -> dict:
     return sources
 
 
+def _artifact_pins(manifest, candidate):
+    engine = candidate["engine"]
+    pins = {".myce-source.tar": engine["environment"], "engine/archive": engine["archive"]}
+    for role, source in _sources(manifest, candidate).items():
+        for part in source["files"]:
+            pins[f"{role}/{part['name']}"] = part["sha256"]
+    return pins
+
+
 def _arguments(manifest: dict, candidate: dict, port: str) -> dict[str, list[str]]:
     """The direct GGUF adapter owns every option spelling and its position."""
     target = manifest["target"]
@@ -433,6 +443,77 @@ def _queue_peaks(job: dict, allocation: dict, hardware: dict, limits: dict) -> d
         if not 0 < peaks[pool] <= limits[field]:
             raise ValueError(f"missing or uncovered queue peak for {pool}")
     return peaks
+
+
+def _bounded_slots(candidate):
+    flags = candidate["flags"]
+    return candidate["slots"] == 1 or (flags.get("kv-unified") is True
+                                      and flags.get("cont-batching") is True
+                                      and flags.get("kv-unified-per-slot") == candidate["window"])
+
+
+def _serving_job(project, manifest, candidate, record, launch):
+    hardware, limits = record["execution"], record["report"]["limits"]
+    machine, device = launch["allocation"]["machine"], launch["allocation"]["devices"][0]
+    host = limits.get("combined_bytes", limits.get("host_bytes")) / 2**30
+    card = limits.get("device_bytes", 0) / 2**30
+    cap = record["receipt"]["policy"]["limits"]
+    load_us = max(p["load_us"]["high"] + p["preparation_us"]["high"] for p in record["report"]["curves"])
+    timeout = max(60, math.ceil(load_us / 10**6))
+    reason = "architecture: witnessed engine on this machine and device"
+    return {
+        "name": "qualified-serving", "class": "interactive", "project": project,
+        "preemptible": True, "isolation": "sandboxed", "exclusive_device": True, "logs": "none",
+        "prepare_source": True, "allowed_machines": [machine],
+        "requirement_reasons": {"host": reason, "device": reason},
+        "targets": [dict(os=hardware["os"], arch=hardware["arch"], platform=hardware["backend"])],
+        "needs": dict(platform=[hardware["backend"]], network=True, cpu_cores=limits["cores"],
+                      min_cpu_cores=limits["cores"], gpu=dict(devices=[device]),
+                      memory_gb=card, min_device_memory_gb=card,
+                      host_memory_gb=host, min_host_memory_gb=host),
+        "memory_limit_gb": cap.get("combined_bytes", cap.get("host_bytes")) / 2**30,
+        "disk": dict(min_scratch_bytes=limits["scratch_bytes"]),
+        "run": {"command": ["python3"], "sidecars": [
+            dict(name="engine", port=0, command=sidecar_command(manifest, candidate),
+                 readiness=dict(path="/health", timeout=f"{timeout}s"))]},
+    }
+
+
+def _serving_cost(record, context, concurrency):
+    points = record["report"]["curves"]
+    cold = next(p for p in points if p["mode"] == "cold" and p["replicas"] == 1 and not p["competitor"])
+    # Use the closest tested context that covers this request. These are
+    # measured workload proxies. The gateway can model the actual turn later.
+    warm = min((p for p in points if p["mode"] == "warm" and p["replicas"] == 1
+                and not p["competitor"] and p["occupancy"] == concurrency
+                and p["prompt_tokens"]["median"] + p["output_tokens"]["median"] >= context),
+               key=lambda p: (p["prompt_tokens"]["median"] + p["output_tokens"]["median"], p["workload"]))
+    cost = {key: warm[key] for key in ("workload", "features", "occupancy", "prompt_tokens", "output_tokens",
+                                       "prefill_us", "decode_us", "first_us", "elapsed_us")}
+    cost.update({key: cold[key] for key in ("load_us", "preparation_us", "staging_us", "build_us")})
+    cost["estimate_us"] = sum(cost[key]["median"] for key in ("load_us", "preparation_us", "elapsed_us"))
+    return cost
+
+
+def _serving_availability(worker, device, limits):
+    sample = worker.get("sample") or {}
+    room = pool_room(sample)
+    if worker.get("disabled") or not worker.get("lending") or (worker.get("devices_off") or {}).get(device):
+        reason = "worker or device is off or not lending"
+    elif any(device in (attempt.get("Devices") or []) for attempt in worker.get("running") or []):
+        reason = "device already holds an attempt"
+    elif sample.get("disk_stale") or any(
+            volume.get("state_root") and volume.get("room_bytes", 0) < limits["scratch_bytes"]
+            for volume in sample.get("disk") or []):
+        reason = "worker disk reading is stale or has insufficient scratch room"
+    elif sample.get("free_cpus", 0) < limits["cores"]:
+        reason = "waiting for measured CPU requirement"
+    elif (room.get("ram", 0) < limits.get("combined_bytes", limits.get("host_bytes"))
+          or room.get(device, 0) < limits.get("device_bytes", 0)):
+        reason = "waiting for fresh memory headroom above worker reserves"
+    else:
+        reason = None
+    return dict(ready=reason is None, reason=reason, room_bytes=room, free_cores=sample.get("free_cpus", 0))
 
 
 class QualificationStore:
@@ -734,19 +815,121 @@ class QualificationStore:
         machines = self.client.status(sections="machines")["machines"]
         return self._eligible(scope, model, classes, machines)
 
+    def _current_placement(self, launch, classes, machines):
+        try:
+            _, current = self._execution_class(launch["allocation"], classes, machines)
+        except ValueError:
+            return None
+        if all(current[key] == launch[key] for key in ("inventory", "device_fingerprints", "execution")):
+            return current
+        return None
+
     def _eligible(self, scope, model, classes, machines):
         generation, recipes = self.active(scope, model)
         eligible = {}
         for recipe, record in recipes.items():
             launch = record["receipt"]["rounds"][0]["engines"][0]["launch"]
-            try:
-                hardware, current = self._execution_class(launch["allocation"], classes, machines)
-            except ValueError:
-                continue
-            if (hardware == record["execution"] and current["inventory"] == launch["inventory"]
-                    and current["device_fingerprints"] == launch["device_fingerprints"]):
+            if self._current_placement(launch, classes, machines):
                 eligible[recipe] = record
         return generation, eligible
+
+    def serving_routes(self, scope, model, context, classes, *, project, concurrency=1,
+                       allowed_machines=None, expected=None):
+        """Rank one model recipe per witnessed card. Availability is advisory.
+
+        classes maps (inventory fingerprint, ordered device fingerprints) to a
+        freshly probed execution class. Project and scope come from the caller's
+        authorization. Pass a previous route as expected to recheck that exact
+        approval and placement on a new queue snapshot without substituting.
+        """
+        request = dict(scope=scope, model=model, context=context, project=project, concurrency=concurrency)
+        _strings(request, "scope model project")
+        _positive(request, "context concurrency")
+        allowed = None if allowed_machines is None else set(allowed_machines)
+        generation, recipes = self.active(scope, model)
+        stale = "qualification changed, select an approved route again"
+        if expected is not None:
+            if (expected["generation"] != generation or expected["request"] != request
+                    or expected["recipe"] not in recipes):
+                raise Refusal(409, "stale_qualification", stale)
+            recipe = expected["recipe"]
+            recipes = {recipe: recipes[recipe]}
+        if not recipes:
+            raise Refusal(404, "model_not_found", "no approved recipe for this model in this scope")
+
+        machines = self.client.status(sections="machines")["machines"]
+        workers = {worker["id"]: worker for worker in machines}
+        choices = []
+        max_context = 0
+        max_slots = 0
+        for recipe, record in recipes.items():
+            manifest, report = record["manifest"], record["report"]
+            candidate = next(c for c in manifest["candidates"] if digest(c) == report["candidate"])
+            if candidate["cards"] != 1 or not _bounded_slots(candidate):
+                continue
+            max_context = max(max_context, candidate["window"])
+            if candidate["window"] < context:
+                continue
+            max_slots = max(max_slots, candidate["slots"])
+            if candidate["slots"] < concurrency:
+                continue
+            launch = record["receipt"]["rounds"][0]["engines"][0]["launch"]
+            allocation = launch["allocation"]
+            machine, (device,) = allocation["machine"], allocation["devices"]
+            if allowed is not None and machine not in allowed:
+                continue
+            current = self._current_placement(launch, classes, machines)
+            if current is None:
+                continue
+            choices.append(dict(
+                request=request, generation=generation, recipe=recipe, machine=machine, device=device,
+                **current, window=candidate["window"], slots=candidate["slots"], target=candidate["target"],
+                engine=candidate["engine"], sources=_sources(manifest, candidate), limits=report["limits"],
+                cost=_serving_cost(record, context, concurrency),
+                availability=_serving_availability(workers[machine], device, report["limits"]),
+                artifacts=_artifact_pins(manifest, candidate),
+                job=_serving_job(project, manifest, candidate, record, launch),
+            ))
+
+        if self.generation != generation:
+            raise Refusal(409, "stale_qualification", stale)
+        if expected is not None:
+            if not choices or any(choices[0][key] != expected[key] for key in
+                                  ("machine", "device", "inventory", "device_fingerprints", "execution",
+                                   "artifacts", "job")):
+                raise Refusal(409, "stale_qualification", stale)
+            return choices
+        if not max_context or max_context < context or max_slots < concurrency:
+            raise Refusal(409, "no_qualified_recipe", "approve a launchable recipe covering this context and occupancy",
+                          max_context=max_context, available=max_slots)
+        if not choices:
+            raise Refusal(409, "model_not_loaded",
+                          "no current approved placement, refresh the execution probes or qualify an allowed card",
+                          max_context=max_context, available=0)
+
+        ranked = {}
+        for route in sorted(choices, key=lambda r: (not r["availability"]["ready"], r["cost"]["estimate_us"],
+                                                     r["cost"]["first_us"]["median"], -r["slots"], r["recipe"])):
+            ranked.setdefault((route["machine"], route["device"]), route)
+        return list(ranked.values())
+
+    def stage_serving_artifacts(self, route, artifacts):
+        """Stage a trusted selection using local paths keyed by artifact SHA-256."""
+        job = deepcopy(route["job"])
+        pins = route["artifacts"]
+        if self.generation != route["generation"]:
+            raise Refusal(409, "stale_qualification", "qualification changed, select an approved route again")
+        for name, sha in pins.items():
+            if sha not in artifacts:
+                raise ValueError(f"missing local qualified artifact {name} ({sha})")
+        job["files"] = {}
+        for name, sha in pins.items():
+            ref = self.client.upload_file(artifacts[sha], project=job["project"], class_="interactive")
+            _match(f"{name}.sha256", ref["sha256"], sha)
+            job["files"][name] = ref
+        if self.generation != route["generation"]:
+            raise Refusal(409, "stale_qualification", "qualification changed during staging")
+        return job
 
     def slot_plan(self, scope, model, classes, window, draft_method):
         """Preview one whole, approved engine per lender on a single snapshot."""
@@ -766,9 +949,7 @@ class QualificationStore:
             candidate = next(c for c in record["manifest"]["candidates"] if digest(c) == report["candidate"])
             if candidate["window"] != window or (candidate["draft"] or {}).get("method") != draft_method:
                 continue
-            flags = candidate["flags"]
-            if candidate["slots"] > 1 and not (flags.get("kv-unified") and flags.get("cont-batching")
-                                               and flags.get("kv-unified-per-slot") == window):
+            if not _bounded_slots(candidate):
                 continue
             sample = worker.get("sample") or {}
             limits = report["limits"]

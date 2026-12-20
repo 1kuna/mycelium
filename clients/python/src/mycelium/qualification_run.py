@@ -15,9 +15,9 @@ from threading import Event
 
 from .client import Client
 from .performance import summarize
-from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _canonical, _design_cells, _execution,
-                            _fields, _match, _memory_fields, _parse, _positive, _queue_peaks,
-                            _sources, _verify_launch, digest, parse_manifest, sidecar_command)
+from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _artifact_pins, _canonical, _design_cells,
+                            _execution, _fields, _match, _memory_fields, _parse, _positive, _queue_peaks,
+                            _verify_launch, digest, parse_manifest, sidecar_command)
 from .qualification_gguf import Engine, check_phases, check_suite, micros
 
 
@@ -37,11 +37,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1]))) as conn:
 
 
 def _stage(client, plan, manifest, candidate):
-    pins = {".myce-source.tar": candidate["engine"]["environment"],
-            "engine/archive": candidate["engine"]["archive"]}
-    for role, source in _sources(manifest, candidate).items():
-        for part in source["files"]:
-            pins[role + "/" + part["name"]] = part["sha256"]
+    pins = _artifact_pins(manifest, candidate)
     key = Path(plan["key"]).read_bytes()
     if not key.strip():
         raise ValueError("empty engine credential")
