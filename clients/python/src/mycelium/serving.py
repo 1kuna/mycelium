@@ -214,9 +214,11 @@ class WorkflowDemand:
         if lease and child and lease.get("child") != child:
             self.update(key, dict(lease, child=child))
 
-    def move(self, old, new):
+    def move(self, old, new, *, joining=()):
         leases = self.state.workflow_leases
-        moved = {key: dict(lease, child=new) for key, lease in leases.items() if lease.get("child") == old}
+        moved = {key: dict(lease, child=new) for key, lease in leases.items()
+                 if (key in joining or old is not None and lease.get("child") == old)
+                 and lease["model"] == self.model and lease["used"] and lease["until"] > self.clock()}
         if moved:
             self.state.save(workflow_leases={**leases, **moved})
 
@@ -1137,11 +1139,13 @@ async def request_turn_capacity(pools, lock, load, workflow):
         if any(pool.closing for pool in pools) or (workflow is not None and not pools[0].workflows.lease(workflow)):
             return
         await request_capacity(pools, load, chat=workflow is None)
-        if workflow is not None:
-            demand = pools[0].workflows
-            children = [child for pool in pools for child in sorted(pool.published)]
-            if children and demand.child(workflow) not in children:
-                demand.bind(workflow, children[0])
+        # Every backend in a fixed deployment offers the same context.
+        # Include workflows that arrived while a chat request held the lock.
+        demand = pools[0].workflows
+        children = [child for pool in pools for child in sorted(pool.published)]
+        if children:
+            joining = {key for key, lease in demand.state.workflow_leases.items() if lease.get("child") not in children}
+            demand.move(None, children[0], joining=joining)
 
 
 async def serve(request, body, pools, lock, load=None):

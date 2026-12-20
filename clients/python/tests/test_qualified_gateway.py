@@ -230,6 +230,9 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.jobs["child-2"]["session"] = "different-session"
                 self.assertEqual((await self.chat(http, headers=pinned)).status, 409)
                 self.assertEqual((await self.status(http))[0]["resident_allocation"], None)
+                with self.assertRaises(WSServerHandshakeError) as ended:
+                    await http.ws_connect("/replica/child-2/1", headers=self.worker_headers(gateway, "child-2"))
+                self.assertEqual(ended.exception.status, 410)
 
     async def test_retry_requires_the_present_launch_on_both_connections(self):
         async with self.server() as (gateway, http):
@@ -246,6 +249,11 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.launch(gateway, http, child)).status, 204)
             async with self.worker(gateway, http, child):
                 self.assertIsNotNone((await self.status(http))[0]["resident_allocation"])
+                # The inventory can see exit before the queue commits a
+                # completion. No child retirement may survive this gap.
+                run["Exited"] = True
+                self.assertIsNone((await self.status(http))[0]["resident_allocation"])
+                self.assertFalse(gateway.pools()[0].state.retiring)
                 worker["running"].clear()
                 self.run_job(child)
                 self.assertIsNone((await self.status(http))[0]["resident_allocation"])
@@ -464,6 +472,50 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                     async with self.worker(gateway, http, winner):
                         self.assertEqual((await self.chat(http)).status, 200)
                     await next(pool for pool in gateway.pools() if winner in pool.published).retire(winner)
+
+    async def test_requeued_grant_can_use_spare_without_withdrawing_previous_attempt(self):
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.jobs["child-1"]["state"] = "queued"
+            self.machines[0]["running"].clear()
+            self.machines[0]["sample"]["free_cpus"] = 0
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.client.withdraw_replica.assert_not_called()
+            self.assertEqual(self.jobs["child-1"]["state"], "queued")
+            self.assertEqual(self.jobs["child-2"]["machine"], "peer")
+            self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+            async with self.worker(gateway, http, "child-2"):
+                self.assertEqual((await self.chat(http)).status, 200)
+
+    async def test_workflow_joins_chat_before_publication(self):
+        staged = asyncio.Event()
+        proceed = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def upload(*args, **kwargs):
+            loop.call_soon_threadsafe(staged.set)
+            if not proceed.wait(3):
+                raise RuntimeError("test staging gate timed out")
+            return self.upload(*args, **kwargs)
+
+        self.client.upload_file.side_effect = upload
+        async with self.server() as (gateway, http):
+            scope = await (await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).json()
+            scoped = dict(AUTH, **{WORKFLOW_HEADER: scope["id"]})
+            turn = asyncio.create_task(self.chat(http))
+            try:
+                await asyncio.wait_for(staged.wait(), 2)
+                self.assertEqual((await self.chat(http, headers=scoped)).status, 503)
+            finally:
+                proceed.set()
+            self.assertEqual((await turn).status, 503)
+            self.assertEqual(len(self.submissions), 1)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                drain = dict(model="Chat", engine="child-1", only_if_idle=True)
+                response = await http.post("/v1/drain", headers=AUTH, json=drain)
+                self.assertEqual((await response.json())["error"]["code"], "engine_not_idle")
+                self.assertEqual((await self.chat(http, headers=scoped)).status, 200)
 
     async def test_workflow_load_outlives_disconnected_turn_and_uses_one_queue_key(self):
         staged = asyncio.Event()

@@ -8,7 +8,7 @@ import signal
 import ssl
 import sys
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSServerHandshakeError, WSMsgType
 
 
 def gateway_tls(chain):
@@ -244,6 +244,9 @@ async def main(origin, *, qualified=False):
                     connecting = False
                     delay = 0.25
                     await relay(session, ws, engine, headers, stopping, qualified=qualified)
+            except WSServerHandshakeError as exc:
+                if qualified and exc.status == 410:
+                    raise RuntimeError("the qualified engine's launch session ended") from None
             except (ClientError, OSError, asyncio.TimeoutError):
                 pass
             except asyncio.CancelledError:

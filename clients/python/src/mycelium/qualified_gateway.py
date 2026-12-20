@@ -1,6 +1,6 @@
 """Serve exact models from an operator's approved qualification store."""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import hmac
 from pathlib import Path
@@ -9,7 +9,7 @@ import time
 
 from aiohttp import web
 
-from .client import APIError, ModelNotLoadedError
+from .client import ModelNotLoadedError
 from .gguf import Refusal
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
 from .serving import (
@@ -103,6 +103,11 @@ class QualifiedPool(Gateway):
         async def verify(child, attempt, current):
             custody = await asyncio.to_thread(self.verify_attempt, child, attempt, current)
             self.verify_presenter(request, custody)
+            launch = self.state.deployment.get("launch")
+            if launch and launch[:2] == [child, attempt] and launch != custody:
+                # This authenticated engine can no longer prove the session
+                # it started under. Only its own relay should exit.
+                raise web.HTTPGone()
             self.check_connection(child, custody)
             return lambda: self.check_connection(child, custody)
 
@@ -117,39 +122,8 @@ class QualifiedPool(Gateway):
             self.fence(self.published.copy())
             self.wake.set()
 
-    async def reject_attempt(self, child, attempt, replica=None):
-        # The queue may have regranted the same child between our job and
-        # inventory reads. A stale socket must never retire the new launch.
-        current = await asyncio.to_thread(self.client.get, child)
-        if self.connected.get(child) is not replica:
-            return
-        launch = self.state.deployment.get("launch")
-        if (current["state"] == "running" and current["attempt"] == attempt
-                and launch and launch[:2] == [child, attempt]):
-            self.fence([child])
-            self.wake.set()
-        elif replica:
-            replica.drain_started.set()
-            if not replica.active:
-                await replica.ws.close()
-
     async def expire(self, *, restoring=False):
         await self.check_route()
-        for child in self.published - self.connected.keys():
-            previous = self.state.deployment.get("launch")
-            if not previous or previous[0] != child:
-                continue
-            try:
-                current = await asyncio.to_thread(self.client.get, child)
-                if current["state"] == "running" and current["attempt"] == previous[1]:
-                    custody = await asyncio.to_thread(self.verify_attempt, child, previous[1], current)
-                    self.check_connection(child, custody)
-            except Refusal:
-                await self.reject_attempt(child, previous[1])
-            except APIError as exc:
-                if exc.status != 404:
-                    raise
-                # The ordinary finished check below drops expired jobs.
         # Fencing closes admission at once. A previously accepted turn can
         # finish before the normal queue release.
         if any(r.active for child, r in self.connected.items() if child in self.state.retiring):
@@ -171,8 +145,15 @@ def custody_changed():
 @dataclass
 class Load:
     route: dict
-    chat: bool
     queued: tuple[QualifiedPool, str] | None = None
+    workflows: set[str] = field(default_factory=set)
+    chat: bool = False
+
+    def join(self, workflow):
+        if workflow is None:
+            self.chat = True
+        else:
+            self.workflows.add(workflow)
 
 
 class QualifiedGateway:
@@ -352,7 +333,13 @@ class QualifiedGateway:
                 custody = await asyncio.to_thread(pool.verify_attempt, child, replica.attempt)
                 pool.check_connection(child, custody)
             except Refusal:
-                await pool.reject_attempt(child, replica.attempt, replica)
+                # An exiting attempt and a regrant can overlap in these
+                # snapshots. Retire just the socket. Only route revocation
+                # applies to the whole job, including future attempts.
+                replica.drain_started.set()
+                if not replica.active:
+                    await replica.ws.close()
+                await pool.check_route()
             else:
                 verified.append((pool, child, replica))
         generation = self.store.generation if verified else None
@@ -375,7 +362,7 @@ class QualifiedGateway:
                      relay_key, qualified=True)
 
     def wanted(self, load, demand):
-        return (not self.closing and (load.chat or demand.active())
+        return (not self.closing and (load.chat or any(demand.lease(key) for key in load.workflows))
                 and self.store.generation == load.route["generation"]
                 and not any(pool.reload_held() for pool in self.pools(demand.model)))
 
@@ -407,7 +394,7 @@ class QualifiedGateway:
             pool.launchable.clear()
             return pool
 
-    async def publish_load(self, load, pool, key, workflow):
+    async def publish_load(self, load, pool, key):
         child, = pool.sets[key]
         current = await asyncio.to_thread(self.client.get, child)
         if current["state"] == "running":
@@ -430,10 +417,7 @@ class QualifiedGateway:
                 if not await previous.withdraw(original) or not self.wanted(load, demand):
                     return
             pool.publish(key, chat=load.chat)
-            if load.queued:
-                demand.move(original, child)
-            if workflow is not None:
-                demand.bind(workflow, child)
+            demand.move(load.queued[1] if load.queued else None, child, joining=load.workflows)
 
     async def start(self, load, workflow, *, queue, wait_if_busy, idle):
         pool = await self.stage_pool(load, workflow, idle)
@@ -450,7 +434,7 @@ class QualifiedGateway:
                 if not self.wanted(load, pool.workflows):
                     return
                 key = await pool.submit_set(pool.job, 1, queue=True)
-            await self.publish_load(load, pool, key, workflow)
+            await self.publish_load(load, pool, key)
         finally:
             # A positive journal entry is the publication point. A retry of
             # the workflow binding must leave that child available.
@@ -463,7 +447,8 @@ class QualifiedGateway:
 
     def spawn(self, route, workflow, *, queue, wait_if_busy=False, queued=None, idle=None):
         card = route["machine"], route["device"]
-        load = Load(route, chat=workflow is None, queued=queued)
+        load = Load(route, queued=queued)
+        load.join(workflow)
 
         async def run():
             try:
@@ -483,9 +468,10 @@ class QualifiedGateway:
     async def capacity(self, model, context, demand, workflow, compatible):
         for load, _ in self.pending.values():
             if load.route["request"]["model"] == model and load.route["window"] >= context:
-                load.chat |= workflow is None
+                load.join(workflow)
                 return
         queued = None
+        movable = False
         for pool in compatible:
             if not pool.published - pool.live().keys():
                 continue
@@ -499,10 +485,11 @@ class QualifiedGateway:
                 pool.state.save(workflow_only=pool.state.workflow_only - {child},
                                 activity={**pool.state.activity, child: pool.clock()})
             current = await asyncio.to_thread(self.client.get, child)
-            if current["state"] != "queued" or current.get("attempt") or pool.connected:
+            if current["state"] != "queued":
                 return
-            queued = pool, child
-            break
+            if queued is None:
+                queued = pool, child
+                movable = not current.get("attempt") and not pool.connected
         if any(pool.reload_held() for pool in self.pools(model)):
             return
 
@@ -537,16 +524,14 @@ class QualifiedGateway:
             if route["availability"]["ready"]:
                 # A smaller turn can use a spare card without displacing a
                 # queued engine that still owes a larger window.
-                move = queued if queued and route["window"] >= queued[0].route["window"] else None
+                move = queued if movable and route["window"] >= queued[0].route["window"] else None
                 return self.spawn(route, workflow, queue=False, wait_if_busy=not (resident or queued), queued=move)
             if waiting is None:
                 waiting = route
-        if queued:
-            return
         if replaceable:
             route, idle = replaceable
             return self.spawn(route, workflow, queue=True, idle=idle)
-        if not resident and waiting:
+        if not resident and not queued and waiting:
             return self.spawn(waiting, workflow, queue=True)
 
     async def chat(self, request):
