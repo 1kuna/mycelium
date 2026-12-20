@@ -666,6 +666,27 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         streaming.allow_output(64, streaming=True)
         self.assertAlmostEqual(streaming.remaining(), 16.4, delta=.1)
 
+    async def test_stalled_relay_writes_are_bounded_through_expiry(self):
+        sent = []
+
+        async def stalled(frame):
+            sent.append(frame)
+            await asyncio.Event().wait()
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                replica, = gateway.pools()[0].live().values()
+                with (patch.object(replica.ws, "send_json", stalled),
+                      patch("mycelium.qualification.TRANSPORT_SECONDS", .08)):
+                    reply = await asyncio.wait_for(self.chat(http), 2)
+                self.assertEqual(reply.status, 503)
+                self.assertNotIn("X-Mycelium-Admission", reply.headers)
+                self.assertEqual(sent[-1], dict(id=sent[0]["id"], cancel=True, expired=True))
+                self.assertFalse(replica.available)
+                self.assertFalse(replica.active)
+
     async def test_long_buffered_response_uses_qualified_budget_after_counting(self):
         started, release = asyncio.Event(), asyncio.Event()
 

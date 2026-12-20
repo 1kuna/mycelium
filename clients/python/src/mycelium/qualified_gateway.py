@@ -10,17 +10,12 @@ import time
 
 from aiohttp import web
 
-try:
-    from asyncio import timeout
-except ImportError:  # aiohttp on Python 3.10
-    from async_timeout import timeout
-
 from .client import APIError, ModelNotLoadedError
 from .gguf import Refusal
 from .performance import EngineBacklog, TurnProfile, earliest_finish, prompt_bytes
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
 from .qualification_gguf import MEASURED_OPTIONS
-from .relay import TURN_REFUSALS, output_limit
+from .relay import TURN_REFUSALS, output_limit, timeout
 from .serving import (
     ADMISSION_HEADER, COMPLETION_TOKENS, REQUEST_SECONDS, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand,
     allocation, answer_turn, authorize,

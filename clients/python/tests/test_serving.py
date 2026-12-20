@@ -2702,9 +2702,11 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
                                                         probes=["fake"], artifacts="fake")))
         gateway = QualifiedGateway(self.client, args, "caller")
         gateway.store.serving_models = lambda scope: {"demo": 4096}
+        cost = dict(warm=[dict(features=["chat", "stream"])],
+                    turn_budget=dict(first_us=1_000_000, token_us=50_000, grace_us=15_000_000))
         route = dict(machine="fake-1", device="fake:0", generation=gateway.store.generation,
                      slots=2, window=4096, request=dict(model="demo", context=4096),
-                     target="a" * 64, recipe="b" * 64, cost=dict(warm=[dict(features=["chat", "stream"])]),
+                     target="a" * 64, recipe="b" * 64, cost=cost,
                      availability=dict(enabled=True, ready=True))
         gateway.routes = lambda *a, **kw: [route]
         self.spec.update(exclusive_device=True, allowed_machines=["fake-1"],

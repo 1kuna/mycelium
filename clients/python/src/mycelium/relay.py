@@ -10,6 +10,11 @@ import sys
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSServerHandshakeError, WSMsgType
 
+try:
+    from asyncio import timeout
+except ImportError:  # aiohttp on Python 3.10
+    from async_timeout import timeout
+
 
 def gateway_tls(chain):
     # The operator supplies the exact leaf in the server's chain. Trust only
@@ -224,27 +229,24 @@ async def complete(session, ws, engine, headers, request, pool, *, qualified, st
     body = request["body"]
     turn = None
     try:
-        timeout = session.timeout
+        deadline = None
         if qualified:
             context = request.get("context")
             if type(context) is not int or context < 1:
                 await ws.send_json({"id": request_id, "error": True})
                 return
             deadline = TurnDeadline(request["budget"])
-            refusal, body = await asyncio.wait_for(qualified_body(session, engine, headers, body, context),
-                                                   deadline.remaining())
-            if request.get("cancel") or ws.closed:
-                return
-            if refusal:
-                await ws.send_json({"id": request_id, "refusal": refusal})
-                return
-            # The gateway enforces the first event and decode separately.
-            # Also bound the complete engine call if the gateway disappears.
-            await ws.send_json({"id": request_id, "limit": body["max_tokens"]})
+            async with timeout(deadline.remaining()):
+                refusal, body = await qualified_body(session, engine, headers, body, context)
+                if request.get("cancel") or ws.closed:
+                    return
+                if refusal:
+                    await ws.send_json({"id": request_id, "refusal": refusal})
+                    return
+                await ws.send_json({"id": request_id, "limit": body["max_tokens"]})
             if request.get("cancel") or ws.closed:
                 return
             deadline.allow_output(body["max_tokens"])
-            timeout = ClientTimeout(total=deadline.remaining())
         elif pool is not None:
             status, prompt = await count(session, engine, headers, body)
             if status != 200:
@@ -257,8 +259,13 @@ async def complete(session, ws, engine, headers, request, pool, *, qualified, st
             turn = Turn(prompt, limit if isinstance(limit, int) and limit > 0 else None, pool.window)
             await pool.admit(turn)
         request["dispatched"] = True
-        async with session.post(engine + "/v1/chat/completions", headers=headers,
-                                json=body, timeout=timeout, allow_redirects=False) as response:
+        # The gateway checks the first event and decode separately. Bound
+        # the entire exchange here, including blocked writes to the gateway.
+        async with (
+            timeout(deadline.remaining() if qualified else None),
+            session.post(engine + "/v1/chat/completions", headers=headers, json=body,
+                         allow_redirects=False) as response,
+        ):
             # The GGUF endpoint has no per-turn cancellation receipt. A
             # closed client socket alone cannot prove the engine is idle.
             if not request.get("cancel") and not ws.closed:
@@ -282,7 +289,8 @@ async def complete(session, ws, engine, headers, request, pool, *, qualified, st
             # Finish siblings, then let the worker retire this engine.
             stopping.set()
         if not ws.closed:
-            await ws.send_json({"id": request_id, "error": True})
+            async with timeout(deadline.grace if deadline else None):
+                await ws.send_json({"id": request_id, "error": True})
     finally:
         if turn is not None:
             pool.release(turn)

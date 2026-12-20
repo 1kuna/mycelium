@@ -20,7 +20,7 @@ from aiohttp import web, WSMsgType
 from .checkpoint import _atomic_local
 from .gguf import Refusal
 from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL, environment_files
-from .relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, TURN_REFUSALS, TurnDeadline
+from .relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, TURN_REFUSALS, TurnDeadline, timeout
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
@@ -443,8 +443,9 @@ class Replica:
             return
         confirmed = self.cancelling[key] = asyncio.Event()
         try:
-            await self.ws.send_json({"id": key, "cancel": True})
-            await asyncio.wait_for(confirmed.wait(), timeout=REQUEST_SECONDS)
+            async with timeout(REQUEST_SECONDS):
+                await self.ws.send_json({"id": key, "cancel": True})
+                await confirmed.wait()
         finally:
             # A failed send or a lost acknowledgement leaves occupancy
             # uncertain. Let sibling turns finish before reconnecting.
@@ -479,7 +480,8 @@ class Replica:
                 relay_request["body"] = {name: value for name, value in body.items() if name not in REASONING_BUDGETS}
                 if translate:
                     relay_request["body"]["model"] = self.engine_model
-            await self.ws.send_json(relay_request)
+            async with timeout(deadline.remaining() if qualified else None):
+                await self.ws.send_json(relay_request)
             chunks = bytearray()
             events = QualifiedEvents(alias) if qualified else None
             while True:
@@ -491,11 +493,12 @@ class Replica:
                             if limit is not None and events.generated:
                                 deadline.allow_output(limit, streaming=True)
                                 limit = None
-                            if stream is None:
-                                stream = web.StreamResponse(status=status, headers={
-                                    **(response_headers or {}), "Content-Type": "text/event-stream"})
-                                await stream.prepare(request)
-                            await stream.write(event)
+                            async with timeout(deadline.remaining()):
+                                if stream is None:
+                                    stream = web.StreamResponse(status=status, headers={
+                                        **(response_headers or {}), "Content-Type": "text/event-stream"})
+                                    await stream.prepare(request)
+                                await stream.write(event)
                         continue
                     if streaming and stream is None:
                         stream = web.StreamResponse(status=status, headers={"Content-Type": "text/event-stream"})
@@ -535,12 +538,13 @@ class Replica:
                         raise ConnectionError("missing response headers")
                     finished = True
                     if stream is not None:
-                        if qualified:
-                            await stream.write(events.finish())
-                        elif translate and chunks:
-                            for line in public_events(chunks + b"\n", self.engine_model, alias):
-                                await stream.write(line)
-                        await stream.write_eof()
+                        async with timeout(deadline.remaining() if qualified else None):
+                            if qualified:
+                                await stream.write(events.finish())
+                            elif translate and chunks:
+                                for line in public_events(chunks + b"\n", self.engine_model, alias):
+                                    await stream.write(line)
+                            await stream.write_eof()
                     elif qualified:
                         if streaming:
                             raise InvalidEngineResponse()
@@ -568,19 +572,22 @@ class Replica:
             self.drain_started.set()
             if stream is not None and request.transport:
                 request.transport.abort()
-            await self.ws.close(code=MODEL_MISMATCH_CLOSE)
+            with contextlib.suppress(asyncio.TimeoutError):
+                async with timeout(deadline.grace):
+                    await self.ws.close(code=MODEL_MISMATCH_CLOSE)
             if stream is None:
                 raise ConnectionError("qualified engine response contract failed") from None
             return stream
         except (ConnectionError, asyncio.TimeoutError) as exc:
-            if qualified and isinstance(exc, asyncio.TimeoutError):
+            if qualified and not finished and isinstance(exc, asyncio.TimeoutError):
                 # The caller's clock has expired. Fence the uncertain engine
                 # immediately and let its relay finish any sibling requests.
                 self.drain_started.set()
                 finished = True
                 if not self.ws.closed:
                     with contextlib.suppress(ConnectionError, asyncio.TimeoutError):
-                        await self.ws.send_json({"id": key, "cancel": True, "expired": True})
+                        async with timeout(deadline.grace):
+                            await self.ws.send_json({"id": key, "cancel": True, "expired": True})
             if stream is None:
                 raise
             # A visible stream cannot switch generations. Signal truncation.
@@ -599,7 +606,9 @@ class Replica:
                 if not self.active:
                     self.idle.set()
                     if qualified and self.draining and not self.ws.closed:
-                        await self.ws.close()
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            async with timeout(deadline.grace):
+                                await self.ws.close()
 
     @property
     def active(self):
