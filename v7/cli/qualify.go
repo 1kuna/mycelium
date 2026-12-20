@@ -9,20 +9,21 @@ import (
 	"net/http"
 	"slices"
 
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 )
 
 // Only --qualify authorizes repeated execution. A retry adopts each trial
 // independently, including when only some submissions reached the queue.
-func qualifyCommand(ctx context.Context, s stdio, a *authority, sub contract.Submission, key string, summary bool) error {
-	c, err := a.client()
-	if err != nil {
-		return err
-	}
+func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client.Client, sub contract.Submission, key string) error {
+	// Only the trials may run without prior evidence. Keep the original
+	// spec for the planner to select among current matches after refresh.
+	base := sub.Spec
+	base.VerifiedOnly = false
 	resolve := func() (env.ResolveReport, error) {
 		var report env.ResolveReport
-		err := c.Call(ctx, http.MethodPost, "/api/resolve", adviceRequest{Spec: &sub.Spec}, &report)
+		err := c.Call(ctx, http.MethodPost, "/api/resolve", adviceRequest{Spec: &base}, &report)
 		if err == nil && !report.ReferenceChecked {
 			err = errors.New("this queue did not check the reference, use a v8 queue")
 		}
@@ -42,11 +43,12 @@ func qualifyCommand(ctx context.Context, s stdio, a *authority, sub contract.Sub
 			continue
 		}
 		if len(ids) == 0 {
-			if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source); err != nil {
+			opts.uploads, err = upload(ctx, c, &base, sub.LocalInputs, sub.Source)
+			if err != nil {
 				return err
 			}
 		}
-		spec := sub.Spec
+		spec := base
 		spec.AllowedMachines = []string{route.Machine}
 		spec.Targets = []contract.ExecutionTarget{route.Target}
 		spec.RequirementReasons = map[string]string{"host": "architecture: compare this native implementation with the project reference"}
@@ -103,8 +105,11 @@ func qualifyCommand(ctx context.Context, s stdio, a *authority, sub contract.Sub
 		})
 	}
 	qualified := failed == 0 && matched > 0 && mismatched == 0 && len(trials) == 0 && len(report.Findings) == 0
+	if qualified && sub.Spec.VerifiedOnly {
+		return nil
+	}
 	result := map[string]any{"matched": matched, "mismatched": mismatched, "failed": failed, "jobs": ids}
-	if !summary || !qualified {
+	if !opts.summary || !qualified {
 		result["targets"] = report.Targets
 		result["findings"] = report.Findings
 	}

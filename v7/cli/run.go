@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/author"
@@ -59,7 +60,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	resolve := f.Bool("resolve", false, "check a portable project command against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
-	qualify := f.Bool("qualify", false, "repeat a safe command on each unverified live target and compare with --reference")
+	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --out for a final verified run")
 	references := map[string]string{}
 	f.Func("reference", "require exact result against a local OUTPUT=FILE (repeatable, implies --portable and --output)", func(value string) error {
 		dest, local, ok := strings.Cut(value, "=")
@@ -113,7 +114,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	waiting := *waitFlag || *summary || *outDir != ""
 	if *qualify {
-		if len(references) == 0 || *verified || *resolve || *outDir != "" || *idOnly || *detach || isSet(f, "notify") || isSet(f, "supersedes") {
+		if len(references) == 0 || *verified || *resolve || *idOnly || *detach || isSet(f, "notify") || isSet(f, "supersedes") {
 			return fail(exitUsage, "--qualify runs repeatable trials and waits for the results, use --reference OUTPUT=FILE with a safe test input")
 		}
 		*target = ""
@@ -160,6 +161,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if isSet(f, "priority") {
 		o.JobPriority = *priority
 	}
+	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach, summary: *summary}
 	if *adapter != "" || *entry != "" || f.NArg() == 0 {
 		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
 			if isSet(f, opt) {
@@ -167,7 +169,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			}
 		}
 		o.Platform, o.Args, o.Inputs = explicit(f, "platform", platform), f.Args(), inputs
-		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, *target, waiting, *idOnly, *summary, *outDir)
+		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, opts)
 	}
 	switch {
 	case isSet(f, "platform"):
@@ -191,8 +193,24 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if !isSet(f, "project") {
 			*project = ""
 		}
-		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project, References: references, VerifiedOnly: *verified,
-			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Qualify: *qualify, Discovery: &author.Discovery{}}
+		// With --out, freeze the normal verified job once. Its trials use
+		// the same bytes and never own the final submission receipt.
+		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project, References: references,
+			VerifiedOnly: *verified || *qualify && *outDir != "", Qualify: *qualify && *outDir == "",
+			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Discovery: &author.Discovery{}}
+		getClient := sync.OnceValues(a.client)
+		var checked contract.WorkKey
+		if *qualify {
+			cmd.BeforePublish = func(sub contract.Submission) error {
+				c, err := getClient()
+				if err != nil {
+					return err
+				}
+				applyPriority(&sub.Spec, o)
+				checked = sub.Spec.ComparisonWork()
+				return opts.qualifyCommand(ctx, s, c, sub, o.Key)
+			}
+		}
 		sub, unlock, err := author.Portable(ctx, cmd, o)
 		if err != nil {
 			return err
@@ -207,11 +225,19 @@ func run(ctx context.Context, s stdio, args []string) error {
 			return resolveSubmission(ctx, s, a, sub, false, label, cmd.Discovery)
 		}
 		if *qualify {
-			defer unlock()
-			applyPriority(&sub.Spec, o)
-			return qualifyCommand(ctx, s, a, sub, o.Key, *summary)
+			// Standalone trials and retries using an existing upload pin
+			// don't publish a new stage. Qualify those exact bytes too.
+			if checked == "" {
+				err = cmd.BeforePublish(sub)
+			} else if checked != sub.Spec.ComparisonWork() {
+				err = fail(65, "submission_key_conflict: a concurrent submission froze different source, use a new --key")
+			}
+			if err != nil || *outDir == "" {
+				unlock()
+				return err
+			}
 		}
-		return submitEntry(ctx, s, a, sub, unlock, o, *target, waiting, *idOnly || *detach, *summary, *outDir)
+		return submitEntry(ctx, s, getClient, sub, unlock, o, opts)
 	}
 	o.Key = cmpOr(*key, "run-"+rand.Text())
 	spec, err := author.Command(o, f.Args(), *gpu, *cpu, *project, *class, *name)
@@ -267,30 +293,38 @@ type receipt struct {
 	Uploads         map[string]string        `json:"uploads"`
 }
 
-// runEntry uploads an entry's local files, submits with the frozen key, records the receipt, and prints it or follows the job.
-func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, target string, waiting, idOnly, summary bool, out string) error {
+type entryOptions struct {
+	target, out              string
+	waiting, idOnly, summary bool
+	uploads                  map[string]string
+}
+
+func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
 	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
 	if err != nil {
 		return err
 	}
-	return submitEntry(ctx, s, a, sub, unlock, o, target, waiting, idOnly, summary, out)
+	return submitEntry(ctx, s, a.client, sub, unlock, o, opts)
 }
 
-func submitEntry(ctx context.Context, s stdio, a *authority, sub contract.Submission, unlock func(), o contract.Overrides, target string, waiting, idOnly, summary bool, out string) error {
+func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client, error), sub contract.Submission, unlock func(), o contract.Overrides, opts entryOptions) error {
 	defer unlock()
 	applyPriority(&sub.Spec, o)
-	c, err := a.client()
+	c, err := getClient()
 	if err != nil {
 		return err
 	}
 	if err := registerExtension(ctx, c, sub.Extension); err != nil {
 		return err
 	}
-	uploads, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
-	if err != nil {
-		return err
+	uploads := opts.uploads
+	if uploads == nil {
+		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
+		if err != nil {
+			return err
+		}
 	}
-	job, err := c.Submit(ctx, sub.Spec, target)
+	job, err := c.Submit(ctx, sub.Spec, opts.target)
 	if err != nil && ctx.Err() != nil {
 		return detached("", sub.Spec.Project, sub.Spec.SubmissionKey)
 	}
@@ -304,7 +338,7 @@ func submitEntry(ctx context.Context, s stdio, a *authority, sub contract.Submis
 		err = author.RecordJob(sub.Receipt, job)
 	}
 	unlock()
-	if idOnly {
+	if opts.idOnly {
 		// Return the accepted ID even if updating the local receipt failed.
 		_, outputErr := fmt.Fprintln(s.out, job.ID)
 		return errors.Join(err, outputErr)
@@ -312,22 +346,22 @@ func submitEntry(ctx context.Context, s stdio, a *authority, sub contract.Submis
 	if err != nil {
 		return err
 	}
-	if !summary {
+	if !opts.summary {
 		_ = printPortability(s.err, job.Portability)
 	}
-	if !waiting {
+	if !opts.waiting {
 		if err := printJSON(s.out, r); err != nil {
 			return err
 		}
-		if !job.State.Terminal() && target == "" {
+		if !job.State.Terminal() && opts.target == "" {
 			fmt.Fprintf(s.err, "wake: myce wait %s\n", job.ID)
 		}
 		return nil
 	}
-	if !summary {
+	if !opts.summary {
 		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
 	}
-	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, summary, out)
+	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, opts.summary, opts.out)
 }
 
 // upload sends local inputs and the source bundle, naming each in

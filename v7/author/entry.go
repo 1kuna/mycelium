@@ -77,13 +77,14 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
-	return lockSelected(ctx, root, p, o)
+	return lockSelected(ctx, root, p, o, nil)
 }
 
 type PortableOptions struct {
 	References          map[string]string
 	VerifiedOnly        bool
 	Qualify             bool
+	BeforePublish       func(contract.Submission) error
 	Command, Outputs    []string
 	Project, GPU, Needs string
 	CPU                 int
@@ -187,7 +188,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if cmd.Qualify {
 		return trialInputs(ctx, root, p, o)
 	}
-	return lockSelected(ctx, root, p, o)
+	return lockSelected(ctx, root, p, o, cmd.BeforePublish)
 }
 
 // Trials share one frozen snapshot and have independent queue keys. They
@@ -223,7 +224,7 @@ func trialInputs(ctx context.Context, root string, p selected, o contract.Overri
 	return sub, release, nil
 }
 
-func lockSelected(ctx context.Context, root string, p selected, o contract.Overrides) (contract.Submission, func(), error) {
+func lockSelected(ctx context.Context, root string, p selected, o contract.Overrides, beforePublish func(contract.Submission) error) (contract.Submission, func(), error) {
 	pl, err := newPlan(ctx, root, p, o)
 	if err != nil {
 		return contract.Submission{}, nil, err
@@ -236,7 +237,7 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 	if err = os.MkdirAll(receipts, 0700); err != nil {
 		return contract.Submission{}, nil, err
 	}
-	dir, r, release, err := pl.stageEntry(ctx, receipts, key)
+	dir, r, release, err := pl.stageEntry(ctx, receipts, key, beforePublish)
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
@@ -272,7 +273,7 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 	return r, r.JobID == "" || uploading(dir), nil
 }
 
-func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (string, receipt, func(), error) {
+func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePublish func(contract.Submission) error) (string, receipt, func(), error) {
 	lockPath := filepath.Join(receipts, "submit.lock")
 	lock := func() (func(), error) { return lockCheckout(ctx, lockPath, pl.Deadline, pl.Name, key) }
 	dirFor := func(key string) string { return filepath.Join(receipts, digest([]string{pl.Project, key})) }
@@ -322,6 +323,17 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (string, r
 	r, err = pl.prepare(ctx, stage, key)
 	if err != nil {
 		return "", receipt{}, nil, err
+	}
+	// Run trials from the guarded private freeze, outside the checkout
+	// lock. A failed comparison leaves any prior receipt intact.
+	if beforePublish != nil {
+		sub, err := stagedSubmission(stage, r)
+		if err != nil {
+			return "", receipt{}, nil, err
+		}
+		if err := beforePublish(sub); err != nil {
+			return "", receipt{}, nil, err
+		}
 	}
 
 	unlock, err = lock()

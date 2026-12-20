@@ -249,7 +249,7 @@ func TestConcurrentReceipts(t *testing.T) {
 		var out, stderr bytes.Buffer
 		s := stdio{strings.NewReader(""), &out, &stderr}
 		a := &authority{queue: srv.URL, token: token, err: &stderr}
-		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, "", false, false, false, "")
+		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{})
 		var r receipt
 		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
 			t.Errorf("key %s: %v, %s %s", key, err, out.String(), stderr.String())
@@ -1064,7 +1064,13 @@ func TestPortableQualification(t *testing.T) {
 	commitProject(t, dir)
 	var phase atomic.Int32
 	var work atomic.Value
+	var loseReply atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/jobs" && phase.Load() == 1 && loseReply.Swap(false) {
+			// The queue accepts the final submission, but the reply is lost.
+			f.ServeHTTP(httptest.NewRecorder(), r)
+			return
+		}
 		if r.URL.Path != "/api/resolve" {
 			f.ServeHTTP(w, r)
 			return
@@ -1103,26 +1109,26 @@ func TestPortableQualification(t *testing.T) {
 		send(w, report)
 	}))
 	defer server.Close()
-	run := func(wantCode int, flags ...string) string {
+	run := func(wantCode, wantJobs int, flags ...string) string {
 		t.Helper()
 		args := append([]string{"run", "--qualify"}, flags...)
 		out, diagnostic, code := runCLI(t, server.URL, "", append(args, "--reference", "out="+want, "--", "./measure", "arg")...)
-		if code != wantCode || len(f.jobs) != 3 {
+		if code != wantCode || len(f.jobs) != wantJobs {
 			t.Fatalf("qualification: %d jobs, exit %d: %s %s", len(f.jobs), code, diagnostic, out)
 		}
 		return out
 	}
 	f.waitFailure = http.StatusInternalServerError
-	run(1)
+	run(1, 3)
 	f.waitFailure = 0
 	f.finish = func(j *contract.Job) {
 		j.State = contract.StateSucceeded
 		phase.Store(1)
 	}
-	if out := run(0); !strings.Contains(out, `"targets":`) {
+	if out := run(0, 3); !strings.Contains(out, `"targets":`) {
 		t.Fatalf("missing target report after recovery: %s", out)
 	}
-	if out := run(0, "--summary"); strings.TrimSpace(out) != `{"failed":0,"jobs":[],"matched":3,"mismatched":0}` {
+	if out := run(0, 3, "--summary"); strings.TrimSpace(out) != `{"failed":0,"jobs":[],"matched":3,"mismatched":0}` {
 		t.Fatalf("expected only counts and no repeat jobs: %s", out)
 	}
 	for _, job := range f.jobs {
@@ -1145,10 +1151,73 @@ func TestPortableQualification(t *testing.T) {
 		}
 	}
 	phase.Store(2)
-	run(1) // all matches are stale
+	run(1, 3) // all matches are stale
 	phase.Store(3)
-	if out := run(1, "--summary"); !strings.Contains(out, `"comparison":"mismatch"`) {
+	if out := run(1, 3, "--summary"); !strings.Contains(out, `"comparison":"mismatch"`) {
 		t.Fatalf("summary hid a card mismatch: %s", out)
+	}
+
+	// Asking for the result must keep a mismatch from reaching the final
+	// submission, and must never leave a trial's machine or card pin on it.
+	result := t.TempDir()
+	flags := []string{"--summary", "--out", result, "--key", "one-command"}
+	if out := run(1, 3, flags...); !strings.Contains(out, `"comparison":"mismatch"`) {
+		t.Fatalf("qualified run hid a mismatch: %s", out)
+	}
+	noStage := func() {
+		t.Helper()
+		files, err := filepath.Glob(filepath.Join(".mycelium", "receipts", "*", "*"))
+		if err != nil || len(files) != 0 {
+			t.Fatalf("unaccepted trials left staged files: %v %v", files, err)
+		}
+	}
+	noStage()
+	phase.Store(0)
+	f.finish = func(j *contract.Job) {
+		succeed(f, map[string]string{"out": "42"})(j)
+		phase.Store(1)
+	}
+	f.waitFailure = http.StatusInternalServerError
+	run(1, 6, flags...)
+	noStage()
+	if f.keys["one-command"] != "" {
+		t.Fatal("submitted final work before the new trials completed")
+	}
+	f.waitFailure = 0
+	loseReply.Store(true)
+	run(1, 7, flags...)
+	source := filepath.Join(filepath.Dir(onlyReceipt(t)), "source.tar")
+	phase.Store(3)
+	if out := run(1, 7, flags...); !strings.Contains(out, `"comparison":"mismatch"`) {
+		t.Fatalf("retry ignored a changed comparison: %s", out)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("lost the pending submission's frozen source: %v", err)
+	}
+	phase.Store(1)
+	for range 2 {
+		if out := run(0, 7, flags...); out != "" {
+			t.Fatalf("unexpected summary output: %s", out)
+		}
+	}
+	final := f.jobs[f.keys["one-command"]]
+	if len(f.jobs) != 7 || final == nil || !final.Spec.VerifiedOnly || len(final.Spec.AllowedMachines) > 0 ||
+		final.Spec.Needs.GPU != nil || len(final.Spec.Targets) != 2 || final.Spec.ComparisonWork() != work.Load() {
+		t.Fatalf("expected one verified, unpinned result, got %d jobs and %+v", len(f.jobs), final)
+	}
+	if data, err := os.ReadFile(filepath.Join(result, "out")); err != nil || string(data) != "42" {
+		t.Fatalf("verified download: %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(onlyReceipt(t)); err != nil || !bytes.Contains(data, []byte(final.ID)) {
+		t.Fatalf("missing final receipt: %s, %v", data, err)
+	}
+	phase.Store(3)
+	run(1, 7, flags...)
+	if _, err := os.Stat(source); !os.IsNotExist(err) {
+		t.Fatalf("frozen source after failed requalification: %v", err)
+	}
+	if data, err := os.ReadFile(onlyReceipt(t)); err != nil || !bytes.Contains(data, []byte(final.ID)) {
+		t.Fatalf("failed requalification replaced receipt: %s, %v", data, err)
 	}
 }
 

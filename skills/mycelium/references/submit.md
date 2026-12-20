@@ -62,8 +62,13 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   runs one trial per eligible untested machine and target, including each
   compatible card for single-card jobs. The planner chooses a fitting group
   for sharded jobs. Use this only when repeating the command is safe.
+  To get the result in one call, use
+  `myce run --qualify --summary --reference result.txt=../expected.txt --out ../accepted -- python3 measure.py`.
+  After the trials pass, the scheduler selects a verified route for one
+  final run on the same frozen inputs. This shares its job key with
+  `--verified --out`. A mismatch stops the run before that submission.
   Repeat the same invocation after an interruption to adopt its jobs.
-  Add `--summary` for just the counts and trial job IDs on success.
+  For trials alone, add `--summary` for just the counts and job IDs on success.
   Failed comparisons still include the full report.
   Inspect `targets` for missing tools, mismatches and measured costs.
   Correct a mismatch before qualifying that implementation again.
