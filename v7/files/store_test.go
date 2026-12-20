@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -203,6 +204,43 @@ func TestUploadFinishedByAnotherSenderIsStored(t *testing.T) {
 	if err != nil || got != ref {
 		t.Fatalf("Put = %+v, %v", got, err)
 	}
+}
+
+type takeoverBody struct {
+	io.ReadCloser
+	takeover func()
+}
+
+func (b takeoverBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.takeover()
+	return n, err
+}
+
+func TestUploadTakeoverRetiresInterruptedConnection(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
+		t.Fatal(res.Status)
+	}
+	// A competing sender cancels the writer just as the final bytes
+	// arrive. Even a successful PATCH may have interrupted the socket.
+	req := httptest.NewRequest(http.MethodPatch, uploadsPath+ref.SHA256, bytes.NewReader(data))
+	req.Header.Set("Tus-Resumable", tusVersion)
+	req.Header.Set("Upload-Offset", "0")
+	req.Header.Set("Content-Type", tusContent)
+	req.Body = takeoverBody{req.Body, func() {
+		q.store.mu.Lock()
+		defer q.store.mu.Unlock()
+		q.store.writers[ref.SHA256].cancel()
+	}}
+	w := httptest.NewRecorder()
+	q.store.Handler().ServeHTTP(w, req)
+	if res := w.Result(); res.StatusCode != http.StatusNoContent || res.Header.Get("Connection") != "close" {
+		t.Fatalf("interrupted PATCH: %s, Connection %q", res.Status, res.Header.Get("Connection"))
+	}
+	readBlob(t, q.store, ref, string(data))
 }
 
 func rawRequest(t *testing.T, q *queueSide, method, path string, body []byte, headers map[string]string) *http.Response {

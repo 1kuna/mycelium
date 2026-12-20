@@ -464,19 +464,6 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		return
 	}
 	defer release()
-	// A takeover cancels ctx, but cancellation can't wake a body read already
-	// blocked on a silent sender: cut that read, and give up the session only
-	// after the cut ran.
-	cut := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(cut)
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
-	})
-	defer func() {
-		if !stop() {
-			<-cut
-		}
-	}()
 	st, err := s.readUpload(sha)
 	if err != nil {
 		uploadReadFailure(w, err)
@@ -492,7 +479,22 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 	}
 	if st.Offset < st.Size {
 		before := st.Offset
+		// A takeover has to wake a blocked body read. Join the interrupt
+		// before writing headers, even when the last bytes arrived in time.
+		cut := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(cut)
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		})
 		st, err = s.appendUpload(st, r.Body)
+		if !stop() {
+			<-cut
+			// In HTTP/1 the deadline can cancel the connection context,
+			// including the next request on a reused socket.
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
+		}
 		s.index.received.Add(st.Offset - before)
 		if err != nil {
 			writeFailure(w, err)
