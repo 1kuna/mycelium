@@ -1093,7 +1093,8 @@ class Gateway:
             await self.retire(child)
         await self.remove_finished()
         if not restoring:
-            self.workflows.expire()
+            if self.state.workflow_leases:
+                self.workflows.expire()
             await self.expire_idle()
 
     async def expire_idle(self):

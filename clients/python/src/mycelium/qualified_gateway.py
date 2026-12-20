@@ -1,5 +1,6 @@
 """Serve exact models from an operator's approved qualification store."""
 import asyncio
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -341,9 +342,12 @@ class QualifiedGateway:
             raise custody_changed()
         return next(worker for worker in machines if worker["id"] == route["machine"]), current
 
+    def workflow_path(self, model):
+        return self.directory / ("model-" + digest([self.scope, model]) + ".json")
+
     def demand(self, model, *, existing=False):
         if model not in self.workflows:
-            path = self.directory / ("model-" + digest([self.scope, model]) + ".json")
+            path = self.workflow_path(model)
             if existing and not path.exists():
                 return None
             state = PoolState(path, self.client, self.project)
@@ -371,6 +375,13 @@ class QualifiedGateway:
         return app
 
     async def maintenance(self, app):
+        # An open scope can outlive its card or precede its first request.
+        for path in self.directory.glob("model-*.json"):
+            state = PoolState(path, self.client, self.project)
+            if state.workflow_leases:
+                model = next(iter(state.workflow_leases.values()))["model"]
+                if path == self.workflow_path(model):
+                    self.workflows[model] = WorkflowDemand(state, model, time.time)
         for path in self.directory.glob("card-*.json"):
             state = PoolState(path, self.client, self.project)
             await asyncio.to_thread(state.recover, self.client)
@@ -382,7 +393,7 @@ class QualifiedGateway:
             pool = self.cards[card] = QualifiedPool(self, state)
             await pool.expire(restoring=True)
         async with maintain(self.lock, self.pools, self.wake, interval=min(30, self.args.idle_seconds),
-                            refresh=self.refresh_capacity):
+                            refresh=self.refresh):
             yield
 
     async def shutdown(self, app):
@@ -710,7 +721,12 @@ class QualifiedGateway:
         for waiter in self.waiting.values():
             waiter.changed.set()
 
-    def refresh_capacity(self):
+    def refresh(self):
+        for demand in self.workflows.values():
+            # An unwritable journal can be retried without blocking other
+            # models. Admission always checks the lease deadline itself.
+            with suppress(OSError):
+                demand.expire()
         # A queued launch can lose its worker or gain a faster peer without
         # a relay event. Reconsider one caller per compatible request group
         # on the existing maintenance pass, keeping everyone in FIFO order.

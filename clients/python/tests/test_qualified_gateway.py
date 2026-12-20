@@ -404,6 +404,30 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone((await self.status(http))[0]["resident_allocation"])
                 self.assertEqual(list(gateway.output_lengths.values()), [(12, 1)])
 
+    async def test_unused_workflows_expire_without_a_card(self):
+        async with self.server() as (gateway, http):
+            demand = gateway.demand("Chat")
+            now = demand.clock()
+            demand.clock = lambda: now
+            body = {"model": "Chat"}
+            lost = await (await http.post("/v1/workflows", json=body, headers=AUTH)).json()
+            now += 1
+            live = await (await http.post("/v1/workflows", json=body, headers=AUTH)).json()
+            now += lost["expires_in"] - 1
+            path = demand.state.path
+        async with self.server() as (gateway, http):
+            demand = gateway.workflows["Chat"]
+            demand.clock = lambda: now
+            with patch.object(demand.state, "save", side_effect=OSError):
+                gateway.refresh()
+            self.assertEqual(len(demand.state.workflow_leases), 2)
+            self.assertEqual((await http.put("/v1/workflows/" + lost["id"], json=body, headers=AUTH)).status, 409)
+            gateway.refresh()
+            self.assertEqual(list(demand.state.workflow_leases), [live["id"]])
+            self.assertEqual(list(json.loads(path.read_bytes())["workflow_leases"]), [live["id"]])
+            self.assertEqual((await http.put("/v1/workflows/" + live["id"], json=body, headers=AUTH)).status, 200)
+            self.assertEqual(self.submissions, [])
+
     async def test_concurrent_workflow_warm_chat_scale_out_and_restart(self):
         two_started = asyncio.Event()
         finish = asyncio.Event()
