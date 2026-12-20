@@ -469,6 +469,10 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 	consumer.Files = contract.FileManifest{contract.SourceBundle: ref(1), "data": ref(2)}
 	consumer.SharedInputs = map[string]contract.SharedInput{"archive": {NAS: "fixture", Manifest: contract.FileManifest{"record": ref(1)}}}
 	consumer.ModelSnapshots = map[string]contract.ModelSnapshot{"model": {Repo: "fixture/tiny", Revision: strings.Repeat("a", 40), Files: []string{"model.bin"}}}
+	// This test supplies the prefetch decision. A background pass would
+	// grant the consumer to the idle producer or replace the supplied hint.
+	e.q.planMu.Lock()
+	defer e.q.planMu.Unlock()
 	job := e.submit(consumer)
 	report := workerRound(1)
 	report.Sample.At = e.clock.Now()
