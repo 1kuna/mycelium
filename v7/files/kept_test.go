@@ -181,17 +181,22 @@ const lent = 1 << 30
 type stalledKeep struct {
 	contract.Transfer
 	started chan struct{}
+	finish  chan struct{}
 }
 
 func (g stalledKeep) Get(ctx context.Context, ref contract.FileRef, dest string) error {
 	close(g.started) // a duplicate download also fails the test
-	<-ctx.Done()
-	return ctx.Err()
+	// Even a successful transfer can return just as Drop cancels it.
+	select {
+	case <-g.finish:
+	case <-ctx.Done():
+	}
+	return os.WriteFile(dest, []byte("a"), 0o600)
 }
 
 func TestKeeperCoalescesWorkAcrossReports(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
-	g := stalledKeep{started: make(chan struct{})}
+	g := stalledKeep{started: make(chan struct{}), finish: make(chan struct{})}
 	s := NewStager(t.TempDir(), "", g, NewSweeper(0))
 	k := s.Keep(lent)
 	defer func() {
@@ -229,6 +234,31 @@ func TestKeeperCoalescesWorkAcrossReports(t *testing.T) {
 		t.Error("cancelled reader waiting on stalled download")
 	}
 	eventually(t, "independent local keep during blocked transfer", func() bool {
+		got, err := hashFile(keptPath(s.root, b.SHA256))
+		return err == nil && got == b
+	})
+	// Withdrawal must win both an in-flight transfer and a delayed
+	// local link, without waiting for either to finish.
+	lock := s.keyLock(contract.FileKey(b))
+	if err := lock.Acquire(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	k.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{b}})
+	k.apply(ctx, contract.HoldingsReply{Drop: []string{a.SHA256, b.SHA256}})
+	lock.Release(1)
+	close(g.finish)
+	eventually(t, "withdrawn keeps", func() bool {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		return len(k.fetching) == 0
+	})
+	for _, ref := range []contract.FileRef{a, b} {
+		if _, err := os.Stat(keptPath(s.root, ref.SHA256)); !os.IsNotExist(err) {
+			t.Errorf("withdrawn copy reappeared: %s, %v", ref.SHA256, err)
+		}
+	}
+	k.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{b}})
+	eventually(t, "replacement keep", func() bool {
 		got, err := hashFile(keptPath(s.root, b.SHA256))
 		return err == nil && got == b
 	})

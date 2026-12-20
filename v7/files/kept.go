@@ -32,17 +32,18 @@ type Keeper struct {
 
 	mu       sync.Mutex
 	reader   *semaphore.Weighted
-	fetching map[string]bool
+	fetching map[string]*fileTask
 	failed   []string
-	sound    []string        // files hashed again and found whole, for the next report
-	checking map[string]bool // files being hashed again
-	changed  atomic.Bool     // a kept name appeared or went since the reporter last listed them
+	sound    []string             // files hashed again and found whole, for the next report
+	checking map[string]*fileTask // files being hashed again
+	changed  atomic.Bool          // a kept name appeared or went since the reporter last listed them
 }
 
 // Keep lets the queue ask this machine to keep files inside the lent
 // bytes of its reservation. With nothing lent it keeps none.
 func (s *Stager) Keep(lent uint64) *Keeper {
-	k := &Keeper{s: s, lent: lent, reader: semaphore.NewWeighted(1), fetching: map[string]bool{}, checking: map[string]bool{}}
+	k := &Keeper{s: s, lent: lent, reader: semaphore.NewWeighted(1),
+		fetching: map[string]*fileTask{}, checking: map[string]*fileTask{}}
 	s.keeper = k
 	if err := os.MkdirAll(filepath.Join(s.root, "kept"), 0o755); err != nil {
 		log.Printf("files: no kept files: %v", err)
@@ -98,29 +99,43 @@ func (k *Keeper) apply(ctx context.Context, reply contract.HoldingsReply) {
 	k.schedule(ctx, k.checking, reply.Check, k.check)
 	k.schedule(ctx, k.fetching, reply.Keep, func(ctx context.Context, ref contract.FileRef) {
 		if err := k.fetch(ctx, ref); err != nil {
-			log.Printf("files: could not keep %s: %v", ref.SHA256, err)
 			k.mu.Lock()
-			k.failed = append(k.failed, ref.SHA256)
+			if ctx.Err() == nil {
+				k.failed = append(k.failed, ref.SHA256)
+			}
 			k.mu.Unlock()
+			if ctx.Err() == nil {
+				log.Printf("files: could not keep %s: %v", ref.SHA256, err)
+			}
 		}
 	})
 }
 
+type fileTask struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 // Deduplicate by file. A transfer can retry indefinitely, so unrelated
 // keeps and checks must progress independently.
-func (k *Keeper) schedule(ctx context.Context, pending map[string]bool, refs []contract.FileRef, run func(context.Context, contract.FileRef)) {
+func (k *Keeper) schedule(ctx context.Context, pending map[string]*fileTask, refs []contract.FileRef, run func(context.Context, contract.FileRef)) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	for _, ref := range refs {
-		if !validRef(ref) || pending[ref.SHA256] {
+		if task := pending[ref.SHA256]; !validRef(ref) || task != nil && task.ctx.Err() == nil {
 			continue
 		}
-		pending[ref.SHA256] = true
+		child, cancel := context.WithCancel(ctx)
+		task := &fileTask{child, cancel}
+		pending[ref.SHA256] = task
 		go func() {
-			run(ctx, ref)
+			defer cancel()
+			run(child, ref)
 			k.changed.Store(true)
 			k.mu.Lock()
-			delete(pending, ref.SHA256)
+			if pending[ref.SHA256] == task {
+				delete(pending, ref.SHA256)
+			}
 			k.mu.Unlock()
 		}()
 	}
@@ -190,33 +205,42 @@ func (k *Keeper) fetch(ctx context.Context, ref contract.FileRef) error {
 	cached := filepath.Join(k.s.root, key)
 	if ok, err := k.verify(ctx, cached, ref); err != nil {
 		return err
-	} else if ok {
-		if err := os.Link(cached, kept); err != nil {
-			if k.s.inUse(key) {
-				return err
-			}
-			// A volume without hard links: the kept name takes the bytes.
-			if err := os.Rename(cached, kept); err != nil {
-				return err
-			}
+	} else if !ok {
+		if err := k.s.installFile(ctx, ref, cached, k.s.fromQueue(ctx, ref)); err != nil {
+			return err
 		}
-		return localfs.SyncParent(kept)
 	}
-	if err := k.s.installFile(ctx, ref, kept, k.s.fromQueue(ctx, ref)); err != nil {
+	// Only publication races a drop. Keep the reader scan, transfer
+	// and directory sync outside the critical section.
+	if err := k.publish(ctx, cached, kept, os.Link); err != nil {
+		if ctx.Err() != nil || k.s.inUse(key) {
+			return err
+		}
+		// A volume without hard links: the kept name takes the bytes.
+		if err := k.publish(ctx, cached, kept, os.Rename); err != nil {
+			return err
+		}
+	}
+	return localfs.SyncParent(kept)
+}
+
+func (k *Keeper) publish(ctx context.Context, cached, kept string, move func(string, string) error) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := localfs.SyncParent(kept); err != nil {
-		return err
-	}
-	if err := os.Link(kept, filepath.Join(k.s.root, key)); err != nil && !errors.Is(err, os.ErrExist) {
-		log.Printf("files: kept %s is not in the cache: %v", ref.SHA256, err)
-	}
-	return nil
+	return move(cached, kept)
 }
 
 // drop removes the kept name. Bytes the cache shares stay there as an
 // ordinary entry, which eviction may now take.
 func (k *Keeper) drop(sha string) {
+	k.mu.Lock()
+	if task := k.fetching[sha]; task != nil {
+		task.cancel()
+	}
+	k.mu.Unlock()
 	kept := keptPath(k.s.root, sha)
 	if err := os.Remove(kept); err != nil && !missing(err) {
 		log.Printf("files: could not drop %s: %v", sha, err)
