@@ -412,7 +412,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 await http.ws_connect("/replica/child-1/1", headers=self.worker_headers(gateway, "child-1"))
             self.assertEqual(rejected.exception.status, 409)
             self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
-            async with self.worker(gateway, http, "child-1", engine=engine):
+            async with self.worker(gateway, http, "child-1", engine=engine) as (_, first_relay):
                 first = asyncio.create_task(self.chat(http, headers=scoped))
                 second = asyncio.create_task(self.chat(http, headers=scoped,
                                                        messages=[{"role": "user", "content": "second"}]))
@@ -430,6 +430,9 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                         self.client.status.reset_mock()
                         self.assertEqual((await self.chat(http, headers=pinned)).status, 200)
                         self.client.status.assert_called_once_with(sections="machines")
+                        peer = await (await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).json()
+                        other = dict(AUTH, **{WORKFLOW_HEADER: peer["id"]})
+                        self.assertEqual((await self.chat(http, headers=other)).status, 200)
                     path = "/v1/workflows/" + scope["id"]
                     self.assertEqual((await http.put(path, headers=AUTH, json={"model": "Chat"})).status, 200)
                     self.assertEqual((await http.delete(path, headers=AUTH, json={"model": "Chat"})).status, 204)
@@ -438,9 +441,12 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     finish.set()
                     self.assertEqual([(await task).status for task in (first, second)], [200, 200])
-            # Run the same cleanup used by a workflow wake, with no clock sleeps.
-            await gateway.cards[("worker", "cuda:0")].expire_idle()
+                # The other workflow keeps the peer, but this engine should
+                # drain as soon as the last accepted turn finishes.
+                await asyncio.wait_for(asyncio.shield(first_relay), 2)
             self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+            self.assertEqual((await http.delete("/v1/workflows/" + peer["id"], headers=AUTH,
+                                                json={"model": "Chat"})).status, 204)
             self.assertEqual(self.jobs["child-2"]["state"], "running")
 
         async with self.server() as (gateway, http):

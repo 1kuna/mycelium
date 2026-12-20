@@ -1340,7 +1340,8 @@ async def answer_turn(request, body, pool, child, replica, workflow, *, context=
         })
     finally:
         if workflow is not None:
-            if not demand.active():
+            # Another workflow can still need the same model on a peer.
+            if not demand.keeps(pool, child):
                 pool.wake.set()
         elif child in pool.published:
             pool.state.activity[child] = pool.clock()
