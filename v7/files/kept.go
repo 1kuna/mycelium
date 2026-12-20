@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"golang.org/x/sync/semaphore"
+
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 )
@@ -29,17 +31,18 @@ type Keeper struct {
 	lent uint64
 
 	mu       sync.Mutex
-	fetching map[string]contract.FileRef
+	reader   *semaphore.Weighted
+	fetching map[string]bool
 	failed   []string
-	sound    []string                    // files hashed again and found whole, for the next report
-	checking map[string]contract.FileRef // files being hashed again
-	changed  atomic.Bool                 // a kept name appeared or went since the reporter last listed them
+	sound    []string        // files hashed again and found whole, for the next report
+	checking map[string]bool // files being hashed again
+	changed  atomic.Bool     // a kept name appeared or went since the reporter last listed them
 }
 
 // Keep lets the queue ask this machine to keep files inside the lent
 // bytes of its reservation. With nothing lent it keeps none.
 func (s *Stager) Keep(lent uint64) *Keeper {
-	k := &Keeper{s: s, lent: lent, fetching: map[string]contract.FileRef{}, checking: map[string]contract.FileRef{}}
+	k := &Keeper{s: s, lent: lent, reader: semaphore.NewWeighted(1), fetching: map[string]bool{}, checking: map[string]bool{}}
 	s.keeper = k
 	if err := os.MkdirAll(filepath.Join(s.root, "kept"), 0o755); err != nil {
 		log.Printf("files: no kept files: %v", err)
@@ -103,36 +106,35 @@ func (k *Keeper) apply(ctx context.Context, reply contract.HoldingsReply) {
 	})
 }
 
-// A reply can name the entire cache. Use one background reader for
-// checks and one for keeps, coalescing repeated requests across reports.
-func (k *Keeper) schedule(ctx context.Context, pending map[string]contract.FileRef, refs []contract.FileRef, run func(context.Context, contract.FileRef)) {
+// Deduplicate by file. A transfer can retry indefinitely, so unrelated
+// keeps and checks must progress independently.
+func (k *Keeper) schedule(ctx context.Context, pending map[string]bool, refs []contract.FileRef, run func(context.Context, contract.FileRef)) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	idle := len(pending) == 0
 	for _, ref := range refs {
-		if validRef(ref) {
-			pending[ref.SHA256] = ref
+		if !validRef(ref) || pending[ref.SHA256] {
+			continue
 		}
+		pending[ref.SHA256] = true
+		go func() {
+			run(ctx, ref)
+			k.changed.Store(true)
+			k.mu.Lock()
+			delete(pending, ref.SHA256)
+			k.mu.Unlock()
+		}()
 	}
-	if !idle || len(pending) == 0 {
-		return
+}
+
+// Pace only background disk verification. Never hold this permit while
+// waiting for another writer or for bytes from the network.
+func (k *Keeper) verify(ctx context.Context, path string, ref contract.FileRef) (bool, error) {
+	if err := k.reader.Acquire(ctx, 1); err != nil {
+		return false, err
 	}
-	go func() {
-		defer localfs.BackgroundIO()()
-		k.mu.Lock()
-		defer k.mu.Unlock()
-		for len(pending) != 0 {
-			for sha, ref := range pending {
-				k.mu.Unlock()
-				run(ctx, ref)
-				k.changed.Store(true)
-				k.mu.Lock()
-				if pending[sha] == ref {
-					delete(pending, sha)
-				}
-			}
-		}
-	}()
+	defer k.reader.Release(1)
+	defer localfs.BackgroundIO()()
+	return k.s.verifiedFile(ctx, path, ref)
 }
 
 // takeFailed is the keeps that failed, and the files found whole, since
@@ -151,11 +153,13 @@ func (k *Keeper) check(ctx context.Context, ref contract.FileRef) {
 	// A repair must not publish a replacement between hashing and
 	// unlinking a bad generation.
 	lock := k.s.keyLock(contract.FileKey(ref))
-	lock.Lock()
-	defer lock.Unlock()
+	if lock.Acquire(ctx, 1) != nil {
+		return
+	}
+	defer lock.Release(1)
 	whole, failed := false, false
 	for _, path := range []string{keptPath(k.s.root, ref.SHA256), filepath.Join(k.s.root, contract.FileKey(ref))} {
-		ok, err := k.s.verifiedFile(ctx, path, ref)
+		ok, err := k.verify(ctx, path, ref)
 		whole = whole || ok
 		if err != nil {
 			failed = true
@@ -174,15 +178,17 @@ func (k *Keeper) check(ctx context.Context, ref contract.FileRef) {
 func (k *Keeper) fetch(ctx context.Context, ref contract.FileRef) error {
 	key := contract.FileKey(ref)
 	lock := k.s.keyLock(key)
-	lock.Lock()
-	defer lock.Unlock()
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer lock.Release(1)
 	ctx = WithBackground(ctx)
 	kept := keptPath(k.s.root, ref.SHA256)
-	if ok, err := k.s.verifiedFile(ctx, kept, ref); ok || err != nil {
+	if ok, err := k.verify(ctx, kept, ref); ok || err != nil {
 		return err
 	}
 	cached := filepath.Join(k.s.root, key)
-	if ok, err := k.s.verifiedFile(ctx, cached, ref); err != nil {
+	if ok, err := k.verify(ctx, cached, ref); err != nil {
 		return err
 	} else if ok {
 		if err := os.Link(cached, kept); err != nil {
@@ -256,8 +262,10 @@ func (s *Stager) Adopt(ctx context.Context, f *os.File, wanted bool) contract.Fi
 	ref := contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}
 	key := contract.FileKey(ref)
 	lock := s.keyLock(key)
-	lock.Lock()
-	defer lock.Unlock()
+	if lock.Acquire(ctx, 1) != nil {
+		return contract.FileRef{}
+	}
+	defer lock.Release(1)
 	path := filepath.Join(s.root, key)
 	if ok, err := s.verifiedFile(ctx, path, ref); err != nil {
 		return contract.FileRef{}

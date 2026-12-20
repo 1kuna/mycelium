@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/launch"
@@ -50,7 +52,7 @@ type Stager struct {
 	evictions atomic.Uint64
 	staging   sync.RWMutex
 	mu        sync.Mutex
-	locks     map[string]*sync.Mutex
+	locks     map[string]*semaphore.Weighted
 }
 
 // StagerOption configures NewStager.
@@ -75,7 +77,7 @@ func WithHub(endpoint, tokenFile string, hc *http.Client) StagerOption {
 // inputs under nasRoot ("" = no NAS). It registers its cache with the sweep.
 func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper, opts ...StagerOption) *Stager {
 	moved := meterOf(t)
-	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*sync.Mutex{}, moved: moved,
+	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*semaphore.Weighted{}, moved: moved,
 		hub: hub{idle: maxRetransmit, endpoint: defaultHub, hc: http.DefaultClient, moved: moved}}
 	for _, o := range opts {
 		o(st)
@@ -103,7 +105,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		// Nothing fetched for this attempt enters the shared cache. The work
 		// folder and this cache are siblings under the same custody root.
 		private := &Stager{private: true, root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
-			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, moved: s.moved, locks: map[string]*sync.Mutex{}}
+			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, moved: s.moved, locks: map[string]*semaphore.Weighted{}}
 		for _, sub := range []string{"files", "trees", "uses", "tmp"} {
 			if err := os.MkdirAll(filepath.Join(private.root, sub), 0700); err != nil {
 				return contract.Staged{}, err
@@ -473,11 +475,12 @@ func manifestBytes(m contract.FileManifest) uint64 {
 
 // ---- Entries ----------------------------------------------------------------
 
-func (s *Stager) keyLock(key string) *sync.Mutex {
+// A reader can abandon its wait without cancelling another job's transfer.
+func (s *Stager) keyLock(key string) *semaphore.Weighted {
 	s.mu.Lock()
 	l := s.locks[key]
 	if l == nil {
-		l = &sync.Mutex{}
+		l = semaphore.NewWeighted(1)
 		s.locks[key] = l
 	}
 	s.mu.Unlock()
@@ -592,8 +595,10 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 	}
 	key := contract.FileKey(ref)
 	lock := s.keyLock(key)
-	lock.Lock()
-	defer lock.Unlock()
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return "", 0, err
+	}
+	defer lock.Release(1)
 	if err := s.use(key, dir); err != nil {
 		return "", 0, err
 	}
@@ -703,8 +708,10 @@ func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
 // itself.
 func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build func(string, func(uint64) error) (uint64, error)) (string, uint64, error) {
 	lock := s.keyLock(key)
-	lock.Lock()
-	defer lock.Unlock()
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return "", 0, err
+	}
+	defer lock.Release(1)
 	if err := s.use(key, dir); err != nil {
 		return "", 0, err
 	}
@@ -854,9 +861,9 @@ func (s *Stager) Entries() []contract.CacheEntry {
 			}
 			lock := s.keyLock(key)
 			inUse := true
-			if lock.TryLock() {
+			if lock.TryAcquire(1) {
 				inUse = s.inUse(key)
-				lock.Unlock()
+				lock.Release(1)
 			}
 			out = append(out, contract.CacheEntry{Key: key, Volume: s.root, Bytes: bytes, InUse: inUse, LastUsed: info.ModTime()})
 		}
@@ -879,10 +886,10 @@ func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.Cac
 		return errors.New("not a cache entry")
 	}
 	lock := s.keyLock(key)
-	if !lock.TryLock() {
+	if !lock.TryAcquire(1) {
 		return errors.New("cache entry is in use")
 	}
-	defer lock.Unlock()
+	defer lock.Release(1)
 	if s.inUse(key) {
 		return errors.New("cache entry is in use")
 	}

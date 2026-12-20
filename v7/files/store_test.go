@@ -486,10 +486,10 @@ func checkDownloadFailures(t *testing.T, cases []downloadFailure) {
 				}
 			}
 			lock := s.keyLock(key)
-			if !lock.TryLock() {
+			if !lock.TryAcquire(1) {
 				t.Fatal("download retained the cache lock")
 			}
-			lock.Unlock()
+			lock.Release(1)
 			if err := CheckHeadroom(t.Context(), sweep, s.root, 12*mib); err != nil {
 				t.Fatalf("download retained its reservation: %v", err)
 			}

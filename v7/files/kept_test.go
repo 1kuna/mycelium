@@ -3,12 +3,12 @@ package files
 import (
 	"bytes"
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -178,28 +178,59 @@ func (f *fleet) publish(machine string, data []byte) contract.FileRef {
 
 const lent = 1 << 30
 
+type stalledKeep struct {
+	contract.Transfer
+	started chan struct{}
+}
+
+func (g stalledKeep) Get(ctx context.Context, ref contract.FileRef, dest string) error {
+	close(g.started) // a duplicate download also fails the test
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 func TestKeeperCoalescesWorkAcrossReports(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		k := &Keeper{fetching: make(map[string]contract.FileRef)}
-		a, b := refOf([]byte("a")), refOf([]byte("b"))
-		release := make(chan struct{})
-		var started []contract.FileRef
-		run := func(ctx context.Context, ref contract.FileRef) {
-			started = append(started, ref)
-			<-release
+	ctx, stop := context.WithCancel(t.Context())
+	g := stalledKeep{started: make(chan struct{})}
+	s := NewStager(t.TempDir(), "", g, NewSweeper(0))
+	k := s.Keep(lent)
+	defer func() {
+		stop()
+		eventually(t, "keep cancellation", func() bool {
+			k.mu.Lock()
+			defer k.mu.Unlock()
+			return len(k.fetching) == 0
+		})
+	}()
+	a, b := refOf([]byte("a")), refOf([]byte("b"))
+	writeFile(t, filepath.Join(s.root, contract.FileKey(b)), []byte("b"))
+	k.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{a}})
+	select {
+	case <-g.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing download")
+	}
+	k.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{a, b, b}})
+	// A cancelled reader can leave without cancelling the shared fetch.
+	reader, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	work := t.TempDir()
+	go func() {
+		_, err := s.Stage(reader, contract.Launch{Inputs: contract.FileManifest{"in": a}}, work)
+		done <- err
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("stage: %v", err)
 		}
-		k.schedule(t.Context(), k.fetching, []contract.FileRef{a}, run)
-		synctest.Wait()
-		k.schedule(t.Context(), k.fetching, []contract.FileRef{a, b, b}, run)
-		synctest.Wait()
-		if !slices.Equal(started, []contract.FileRef{a}) {
-			t.Errorf("concurrent reads: %v", started)
-		}
-		close(release)
-		synctest.Wait()
-		if !slices.Equal(started, []contract.FileRef{a, b}) || len(k.fetching) != 0 {
-			t.Fatalf("reads %v, pending %v", started, k.fetching)
-		}
+	case <-time.After(2 * time.Second):
+		t.Error("cancelled reader waiting on stalled download")
+	}
+	eventually(t, "independent local keep during blocked transfer", func() bool {
+		got, err := hashFile(keptPath(s.root, b.SHA256))
+		return err == nil && got == b
 	})
 }
 
