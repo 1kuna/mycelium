@@ -1135,7 +1135,7 @@ type fence struct {
 // fenceFor builds the fence for a head on route r: g marks what will have
 // released by its start.
 func (m *machine) fenceFor(r *route, until time.Time, known bool, g gone) *fence {
-	f := &fence{head: r.j, r: r, until: until, known: known, dur: r.est.Duration, gone: map[*holder]bool{},
+	f := &fence{head: r.j, r: r, until: until, known: known && r.missing == nil, dur: r.est.Duration, gone: map[*holder]bool{},
 		seq: m.started, need: r.need(r.devices), cores: r.cores}
 	pending := func(h *holder) bool { return h.releasing() || h.backfill && !h.stopOverdue }
 	for _, h := range m.holders {
@@ -1162,6 +1162,12 @@ func (f *fence) released(h *holder) bool {
 		return h.backfill || f.known && h.bounded && !h.bound.After(f.until)
 	}
 	return f.gone[h]
+}
+
+// Routine work can still use spare capacity during an environment build.
+// A resident has no scheduled end and would owe a drain as soon as it loads.
+func (f *fence) protects(j *job) bool {
+	return f.head.rank.compare(j.rank) < 0 && (f.r.missing == nil || j.v.Replica)
 }
 
 func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {

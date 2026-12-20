@@ -217,9 +217,10 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 		p.out.Reasons[j.v.ID] = reason
 		return
 	}
-	// A replacement can need a new image. Keep its opening while the
-	// worker prepares it, or an exclusive job could take the released card.
-	if j.v.Replica && r.fence == nil && p.canChoosePreparation(r) {
+	// Keep a replacement's opening while it builds. An admitted exclusive
+	// production build also needs its opening clear of new resident engines.
+	protect := !j.v.LegacyPlan && j.v.Class == "production" && r.wholeDev && !state.RegistryWait
+	if (j.v.Replica || protect) && r.fence == nil && p.canChoosePreparation(r) {
 		p.fenceRoom(r, p.now, true, p.releasedBy(r, p.now))
 	}
 	detail := "waiting for a cached environment before granting the attempt"

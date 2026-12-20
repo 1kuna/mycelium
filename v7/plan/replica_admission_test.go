@@ -97,6 +97,62 @@ func TestQualifiedHostSharing(t *testing.T) {
 	}
 }
 
+func TestReplicaLeavesOnlyProductionDevice(t *testing.T) {
+	for _, phase := range []string{"preparing", "queued", "draining", "active", "released", "legacy", "registry"} {
+		fast := node("fast", 16, 64, card{"cuda:0", "cuda", 48})
+		spare := node("spare", 16, 64, card{"xpu:0", "xpu", 32})
+		fast.Inventory.Devices[0].Fingerprint, spare.Inventory.Devices[0].Fingerprint = "gpu", "peer"
+		head := cardJob("only", "cuda", 1, 2, 6, 37)
+		head.Class, head.Variants[0].Exclusive = "production", true
+		var jobs []contract.JobView
+		switch phase {
+		case "preparing", "legacy", "registry":
+			fast.Prewarm = true
+			head.LegacyPlan = phase == "legacy"
+			head.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "build"}
+			if phase == "registry" {
+				fast.Environments = map[string]contract.EnvironmentPreparation{"build": {RegistryWait: true}}
+			}
+			// Environment preparation still permits ordinary backfill.
+			work := cardJob("work", "cuda", 1, 1, 2, 26)
+			if p := planChecked(t, snapshot([]contract.MachineView{fast}, head, work)); startOf(p, work.ID) == nil {
+				t.Fatalf("%s blocked an ordinary job: %+v", phase, p.Reasons)
+			}
+		case "draining":
+			old := cardJob("resident", "cuda", 1, 1, 2, 26)
+			old.Replica, old.Class, old.Preemptible, old.ReplicaDrain = true, "interactive", true, time.Minute
+			old.Variants[0].Exclusive = true
+			run(&fast, &old, t0, "cuda:0")
+			jobs = append(jobs, old)
+		case "active":
+			run(&fast, &head, t0, "cuda:0")
+		}
+		if phase != "released" {
+			jobs = append(jobs, head)
+		}
+		// The gateway quotes each qualified, device-bound recipe separately.
+		for _, m := range []contract.MachineView{fast, spare} {
+			d := m.Inventory.Devices[0]
+			j := cardJob("model", d.Platform, 1, 1, 2, 26)
+			j.Replica, j.Class, j.Group, j.PinDevice = true, "interactive", "set", d.ID
+			j.Variants[0].Exclusive = true
+			j.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{{
+				Machine: m.ID, Inventory: "fp", Device: d.ID, Fingerprint: d.Fingerprint, LowUS: 1000, HighUS: 2000,
+			}}}
+			s := snapshot([]contract.MachineView{fast, spare}, append(jobs, j)...)
+			s.AdmitReplicas = j.Group
+			q, p := PreviewReplicas(s, 1)[0], planChecked(t, s)
+			want := m.ID == spare.ID || phase == "released" || phase == "legacy" || phase == "registry"
+			if q.Ready != want || (startOf(p, j.ID) != nil) != want || want && (q.Machine != m.ID || q.Service == nil) {
+				t.Fatalf("%s on %s: quote %+v, starts %+v", phase, m.ID, q, p.Starts)
+			}
+			if phase == "draining" && (len(p.Stops) != 1 || p.Stops[0].Ref.Job != "resident" || startOf(p, head.ID) != nil) {
+				t.Fatalf("lost physical handback: stops %+v, starts %+v", p.Stops, p.Starts)
+			}
+		}
+	}
+}
+
 func TestReplicaPricesPreparationBeforeStarting(t *testing.T) {
 	gpu := card{"cuda:0", "cuda", 24}
 	warm, cold := node("ready", 8, 16, gpu), node("build", 8, 16, gpu)

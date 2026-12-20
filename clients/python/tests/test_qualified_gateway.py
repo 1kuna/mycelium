@@ -1080,6 +1080,48 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.chat(http, headers=scoped)).status, 200)
                 self.assertEqual(len(self.submissions), 2)
 
+    async def test_idle_handback_protects_the_lender_without_blocking_a_peer(self):
+        from mycelium.serving import ACTIVE_SECONDS, handoff
+
+        other = self.additional_recipe("Other", "worker")
+        self.fixture.store.approve("team", other, self.fixture.store.generation)
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual(self.jobs["child-1"]["machine"], "worker")
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                pool, = gateway.pools()
+                pool.state.activity["child-1"] = pool.clock() - ACTIVE_SECONDS - 1
+                self.client._call.return_value = dict(head="waiting", engines=[dict(id="child-1", attempt=1)])
+                async with gateway.lock:
+                    await handoff([pool])
+                self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+
+        async with self.server() as (gateway, http):
+            # Before the next grant the old card may still look fastest.
+            held, = gateway.pools()
+            self.assertEqual((await self.chat(http, model="Other")).status, 503)
+            self.assertEqual(len(self.submissions), 1)
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual([job["allowed_machines"] for job in self.submissions], [["worker"], ["peer"]])
+            self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+            async with self.worker(gateway, http, "child-2"):
+                reply = await self.chat(http)
+                self.assertEqual((await reply.json())["model"], "Chat")
+                self.assertEqual(reply.headers["X-Mycelium-Recipe"], self.fixture.peer)
+                # An operator hold with a similar name still pauses all growth
+                # for Chat, independently of the queue's machine handback.
+                hold = dict(model="Chat", hold_id="queue-waiting")
+                drain = dict(hold, engine="child-2", only_if_idle=True, hold_until=int(held.clock()) + 600)
+                self.assertEqual((await http.post("/v1/drain", headers=AUTH, json=drain)).status, 200)
+                held.clock = lambda: held.state.deployment["handoff_until"]
+                self.assertEqual((await self.chat(http)).status, 503)
+                self.assertEqual(len(self.submissions), 2)
+                self.assertEqual((await self.chat(http, model="Other")).status, 503)
+                self.assertEqual(self.jobs["child-3"]["machine"], "worker")
+                response = await http.post("/v1/resume", headers=AUTH, json=hold)
+                self.assertFalse((await response.json())["reload_held"])
+
     async def test_production_drain_keeps_the_turn_and_routes_new_work_to_a_spare(self):
         started, finish = asyncio.Event(), asyncio.Event()
 

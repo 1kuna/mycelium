@@ -789,7 +789,7 @@ func (p *pass) checkFences(r *route, start time.Time, g gone) fenceCheck {
 	var cardConflict *fence
 	var hostBackfill, cardBackfill bool
 	for _, f := range m.fences {
-		if f.head.rank.compare(r.j.rank) >= 0 || f.known && r.endsBy(start, f.until) {
+		if !f.protects(r.j) || f.known && r.endsBy(start, f.until) {
 			continue
 		}
 		if !m.fitsHost(f.r, f.released) {
@@ -827,7 +827,7 @@ func (m *machine) uncontestedFirst(j *job, cands []*device) []*device {
 	heads := func(d *device) int {
 		n := 0
 		for _, f := range m.fences {
-			if f.head.rank.compare(j.rank) < 0 && slices.Contains(f.r.cands, d) {
+			if f.protects(j) && slices.Contains(f.r.cands, d) {
 				n++
 			}
 		}

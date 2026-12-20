@@ -148,8 +148,11 @@ Callers share a pending load. Before uploading a new engine, the
 gateway previews the alternatives against one queue snapshot. It compares
 queue wait, preparation, load and service times. The queue checks the grant
 again against current demand, rank, resource reserves and exclusive card use.
-Each engine holds its card exclusively. A solo qualification requires an
-otherwise idle host. Passing the competing compute trial permits **one**
+An exclusive production job keeps its opening clear of new resident
+engines while its worker prepares the environment. Other work can still
+use the card during preparation. Each engine holds its card exclusively.
+A solo qualification requires an otherwise idle host. Passing the
+competing compute trial permits **one**
 other job on that host, including a job on a different card. The limit
 also applies to jobs that arrive later. Job replies expose the total
 `replica_host_limit`, including the engine, and omit the timing table.
@@ -366,6 +369,11 @@ means another load or drain needs to settle first. While `reload_held` is
 true, other resident engines can serve, and growth gets HTTP 503. After
 handoff, send `POST /v1/resume` with `model` and that `hold_id`. The hold
 also expires at the supplied deadline. Neither event starts an engine.
+
+An operator hold above applies to the whole model. When the queue asks
+for an idle engine's memory automatically, the qualified gateway pauses
+new loads on that machine for two minutes. Existing engines keep serving.
+Use the same model name to reach a qualified peer during the handback.
 
 ### Resident-only turns
 

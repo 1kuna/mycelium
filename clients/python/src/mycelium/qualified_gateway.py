@@ -44,6 +44,11 @@ class QualifiedPool(Gateway):
         super().notify_change()
         self.gateway.notify_waiters()
 
+    def hold_for_queue(self, head, until):
+        # A scheduler handback can free host RAM as well as the card.
+        # Keep it separate from an operator's model-wide reload hold.
+        self.state.deployment["handoff_until"] = until
+
     def verify_attempt(self, child, attempt, current=None, *, machines=None):
         if current is None:
             current = self.client.get(child)
@@ -385,7 +390,8 @@ class QualifiedGateway:
         for path in self.directory.glob("card-*.json"):
             state = PoolState(path, self.client, self.project)
             await asyncio.to_thread(state.recover, self.client)
-            if not state.keys and not state.holds:
+            handoff = (state.deployment or {}).get("handoff_until", 0)
+            if not state.keys and not state.holds and handoff <= time.time():
                 path.unlink()
                 continue
             route = state.deployment["route"]
@@ -520,9 +526,14 @@ class QualifiedGateway:
         return stage(self.client, job, self.artifact_map.parent, self.args.origin, self.args.cert,
                      relay_key, qualified=True)
 
+    def handing_back(self, machine):
+        return any(host == machine and pool.state.deployment.get("handoff_until", 0) > pool.clock()
+                   for (host, _), pool in self.cards.items())
+
     def wanted(self, load, demand):
         return (not self.closing and (load.chat or any(demand.lease(key) for key in load.workflows))
                 and self.store.generation == load.route["generation"]
+                and not self.handing_back(load.route["machine"])
                 and not any(pool.reload_held() for pool in self.pools(demand.model)))
 
     async def stage_pool(self, load, workflow, idle):
@@ -684,7 +695,7 @@ class QualifiedGateway:
             if not route["availability"]["enabled"]:
                 continue
             card = route["machine"], route["device"]
-            if card in self.pending:
+            if card in self.pending or self.handing_back(route["machine"]):
                 all_leased = False
                 continue
             pool = self.cards.get(card)
@@ -798,8 +809,9 @@ class QualifiedGateway:
         finish_by = min((max(turn.timing(cost, r.active + 1)["high_us"] for cost in p.host_costs)
                          for p, r in free if p.host_costs), default=float("inf"))
         try:
-            return await asyncio.to_thread(self.routes, model, window, turn=turn, occupied=occupied,
-                                           finish_by=finish_by)
+            routes = await asyncio.to_thread(self.routes, model, window, turn=turn, occupied=occupied,
+                                             finish_by=finish_by)
+            return [route for route in routes if not self.handing_back(route["machine"])]
         except (Refusal, APIError, OSError):
             # An unavailable preview is no reason to discard a proven slot.
             return []
