@@ -63,6 +63,7 @@ func (x *execution) publish(ctx context.Context, in command.Input, committed com
 func TestCommandAuthority(t *testing.T) {
 	writes := map[string]command.Op{
 		"Submit": command.Submit, "Cancel": command.Cancel, "CancelKey": command.CancelKey,
+		"WithdrawReplica": command.WithdrawReplica,
 		"AttachNotify": command.AttachNotify, "Reprioritize": command.Reprioritize, "Pause": command.Pause, "Resume": command.Resume, "AddExtension": command.AddExtension,
 		"SetReceiver": command.SetReceiver, "Leave": command.Leave, "SetHostOff": command.SetHostOff,
 		"SetPolicy": command.SetPolicy, "SetParity": command.SetParity, "SetSetting": command.SetSetting,
