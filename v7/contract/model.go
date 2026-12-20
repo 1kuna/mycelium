@@ -433,6 +433,7 @@ type Variant struct {
 
 // Observation is one ended attempt, the only input to learning.
 type Observation struct {
+	Comparison Comparison `json:"comparison,omitzero"`
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
@@ -454,6 +455,32 @@ type Observation struct {
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
 	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
+}
+
+// Comparison records only an actual comparison of the accepted output
+// manifest with a project reference. A command exit alone proves nothing.
+type Comparison struct {
+	Fingerprint string `json:"fingerprint"`
+	Matched     bool   `json:"matched"`
+}
+
+// Inventory.Fingerprint covers the OS, hardware identities and drivers.
+// A worker upgrade can also change preparation and launch behavior.
+func (i Inventory) ComparisonFingerprint() string {
+	if i.Fingerprint == "" {
+		return ""
+	}
+	return i.Fingerprint + "/" + i.BinarySHA256
+}
+
+func (c Comparison) Blocker(verifiedOnly bool) string {
+	if c.Fingerprint != "" && !c.Matched {
+		return "output differed from the reference on this target, check the implementation or reference"
+	}
+	if verifiedOnly && !c.Matched {
+		return "no matching result on this target, run with --reference before requesting --verified"
+	}
+	return ""
 }
 
 // Outcome attributes an attempt end. Planned and cancelled teach nothing.
@@ -692,6 +719,7 @@ type DeviceTiming struct {
 
 // Estimate is the one estimate per (work, variant, machine).
 type Estimate struct {
+	Comparison   Comparison    `json:"comparison,omitzero"`
 	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
 	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
@@ -837,6 +865,7 @@ type LaunchFailure struct {
 }
 
 type JobView struct {
+	VerifiedOnly  bool `json:",omitempty"`
 	ResidentStage bool
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`

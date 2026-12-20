@@ -1037,6 +1037,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			withdrawn = "stop: " + string(a.Stop.Cause)
 		case rec.Off != "" || rec.Leaving:
 			withdrawn = "worker off or leaving"
+		case a.ComparisonFingerprint != "" && a.ComparisonFingerprint != inv.ComparisonFingerprint():
+			withdrawn = "worker changed since reference placement"
 		case rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost:
 			withdrawn = "worker cannot enforce the interactive reserve"
 		case mv.CustodyIncomplete:
@@ -1226,6 +1228,11 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 		switch {
 		case j.CancelledAt != nil:
 			outcome = contract.OutcomeCancelled
+		case r.Success && !matchesReference(j.Spec.Reference, r.Outputs):
+			outcome = contract.OutcomeJobFault
+			r.Success, r.ExitCode = false, nil
+			r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch",
+				Reason: "result differs from the project reference, check the command, inputs and expected output"}
 		case r.Success:
 			outcome = contract.OutcomeAccepted
 		case a.Stop != nil && outcome != contract.OutcomeJobFault:
@@ -1239,6 +1246,17 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 		}
 		return nil
 	})
+}
+
+// Complete has verified these output identities outside the transaction.
+// Comparing the named refs never opens files under the queue lock.
+func matchesReference(want, got contract.FileManifest) bool {
+	for name, ref := range want {
+		if got[name] != ref {
+			return false
+		}
+	}
+	return true
 }
 
 // reconcileDeletion reads the retained attempt, which leaves the live set

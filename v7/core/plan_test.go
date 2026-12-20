@@ -14,6 +14,69 @@ import (
 	"mycelium/v7/store"
 )
 
+func TestPortableReferencePlacement(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.reopen()
+	s := spec("measure", "input")
+	s.Files = contract.FileManifest{"input": ref(1), ".myce-source.tar": ref(2)}
+	s.Outputs = map[string]string{"result": "results"}
+	s.Reference = contract.FileManifest{"result": ref(3)}
+	e.blobs.add(ref(1), ref(2), ref(3), ref(4))
+	// An exit of zero with the wrong bytes must not publish an accepted
+	// output, retry the command or qualify the machine.
+	j := e.submit(s)
+	a := e.start("a", "one")
+	must(t, e.complete("a", "one", a, true, "", contract.FileManifest{"result": ref(4)}))
+	if got := e.job(j.ID); got.State != contract.StateFailed ||
+		got.DiagnosticCode != "reference_mismatch" || len(got.OutputRefs) != 0 || got.Starts != 1 {
+		t.Fatalf("mismatch: %+v", got)
+	}
+	e.reopen()
+	e.checkin("a", "one")
+	e.checkin("b", "two")
+	j = e.submit(s)
+	a = e.start("b", "two")
+	must(t, e.complete("b", "two", a, true, "", s.Reference))
+	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.OutputRefs["result"] != ref(3) {
+		t.Fatalf("matched: %+v", got)
+	}
+	e.reopen()
+	e.checkin("a", "one")
+	e.checkin("b", "two")
+	e.checkin("c", "three")
+	s.VerifiedOnly = true
+	j = e.submit(s)
+	e.tick()
+	if got := find(e.checkin("b", "two"), contract.ActStart); got == nil || got.Ref.Job != j.ID {
+		t.Fatalf("missing verified grant: %+v", e.job(j.ID))
+	}
+	must(t, e.complete("b", "two", contract.AttemptRef{Job: j.ID, Attempt: 1}, true, "", s.Reference))
+	for _, change := range []string{"input", ".myce-source.tar", "environment", "command", "reference", "driver"} {
+		next := s
+		switch change {
+		case "input", ".myce-source.tar":
+			next.Files = contract.FileManifest{"input": ref(1), ".myce-source.tar": ref(2)}
+			next.Files[change] = ref(4)
+		case "command":
+			next.Run.Command = []string{"other"}
+		case "environment":
+			next.Environment.Python = "3.14"
+		case "reference":
+			next.Reference = contract.FileManifest{"result": ref(4)}
+		case "driver":
+			inv := inventory
+			inv.Fingerprint = "updated"
+			e.checkinInventory(e.clock.Now(), "b", "two", inv)
+		}
+		job := e.submit(next)
+		e.tick()
+		if got := e.job(job.ID); got.Attempt != 0 || got.State == contract.StateRunning {
+			t.Fatalf("%s change reused verification: %+v", change, got)
+		}
+	}
+}
+
 func TestCommandAgeAtFirstReport(t *testing.T) {
 	for _, elapsed := range []time.Duration{0, 4 * time.Second, -time.Second, time.Hour} {
 		t.Run(elapsed.String(), func(t *testing.T) {

@@ -47,6 +47,11 @@ func (p *pass) place(j *job) {
 		}
 		return
 	}
+	// Prefer routes with a matching reference while they are immediately
+	// usable. A first run elsewhere still has to pass the same result check.
+	if slices.ContainsFunc(routes, func(r *route) bool { return r.est.Comparison.Matched && r.startable() }) {
+		routes = slices.DeleteFunc(routes, func(r *route) bool { return !r.est.Comparison.Matched })
+	}
 	only := onlyCapableMachine(routes)
 	routes = preferIsolatedRoutes(routes)
 	open := gateShared(routes)

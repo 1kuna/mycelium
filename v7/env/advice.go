@@ -30,15 +30,17 @@ type resolveRequest struct {
 
 // ResolveReport is the /api/resolve body.
 type ResolveReport struct {
-	Hold       *contract.Hold   `json:"hold,omitempty"`
-	ObservedAt time.Time        `json:"observed_at"`
-	Resolved   []string         `json:"resolved"`
-	Targets    []ResolveTarget  `json:"targets"`
-	Findings   []ResolveFinding `json:"findings"`
-	Notes      []string         `json:"notes"`
+	ReferenceChecked bool             `json:"reference_checked,omitempty"`
+	Hold             *contract.Hold   `json:"hold,omitempty"`
+	ObservedAt       time.Time        `json:"observed_at"`
+	Resolved         []string         `json:"resolved"`
+	Targets          []ResolveTarget  `json:"targets"`
+	Findings         []ResolveFinding `json:"findings"`
+	Notes            []string         `json:"notes"`
 }
 
 type ResolveTarget struct {
+	Comparison     string                   `json:"comparison,omitempty"`
 	DeviceIdentity string                   `json:"device_identity,omitempty"`
 	Machine        string                   `json:"machine"`
 	Target         contract.ExecutionTarget `json:"target"`
@@ -85,6 +87,10 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 		report.Findings = append(report.Findings, finding(err))
 	}
 	job := previewJob(s)
+	if len(s.Reference) != 0 {
+		job.Work = s.ComparisonWork()
+		report.ReferenceChecked = true
+	}
 	for _, m := range v.Machines {
 		listed := false
 		for _, vt := range variants {
@@ -94,6 +100,21 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 			ok, why := admission(m, vt, job, v.Policy)
 			t := concrete(vt.Target, m)
 			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
+			if len(s.Reference) != 0 {
+				var evidence contract.Comparison
+				if v.Estimator != nil {
+					evidence = v.Estimator.Estimate(contract.EstimateInput{Work: job.Work}, vt, m).Comparison
+				}
+				target.Comparison = "unverified"
+				if evidence.Matched {
+					target.Comparison = "matched"
+				} else if evidence.Fingerprint != "" {
+					target.Comparison = "mismatch"
+				}
+				if why := evidence.Blocker(s.VerifiedOnly); why != "" && ok {
+					target.Eligible, target.Reason, ok = false, why, false
+				}
+			}
 			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 				for _, d := range m.Inventory.Devices {
 					if d.ID == s.Needs.GPU.Devices[0] {

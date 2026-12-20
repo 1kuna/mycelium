@@ -483,6 +483,48 @@ func TestPlanObservationsPinnedPrefix(t *testing.T) {
 	}))
 }
 
+func TestCommandReferencePlacement(t *testing.T) {
+	r := testExecutor(t, t.TempDir())
+	commandBase(t, r)
+	c := workerRound(0)
+	c.ControlBytes = contract.ControlBytes
+	report := func() contract.CheckinReply {
+		c.Round++
+		c.Sample.Sequence = c.Round
+		c.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
+		return checkinCommand(t, r, c, 2)
+	}
+	report()
+	s := spec("measure")
+	s.Files = contract.FileManifest{".myce-source.tar": ref(2)}
+	s.Outputs = map[string]string{"result": "results"}
+	s.Reference = contract.FileManifest{"result": ref(3)}
+	submit := func() contract.Plan {
+		_, _, err := workerCommand(t, r, command.Submit, s, 2)
+		must(t, err)
+		report()
+		return replayPlan(t, r, 2)
+	}
+	if p := submit(); len(p.Starts) != 1 {
+		t.Fatalf("missing initial grant: %+v", p.Reasons)
+	}
+	c.Staged = report().Offers
+	start := find(report(), contract.ActStart)
+	if start == nil {
+		t.Fatal("missing launch permit")
+	}
+	c.Staged = nil
+	result := contract.AttemptResult{Ref: start.Ref, Machine: c.Machine, Session: c.Session,
+		Success: true, Released: true, Outputs: s.Reference}
+	_, _, err := workerCommand(t, r, command.Complete, result, 2)
+	must(t, err)
+	r = planCopy(t, r)
+	s.VerifiedOnly = true
+	if p := submit(); len(p.Starts) != 1 {
+		t.Fatalf("restored member lost reference evidence: %+v", p.Reasons)
+	}
+}
+
 func TestCommandPlanning(t *testing.T) {
 	for _, count := range []int{1, 3} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {

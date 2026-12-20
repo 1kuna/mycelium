@@ -131,9 +131,10 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
-	CacheOutputs         bool              `json:"cache_outputs,omitempty"`
-	DeviceIdentities     map[string]string `json:"device_identities,omitempty"`
-	PipelineFingerprints map[string]string `json:"pipeline_fingerprints,omitempty"`
+	ComparisonFingerprint string            `json:"comparison_fingerprint,omitempty"`
+	CacheOutputs          bool              `json:"cache_outputs,omitempty"`
+	DeviceIdentities      map[string]string `json:"device_identities,omitempty"`
+	PipelineFingerprints  map[string]string `json:"pipeline_fingerprints,omitempty"`
 
 	PipelineParent     string     `json:"pipeline_parent,omitempty"`
 	PipelineReadyAt    *time.Time `json:"pipeline_ready_at,omitempty"`

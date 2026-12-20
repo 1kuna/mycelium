@@ -81,6 +81,8 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 }
 
 type PortableOptions struct {
+	References          map[string]string
+	VerifiedOnly        bool
 	Command, Outputs    []string
 	Project, GPU, Needs string
 	CPU                 int
@@ -116,6 +118,35 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if cmd.Project == "" {
 		cmd.Project = inferred
 	}
+	if cmd.Discovery == nil {
+		cmd.Discovery = &Discovery{}
+	}
+	if err := cmd.applyNeeds(&e); err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+	}
+	if cmd.VerifiedOnly && len(cmd.References) == 0 {
+		return contract.Submission{}, nil, refusal(64, "--verified requires --reference OUTPUT=FILE")
+	}
+	if len(cmd.References) > 0 {
+		e.Reference, e.VerifiedOnly = manifest{}, cmd.VerifiedOnly
+		if e.Outputs == nil {
+			e.Outputs = map[string]string{}
+		}
+		for dest, file := range cmd.References {
+			if !inputName(dest) || strings.ContainsAny(dest, "*?[") || credentialFile(filepath.ToSlash(file)) {
+				return contract.Submission{}, nil, refusal(64, "--reference requires a single result name and a local reference file")
+			}
+			local := under(root, file)
+			ref, err := identifyFile(ctx, local)
+			if err != nil {
+				return contract.Submission{}, nil, refusal(64, "--reference: cannot read the reference for "+dest)
+			}
+			if err := cmd.Discovery.keepLocal(root, local, dest, o.Inputs); err != nil {
+				return contract.Submission{}, nil, refusal(64, "--reference: "+err.Error())
+			}
+			e.Reference[dest], e.Outputs[dest] = ref, "results"
+		}
+	}
 	if lock := e.Environment.LockFile; lock != "" {
 		files, err := LockFiles(e.Environment.Backend, lock)
 		if err != nil {
@@ -137,12 +168,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if err := git(ctx, root, append([]string{"ls-files", "--error-unmatch", "--"}, files...)...).Run(); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: commit the environment files "+strings.Join(files, ", "))
 		}
-	}
-	if cmd.Discovery == nil {
-		cmd.Discovery = &Discovery{}
-	}
-	if err := cmd.applyNeeds(&e); err != nil {
-		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	if err := e.validate(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())

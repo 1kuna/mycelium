@@ -706,6 +706,21 @@ func normalizeClass(s *contract.Spec) error {
 func validate(s contract.Spec) error {
 	var findings []error
 	extension := s.Extension != "" || s.ExtensionDigest != ""
+	if s.VerifiedOnly && len(s.Reference) == 0 {
+		findings = append(findings, fieldErr("job_reference_invalid", "verified_only", "supply a reference for the result"))
+	}
+	if len(s.Reference) != 0 {
+		if extension || s.Execution != nil || s.After != nil || s.Pipeline != nil || s.FanOut != nil ||
+			len(s.Args) != 0 || len(s.SharedInputs) != 0 || len(s.ModelSnapshots) != 0 || s.Resumable || s.EffectiveClass() == "production" {
+			findings = append(findings, fieldErr("job_reference_invalid", "reference", "use a single non-production command with frozen file inputs, or an adapter with native qualification and separate production approval"))
+		}
+		for name, ref := range s.Reference {
+			if !ref.Valid() || s.Outputs[name] == "" || !filepath.IsLocal(name) || strings.ContainsAny(name, "*?[") || path.Clean(name) != name {
+				findings = append(findings, fieldErr("job_reference_invalid", "reference", "each reference must identify one declared output file by SHA-256 and size"))
+				break
+			}
+		}
+	}
 	hasRun, hasExec := len(s.Run.Command) > 0, s.Execution != nil && len(s.Execution.Main.Command) > 0
 	if hasRun && hasExec || !hasRun && !hasExec && !extension {
 		findings = append(findings, fieldErr("job_execution_invalid", "run", "run or execution must describe one command"))

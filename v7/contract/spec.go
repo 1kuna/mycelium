@@ -2,6 +2,8 @@ package contract
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"path"
 	"slices"
@@ -39,9 +41,13 @@ type Spec struct {
 	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
 	ExtensionCheck  json.RawMessage `json:"extension_check,omitempty" yaml:"extension_check,omitempty"` // owned by package env
 
-	Files          FileManifest             `json:"files,omitempty" yaml:"files,omitempty"`
-	Inputs         map[string]string        `json:"inputs,omitempty" yaml:"inputs,omitempty"`
-	Outputs        map[string]string        `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	Files   FileManifest      `json:"files,omitempty" yaml:"files,omitempty"`
+	Inputs  map[string]string `json:"inputs,omitempty" yaml:"inputs,omitempty"`
+	Outputs map[string]string `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	// Reference names the expected results of this exact invocation. Only
+	// their identities travel. Reference bytes are never staged or retained.
+	Reference      FileManifest             `json:"reference,omitempty" yaml:"-"`
+	VerifiedOnly   bool                     `json:"verified_only,omitempty" yaml:"-"`
 	SharedInputs   map[string]SharedInput   `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 
@@ -88,6 +94,26 @@ type Spec struct {
 	// Advanced is the authoring section. FoldAdvanced moves it onto the
 	// flat fields above before validation; stored specs never carry it.
 	Advanced *Advanced `json:"advanced,omitempty" yaml:"advanced,omitempty"`
+}
+
+// ComparisonWork binds the result policy to the complete frozen invocation.
+// The scheduler adds the concrete execution target and the worker identity.
+// A new key, priority or narrower list of backends can reuse the same proof.
+func (s Spec) ComparisonWork() WorkKey {
+	data, _ := json.Marshal(struct {
+		Project, Isolation, WorkerData string
+		PrepareSource                  bool
+		Run                            RunSpec
+		Environment                    Environment
+		Files, Reference               FileManifest
+		Outputs                        map[string]string
+		Tools                          []string
+		Cores                          int
+		Network                        bool
+	}{s.Project, s.Isolation, s.WorkerData, s.PrepareSource, s.Run, s.Environment,
+		s.Files, s.Reference, s.Outputs, s.Needs.Tools, s.Needs.CPUCores, s.Needs.Network})
+	sum := sha256.Sum256(data)
+	return WorkKey("sibling:" + hex.EncodeToString(sum[:]))
 }
 
 // public keeps the spec fields r6.77's status projection kept: identity,

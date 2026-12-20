@@ -18,6 +18,9 @@ import (
 // isolation) while leaving out per-piece inputs, upstream files and piece
 // arguments. Changing the command or environment produces a new sibling key.
 func siblingRecipe(s contract.Spec) contract.WorkKey {
+	if len(s.Reference) != 0 {
+		return s.ComparisonWork()
+	}
 	if s.ExtensionDigest != "" && len(s.ExtensionCheck) > 0 {
 		// A check measures the check, not the extension's work.
 		return contract.WorkKey("extension-check:" + s.ExtensionDigest)

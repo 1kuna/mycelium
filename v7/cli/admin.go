@@ -339,6 +339,14 @@ func advise(ctx context.Context, s stdio, a *authority, path string, body advice
 	if err := c.Call(ctx, http.MethodPost, path, body, &raw); err != nil {
 		return err
 	}
+	if body.Spec != nil && len(body.Spec.Reference) > 0 {
+		var support struct {
+			ReferenceChecked bool `json:"reference_checked"`
+		}
+		if json.Unmarshal(raw, &support) != nil || !support.ReferenceChecked {
+			return errors.New("this queue did not check the reference, use a v8 queue")
+		}
+	}
 	if body.Discovery != nil {
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {

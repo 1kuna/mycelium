@@ -107,6 +107,13 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		Profile string
 		Args    []string
 	}{string(p.canonical), args})
+	if len(p.Reference) != 0 {
+		pl.intent = digest(struct {
+			Intent       string
+			Reference    manifest
+			VerifiedOnly bool
+		}{pl.intent, p.Reference, p.VerifiedOnly})
+	}
 	if o.Class != nil || o.Deadline != nil {
 		pl.intent = digest(struct {
 			Intent, Class string

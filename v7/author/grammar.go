@@ -26,6 +26,8 @@ import (
 
 // spec is the authored job, in the r6.77 field order.
 type spec struct {
+	Reference           manifest                 `json:"reference,omitempty" yaml:"-"`
+	VerifiedOnly        bool                     `json:"verified_only,omitempty" yaml:"-"`
 	Pipeline            *pipelineSpec            `json:"pipeline,omitempty" yaml:"pipeline,omitempty"`
 	Supersedes          string                   `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	CheckpointPolicy    string                   `json:"checkpoint_policy,omitempty" yaml:"-"`

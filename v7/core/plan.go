@@ -340,6 +340,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.Allowed, v.Excluded = q.policy.AllowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.Recheck = len(s.ExtensionCheck) > 0
+	v.VerifiedOnly = s.VerifiedOnly
 	v.CheckIdentity = s.CheckIdentity()
 	v.LegacyPlan = q.legacyPlacement
 	if !v.LegacyPlan && !v.Recheck {
@@ -574,6 +575,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Unsent: true, Backfill: st.Backfill,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+	}
+	if len(wj.Spec.Reference) > 0 {
+		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint()
 	}
 	if !w.q.legacyPlacement && st.ForecastStart.After(w.now) {
 		a.ForecastStart = st.ForecastStart

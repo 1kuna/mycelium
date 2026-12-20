@@ -33,6 +33,14 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   Use an adapter for multiple native variants,
   explicit source selection or production. Keep outputs outside the checkout
   or ignored. Repeating the same command and inputs adopts the same job.
+  For exact output checks use `myce run --reference result.txt=../expected.txt --out ../accepted -- python3 measure.py`.
+  Only the reference digest and size travel. Keep the reference outside the
+  exported source and inputs. Repeat the flag for each checked result.
+  A mismatch fails the job and withholds the result. Use `--resolve` with
+  the same reference to see each route's comparison. Add `--verified` to
+  require a previous match on the current worker image for the same command,
+  environment, source, inputs and references. Mycelium checks each new
+  result again. Production parity requires separate approval.
   The command can read `MYCE_DEVICE` and `MYCE_PLATFORM` for framework
   selection. Dynamic dependencies need an explicit declaration.
 

@@ -990,6 +990,51 @@ func TestPortableCommand(t *testing.T) {
 	}
 }
 
+func TestPortableReference(t *testing.T) {
+	f, url := newFake(t)
+	dir := t.TempDir()
+	want := filepath.Join(t.TempDir(), "private-answer")
+	t.Chdir(dir)
+	if err := os.WriteFile("measure.py", []byte("print(42)"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	call := func(file string, opts ...string) (string, string, int) {
+		args := append([]string{"run", "--reference", "out=" + file}, opts...)
+		return runCLI(t, url, "", append(args, "--", "python3", "measure.py")...)
+	}
+	if _, _, code := call("measure.py", "--id-only"); code != 64 {
+		t.Fatal("accepted a reference included in the source archive")
+	}
+	for i, value := range []string{"answer-one", "answer-two"} {
+		if err := os.WriteFile(want, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, code := call(want, "--input", "label="+want); code != 64 {
+			t.Fatal("uploaded a reference as an input")
+		}
+		if i == 0 {
+			f.resolveEligible = true
+			if out, diagnostic, code := call(want, "--resolve", "--verified"); code == 0 || out != "" || !strings.Contains(diagnostic, "v8 queue") {
+				t.Fatalf("accepted advice from an older queue: %d %q %q", code, out, diagnostic)
+			}
+		}
+		for range 2 {
+			if _, diagnostic, code := call(want, "--id-only"); code != 0 {
+				t.Fatalf("reference submission: %s", diagnostic)
+			}
+		}
+		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
+		f.mu.Lock()
+		jobs, body := len(f.keys), f.bodies["POST /api/jobs"]
+		_, leaked := f.blobs[hash]
+		f.mu.Unlock()
+		if jobs != i+1 || leaked || strings.Contains(body, want) || strings.Contains(body, value) || !strings.Contains(body, hash) {
+			t.Fatalf("jobs=%d leaked=%t body=%s", jobs, leaked, body)
+		}
+	}
+}
+
 func TestPortableNativeBuild(t *testing.T) {
 	f, url := newFake(t)
 	dir := t.TempDir()

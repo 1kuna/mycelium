@@ -64,6 +64,7 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 // never inferred contents, environment values or local input paths.
 type Discovery struct {
 	platformDeclared bool
+	localReferences  []string
 	Observed         struct {
 		SourceFiles int      `json:"source_files"`
 		Files       []string `json:"command_files,omitempty"`
@@ -77,6 +78,28 @@ type Discovery struct {
 		Build   []string `json:"native_build,omitempty"`
 		Network bool     `json:"network,omitempty"`
 	} `json:"inferred"`
+}
+
+func (d *Discovery) keepLocal(root, local, dest string, inputs map[string]string) error {
+	info, err := os.Stat(local)
+	if err != nil {
+		return errors.New("cannot identify reference")
+	}
+	for name, file := range inputs {
+		input, err := os.Stat(under(root, file))
+		if dest == name || err == nil && os.SameFile(info, input) {
+			return errors.New("keep reference files and expected output paths separate from --input")
+		}
+	}
+	project, rootErr := filepath.EvalSymlinks(root)
+	file, fileErr := filepath.EvalSymlinks(local)
+	if rootErr != nil || fileErr != nil {
+		return errors.New("cannot identify reference")
+	}
+	if rel, err := filepath.Rel(project, file); err == nil && filepath.IsLocal(rel) {
+		d.localReferences = append(d.localReferences, filepath.ToSlash(rel))
+	}
+	return nil
 }
 
 func commandLock(root, tool string) string {
@@ -188,6 +211,9 @@ func (d *Discovery) inspect(s *spec, archive string) error {
 		}
 		if credentialFile(h.Name) {
 			return errors.New("credential file in frozen source, exclude it with export-ignore in .gitattributes")
+		}
+		if _, output := s.Reference[h.Name]; output || slices.Contains(d.localReferences, h.Name) {
+			return errors.New("keep reference files and expected output paths outside frozen source, use export-ignore in .gitattributes")
 		}
 		if _, collision := s.Inputs[h.Name]; collision {
 			return fmt.Errorf("--input %s overlaps frozen source, choose a different destination", h.Name)

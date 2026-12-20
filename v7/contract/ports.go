@@ -95,6 +95,8 @@ type Queue interface {
 
 // View is a consistent read of current facts and the latest plan.
 type View struct {
+	// Immutable estimates as of the last plan, for read-only resolution.
+	Estimator       Estimator `json:"-"`
 	At              time.Time
 	Seq             uint64
 	Jobs            []Job // non-terminal jobs, plus terminal jobs finished within retention

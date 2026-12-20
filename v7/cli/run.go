@@ -58,6 +58,16 @@ func run(ctx context.Context, s stdio, args []string) error {
 	portable := f.Bool("portable", false, "run committed Git source with its native tools and project lock")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	resolve := f.Bool("resolve", false, "check a portable project command against live targets without submitting")
+	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
+	references := map[string]string{}
+	f.Func("reference", "require exact result against a local OUTPUT=FILE (repeatable, implies --portable and --output)", func(value string) error {
+		dest, local, ok := strings.Cut(value, "=")
+		if !ok || !cleanName(dest) || local == "" || references[dest] != "" {
+			return errors.New("expected a unique OUTPUT=FILE")
+		}
+		references[dest] = local
+		return nil
+	})
 	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
 	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
 	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
@@ -134,6 +144,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		*portable = true
 	}
+	if len(references) != 0 || *verified {
+		*portable = true
+	}
 	if *portable && (*adapter != "" || *entry != "" || *name != "" || f.NArg() == 0) {
 		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter, --entry or --name")
 	}
@@ -154,7 +167,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		return errors.New("--platform requires an adapter entry")
 	case len(inputs) > 0 && !*portable:
 		return errors.New("--input requires an adapter entry or --portable")
-	case *outDir != "" && len(outputs) == 0:
+	case *outDir != "" && len(outputs) == 0 && len(references) == 0:
 		return fail(exitUsage, "--out requires --output for inline commands: myce run --out DIR --output NAME -- <command>")
 	case isSet(f, "cpu") && *cpu <= 0:
 		return errors.New("cpu must be positive")
@@ -171,7 +184,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if !isSet(f, "project") {
 			*project = ""
 		}
-		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project,
+		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project, References: references, VerifiedOnly: *verified,
 			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Discovery: &author.Discovery{}}
 		sub, unlock, err := author.Portable(ctx, cmd, o)
 		if err != nil {
