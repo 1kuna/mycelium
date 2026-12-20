@@ -117,6 +117,22 @@ class QualifiedPool(Gateway):
             self.fence(self.published.copy())
             self.wake.set()
 
+    async def reject_attempt(self, child, attempt, replica=None):
+        # The queue may have regranted the same child between our job and
+        # inventory reads. A stale socket must never retire the new launch.
+        current = await asyncio.to_thread(self.client.get, child)
+        if self.connected.get(child) is not replica:
+            return
+        launch = self.state.deployment.get("launch")
+        if (current["state"] == "running" and current["attempt"] == attempt
+                and launch and launch[:2] == [child, attempt]):
+            self.fence([child])
+            self.wake.set()
+        elif replica:
+            replica.drain_started.set()
+            if not replica.active:
+                await replica.ws.close()
+
     async def expire(self, *, restoring=False):
         await self.check_route()
         for child in self.published - self.connected.keys():
@@ -129,7 +145,7 @@ class QualifiedPool(Gateway):
                     custody = await asyncio.to_thread(self.verify_attempt, child, previous[1], current)
                     self.check_connection(child, custody)
             except Refusal:
-                self.fence([child])
+                await self.reject_attempt(child, previous[1])
             except APIError as exc:
                 if exc.status != 404:
                     raise
@@ -336,8 +352,7 @@ class QualifiedGateway:
                 custody = await asyncio.to_thread(pool.verify_attempt, child, replica.attempt)
                 pool.check_connection(child, custody)
             except Refusal:
-                pool.fence([child])
-                self.wake.set()
+                await pool.reject_attempt(child, replica.attempt, replica)
             else:
                 verified.append((pool, child, replica))
         generation = self.store.generation if verified else None
@@ -392,7 +407,7 @@ class QualifiedGateway:
             pool.launchable.clear()
             return pool
 
-    async def publish_load(self, load, pool, key):
+    async def publish_load(self, load, pool, key, workflow):
         child, = pool.sets[key]
         current = await asyncio.to_thread(self.client.get, child)
         if current["state"] == "running":
@@ -409,18 +424,16 @@ class QualifiedGateway:
                 previous, original = load.queued
                 # The spare card won admission. Keep its relay fenced until
                 # the queue confirms release of the still-unstarted original.
-                old = await asyncio.to_thread(self.client.get, original)
-                if (current["state"] != "running" or old["state"] != "queued"
-                        or not previous.admits(original) or previous.connected
-                        or not self.wanted(load, demand)):
+                if current["state"] != "running" or not previous.admits(original):
                     return
                 load.chat |= original not in previous.state.workflow_only
-                await previous.retire(original)
-                if not self.wanted(load, demand):
+                if not await previous.withdraw(original) or not self.wanted(load, demand):
                     return
             pool.publish(key, chat=load.chat)
-            if load.queued and demand.state.workflow_child == load.queued[1]:
-                demand.bind(child)
+            if load.queued:
+                demand.move(original, child)
+            if workflow is not None:
+                demand.bind(workflow, child)
 
     async def start(self, load, workflow, *, queue, wait_if_busy, idle):
         pool = await self.stage_pool(load, workflow, idle)
@@ -437,7 +450,7 @@ class QualifiedGateway:
                 if not self.wanted(load, pool.workflows):
                     return
                 key = await pool.submit_set(pool.job, 1, queue=True)
-            await self.publish_load(load, pool, key)
+            await self.publish_load(load, pool, key, workflow)
         finally:
             # A positive journal entry is the publication point. A retry of
             # the workflow binding must leave that child available.
@@ -481,12 +494,12 @@ class QualifiedGateway:
             if child is None:
                 continue
             if workflow is not None:
-                demand.bind(child)
+                demand.bind(workflow, child)
             elif child in pool.state.workflow_only:
                 pool.state.save(workflow_only=pool.state.workflow_only - {child},
                                 activity={**pool.state.activity, child: pool.clock()})
             current = await asyncio.to_thread(self.client.get, child)
-            if current["state"] != "queued" or pool.connected:
+            if current["state"] != "queued" or current.get("attempt") or pool.connected:
                 return
             queued = pool, child
             break
@@ -522,7 +535,10 @@ class QualifiedGateway:
                     replaceable = route, (pool, child)
                 continue
             if route["availability"]["ready"]:
-                return self.spawn(route, workflow, queue=False, wait_if_busy=not (resident or queued), queued=queued)
+                # A smaller turn can use a spare card without displacing a
+                # queued engine that still owes a larger window.
+                move = queued if queued and route["window"] >= queued[0].route["window"] else None
+                return self.spawn(route, workflow, queue=False, wait_if_busy=not (resident or queued), queued=move)
             if waiting is None:
                 waiting = route
         if queued:
@@ -577,7 +593,7 @@ class QualifiedGateway:
                 loading = None if pins else await self.capacity(model, context, demand, workflow, compatible)
             else:
                 if demand:
-                    available.sort(key=lambda item: item[1] != demand.state.workflow_child)
+                    available.sort(key=lambda item: item[1] != demand.child(workflow))
                 pool, child, replica = available[0]
                 if self.store.generation != pool.route["generation"]:
                     raise custody_changed()

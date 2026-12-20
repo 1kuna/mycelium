@@ -1351,6 +1351,10 @@ class Client:
         """Acknowledge no future execution with an idempotent cancellation."""
         return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
 
+    def withdraw_replica(self, job_id: str) -> dict[str, Any]:
+        """Withdraw an exact queued replica only if the queue has never granted it."""
+        return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/withdraw-replica", {}, replay_safe=True)
+
     def cancel_submission(self, project: str, submission_key: str) -> dict[str, Any]:
         """Cancel a project/key, reserving an unseen key against future execution."""
         return self._call("POST", "/api/jobs/cancel", {

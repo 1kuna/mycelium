@@ -13,7 +13,7 @@ from aiohttp import WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer
 
 import test_qualification_serving
-from mycelium.client import _normalize
+from mycelium.client import APIError, _normalize
 from mycelium.qualification import digest, sidecar_command
 from mycelium.qualified_gateway import QualifiedGateway
 from mycelium.relay import relay
@@ -48,6 +48,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.client.submit.side_effect = self.submit
         self.client.get.side_effect = lambda job: deepcopy(self.jobs[job])
         self.client.cancel.side_effect = self.cancel
+        self.client.withdraw_replica.side_effect = self.withdraw
         self.client.cancel_submission.side_effect = self.cancel_submission
 
     def write_artifacts(self):
@@ -91,6 +92,13 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.jobs[child]["state"] = "cancelled"
         for worker in self.machines:
             worker["running"] = [row for row in worker.get("running", []) if row["Ref"]["id"] != child]
+
+    def withdraw(self, child):
+        job = self.jobs[child]
+        if job["state"] != "queued" or job["attempt"]:
+            raise APIError(409, '{"code":"replica_not_queued"}')
+        self.cancel(child)
+        return dict(job_id=child, state="cancelled", will_not_run=True, release="not_applicable")
 
     def cancel_submission(self, project, key):
         self.assertEqual(project, "consumer")
@@ -236,11 +244,16 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await waiting.json())["error"]["code"], "attempt_proof_pending")
             run["launch_proof_sha256"] = digest
             self.assertEqual((await self.launch(gateway, http, child)).status, 204)
-            worker["running"].clear()
-            self.run_job(child)
-            stale = await http.post("/replica/child-1/2/launch", headers=old)
-            self.assertEqual(stale.status, 409)
-            self.assertEqual((await self.launch(gateway, http, child)).status, 204)
+            async with self.worker(gateway, http, child):
+                self.assertIsNotNone((await self.status(http))[0]["resident_allocation"])
+                worker["running"].clear()
+                self.run_job(child)
+                self.assertIsNone((await self.status(http))[0]["resident_allocation"])
+                stale = await http.post("/replica/child-1/2/launch", headers=old)
+                self.assertEqual(stale.status, 409)
+                await gateway.pools()[0].expire()
+                self.client.cancel.assert_not_called()
+                self.assertEqual((await self.launch(gateway, http, child)).status, 204)
             with self.assertRaises(WSServerHandshakeError) as rejected:
                 await http.ws_connect("/replica/child-1/2", headers=old)
             self.assertEqual(rejected.exception.status, 409)
@@ -379,6 +392,48 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             async with self.worker(gateway, http, "child-2"):
                 self.assertEqual((await self.chat(http, model="Other")).status, 200)
 
+    async def test_short_turn_preserves_queued_window_and_each_workflows_engine(self):
+        store = self.fixture.store
+        small = self.additional_recipe("Chat", window=64000)
+        store.approve("team", small, store.generation)
+        store.revoke(self.fixture.peer)
+        for machine in self.machines:
+            machine["sample"]["free_cpus"] = 0
+        model = {"model": "Chat"}
+        async with self.server() as (gateway, http):
+            large = await (await http.post("/v1/workflows", json=model, headers=AUTH)).json()
+            short = await (await http.post("/v1/workflows", json=model, headers=AUTH)).json()
+            a = dict(AUTH, **{WORKFLOW_HEADER: large["id"]})
+            b = dict(AUTH, **{WORKFLOW_HEADER: short["id"]})
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.chat(http, headers=a)).status, 503)
+            self.machines[1]["sample"]["free_cpus"] = 2
+            self.assertEqual((await self.chat(http, headers=b, context=32000)).status, 503)
+            self.client.withdraw_replica.assert_not_called()
+            self.assertEqual(self.jobs["child-1"]["state"], "queued")
+            self.assertEqual(self.jobs["child-2"]["machine"], "peer")
+            self.machines[0]["sample"]["free_cpus"] = 2
+            self.run_job("child-1")
+            for child in self.jobs:
+                self.assertEqual((await self.launch(gateway, http, child)).status, 204)
+            async with self.worker(gateway, http, "child-1"), self.worker(gateway, http, "child-2"):
+                self.assertEqual((await self.chat(http, headers=a)).status, 200)
+                self.assertEqual((await self.chat(http, headers=b, context=32000)).status, 200)
+                path = "/v1/workflows/" + short["id"]
+                self.assertEqual((await http.put(path, headers=AUTH, json=model)).status, 200)
+
+        async with self.server() as (gateway, http):
+            async with self.worker(gateway, http, "child-1"), self.worker(gateway, http, "child-2"):
+                for child in self.jobs:
+                    drain = dict(model, engine=child, only_if_idle=True)
+                    response = await http.post("/v1/drain", headers=AUTH, json=drain)
+                    self.assertEqual((await response.json())["error"]["code"], "engine_not_idle")
+                path = "/v1/workflows/" + large["id"]
+                self.assertEqual((await http.delete(path, headers=AUTH, json=model)).status, 204)
+                drain = dict(model, engine="child-1", only_if_idle=True)
+                self.assertEqual((await http.post("/v1/drain", headers=AUTH, json=drain)).status, 200)
+                self.assertEqual((await self.chat(http, headers=b, context=32000)).status, 200)
+
     async def test_unstarted_load_moves_to_a_newly_available_card_unless_original_started(self):
         for racing in (True, False):
             with self.subTest(racing=racing):
@@ -391,14 +446,16 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                     peer = next(m for m in self.machines if m["id"] != self.jobs[original]["machine"])
                     peer["sample"]["free_cpus"] = 2
 
-                    def submit(*args, **kwargs):
+                    def withdraw(child):
+                        self.assertEqual(child, original)
                         if racing:
                             self.run_job(original)
-                        return self.submit(*args, **kwargs)
+                        return self.withdraw(child)
 
-                    self.client.submit.side_effect = submit
+                    self.client.withdraw_replica.side_effect = withdraw
                     self.assertEqual((await self.chat(http)).status, 503)
-                    self.client.submit.side_effect = self.submit
+                    self.client.withdraw_replica.assert_called_with(original)
+                    self.client.withdraw_replica.side_effect = self.withdraw
                     candidate = "child-" + str(len(self.submissions))
                     self.assertEqual(self.jobs[candidate]["machine"], peer["id"])
                     winner, loser = (original, candidate) if racing else (candidate, original)

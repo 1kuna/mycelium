@@ -141,6 +141,10 @@ func (f *fakeQueue) Cancel(ctx context.Context, id string) (contract.Cancellatio
 	return contract.Cancellation{JobID: &j.ID, Project: j.Spec.Project, SubmissionKey: &j.Spec.SubmissionKey, State: "cancelled", WillNotRun: true, Release: &release, AcknowledgedAt: &at}, nil
 }
 
+func (f *fakeQueue) WithdrawReplica(ctx context.Context, id string) (contract.Cancellation, error) {
+	return f.Cancel(ctx, id)
+}
+
 func (f *fakeQueue) CancelKey(ctx context.Context, project, key string) (contract.Cancellation, error) {
 	if err := f.enter("CancelKey"); err != nil {
 		return contract.Cancellation{}, err

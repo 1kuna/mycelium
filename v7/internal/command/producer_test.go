@@ -17,7 +17,7 @@ var clientRoutes = map[string]Op{
 	contract.RouteSubmit: Submit, contract.RouteSubmitNotify: SubmitNotify,
 	contract.RouteReplicas: Replicas, contract.RouteQueueReplicas: QueueReplicas,
 	contract.RouteAttachNotify: AttachNotify, contract.RoutePriority: Reprioritize, contract.RoutePause: Pause, contract.RouteResume: Resume,
-	contract.RouteCancel: Cancel, contract.RouteCancelKey: CancelKey,
+	contract.RouteCancel: Cancel, contract.RouteCancelKey: CancelKey, contract.RouteWithdrawReplica: WithdrawReplica,
 	contract.RouteReceiver: SetReceiver, contract.RouteExtensionAdd: AddExtension,
 	contract.RouteHostOff: SetHostOff, contract.RoutePolicySet: SetPolicy,
 	contract.RouteParityAdd: SetParity, contract.RouteParityDel: RemoveParity,

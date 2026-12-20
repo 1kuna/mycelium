@@ -777,6 +777,59 @@ func TestCheckinWriterFairness(t *testing.T) {
 	})
 }
 
+func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
+	for _, returned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
+			ctx := t.Context()
+			e := newEnv(t)
+			var q contract.Queue = e.q
+			check := workerRound(1)
+			if returned {
+				open, generation := returnedMemberFixture(t, e.cfg)
+				q, _ = open()
+				check.TerminalGeneration, check.ControlBytes = generation.Generation, contract.ControlBytes
+			}
+			srv := httptest.NewServer(api.Handler(q, e.blobs, api.Options{Token: "fixture"}))
+			defer srv.Close()
+			c, err := client.New(client.Config{Queue: srv.URL, Token: "fixture"})
+			must(t, err)
+			s := demandSpec(1, 0, 0)
+			s.Class, s.Preemptible, s.SubmissionKey = "interactive", true, "waiting"
+			j, err := q.Submit(ctx, contract.SubmitRequest{Spec: s, QueueReplicas: true})
+			must(t, err)
+			child := j.FanOut.Children[0]
+			for _, id := range []string{j.ID, child[:8]} {
+				if _, err := c.WithdrawReplica(ctx, id); code(err) != "replica_not_queued" {
+					t.Fatalf("withdrew by parent or prefix: %v", err)
+				}
+			}
+			for range 2 {
+				ack, err := c.WithdrawReplica(ctx, child)
+				must(t, err)
+				if !ack.WillNotRun || ack.State != "cancelled" || *ack.JobID != child {
+					t.Fatalf("withdrawal acknowledgement %+v", ack)
+				}
+			}
+
+			check.Sample.At, check.Sample.Sequence = e.clock.Now(), 1
+			_, err = q.Checkin(ctx, check)
+			must(t, err)
+			s.SubmissionKey = "granted"
+			j, err = q.Submit(ctx, contract.SubmitRequest{Spec: s, Replicas: true})
+			must(t, err)
+			child = j.FanOut.Children[0]
+			if _, err := c.WithdrawReplica(ctx, child); code(err) != "replica_not_queued" {
+				t.Fatalf("withdrew an existing grant: %v", err)
+			}
+			after, err := q.Job(ctx, child)
+			must(t, err)
+			if after.State != contract.StateRunning || after.Attempt != 1 {
+				t.Fatalf("grant changed: state %s attempt %d", after.State, after.Attempt)
+			}
+		})
+	}
+}
+
 func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	e := newEnv(t)
 	s := spec("sleep", "100")

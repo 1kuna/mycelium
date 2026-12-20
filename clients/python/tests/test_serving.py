@@ -1361,6 +1361,21 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(pool.releasing or state.keys)
             self.assertFalse(PoolState(state.path, client, "fixture").keys)
 
+            def fail_publication(**changes):
+                if any(changes.get("keys", {}).values()):
+                    raise OSError("full")
+                write(**changes)
+
+            client.cancel_submission.reset_mock()
+            client.submit.side_effect = [{"fan_out": {"children": [name]}} for name in ("lost", "retry")]
+            with patch.object(state, "save", side_effect=fail_publication):
+                with self.assertRaises(OSError):
+                    await pool.reserve(1, pool.job)
+            client.cancel_submission.assert_called_once_with("fixture", client.submit.call_args.args[0]["submission_key"])
+            self.assertFalse(pool.requested or pool.releasing or state.keys or pool.loading)
+            await pool.reserve(1, pool.job)
+            self.assertEqual(pool.published, {"retry"})
+
     async def test_demand_idle_stream_and_reload(self):
         from aiohttp.test_utils import TestClient, TestServer
         from mycelium.deployments import Deployments
@@ -1852,13 +1867,19 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fast.published, {"engine"})
 
     async def test_retry_moves_only_an_unstarted_load(self):
+        from mycelium.client import APIError
         from mycelium.deployments import Deployment
         from mycelium.serving import Gateway, PoolState, request_capacity
         from mycelium.gguf import TARGETS
 
         for recheck in ("queued", "running"):
             client = self.one_worker()
-            client.get.side_effect = [dict(id="old", state=state) for state in ("queued", "queued", recheck)]
+            client.get.side_effect = [dict(id="old", state="queued") for _ in range(2)]
+            if recheck == "queued":
+                client.withdraw_replica.return_value = dict(job_id="old", state="cancelled",
+                                                            will_not_run=True, release="not_applicable")
+            else:
+                client.withdraw_replica.side_effect = APIError(409, '{"code":"replica_not_queued"}')
             client.submit.return_value = {"fan_out": {"children": ["new"]}}
             with tempfile.TemporaryDirectory() as tmp:
                 def backend(name, target):
@@ -1872,12 +1893,12 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 new = backend("alternative", TARGETS[0])
                 group = Deployment(272000, [old, new])
                 await request_capacity(group.pools, group.reserve)
+                client.withdraw_replica.assert_called_once_with("old")
+                client.cancel.assert_not_called()
                 if recheck == "queued":
-                    client.cancel.assert_called_once_with("old")
                     self.assertEqual(new.published, {"new"})
                     self.assertFalse(old.published)
                 else:
-                    client.cancel.assert_not_called()
                     client.cancel_submission.assert_called_once()
                     self.assertEqual(old.published, {"old"})
                     self.assertFalse(new.published)

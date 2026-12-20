@@ -29,6 +29,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RoutePause, s.pause)
 	m.HandleFunc(contract.RouteResume, s.resume)
 	m.HandleFunc(contract.RouteCancel, s.cancel)
+	m.HandleFunc(contract.RouteWithdrawReplica, s.cancel)
 	m.HandleFunc(contract.RouteCancelKey, s.cancelKey)
 	m.HandleFunc(contract.RouteWait, s.wait)
 	m.HandleFunc(contract.RouteStatus, s.status)
@@ -294,7 +295,11 @@ func (s *server) answerJob(w http.ResponseWriter, j contract.Job, err error, id 
 
 func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	c, err := s.q.Cancel(r.Context(), id)
+	cancel := s.q.Cancel
+	if r.Pattern == contract.RouteWithdrawReplica {
+		cancel = s.q.WithdrawReplica
+	}
+	c, err := cancel(r.Context(), id)
 	if err != nil {
 		s.failJob(w, err, id)
 		return

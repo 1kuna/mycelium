@@ -75,7 +75,7 @@ func TestCommandHTTPRoutes(t *testing.T) {
 					t.Error("Go cancellation has a body")
 				}
 			}
-			if want == Cancel || want == CancelKey {
+			if want == Cancel || want == CancelKey || want == WithdrawReplica {
 				io.WriteString(w, `{"will_not_run":true,"release":"confirmed"}`)
 				return
 			}
@@ -117,6 +117,7 @@ func TestCommandHTTPRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, evidence := c.PublishEvidence(ctx, raw)
+	_, withdrawal := c.WithdrawReplica(ctx, "job")
 	_, check := c.Checkin(ctx, contract.Checkin{Machine: "worker", Session: "s", Round: 1})
 	_, checkpoint := c.PublishCheckpoint(ctx, contract.CheckpointPublication{Machine: "worker", Session: "s"})
 	_, leave := c.Leave(ctx, "worker", true)
@@ -126,7 +127,7 @@ func TestCommandHTTPRoutes(t *testing.T) {
 	settle := c.SettlePipeline(ctx, contract.PipelineSettlement{PipelineWorker: resident, Ref: contract.AttemptRef{Job: "item", Attempt: 1}})
 	logs := c.AppendLogs(ctx, contract.LogBatch{Machine: "worker", Session: "s", Chunks: []contract.LogChunk{{Text: "first\nsecond"}}})
 	sleep := c.Sleep(ctx, contract.SleepNotice{Machine: "worker", Session: "s"})
-	if err := errors.Join(evidence, check, checkpoint, leave, complete, pull, settle, logs, sleep); err != nil {
+	if err := errors.Join(evidence, withdrawal, check, checkpoint, leave, complete, pull, settle, logs, sleep); err != nil {
 		t.Fatal(err)
 	}
 
@@ -139,6 +140,7 @@ c.submit(job, replicas=2, queue_replicas=True)
 c.pause("job",reason="<>&\u0000")
 c.resume("job")
 c.cancel("job")
+c.withdraw_replica("job")
 c.cancel_submission("p","key")
 `)
 	mu.Lock()
@@ -148,7 +150,7 @@ c.cancel_submission("p","key")
 			t.Errorf("missing Go request: %s", route)
 		}
 	}
-	for _, op := range []Op{Submit, SubmitNotify, Replicas, QueueReplicas, Pause, Resume, CancelKey, Cancel} {
+	for _, op := range []Op{Submit, SubmitNotify, Replicas, QueueReplicas, Pause, Resume, CancelKey, Cancel, WithdrawReplica} {
 		if pythonSeen[op] == 0 {
 			t.Errorf("missing Python request: %d", op)
 		}

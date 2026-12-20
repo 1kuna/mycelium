@@ -338,6 +338,9 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 	case command.Cancel:
 		a.key = first
 		method, canonical = "cancel", first
+	case command.WithdrawReplica:
+		a.key = first
+		method, canonical = "withdraw-replica", first
 	case command.CancelKey:
 		var key struct {
 			Project string `json:"project"`
@@ -757,7 +760,7 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.custody(v, t, c, f)
 	case command.Plan:
 		return a.planning.apply(t, c, f)
-	case command.Replicas, command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.AttachNotify, command.Reprioritize, command.Cancel, command.CancelKey, command.ResolveOpened:
+	case command.Replicas, command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.AttachNotify, command.Reprioritize, command.Cancel, command.CancelKey, command.WithdrawReplica, command.ResolveOpened:
 		return a.jobs(v, t, c, f)
 	case command.SetSetting:
 		return a.write(t, c, store.Settings, a.value)

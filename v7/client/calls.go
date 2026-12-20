@@ -76,6 +76,12 @@ func (c *Client) Cancel(ctx context.Context, id string) (contract.Cancellation, 
 	return ack, c.do(ctx, request{method: http.MethodPost, path: JobPath(id, "/cancel"), replay: true}, &ack)
 }
 
+// WithdrawReplica releases an ungranted replica, leaving a racing grant intact.
+func (c *Client) WithdrawReplica(ctx context.Context, id string) (contract.Cancellation, error) {
+	var ack contract.Cancellation
+	return ack, c.do(ctx, request{method: http.MethodPost, path: JobPath(id, "/withdraw-replica"), replay: true}, &ack)
+}
+
 func (c *Client) CancelKey(ctx context.Context, project, key string) (contract.Cancellation, error) {
 	var ack contract.Cancellation
 	body, _ := json.Marshal(map[string]string{"project": project, "submission_key": key})

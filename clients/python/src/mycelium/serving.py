@@ -73,7 +73,6 @@ class PoolState:
         self.activity = {}
         self.workflow_only = set()
         self.workflow_leases = {}
-        self.workflow_child = None
         self.reload_ms = {}
         self.cold_ms = None  # the latest measured load, request to ready
         self.retiring = set()
@@ -88,7 +87,10 @@ class PoolState:
             self.activity = saved.get("activity", {})
             self.workflow_only = set(saved.get("workflow_only", ()))
             self.workflow_leases = saved.get("workflow_leases", {})
-            self.workflow_child = saved.get("workflow_child")
+            # Earlier journals recorded one binding for the entire model.
+            for lease in self.workflow_leases.values():
+                if lease["used"] and saved.get("workflow_child"):
+                    lease.setdefault("child", saved["workflow_child"])
             self.reload_ms = saved.get("reload_ms", {})
             self.cold_ms = saved.get("cold_ms")
             self.holds = saved.get("holds", {})
@@ -120,7 +122,6 @@ class PoolState:
             "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity,
             "retiring": self.retiring, "holds": self.holds,
             "workflow_only": self.workflow_only, "workflow_leases": self.workflow_leases,
-            "workflow_child": self.workflow_child,
             "slots": self.slots,
         }
         record.update(changes)
@@ -179,13 +180,17 @@ class WorkflowDemand:
             return lease
         return None
 
-    def active(self, *, excluding=None):
+    def users(self, *, excluding=None):
         now = self.clock()
-        return any(key != excluding and lease["model"] == self.model and lease["used"] and lease["until"] > now
-                   for key, lease in self.state.workflow_leases.items())
+        return (lease for key, lease in self.state.workflow_leases.items()
+                if key != excluding and lease["model"] == self.model and lease["used"] and lease["until"] > now)
+
+    def active(self):
+        return any(self.users())
 
     def keeps(self, pool, child, *, excluding=None):
-        return (child == self.state.workflow_child or child in pool.state.workflow_only) and self.active(excluding=excluding)
+        return any(lease.get("child") == child or ("child" not in lease and child in pool.state.workflow_only)
+                   for lease in self.users(excluding=excluding))
 
     def update(self, key, lease):
         leases = self.state.workflow_leases.copy()
@@ -201,9 +206,19 @@ class WorkflowDemand:
         if len(leases) != len(self.state.workflow_leases):
             self.state.save(workflow_leases=leases)
 
-    def bind(self, child):
-        if self.state.workflow_child != child:
-            self.state.save(workflow_child=child)
+    def child(self, key):
+        return (self.lease(key) or {}).get("child")
+
+    def bind(self, key, child):
+        lease = self.lease(key)
+        if lease and child and lease.get("child") != child:
+            self.update(key, dict(lease, child=child))
+
+    def move(self, old, new):
+        leases = self.state.workflow_leases
+        moved = {key: dict(lease, child=new) for key, lease in leases.items() if lease.get("child") == old}
+        if moved:
+            self.state.save(workflow_leases={**leases, **moved})
 
 
 def expired_workflow():
@@ -226,13 +241,12 @@ def control_workflow(request, demand, wake, closing):
         return unavailable()
     if request.method == "POST":
         key = secrets.token_hex(16)
-        used = False
+        lease = dict(model=demand.model, used=False)
     else:
         lease = demand.lease(key)
         if not lease:
             return expired_workflow()
-        used = lease["used"]
-    demand.update(key, dict(model=demand.model, until=demand.clock() + WORKFLOW_LEASE_SECONDS, used=used))
+    demand.update(key, dict(lease, until=demand.clock() + WORKFLOW_LEASE_SECONDS))
     return web.json_response(dict(id=key, expires_in=WORKFLOW_LEASE_SECONDS))
 
 
@@ -716,7 +730,7 @@ class Gateway:
         finally:
             self.submitted.set()
 
-    async def reserve(self, count, job, *, chat=True):
+    async def reserve(self, count, job, *, chat=True, queue=True):
         # Fan-out children have independent custody. Keep ready children in
         # place and remove each surplus child only after its cancellation ACK.
         delta = count - self.requested
@@ -726,12 +740,15 @@ class Gateway:
                              key=lambda child: child in live)
             for child in members[:self.requested - count]:
                 await self.retire(child)
-        new = await self.submit_set(job, delta, queue=True) if delta > 0 else None
-        self.state.persistent = True
-        if new:
-            self.publish(new, chat=chat)
-        else:
-            self.state.save()
+        if delta <= 0:
+            self.state.save(persistent=True)
+            return
+        key = await self.submit_set(job, delta, queue=queue)
+        try:
+            self.publish(key, chat=chat)
+        except (OSError, RuntimeError):
+            await self.stop(key)
+            raise
 
     async def restore_sets(self):
         # Other backends share the primary journal's demand, attached by
@@ -806,7 +823,7 @@ class Gateway:
 
     def publish(self, key, *, chat=True):
         children = list(self.sets[key])
-        self.state.save(keys={**self.state.keys, key: children},
+        self.state.save(keys={**self.state.keys, key: children}, persistent=True,
                         activity={**self.state.activity, **dict.fromkeys(children, self.clock())},
                         workflow_only=self.state.workflow_only.union(() if chat else children))
         self.published.update(children)
@@ -842,7 +859,28 @@ class Gateway:
         except APIError as exc:
             if exc.status != 404:
                 raise
+        await self.forget_child(child)
+
+    async def withdraw(self, child):
+        # Do not journal a retirement before this conditional decision.
+        # Recovery would otherwise cancel even if a concurrent grant won.
+        if child not in self.published or child in self.connected:
+            return False
+        try:
+            receipt = await asyncio.to_thread(self.client.withdraw_replica, child)
+        except APIError as exc:
+            if exc.code == "replica_not_queued" or exc.status in (404, 405):
+                return False
+            raise
+        if (receipt.get("job_id") != child or receipt.get("state") != "cancelled"
+                or receipt.get("will_not_run") is not True or receipt.get("release") != "not_applicable"):
+            raise RuntimeError("unconfirmed replica withdrawal")
+        await self.forget_child(child)
+        return True
+
+    async def forget_child(self, child):
         self.state.forget(children=[child])
+        self.published.discard(child)
         self.loading.pop(child, None)
         self.sets = {key: list(ids) for key, ids in self.state.keys.items() if ids}
         replica = self.connected.pop(child, None)
@@ -1098,7 +1136,12 @@ async def request_turn_capacity(pools, lock, load, workflow):
     async with lock:
         if any(pool.closing for pool in pools) or (workflow is not None and not pools[0].workflows.lease(workflow)):
             return
-        return await request_capacity(pools, load, chat=workflow is None)
+        await request_capacity(pools, load, chat=workflow is None)
+        if workflow is not None:
+            demand = pools[0].workflows
+            children = [child for pool in pools for child in sorted(pool.published)]
+            if children and demand.child(workflow) not in children:
+                demand.bind(workflow, children[0])
 
 
 async def serve(request, body, pools, lock, load=None):
@@ -1124,10 +1167,10 @@ async def serve(request, body, pools, lock, load=None):
     if workflow is not None:
         if not lease["used"]:
             demand.update(workflow, dict(lease, used=True))
-        if not ready and demand.state.workflow_child not in {child for pool in pools for child in pool.published}:
+        if not ready and demand.child(workflow) not in {child for pool in pools for child in pool.published}:
             # A pending chat load can also serve this workflow once ready.
             child = next((child for pool in pools for child in sorted(pool.published)), None)
-            demand.bind(child)
+            demand.bind(workflow, child)
     if not pins and not ready and not lock.locked():
         try:
             if workflow is None:
@@ -1146,7 +1189,7 @@ async def serve(request, body, pools, lock, load=None):
     if workflow is not None:
         if not demand.lease(workflow):
             return expired_workflow()
-        ready.sort(key=lambda item: item[1] != demand.state.workflow_child)
+        ready.sort(key=lambda item: item[1] != demand.child(workflow))
     if pins or workflow is not None:
         ready = ready[:1]
     for pool, child, replica in ready:
@@ -1162,7 +1205,7 @@ async def serve(request, body, pools, lock, load=None):
 async def answer_turn(request, body, pool, child, replica, workflow):
     demand = pool.workflows
     if workflow is not None:
-        demand.bind(child)
+        demand.bind(workflow, child)
     elif child in pool.state.workflow_only:
         pool.state.workflow_only.remove(child)
         pool.state.activity[child] = pool.clock()

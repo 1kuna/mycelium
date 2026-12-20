@@ -71,7 +71,7 @@ class Deployment:
         current = next(pool for pool in self.pools if pool.published)
         child, = current.published
         status = await asyncio.to_thread(current.client.get, child)
-        if status["state"] != "queued" or current.connected:
+        if status["state"] != "queued" or status.get("attempt") or current.connected:
             return
         machines = (await asyncio.to_thread(current.client.status, sections="machines"))["machines"]
         if fit_order(current, current.job, machines)[0]:
@@ -89,15 +89,11 @@ class Deployment:
             except ModelNotLoadedError:
                 continue
             try:
-                # Keep the candidate unpublished during the recheck. A
-                # racing launch or reconnect owns the original allocation.
-                status = await asyncio.to_thread(current.client.get, child)
-                if status["state"] != "queued" or current.connected:
-                    return
                 chat = child not in current.state.workflow_only
-                await current.retire(child)
-                pool.state.persistent = True
+                if not await current.withdraw(child):
+                    return
                 pool.publish(key, chat=chat)
+                pool.workflows.move(child, pool.sets[key][0])
                 return
             finally:
                 if pool.state.keys.get(key) is None:
@@ -132,11 +128,9 @@ class Deployment:
             candidates.sort(key=lambda pair: fit_order(*pair, machines), reverse=True)
             for pool, job in candidates:
                 try:
-                    key = await pool.submit_set(job, 1)
+                    await pool.reserve(1, job, chat=chat, queue=False)
                 except ModelNotLoadedError:
                     continue
-                pool.state.persistent = True
-                pool.publish(key, chat=chat)
                 return
         pool, job = candidates[0]
         await pool.reserve(1, job, chat=chat)

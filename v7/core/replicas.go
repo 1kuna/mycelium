@@ -2,6 +2,7 @@ package core
 
 import (
 	"cmp"
+	"context"
 	"strings"
 	"time"
 
@@ -14,6 +15,32 @@ const replicaPrefix = "replicas:"
 
 func replicaSet(j *store.Job) bool {
 	return strings.HasPrefix(j.Fingerprint, replicaPrefix)
+}
+
+// WithdrawReplica lets a gateway move a waiting load. Check the original
+// under the same writer admission as the cancellation so a grant always wins.
+func (q *Queue) WithdrawReplica(ctx context.Context, id string) (contract.Cancellation, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	local := q.local()
+	j, err := local.find(id)
+	if err != nil {
+		return contract.Cancellation{}, err
+	}
+	return local.withdrawReplica(j, id)
+}
+
+func (q decision) withdrawReplica(j *store.Job, id string) (contract.Cancellation, error) {
+	// A lost reply can be retried after the parent has settled.
+	if j.ID == id && j.Parent != "" && j.Attempt == 0 {
+		if j.State == contract.StateCancelled {
+			return q.cancellation(j), nil
+		}
+		if parent := q.jobs[j.Parent]; j.State == contract.StateQueued && parent != nil && replicaSet(parent) {
+			return q.cancelJob(j)
+		}
+	}
+	return contract.Cancellation{}, apiErr(409, "replica_not_queued", "withdrawal requires the full ID of a replica awaiting its first grant")
 }
 
 func validateReplicas(s contract.Spec, preflight error) error {

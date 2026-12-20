@@ -30,6 +30,7 @@ type Queue interface {
 	Job(ctx context.Context, id string) (Job, error)          // id or unique prefix
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
+	WithdrawReplica(ctx context.Context, id string) (Cancellation, error)
 	CancelKey(ctx context.Context, project, key string) (Cancellation, error)
 	AttachNotify(ctx context.Context, id string, r AttachNotifyRequest) (string, error)
 	Reprioritize(ctx context.Context, id string, r PriorityRequest) (Job, error)

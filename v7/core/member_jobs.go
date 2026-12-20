@@ -642,6 +642,13 @@ func (m *Member) Cancel(ctx context.Context, id string) (contract.Cancellation, 
 	err := m.request(ctx, command.Request{Op: command.Cancel, First: id}, nil, 0, false, receiptValue(&out))
 	return out, err
 }
+
+func (m *Member) WithdrawReplica(ctx context.Context, id string) (contract.Cancellation, error) {
+	var out contract.Cancellation
+	err := m.request(ctx, command.Request{Op: command.WithdrawReplica, First: id}, nil, 0, false, receiptValue(&out))
+	return out, err
+}
+
 func (m *Member) CancelKey(ctx context.Context, project, key string) (contract.Cancellation, error) {
 	var out contract.Cancellation
 	err := m.request(ctx, command.Request{Op: command.CancelKey}, map[string]string{"project": project, "submission_key": key}, 0, false, receiptValue(&out))
