@@ -222,6 +222,51 @@ var pythonImport = regexp.MustCompile(`(?m)^[\t ]*(from|import)[\t ]+([^;\r\n#]+
 var pythonName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
 var pythonModule = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
 
+// Only report literal package roots. Relative imports, URLs, subpaths and
+// JavaScript expressions can contain private data.
+var nodeImport = regexp.MustCompile(`(?m)(?:^|[;=])\s*(?:(?:await\s+)?(?:require|import)\s*\(\s*|import\s*|(?:import|export)\s+[^'";]+?\bfrom\s*)['"]([^'"\\\r\n]+)['"]`)
+var nodePackage = regexp.MustCompile(`^((?:node:|@[a-zA-Z0-9._-]+/)?[a-zA-Z0-9][a-zA-Z0-9._-]*)(?:/|$)`)
+
+func nodeDependency(imports map[string]bool, specifier string) {
+	if pkg := nodePackage.FindStringSubmatch(specifier); pkg != nil {
+		imports[pkg[1]] = true
+	}
+}
+
+// Stop on eval, test, stdin or unfamiliar options. Their arguments need
+// not be file names, and discovery never invokes the local Node runtime.
+func nodeSource(args []string, imports map[string]bool) string {
+	for len(args) > 0 {
+		arg := args[0]
+		args = args[1:]
+		if !strings.HasPrefix(arg, "-") {
+			return arg
+		}
+		flag, value, attached := strings.Cut(arg, "=")
+		switch flag {
+		case "--":
+			if len(args) == 0 || args[0] == "-" {
+				return ""
+			}
+			return args[0]
+		case "--enable-source-maps", "--no-warnings", "--trace-warnings", "--trace-deprecation", "--no-deprecation":
+			continue
+		case "--conditions", "-C", "--max-old-space-size":
+			if !attached && len(args) > 0 {
+				args = args[1:]
+			}
+		case "-r", "--require", "--import", "--loader", "--experimental-loader":
+			if !attached && len(args) > 0 {
+				value, args = args[0], args[1:]
+			}
+			nodeDependency(imports, value)
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
 // Installed modules can come from the environment. For project modules,
 // check the committed tree so export-ignore cannot hide a missing entry.
 func (pl *plan) moduleFile(ctx context.Context, module string) (string, error) {
@@ -308,11 +353,13 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string) error {
 		if err != nil {
 			return err
 		}
-	} else if len(cmd) > 1 && !strings.HasPrefix(cmd[1], "-") {
-		switch cmd[0] {
-		case "sh", "bash", "node":
-			name = cmd[1]
+	} else if cmd[0] == "node" {
+		name = nodeSource(cmd[1:], imports)
+		if path.Clean(name) == "." {
+			name = "" // Node resolves the package's main entry at runtime.
 		}
+	} else if (cmd[0] == "sh" || cmd[0] == "bash") && len(cmd) > 1 && !strings.HasPrefix(cmd[1], "-") {
+		name = cmd[1]
 	}
 	if name != "" {
 		name = path.Clean(strings.ReplaceAll(name, "\\", "/"))
@@ -357,6 +404,15 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string) error {
 			return fmt.Errorf("--input %s overlaps frozen source, choose a different destination", h.Name)
 		}
 		d.Observed.SourceFiles++
+		// Node also accepts an omitted .js extension or a package directory.
+		// A literal file sorts before its suffixed alternative in a Git archive.
+		if cmd[0] == "node" && name != "" && !found {
+			if _, staged := s.Inputs[name]; !staged && h.Name == name+".js" {
+				name = h.Name
+			} else if h.Name == name+"/package.json" || h.Name == name+"/index.js" {
+				found = true
+			}
+		}
 		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)
 		}
@@ -407,7 +463,13 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string) error {
 				}
 			}
 		}
-		if d.tool == "python" || d.tool == "python3" || strings.HasSuffix(name, ".py") {
+		node := path.Base(d.tool) == "node"
+		python := d.tool == "python" || d.tool == "python3" || strings.HasSuffix(name, ".py")
+		if node {
+			for _, match := range nodeImport.FindAllStringSubmatch(string(data), -1) {
+				nodeDependency(imports, match[1])
+			}
+		} else if python {
 			for _, match := range pythonImport.FindAllStringSubmatch(string(data), -1) {
 				for item := range strings.SplitSeq(match[2], ",") {
 					if pkg := pythonName.FindString(strings.TrimSpace(item)); pkg != "" {
@@ -418,6 +480,8 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string) error {
 					}
 				}
 			}
+		}
+		if node || python {
 			d.Inferred.Network = d.Inferred.Network || bytes.Contains(data, []byte("https://")) || bytes.Contains(data, []byte("http://"))
 		}
 	}

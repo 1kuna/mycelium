@@ -1404,8 +1404,16 @@ func TestPortableNativeBuild(t *testing.T) {
 		"package-lock.json": `{"lockfileVersion":3}`,
 		".python-version":   "3.12\n",
 		"requirements.txt":  "# standard library only\n",
-		".gitattributes":    "omitted export-ignore\n",
-		"omitted.c":         "int main() {}",
+		".gitattributes":    "omitted export-ignore\nexcluded.mjs export-ignore\n",
+		"excluded.mjs":      "throw Error()",
+		"analysis.js":       "const x = require('csv-parse/sync')",
+		"run.mjs": `import {readFile} from 'node:fs/promises'
+import 'dotenv/config'
+await import('@scope/pkg/internal')
+import './local.js'
+await import('https://example.org/private')`,
+		"local.js":  "",
+		"omitted.c": "int main() {}",
 	} {
 		if err := os.WriteFile(name, []byte(data), 0644); err != nil {
 			t.Fatal(err)
@@ -1414,7 +1422,7 @@ func TestPortableNativeBuild(t *testing.T) {
 	for name, header := range map[string]string{
 		"count":      "#!/usr/bin/env python3\nimport csv\n",
 		"unbuffered": "#!/usr/bin/env -S python3 -u\nimport csv\n",
-		"report":     "#!/usr/bin/env node\n",
+		"report":     "#!/usr/bin/env node\nconst fs = require('node:fs')\n",
 		"system":     "#!/usr/bin/python3\n",
 		"omitted":    "#!/usr/bin/env python3\n",
 		"unsplit":    "#!/usr/bin/env python3 -u\n",
@@ -1444,6 +1452,28 @@ func TestPortableNativeBuild(t *testing.T) {
 		if spec := resolve(args...); spec.Environment.Backend != "npm" || len(spec.Environment.Files) != 2 || !slices.Equal(spec.Run.Command, args) {
 			t.Fatalf("missing npm recipe for %v: %v", args, spec.Environment)
 		}
+		if args[0] == "./report" && !slices.Equal(discovery.Inferred.Imports, []string{"node:fs"}) {
+			t.Fatalf("Node executable: %+v", discovery)
+		}
+	}
+	node := []string{"node", "--enable-source-maps", "--require", "node:path", "--"}
+	args := append(slices.Clone(node), "run.mjs", "missing.cjs")
+	if spec := resolve(args...); spec.Environment.Backend != "npm" || !slices.Equal(spec.Run.Command, args) ||
+		!slices.Equal(discovery.Observed.Files, []string{"run.mjs"}) || !discovery.Inferred.Network ||
+		!slices.Equal(discovery.Inferred.Imports, []string{"@scope/pkg", "dotenv", "node:fs", "node:path"}) {
+		t.Fatalf("Node module: %+v %+v", spec, discovery)
+	}
+	resolve("node", "--no-warnings", "analysis")
+	if !slices.Equal(discovery.Observed.Files, []string{"analysis.js"}) || !slices.Equal(discovery.Inferred.Imports, []string{"csv-parse"}) {
+		t.Fatalf("implicit Node script: %+v", discovery)
+	}
+	for _, flag := range []string{"--eval", "--print", "-", "--test", "--unknown-option"} {
+		resolve("node", flag, "excluded.mjs")
+	}
+	resolve("node", "--enable-source-maps", ".")
+	excluded := append([]string{"run", "--resolve", "--"}, node...)
+	if _, diagnostic, code := runCLI(t, url, "", append(excluded, "excluded.mjs")...); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
+		t.Fatalf("excluded Node module: %d %s", code, diagnostic)
 	}
 	for _, name := range []string{"./count", "./unbuffered"} {
 		spec := resolve(name)
