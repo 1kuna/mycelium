@@ -1083,9 +1083,12 @@ class QualificationStore:
                                   ("machine", "device", "inventory", "device_fingerprints", "execution",
                                    "window", "slots", "target", "engine", "artifacts", "job")):
                 raise Refusal(409, "stale_qualification", stale)
-            record = recipes[expected["recipe"]]
-            if record["receipt"]["policy"]["compute"] and len(workers[expected["machine"]].get("running") or []) > 1:
-                choices[0]["shared_cost"] = _serving_cost(record, context, concurrency, competitor=True)
+            # Only rechecking a submitted placement needs the resident curves.
+            if "placement_cost" in expected:
+                record = recipes[expected["recipe"]]
+                choices[0]["host_costs"] = [choices[0]["cost"]]
+                if record["receipt"]["policy"]["compute"]:
+                    choices[0]["host_costs"].append(_serving_cost(record, context, concurrency, competitor=True))
             return choices
         if not max_context or max_context < context or max_slots < concurrency:
             raise Refusal(409, "no_qualified_recipe", "approve a launchable recipe covering this context and occupancy",

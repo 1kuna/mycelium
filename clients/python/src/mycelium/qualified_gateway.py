@@ -30,6 +30,7 @@ class QualifiedPool(Gateway):
     def __init__(self, gateway, state):
         saved = state.deployment
         self.gateway, self.route = gateway, saved["route"]
+        self.host_costs = ()
         super().__init__(gateway.client, saved["job"], self.route["request"]["model"],
                          gateway.token, state, self.route["slots"], gateway.args.startup_timeout,
                          idle=gateway.args.idle_seconds)
@@ -53,7 +54,6 @@ class QualifiedPool(Gateway):
                 or current.get("allocated_devices") != [route["device"]]
                 or current.get("device_exclusive") is not True
                 or spec.get("project") != self.gateway.project or spec.get("class") != "interactive"
-                or current.get("replica_host_limit") != len(route.get("placement_cost", {}).get("rows", ()))
                 or spec.get("name") != self.job["name"]):
             raise custody_changed()
         worker, verified = self.gateway.verify_route(route, machines=machines)
@@ -68,11 +68,11 @@ class QualifiedPool(Gateway):
         peers = [r for r in worker["running"] if r is not run and (
             not r.get("Exited") or r.get("HoldExitedCompute") or r.get("Inactive")
             or any(a["ref"] == r["Ref"] for a in readings))]
-        if peers:
-            if (len(peers) != 1 or "shared_cost" not in verified
-                    or route["device"] in (peers[0].get("Devices") or [])):
-                raise Refusal(409, "unqualified_sharing", "host sharing exceeds the measured placement")
-            verified["cost"] = verified["shared_cost"]
+        costs = verified["host_costs"]
+        if (current.get("replica_host_limit") != len(costs) or len(peers) >= len(costs)
+                or any(route["device"] in (r.get("Devices") or []) for r in peers)):
+            raise Refusal(409, "unqualified_sharing", "host sharing exceeds the measured placement")
+        verified["cost"] = costs[len(peers)]
         return [child, attempt, current["session"], run.get("launch_proof_sha256")], verified
 
     @staticmethod
@@ -487,6 +487,7 @@ class QualifiedGateway:
                 await pool.check_route()
             else:
                 verified.append((pool, child, replica))
+                pool.host_costs = route["host_costs"]
                 pool.route["cost"] = route["cost"]
         generation = self.store.generation if verified else None
         return [(pool, child, replica) for pool, child, replica in verified
@@ -777,7 +778,10 @@ class QualifiedGateway:
         occupied = set(self.pending)
         occupied.update(card for card, pool in self.cards.items()
                         if pool.requested or pool.releasing or pool.reload_held() or pool.state.keys)
-        finish_by = min(turn.timing(p.route["cost"], r.active + 1)["high_us"] for p, r in free)
+        # A host peer can arrive or leave before ready() reads current
+        # custody. Only prune a spare that loses at every measured load.
+        finish_by = min((max(turn.timing(cost, r.active + 1)["high_us"] for cost in p.host_costs)
+                         for p, r in free if p.host_costs), default=float("inf"))
         try:
             return await asyncio.to_thread(self.routes, model, window, turn=turn, occupied=occupied,
                                            finish_by=finish_by)

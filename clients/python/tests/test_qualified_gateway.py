@@ -1231,7 +1231,8 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             cost["load_us"] = dict(low=load, median=load, high=load)
             cost["warm"] = []
             for tokens, output in [(32768, 64), (512, 1024)]:
-                first = tokens * 1_000_000 // (500 if peer else 1000)
+                rate = 500 if peer else 250 if kwargs.get("competitor") else 1000
+                first = tokens * 1_000_000 // rate
                 decode = output * 1_000_000 // (50 if peer else 20)
                 cost["warm"].append(dict(occupancy=1, features=["chat"], first_us=first, decode_us=decode,
                                          low_us=first + decode, high_us=first + decode, prompt_tokens=tokens,
@@ -1266,6 +1267,15 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                     # A competing grant can take the spare after the quote.
                     self.client.submit.side_effect = ModelNotLoadedError(APIError(409, '{"code":"model_not_loaded"}'),
                                                                         "occupied")
+                    # A CPU grant between turns slows prefill. The spare now
+                    # wins at 71s versus 134s, even though solo took only 36s.
+                    before = self.client.submit.call_count
+                    self.machines[0]["running"].append(dict(Ref=dict(id="cpu", attempt=1)))
+                    self.assertEqual((await self.chat(http, **long)).status, 200)
+                    self.assertEqual(self.client.submit.call_count, before + 1)
+                    self.machines[0]["running"].pop()
+                    self.assertEqual((await self.chat(http, **long)).status, 200)
+                    self.assertEqual(self.client.submit.call_count, before + 1)
                     fallback = await self.chat(http, **short)
                     self.assertEqual(fallback.status, 200)
                     self.assertEqual(fallback.headers["X-Mycelium-Recipe"], self.fixture.wide)
