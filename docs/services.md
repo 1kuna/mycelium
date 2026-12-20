@@ -86,8 +86,11 @@ python -m mycelium.serving --qualified-config gateway.json \
 Use one owner for a state file and retain its adjacent `.qualified`
 directory across restarts. The worker needs HTTPS access to the gateway
 using its supplied certificate. It prepares the relay in a Python 3.12
-environment with pinned dependencies. Restage older qualified relays to
-use the current turn protocol. Upgrade the queue and workers to the version
+environment with pinned dependencies. Restage older qualified relays for
+turn protocol v3. On caller disconnect the gateway holds the slot until
+the relay confirms cancellation. A missing acknowledgement closes admission
+on that connection while other active turns finish. The relay must reconnect
+before it can take new requests. Upgrade the queue and workers to the version
 that supports launch proofs before enabling qualified serving. The worker
 issues a fresh proof for each launch and reports its SHA-256 digest with
 the grant. The gateway verifies the proof before engine startup and on

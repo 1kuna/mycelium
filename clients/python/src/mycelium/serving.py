@@ -377,6 +377,7 @@ class Replica:
         self.idle = asyncio.Event()
         self.idle.set()
         self.pending = {}
+        self.cancelling = {}
         self.drain_started = asyncio.Event()
         self.load = None  # the relay's admitted and queued turns, when it sizes them
 
@@ -409,12 +410,33 @@ class Replica:
                         self.load = data["load"]
                         continue
                     key = data["id"]
+                    if data.get("cancelled"):
+                        if confirmed := self.cancelling.pop(key, None):
+                            confirmed.set()
+                        continue
                 else:
                     break
                 self.deliver(key, data)
         finally:
+            self.drain_started.set()
+            for confirmed in self.cancelling.values():
+                confirmed.set()
             for key in list(self.pending):
                 self.deliver(key, {"error": True})
+
+    async def cancel_turn(self, key, qualified):
+        if not qualified:
+            await self.ws.send_json({"id": key, "cancel": True})
+            return
+        confirmed = self.cancelling[key] = asyncio.Event()
+        try:
+            await self.ws.send_json({"id": key, "cancel": True})
+            await asyncio.wait_for(confirmed.wait(), timeout=REQUEST_SECONDS)
+        finally:
+            # A failed send or a lost acknowledgement leaves occupancy
+            # uncertain. Let sibling turns finish before reconnecting.
+            if self.cancelling.pop(key, None):
+                self.drain_started.set()
 
     async def answer(self, request, body, *, context=None, response_headers=None):
         alias = body.get("model")
@@ -532,13 +554,15 @@ class Replica:
             try:
                 self.pending.pop(key, None)
                 if not finished and not self.ws.closed:
-                    with contextlib.suppress(ConnectionError):
-                        await self.ws.send_json({"id": key, "cancel": True})
+                    with contextlib.suppress(ConnectionError, asyncio.TimeoutError):
+                        await self.cancel_turn(key, qualified)
             finally:
                 del self.clients[task]
                 self.streams -= int(is_stream)
                 if not self.active:
                     self.idle.set()
+                    if qualified and self.draining and not self.ws.closed:
+                        await self.ws.close()
 
     @property
     def active(self):

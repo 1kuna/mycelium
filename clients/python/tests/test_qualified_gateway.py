@@ -546,6 +546,75 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.client.preview_replicas.assert_called_once()
                 self.assertEqual((await self.status(http))[0]["requests_waiting"], 0)
 
+    async def test_disconnect_holds_slot_until_the_relay_finishes_cancelling(self):
+        from mycelium.relay import complete
+
+        started = asyncio.Event()
+        cancelling = asyncio.Event()
+        released = asyncio.Event()
+
+        async def hold_first(session, ws, engine, headers, request, *args, **kwargs):
+            if request["id"] == 0:
+                started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelling.set()
+                    await released.wait()
+            else:
+                await complete(session, ws, engine, headers, request, *args, **kwargs)
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            handler = patch("mycelium.relay.complete", hold_first)
+            handler.start()
+            self.addCleanup(handler.stop)
+            async with self.worker(gateway, http, "child-1"):
+                first = asyncio.create_task(self.chat(http))
+                await asyncio.wait_for(started.wait(), 2)
+                replica, = gateway.pools()[0].live().values()
+                try:
+                    first.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await first
+                    await asyncio.wait_for(cancelling.wait(), 2)
+                    self.assertEqual(replica.active, 1)
+                    self.assertFalse(replica.idle.is_set())
+                    self.assertEqual((await asyncio.wait_for(self.chat(http), 2)).status, 200)
+                    self.assertEqual(replica.active, 1)
+                finally:
+                    released.set()
+                await asyncio.wait_for(replica.idle.wait(), 2)
+                self.assertEqual((await self.chat(http)).status, 200)
+                self.assertEqual(len(self.submissions), 1)
+
+    async def test_unconfirmed_cancel_requires_a_fresh_relay(self):
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            headers = self.worker_headers(gateway, "child-1")
+            path = "/replica/child-1/1"
+            with self.assertRaises(WSServerHandshakeError) as stale:
+                await http.ws_connect(path, headers=headers, protocols=("mycelium.qualified-turns.v2",))
+            self.assertEqual(stale.exception.status, 410)
+            async with http.ws_connect(path, headers=headers, protocols=(QUALIFIED_TURN_PROTOCOL,)) as ws:
+                first = asyncio.create_task(self.chat(http))
+                frame = await asyncio.wait_for(ws.receive_json(), 2)
+                replica, = gateway.pools()[0].live().values()
+                with patch("mycelium.serving.REQUEST_SECONDS", 0.05):
+                    first.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await first
+                    cancel = await asyncio.wait_for(ws.receive_json(), 2)
+                    self.assertEqual(cancel, dict(id=frame["id"], cancel=True))
+                    await ws.send_json(dict(id=frame["id"] + 1, cancelled=True))
+                    await asyncio.wait_for(replica.drain_started.wait(), 2)
+                    self.assertFalse(replica.available)
+            async with self.worker(gateway, http, "child-1"):
+                self.assertEqual((await self.chat(http)).status, 200)
+                self.assertEqual(len(self.submissions), 1)
+
     async def test_wait_budget_includes_custody_recheck_but_ends_before_generation(self):
         started, checked, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
         seen = []

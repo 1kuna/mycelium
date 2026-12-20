@@ -23,7 +23,7 @@ def gateway_tls(chain):
 
 # Draft and batch tokens beyond the counted ones.
 MARGIN = 4096
-QUALIFIED_TURN_PROTOCOL = "mycelium.qualified-turns.v2"
+QUALIFIED_TURN_PROTOCOL = "mycelium.qualified-turns.v3"
 MODEL_MISMATCH_CLOSE = 4001
 
 # The qualified GGUF engine owns its renderer, context and slot settings.
@@ -246,6 +246,7 @@ async def complete(session, ws, engine, headers, request, pool=None, *, qualifie
 
 async def relay(session, ws, engine, headers, stopping, *, qualified=False):
     active = {}
+    confirmations = set()
     pool = None if qualified else Pool.load("engine.json", lambda: report())
     sent = None
 
@@ -263,6 +264,16 @@ async def relay(session, ws, engine, headers, stopping, *, qualified=False):
         await asyncio.gather(*active.values(), return_exceptions=True)
         await ws.close()
 
+    async def confirm_cancel(key, task):
+        # The request may have completed just before the cancel arrived.
+        # Keep reading the other slots while this task closes its response.
+        if task:
+            await asyncio.gather(task, return_exceptions=True)
+        try:
+            await ws.send_json({"id": key, "cancelled": True})
+        except (ClientError, ConnectionError):
+            pass
+
     shutdown = asyncio.create_task(drain())
     try:
         async for message in ws:
@@ -271,8 +282,13 @@ async def relay(session, ws, engine, headers, stopping, *, qualified=False):
             request = message.json()
             request_id = request["id"]
             if request.get("cancel"):
-                if request_id in active:
-                    active[request_id].cancel()
+                task = active.get(request_id)
+                if task:
+                    task.cancel()
+                if qualified:
+                    reply = asyncio.create_task(confirm_cancel(request_id, task))
+                    confirmations.add(reply)
+                    reply.add_done_callback(confirmations.discard)
                 continue
             if stopping.is_set():
                 await ws.send_json({"id": request_id, "error": True})
@@ -281,7 +297,7 @@ async def relay(session, ws, engine, headers, stopping, *, qualified=False):
             active[request_id] = task
             task.add_done_callback(lambda _, key=request_id: active.pop(key, None))
     finally:
-        remaining = [shutdown, *active.values()]
+        remaining = [shutdown, *active.values(), *confirmations]
         for task in remaining:
             task.cancel()
         await asyncio.gather(*remaining, return_exceptions=True)
