@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -172,9 +173,14 @@ func (c *Cache) buildInactive(dir string) bool {
 	return stepExited(dir, inspect)
 }
 
+var errEmptyBuildCustody = errors.New("environment build custody is empty")
+
 func readBuildCustody(dir string) (contract.Custody, error) {
 	var custody contract.Custody
 	b, err := os.ReadFile(filepath.Join(dir, stepFile))
+	if err == nil && len(b) == 0 {
+		return custody, errEmptyBuildCustody
+	}
 	if err == nil && (json.Unmarshal(b, &custody) != nil || custody.Dirs.Root != dir) {
 		err = errors.New("environment build custody is unreadable or names another directory")
 	}
@@ -191,14 +197,29 @@ func PreparationExited(root string, run interface{ Exited(contract.Custody) bool
 	return stepExited(root, run)
 }
 
+func (c *Cache) priorBootExit(ctx context.Context, root string, err error) bool {
+	if !errors.Is(err, errEmptyBuildCustody) || c.replayGrant.IsZero() {
+		return false
+	}
+	proof, ok := c.run.(interface {
+		PriorBootBuildExited(context.Context, string, time.Time) bool
+	})
+	return ok && proof.PriorBootBuildExited(ctx, filepath.Join(root, stepFile), c.replayGrant)
+}
+
 // FinishRecoveredPreparation forgets the receipt only after exact exit.
 // That lets directory cleanup resume across another restart.
-func FinishRecoveredPreparation(root string, run contract.Runner) error {
-	c := Cache{run: run}
-	if !c.buildInactive(root) {
+func FinishRecoveredPreparation(ctx context.Context, root string, run contract.Runner, grant time.Time) error {
+	c := Cache{run: run, replayGrant: grant}
+	custody, err := readBuildCustody(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	inspect, ok := run.(interface{ Exited(contract.Custody) bool })
+	if !c.priorBootExit(ctx, root, err) && (err != nil || !ok || !inspect.Exited(custody)) {
 		return errors.New("preparation tree may still be running")
 	}
-	err := os.Remove(filepath.Join(root, stepFile))
+	err = os.Remove(filepath.Join(root, stepFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}

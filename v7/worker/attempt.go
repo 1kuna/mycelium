@@ -1776,16 +1776,26 @@ func privateNPMRoot(d contract.AttemptDirs) string {
 	return filepath.Join(d.Root, "npm-environment")
 }
 
+func (w *worker) privateReplayGrant(a *attempt) time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if a.replay && a.rec.PrivateData && a.rec.Ref == a.ref && a.rec.Custody == nil && a.rec.StartedAt.IsZero() {
+		return a.rec.Granted
+	}
+	return time.Time{}
+}
+
 func (w *worker) settlePrivateInstall(a *attempt) bool {
 	if a.dirs.Root == "" {
 		return true
 	}
+	replayGrant := w.privateReplayGrant(a)
 	return w.retryCustody(a, func() error {
-		if err := env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard); err != nil {
+		if err := env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard, replayGrant); err != nil {
 			return err
 		}
 		if npmRecipe(&a.launch) != nil {
-			return env.SettlePrivateBuilds(w.ctx, privateNPMRoot(a.dirs), w.cfg.Runner, io.Discard)
+			return env.SettlePrivateBuilds(w.ctx, privateNPMRoot(a.dirs), w.cfg.Runner, io.Discard, replayGrant)
 		}
 		return nil
 	})

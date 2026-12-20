@@ -3,8 +3,10 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -15,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
 )
@@ -279,6 +283,132 @@ func TestLegacyReleaseCgroupProof(t *testing.T) {
 	if proof, err := legacyReleasesWithoutTrees(context.Background(), root, claims); err == nil || len(proof) != 0 {
 		t.Fatalf("malformed kernel evidence accepted: %+v, %v", proof, err)
 	}
+}
+
+func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
+	owner := unix.Stat_t{Gid: uint32(os.Getegid()), Mode: unix.S_IFREG | 0640, Nlink: 1}
+	if !operatorProof(owner) {
+		t.Fatal("rejected a private operator attestation")
+	}
+	owner.Uid = 1000
+	if operatorProof(owner) {
+		t.Fatal("accepted an installer-owned attestation")
+	}
+	owner.Uid, owner.Mode = 0, unix.S_IFREG|0660
+	if operatorProof(owner) {
+		t.Fatal("accepted an installer-writable attestation")
+	}
+	groups, root := t.TempDir(), t.TempDir()
+	grant := time.Now().Add(-time.Minute)
+	step := filepath.Join(root, ".myce-build-step.json")
+	if err := os.WriteFile(step, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := plan{Ref: contract.AttemptRef{Job: "env-ABCD1234"}, Dirs: contract.AttemptDirs{Root: root, Work: root}, KernelGroup: true}
+	writePlan := func() {
+		t.Helper()
+		b, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(planPath(root), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePlan()
+	r := &Runner{}
+	var proof []byte
+	boot := time.Now().Add(time.Minute)
+	check := func(want bool) {
+		t.Helper()
+		if got := r.priorBuildExited(t.Context(), groups, step, grant, boot, proof); got != want {
+			t.Fatalf("exit proof = %v, want %v", got, want)
+		}
+	}
+	check(false)
+	id, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	attest := func(bootID string) {
+		t.Helper()
+		data, err := os.ReadFile(planPath(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"boot_id": bootID, "granted": grant, "step": step, "plan_sha256": fmt.Sprintf("%x", sha256.Sum256(data)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof = raw
+	}
+	attest("different-boot")
+	check(false)
+	attest(strings.TrimSpace(string(id)))
+	check(true)
+	if r.priorBuildExited(t.Context(), groups, step, grant, grant.Add(time.Second), proof) {
+		t.Fatal("accepted a same-boot journal")
+	}
+	group := filepath.Join(groups, "old-slice", attemptCgroup(p.Ref))
+	if err := os.MkdirAll(group, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"1", "unknown", "0"} {
+		if err := os.WriteFile(filepath.Join(group, "cgroup.events"), []byte("populated "+state+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(state == "0")
+	}
+	other := filepath.Join(groups, "attempt-env-unattributed-0")
+	if err := os.Mkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "cgroup.events"), []byte("populated 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.RemoveAll(other); err != nil {
+		t.Fatal(err)
+	}
+	p.KernelGroup = false
+	writePlan()
+	check(false)
+	attest(strings.TrimSpace(string(id)))
+	check(false)
+	p.KernelGroup = true
+	p.Dirs.Root = t.TempDir()
+	writePlan()
+	attest(strings.TrimSpace(string(id)))
+	check(false)
+	p.Dirs.Root = root
+	checkLayout := func(isolated bool, work string, want bool) {
+		t.Helper()
+		p.Policy.IsolatedBuild, p.Dirs.Work = isolated, work
+		writePlan()
+		attest(strings.TrimSpace(string(id)))
+		check(want)
+	}
+	wheel := filepath.Join(root, "work", "build")
+	checkLayout(false, wheel, false)
+	checkLayout(true, root, false)
+	checkLayout(true, filepath.Dir(wheel), false)
+	checkLayout(true, wheel, true)
+	for _, work := range []string{filepath.Join(root, "main-extension-cache"), filepath.Join(root, "envs-v2", "key", ".myce-extension", "example@1")} {
+		p.Members = []member{{Dir: work, Env: []string{contract.EnvExtensionCache + "=" + work}}}
+		checkLayout(false, work, true)
+		checkLayout(false, work+"-other", false)
+	}
+	outside := t.TempDir()
+	p.Members = []member{{Dir: outside, Env: []string{contract.EnvExtensionCache + "=" + outside}}}
+	checkLayout(false, outside, false)
+	p.Members = nil
+	checkLayout(false, root, true)
+	if err := os.WriteFile(step, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
 }
 
 func TestAttemptInheritsOOMScore(t *testing.T) {
