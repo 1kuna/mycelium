@@ -1,7 +1,49 @@
 """Private serving measurements and offline, paired forecast replay."""
 from collections import defaultdict
+from dataclasses import dataclass
+import json
 from math import ceil, inf
 from statistics import median
+
+
+def prompt_bytes(body):
+    """Comparable input size before the selected engine can render a turn."""
+    prompt = {key: body[key] for key in ("messages", "tools", "response_format") if body.get(key)}
+    return len(json.dumps(prompt, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+@dataclass(frozen=True)
+class TurnProfile:
+    """Ephemeral scheduling inputs. The relay enforces the exact token budget."""
+
+    features: frozenset[str]
+    input_bytes: int
+    output_limit: int | None
+
+    def fits(self, cost):
+        return any(self.features.issubset(p["features"]) for p in cost["warm"])
+
+    def timing(self, cost, occupancy):
+        # Each workload was measured at every occupancy. Match a tested
+        # combination, never the union of features from independent runs.
+        samples = [p for p in cost["warm"] if p["occupancy"] == occupancy
+                   and self.features.issubset(p["features"])]
+        # Older records only have token counts. The byte estimate is used
+        # for comparing speeds, never to qualify or admit the request.
+        def distance(p):
+            size = p.get("input_bytes", 4 * p["prompt_tokens"])
+            return abs(size - self.input_bytes), len(p["features"])
+
+        nearest = min(map(distance, samples))
+        matched = [p for p in samples if distance(p) == nearest]
+        if self.output_limit is None:
+            return {key: median(p[key] for p in matched) for key in ("low_us", "high_us", "first_us")}
+        output = min(self.output_limit, median(p["output_tokens"] for p in matched))
+        point = min(matched, key=lambda p: (abs(p["output_tokens"] - output), -p["output_tokens"]))
+        # Account for a short requested reply even on a long prompt.
+        adjustment = point["decode_us"] * (output / point["output_tokens"] - 1)
+        return dict(first_us=point["first_us"], low_us=max(point["first_us"], point["low_us"] + adjustment),
+                    high_us=max(point["first_us"], point["high_us"] + adjustment))
 
 
 def _distribution(values):
@@ -33,6 +75,8 @@ def summarize(samples):
         point["engines"] = [_rates([t for t in turns if t["engine"] == i], elapsed) for i in range(replicas)]
         point["peak_bytes"] = {k: max(b["peak_bytes"][k] for b in batches) for k in batches[0]["peak_bytes"]}
         point["features"] = sorted({f for t in turns for f in t["features"]})
+        if all("input_bytes" in t for t in turns):
+            point["input_bytes"] = _distribution([t["input_bytes"] for t in turns])
         for key in ("prompt_tokens", "output_tokens", "first_us", "prefill_us", "decode_us", "elapsed_us"):
             point[key] = _distribution([t[key] for t in turns])
         for key in ("load_us", "preparation_us", "staging_us", "build_us", "total_us",

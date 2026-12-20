@@ -98,8 +98,10 @@ Previously accepted turns can finish while the engine drains. A later
 request can load from the current approvals.
 
 Send the exact approved `model` and minimum `context` in tokens to
-the normal authenticated chat endpoint. Include your prompt and output options
-as on any OpenAI chat request.
+the normal authenticated chat endpoint. Check `GET /v1/models` for the
+model's target digest and `coverage`. Each entry gives a tested feature
+combination and maximum context. For example, a request using both tools
+and high reasoning needs one entry covering both features.
 
 ```json
 {
@@ -116,9 +118,12 @@ the model ID in each buffered reply or model-bearing stream event and
 disconnects a relay that substitutes an ID.
 
 The gateway reuses a compatible resident engine with a free measured slot.
-It compares measured elapsed times for the requested window at the
-occupancy including this turn. When the ranges overlap, the faster first
-token wins, then an existing workflow binding breaks ties.
+It compares measured turns with similar input sizes, accounting for the
+output limit and occupancy including this turn. Input size uses UTF-8
+bytes of the messages, tools and response format. Older measurements
+estimate four bytes per prompt token. Only the selected engine receives
+the prompt. When the elapsed ranges overlap, the faster first token wins,
+then an existing workflow binding breaks ties.
 It shares a pending load, and can add capacity on another approved card
 when the resident slots are busy. Cold selection prefers immediate room
 and then measured load, preparation and service time. The queue enforces
@@ -132,7 +137,9 @@ for a larger window. Active turns and other workflow leases protect a load.
 Clients that omit `context` use the largest ready window, or the largest
 approved window on a cold start.
 
-An unknown exact model returns HTTP 404 `model_not_found`. A context
+An unknown exact model returns HTTP 404 `model_not_found`. HTTP 422
+`unsupported_feature` can mean the requested combination lacks a tested
+recipe. Qualify a workload that exercises those features together. A context
 above the approved window returns HTTP 422 `context_too_large` with
 `max_context`. Unavailable proof or placement returns an error without
 substituting another model. While capacity is loading or busy, retry the

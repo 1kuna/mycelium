@@ -160,6 +160,38 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 await ws.close()
                 await asyncio.wait_for(task, 2)
 
+    async def test_agent_features_require_one_measured_combination_before_staging_and_reuse(self):
+        tool = dict(type="function", function=dict(name="lookup", parameters={"type": "object"}))
+        self.machines[0]["sample"]["pools"][0]["free_bytes"] = 2 << 30
+        self.machines[1]["lending"] = False
+        async with self.server() as (gateway, http):
+            catalog = await (await http.get("/v1/models", headers=AUTH)).json()
+            model, = catalog["data"]
+            self.assertEqual(model["context"], 272000)
+            coverage = [set(row["features"]) for row in model["coverage"]]
+            self.assertIn({"chat", "stream", "tools"}, coverage)
+            self.assertIn({"chat", "reasoning-high", "stream"}, coverage)
+            for fields in (dict(n=2), dict(tools=[tool], reasoning_effort="high"),
+                           dict(reasoning_effort="unapproved"), dict(temperature=1),
+                           dict(response_format={"type": "json_schema"})):
+                response = await self.chat(http, **fields)
+                self.assertEqual(response.status, 422, fields)
+                self.assertEqual((await response.json())["error"]["code"], "unsupported_feature")
+            self.client.upload_file.assert_not_called()
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                plain = await self.chat(http)
+                self.assertEqual(plain.headers["X-Mycelium-Recipe"], self.fixture.narrow)
+                self.machines[1]["lending"] = True
+                self.assertEqual((await self.chat(http, tools=[tool])).status, 503)
+                self.assertEqual(self.jobs["child-2"]["machine"], "peer")
+                self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+                async with self.worker(gateway, http, "child-2"):
+                    reply = await self.chat(http, tools=[tool])
+                    self.assertEqual(reply.headers["X-Mycelium-Recipe"], self.fixture.peer)
+                    self.assertEqual(len(self.submissions), 2)
+
     async def test_turn_caps_output_at_remaining_requested_context(self):
         turns = []
         rendered = []
@@ -195,6 +227,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.headers["X-Mycelium-Recipe"], route["recipe"])
                 self.assertEqual((await self.chat(http, context=10, max_completion_tokens=5)).status, 200)
                 self.assertEqual(turns[0], dict(rendered[0], max_tokens=7))
+                self.assertIs(turns[0]["cache_prompt"], False)
                 self.assertEqual(turns[0]["tools"], [tool])
                 self.assertEqual(turns[1], rendered[1])
                 self.assertEqual(turns[1]["max_tokens"], 5)

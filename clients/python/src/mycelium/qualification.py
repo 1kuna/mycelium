@@ -509,9 +509,13 @@ def _serving_cost(record, context, concurrency):
                                        "prefill_us", "decode_us", "first_us", "elapsed_us")}
     cost.update({key: cold[key] for key in ("load_us", "preparation_us", "staging_us", "build_us")})
     cost["estimate_us"] = sum(cost[key]["median"] for key in ("load_us", "preparation_us", "elapsed_us"))
-    cost["warm"] = [dict(tokens=p["prompt_tokens"]["median"] + p["output_tokens"]["median"],
-                         occupancy=p["occupancy"], first_us=p["first_us"]["median"],
-                         low_us=p["elapsed_us"]["low"], high_us=p["elapsed_us"]["high"]) for p in samples]
+    cost["warm"] = []
+    for point in samples:
+        sample = {key: point[key]["median"] for key in
+                  ("prompt_tokens", "output_tokens", "first_us", "decode_us", "input_bytes") if key in point}
+        sample.update(occupancy=point["occupancy"], features=point["features"],
+                      low_us=point["elapsed_us"]["low"], high_us=point["elapsed_us"]["high"])
+        cost["warm"].append(sample)
     return cost
 
 
@@ -834,20 +838,30 @@ class QualificationStore:
                                      if (only is None or only == recipe)
                                      and (record := self.read(recipe))["report"]["schema"] == GRID_SCHEMA}
 
-    def serving_models(self, scope):
-        """Advertise the maximum approved single-card window for each exact model."""
+    def serving_catalog(self, scope):
+        """Advertise only combinations covered by a single approved recipe."""
         index = self._load()
         models = {}
         for model, recipes in index["active"].get(scope, {}).items():
+            windows = {}
             for recipe in recipes:
                 record = self.read(recipe)
                 candidate = next(c for c in record["manifest"]["candidates"]
                                  if digest(c) == record["report"]["candidate"])
                 if candidate["cards"] == 1 and _bounded_slots(candidate):
-                    models[model] = max(models.get(model, 0), candidate["window"])
+                    for point in record["report"]["curves"]:
+                        if point["mode"] == "warm" and point["replicas"] == 1 and not point["competitor"]:
+                            features = tuple(point["features"])
+                            windows[features] = max(windows.get(features, 0), candidate["window"])
+            if windows:
+                models[model] = dict(target=index["targets"][model], context=max(windows.values()),
+                                     coverage=[dict(features=list(f), context=w) for f, w in sorted(windows.items())])
         if self.generation != index["generation"]:
             raise Refusal(409, "stale_qualification", "qualification changed during discovery")
         return models
+
+    def serving_models(self, scope):
+        return {model: info["context"] for model, info in self.serving_catalog(scope).items()}
 
     def eligible(self, scope, model, classes):
         """Intersect published receipts with freshly probed machine and device classes."""
@@ -873,7 +887,7 @@ class QualificationStore:
         return generation, eligible
 
     def serving_routes(self, scope, model, context, classes, *, project, concurrency=1,
-                       allowed_machines=None, expected=None, machines=None):
+                       allowed_machines=None, expected=None, machines=None, turn=None):
         """Rank one model recipe per witnessed card. Availability is advisory.
 
         classes maps (inventory fingerprint, ordered device fingerprints) to a
@@ -940,14 +954,28 @@ class QualificationStore:
         if not max_context or max_context < context or max_slots < concurrency:
             raise Refusal(409, "no_qualified_recipe", "approve a launchable recipe covering this context and occupancy",
                           max_context=max_context, available=max_slots)
+        if turn and choices:
+            choices = [route for route in choices if turn.fits(route["cost"])]
+            if not choices:
+                raise Refusal(422, "unsupported_feature",
+                              "qualify this combination of chat features on an eligible device")
         if not choices:
             raise Refusal(409, "model_not_loaded",
                           "no current approved placement, refresh the execution probes or qualify an allowed card",
                           max_context=max_context, available=0)
 
+        def rank(route):
+            cost = route["cost"]
+            elapsed, first = cost["estimate_us"], cost["first_us"]["median"]
+            if turn:
+                timing = turn.timing(cost, concurrency)
+                elapsed = (cost["load_us"]["median"] + cost["preparation_us"]["median"]
+                           + (timing["low_us"] + timing["high_us"]) / 2)
+                first = timing["first_us"]
+            return not route["availability"]["ready"], elapsed, first, -route["slots"], route["recipe"]
+
         ranked = {}
-        for route in sorted(choices, key=lambda r: (not r["availability"]["ready"], r["cost"]["estimate_us"],
-                                                     r["cost"]["first_us"]["median"], -r["slots"], r["recipe"])):
+        for route in sorted(choices, key=rank):
             ranked.setdefault((route["machine"], route["device"]), route)
         return list(ranked.values())
 

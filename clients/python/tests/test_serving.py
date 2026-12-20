@@ -639,6 +639,7 @@ class QualificationTests(unittest.TestCase):
             point = measured(points, mode=mode, replicas=replicas, competitor=competitor,
                              occupancy=width, workload="mixed" if mode == "burst" else "short")
             self.assertEqual(point["repeats"], 3)
+            self.assertGreater(point["input_bytes"]["low"], 0)
         self.assertNotIn("needle", json.dumps(recipes))
         self.assertEqual(len(recipes[recipe]["receipt"]["rounds"]), 9)
         asyncio.run(self.serve_approved(reopened, recipe, plan))
@@ -738,6 +739,7 @@ class QualificationTests(unittest.TestCase):
     def grid_recipe(self, trial="grid", machine="worker", peak_bytes=1 << 30):
         from copy import deepcopy
         from mycelium.qualification import digest
+        from mycelium.qualification_gguf import _features
         from mycelium.qualification_run import _schedule, qualify
 
         plan = self.plan()
@@ -765,7 +767,8 @@ class QualificationTests(unittest.TestCase):
             batches = []
             grid = manifest["workloads"]
             for mode, width, names in _schedule(grid, candidate["slots"], n):
-                turns = [dict(grid[name], workload=name, features=["chat", "stream"], engine=i, prefill_us=10, decode_us=20,
+                turns = [dict(grid[name], workload=name, features=_features(plan["suite"][name][0]),
+                              engine=i, prefill_us=10, decode_us=20,
                               first_us=10, elapsed_us=30, draft_tokens=10, accepted_tokens=6,
                               start_us=12 if i and mode == "stagger" else 0)
                          for i in range(n) for name in names]
@@ -2400,7 +2403,7 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         gateway.store.serving_models = lambda scope: {"demo": 4096}
         route = dict(machine="fake-1", device="fake:0", generation=gateway.store.generation,
                      slots=2, window=4096, request=dict(model="demo", context=4096),
-                     target="a" * 64, recipe="b" * 64, cost={},
+                     target="a" * 64, recipe="b" * 64, cost=dict(warm=[dict(features=["chat", "stream"])]),
                      availability=dict(enabled=True, ready=True))
         gateway.routes = lambda *a, **kw: [route]
         self.spec.update(exclusive_device=True, allowed_machines=["fake-1"],

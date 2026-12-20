@@ -11,7 +11,9 @@ from aiohttp import web
 
 from .client import ModelNotLoadedError
 from .gguf import Refusal
+from .performance import TurnProfile, prompt_bytes
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
+from .relay import TURN_REFUSALS, output_limit
 from .serving import (
     ADMISSION_HEADER, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand, allocation, answer_turn, authorize,
     control_workflow, drain_engines, error, expired_workflow, handle_errors, maintain, residency,
@@ -67,12 +69,10 @@ class QualifiedPool(Gateway):
     def admits(self, child):
         return not self.closing and child in self.published and child not in self.draining_children()
 
-    def can_yield(self, child, model, context, workflow):
+    def can_yield(self, child, model, workflow):
         replica = self.live().get(child)
         if (not replica or not self.admits(child) or self.reload_held() or self.releasing
                 or replica.active or replica.pending or replica.streams):
-            return False
-        if self.model == model and self.route["window"] >= context:
             return False
         # A workflow can upgrade its own idle engine. Other leases still
         # protect it, even between dispatches.
@@ -117,7 +117,8 @@ class QualifiedPool(Gateway):
         if not self.published:
             return
         try:
-            await asyncio.to_thread(self.gateway.verify_route, self.route)
+            _, current = await asyncio.to_thread(self.gateway.verify_route, self.route)
+            self.route["cost"] = current["cost"]
         except Refusal:
             self.fence(self.published.copy())
             self.wake.set()
@@ -142,14 +143,44 @@ def custody_changed():
     return Refusal(409, "custody_changed", "current qualified engine custody could not be verified")
 
 
-def resident_choice(available, costs, context, bound):
+def covers(route, original):
+    """A queued load may already have callers relying on another feature set."""
+    if route["window"] < original["window"]:
+        return False
+    tested = {frozenset(p["features"]) for p in route["cost"]["warm"]}
+    required = {frozenset(p["features"]) for p in original["cost"]["warm"]}
+    return all(any(features <= available for available in tested) for features in required)
+
+
+def turn_profile(body):
+    refusal, limit = output_limit(body)
+    if refusal:
+        code, message = TURN_REFUSALS[refusal]
+        raise Refusal(422, code, message)
+    features = {"chat"}
+    if body.get("stream"):
+        features.add("stream")
+    if body.get("temperature") or body.keys() & {"top_p", "frequency_penalty", "presence_penalty", "logit_bias"}:
+        features.add("sampling")
+    if effort := body.get("reasoning_effort"):
+        features.add("reasoning-" + effort)
+    if (body.get("tools") or body.get("tool_choice") or body.get("parallel_tool_calls")
+            or any(m.get("tool_calls") or m.get("role") == "tool" for m in body["messages"])):
+        features.add("tools")
+    if body.get("response_format"):
+        features.add("schema")
+    try:
+        size = prompt_bytes(body)
+    except (RecursionError, UnicodeError):
+        raise Refusal(400, "invalid_prompt", "supply a UTF-8 chat request") from None
+    return TurnProfile(frozenset(features), size, limit)
+
+
+def resident_choice(available, turn, bound):
     """Compare measured warm turns at the occupancy after this admission."""
     if len(available) == 1:
         return available[0]
-    timings = {}
-    for _, child, replica in available:
-        timings[child] = next(p for p in costs[child]["warm"]
-                              if p["occupancy"] == replica.active + 1 and p["tokens"] >= context)
+    timings = {child: turn.timing(pool.route["cost"], replica.active + 1) for pool, child, replica in available}
     # Keep overlapping measurements tied. Prefer a faster first token,
     # workflow affinity, then the existing load order.
     earliest = min(p["high_us"] for p in timings.values())
@@ -213,10 +244,10 @@ class QualifiedGateway:
             raise Refusal(503, "execution_proof_unavailable", "cannot verify current execution probes") from None
         return classes
 
-    def routes(self, model, context, *, expected=None, machines=None):
+    def routes(self, model, context, *, expected=None, machines=None, turn=None):
         return self.store.serving_routes(self.scope, model, context, self.classes(),
                                          project=self.project, allowed_machines=self.allowed,
-                                         expected=expected, machines=machines)
+                                         expected=expected, machines=machines, turn=turn)
 
     def verify_route(self, route, *, machines=None):
         if machines is None:
@@ -297,9 +328,9 @@ class QualifiedGateway:
 
     async def models(self, request):
         authorize(request, self.token)
-        models = await asyncio.to_thread(self.store.serving_models, self.scope)
+        models = await asyncio.to_thread(self.store.serving_catalog, self.scope)
         return web.json_response({"object": "list", "data": [
-            {"id": model, "object": "model", "owned_by": "mycelium"} for model in sorted(models)]})
+            dict(id=model, object="model", owned_by="mycelium", **info) for model, info in sorted(models.items())]})
 
     async def status(self, request):
         authorize(request, self.token)
@@ -309,7 +340,7 @@ class QualifiedGateway:
             rows = []
             for model, context in sorted(models.items()):
                 pools = self.pools(model)
-                ready, _ = await self.ready(pools)
+                ready = await self.ready(pools)
                 if pools:
                     row = residency(pools, resident_only, ready=ready)
                 else:
@@ -345,13 +376,12 @@ class QualifiedGateway:
             await pool.remove_finished()
         live = targets(pools)
         if not live:
-            return [], {}
+            return []
         # Check every session against the same fresh worker snapshot,
         # including its device grant and launch proof.
         jobs = await asyncio.gather(*(asyncio.to_thread(self.client.get, child) for _, child, _ in live))
         machines = (await asyncio.to_thread(self.client.status, sections="machines"))["machines"]
         verified = []
-        costs = {}
         for (pool, child, replica), job in zip(live, jobs, strict=True):
             try:
                 custody, route = await asyncio.to_thread(pool.verify_attempt, child, replica.attempt, job,
@@ -367,11 +397,11 @@ class QualifiedGateway:
                 await pool.check_route()
             else:
                 verified.append((pool, child, replica))
-                costs[child] = route["cost"]
+                pool.route["cost"] = route["cost"]
         generation = self.store.generation if verified else None
         return [(pool, child, replica) for pool, child, replica in verified
                 if pool.route["generation"] == generation and pool.admits(child)
-                and pool.connected.get(child) is replica and replica.available], costs
+                and pool.connected.get(child) is replica and replica.available]
 
     def staged_job(self, route, relay_key):
         try:
@@ -406,8 +436,7 @@ class QualifiedGateway:
                 return
             if idle:
                 previous, child = idle
-                if self.cards.get(card) is not previous or not previous.can_yield(
-                        child, demand.model, request["context"], workflow):
+                if self.cards.get(card) is not previous or not previous.can_yield(child, demand.model, workflow):
                     return
                 await previous.retire(child)
                 if not self.wanted(load, demand):
@@ -491,9 +520,10 @@ class QualifiedGateway:
         task.add_done_callback(lambda result: None if result.cancelled() else result.exception())
         return task
 
-    async def capacity(self, model, context, demand, workflow, compatible):
+    async def capacity(self, model, context, demand, workflow, compatible, turn):
         for load, _ in self.pending.values():
-            if load.route["request"]["model"] == model and load.route["window"] >= context:
+            if (load.route["request"]["model"] == model and load.route["window"] >= context
+                    and turn.fits(load.route["cost"])):
                 load.join(workflow)
                 return
         queued = None
@@ -520,7 +550,7 @@ class QualifiedGateway:
             return
 
         try:
-            routes = await asyncio.to_thread(self.routes, model, context)
+            routes = await asyncio.to_thread(self.routes, model, context, turn=turn)
         except Refusal as exc:
             limit = exc.details.get("max_context", 0)
             if exc.details["code"] == "no_qualified_recipe" and 0 < limit < context:
@@ -544,13 +574,13 @@ class QualifiedGateway:
             pool = self.cards.get(card)
             if pool and (pool.requested or pool.releasing or pool.reload_held() or pool.state.keys):
                 child = next(iter(pool.published), None)
-                if not replaceable and pool.can_yield(child, model, context, workflow):
+                if not replaceable and pool not in compatible and pool.can_yield(child, model, workflow):
                     replaceable = route, (pool, child)
                 continue
             if route["availability"]["ready"]:
                 # A smaller turn can use a spare card without displacing a
                 # queued engine that still owes a larger window.
-                move = queued if movable and route["window"] >= queued[0].route["window"] else None
+                move = queued if movable and covers(route, queued[0].route) else None
                 return self.spawn(route, workflow, queue=False, wait_if_busy=not (resident or queued), queued=move)
             if waiting is None:
                 waiting = route
@@ -567,6 +597,7 @@ class QualifiedGateway:
         context = body.pop("context", None)
         if explicit_context and (type(context) is not int or context < 1):
             raise Refusal(400, "invalid_context", "supply a positive context length")
+        turn = turn_profile(body)
         pins = request.headers.getall("X-Mycelium-Resident-Only", [])
         workflows = request.headers.getall(WORKFLOW_HEADER, [])
         if len(workflows) > 1:
@@ -580,7 +611,7 @@ class QualifiedGateway:
             if workflow is not None and (not demand or not (lease := demand.lease(workflow))):
                 return expired_workflow()
             pools = self.pools(model)
-            ready, costs = await self.ready(pools)
+            ready = await self.ready(pools)
             if pins and pins != [allocation(ready)]:
                 return error(409, "repeat resident preflight", code="resident_unavailable")
             if not explicit_context:
@@ -591,22 +622,28 @@ class QualifiedGateway:
                     if model not in models:
                         raise Refusal(404, "model_not_found", "no approved recipe for this model in this scope")
                     context = models[model]
-            compatible = [pool for pool in pools if pool.route["window"] >= context]
+            if turn.output_limit is not None and turn.output_limit >= context:
+                code, message = TURN_REFUSALS["output"]
+                raise Refusal(422, code, message, max_context=context)
+            compatible = [pool for pool in pools if pool.route["window"] >= context and turn.fits(pool.route["cost"])]
             available = [(pool, child, replica) for pool, child, replica in ready
                          if pool in compatible and replica.active < pool.slots]
             if demand and not demand.lease(workflow):
                 return expired_workflow()
             if pins and not any(pool in compatible for pool, _, _ in ready):
                 return error(409, "repeat resident preflight", code="resident_unavailable")
-            if demand and not lease["used"]:
-                demand.update(workflow, dict(demand.lease(workflow), used=True))
             if not available:
-                loading = None if pins else await self.capacity(model, context, demand, workflow, compatible)
+                loading = None if pins else await self.capacity(model, context, demand, workflow, compatible, turn)
             else:
                 bound = demand.child(workflow) if demand else None
-                pool, child, replica = resident_choice(available, costs, context, bound)
+                pool, child, replica = resident_choice(available, turn, bound)
                 if self.store.generation != pool.route["generation"]:
                     raise custody_changed()
+            if demand and not lease["used"]:
+                current = demand.lease(workflow)
+                if not current:
+                    return expired_workflow()
+                demand.update(workflow, dict(current, used=True))
         if not available:
             if loading:
                 await asyncio.shield(loading)

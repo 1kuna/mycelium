@@ -23,7 +23,7 @@ def gateway_tls(chain):
 
 # Draft and batch tokens beyond the counted ones.
 MARGIN = 4096
-QUALIFIED_TURN_PROTOCOL = "mycelium.qualified-turns.v1"
+QUALIFIED_TURN_PROTOCOL = "mycelium.qualified-turns.v2"
 MODEL_MISMATCH_CLOSE = 4001
 
 # The qualified GGUF engine owns its renderer, context and slot settings.
@@ -145,7 +145,10 @@ async def qualified_count(session, engine, headers, body):
 
 def output_limit(body):
     if (body.keys() - CHAT_FIELDS or ("n" in body and (type(body["n"]) is not int or body["n"] != 1))
-            or ("stream" in body and type(body["stream"]) is not bool)):
+            or ("stream" in body and type(body["stream"]) is not bool)
+            or ("tools" in body and not isinstance(body["tools"], list))
+            or ("reasoning_effort" in body and (not isinstance(body["reasoning_effort"], str)
+                                                or not body["reasoning_effort"]))):
         return "options", None
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
@@ -175,6 +178,7 @@ async def qualified_body(session, engine, headers, body, context):
     if limit is not None and limit >= context:
         return "output", None
     body = body.copy()
+    body["cache_prompt"] = False
     body.pop("max_completion_tokens", None)
     if limit is not None:
         body["max_tokens"] = limit

@@ -9,7 +9,7 @@ from mycelium.client import _normalize
 from mycelium.gguf import Refusal
 from mycelium.qualification import digest, sidecar_command
 from mycelium.qualification_run import _aggregate
-from mycelium.qualified_gateway import resident_choice
+from mycelium.qualified_gateway import resident_choice, turn_profile
 
 
 class ApprovedServingTests(unittest.TestCase):
@@ -21,10 +21,22 @@ class ApprovedServingTests(unittest.TestCase):
         self.client = self.fixture.client
         self.fixture.candidate.update(slots=2)
         self.fixture.candidate["flags"].update({"cont-batching": True, "kv-unified-per-slot": 272000})
+        grid = self.fixture.manifest["workloads"]
+        grid.update(tools=dict(grid["short"]), reasoning=dict(grid["middle"]))
         original_plan = self.fixture.plan
 
-        def wide_plan():
+        def agent_plan():
             plan = original_plan()
+            for case in plan["suite"]["tools"]:
+                case.update(tools=[dict(type="function", function=dict(name="lookup"))],
+                            finish="tool_calls", expected=dict(name="lookup", arguments={}))
+            for case in plan["suite"]["reasoning"]:
+                case.update(reasoning_effort="high")
+            self.fixture.manifest["suite"] = digest(plan["suite"])
+            return plan
+
+        def wide_plan():
+            plan = agent_plan()
             plan["policy"]["limits"]["combined_bytes"] = 2 << 30
             self.fixture.manifest["policy"] = digest(plan["policy"])
             return plan
@@ -53,7 +65,8 @@ class ApprovedServingTests(unittest.TestCase):
         with patch("mycelium.qualification_run._aggregate", slower_cold_load):
             self.narrow = self.fixture.grid_recipe("narrow")
         self.fixture.job_id = "peer-eval"
-        self.peer = self.fixture.grid_recipe("peer", machine="peer")
+        with patch.object(self.fixture, "plan", agent_plan):
+            self.peer = self.fixture.grid_recipe("peer", machine="peer")
         self.classes = {("host", ("card",)): self.fixture.hardware}
         self.machines = self.client.status.return_value["machines"]
         self.machines[0].update(lending=True, sample=dict(free_cpus=2, pools=[
@@ -121,19 +134,21 @@ class ApprovedServingTests(unittest.TestCase):
             self.store.stage_serving_artifacts(wide, paths)
         self.client.submit.assert_not_called()
 
-    def test_resident_cost_uses_new_window_and_post_admission_occupancy(self):
-        costs = {route["machine"]: route["cost"] for route in self.select()}
-        wide = (None, "worker", SimpleNamespace(active=0))
-        peer = (None, "peer", SimpleNamespace(active=0))
+    def test_resident_cost_uses_turn_size_and_post_admission_occupancy(self):
+        wide_route, peer_route = self.select()
+        wide = (SimpleNamespace(route=wide_route), "worker", SimpleNamespace(active=0))
+        peer = (SimpleNamespace(route=peer_route), "peer", SimpleNamespace(active=0))
         # Equally fast solo turns stay with their workflow. Only a second
         # large request on the wide replica incurred the measured slowdown.
-        def choose(context):
-            return resident_choice([peer, wide], costs, context, "worker")
+        def choose(content):
+            turn = turn_profile(dict(messages=[dict(role="user", content=content)], max_tokens=32))
+            return resident_choice([peer, wide], turn, "worker")
 
-        self.assertIs(choose(262144), wide)
+        large = "word " * 8192
+        self.assertIs(choose(large), wide)
         wide[2].active = 1
-        self.assertIs(choose(262144), peer)
-        self.assertIs(choose(256), wide)
+        self.assertIs(choose(large), peer)
+        self.assertIs(choose("short"), wide)
 
     def test_availability_drift_and_generation(self):
         wide, _ = self.select()

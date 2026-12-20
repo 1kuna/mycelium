@@ -3,6 +3,7 @@ from http.client import HTTPConnection
 import json
 from time import monotonic_ns
 
+from .performance import prompt_bytes
 from .qualification import _match, _parse, _positive, digest
 
 
@@ -162,7 +163,10 @@ class Engine:
             conn.close()
         if not first or not usage or not timings or finish != case["finish"]:
             raise ValueError("missing timing, output or expected stop")
-        if case.get("reasoning_effort") and not reasoning:
+        if case.get("reasoning_effort") == "none":
+            if reasoning:
+                raise ValueError("unexpected reasoning")
+        elif case.get("reasoning_effort") and not reasoning:
             raise ValueError("missing reasoning")
         answer = "".join(text)
         if finish == "tool_calls":
@@ -182,7 +186,8 @@ class Engine:
         draft, accepted = timings.get("draft_n", 0), timings.get("draft_n_accepted", 0)
         if bool(draft) != self.draft or not 0 <= accepted <= draft:
             raise ValueError("draft accounting mismatch")
-        row = dict(bucket, features=_features(case), start_us=start, first_us=first-start, elapsed_us=end-start,
+        row = dict(bucket, features=_features(case), input_bytes=prompt_bytes(case),
+                   start_us=start, first_us=first-start, elapsed_us=end-start,
                    prefill_us=round(timings["prompt_ms"] * 1000), decode_us=round(timings["predicted_ms"] * 1000),
                    draft_tokens=draft, accepted_tokens=accepted)
         check_phases(row)
