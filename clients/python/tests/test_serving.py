@@ -48,6 +48,8 @@ def engine(origin):
         return web.Response(text="ready")
 
     async def chat(request):
+        if "MYCE_ATTEMPT_PROOF" in os.environ or "X-Mycelium-Attempt-Proof" in request.headers:
+            raise web.HTTPForbidden()
         data = await request.json()
         job = os.environ["MYCE_JOB_ID"]
         text = data["messages"][0]["content"]
@@ -1305,6 +1307,60 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 reply = await http.get("/status", headers=headers)
                 self.assertEqual((await reply.json())["data"][0]["state"], "not_loaded")
 
+    async def test_release_acknowledgement_survives_journal_failure(self):
+        from aiohttp import web
+        from mycelium.client import APIError
+        from mycelium.serving import Gateway, PoolState
+
+        client = self.one_worker()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            state.save(keys={"set": ["one", "two"]}, workflow_only={"one", "two"})
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+            write = state.save
+
+            def save_fence(**changes):
+                if "keys" in changes:
+                    raise OSError("full")
+                write(**changes)
+
+            with patch.object(state, "save", side_effect=save_fence):
+                with self.assertRaises(OSError):
+                    await pool.retire("one")
+            self.assertEqual(state.retiring, {"one"})
+            self.assertEqual(PoolState(state.path, client, "fixture").retiring, {"one"})
+            self.assertEqual(state.keys["set"], ["one", "two"])
+            self.assertEqual(pool.published, {"two"})
+            await pool.expire(restoring=True)
+            self.assertEqual(state.keys, {"set": ["two"]})
+            self.assertEqual(state.workflow_only, {"two"})
+            state.save(keys={"set": None})
+            with patch.object(state, "save", side_effect=OSError("full")):
+                with self.assertRaises(web.HTTPServiceUnavailable):
+                    await pool.stop("set")
+            self.assertEqual(pool.releasing, {"set"})
+            self.assertEqual(state.keys, {"set": None})
+            await pool.expire(restoring=True)
+            self.assertFalse(pool.releasing or pool.sets or state.keys)
+            self.assertFalse(PoolState(state.path, client, "fixture").keys)
+
+            # A refusal can also arrive just as the disk fills. The intent
+            # must clear without restarting the gateway.
+            def record_intent(**changes):
+                if not changes["keys"]:
+                    raise OSError("full")
+                write(**changes)
+
+            client.submit.side_effect = APIError(409, "busy")
+            with patch.object(state, "save", side_effect=record_intent):
+                with self.assertRaises(OSError):
+                    await pool.submit_set(pool.job, 1, queue=True)
+            self.assertTrue(pool.releasing)
+            self.assertEqual(pool.releasing, set(PoolState(state.path, client, "fixture").keys))
+            await pool.expire(restoring=True)
+            self.assertFalse(pool.releasing or state.keys)
+            self.assertFalse(PoolState(state.path, client, "fixture").keys)
+
     async def test_demand_idle_stream_and_reload(self):
         from aiohttp.test_utils import TestClient, TestServer
         from mycelium.deployments import Deployments
@@ -2199,8 +2255,9 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
             await self.finish_turn.wait()
             return web.Response()
 
-        async def launch(crash=False):
-            gateway = await restore(client, args, "caller")
+        async def launch(crash=False, gateway=None):
+            if gateway is None:
+                gateway = await restore(client, args, "caller")
             app = gateway.app()
             if crash:
                 app.on_shutdown.remove(gateway.shutdown)
@@ -2229,6 +2286,38 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.client, self.args, self.spec = client, args, spec
         self.launch, self.send, self.chat = launch, send, chat
         self.session, self.trust, self.started = session, trust, started
+
+    async def test_worker_witnesses_qualified_sidecar_before_it_can_serve(self):
+        from mycelium.qualified_gateway import QualifiedGateway
+        from mycelium.serving import stage
+
+        # The dev queue simulates cards. Substitute only the approved recipe
+        # and engine, keeping real worker reports, HTTPS and both launch gates.
+        args = self.args
+        args.idle_seconds = 60
+        args.qualified_config = args.job.with_name("gateway.json")
+        args.qualified_config.write_text(json.dumps(dict(project="fixture", scope="test", store="proofs",
+                                                        probes=["fake"], artifacts="fake")))
+        gateway = QualifiedGateway(self.client, args, "caller")
+        gateway.store.serving_models = lambda scope: {"demo": 4096}
+        route = dict(machine="fake-1", device="fake:0", generation=gateway.store.generation,
+                     slots=2, window=4096, request=dict(model="demo", context=4096),
+                     availability=dict(enabled=True, ready=True))
+        gateway.routes = lambda *a, **kw: [route]
+        self.spec.update(exclusive_device=True, allowed_machines=["fake-1"],
+                         requirement_reasons={"host": "architecture: simulated device fixture"})
+        gateway.staged_job = lambda route, key: stage(self.client, self.spec, args.job.parent,
+                                                     args.origin, args.cert, key, qualified=True)
+        await self.launch(gateway=gateway)
+        self.assertEqual((await self.chat("load"))[0], 503)
+        pool, = gateway.pools()
+        self.assertEqual(pool.requested, 1)
+        await asyncio.wait_for(pool.ready(), timeout=30)
+        turns = await asyncio.gather(self.chat("left"), self.chat("right"))
+        self.assertEqual([status for status, _ in turns], [200, 200])
+        self.assertEqual([body["choices"][0]["message"]["content"] for _, body in turns], ["left", "right"])
+        self.assertEqual({body["id"] for _, body in turns}, pool.published)
+        await pool.release()
 
     async def test_reclaim(self):
         from aiohttp import ClientPayloadError

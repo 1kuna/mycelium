@@ -314,7 +314,7 @@ async def complete(client, payload):
                          f"This session requests {context}.")
     if row.get("state") == "draining":
         raise web.HTTPServiceUnavailable()
-    if row.get("state") in {"not_loaded", "released", "loading"}:
+    if row.get("on_demand") is True or row.get("state") in {"not_loaded", "released", "loading"}:
         headers = {}
     elif row.get("resident_allocation"):
         headers = {"X-Mycelium-Resident-Only": row["resident_allocation"]}
@@ -326,7 +326,7 @@ async def complete(client, payload):
     if limit is not None:
         if type(limit) is not int or limit <= 0:
             raise ValueError("Expected a positive integer output token limit.")
-        payload["max_tokens"] = min(row["context"], limit)
+        payload["max_tokens"] = min(context, limit)
     async with client.post("/v1/chat/completions", headers=headers, json=payload,
                            allow_redirects=False) as reply:
         if reply.status == 409:

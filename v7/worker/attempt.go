@@ -3,6 +3,7 @@ package worker
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -118,6 +119,7 @@ func (a *attempt) report() contract.AttemptReport {
 		r.RefusedSequence = a.refusedSequence
 	}
 	r.PrivateData = a.rec.PrivateData
+	r.LaunchProofSHA256 = a.rec.LaunchProofSHA256
 	r.EnvironmentView = a.rec.EnvironmentView
 	if a.phase == contract.PhaseReleased {
 		r.Deletion = a.rec.Deletion
@@ -762,12 +764,21 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
 	}
+	// Staged inputs can outlive an attempt. Bind opt-in interactive relays
+	// to this specific launch without returning the proof to the queue.
+	var launchDigest string
+	if l.Class == "interactive" && len(sidecars) > 0 && l.Env[contract.EnvAttemptProof] == "required" {
+		proof := rand.Text()
+		spec.Env[contract.EnvAttemptProof] = proof
+		launchDigest = fmt.Sprintf("%x", sha256.Sum256([]byte(proof)))
+	}
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
 	spec.Record = func(c contract.Custody) error {
 		now := w.clock.Now()
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.LaunchProofSHA256 = launchDigest
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		err := w.writeRecordLocked(a, a.rec)

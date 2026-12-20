@@ -4477,6 +4477,28 @@ func TestSubmitWheelLockRequiresCapableWorkerOnRoute(t *testing.T) {
 	}
 }
 
+func TestInteractiveLaunchProofBelongsToOneGrant(t *testing.T) {
+	e := newEnv(t)
+	s := spec("serve")
+	s.Class = "interactive"
+	e.submit(s)
+	ref := e.start("m1", "s1")
+	report := running(ref)
+	report.LaunchProofSHA256 = strings.Repeat("a", 64)
+	e.checkin("m1", "s1", report)
+	e.reopen()
+	changed := report
+	changed.LaunchProofSHA256 = strings.Repeat("b", 64)
+	e.checkin("m1", "s1", changed)
+	view, err := e.q.View(e.ctx)
+	if err != nil || len(view.Machines) != 1 || len(view.Machines[0].Running) != 1 {
+		t.Fatalf("expected one running grant: %v", err)
+	}
+	if got := view.Machines[0].Running[0]; got.Ref != ref || got.LaunchProofSHA256 != report.LaunchProofSHA256 {
+		t.Fatal("launch proof changed on replay or duplicate check-in")
+	}
+}
+
 func TestJobStatusReportsEnvironmentViewBeforeAndAfterCompletion(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

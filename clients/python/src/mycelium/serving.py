@@ -110,43 +110,42 @@ class PoolState:
             self.recipe = None
             self.relay_key = secrets.token_hex(32)
 
-    def save(self):
-        _atomic_local(self.path, json.dumps({
+    def save(self, **changes):
+        """Publish staged changes in memory only after the journal commits."""
+        record = {
             "owner": self.owner, "recipe": self.recipe, "keys": self.keys, "relay_key": self.relay_key,
             "deployment": self.deployment,
             "high_water": self.high_water,
             "persistent": self.persistent, "on_demand": True,
-            "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
-            "workflow_only": sorted(self.workflow_only), "workflow_leases": self.workflow_leases,
+            "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity,
+            "retiring": self.retiring, "holds": self.holds,
+            "workflow_only": self.workflow_only, "workflow_leases": self.workflow_leases,
             "workflow_child": self.workflow_child,
             "slots": self.slots,
-        }).encode())
+        }
+        record.update(changes)
+        for name in ("workflow_only", "retiring"):
+            record[name] = sorted(record[name])
+        _atomic_local(self.path, json.dumps(record).encode())
+        vars(self).update(changes)
 
-    def forget(self, key):
-        del self.keys[key]
-        self.save()
-
-    def commit_replacement(self, keys, recipe, slots, activity, workflow_only):
-        previous = self.keys, self.recipe, self.slots, self.high_water, self.activity, self.workflow_only
-        self.keys, self.recipe, self.slots, self.high_water = keys, recipe, slots, {}
-        self.activity, self.workflow_only = activity, workflow_only
-        try:
-            self.save()
-        except OSError:
-            self.keys, self.recipe, self.slots, self.high_water, self.activity, self.workflow_only = previous
-            raise
-
-    def drop(self, child):
-        for key, children in list(self.keys.items()):
-            if children and child in children:
-                children.remove(child)
-                if not children:
-                    del self.keys[key]
-        self.activity.pop(child, None)
-        self.workflow_only.discard(child)
-        self.reload_ms.pop(child, None)
-        self.retiring.discard(child)
-        self.save()
+    def forget(self, key=None, *, children=()):
+        # A cancellation can succeed just before a disk error. Keep its fence
+        # and every sibling until the acknowledgement is durable.
+        removed = set(children)
+        keys = self.keys.copy()
+        if key is not None:
+            removed.update(keys.pop(key, None) or ())
+        for name, members in self.keys.items():
+            if name != key and members and removed.intersection(members):
+                kept = [child for child in members if child not in removed]
+                if kept:
+                    keys[name] = kept
+                else:
+                    del keys[name]
+        self.save(keys=keys, retiring=self.retiring - removed, workflow_only=self.workflow_only - removed,
+                  activity={k: v for k, v in self.activity.items() if k not in removed},
+                  reload_ms={k: v for k, v in self.reload_ms.items() if k not in removed})
 
     def recover(self, client):
         for child in list(self.retiring):
@@ -155,7 +154,7 @@ class PoolState:
             except APIError as exc:
                 if exc.status != 404:
                     raise
-            self.drop(child)
+            self.forget(children=[child])
         # None means the submit may have committed, or a release was in
         # progress. Cancellation by key also fences a late submit.
         for key, children in list(self.keys.items()):
@@ -180,22 +179,13 @@ class WorkflowDemand:
             return lease
         return None
 
-    def active(self):
+    def active(self, *, excluding=None):
         now = self.clock()
-        return any(lease["model"] == self.model and lease["used"] and lease["until"] > now
-                   for lease in self.state.workflow_leases.values())
+        return any(key != excluding and lease["model"] == self.model and lease["used"] and lease["until"] > now
+                   for key, lease in self.state.workflow_leases.items())
 
-    def keeps(self, pool, child):
-        return (child == self.state.workflow_child or child in pool.state.workflow_only) and self.active()
-
-    def save_leases(self, leases):
-        previous = self.state.workflow_leases
-        self.state.workflow_leases = leases
-        try:
-            self.state.save()
-        except OSError:
-            self.state.workflow_leases = previous
-            raise
+    def keeps(self, pool, child, *, excluding=None):
+        return (child == self.state.workflow_child or child in pool.state.workflow_only) and self.active(excluding=excluding)
 
     def update(self, key, lease):
         leases = self.state.workflow_leases.copy()
@@ -203,23 +193,17 @@ class WorkflowDemand:
             leases.pop(key, None)
         else:
             leases[key] = lease
-        self.save_leases(leases)
+        self.state.save(workflow_leases=leases)
 
     def expire(self):
         now = self.clock()
         leases = {key: lease for key, lease in self.state.workflow_leases.items() if lease["until"] > now}
         if len(leases) != len(self.state.workflow_leases):
-            self.save_leases(leases)
+            self.state.save(workflow_leases=leases)
 
     def bind(self, child):
-        previous = self.state.workflow_child
-        if previous != child:
-            self.state.workflow_child = child
-            try:
-                self.state.save()
-            except OSError:
-                self.state.workflow_child = previous
-                raise
+        if self.state.workflow_child != child:
+            self.state.save(workflow_child=child)
 
 
 def expired_workflow():
@@ -604,12 +588,9 @@ class Gateway:
         self.published.difference_update(children)
         try:
             await asyncio.to_thread(self.client.cancel_submission, self.job["project"], key)
+            self.state.forget(key, children=children)
             for child in children:
                 self.loading.pop(child, None)
-                self.state.reload_ms.pop(child, None)
-                self.state.activity.pop(child, None)
-                self.state.workflow_only.discard(child)
-            self.state.forget(key)
             self.sets.pop(key, None)
             self.releasing.remove(key)
         except (OSError, RuntimeError):
@@ -692,27 +673,21 @@ class Gateway:
         finished = {job["id"] for job in jobs if job["state"] in TERMINAL} - self.live().keys()
         if not finished:
             return
+        self.state.forget(children=finished)
         self.published.difference_update(finished)
         for child in finished:
-            self.state.activity.pop(child, None)
-            self.state.workflow_only.discard(child)
-            self.state.reload_ms.pop(child, None)
             self.loading.pop(child, None)
         for key, children in list(self.sets.items()):
-            if key in self.releasing:
+            if key in self.releasing or not finished.intersection(children):
                 continue
-            kept = [child for child in children if child not in finished]
-            if kept:
-                self.sets[key] = self.state.keys[key] = kept
+            if key in self.state.keys:
+                self.sets[key] = list(self.state.keys[key])
             else:
                 del self.sets[key]
-                del self.state.keys[key]
-        self.state.save()
 
     async def submit_set(self, job, count, *, queue=False, deadline=None):
         key = "serve-" + secrets.token_hex(16)
-        self.state.keys[key] = None
-        self.state.save()
+        self.state.save(keys={**self.state.keys, key: None})
         self.submitted.clear()
         started = time.monotonic()
         try:
@@ -728,7 +703,11 @@ class Gateway:
             if exc.status >= 500:
                 await self.stop(key)
             else:
+                # A rejected submit can still leave its intent on disk. If
+                # the write fails, maintenance retries it just like recovery.
+                self.releasing.add(key)
                 self.state.forget(key)
+                self.releasing.remove(key)
             raise
         except (asyncio.CancelledError, OSError, RuntimeError):
             # Key cancellation fences the submit even if its thread is still running.
@@ -803,8 +782,9 @@ class Gateway:
             updated = dict.fromkeys(old)
             updated[key] = self.sets[key]
             workflow_only = children if self.published <= self.state.workflow_only else set()
-            self.state.commit_replacement(updated, recipe(self.job, self.engine_model or self.model, self.configured_slots),
-                                          self.configured_slots, dict.fromkeys(children, self.clock()), workflow_only)
+            self.state.save(keys=updated, recipe=recipe(self.job, self.engine_model or self.model, self.configured_slots),
+                            slots=self.configured_slots, high_water={}, activity=dict.fromkeys(children, self.clock()),
+                            workflow_only=workflow_only)
             self.slots = self.configured_slots
             self.published = children
             try:
@@ -825,13 +805,11 @@ class Gateway:
             self.wake.set()
 
     def publish(self, key, *, chat=True):
-        self.state.keys[key] = list(self.sets[key])
-        for child in self.sets[key]:
-            self.state.activity[child] = self.clock()
-            if not chat:
-                self.state.workflow_only.add(child)
-        self.state.save()
-        self.published.update(self.sets[key])
+        children = list(self.sets[key])
+        self.state.save(keys={**self.state.keys, key: children},
+                        activity={**self.state.activity, **dict.fromkeys(children, self.clock())},
+                        workflow_only=self.state.workflow_only.union(() if chat else children))
+        self.published.update(children)
         if not chat:
             self.wake.set()
 
@@ -864,8 +842,8 @@ class Gateway:
         except APIError as exc:
             if exc.status != 404:
                 raise
+        self.state.forget(children=[child])
         self.loading.pop(child, None)
-        self.state.drop(child)
         self.sets = {key: list(ids) for key, ids in self.state.keys.items() if ids}
         replica = self.connected.pop(child, None)
         if replica:
@@ -877,11 +855,10 @@ class Gateway:
             if not restoring:
                 await self.expire_idle()
             return
-        expired = [key for key, until in self.state.holds.items() if until <= self.clock()]
-        if expired:
-            for key in expired:
-                del self.state.holds[key]
-            self.state.save()
+        now = self.clock()
+        holds = {key: until for key, until in self.state.holds.items() if until > now}
+        if len(holds) != len(self.state.holds):
+            self.state.save(holds=holds)
         for key in list(self.releasing):
             await self.stop(key)
         for child in list(self.state.retiring):
@@ -997,8 +974,7 @@ async def drain_engines(pools, body, *, resume=False):
             return error(400, "supply a model and hold ID", code="invalid_hold")
         for pool in pools:
             if hold in pool.state.holds:
-                del pool.state.holds[hold]
-                pool.state.save()
+                pool.state.save(holds={key: until for key, until in pool.state.holds.items() if key != hold})
         return web.json_response({"model": body["model"], "reload_held": any(p.reload_held() for p in pools)})
 
     engine = body.get("engine")
@@ -1248,8 +1224,9 @@ def stage(client, job, directory, origin, cert, relay_key, *, relay=True, qualif
         run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
         # engine_pool.py sizes the shared KV pool to the engine's device grant.
         if qualified:
+            run.setdefault("env", {})["MYCE_ATTEMPT_PROOF"] = "required"
             engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
-            engine["command"] = ["python3", "relay.py", origin, "launch", *engine["command"]]
+            engine["command"] = [*run["command"], "launch", *engine["command"]]
             run["command"].append("qualified")
         elif "memory_gb" in job["needs"]:
             engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")

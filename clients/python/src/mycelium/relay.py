@@ -191,18 +191,33 @@ def gateway_identity():
     return tls, headers
 
 
+def attempt_headers(headers):
+    # Only the worker can supply this value. Do not pass it to the engine.
+    proof = os.environ.pop("MYCE_ATTEMPT_PROOF", "")
+    if not proof or proof == "required":
+        raise RuntimeError("qualified serving requires a worker with launch proofs")
+    return {**headers, "X-Mycelium-Attempt-Proof": proof}
+
+
 async def authorize_launch(origin):
     tls, headers = gateway_identity()
+    headers = attempt_headers(headers)
     job, attempt = os.environ["MYCE_JOB_ID"], os.environ["MYCE_ATTEMPT"]
-    async with ClientSession(timeout=ClientTimeout(total=60), trust_env=False) as session:
-        async with session.post(f"{origin}/replica/{job}/{attempt}/launch", ssl=tls, headers=headers,
-                                allow_redirects=False) as response:
-            if response.status != 204:
-                raise RuntimeError("qualified engine launch refused")
+    async with ClientSession(trust_env=False) as session:
+        # The first worker report may follow the sidecar process start.
+        while True:
+            async with session.post(f"{origin}/replica/{job}/{attempt}/launch", ssl=tls, headers=headers,
+                                    allow_redirects=False) as response:
+                if response.status == 204:
+                    return
+                if response.status != 503 or (await response.json())["error"]["code"] != "attempt_proof_pending":
+                    raise RuntimeError("qualified engine launch refused")
+            await asyncio.sleep(0.5)
 
 
 async def main(origin, *, qualified=False):
     tls, headers = gateway_identity()
+    gateway_headers = attempt_headers(headers) if qualified else headers
     engine = os.environ["MYCE_SIDECAR_ENGINE_URL"]
     job, attempt = os.environ["MYCE_JOB_ID"], os.environ["MYCE_ATTEMPT"]
     url = f"{origin}/replica/{job}/{attempt}"
@@ -224,7 +239,7 @@ async def main(origin, *, qualified=False):
         while not stopping.is_set():
             try:
                 connecting = True
-                async with session.ws_connect(url, ssl=tls, headers=headers, heartbeat=15,
+                async with session.ws_connect(url, ssl=tls, headers=gateway_headers, heartbeat=15,
                                               max_msg_size=16 << 20) as ws:
                     connecting = False
                     delay = 0.25
@@ -244,7 +259,7 @@ async def main(origin, *, qualified=False):
 
 if __name__ == "__main__":
     if sys.argv[2:3] == ["launch"]:
-        asyncio.run(authorize_launch(sys.argv[1]))
+        asyncio.run(asyncio.wait_for(authorize_launch(sys.argv[1]), timeout=60))
         command = sys.argv[3:]
         os.execv(command[0], command)
     else:

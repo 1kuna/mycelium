@@ -80,8 +80,11 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
     def run_job(self, child):
         job = self.jobs[child]
         job.update(state="running", attempt=job["attempt"] + 1)
+        self.assertEqual(job["spec"]["run"]["env"]["MYCE_ATTEMPT_PROOF"], "required")
         worker = next(m for m in self.machines if m["id"] == job["machine"])
+        proof = self.proof(child)
         worker.setdefault("running", []).append(dict(Ref=dict(id=child, attempt=job["attempt"]),
+                                                      launch_proof_sha256=sha256(proof.encode()).hexdigest(),
                                                       Devices=job["allocated_devices"], Whole=True))
 
     def cancel(self, child):
@@ -109,9 +112,12 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         return (await response.json())["data"]
 
+    def proof(self, child):
+        return f"worker-only-{child}-{self.jobs[child]['attempt']}"
+
     def worker_headers(self, gateway, child):
         pool = next(p for p in gateway.pools() if child in p.published)
-        return {"Authorization": "Bearer " + pool.state.relay_key}
+        return {"Authorization": "Bearer " + pool.state.relay_key, "X-Mycelium-Attempt-Proof": self.proof(child)}
 
     async def launch(self, gateway, http, child):
         attempt = self.jobs[child]["attempt"]
@@ -129,7 +135,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         headers = self.worker_headers(gateway, child)
         async with TestServer(app) as local, http.ws_connect(f"/replica/{child}/{attempt}", headers=headers) as ws:
             task = asyncio.create_task(relay(http.session, ws, str(local.make_url("")).rstrip("/"),
-                                             headers, asyncio.Event(), qualified=True))
+                                             {"Authorization": headers["Authorization"]}, asyncio.Event(), qualified=True))
             try:
                 yield
             finally:
@@ -217,6 +223,32 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.chat(http, headers=pinned)).status, 409)
                 self.assertEqual((await self.status(http))[0]["resident_allocation"], None)
 
+    async def test_retry_requires_the_present_launch_on_both_connections(self):
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            child = "child-1"
+            old = self.worker_headers(gateway, child)
+            worker = self.machines[0]
+            run, = worker["running"]
+            digest = run.pop("launch_proof_sha256")
+            waiting = await self.launch(gateway, http, child)
+            self.assertEqual(waiting.status, 503)
+            self.assertEqual((await waiting.json())["error"]["code"], "attempt_proof_pending")
+            run["launch_proof_sha256"] = digest
+            self.assertEqual((await self.launch(gateway, http, child)).status, 204)
+            worker["running"].clear()
+            self.run_job(child)
+            stale = await http.post("/replica/child-1/2/launch", headers=old)
+            self.assertEqual(stale.status, 409)
+            self.assertEqual((await self.launch(gateway, http, child)).status, 204)
+            with self.assertRaises(WSServerHandshakeError) as rejected:
+                await http.ws_connect("/replica/child-1/2", headers=old)
+            self.assertEqual(rejected.exception.status, 409)
+            async with self.worker(gateway, http, child):
+                self.assertEqual((await self.chat(http)).status, 200)
+                self.assertNotIn(self.proof(child), json.dumps(await self.status(http)))
+                self.assertNotIn(self.proof(child), gateway.pools()[0].state.path.read_text())
+
     async def test_artifacts_and_revocation_fence_submission_and_launch(self):
         original = self.artifacts.read_text()
         self.artifacts.write_text("{}")
@@ -246,18 +278,25 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.jobs["child-2"]["state"], "cancelled")
             self.assertFalse(any(pool.published for pool in gateway.pools()))
 
-    async def test_another_model_joins_through_scope_approval_and_revokes_while_ready(self):
+    def additional_recipe(self, model, machine="peer", *, window=272000):
         fixture = self.fixture.fixture
-        fixture.manifest["target"]["model"] = "Other"
+        fixture.manifest["target"]["model"] = model
         fixture.candidate["target"] = digest(fixture.manifest["target"])
+        fixture.candidate["window"] = fixture.candidate["flags"]["kv-unified-per-slot"] = window
+        for name, bucket in fixture.manifest["workloads"].items():
+            if name.startswith("long"):
+                bucket["prompt_tokens"] = window - bucket["output_tokens"]
         fixture.job_id = "other-eval"
         get_job = self.client.get.side_effect
         self.client.get.side_effect = None
         try:
-            other = fixture.grid_recipe("another-model", machine="peer")
+            return fixture.grid_recipe("another-model", machine=machine)
         finally:
             self.client.get.side_effect = get_job
-        self.client.status.return_value = {"machines": self.machines}
+            self.client.status.return_value = {"machines": self.machines}
+
+    async def test_another_model_joins_through_scope_approval_and_revokes_while_ready(self):
+        other = self.additional_recipe("Other")
         store = self.fixture.store
         store.approve("private-scope", other, store.generation)
 
@@ -277,6 +316,97 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 store.revoke(other)
                 self.assertEqual((await self.chat(http, model="Other")).status, 404)
                 self.assertEqual([row["model"] for row in await self.status(http)], ["Chat"])
+
+    async def test_upgrade_idle_workflow_for_a_larger_turn_preserves_resident_pins(self):
+        store = self.fixture.store
+        small = self.additional_recipe("Chat", "worker", window=64000)
+        store.approve("team", small, store.generation)
+        store.revoke(self.fixture.narrow)
+        self.machines[1]["lending"] = False
+        ram = self.machines[0]["sample"]["pools"][0]
+        ram["free_bytes"] = 2 << 30
+        async with self.server() as (gateway, http):
+            scope = await (await http.post("/v1/workflows", json={"model": "Chat"}, headers=AUTH)).json()
+            scoped = dict(AUTH, **{WORKFLOW_HEADER: scope["id"]})
+            self.assertEqual((await self.chat(http, headers=scoped, context=32000)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                self.assertEqual((await self.chat(http, headers=scoped, context=32000)).status, 200)
+                row, = await self.status(http)
+                self.assertEqual((row["context"], row["resident_context"], row["on_demand"]), (272000, 64000, True))
+                pinned = dict(AUTH, **{"X-Mycelium-Resident-Only": row["resident_allocation"]})
+                ram["free_bytes"] = 4 << 30
+                self.assertEqual((await self.chat(http, headers=pinned)).status, 409)
+                self.assertEqual((await self.chat(http)).status, 503)
+                self.assertEqual(len(self.submissions), 1)
+                self.assertEqual((await self.chat(http, headers=scoped)).status, 503)
+                self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+            self.run_job("child-2")
+            self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+            async with self.worker(gateway, http, "child-2"):
+                self.assertEqual((await self.chat(http, headers=scoped)).status, 200)
+                self.assertEqual(len(self.submissions), 2)
+
+    async def test_different_model_can_use_warm_card_only_after_active_turn(self):
+        other = self.additional_recipe("Other")
+        store = self.fixture.store
+        store.approve("team", other, store.generation)
+        self.machines[0]["lending"] = False
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def engine(request):
+            entered.set()
+            await finish.wait()
+            return web.json_response({"model": "Chat"})
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1", engine=engine):
+                turn = asyncio.create_task(self.chat(http))
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    self.assertEqual((await self.chat(http, model="Other")).status, 503)
+                    self.assertEqual(len(self.submissions), 1)
+                    self.client.cancel.assert_not_called()
+                finally:
+                    finish.set()
+                    self.assertEqual((await turn).status, 200)
+                self.assertEqual((await self.chat(http, model="Other")).status, 503)
+                self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+            self.run_job("child-2")
+            self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+            async with self.worker(gateway, http, "child-2"):
+                self.assertEqual((await self.chat(http, model="Other")).status, 200)
+
+    async def test_unstarted_load_moves_to_a_newly_available_card_unless_original_started(self):
+        for racing in (True, False):
+            with self.subTest(racing=racing):
+                for machine in self.machines:
+                    machine["sample"]["free_cpus"] = 0
+                async with self.server() as (gateway, http):
+                    self.assertEqual((await self.chat(http)).status, 503)
+                    original = "child-" + str(len(self.submissions))
+                    self.assertEqual(self.jobs[original]["state"], "queued")
+                    peer = next(m for m in self.machines if m["id"] != self.jobs[original]["machine"])
+                    peer["sample"]["free_cpus"] = 2
+
+                    def submit(*args, **kwargs):
+                        if racing:
+                            self.run_job(original)
+                        return self.submit(*args, **kwargs)
+
+                    self.client.submit.side_effect = submit
+                    self.assertEqual((await self.chat(http)).status, 503)
+                    self.client.submit.side_effect = self.submit
+                    candidate = "child-" + str(len(self.submissions))
+                    self.assertEqual(self.jobs[candidate]["machine"], peer["id"])
+                    winner, loser = (original, candidate) if racing else (candidate, original)
+                    self.assertEqual(self.jobs[loser]["state"], "cancelled")
+                    self.assertEqual((await self.launch(gateway, http, winner)).status, 204)
+                    async with self.worker(gateway, http, winner):
+                        self.assertEqual((await self.chat(http)).status, 200)
+                    await next(pool for pool in gateway.pools() if winner in pool.published).retire(winner)
 
     async def test_workflow_load_outlives_disconnected_turn_and_uses_one_queue_key(self):
         staged = asyncio.Event()

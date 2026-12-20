@@ -85,10 +85,12 @@ python -m mycelium.serving --qualified-config gateway.json \
 
 Use one owner for a state file and retain its adjacent `.qualified`
 directory across restarts. The worker needs HTTPS access to the gateway
-using its supplied certificate. Before executing the measured engine
-command, the worker asks the gateway to verify the current approval and
-its exclusive queue grant. A relay must match that job, attempt, machine,
-device, and worker session before it can accept a turn. A changed approval
+using its supplied certificate. Upgrade the queue and workers to the version
+that supports launch proofs before enabling qualified serving. The worker
+issues a fresh proof for each launch and reports its SHA-256 digest with
+the grant. The gateway verifies the proof before engine startup and on
+every relay connection, along with the approval, job, attempt, machine,
+exclusive device and worker session. A changed approval
 generation or missing execution proof closes admission against the old route.
 Previously accepted turns can finish while the engine drains. A later
 request can load from the current approvals.
@@ -112,8 +114,12 @@ and then measured load, preparation and service time. The queue enforces
 rank, resource reserves, and exclusive card use. Send independent
 conversations as separate requests. [Workflow scopes](#shared-inference-for-a-workflow),
 [readiness](#readiness), and [resident-only turns](#resident-only-turns)
-use the same endpoints and headers. Existing chat clients that omit
-`context` use the advertised window.
+use the same endpoints and headers. A retry can move a queued load to a
+newly available card. If every suitable card is occupied, a different model
+can reclaim an idle chat engine. A workflow can upgrade its own idle engine
+for a larger window. Active turns and other workflow leases protect a load.
+Clients that omit `context` use the largest ready window, or the largest
+approved window on a cold start.
 
 An unknown exact model returns HTTP 404 `model_not_found`. A context
 above the approved window returns HTTP 422 `context_too_large` with
@@ -177,6 +183,9 @@ requests never start an engine.
 
 Authenticate `GET /v1/deployments?resident_only=1` and select the row whose
 `model` matches the requested alias. Check `context` where advertised.
+When `on_demand` is true, `context` is the approved maximum and
+`resident_context` is the largest window ready now, or zero. Send a normal
+turn with your required context to allow a load or expansion.
 The row’s `state` is `not_loaded`, `loading`, `loaded` or `draining`.
 `requests_serving` and `requests_waiting` describe active turns and
 overflow at the engine. Clients that received a retry response still
@@ -291,10 +300,12 @@ python -m mycelium.agent --origin "$HTTPS_ORIGIN" \
 
 Use the operator's certificate and private caller key file outside the
 project. The launcher keeps the bearer in the HTTPS client. A temporary
-loopback provider translates Codex Responses requests to Chat Completions,
-checks readiness and pins ready allocations. A cold turn requests a load.
-The adapter accepts only `qwen4-35b-a3b`. On 409 retry the turn for a fresh allocation. On 503 back
-off before retrying.
+loopback provider translates Codex Responses requests to Chat Completions.
+Use `--model NAME --context TOKENS` for another approved alias and session
+window. The defaults are `qwen4-35b-a3b` and 262144 tokens. The launcher
+can request another card or a larger engine from an on-demand gateway.
+On other gateways it pins a ready allocation. On 409 retry the turn for
+a fresh allocation. On 503 back off before retrying.
 
 Set `model_reasoning_effort = "xhigh"` in Codex's `config.toml`, append
 `-c model_reasoning_effort=xhigh` to the launcher for one session, or
@@ -302,7 +313,8 @@ change effort in Codex during the session. The launcher accepts only that
 setting through `-c`. For paired runs use the same batch command with
 `-c model_reasoning_effort=high` and `-c model_reasoning_effort=xhigh`.
 
-The adapter reads each turn's effort. It forwards `none`, `low`, `high`
+The adapter passes the requested effort through for other aliases.
+For the default model it forwards `none`, `low`, `high`
 and `xhigh` directly. If Codex omits effort, the template defaults to
 `high`. The adapter reports substitutions on stderr. It maps `medium`
 to `high` because the template rejects medium and defaults to high,

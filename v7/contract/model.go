@@ -845,7 +845,8 @@ type MachineView struct {
 
 type RunningAttempt struct {
 	Ref                AttemptRef
-	Variant            int // index into the job's variants
+	LaunchProofSHA256  string `json:"launch_proof_sha256,omitempty"`
+	Variant            int    // index into the job's variants
 	Machine            string
 	Devices            []string
 	Whole              bool // holds its devices whole (SharesDevice)

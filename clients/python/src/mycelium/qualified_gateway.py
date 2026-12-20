@@ -1,6 +1,7 @@
 """Serve exact models from an operator's approved qualification store."""
 import asyncio
 from dataclasses import dataclass
+from hashlib import sha256
 import hmac
 from pathlib import Path
 import secrets
@@ -46,18 +47,40 @@ class QualifiedPool(Gateway):
                 or spec.get("name") != self.job["name"]):
             raise custody_changed()
         worker = self.gateway.verify_route(route)
-        if not any(run.get("Ref") == {"id": child, "attempt": attempt}
-                   and run.get("Devices") == [route["device"]] and run.get("Whole") is True
-                   and not any(run.get(flag) for flag in ("Inactive", "Exited", "Stopping", "UnconfirmedCustody"))
-                   for run in worker.get("running") or []):
+        run = next((r for r in worker.get("running") or []
+                    if r.get("Ref") == {"id": child, "attempt": attempt}), None)
+        if (not run or run.get("Devices") != [route["device"]] or run.get("Whole") is not True
+                or any(run.get(flag) for flag in ("Inactive", "Exited", "Stopping", "UnconfirmedCustody"))):
             raise custody_changed()
-        return [child, attempt, current["session"]]
+        return [child, attempt, current["session"], run.get("launch_proof_sha256")]
+
+    @staticmethod
+    def verify_presenter(request, custody):
+        proof = request.headers.getall("X-Mycelium-Attempt-Proof", [])
+        if len(proof) != 1 or not proof[0]:
+            raise custody_changed()
+        if not custody[3]:
+            raise Refusal(503, "attempt_proof_pending", "waiting for the worker's launch report")
+        if not hmac.compare_digest(sha256(proof[0].encode()).hexdigest(), custody[3]):
+            raise custody_changed()
 
     def admits(self, child):
         return not self.closing and child in self.published and child not in self.draining_children()
 
+    def can_yield(self, child, model, context, workflow):
+        replica = self.live().get(child)
+        if (not replica or not self.admits(child) or self.reload_held() or self.releasing
+                or replica.active or replica.pending or replica.streams):
+            return False
+        if self.model == model and self.route["window"] >= context:
+            return False
+        # A workflow can upgrade its own idle engine. Other leases still
+        # protect it, even between dispatches.
+        upgrading = workflow if model == self.model else None
+        return not self.workflows.keeps(self, child, excluding=upgrading)
+
     def check_connection(self, child, custody):
-        if (not self.admits(child) or self.state.deployment.get("launch") != custody
+        if (not custody[3] or not self.admits(child) or self.state.deployment.get("launch") != custody
                 or self.gateway.store.generation != self.route["generation"]):
             raise custody_changed()
 
@@ -67,22 +90,19 @@ class QualifiedPool(Gateway):
         if not self.admits(child):
             raise custody_changed()
         custody = await asyncio.to_thread(self.verify_attempt, child, attempt)
+        self.verify_presenter(request, custody)
         previous = self.state.deployment.get("launch")
         if (not self.admits(child) or self.gateway.store.generation != self.route["generation"]
                 or (previous is not None and custody != previous and attempt <= previous[1])):
             raise custody_changed()
         if previous != custody:
-            self.state.deployment["launch"] = custody
-            try:
-                self.state.save()
-            except OSError:
-                self.state.deployment["launch"] = previous
-                raise
+            self.state.save(deployment=dict(self.state.deployment, launch=custody))
         return web.Response(status=204)
 
     async def connect(self, request):
         async def verify(child, attempt, current):
             custody = await asyncio.to_thread(self.verify_attempt, child, attempt, current)
+            self.verify_presenter(request, custody)
             self.check_connection(child, custody)
             return lambda: self.check_connection(child, custody)
 
@@ -136,6 +156,7 @@ def custody_changed():
 class Load:
     route: dict
     chat: bool
+    queued: tuple[QualifiedPool, str] | None = None
 
 
 class QualifiedGateway:
@@ -278,14 +299,13 @@ class QualifiedGateway:
                 ready = await self.ready(pools)
                 if pools:
                     row = residency(pools, resident_only, ready=ready)
-                    if ready:
-                        context = max(pool.route["window"] for pool, _, _ in ready)
                 else:
                     row = dict(model=model, state="not_loaded", engines=[], loading=0, draining=0,
                                requests_serving=0, requests_waiting=0, reload_held=False)
                     if resident_only:
                         row["resident_allocation"] = None
-                rows.append(dict(row, context=context))
+                ready_context = max((pool.route["window"] for pool, _, _ in ready), default=0)
+                rows.append(dict(row, context=context, resident_context=ready_context, on_demand=True))
         return web.json_response({"data": rows})
 
     async def drain(self, request):
@@ -325,7 +345,7 @@ class QualifiedGateway:
                 if pool.route["generation"] == generation and pool.admits(child)
                 and pool.connected.get(child) is replica and replica.available]
 
-    def staged_job(self, route, state):
+    def staged_job(self, route, relay_key):
         try:
             artifacts = _parse(self.artifact_map.read_bytes())
             if not isinstance(artifacts, dict):
@@ -337,66 +357,104 @@ class QualifiedGateway:
         except (OSError, TypeError, ValueError, KeyError):
             raise Refusal(503, "artifact_unavailable", "cannot stage the pinned serving artifacts") from None
         return stage(self.client, job, self.artifact_map.parent, self.args.origin, self.args.cert,
-                     state.relay_key, qualified=True)
+                     relay_key, qualified=True)
 
-    async def start(self, load, *, queue, wait_if_busy):
+    def wanted(self, load, demand):
+        return (not self.closing and (load.chat or demand.active())
+                and self.store.generation == load.route["generation"]
+                and not any(pool.reload_held() for pool in self.pools(demand.model)))
+
+    async def stage_pool(self, load, workflow, idle):
         route = load.route
-        demand = self.demand(route["request"]["model"])
+        request = route["request"]
+        demand = self.demand(request["model"])
         card = route["machine"], route["device"]
         path = self.directory / ("card-" + digest(list(card)) + ".json")
-        state = PoolState(path, self.client, self.project)
-        state.relay_key = secrets.token_hex(32)
-        state.persistent = True
-        job = await asyncio.to_thread(self.staged_job, route, state)
+        relay_key = secrets.token_hex(32)
+        job = await asyncio.to_thread(self.staged_job, route, relay_key)
         await asyncio.to_thread(self.verify_route, route)
-        if self.closing or not (load.chat or demand.active()):
+        async with self.lock:
+            if not self.wanted(load, demand):
+                return
+            if idle:
+                previous, child = idle
+                if self.cards.get(card) is not previous or not previous.can_yield(
+                        child, demand.model, request["context"], workflow):
+                    return
+                await previous.retire(child)
+                if not self.wanted(load, demand):
+                    return
+            state = PoolState(path, self.client, self.project)
+            if state.keys or any(until > time.time() for until in state.holds.values()):
+                return
+            state.save(deployment=dict(route=route, job=job), relay_key=relay_key, persistent=True)
+            pool = self.cards[card] = QualifiedPool(self, state)
+            pool.launchable.clear()
+            return pool
+
+    async def publish_load(self, load, pool, key):
+        child, = pool.sets[key]
+        current = await asyncio.to_thread(self.client.get, child)
+        if current["state"] == "running":
+            await asyncio.to_thread(pool.verify_attempt, child, current["attempt"], current)
+        elif current["state"] == "queued":
+            await asyncio.to_thread(self.verify_route, load.route)
+        else:
+            raise custody_changed()
+        demand = pool.workflows
+        async with self.lock:
+            if not self.wanted(load, demand):
+                return
+            if load.queued:
+                previous, original = load.queued
+                # The spare card won admission. Keep its relay fenced until
+                # the queue confirms release of the still-unstarted original.
+                old = await asyncio.to_thread(self.client.get, original)
+                if (current["state"] != "running" or old["state"] != "queued"
+                        or not previous.admits(original) or previous.connected
+                        or not self.wanted(load, demand)):
+                    return
+                load.chat |= original not in previous.state.workflow_only
+                await previous.retire(original)
+                if not self.wanted(load, demand):
+                    return
+            pool.publish(key, chat=load.chat)
+            if load.queued and demand.state.workflow_child == load.queued[1]:
+                demand.bind(child)
+
+    async def start(self, load, workflow, *, queue, wait_if_busy, idle):
+        pool = await self.stage_pool(load, workflow, idle)
+        if not pool:
             return
-        state.deployment = dict(route=route, job=job)
-        state.save()
-        pool = self.cards[card] = QualifiedPool(self, state)
-        pool.launchable.clear()
+        key = None
         try:
             try:
-                key = await pool.submit_set(job, 1, queue=queue)
+                key = await pool.submit_set(pool.job, 1, queue=queue)
             except ModelNotLoadedError:
                 if not wait_if_busy:
                     raise
-                await asyncio.to_thread(self.verify_route, route)
-                if self.closing or not (load.chat or demand.active()):
+                await asyncio.to_thread(self.verify_route, load.route)
+                if not self.wanted(load, pool.workflows):
                     return
-                key = await pool.submit_set(job, 1, queue=True)
-            published = False
-            try:
-                await asyncio.to_thread(self.verify_route, route)
-                child, = pool.sets[key]
-                current = await asyncio.to_thread(self.client.get, child)
-                if current["state"] == "running":
-                    await asyncio.to_thread(pool.verify_attempt, child, current["attempt"], current)
-                elif current["state"] != "queued":
-                    raise custody_changed()
-                if self.store.generation != route["generation"]:
-                    raise custody_changed()
-                if self.closing or not (load.chat or demand.active()):
-                    return
-                pool.publish(key, chat=load.chat)
-                published = True
-            finally:
-                if not published:
-                    state.keys[key] = None
-                    try:
-                        state.save()
-                    finally:
-                        await pool.stop(key)
+                key = await pool.submit_set(pool.job, 1, queue=True)
+            await self.publish_load(load, pool, key)
         finally:
+            # A positive journal entry is the publication point. A retry of
+            # the workflow binding must leave that child available.
             pool.launchable.set()
+            if key and not pool.state.keys.get(key):
+                try:
+                    pool.state.save()
+                finally:
+                    await pool.stop(key)
 
-    def spawn(self, route, workflow, *, queue, wait_if_busy=False):
+    def spawn(self, route, workflow, *, queue, wait_if_busy=False, queued=None, idle=None):
         card = route["machine"], route["device"]
-        load = Load(route, chat=workflow is None)
+        load = Load(route, chat=workflow is None, queued=queued)
 
         async def run():
             try:
-                await self.start(load, queue=queue, wait_if_busy=wait_if_busy)
+                await self.start(load, workflow, queue=queue, wait_if_busy=wait_if_busy, idle=idle)
             except ModelNotLoadedError:
                 # The queue owns the final admission decision. Retry the
                 # turn against a new availability snapshot.
@@ -414,18 +472,24 @@ class QualifiedGateway:
             if load.route["request"]["model"] == model and load.route["window"] >= context:
                 load.chat |= workflow is None
                 return
-        # One pending compatible load suffices until it connects or the queue releases it.
+        queued = None
         for pool in compatible:
-            if pool.published - pool.live().keys():
-                await pool.check_route()
-                if pool.published - pool.live().keys():
-                    if workflow is not None:
-                        demand.bind(next(iter(pool.published)))
-                    elif pool.state.workflow_only:
-                        pool.state.workflow_only.difference_update(pool.published)
-                        pool.state.activity.update(dict.fromkeys(pool.published, pool.clock()))
-                        pool.state.save()
-                    return
+            if not pool.published - pool.live().keys():
+                continue
+            await pool.check_route()
+            child = next(iter(pool.published - pool.live().keys()), None)
+            if child is None:
+                continue
+            if workflow is not None:
+                demand.bind(child)
+            elif child in pool.state.workflow_only:
+                pool.state.save(workflow_only=pool.state.workflow_only - {child},
+                                activity={**pool.state.activity, child: pool.clock()})
+            current = await asyncio.to_thread(self.client.get, child)
+            if current["state"] != "queued" or pool.connected:
+                return
+            queued = pool, child
+            break
         if any(pool.reload_held() for pool in self.pools(model)):
             return
 
@@ -439,7 +503,12 @@ class QualifiedGateway:
             raise
         if not any(route["availability"]["enabled"] for route in routes):
             raise Refusal(503, "model_not_loaded", "no approved device is on and lending")
+        if queued and any(self.cards.get((r["machine"], r["device"])) is queued[0]
+                          and r["availability"]["ready"] for r in routes):
+            return
         resident = any(pool.live() for pool in compatible)
+        waiting = None
+        replaceable = None
         for route in routes:
             if not route["availability"]["enabled"]:
                 continue
@@ -447,24 +516,22 @@ class QualifiedGateway:
             if card in self.pending:
                 continue
             pool = self.cards.get(card)
-            if pool and (pool.requested or pool.releasing or pool.reload_held()):
+            if pool and (pool.requested or pool.releasing or pool.reload_held() or pool.state.keys):
+                child = next(iter(pool.published), None)
+                if not replaceable and pool.can_yield(child, model, context, workflow):
+                    replaceable = route, (pool, child)
                 continue
-            immediate = route["availability"]["ready"]
-            if not immediate and resident:
-                continue
-            return self.spawn(route, workflow, queue=not immediate, wait_if_busy=not resident and immediate)
-        # Upgrade an idle smaller engine if it is the only eligible card.
-        for route in routes:
-            card = route["machine"], route["device"]
-            pool = self.cards.get(card)
-            if (not route["availability"]["enabled"] or not pool or pool.model != model
-                    or card in self.pending or pool.route["window"] >= context or pool.reload_held()):
-                continue
-            child = next(iter(pool.published), None)
-            replica = pool.live().get(child)
-            if replica and not replica.active and not pool.workflows.keeps(pool, child):
-                await pool.retire(child)
-                return self.spawn(route, workflow, queue=True)
+            if route["availability"]["ready"]:
+                return self.spawn(route, workflow, queue=False, wait_if_busy=not (resident or queued), queued=queued)
+            if waiting is None:
+                waiting = route
+        if queued:
+            return
+        if replaceable:
+            route, idle = replaceable
+            return self.spawn(route, workflow, queue=True, idle=idle)
+        if not resident and waiting:
+            return self.spawn(waiting, workflow, queue=True)
 
     async def chat(self, request):
         body = await self.read(request)
@@ -490,14 +557,13 @@ class QualifiedGateway:
             if pins and pins != [allocation(ready)]:
                 return error(409, "repeat resident preflight", code="resident_unavailable")
             if not explicit_context:
-                # Existing chat clients can keep using the advertised window.
-                windows = [pool.route["window"] for pool, _, _ in ready]
-                if not windows:
+                if ready:
+                    context = max(pool.route["window"] for pool, _, _ in ready)
+                else:
                     models = await asyncio.to_thread(self.store.serving_models, self.scope)
                     if model not in models:
                         raise Refusal(404, "model_not_found", "no approved recipe for this model in this scope")
-                    windows = [models[model]]
-                context = max(windows)
+                    context = models[model]
             compatible = [pool for pool in pools if pool.route["window"] >= context]
             available = [(pool, child, replica) for pool, child, replica in ready
                          if pool in compatible and replica.active < pool.slots]

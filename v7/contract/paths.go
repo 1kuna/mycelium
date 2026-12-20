@@ -102,6 +102,7 @@ const (
 	EnvCPUs             = "MYCE_CPUS"
 	EnvScratch          = "MYCE_SCRATCH_DIR"
 	EnvProgressFile     = "MYCE_PROGRESS_FILE"
+	EnvAttemptProof     = "MYCE_ATTEMPT_PROOF" // interactive sidecars can request a fresh launch identity
 	EnvSourceDigest     = "MYCE_SOURCE_DIGEST" // SHA-256 of the staged frozen source archive
 	EnvMemoryLimit      = "MYCE_MEMORY_LIMIT_BYTES"
 	EnvInputPrefix      = "MYCE_INPUT_"   // + upper-cased shared input name

@@ -656,6 +656,10 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		}
 		a = wa
 	}
+	if alive && a.Class == "interactive" && a.LaunchProofSHA256 == "" && contract.ValidSHA(r.LaunchProofSHA256) {
+		a = w.attempt(id)
+		a.LaunchProofSHA256 = r.LaunchProofSHA256
+	}
 	if r.EnvironmentView != nil && (a.EnvironmentView == nil || *a.EnvironmentView != *r.EnvironmentView) {
 		a = w.attempt(id)
 		a.EnvironmentView = r.EnvironmentView

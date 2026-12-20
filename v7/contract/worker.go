@@ -247,6 +247,9 @@ func SetupLimit(configured int) int {
 const CauseSetupBusy = "setup_busy"
 
 type AttemptReport struct {
+	// This digest travels in bulk evidence, outside the heartbeat budget.
+	LaunchProofSHA256 string `json:"launch_proof_sha256,omitempty"`
+
 	RefusedSequence uint64             `json:"refused_sequence,omitempty"` // reading that invalidated the reservation
 	RefusedDisk     *DiskRetry         `json:"refused_disk,omitempty"`     // volume reading at the disk refusal
 	RefusedRAM      *RAMRetry          `json:"refused_ram,omitempty"`      // RAM reading at the allocation refusal

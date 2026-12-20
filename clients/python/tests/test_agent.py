@@ -126,8 +126,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 agent.effort_override(value)
 
     async def test_only_codex_limits_output(self):
+        from mycelium import agent
+
         self.row["max_output_tokens"] = 16000  # A deployment never caps reasoning or output.
-        for requested, expected in ((None, None), (32000, 32000), (500000, self.row["context"])):
+        for requested, expected in ((None, None), (32000, 32000), (500000, agent.CONTEXT)):
             with self.subTest(requested=requested):
                 self.body["max_output_tokens"] = requested
                 self.assertEqual((await self.send()).status, 200)
@@ -472,6 +474,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pin, "selected")
         self.assertEqual((payload["model"], payload["context"], payload["reasoning_effort"]),
                          ("local/Other", 64000, "medium"))
+
+    async def test_on_demand_session_can_outgrow_resident_or_use_another_card(self):
+        self.row.update(model="local/Other", state="loaded", on_demand=True, resident_context=32000)
+        self.body.update(model="local/Other", max_output_tokens=80000)
+        for resident_context in (32000, 128000):
+            self.row["resident_context"] = resident_context
+            self.assertEqual((await self.send("/alternate")).status, 200)
+            pin, payload = self.calls[-1]
+            self.assertIsNone(pin)
+            self.assertEqual((payload["context"], payload["max_tokens"]), (64000, 64000))
 
     async def test_gateway_cannot_substitute_model(self):
         self.row["model"] = self.body["model"] = "local/Other"

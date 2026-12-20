@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1374,6 +1375,39 @@ func TestOwnerStaysSavingJobMoves(t *testing.T) {
 
 // A restarted worker adopts a live tree and reports it with
 // previous_session; a tree that cannot be adopted is preserved.
+func TestInteractiveLaunchProofFollowsTheSupervisedAttempt(t *testing.T) {
+	h := newHarness(t)
+	h.runner.waiting = true // sidecar is authorizing before the main command
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Class = "interactive"
+		l.Env = map[string]string{contract.EnvAttemptProof: "required"}
+		l.Sidecars = []contract.Sidecar{{Name: "engine", Command: []string{"serve"}}}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	proof := h.runner.spec(0).Env[contract.EnvAttemptProof]
+	if proof == "" || proof == "required" {
+		t.Fatal("worker did not issue a launch proof")
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(proof)))
+	check := func() {
+		t.Helper()
+		h.cycle()
+		report, ok := h.report(ref1)
+		if !ok || report.LaunchProofSHA256 != digest || report.Started {
+			t.Fatal("missing launch proof while sidecar is waiting")
+		}
+		raw, err := os.ReadFile(recordPath(h.root, ref1))
+		if err != nil || strings.Contains(string(raw), proof) {
+			t.Fatal("expected a custody record containing only the digest")
+		}
+	}
+	check()
+	h.runner.adopt[ref1] = h.runner.proc(0)
+	h.restart()
+	check()
+}
+
 func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h := newHarness(t)
 	h.api.custodyProofs = true
