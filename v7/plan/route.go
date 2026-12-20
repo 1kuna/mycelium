@@ -185,7 +185,8 @@ func (p *pass) placementRoutes(j *job) []*route {
 // only route. Compare exchanges without enumerating every shard set.
 func (p *pass) startOptions(r *route) []*route {
 	out := []*route{r}
-	if r.width == 0 || !r.startable() {
+	pricedBuild := r.j.v.Replica && r.j.v.PlacementCost != nil && r.missing != nil && r.open() && r.fits && r.fence == nil
+	if r.width == 0 || !r.startable() && !pricedBuild {
 		return out
 	}
 	for _, d := range r.cands {

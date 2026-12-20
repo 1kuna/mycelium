@@ -182,16 +182,21 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 	if rsn.Code != contract.ReasonFasterElsewhere && rsn.Code != contract.ReasonProjectLimit {
 		prep := pl.Environments[id]
 		offer := pl.Prewarm[prep.Machine]
-		cold := slices.ContainsFunc(routes, func(r *route) bool {
+		var preparing []*route
+		for _, r := range routes {
 			if r.m.v.ID != prep.Machine || r.missing == nil || !p.canPrepare(r) {
-				return false
+				continue
 			}
 			key := r.missing.Key
-			return r.m.v.Environments[key].State == contract.EnvironmentBuilding ||
-				offer != nil && offer.Key == key && slices.Contains(pl.PrewarmJobs[prep.Machine], id)
-		})
+			if r.m.v.Environments[key].State == contract.EnvironmentBuilding ||
+				offer != nil && offer.Key == key && slices.Contains(pl.PrewarmJobs[prep.Machine], id) {
+				preparing = append(preparing, r)
+			}
+		}
 		for _, r := range open {
-			if r.startable() && (!cold || j.v.Refused[r.m.v.ID] <= j.v.Refused[prep.Machine]) {
+			if r.startable() && !slices.ContainsFunc(preparing, func(candidate *route) bool {
+				return j.v.Refused[r.m.v.ID] > j.v.Refused[prep.Machine] || p.fasterPreparation(candidate, r)
+			}) {
 				fail("job %s waits as %s though it could start on %s", id, rsn.Code, r.m.v.ID)
 				break
 			}

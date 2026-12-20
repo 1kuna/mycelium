@@ -50,6 +50,39 @@ func TestReplicaPlacementCost(t *testing.T) {
 	}
 }
 
+func TestReplicaPricesPreparationBeforeStarting(t *testing.T) {
+	gpu := card{"cuda:0", "cuda", 24}
+	warm, cold := node("ready", 8, 16, gpu), node("build", 8, 16, gpu)
+	warm.Inventory.Devices[0].Fingerprint, cold.Inventory.Devices[0].Fingerprint = "gpu", "gpu"
+	warm.Prewarm, cold.Prewarm = true, true
+	warm.Ready = []string{"recipe"}
+	j := cardJob("model", "cuda", 1, 1, 1, 8)
+	j.Replica, j.Class, j.Group = true, "interactive", "pool"
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+	j.PlacementCost = &contract.PlacementCost{Version: 1, Rows: []contract.PlacementTime{
+		{Machine: warm.ID, Inventory: "fp", Device: gpu.id, Fingerprint: "gpu", LowUS: 100e6, HighUS: 100e6},
+		{Machine: cold.ID, Inventory: "fp", Device: gpu.id, Fingerprint: "gpu", LowUS: 10e6, HighUS: 10e6},
+	}}
+	known(&j, cold.ID, 0, contract.Unknown, contract.Unknown, 1)
+	key := contract.RouteKey{Machine: cold.ID}
+	for _, setup := range []time.Duration{5 * time.Second, 90 * time.Second, contract.Unknown} {
+		e := j.Estimates[key]
+		e.Setup = setup
+		j.Estimates[key] = e
+		s := snapshot([]contract.MachineView{warm, cold}, j)
+		q := PreviewReplicas(s, 1)[0]
+		pl := planChecked(t, s)
+		if setup == 5*time.Second {
+			if q.Ready || q.Machine != cold.ID || q.SetupUS == nil || *q.SetupUS != 5e6 ||
+				len(pl.Starts) != 0 || pl.Prewarm[cold.ID] == nil {
+				t.Fatalf("15s with preparation beats 100s: %+v, starts %+v", q, pl.Starts)
+			}
+		} else if !q.Ready || q.Machine != warm.ID || len(pl.Starts) != 1 || len(pl.Prewarm) != 0 {
+			t.Fatalf("waited without evidence at setup %v: %+v", setup, q)
+		}
+	}
+}
+
 // An immediate start occupies a permit. A copy waiting for a checkpoint
 // needs its compute reserved in the preview but has no setup in flight.
 func TestReplicaAdmissionPermits(t *testing.T) {
