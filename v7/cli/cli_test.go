@@ -1557,6 +1557,71 @@ await import('https://example.org/private')`,
 	}
 }
 
+func TestPortableUVRun(t *testing.T) {
+	f, url := newFake(t)
+	f.resolveEligible = true
+	dir := t.TempDir()
+	t.Chdir(dir)
+	const lock = "version = 1\n[[package]]\nname='report'\nversion='1'\nsource={virtual='.'}\n"
+	for name, data := range map[string]string{
+		"uv.lock":        lock,
+		"pyproject.toml": "[project]\nname='report'\nversion='1'\nrequires-python='>=3.12'\n",
+		"report.py":      "import csv\n",
+		".gitattributes": "hidden.py export-ignore\n",
+		"hidden.py":      "print(1)",
+		"inline.py":      "# /// script\n# dependencies = ['extra']\n# ///\n",
+	} {
+		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitProject(t, dir)
+	resolve := func(args ...string) (string, string, int) {
+		return runCLI(t, url, "", append([]string{"run", "--resolve", "--", "uv", "run"}, args...)...)
+	}
+	check := func(args, want []string) {
+		t.Helper()
+		out, diag, code := resolve(args...)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var req adviceRequest
+		var report struct{ Discovery author.Discovery }
+		if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
+			json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &req) != nil || req.Spec == nil ||
+			!slices.Equal(req.Spec.Run.Command, want) || req.Spec.Environment.LockFile != "uv.lock" ||
+			len(req.Spec.Needs.Tools) != 0 || !slices.Contains(report.Discovery.Inferred.Imports, "csv") ||
+			!slices.Contains(report.Discovery.Observed.Files, "report.py") || len(f.keys) != 0 {
+			t.Fatalf("uv run %v: %d %s %s, spec %+v", args, code, diag, out, req.Spec)
+		}
+	}
+	check([]string{"python3", "-u", "report.py", "--with", "a b"}, []string{"python3", "-u", "report.py", "--with", "a b"})
+	check([]string{"--frozen", "report.py", "a b"}, []string{"python", "report.py", "a b"})
+	check([]string{"-m", "report"}, []string{"python", "-m", "report"})
+	for _, args := range [][]string{
+		{"hidden.py"}, {"python", "hidden.py"}, {"-m", "hidden"}, {"inline.py"},
+		{"--with", "extra", "report.py"}, {"--", "-m", "report"}, {"--locked", "report.py"},
+	} {
+		if _, diag, code := resolve(args...); code != 64 || !(strings.Contains(diag, "uv run") || strings.Contains(diag, "missing from frozen source")) {
+			t.Fatalf("unsafe uv run %v: %d %s", args, code, diag)
+		}
+	}
+	if err := os.WriteFile("uv.lock", []byte(lock+"[package.dev-dependencies]\ndev=[{name='pytest'}]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	if _, diag, code := resolve("python", "report.py"); code != 64 || !strings.Contains(diag, "--no-dev") {
+		t.Fatalf("dropped the default dev group: %d %s", code, diag)
+	}
+	check([]string{"--no-dev", "--", "python", "report.py"}, []string{"python", "report.py"})
+	if err := os.WriteFile("uv.lock", []byte(strings.Replace(lock, "virtual", "editable", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	if _, diag, code := resolve("report.py"); code != 64 || !strings.Contains(diag, "explicit build") {
+		t.Fatalf("omitted the project install: %d %s", code, diag)
+	}
+}
+
 func TestLockedEntrySmokeMatchesSubmission(t *testing.T) {
 	smoketest.Require(t)
 	f, url := newFake(t)

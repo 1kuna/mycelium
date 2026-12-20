@@ -32,8 +32,14 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   outside that archive, lock data and argv. Use Git `export-ignore` to omit
   private files. Myce refuses common credential files and arguments.
   It detects uv and Pixi locks, npm locks for Node commands, and Python
-  pylock.toml or requirements.txt with a project Python version. Without a
-  lock a bare executable becomes a required worker tool. Direct scripts
+  pylock.toml or requirements.txt with a project Python version. For a uv
+  project that only installs dependencies, `uv run python measure.py`,
+  `uv run measure.py` and `uv run -m package` use the interpreter Mycelium
+  prepared from the committed uv.lock. This avoids installing twice. Use
+  `uv run --no-dev` if a dev group exists and the job can run without it.
+  Move inline script dependencies into the project lock. For an editable
+  install, extra groups or other uv options, use an explicit adapter.
+  Without a lock a bare executable becomes a required worker tool. Direct scripts
   with `#!/usr/bin/env python3` or `#!/usr/bin/env node` use the same locks
   as the interpreter command. For flags use `#!/usr/bin/env -S python3 -u`.
   If a script hardcodes `/usr/bin/python3`, run `python3 script` so the
