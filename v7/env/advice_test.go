@@ -117,6 +117,10 @@ func TestResolveDistinguishesEligibilityFromCurrentRoom(t *testing.T) {
 		}
 	}
 	check("0.0 GiB allocatable", "7.5 GiB allocatable", "")
+	// A new project often needs its first PATH check. Report it separately
+	// so it cannot hide a shortage or imply a wait for otherwise free RAM.
+	spec.Needs.Tools = []string{"python3"}
+	check("0.0 GiB allocatable", "7.5 GiB allocatable", "")
 	spec.Needs.MemoryGB = 5
 	v.Machines[2].Sample.MemoryStale = true
 	check("0.0 GiB allocatable", "", "no current RAM reading")

@@ -25,12 +25,17 @@ func ResourceWait(view *contract.View, mv contract.MachineView, j contract.JobVi
 	} else {
 		e = limitEstimate(&j, v, d.m, e)
 	}
-	r := d.p.eligibleRoute(&job{v: &j}, 0, d.m, &v, e)
+	// Preparation checks (notably a new command's PATH probe) are
+	// independent of capacity. They still gate every actual grant.
+	r := d.p.routeTemplate(&job{v: &j}, 0, d.m, &v, e, true)
 	switch {
 	case r.ruled != "":
 		return r.ruled
-	case r.block != nil:
+	case r.block != nil && r.block.Code != contract.ReasonPreparing:
 		return cmp.Or(r.block.Detail, r.block.Code)
+	}
+	if why := r.startDeficit(); why != "" {
+		return why
 	}
 	if _, fits := d.m.fit(r, nil); !fits {
 		detail := short(r)
