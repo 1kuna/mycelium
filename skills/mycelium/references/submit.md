@@ -63,6 +63,8 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   compatible card for single-card jobs. The planner chooses a fitting group
   for sharded jobs. Use this only when repeating the command is safe.
   Repeat the same invocation after an interruption to adopt its jobs.
+  Add `--summary` for just the counts and trial job IDs on success.
+  Failed comparisons still include the full report.
   Inspect `targets` for missing tools, mismatches and measured costs.
   Correct a mismatch before qualifying that implementation again.
   The command can read `MYCE_DEVICE` and `MYCE_PLATFORM` for framework

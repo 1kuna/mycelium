@@ -15,7 +15,7 @@ import (
 
 // Only --qualify authorizes repeated execution. A retry adopts each trial
 // independently, including when only some submissions reached the queue.
-func qualifyCommand(ctx context.Context, s stdio, a *authority, sub contract.Submission, key string) error {
+func qualifyCommand(ctx context.Context, s stdio, a *authority, sub contract.Submission, key string, summary bool) error {
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -102,10 +102,16 @@ func qualifyCommand(ctx context.Context, s stdio, a *authority, sub contract.Sub
 				(len(trial.Devices) == 0 || slices.Equal(trial.Devices, target.Devices))
 		})
 	}
-	if err := printJSON(s.out, map[string]any{"matched": matched, "mismatched": mismatched, "failed": failed, "jobs": ids, "targets": report.Targets, "findings": report.Findings}); err != nil {
+	qualified := failed == 0 && matched > 0 && mismatched == 0 && len(trials) == 0 && len(report.Findings) == 0
+	result := map[string]any{"matched": matched, "mismatched": mismatched, "failed": failed, "jobs": ids}
+	if !summary || !qualified {
+		result["targets"] = report.Targets
+		result["findings"] = report.Findings
+	}
+	if err := printJSON(s.out, result); err != nil {
 		return err
 	}
-	if failed != 0 || matched == 0 || mismatched != 0 || len(trials) != 0 || len(report.Findings) != 0 {
+	if !qualified {
 		return fail(1, "qualification produced %d matches, %d mismatches and %d failed jobs, %d trials lack a current match. Check targets and job diagnostics", matched, mismatched, failed, len(trials))
 	}
 	return nil

@@ -1103,12 +1103,14 @@ func TestPortableQualification(t *testing.T) {
 		send(w, report)
 	}))
 	defer server.Close()
-	run := func(wantCode int) {
+	run := func(wantCode int, flags ...string) string {
 		t.Helper()
-		out, diagnostic, code := runCLI(t, server.URL, "", "run", "--qualify", "--reference", "out="+want, "--", "./measure", "arg")
+		args := append([]string{"run", "--qualify"}, flags...)
+		out, diagnostic, code := runCLI(t, server.URL, "", append(args, "--reference", "out="+want, "--", "./measure", "arg")...)
 		if code != wantCode || len(f.jobs) != 3 {
 			t.Fatalf("qualification: %d jobs, exit %d: %s %s", len(f.jobs), code, diagnostic, out)
 		}
+		return out
 	}
 	f.waitFailure = http.StatusInternalServerError
 	run(1)
@@ -1117,8 +1119,12 @@ func TestPortableQualification(t *testing.T) {
 		j.State = contract.StateSucceeded
 		phase.Store(1)
 	}
-	run(0) // adopt both jobs after interrupted wait
-	run(0) // each card already has evidence
+	if out := run(0); !strings.Contains(out, `"targets":`) {
+		t.Fatalf("missing target report after recovery: %s", out)
+	}
+	if out := run(0, "--summary"); strings.TrimSpace(out) != `{"failed":0,"jobs":[],"matched":3,"mismatched":0}` {
+		t.Fatalf("expected only counts and no repeat jobs: %s", out)
+	}
 	for _, job := range f.jobs {
 		spec := job.Spec
 		if len(spec.Targets) != 1 || spec.ComparisonWork() != work.Load() ||
@@ -1141,7 +1147,9 @@ func TestPortableQualification(t *testing.T) {
 	phase.Store(2)
 	run(1) // all matches are stale
 	phase.Store(3)
-	run(1) // another working card cannot hide a mismatch
+	if out := run(1, "--summary"); !strings.Contains(out, `"comparison":"mismatch"`) {
+		t.Fatalf("summary hid a card mismatch: %s", out)
+	}
 }
 
 func TestPortableNativeVariants(t *testing.T) {

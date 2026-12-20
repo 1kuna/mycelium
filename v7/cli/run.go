@@ -209,7 +209,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if *qualify {
 			defer unlock()
 			applyPriority(&sub.Spec, o)
-			return qualifyCommand(ctx, s, a, sub, o.Key)
+			return qualifyCommand(ctx, s, a, sub, o.Key, *summary)
 		}
 		return submitEntry(ctx, s, a, sub, unlock, o, *target, waiting, *idOnly || *detach, *summary, *outDir)
 	}
