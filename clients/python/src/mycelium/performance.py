@@ -1,6 +1,6 @@
 """Private serving measurements and offline, paired forecast replay."""
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from math import ceil, inf
 from statistics import median
@@ -28,6 +28,13 @@ class TurnProfile:
     input_bytes: int
     output_limit: int | None
     expected_tokens: float | None = None
+
+    def with_history(self, model, lengths):
+        bucket = model, self.features, self.input_bytes.bit_length()
+        if bucket in lengths:
+            total, count = lengths[bucket]
+            return bucket, replace(self, expected_tokens=total / count)
+        return bucket, self
 
     def fits(self, cost):
         return any(self.features.issubset(p["features"]) for p in cost["warm"])
@@ -61,8 +68,18 @@ class TurnProfile:
         point = min(matched, key=lambda p: (abs(p["output_tokens"] - output), -p["output_tokens"]))
         # Account for a short requested reply even on a long prompt.
         adjustment = point["decode_us"] * (output / point["output_tokens"] - 1)
-        return dict(first_us=point["first_us"], low_us=max(point["first_us"], point["low_us"] + adjustment),
-                    high_us=max(point["first_us"], point["high_us"] + adjustment)), features
+        timing = dict(first_us=point["first_us"], low_us=max(point["first_us"], point["low_us"] + adjustment),
+                      high_us=max(point["first_us"], point["high_us"] + adjustment))
+        if "median_us" in point:
+            timing.update(median_us=max(point["first_us"], point["median_us"] + adjustment), tokens=output)
+        return timing, features
+
+
+def earliest_finish(timings, preferred=None):
+    """Among overlapping finishes prefer the earliest first token, then affinity."""
+    earliest = min(p["high_us"] for p in timings.values())
+    tied = (key for key, point in timings.items() if point["low_us"] <= earliest)
+    return min(tied, key=lambda key: (timings[key]["first_us"], key != preferred))
 
 
 class EngineBacklog:
@@ -115,6 +132,24 @@ def _rates(turns, elapsed):
                 accepted_tokens=sum(t["accepted_tokens"] for t in turns))
 
 
+def _turn_stats(turns):
+    point = dict(features=sorted({f for t in turns for f in t["features"]}))
+    if all("input_bytes" in t for t in turns):
+        point["input_bytes"] = _distribution([t["input_bytes"] for t in turns])
+    for key in ("prompt_tokens", "output_tokens", "first_us", "prefill_us", "decode_us", "elapsed_us"):
+        point[key] = _distribution([t[key] for t in turns])
+    return point
+
+
+def warm_point(point):
+    """The same dispatch inputs for a live engine and its frozen replay."""
+    sample = {key: point[key]["median"] for key in
+              ("prompt_tokens", "output_tokens", "first_us", "decode_us", "input_bytes") if key in point}
+    sample.update(occupancy=point["occupancy"], features=point["features"],
+                  low_us=point["elapsed_us"]["low"], high_us=point["elapsed_us"]["high"])
+    return sample
+
+
 def summarize(samples):
     """One point per measured load. Never average rates or count a burst per slot."""
     grouped = defaultdict(list)
@@ -129,11 +164,7 @@ def summarize(samples):
                      workload=workload, repeats=len(batches), **_rates(turns, elapsed))
         point["engines"] = [_rates([t for t in turns if t["engine"] == i], elapsed) for i in range(replicas)]
         point["peak_bytes"] = {k: max(b["peak_bytes"][k] for b in batches) for k in batches[0]["peak_bytes"]}
-        point["features"] = sorted({f for t in turns for f in t["features"]})
-        if all("input_bytes" in t for t in turns):
-            point["input_bytes"] = _distribution([t["input_bytes"] for t in turns])
-        for key in ("prompt_tokens", "output_tokens", "first_us", "prefill_us", "decode_us", "elapsed_us"):
-            point[key] = _distribution([t[key] for t in turns])
+        point.update(_turn_stats(turns))
         for key in ("load_us", "preparation_us", "staging_us", "build_us", "total_us",
                     "cpu_us", "disk_bytes", "scratch_bytes"):
             point[key] = _distribution([b[key] for b in batches])
@@ -197,7 +228,7 @@ def training_samples(recipes):
                         size = "intermediate"
                     bucket = (candidate["target"], tuple(turn["features"]), size)
                     job = engines[turn["engine"]]["launch"]["allocation"]["job"]
-                    yield dict(turn, route=route, bucket=bucket,
+                    yield dict(turn, route=route, bucket=bucket, occupancy=batch["occupancy"],
                                id=(job, batch["occupancy"], turn["workload"], index))
 
 
@@ -208,14 +239,17 @@ def _errors(values):
     return dict(median=median(ordered), p90=ordered[ceil(.9 * len(ordered)) - 1])
 
 
-def replay(training, holdout):
-    """Freeze measured rates and lengths before looking at held-out completions.
+def _target_features(bucket):
+    # Qualification buckets include a reporting size. The gateway prices
+    # adjacent measurements across that boundary. Opaque keys stay distinct.
+    if isinstance(bucket, tuple) and len(bucket) == 3 and isinstance(bucket[1], tuple):
+        return bucket[:2]
+    return bucket, ()
 
-    Each paired arrival supplies routes with known waits and remaining setup.
-    The independent result maps those same routes to elapsed times through
-    the final token. A missing result is a timeout. All durations are in us.
-    """
-    rates, lengths = defaultdict(lambda: defaultdict(list)), defaultdict(list)
+
+def _replay_curves(training):
+    """Restore each measured route's warm cells, including the observed transport time."""
+    cells = defaultdict(list)
     seen = set()
     for row in training:
         if row["id"] in seen:
@@ -223,14 +257,33 @@ def replay(training, holdout):
         if any(row[k] <= 0 for k in ("prompt_tokens", "output_tokens", "prefill_us", "decode_us")):
             raise ValueError("invalid training sample")
         seen.add(row["id"])
-        rates[row["bucket"], row["route"]][row["prompt_tokens"]].append(row)
-        lengths[row["bucket"]].append(row["output_tokens"])
-    frozen = {}
-    for key, samples in rates.items():
-        frozen[key] = {size: (median(t["prefill_us"] for t in rows),
-                              median(t["decode_us"] / t["output_tokens"] for t in rows))
-                       for size, rows in samples.items()}
-    predicted = {key: median(values) for key, values in lengths.items()}
+        target, features = _target_features(row["bucket"])
+        cell = row.get("workload", (row["prompt_tokens"], row["output_tokens"]))
+        # Older samples record only the engine's two phases.
+        turn = dict(row)
+        turn.setdefault("features", features)
+        turn.setdefault("first_us", row["prefill_us"])
+        turn.setdefault("elapsed_us", turn["first_us"] + row["decode_us"])
+        cells[target, row["route"], tuple(turn["features"]), cell].append(turn)
+    curves = defaultdict(list)
+    for (target, route, _, cell), rows in cells.items():
+        point = dict(_turn_stats(rows), occupancy=rows[0].get("occupancy", 1))
+        curves[target, route].append(dict(warm_point(point), median_us=point["elapsed_us"]["median"],
+                                          workload=cell))
+    for points in curves.values():
+        points.sort(key=lambda p: (p["prompt_tokens"] + p["output_tokens"], str(p["workload"])))
+    return {key: dict(warm=points) for key, points in curves.items()}, seen
+
+
+def replay(training, holdout, *, output_lengths=None):
+    """Freeze service curves and optional gateway reply counts before the first arrival.
+
+    Each paired arrival supplies routes with known waits and remaining setup.
+    The independent result maps those same routes to elapsed times through
+    the final token. A missing result is a timeout. All durations are in us.
+    """
+    frozen, seen = _replay_curves(training)
+    lengths = dict(output_lengths or {})
     groups = {(size, shared): [] for size in ("short", "long") for shared in (False, True)}
     for arrival, result in holdout:
         if arrival["budget"] <= 0 or arrival["prompt_tokens"] <= 0:
@@ -238,20 +291,31 @@ def replay(training, holdout):
         if arrival["id"] in seen:
             raise ValueError("holdout overlaps training or repeats a turn")
         seen.add(arrival["id"])
-        bucket = arrival["bucket"]
+        target, features = _target_features(arrival["bucket"])
+        profile = TurnProfile(frozenset(features), arrival.get("input_bytes", 4 * arrival["prompt_tokens"]),
+                              arrival["budget"])
+        _, profile = profile.with_history(arrival.get("model", target), lengths)
         estimates = {}
         for route, setup in arrival["routes"].items():
             if setup["wait_us"] < 0 or setup["setup_us"] < 0:
                 raise ValueError("invalid arrival costs")
-            if curve := frozen.get((bucket, route)):
-                lower, upper, weight = _bracket(curve, arrival["prompt_tokens"])
-                prefill, decode = (a + weight * (b - a) for a, b in zip(curve[lower], curve[upper]))
-                estimates[route] = (setup["wait_us"] + setup["setup_us"] + prefill, decode)
-        def forecast(tokens):
-            return {route: fixed + tokens * decode for route, (fixed, decode) in estimates.items()}
-        output = min(predicted.get(bucket, 0), arrival["budget"])
-        before = forecast(output)
-        choice = min(before, key=before.get) if before else None
+            cost = frozen.get((target, route))
+            if cost and profile.fits(cost):
+                estimates[route] = cost, setup["wait_us"] + setup["setup_us"]
+
+        def forecast(turn):
+            timings = {}
+            for route, (cost, fixed) in estimates.items():
+                # Occupancy and sharing are already part of the route key.
+                point = turn.timing(cost, cost["warm"][0]["occupancy"])
+                for key in ("low_us", "high_us", "first_us", "median_us"):
+                    point[key] += fixed
+                timings[route] = point
+            return timings
+
+        before = forecast(profile)
+        choice = earliest_finish(before) if before else None
+        prediction = before.get(choice, {})
         # Only now read outcomes. The oracle-length replay is diagnostic.
         actual = result["elapsed_us"]
         observed = actual.get(choice)
@@ -262,17 +326,17 @@ def replay(training, holdout):
         win = oracle_win = False
         regret = None
         if observed and result.get("output_tokens") and before.keys() == arrival["routes"].keys():
-            after = forecast(result["output_tokens"])
-            error = abs(before[choice] - observed) / observed
-            known = abs(after[choice] - observed) / observed
+            after = forecast(replace(profile, expected_tokens=result["output_tokens"]))
+            error = abs(prediction["median_us"] - observed) / observed
+            known = abs(after[choice]["median_us"] - observed) / observed
             if paired:
                 best = min(actual[r] for r in before)
                 regret = (observed - best) / best
                 win = observed == best
-                oracle_win = actual[min(after, key=after.get)] == best
+                oracle_win = actual[earliest_finish(after)] == best
         groups[arrival["size"], arrival["shared"]].append(dict(
             id=arrival["id"], cold=arrival["cold"], burst=arrival["burst"], choice=choice,
-            predicted_us=before.get(choice), predicted_tokens=output, actual_us=observed,
+            predicted_us=prediction.get("median_us"), predicted_tokens=prediction.get("tokens"), actual_us=observed,
             tokens=result.get("output_tokens"), error=error, known_length_error=known,
             paired=paired, win=win, oracle_win=oracle_win, regret=regret))
     report = {}

@@ -100,9 +100,16 @@ Use `mycelium.performance.replay(training_samples(recipes), holdout)`
 for the offline forecast gate. Supply each turn as an arrival and result
 pair with a distinct ID. The arrival gives the model digest, feature tuple
 and prompt size as `bucket`, the same size (`short` or `long`) as `size`,
-`shared`, `cold`, `burst`, `prompt_tokens`, output `budget` and `routes`.
+`shared`, `cold`, `burst`, `prompt_tokens`, `input_bytes`, output `budget`
+and `routes`. Capture `input_bytes` with `performance.prompt_bytes(body)`
+at arrival. Older samples use four bytes per prompt token. To replay a
+gateway that has already learned reply lengths, include the public model
+ID as `model` and pass its aggregate `output_lengths` snapshot from
+before the holdout. Replay freezes that snapshot across all arrivals.
 Key each route by recipe, occupancy, replica count and competing compute.
-Its costs are `wait_us` and `setup_us` at arrival. The result gives
+Its costs are `wait_us` and `setup_us` at arrival, including any remaining
+load time. Replay uses the gateway's completion bounds and first-token
+tie break, then scores the selected route's projected median. The result gives
 `output_tokens` and `elapsed_us` by route through the final token.
 A missing elapsed time counts as a timeout. Each size and sharing group
 requires 20 paired turns with every offered route timed. Provisional limits

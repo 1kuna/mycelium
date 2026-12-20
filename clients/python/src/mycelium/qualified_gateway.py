@@ -1,7 +1,7 @@
 """Serve exact models from an operator's approved qualification store."""
 import asyncio
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from hashlib import sha256
 import hmac
 from pathlib import Path
@@ -17,7 +17,7 @@ except ImportError:  # aiohttp on Python 3.10
 
 from .client import APIError, ModelNotLoadedError
 from .gguf import Refusal
-from .performance import EngineBacklog, TurnProfile, prompt_bytes
+from .performance import EngineBacklog, TurnProfile, earliest_finish, prompt_bytes
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
 from .qualification_gguf import MEASURED_OPTIONS
 from .relay import TURN_REFUSALS, output_limit
@@ -195,11 +195,8 @@ def resident_choice(available, turn, bound):
     if len(available) == 1:
         return available[0]
     timings = {child: turn.timing(pool.route["cost"], replica.active + 1) for pool, child, replica in available}
-    # Keep overlapping measurements tied. Prefer a faster first token,
-    # workflow affinity, then the existing load order.
-    earliest = min(p["high_us"] for p in timings.values())
-    tied = (item for item in available if timings[item[1]]["low_us"] <= earliest)
-    return min(tied, key=lambda item: (timings[item[1]]["first_us"], item[1] != bound))
+    choice = earliest_finish(timings, bound)
+    return next(item for item in available if item[1] == choice)
 
 
 def beats_resident(route, warm):
@@ -784,10 +781,7 @@ class QualifiedGateway:
         turn = turn_profile(body)
         # The model ID is permanently bound to its target in this scope.
         # Keep only aggregate counts for similar requests in this process.
-        bucket = body["model"], turn.features, turn.input_bytes.bit_length()
-        if bucket in self.output_lengths:
-            total, count = self.output_lengths[bucket]
-            turn = replace(turn, expected_tokens=total / count)
+        bucket, turn = turn.with_history(body["model"], self.output_lengths)
         pins = request.headers.getall("X-Mycelium-Resident-Only", [])
         workflows = request.headers.getall(WORKFLOW_HEADER, [])
         if len(workflows) > 1:

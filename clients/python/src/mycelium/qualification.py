@@ -23,6 +23,7 @@ from typing import Any
 
 from .checkpoint import _atomic_local
 from .gguf import Refusal, check_shards, pool_room
+from .performance import warm_point
 
 
 # Earlier grids could silently run on the CPU after device initialization failed.
@@ -529,13 +530,7 @@ def _serving_cost(record, context, concurrency, *, competitor=False):
                                        "prefill_us", "decode_us", "first_us", "elapsed_us")}
     cost.update({key: cold[key] for key in ("load_us", "preparation_us", "staging_us", "build_us")})
     cost["estimate_us"] = sum(cost[key]["median"] for key in ("load_us", "preparation_us", "elapsed_us"))
-    cost["warm"] = []
-    for point in samples:
-        sample = {key: point[key]["median"] for key in
-                  ("prompt_tokens", "output_tokens", "first_us", "decode_us", "input_bytes") if key in point}
-        sample.update(occupancy=point["occupancy"], features=point["features"],
-                      low_us=point["elapsed_us"]["low"], high_us=point["elapsed_us"]["high"])
-        cost["warm"].append(sample)
+    cost["warm"] = [warm_point(point) for point in samples]
     return cost
 
 

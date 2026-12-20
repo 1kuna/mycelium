@@ -1241,6 +1241,38 @@ class QualificationTests(unittest.TestCase):
         report = replay(training, arrivals)["groups"]["short_solo"]
         self.assertEqual([t["predicted_us"] for t in report["turns"]], [113, 523, 933])
 
+    def test_replay_prices_the_same_turn_as_the_gateway(self):
+        from mycelium.performance import replay
+
+        # Arrival bytes differ from the token approximation. The engine
+        # that reports the fastest prefill also has the longest relay delay.
+        training = []
+        for route, first, elapsed in (("near", 20, 120), ("far", 150, 250)):
+            for n, jitter in enumerate((0, 0, 20)):
+                training.append(dict(id=(route, n), bucket="chat", route=route, prompt_tokens=100,
+                                     input_bytes=900, output_tokens=100, prefill_us=10 if route == "far" else 20,
+                                     decode_us=100, first_us=first, elapsed_us=elapsed + jitter))
+        training.append(dict(id="tiny", bucket="chat", route="near", prompt_tokens=90,
+                             input_bytes=400, output_tokens=100, prefill_us=5, first_us=5,
+                             decode_us=5, elapsed_us=10))
+        arrival = dict(id="query", bucket="chat", size="short", shared=False, cold=False,
+                       burst=False, budget=80, prompt_tokens=90, input_bytes=900,
+                       routes={route: dict(wait_us=0, setup_us=0) for route in ("far", "near")})
+        result = dict(output_tokens=80, elapsed_us=dict(near=100, far=230))
+        turn, = replay(training, [(arrival, result)])["groups"]["short_solo"]["turns"]
+        self.assertEqual((turn["choice"], turn["predicted_us"]), ("near", 100))
+        # An already learned mean applies only in the observed byte band.
+        lengths = {("chat", frozenset(), (900).bit_length()): (60, 3)}
+        turns = [(arrival, result), (dict(arrival, id="repeat"), result)]
+        group = replay(training, turns, output_lengths=lengths)["groups"]["short_solo"]
+        self.assertEqual([t["predicted_us"] for t in group["turns"]], [40, 40])
+        self.assertEqual(group["known_length_errors"]["median"], 0)
+
+        # Overlapping completion ranges prefer the earlier first token.
+        training[1]["elapsed_us"] = training[2]["elapsed_us"] = 500
+        turn, = replay(training, [(arrival, result)])["groups"]["short_solo"]["turns"]
+        self.assertEqual((turn["choice"], turn["predicted_us"]), ("near", 480))
+
 
     def test_scope_and_concurrent_revocation(self):
         from concurrent.futures import ThreadPoolExecutor
