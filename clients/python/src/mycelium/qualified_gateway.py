@@ -13,7 +13,7 @@ from .client import ModelNotLoadedError
 from .gguf import Refusal
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
 from .serving import (
-    WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand, allocation, answer_turn, authorize,
+    ADMISSION_HEADER, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand, allocation, answer_turn, authorize,
     control_workflow, drain_engines, error, expired_workflow, handle_errors, maintain, residency,
     stage, targets, unavailable, workflow_routes,
 )
@@ -610,7 +610,11 @@ class QualifiedGateway:
         if not available:
             if loading:
                 await asyncio.shield(loading)
-            return unavailable()
+            response = unavailable()
+            # Only this path guarantees that no replica received the turn.
+            if not pins:
+                response.headers[ADMISSION_HEADER] = "waiting"
+            return response
         try:
             return await answer_turn(request, body, pool, child, replica, workflow, context=context)
         except (ConnectionError, asyncio.TimeoutError):

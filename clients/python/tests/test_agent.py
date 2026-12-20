@@ -28,6 +28,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.calls = []
         self.status = 200
         self.reply_model = None
+        self.leases = []
+        self.scope_ids = []
         self.function = dict(name="mcp__catalog__find", arguments='{"id": 3}')
         self.content = ""
         self.frames = asyncio.Queue()
@@ -36,8 +38,20 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.query["resident_only"], "1")
             return web.json_response({"data": self.rows})
 
+        async def lease(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer fixture-caller")
+            self.assertEqual(await request.json(), {"model": self.row["model"]})
+            self.leases.append(request.method)
+            if request.method == "DELETE":
+                return web.Response(status=204)
+            return web.json_response(dict(id="batch", expires_in=120))
+
         async def chat(request):
             payload = await request.json()
+            if scope := request.headers.get("X-Mycelium-Workflow"):
+                self.scope_ids.append(scope)
+                if len(self.scope_ids) == 1:
+                    return web.Response(status=503, headers={"Retry-After": "1", "X-Mycelium-Admission": "waiting"})
             self.calls.append((request.headers.get("X-Mycelium-Resident-Only"), payload))
             if self.status != 200:
                 return web.Response(status=self.status, headers={"Location": "/redirect"})
@@ -54,6 +68,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
         gateway = web.Application()
         gateway.router.add_get("/v1/deployments", ready)
+        gateway.router.add_post("/v1/workflows", lease)
+        gateway.router.add_delete("/v1/workflows/batch", lease)
         gateway.router.add_post("/v1/chat/completions", chat)
         self.gateway = gateway
         client = TestClient(TestServer(gateway))
@@ -396,7 +412,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 flags = ["-c", "model_reasoning_effort=xhigh"] if case == "trusted" else []
                 if case == "explicit":
                     model, context = "local/Other", 64000
-                    self.row.update(model=model, context=context)
+                    self.row.update(model=model, context=context, on_demand=True, state="not_loaded")
                     flags = ["--model", model, "--context", str(context)]
                 if case in {"trusted", "explicit"}:
                     probe = 'test -z "$MYCE_SESSION_KEY$CALLER_KEY_FILE" && test ! -e "$CODEX_HOME/session"'
@@ -411,6 +427,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                                 if event["type"] == "item.completed" and event["item"]["type"] == "command_execution"]
                     self.assertEqual([c["exit_code"] for c in commands], [0])
                 self.assertEqual(len(self.calls), 2 if case in {"trusted", "explicit"} else 1)
+                self.assertEqual(self.leases, ["POST", "DELETE"] if case == "explicit" else [])
+                self.assertEqual(self.scope_ids, ["batch"] * 3 if case == "explicit" else [])
                 for _, turn in self.calls:
                     self.assertEqual((turn["model"], turn["context"]), (model, context))
                 self.assertFalse(key.read_text() in json.dumps(self.calls))
@@ -504,7 +522,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("response.completed", body)
 
     async def test_no_implicit_retries(self):
-        for count, status in enumerate((409, 503, 404, 302), 1):
-            self.status = status
-            self.assertEqual((await self.send()).status, 503 if status == 503 else 400)
-            self.assertEqual(len(self.calls), count)
+        for on_demand in (False, True):
+            self.row.update(on_demand=on_demand)
+            self.calls.clear()
+            for count, status in enumerate((409, 503, 404, 302), 1):
+                self.status = status
+                self.assertEqual((await self.send()).status, 503 if status == 503 else 400)
+                self.assertEqual(len(self.calls), count)

@@ -287,6 +287,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
 
                 response = await self.chat(http, stream=True)
                 self.assertEqual(response.status, 503)
+                self.assertNotIn("X-Mycelium-Admission", response.headers)
                 failure = await response.text()
                 self.assertNotIn("Other", failure)
                 self.assertNotIn("first", failure)
@@ -329,6 +330,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             scoped = dict(AUTH, **{WORKFLOW_HEADER: scope["id"]})
             replies = await asyncio.gather(*(self.chat(http, headers=scoped) for _ in range(3)))
             self.assertEqual([reply.status for reply in replies], [503] * 3)
+            self.assertTrue(all(reply.headers["X-Mycelium-Admission"] == "waiting" for reply in replies))
             self.assertEqual(len(self.submissions), 1)
             job, = self.submissions
             route, _ = self.fixture.select(project="consumer")

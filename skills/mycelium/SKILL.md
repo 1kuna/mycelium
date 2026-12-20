@@ -11,7 +11,9 @@ Give Mycelium a command and its real requirements. Mycelium chooses the machine,
 
 On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat), use the gateway HTTPS origin plus `/v1` as your OpenAI base URL and the caller bearer as your API key. Discover aliases with `GET /v1/models`. Send independent prompts as separate `POST /v1/chat/completions` requests. They can arrive together and share a model load. On HTTP 503 `not_ready`, retry the same turn after `Retry-After` seconds.
 
-For multiple dispatches, open one `mycelium.workflow.Workflow` per model and pass its headers to each agent. Close the scope after the last turn to release workflow-only capacity. Ordinary chat stays warm for the gateway's idle window. In v8, send `context` with the required token count or launch `python -m mycelium.agent` with `--model NAME --context TOKENS`. On-demand gateways can use another approved card when busy. [Workflow example](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-inference-for-a-workflow)
+In v8, send `context` with the total token window or launch `python -m mycelium.agent` with `--model NAME --context TOKENS`. Include room for tools and replies. On an on-demand gateway, `--batch 'TASK'` runs Codex and its local subagents under one workflow, waits for admission and closes the workflow on exit. Interactive chat stays warm for the gateway's idle window.
+
+For multiple dispatches from your own client, open one `mycelium.workflow.Workflow` per model and pass its headers to each agent. Close it after the last turn to release workflow-only capacity. [Workflow example](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-inference-for-a-workflow)
 
 ## Submit and get the result
 

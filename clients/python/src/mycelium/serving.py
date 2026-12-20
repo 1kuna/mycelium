@@ -32,6 +32,7 @@ ACTIVE_SECONDS = 10 * 60
 REQUEST_SECONDS = 1800
 WORKFLOW_LEASE_SECONDS = 120
 WORKFLOW_HEADER = "X-Mycelium-Workflow"
+ADMISSION_HEADER = "X-Mycelium-Admission"
 
 
 def unavailable(code="not_ready"):

@@ -300,7 +300,7 @@ relay. A change in pool membership or relay connections invalidates the pin.
 
 ### Run Codex on the shared model
 
-On macOS or Linux, install Codex CLI (tested with 0.177.1) and the Python client with
+On macOS or Linux, install Codex CLI (tested with 0.179.0) and the Python client with
 `python -m pip install './clients/python[agent]'` from this checkout.
 From an authorized project's root, start an interactive session:
 
@@ -315,8 +315,11 @@ loopback provider translates Codex Responses requests to Chat Completions.
 Use `--model NAME --context TOKENS` for another approved alias and session
 window. The defaults are `qwen4-35b-a3b` and 262144 tokens. The launcher
 can request another card or a larger engine from an on-demand gateway.
-On other gateways it pins a ready allocation. On 409 retry the turn for
-a fresh allocation. On 503 back off before retrying.
+The adapter waits through cold starts and busy periods when the gateway
+returns 503 with `X-Mycelium-Admission: waiting`, confirming the turn has
+yet to reach a replica. Other 503 responses go back to the caller.
+On other gateways it pins a ready allocation. On 409 refresh the
+allocation or open a new batch if the workflow expired.
 
 Set `model_reasoning_effort = "xhigh"` in Codex's `config.toml`, append
 `-c model_reasoning_effort=xhigh` to the launcher for one session, or
@@ -353,7 +356,11 @@ window. Actual reasoning length and quality can vary.
   want and check which tools Codex actually called.
 - To capture Codex events in a disposable checkout, append
   `--batch 'Fix the failing test and inspect the diff.'`. Codex exec
-  declines requests that need a person. Keep transcripts private.
+  declines requests that need a person. On an on-demand gateway one
+  workflow covers the batch, including native Codex subagents using this
+  provider. Each agent sends its own conversation. The launcher renews
+  the workflow until Codex exits, then closes it. Interactive sessions
+  use the chat idle window. Keep transcripts private.
 - The engine counts the rendered prompt and tools against the context window.
   Reasoning and visible output share the remaining space. The adapter sends
   `max_tokens` only when Codex sets `max_output_tokens`; a deployment

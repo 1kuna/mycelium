@@ -27,8 +27,11 @@ class Workflow:
             raise RuntimeError("workflow scope is already open")
         loop = asyncio.get_running_loop()
         started = loop.time()
-        async with self.session.post(self.url, headers=self.authorization, json=self.body) as response:
+        async with self.session.post(self.url, headers=self.authorization, json=self.body,
+                                     allow_redirects=False) as response:
             response.raise_for_status()
+            if response.status != 200:
+                raise RuntimeError("gateway refused workflow creation")
             lease = await response.json()
         self.key = lease["id"]
         self.deadline = started + lease["expires_in"]
@@ -45,7 +48,8 @@ class Workflow:
                 return
             try:
                 async with self.session.put(f"{self.url}/{self.key}", headers=self.authorization, json=self.body,
-                                            timeout=min(interval, self.deadline - started)) as response:
+                                            timeout=min(interval, self.deadline - started),
+                                            allow_redirects=False) as response:
                     if response.status == 429 or response.status >= 500:
                         retry_after = response.headers.get("Retry-After", "")
                         delay = max(1, int(retry_after)) if retry_after.isdecimal() else min(5, interval)
@@ -69,6 +73,6 @@ class Workflow:
         for _ in range(2):
             with suppress(ClientError, asyncio.TimeoutError):
                 async with self.session.delete(f"{self.url}/{key}", headers=self.authorization, json=self.body,
-                                               timeout=5) as response:
+                                               timeout=5, allow_redirects=False) as response:
                     if response.status < 500:
                         return

@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -18,7 +18,8 @@ from aiohttp import web
 import tomli_w
 from yarl import URL
 
-from .serving import unavailable
+from .serving import ADMISSION_HEADER, REQUEST_SECONDS, unavailable
+from .workflow import Workflow
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -295,15 +296,13 @@ async def stream_response(request, reply, names, model):
     return output
 
 
-@asynccontextmanager
-async def complete(client, payload):
+async def deployment(client, model, context):
     async with client.get("/v1/deployments?resident_only=1", allow_redirects=False) as reply:
         if reply.status == 503:
             raise web.HTTPServiceUnavailable(headers={"Retry-After": reply.headers.get("Retry-After", "5")})
         if reply.status != 200:
             raise ValueError(f"Gateway readiness HTTP {reply.status}. Check access and retry later.")
         rows = (await reply.json())["data"]
-    model, context = payload["model"], payload["context"]
     matches = [row for row in rows if row["model"] == model]
     if not matches:
         raise ValueError(f"Model alias {model!r} is absent from the gateway.")
@@ -314,7 +313,15 @@ async def complete(client, payload):
                          f"This session requests {context}.")
     if row.get("state") == "draining":
         raise web.HTTPServiceUnavailable()
-    if row.get("on_demand") is True or row.get("state") in {"not_loaded", "released", "loading"}:
+    return row
+
+
+@asynccontextmanager
+async def complete(client, payload, workflow=None):
+    context = payload["context"]
+    row = await deployment(client, payload["model"], context) if workflow is None else {"on_demand": True}
+    on_demand = row.get("on_demand") is True
+    if on_demand or row.get("state") in {"not_loaded", "released", "loading"}:
         headers = {}
     elif row.get("resident_allocation"):
         headers = {"X-Mycelium-Resident-Only": row["resident_allocation"]}
@@ -327,24 +334,46 @@ async def complete(client, payload):
         if type(limit) is not int or limit <= 0:
             raise ValueError("Expected a positive integer output token limit.")
         payload["max_tokens"] = min(context, limit)
-    async with client.post("/v1/chat/completions", headers=headers, json=payload,
-                           allow_redirects=False) as reply:
-        if reply.status == 409:
-            raise ValueError("Allocation changed. Retry to refresh readiness.")
-        if reply.status == 503:
-            raise web.HTTPServiceUnavailable(headers={"Retry-After": reply.headers.get("Retry-After", "5")})
-        if reply.status != 200:
-            raise ValueError(f"Gateway chat HTTP {reply.status}.")
-        yield reply
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + REQUEST_SECONDS
+    while True:
+        if workflow is not None:
+            try:
+                headers = workflow.headers
+            except RuntimeError:
+                raise ValueError("Batch workflow expired. Start a fresh batch.") from None
+        async with client.post("/v1/chat/completions", headers=headers, json=payload,
+                               allow_redirects=False) as reply:
+            if reply.status == 200:
+                yield reply
+                return
+            if reply.status == 409:
+                if workflow is not None:
+                    raise ValueError("Workflow or qualification changed. Start a fresh batch.")
+                raise ValueError("Allocation changed. Retry to refresh readiness.")
+            if reply.status == 422:
+                code = (await reply.json())["error"]["code"]
+                if code in {"context_overflow", "context_too_large"}:
+                    raise ValueError("Check the approved context, rendered prompt and output limit.")
+                raise ValueError("The qualified engine does not support this turn's options.")
+            if reply.status != 503:
+                raise ValueError(f"Gateway chat HTTP {reply.status}.")
+            delay = reply.headers.get("Retry-After", "5")
+            # A timeout or failure after dispatch might have produced a result.
+            # Only retry a turn the gateway explicitly held before admission.
+            if (not on_demand or reply.headers.get(ADMISSION_HEADER) != "waiting"
+                    or not delay.isdecimal() or not 0 < int(delay) < deadline - loop.time()):
+                raise web.HTTPServiceUnavailable(headers={"Retry-After": delay})
+        await asyncio.sleep(int(delay))
 
 
-def endpoint(client, token, model=MODEL, context=CONTEXT):
+def endpoint(client, token, model=MODEL, context=CONTEXT, workflow=None):
     async def respond(request):
         if not secrets.compare_digest(request.headers.get("Authorization", ""), "Bearer " + token):
             raise web.HTTPUnauthorized()
         try:
             payload, names = chat_request(await request.json(), model, context)
-            async with complete(client, payload) as reply:
+            async with complete(client, payload, workflow) as reply:
                 if payload.get("stream"):
                     return await stream_response(request, reply, names, model)
                 events = response_events(await reply.json(), names, model)
@@ -415,7 +444,7 @@ def configure(home, source, servers, address, auth_file, model=MODEL, context=CO
         "-c", f'model_provider="{provider_id}"', "-m", model,
         "-c", f"model_context_window={context}",
         "-c", f"model_catalog_json={json.dumps(str(catalog))}",
-        "-c", 'web_search="disabled"', "-c", "agents.enabled=false",
+        "-c", 'web_search="disabled"',
         "-c", "features.view_image=false", "-c", "features.image_generation=false",
     ]
 
@@ -429,11 +458,25 @@ async def launch(args, home):
     bearer = key.read_text().strip()
     headers = {"Authorization": "Bearer " + bearer}
     token = secrets.token_urlsafe()
-    async with aiohttp.ClientSession(base_url=origin, headers=headers,
-                                     connector=aiohttp.TCPConnector(ssl=tls),
-                                     timeout=aiohttp.ClientTimeout(total=1800)) as client:
+    async with (
+        aiohttp.ClientSession(base_url=origin, headers=headers, connector=aiohttp.TCPConnector(ssl=tls),
+                              timeout=aiohttp.ClientTimeout(total=REQUEST_SECONDS)) as client,
+        AsyncExitStack() as stack,
+    ):
+        workflow = None
+        if args.batch:
+            try:
+                row = await deployment(client, args.model, args.context)
+                if row.get("on_demand") is True:
+                    workflow = await stack.enter_async_context(Workflow(client, "/v1", bearer, args.model))
+            except web.HTTPServiceUnavailable:
+                raise SystemExit("Gateway not ready. Retry the batch after backoff.") from None
+            except PROTOCOL_ERRORS + (RuntimeError,):
+                raise SystemExit("Could not establish a batch session with the gateway.") from None
+            except ValueError as error:
+                raise SystemExit(str(error)) from None
         app = web.Application(client_max_size=16 << 20)
-        app.router.add_post("/v1/responses", endpoint(client, token, args.model, args.context))
+        app.router.add_post("/v1/responses", endpoint(client, token, args.model, args.context, workflow))
         runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await runner.setup()
         try:
