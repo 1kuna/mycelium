@@ -77,6 +77,7 @@ type route struct {
 	Ends        float64      `json:"ends"` // decayed attributed ends
 	Setup       setupTimes   `json:"setup,omitempty"`
 	Prepared    setupTimes   `json:"prepared,omitempty"`
+	Retained    setupTimes   `json:"retained,omitempty"`
 }
 
 // Keep timing and validity together. A replacement proof starts a fresh
@@ -246,6 +247,7 @@ func (s *State) Clone() *State {
 			c.Comparisons = slices.Clone(r.Comparisons)
 			c.Setup = maps.Clone(r.Setup)
 			c.Prepared = maps.Clone(r.Prepared)
+			c.Retained = maps.Clone(r.Retained)
 			if r.Device != nil {
 				device := *r.Device
 				c.Device = &device
@@ -367,9 +369,12 @@ func (s *State) route(k string) *route {
 // Machine routes key setup by fingerprint, platform routes by machine.
 type setupTimes map[string]moments
 
-func (r *route) setupTimes(prepared bool) setupTimes {
+func (r *route) setupTimes(prepared, retained bool) setupTimes {
 	if r == nil {
 		return nil
+	}
+	if retained {
+		return r.Retained
 	}
 	if prepared {
 		return r.Prepared
@@ -478,7 +483,10 @@ func (s *State) fold(o *contract.Observation) {
 	// Attaching a prepared environment and starting sidecars still cost time.
 	// Keep those samples separate from launches that had to build or qualify.
 	if launch := o.Setup - o.Staging; timed && launch > 0 {
-		if o.Prepared {
+		if o.RetainedInstall {
+			exact.Retained.add(o.Fingerprint, launch)
+			plat.Retained.add(o.Machine, launch)
+		} else if o.Prepared {
 			exact.Prepared.add(o.Fingerprint, launch)
 			plat.Prepared.add(o.Machine, launch)
 		} else {
@@ -644,11 +652,14 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 		}
 	}
 	prepared := v.Prepared(input.Ephemeral, &m)
-	if s := exact.setupTimes(prepared)[m.Inventory.Fingerprint]; s.known() {
+	// Old prepared observations can include attempt-private builds when a
+	// different job had this lock cached. Their run times remain usable.
+	retained := prepared && !input.LegacyPlan && v.RetainedInstall()
+	if s := exact.setupTimes(prepared, retained)[m.Inventory.Fingerprint]; s.known() {
 		return staging + secs(s.mean())
 	}
 	var w, s1 float64
-	times := plat.setupTimes(prepared)
+	times := plat.setupTimes(prepared, retained)
 	for _, machine := range slices.Sorted(maps.Keys(times)) { // sorted: float sums stay deterministic
 		if s := times[machine]; machine != m.ID {
 			w, s1 = w+s.W, s1+s.S1

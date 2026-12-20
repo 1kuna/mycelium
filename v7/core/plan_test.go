@@ -240,9 +240,41 @@ func TestCommandAgeAtFirstReport(t *testing.T) {
 }
 
 func TestPreparedLaunchSurvivesRestart(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { checkPreparedRestart(t, false) })
+	t.Run("retained install", func(t *testing.T) { checkPreparedRestart(t, true) })
+}
+
+func checkPreparedRestart(t *testing.T, retained bool) {
 	e := newEnv(t)
+	if retained {
+		e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+			vs, err := cpuVariants(s, x)
+			vs[0].Environment = &contract.EnvironmentRecipe{Key: "cached"}
+			return vs, err
+		}
+	}
+	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.reopen()
+	ready := func() contract.CheckinReply {
+		t.Helper()
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inventory,
+			Ready: []string{"cached"}, Sample: contract.Sample{At: t0, FreeCPUs: 8,
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
 	e.submit(spec("compute"))
-	ref := e.start("m1", "s1")
+	ready()
+	e.tick()
+	start := find(ready(), contract.ActStart)
+	if start == nil {
+		t.Fatal("expected prepared grant")
+	}
+	ref := start.Ref
+	e.checkin("m1", "s1", running(ref))
+	e.reopen()
 	exit := 0
 	if err := e.q.Complete(e.ctx, contract.AttemptResult{
 		Ref: ref, Machine: "m1", Session: "s1", Released: true, Success: true, ExitCode: &exit,
@@ -255,14 +287,13 @@ func TestPreparedLaunchSurvivesRestart(t *testing.T) {
 	if got := e.job(ref.Job).WorkerSetup; got == nil || *got != want {
 		t.Fatalf("worker setup after restart: %+v, want %+v", got, want)
 	}
-	if o := e.lastObs(); !o.Prepared || o.Run != time.Minute || o.Setup-o.Staging != 30*time.Second {
+	if o := e.lastObs(); !o.Prepared || o.RetainedInstall != retained || o.Run != time.Minute || o.Setup-o.Staging != 30*time.Second {
 		t.Fatalf("lost prepared launch cost: %+v", o)
 	}
 	// The worker has the same prepared route. Preserve its measured launch
 	// cost through another reopen, before it reports starting the command.
-	e.q.cfg.Planner, e.q.cfg.Learn = plan.New(), learn.Build
 	e.submit(spec("compute"))
-	e.checkin("m1", "s1")
+	ready()
 	e.tick()
 	e.reopen()
 	s := e.q.snapshot()

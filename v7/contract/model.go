@@ -467,7 +467,8 @@ type Variant struct {
 
 // Observation is one ended attempt, the only input to learning.
 type Observation struct {
-	Comparison Comparison `json:"comparison,omitzero"`
+	Comparison      Comparison `json:"comparison,omitzero"`
+	RetainedInstall bool       `json:"retained_install,omitempty"` // prepared using a retained, non-image install
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
@@ -642,6 +643,17 @@ func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
 // retained recipe. Only the latter can use a Ready key or share build space.
 func (v Variant) ReusesRecipe(r *EnvironmentRecipe, ephemeral bool, m *MachineView) bool {
 	return m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
+}
+
+// RetainedInstall distinguishes ordinary cached packages from images that
+// even an attempt with private data can attach. Use the selected variant.
+func (v Variant) RetainedInstall() bool {
+	ordinary := func(r *EnvironmentRecipe) bool {
+		return r != nil && r.Key != "" && !r.IsolatedImage() && !r.LockedWheels() && !r.PublicPackages
+	}
+	return ordinary(v.Environment) || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
+		return ordinary(&r)
+	})
 }
 
 // Prepared reports that this launch needs no build or qualification.
@@ -878,6 +890,7 @@ type EstimateInput struct {
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
 	Ephemeral                 bool
+	LegacyPlan                bool
 }
 
 // TransferHints combines the reported cache and recent producer outputs
@@ -897,7 +910,7 @@ func (m *MachineView) TransferHints() map[string]bool {
 // EstimateInput prices known files even if a model has no declared size.
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
-	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Ephemeral: j.PrivateSetup()}
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Ephemeral: j.PrivateSetup(), LegacyPlan: j.LegacyPlan}
 	d := j.SetupDisk
 	if !j.PriceInputs || d == nil {
 		return input

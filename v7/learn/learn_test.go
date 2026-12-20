@@ -120,8 +120,30 @@ func TestSetupAndFingerprintReset(t *testing.T) {
 	}
 	warm := built
 	warm.Prepared, warm.Staging, warm.Setup, warm.StagedBytes = true, 5*time.Second, 35*time.Second, 50
-	est = Build(nil, []contract.Observation{built, warm}, t0.Add(time.Hour))
+	// A previous queue could call an 820s private install prepared when
+	// another job had this lock cached. The folded record has no policy.
+	ambiguous := warm
+	ambiguous.Setup = 825 * time.Second
+	prior := &State{}
+	prior.Fold([]contract.Observation{ambiguous}, nil)
+	old := Build(prior, nil, t0.Add(time.Hour))
 	in := workInput("")
+	in.CompleteSizes = true
+	if cost := old.Estimate(in, v, m); cost.Setup != 0 || cost.Duration != time.Hour {
+		t.Errorf("ambiguous setup became a warm launch or lost run time: %v %v", cost.Setup, cost.Duration)
+	}
+	in.Ephemeral = true
+	if cost := old.Estimate(in, v, m); cost.Setup != contract.Unknown {
+		t.Errorf("ambiguous setup became a private build: %v", cost.Setup)
+	}
+	in.Ephemeral = false
+	in.LegacyPlan = true
+	if got := old.Estimate(in, v, m).Setup; got != 820*time.Second {
+		t.Errorf("changed an old plan on replay: %v", got)
+	}
+	in.LegacyPlan = false
+	warm.RetainedInstall = true
+	est = Build(prior, []contract.Observation{built, warm}, t0.Add(time.Hour))
 	in.CompleteSizes, in.MissingBytes = true, 20
 	if got := est.Estimate(in, v, m).Setup; got != 32*time.Second {
 		t.Fatalf("expected 30s launch plus 2s transfer, got %v", got)

@@ -131,6 +131,7 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	RetainedInstall       bool              `json:"retained_install,omitempty"`
 	LaunchProofSHA256     string            `json:"launch_proof_sha256,omitempty"`
 	ComparisonFingerprint string            `json:"comparison_fingerprint,omitempty"`
 	ComparisonInvalidated bool              `json:"comparison_invalidated,omitempty"`

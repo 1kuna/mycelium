@@ -577,6 +577,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	if len(wj.Spec.Reference) > 0 {
 		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
 	}
+	if !w.q.legacyPlacement && !st.Prepare && (v.Environment != nil || len(v.SidecarEnvironments) > 0) {
+		a.RetainedInstall = v.ForInventory(m.rec.Inventory).RetainedInstall()
+	}
 	if !w.q.legacyPlacement && st.ForecastStart.After(w.now) {
 		a.ForecastStart = st.ForecastStart
 	}
