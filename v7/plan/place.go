@@ -106,9 +106,9 @@ func (p *pass) place(j *job) {
 			wait = slices.DeleteFunc(wait, func(r *route) bool { return !r.matched() })
 		}
 		b, why := p.best(append(now, wait...))
-		if j.v.Replica && j.v.PlacementCost != nil && j.v.Opening == nil && len(cold) > 0 {
-			// A measured build can finish before even a ready engine.
-			// Only commit a preparation after comparing the whole turn.
+		if len(cold) > 0 && j.pricesPreparation() {
+			// Include the build and comparable backlog before passing
+			// up an immediate start on a prepared worker.
 			cold = slices.DeleteFunc(cold, func(r *route) bool {
 				return !p.canChoosePreparation(r) || !p.fasterPreparation(r, b) ||
 					slices.ContainsFunc(now, func(other *route) bool { return !p.fasterPreparation(r, other) })

@@ -68,26 +68,43 @@ func TestReferenceRoutes(t *testing.T) {
 		t.Fatalf("reference preference took interactive reserve: %+v", p.Starts)
 	}
 
-	// The same command has passed its reference on CPU and CUDA. A faster
-	// kernel can still lose to setup cost or an unavailable device.
+	// The same command has passed its reference on CPU and CUDA. Include
+	// builds that must finish before the worker gets a card reservation.
 	for _, tc := range []struct {
-		name     string
-		setup    time.Duration
-		disabled bool
-		wantCUDA bool
+		name, want string
+		setup      time.Duration
 	}{
-		{"warm", 0, false, true},
-		{"cold", 6 * time.Second, false, false},
-		{"unavailable", 0, true, false},
+		{"warm", "cuda", 0},
+		{"cold", "cpu", 6 * time.Second},
+		{"unavailable", "cpu", 0},
+		{"build", "prepare", 2 * time.Second},
+		{"slow build", "cpu", 6 * time.Second},
+		{"unknown build", "cpu", contract.Unknown},
+		{"registry wait", "cpu", time.Second},
+		{"past estimate", "cpu", time.Second},
+		{"backlog", "cpu", 3 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := node("mixed", 8, 32, card{"a", "cuda", 16})
-			if tc.disabled {
-				host.DevicesOff = map[string]string{"a": "maintenance"}
-			}
 			j := cpuJob("portable", 1, 1)
 			j.VerifiedOnly = true
 			j.Variants = append(j.Variants, cardJob(j.ID, "cuda", 1, 1, 2, 8).Variants[0])
+			switch tc.name {
+			case "unavailable":
+				host.DevicesOff = map[string]string{"a": "maintenance"}
+			case "warm", "cold":
+			default:
+				host.Prewarm = true
+				j.Variants[1].Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+				if tc.name == "registry wait" || tc.name == "past estimate" {
+					report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, RegistryWait: tc.name == "registry wait"}
+					if tc.name == "past estimate" {
+						elapsed := 2 * time.Second
+						report.BuildElapsed = &elapsed
+					}
+					host.Environments = map[string]contract.EnvironmentPreparation{"recipe": report}
+				}
+			}
 			known(&j, host.ID, 0, 5*time.Second, time.Millisecond, 1)
 			known(&j, host.ID, 1, time.Second, time.Millisecond, 1)
 			for key, e := range j.Estimates {
@@ -98,9 +115,20 @@ func TestReferenceRoutes(t *testing.T) {
 				e.Comparisons = contract.Comparisons{proof}
 				j.Estimates[key] = e
 			}
-			p := planChecked(t, snapshot([]contract.MachineView{host}, j))
-			if len(p.Starts) != 1 || (len(p.Starts[0].Devices) == 1) != tc.wantCUDA {
-				t.Fatalf("want CUDA %v, got %+v, reasons %+v", tc.wantCUDA, p.Starts, p.Reasons)
+			jobs := []contract.JobView{j}
+			if tc.name == "backlog" {
+				next := j
+				next.ID = "second"
+				jobs = append(jobs, next)
+			}
+			p := planChecked(t, snapshot([]contract.MachineView{host}, jobs...))
+			start := startOf(p, j.ID)
+			if tc.want == "prepare" {
+				if start != nil || p.Prewarm[host.ID] == nil || p.Reasons[j.ID].Code != contract.ReasonPreparing {
+					t.Fatalf("3s including preparation beats 5s: %+v, reasons %+v", p.Starts, p.Reasons)
+				}
+			} else if start == nil || (len(start.Devices) == 1) != (tc.want == "cuda") {
+				t.Fatalf("want %s, got %+v, reasons %+v", tc.want, p.Starts, p.Reasons)
 			}
 		})
 	}

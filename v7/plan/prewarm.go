@@ -27,12 +27,26 @@ func preferIsolatedRoutes(routes []*route) []*route {
 	})
 }
 
+func (j *job) pricesPreparation() bool {
+	v := j.v
+	return v.Opening == nil && (v.Replica && v.PlacementCost != nil || v.VerifiedOnly && !v.LegacyPlan)
+}
+
 func (p *pass) fasterPreparation(cold, other *route) bool {
 	j := cold.j.v
-	return j.Replica && j.PlacementCost != nil && j.Opening == nil && cold.open() && cold.fits && cold.fence == nil &&
+	if !cold.j.pricesPreparation() {
+		return false
+	}
+	// A stalled installer cannot promise an earlier finish. Keep the
+	// ready route once the build has already consumed its setup estimate.
+	state := cold.m.v.Environments[cold.missing.Key]
+	if state.RegistryWait || state.BuildElapsed != nil && *state.BuildElapsed >= cold.est.Setup {
+		return false
+	}
+	return cold.open() && cold.fits && cold.fence == nil &&
 		(cold.m.v.Role != "interactive" || other.m.v.Role == "interactive") &&
 		(!other.matched() || cold.matched()) && j.Refused[cold.m.v.ID] <= j.Refused[other.m.v.ID] &&
-		clearlyBetter(p.cost(cold), p.cost(other))
+		p.worthWaiting(cold.j, cold, other)
 }
 
 // prewarm requests the best cold route. One outstanding recipe per worker

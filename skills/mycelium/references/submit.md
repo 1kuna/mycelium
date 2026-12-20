@@ -109,6 +109,9 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   A measured run belongs to the implementation and exact card or shard
   group that matched. Placement also accounts for availability, sharing
   and uncertainty. A single fast trial may still tie another route.
+  A verified job can wait for a faster worker to prepare its image when
+  the measured saving covers both setup and comparable queued work.
+  A stalled registry or an overrun lets a ready worker take the job.
   Correct a mismatch before qualifying that implementation again.
   The command can read `MYCE_DEVICE` and `MYCE_PLATFORM` for framework
   selection. Dynamic dependencies need an explicit declaration.
