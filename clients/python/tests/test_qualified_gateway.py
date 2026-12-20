@@ -1011,7 +1011,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.jobs["child-2"]["state"], "cancelled")
             self.assertFalse(any(pool.published for pool in gateway.pools()))
 
-    def additional_recipe(self, model, machine="peer", *, window=272000):
+    def additional_recipe(self, model, machine="peer", *, window=272000, device="cuda:0"):
         fixture = self.fixture.fixture
         fixture.manifest["target"]["model"] = model
         fixture.candidate["target"] = digest(fixture.manifest["target"])
@@ -1023,7 +1023,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         get_job = self.client.get.side_effect
         self.client.get.side_effect = None
         try:
-            return fixture.grid_recipe("another-model", machine=machine)
+            return fixture.grid_recipe("another-model", machine=machine, device=device)
         finally:
             self.client.get.side_effect = get_job
             self.client.status.return_value = {"machines": self.machines}
@@ -1092,7 +1092,9 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             async with self.worker(gateway, http, "child-1"):
                 pool, = gateway.pools()
                 pool.state.activity["child-1"] = pool.clock() - ACTIVE_SECONDS - 1
-                self.client._call.return_value = dict(head="waiting", engines=[dict(id="child-1", attempt=1)])
+                self.client._call.return_value = dict(head="waiting", device_only=True,
+                                                      engines=[dict(id="child-1", attempt=1)])
+                self.client._wait_batch.return_value = [dict(id="waiting", state="queued")]
                 async with gateway.lock:
                     await handoff([pool])
                 self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
@@ -1100,7 +1102,9 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         async with self.server() as (gateway, http):
             # Before the next grant the old card may still look fastest.
             held, = gateway.pools()
+            self.client._wait_batch.side_effect = TimeoutError()
             self.assertEqual((await self.chat(http, model="Other")).status, 503)
+            self.client._wait_batch.side_effect = None
             self.assertEqual(len(self.submissions), 1)
             self.assertEqual((await self.chat(http)).status, 503)
             self.assertEqual([job["allowed_machines"] for job in self.submissions], [["worker"], ["peer"]])
@@ -1114,13 +1118,37 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 hold = dict(model="Chat", hold_id="queue-waiting")
                 drain = dict(hold, engine="child-2", only_if_idle=True, hold_until=int(held.clock()) + 600)
                 self.assertEqual((await http.post("/v1/drain", headers=AUTH, json=drain)).status, 200)
-                held.clock = lambda: held.state.deployment["handoff_until"]
+                self.client._wait_batch.return_value = [dict(id="waiting", state="succeeded")]
                 self.assertEqual((await self.chat(http)).status, 503)
                 self.assertEqual(len(self.submissions), 2)
                 self.assertEqual((await self.chat(http, model="Other")).status, 503)
                 self.assertEqual(self.jobs["child-3"]["machine"], "worker")
                 response = await http.post("/v1/resume", headers=AUTH, json=hold)
                 self.assertFalse((await response.json())["reload_held"])
+
+    async def test_host_and_device_handbacks_on_a_two_card_worker(self):
+        self.config["allowed_machines"] = ["worker"]
+        self.args.qualified_config.write_text(json.dumps(self.config))
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            pool, = gateway.pools()
+            until = pool.clock() + 120
+            pool.hold_for_queue(dict(head="waiting"), until)
+            await pool.retire("child-1")
+            self.client._wait_batch.return_value = [dict(id="waiting", state="queued")]
+            sibling = self.additional_recipe("Chat", "worker", device="cuda:1")
+            self.machines[0]["inventory"]["devices"][1]["fingerprint"] = "card"
+            self.fixture.store.approve("team", sibling, self.fixture.store.generation)
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual(len(self.submissions), 1)
+            pool.hold_for_queue(dict(head="waiting", device_only=True), until)
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual(self.jobs["child-2"]["allocated_devices"], ["cuda:1"])
+            self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+            async with self.worker(gateway, http, "child-2"):
+                reply = await self.chat(http)
+                self.assertEqual((await reply.json())["model"], "Chat")
+                self.assertEqual(reply.headers["X-Mycelium-Recipe"], sibling)
 
     async def test_production_drain_keeps_the_turn_and_routes_new_work_to_a_spare(self):
         started, finish = asyncio.Event(), asyncio.Event()

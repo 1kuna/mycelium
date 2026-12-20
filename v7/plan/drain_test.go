@@ -81,14 +81,14 @@ func TestIdleReleaseForPinnedCard(t *testing.T) {
 		strings.Contains(detail, "cpu-") || strings.Contains(detail, "sibling") {
 		t.Errorf("wrong blockers: %s", detail)
 	}
-	if got := IdleRelease(s, idle, func() bool { return true }); got.Head != head.ID || !reflect.DeepEqual(got.Engines, []contract.AttemptRef{idle[len(idle)-1].AttemptRef}) {
+	if got := IdleRelease(s, idle, func() bool { return true }); got.Head != head.ID || !got.DeviceOnly || !reflect.DeepEqual(got.Engines, []contract.AttemptRef{idle[len(idle)-1].AttemptRef}) {
 		t.Errorf("expected only the pinned card's idle engine: %+v", got)
 	}
 	// When host RAM also binds, an engine on another card can help.
 	s.Machines[0].Sample.Pools[0].FreeBytes = gb
 	s.Jobs[0].Variants[0].FirstRunHost = 114 * gb
 	pair := idle[len(idle)-2:]
-	if got := IdleRelease(s, pair, func() bool { return true }); !reflect.DeepEqual(got.Engines, []contract.AttemptRef{pair[0].AttemptRef, pair[1].AttemptRef}) {
+	if got := IdleRelease(s, pair, func() bool { return true }); got.DeviceOnly || !reflect.DeepEqual(got.Engines, []contract.AttemptRef{pair[0].AttemptRef, pair[1].AttemptRef}) {
 		t.Errorf("expected both idle engines for host and device memory: %+v", got)
 	}
 }

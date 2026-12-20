@@ -219,7 +219,7 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 	}
 	// Keep a replacement's opening while it builds. An admitted exclusive
 	// production build also needs its opening clear of new resident engines.
-	protect := !j.v.LegacyPlan && j.v.Class == "production" && r.wholeDev && !state.RegistryWait
+	protect := !j.v.LegacyPlan && j.v.Class == "production" && r.wholeDev
 	if (j.v.Replica || protect) && r.fence == nil && p.canChoosePreparation(r) {
 		p.fenceRoom(r, p.now, true, p.releasedBy(r, p.now))
 	}

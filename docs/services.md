@@ -370,10 +370,12 @@ true, other resident engines can serve, and growth gets HTTP 503. After
 handoff, send `POST /v1/resume` with `model` and that `hold_id`. The hold
 also expires at the supplied deadline. Neither event starts an engine.
 
-An operator hold above applies to the whole model. When the queue asks
-for an idle engine's memory automatically, the qualified gateway pauses
-new loads on that machine for two minutes. Existing engines keep serving.
-Use the same model name to reach a qualified peer during the handback.
+The operator hold applies to the whole model. When the queue asks for an
+idle engine's memory automatically, the qualified gateway pauses new loads
+on that card, or on that host if the waiting job needs host memory too.
+The pause ends when the job receives its grant or leaves the queue, with
+a two-minute limit. Existing engines keep serving. Use the same model name
+to reach a qualified peer during the handback.
 
 ### Resident-only turns
 

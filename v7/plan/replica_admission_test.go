@@ -142,7 +142,7 @@ func TestReplicaLeavesOnlyProductionDevice(t *testing.T) {
 			s := snapshot([]contract.MachineView{fast, spare}, append(jobs, j)...)
 			s.AdmitReplicas = j.Group
 			q, p := PreviewReplicas(s, 1)[0], planChecked(t, s)
-			want := m.ID == spare.ID || phase == "released" || phase == "legacy" || phase == "registry"
+			want := m.ID == spare.ID || phase == "released" || phase == "legacy"
 			if q.Ready != want || (startOf(p, j.ID) != nil) != want || want && (q.Machine != m.ID || q.Service == nil) {
 				t.Fatalf("%s on %s: quote %+v, starts %+v", phase, m.ID, q, p.Starts)
 			}

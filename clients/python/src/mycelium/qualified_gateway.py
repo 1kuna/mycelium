@@ -11,7 +11,7 @@ import time
 
 from aiohttp import web
 
-from .client import APIError, ModelNotLoadedError
+from .client import APIError, ModelNotLoadedError, TERMINAL, _WAIT_BATCH_SIZE
 from .gguf import Refusal
 from .performance import EngineBacklog, TurnProfile, earliest_finish, prompt_bytes
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
@@ -44,10 +44,13 @@ class QualifiedPool(Gateway):
         super().notify_change()
         self.gateway.notify_waiters()
 
-    def hold_for_queue(self, head, until):
-        # A scheduler handback can free host RAM as well as the card.
-        # Keep it separate from an operator's model-wide reload hold.
-        self.state.deployment["handoff_until"] = until
+    def hold_for_queue(self, advice, until):
+        self.state.deployment["handoff"] = dict(head=advice["head"], until=until,
+                                                device_only=advice.get("device_only") is True)
+
+    def handoff(self):
+        value = self.state.deployment.get("handoff")
+        return value if value and value["until"] > self.clock() else None
 
     def verify_attempt(self, child, attempt, current=None, *, machines=None):
         if current is None:
@@ -390,8 +393,8 @@ class QualifiedGateway:
         for path in self.directory.glob("card-*.json"):
             state = PoolState(path, self.client, self.project)
             await asyncio.to_thread(state.recover, self.client)
-            handoff = (state.deployment or {}).get("handoff_until", 0)
-            if not state.keys and not state.holds and handoff <= time.time():
+            handoff = (state.deployment or {}).get("handoff", {})
+            if not state.keys and not state.holds and handoff.get("until", 0) <= time.time():
                 path.unlink()
                 continue
             route = state.deployment["route"]
@@ -526,14 +529,29 @@ class QualifiedGateway:
         return stage(self.client, job, self.artifact_map.parent, self.args.origin, self.args.cert,
                      relay_key, qualified=True)
 
-    def handing_back(self, machine):
-        return any(host == machine and pool.state.deployment.get("handoff_until", 0) > pool.clock()
-                   for (host, _), pool in self.cards.items())
+    def handing_back(self, machine, device):
+        return any(host == machine and (hold := pool.handoff()) and (card == device or not hold["device_only"])
+                   for (host, card), pool in self.cards.items())
+
+    async def load_routes(self, model, window, **kwargs):
+        # Once the head receives its grant, the ordinary preview charges it.
+        # Batch only while a handback is live. Ambiguous reads keep the hold.
+        held = sorted({hold["head"] for pool in self.cards.values() if (hold := pool.handoff())})
+        for i in range(0, len(held), _WAIT_BATCH_SIZE):
+            with suppress(OSError, APIError):
+                jobs = await asyncio.to_thread(self.client._wait_batch, held[i:i + _WAIT_BATCH_SIZE], {}, 0, 2)
+                clear = {j["id"] for j in jobs
+                         if j["state"] in TERMINAL or j["state"] in ("running", "stopping", "paused")}
+                for pool in self.cards.values():
+                    if (hold := pool.handoff()) and hold["head"] in clear:
+                        pool.state.deployment.pop("handoff")
+        routes = await asyncio.to_thread(self.routes, model, window, **kwargs)
+        return [r for r in routes if not self.handing_back(r["machine"], r["device"])]
 
     def wanted(self, load, demand):
         return (not self.closing and (load.chat or any(demand.lease(key) for key in load.workflows))
                 and self.store.generation == load.route["generation"]
-                and not self.handing_back(load.route["machine"])
+                and not self.handing_back(load.route["machine"], load.route["device"])
                 and not any(pool.reload_held() for pool in self.pools(demand.model)))
 
     async def stage_pool(self, load, workflow, idle):
@@ -673,8 +691,8 @@ class QualifiedGateway:
             return
         warm = self.busy_finish(compatible, turn) if occupied else None
         try:
-            routes = await asyncio.to_thread(self.routes, model, context, turn=turn, occupied=occupied,
-                                             finish_by=warm["high_us"] if warm else None)
+            routes = await self.load_routes(model, context, turn=turn, occupied=occupied,
+                                            finish_by=warm["high_us"] if warm else None)
         except Refusal as exc:
             limit = exc.details.get("max_context", 0)
             if exc.details["code"] == "no_qualified_recipe" and 0 < limit < context:
@@ -685,6 +703,8 @@ class QualifiedGateway:
             routes = [r for r in routes if beats_resident(r, warm)]
             if not routes:
                 return
+        if not routes:
+            return
         if not any(route["availability"]["enabled"] for route in routes):
             raise Refusal(503, "model_not_loaded", "no approved device is on and lending")
         resident = any(pool.live() for pool in compatible)
@@ -695,7 +715,7 @@ class QualifiedGateway:
             if not route["availability"]["enabled"]:
                 continue
             card = route["machine"], route["device"]
-            if card in self.pending or self.handing_back(route["machine"]):
+            if card in self.pending:
                 all_leased = False
                 continue
             pool = self.cards.get(card)
@@ -809,9 +829,7 @@ class QualifiedGateway:
         finish_by = min((max(turn.timing(cost, r.active + 1)["high_us"] for cost in p.host_costs)
                          for p, r in free if p.host_costs), default=float("inf"))
         try:
-            routes = await asyncio.to_thread(self.routes, model, window, turn=turn, occupied=occupied,
-                                             finish_by=finish_by)
-            return [route for route in routes if not self.handing_back(route["machine"])]
+            return await self.load_routes(model, window, turn=turn, occupied=occupied, finish_by=finish_by)
         except (Refusal, APIError, OSError):
             # An unavailable preview is no reason to discard a proven slot.
             return []

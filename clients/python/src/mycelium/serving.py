@@ -1070,8 +1070,8 @@ class Gateway:
         now = self.clock()
         return any(until > now for until in self.state.holds.values())
 
-    def hold_for_queue(self, head, until):
-        self.state.holds["queue-" + head] = until
+    def hold_for_queue(self, advice, until):
+        self.state.holds["queue-" + advice["head"]] = until
 
     def fence(self, children):
         # Admission and counters are owned by one event loop. Fence the
@@ -1194,7 +1194,7 @@ async def handoff(pools):
         selected.setdefault(pool, []).append(job)
     # No await between the last identity/turn check and fencing the set.
     for pool, jobs in selected.items():
-        pool.hold_for_queue(advice["head"], pool.clock() + 120)
+        pool.hold_for_queue(advice, pool.clock() + 120)
         pool.fence(jobs)
     for pool, jobs in selected.items():
         for job in jobs:

@@ -23,8 +23,9 @@ type IdleEngine struct {
 }
 
 type IdleRelease struct {
-	Head    string       `json:"head,omitempty"`
-	Engines []AttemptRef `json:"engines,omitempty"`
+	Head       string       `json:"head,omitempty"`
+	Engines    []AttemptRef `json:"engines,omitempty"`
+	DeviceOnly bool         `json:"device_only,omitempty"` // head fits without reclaiming host memory
 }
 
 // Each set is an alternative on the same snapshot. Pieces within one
