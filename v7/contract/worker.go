@@ -667,6 +667,8 @@ const CauseIsolatedBuildUnavailable = "isolated_build_unavailable"
 // recorded a larger reservation. A corrected reservation gets another try.
 const BuildReservationGrew = "build_reservation_grew"
 
+const BuildReservationReason = "The installer exceeded its temporary disk budget. Mycelium recorded a larger staging reservation and can retry when it fits"
+
 const (
 	BuildDiagnosticHashMismatch = "hash_mismatch"
 	BuildDiagnosticNetwork      = "registry_unreachable"

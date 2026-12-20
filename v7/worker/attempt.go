@@ -2010,7 +2010,9 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 	if cause.DetailCode == "" {
 		cause.DetailCode = contract.BuildDiagnosticSetup
 	}
-	if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
+	if cause.BuildDiskReservationGrew() {
+		cause.Reason = contract.BuildReservationReason
+	} else if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
 		cause.Reason = contract.BuildDiagnosticReason(cause.DetailCode)
 	}
 	if exit, _ := env.InstallerEvidence(err); exit != "" {

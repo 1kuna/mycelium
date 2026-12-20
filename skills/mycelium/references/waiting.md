@@ -167,9 +167,11 @@ If an environment setup or installer exits without a specific recovery signal,
 the affected worker reports the last completed step. Inspect the build log and
 restart the worker after repair. Other eligible workers can still build the recipe.
 For a cold isolated Python build, `myce status` shows the bytes needed
-and the bytes available above the disk floor. When the worker records a larger reservation after `build_disk_limit`,
-the build can retry as soon as fresh disk evidence shows room for it. An
-allocation refusal on the cache volume waits for a fresh reading with more space.
+and the bytes available above the disk floor. If it reports a larger staging
+reservation (`build_reservation_grew`), the installer filled its temporary
+volume. Keep the same job. It can retry once the larger build fits, without
+spending an infrastructure retry. A separate allocation refusal on the cache
+volume waits for a fresh reading with more space.
 Infrastructure interruptions requeue work under the same job ID and record
 the loss in its history. A command failure still ends the job.
 

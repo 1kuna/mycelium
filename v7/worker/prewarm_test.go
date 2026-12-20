@@ -303,6 +303,9 @@ func TestPreparationWithMeasuredDiskGrowthHasNoRetryDelay(t *testing.T) {
 		report.Cause.DetailCode != contract.BuildDiagnosticDiskLimit || report.RetryAt != nil {
 		t.Fatalf("the next build must wait for its larger disk reservation, without a retry delay: %+v", report)
 	}
+	if !strings.Contains(report.Detail, "larger staging reservation") || !strings.Contains(report.Detail, "retry") || report.Cause.Reason != report.Detail {
+		t.Fatalf("a staging correction should explain the retry without diagnosing a full disk: %q", report.Detail)
+	}
 }
 
 func TestPreparationInstallerEvidence(t *testing.T) {

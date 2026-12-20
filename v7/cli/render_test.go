@@ -59,6 +59,16 @@ func TestStatusShowsPrewarmErrorBeforeFirstAttempt(t *testing.T) {
 	if code != 0 || !strings.Contains(out, tail) || !strings.Contains(out, "attempt 0") {
 		t.Fatalf("prewarm logs exit %d: %s %s", code, out, diagnostic)
 	}
+	// An older worker still sends a generic disk message alongside the
+	// more specific class indicating that it already resized the request.
+	cause = &contract.Cause{Operation: "environment", Class: contract.BuildReservationGrew, Code: contract.CauseEnvironmentBuildFailed,
+		DetailCode: contract.BuildDiagnosticDiskLimit, BuildSeconds: &seconds, Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticDiskLimit)}
+	f.add(contract.Job{ID: "growth", State: contract.StateQueued, ExecutionCause: cause})
+	out, diagnostic, code = runCLI(t, url, "", "status", "growth")
+	if code != 0 || !strings.Contains(out, "larger staging reservation") || !strings.Contains(out, "retry") ||
+		!strings.Contains(out, "2.5s") || strings.Contains(out, cause.Reason) || strings.Contains(out, "Environment failure") {
+		t.Fatalf("staging correction exit %d: %s %s", code, out, diagnostic)
+	}
 }
 
 func TestStatusShowsPrivateInstallReason(t *testing.T) {
