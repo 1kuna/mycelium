@@ -263,8 +263,9 @@ func (b *bundle) link(n, target string) error {
 }
 
 // freezeSource writes the source bundle to dest (a new file) and returns
-// its identity and exported names. s is the resolved source from identifySource.
-func freezeSource(ctx context.Context, root string, s source, dest string) (fileRef, map[string]bool, error) {
+// its identity and exported names. identifySource has resolved pl.Source.
+func (pl *plan) freezeSource(ctx context.Context, dest string) (fileRef, map[string]bool, error) {
+	root, s := pl.root, pl.Source
 	if !s.valid() {
 		return fileRef{}, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
 	}
@@ -304,7 +305,11 @@ func freezeSource(ctx context.Context, root string, s source, dest string) (file
 		}
 	}
 	if err == nil {
-		err = validNames(b.names, b.links)
+		var inputs map[string]string
+		if pl.discovery != nil {
+			inputs = pl.Inputs
+		}
+		err = validNames(b.names, b.links, inputs)
 	}
 	if err = errors.Join(err, b.tw.Close(), out.Sync(), out.Close()); err != nil {
 		return fileRef{}, nil, err
@@ -401,9 +406,11 @@ func catBlobs(ctx context.Context, root string, entries []gitEntry, b *bundle) e
 	return cmd.Wait()
 }
 
+var errInputOverlap = errors.New("choose a separate --input destination outside frozen files, other inputs and reserved .myce- names")
+
 // validNames refuses names that alias on a case-insensitive or decomposing
 // filesystem, entries beneath a symlink, and symlinks leaving the tree.
-func validNames(names map[string]bool, links map[string]string) error {
+func validNames(names map[string]bool, links, inputs map[string]string) error {
 	key := func(n string) string { return norm.NFD.String(cases.Fold().String(n)) }
 	folded, flinks := map[string]bool{}, map[string]string{}
 	for n := range names {
@@ -413,11 +420,23 @@ func validNames(names map[string]bool, links map[string]string) error {
 		}
 		folded[k] = true
 	}
+	// The worker writes inputs into the same tree after unpacking the source.
+	// Check portable destinations together before uploading either.
+	for n := range inputs {
+		k := key(n)
+		if _, exists := folded[k]; exists || strings.HasPrefix(k, ".myce-") {
+			return errInputOverlap
+		}
+		folded[k] = false // input, not a source entry
+	}
 	for n, t := range links {
 		flinks[key(n)] = key(t)
 	}
-	for n := range folded {
+	for n, source := range folded {
 		for dir := filepath.Dir(n); dir != "."; dir = filepath.Dir(dir) {
+			if parentSource, exists := folded[dir]; exists && (!source || !parentSource) {
+				return errInputOverlap
+			}
 			if _, ok := flinks[dir]; ok {
 				return errors.New("source entry " + n + " is beneath a symlink")
 			}

@@ -26,7 +26,9 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   Imports are hints and can include local modules.
   Use a lock to install dependencies. Inline code and unfamiliar options can
   prevent the CLI from identifying an entry file.
-  Submission sends the Git archive and explicit inputs. Keep credentials
+  Submission sends the Git archive and explicit inputs. Give each
+  `--input DEST=PATH` a separate file destination, even on case-insensitive
+  workers. Top-level `.myce-` names are reserved. Keep credentials
   outside that archive, lock data and argv. Use Git `export-ignore` to omit
   private files. Myce refuses common credential files and arguments.
   It detects uv and Pixi locks, npm locks for Node commands, and Python

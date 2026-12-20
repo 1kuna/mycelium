@@ -493,9 +493,6 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		if _, output := s.Reference[h.Name]; output || slices.Contains(d.localReferences, h.Name) {
 			return errors.New("keep reference files and expected output paths outside frozen source, use export-ignore in .gitattributes")
 		}
-		if _, collision := s.Inputs[h.Name]; collision {
-			return fmt.Errorf("--input %s overlaps frozen source, choose a different destination", h.Name)
-		}
 		d.Observed.SourceFiles++
 		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)

@@ -928,6 +928,12 @@ func TestPortableCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	commitProject(t, dir)
+	for _, dest := range []string{"analysis", "analysis/__main__.py/item", "Analysis/__Main__.py", ".myce-temp", "MEASURE.py"} {
+		_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--input", dest+"=measure.py", "--", "python3", "measure.py")
+		if code != 64 || !strings.Contains(diagnostic, "--input") || strings.Contains(diagnostic, dir) {
+			t.Fatalf("conflicting destination %q: %d %q", dest, code, diagnostic)
+		}
+	}
 	for _, args := range [][]string{{"excluded.py"}, {"-u", "-W", "ignore", "--", "excluded.py"}, {"-m", "excluded"}, {"-m", "dual"}, {"-m", "hidden"}} {
 		cmd := append([]string{"run", "--portable", "--", "python3"}, args...)
 		if _, diagnostic, code := runCLI(t, url, "", cmd...); code != 64 || !strings.Contains(diagnostic, "missing from frozen source") {
@@ -954,6 +960,9 @@ func TestPortableCommand(t *testing.T) {
 	}
 	const resources = "{platform: [cuda, xpu], min_cpu_cores: 3, host_memory_gb: 8, min_device_memory_gb: 16, tools: [tar], disk: {min_scratch_bytes: 2048}}"
 	f.resolveEligible = true
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--input", "analysis/data=measure.py", "--", "python3", "analysis"); code != 0 {
+		t.Fatalf("disjoint input: %d %s", code, diagnostic)
+	}
 	out, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--needs", resources, "--", "python3", "measure.py")
 	var report struct{ Discovery author.Discovery }
 	if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||

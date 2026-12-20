@@ -331,7 +331,10 @@ type frozen struct {
 func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	p, root := pl.selected, pl.root
 	tarPath := filepath.Join(stage, "source.tar")
-	ref, names, err := freezeSource(ctx, root, p.Source, tarPath)
+	ref, names, err := pl.freezeSource(ctx, tarPath)
+	if errors.Is(err, errInputOverlap) {
+		return frozen{}, refusal(64, "portable command: "+errInputOverlap.Error())
+	}
 	if err != nil {
 		return frozen{}, refusal(64, "entry_source_invalid: cannot snapshot declared source")
 	}
