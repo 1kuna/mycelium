@@ -114,6 +114,12 @@ func Resolve(configPath string, c Config) (*Client, error) {
 			return nil, err
 		}
 		if err == nil {
+			// Keep the installed address and its pin together. An
+			// invitation may be the only copy of the queue address.
+			if c.Queue == "" && c.JoiningFile == "" && cfg.JoiningFile != "" {
+				c.Queue, c.JoiningFile = cfg.Queue, cfg.JoiningFile
+				return New(c)
+			}
 			token, installedPin, err := Authority(cfg)
 			if c.Token == "" {
 				if err != nil {

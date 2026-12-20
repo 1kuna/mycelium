@@ -260,3 +260,6 @@ snapshots, not default status.
 
 `myce dev` runs the real queue, API and command runner with fake GPUs. The
 bounded smoke test is the [README quick start](../README.md#quick-start).
+Inside `myce dev -- COMMAND`, the CLI and Python's `Client.from_installed()`
+use the temporary queue. Keep the session environment intact. A missing
+address or token stops the command before it can use installed credentials.

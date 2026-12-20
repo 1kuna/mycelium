@@ -120,9 +120,10 @@ const (
 	EnvCheckWork        = "MYCE_CHECK_WORK" // the check's work, as MYCE_WORK
 
 	// Never passed to a job.
-	EnvToken = "MYCE_TOKEN"
-	EnvQueue = "MYCE_QUEUE"
-	EnvJoin  = "MYCE_JOINING_FILE"
+	EnvToken          = "MYCE_TOKEN"
+	EnvQueue          = "MYCE_QUEUE"
+	EnvJoin           = "MYCE_JOINING_FILE"
+	EnvDevSessionRoot = "MYCE_DEV_SESSION_ROOT"
 )
 
 // Checkpoint layout (docs/files.md "Resumable jobs"); the worker reads and

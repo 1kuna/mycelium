@@ -175,10 +175,14 @@ func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("V7DEV_AS_MYCE", "1")
 	t.Setenv(contract.EnvJoin, "/nonexistent/ambient-joining-file") // must not reach the child
+	t.Setenv("MYCE_DEV_SESSION_ROOT", "/nonexistent/outer-session")
 	t.Chdir(t.TempDir())
 	var out, errOut bytes.Buffer
 	code := Session(t.Context(), []string{"--", "sh", "-ec", `
-MYCE_NOTIFY=unregistered myce run --out o --output r.txt -- sh -c "echo hi > r.txt"
+test -d "$MYCE_DEV_SESSION_ROOT"
+if MYCE_TOKEN= myce status >incomplete 2>&1; then exit 1; fi
+grep -q 'incomplete dev session' incomplete
+MYCE_NOTIFY=unregistered myce run --out o --output r.txt -- sh -ec 'test -z "$MYCE_DEV_SESSION_ROOT"; echo hi > r.txt'
 cat o/r.txt
 job=$(myce run --detach --output r.txt -- sh -c "echo later > r.txt")
 myce wait "$job" --timeout 30s >/dev/null

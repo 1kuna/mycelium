@@ -267,6 +267,9 @@ class ClientTests(unittest.TestCase):
         with patch.dict(os.environ, session), patch("ssl.OPENSSL_VERSION", "LibreSSL 2.8.3"), patch(
                 "mycelium.installed.installed_authority", side_effect=AssertionError("installed authority read")):
             client = Client.from_installed()
+            for missing in ("MYCE_QUEUE", "MYCE_TOKEN"):
+                with patch.dict(os.environ, {missing: ""}), self.assertRaisesRegex(ValueError, "dev session"):
+                    Client.from_installed()
         self.assertEqual((client.url, client.token, client._authority), ("http://127.0.0.1:9", "dev-session-token", "environment"))
 
     def test_job_reply_old_queue(self):

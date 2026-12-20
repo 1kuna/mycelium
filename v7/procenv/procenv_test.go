@@ -26,13 +26,13 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 		Sidecars:     []contract.Sidecar{{Name: "db", Port: ptr(5432)}},
 	}
 	dirs := contract.AttemptDirs{Root: "/state/j-2", Work: "/state/j-2/work", Tmp: "/state/j-2/tmp", Checkpoint: "/state/j-2/checkpoint", Scratch: "/state/j-2/scratch"}
-	act := contract.Activation{Env: map[string]string{"MYCE_JOINING_FILE": "x", "VIRTUAL_ENV": "/env"}, Dir: "/env"}
+	act := contract.Activation{Env: map[string]string{"MYCE_JOINING_FILE": "x", "MYCE_DEV_SESSION_ROOT": "outer", "VIRTUAL_ENV": "/env"}, Dir: "/env"}
 	l.CheckpointPolicy = "local_files"
 	inputs := map[string]string{"MYCE_INPUT_CORPUS-V2": "/cache/trees/x"}
 	l.Extension = &contract.Extension{Name: "stage", Version: "3"}
 	devices := []contract.Device{{Selector: "2"}, {Selector: "5"}}
 	env := Attempt(environ, l, dirs, act, inputs, devices, "node-a")
-	for _, k := range []string{"MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE", "HTTPS_PROXY", "ALL_PROXY", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY"} {
+	for _, k := range []string{"MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE", "MYCE_DEV_SESSION_ROOT", "HTTPS_PROXY", "ALL_PROXY", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY"} {
 		if v, ok := env[k]; ok {
 			t.Errorf("%s=%q reached the job", k, v)
 		}

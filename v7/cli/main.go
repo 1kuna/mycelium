@@ -179,6 +179,9 @@ func newFlags(s stdio, name string) (*flag.FlagSet, *authority) {
 
 func (a *authority) client() (*client.Client, error) {
 	token := cmpOr(a.token, os.Getenv(contract.EnvToken))
+	if os.Getenv(contract.EnvDevSessionRoot) != "" && a.config == "" && a.joining == "" && (a.queue == "" || token == "") {
+		return nil, errors.New("incomplete dev session, run the command inside myce dev")
+	}
 	c, err := client.Resolve(a.config, client.Config{Queue: a.queue, Token: token, JoiningFile: a.joining, RetryOutput: a.err})
 	if err == nil {
 		if token != "" {

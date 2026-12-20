@@ -65,10 +65,10 @@ class AuthoringOriginTests(unittest.TestCase):
         self.assertEqual(submit.call_args.args[0]["submission_key"], "stable")
 
     def test_run_entry_passes_notify_to_cli(self):
-        with patch.dict(os.environ, {"MYCE_TOKEN": "fixture", "MYCE_DEV_SESSION_ROOT": ""}):
-            client = Client("http://example.invalid")
         prepared = subprocess.CompletedProcess([], 0, stdout='{"job_id":"job"}', stderr="")
-        with patch("mycelium.client.subprocess.run", return_value=prepared) as run:
+        with patch.dict(os.environ, {"MYCE_TOKEN": "fixture", "MYCE_DEV_SESSION_ROOT": ""}), \
+                patch("mycelium.client.subprocess.run", return_value=prepared) as run:
+            client = Client("http://example.invalid")
             receipt = client.run_entry("example", wait=False, notify="orch", myce="myce")
         self.assertEqual(receipt["job_id"], "job")
         command = run.call_args.args[0]
@@ -108,6 +108,8 @@ class AuthoringOriginTests(unittest.TestCase):
                 Client(token="explicit").run_command(args, myce="myce")
             with self.assertRaisesRegex(ValueError, "out="):
                 client.run_command(args, references={"answer": "../reference"}, mode="qualify", myce="myce")
+            with patch.dict(os.environ, {"MYCE_TOKEN": "another-session"}), self.assertRaisesRegex(ValueError, "changed"):
+                client.run_command(args, myce="myce")
             run.assert_not_called()
 
             with patch("mycelium.installed.installed_authority",
@@ -122,6 +124,7 @@ class AuthoringOriginTests(unittest.TestCase):
             self.assertIn("--verified", flags)
             self.assertNotIn("--qualify", flags)
             self.assertIn(str(Path("config").absolute()), flags)
+            self.assertNotIn("--queue", flags)  # An explicit queue drops the installed certificate pin.
             self.assertNotIn("MYCE_TOKEN", run.call_args.kwargs["env"])
             self.assertNotIn("installed-secret", command)
 

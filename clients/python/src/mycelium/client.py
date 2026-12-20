@@ -520,8 +520,9 @@ class Client:
         Inside `myce dev -- COMMAND`, the dev session's queue outranks the
         installed authority, and no installed file or fleet token is read.
         """
-        if (config is None and os.environ.get("MYCE_DEV_SESSION_ROOT")
-                and os.environ.get("MYCE_QUEUE") and os.environ.get("MYCE_TOKEN")):
+        if config is None and os.environ.get("MYCE_DEV_SESSION_ROOT"):
+            if not os.environ.get("MYCE_QUEUE") or not os.environ.get("MYCE_TOKEN"):
+                raise ValueError("incomplete dev session, run the command inside myce dev")
             return cls(timeout=timeout, poll_interval=poll_interval, transfer_timeout=transfer_timeout)
         if ssl.OPENSSL_VERSION.startswith("LibreSSL"):
             raise UnsupportedTLSRuntimeError(
@@ -534,7 +535,7 @@ class Client:
         address, token, opener = installed_authority(config)
         client = cls(address, token, timeout=timeout, poll_interval=poll_interval, transfer_timeout=transfer_timeout)
         client._urlopen = opener
-        client._authority = ("installed", config)
+        client._authority = ("installed", Path(config).absolute() if config is not None else None)
         return client
 
     @staticmethod
@@ -1010,14 +1011,19 @@ class Client:
         if self._authority is None:
             raise ValueError("project commands use installed authority: construct with Client.from_installed() "
                              "or configure MYCE_TOKEN in the environment")
-        command = [binary, "run", "--queue", ",".join(self._origins), *flags]
+        command = [binary, "run", *flags]
         environment = dict(os.environ)
-        if self._authority != "environment":
-            # Installed authority only: an exported credential must not override it.
+        if self._authority == "environment":
+            if environment.get("MYCE_TOKEN") != self.token:
+                raise ValueError("MYCE_TOKEN changed, construct a new client in the current session")
+            command += ["--queue", ",".join(self._origins)]
+        else:
+            # Let the CLI read the address and its pin together. An explicit
+            # queue would override the installed joining authority.
             for variable in ("MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE"):
                 environment.pop(variable, None)
             if self._authority[1] is not None:
-                command += ["--config", str(Path(self._authority[1]).absolute())]
+                command += ["--config", str(self._authority[1])]
         if key:
             command += ["--key", key]
         if class_:

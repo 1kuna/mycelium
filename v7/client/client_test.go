@@ -539,5 +539,16 @@ func TestJoiningFilePinsTheQueue(t *testing.T) {
 		if (err == nil) != ok || !ok && !errors.Is(err, contract.ErrIdentity) {
 			t.Errorf("pin %s: err %v", pin, err)
 		}
+		// The Python client can read an installation that keeps the
+		// address only in its joining file. Its CLI must use the same pin.
+		config := filepath.Join(t.TempDir(), "config.json")
+		data, _ := json.Marshal(contract.NodeConfig{JoiningFile: path})
+		if err := os.WriteFile(config, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err = FromInstalled(config)
+		if err != nil || c.base.String() != srv.URL || c.pin != pin || c.token != "fleet-token" {
+			t.Fatalf("installed joining authority: %v", err)
+		}
 	}
 }
