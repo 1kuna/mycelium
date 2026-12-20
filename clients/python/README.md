@@ -123,6 +123,41 @@ for excess latency over the fastest route are 5% median and 10% p90.
 Exact wins and replay with known output length are diagnostics. Arrival-time
 forecast error must also meet the 20% median and 40% p90 limits.
 
+## Run a portable command (v8 preview)
+
+Use the installed v8 CLI and client from a clean Git project without an
+adapter. Pass arguments as a list. The default runs the command once.
+
+```python
+from mycelium import Client
+
+client = Client.from_installed()
+command = ["python3", "measure.py"]
+fixture = dict(needs={"platform": "cpu", "cpu_cores": 2, "host_memory_gb": 4},
+               inputs={"numbers.txt": "../sample.txt"},
+               references={"result.txt": "../expected.txt"})
+report = client.run_command(command, mode="resolve", **fixture)
+print(report["discovery"], report["targets"])
+# Use qualify only when running this fixture repeatedly is safe.
+result = client.run_command(command, mode="qualify", out="../accepted", **fixture)
+print(result.files["result.txt"])
+```
+
+`resolve` sends metadata and lock data for placement advice. It uploads
+no source archive and starts no jobs. `qualify` tests eligible unverified
+routes against the same fixture before submitting one verified job.
+`verified` requires existing matches and skips trials. Only the reference
+size and digest travel. Use `outputs=["result.txt"]` for an output without
+a reference. Paths for inputs and references are relative to the project
+`root`. Keep downloads outside the source tree.
+
+The CLI and Python share submission keys and recovery. `wait=False` returns
+the final receipt after any trials. Otherwise `timeout` limits the wait for
+that job. A refused preview or failed qualification raises
+`EntryPreparationError` with the CLI diagnostic in `reason` and any
+printed report in `receipt`. Final outcomes and interruption match
+`run_entry` below.
+
 ## Run an adapter entry
 
 ```python

@@ -60,7 +60,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	resolve := f.Bool("resolve", false, "check a portable project command against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
-	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --out for a final verified run")
+	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
 	references := map[string]string{}
 	f.Func("reference", "require exact result against a local OUTPUT=FILE (repeatable, implies --portable and --output)", func(value string) error {
 		dest, local, ok := strings.Cut(value, "=")
@@ -114,7 +114,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	waiting := *waitFlag || *summary || *outDir != ""
 	if *qualify {
-		if len(references) == 0 || *verified || *resolve || *idOnly || *detach || isSet(f, "notify") || isSet(f, "supersedes") {
+		if len(references) == 0 || *resolve || *idOnly || *detach || isSet(f, "notify") || isSet(f, "supersedes") {
 			return fail(exitUsage, "--qualify runs repeatable trials and waits for the results, use --reference OUTPUT=FILE with a safe test input")
 		}
 		*target = ""
@@ -193,10 +193,11 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if !isSet(f, "project") {
 			*project = ""
 		}
-		// With --out, freeze the normal verified job once. Its trials use
+		// With --verified or --out, freeze the final job once. Its trials use
 		// the same bytes and never own the final submission receipt.
+		verifiedRun := *verified || *qualify && *outDir != ""
 		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project, References: references,
-			VerifiedOnly: *verified || *qualify && *outDir != "", Qualify: *qualify && *outDir == "",
+			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun,
 			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Discovery: &author.Discovery{}}
 		getClient := sync.OnceValues(a.client)
 		var checked contract.WorkKey
@@ -232,7 +233,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			} else if checked != sub.Spec.ComparisonWork() {
 				err = fail(65, "submission_key_conflict: a concurrent submission froze different source, use a new --key")
 			}
-			if err != nil || *outDir == "" {
+			if err != nil || cmd.Qualify {
 				unlock()
 				return err
 			}

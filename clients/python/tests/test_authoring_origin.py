@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import subprocess
 import tempfile
@@ -6,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mycelium import APIError, Client
+from mycelium import APIError, Client, EntryPreparationError
 
 
 class AuthoringOriginTests(unittest.TestCase):
@@ -72,6 +73,57 @@ class AuthoringOriginTests(unittest.TestCase):
         self.assertEqual(receipt["job_id"], "job")
         command = run.call_args.args[0]
         self.assertEqual(command[command.index("--notify") + 1], "orch")
+
+    def test_run_command_uses_argv_and_keeps_resolve_diagnostics(self):
+        with patch.dict(os.environ, {"MYCE_TOKEN": "fixture", "MYCE_NOTIFY": "ambient",
+                                     "MYCE_DEV_SESSION_ROOT": ""}), patch("mycelium.client.subprocess.run") as run:
+            client = Client("http://example.invalid")
+            args = ["python3", "my task.py", "--qualify", "$(echo no)"]
+            needs = {"platform": ["cuda", "xpu"], "min_device_memory_gb": 16}
+            report = {"targets": [{"eligible": False, "reason": "device_memory"}], "discovery": {}}
+            run.return_value = subprocess.CompletedProcess([], 1, stdout=json.dumps(report, indent=2),
+                                                           stderr="no eligible target\n")
+            with self.assertRaises(EntryPreparationError) as refused:
+                client.run_command(args, mode="resolve", needs=needs, inputs={"example": "a b"},
+                                   outputs=["answer"], myce="myce")
+            self.assertEqual(refused.exception.receipt, report)
+            self.assertEqual(refused.exception.reason, "no eligible target")
+            command = run.call_args.args[0]
+            flags = command[:command.index("--")]
+            self.assertEqual(command[len(flags) + 1:], args)
+            self.assertIn("--resolve", flags)
+            self.assertNotIn("--qualify", flags)
+            self.assertNotIn("fixture", command)
+            self.assertEqual(json.loads(flags[flags.index("--needs") + 1]), needs)
+            self.assertIn("example=a b", flags)
+            self.assertIn("answer", flags)
+            self.assertNotIn("MYCE_NOTIFY", run.call_args.kwargs["env"])
+            run.reset_mock()
+            for invalid in ([], "sh command", [""]):
+                with self.assertRaises(ValueError):
+                    client.run_command(invalid, myce="myce")
+            with self.assertRaises(ValueError):
+                client.run_command(args, mode="repeat", myce="myce")
+            with self.assertRaisesRegex(ValueError, "installed authority"):
+                Client(token="explicit").run_command(args, myce="myce")
+            with self.assertRaisesRegex(ValueError, "out="):
+                client.run_command(args, references={"answer": "../reference"}, mode="qualify", myce="myce")
+            run.assert_not_called()
+
+            with patch("mycelium.installed.installed_authority",
+                       return_value=("https://example.invalid", "installed-secret", None)):
+                installed = Client.from_installed("config")
+            run.return_value = subprocess.CompletedProcess([], 0, stdout='{"job_id":"job"}', stderr="")
+            receipt = installed.run_command(args, mode="verified", references={"answer": "../reference"},
+                                            wait=False, myce="myce")
+            self.assertEqual(receipt["job_id"], "job")
+            command = run.call_args.args[0]
+            flags = command[:command.index("--")]
+            self.assertIn("--verified", flags)
+            self.assertNotIn("--qualify", flags)
+            self.assertIn(str(Path("config").absolute()), flags)
+            self.assertNotIn("MYCE_TOKEN", run.call_args.kwargs["env"])
+            self.assertNotIn("installed-secret", command)
 
     def test_python_mappings_are_labelled_python(self):
         client = Client(token="fixture")

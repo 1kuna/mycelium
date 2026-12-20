@@ -1259,7 +1259,15 @@ func TestPortableQualification(t *testing.T) {
 	if data, err := os.ReadFile(onlyReceipt(t)); err != nil || !bytes.Contains(data, []byte(final.ID)) {
 		t.Fatalf("missing final receipt: %s, %v", data, err)
 	}
+	// A caller that waits through the SDK needs the verified job receipt
+	// without a second freeze, download, or a trial's machine pin.
+	var adopted receipt
+	if data := run(0, 7, "--verified", "--key", "one-command"); json.Unmarshal([]byte(data), &adopted) != nil ||
+		adopted.JobID != final.ID || !adopted.Spec.VerifiedOnly || len(adopted.Spec.AllowedMachines) != 0 {
+		t.Fatalf("expected the original verified receipt: %s", data)
+	}
 	phase.Store(3)
+	run(1, 7, "--verified", "--key", "blocked")
 	run(1, 7, flags...)
 	if _, err := os.Stat(source); !os.IsNotExist(err) {
 		t.Fatalf("frozen source after failed requalification: %v", err)

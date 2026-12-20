@@ -25,7 +25,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 import time
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -188,7 +188,7 @@ class ModelNotLoadedError(APIError):
 
 @dataclass
 class EntryOutcome:
-    """The finished trip of Client.run_entry.
+    """The finished trip of Client.run_entry or Client.run_command.
 
     exit_code matches the CLI: 0 when the job succeeded and its outputs were
     downloaded and verified, the command's own exit status when it failed with
@@ -205,20 +205,20 @@ class EntryOutcome:
 
 
 class EntryPreparationError(RuntimeError):
-    """myce run --entry refused or could not confirm the submission.
+    """myce run refused or could not confirm the submission.
 
     exit_code and reason are the CLI's (64 invalid entry or input, 65 changed
-    intent or rejected, 69 queue unavailable, 75 busy). receipt, when printed,
-    keeps the key: rerunning with the same key resumes without duplicating work.
+    intent or rejected, 69 queue unavailable, 75 busy). receipt holds the
+    printed receipt or the full resolve or qualification report, if available.
     """
 
     def __init__(self, exit_code: int, reason: str, receipt: dict[str, Any] | None):
-        super().__init__(f"myce run --entry exited {exit_code}: {reason}")
+        super().__init__(f"myce run exited {exit_code}: {reason}")
         self.exit_code, self.reason, self.receipt = exit_code, reason, receipt
 
 
 class EntryFailedError(RuntimeError):
-    """A run_entry job ended failed or cancelled; outcome keeps job and exit_code."""
+    """A project job failed or was cancelled. outcome keeps job and exit_code."""
 
     def __init__(self, outcome: EntryOutcome):
         super().__init__(_failure_message(outcome.job))
@@ -231,7 +231,7 @@ class EntryInterrupted(KeyboardInterrupt):
     exit_code = 126
 
     def __init__(self, job_id: str, project: str, key: str):
-        super().__init__(f"detached; job {job_id} continues; re-attach: repeat run_entry with "
+        super().__init__(f"detached; job {job_id} continues; re-attach: repeat the call with "
                          f"the same key={key!r} (project {project!r}); cancel explicitly: myce cancel {job_id}")
         self.job_id, self.project, self.key = job_id, project, key
         self.cancelled = False
@@ -487,7 +487,7 @@ class Client:
         if len(self._origins) > 1 and os.environ.get("MYCE_DEV_SESSION_ROOT"):
             raise ValueError("a queue endpoint list requires explicit fleet credentials outside dev authority")
         self.token = os.environ.get("MYCE_TOKEN", "") if token is None else token
-        # run_entry hands the CLI the same authority without passing the token:
+        # Project commands use the same authority without putting tokens in argv:
         # "environment" (MYCE_TOKEN), ("installed", config) or None (explicit).
         self._authority: Any = "environment" if token is None else None
         if not self.token:
@@ -923,6 +923,51 @@ class Client:
         self.download_results(job, outputs)
         return job
 
+    def run_command(self, args: Sequence[str], *,
+                    mode: Literal["run", "resolve", "verified", "qualify"] = "run",
+                    needs: Mapping[str, Any] | None = None,
+                    inputs: Mapping[str, str | Path] | None = None, outputs: Sequence[str] = (),
+                    references: Mapping[str, str | Path] | None = None,
+                    root: str | Path | None = None, key: str | None = None,
+                    class_: str | None = None, wait: bool = True, out: str | Path | None = None,
+                    timeout: float | None = None, check: bool = True,
+                    myce: str | Path | None = None) -> EntryOutcome | dict[str, Any]:
+        """Run an argv from a clean Git root with the CLI's portable command rules.
+
+        'resolve' returns discovery and placement without uploading files or
+        submitting. 'run' submits once. 'verified' requires prior reference
+        matches. Only 'qualify' permits repeating a safe fixture on untested
+        routes before submitting the verified job. references maps output
+        names to local files and implies those outputs. A failed preview or
+        comparison keeps the report in EntryPreparationError.receipt.
+
+        After preparation (including any trials), wait=False returns the job
+        receipt. Otherwise wait for the final job with the given timeout and
+        verify its outputs in out. Recovery and errors match run_entry.
+        """
+        if not args or isinstance(args, (str, bytes)) or not args[0] or isinstance(outputs, (str, bytes)):
+            raise ValueError("run_command needs a nonempty argv and a sequence of output names")
+        if mode not in ("run", "resolve", "verified", "qualify"):
+            raise ValueError("mode must be run, resolve, verified or qualify")
+        if mode != "resolve" and wait and (outputs or references) and out is None:
+            raise ValueError("run_command needs out=DIR to download outputs when wait=True")
+        flags = ["--portable"]
+        if mode == "resolve":
+            flags += ["--resolve"]
+        if mode == "qualify":
+            flags += ["--qualify"]
+        if mode in ("qualify", "verified"):
+            flags += ["--verified"]
+        if needs is not None:
+            flags += ["--needs", json.dumps(dict(needs), allow_nan=False)]
+        for name in outputs:
+            flags += ["--output", name]
+        for dest, local in (references or {}).items():
+            flags += ["--reference", f"{dest}={local}"]
+        return self._run_project(flags, args, root=root, inputs=inputs, key=key, class_=class_,
+                                 wait=wait, out=out, timeout=timeout, check=check, myce=myce,
+                                 resolve=mode == "resolve")
+
     def run_entry(self, name: str | None = None, *, out: str | Path | None = None,
                   wait: bool = True, args: Sequence[str] = (),
                   inputs: Mapping[str, str | Path] | None = None, key: str | None = None,
@@ -949,15 +994,23 @@ class Client:
         """
         if wait and out is None:
             raise ValueError("run_entry needs out=DIR when wait=True")
-        binary = str(myce) if myce is not None else shutil.which("myce")
-        if not binary:
-            raise FileNotFoundError("run_entry needs the installed myce CLI on PATH (or pass myce=)")
-        if self._authority is None:
-            raise ValueError("run_entry uses installed authority: construct with Client.from_installed() "
-                             "or configure MYCE_TOKEN in the environment")
         root = Path.cwd() if root is None else Path(root).absolute()
         adapter = root / ".mycelium" / "adapter.yaml" if adapter is None else Path(adapter).absolute()
-        command = [binary, "run", "--queue", ",".join(self._origins), "--adapter", str(adapter)]
+        flags = ["--adapter", str(adapter)]
+        if name:
+            flags += ["--entry", name]
+        return self._run_project(flags, args, root=root, inputs=inputs, key=key, class_=class_,
+                                 wait=wait, out=out, timeout=timeout, check=check, myce=myce, notify=notify)
+
+    def _run_project(self, flags, args, *, root, inputs, key, class_, wait, out, timeout, check,
+                     myce, notify=None, resolve=False):
+        binary = str(myce) if myce is not None else shutil.which("myce")
+        if not binary:
+            raise FileNotFoundError("project commands need the installed myce CLI on PATH (or pass myce=)")
+        if self._authority is None:
+            raise ValueError("project commands use installed authority: construct with Client.from_installed() "
+                             "or configure MYCE_TOKEN in the environment")
+        command = [binary, "run", "--queue", ",".join(self._origins), *flags]
         environment = dict(os.environ)
         if self._authority != "environment":
             # Installed authority only: an exported credential must not override it.
@@ -965,38 +1018,36 @@ class Client:
                 environment.pop(variable, None)
             if self._authority[1] is not None:
                 command += ["--config", str(Path(self._authority[1]).absolute())]
-        if name:
-            command += ["--entry", name]
         if key:
             command += ["--key", key]
         if class_:
             command += ["--class", class_]
         if notify is not None:
             command += ["--notify", notify]
-        elif wait:
+        elif wait or resolve:
             environment.pop("MYCE_NOTIFY", None)
         for dest, local in (inputs or {}).items():
             command += ["--input", f"{dest}={local}"]
         command += ["--", *map(str, args)]
         prepared = subprocess.run(command, cwd=root, env=environment, stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True)
-        lines = [line for line in prepared.stdout.splitlines() if line.strip()]
+        raw = prepared.stdout.strip()
         try:
-            receipt = json.loads(lines[-1]) if lines else None
+            receipt = json.loads(raw if resolve else raw.rsplit("\n", 1)[-1])
         except ValueError:
             receipt = None
-        if prepared.returncode != 0 or not isinstance(receipt, dict) or not receipt.get("job_id"):
+        if prepared.returncode != 0 or not isinstance(receipt, dict) or not (resolve or receipt.get("job_id")):
             reason = (prepared.stderr.strip().splitlines() or ["no receipt printed"])[-1]
             raise EntryPreparationError(prepared.returncode, reason, receipt if isinstance(receipt, dict) else None)
-        if not wait:
+        if resolve or not wait:
             return receipt
         with _entry_signals():
             try:
                 job = self.wait(receipt["job_id"], timeout=timeout)
                 outcome = EntryOutcome(job=job, receipt=receipt, exit_code=_exit_code(job))
-                if outcome.ok:
+                if outcome.ok and out is not None:
                     outcome.files = self.download_results(job, out)
-                elif check:
+                elif not outcome.ok and check:
                     raise EntryFailedError(outcome)
                 return outcome
             except KeyboardInterrupt:

@@ -97,9 +97,16 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   After the trials pass, the scheduler selects a verified route for one
   final run on the same frozen inputs. This shares its job key with
   `--verified --out`. A mismatch stops the run before that submission.
+  To get the verified job receipt and handle the download separately, use
+  `--qualify --verified` without wait or output directory flags.
   Repeat the same invocation after an interruption to adopt its jobs.
   For trials alone, add `--summary` for just the counts and job IDs on success.
   Failed comparisons still include the full report.
+  In Python use `client.run_command(["python3", "measure.py"], mode="qualify", references={"result.txt": "../expected.txt"}, out="../accepted")`.
+  Supply `needs` and `inputs` as dictionaries. Use `mode="resolve"` for
+  read-only advice, `mode="verified"` to require a prior match or the
+  default mode to run once. On refusal read `EntryPreparationError.reason`
+  and any report in `.receipt`.
   Inspect `targets` for missing tools, mismatches and measured costs.
   Each `ready_cost_seconds` estimates time to a result with no queue wait,
   including setup and transfer of missing inputs. A matched route can

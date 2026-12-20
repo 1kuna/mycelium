@@ -776,6 +776,52 @@ else:
         self.assertEqual(self.client.get(job)["state"], "succeeded")
         self.assertFalse((home / "woken").exists())
 
+    def test_run_command_qualifies_once_and_recovers_from_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            project = home / "portable-sdk"
+            project.mkdir()
+            (project / "measure.sh").write_text('read n < number\nprintf "%s %d\\n" "$1" "$((n*n))" > result\n')
+            (home / "number").write_text("7\n")
+            (home / "expected").write_text("a b 49\n")
+            with patch.dict(os.environ, {"HOME": directory, "XDG_CACHE_HOME": str(home / ".cache"),
+                                         "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": self.client.token}):
+                subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+                subprocess.run(["git", "add", "measure.sh"], cwd=project, check=True)
+                subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
+                                "commit", "-qm", "measure"], cwd=project, check=True)
+                client = Client(poll_interval=0.05)
+                cli = self.root / "myce"
+                args = ["sh", "measure.sh", "a b"]
+                options = dict(root=project, myce=cli, inputs={"number": "../number"},
+                               references={"result": "../expected"}, needs={"platform": "cpu", "cpu_cores": 1})
+                report = client.run_command(args, mode="resolve", **options)
+                self.assertTrue(report["reference_checked"])
+                self.assertEqual(report["discovery"]["observed"]["inputs"], ["number"])
+                self.assertEqual(client.list(project=project.name), [])
+                outcome = client.run_command(args, mode="qualify", key="example", timeout=60, out=home / "out", **options)
+                self.assertTrue(outcome.ok)
+                self.assertEqual(outcome.files["result"].read_bytes(), (home / "expected").read_bytes())
+                self.assertNotIn(directory, json.dumps(outcome.job["spec"]))
+                again = client.run_command(args, mode="qualify", key="example", wait=False, **options)
+                self.assertEqual(again["job_id"], outcome.job["id"])
+                cli_run = subprocess.run([str(cli), "run", "--verified", "--key", "example",
+                                          "--needs", "{platform: cpu, cpu_cores: 1}", "--input", "number=../number",
+                                          "--reference", "result=../expected", "--", *args],
+                                         cwd=project, check=True, capture_output=True, text=True, timeout=60)
+                self.assertEqual(json.loads(cli_run.stdout)["job_id"], again["job_id"])
+                self.assertEqual(len(client.list(project=project.name)), 2)  # one trial and one verified job
+                (home / "expected").write_text("wrong\n")
+                with self.assertRaises(EntryPreparationError) as failed:
+                    client.run_command(args, mode="qualify", key="wrong", out=home / "wrong", **options)
+                self.assertEqual(failed.exception.receipt["mismatched"], 1)
+                self.assertFalse((home / "wrong").exists())
+                self.assertEqual(len(client.list(project=project.name)), 3)  # rejected after one trial
+                plain = client.run_command(["sh", "-c", "exit 0"], root=project, myce=cli, timeout=60)
+                self.assertTrue(plain.ok)
+                self.assertEqual(plain.files, {})
+                self.assertEqual(len(client.list(project=project.name)), 4)
+
     def test_run_entry_matches_cli_trip(self):
         # #1341: run_entry submits through myce run --entry (same source, key and
         # receipt), then waits, downloads, verifies and detaches on signals.
