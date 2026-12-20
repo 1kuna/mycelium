@@ -1055,7 +1055,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		w.refreshAfterLaunchFault(cause)
 	}
 	if err != nil {
-		if cause.Operation == "environment" {
+		if cause.ReservationSuperseded() {
+			log.Printf("worker: %v: %s: %s", a.ref, cause.DetailCode, cause.Reason)
+		} else if cause.Operation == "environment" {
 			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))
 		} else {
 			log.Printf("worker: %v: %s: %v", a.ref, cause.Code, err)
@@ -1192,9 +1194,11 @@ func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
 		}
 		w.mu.Lock()
 		if !confirmed || !w.setupPSIUntil.IsZero() {
-			a.refusedSequence = w.sample.Sequence
-			w.mu.Unlock()
-			return contract.ErrLaunchRAM
+			defer w.mu.Unlock()
+			if !confirmed {
+				return w.refuseRAMLocked(a, "timed out waiting for a paired RAM reading after memory pressure")
+			}
+			return w.refuseRAMLocked(a, "memory pressure did not clear on the confirmation reading")
 		}
 		break
 	}
@@ -1205,7 +1209,7 @@ func (w *worker) admitSetup(ctx context.Context, a *attempt) error {
 // Every launch subject to a final RAM check must also confirm a recent
 // pressure event while its supervisor is still suspended. Caller holds w.mu.
 func (w *worker) checksLaunchRAM(a *attempt) bool {
-	return w.cfg.Cluster != "" || w.sharedHost(a) || w.sharedCUDA(a)
+	return w.cfg.Cluster != "" || len(w.buildCleanup) != 0 || w.sharedHost(a) || w.sharedCUDA(a)
 }
 
 // Record calls this with custody on disk and the supervisor still suspended.
@@ -1226,17 +1230,25 @@ func (w *worker) sharedCUDA(a *attempt) bool {
 	})
 }
 
+func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
+	a.refusedSequence = w.sample.Sequence
+	cause := contract.ErrLaunchRAM.Cause
+	cause.Reason = reason
+	return &contract.CauseError{Cause: cause, Err: contract.ErrLaunchRAM}
+}
+
 func (w *worker) admitStartLocked(a *attempt) error {
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
 	}
 	// An unpaired pressure event can leave the last usable sequence unchanged.
 	if !w.setupPSIUntil.IsZero() {
-		a.refusedSequence = w.sample.Sequence
-		return contract.ErrLaunchRAM
+		return w.refuseRAMLocked(a, "memory pressure has not been cleared by a paired reading before launch")
 	}
 	planned := a.launch.PlannedOn
-	if !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
+	// A prewarm can enter cleanup without advancing the sample sequence.
+	buildRAM := w.cleanupRAMLocked()
+	if buildRAM == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
 		return nil
 	}
 	var running []contract.RunningAttempt
@@ -1247,10 +1259,9 @@ func (w *worker) admitStartLocked(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	sample := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB)
-	mv := contract.MachineView{Sample: sample, Running: running, Inventory: w.inventory}
-	if !plan.ReservationFits(&mv, lane.RAMPool, a.launch.Devices) {
-		a.refusedSequence = w.sample.Sequence
-		return contract.ErrLaunchRAM
+	mv := contract.MachineView{Sample: sample, Running: running, Inventory: w.inventory, BuildRAM: buildRAM}
+	if reason := plan.ReservationBlocker(&mv, lane.RAMPool, a.launch.Devices); reason != "" {
+		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
 }

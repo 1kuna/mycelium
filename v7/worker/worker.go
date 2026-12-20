@@ -1549,14 +1549,10 @@ func (w *worker) checkin() contract.Checkin {
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 	}
-	// An installer still exiting holds its permit through cleanup.
-	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, func(cleanup preparationCleanup) bool {
-		return cleanup.pending.Settled()
-	})
+	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = len(w.buildCleanup) > 0
 	c.Environments = maps.Clone(w.prepFailures)
 	for _, cleanup := range w.buildCleanup {
-		c.BuildRAM += cleanup.ram
 		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
 			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)
 	}

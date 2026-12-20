@@ -92,18 +92,32 @@ type holder struct {
 	releaseBy    time.Time // forecast for a recorded stop or one ordered this pass
 }
 
-// ReservationFits checks RAM for grants already held, including the one
-// about to launch. An exited peer has no commitment. Its bytes still count
+// ReservationBlocker returns an empty string if the held grants, including
+// the one about to launch, still fit. An exited peer's bytes still count
 // against measured free until the allocator returns them. The planner's
 // extra wait for a post-release reading applies only to new placements.
-func ReservationFits(mv *contract.MachineView, guestRAM string, devices []string) bool {
+func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []string) string {
 	m := accountMemory(mv)
 	ram := m.pools["ram"]
-	if ram == nil || m.startHeld || ram.slack < 0 || !m.heldCUDAFits(devices) {
-		return false
+	switch {
+	case ram == nil:
+		return "the worker has no host RAM reading"
+	case m.startHeld:
+		for _, p := range mv.Sample.Pools {
+			if p.BlocksStart() && p.FreeBytes <= p.AdmissionReserve() {
+				return "available RAM is at or below the launch reserve"
+			}
+		}
+		return "the operating system reports RAM pressure"
+	case ram.slack < 0:
+		return "host RAM reservations no longer fit above the launch reserve"
+	case !m.heldCUDAFits(devices):
+		return "shared CUDA reservations exceed immediately available RAM"
 	}
-	guest := m.pools[guestRAM]
-	return guestRAM == "" || guest != nil && guest.slack >= 0
+	if guest := m.pools[guestRAM]; guestRAM != "" && (guest == nil || guest.slack < 0) {
+		return "the guest RAM reading cannot confirm its reservations"
+	}
+	return ""
 }
 
 // accountMemory charges a single paired reading for placement and release.

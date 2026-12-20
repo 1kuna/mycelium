@@ -619,7 +619,7 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 	}
 	a := add(ref1, 44)
 	peer := add(contract.AttemptRef{Job: "peer", Attempt: 1}, 8)
-	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "shared CUDA") {
 		t.Fatalf("shared launch after loss of immediately free RAM: %v", err)
 	}
 	w.sample.Pools[0].ReclaimableBytes = 3 << 30
@@ -657,7 +657,24 @@ func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 		t.Fatalf("released job during builder cleanup: %v", err)
 	}
 	delete(w.attempts, builder.Ref)
+	// A canceled background install has no attempt to charge. It keeps
+	// its own reservation until both stop and exit have been confirmed.
+	killed, exited := make(chan struct{}), make(chan contract.Exit, 1)
+	w.buildCleanup = []preparationCleanup{{ram: 2 << 30, pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exited}}}
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
+		t.Fatalf("ignored background installer cleanup: %v", err)
+	}
+	w.sample.Pools[0].FreeBytes += 1 << 30
 	if err := w.admitStart(a); err != nil {
+		t.Fatalf("charged background cleanup twice: %v", err)
+	}
+	w.sample.Pools[0].FreeBytes -= 1 << 30
+	exited <- contract.Exit{Signaled: true}
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("released cleanup RAM before stop returned: %v", err)
+	}
+	close(killed)
+	if err := w.admitStart(a); err != nil || len(w.buildCleanup) != 0 {
 		t.Fatalf("reservation survived cleanup: %v", err)
 	}
 }
@@ -748,6 +765,12 @@ func TestQualificationPressure(t *testing.T) {
 					}
 				} else if len(runner.released) != 1 || !h.phase(ref1, contract.PhaseRefused)() {
 					t.Fatalf("check escaped RAM gate or stalled, released=%v", runner.released)
+				} else {
+					r := h.w.attempts[ref1].report()
+					want := map[string]string{"persistent": "pressure", "in flight": "pressure", "timeout": "timed out", "less room": "reserve"}[outcome]
+					if !r.Cause.ReservationSuperseded() || !strings.Contains(r.Cause.Reason, want) {
+						t.Fatalf("missing %q in refusal: %+v", want, r.Cause)
+					}
 				}
 			})
 		})
@@ -881,7 +904,7 @@ func TestReplicatedRAMDuringCustodySync(t *testing.T) {
 		h.cycle()
 		r, ok := h.report(ref1)
 		if writes < 2 || !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
-			r.Cause.Code != contract.CauseMemoryHeadroom || h.runner.count() != 0 {
+			r.Cause.Code != contract.CauseMemoryHeadroom || !strings.Contains(r.Cause.Reason, "pressure") || h.runner.count() != 0 {
 			t.Fatalf("released the supervisor under RAM pressure: %+v", r)
 		}
 	})
@@ -1115,8 +1138,14 @@ func TestReplicatedSampleOrder(t *testing.T) {
 		t.Fatal("re-evaluated the planned sample")
 	}
 	a.launch.PlannedOn.Session = "predecessor"
-	if h.w.admitStart(a) != contract.ErrLaunchRAM {
+	if err := h.w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
 		t.Fatal("a successor reused the predecessor's sample sequence")
+	}
+	delete(h.w.attempts, peer.Ref)
+	a.launch.PlannedOn.Session = h.w.session
+	h.w.buildCleanup = []preparationCleanup{{ram: peer.Expected["ram"], pending: &env.BuildCleanupPending{}}}
+	if !errors.Is(h.w.admitStart(a), contract.ErrLaunchRAM) {
+		t.Fatal("ignored new installer cleanup on the planned reading")
 	}
 }
 

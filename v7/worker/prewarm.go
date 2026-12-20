@@ -64,6 +64,21 @@ type preparationCleanup struct {
 	pending *env.BuildCleanupPending
 }
 
+// A canceled prewarm has no attempt to carry its reservation. Drop it
+// only after both stop and exit. Settled consumes the exit receipt, so
+// remove settled entries in the same critical section. Caller holds w.mu.
+func (w *worker) cleanupRAMLocked() uint64 {
+	var ram uint64
+	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, func(c preparationCleanup) bool {
+		if c.pending.Settled() {
+			return true
+		}
+		ram = contract.AddBytes(ram, c.ram)
+		return false
+	})
+	return ram
+}
+
 func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key string, pending *env.BuildCleanupPending, elapsed time.Duration, ram uint64) map[string]contract.EnvironmentPreparation {
 	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup,
 		Reason: "waiting for the isolated installer stop request to return"}

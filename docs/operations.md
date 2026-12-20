@@ -595,6 +595,13 @@ hold their permits until the stop returns and process-tree exit is confirmed.
 Outstanding grants, staging, foreground installs and prewarm share the
 window. A command frees its setup permit when it starts.
 
+If a grant returns with `reservation_superseded`, check the refusal reason
+in the attempt or worker log. It distinguishes a missing or late memory
+reading, operating system pressure, the RAM reserve, and reservations that
+no longer fit. Shared CUDA launches also need enough immediately free RAM.
+An installer that is still stopping keeps its RAM reservation through
+cleanup. A fresh reading lets the queue reconsider the job.
+
 Set `--setup-permits N` on worker install to use a fixed positive limit
 (`setup_permits` in the worker configuration). Reinstalls preserve the
 override. Drain before reducing a fixed limit and restart to apply it.
