@@ -42,16 +42,28 @@ class TurnProfile:
     def timing(self, cost, occupancy):
         # Older records only have token counts. Use the byte estimate for
         # comparing speeds, never to qualify or admit the request.
-        samples = defaultdict(list)
+        curves = defaultdict(list)
         prefill = {}
         for point in cost["warm"]:
             if point["occupancy"] != occupancy:
                 continue
             size = point.get("input_bytes", 4 * point["prompt_tokens"])
             if self.features.issubset(point["features"]):
-                samples[size].append(point)
+                curves[frozenset(point["features"])].append((size, point))
             if "prefill_us" in point:
                 prefill[size] = max(prefill.get(size, 0), point["prefill_us"])
+        # Prefer comparable probes on both sides of the request. An
+        # intervening schema or tool case can have a very different reply.
+        # Keep mixed neighbors when no single feature set spans the turn.
+        spanning = {features for features, rows in curves.items()
+                    if any(n <= self.input_bytes for n, _ in rows) and any(n >= self.input_bytes for n, _ in rows)}
+        fewest = min(map(len, spanning), default=None)
+        samples = defaultdict(list)
+        for features, rows in curves.items():
+            if spanning and (features not in spanning or len(features) != fewest):
+                continue
+            for size, point in rows:
+                samples[size].append(point)
         lower, upper, weight = _bracket(samples, self.input_bytes)
         left, features = self._at_length(samples[lower])
         if self.input_bytes > upper and max(prefill, default=0) > upper and all("prefill_us" in p for p in samples[upper]):

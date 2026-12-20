@@ -196,6 +196,18 @@ class ApprovedServingTests(unittest.TestCase):
         self.assertEqual(estimate(128), estimate(512))
         self.assertEqual(estimate(50000), estimate(32768))
         self.assertEqual(estimate(mid, 1)["low_us"], 500)
+        # A schema probe with almost the same bytes can have a much
+        # longer reply. It must not displace two comparable chat probes.
+        schema = sample(mid, 5000, features=["chat", "schema"], output_tokens=514)
+        cost["warm"].append(schema)
+        for extras in ([], ["stream"]):
+            small["features"] = large["features"] = ["chat", *extras]
+            schema["features"] = ["chat", *extras, "schema"]
+            self.assertEqual(estimate(mid), dict(first_us=500, low_us=650, high_us=850))
+            self.assertEqual(estimate(mid, None)["low_us"], 1400)
+            self.assertLess(estimate(mid + 1)["high_us"], 851)
+        cost["warm"].pop()
+        small["features"] = ["chat"]
         # A change in the measured feature mix can account for a timing gap.
         large["features"] = ["chat", "tools"]
         self.assertEqual(estimate(mid), estimate(32768))
