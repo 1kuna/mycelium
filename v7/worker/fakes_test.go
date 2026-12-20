@@ -52,6 +52,7 @@ type fakeAPI struct {
 	logs          []string
 	logBytes      map[contract.AttemptRef]int64
 	loseLogReply  bool
+	loseComplete  bool
 	stale         map[contract.AttemptRef]bool // Complete and logs refused as stale
 	// session is the one the queue holds this machine's attempts under, as
 	// core does: a new session takes over only when it names this one as
@@ -116,6 +117,10 @@ func (f *fakeAPI) Complete(_ context.Context, r contract.AttemptResult) error {
 	}
 	f.results = append(f.results, r)
 	f.ev.add("complete")
+	if f.loseComplete {
+		f.loseComplete = false
+		return errOffline
+	}
 	return nil
 }
 

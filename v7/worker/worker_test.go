@@ -2304,6 +2304,31 @@ func restartPrivateInstall(t *testing.T, stage string) {
 	}
 }
 
+func TestReleaseConfirmsResultAfterLostCompleteReply(t *testing.T) {
+	h := newHarness(t)
+	h.api.loseComplete = true
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	root := h.runner.spec(0).Dirs.Root
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+
+	// The check-in proves transfer before the next retry of Complete.
+	release := contract.Directive{Ref: ref1, Action: contract.ActRelease, ResultAccepted: true}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{release}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseReleased), true)
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("retained the accepted attempt's scratch: %v", err)
+	}
+	h.api.mu.Lock()
+	defer h.api.mu.Unlock()
+	if len(h.api.results) != 1 {
+		t.Fatalf("sent the accepted result %d times", len(h.api.results))
+	}
+}
+
 // A result settled before a restart is delivered by the next worker.
 func TestRestartDeliversSettledResult(t *testing.T) {
 	h := newHarness(t)

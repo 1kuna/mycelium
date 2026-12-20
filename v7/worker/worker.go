@@ -1777,7 +1777,10 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		case contract.ActRelease:
 			if a != nil {
 				a.discard = a.phase == contract.PhaseRefused || d.ResultAbandoned
-				if d.ResultAccepted && a.rec.PrivateData && a.dirs.Root != "" && (a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused) {
+				// Check-in can confirm the exact transfer before Complete's
+				// response reaches the worker, including after a restart.
+				terminal := a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused
+				if d.ResultAccepted && terminal && a.dirs.Root != "" && (a.rec.PrivateData || a.rec.Result != nil) {
 					a.settled = true
 				}
 				w.releaseLocked(a)
