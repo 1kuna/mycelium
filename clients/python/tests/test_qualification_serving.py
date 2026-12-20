@@ -1,8 +1,12 @@
 """Select and stage from sealed qualification grids without GPU or queue access."""
 from copy import deepcopy
+import importlib.util
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+if not importlib.util.find_spec("aiohttp"):
+    raise unittest.SkipTest("install the serving extra")
 
 import test_serving
 from mycelium.client import Client, _normalize

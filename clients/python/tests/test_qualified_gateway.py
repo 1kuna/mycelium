@@ -3,12 +3,16 @@ import asyncio
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from hashlib import sha256
+import importlib.util
 import json
 from pathlib import Path
 import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+if not importlib.util.find_spec("aiohttp"):
+    raise unittest.SkipTest("install the serving extra")
 
 from aiohttp import ClientPayloadError, WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer

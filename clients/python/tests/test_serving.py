@@ -90,6 +90,7 @@ def engine(origin):
                 access_log=None, shutdown_timeout=0.1)
 
 
+@unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class QualifiedEventsTests(unittest.TestCase):
     def test_valid_identity_precedes_output_across_all_chunk_boundaries(self):
         from mycelium.serving import InvalidEngineResponse, QualifiedEvents

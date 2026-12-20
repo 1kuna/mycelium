@@ -123,7 +123,7 @@ esac
         script = Path(__file__).resolve().with_name('gate-profile.sh')
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            for tool in ('git', 'uv'):
+            for tool in ('git', 'uv', 'python3.11'):
                 (root / tool).write_text('#!/bin/sh\nexit 0\n')
                 (root / tool).chmod(0o755)
             (root / 'go').write_text(
@@ -155,6 +155,12 @@ esac
             self.assertEqual(run.returncode, 7, run.stderr)
             self.assertFalse((root / 'gate-result.txt').exists())
             self.assertEqual((root / 'gate-failures.txt').read_text(), 'gate full execution: exit 7\n')
+            (root / 'python3.11').write_text('#!/bin/sh\nexit 9\n')
+            run = subprocess.run(['bash', str(script)], cwd=root,
+                                 env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 9, run.stderr)
+            self.assertEqual((root / 'gate-failures.txt').read_text(), 'gate full setup: exit 9\n')
 
     def test_missing_tools_are_reported_before_go_runs(self):
         script = Path(__file__).resolve().with_name('go-test-profile.sh')
