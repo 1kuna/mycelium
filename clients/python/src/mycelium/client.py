@@ -938,7 +938,9 @@ class Client:
                     inputs: Mapping[str, str | Path] | None = None, outputs: Sequence[str] = (),
                     references: Mapping[str, str | Path] | None = None,
                     root: str | Path | None = None, key: str | None = None,
-                    class_: str | None = None, wait: bool = True, out: str | Path | None = None,
+                    class_: str | None = None, deadline: str | None = None,
+                    priority: Literal["urgent", "normal", "low"] | None = None, preemptible: bool = False,
+                    wait: bool = True, out: str | Path | None = None,
                     timeout: float | None = None, check: bool = True,
                     myce: str | Path | None = None) -> EntryOutcome | dict[str, Any]:
         """Run an argv from a clean Git root with the CLI's portable command rules.
@@ -952,7 +954,9 @@ class Client:
         comparison keeps the report in EntryPreparationError.receipt.
 
         Set resumable=True only for commands that save and restore local
-        file checkpoints. Reference comparisons need fresh runs.
+        file checkpoints. Reference comparisons need fresh runs. For low
+        priority, allow restart with preemptible=True or use checkpoints.
+        deadline is an RFC3339 job deadline, distinct from the wait timeout.
 
         After preparation (including any trials), wait=False returns the job
         receipt. Otherwise wait for the final job with the given timeout and
@@ -980,6 +984,7 @@ class Client:
         for dest, local in (references or {}).items():
             flags += ["--reference", f"{dest}={local}"]
         return self._run_project(flags, args, root=root, inputs=inputs, key=key, class_=class_,
+                                 deadline=deadline, priority=priority, preemptible=preemptible,
                                  wait=wait, out=out, timeout=timeout, check=check, myce=myce,
                                  resolve=mode == "resolve", summary=summary)
 
@@ -987,7 +992,9 @@ class Client:
                   mode: Literal["run", "resolve"] = "run", summary: bool = False,
                   wait: bool = True, args: Sequence[str] = (),
                   inputs: Mapping[str, str | Path] | None = None, key: str | None = None,
-                  class_: str | None = None, root: str | Path | None = None,
+                  class_: str | None = None, deadline: str | None = None,
+                  priority: Literal["urgent", "normal", "low"] | None = None, preemptible: bool = False,
+                  root: str | Path | None = None,
                   adapter: str | Path | None = None, timeout: float | None = None,
                   check: bool = True, myce: str | Path | None = None,
                   notify: str | None = None) -> Any:
@@ -996,6 +1003,8 @@ class Client:
         mode="resolve" previews the entry with these inputs and arguments.
         It returns placement advice without uploading or starting a job.
         Add summary=True to group identical placement decisions.
+        Use priority to override the entry's level, preemptible=True to
+        allow restarting from scratch, and deadline for an RFC3339 job deadline.
 
         Submission is myce run --entry itself, so source freezing, the key,
         environment locks and the local receipt match the CLI exactly: the same
@@ -1022,11 +1031,14 @@ class Client:
         if name:
             flags += ["--entry", name]
         return self._run_project(flags, args, root=root, inputs=inputs, key=key, class_=class_,
+                                 deadline=deadline, priority=priority, preemptible=preemptible,
                                  wait=wait, out=out, timeout=timeout, check=check, myce=myce, notify=notify,
                                  resolve=mode == "resolve", summary=summary)
 
-    def _run_project(self, flags, args, *, root, inputs, key, class_, wait, out, timeout, check,
-                     myce, notify=None, resolve=False, summary=False):
+    def _run_project(self, flags, args, *, root, inputs, key, class_, deadline, priority, preemptible,
+                     wait, out, timeout, check, myce, notify=None, resolve=False, summary=False):
+        if not isinstance(preemptible, bool):
+            raise ValueError("preemptible needs a boolean")
         if summary and not resolve:
             raise ValueError("summary is for mode='resolve'")
         if resolve:
@@ -1056,6 +1068,12 @@ class Client:
             command += ["--key", key]
         if class_:
             command += ["--class", class_]
+        if deadline is not None:
+            command += ["--deadline", deadline]
+        if priority is not None:
+            command += ["--priority", priority]
+        if preemptible:
+            command += ["--preemptible"]
         if notify is not None:
             command += ["--notify", notify]
         elif wait or resolve:

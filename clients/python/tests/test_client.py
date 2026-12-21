@@ -817,14 +817,24 @@ else:
                 self.assertTrue(any("RAM" in t["reason"] for t in blocked.exception.receipt["targets"]))
                 with self.assertRaises(ValueError):
                     client.run_command(args, mode="qualify", summary=True, **options)
+                for mode in ("resolve", "qualify"):
+                    with self.assertRaises(EntryPreparationError) as unsafe:
+                        client.run_command(args, mode=mode, priority="low", wait=False, **options)
+                    refusal = unsafe.exception.receipt
+                    self.assertFalse(refusal["targets"])
+                    self.assertIn("--preemptible", refusal["findings"][0]["problem"])
                 self.assertEqual(client.list(project=project.name), [])
+                options.update(priority="low", preemptible=True)
                 outcome = client.run_command(args, mode="qualify", key="example", timeout=60, out=home / "out", **options)
                 self.assertTrue(outcome.ok)
+                self.assertEqual(outcome.job["spec"]["job_priority"], "low")
+                self.assertTrue(outcome.job["spec"]["preemptible"])
                 self.assertEqual(outcome.files["result"].read_bytes(), (home / "expected").read_bytes())
                 self.assertNotIn(directory, json.dumps(outcome.job["spec"]))
                 again = client.run_command(args, mode="qualify", key="example", wait=False, **options)
                 self.assertEqual(again["job_id"], outcome.job["id"])
                 cli_run = subprocess.run([str(cli), "run", "--verified", "--key", "example",
+                                          "--priority", "low", "--preemptible",
                                           "--needs", "{platform: cpu, cpu_cores: 1}", "--input", "number=../number",
                                           "--reference", "result=../expected", "--", *args],
                                          cwd=project, check=True, capture_output=True, text=True, timeout=60)
@@ -874,6 +884,9 @@ entries:
             client = Client(self.client.url, poll_interval=0.05)
             myce = self.root / "myce"
             opts = dict(root=project, myce=myce, args=["hello"], inputs={"sample": project / "source/README.txt"})
+            with self.assertRaises(EntryPreparationError) as unsafe:
+                client.run_entry(mode="resolve", summary=True, priority="low", **opts)
+            self.assertEqual(unsafe.exception.receipt["findings"][0]["field"], "job_priority")
             report = client.run_entry(mode="resolve", **opts)
             self.assertTrue(any(t["eligible"] for t in report["targets"]))
             summary = client.run_entry("write", mode="resolve", summary=True, **opts)
@@ -882,16 +895,18 @@ entries:
                 client.run_entry("write", mode="qualify", wait=False, **opts)
             self.assertEqual(client.list(project="python-entry"), [])
             self.assertFalse((project / ".mycelium/receipts").exists())
-            outcome = client.run_entry(out=project / "accepted", root=project, args=["hello"],
-                                       key="entry-ok", timeout=60, myce=myce)
+            deadline = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            entry = dict(root=project, args=["hello"], key="entry-ok", myce=myce, class_="deadline", deadline=deadline)
+            outcome = client.run_entry(out=project / "accepted", timeout=60, **entry)
             self.assertTrue(outcome.ok)
+            self.assertEqual(outcome.job["spec"]["deadline"], deadline)
             self.assertEqual(outcome.files["out/result.txt"].read_bytes(), b"hello\n")
             self.assertEqual(outcome.job["spec"]["authoring_origin"], "adapter")
             # The same key is the same job, whether through Python or the CLI.
-            again = client.run_entry(out=project / "again", root=project, args=["hello"],
-                                     key="entry-ok", wait=False, myce=myce)
+            again = client.run_entry(out=project / "again", wait=False, **entry)
             self.assertEqual(again["job_id"], outcome.job["id"])
-            cli = subprocess.run([str(myce), "run", "--queue", client.url, "--entry", "write", "--key", "entry-ok", "--", "hello"],
+            cli = subprocess.run([str(myce), "run", "--queue", client.url, "--entry", "write", "--key", "entry-ok",
+                                  "--class", "deadline", "--deadline", deadline, "--", "hello"],
                                  cwd=project, capture_output=True, text=True, timeout=60)
             self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
             self.assertEqual(json.loads(cli.stdout.splitlines()[-1])["job_id"], outcome.job["id"])

@@ -57,6 +57,42 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 	}
 }
 
+func TestResolveChecksSchedulingBeforeOfferingTargets(t *testing.T) {
+	ref := `"reference":{"answer":{"sha256":"` + strings.Repeat("a", 64) + `"}}`
+	for _, tc := range []struct {
+		spec  string
+		field string
+	}{
+		{`"class":"unknown"`, "class"},
+		{`"class":"batch","priority":"production"`, "class"},
+		{`"priority":"urgent"`, "priority"},
+		{`"job_priority":"unknown"`, "job_priority"},
+		{`"job_priority":"low"`, "job_priority"},
+		{`"job_priority":"low","advanced":{"preemptible":true}`, ""},
+		{`"job_priority":"low","advanced":{"resumable":true}`, "checkpoint"},
+		{`"job_priority":"low","advanced":{"resumable":true,"checkpoint":"local_files"}`, ""},
+		{`"advanced":{"resumable":true,"worker_data":"ephemeral"}`, "worker_data"},
+		{`"class":"production","outputs":{"answer":"results"},` + ref, "reference"},
+		{ref, "reference"},
+		{`"outputs":{"answer":"results"},"reference":{"answer":{}}`, "reference"},
+		{`"verified_only":true`, "verified_only"},
+	} {
+		body := []byte(`{"spec":{"needs":{"platform":{"required":["cpu"]}},` + tc.spec + `}}`)
+		out, err := Resolve(t.Context(), body, fleet())
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := out.(ResolveReport)
+		if tc.field == "" {
+			if len(r.Resolved) == 0 || len(r.Findings) != 0 {
+				t.Errorf("%s refused: %+v", tc.spec, r)
+			}
+		} else if len(r.Targets) != 0 || len(r.Findings) != 1 || r.Findings[0].Field != tc.field {
+			t.Errorf("%s: got %d targets and %+v", tc.spec, len(r.Targets), r.Findings)
+		}
+	}
+}
+
 func TestResolveIncludesFrozenInputsAndScratch(t *testing.T) {
 	v := fleet()
 	v.Machines = v.Machines[:1]
@@ -228,6 +264,7 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 	lane := &m.Inventory.Lanes[0]
 	spec := contract.Spec{
 		Needs:     contract.ResourceNeeds{Tools: []string{"cc"}},
+		Outputs:   map[string]string{"answer": "results"},
 		Reference: contract.FileManifest{"answer": {SHA256: strings.Repeat("a", 64)}},
 	}
 	resolve := func() ResolveTarget {
@@ -385,6 +422,7 @@ func TestPrivateEnvironmentSetup(t *testing.T) {
 	s := contract.Spec{Project: "p", WorkerData: contract.WorkerDataEphemeral,
 		Environment: contract.Environment{LockFile: "requirements.txt", Python: "3.12",
 			Files: map[string][]byte{"requirements.txt": []byte("--extra-index-url https://packages.example.org/simple\nidna==3.10\n")}},
+		Outputs:   map[string]string{"result": "results"},
 		Reference: contract.FileManifest{"result": {SHA256: strings.Repeat("d", 64)}}}
 	variants, err := Variants(s, nil)
 	if err != nil || len(variants) != 1 {
@@ -444,6 +482,7 @@ func TestVerifiedSetupCost(t *testing.T) {
 			Environment: contract.Environment{LockFile: "requirements.txt", Python: "3.12",
 				Files: map[string][]byte{"requirements.txt": []byte("idna==3.10 --hash=sha256:" + strings.Repeat("c", 64))}},
 			Files:     contract.FileManifest{".myce-source.tar": source, "data": data, "copy": data},
+			Outputs:   map[string]string{"result": "results"},
 			Reference: contract.FileManifest{"result": {SHA256: strings.Repeat("d", 64)}}}
 		if private {
 			s.WorkerData = contract.WorkerDataEphemeral
@@ -532,6 +571,7 @@ func verifiedCardCosts(t *testing.T, shared bool) {
 		Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 << 30, FreeBytes: 500 << 30, RoomBytes: 460 << 30, LentBytes: 960 << 30}}}
 	spec := contract.Spec{Project: "p", Class: "experiment", VerifiedOnly: true,
 		Needs:     contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 4, HostMemoryGB: 2},
+		Outputs:   map[string]string{"answer": "results"},
 		Reference: contract.FileManifest{"answer": {SHA256: strings.Repeat("a", 64)}}}
 	variants, err := Variants(spec, nil)
 	if err != nil {

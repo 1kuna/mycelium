@@ -212,6 +212,13 @@ Each group lists `machines`, a target string like `linux/arm64/cuda`,
 `eligible` and any `reason` or `resource_wait`. If no route is eligible,
 read the report in `EntryPreparationError.receipt`.
 
+Use the same scheduling options for preview and submission with either
+`run_command` or `run_entry`. For spare capacity, pass `priority="low"`
+and `preemptible=True` when restarting from scratch is safe. A job with
+tested checkpoint recovery can use low priority without allowing a fresh
+start. For an owner-set deadline, pass `class_="deadline"` and an RFC3339
+string in `deadline`. The separate `timeout` limits only the caller's wait.
+
 Check `report["discovery"]["inferred"].get("unstaged_reads", [])` in a
 full preview for source lines that may read a missing file. The summary
 includes the same hints in `notes`. Check for optional or generated data
@@ -243,7 +250,7 @@ print(outcome.files)  # {"model.bin": PosixPath(".../accepted/model.bin")}
 ```
 
 To check eligibility first, use `client.run_entry("train", mode="resolve", args=["--epochs", "3"], summary=True)`.
-Include the same `inputs` and `class_` you plan to run. The CLI equivalent
+Include the same inputs and scheduling options you plan to run. The CLI equivalent
 is `myce run --entry train --resolve --summary -- --epochs 3`. Both return
 placement advice without uploading files or submitting a job.
 

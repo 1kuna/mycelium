@@ -68,7 +68,7 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 
 func (q *Queue) preparePipeline(ctx context.Context, a *admission, id func(int) string) ([]*store.Job, contract.FileManifest, error) {
 	spec, notify := a.submitted, a.request.NotifyTarget
-	findings := []error{a.foldErr, a.keyErr, normalizeClass(&spec), validatePriority(contract.Spec{Preemptible: true}, cmp.Or(spec.JobPriority, "normal"))}
+	findings := []error{a.foldErr, a.keyErr, normalizeClass(&spec), contract.Spec{Preemptible: true}.ValidatePriority(cmp.Or(spec.JobPriority, "normal"))}
 	p := spec.Pipeline
 	if a.request.Replicas || a.request.QueueReplicas {
 		findings = append(findings, pipelineField("pipeline", "submit a task pipeline as an ordinary keyed job"))

@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"maps"
+	"path"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -97,6 +99,84 @@ func (s *Spec) FoldAdvanced(beside map[string]string) error {
 
 func foldErr(code, field, msg string) error {
 	return &APIError{Status: 400, Code: code, Field: field, Message: msg}
+}
+
+// NormalizeClass checks the legacy priority alias and fills the job class
+// identically for placement advice and admission.
+func (s *Spec) NormalizeClass() error {
+	legacy := []string{"production", "deadline", "experiment"}
+	if s.Priority != "" && !slices.Contains(legacy, s.Priority) {
+		return foldErr("job_priority_invalid", "priority", "priority must be production, deadline or experiment")
+	}
+	if s.Class != "" && s.Priority != "" && s.Class != s.Priority {
+		return foldErr("job_class_invalid", "class", "class and priority must agree")
+	}
+	s.Class = s.EffectiveClass()
+	classes := JobClasses()
+	if !slices.Contains(classes, s.Class) {
+		return foldErr("job_class_invalid", "class", "class must be one of "+strings.Join(classes, ", "))
+	}
+	if s.Priority == "" && slices.Contains(legacy, s.Class) {
+		s.Priority = s.Class
+	}
+	return nil
+}
+
+// ValidatePriority checks a requested level against the folded job's ability to yield.
+func (s Spec) ValidatePriority(level string) error {
+	if !ValidPriority(level) {
+		return foldErr("job_priority_invalid", "job_priority", "use urgent, normal or low")
+	}
+	if level == "low" && !s.Resumable && !s.Preemptible {
+		return foldErr("job_priority_invalid", "job_priority", "low work must yield immediately: declare tested resumable saves or allow restart from scratch with --preemptible at submission")
+	}
+	return nil
+}
+
+// ValidateReferences checks which jobs can use fresh reference trials and which outputs they cover.
+func (s *Spec) ValidateReferences() error {
+	var findings []error
+	extension := s.Extension != "" || s.ExtensionDigest != ""
+	if s.VerifiedOnly && len(s.Reference) == 0 {
+		findings = append(findings, foldErr("job_reference_invalid", "verified_only", "supply a reference for the result"))
+	}
+	if t := s.Trial; t != nil && (!ValidSHA(t.Scope) || !ValidSHA(t.Revision) || len(s.Reference) == 0 || s.VerifiedOnly ||
+		len(s.AllowedMachines) != 1 || len(s.Targets) != 1 || s.SubmissionKey == "") {
+		findings = append(findings, foldErr("job_reference_invalid", "trial", "use the identity from qualification for a keyed reference trial on one machine and target"))
+	}
+	if len(s.Reference) != 0 {
+		if extension || s.Execution != nil || s.After != nil || s.Pipeline != nil || s.FanOut != nil ||
+			len(s.Args) != 0 || len(s.SharedInputs) != 0 || len(s.ModelSnapshots) != 0 || s.Resumable || s.EffectiveClass() == "production" {
+			findings = append(findings, foldErr("job_reference_invalid", "reference", "use a single non-production command with frozen file inputs, or an adapter with native qualification and separate production approval"))
+		}
+		for name, ref := range s.Reference {
+			if !ref.Valid() || s.Outputs[name] == "" || !filepath.IsLocal(name) || strings.ContainsAny(name, "*?[") || path.Clean(name) != name {
+				findings = append(findings, foldErr("job_reference_invalid", "reference", "each reference must identify one declared output file by SHA-256 and size"))
+				break
+			}
+		}
+	}
+	return ValidationErrors(findings...)
+}
+
+// ValidateRecovery checks whether the job can keep checkpoints under its data policy.
+func (s *Spec) ValidateRecovery() error {
+	var findings []error
+	extension := s.Extension != "" || s.ExtensionDigest != ""
+	individual := s.Resumable && !extension && s.FanOut == nil && s.After == nil && s.WorkerData == ""
+	if !(individual && s.CheckpointPolicy == "local_files" || !individual && s.CheckpointPolicy == "") {
+		findings = append(findings, foldErr(CodeCheckpointPolicy, "checkpoint", "a resumable individual plain command declares advanced.checkpoint: local_files; other jobs declare no checkpoint"))
+	}
+	switch s.WorkerData {
+	case "":
+	case WorkerDataEphemeral:
+		if s.Resumable {
+			findings = append(findings, foldErr("job_worker_data_unsupported", "worker_data", "ephemeral worker data requires non-resumable work"))
+		}
+	default:
+		findings = append(findings, foldErr("job_worker_data_unsupported", "worker_data", "worker_data must be ephemeral"))
+	}
+	return ValidationErrors(findings...)
 }
 
 // ---- Input cache keys -------------------------------------------------------

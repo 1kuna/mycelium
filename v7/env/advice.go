@@ -89,6 +89,20 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	for _, in := range req.UnstagedInputs {
 		report.Findings = append(report.Findings, ResolveFinding{Field: "inputs." + in, Side: "submitter", Problem: "input is not readable here", Fix: "create the file or correct its path"})
 	}
+	if len(s.Reference) != 0 {
+		report.ReferenceChecked = true
+		report.TrialKeys = v.ToolChecks != nil
+	}
+	// Never offer a target or issue trial keys for choices admission refuses.
+	start := len(report.Findings)
+	for _, err := range []error{s.NormalizeClass(), s.ValidatePriority(cmp.Or(s.JobPriority, "normal")), s.ValidateReferences(), s.ValidateRecovery()} {
+		if err != nil {
+			report.Findings = append(report.Findings, finding(err))
+		}
+	}
+	if len(report.Findings) > start {
+		return report, nil
+	}
 	variants, err := Variants(s, extensionFor(s, req.Recipe, v))
 	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
@@ -108,11 +122,9 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	if v.Estimator != nil {
 		job.MemoryWork = s.MemoryRecipe()
 	}
-	if len(s.Reference) != 0 {
+	if report.ReferenceChecked {
 		job.Inputs = contract.InputKeys(s.Files, s.SharedInputs, s.ModelSnapshots)
 		job.PriceInputs = len(job.Inputs) > 0
-		report.ReferenceChecked = true
-		report.TrialKeys = v.ToolChecks != nil
 	}
 	for _, m := range v.Machines {
 		listed := false
@@ -311,6 +323,7 @@ func finding(err error) ResolveFinding {
 	f := ResolveFinding{Field: "spec", Side: "submitter", Problem: err.Error(), Fix: "correct the spec"}
 	var api *contract.APIError
 	if errors.As(err, &api) {
+		f.Field = cmp.Or(api.Field, f.Field)
 		f.Problem = api.Code + ": " + api.Message
 	}
 	return f

@@ -21,7 +21,6 @@ import (
 var (
 	keyPattern   = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	piecePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	priorities   = []string{"production", "deadline", "experiment"}
 	platforms    = []string{"cuda", "xpu", "metal", "cpu", "fake"}
 )
 
@@ -684,7 +683,7 @@ func prepare(s contract.Spec) (contract.Spec, error) {
 	classErr := normalizeClass(&s)
 	var priorityErr error
 	if s.JobPriority != "" {
-		priorityErr = validatePriority(s, s.JobPriority)
+		priorityErr = s.ValidatePriority(s.JobPriority)
 	}
 	return s, contract.ValidationErrors(classErr, priorityErr, validate(s))
 }
@@ -693,45 +692,13 @@ func normalizeClass(s *contract.Spec) error {
 	if strings.TrimSpace(s.Project) == "" || strings.Contains(s.Project, "/") {
 		return fieldErr("job_project_invalid", "project", "project is required and cannot contain a slash")
 	}
-	if s.Priority != "" && !slices.Contains(priorities, s.Priority) {
-		return fieldErr("job_priority_invalid", "priority", "priority must be production, deadline or experiment")
-	}
-	if s.Class != "" && s.Priority != "" && s.Class != s.Priority {
-		return fieldErr("job_class_invalid", "class", "class and priority must agree")
-	}
-	s.Class = s.EffectiveClass()
-	classes := contract.JobClasses()
-	if !slices.Contains(classes, s.Class) {
-		return fieldErr("job_class_invalid", "class", "class must be one of "+strings.Join(classes, ", "))
-	}
-	if s.Priority == "" && slices.Contains(priorities, s.Class) {
-		s.Priority = s.Class
-	}
-	return nil
+	return s.NormalizeClass()
 }
 
 func validate(s contract.Spec) error {
 	var findings []error
 	extension := s.Extension != "" || s.ExtensionDigest != ""
-	if s.VerifiedOnly && len(s.Reference) == 0 {
-		findings = append(findings, fieldErr("job_reference_invalid", "verified_only", "supply a reference for the result"))
-	}
-	if t := s.Trial; t != nil && (!contract.ValidSHA(t.Scope) || !contract.ValidSHA(t.Revision) || len(s.Reference) == 0 || s.VerifiedOnly ||
-		len(s.AllowedMachines) != 1 || len(s.Targets) != 1 || s.SubmissionKey == "") {
-		findings = append(findings, fieldErr("job_reference_invalid", "trial", "use the identity from qualification for a keyed reference trial on one machine and target"))
-	}
-	if len(s.Reference) != 0 {
-		if extension || s.Execution != nil || s.After != nil || s.Pipeline != nil || s.FanOut != nil ||
-			len(s.Args) != 0 || len(s.SharedInputs) != 0 || len(s.ModelSnapshots) != 0 || s.Resumable || s.EffectiveClass() == "production" {
-			findings = append(findings, fieldErr("job_reference_invalid", "reference", "use a single non-production command with frozen file inputs, or an adapter with native qualification and separate production approval"))
-		}
-		for name, ref := range s.Reference {
-			if !ref.Valid() || s.Outputs[name] == "" || !filepath.IsLocal(name) || strings.ContainsAny(name, "*?[") || path.Clean(name) != name {
-				findings = append(findings, fieldErr("job_reference_invalid", "reference", "each reference must identify one declared output file by SHA-256 and size"))
-				break
-			}
-		}
-	}
+	findings = append(findings, s.ValidateReferences())
 	hasRun, hasExec := len(s.Run.Command) > 0, s.Execution != nil && len(s.Execution.Main.Command) > 0
 	if hasRun && hasExec || !hasRun && !hasExec && !extension {
 		findings = append(findings, fieldErr("job_execution_invalid", "run", "run or execution must describe one command"))
@@ -754,19 +721,7 @@ func validate(s contract.Spec) error {
 	default:
 		findings = append(findings, fieldErr("job_execution_invalid", "isolation", "isolation must be sandboxed, ci or unsandboxed"))
 	}
-	individual := s.Resumable && !extension && s.FanOut == nil && s.After == nil && s.WorkerData == ""
-	if !(individual && s.CheckpointPolicy == "local_files" || !individual && s.CheckpointPolicy == "") {
-		findings = append(findings, fieldErr(contract.CodeCheckpointPolicy, "checkpoint", "a resumable individual plain command declares advanced.checkpoint: local_files; other jobs declare no checkpoint"))
-	}
-	switch s.WorkerData {
-	case "":
-	case contract.WorkerDataEphemeral:
-		if s.Resumable {
-			findings = append(findings, fieldErr("job_worker_data_unsupported", "worker_data", "ephemeral worker data requires non-resumable work"))
-		}
-	default:
-		findings = append(findings, fieldErr("job_worker_data_unsupported", "worker_data", "worker_data must be ephemeral"))
-	}
+	findings = append(findings, s.ValidateRecovery())
 	p := s.Needs.Platform
 	for _, name := range append(slices.Clone(p.Required), p.Preferred...) {
 		if !slices.Contains(platforms, name) {

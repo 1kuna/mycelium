@@ -107,6 +107,10 @@ class AuthoringOriginTests(unittest.TestCase):
                 client.run_command(args, mode="repeat", myce="myce")
             with self.assertRaisesRegex(ValueError, "resumable"):
                 client.run_command(args, resumable="false", myce="myce")
+            with self.assertRaisesRegex(ValueError, "preemptible"):
+                client.run_command(args, preemptible="false", myce="myce")
+            with self.assertRaisesRegex(ValueError, "preemptible"):
+                client.run_entry("example", mode="resolve", preemptible=1, myce="myce")
             with self.assertRaisesRegex(ValueError, "installed authority"):
                 Client(token="explicit").run_command(args, myce="myce")
             with self.assertRaisesRegex(ValueError, "out="):
@@ -126,6 +130,9 @@ class AuthoringOriginTests(unittest.TestCase):
             flags = command[:command.index("--")]
             self.assertIn("--verified", flags)
             self.assertNotIn("--resumable", flags)
+            self.assertNotIn("--preemptible", flags)
+            self.assertNotIn("--priority", flags)
+            self.assertNotIn("--deadline", flags)
             self.assertNotIn("--qualify", flags)
             self.assertIn(str(Path("config").absolute()), flags)
             self.assertNotIn("--queue", flags)  # An explicit queue drops the installed certificate pin.
