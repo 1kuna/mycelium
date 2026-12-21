@@ -22,7 +22,7 @@ from .serving import (
     ADMISSION_HEADER, COMPLETION_TOKENS, REQUEST_SECONDS, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand,
     allocation, answer_turn, authorize, check_cutover, current_job,
     configure_relay, control_workflow, drain_engines, error, expired_workflow, handle_errors, maintain, residency,
-    stage, targets, unavailable, workflow_routes,
+    released, stage, targets, unavailable, workflow_routes,
 )
 
 
@@ -431,7 +431,7 @@ class QualifiedGateway:
                 current = current_job(self.client, children[0])
                 if current is not None and (current["id"] != children[0] or current["state"] not in TERMINAL):
                     raise ValueError("qualified engine journal has no current queue parent")
-                state.forget(key)
+                state.forget(key, pending=() if released(children[0], current) else children)
                 return card
             if reply.get("id") != parent or children != [accepted_child(reply, job, key)]:
                 raise ValueError("qualified engine journal disagrees with the queue parent")

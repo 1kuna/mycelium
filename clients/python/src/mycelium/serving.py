@@ -201,16 +201,35 @@ def cancel_child(client, child):
         return ()
 
 
+def released(job, current):
+    if current is None:  # expired
+        return True
+    if current.get("id") != job:
+        return False
+    if ack := current.get("cancellation"):
+        # The queue aggregates all attempts, including any replica children.
+        return ack.get("job_id") == job and not pending_release(ack)
+    # An engine can exit without receiving a cancellation. Terminal state
+    # ends admission, but the last attempt and every copy must let go.
+    return (current.get("state") in TERMINAL and not current.get("fan_out")
+            and (current.get("attempt") == 0 or current.get("release_confirmed") is True)
+            and all(c.get("release_confirmed") is True for c in current.get("copies") or ()))
+
+
 def outstanding(client, jobs):
-    # Re-read accepted cancellations without issuing another stop. A
-    # parent's acknowledgement includes all attempts of every replica.
     pending = set()
     for job in jobs:
         current = current_job(client, job)
-        if current is not None:
-            ack = current.get("cancellation") or {}
-            if current.get("id") != job or ack.get("job_id") != job or pending_release(ack):
-                pending.add(job)
+        if released(job, current):
+            continue
+        # Cancelling an already terminal parent can return pending without
+        # adding a cancellation field to its subsequent public projection.
+        children = (current.get("fan_out") or {}).get("children")
+        if (current.get("id") == job and current.get("state") in TERMINAL
+                and not current.get("cancellation") and children
+                and all(released(child, current_job(client, child)) for child in children)):
+            continue
+        pending.add(job)
     return pending
 
 
@@ -951,7 +970,8 @@ class Gateway:
                     if job is None or (job["id"] == key and job["state"] in TERMINAL)} - self.live().keys()
         if not finished:
             return
-        self.state.forget(children=finished)
+        pending = {key for key, job in zip(missing, jobs) if key in finished and not released(key, job)}
+        self.state.forget(children=finished, pending=pending)
         self.published.difference_update(finished)
         for child in finished:
             self.loading.pop(child, None)

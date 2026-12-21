@@ -312,6 +312,24 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             check_cutover(self.args.state_file, self.client, "consumer", qualified=False)
             self.client.cancel.assert_called_once_with("child-1")
 
+    async def test_disconnected_terminal_job_needs_release_evidence(self):
+        from mycelium.serving import check_cutover
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            pool, = gateway.pools()
+            job = self.jobs["child-1"]
+            ack = dict(job_id=job["id"], will_not_run=True, release="pending")
+            job.update(state="cancelled", cancellation=ack)
+            await pool.remove_finished()
+            self.assertFalse(pool.published)
+        async with self.server():
+            with self.assertRaisesRegex(ValueError, "drain.*qualified"):
+                check_cutover(self.args.state_file, self.client, "consumer", qualified=False)
+            ack["release"] = "confirmed"
+            check_cutover(self.args.state_file, self.client, "consumer", qualified=False)
+            self.client.cancel.assert_not_called()
+
     def test_legacy_key_release_must_settle_before_switch(self):
         from mycelium.serving import PoolState
 
@@ -323,7 +341,14 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         state.recover(self.client)
         with self.assertRaisesRegex(ValueError, "drain.*legacy"):
             QualifiedGateway(self.client, self.args, "caller")
-        receipt.update(release="confirmed")
+        # A terminal parent that was already finished at cancellation
+        # reports its children, even when it has no cancellation field.
+        self.parents["parent-1"] = dict(id="parent-1", state="failed", fan_out=dict(children=["finished"]))
+        copy = dict(release_confirmed=False)
+        self.jobs["finished"] = dict(id="finished", spec={}, state="failed", release_confirmed=True, copies=[copy])
+        with self.assertRaisesRegex(ValueError, "drain.*legacy"):
+            QualifiedGateway(self.client, self.args, "caller")
+        copy.update(release_confirmed=True)
         QualifiedGateway(self.client, self.args, "caller")
         self.client.cancel_submission.assert_called_once_with("consumer", "interrupted")
 
