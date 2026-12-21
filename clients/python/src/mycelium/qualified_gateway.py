@@ -16,7 +16,7 @@ from .client import APIError, ModelNotLoadedError, TERMINAL, _WAIT_BATCH_SIZE, _
 from .gguf import Refusal
 from .performance import EngineBacklog, TurnProfile, earliest_finish, prompt_bytes
 from .qualification import QualificationStore, WorkerReportPending, _execution, _parse, _sha, digest
-from .qualification_gguf import MEASURED_OPTIONS, image_input
+from .qualification_gguf import MEASURED_OPTIONS, VisionUnavailable, image_decoder, image_input
 from .relay import TURN_REFUSALS, output_limit, timeout
 from .serving import (
     ADMISSION_HEADER, COMPLETION_TOKENS, REQUEST_SECONDS, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand,
@@ -228,6 +228,8 @@ def turn_profile(body):
     features = {"chat"}
     try:
         image = image_input(body["messages"])
+    except VisionUnavailable as exc:
+        raise Refusal(422, "vision_unavailable", str(exc)) from None
     except ValueError as exc:
         raise Refusal(422, "unsupported_feature", str(exc)) from None
     if image:
@@ -523,6 +525,13 @@ class QualifiedGateway:
     async def models(self, request):
         authorize(request, self.token)
         models = await asyncio.to_thread(self.store.serving_catalog, self.scope)
+        # The qualification runner and the serving gateway can be separate installations.
+        if any("max_image_pixels" in p for m in models.values() for p in m["coverage"]):
+            try:
+                await asyncio.to_thread(image_decoder)
+            except VisionUnavailable:
+                for info in models.values():
+                    info["coverage"] = [p for p in info["coverage"] if "max_image_pixels" not in p]
         return web.json_response({"object": "list", "data": [
             dict(id=model, object="model", owned_by="mycelium", **info) for model, info in sorted(models.items())]})
 

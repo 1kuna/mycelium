@@ -217,6 +217,11 @@ together with the other requested features, and that the width times height
 fits `max_image_pixels`. The whole request must fit the 8 MiB body limit.
 Use the same endpoint, model ID and total context as for text.
 
+Install the Python `vision` extra on both the gateway and the qualification
+runner. A gateway without an image decoder omits image coverage from
+`GET /v1/models` and returns HTTP 422 `vision_unavailable` before loading
+an engine for an image request. Text requests still work.
+
 ```python
 import base64
 

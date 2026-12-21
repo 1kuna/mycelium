@@ -455,6 +455,15 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             coverage, = [p for p in reader["coverage"] if "image-png" in p["features"]]
             self.assertEqual(coverage["max_image_pixels"], 64 * 24)
             image = dict(model="Reader", context=1106, messages=messages)
+            # A separate qualification runner can have Pillow when the gateway doesn't.
+            with patch.dict("sys.modules", PIL=None):
+                refused = await self.chat(http, **image)
+                self.assertEqual(refused.status, 422)
+                self.assertEqual((await refused.json())["error"]["code"], "vision_unavailable")
+                catalog = await (await http.get("/v1/models", headers=AUTH)).json()
+                text = next(m for m in catalog["data"] if m["id"] == "Reader")
+                self.assertEqual(text["coverage"], [p for p in reader["coverage"] if "max_image_pixels" not in p])
+                self.assertTrue(text["coverage"])
             self.assertEqual((await self.chat(http, messages=messages)).status, 422)
             for refused in (fixture.photo("12345", "jpeg"), fixture.photo("12345", size=(65, 24)),
                             messages * 2, [dict(messages[0], role="assistant")]):

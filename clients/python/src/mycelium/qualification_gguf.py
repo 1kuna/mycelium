@@ -122,6 +122,18 @@ def verify_encodings(manifest, artifacts):
     return origin
 
 
+class VisionUnavailable(ValueError):
+    """The operator or gateway cannot inspect image inputs on this host."""
+
+
+def image_decoder():
+    try:
+        from PIL import Image
+    except (ImportError, OSError):
+        raise VisionUnavailable("install the vision extra on the gateway and qualification runner") from None
+    return Image
+
+
 def image_input(messages, *, references=None):
     """Inspect one inline still image. Never open a caller-supplied path or URL."""
     image = None
@@ -145,10 +157,7 @@ def image_input(messages, *, references=None):
             fmt = {"data:image/png;base64": "png", "data:image/jpeg;base64": "jpeg"}.get(prefix)
             if not fmt or not data:
                 raise ValueError("supply PNG or JPEG as a base64 data URL")
-            try:
-                from PIL import Image
-            except ImportError:
-                raise ValueError("install the vision extra on the gateway and qualification runner") from None
+            Image = image_decoder()
             try:
                 with Image.open(BytesIO(base64.b64decode(data, validate=True)), formats=(fmt.upper(),)) as im:
                     if (getattr(im, "is_animated", False)

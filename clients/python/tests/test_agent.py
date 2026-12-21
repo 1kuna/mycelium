@@ -69,8 +69,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 if len(self.scope_ids) == 1:
                     return web.Response(status=503, headers={"Retry-After": "1", "X-Mycelium-Admission": "waiting"})
             self.calls.append((request.headers.get("X-Mycelium-Resident-Only"), payload))
-            if self.status == 409 and self.conflict:
-                return web.json_response({"error": self.conflict}, status=409)
+            if self.status in (409, 422) and self.conflict:
+                return web.json_response({"error": self.conflict}, status=self.status)
             if self.status != 200:
                 return web.Response(status=self.status, headers={"Location": "/redirect"})
             if payload.get("stream"):
@@ -644,7 +644,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaisesRegex(ValueError, "8192 tokens"):
                         async with scope.chat(messages, context=262144):
                             self.fail("exceeded the approved window")
-                self.assertEqual(len(self.calls), 4)
+                self.status = 422
+                self.conflict = dict(code="vision_unavailable", message="private engine diagnostics")
+                with self.assertRaisesRegex(ValueError, "vision extra.*gateway") as refused:
+                    async with scope.chat(messages, context=262144):
+                        self.fail("gateway lacks the image decoder")
+                self.assertNotIn("private", str(refused.exception))
+                self.assertEqual(len(self.calls), 5)
                 deferred = scope.chat(messages, context=262144)
             self.assertEqual(self.leases, ["POST", "DELETE"])
             with self.assertRaisesRegex(RuntimeError, "closed or expired"):
@@ -654,7 +660,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, "expired"):
                     async with deferred:
                         self.fail("request crossed into a new workflow")
-            self.assertEqual(len(self.calls), 4)
+            self.assertEqual(len(self.calls), 5)
 
     async def test_workflow_shares_only_inflight_discovery(self):
         from mycelium.workflow import Workflow

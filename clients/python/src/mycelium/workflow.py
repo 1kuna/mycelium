@@ -259,6 +259,8 @@ async def complete(client, payload, workflow=None, *, lease=None):
                 raise ValueError("Allocation changed. Retry to refresh readiness.")
             if reply.status == 422:
                 code = (await reply.json())["error"]["code"]
+                if code == "vision_unavailable":
+                    raise ValueError("Install the vision extra on the gateway to use image input.")
                 if code in {"context_overflow", "context_too_large"}:
                     raise ValueError("Check the approved context, rendered prompt and output limit.")
                 raise ValueError("The qualified engine does not support this turn's options.")
