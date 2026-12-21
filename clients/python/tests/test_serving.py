@@ -812,8 +812,12 @@ class QualificationTests(unittest.TestCase):
                 launch["allocation"]["machine"] = machine
                 launch["allocation"]["devices"] = launch["sidecar"]["devices"] = [device]
                 launch["sidecar"].update(machine=machine, exec_us=100 + i * 20, ready_us=200 + i * 20)
+                # Split the requested total between the worker charge and
+                # the shards in this launch. A one-byte breach must fail.
+                charged = peak_bytes - sum(ref["size_bytes"] for name, ref in launch["sidecar"]["files"].items()
+                                           if name.endswith(".gguf"))
                 engines.append(dict(launch=launch, staging_us=50, launch_rss_bytes=1 << 20,
-                                    peak_bytes=dict(ram=peak_bytes), finished_at="finished"))
+                                    peak_bytes=dict(ram=charged), finished_at="finished"))
             competitor = None
             if compute:
                 competitor = dict(allocation=dict(job=f"compete-{repeat}", machine=machine, devices=[]),
@@ -1048,6 +1052,14 @@ class QualificationTests(unittest.TestCase):
         record["report"]["limits"] = limits
         job = _serving_job("fixture", self.manifest, self.candidate, record, group["engines"][0]["launch"])
         self.assertEqual(job["needs"]["min_host_memory_gb"], .5)
+        # Three target shards and a draft can be resident alongside
+        # accelerator pages which appear only in the worker counter.
+        with patch.dict(group["engines"][0]["peak_bytes"], ram=1 << 29):
+            _, peak = _peaks(group, self.hardware, policy)
+            self.assertEqual(peak["combined_bytes"], (1 << 29) + 400)
+        with (patch.dict(group["engines"][0]["peak_bytes"], ram=(1 << 30) - 399),
+              self.assertRaisesRegex(ValueError, "per-job")):
+            _peaks(group, self.hardware, policy)
         with (patch.dict(group["engines"][0], launch_rss_bytes=3 << 28),
               patch.dict(batch, process_rss_bytes=[100, 100], simultaneous_rss_bytes=200)):
             total, peak = _peaks(group, self.hardware, policy)

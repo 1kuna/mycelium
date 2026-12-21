@@ -82,10 +82,11 @@ The plan supplies the following inputs.
   `budget`. Both memory maps give `combined_bytes` on unified hardware,
   or `host_bytes` and `device_bytes` on discrete hardware. Each engine
   reserves its limits during the trial. On unified hardware, the runner
-  takes the largest of each job's queue peak, sampled resident memory
-  and the sum of the lifetime peaks of the launcher, engine and control
-  command. This covers mapped weights and transient allocations in the
-  single-process engine. Budget the competing CPU job's whole reservation
+  reserves the worker peak plus the pinned target and draft file sizes.
+  Clean mappings may coexist with GPU allocations missing from RSS.
+  Raise this floor to cover both sampled residency and the sum of the
+  lifetime peaks of the launcher, single-process engine and control
+  command. Budget the competing CPU job's whole reservation
   (up to 1 GiB). Only engine jobs set the serving minimum. Pin the suite and
   policy in the manifest with `mycelium.qualification.digest`.
 

@@ -489,6 +489,21 @@ def _check_overlap(batch):
             raise ValueError("lost parallelism or prefill/decode overlap")
 
 
+def _unified_peak(receipt, sampled, limit):
+    charged = receipt["peak_bytes"]["ram"]
+    if "launch" not in receipt:
+        # The competing CPU job has no witnessed launcher. Budget its
+        # whole reservation even if it peaks between samples.
+        return max(charged, sampled, min(_COMPUTE_BYTES, limit))
+    _positive(receipt, "launch_rss_bytes")
+    # Unified worker counters can include nonresident GPU allocations and
+    # omit clean file pages. Cover every verified target and draft mapping
+    # alongside the worker charge, even if no sample caught them together.
+    files = receipt["launch"]["sidecar"]["files"]
+    mapped = sum(ref["size_bytes"] for name, ref in files.items() if name.startswith(("target/", "draft/")))
+    return max(charged + mapped, sampled, receipt["launch_rss_bytes"])
+
+
 def _peaks(group, hardware, policy):
     """Enforce the shared budget at release and when reopening sealed evidence."""
     memory = _memory_fields(hardware)
@@ -508,21 +523,12 @@ def _peaks(group, hardware, policy):
     for receipt, rss in zip(receipts, resident, strict=True):
         allocation = receipt.get("launch", receipt)["allocation"]
         pools = receipt["peak_bytes"]
-        if hardware["layout"] == "unified":
-            if receipt is competitor:
-                # The competing CPU job has no witnessed launcher. Budget
-                # its whole reservation even if it peaks between samples.
-                rss = max(rss, min(_COMPUTE_BYTES, policy["limits"]["combined_bytes"]))
-            else:
-                _positive(receipt, "launch_rss_bytes")
-                rss = max(rss, receipt["launch_rss_bytes"])
         for pool in ["ram", *allocation["devices"]] if len(memory) > 1 else ["ram"]:
             field = memory[0] if pool == "ram" else "device_bytes"
             _positive(pools, pool)
-            # A unified worker's physical footprint can omit clean mapped
-            # weights. RSS overlaps that charge and belongs to this job only.
-            peak = max(pools[pool], rss) if field == "combined_bytes" else pools[pool]
-            if peak > policy["limits"][field]:
+            limit = policy["limits"][field]
+            peak = _unified_peak(receipt, rss, limit) if field == "combined_bytes" else pools[pool]
+            if peak > limit:
                 raise ValueError("peak exceeds per-job envelope")
             total[field] += peak
             if receipt is not competitor:
