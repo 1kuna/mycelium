@@ -57,6 +57,7 @@ func applyPriority(spec *contract.Spec, o contract.Overrides) {
 func run(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "run")
 	portable := f.Bool("portable", false, "run committed Git source with its native tools and project lock")
+	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	resolve := f.Bool("resolve", false, "check a portable project command against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
@@ -155,6 +156,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if len(references) != 0 || *verified {
 		*portable = true
 	}
+	if *resumable && !*portable {
+		return fail(exitUsage, "use --portable --resumable for a checkpoint-aware project command, or set advanced.resumable and advanced.checkpoint in the adapter")
+	}
 	if *portable && (*adapter != "" || *entry != "" || *name != "" || f.NArg() == 0) {
 		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter, --entry or --name")
 	}
@@ -197,7 +201,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		// the same bytes and never own the final submission receipt.
 		verifiedRun := *verified || *qualify && *outDir != ""
 		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project, References: references,
-			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun,
+			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
 			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Discovery: &author.Discovery{}}
 		getClient := sync.OnceValues(a.client)
 		var checked contract.WorkKey

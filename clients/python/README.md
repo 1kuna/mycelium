@@ -321,6 +321,11 @@ Python (`python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)'`).
 
 ## Resumable commands
 
+For a portable command that already restores its progress, use
+`client.run_command(["python", "train.py"], resumable=True)`. This selects
+the same local file checkpoints as `myce init --resumable`. Test a restore
+first. Use a separate fresh run for reference comparisons.
+
 ```python
 from mycelium import Checkpoint, StopSignal
 

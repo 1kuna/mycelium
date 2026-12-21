@@ -83,6 +83,7 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 type PortableOptions struct {
 	References          map[string]string
 	VerifiedOnly        bool
+	Resumable           bool
 	Qualify             bool
 	BeforePublish       func(contract.Submission) error
 	Command, Outputs    []string
@@ -98,6 +99,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	command := cmd.Command
 	if len(command) == 0 {
 		return contract.Submission{}, nil, refusal(64, "--portable requires a command")
+	}
+	if cmd.Resumable && len(cmd.References) != 0 {
+		return contract.Submission{}, nil, refusal(64, "--reference needs a fresh run on each target. Use a separate non-resumable fixture for comparison")
 	}
 	root, err := os.Getwd()
 	if err != nil {
@@ -115,9 +119,13 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	tool := commandTool(ctx, root, command[0])
-	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs, Lock: commandLock(root, tool)})
+	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs,
+		Lock: commandLock(root, tool), Resumable: cmd.Resumable})
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+"; use myce init for explicit settings")
+	}
+	if err := e.fold(); err != nil {
+		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
 	if cmd.Project == "" {
 		cmd.Project = inferred

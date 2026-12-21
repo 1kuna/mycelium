@@ -933,7 +933,7 @@ class Client:
 
     def run_command(self, args: Sequence[str], *,
                     mode: Literal["run", "resolve", "verified", "qualify"] = "run",
-                    summary: bool = False,
+                    summary: bool = False, resumable: bool = False,
                     needs: Mapping[str, Any] | None = None,
                     inputs: Mapping[str, str | Path] | None = None, outputs: Sequence[str] = (),
                     references: Mapping[str, str | Path] | None = None,
@@ -951,6 +951,9 @@ class Client:
         names to local files and implies those outputs. A failed preview or
         comparison keeps the report in EntryPreparationError.receipt.
 
+        Set resumable=True only for commands that save and restore local
+        file checkpoints. Reference comparisons need fresh runs.
+
         After preparation (including any trials), wait=False returns the job
         receipt. Otherwise wait for the final job with the given timeout and
         verify its outputs in out. Recovery and errors match run_entry.
@@ -961,9 +964,13 @@ class Client:
             raise ValueError("mode must be run, resolve, verified or qualify")
         if summary and mode != "resolve":
             raise ValueError("summary is for mode='resolve'")
+        if not isinstance(resumable, bool):
+            raise ValueError("resumable needs a boolean")
         if mode != "resolve" and wait and (outputs or references) and out is None:
             raise ValueError("run_command needs out=DIR to download outputs when wait=True")
         flags = ["--portable"]
+        if resumable:
+            flags += ["--resumable"]
         if mode == "resolve":
             flags += ["--resolve"]
             if summary:

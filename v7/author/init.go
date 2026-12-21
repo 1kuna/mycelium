@@ -44,12 +44,9 @@ func Init(dir string, o InitOptions) error {
 		Outputs     map[string]string `yaml:"outputs,omitempty"`
 		Advanced    *advanced         `yaml:"advanced,omitempty,flow"`
 	}
-	value := initEntry{Run: initRun{e.Run.Command}, Outputs: e.Outputs}
+	value := initEntry{Run: initRun{e.Run.Command}, Outputs: e.Outputs, Advanced: e.Advanced}
 	if e.Environment.LockFile != "" {
 		value.Environment = &e.Environment
-	}
-	if o.Resumable {
-		value.Advanced = &advanced{Resumable: true, CheckpointPolicy: "local_files"}
 	}
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
@@ -117,6 +114,9 @@ func discoverCommand(dir string, o InitOptions) (entry, string, error) {
 	var e entry
 	e.Run.Command = command
 	e.Outputs = outputs
+	if o.Resumable {
+		e.Advanced = &advanced{Resumable: true, CheckpointPolicy: "local_files"}
+	}
 	if env != nil {
 		e.Environment = *env
 	}

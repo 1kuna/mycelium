@@ -84,7 +84,7 @@ class AuthoringOriginTests(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 1, stdout=json.dumps(report, indent=2),
                                                            stderr="no eligible target\n")
             with self.assertRaises(EntryPreparationError) as refused:
-                client.run_command(args, mode="resolve", needs=needs, inputs={"example": "a b"},
+                client.run_command(args, mode="resolve", needs=needs, resumable=True, inputs={"example": "a b"},
                                    outputs=["answer"], myce="myce")
             self.assertEqual(refused.exception.receipt, report)
             self.assertEqual(refused.exception.reason, "no eligible target")
@@ -92,6 +92,7 @@ class AuthoringOriginTests(unittest.TestCase):
             flags = command[:command.index("--")]
             self.assertEqual(command[len(flags) + 1:], args)
             self.assertIn("--resolve", flags)
+            self.assertIn("--resumable", flags)
             self.assertNotIn("--qualify", flags)
             self.assertNotIn("fixture", command)
             self.assertEqual(json.loads(flags[flags.index("--needs") + 1]), needs)
@@ -104,6 +105,8 @@ class AuthoringOriginTests(unittest.TestCase):
                     client.run_command(invalid, myce="myce")
             with self.assertRaises(ValueError):
                 client.run_command(args, mode="repeat", myce="myce")
+            with self.assertRaisesRegex(ValueError, "resumable"):
+                client.run_command(args, resumable="false", myce="myce")
             with self.assertRaisesRegex(ValueError, "installed authority"):
                 Client(token="explicit").run_command(args, myce="myce")
             with self.assertRaisesRegex(ValueError, "out="):
@@ -122,6 +125,7 @@ class AuthoringOriginTests(unittest.TestCase):
             command = run.call_args.args[0]
             flags = command[:command.index("--")]
             self.assertIn("--verified", flags)
+            self.assertNotIn("--resumable", flags)
             self.assertNotIn("--qualify", flags)
             self.assertIn(str(Path("config").absolute()), flags)
             self.assertNotIn("--queue", flags)  # An explicit queue drops the installed certificate pin.

@@ -993,7 +993,7 @@ fs.readFile('a' + name, cb)
 	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--input", "analysis/data=measure.py", "--", "python3", "analysis"); code != 0 {
 		t.Fatalf("disjoint input: %d %s", code, diagnostic)
 	}
-	out, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--needs", resources, "--", "python3", "measure.py")
+	out, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--resumable", "--priority", "low", "--needs", resources, "--", "python3", "measure.py")
 	var report struct{ Discovery author.Discovery }
 	if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
 		!slices.Equal(report.Discovery.Observed.Files, []string{"measure.py"}) || !slices.Equal(report.Discovery.Inferred.Imports, []string{"math"}) {
@@ -1007,7 +1007,7 @@ fs.readFile('a' + name, cb)
 		t.Fatalf("preview: %v %s", err, body)
 	}
 	run := func() (string, string, int) {
-		return runCLI(t, url, "", "run", "--portable", "--needs", resources, "--id-only", "--", "python3", "measure.py")
+		return runCLI(t, url, "", "run", "--portable", "--resumable", "--priority", "low", "--needs", resources, "--id-only", "--", "python3", "measure.py")
 	}
 	for range 2 {
 		if out, diagnostic, code := run(); code != 0 || out != jobID+"\n" {
@@ -1018,6 +1018,9 @@ fs.readFile('a' + name, cb)
 	submitted := f.jobs[jobID].Spec
 	f.mu.Unlock()
 	for _, spec := range []contract.Spec{*preview.Spec, submitted} {
+		if !spec.Resumable || spec.CheckpointPolicy != "local_files" || spec.JobPriority != "low" || spec.Preemptible {
+			t.Fatalf("lost checkpoint or restart policy: %+v", spec)
+		}
 		n := spec.Needs
 		if !slices.Equal(n.Platform.Required, []string{"cuda", "xpu"}) || n.MinCPUCores != 3 || n.HostMemoryGB != 8 ||
 			n.MinDeviceMemoryGB != 16 || !slices.Equal(n.Tools, []string{"tar", "python3"}) || spec.Disk == nil || spec.Disk.MinScratchBytes != 2048 {
@@ -1026,6 +1029,15 @@ fs.readFile('a' + name, cb)
 	}
 	if preview.Spec.SubmissionKey != submitted.SubmissionKey {
 		t.Fatal("preview and submission keys differ")
+	}
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--needs", resources, "--key", submitted.SubmissionKey, "--", "python3", "measure.py"); code != 65 || !strings.Contains(diagnostic, "submission_key_conflict") {
+		t.Fatalf("replayed checkpoint job as an ordinary command: %d %q", code, diagnostic)
+	}
+	for _, args := range [][]string{{"--resumable"}, {"--resumable", "--reference", "result=measure.py"}} {
+		cmd := append(append([]string{"run"}, args...), "--", "python3", "measure.py")
+		if _, _, code := runCLI(t, url, "", cmd...); code != 64 {
+			t.Fatalf("accepted incompatible checkpoint request %v: %d", args, code)
+		}
 	}
 	for _, tc := range []struct {
 		args, files, imports []string
