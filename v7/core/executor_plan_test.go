@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/internal/paged"
@@ -521,17 +522,37 @@ func TestCommandReferencePlacement(t *testing.T) {
 		Success: true, Released: true, Outputs: s.Reference}
 	_, _, err := workerCommand(t, r, command.Complete, result, 2)
 	must(t, err)
+	// The client resolves again immediately after the terminal reply,
+	// including on a new leader with no warm planner projection.
+	resolve := func(want string) {
+		t.Helper()
+		clock := contract.NewFakeClock(time.Unix(0, workerChoices(r, 2).Clock))
+		view, err := readMember(t, &env{clock: clock}, r).View(t.Context())
+		must(t, err)
+		data, err := json.Marshal(map[string]contract.Spec{"spec": s})
+		must(t, err)
+		out, err := environment.Resolve(t.Context(), data, view)
+		must(t, err)
+		targets := out.(environment.ResolveReport).Targets
+		if len(targets) != 1 || targets[0].Comparison != want {
+			t.Fatalf("resolve after a committed comparison: want %s, got %+v", want, targets)
+		}
+	}
+	resolve("matched")
 	r = planCopy(t, r)
+	resolve("matched")
 	s.VerifiedOnly = true
 	c.Inventory.ToolVersions = map[string]string{"cc": "changed", "nvcc": "other"}
 	if p := submit(); len(p.Starts) != 0 {
 		t.Fatal("replacement compiler inherited a comparison")
 	}
+	resolve("unverified")
 	c.Inventory.ToolVersions = map[string]string{"cc": "first", "nvcc": "changed"}
 	report()
 	if p := replayPlan(t, r, 2); len(p.Starts) != 1 {
 		t.Fatalf("unrelated tool change lost reference evidence on restored member: %+v", p.Reasons)
 	}
+	resolve("matched")
 	c.Staged = report().Offers
 	next := find(report(), contract.ActStart)
 	if next == nil {
@@ -551,6 +572,7 @@ func TestCommandReferencePlacement(t *testing.T) {
 	if p := submit(); len(p.Starts) != 0 {
 		t.Fatalf("member forgot the tool change across a restart: %+v", p.Starts)
 	}
+	resolve("unverified")
 }
 
 func TestCommandPlanning(t *testing.T) {

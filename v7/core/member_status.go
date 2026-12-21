@@ -26,7 +26,7 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 		return out, ctx.Err()
 	}
 	err = m.bulkRead(ctx, func(v *paged.View) error {
-		q, err := m.projection(v)
+		q, _, err := m.projection(v, true)
 		if err != nil {
 			return err
 		}
@@ -48,7 +48,7 @@ func (m *Member) IdleRelease(ctx context.Context, engines []contract.IdleEngine)
 	var out contract.IdleRelease
 	var base paged.Root
 	err := m.bulkRead(ctx, func(v *paged.View) error {
-		q, err := m.projection(v)
+		q, _, err := m.projection(v, true)
 		if err != nil {
 			return err
 		}
@@ -64,16 +64,11 @@ func (m *Member) IdleRelease(ctx context.Context, engines []contract.IdleEngine)
 
 func (m *Member) PreviewReplicas(ctx context.Context, request contract.ReplicaPreviewRequest) (out contract.ReplicaPreview, err error) {
 	err = m.bulkRead(ctx, func(v *paged.View) error {
-		f, err := m.choices(v.Root().Term, 0)
+		view, state, err := m.projection(v, true)
 		if err != nil {
 			return err
 		}
-		f.Term = v.Root().Term
-		state, err := m.exec.plannerAt(v, f.Term, true)
-		if err != nil {
-			return err
-		}
-		q, _, _ := m.exec.controlPlanImage(state, f)
+		q := view.Queue
 		if err := m.exec.extensions.read(v, q); err != nil {
 			return err
 		}

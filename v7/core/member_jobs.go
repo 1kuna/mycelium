@@ -23,20 +23,23 @@ import (
 
 // Project from one immutable generation, including retained jobs and
 // attempts. Only the private image is locked by the shared reply builders.
-func (m *Member) projection(v *paged.View) (queueView, error) {
+func (m *Member) projection(v *paged.View, placement bool) (queueView, *plannerState, error) {
 	f, err := m.choices(v.Root().Term, 0)
 	if err != nil {
-		return queueView{}, err
+		return queueView{}, nil, err
 	}
 	// Samples carry the term of the decision that wrote them; a view reads
 	// them at its own committed term, or every machine looks silent.
 	f.Term = v.Root().Term
-	q, _, _, err := m.exec.planImage(v, f)
+	// Resolve and idle handback need the same committed observations as
+	// placement, even without a warm projection. A job lookup does not.
+	state, err := m.exec.plannerAt(v, f.Term, placement)
 	if err != nil {
-		return queueView{}, err
+		return queueView{}, nil, err
 	}
+	q, _, _ := m.exec.controlPlanImage(state, f)
 	q.cfg.Portability = environment.JobPortability
-	return queueView{Queue: q, pin: v, finished: &m.exec.finished}, nil
+	return queueView{Queue: q, pin: v, finished: &m.exec.finished}, state, nil
 }
 
 func resolveJob(v *paged.View, id string) (string, error) {
@@ -128,7 +131,7 @@ func (q queueView) jobAttempts(id string, visit func(*store.Attempt) error) erro
 }
 
 func (m *Member) jobAt(v *paged.View, id string) (contract.Job, error) {
-	q, err := m.projection(v)
+	q, _, err := m.projection(v, false)
 	if err != nil {
 		return contract.Job{}, err
 	}
