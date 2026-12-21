@@ -824,9 +824,13 @@ class QualificationTests(unittest.TestCase):
                 suite[name].append(case)
         policy = dict(limits=dict(combined_bytes=1 << 30), budget=dict(combined_bytes=4 << 30),
                       replicas=2, compute=True)
+        screening = []
+        if self.manifest["target"]["processors"]:
+            screening.append(dict(messages=self.photo("45632"), expected="45632"))
+            policy["screening"] = digest(screening)
         self.manifest.update(suite=digest(suite), policy=digest(policy))
         return dict(trial="grid", timeout=60, project="fixture", hardware=self.hardware, suite=suite, policy=policy,
-                    inventory="host", machine="worker", devices=["card"])
+                    inventory="host", machine="worker", devices=["card"], **({"screening": screening} if screening else {}))
 
     def test_permanent_binding_and_trial_identity(self):
         from mycelium.qualification import digest
@@ -932,13 +936,32 @@ class QualificationTests(unittest.TestCase):
             case["expected"] = "same"
         self.manifest["suite"] = digest(plan["suite"])
         with self.assertRaisesRegex(ValueError, "distinct"):
+            check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, plan["screening"])
+        plan = self.plan()
+        case = plan["suite"]["ocr"][0]
+        with self.assertRaisesRegex(ValueError, "screening"):
             check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware)
+        reworded = self.photo("45632")
+        reworded[0]["content"][-1]["text"] = "Read the number."
+        for change in (dict(expected="45632"), dict(messages=self.photo("45632")), dict(messages=reworded)):
+            with patch.dict(case, change), self.assertRaisesRegex(ValueError, "held out"):
+                self.manifest["suite"] = digest(plan["suite"])
+                check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, plan["screening"])
+        disclosed = [dict(role="system", content="Reply with " + case["expected"]), *case["messages"]]
+        for change in (dict(messages=disclosed), dict(logit_bias={"22": 100})):
+            with patch.dict(case, change), self.assertRaisesRegex(ValueError, "OCR|feature set"):
+                self.manifest["suite"] = digest(plan["suite"])
+                check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, plan["screening"])
+        plan = self.plan()
+        with self.assertRaisesRegex(ValueError, "screening"):
+            check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, [])
         record = self.reopen().read(self.grid_recipe())
         group = record["receipt"]["rounds"][0]
         launch = group["engines"][0]["launch"]["sidecar"]
         self.assertEqual(launch["argv"][launch["argv"].index("--mmproj") + 1], "processor/vision.gguf")
         self.assertEqual(record["report"]["limits"]["combined_bytes"], 1 << 30)
         self.assertNotIn("data:image/", json.dumps(record))
+        self.assertNotIn('"45632"', json.dumps(record))
         with patch.dict(launch["files"]["processor/vision.gguf"], sha256=digest("other")):
             with self.assertRaisesRegex(ValueError, "processor"):
                 validate_grid(record)

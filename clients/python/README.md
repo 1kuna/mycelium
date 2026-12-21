@@ -61,7 +61,14 @@ Alongside the six text workloads, add an OCR workload for each supported
 format and option combination. For example, a 448 × 160 PNG case has
 `"image_format": "png"` and `"image_pixels": 71680` in its token bucket.
 Use at least two distinct images and exact transcripts, one per concurrent
-sequence, with `finish` set to `stop`. The native chat input counter, prefill
+sequence, with `finish` set to `stop`. Keep the answer out of the prompt
+and omit tools, constrained output and logit bias. Include every example used to choose
+settings, even failed probes, in the private plan's `screening` list. Give
+each example's `messages` and, for OCR, its `expected` text. Use an empty
+list if no screening was done. Pin `digest(screening)` in `policy.screening`.
+The runner checks for overlapping prompts, decoded images and OCR answers
+before staging. Only the digest goes into the recorded policy. Text-only
+plans can use the same split. The native chat input counter, prefill
 and reported usage must match the declared prompt length. The gateway
 accepts one [inline image](../../docs/services.md#qualified-image-input)
 within the measured pixel count.

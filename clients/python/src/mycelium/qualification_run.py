@@ -18,7 +18,7 @@ from .client import Client
 from .performance import summarize
 from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _artifact_pins, _canonical, _custody_launch,
                             _design_cells, _execution, _fields, _match, _memory_fields, _memory_needs, _parse, _positive,
-                            _queue_peaks, _verify_launch, digest, parse_manifest, sidecar_command)
+                            _queue_peaks, _sha, _verify_launch, digest, parse_manifest, sidecar_command)
 from .qualification_gguf import Engine, check_counts, check_phases, check_suite, micros
 
 
@@ -539,6 +539,8 @@ def _peaks(group, hardware, policy):
 
 def _aggregate(manifest, candidate, hardware, policy, rounds):
     grid = manifest["workloads"]
+    if manifest["target"]["processors"] or "screening" in policy:
+        _sha(policy.get("screening"))
     _design_cells(grid, candidate["window"])
     memory = _memory_fields(hardware)
     ids = set()
@@ -624,7 +626,7 @@ def qualify(store, manifest, plan):
     hardware, policy = plan["hardware"], plan["policy"]
     _execution(hardware)
     _positive(plan, "timeout")
-    _fields(policy, "limits budget replicas compute")
+    _fields(policy, "limits budget replicas compute" + (" screening" if "screening" in policy else ""))
     _positive(policy, "replicas")
     if type(policy["compute"]) is not bool or not isinstance(plan["trial"], str) or not plan["trial"].strip():
         raise ValueError("declare competing compute and a distinct trial")
@@ -649,7 +651,7 @@ def qualify(store, manifest, plan):
 
     for candidate in candidates:
         _design_cells(manifest["workloads"], candidate["window"])
-        check_suite(manifest, candidate, plan["suite"], policy, hardware)
+        check_suite(manifest, candidate, plan["suite"], policy, hardware, plan.get("screening"))
         sidecar_command(manifest, candidate, backend=hardware["backend"])
         trials[digest(candidate)] = []
     if len(trials) != len(candidates):

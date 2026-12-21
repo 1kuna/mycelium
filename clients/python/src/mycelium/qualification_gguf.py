@@ -79,7 +79,24 @@ def _features(case, image_format=None):
     return features
 
 
-def check_suite(manifest, candidate, suite, policy, hardware):
+def _ocr_label(case):
+    label = case.get("expected")
+    if not isinstance(label, str) or not label.strip():
+        raise ValueError("OCR requires reference text")
+    return label.strip().casefold()
+
+
+def _ocr_prompt(messages):
+    # Check the text seen by the model, without searching the base64 image.
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str):
+            yield content
+        elif isinstance(content, list):
+            yield from (part["text"] for part in content if part["type"] == "text")
+
+
+def check_suite(manifest, candidate, suite, policy, hardware, screening=None):
     if candidate["engine"]["adapter"] != "gguf-v1" or candidate["engine"]["source"] != "llama.cpp":
         raise ValueError("unsupported engine adapter")
     if (hardware["backend"] not in BACKENDS
@@ -92,6 +109,17 @@ def check_suite(manifest, candidate, suite, policy, hardware):
         raise ValueError("reference suite differs from grid")
     if bool(manifest["target"]["processors"]) != any("image_format" in b for b in grid.values()):
         raise ValueError("a vision projector requires measured OCR coverage")
+    # The operator's private plan includes all screening examples, even
+    # failures. The immutable policy keeps only the digest of that set.
+    screened, pilot_images, pilot_labels = set(), set(), set()
+    if screening is not None or "screening" in policy or manifest["target"]["processors"]:
+        if not isinstance(screening, list):
+            raise ValueError("declare the screening cases used for tuning")
+        _match("screening", digest(screening), policy.get("screening"))
+        for pilot in screening:
+            screened.add(digest(pilot["messages"]))
+            if image_input(pilot["messages"], references=pilot_images):
+                pilot_labels.add(_ocr_label(pilot))
     positions = set()
     for name, cases in suite.items():
         bucket = grid[name]
@@ -106,14 +134,17 @@ def check_suite(manifest, candidate, suite, policy, hardware):
         labels = set()
         images = set()
         for case in cases:
+            if screened and digest(case["messages"]) in screened:
+                raise ValueError("qualification prompts must be held out from screening")
             image = image_input(case["messages"], references=images)
             if image or "image_format" in bucket:
                 if image != (bucket.get("image_format"), bucket.get("image_pixels")):
                     raise ValueError("image differs from the declared workload")
-                label = case["expected"]
-                if (case["finish"] != "stop" or not isinstance(label, str) or not label.strip()
-                        or case.get("retrieval") or case.get("response_format")):
-                    raise ValueError("OCR requires exact reference text and a natural stop")
+                label = _ocr_label(case)
+                if (case["finish"] != "stop" or case.get("retrieval") or case.get("response_format")
+                        or case.get("tools") or case.get("logit_bias")
+                        or any(label in text.casefold() for text in _ocr_prompt(case["messages"]))):
+                    raise ValueError("OCR requires independent reference text and a natural stop")
                 labels.add(label)
             if case["finish"] not in ("stop", "length", "tool_calls"):
                 raise ValueError("unknown stop condition")
@@ -142,6 +173,8 @@ def check_suite(manifest, candidate, suite, policy, hardware):
                 positions.add(position)
         if "image_format" in bucket and min(len(labels), len(images)) < max(2, len(cases)):
             raise ValueError("OCR requires distinct images and reference text")
+        if labels & pilot_labels or images & pilot_images:
+            raise ValueError("OCR images and answers must be held out from screening")
     if positions != {"start", "middle", "end"}:
         raise ValueError("missing boundary retrieval coverage")
 
