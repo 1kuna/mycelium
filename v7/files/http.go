@@ -21,6 +21,7 @@ const (
 	tusVersion   = "1.0.0"
 	tusContent   = "application/offset+octet-stream"
 	verifiedHead = "X-Myce-Verified-Upload" // a final PATCH names the digest it placed
+	joinUpload   = "X-Myce-Join-Upload"     // wait for a live writer before reading a competing body
 	jsonLimit    = 8 * mib
 )
 
@@ -382,11 +383,11 @@ func (s *Store) uploadRestoring(sha string) bool {
 
 // Recheck after acquiring the writer in case the maintenance pass discovered
 // this legacy digest while the request was waiting for an older writer.
-func (s *Store) acquireUpload(ctx context.Context, sha string) (context.Context, func(), error) {
+func (s *Store) acquireUpload(r *http.Request, sha string) (context.Context, func(), error) {
 	if s.uploadRestoring(sha) {
 		return nil, nil, unavailable()
 	}
-	ctx, release, err := s.acquire(ctx, sha)
+	ctx, release, err := s.acquire(r.Context(), sha, r.Header.Get(joinUpload) == "1")
 	if err == nil && s.uploadRestoring(sha) {
 		release()
 		return nil, nil, unavailable()
@@ -411,20 +412,21 @@ func declared(r *http.Request) (contract.FileRef, bool) {
 }
 
 // create opens a session. Bytes already stored need no session; the client
-// confirms them with HEAD on the blob. Creating takes over the session from
-// any older request, so the offset a following HEAD reports is settled.
+// confirms them with HEAD on the blob. Advertise cooperative uploads so
+// pinned clients can defer their PATCH body until the first store read.
 func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 	ref, ok := declared(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	_, release, err := s.acquireUpload(r.Context(), ref.SHA256)
+	_, release, err := s.acquireUpload(r, ref.SHA256)
 	if err != nil {
 		writeFailure(w, err)
 		return
 	}
 	defer release()
+	w.Header().Set(joinUpload, "1")
 	w.Header().Set("Location", uploadsPath+ref.SHA256)
 	if ok, err := s.presentLocal(ref.SHA256, ref.SizeBytes); err != nil || ok {
 		if err != nil {
@@ -458,7 +460,7 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	ctx, release, err := s.acquireUpload(r.Context(), sha)
+	ctx, release, err := s.acquireUpload(r, sha)
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -479,6 +481,14 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 	}
 	if st.Offset < st.Size {
 		before := st.Offset
+		body := io.Reader(r.Body)
+		if r.Header.Get(joinUpload) == "1" {
+			// A joiner doesn't cancel this request. Retire an abandoned
+			// sender on read inactivity, never on total transfer time.
+			watched, tick, stop := watchProgress(ctx, maxRetransmit)
+			defer stop()
+			ctx, body = watched, &ticker{r: body, tick: tick}
+		}
 		// A takeover has to wake a blocked body read. Join the interrupt
 		// before writing headers, even when the last bytes arrived in time.
 		cut := make(chan struct{})
@@ -486,7 +496,7 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 			defer close(cut)
 			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 		})
-		st, err = s.appendUpload(st, r.Body)
+		st, err = s.appendUpload(st, body)
 		if !stop() {
 			<-cut
 			// In HTTP/1 the deadline can cancel the connection context,

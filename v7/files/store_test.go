@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -241,6 +243,64 @@ func TestUploadTakeoverRetiresInterruptedConnection(t *testing.T) {
 		t.Fatalf("interrupted PATCH: %s, Connection %q", res.Status, res.Header.Get("Connection"))
 	}
 	readBlob(t, q.store, ref, string(data))
+}
+
+type uploadRecorder struct {
+	*httptest.ResponseRecorder
+	body *io.PipeReader
+}
+
+func (w uploadRecorder) SetReadDeadline(time.Time) error { return w.body.Close() }
+
+func TestJoiningUploadWaitsForProgressThenResumesStalledPrefix(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
+		t.Fatal(res.Status)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		body, sender := io.Pipe()
+		defer sender.Close()
+		w := uploadRecorder{httptest.NewRecorder(), body}
+		req := httptest.NewRequest(http.MethodPatch, uploadsPath+ref.SHA256, body)
+		req.Header.Set("Tus-Resumable", tusVersion)
+		req.Header.Set("Upload-Offset", "0")
+		req.Header.Set("Content-Type", tusContent)
+		req.Header.Set(joinUpload, "1")
+		go q.store.Handler().ServeHTTP(w, req)
+		synctest.Wait()
+		// The transfer outlives the inactivity window. A second sender
+		// must neither take it over nor strand it after the last byte.
+		next := make(chan int64, 1)
+		go func() {
+			_, release, err := q.store.acquire(t.Context(), ref.SHA256, true)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer release()
+			st, err := q.store.readUpload(ref.SHA256)
+			if err != nil {
+				t.Error(err)
+			}
+			next <- st.Offset
+		}()
+		for i := 0; i < 2; i++ {
+			time.Sleep(3 * maxRetransmit / 4)
+			if _, err := sender.Write(data[i*100 : (i+1)*100]); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		if offset := <-next; offset != 200 {
+			t.Fatalf("resumed at %d", offset)
+		}
+		synctest.Wait()
+		if w.Code != http.StatusRequestTimeout {
+			t.Fatalf("stalled sender: %d", w.Code)
+		}
+	})
 }
 
 func rawRequest(t *testing.T, q *queueSide, method, path string, body []byte, headers map[string]string) *http.Response {

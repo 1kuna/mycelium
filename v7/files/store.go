@@ -932,8 +932,8 @@ func (s *Store) finishUpload(st uploadState) error {
 func (s *Store) expireUploads(before time.Time) {
 	states, _ := s.uploads()
 	for _, st := range states {
-		_, release, ok := s.tryWriter(context.Background(), st.SHA256)
-		if !ok {
+		_, release, busy := s.tryWriter(context.Background(), st.SHA256, false)
+		if busy != nil {
 			continue
 		}
 		path := s.statePath(st.SHA256)
@@ -946,24 +946,22 @@ func (s *Store) expireUploads(before time.Time) {
 
 // ---- Writers ----------------------------------------------------------------
 
-// writer is the one request allowed to change a session. A newer request
-// for the same session takes over: the older one is cancelled (its stalled
-// body read is cut), records the bytes it received, and gives way.
+// Only one request can change a session. Cooperative senders share that
+// writer until it finishes or stalls. Other senders retain tus takeover.
 type writer struct {
+	join   bool
 	cancel context.CancelFunc
 	done   chan struct{}
 }
 
-// acquire waits until this request owns the session and returns a context
-// that a later request cancels to take over, and the release.
-func (s *Store) tryWriter(ctx context.Context, sha string) (context.Context, func(), bool) {
+func (s *Store) tryWriter(ctx context.Context, sha string, join bool) (context.Context, func(), *writer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.writers[sha] != nil {
-		return nil, nil, false
+	if active := s.writers[sha]; active != nil {
+		return nil, nil, active
 	}
 	wctx, cancel := context.WithCancel(ctx)
-	w := &writer{cancel: cancel, done: make(chan struct{})}
+	w := &writer{join: join, cancel: cancel, done: make(chan struct{})}
 	s.writers[sha] = w
 	return wctx, func() {
 		cancel()
@@ -971,21 +969,18 @@ func (s *Store) tryWriter(ctx context.Context, sha string) (context.Context, fun
 		delete(s.writers, sha)
 		s.mu.Unlock()
 		close(w.done)
-	}, true
+	}, nil
 }
 
-func (s *Store) acquire(ctx context.Context, sha string) (context.Context, func(), error) {
+func (s *Store) acquire(ctx context.Context, sha string, join bool) (context.Context, func(), error) {
 	for {
-		if wctx, release, ok := s.tryWriter(ctx, sha); ok {
+		wctx, release, w := s.tryWriter(ctx, sha, join)
+		if w == nil {
 			return wctx, release, nil
 		}
-		s.mu.Lock()
-		w := s.writers[sha]
-		s.mu.Unlock()
-		if w == nil {
-			continue
+		if !join || !w.join {
+			w.cancel()
 		}
-		w.cancel()
 		select {
 		case <-w.done:
 		case <-ctx.Done():

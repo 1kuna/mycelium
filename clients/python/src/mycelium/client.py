@@ -580,6 +580,8 @@ class Client:
             if policy == "upload":
                 if error.status == 409:
                     return error.code == "file_upload_offset_mismatch"
+                if error.status == 408 and error.code == "file_upload_interrupted":
+                    return True
                 return error.status in {408, 429, 500, 502, 503, 504} and error.code in {
                     None, "", "request_failed", "queue_stopping", "client_rate_limited",
                     "observation_shed_control_pressure"}
@@ -1147,6 +1149,8 @@ class Client:
         if project:
             claim = self._call("POST", "/api/files/input-claims", {"project": project, "class": class_, "file": ref})
             headers["X-Myce-Input-Claim"] = claim["id"]
+        if pinned:
+            headers["X-Myce-Join-Upload"] = "1"
         def verified_blob():
             with request("HEAD", "/api/files/blobs/" + ref["sha256"], headers=headers) as response:
                 if (response.headers.get("Content-Length") != str(size) or
@@ -1163,8 +1167,8 @@ class Client:
             with request("POST", "/api/files/uploads/", b"", headers={
                     **headers, "Upload-Length": str(size),
                     "Upload-Metadata": "sha256 " + base64.b64encode(ref["sha256"].encode()).decode()
-                    + ",purpose " + base64.b64encode(b"job-input").decode()}):
-                pass
+                    + ",purpose " + base64.b64encode(b"job-input").decode()}) as response:
+                join = pinned and response.headers.get("X-Myce-Join-Upload") == "1"
             # A lost final acknowledgement may already have published the blob.
             try:
                 return verified_blob()
@@ -1190,6 +1194,7 @@ class Client:
                 last_body_read = self._clock.monotonic()
             body = _UploadBody(read, length, body_progress)
             with request("PATCH", endpoint, body, {
+                    **({"Expect": "100-continue"} if join and length else {}),
                     **headers, "Content-Type": "application/offset+octet-stream",
                     "Content-Length": str(length), "Upload-Offset": str(offset)}) as response:
                 if body.remaining or int(response.headers["Upload-Offset"]) != size:
@@ -1221,6 +1226,12 @@ class Client:
                     return chunk
 
                 def verify_source():
+                    # A verified HEAD or a competing upload can finish
+                    # without us sending a body. The pin checked all bytes.
+                    if pinned and actual_size == 0 and not short_source:
+                        if identity(stream) != pinned:
+                            raise ValueError("upload source size or SHA-256 mismatch")
+                        return
                     while read(1024 * 1024):
                         pass
                     if short_source or actual_size != size or digest.hexdigest() != ref["sha256"]:
@@ -1241,13 +1252,7 @@ class Client:
                         if missing.status not in (404, 410):
                             raise
                         raise _UploadPendingError(str(error)) from error
-                # A verified HEAD consumed no local bytes. For a pinned
-                # source the first full digest already checked this file.
-                if pinned and actual_size == 0 and not short_source:
-                    if identity(stream) != pinned:
-                        raise ValueError("upload source size or SHA-256 mismatch")
-                else:
-                    verify_source()
+                verify_source()
                 return result
 
         def send(remaining):

@@ -618,7 +618,34 @@ class QualificationTests(unittest.TestCase):
         bundle = self.root / "runtime.tar"
         with tarfile.open(bundle, "w") as archive:
             archive.add(binary, arcname="engine/binary")
-        source = client.upload_file(bundle, project="fixture", class_="eval")
+        # Independent gateways and the operator can all discover a cold
+        # shard before anyone starts sending it. Count actual body reads.
+        ready = threading.Barrier(3, timeout=10)
+        class Uploader(Client):
+            sent = 0
+            joined = False
+
+            def _file_request_once(self, method, path, data, *args, **kwargs):
+                if method == "PATCH":
+                    if not self.joined:
+                        self.joined = True
+                        ready.wait()
+                    before = data.remaining
+                    try:
+                        return super()._file_request_once(method, path, data, *args, **kwargs)
+                    finally:
+                        self.sent += before - data.remaining
+                return super()._file_request_once(method, path, data, *args, **kwargs)
+
+        sha = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        clients = [Uploader(transfer_timeout=30) for _ in range(3)]
+        with ThreadPoolExecutor(3) as senders:
+            uploads = [senders.submit(c.upload_file, bundle, project="fixture", class_=kind, expected_sha256=sha)
+                       for c, kind in zip(clients, ("interactive", "interactive", "eval"))]
+            source = uploads[0].result()
+            self.assertTrue(all(upload.result() == source for upload in uploads))
+        self.assertEqual(sum(c.sent for c in clients), bundle.stat().st_size)
+        self.assertEqual(client.upload_file(bundle, project="fixture", class_="eval", expected_sha256=sha), source)
         files = {".myce-source.tar": source}
         for name in (*self.files, "draft/Other-BF16.gguf"):
             path = self.root / "input"

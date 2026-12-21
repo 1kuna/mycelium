@@ -401,3 +401,10 @@ files on a busy queue just take longer. Keep source files unchanged during an
 upload. An idle upload session can expire; upload the original again.
 Integrity, authority and storage-policy refusals are final and name their
 owner.
+
+For a known shard, pass its SHA-256 as `expected_sha256` to the Python
+client's `upload_file`. Each caller checks its own file and obtains its
+own project claim. On a queue that supports joining, overlapping uploads
+of the same digest wait for one sender. If it stops, the next sender
+resumes from the saved offset. A caller that finds the blob already
+published checks its length and digest without sending a body.

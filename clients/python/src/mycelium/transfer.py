@@ -143,20 +143,28 @@ class _ProgressSocket:
 
 
 class _UploadResponse(http.client.HTTPResponse):
+    def __init__(self, *args, send_body=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._send_body = send_body
+
     def _read_status(self):
-        # HTTPResponse.begin skips 100. A 102 publication heartbeat also
-        # precedes the PATCH acknowledgement.
+        # The store can answer before reading a byte when another sender
+        # won. Only 100 (never a 102 progress update) requests our body.
         while True:
             status = super()._read_status()
-            if status[1] != http.client.PROCESSING:
+            if status[1] not in (http.client.CONTINUE, http.client.PROCESSING):
                 return status
             http.client.parse_headers(self.fp)
+            if status[1] == http.client.CONTINUE and self._send_body:
+                send, self._send_body = self._send_body, None
+                send()
 
 
 class _HTTPConnection(http.client.HTTPConnection):
     def __init__(self, *args, request, **kwargs):
         self._file = getattr(request, "_mycelium_file_transfer", False)
         self._timing = getattr(request, "_mycelium_upload_timing", None)
+        self._expect = self._timing is not None and request.get_header("Expect") == "100-continue"
         if self._file and kwargs["timeout"] is None:
             kwargs["timeout"] = self._timing.window() if self._timing else MAX_RETRANSMISSION_PERIOD
         super().__init__(*args, **kwargs)
@@ -170,6 +178,15 @@ class _HTTPConnection(http.client.HTTPConnection):
             self.response_class = _UploadResponse
         if self._connect_timeout is not None or self._header_deadline is not None:
             self._create_connection = self._dial
+
+    def endheaders(self, message_body=None, *, encode_chunked=False):
+        if self._expect:
+            # urllib sends the fixed-length body immediately even with
+            # Expect. Defer its first read until the store owns the offset.
+            body = functools.partial(self.send, message_body)
+            self.response_class = functools.partial(_UploadResponse, send_body=body)
+            message_body = None
+        super().endheaders(message_body, encode_chunked=encode_chunked)
 
     def _header_budget(self, timeout):
         if self._header_deadline is None:
