@@ -240,6 +240,39 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "draft/.*sha256"):
             self.record()
 
+    def encoding(self):
+        from mycelium.qualification import digest
+        target = self.manifest["target"]
+        ref = target["reference"]
+        ref["repo"] = "ggml-org/Target-GGUF"
+        self.candidate.update(target=digest(target), weights=digest(ref))
+        other = dict(ref, quantization="Q8_0", files=[
+            dict(name="Target-Q8_0.gguf", size_bytes=201, sha256=digest("q8"))])
+        variant = dict(self.candidate, weights=digest(other), provenance="publisher-gguf")
+        self.manifest.update(weight_sources=[other], candidates=[variant, self.candidate])
+        return other, variant
+
+    def test_one_model_may_use_only_paired_encodings_of_its_pinned_revision(self):
+        from mycelium.qualification import _artifact_pins, digest, parse_manifest, sidecar_command
+        source, variant = self.encoding()
+        frozen = parse_manifest(json.dumps(self.manifest))
+        argv = sidecar_command(frozen, variant)
+        self.assertEqual(argv[argv.index("-m") + 1], "target/Target-Q8_0.gguf")
+        self.assertEqual(argv[argv.index("--alias") + 1], "Chat")
+        pins = _artifact_pins(frozen, variant)
+        self.assertEqual({p for p in pins if p.startswith("target/")}, {"target/Target-Q8_0.gguf"})
+        self.assertEqual(pins["target/Target-Q8_0.gguf"], digest("q8"))
+        self.assertNotIn("target/Target-Q8_0.gguf", _artifact_pins(frozen, self.candidate))
+        for changed in (dict(repo="ggml-org/Other"), dict(revision="d"*40),
+                        dict(files=[dict(source["files"][0], name="Other-Q8_0.gguf")])):
+            with patch.dict(source, changed), patch.dict(variant, weights=digest(source)), self.assertRaises(ValueError):
+                parse_manifest(json.dumps(self.manifest))
+        for changed in (dict(candidates=[variant]), dict(weight_sources=[]), dict(weight_sources=[source, source])):
+            with patch.dict(self.manifest, changed), self.assertRaises(ValueError):
+                parse_manifest(json.dumps(self.manifest))
+        with patch.dict(variant, provenance="unverified"), self.assertRaises(ValueError):
+            sidecar_command(self.manifest, variant)
+
     def test_verified_receipts_and_measurement_only_import(self):
         data = self.accept()
         with self.assertRaisesRegex(ValueError, "accepted"):
@@ -855,12 +888,12 @@ class QualificationTests(unittest.TestCase):
 
     def grid_recipe(self, trial="grid", machine="worker", peak_bytes=1 << 30, device="cuda:0"):
         from copy import deepcopy
-        from mycelium.qualification import digest
+        from mycelium.qualification import _sources, digest, sidecar_command
         from mycelium.qualification_gguf import _features
         from mycelium.qualification_run import _schedule, qualify
 
         plan = self.plan()
-        plan.update(trial=trial, machine=machine)
+        plan.update(trial=trial, machine=machine, artifacts={})
         self.bind_report()
         # This archival observation supplies only the launcher witness.
         self.report["disposition"] = "measured"
@@ -878,11 +911,18 @@ class QualificationTests(unittest.TestCase):
             engines = []
             for i in range(n):
                 launch = deepcopy(observed)
-                job = f"eval-{repeat}-{n}-{compute}-{i}"
+                job = f"eval-{candidate['weights'][:8]}-{repeat}-{n}-{compute}-{i}"
                 launch["allocation"]["job"] = launch["sidecar"]["ref"]["id"] = job
                 launch["allocation"]["machine"] = machine
                 launch["allocation"]["devices"] = launch["sidecar"]["devices"] = [device]
                 launch["sidecar"].update(machine=machine, exec_us=100 + i * 20, ready_us=200 + i * 20)
+                if candidate != self.candidate:
+                    witness = launch["sidecar"]
+                    witness["files"] = {p: ref for p, ref in witness["files"].items() if not p.startswith("target/")}
+                    for part in _sources(manifest, candidate)["target"]["files"]:
+                        witness["files"]["target/" + part["name"]] = dict(size_bytes=part["size_bytes"], sha256=part["sha256"])
+                    witness["argv"] = [a.replace("{port}", str(witness["port"])) for a in
+                                       sidecar_command(manifest, candidate, backend=self.hardware["backend"])]
                 # Split the requested total between the worker charge and
                 # the shards in this launch. A one-byte breach must fail.
                 charged = peak_bytes - sum(ref["size_bytes"] for name, ref in launch["sidecar"]["files"].items()
@@ -917,8 +957,53 @@ class QualificationTests(unittest.TestCase):
 
         with patch.dict(worker, id=machine), patch("mycelium.qualification_run._stage", return_value=({}, "key")), patch(
                 "mycelium.qualification_run._round", run):
-            recipe, = qualify(self.store, self.manifest, plan)
-        return recipe
+            recipes = qualify(self.store, self.manifest, plan)
+        return recipes[0] if len(recipes) == 1 else recipes
+
+    def test_alternate_publication_requires_verified_origin_and_matching_reference(self):
+        from mycelium.performance import TurnProfile
+        from mycelium.qualification import digest
+        from mycelium.qualification_run import validate_grid
+        source, variant = self.encoding()
+        with (patch("mycelium.qualification_run.verify_encodings", side_effect=ValueError("unverified")),
+              self.assertRaisesRegex(ValueError, "unverified")):
+            self.grid_recipe()
+        self.assertEqual(self.store.generation, 0)
+        with patch("mycelium.qualification_run.verify_encodings", return_value="publisher/base") as check:
+            reference, encoded = self.grid_recipe()
+            self.assertEqual(self.grid_recipe(), [reference, encoded])
+            check.assert_called_once()
+        record = self.reopen().read(encoded)
+        self.assertEqual(record["report"]["candidate"], digest(variant))
+        self.assertEqual(record["receipt"]["reference_recipe"], reference)
+        self.assertEqual(record["receipt"]["published_base"], "publisher/base")
+        self.store.approve_all("team", [reference, encoded], self.store.generation)
+        self.assertEqual(set(self.store.active("team", "Chat")[1]), {reference, encoded})
+        worker, = self.client.status.return_value["machines"]
+        worker.update(lending=True, sample=dict(free_cpus=2, pools=[dict(pool="ram", free_bytes=4 << 30)]))
+
+        def preview(choices):
+            self.assertEqual(len(choices), 2)
+            for route in choices:
+                route["forecast"] = dict(wait_us=0, setup_us=0 if route["recipe"] == cached else 5000,
+                                         service=route["placement_cost"]["rows"][0])
+
+        for cached in (encoded, reference):
+            route, = self.store.serving_routes("team", "Chat", 8192, {("host", ("card",)): self.hardware},
+                project="fixture", preview=preview, turn=TurnProfile(frozenset({"chat"}), 52, 12))
+            self.assertEqual(route["recipe"], cached)
+            self.assertEqual(route["target"], self.candidate["target"])
+            selected = source if cached == encoded else self.manifest["target"]["reference"]
+            self.assertEqual(route["sources"]["target"], selected)
+            self.assertEqual({k for k in route["preview_files"] if k.startswith("target/")},
+                             {"target/" + f["name"] for f in selected["files"]})
+        with patch.dict(record["receipt"], reference_recipe=encoded), self.assertRaisesRegex(ValueError, "reference"):
+            validate_grid(record, reference=self.store.read(reference))
+        with patch.dict(record["receipt"], published_base="another"), self.assertRaisesRegex(ValueError, "publisher"):
+            validate_grid(record, reference=self.store.read(reference))
+        (self.root / (reference + ".record")).write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.reopen().read(encoded)
 
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "install the vision extra")
     def test_projector_and_image_counts_are_part_of_the_measured_grid(self):

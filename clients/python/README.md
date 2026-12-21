@@ -53,6 +53,26 @@ Qualify each layout separately. The grid checks retrieval at the promised
 window and measures the entire allocation. Only the tested window is
 offered to clients.
 
+To compare weight encodings under one ID, keep `target.reference` fixed.
+List the alternatives in the manifest's `weight_sources`, each in the
+same format as the reference. Set each candidate's `weights` to
+`digest(source)` from `mycelium.qualification` and use `publisher-gguf`
+as the alternative's `provenance`. Include a reference candidate in the
+same trial. The planner can choose any approved passing encoding.
+
+Use this option only for a public Hugging Face `owner/repo`. Before
+uploading, the operator requests the fixed revision's public metadata
+and checks a single declared base model, matching names and every
+shard's published size and SHA-256. The first shard of each encoding must
+contain matching GGUF v3 architecture metadata, tokenizer, template and
+native window. The tokenizer digest covers a map of `tokenizer.*` keys
+to SHA-256 of the encoded GGUF values including their types, excluding
+`tokenizer.chat_template`. Hash the raw template string separately.
+Each encoding runs the full suite on the same device. The sealed
+alternative links to the passing reference record. Replaying a complete
+trial and serving require no Hub access. Keep both records. Omit
+`weight_sources` for a private or single-encoding model.
+
 For image input, install the `vision` extra on the operator and gateway.
 Put the SHA-256 of one compatible GGUF projector in `target.processors`
 and its file in the artifact map. The adapter supplies `--mmproj`.

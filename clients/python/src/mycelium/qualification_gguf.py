@@ -1,11 +1,15 @@
 """Operator-side GGUF probes. Only timings and counts leave the runner."""
+import asyncio
 import base64
+from dataclasses import replace
 from hashlib import sha256
 from http.client import HTTPConnection
 from io import BytesIO
 import json
+import struct
 from time import monotonic_ns
 
+from .gguf import Model, Refusal
 from .performance import prompt_bytes
 from .qualification import _match, _parse, _positive, _slot_context, digest
 
@@ -17,6 +21,101 @@ MEASURED_OPTIONS = ("top_p", "frequency_penalty", "presence_penalty", "logit_bia
 
 def micros():
     return monotonic_ns() // 1000
+
+
+def _identity(file, part, target):
+    """Read the first GGUF v3 shard. Hash its metadata and payload in one pass."""
+    sha = sha256()
+    if not 0 < target["native_window"] < 2**32:
+        raise ValueError("expected a GGUF uint32 context length")
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+    def read(n):
+        # Bound the metadata reader, including length-prefixed strings and arrays.
+        if n > min(part["size_bytes"], 256 << 20) - file.tell():
+            raise ValueError("invalid or oversized GGUF metadata")
+        data = file.read(n)
+        if len(data) != n:
+            raise ValueError("truncated GGUF metadata")
+        sha.update(data)
+        return data
+
+    def number(n):
+        return int.from_bytes(read(n), "little")
+
+    if read(4) != b"GGUF" or number(4) != 3 or not number(8):
+        raise ValueError("expected a GGUF v3 model")
+    fields = {}
+    architecture = template = None
+    for _ in range(number(8)):
+        key = read(number(8)).decode()
+        if key in fields:
+            raise ValueError("duplicate GGUF field")
+        kind = number(4)
+        fingerprint = sha256(struct.pack("<I", kind))
+        if kind == 9:
+            element, count = number(4), number(8)
+            fingerprint.update(struct.pack("<IQ", element, count))
+        else:
+            element, count = kind, 1
+        if element == 8:
+            for _ in range(count):
+                length = number(8)
+                data = read(length)
+                fingerprint.update(struct.pack("<Q", length))
+                fingerprint.update(data)
+                if kind == 8 and key == "general.architecture":
+                    architecture = data.decode()
+                if kind == 8 and key == "tokenizer.chat_template":
+                    template = sha256(data).hexdigest()
+        elif element in sizes:
+            fingerprint.update(read(count * sizes[element]))
+        else:
+            raise ValueError("unsupported GGUF metadata type")
+        fields[key] = fingerprint.hexdigest()
+    for chunk in iter(lambda: file.read(1 << 20), b""):
+        sha.update(chunk)
+    _match("GGUF SHA-256", sha.hexdigest(), part["sha256"])
+    _match("GGUF size", file.tell(), part["size_bytes"])
+    if not architecture or "tokenizer.ggml.tokens" not in fields:
+        raise ValueError("missing GGUF architecture or vocabulary")
+    tokens = {k: v for k, v in fields.items() if k.startswith("tokenizer.") and k != "tokenizer.chat_template"}
+    _match("GGUF tokenizer", digest(tokens), target["tokenizer"])
+    _match("GGUF template", template, target["template"])
+    context = sha256(struct.pack("<II", 4, target["native_window"])).hexdigest()
+    _match("GGUF native context", fields.get(architecture + ".context_length"), context)
+    return {k: v for k, v in fields.items() if k.startswith(architecture + ".") or k in (
+        "general.architecture", "general.name", "general.basename", "general.finetune", "general.size_label")}
+
+
+def verify_encodings(manifest, artifacts):
+    """Only the operator contacts the publisher, before staging an alternate encoding."""
+    target = manifest["target"]
+    reference = target["reference"]
+    try:
+        model = Model("target", reference["repo"], reference["revision"], target["native_window"])
+        info = asyncio.run(model.revision_info())
+        sources = [reference, *manifest["weight_sources"]]
+        for source in sources:
+            selected = replace(model, quantization=source["quantization"]).pins(info)
+            _match("publisher file manifest", selected, source)
+    except Refusal as exc:
+        raise ValueError(f"cannot verify publisher encodings: {exc}") from exc
+    card = info.get("cardData")
+    origin = card.get("base_model") if isinstance(card, dict) else None
+    if isinstance(origin, list) and len(origin) == 1:
+        origin, = origin
+    if not isinstance(origin, str) or not origin.strip():
+        raise ValueError("expected one published base model for all encodings")
+    identity = None
+    for source in sources:
+        part = source["files"][0]
+        with open(artifacts[part["sha256"]], "rb") as file:
+            current = _identity(file, part, target)
+        if identity is not None:
+            _match("GGUF model architecture", current, identity)
+        identity = current
+    return origin
 
 
 def image_input(messages, *, references=None):

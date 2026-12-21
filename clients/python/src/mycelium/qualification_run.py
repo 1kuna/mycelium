@@ -18,8 +18,8 @@ from .client import Client
 from .performance import summarize
 from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _artifact_pins, _canonical, _custody_launch,
                             _design_cells, _execution, _fields, _match, _memory_fields, _memory_needs, _parse, _positive,
-                            _queue_peaks, _sha, _verify_launch, digest, parse_manifest, sidecar_command)
-from .qualification_gguf import Engine, check_counts, check_phases, check_suite, micros
+                            _queue_peaks, _sha, _strings, _verify_launch, digest, parse_manifest, sidecar_command)
+from .qualification_gguf import Engine, check_counts, check_phases, check_suite, micros, verify_encodings
 
 
 _COMPUTE_BYTES = 1 << 30
@@ -606,7 +606,7 @@ def _aggregate(manifest, candidate, hardware, policy, rounds):
                                     scratch_bytes=max(b["scratch_bytes"] for b in samples))
 
 
-def validate_grid(record):
+def validate_grid(record, *, reference=None):
     manifest = parse_manifest(_canonical(record["manifest"]))
     report, hardware, receipt = record["report"], record["execution"], record["receipt"]
     _match("manifest", report["manifest"], digest(manifest))
@@ -614,6 +614,25 @@ def validate_grid(record):
     _match("execution", report["execution"], digest(hardware))
     _match("report", receipt["sha256"], digest(report))
     candidate = next(c for c in manifest["candidates"] if digest(c) == report["candidate"])
+    if "weight_sources" in manifest:
+        _strings(receipt, "published_base")
+    if candidate["weights"] != digest(manifest["target"]["reference"]):
+        if reference is None:
+            raise ValueError("missing paired reference record")
+        _match("reference recipe", receipt.get("reference_recipe"), digest(reference))
+        _match("publisher base", receipt["published_base"], reference["receipt"].get("published_base"))
+        for key in ("manifest", "trial", "execution", "schema", "disposition"):
+            _match("reference " + key, reference["report"][key], report[key])
+        # A reference is a passing grid in its own right, never a chain of
+        # weaker encodings. Both trials ran on the same worker and device.
+        validate_grid(reference)
+        a, b = (r["receipt"]["rounds"][0]["engines"][0]["launch"] for r in (record, reference))
+        for key in ("machine", "devices"):
+            _match("reference " + key, a["allocation"][key], b["allocation"][key])
+        for key in ("inventory", "device_fingerprints"):
+            _match("reference " + key, a[key], b[key])
+    elif "reference_recipe" in receipt:
+        raise ValueError("the reference must use the pinned weights directly")
     points, envelope = _aggregate(manifest, candidate, hardware, receipt["policy"], receipt["rounds"])
     _match("curves", points, report["curves"])
     _match("envelope", envelope, report["limits"])
@@ -636,7 +655,8 @@ def qualify(store, manifest, plan):
         capacity = hardware["device_bytes" if field == "device_bytes" else "ram_bytes"]
         if not policy["limits"][field] <= policy["budget"][field] <= capacity:
             raise ValueError("invalid sharing budget")
-    candidates = sorted(manifest["candidates"], key=lambda c: c["slots"])
+    reference = digest(manifest["target"]["reference"])
+    candidates = sorted(manifest["candidates"], key=lambda c: (c["weights"] != reference, c["slots"]))
     trials = {}
     coverage = {digest(c): digest([digest(c), digest(hardware), plan["machine"], plan["devices"]])
                 for c in candidates}
@@ -679,6 +699,8 @@ def qualify(store, manifest, plan):
     pending = [c for c in candidates if digest(c) not in completed]
     if pending:
         plan["device_id"] = _measured_device(store, plan)
+        if "weight_sources" in manifest:
+            published_base = verify_encodings(manifest, plan["artifacts"])
     staged = {}
     for candidate in pending:
         key = digest(candidate)
@@ -701,6 +723,10 @@ def qualify(store, manifest, plan):
                       trial=plan["trial"], harness=f"gguf-grid-v{GRID_SCHEMA}", disposition="pass",
                       failures=[], curves=points, limits=limits)
         receipt = dict(policy=policy, rounds=trials[key], sha256=digest(report))
+        if "weight_sources" in manifest:
+            receipt["published_base"] = published_base
+            if candidate["weights"] != reference:
+                receipt["reference_recipe"] = completed[digest(candidates[0])]
         record = dict(manifest=manifest, execution=hardware, receipt=receipt, report=report)
         completed[key] = store._commit(record, coverage=coverage[key], started=index["generation"])
     return [completed[digest(c)] for c in candidates]

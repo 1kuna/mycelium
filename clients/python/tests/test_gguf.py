@@ -28,6 +28,9 @@ class GGUFTests(unittest.TestCase):
                                                  "mmproj-Example-Q4_K_M.gguf", "Example-Q4_K.gguf"]))
         self.assertEqual(self.model.select(self.info), dict(repo=self.model.repo,
                                                             revision=self.model.revision, files=self.files))
+        self.assertEqual(self.model.pins(self.info), dict(repo=self.model.repo, revision=self.model.revision,
+                         quantization="Q4_K_M", files=[dict(name=name, size_bytes=100, sha256="a" * 64)
+                                                      for name in self.files]))
         del self.body["quantization"]
         with self.assertRaises(Refusal) as raised:
             Model.parse(self.body).select(self.info)
@@ -43,7 +46,72 @@ class GGUFTests(unittest.TestCase):
             self.model.select(dict(self.info, gguf={"context_length": 8192}))
         self.assertEqual(raised.exception.details["max_context"], 8192)
 
+    @unittest.skipUnless(os.name == "posix", "qualification requires POSIX locks")
+    def test_publisher_encoding_identity_uses_the_pinned_header(self):
+        from hashlib import sha256
+        import struct
+        import tempfile
+        from pathlib import Path
+        from mycelium.qualification import digest
+        from mycelium.qualification_gguf import verify_encodings
+
+        def string(text):
+            return struct.pack("<Q", len(text)) + text
+
+        tokens = struct.pack("<IIQ", 9, 8, 2) + string(b"a") + string(b"b")
+        target = dict(model="chat", native_window=4096,
+                      tokenizer=digest({"tokenizer.ggml.tokens": sha256(tokens).hexdigest()}),
+                      template=sha256(b"template").hexdigest())
+
+        def encoding(quant, **overrides):
+            metadata = {"general.architecture": struct.pack("<I", 8) + string(b"arch"),
+                        "arch.context_length": struct.pack("<II", 4, 4096),
+                        "tokenizer.ggml.tokens": tokens,
+                        "tokenizer.chat_template": struct.pack("<I", 8) + string(b"template")} | overrides
+            data = (struct.pack("<4sIQQ", b"GGUF", 3, 1, len(metadata))
+                    + b"".join(string(k.encode()) + v for k, v in metadata.items()) + quant.encode())
+            sha = sha256(data).hexdigest()
+            path = Path(directory) / sha
+            path.write_bytes(data)
+            artifacts[sha] = str(path)
+            name = f"Example-{quant}.gguf"
+            info["siblings"].append(dict(rfilename=name, size=len(data), lfs=dict(size=len(data), sha256=sha)))
+            return dict(repo=self.model.repo, revision=self.model.revision, quantization=quant,
+                        files=[dict(name=name, size_bytes=len(data), sha256=sha)])
+
+        with tempfile.TemporaryDirectory() as directory:
+            for key, value in (("arch.context_length", struct.pack("<II", 4, 8192)),
+                               ("tokenizer.chat_template", struct.pack("<I", 8) + string(b"other")),
+                               ("tokenizer.ggml.tokens", tokens[:-1]+b"x"),
+                               ("tokenizer.ggml.tokens", struct.pack("<IIQ", 9, 8, 2**63)),
+                               ("arch.block_count", struct.pack("<II", 4, 42)), (None, None)):
+                artifacts = {}
+                info = dict(self.info, siblings=[], cardData={"base_model": ["publisher/model"]})
+                target["reference"] = encoding("Q8_0")
+                other = encoding("Q4_K_M", **({key: value} if key else {}))
+                manifest = dict(target=target, weight_sources=[other])
+                with patch.object(Model, "revision_info", return_value=info):
+                    if key:
+                        with self.subTest(key=key), self.assertRaises(ValueError):
+                            verify_encodings(manifest, artifacts)
+                        continue
+                    self.assertEqual(verify_encodings(manifest, artifacts), "publisher/model")
+                    row = info["siblings"][-1]
+                    with patch.dict(row["lfs"], sha256="a"*64), self.assertRaisesRegex(ValueError, "publisher"):
+                        verify_encodings(manifest, artifacts)
+                    with patch.dict(info["cardData"], base_model=["other", "third"]), self.assertRaises(ValueError):
+                        verify_encodings(manifest, artifacts)
+                    path = Path(artifacts[row["lfs"]["sha256"]])
+                    path.write_bytes(path.read_bytes()[:-1]+b"X")
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        verify_encodings(manifest, artifacts)
+
     def test_request_is_only_model_data(self):
+        import asyncio
+        from dataclasses import replace
+        for repo in ("../owner/repo", "owner/name?extra=x", "https://example.invalid/repo"):
+            with self.subTest(repo=repo), self.assertRaises(Refusal):
+                asyncio.run(replace(self.model, repo=repo).revision_info())
         for invalid in (dict(model="../name"), dict(repo="https://example.org/ggml-org/Example"),
                         dict(repo="other/Example"), dict(repo="ggml-org/../Example"), dict(revision="main"),
                         dict(context=True), dict(command=["run"]), dict(quantization="Q4 --tools all")):

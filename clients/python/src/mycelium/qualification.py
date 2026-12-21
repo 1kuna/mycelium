@@ -1,7 +1,7 @@
 """Private serving records. Only the operator imports evidence and approves recipes.
 
-A manifest enumerates concrete candidates (the expanded grid). Version 1 uses
-the reference GGUF itself, plus an optional separately pinned draft. All units
+A manifest enumerates concrete candidates (the expanded grid). An alternative
+publisher encoding must pass alongside the pinned reference. All units
 are integers. Durations use microseconds, memory and file sizes use bytes.
 
 Passing evidence comes from the operator's runner against a witnessed
@@ -118,14 +118,17 @@ def _source(source):
         _positive(file, "size_bytes")
         _sha(file["sha256"])
         names.append(file["name"])
-    check_shards(names, source["quantization"])
+    return check_shards(names, source["quantization"])
 
 
-def _candidate(candidate, target, drafts):
+def _candidate(candidate, target, drafts, variants):
     _fields(candidate, "target weights provenance engine draft kv_k kv_v batch microbatch "
                        "cores threads offload cards slots window flags")
-    if candidate["target"] != digest(target) or candidate["weights"] != digest(target["reference"]):
-        raise ValueError("candidate must use the pinned reference")
+    if candidate["target"] != digest(target):
+        raise ValueError("candidate must use the pinned target")
+    if candidate["weights"] != digest(target["reference"]) and (
+            _sha(candidate["weights"]) not in variants or candidate["provenance"] != "publisher-gguf"):
+        raise ValueError("candidate must use the pinned reference or a verified publisher encoding")
     _strings(candidate, "provenance kv_k kv_v offload")
     _positive(candidate, "batch microbatch cores threads cards slots window")
     if candidate["window"] > target["native_window"] or candidate["microbatch"] > candidate["batch"]:
@@ -153,7 +156,8 @@ def _candidate(candidate, target, drafts):
 def parse_manifest(data):
     """Read a private operator manifest. No defaults are inferred at load time."""
     manifest = _parse(data)
-    _fields(manifest, "schema target draft_sources candidates suite policy workloads")
+    _fields(manifest, "schema target draft_sources candidates suite policy workloads"
+            + (" weight_sources" if isinstance(manifest, dict) and "weight_sources" in manifest else ""))
     _positive(manifest, "schema")
     if manifest["schema"] != 1:
         raise ValueError("unknown manifest schema")
@@ -161,7 +165,19 @@ def parse_manifest(data):
     _fields(target, "model native_window reference tokenizer template adapters processors")
     _strings(target, "model")
     _positive(target, "native_window")
-    _source(target["reference"])
+    reference = target["reference"]
+    family = _source(reference)
+    variants = set()
+    if "weight_sources" in manifest:
+        if not isinstance(manifest["weight_sources"], list) or not manifest["weight_sources"]:
+            raise ValueError("expected alternate publisher encodings")
+        quants = {reference["quantization"]}
+        for source in manifest["weight_sources"]:
+            if (_source(source) != family or source["repo"] != reference["repo"]
+                    or source["revision"] != reference["revision"] or source["quantization"] in quants):
+                raise ValueError("use a different encoding of the same publisher model and revision")
+            variants.add(digest(source))
+            quants.add(source["quantization"])
     _sha(target["tokenizer"])
     _sha(target["template"])
     for key in ("adapters", "processors"):
@@ -200,7 +216,9 @@ def parse_manifest(data):
             if bucket.get("min_output_tokens", 0) >= bucket["output_tokens"]:
                 raise ValueError("minimum generation must be below the output limit")
     for candidate in manifest["candidates"]:
-        _candidate(candidate, target, drafts)
+        _candidate(candidate, target, drafts, variants)
+    if {c["weights"] for c in manifest["candidates"]} != variants | {digest(reference)}:
+        raise ValueError("measure the reference and every selected encoding together")
     _canonical(manifest)
     return manifest
 
@@ -334,8 +352,8 @@ def _coverage(grid, report, candidate, hardware):
 
 
 def _sources(manifest: dict, candidate: dict) -> dict:
-    target = manifest["target"]
-    sources = {"target": target["reference"]}
+    weights = [manifest["target"]["reference"], *manifest.get("weight_sources", [])]
+    sources = {"target": next(source for source in weights if digest(source) == candidate["weights"])}
     if candidate["draft"]:
         sources["draft"] = next(source for source in manifest["draft_sources"]
                                 if digest(source) == candidate["draft"]["source"])
@@ -937,13 +955,18 @@ class QualificationStore:
             self._save(index)
         return recipe
 
-    def read(self, recipe):
+    def _record(self, recipe):
         record = _parse((self.root / (_sha(recipe) + ".record")).read_bytes())
         if digest(record) != recipe:
             raise ValueError("qualification record digest mismatch")
+        return record
+
+    def read(self, recipe):
+        record = self._record(recipe)
         if record["report"]["schema"] == GRID_SCHEMA:
             from .qualification_run import validate_grid
-            validate_grid(record)
+            paired = record["receipt"].get("reference_recipe")
+            validate_grid(record, reference=self._record(paired) if paired else None)
         elif record["report"]["schema"] == 1 and record["report"]["disposition"] == "pass":
             launch = record["receipt"].get("launch", {})
             if "sidecar" not in launch:
