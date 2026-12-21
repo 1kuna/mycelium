@@ -19,7 +19,7 @@ from .performance import summarize
 from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _artifact_pins, _canonical, _custody_launch,
                             _design_cells, _execution, _fields, _match, _memory_fields, _memory_needs, _parse, _positive,
                             _queue_peaks, _sha, _strings, _verify_launch, digest, parse_manifest, sidecar_command)
-from .qualification_gguf import Engine, check_counts, check_phases, check_suite, micros, verify_encodings
+from .qualification_gguf import AnswerMismatch, Engine, check_counts, check_phases, check_suite, micros, verify_encodings
 
 
 _COMPUTE_BYTES = 1 << 30
@@ -355,7 +355,14 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
                     custody.append(neighbor)
                 clients = [Engine(e["launch"]["sidecar"]["port"], token, manifest["target"]["model"],
                                   candidate, plan["timeout"]) for e in engines]
-                group["batches"] = _measure(clients, custody, plan, candidate, manifest["workloads"], repeat)
+                # A scoring failure is final only after the same custody,
+                # launcher exit and release checks as a passing answer.
+                mismatch = None
+                try:
+                    group["batches"] = _measure(clients, custody, plan, candidate, manifest["workloads"], repeat)
+                except AnswerMismatch as exc:
+                    mismatch = exc
+                    group["batches"] = []
             for conn in connections:
                 conn.sendall(b"1")
             if unified:
@@ -379,12 +386,14 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
             peaks = _queue_peaks(job, allocation, plan["hardware"], plan["policy"]["limits"])
             receipt.update(peak_bytes=peaks, finished_at=job["finished_at"])
         _peaks(group, plan["hardware"], plan["policy"])
-        return group
     except BaseException:
         with ExitStack() as cleanup:
             for key in keys:
                 cleanup.callback(client.cancel_submission, plan["project"], key)
         raise
+    if mismatch:
+        raise mismatch
+    return group
 
 
 def _schedule(grid, slots, replicas):
@@ -431,16 +440,22 @@ def _measure(engines, custody, plan, candidate, grid, repeat):
                 for name in names:
                     pending.append((i, name, pool.submit(engine.generate, next_case(i, name), grid[name], first)))
             turns = []
+            wrong = None
             for i, name, future in pending:
                 try:
                     result = future.result()
                 except ValueError as exc:
                     bucket = grid[name]
-                    raise ValueError(
-                        f"trial {repeat + 1}, {mode}, engine {i}, occupancy {width}, "
-                        f"{bucket['prompt_tokens']} input / {bucket['output_tokens']} output tokens: {exc}"
-                    ) from exc
+                    detail = (f"trial {repeat + 1}, {mode}, engine {i}, occupancy {width}, "
+                              f"{bucket['prompt_tokens']} input / {bucket['output_tokens']} output tokens: {exc}")
+                    if not isinstance(exc, AnswerMismatch):
+                        raise ValueError(detail) from exc
+                    # Another turn may have lost its stream or its engine.
+                    wrong = AnswerMismatch(detail)
+                    continue
                 turns.append(dict(result, engine=i, workload=name))
+            if wrong:
+                raise wrong
         after = _probe(custody, processes)
         cpu = [b - a for a, b in zip(before["cpu"], after["cpu"])]
         if competing and cpu[-1] <= 0:
@@ -656,32 +671,46 @@ def qualify(store, manifest, plan):
         if not policy["limits"][field] <= policy["budget"][field] <= capacity:
             raise ValueError("invalid sharing budget")
     reference = digest(manifest["target"]["reference"])
-    candidates = sorted(manifest["candidates"], key=lambda c: (c["weights"] != reference, c["slots"]))
-    trials = {}
-    coverage = {digest(c): digest([digest(c), digest(hardware), plan["machine"], plan["devices"]])
-                for c in candidates}
-
-    @contextmanager
-    def recheck(key):
-        try:
-            yield
-        except BaseException:
-            store.failed_recheck(coverage[key], plan["device_id"])
-            raise
-
-    for candidate in candidates:
+    candidates = {digest(c): c for c in sorted(manifest["candidates"],
+                                               key=lambda c: (c["weights"] != reference, c["slots"]))}
+    if len(candidates) != len(manifest["candidates"]):
+        raise ValueError("duplicate candidate")
+    for candidate in candidates.values():
         _design_cells(manifest["workloads"], candidate["window"])
         check_suite(manifest, candidate, plan["suite"], policy, hardware, plan.get("screening"))
         sidecar_command(manifest, candidate, backend=hardware["backend"])
-        trials[digest(candidate)] = []
-    if len(trials) != len(candidates):
-        raise ValueError("duplicate candidate")
+    anchor = next(iter(candidates))
+    execution = digest(hardware)
+    coverage = {key: digest([key, execution, plan["machine"], plan["devices"]]) for key in candidates}
+    trial_ids = {key: digest([key, execution, manifest["suite"], plan["trial"]]) for key in candidates}
+    completed = {}
+    rejected = set()
+
+    @contextmanager
+    def recheck(key, *, scoring=False):
+        try:
+            yield
+        except BaseException as exc:
+            rejection = (trial_ids[key], digest(manifest)) if scoring and isinstance(exc, AnswerMismatch) else None
+            store.failed_recheck(coverage[key], plan["device_id"], rejection=rejection)
+            if not rejection or key == anchor:
+                raise
+            rejected.add(key)
+            print(f"Rejected candidate {key}: {exc}", file=sys.stderr)
+
     # A lost reply after sealing must not submit another grid. Reuse only the
     # complete digest-bound record for this exact machine, policy and suite.
     index = store._load()
-    completed = {}
-    for key in trials:
-        trial = digest([key, digest(hardware), manifest["suite"], plan["trial"]])
+    for key, trial in trial_ids.items():
+        if failure := index.get("rejected", {}).get(trial):
+            if (failure["manifest"] != digest(manifest) or failure["coverage"] != coverage[key]
+                    or plan.setdefault("device_id", failure["device"]) != failure["device"]):
+                raise ValueError("conflicting qualification trial")
+            if key == anchor:
+                raise AnswerMismatch("rejected reference requires a fresh trial")
+            rejected.add(key)
+            print(f"Rejected candidate {key}: reference answer or tool arguments differ", file=sys.stderr)
+            continue
         if recipe := index["trials"].get(trial):
             if recipe in index["revoked"]:
                 raise ValueError("revoked qualification requires a fresh trial")
@@ -696,14 +725,14 @@ def qualify(store, manifest, plan):
             if plan.setdefault("device_id", device) != device:
                 raise ValueError("trial belongs to another device")
             completed[key] = recipe
-    pending = [c for c in candidates if digest(c) not in completed]
+    pending = {key: c for key, c in candidates.items() if key not in completed and key not in rejected}
     if pending:
         plan["device_id"] = _measured_device(store, plan)
         if "weight_sources" in manifest:
             published_base = verify_encodings(manifest, plan["artifacts"])
     staged = {}
-    for candidate in pending:
-        key = digest(candidate)
+    trials = {key: [] for key in pending}
+    for key, candidate in pending.items():
         with recheck(key):
             staged[key] = _stage(store.client, plan, manifest, candidate)
     levels = [(n, False) for n in range(1, policy["replicas"] + 1)]
@@ -711,25 +740,27 @@ def qualify(store, manifest, plan):
         levels.append((1, True))
     for count, compute in levels:
         for repeat in range(3):
-            for candidate in pending:
-                key = digest(candidate)
-                with recheck(key):
+            for key, candidate in pending.items():
+                if key in rejected:
+                    continue
+                with recheck(key, scoring=True):
                     trials[key].append(_round(store, plan, manifest, candidate, *staged[key], repeat, count, compute))
-    for candidate in pending:
-        key = digest(candidate)
+    for key, candidate in pending.items():
+        if key in rejected:
+            continue
         with recheck(key):
             points, limits = _aggregate(manifest, candidate, hardware, policy, trials[key])
-        report = dict(schema=GRID_SCHEMA, manifest=digest(manifest), candidate=key, execution=digest(hardware),
+        report = dict(schema=GRID_SCHEMA, manifest=digest(manifest), candidate=key, execution=execution,
                       trial=plan["trial"], harness=f"gguf-grid-v{GRID_SCHEMA}", disposition="pass",
                       failures=[], curves=points, limits=limits)
         receipt = dict(policy=policy, rounds=trials[key], sha256=digest(report))
         if "weight_sources" in manifest:
             receipt["published_base"] = published_base
             if candidate["weights"] != reference:
-                receipt["reference_recipe"] = completed[digest(candidates[0])]
+                receipt["reference_recipe"] = completed[anchor]
         record = dict(manifest=manifest, execution=hardware, receipt=receipt, report=report)
         completed[key] = store._commit(record, coverage=coverage[key], started=index["generation"])
-    return [completed[digest(c)] for c in candidates]
+    return [completed[key] for key in candidates if key not in rejected]
 
 
 def main():

@@ -935,6 +935,8 @@ class QualificationStore:
                 card = digest([coverage, _grid_device(record)])
                 if max(withdrawals.get(coverage, 0), withdrawals.get(card, 0)) > started:
                     raise ValueError("qualification withdrawn during measurement")
+                if trial in index.get("rejected", {}):
+                    raise ValueError("rejected qualification requires a fresh trial")
             if index["targets"].setdefault(target["model"], identity) != identity:
                 raise ValueError("model ID already bound to another target")
             previous = index["trials"].get(trial)
@@ -1020,7 +1022,7 @@ class QualificationStore:
         index["generation"] += 1
         self._save(index)
 
-    def failed_recheck(self, coverage, device):
+    def failed_recheck(self, coverage, device, *, rejection=None):
         """Fence overlapping trials and retire all earlier passes, even dormant ones."""
         with self._writer():
             index = self._load()
@@ -1040,6 +1042,9 @@ class QualificationStore:
                     affected.remove(recipe)
                     index["coverage"].setdefault(coverage, []).append(recipe)
             index.setdefault("withdrawals", {})[digest([coverage, device])] = index["generation"] + 1
+            if rejection:
+                trial, manifest = rejection
+                index.setdefault("rejected", {})[trial] = dict(manifest=manifest, coverage=coverage, device=device)
             self._withdraw(index, affected)
 
     def active(self, scope, model, *, only=None):

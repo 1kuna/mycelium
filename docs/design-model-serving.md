@@ -194,7 +194,9 @@ expire. Keep files and journals outside the queue database.
    (default zero regression). Exercise sampling and reasoning modes, stream
    assembly and concurrent isolation. Qualify OCR with image accounting
    and expected text. Exclude untested capabilities. One wrong required
-   answer fails the candidate regardless of speed.
+   answer fails the candidate regardless of speed. Record that rejection
+   across retries. After confirmed release, finish the other candidates
+   against the same suite. A failed reference stops the comparison.
 3. **Measure the finalists.** Alternate candidates over identical inputs.
    Exercise cold start, warm service, short, intermediate and near-full
    prompts, short and sustained generation, every offered occupancy from

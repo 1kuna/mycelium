@@ -722,6 +722,16 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "custody changed before engine readiness"):
             _round(store, dict(plan, device_id=device["id"], timeout=12), self.manifest, self.candidate,
                    broken, "unused", 0, 1, False)
+        # A scored miss must settle before the next candidate can start.
+        from mycelium.qualification_gguf import AnswerMismatch
+        from mycelium.qualification_run import _stage
+        staged = _stage(client, plan, self.manifest, self.candidate)
+        with (patch("mycelium.qualification_run.Engine.generate", side_effect=AnswerMismatch("wrong answer")),
+              patch.object(client, "wait", wraps=client.wait) as settle,
+              self.assertRaisesRegex(AnswerMismatch, "trial 1.*wrong answer")):
+            _round(store, dict(plan, device_id=device["id"]), self.manifest, self.candidate, *staged, 0, 1, False)
+        settled, = settle.call_args.args[0]
+        self.assertTrue(client.get(settled)["release_confirmed"])
         manifest_path = self.root / "manifest"
         plan_path = self.root / "plan"
         manifest_path.write_text(json.dumps(self.manifest))
@@ -894,7 +904,7 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already bound"):
             self.record()
 
-    def grid_recipe(self, trial="grid", machine="worker", peak_bytes=1 << 30, device="cuda:0"):
+    def grid_recipe(self, trial="grid", machine="worker", peak_bytes=1 << 30, device="cuda:0", on_round=None):
         from copy import deepcopy
         from mycelium.qualification import _sources, digest, sidecar_command
         from mycelium.qualification_gguf import _features
@@ -916,6 +926,8 @@ class QualificationTests(unittest.TestCase):
             cards.append(dict(cards[0], id=device))
 
         def run(store, plan, manifest, candidate, files, token, repeat, n, compute):
+            if on_round:
+                on_round(candidate)
             engines = []
             for i in range(n):
                 launch = deepcopy(observed)
@@ -967,6 +979,48 @@ class QualificationTests(unittest.TestCase):
                 "mycelium.qualification_run._round", run):
             recipes = qualify(self.store, self.manifest, plan)
         return recipes[0] if len(recipes) == 1 else recipes
+
+    def test_wrong_alternate_does_not_discard_reference_or_retry_on_reopen(self):
+        from mycelium.qualification import digest
+        from mycelium.qualification_gguf import AnswerMismatch
+        from mycelium.qualification_run import qualify
+
+        _, alternate = self.encoding()
+        measured = Counter()
+
+        def score(candidate):
+            measured[digest(candidate)] += 1
+            if candidate == alternate:
+                raise AnswerMismatch("wrong answer")
+
+        with patch("mycelium.qualification_run.verify_encodings", return_value="publisher/base"):
+            previous, wrong = self.grid_recipe("old")
+            self.store.approve_all("scope", [previous, wrong], self.store.generation)
+            with patch("sys.stderr") as notice:
+                passed = self.grid_recipe(on_round=score)
+                self.assertIn(digest(alternate), str(notice.write.call_args_list))
+            self.assertEqual(measured, {digest(self.candidate): 9, digest(alternate): 1})
+            self.assertEqual(self.store.read(passed)["report"]["candidate"], digest(self.candidate))
+            self.store = self.reopen()
+            self.assertEqual(list(self.store.active("scope", "Chat")[1]), [previous])
+            with self.assertRaisesRegex(ValueError, "revoked"):
+                self.store.approve("scope", wrong, self.store.generation)
+            with patch("sys.stderr"), patch("mycelium.qualification_run._stage") as stage:
+                self.assertEqual(qualify(self.store, self.manifest, self.plan()), [passed])
+                stage.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "another device"):
+                    qualify(self.store, self.manifest, dict(self.plan(), device_id="cuda:2"))
+            self.assertEqual(len(self.grid_recipe("fresh")), 2)
+
+            def interrupted(candidate):
+                if candidate == alternate:
+                    raise ValueError("unreleased")
+            with self.assertRaisesRegex(ValueError, "unreleased"):
+                self.grid_recipe("interrupted", on_round=interrupted)
+            with self.assertRaisesRegex(AnswerMismatch, "reference"):
+                self.grid_recipe("bad-reference", on_round=Mock(side_effect=AnswerMismatch("reference")))
+            with self.assertRaisesRegex(AnswerMismatch, "fresh trial"):
+                qualify(self.store, self.manifest, dict(self.plan(), trial="bad-reference"))
 
     def test_alternate_publication_requires_verified_origin_and_matching_reference(self):
         from mycelium.performance import TurnProfile
@@ -1474,7 +1528,8 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(check(dict(content="needle"), prefix=[b":\n", b"\n", b": ping\r\n"])["first_us"], 10000)
         with self.assertRaisesRegex(ValueError, "malformed stream"):
             check(dict(content="needle"), prefix=[b"error: failed\n"])
-        with self.assertRaisesRegex(ValueError, "answer"):
+        from mycelium.qualification_gguf import AnswerMismatch
+        with self.assertRaisesRegex(AnswerMismatch, "answer"):
             check(dict(content="wrong retrieval"))
         for times in ((1, 5, 10), (1, 9000, 13001), (1, 10001, 11001)):
             with self.assertRaisesRegex(ValueError, "phase"):

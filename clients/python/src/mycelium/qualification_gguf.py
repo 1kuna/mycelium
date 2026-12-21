@@ -19,6 +19,10 @@ MEASURED_OPTIONS = ("top_p", "frequency_penalty", "presence_penalty", "logit_bia
                     "tool_choice", "parallel_tool_calls", "stop")
 
 
+class AnswerMismatch(ValueError):
+    """A complete response disagreed with the sealed answer."""
+
+
 def micros():
     return monotonic_ns() // 1000
 
@@ -417,7 +421,7 @@ class Engine:
         elif "response_format" in case:
             answer = _parse(answer)
         if digest(answer) != digest(case["expected"]):
-            raise ValueError("reference answer or tool arguments differ")
+            raise AnswerMismatch("reference answer or tool arguments differ")
         row = dict(prompt_tokens=usage["prompt_tokens"], output_tokens=usage["completion_tokens"],
                    features=_features(case, image_format))
         if image_format:

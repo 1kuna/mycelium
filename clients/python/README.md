@@ -60,6 +60,13 @@ same format as the reference. Set each candidate's `weights` to
 as the alternative's `provenance`. Include a reference candidate in the
 same trial. The planner can choose any approved passing encoding.
 
+The first reference configuration (fewest slots, then manifest order)
+must pass. If another candidate returns a wrong answer or tool arguments,
+the operator reports its digest on stderr, waits for release and continues
+the remaining candidates. The JSON result contains only complete passes.
+Reopening that trial remembers the rejection. Use a fresh trial to retest.
+An interrupted run, failed reference or missing release stops publication.
+
 Use this option only for a public Hugging Face `owner/repo`. Before
 uploading, the operator requests the fixed revision's public metadata
 and checks a single declared base model, matching names and every
