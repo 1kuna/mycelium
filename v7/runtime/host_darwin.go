@@ -96,7 +96,17 @@ func (r *launchMember) observe() error {
 	for {
 		result, err := C.waitid(C.P_PID, C.id_t(r.cmd.Process.Pid), &info, C.WEXITED|C.WNOWAIT)
 		if result == 0 {
-			return nil
+			switch info.si_code {
+			case C.CLD_EXITED, C.CLD_KILLED, C.CLD_DUMPED:
+				return nil
+			}
+			// Darwin can report CLD_STOPPED even with only WEXITED set.
+			// WNOWAIT preserves that event. Block on NOTE_EXIT before
+			// confirming waitability, so a frozen job stays frozen.
+			if err := waitExit(r.cmd.Process.Pid, ""); err != nil {
+				return err
+			}
+			continue
 		}
 		if err != syscall.EINTR {
 			return err
