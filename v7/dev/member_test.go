@@ -31,6 +31,7 @@ import (
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/install"
 	"mycelium/v7/internal/membertest"
 	"mycelium/v7/internal/paged"
@@ -40,6 +41,8 @@ import (
 
 func TestMemberForwardsUploadAdmission(t *testing.T) {
 	data := bytes.Repeat([]byte("x"), 512<<10)
+	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
 	store := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Has("stored") {
 			w.WriteHeader(http.StatusNotFound) // another sender already finished
@@ -61,26 +64,33 @@ func TestMemberForwardsUploadAdmission(t *testing.T) {
 	}}
 	member := httptest.NewServer(routes.handler(nil, http.NotFoundHandler()))
 	defer member.Close()
-	for _, stored := range []bool{true, false} {
-		path, want := contract.RouteUploads+"same", http.StatusNoContent
-		if stored {
-			path, want = path+"?stored", http.StatusNotFound
-		}
+	// A proxy must withhold permission even for a small body that an
+	// early Close would otherwise try to drain.
+	for _, tc := range []struct {
+		query  string
+		body   []byte
+		status int
+		grants int32
+	}{
+		{"?stored", data[:4096], http.StatusNotFound, 0},
+		{"?stored", data, http.StatusNotFound, 0},
+		{"", data, http.StatusNoContent, 1},
+	} {
 		var grants atomic.Int32
-		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{Got100Continue: func() { grants.Add(1) }})
-		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, member.URL+path, bytes.NewReader(data))
+		ctx := httptrace.WithClientTrace(deadline, &httptrace.ClientTrace{Got100Continue: func() { grants.Add(1) }})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, member.URL+contract.RouteUploads+"same"+tc.query, bytes.NewReader(tc.body))
 		if err != nil {
 			t.Fatal(err)
 		}
 		req.Header.Set("Expect", "100-continue")
 		req.Header.Set("X-Myce-Join-Upload", "1")
-		res, err := http.DefaultClient.Do(req)
+		res, err := http.DefaultClient.Do(files.AwaitUpload(req))
 		if err != nil {
 			t.Fatal(err)
 		}
 		res.Body.Close()
-		if res.StatusCode != want || stored && grants.Load() != 0 || !stored && grants.Load() != 1 {
-			t.Errorf("already stored %t: %s, %d upload grants", stored, res.Status, grants.Load())
+		if res.StatusCode != tc.status || grants.Load() != tc.grants {
+			t.Errorf("%d bytes, want %d: %s, %d upload grants", len(tc.body), tc.status, res.Status, grants.Load())
 		}
 	}
 }

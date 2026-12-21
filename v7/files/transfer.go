@@ -205,6 +205,12 @@ func AwaitUpload(req *http.Request) *http.Request {
 	}}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	wait, cancel := context.WithCancel(req.Context())
+	if req.RequestURI != "" {
+		// net/http owns an incoming body and closes it after flushing the
+		// response. A proxy's earlier Close would try to drain a small body
+		// from a sender still waiting for admission or a final refusal.
+		req.Body = io.NopCloser(req.Body)
+	}
 	req.Body = &joiningBody{req.Body, ready, wait, cancel}
 	return req
 }
