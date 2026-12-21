@@ -611,7 +611,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 // liveView projects a stable queue image. The caller holds the lock or
 // owns an immutable reconstruction at the named command base.
 func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]bool) {
-	v := contract.View{At: now, Plan: q.plan, Policy: q.policy, Estimator: q.estimatesAt(now)}
+	v := contract.View{At: now, Plan: q.plan, Policy: q.policy, Estimator: q.estimatesAt(now), LegacyPlan: q.legacyPlacement}
 	if !q.legacyPlacement {
 		// Look up kinds after unlock without exposing the evidence IDs or
 		// reading a newer policy. Writers replace the whole slice.

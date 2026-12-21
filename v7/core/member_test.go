@@ -287,6 +287,25 @@ func TestMemberFailover(t *testing.T) {
 			if r := previewSpec(t, view, pipeline); len(r.Targets) != 0 || len(r.Findings) != 1 || !strings.Contains(r.Findings[0].Problem, "single-writer") {
 				t.Errorf("multi-member pipeline preview: %+v", r)
 			}
+			// The replicated planner replays historical grants that treated
+			// the target list as destinations. Don't let a new job write a
+			// save on an untested origin and cross that boundary.
+			restore := spec("restore")
+			restore.Resumable, restore.CheckpointPolicy = true, "local_files"
+			restore.ResumeCompatibility = &contract.ResumeCompatibility{CheckpointFormat: "json", ResultContract: "orders",
+				Targets: []contract.ResumeTarget{{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, Environment: "none", ResultCheck: "restore"}}}
+			if r := previewSpec(t, view, restore); len(r.Targets) != 0 || len(r.Findings) != 1 || r.Findings[0].Field != "resume_compatibility" {
+				t.Errorf("multi-member restore preview: %+v", r)
+			}
+			if _, err := leader.Submit(ctx, contract.SubmitRequest{Spec: restore}); code(err) != contract.CodeCheckpointPolicy {
+				t.Fatalf("untested checkpoint writer: %v", err)
+			}
+			local := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
+			restore.ResumeCompatibility.Targets = append(restore.ResumeCompatibility.Targets, contract.ResumeTarget{Target: local, Environment: "none", ResultCheck: "restore"})
+			restore.Targets = []contract.ExecutionTarget{local, restore.ResumeCompatibility.Targets[0].Target}
+			if r := previewSpec(t, view, restore); len(r.Findings) != 0 || len(r.Targets) == 0 {
+				t.Errorf("explicit tested restore pair: %+v", r)
+			}
 		}
 		approval := contract.ParityApproval{Project: "sample", Work: "demo", Kind: "cpu", Evidence: "fixture"}
 		if round == 1 {

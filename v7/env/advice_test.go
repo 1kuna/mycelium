@@ -82,6 +82,7 @@ func TestResolveChecksSchedulingBeforeOfferingTargets(t *testing.T) {
 		{`"run":{"command":["work"]},"submission_key":"bad/key"`, "submission_key"},
 		{`"job_priority":"low","advanced":{"resumable":true}`, "checkpoint"},
 		{`"job_priority":"low","advanced":{"resumable":true,"checkpoint":"local_files"}`, ""},
+		{`"advanced":{"resumable":true,"checkpoint":"local_files","resume_compatibility":{"checkpoint_format":"json","result_contract":"orders","targets":[{"target":{"os":"linux","arch":"arm64","platform":"cpu"},"environment":"stale","result_check":"restore"}]}}`, "resume_compatibility"},
 		{`"advanced":{"resumable":true,"worker_data":"ephemeral"}`, "worker_data"},
 		{`"class":"production","outputs":{"answer":"results"},` + ref, "reference"},
 		{ref, "reference"},

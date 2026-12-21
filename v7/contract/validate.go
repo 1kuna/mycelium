@@ -37,6 +37,56 @@ func (s Spec) PrepareJob() (Spec, error) {
 	return s, ValidationErrors(classErr, s.ValidateSubmissionPriority(), s.ValidateJob())
 }
 
+// ValidateResumeCompatibility checks the author's restore evidence against
+// the frozen recipe, before a worker chooses a cache or an isolated image.
+// Plain variants share a lock. Extensions qualify each native environment.
+func (s *Spec) ValidateResumeCompatibility(variants []Variant, legacyPlan bool) error {
+	r := s.ResumeCompatibility
+	if r == nil {
+		return nil
+	}
+	invalid := func(message string) error {
+		return foldErr(CodeCheckpointPolicy, "resume_compatibility", message)
+	}
+	if !s.Resumable && !s.Preemptible {
+		return invalid("resume_compatibility requires resumable or preemptible work")
+	}
+	if !piecePattern.MatchString(r.CheckpointFormat) || !piecePattern.MatchString(r.ResultContract) || len(r.Targets) == 0 {
+		return invalid("supply checkpoint_format, result_contract and tested resume targets")
+	}
+	environment := "none"
+	if s.Extension != "" || s.ExtensionDigest != "" {
+		environment = "qualified"
+	} else if s.Environment.LockFile != "" {
+		if len(variants) == 0 || variants[0].Environment == nil || variants[0].Environment.Key == "" {
+			return invalid("verify the locked environment before declaring resume targets")
+		}
+		environment = variants[0].Environment.Key
+	}
+	seen := make(map[ExecutionTarget]bool)
+	for _, proof := range r.Targets {
+		t := proof.Target
+		if seen[t] || !piecePattern.MatchString(t.OS) || !piecePattern.MatchString(t.Arch) ||
+			!slices.Contains(platforms, t.Platform) || !piecePattern.MatchString(proof.ResultCheck) {
+			return invalid("each tested target requires a unique exact OS, architecture, platform and a named result_check")
+		}
+		if proof.Environment != environment {
+			return invalid("retest restores with the current environment before declaring environment " + environment)
+		}
+		seen[t] = true
+	}
+	// Replicated decisions still replay destination-only matching. Every
+	// possible writer must be covered before admitting new work there.
+	if legacyPlan && s.Resumable {
+		for _, v := range variants {
+			if !seen[v.Target] {
+				return invalid("on a replicated queue, set exact job targets covered by the restore tests or omit resume_compatibility")
+			}
+		}
+	}
+	return nil
+}
+
 func normalizeClass(s *Spec) error {
 	if strings.TrimSpace(s.Project) == "" || strings.Contains(s.Project, "/") {
 		return foldErr("job_project_invalid", "project", "project is required and cannot contain a slash")

@@ -384,13 +384,16 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	}
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
-	// A save resumes on the target that wrote it and those its
-	// resume_compatibility lists; a portable helper save, anywhere.
+	// A nonportable save may cross targets only if both ends were tested.
+	// Recheck stored declarations accepted before validation at admission.
 	if c := j.Checkpoint; c != nil && !contract.PortableCheckpoint(c.Generation, c.Files) {
 		v.ResumeTargets = []contract.ExecutionTarget{c.Target}
-		if rc := s.ResumeCompatibility; rc != nil {
+		if rc := s.ResumeCompatibility; rc != nil && (v.LegacyPlan || s.ValidateResumeCompatibility(v.Variants, false) == nil &&
+			slices.ContainsFunc(rc.Targets, func(t contract.ResumeTarget) bool { return t.Target == c.Target })) {
 			for _, t := range rc.Targets {
-				v.ResumeTargets = append(v.ResumeTargets, t.Target)
+				if v.LegacyPlan || t.Target != c.Target {
+					v.ResumeTargets = append(v.ResumeTargets, t.Target)
+				}
 			}
 		}
 	}

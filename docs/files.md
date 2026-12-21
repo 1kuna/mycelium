@@ -372,11 +372,37 @@ publication is accepted. The next release drops this conversion.
 
 ### Where a resume runs
 
-A resume stays on the target (OS, architecture, platform) that wrote the
-newest save while such a host remains in the fleet; status shows hold
-`checkpoint_target`. Declare tested `resume_compatibility` to allow moving
-between targets; PyTorch-format helper saves may move anyway. If no usable
-save at or above the last accepted generation is found, the job pauses with
+A resume normally stays on the target (OS, architecture, platform) that
+wrote the newest save. The Python helper's single-file PyTorch save can
+move to any eligible target. For other formats, test restores on both ends
+before declaring `advanced.resume_compatibility` in the job or saved entry.
+For example, a command using installed tools and a portable JSON state could use
+
+```yaml
+advanced:
+  resumable: true
+  checkpoint: local_files
+  resume_compatibility:
+    checkpoint_format: orders-json
+    result_contract: complete-batch
+    targets:
+      - target: {os: linux, arch: arm64, platform: cpu}
+        environment: none
+        result_check: restore-orders
+      - target: {os: darwin, arch: arm64, platform: cpu}
+        environment: none
+        result_check: restore-orders
+```
+
+In v8, list each tested target once. Include both the writer and reader.
+Use `none` for installed tools, the frozen recipe key for a project lock,
+or `qualified` for an extension. A changed key requires a new restore test.
+Use short lowercase identifiers for the format, result contract and checks.
+These are the project's assertions. Mycelium still checks eligibility and
+qualification on the destination. A replicated queue also needs exact job
+`targets` covering only tested writers, since it replays earlier placement rules.
+
+If no usable save at or above the last accepted generation is found, the job pauses with
 `checkpoint_floor_missing`: restore a complete save in its checkpoint folder
 and `myce resume JOB_ID`, or start over with a new key.
 

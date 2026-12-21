@@ -3182,7 +3182,11 @@ func TestSubmitValidationCodes(t *testing.T) {
 		mut  func(*contract.Spec)
 		code string
 	}{
-		"checkpoint":  {func(s *contract.Spec) { s.Resumable = true }, contract.CodeCheckpointPolicy},
+		"checkpoint": {func(s *contract.Spec) { s.Resumable = true }, contract.CodeCheckpointPolicy},
+		"resume": {func(s *contract.Spec) {
+			s.Resumable, s.CheckpointPolicy = true, "local_files"
+			s.ResumeCompatibility = &contract.ResumeCompatibility{Targets: []contract.ResumeTarget{{Target: contract.ExecutionTarget{Platform: "cpu"}}}}
+		}, contract.CodeCheckpointPolicy},
 		"worker_data": {func(s *contract.Spec) { s.Advanced = &contract.Advanced{WorkerData: "keep"} }, "job_worker_data_unsupported"},
 		"platform":    {func(s *contract.Spec) { s.Needs.Platform.Required = []string{"tpu"} }, "job_platform_invalid"},
 		"pin":         {func(s *contract.Spec) { s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "h"}} }, "job_placement_invalid"},
@@ -4297,6 +4301,45 @@ func TestPortableHelperSaveResumesOnAnyTarget(t *testing.T) {
 			t.Fatalf("%v resumes on %v, want only its writer", files, got)
 		}
 	}
+}
+
+func TestCheckpointRequiresTestedWriterAndReader(t *testing.T) {
+	e := newEnv(t)
+	writer := contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}
+	reader := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
+	proof := func(target contract.ExecutionTarget) contract.ResumeTarget {
+		return contract.ResumeTarget{Target: target, Environment: "none", ResultCheck: "compare-orders"}
+	}
+	rc := &contract.ResumeCompatibility{CheckpointFormat: "json", ResultContract: "orders"}
+	j := &store.Job{ID: "j", Spec: spec("orders"), State: contract.StateQueued, Checkpoint: &store.Checkpoint{Generation: 1, Target: writer}}
+	j.Spec.Resumable, j.Spec.CheckpointPolicy, j.Spec.ResumeCompatibility = true, "local_files", rc
+	e.q.mu.Lock()
+	defer e.q.mu.Unlock()
+	e.q.variants[j.ID] = []contract.Variant{{Target: contract.ExecutionTarget{Platform: "cpu"}}}
+	check := func(want ...contract.ExecutionTarget) {
+		t.Helper()
+		if got := e.q.jobView(j, nil).ResumeTargets; !slices.Equal(got, want) {
+			t.Errorf("resume targets %v, want %v", got, want)
+		}
+	}
+	rc.Targets = []contract.ResumeTarget{proof(reader)}
+	check(writer)
+	rc.Targets = append(rc.Targets, proof(writer))
+	check(writer, reader)
+	rc.Targets[0].Target.Arch = ""
+	check(writer)
+	rc.Targets[0] = proof(reader)
+	rc.Targets[0].Environment = "old-lock"
+	check(writer)
+	e.q.legacyPlacement = true
+	check(writer, reader, writer)
+	e.q.legacyPlacement = false
+	rc.Targets[0].Environment = "current-lock"
+	j.Spec.Environment.LockFile = "requirements.txt"
+	e.q.variants[j.ID][0].Environment = &contract.EnvironmentRecipe{Key: "current-lock"}
+	check(writer)
+	rc.Targets[1].Environment = "current-lock"
+	check(writer, reader)
 }
 
 // Round-8 B1, round-9 B5 and round-10: the worker starts a production job

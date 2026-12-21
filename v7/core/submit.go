@@ -99,14 +99,14 @@ func submissionFingerprint(r contract.SubmitRequest, fp string) string {
 }
 
 func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
-	err := q.preflightSubmission(ctx, a)
+	err := q.preflightSubmission(ctx, a, q.legacyPlacement)
 	if err == nil && a.preflight == nil {
 		a.jobs = prepareJobs(a.spec, a.fp, a.request.NotifyTarget)
 	}
 	return err
 }
 
-func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
+func (q *Queue) preflightSubmission(ctx context.Context, a *admission, legacyPlan bool) error {
 	r, submitted, foldErr, keyErr := a.request, a.submitted, a.foldErr, a.keyErr
 	spec, specErr := submitted.PrepareJob()
 	q.mu.Lock()
@@ -119,6 +119,9 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	var variantsErr error
 	if extErr == nil {
 		variants, variantsErr = q.cfg.Variants(spec, ext)
+		if variantsErr == nil {
+			variantsErr = spec.ValidateResumeCompatibility(variants, legacyPlan)
+		}
 	}
 	var feasibleErr error
 	// Immediate admission checks placement under the commit lock with learned

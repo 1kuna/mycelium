@@ -99,7 +99,7 @@ For a command that already saves and restores local file checkpoints, use `myce 
 
 A move or interruption restarts work from the last accepted save, or from scratch. Restore before working and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop. New checkpoint writes and hashing extend the save allowance. The worker can end an inactive save after its allowance expires and keeps custody through exact exit. Set `checkpoint_grace` only when the job needs a hard time cap after SIGTERM. XPU saves remain cooperative.
 
-Test a restore before declaring `resumable`. A resume stays on the target that wrote the save unless you declare tested `resume_compatibility`, so test restores across targets to keep every machine open. The Python helper's single-file PyTorch save can resume on any eligible target. A realistic `advanced.wall_time` lets the job backfill room held for higher-ranked work.
+Test a restore before declaring `resumable`. The Python helper's single-file PyTorch save can resume on any eligible target. Other saves stay on the writer's target by default. In v8, [declare both tested targets](references/execution.md#checkpoints) and their environment in a saved entry to allow a move. A realistic `advanced.wall_time` lets the job backfill room held for higher-ranked work.
 
 ## Handle a wait or failure
 

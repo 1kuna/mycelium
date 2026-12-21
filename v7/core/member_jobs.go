@@ -723,7 +723,7 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 		_, files, findings := q.preparePipeline(ctx, a, func(int) string { return "" })
 		return seq, contract.ValidationErrors(findings, q.statAll(ctx, "pipeline.files", false, files))
 	}
-	if err := q.preflightSubmission(ctx, a); err != nil {
+	if err := q.preflightSubmission(ctx, a, !m.exec.returned); err != nil {
 		return 0, err
 	}
 	return seq, a.preflight
