@@ -345,31 +345,20 @@ search the project for credentials.
 python -m mycelium.agent --model qwen4-35b-a3b --context 262144
 ```
 
-The same setup works for short-lived workers in a Python workflow.
-
-```python
-from mycelium.workflow import Workflow
-
-async def answer(model, messages):
-    async with Workflow.from_installed(model) as scope:
-        async with scope.chat(messages, context=262144) as reply:
-            return await reply.json()
-```
-
 ### Shared inference for a workflow
 
 Open one scope per workflow and model alias. Keep it open across dispatches.
 Each call carries its own conversation. The gateway can batch independent
 turns on one compatible engine, including one already serving chat.
-With the Python client's `serving` extra, use the gateway's `/v1` base URL
-and caller key.
+With the Python client's `serving` extra and [saved caller access](#configure-a-caller-once),
+pass only the model and prompts.
 
 ```python
 import asyncio
 from mycelium.workflow import Workflow
 
-async def run_workflow(base_url, api_key, model, prompts):
-    async with Workflow.open(base_url, api_key, model) as scope:
+async def run_workflow(model, prompts):
+    async with Workflow.from_installed(model) as scope:
         async def ask(text):
             messages = [{"role": "user", "content": text}]
             async with scope.chat(messages, context=262144) as reply:
@@ -384,8 +373,10 @@ confirms the turn is still waiting. It uses the gateway's measured turn
 budget. For streaming, pass `stream=True` and read `reply.content` through
 `[DONE]` inside the request scope. Finish all turns before leaving the
 workflow. The client uses a separate connection pool for lease renewal.
-For a private certificate authority, pass `ssl=ssl.create_default_context(cafile=path)`
-to `Workflow.open` after importing `ssl`.
+To supply access explicitly, use `Workflow.open(base_url, api_key, model)`
+with the gateway's HTTPS origin plus `/v1` and caller key. For a private
+certificate authority, add `ssl=ssl.create_default_context(cafile=path)`
+after importing `ssl`.
 
 Keep the coordinator's event loop free to renew the lease while a project
 command runs between turns. With an installed Python `Client` and an
