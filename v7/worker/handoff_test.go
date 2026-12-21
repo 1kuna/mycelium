@@ -279,10 +279,25 @@ func TestReplicatedTerminalHandoff(t *testing.T) {
 func TestReplicatedReplyBinding(t *testing.T) {
 	t.Run("reply consumed once", func(t *testing.T) {
 		h, api := replicatedWorker(t)
-		h.cycle()
-		c := api.last()
-		binding := contract.CheckinBinding{Cluster: "test", Machine: c.Machine, Ledger: c.Ledger, Session: c.Session, Round: c.Round, Term: api.term}
-		if err := h.w.confirmRound(c, contract.CheckinReply{Binding: &binding, CustodyProofs: true}); err == nil {
+		h.w.observe(h.ctx, true)
+		c, err := h.w.nextCheckin(h.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := api.Checkin(h.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A full sample checks whether to recover builds while the reply
+		// confirms that this session is on disk.
+		var sample sync.WaitGroup
+		sample.Go(func() { h.w.observe(h.ctx, true) })
+		err = h.w.confirmRound(c, reply)
+		sample.Wait()
+		if err != nil || !h.w.saved {
+			t.Fatalf("first reply: saved=%t, err=%v", h.w.saved, err)
+		}
+		if err := h.w.confirmRound(c, reply); err == nil {
 			t.Fatal("accepted a duplicate after confirming the round")
 		}
 	})

@@ -294,7 +294,9 @@ func (w *worker) confirmRound(c contract.Checkin, reply contract.CheckinReply) e
 		return err
 	}
 	w.rounds.pending = nil
+	w.mu.Lock()
 	w.saved = c.Session == w.session
+	w.mu.Unlock()
 	return nil
 }
 
