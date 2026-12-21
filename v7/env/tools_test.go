@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -133,6 +134,17 @@ func TestPinnedToolWhenPathLacksIt(t *testing.T) {
 	}
 	t.Setenv("PATH", t.TempDir())
 	c, _, _ := newCache(t)
+
+	normalFetch := fetchTool
+	ctx, stop := context.WithCancelCause(t.Context())
+	fetchTool = func(ctx context.Context, _ string) (io.ReadCloser, error) {
+		stop(errors.New("yield build"))
+		return nil, context.Cause(ctx)
+	}
+	if _, err := c.tool(ctx, "uv", os.Getenv("PATH")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted download became a setup failure: %v", err)
+	}
+	fetchTool = normalFetch
 
 	toolChecksums[key] = [2]string{"0000000000000000000000000000000000000000000000000000000000000000", old[1]}
 	if _, err := c.tool(t.Context(), "uv", os.Getenv("PATH")); err == nil {

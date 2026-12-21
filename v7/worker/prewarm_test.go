@@ -595,20 +595,29 @@ func TestPreparationSurvivesMissingRAMReading(t *testing.T) {
 func TestIsolatedPreparationPressure(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {
-		name                                string
-		stale, ordinary, interactive, other bool
-		free                                uint64
-		confirm                             bool
-		timeout, clear                      bool
+		name                                 string
+		stale, ordinary, interactive, other  bool
+		charge, peak                         uint64
+		diskLow, incomplete, loseRoom, drift bool
+		free                                 uint64
+		confirm                              bool
+		timeout, clear                       bool
 	}{
 		{name: "room restored", free: 54 * gib, confirm: true},
 		{name: "confirmation timeout", free: 54 * gib, confirm: true, timeout: true},
 		{name: "fresh confirmation", free: 54 * gib, confirm: true, clear: true},
-		{name: "less room", free: 52 * gib},
+		{name: "installer footprint and drift", free: 52 * gib, ordinary: true, drift: true, confirm: true, clear: true},
+		{name: "at reserve", free: gib},
 		{name: "unpaired", stale: true, free: 54 * gib},
-		{name: "ordinary", ordinary: true, free: 54 * gib},
+		{name: "ordinary", ordinary: true, free: 54 * gib, confirm: true, clear: true},
 		{name: "interactive", interactive: true, free: 54 * gib},
+		{name: "disk floor", ordinary: true, diskLow: true, free: 54 * gib},
 		{name: "other attempt", other: true, free: 54 * gib},
+		{name: "charged neighbor", ordinary: true, charge: 4 * gib, free: 57 * gib, confirm: true, clear: true},
+		{name: "renewed with neighbor", charge: 4 * gib, free: 57 * gib, confirm: true},
+		{name: "missing counters", charge: 4 * gib, free: 57 * gib, incomplete: true},
+		{name: "prior peak", charge: 4 * gib, peak: 6 * gib, free: 6 * gib},
+		{name: "neighbor growth", charge: 4 * gib, free: 7 * gib, confirm: true, loseRoom: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -626,6 +635,16 @@ func TestIsolatedPreparationPressure(t *testing.T) {
 			defer func() { w.preparation = nil }()
 			ram := contract.Pool{Name: "ram", CapacityBytes: 64 * gib, ReserveBytes: gib, FreeBytes: tc.free, Pressure: true}
 			sample := contract.Sample{MemoryStale: tc.stale, Pools: []contract.Pool{ram}}
+			if tc.diskLow {
+				sample.Disk = []contract.DiskVolume{{CacheRoot: true, TotalBytes: 256 * gib, FreeBytes: 1}}
+			}
+			if tc.charge > 0 {
+				a := &attempt{phase: contract.PhaseRunning}
+				a.launch.Expected = map[string]uint64{"ram": tc.charge}
+				a.reading.HighWater = map[string]uint64{"ram": tc.peak}
+				w.attempts[ref1] = a
+				sample.Attempts = []contract.AttemptReading{{Ref: ref1, Incomplete: tc.incomplete, Footprint: map[string]uint64{"ram": gib}}}
+			}
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			w.applyLocked(sample, false, false)
@@ -640,9 +659,25 @@ func TestIsolatedPreparationPressure(t *testing.T) {
 			}
 			// An empty poll within the kernel window cannot clear the alert.
 			sample.Pools[0].Pressure = false
+			if tc.drift {
+				// 52 GiB admitted above reserve, 1 GiB now resident,
+				// followed by 200 MiB of drift and another charged job.
+				sample.Pools[0].FreeBytes -= 200 << 20
+				a := &attempt{phase: contract.PhaseStaging}
+				a.launch.Expected = map[string]uint64{"ram": 4 * gib}
+				w.attempts[ref1] = a
+			}
 			w.applyLocked(sample, false, false)
 			if w.preparationRAM(w.sample) != 0 || !w.sample.Pools[0].Pressure {
 				t.Fatal("early empty poll advertised room before confirmation")
+			}
+			if tc.loseRoom {
+				sample.Attempts[0].HighWater = map[string]uint64{"ram": 7 * gib}
+				w.applyLocked(sample, false, false)
+				if context.Cause(ctx) != errPreparationPressure {
+					t.Fatal("lost growth headroom did not stop build")
+				}
+				return
 			}
 			if tc.timeout {
 				h.clock.Advance(contract.LinuxPressureWindow + w.period)
@@ -901,12 +936,13 @@ func TestPreparationCleanupHold(t *testing.T) {
 				sample := w.sample
 				sample.Pools = slices.Clone(sample.Pools)
 				sample.Pools[0].Pressure = true
+				sample.Pools[0].FreeBytes = 0 // exhausted RAM must still stop immediately
 				w.checkPreparation(sample, true)
 				w.mu.Unlock()
 				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}})
 				<-p.done
 				log.SetOutput(previous)
-				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=%d reserve_bytes=0 pressure=true", reserved, reserved)
+				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=%d reserve_bytes=0 pressure=true", reserved, 0)
 				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "cleanup_pending=true") {
 					t.Fatalf("initial stop lost during cleanup: %s", logged.String())
 				}

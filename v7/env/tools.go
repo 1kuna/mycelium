@@ -384,6 +384,11 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, no
 	}
 	bin, err := c.toolBinary(ctx, r, noEvict)
 	if err != nil {
+		// HTTP may return the caller's custom cancellation cause. Keep
+		// a stopped download out of the installer's failure verdict.
+		if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
+			return "", ctx.Err()
+		}
 		return "", err
 	}
 	sum := sha256.Sum256(bin)
