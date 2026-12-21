@@ -2774,8 +2774,10 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 }
 
 // writeGeneration writes generation gen as the helper does: its folder,
-// then the marker.
-func writeGeneration(t *testing.T, h *harness, dir string, gen int, state []byte) {
+// then the marker. The running publisher may take the save as soon as the
+// marker exists, so a local failure meant to meet it goes in by spoil,
+// between the two.
+func writeGeneration(t *testing.T, h *harness, dir string, gen int, state []byte, spoil ...func(dir string) error) {
 	t.Helper()
 	g := fmt.Sprintf("generation-%d", gen)
 	if err := os.MkdirAll(filepath.Join(dir, g), 0o700); err != nil {
@@ -2783,6 +2785,11 @@ func writeGeneration(t *testing.T, h *harness, dir string, gen int, state []byte
 	}
 	if err := os.WriteFile(filepath.Join(dir, g, "state.json"), state, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	for _, f := range spoil {
+		if err := f(dir); err != nil {
+			t.Fatal(err)
+		}
 	}
 	marker := fmt.Sprintf(`{"protocol":%q,"myce_checkpoint":{"generation":%d,"files":{"%s/state.json":{"sha256":%q,"size_bytes":%d}}}}`,
 		contract.CheckpointProtocolFiles, gen, g, h.xfer.ref(string(state)).SHA256, len(state))
@@ -2811,13 +2818,12 @@ func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	spec := h.runner.spec(0)
 	dir := spec.Dirs.Checkpoint
-	writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`))
-	os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
-	// The generation's folder can't be read now.
-	if err := os.Chmod(filepath.Join(dir, "generation-3"), 0); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { os.Chmod(filepath.Join(dir, "generation-3"), 0o700) })
+	// The generation's folder can't be read.
+	writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`), func(dir string) error {
+		return os.Chmod(filepath.Join(dir, "generation-3"), 0)
+	})
+	os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
 	h.runner.proc(0).exit(contract.Exit{Code: 0})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); !res.Success || res.Outputs["r.txt"].SizeBytes != 3 {
@@ -2863,11 +2869,8 @@ func TestPlannedStopKeepsTheFinalSaveUntilPublished(t *testing.T) {
 			dir := spec.Dirs.Checkpoint
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: time.Minute, Cause: contract.StopPreempt}}})
 			h.cycle()
-			writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`))
-			if err := c.spoil(dir); err != nil {
-				t.Fatal(err)
-			}
 			t.Cleanup(func() { os.Chmod(filepath.Join(dir, "generation-3"), 0o700) })
+			writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`), c.spoil)
 			h.runner.proc(0).exit(contract.Exit{Code: 0, Signaled: false})
 			if c.fix != nil {
 				h.until(func() bool {
