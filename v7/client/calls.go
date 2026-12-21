@@ -149,7 +149,7 @@ func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.Che
 // A queue without hints, or a lost connection, leaves the timer in charge.
 func (c *Client) WatchCheckins(ctx context.Context, id contract.WorkerSession, wake func()) {
 	body, _ := json.Marshal(id)
-	r := request{method: http.MethodPost, path: "/api/workers/checkin-hint", body: body, hold: contract.CheckinHintWait, singleAttempt: true}
+	r := request{method: http.MethodPost, path: "/api/workers/checkin-hint", body: body, hold: contract.CheckinHintWait}
 	for ctx.Err() == nil {
 		var early bool
 		if err := c.do(ctx, r, &early); err != nil {

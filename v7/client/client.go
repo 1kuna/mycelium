@@ -255,7 +255,10 @@ type request struct {
 	hold          time.Duration
 }
 
-func (r request) isWait() bool { return r.method+" "+r.path == contract.RouteWait }
+func (r request) isWait() bool {
+	route := r.method + " " + r.path
+	return route == contract.RouteWait || route == contract.RouteCheckinHint
+}
 
 // Call sends one JSON request and decodes the reply into out: an io.Writer
 // receives the raw body, *[]byte gets it, anything else is JSON-decoded.

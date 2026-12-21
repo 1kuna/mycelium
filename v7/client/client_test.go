@@ -319,6 +319,9 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 		start := time.Now()
 		var calls, wakes int
 		send := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/ping" {
+				return nil, io.EOF // unanswered progress check while waiting for a hint
+			}
 			var got contract.WorkerSession
 			if r.Method+" "+r.URL.Path != contract.RouteCheckinHint || r.Header.Get(contract.WorkerProtocolHeader) != contract.WorkerProtocol ||
 				json.NewDecoder(r.Body).Decode(&got) != nil || got != id {
@@ -335,8 +338,17 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 				}
 				<-time.After(contract.CheckinHintWait)
 			case 3:
-				body = "true"
+				<-r.Context().Done()
+				return nil, r.Context().Err()
 			case 4:
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"20"}},
+					Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			case 5:
+				if time.Since(start) < 2*contract.CheckinHintWait+contract.IdlePeriod+20*time.Second {
+					t.Fatal("ignored request backoff")
+				}
+				body = "true"
+			case 6:
 				status, body = http.StatusNotFound, "{}" // older queue
 			default:
 				t.Fatal("kept trying after a downgrade")
@@ -348,7 +360,7 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.WatchCheckins(t.Context(), id, func() { wakes++ })
-		if calls != 4 || wakes != 1 {
+		if calls != 6 || wakes != 1 {
 			t.Fatalf("got %d waits, %d early check-ins", calls, wakes)
 		}
 	})
