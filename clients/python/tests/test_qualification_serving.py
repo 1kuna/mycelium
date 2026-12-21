@@ -116,6 +116,21 @@ class ApprovedServingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 _stage(client, plan, manifest, candidate)
 
+    def test_first_report_grace_excludes_only_the_recovering_worker(self):
+        wide, _ = self.select()
+        worker = self.machines[0]
+        worker.update(fresh=False, silent=False)
+        self.assertEqual([r["recipe"] for r in self.select()], [self.peer])
+        self.assert_refused("attempt_proof_pending", allowed_machines={"worker"})
+        self.assert_refused("attempt_proof_pending", expected=wide)
+        worker["disabled"] = "maintenance"
+        self.assert_refused("stale_qualification", expected=wide)
+        worker.update(disabled="", silent=True)
+        self.assert_refused("stale_qualification", expected=wide)
+        worker["silent"] = False
+        self.store.revoke(self.wide)
+        self.assert_refused("stale_qualification", expected=wide)
+
     def test_rank_stage_and_pin_qualified_candidate(self):
         self.client.status.reset_mock()
         wide, peer = self.select()

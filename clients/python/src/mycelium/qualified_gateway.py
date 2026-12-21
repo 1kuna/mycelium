@@ -15,7 +15,7 @@ from aiohttp import web
 from .client import APIError, ModelNotLoadedError, TERMINAL, _WAIT_BATCH_SIZE, _submission_spec
 from .gguf import Refusal
 from .performance import EngineBacklog, TurnProfile, earliest_finish, prompt_bytes
-from .qualification import QualificationStore, _execution, _parse, _sha, digest
+from .qualification import QualificationStore, WorkerReportPending, _execution, _parse, _sha, digest
 from .qualification_gguf import MEASURED_OPTIONS, image_input
 from .relay import TURN_REFUSALS, output_limit, timeout
 from .serving import (
@@ -183,6 +183,8 @@ class QualifiedPool(Gateway):
             return
         try:
             await asyncio.to_thread(self.gateway.verify_route, self.route)
+        except WorkerReportPending:
+            return
         except Refusal:
             self.fence(self.published.copy())
             self.wake.set()
@@ -565,7 +567,7 @@ class QualifiedGateway:
             self.notify_waiters()
         return response
 
-    async def ready(self, pools):
+    async def ready(self, pools, *, admitting=False):
         for pool in pools:
             await pool.remove_finished()
         live = targets(pools)
@@ -576,11 +578,15 @@ class QualifiedGateway:
         jobs = await asyncio.gather(*(asyncio.to_thread(self.client.get, child) for _, child, _ in live))
         machines = (await asyncio.to_thread(self.client.status, sections="machines"))["machines"]
         verified = []
+        pending = False
         for (pool, child, replica), job in zip(live, jobs, strict=True):
             try:
                 custody, route = await asyncio.to_thread(pool.verify_attempt, child, replica.attempt, job,
                                                          machines=machines)
                 pool.check_connection(child, custody)
+            except WorkerReportPending:
+                # Keep the socket but exclude it from every ready set.
+                pending = True
             except Refusal:
                 # An exiting attempt and a regrant can overlap in these
                 # snapshots. Retire just the socket. Only route revocation
@@ -593,6 +599,8 @@ class QualifiedGateway:
                 verified.append((pool, child, replica))
                 pool.host_costs = route["host_costs"]
                 pool.route["cost"] = route["cost"]
+        if admitting and pending and not verified:
+            raise WorkerReportPending()
         generation = self.store.generation if verified else None
         return [(pool, child, replica) for pool, child, replica in verified
                 if pool.route["generation"] == generation and pool.admits(child)
@@ -667,14 +675,24 @@ class QualifiedGateway:
 
     async def publish_load(self, load, pool, key):
         child, = pool.sets[key]
-        current = await asyncio.to_thread(self.client.get, child)
-        if current["state"] == "running":
-            await asyncio.to_thread(pool.verify_attempt, child, current["attempt"], current)
-        elif current["state"] == "queued":
-            await asyncio.to_thread(self.verify_route, load.route)
-        else:
-            raise custody_changed()
         demand = pool.workflows
+        deadline = time.monotonic() + self.args.startup_timeout
+        while True:
+            current = await asyncio.to_thread(self.client.get, child)
+            try:
+                if current["state"] == "running":
+                    await asyncio.to_thread(pool.verify_attempt, child, current["attempt"], current)
+                elif current["state"] == "queued":
+                    await asyncio.to_thread(self.verify_route, load.route)
+                else:
+                    raise custody_changed()
+                break
+            except WorkerReportPending:
+                # A keyed retry can recover the parent before the worker
+                # checks in. Keep launch fenced and reread the same child.
+                if time.monotonic() >= deadline or not self.wanted(load, demand):
+                    raise
+                await asyncio.sleep(0.5)
         async with self.lock:
             if not self.wanted(load, demand):
                 return
@@ -955,6 +973,9 @@ class QualifiedGateway:
                     waiter.changed.clear()
                     replan, waiter.replan = waiter.replan, False
                     admission = await self.admit(body, turn, context, workflow, pins, retry=not replan)
+        except WorkerReportPending:
+            # Still before dispatch. Let the caller retry with a new snapshot.
+            pass
         except asyncio.TimeoutError:
             if not wait:
                 raise
@@ -998,7 +1019,7 @@ class QualifiedGateway:
                 if not any(r.active < p.slots and waiter.fits(p) and self.next_for(p) for p, _, r in targets(pools)):
                     return
             alternatives = [] if retry or pins else await self.alternatives(model, context, turn, pools)
-            ready = await self.ready(pools)
+            ready = await self.ready(pools, admitting=not pins)
             if pins and pins != [allocation(ready)]:
                 return error(409, "repeat resident preflight", code="resident_unavailable")
             if context is None:

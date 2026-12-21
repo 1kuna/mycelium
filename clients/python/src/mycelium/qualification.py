@@ -706,11 +706,14 @@ def _cold_order(choices, turn, concurrency):
     return sorted(choices, key=rank)
 
 
+def _serving_enabled(worker, device):
+    return not (worker.get("disabled") or not worker.get("lending") or (worker.get("devices_off") or {}).get(device))
+
+
 def _serving_availability(worker, device, limits):
     sample = worker.get("sample") or {}
     room = pool_room(sample)
-    enabled = not (worker.get("disabled") or not worker.get("lending") or
-                   (worker.get("devices_off") or {}).get(device))
+    enabled = _serving_enabled(worker, device)
     if not enabled:
         reason = "worker or device is off or not lending"
     elif any(device in (attempt.get("Devices") or []) for attempt in worker.get("running") or []):
@@ -734,6 +737,13 @@ def _grid_device(record):
     allocation = record["receipt"]["rounds"][0]["engines"][0]["launch"]["allocation"]
     device, = allocation["devices"]
     return device
+
+
+class WorkerReportPending(Refusal):
+    """The queue has recovered a worker but has yet to hear from it."""
+
+    def __init__(self):
+        super().__init__(503, "attempt_proof_pending", "waiting for the worker's first report to this queue")
 
 
 class QualificationStore:
@@ -1143,6 +1153,7 @@ class QualificationStore:
             machines = self.client.status(sections="machines")["machines"]
         workers = {worker["id"]: worker for worker in machines}
         choices = []
+        awaiting_report = False
         max_context = 0
         max_slots = 0
         for recipe, record in recipes.items():
@@ -1161,6 +1172,12 @@ class QualificationStore:
             machine, (device,) = allocation["machine"], allocation["devices"]
             if allowed is not None and machine not in allowed:
                 continue
+            # A new leader starts with the committed grants and no fresh
+            # samples. This window ends at the first report or loss deadline.
+            worker = workers.get(machine, {})
+            if worker.get("fresh") is False and worker.get("silent") is False:
+                awaiting_report |= _serving_enabled(worker, device)
+                continue
             current = self._current_placement(launch, classes, machines)
             if current is None:
                 continue
@@ -1169,13 +1186,15 @@ class QualificationStore:
                 **current, window=candidate["window"], slots=candidate["slots"], target=candidate["target"],
                 engine=candidate["engine"], sources=_sources(manifest, candidate), limits=report["limits"],
                 cost=_serving_cost(record, context, concurrency),
-                availability=_serving_availability(workers[machine], device, report["limits"]),
+                availability=_serving_availability(worker, device, report["limits"]),
                 artifacts=_artifact_pins(manifest, candidate),
                 job=_serving_job(project, manifest, candidate, record, launch),
             ))
 
         if self.generation != generation:
             raise Refusal(409, "stale_qualification", stale)
+        if not choices and awaiting_report:
+            raise WorkerReportPending()
         if expected is not None:
             if not choices or any(choices[0][key] != expected[key] for key in
                                   ("machine", "device", "inventory", "device_fingerprints", "execution",

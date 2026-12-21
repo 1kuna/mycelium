@@ -1193,10 +1193,10 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 headers = dict(AUTH, Prefer="wait=1")
                 self.args.startup_timeout = 0.25
 
-                async def slow_check(pools):
+                async def slow_check(pools, **kwargs):
                     checked.set()
                     await resume.wait()
-                    return await ready(pools)
+                    return await ready(pools, **kwargs)
 
                 try:
                     live = asyncio.create_task(self.chat(http, headers=headers))
@@ -1242,6 +1242,48 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 worker["running"].append(dict(Ref=dict(id="new", attempt=1)))
                 peer["Inactive"] = True
                 self.assertFalse(await gateway.ready([pool]))
+
+    async def test_election_between_commit_and_reply_keeps_one_verified_load(self):
+        # The new leader has the committed grant but no reports of its own.
+        worker = self.machines[0]
+        seen = []
+
+        def machines(**kwargs):
+            snapshot = deepcopy(self.machines)
+            if self.parents and not seen:
+                seen.append(self.jobs["child-1"]["attempt"])
+                snapshot[0].update(fresh=False, silent=False, running=[])
+            return dict(machines=snapshot)
+
+        self.client.status.side_effect = machines
+        async with self.server() as (gateway, http):
+            cold = await self.chat(http)
+            self.assertEqual(seen, [1])
+            self.assertEqual(cold.status, 503)
+            self.assertEqual(cold.headers["X-Mycelium-Admission"], "waiting")
+            child = "child-1"
+            worker.update(fresh=False, silent=False)
+            held = await self.launch(gateway, http, child)
+            self.assertEqual(held.status, 503)
+            self.assertEqual((await held.json())["error"]["code"], "attempt_proof_pending")
+            worker["fresh"] = True
+            self.assertEqual((await self.launch(gateway, http, child)).status, 204)
+            async with self.worker(gateway, http, child):
+                allocation = (await self.status(http))[0]["resident_allocation"]
+                self.assertIsNotNone(allocation)
+                worker.update(fresh=False, silent=False)
+                await gateway.pools()[0].expire()
+                self.assertIsNone((await self.status(http))[0]["resident_allocation"])
+                pinned = await self.chat(http, headers={**AUTH, "X-Mycelium-Resident-Only": allocation})
+                self.assertEqual(pinned.status, 409)
+                held = await self.chat(http, headers={**AUTH, "Prefer": "wait=5"})
+                self.assertEqual(held.status, 503)
+                self.assertEqual(held.headers["X-Mycelium-Admission"], "waiting")
+                worker["fresh"] = True
+                self.assertEqual((await self.status(http))[0]["resident_allocation"], allocation)
+                self.assertEqual((await self.chat(http)).status, 200)
+                self.assertEqual(len(self.submissions), 1)
+                self.client.cancel.assert_not_called()
 
     async def test_retry_requires_the_present_launch_on_both_connections(self):
         async with self.server() as (gateway, http):
