@@ -805,8 +805,16 @@ class QualificationTests(unittest.TestCase):
                     pool, = gateway.pools()
                     child, = pool.published
                     self.assertEqual(await asyncio.wait_for(asyncio.gather(ask("alpha"), ask("bravo")), 90), [200, 200])
-                    self.assertEqual(pool.published, {child})
+                    # Reconnect the original relay and its open workflow using
+                    # the queue's public parent projection and the local journal.
+                    port = server.port
+                    await server.close()
+                    gateway = QualifiedGateway(store.client, args, "caller")
+                    server = TestServer(gateway.app(), port=port, handler_cancellation=True)
+                    await server.start_server(ssl=tls)
                     self.assertEqual(await ask("next"), 200)
+                    pool, = gateway.pools()
+                    self.assertEqual(pool.published, {child})
                 job = await asyncio.to_thread(store.client.wait, child, timeout=30)
                 self.assertEqual((job["state"], job["starts"], job["release_confirmed"]), ("cancelled", 1, True))
                 for path in gateway.directory.glob("*.json"):

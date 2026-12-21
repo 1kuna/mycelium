@@ -83,8 +83,21 @@ python -m mycelium.serving --qualified-config gateway.json \
   --state-file gateway.state
 ```
 
-Use one owner for a state file and retain its adjacent `.qualified`
-directory across restarts. The worker needs HTTPS access to the gateway
+Keep one owner and the same explicit `--state-file` across restarts,
+upgrades and rollback. Keep its adjacent `.qualified` directory. Before
+switching between job files and a qualified config, drain the previous
+gateway, finish releases and let outstanding leases and holds end.
+Rehearse on private copies offline. Preserve the old journals for rollback.
+Legacy jobs lack the qualified launch evidence and must be replaced.
+The gateway refuses a switch with outstanding work in the other journals.
+
+On restart the qualified gateway checks the original project, scope,
+card, staged job and submission key. It matches the parent and child with
+the queue before resuming an engine or retrying a child release. A submit
+with no recorded reply is cancelled by its original key. If an older
+journal lacks these records, drain using the version that created it.
+
+The worker needs HTTPS access to the gateway
 using its supplied certificate. It prepares the relay in a Python 3.12
 environment with pinned dependencies. Restage older qualified relays for
 turn protocol v4. On caller disconnect the relay drops work before dispatch.

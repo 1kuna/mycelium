@@ -50,6 +50,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.client = fixture.client
         self.machines = fixture.machines
         self.jobs = {}
+        self.parents = {}
         self.submissions = []
         self.client.upload_file.side_effect = self.upload
         self.client.preview_replicas.side_effect = self.preview
@@ -60,7 +61,10 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.client.cancel_submission.side_effect = self.cancel_submission
 
     def public_job(self, job):
+        if job in self.parents:
+            return deepcopy(self.parents[job])
         current = deepcopy(self.jobs[job])
+        current["spec"].pop("submission_key", None)
         table = current["spec"].pop("placement_cost", {})
         if table.get("version") == 2:
             current["replica_host_limit"] = len(table["rows"])
@@ -108,7 +112,10 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                                 spec=job, device_exclusive=True, session="worker-session")
         if not queue_replicas:
             self.run_job(child)
-        return {"fan_out": {"children": [child]}}
+        parent = "parent-" + str(len(self.submissions))
+        self.parents[parent] = dict(id=parent, fan_out=dict(children=[child], replicas=True),
+                                    spec={k: job[k] for k in ("submission_key", "project", "class", "name")})
+        return self.public_job(parent)
 
     def run_job(self, child):
         job = self.jobs[child]
@@ -134,8 +141,9 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
 
     def cancel_submission(self, project, key):
         self.assertEqual(project, "consumer")
-        for child, job in self.jobs.items():
+        for job in self.parents.values():
             if job["spec"]["submission_key"] == key:
+                child, = job["fan_out"]["children"]
                 self.cancel(child)
 
     @asynccontextmanager
@@ -143,6 +151,134 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         gateway = QualifiedGateway(self.client, self.args, "caller")
         async with TestClient(TestServer(gateway.app(), handler_cancellation=True)) as http:
             yield gateway, http
+
+    def test_switch_requires_quiescent_journals_in_both_directions(self):
+        from mycelium import serving
+
+        base = self.args.state_file
+        models = Path(str(base) + ".models")
+        models.mkdir()
+        idle = serving.PoolState(base, self.client, "consumer")
+        idle.save(holds={"expired": 1}, workflow_leases={"old": dict(model="Chat", used=False, until=1)})
+        Path(str(base) + ".extra-notes").write_text("unrelated")
+        gateway = QualifiedGateway(self.client, self.args, "caller")
+        for path, live in (
+            (base, dict(keys={"known": ["child"]})),
+            (Path(str(base) + ".extra"), dict(keys={"unknown": None})),
+            (Path(str(base) + ".extra11"), dict(retiring={"pending"})),
+            (models / "alias.json", dict(holds={"operator": 10**10})),
+            (models / "leased.json", dict(workflow_leases={"w": dict(model="Chat", used=True, until=10**10)})),
+        ):
+            with self.subTest(path=path.name):
+                serving.PoolState(path, self.client, "consumer").save(**live)
+                before = path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "drain.*legacy"):
+                    QualifiedGateway(self.client, self.args, "caller")
+                self.assertEqual(path.read_bytes(), before)
+                path.unlink()
+        card = serving.PoolState(gateway.directory / "card-1.json", self.client, "consumer")
+        card.save(deployment=dict(handoff=dict(until=10**10)))
+        with self.assertRaisesRegex(ValueError, "drain.*qualified"):
+            serving.check_cutover(base, self.client, "consumer", qualified=False)
+        card.save(deployment=None, keys={"uncertain": None})
+        with self.assertRaisesRegex(ValueError, "drain.*qualified"):
+            serving.check_cutover(base, self.client, "consumer", qualified=False)
+        card.save(keys={})
+        serving.check_cutover(base, self.client, "consumer", qualified=False)
+        self.client.cancel.assert_not_called()
+        self.client.cancel_submission.assert_not_called()
+
+    async def test_restart_checks_identity_before_recovering_releases(self):
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            path = gateway.pools()[0].state.path
+        original = json.loads(path.read_bytes())
+        original["retiring"] = ["child-1"]
+        parent = self.parents["parent-1"]
+        for failure in ("scope", "key", "child", "path", "artifact", "retiring", "queue", "project", "relay", "missing"):
+            with self.subTest(failure=failure):
+                record = deepcopy(original)
+                key, = record["keys"]
+                dest = path
+                self.parents["parent-1"] = deepcopy(parent)
+                if failure == "scope":
+                    record["deployment"]["route"]["request"]["scope"] = "other"
+                elif failure == "key":
+                    record["keys"] = {"foreign": None}
+                    record["retiring"] = []
+                elif failure == "child":
+                    self.parents["parent-1"]["fan_out"]["children"] = ["other"]
+                elif failure == "path":
+                    dest = path.with_name("card-wrong.json")
+                    path.unlink()
+                elif failure == "artifact":
+                    record["deployment"]["job"]["files"]["relay.py"]["sha256"] = digest("other")
+                elif failure == "retiring":
+                    record["retiring"] = ["other"]
+                elif failure == "queue":
+                    self.parents["parent-1"]["spec"]["submission_key"] = key + "x"
+                elif failure == "project":
+                    self.parents["parent-1"]["spec"]["project"] = "unrelated"
+                elif failure == "relay":
+                    record["relay_key"] += "x"
+                else:
+                    record["deployment"].pop("submission", None)
+                dest.write_text(json.dumps(record))
+                before = dest.read_bytes()
+                gateway = QualifiedGateway(self.client, self.args, "caller")
+                with self.assertRaisesRegex(ValueError, "qualified.*journal"):
+                    await anext(gateway.maintenance(None))
+                self.assertFalse(gateway.cards)
+                self.assertEqual(dest.read_bytes(), before)
+                self.client.cancel.assert_not_called()
+                self.client.cancel_submission.assert_not_called()
+                if path != dest:
+                    dest.unlink()
+        path.write_text(json.dumps(original))
+        self.parents["parent-1"] = parent
+        async with self.server() as (gateway, _):
+            self.assertFalse(gateway.cards)
+            self.client.cancel.assert_called_once_with("child-1")
+
+    async def test_restart_fences_submit_without_reply_by_verified_key(self):
+        pending = {}
+
+        def lost_reply(job, **kwargs):
+            path, = gateway.directory.glob("card-*.json")
+            pending.update(path=path, intent=path.read_bytes())
+            return self.submit(job, **kwargs)
+
+        self.client.submit.side_effect = lost_reply
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+        pending["path"].write_bytes(pending["intent"])
+        async with self.server() as (gateway, _):
+            self.assertFalse(gateway.cards)
+            self.client.cancel_submission.assert_called_once_with("consumer", self.submissions[0]["submission_key"])
+            self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+
+    async def test_missing_parent_does_not_mean_child_released(self):
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            path = gateway.pools()[0].state.path
+        self.client.get.side_effect = [APIError(404, "{}"), self.public_job("child-1")]
+        with self.assertRaisesRegex(ValueError, "no current queue parent"):
+            await anext(QualifiedGateway(self.client, self.args, "caller").maintenance(None))
+        self.assertTrue(path.exists())
+        self.client.get.side_effect = [APIError(404, "{}"), APIError(404, "{}")]
+        async with self.server() as (gateway, _):
+            self.assertFalse(gateway.cards)
+        self.assertFalse(path.exists())
+        self.client.cancel.assert_not_called()
+        self.client.cancel_submission.assert_not_called()
+
+    async def test_open_workflow_cannot_be_orphaned_by_scope_change(self):
+        async with self.server() as (_, http):
+            reply = await http.post("/v1/workflows", headers=AUTH, json={"model": "Chat"})
+            self.assertEqual(reply.status, 200)
+        self.args.qualified_config.write_text(json.dumps(dict(self.config, scope="other")))
+        with self.assertRaisesRegex(ValueError, "qualified workflow journal"):
+            await anext(QualifiedGateway(self.client, self.args, "caller").maintenance(None))
 
     async def chat(self, http, *, headers=AUTH, **kwargs):
         return await http.post("/v1/chat/completions", headers=headers, json=dict(BODY, **kwargs))

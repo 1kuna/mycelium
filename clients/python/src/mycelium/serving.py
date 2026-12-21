@@ -181,6 +181,36 @@ class PoolState:
             self.forget(key)
 
 
+def current_job(client, job):
+    """A long outage can outlast retention. Only an explicit 404 proves absence."""
+    try:
+        return client.get(job)
+    except APIError as exc:
+        if exc.status != 404:
+            raise
+        return None
+
+
+def check_cutover(base, client, project, *, qualified):
+    """Under the origin lock, leave the other launcher's journals intact for rollback."""
+    previous = "legacy" if qualified else "qualified"
+    directory = Path(str(base) + (".models" if qualified else ".qualified"))
+    try:
+        paths = [p for p in directory.iterdir() if p.suffix == ".json"]
+    except FileNotFoundError:
+        paths = []
+    if qualified:
+        paths.extend(p for p in base.parent.iterdir()
+                     if p == base or re.fullmatch(re.escape(base.name) + r"\.extra[0-9]*", p.name))
+    now = time.time()
+    for path in paths:
+        state = PoolState(path, client, project)
+        if (state.keys or state.retiring or any(t > now for t in state.holds.values())
+                or any(lease["until"] > now for lease in state.workflow_leases.values())
+                or (state.deployment or {}).get("handoff", {}).get("until", 0) > now):
+            raise ValueError(f"drain the {previous} gateway and finish pending releases, leases and holds before switching")
+
+
 class WorkflowDemand:
     """Renewable demand shared by the compatible backends of one alias."""
 
@@ -879,21 +909,12 @@ class Gateway:
     async def remove_finished(self):
         # A disconnected running attempt can reconnect and a preempted piece
         # can restart. Replace only pieces the queue confirms have finished.
-        missing = self.published - self.live().keys()
+        missing = list(self.published - self.live().keys())
         if not missing:
             return
-        def current(job):
-            try:
-                return self.client.get(job)
-            except APIError as exc:
-                if exc.status != 404:
-                    raise
-                # The queue may have expired a terminal job while this
-                # gateway was offline.
-                return {"id": job, "state": "cancelled"}
-
-        jobs = await asyncio.gather(*(asyncio.to_thread(current, job) for job in missing))
-        finished = {job["id"] for job in jobs if job["state"] in TERMINAL} - self.live().keys()
+        jobs = await asyncio.gather(*(asyncio.to_thread(current_job, self.client, job) for job in missing))
+        finished = {key for key, job in zip(missing, jobs)
+                    if job is None or (job["id"] == key and job["state"] in TERMINAL)} - self.live().keys()
         if not finished:
             return
         self.state.forget(children=finished)
@@ -908,18 +929,24 @@ class Gateway:
             else:
                 del self.sets[key]
 
+    def submit_intent(self, spec, count, queue):
+        self.state.save(keys={**self.state.keys, spec["submission_key"]: None})
+
+    def accepted_children(self, key, parent):
+        return parent["fan_out"]["children"]
+
     async def submit_set(self, job, count, *, queue=False, deadline=None):
         key = "serve-" + secrets.token_hex(16)
-        self.state.save(keys={**self.state.keys, key: None})
+        spec = dict(job, submission_key=key, replica_drain_seconds=REQUEST_SECONDS)
+        self.submit_intent(spec, count, queue)
         self.submitted.clear()
         started = time.monotonic()
         try:
-            spec = dict(job, submission_key=key, replica_drain_seconds=REQUEST_SECONDS)
             if queue:
                 parent = await asyncio.to_thread(self.client.submit, spec, replicas=count, queue_replicas=True)
             else:
                 parent = await admit(self.client, spec, count, deadline or 0)
-            self.sets[key] = parent["fan_out"]["children"]
+            self.sets[key] = self.accepted_children(key, parent)
             self.loading.update(dict.fromkeys(self.sets[key], started))
             return key
         except APIError as exc:
@@ -1611,11 +1638,13 @@ def main():
         if args.qualified_config:
             from .qualified_gateway import QualifiedGateway
             gateway = QualifiedGateway(client, args, token)
-        elif args.deploy_context:
-            from .deployments import restore_deployments
-            gateway = asyncio.run(restore_deployments(client, args, token))
         else:
-            gateway = asyncio.run(restore(client, args, token))
+            check_cutover(args.state_file, client, json.loads(args.job.read_bytes())["project"], qualified=False)
+            if args.deploy_context:
+                from .deployments import restore_deployments
+                gateway = asyncio.run(restore_deployments(client, args, token))
+            else:
+                gateway = asyncio.run(restore(client, args, token))
         web.run_app(gateway.app(), host=url.hostname, port=url.port or 443, ssl_context=tls,
                     access_log=None, handler_cancellation=True)
 

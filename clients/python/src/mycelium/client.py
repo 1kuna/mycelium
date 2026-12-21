@@ -395,6 +395,23 @@ def environment_files(environment, directory):
     environment["files"] = files
 
 
+def _submission_spec(job, *, replicas=None, queue_replicas=False, notify=None):
+    spec = _normalize(job)
+    if type(queue_replicas) is not bool or (queue_replicas and replicas is None):
+        raise ValueError("queue_replicas requires a boolean and a replica count")
+    if replicas is not None:
+        if type(replicas) is not int or not 1 <= replicas <= 256 or not spec.get("submission_key"):
+            raise ValueError("replicas requires an integer from 1 to 256 and a submission_key")
+        if notify is not None or "fan_out" in spec:
+            raise ValueError("replicas cannot be combined with notify or fan_out")
+        spec["fan_out"] = {"pieces": [{"key": str(i)} for i in range(replicas)]}
+    # A mapping built here is labelled python; the client's own YAML and
+    # extension readers keep theirs. A label copied from a Job reply is replaced.
+    if spec.get("authoring_origin") not in _READER_ORIGINS:
+        spec["authoring_origin"] = "python"
+    return spec
+
+
 def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(dict(spec))
     needs = result.get("needs", {})
@@ -816,19 +833,7 @@ class Client:
         if not isinstance(job, Mapping):
             return self.submit_yaml(job, timeout=timeout, notify=notify, replicas=replicas,
                                     queue_replicas=queue_replicas)
-        spec = _normalize(job)
-        if type(queue_replicas) is not bool or (queue_replicas and replicas is None):
-            raise ValueError("queue_replicas requires a boolean and a replica count")
-        if replicas is not None:
-            if type(replicas) is not int or not 1 <= replicas <= 256 or not spec.get("submission_key"):
-                raise ValueError("replicas requires an integer from 1 to 256 and a submission_key")
-            if notify is not None or "fan_out" in spec:
-                raise ValueError("replicas cannot be combined with notify or fan_out")
-            spec["fan_out"] = {"pieces": [{"key": str(i)} for i in range(replicas)]}
-        # A mapping built here is labelled python; the client's own YAML and
-        # extension readers keep theirs. A label copied from a Job reply is replaced.
-        if spec.get("authoring_origin") not in _READER_ORIGINS:
-            spec["authoring_origin"] = "python"
+        spec = _submission_spec(job, replicas=replicas, queue_replicas=queue_replicas, notify=notify)
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
         def attempt(remaining):

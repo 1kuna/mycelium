@@ -5,13 +5,14 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
 import hmac
+import json
 from pathlib import Path
 import secrets
 import time
 
 from aiohttp import web
 
-from .client import APIError, ModelNotLoadedError, TERMINAL, _WAIT_BATCH_SIZE
+from .client import APIError, ModelNotLoadedError, TERMINAL, _WAIT_BATCH_SIZE, _submission_spec
 from .gguf import Refusal
 from .performance import EngineBacklog, TurnProfile, earliest_finish, prompt_bytes
 from .qualification import QualificationStore, _execution, _parse, _sha, digest
@@ -19,10 +20,29 @@ from .qualification_gguf import MEASURED_OPTIONS, image_input
 from .relay import TURN_REFUSALS, output_limit, timeout
 from .serving import (
     ADMISSION_HEADER, COMPLETION_TOKENS, REQUEST_SECONDS, WORKFLOW_HEADER, Gateway, PoolState, WorkflowDemand,
-    allocation, answer_turn, authorize,
+    allocation, answer_turn, authorize, check_cutover, current_job,
     configure_relay, control_workflow, drain_engines, error, expired_workflow, handle_errors, maintain, residency,
     stage, targets, unavailable, workflow_routes,
 )
+
+
+def submission_digest(spec, queued, route):
+    # Only the resident timing estimate changes as peers come and go.
+    launch = {k: v for k, v in route.items() if k != "cost"}
+    body = _submission_spec(spec, replicas=1, queue_replicas=queued)
+    return sha256(json.dumps([body, queued, launch], sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def accepted_child(parent, job, key):
+    spec = parent.get("spec") or {}
+    fan = parent.get("fan_out") or {}
+    children = fan.get("children")
+    if (not parent.get("id") or fan.get("replicas") is not True
+            or not isinstance(children, list) or len(children) != 1 or not children[0]
+            or spec.get("submission_key") != key
+            or any(spec.get(k) != job[k] for k in ("name", "project", "class"))):
+        raise ValueError("cannot match qualified engine journal to queue parent")
+    return children[0]
 
 
 class QualifiedPool(Gateway):
@@ -39,6 +59,22 @@ class QualifiedPool(Gateway):
         self.wake = gateway.wake
         self.launchable = asyncio.Event()
         self.launchable.set()
+
+    def submit_intent(self, spec, count, queue):
+        if self.state.keys or count != 1:
+            raise RuntimeError("qualified card already has an outstanding submission")
+        intent = dict(queued=queue, sha256=submission_digest(spec, queue, self.route))
+        self.state.save(keys={spec["submission_key"]: None}, deployment=dict(self.state.deployment, submission=intent))
+
+    def accepted_children(self, key, parent):
+        try:
+            child = accepted_child(parent, self.job, key)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from None  # fence the uncertain submit by key
+        # publish() commits both identities together. Until then a crash
+        # must cancel by key even if the parent was already accepted.
+        self.state.deployment["submission"]["parent"] = parent["id"]
+        return [child]
 
     def notify_change(self):
         super().notify_change()
@@ -276,6 +312,7 @@ class QualifiedGateway:
         self.project, self.scope = config["project"], config["scope"]
         if not all(isinstance(value, str) and value.strip() for value in (self.project, self.scope)):
             raise ValueError("expected a project and qualification scope")
+        check_cutover(args.state_file, client, self.project, qualified=True)
         directory = args.qualified_config.parent
         if not isinstance(config["probes"], list) or not config["probes"]:
             raise ValueError("supply execution probe files")
@@ -359,6 +396,47 @@ class QualifiedGateway:
     def workflow_path(self, model):
         return self.directory / ("model-" + digest([self.scope, model]) + ".json")
 
+    def card_path(self, card):
+        return self.directory / ("card-" + digest(list(card)) + ".json")
+
+    def recover_card(self, state):
+        """Validate local custody before acting on any pending cancellation."""
+        saved = state.deployment or {}
+        route = saved["route"]
+        request = route["request"]
+        card = route["machine"], route["device"]
+        if (state.path != self.card_path(card) or request["scope"] != self.scope
+                or request["project"] != self.project or len(state.keys) > 1):
+            raise ValueError("qualified engine journal belongs to a different card or scope")
+        if not state.keys:
+            if state.retiring:
+                raise ValueError("qualified engine journal has an unbound release")
+            return card
+        (key, children), = state.keys.items()
+        intent = saved.get("submission") or {}
+        job = saved["job"]
+        spec = dict(job, submission_key=key, replica_drain_seconds=REQUEST_SECONDS)
+        if (type(intent.get("queued")) is not bool or job["project"] != self.project
+                or job["files"]["relay.key"]["sha256"] != sha256(state.relay_key.encode()).hexdigest()
+                or intent.get("sha256") != submission_digest(spec, intent["queued"], route)
+                or not state.retiring.issubset(children or ())):
+            raise ValueError("unverified qualified engine journal, drain with the original gateway before switching")
+        if children is not None:
+            parent = intent.get("parent")
+            if not parent or not isinstance(children, list) or len(children) != 1:
+                raise ValueError("qualified engine journal lacks a unique parent and child")
+            reply = current_job(self.client, parent)
+            if reply is None:
+                current = current_job(self.client, children[0])
+                if current is not None and (current["id"] != children[0] or current["state"] not in TERMINAL):
+                    raise ValueError("qualified engine journal has no current queue parent")
+                state.forget(key)
+                return card
+            if reply.get("id") != parent or children != [accepted_child(reply, job, key)]:
+                raise ValueError("qualified engine journal disagrees with the queue parent")
+        state.recover(self.client)
+        return card
+
     def demand(self, model, *, existing=False):
         if model not in self.workflows:
             path = self.workflow_path(model)
@@ -392,19 +470,18 @@ class QualifiedGateway:
         # An open scope can outlive its card or precede its first request.
         for path in self.directory.glob("model-*.json"):
             state = PoolState(path, self.client, self.project)
-            if state.workflow_leases:
-                model = next(iter(state.workflow_leases.values()))["model"]
-                if path == self.workflow_path(model):
-                    self.workflows[model] = WorkflowDemand(state, model, time.time)
+            live = {lease["model"] for lease in state.workflow_leases.values() if lease["until"] > time.time()}
+            if live:
+                if len(live) != 1 or path != self.workflow_path(model := next(iter(live))):
+                    raise ValueError("qualified workflow journal belongs to a different model or scope")
+                self.workflows[model] = WorkflowDemand(state, model, time.time)
         for path in self.directory.glob("card-*.json"):
             state = PoolState(path, self.client, self.project)
-            await asyncio.to_thread(state.recover, self.client)
+            card = await asyncio.to_thread(self.recover_card, state)
             handoff = (state.deployment or {}).get("handoff", {})
             if not state.keys and not state.holds and handoff.get("until", 0) <= time.time():
                 path.unlink()
                 continue
-            route = state.deployment["route"]
-            card = route["machine"], route["device"]
             pool = self.cards[card] = QualifiedPool(self, state)
             await pool.expire(restoring=True)
         async with maintain(self.lock, self.pools, self.wake, interval=min(30, self.args.idle_seconds),
@@ -565,7 +642,7 @@ class QualifiedGateway:
         request = route["request"]
         demand = self.demand(request["model"])
         card = route["machine"], route["device"]
-        path = self.directory / ("card-" + digest(list(card)) + ".json")
+        path = self.card_path(card)
         relay_key = secrets.token_hex(32)
         job = await asyncio.to_thread(self.staged_job, route, relay_key)
         await asyncio.to_thread(self.verify_route, route)
