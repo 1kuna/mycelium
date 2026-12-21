@@ -303,14 +303,18 @@ class Load:
 @dataclass
 class WaitingTurn:
     model: str
-    context: int
+    minimum: int
     turn: TurnProfile
     size: int
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     replan: bool = False
+    selected: int = 0
 
-    def fits(self, pool):
-        return (self.model == pool.model and self.context <= pool.route["window"]
+    def fits(self, pool, *, reconsider=False):
+        # On a capacity change an automatic turn can choose again. Until
+        # then it only occupies the backlog of engines it would actually use.
+        window = self.minimum if reconsider else self.selected or self.minimum
+        return (self.model == pool.model and window <= pool.route["window"]
                 and self.turn.fits(pool.route["cost"]))
 
 
@@ -895,7 +899,7 @@ class QualifiedGateway:
         for waiter in self.waiting.values():
             if model is not None and waiter.model != model:
                 continue
-            group = waiter.model, waiter.context, waiter.turn.features
+            group = waiter.model, waiter.selected or waiter.minimum, waiter.turn.features
             if group not in seen:
                 seen.add(group)
                 waiter.replan = True
@@ -1058,8 +1062,10 @@ class QualifiedGateway:
             if workflow is not None and (not demand or not (lease := demand.lease(workflow))):
                 return expired_workflow()
             pools = self.pools(model)
-            if retry and (waiter := self.waiting.get(asyncio.current_task())):
-                if not any(r.active < p.slots and waiter.fits(p) and self.next_for(p) for p, _, r in targets(pools)):
+            waiter = self.waiting.get(asyncio.current_task())
+            if retry and waiter:
+                if not any(r.active < p.slots and waiter.fits(p, reconsider=True) and self.next_for(p)
+                           for p, _, r in targets(pools)):
                     return
             alternatives = [] if retry or pins else await self.alternatives(model, context, turn, pools)
             ready = await self.ready(pools)
@@ -1077,6 +1083,8 @@ class QualifiedGateway:
             if turn.output_limit is not None and turn.output_limit >= context:
                 code, message = TURN_REFUSALS["output"]
                 raise Refusal(422, code, message, max_context=context)
+            if waiter:
+                waiter.selected = context
             compatible = [pool for pool in pools if pool.route["window"] >= context and turn.fits(pool.route["cost"])]
             available = [(pool, child, replica) for pool, child, replica in ready
                          if pool in compatible and replica.active < pool.slots and self.next_for(pool)]

@@ -1496,6 +1496,13 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         store.revoke(self.fixture.peer)
         implicit = dict(model="Chat", messages=BODY["messages"],
                         tools=[dict(type="function", function=dict(name="lookup"))])
+        busy, finish, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def engine(request):
+            busy.set()
+            await finish.wait()
+            return web.json_response({"model": "Chat"})
+
         async with self.server() as (gateway, http):
             self.assertEqual((await self.chat(http, tools=implicit["tools"])).status, 422)
             self.client.upload_file.assert_not_called()
@@ -1508,12 +1515,43 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 # A larger text-only resident must not displace the compatible tool slot.
                 self.assertEqual((await self.chat(http)).status, 503)
                 self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
-                async with self.worker(gateway, http, "child-2"):
+                async with self.worker(gateway, http, "child-2", engine=engine):
                     reply = await http.post("/v1/chat/completions", headers=AUTH, json=implicit)
                     self.assertEqual(reply.status, 200, await reply.text())
                     async with Workflow.open(str(http.make_url("/v1")), "caller", "Chat") as scope:
                         async with scope.chat(implicit["messages"], tools=implicit["tools"], max_tokens=20) as reply:
                             self.assertEqual(reply.headers["X-Mycelium-Context"], "64000")
+                    # A turn waiting for the largest compatible window
+                    # must leave the smaller engine available to callers.
+                    first = asyncio.create_task(self.chat(http))
+                    await asyncio.wait_for(busy.wait(), 2)
+                    capacity = gateway.capacity
+
+                    async def observe(*args):
+                        result = await capacity(*args)
+                        waiting.set()
+                        return result
+
+                    gateway.capacity = observe
+                    text = dict(model="Chat", messages=BODY["messages"], max_tokens=20)
+                    queued = asyncio.ensure_future(http.post("/v1/chat/completions", json=text,
+                                                             headers=dict(AUTH, Prefer="wait=5")))
+                    try:
+                        await asyncio.wait_for(waiting.wait(), 2)
+                        small = await self.chat(http, context=64000)
+                        self.assertFalse(queued.done())
+                        self.assertEqual((small.status, small.headers.get("X-Mycelium-Context")), (200, "64000"))
+                        # A draining engine is no longer a candidate. The
+                        # waiting caller can now take the smaller window.
+                        large = next(p for p in gateway.pools() if "child-2" in p.connected)
+                        large.connected["child-2"].drain_started.set()
+                        large.notify_change()
+                        moved = await asyncio.wait_for(queued, 2)
+                        self.assertEqual((moved.status, moved.headers.get("X-Mycelium-Context")), (200, "64000"))
+                        self.assertFalse(first.done())
+                    finally:
+                        finish.set()
+                        self.assertEqual((await first).status, 200)
                     self.assertEqual(len(self.submissions), 2)
 
     async def test_upgrade_idle_workflow_for_a_larger_turn_preserves_resident_pins(self):
