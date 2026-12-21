@@ -567,6 +567,15 @@ func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
 		}
 	}
 	bins := slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(p string) bool { return !outside(p) })
+	// uv skips virtual environments on PATH. Offer the caller's external
+	// base Python as a last candidate, without exposing its other tools or
+	// overriding uv's choice when another compatible Python is available.
+	if python, err := exec.LookPath("python" + e.Python); err == nil && outside(filepath.Dir(python)) {
+		base, err := filepath.EvalSymlinks(python)
+		if err == nil && base != python && outside(base) && os.Symlink(base, filepath.Join(dir, filepath.Base(python))) == nil {
+			bins = append(bins, dir)
+		}
+	}
 	check := exec.CommandContext(ctx, uv, "lock", "--check", "--offline", "--no-build", "--no-cache", "--no-python-downloads", "--no-config")
 	check.Dir = dir
 	check.Env = []string{"HOME=" + dir, "TMPDIR=" + dir, "GIT_ALLOW_PROTOCOL=", "PATH=" + strings.Join(bins, string(os.PathListSeparator))}
@@ -574,7 +583,7 @@ func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		return errors.New("could not verify uv.lock against pyproject.toml offline, run uv lock --check and commit the current lock")
+		return fmt.Errorf("could not verify uv.lock against pyproject.toml offline, check that Python %s is on PATH outside the project and run uv lock --check", e.Python)
 	}
 	return nil
 }

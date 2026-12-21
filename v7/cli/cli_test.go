@@ -1776,15 +1776,30 @@ func TestPortableUVRun(t *testing.T) {
 	f.resolveEligible = true
 	dir := t.TempDir()
 	t.Chdir(dir)
-	bin := t.TempDir()
 	// A metadata check may see the frozen pair, never job code or the caller's credentials.
 	const checker = `#!/bin/sh
 set -eu
 test "$*" = "lock --check --offline --no-build --no-cache --no-python-downloads --no-config"
 test -f uv.lock && test -f pyproject.toml && test ! -e report.py
 test -z "${MYCE_TOKEN:-}"
+test -z "${UV_PYTHON:-}"
+test "$(readlink "${PATH##*:}/python3.12")" = "$(readlink "$(dirname "$0")/python3.12")"
 ! grep -q 'stale' pyproject.toml
 `
+	// Simulate a venv link and check that uv can find its base last on PATH.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base = filepath.Join(base, "python3.12")
+	if err := os.WriteFile(base, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(base, filepath.Join(bin, "python3.12")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("UV_PYTHON", "ignored")
 	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(checker), 0700); err != nil {
 		t.Fatal(err)
 	}
