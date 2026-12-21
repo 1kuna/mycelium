@@ -9,7 +9,7 @@ Give Mycelium a command and its real requirements. Mycelium chooses the machine,
 
 ## Ask a shared local model
 
-With [caller access](https://github.com/1kuna/mycelium/blob/main/docs/services.md#configure-a-caller-once) configured, run `python -m mycelium.agent --model NAME --context TOKENS` or use `async with Workflow.from_installed(model) as scope`. Keep `~/.config/myce/caller.json` and `caller.token` outside the project and job inputs.
+With [caller access](https://github.com/1kuna/mycelium/blob/main/docs/services.md#configure-a-caller-once) configured, run `python -m mycelium.agent` for the default model and 262144 tokens. Use `--model NAME` for another alias and its qualified streaming tool window. Add `--context TOKENS` for a specific size. In Python use `async with Workflow.from_installed(model) as scope`. Keep `~/.config/myce/caller.json` and `caller.token` outside the project and job inputs.
 
 On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat), use the gateway HTTPS origin plus `/v1` as your OpenAI base URL and the caller bearer as your API key. Discover aliases with `GET /v1/models`. Send independent prompts as separate `POST /v1/chat/completions` requests. They can arrive together and share a model load. On a v7 gateway, retry HTTP 503 `not_ready` after `Retry-After` seconds.
 

@@ -318,7 +318,29 @@ def endpoint(client, token, model=MODEL, context=CONTEXT, workflow=None):
     return respond
 
 
-def configure(home, source, servers, address, auth_file, model=MODEL, context=CONTEXT):
+def session_window(row, config):
+    """Choose one stable Codex window from jointly qualified streaming tool profiles."""
+    if "coverage" not in row:
+        return row["context"]  # Legacy deployments advertise a single window.
+    # Codex resolves project trust and can inherit or change its effort.
+    # Keep the largest window that works across the supported efforts unless
+    # the caller picked one. Never combine disjoint tool and reasoning probes.
+    windows = {}
+    for profile in row["coverage"]:
+        features = profile["features"]
+        if {"chat", "stream", "tools"}.issubset(features):
+            for effort in ("", *EFFORTS):
+                if not effort or "reasoning-" + effort in features:
+                    windows[effort] = max(windows.get(effort, 0), profile["context"])
+    requested = tomllib.loads(config)["model_reasoning_effort"] if config else None
+    window = windows.get(requested) if requested else min(windows.values(), default=0)
+    if not window:
+        effort = f" with reasoning-{requested}" if requested else ""
+        raise ValueError(f"No qualified window for streaming{effort} and tools together.")
+    return window
+
+
+def configure(home, source, servers, address, auth_file, model=MODEL, context=CONTEXT, *, max_turn_seconds=0):
     """Snapshot user settings. Codex alone loads project config and resolves trust."""
     config = source / "config.toml"
     settings = tomllib.loads(config.read_text()) if config.is_file() else {}
@@ -361,7 +383,7 @@ def configure(home, source, servers, address, auth_file, model=MODEL, context=CO
     auth = dict(command="/bin/cat", args=[str(auth_file)], refresh_interval_ms=0)
     provider = dict(name="Mycelium", base_url=address, wire_api="responses",
                     auth=auth, request_max_retries=0,
-                    stream_max_retries=0, stream_idle_timeout_ms=1800000)
+                    stream_max_retries=0, stream_idle_timeout_ms=(REQUEST_SECONDS + max_turn_seconds) * 1000)
     # A fresh provider ID keeps project and profile definitions from redirecting requests.
     provider_id = "mycelium_" + uuid4().hex
     settings["model_providers"] = {provider_id: provider}
@@ -390,21 +412,25 @@ async def launch(args, home):
         AsyncExitStack() as stack,
     ):
         workflow = None
-        if args.batch:
-            try:
-                row = await deployment(client, args.model, args.context)
-                if row.get("on_demand") is True:
-                    control = await stack.enter_async_context(aiohttp.ClientSession(
-                        base_url=origin, connector=aiohttp.TCPConnector(ssl=tls)))
-                    workflow = await stack.enter_async_context(Workflow(control, "/v1", bearer, args.model, turns=client))
-            except web.HTTPServiceUnavailable:
-                raise SystemExit("Gateway not ready. Retry the batch after backoff.") from None
-            except PROTOCOL_ERRORS + (RuntimeError,):
-                raise SystemExit("Could not establish a batch session with the gateway.") from None
-            except ValueError as error:
-                raise SystemExit(str(error)) from None
+        try:
+            row = await deployment(client, args.model, args.context)
+            context = args.context or session_window(row, args.config)
+            turn_seconds = row.get("max_turn_seconds", 0)
+            if (type(context) is not int or not 0 < context <= row["context"]
+                    or type(turn_seconds) is not int or turn_seconds < 0):
+                raise ValueError("Invalid gateway context or turn deadline.")
+            if args.batch and row.get("on_demand") is True:
+                control = await stack.enter_async_context(aiohttp.ClientSession(
+                    base_url=origin, connector=aiohttp.TCPConnector(ssl=tls)))
+                workflow = await stack.enter_async_context(Workflow(control, "/v1", bearer, args.model, turns=client))
+        except web.HTTPServiceUnavailable:
+            raise SystemExit("Gateway not ready. Retry after backoff.") from None
+        except PROTOCOL_ERRORS + (RuntimeError,):
+            raise SystemExit("Could not establish a session with the gateway.") from None
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
         app = web.Application(client_max_size=16 << 20)
-        app.router.add_post("/v1/responses", endpoint(client, token, args.model, args.context, workflow))
+        app.router.add_post("/v1/responses", endpoint(client, token, args.model, context, workflow))
         runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await runner.setup()
         try:
@@ -422,7 +448,8 @@ async def launch(args, home):
             with tempfile.NamedTemporaryFile(dir=home) as auth_file:
                 auth_file.write(token.encode())
                 auth_file.flush()
-                flags = configure(home, source, args.mcp, address, auth_file.name, args.model, args.context)
+                flags = configure(home, source, args.mcp, address, auth_file.name, args.model, context,
+                                  max_turn_seconds=turn_seconds)
                 cmd = ["codex", "--no-daemon", *flags]
                 if args.config:
                     cmd.extend(["-c", args.config])
@@ -446,7 +473,7 @@ def main():
     parser.add_argument("--cert", type=Path)
     parser.add_argument("--key", type=Path)
     parser.add_argument("-m", "--model", default=MODEL, help="Exact gateway model alias")
-    parser.add_argument("--context", type=int, default=CONTEXT, help="Context length in tokens")
+    parser.add_argument("--context", type=int, help="Override the session window in tokens")
     parser.add_argument("-c", "--config", type=effort_override, metavar="model_reasoning_effort=LEVEL")
     parser.add_argument("--mcp", action="append", default=[], help="Enabled Codex MCP server name")
     parser.add_argument("--batch", action="store_true", help="Use Codex exec with JSON events")
@@ -454,7 +481,9 @@ def main():
     args = parser.parse_args()
     if not args.model.strip():
         parser.error("--model requires a nonempty gateway alias")
-    if args.context < 1:
+    if args.context is None and args.model == MODEL:
+        args.context = CONTEXT
+    if args.context is not None and args.context < 1:
         parser.error("--context requires a positive integer")
     with tempfile.TemporaryDirectory(prefix="myce-codex-", dir=Path.home()) as directory:
         return asyncio.run(launch(args, Path(directory)))

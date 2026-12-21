@@ -531,7 +531,16 @@ class QualifiedGateway:
         return body
 
     async def catalog(self):
-        return await asyncio.to_thread(self.store.serving_catalog, self.scope, allowed_machines=self.allowed)
+        models = await asyncio.to_thread(self.store.serving_catalog, self.scope, allowed_machines=self.allowed)
+        # Qualification and serving can have different image decoders. All
+        # discovery paths must describe what this gateway can actually serve.
+        if any("max_image_pixels" in p for m in models.values() for p in m["coverage"]):
+            try:
+                await asyncio.to_thread(image_decoder)
+            except VisionUnavailable:
+                for info in models.values():
+                    info["coverage"] = [p for p in info["coverage"] if "max_image_pixels" not in p]
+        return models
 
     async def model_info(self, model):
         info = (await self.catalog()).get(model)
@@ -542,13 +551,6 @@ class QualifiedGateway:
     async def models(self, request):
         authorize(request, self.token)
         models = await self.catalog()
-        # The qualification runner and the serving gateway can be separate installations.
-        if any("max_image_pixels" in p for m in models.values() for p in m["coverage"]):
-            try:
-                await asyncio.to_thread(image_decoder)
-            except VisionUnavailable:
-                for info in models.values():
-                    info["coverage"] = [p for p in info["coverage"] if "max_image_pixels" not in p]
         return web.json_response({"object": "list", "data": [
             dict(id=model, object="model", owned_by="mycelium", **info) for model, info in sorted(models.items())]})
 
@@ -571,7 +573,7 @@ class QualifiedGateway:
                 ready_context = max((pool.route["window"] for pool, _, _ in ready), default=0)
                 row["requests_waiting"] += sum(w.model == model for w in self.waiting.values())
                 rows.append(dict(row, context=info["context"], resident_context=ready_context, on_demand=True,
-                                 max_turn_seconds=info["max_turn_seconds"]))
+                                 coverage=info["coverage"], max_turn_seconds=info["max_turn_seconds"]))
         return web.json_response({"data": rows})
 
     async def drain(self, request):

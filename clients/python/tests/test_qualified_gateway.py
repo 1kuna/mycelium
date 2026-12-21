@@ -464,6 +464,8 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 text = next(m for m in catalog["data"] if m["id"] == "Reader")
                 self.assertEqual(text["coverage"], [p for p in reader["coverage"] if "max_image_pixels" not in p])
                 self.assertTrue(text["coverage"])
+                status = next(row for row in await self.status(http) if row["model"] == "Reader")
+                self.assertEqual(status["coverage"], text["coverage"])
             self.assertEqual((await self.chat(http, messages=messages)).status, 422)
             for refused in (fixture.photo("12345", "jpeg"), fixture.photo("12345", size=(65, 24)),
                             messages * 2, [dict(messages[0], role="assistant")]):
@@ -500,6 +502,8 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             model, = catalog["data"]
             self.assertEqual(model["context"], 272000)
             coverage = [set(row["features"]) for row in model["coverage"]]
+            status = next(row for row in await self.status(http) if row["model"] == model["id"])
+            self.assertEqual(status["coverage"], model["coverage"])
             self.assertIn({"chat", "stream", "tools"}, coverage)
             self.assertIn({"chat", "reasoning-high", "stream"}, coverage)
             self.assertIn({"chat", "sampling", "stream"}, coverage)

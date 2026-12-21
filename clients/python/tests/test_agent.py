@@ -161,6 +161,24 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ArgumentTypeError):
                 agent.effort_override(value)
 
+    def test_session_window_needs_joint_tool_and_effort_coverage(self):
+        from mycelium import agent
+
+        row = dict(context=128000)
+        self.assertEqual(agent.session_window(row, None), 128000)
+        row["coverage"] = [dict(features=["chat", "stream", "tools"], context=64000),
+                           dict(features=["chat", "stream", "reasoning-high"], context=128000)]
+        effort = agent.effort_override("model_reasoning_effort=high")
+        with self.assertRaisesRegex(ValueError, "reasoning-high.*tools"):
+            agent.session_window(row, effort)
+        row["coverage"].append(dict(features=["chat", "tools", "stream", "reasoning-high"], context=32000))
+        self.assertEqual(agent.session_window(row, effort), 32000)
+        # Codex can inherit high effort from a trusted project, even when no
+        # launcher flag chose it. The same session can change effort later.
+        self.assertEqual(agent.session_window(row, None), 32000)
+        row["coverage"].append(dict(features=["chat", "tools", "stream", "reasoning-high"], context=96000))
+        self.assertEqual(agent.session_window(row, None), 96000)
+
     async def test_only_codex_limits_output(self):
         from mycelium import agent
 
@@ -352,11 +370,15 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             config = agent.tomllib.loads((home / "config.toml").read_text())
             provider, = config["model_providers"].values()
             self.assertEqual(provider["auth"]["args"], [str(auth_file)])
+            self.assertEqual(provider["stream_idle_timeout_ms"], agent.REQUEST_SECONDS * 1000)
             self.assertEqual(original.read_text(), settings)
             self.assertEqual(list(config["mcp_servers"]), ["catalog"])
             self.assertEqual(config["mcp_servers"]["catalog"]["default_tools_approval_mode"], "prompt")
             self.assertEqual(set(config), {"mcp_servers", "model_providers"})
-            flags = agent.configure(home, source, ["catalog"], "http://localhost", auth_file, "local/Other", 64000)
+            flags = agent.configure(home, source, ["catalog"], "http://localhost", auth_file, "local/Other", 64000,
+                                    max_turn_seconds=4800)
+            provider, = agent.tomllib.loads((home / "config.toml").read_text())["model_providers"].values()
+            self.assertEqual(provider["stream_idle_timeout_ms"], (agent.REQUEST_SECONDS + 4800) * 1000)
             model, = json.loads((home / "models.json").read_text())["models"]
             self.assertEqual((model["slug"], model["context_window"]), ("local/Other", 64000))
             self.assertIn("model_context_window=64000", flags)
@@ -458,6 +480,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             ("untrusted override", "untrusted", "", strict),
             ("explicit", "trusted", strict + 'model_reasoning_effort="medium"\n',
              'model="other"\nmodel_context_window=12345\n'),
+            ("discovered", "trusted", strict, 'model_reasoning_effort="high"\n'),
         ]
         for case, trust, caller, local in cases:
             with self.subTest(case=case):
@@ -488,6 +511,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 native = permissions("\n".join(part["text"] for item in items if item.get("role") == "developer"
                                                for part in item.get("content", [])))
                 model, context = agent.MODEL, agent.CONTEXT
+                self.leases.clear()
+                self.scope_ids.clear()
+                use_tool = case in {"trusted", "explicit", "discovered"}
                 flags = ["-c", "model_reasoning_effort=xhigh"] if case == "trusted" else []
                 if case == "explicit":
                     model, context = "local/Other", 64000
@@ -495,7 +521,15 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     flags = ["--model", model, "--context", str(context)]
                     # No credentials on the command line for a configured agent.
                     self.install_caller(home, server.port)
-                if case in {"trusted", "explicit"}:
+                if case == "discovered":
+                    model, context = "local/Small", 32000
+                    self.row.update(model=model, context=128000, on_demand=True, state="not_loaded",
+                                    coverage=[dict(features=["chat", "stream"], context=128000),
+                                              dict(features=["chat", "tools", "stream"], context=64000),
+                                              dict(features=["chat", "tools", "stream", "reasoning-high"],
+                                                   context=context)])
+                    flags = ["--model", model]
+                if use_tool:
                     probe = 'test -z "$MYCE_SESSION_KEY$CALLER_KEY_FILE" && test ! -e "$CODEX_HOME/session"'
                     function = dict(name="exec_command", arguments=json.dumps(dict(cmd=probe)))
                     stream(dict(tool_calls=[dict(index=0, id="probe", function=function)]), "tool_calls")
@@ -504,18 +538,19 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 cmd = [sys.executable, "-m", "mycelium.agent", "--batch", "test"] if case == "explicit" else launch
                 events = await run(cmd + flags)
                 self.assertIn("turn.completed", events)
-                if case in {"trusted", "explicit"}:
+                if use_tool:
                     commands = [event["item"] for event in map(json.loads, events.splitlines())
                                 if event["type"] == "item.completed" and event["item"]["type"] == "command_execution"]
                     self.assertEqual([c["exit_code"] for c in commands], [0])
-                self.assertEqual(len(self.calls), 2 if case in {"trusted", "explicit"} else 1)
-                self.assertEqual(self.leases, ["POST", "DELETE"] if case == "explicit" else [])
-                self.assertEqual(self.scope_ids, ["batch"] * 3 if case == "explicit" else [])
+                self.assertEqual(len(self.calls), 2 if use_tool else 1)
+                self.assertEqual(self.leases, ["POST", "DELETE"] if self.row.get("on_demand") else [])
+                self.assertEqual(self.scope_ids, ["batch"] * 3 if self.row.get("on_demand") else [])
                 for _, turn in self.calls:
                     self.assertEqual((turn["model"], turn["context"]), (model, context))
                 self.assertFalse(key.read_text() in json.dumps(self.calls))
                 _, payload = self.calls[0]
-                expected = {"trusted": "xhigh", "untrusted": "none", "strict": "high", "explicit": "medium"}
+                expected = {"trusted": "xhigh", "untrusted": "none", "strict": "high", "explicit": "medium",
+                            "discovered": "high"}
                 self.assertEqual(payload.get("reasoning_effort"), expected.get(case))
                 actual = permissions("\n".join(m["content"] for m in payload["messages"] if m["role"] == "system"))
                 self.assertEqual(actual, native)

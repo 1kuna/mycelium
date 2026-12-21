@@ -320,8 +320,9 @@ requests never start an engine.
 Authenticate `GET /v1/deployments?resident_only=1` and select the row whose
 `model` matches the requested alias. Check `context` where advertised.
 When `on_demand` is true, `context` is the approved maximum and
-`resident_context` is the largest window ready now, or zero. Send a normal
-turn with your required context to allow a load or expansion.
+`resident_context` is the largest window ready now, or zero. The qualified
+gateway includes the same approved feature combinations in `coverage` as
+`GET /v1/models`. Send a normal turn to allow a load or expansion.
 The row’s `state` is `not_loaded`, `loading`, `loaded` or `draining`.
 `requests_serving` and `requests_waiting` describe active turns and
 overflow at the engine. Clients that received a retry response still
@@ -502,9 +503,15 @@ python -m mycelium.agent --origin "$HTTPS_ORIGIN" \
 Use the operator's certificate and private caller key file outside the
 project. The launcher keeps the bearer in the HTTPS client. A temporary
 loopback provider translates Codex Responses requests to Chat Completions.
-Use `--model NAME --context TOKENS` for another approved alias and session
-window. The defaults are `qwen4-35b-a3b` and 262144 tokens. The launcher
-can request another card or a larger engine from an on-demand gateway.
+The default is `qwen4-35b-a3b` at 262144 tokens. Use `--model NAME` for
+another approved alias. On startup the launcher reads the gateway's
+published limits without loading a model. For another alias it selects
+the largest streaming tool window that works across the qualified
+reasoning efforts. Pass an effort with `-c` to size the session for that
+effort alone. A legacy gateway supplies a single window.
+Set `--context TOKENS` to request a specific size. Codex keeps that
+session window across turns. The gateway checks the actual tools and
+effort on every request and can load a larger engine on demand.
 The adapter waits through cold starts and busy periods when the gateway
 returns 503 with `X-Mycelium-Admission: waiting`, confirming the turn has
 yet to reach a replica. Other 503 responses go back to the caller.
