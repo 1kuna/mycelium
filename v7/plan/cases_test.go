@@ -134,6 +134,55 @@ func TestReferenceRoutes(t *testing.T) {
 	}
 }
 
+func TestVerifiedFirstTrials(t *testing.T) {
+	// A single trial's spread equals its duration. Both implementations
+	// use the same host, but only one needs its sole accelerator.
+	m := node("mixed", 8, 32, card{"a", "metal", 16})
+	for _, tc := range []struct {
+		name                  string
+		cpuMS, gpuMS, setupMS int
+		wantGPU               bool
+	}{
+		{"cpu faster", 177, 514, 0, false},
+		{"gpu faster", 514, 177, 0, true},
+		{"only gpu for next job", 514, 177, 0, false},
+		{"gpu setup", 514, 177, 400, false},
+		{"equal", 177, 177, 0, false},
+		{"legacy", 177, 514, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := cpuJob("portable", 1, 1)
+			j.VerifiedOnly, j.LegacyPlan = true, tc.name == "legacy"
+			j.Variants = append(j.Variants, cardJob(j.ID, "metal", 1, 1, 2, 8).Variants[0])
+			for i, ms := range []int{tc.cpuMS, tc.gpuMS} {
+				d := time.Duration(ms) * time.Millisecond
+				known(&j, m.ID, i, d, d, 1)
+				k := contract.RouteKey{Machine: m.ID, Variant: i}
+				e := j.Estimates[k]
+				e.Samples = 1
+				e.Comparisons = contract.Comparisons{{Fingerprint: "fp", Matched: true}}
+				if i == 1 {
+					e.Comparisons[0].Devices = []string{"a"}
+					e.Setup = time.Duration(tc.setupMS) * time.Millisecond
+				}
+				j.Estimates[k] = e
+			}
+			jobs := []contract.JobView{j}
+			if tc.name == "only gpu for next job" {
+				jobs[0].Priority = "urgent"
+				jobs = append(jobs, cardJob("next", "metal", 1, 1, 2, 16))
+			}
+			p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+			if len(p.Starts) != len(jobs) {
+				t.Fatalf("started %d/%d: %+v", len(p.Starts), len(jobs), p.Reasons)
+			}
+			if got := startOf(p, j.ID); got == nil || (len(got.Devices) != 0) != tc.wantGPU {
+				t.Fatalf("want GPU %t, got %+v, reasons %+v", tc.wantGPU, got, p.Reasons)
+			}
+		})
+	}
+}
+
 func TestColdHardRAMLimitEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name string

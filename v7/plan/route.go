@@ -1276,6 +1276,17 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 	if c := cmp.Compare(a.m.scarcity, b.m.scarcity); c != 0 {
 		return c, "least scarce machine"
 	}
+	// First trials have overlapping spreads. Once rank and scarcity tie,
+	// compare the verified implementations before preferring a card just
+	// because the CPU implementation would also run on a card machine.
+	if a.j.v.VerifiedOnly && !a.j.v.LegacyPlan && a.startable() {
+		if c := cmp.Compare(a.est.T(0), b.est.T(0)); c != 0 {
+			return c, "lower verified completion estimate"
+		}
+		if c := cmp.Compare(a.width, b.width); c != 0 {
+			return c, "fewer cards"
+		}
+	}
 	if c := compareBool(a.v.Cards == 0 && a.m.cards, b.v.Cards == 0 && b.m.cards); c != 0 {
 		return c, "CPU work off card machines"
 	}

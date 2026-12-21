@@ -104,7 +104,9 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   To get the result in one call, use
   `myce run --qualify --summary --reference result.txt=../expected.txt --out ../accepted -- python3 measure.py`.
   After the trials pass, the scheduler selects a verified route for one
-  final run on the same frozen inputs. This shares its job key with
+  final run on the same frozen inputs. Among equally available verified
+  routes, it uses estimated time including setup and saves cards on a tie.
+  This shares its job key with
   `--verified --out`. A mismatch stops the run before that submission.
   To get the verified job receipt and handle the download separately, use
   `--qualify --verified` without wait or output directory flags.

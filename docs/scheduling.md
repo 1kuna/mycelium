@@ -13,8 +13,11 @@ then deadlines, age and stable ID break ties.
 A job runs on any machine type its platform, lock and tools allow; `myce portability` and
 `myce spec check --resolve` show where ([portability](../skills/mycelium/references/portability.md)).
 
-Placement remembers each comparable job's last accepted duration and peak per
-target and can prefer a faster ready machine. A job no single card holds gets
+Placement learns duration and peak memory from comparable jobs per target.
+First trials have wide timing uncertainty. When verified routes can start
+now and tie on rank, contention and machine scarcity, Mycelium prefers the
+lower estimated time to a result, including setup. Equal estimates favor
+fewer cards. A job no single card holds gets
 several cards on one host from its `memory_gb`. A hard requirement that only
 one host meets can move portable work off that host
 ([scarce-host yield](design-proposal.md#scarce-host-yield)).
