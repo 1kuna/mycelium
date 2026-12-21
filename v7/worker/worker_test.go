@@ -5031,10 +5031,28 @@ func TestEnvironmentCacheMissWithdrawsPublication(t *testing.T) {
 	h := newHarness(t)
 	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
 		FreeBytes: 50 << 30, RoomBytes: 15 << 30}}
-	h.w.cfg.Envs = publishedRecipes{keys: []string{"missing", "other"}}
-	h.w.observe(h.ctx, true)
 	cache := env.New(t.TempDir(), nil, h.runner)
-	_, err := cache.Prepare(t.Context(), contract.EnvRequest{CacheOnly: true, Recipe: contract.EnvironmentRecipe{Key: "missing"}})
+	h.w.cfg.Envs = cache
+	publish := func(name string) contract.EnvironmentRecipe {
+		t.Helper()
+		r := contract.EnvironmentRecipe{Binary: name, Files: map[string][]byte{"extension/" + name: []byte("fixture")}}
+		r.Key = env.RecipeKey(r)
+		act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: r})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache.Release(act.Key)
+		return r
+	}
+	missing, other := publish("missing"), publish("other")
+	h.w.observe(h.ctx, true)
+	if err := cache.Remove(t.Context(), missing.Key); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(h.w.checkin().Ready, missing.Key) {
+		t.Fatal("expected a stale publication before the refusal")
+	}
+	_, err := cache.Prepare(t.Context(), contract.EnvRequest{CacheOnly: true, Recipe: missing})
 	if err == nil {
 		t.Fatal("missing cache was acquired")
 	}
@@ -5043,7 +5061,7 @@ func TestEnvironmentCacheMissWithdrawsPublication(t *testing.T) {
 	h.w.attempts[ref1] = a
 	h.w.refuse(a, causeOf(err, contract.CauseEnvironmentBuildFailed), err)
 	c := h.w.checkin()
-	if !slices.Equal(c.Ready, []string{"other"}) || len(c.Attempts) != 1 || c.Attempts[0].Cause == nil ||
+	if !slices.Equal(c.Ready, []string{other.Key}) || len(c.Attempts) != 1 || c.Attempts[0].Cause == nil ||
 		c.Attempts[0].Cause.DetailCode != contract.EnvironmentCacheMiss {
 		t.Fatalf("missing recipe was not withdrawn with the refusal: ready %v, reports %+v", c.Ready, c.Attempts)
 	}
