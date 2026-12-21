@@ -180,14 +180,16 @@ class QualifiedPool(Gateway):
 
     async def check_route(self):
         if not self.published:
-            return
+            return False
         try:
             await asyncio.to_thread(self.gateway.verify_route, self.route)
         except WorkerReportPending:
-            return
+            return False
         except Refusal:
             self.fence(self.published.copy())
             self.wake.set()
+            return False
+        return True
 
     async def expire(self, *, restoring=False):
         await self.check_route()
@@ -567,7 +569,7 @@ class QualifiedGateway:
             self.notify_waiters()
         return response
 
-    async def ready(self, pools, *, admitting=False):
+    async def ready(self, pools):
         for pool in pools:
             await pool.remove_finished()
         live = targets(pools)
@@ -578,7 +580,6 @@ class QualifiedGateway:
         jobs = await asyncio.gather(*(asyncio.to_thread(self.client.get, child) for _, child, _ in live))
         machines = (await asyncio.to_thread(self.client.status, sections="machines"))["machines"]
         verified = []
-        pending = False
         for (pool, child, replica), job in zip(live, jobs, strict=True):
             try:
                 custody, route = await asyncio.to_thread(pool.verify_attempt, child, replica.attempt, job,
@@ -586,7 +587,7 @@ class QualifiedGateway:
                 pool.check_connection(child, custody)
             except WorkerReportPending:
                 # Keep the socket but exclude it from every ready set.
-                pending = True
+                continue
             except Refusal:
                 # An exiting attempt and a regrant can overlap in these
                 # snapshots. Retire just the socket. Only route revocation
@@ -599,8 +600,6 @@ class QualifiedGateway:
                 verified.append((pool, child, replica))
                 pool.host_costs = route["host_costs"]
                 pool.route["cost"] = route["cost"]
-        if admitting and pending and not verified:
-            raise WorkerReportPending()
         generation = self.store.generation if verified else None
         return [(pool, child, replica) for pool, child, replica in verified
                 if pool.route["generation"] == generation and pool.admits(child)
@@ -755,7 +754,7 @@ class QualifiedGateway:
         task.add_done_callback(lambda result: None if result.cancelled() else result.exception())
         return task
 
-    async def capacity(self, model, context, demand, workflow, compatible, turn):
+    async def capacity(self, model, context, demand, workflow, compatible, turn, ready):
         for load, _ in self.pending.values():
             if (load.route["request"]["model"] == model and load.route["window"] >= context
                     and turn.fits(load.route["cost"])):
@@ -764,9 +763,8 @@ class QualifiedGateway:
         queued = None
         movable = False
         for pool in compatible:
-            if not pool.published - pool.live().keys():
+            if not pool.published - pool.live().keys() or not await pool.check_route():
                 continue
-            await pool.check_route()
             child = next(iter(pool.published - pool.live().keys()), None)
             if child is None:
                 continue
@@ -787,11 +785,15 @@ class QualifiedGateway:
         if any(pool.reload_held() for pool in self.pools(model)):
             raise Refusal(503, "model_not_loaded", "model reload is paused by the operator")
 
+        # A recovering connection still occupies its card. Only verified
+        # engines can promise a warm finish or rule out a healthy spare.
         occupied = {card for card, pool in self.cards.items() if pool in compatible and pool.live()}
-        loaded = {self.cards[card].route["recipe"] for card in occupied}
+        residents = [pool for pool, child, replica in ready
+                     if pool in compatible and pool.live().get(child) is replica]
+        loaded = {pool.route["recipe"] for pool in residents}
         if loaded and not self.store.has_alternative(self.scope, model, loaded):
             return
-        warm = self.busy_finish(compatible, turn) if occupied else None
+        warm = self.busy_finish(residents, turn) if residents else None
         routes = await self.load_routes(model, context, turn=turn, occupied=occupied,
                                         finish_by=warm["high_us"] if warm else None)
         if warm:
@@ -802,7 +804,6 @@ class QualifiedGateway:
             return
         if not any(route["availability"]["enabled"] for route in routes):
             raise Refusal(503, "model_not_loaded", "no approved device is on and lending")
-        resident = any(pool.live() for pool in compatible)
         waiting = None
         replaceable = None
         all_leased = True
@@ -828,17 +829,17 @@ class QualifiedGateway:
                 # A smaller turn can use a spare card without displacing a
                 # queued engine that still owes a larger window.
                 move = queued if movable and covers(route, queued[0].route) else None
-                return self.spawn(route, workflow, queue=False, wait_if_busy=not (resident or queued), queued=move)
-            if not resident and not queued and route["forecast"]["wait_us"] is not None:
+                return self.spawn(route, workflow, queue=False, wait_if_busy=not (residents or queued), queued=move)
+            if not residents and not queued and route["forecast"]["wait_us"] is not None:
                 return self.spawn(route, workflow, queue=True)
             if waiting is None:
                 waiting = route
         if replaceable:
             route, idle = replaceable
             return self.spawn(route, workflow, queue=True, idle=idle)
-        if not resident and not queued and waiting:
+        if not residents and not queued and waiting:
             return self.spawn(waiting, workflow, queue=True)
-        if not resident and not queued and all_leased and workflow is not None:
+        if not residents and not queued and all_leased and workflow is not None:
             raise Refusal(409, "workflow_conflict",
                           "retry after the other workflow releases the compatible devices")
 
@@ -1019,7 +1020,7 @@ class QualifiedGateway:
                 if not any(r.active < p.slots and waiter.fits(p) and self.next_for(p) for p, _, r in targets(pools)):
                     return
             alternatives = [] if retry or pins else await self.alternatives(model, context, turn, pools)
-            ready = await self.ready(pools, admitting=not pins)
+            ready = await self.ready(pools)
             if pins and pins != [allocation(ready)]:
                 return error(409, "repeat resident preflight", code="resident_unavailable")
             if context is None:
@@ -1051,7 +1052,7 @@ class QualifiedGateway:
                 if upgrade:
                     loading = self.spawn(upgrade, workflow, queue=not upgrade["availability"]["ready"])
             elif not pins and not retry:
-                loading = await self.capacity(model, context, demand, workflow, compatible, turn)
+                loading = await self.capacity(model, context, demand, workflow, compatible, turn, ready)
             if demand and not lease["used"]:
                 current = demand.lease(workflow)
                 if not current:

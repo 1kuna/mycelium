@@ -1193,10 +1193,10 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 headers = dict(AUTH, Prefer="wait=1")
                 self.args.startup_timeout = 0.25
 
-                async def slow_check(pools, **kwargs):
+                async def slow_check(pools):
                     checked.set()
                     await resume.wait()
-                    return await ready(pools, **kwargs)
+                    return await ready(pools)
 
                 try:
                     live = asyncio.create_task(self.chat(http, headers=headers))
@@ -1272,6 +1272,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 allocation = (await self.status(http))[0]["resident_allocation"]
                 self.assertIsNotNone(allocation)
                 worker.update(fresh=False, silent=False)
+                self.machines[1].update(fresh=False, silent=False)
                 await gateway.pools()[0].expire()
                 self.assertIsNone((await self.status(http))[0]["resident_allocation"])
                 pinned = await self.chat(http, headers={**AUTH, "X-Mycelium-Resident-Only": allocation})
@@ -1284,6 +1285,29 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.chat(http)).status, 200)
                 self.assertEqual(len(self.submissions), 1)
                 self.client.cancel.assert_not_called()
+
+    async def test_unconfirmed_launch_does_not_block_a_fresh_peer(self):
+        async with self.server() as (_, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.machines[0].update(fresh=False, silent=False)
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual([j["machine"] for j in self.jobs.values()], ["worker", "peer"])
+            self.client.cancel.assert_not_called()
+
+    async def test_election_can_use_verified_peer_before_resident_checks_in(self):
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                self.machines[0].update(fresh=False, silent=False)
+                self.assertEqual((await self.chat(http)).status, 503)
+                self.assertEqual([j["machine"] for j in self.jobs.values()], ["worker", "peer"])
+                self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+                async with self.worker(gateway, http, "child-2"):
+                    self.assertEqual((await self.chat(http)).status, 200)
+                    self.machines[0]["fresh"] = True
+                    self.assertEqual(len((await self.status(http))[0]["engines"]), 2)
+                    self.client.cancel.assert_not_called()
 
     async def test_retry_requires_the_present_launch_on_both_connections(self):
         async with self.server() as (gateway, http):
