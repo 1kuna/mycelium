@@ -1191,20 +1191,23 @@ func TestPortableReference(t *testing.T) {
 	if _, _, code := call("measure.py", "--id-only"); code != 64 {
 		t.Fatal("accepted a reference included in the source archive")
 	}
-	credentialDir := filepath.Join(t.TempDir(), ".aws")
-	if err := os.Mkdir(credentialDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(credentialDir, "credentials"), []byte("fixture"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	alias := filepath.Join(t.TempDir(), "data")
-	if err := os.Symlink(credentialDir, alias); err == nil {
-		if _, diagnostic, code := call(filepath.Join(alias, "credentials"), "--id-only"); code != 64 || !strings.Contains(diagnostic, "credential") {
-			t.Fatalf("alias resolved to restricted reference: %d %q", code, diagnostic)
+	for _, file := range []string{".aws/credentials", ".config/myce/caller.token", ".config/myce/fleet.env"} {
+		secret := filepath.Join(t.TempDir(), filepath.FromSlash(file))
+		if err := os.MkdirAll(filepath.Dir(secret), 0700); err != nil {
+			t.Fatal(err)
 		}
-		if _, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--input", "item="+filepath.Join(alias, "credentials"), "--", "python3", "measure.py"); code != 64 || !strings.Contains(diagnostic, "credential") {
-			t.Fatalf("alias resolved to restricted input: %d %q", code, diagnostic)
+		if err := os.WriteFile(secret, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		alias := filepath.Join(t.TempDir(), "data")
+		if err := os.Symlink(filepath.Dir(secret), alias); err == nil {
+			secret = filepath.Join(alias, filepath.Base(secret))
+		}
+		if _, diagnostic, code := call(secret, "--id-only"); code != 64 || !strings.Contains(diagnostic, "credential") {
+			t.Fatalf("accepted restricted reference %s: %d %q", file, code, diagnostic)
+		}
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--input", "item="+secret, "--", "python3", "measure.py"); code != 64 || !strings.Contains(diagnostic, "credential") {
+			t.Fatalf("accepted restricted input %s: %d %q", file, code, diagnostic)
 		}
 	}
 	for i, value := range []string{"answer-one", "answer-two"} {

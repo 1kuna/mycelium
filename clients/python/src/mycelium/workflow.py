@@ -18,17 +18,18 @@ def caller_access(origin=None, cert=None, key=None):
     """Read one complete caller identity, separate from queue and operator access."""
     installed = origin is None and cert is None and key is None
     if installed:
-        config = Path.home() / ".config/mycelium/caller.json"
+        # Installed workers already hide this directory from native jobs.
+        config = Path.home() / ".config/myce/caller.json"
         try:
             settings = json.loads(_private(config))
         except FileNotFoundError:
-            raise ValueError("Configure ~/.config/mycelium/caller.json or supply the gateway explicitly.") from None
-        if (not isinstance(settings, dict) or set(settings) != {"origin", "cert", "key"}
+            raise ValueError("Configure ~/.config/myce/caller.json or supply the gateway explicitly.") from None
+        if (not isinstance(settings, dict) or set(settings) != {"origin", "cert"}
                 or not all(isinstance(v, str) and v.strip() for v in settings.values())):
-            raise ValueError("Expected origin, cert and key file settings in caller.json.")
+            raise ValueError("Expected only origin and cert in caller.json. Keep the token in caller.token.")
         origin = settings["origin"]
         cert = config.parent / settings["cert"]
-        key = config.parent / settings["key"]
+        key = config.with_name("caller.token")
     elif not (origin and cert and key):
         raise ValueError("Supply --origin, --cert and --key together.")
     try:

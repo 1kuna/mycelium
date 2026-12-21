@@ -191,7 +191,7 @@ func credentialFile(name string) bool {
 	case ".env", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", ".git-credentials", "credentials.json":
 		return true
 	}
-	if strings.HasSuffix(name, ".aws/credentials") || strings.HasSuffix(name, ".kube/config") {
+	if strings.Contains("/"+name, "/.config/myce/") || strings.HasSuffix(name, ".aws/credentials") || strings.HasSuffix(name, ".kube/config") {
 		return true
 	}
 	return strings.HasPrefix(base, ".env.") && base != ".env.example" && base != ".env.sample"

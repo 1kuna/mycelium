@@ -363,12 +363,15 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([level["description"] for level in model["supported_reasoning_levels"]],
                              [effort.title() for effort in agent.EFFORTS])
 
-    def install_caller(self, home, port, key):
-        path = home / ".config/mycelium/caller.json"
+    def install_caller(self, home, port):
+        path = home / ".config/myce/caller.json"
         path.parent.mkdir(parents=True)
         shutil.copyfile(self.root / "root.pem", path.parent / "gateway.pem")
-        path.write_text(json.dumps(dict(origin=f"https://localhost:{port}/", cert="gateway.pem", key=str(key))))
+        path.write_text(json.dumps(dict(origin=f"https://localhost:{port}/", cert="gateway.pem")))
         path.chmod(0o600)
+        key = path.with_name("caller.token")
+        key.write_text("fixture-caller\n")
+        key.chmod(0o600)
         return path
 
     @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL")
@@ -383,13 +386,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         server = TestServer(self.gateway)
         await server.start_server(ssl=tls)
         self.addAsyncCleanup(server.close)
-        key = self.root / "caller.token"
-        key.write_text("fixture-caller\n")
         model = self.row["model"]
         with patch.object(Path, "home", return_value=self.root), patch.dict(os.environ, MYCE_TOKEN="queue-only"):
             with self.assertRaisesRegex(ValueError, "caller.json"):
                 Workflow.from_installed(model)
-            path = self.install_caller(self.root, server.port, key)
+            path = self.install_caller(self.root, server.port)
+            key = path.with_name("caller.token")
             key.chmod(0o644)
             with self.assertRaisesRegex(ValueError, "private"):
                 Workflow.from_installed(model)
@@ -402,6 +404,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.leases, ["POST", "DELETE"])
             self.assertEqual(len(self.calls), 1)
             settings = json.loads(path.read_text())
+            path.write_text(json.dumps(dict(settings, key="../external")))
+            with self.assertRaisesRegex(ValueError, "caller.json"):
+                Workflow.from_installed(model)
             for origin in ("http://example.org", "https://user:secret@example.org", "https://example.org/path",
                            "https://example.org:secret", "https://example.org/?secret"):
                 path.write_text(json.dumps(dict(settings, origin=origin)))
@@ -486,7 +491,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     self.row.update(model=model, context=context, on_demand=True, state="not_loaded")
                     flags = ["--model", model, "--context", str(context)]
                     # No credentials on the command line for a configured agent.
-                    self.install_caller(home, server.port, key)
+                    self.install_caller(home, server.port)
                 if case in {"trusted", "explicit"}:
                     probe = 'test -z "$MYCE_SESSION_KEY$CALLER_KEY_FILE" && test ! -e "$CODEX_HOME/session"'
                     function = dict(name="exec_command", arguments=json.dumps(dict(cmd=probe)))

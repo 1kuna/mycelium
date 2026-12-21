@@ -413,7 +413,8 @@ async def launch(args, home):
             source = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
             private = {str(key), str(key.resolve()), bearer}
             env = {name: value for name, value in os.environ.items()
-                   if not name.startswith(("OPENAI_", "CODEX_API_KEY", "CODEX_AUTH_", "ANTHROPIC_"))
+                   if name != "CALLER_KEY_FILE"
+                   and not name.startswith(("OPENAI_", "CODEX_API_KEY", "CODEX_AUTH_", "ANTHROPIC_"))
                    and value not in private}
             env["CODEX_HOME"] = str(home)
             # Codex may restart its auth command without inherited descriptors.
@@ -441,7 +442,7 @@ def main():
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", help="Gateway HTTPS origin. Omit all three access flags "
-                                         "to use ~/.config/mycelium/caller.json")
+                                         "to use ~/.config/myce/caller.json")
     parser.add_argument("--cert", type=Path)
     parser.add_argument("--key", type=Path)
     parser.add_argument("-m", "--model", default=MODEL, help="Exact gateway model alias")

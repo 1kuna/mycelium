@@ -328,15 +328,16 @@ between turns is still using it. The next ordinary chat can reload it.
 ### Configure a caller once
 
 An authorized coordinator can use one gateway for Codex and Python workflows.
-Save the operator's HTTPS origin and paths to the trust certificate and
-caller token in `~/.config/mycelium/caller.json` outside your project.
+Save the operator's HTTPS origin and trust certificate path in
+`~/.config/myce/caller.json` outside your project.
 
 ```json
-{"origin":"https://gateway.example","cert":"gateway-ca.pem","key":"caller.token"}
+{"origin":"https://gateway.example","cert":"gateway-ca.pem"}
 ```
 
-Relative paths start in the directory containing `caller.json`. Keep the
-token in its own file. Set both the JSON and token files to mode `600`.
+Relative certificate paths start in the directory containing `caller.json`.
+Save the caller token in `~/.config/myce/caller.token`. Set both the JSON
+and token files to mode `600`.
 Use a caller token for the intended project and model scope. Keep the
 queue credential and gateway signing key separate. These clients never
 search the project for credentials.
