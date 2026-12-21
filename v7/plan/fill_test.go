@@ -132,6 +132,66 @@ func TestUnifiedCUDAOverlapNeedsFreeRAM(t *testing.T) {
 		t.Fatalf("overlapping grants in one pass: %+v", p.Starts)
 	}
 	run(&m, &peer, t0.Add(-time.Minute), "cuda:0")
+	t.Run("protect shared launch from later CPU work", func(t *testing.T) {
+		m := m
+		m.Sample.Pools = slices.Clone(m.Sample.Pools)
+		ram := &m.Sample.Pools[0]
+		cpu := cpuJob("cpu", 2, 6)
+		cpu.Priority, cpu.Preemptible = "low", true
+		s := snapshot([]contract.MachineView{m}, peer, job, cpu)
+		// The second CUDA grant needs all 44 GiB immediately available.
+		// Spending six on a later CPU grant fails the worker's launch gate.
+		ram.ReclaimableBytes = 42 * gb
+		tight := planChecked(t, s)
+		if startOf(tight, job.ID) == nil || startOf(tight, cpu.ID) != nil {
+			t.Errorf("CPU work consumed the shared launch reservation: %+v", tight.Starts)
+		}
+		legacy := s
+		legacy.Jobs = slices.Clone(s.Jobs)
+		for i := range legacy.Jobs {
+			legacy.Jobs[i].LegacyPlan = true
+		}
+		if len(planChecked(t, legacy).Starts) != 2 {
+			t.Fatal("changed the recorded placement during legacy replay")
+		}
+		ram.ReclaimableBytes -= 6 * gb
+		room := planChecked(t, s)
+		if len(room.Starts) != 2 || room.Starts[0].Job != job.ID || room.Starts[1].Job != cpu.ID {
+			t.Fatalf("both should fit with 6 GiB left: %+v", room.Starts)
+		}
+		ram.ReclaimableBytes++
+		d := NewDelivery(t0, s.Policy, m, s.Jobs)
+		if why, _ := d.Check(room.Starts[0]); why != "" {
+			t.Fatal(why)
+		}
+		if why, _ := d.Check(room.Starts[1]); !strings.Contains(why, "immediately free") {
+			t.Errorf("late CPU offer invalidated an earlier grant: %q", why)
+		}
+		// The next pass sees the launch as a real grant. Preview and
+		// placement must still agree until the worker reports its start.
+		st := room.Starts[0]
+		host := m
+		host.Running = append(slices.Clone(m.Running), contract.RunningAttempt{
+			Ref: contract.AttemptRef{Job: job.ID, Attempt: 1}, Machine: m.ID, Class: job.Class,
+			Expected: st.Expected, Cores: st.Cores, Devices: st.Devices, Launching: true,
+		})
+		a := &host.Running[1]
+		next := job
+		next.State, next.Running = contract.StateRunning, a
+		if why := ReservationBlocker(&host, "", st.Devices); why != "" {
+			t.Fatalf("worker cannot accept the protected grant: %s", why)
+		}
+		if why := ResourceWait(&contract.View{At: t0}, host, cpu, cpu.Variants[0], contract.Estimate{}); !strings.Contains(why, "immediately free") {
+			t.Errorf("preview missed the shared launch: %q", why)
+		}
+		if p := planChecked(t, snapshot([]contract.MachineView{host}, peer, next, cpu)); startOf(p, cpu.ID) != nil {
+			t.Fatal("granted CPU work before the shared launch")
+		}
+		a.Launching, a.StartedAt = false, t0
+		if p := planChecked(t, snapshot([]contract.MachineView{host}, peer, next, cpu)); startOf(p, cpu.ID) == nil {
+			t.Fatalf("held CPU work after startup: %+v", p.Reasons)
+		}
+	})
 	other := cardJob("other", "cuda", 1, 1, 31, 0)
 	run(&m, &other, t0.Add(-time.Minute), "cuda:0")
 	s := snapshot([]contract.MachineView{m}, peer, other, job, cpuJob("cpu", 1, 2))

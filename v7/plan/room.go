@@ -655,7 +655,7 @@ func (m *machine) fitsAfterHostRAM(r *route, g gone) bool {
 	if r.guestRAM != "" && (m.pools[r.guestRAM] == nil || m.slack(r.guestRAM, g) < r.host) {
 		return false
 	}
-	return m.fitsSharing(r, g)
+	return m.fitsSharing(r, g) && !m.crowdsCUDALaunch(r, g)
 }
 
 // A later grant must respect each resident's measured limit as well as its
@@ -783,6 +783,28 @@ func (m *machine) cudaSlack(g gone) int64 {
 	return m.slack("ram", g) - ram.reclaimable
 }
 
+// The worker checks immediate RAM across all grants before a shared CUDA
+// launch. A later grant (even CPU-only) must leave that check satisfiable.
+// Once both commands have started they can use ordinary host accounting.
+func (m *machine) crowdsCUDALaunch(r *route, g gone) bool {
+	ram := m.pools["ram"]
+	if ram == nil || ram.reclaimable == 0 || len(m.holders) < 2 || r.j.v.LegacyPlan || m.cudaSlack(g) >= r.host {
+		return false
+	}
+	for _, d := range m.v.Inventory.Devices {
+		if !d.UnifiedCUDA() || m.devicePeers(d.ID, g) < 2 {
+			continue
+		}
+		for _, h := range m.holders {
+			if (h.a == nil || h.a.Launching && !h.stopping && !h.a.Exited) &&
+				slices.Contains(h.devices, d.ID) && (g == nil || !g(h)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // A resend or local launch is already in holders and charged to slack.
 func (m *machine) heldCUDAFits(devices []string) bool {
 	if len(devices) == 0 || m.cudaSlack(nil) >= 0 {
@@ -792,13 +814,7 @@ func (m *machine) heldCUDAFits(devices []string) bool {
 		if !d.UnifiedCUDA() || !slices.Contains(devices, d.ID) {
 			continue
 		}
-		count := 0
-		for _, h := range m.holders {
-			if slices.Contains(h.devices, d.ID) {
-				count++
-			}
-		}
-		if count > 1 {
+		if m.devicePeers(d.ID, nil) > 1 {
 			return false
 		}
 	}

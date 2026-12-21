@@ -147,6 +147,11 @@ New production offers on unified CUDA reserve at least the observed peak of
 comparable completed work. A partial measurement can raise the reservation
 without qualifying the work for concurrent use of the card.
 
+When two jobs share a unified CUDA device, the worker needs enough RAM
+immediately free at launch. The planner keeps that room available while a
+shared launch is pending. Even a CPU job can briefly wait for this reason.
+Once the commands start, CPU jobs can again use reclaimable file cache.
+
 ## Usage and idle time
 
 ```sh
