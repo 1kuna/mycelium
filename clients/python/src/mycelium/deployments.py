@@ -442,6 +442,6 @@ async def restore_deployments(client, args, token):
             if name in server.aliases or name == server.engine_model:
                 raise ValueError("saved deployment conflicts with the configured model")
             server.register(name, group)
-        elif not state.deployment:
+        elif not state.deployment and not state.pending_releases:
             path.unlink()
     return server

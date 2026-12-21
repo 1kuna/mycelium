@@ -411,6 +411,7 @@ class QualifiedGateway:
         if not state.keys:
             if state.retiring:
                 raise ValueError("qualified engine journal has an unbound release")
+            state.recover(self.client)
             return card
         (key, children), = state.keys.items()
         intent = saved.get("submission") or {}
@@ -479,7 +480,7 @@ class QualifiedGateway:
             state = PoolState(path, self.client, self.project)
             card = await asyncio.to_thread(self.recover_card, state)
             handoff = (state.deployment or {}).get("handoff", {})
-            if not state.keys and not state.holds and handoff.get("until", 0) <= time.time():
+            if not (state.keys or state.pending_releases or state.holds) and handoff.get("until", 0) <= time.time():
                 path.unlink()
                 continue
             pool = self.cards[card] = QualifiedPool(self, state)

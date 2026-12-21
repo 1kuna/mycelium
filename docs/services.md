@@ -100,6 +100,15 @@ card, staged job and submission key. It matches the parent and child with
 the queue before resuming an engine or retrying a child release. A submit
 with no recorded reply is cancelled by its original key. If an older
 journal lacks these records, drain using the version that created it.
+An acknowledged cancellation can still have `release: pending`. Keep its
+journal until the queue confirms physical release.
+
+For rollback to a binary predating these checks, **first** stop new
+requests, drain all engines with the current launcher, and verify each
+cancelled job's `cancellation.release` is `confirmed` or `not_applicable`.
+Let leases and holds expire, stop the current launcher, and explicitly
+pass the same absolute `--state-file` to the older binary. Older launchers
+know only the file lock and cannot enforce the origin check.
 
 The worker needs HTTPS access to the gateway
 using its supplied certificate. It prepares the relay in a Python 3.12

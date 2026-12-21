@@ -81,6 +81,7 @@ class PoolState:
         self.reload_ms = {}
         self.cold_ms = None  # the latest measured load, request to ready
         self.retiring = set()
+        self.pending_releases = set()
         self.holds = {}
         self.persistent = False
         self.slots = None
@@ -101,6 +102,7 @@ class PoolState:
             self.cold_ms = saved.get("cold_ms")
             self.holds = saved.get("holds", {})
             self.retiring = set(saved.get("retiring", []))
+            self.pending_releases = set(saved.get("pending_releases", ()))
             self.recipe = saved["recipe"]
             self.relay_key = saved["relay_key"]
             self.deployment = saved.get("deployment")
@@ -126,12 +128,12 @@ class PoolState:
             "high_water": self.high_water,
             "persistent": self.persistent, "on_demand": True,
             "reload_ms": self.reload_ms, "cold_ms": self.cold_ms, "activity": self.activity,
-            "retiring": self.retiring, "holds": self.holds,
+            "retiring": self.retiring, "pending_releases": self.pending_releases, "holds": self.holds,
             "workflow_only": self.workflow_only, "workflow_leases": self.workflow_leases,
             "slots": self.slots, "chatting": self.chatting,
         }
         record.update(changes)
-        for name in ("workflow_only", "retiring"):
+        for name in ("workflow_only", "retiring", "pending_releases"):
             record[name] = sorted(record[name])
         _atomic_local(self.path, json.dumps(record).encode())
         vars(self).update(changes)
@@ -145,7 +147,7 @@ class PoolState:
         with contextlib.suppress(OSError):
             self.save()
 
-    def forget(self, key=None, *, children=()):
+    def forget(self, key=None, *, children=(), pending=()):
         # A cancellation can succeed just before a disk error. Keep its fence
         # and every sibling until the acknowledgement is durable.
         removed = set(children)
@@ -160,25 +162,56 @@ class PoolState:
                 else:
                     del keys[name]
         self.save(keys=keys, retiring=self.retiring - removed, workflow_only=self.workflow_only - removed,
+                  pending_releases=self.pending_releases.union(pending),
                   activity={k: v for k, v in self.activity.items() if k not in removed},
                   chatting={k: v for k, v in self.chatting.items() if k not in removed},
                   reload_ms={k: v for k, v in self.reload_ms.items() if k not in removed})
 
     def recover(self, client):
+        pending = outstanding(client, self.pending_releases)
+        if pending != self.pending_releases:
+            self.save(pending_releases=pending)
         for child in list(self.retiring):
-            try:
-                client.cancel(child)
-            except APIError as exc:
-                if exc.status != 404:
-                    raise
-            self.forget(children=[child])
+            self.forget(children=[child], pending=cancel_child(client, child))
         # None means the submit may have committed, or a release was in
         # progress. Cancellation by key also fences a late submit.
         for key, children in list(self.keys.items()):
             if children:
                 continue
-            client.cancel_submission(self.owner[1], key)
-            self.forget(key)
+            ack = client.cancel_submission(self.owner[1], key)
+            self.forget(key, pending=pending_release(ack))
+
+
+def pending_release(ack):
+    """Cancel stops future execution. The same ACK can still owe physical release."""
+    if isinstance(ack, dict) and ack.get("will_not_run") is True:
+        if ack.get("release") in ("confirmed", "not_applicable"):
+            return ()
+        if ack.get("release") == "pending" and ack.get("job_id"):
+            return (ack["job_id"],)
+    raise ConnectionError("unconfirmed engine cancellation")
+
+
+def cancel_child(client, child):
+    try:
+        return pending_release(client.cancel(child))
+    except APIError as exc:
+        if exc.status != 404:
+            raise
+        return ()
+
+
+def outstanding(client, jobs):
+    # Re-read accepted cancellations without issuing another stop. A
+    # parent's acknowledgement includes all attempts of every replica.
+    pending = set()
+    for job in jobs:
+        current = current_job(client, job)
+        if current is not None:
+            ack = current.get("cancellation") or {}
+            if current.get("id") != job or ack.get("job_id") != job or pending_release(ack):
+                pending.add(job)
+    return pending
 
 
 def current_job(client, job):
@@ -205,7 +238,8 @@ def check_cutover(base, client, project, *, qualified):
     now = time.time()
     for path in paths:
         state = PoolState(path, client, project)
-        if (state.keys or state.retiring or any(t > now for t in state.holds.values())
+        if (state.keys or state.retiring or outstanding(client, state.pending_releases)
+                or any(t > now for t in state.holds.values())
                 or any(lease["until"] > now for lease in state.workflow_leases.values())
                 or (state.deployment or {}).get("handoff", {}).get("until", 0) > now):
             raise ValueError(f"drain the {previous} gateway and finish pending releases, leases and holds before switching")
@@ -840,8 +874,8 @@ class Gateway:
         children = self.sets.get(key, ())
         self.published.difference_update(children)
         try:
-            await asyncio.to_thread(self.client.cancel_submission, self.job["project"], key)
-            self.state.forget(key, children=children)
+            ack = await asyncio.to_thread(self.client.cancel_submission, self.job["project"], key)
+            self.state.forget(key, children=children, pending=pending_release(ack))
             for child in children:
                 self.loading.pop(child, None)
             self.sets.pop(key, None)
@@ -1116,12 +1150,8 @@ class Gateway:
 
     async def retire(self, child):
         await self.drain_children([child])
-        try:
-            await asyncio.to_thread(self.client.cancel, child)
-        except APIError as exc:
-            if exc.status != 404:
-                raise
-        await self.forget_child(child)
+        pending = await asyncio.to_thread(cancel_child, self.client, child)
+        await self.forget_child(child, pending=pending)
 
     async def withdraw(self, child):
         # Do not journal a retirement before this conditional decision.
@@ -1140,8 +1170,8 @@ class Gateway:
         await self.forget_child(child)
         return True
 
-    async def forget_child(self, child):
-        self.state.forget(children=[child])
+    async def forget_child(self, child, *, pending=()):
+        self.state.forget(children=[child], pending=pending)
         self.published.discard(child)
         self.loading.pop(child, None)
         self.sets = {key: list(ids) for key, ids in self.state.keys.items() if ids}
@@ -1163,6 +1193,11 @@ class Gateway:
             await self.stop(key)
         for child in list(self.state.retiring):
             await self.retire(child)
+        checking = self.state.pending_releases
+        if checking:
+            settled = checking - await asyncio.to_thread(outstanding, self.client, checking)
+            if settled:
+                self.state.save(pending_releases=self.state.pending_releases - settled)
         await self.remove_finished()
         if not restoring:
             if self.state.workflow_leases:

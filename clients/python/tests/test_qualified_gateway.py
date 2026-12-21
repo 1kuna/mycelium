@@ -131,6 +131,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.jobs[child]["state"] = "cancelled"
         for worker in self.machines:
             worker["running"] = [row for row in worker.get("running", []) if row["Ref"]["id"] != child]
+        return dict(job_id=child, will_not_run=True, release="confirmed")
 
     def withdraw(self, child):
         job = self.jobs[child]
@@ -145,6 +146,8 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             if job["spec"]["submission_key"] == key:
                 child, = job["fan_out"]["children"]
                 self.cancel(child)
+                return dict(job_id=job["id"], will_not_run=True, release="confirmed")
+        return dict(job_id=None, will_not_run=True, release="not_applicable")
 
     @asynccontextmanager
     async def server(self):
@@ -290,6 +293,39 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(gateway.cards)
             self.client.cancel_submission.assert_called_once_with("consumer", self.submissions[0]["submission_key"])
             self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+
+    async def test_rollback_waits_for_actual_child_release_through_restart(self):
+        from mycelium.serving import check_cutover
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            pool, = gateway.pools()
+            receipt = dict(job_id="child-1", will_not_run=True, release="pending")
+            self.jobs["child-1"].update(state="stopping", cancellation=receipt)
+            self.client.cancel.side_effect = lambda _: receipt
+            await pool.retire("child-1")
+        async with self.server() as (gateway, _):
+            with self.assertRaisesRegex(ValueError, "drain.*qualified"):
+                check_cutover(self.args.state_file, self.client, "consumer", qualified=False)
+            receipt.update(release="confirmed")
+            self.jobs["child-1"].update(state="cancelled")
+            check_cutover(self.args.state_file, self.client, "consumer", qualified=False)
+            self.client.cancel.assert_called_once_with("child-1")
+
+    def test_legacy_key_release_must_settle_before_switch(self):
+        from mycelium.serving import PoolState
+
+        state = PoolState(self.args.state_file, self.client, "consumer")
+        state.save(keys={"interrupted": None})
+        receipt = dict(job_id="parent-1", will_not_run=True, release="pending")
+        self.client.cancel_submission.side_effect = lambda *_: receipt
+        self.parents["parent-1"] = dict(id="parent-1", cancellation=receipt)
+        state.recover(self.client)
+        with self.assertRaisesRegex(ValueError, "drain.*legacy"):
+            QualifiedGateway(self.client, self.args, "caller")
+        receipt.update(release="confirmed")
+        QualifiedGateway(self.client, self.args, "caller")
+        self.client.cancel_submission.assert_called_once_with("consumer", "interrupted")
 
     async def test_missing_parent_does_not_mean_child_released(self):
         async with self.server() as (gateway, http):

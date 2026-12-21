@@ -1813,6 +1813,8 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         machine = dict(inventory=dict(kind=kind, devices=[device]), sample=dict(pools=[ram]),
                        fresh=True, lending=True)
         client = Mock(url="test")
+        client.cancel.return_value = dict(will_not_run=True, release="confirmed")
+        client.cancel_submission.return_value = dict(will_not_run=True, release="confirmed")
         client.status.return_value = {"machines": [machine]}
         attempt = dict(attempt=1, memory_envelope={"pools": {"ram": {}}}, memory_peak={"pools_gb": {"ram": 4}})
         client.get.side_effect = lambda job: dict(id=job, state="running", attempt=1, memory_attempts=[attempt])
@@ -1983,6 +1985,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         def cancel(project, key):
             loop.call_soon_threadsafe(cancelling.set)
             self.assertTrue(ack.wait(5))
+            return client.cancel_submission.return_value
 
         client.cancel_submission.side_effect = cancel
         headers = {"Authorization": "Bearer caller"}
@@ -2211,7 +2214,11 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         client.submit.return_value = {"fan_out": {"children": ["engine"]}}
         cancelled = asyncio.Event()
         loop = asyncio.get_running_loop()
-        client.cancel.side_effect = lambda _: loop.call_soon_threadsafe(cancelled.set)
+        def confirm(_):
+            loop.call_soon_threadsafe(cancelled.set)
+            return client.cancel.return_value
+
+        client.cancel.side_effect = confirm
         auth = {"Authorization": "Bearer caller"}
         body = {"model": "demo"}
         path = "/v1/chat/completions"
@@ -2466,6 +2473,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(pool.published)
                 self.assertTrue(pool.reload_held())
                 self.assertIn(job, state.retiring)
+                return client.cancel.return_value
 
             client.cancel.side_effect = cancel
             await handoff([pool])
@@ -2850,7 +2858,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 replica = pool.connected[child] = self.replica()
                 replica.answer = AsyncMock(return_value=web.json_response({"id": child}))
             headers = {"Authorization": "Bearer caller"}
-            client.cancel.side_effect = [TimeoutError(), {"will_not_run": True}]
+            client.cancel.side_effect = [TimeoutError(), client.cancel.return_value]
             async with TestClient(TestServer(pool.app())) as http:
                 shrink = {"model": "demo", "engine": "first"}
                 response = await http.post("/v1/drain", headers=headers, json=shrink)
@@ -2898,7 +2906,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
     async def test_restart_fences_submit_with_no_reply(self):
         from mycelium.serving import Gateway, PoolState
 
-        client = Mock(url="test")
+        client = self.one_worker()
         client.submit.side_effect = SystemExit("lost process")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "pool.json")
