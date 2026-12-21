@@ -249,7 +249,8 @@ func TestConcurrentReceipts(t *testing.T) {
 	run := func(key string) string {
 		var out, stderr bytes.Buffer
 		s := stdio{strings.NewReader(""), &out, &stderr}
-		a := &authority{queue: srv.URL, token: token, err: &stderr}
+		_, a := newFlags(s, "run")
+		a.queue, a.token, a.joining = srv.URL, token, ""
 		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{})
 		var r receipt
 		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
@@ -2343,6 +2344,39 @@ func TestEntryAdviceLeavesNoStagedReceipt(t *testing.T) {
 		t.Chdir(other)
 		if _, diag, code := runCLI(t, url, "", "run", "--resolve", "--entry", "report"); code != 64 || !strings.Contains(diag, "credential") {
 			t.Fatalf("entry accepted reserved credentials from the archive (exit %d)", code)
+		}
+		directory := filepath.Join(t.TempDir(), "entry.yaml")
+		if err := os.WriteFile(directory, []byte("project: sample\nentries:\n  report:\n    source: {directory: .}\n    run: {command: [echo]}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, diag, code := runCLI(t, url, "", "run", "--resolve", "--adapter", directory, "--entry", "report"); code != 64 || !strings.Contains(diag, "credential") || strings.Contains(diag, "allow_dirty") {
+			t.Fatalf("wrong credential advice for a directory: %d %s", code, diag)
+		}
+	})
+	t.Run("resolved authority", func(t *testing.T) {
+		t.Setenv(contract.EnvToken, "")
+		t.Setenv(contract.EnvQueue, "")
+		t.Setenv(contract.EnvJoin, "")
+		t.Setenv(contract.EnvDevSessionRoot, "")
+		write := func(data string) string {
+			p := filepath.Join(t.TempDir(), "fixture")
+			if err := os.WriteFile(p, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		cred := write(fmt.Sprintf("MYCE_TOKEN=%q\n", token))
+		config := write(fmt.Sprintf(`{"queue":%q,"credentials":%q}`, url, cred))
+		join := write(fmt.Sprintf(`{"version":1,"token":%q,"fingerprint":%q,"address":%q}`, token, strings.Repeat("0", 64), "https://127.0.0.1:1"))
+		for _, auth := range [][]string{{"--queue", url, "--token", token}, {"--config", config}, {"--joining-file", join}} {
+			for _, mode := range []string{"--resolve", "--id-only"} {
+				var out, diag bytes.Buffer
+				args := append([]string{"run", mode, "--entry", "report"}, auth...)
+				code := Main(append(args, "--", "key="+token), strings.NewReader(""), &out, &diag)
+				if code != 64 || out.Len() != 0 || !strings.Contains(diag.String(), "credential") || strings.Contains(diag.String(), token) {
+					t.Fatalf("%s via %s accepted or disclosed resolved authority (exit %d)", mode, auth[0], code)
+				}
+			}
 		}
 	})
 	args := []string{"run", "--resolve", "--summary", "--entry", "report", "--input", "payload=" + local,

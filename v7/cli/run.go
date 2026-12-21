@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"mycelium/v7/author"
@@ -168,6 +167,13 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if isSet(f, "priority") {
 		o.JobPriority = *priority
 	}
+	// Resolve locally before writing the arguments into a receipt. Preserve
+	// local usage errors when there is no queue configured yet.
+	if f.NArg() > 0 {
+		if c, err := a.client(); err == nil && slices.ContainsFunc(f.Args(), func(arg string) bool { return c.Redact(arg) != arg }) {
+			return fail(exitUsage, "keep the queue credential out of command arguments")
+		}
+	}
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach, summary: *summary}
 	if useEntry {
 		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
@@ -214,11 +220,10 @@ func run(ctx context.Context, s stdio, args []string) error {
 		cmd := author.PortableOptions{Command: f.Args(), Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
 			GPU: *gpu, CPU: *cpu, Needs: *needs, Resolve: *resolve, Discovery: &author.Discovery{}}
-		getClient := sync.OnceValues(a.client)
 		var checked contract.WorkKey
 		if *qualify {
 			cmd.BeforePublish = func(sub contract.Submission) error {
-				c, err := getClient()
+				c, err := a.client()
 				if err != nil {
 					return err
 				}
@@ -253,7 +258,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 				return err
 			}
 		}
-		return submitEntry(ctx, s, getClient, sub, unlock, o, opts)
+		return submitEntry(ctx, s, a.client, sub, unlock, o, opts)
 	}
 	o.Key = cmpOr(*key, "run-"+rand.Text())
 	spec, err := author.Command(o, f.Args(), *gpu, *cpu, *project, *class, *name)
