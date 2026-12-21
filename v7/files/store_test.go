@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -70,8 +71,22 @@ func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	q := newQueueSide(t)
+	// The retry may land on an older queue that doesn't advertise joining.
 	cut := &cutTransport{base: q.srv.Client().Transport}
-	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: cut})
+	transport := rivalTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPatch {
+			wantJoin := !cut.cut
+			if (req.Header.Get(joinUpload) == "1") != wantJoin || (req.Header.Get("Expect") == "100-continue") != wantJoin {
+				t.Errorf("wrong negotiation at offset %s", req.Header.Get("Upload-Offset"))
+			}
+		}
+		res, err := cut.RoundTrip(req)
+		if err == nil && req.Method == http.MethodPost && cut.cut {
+			res.Header.Del(joinUpload)
+		}
+		return res, err
+	})
+	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: transport})
 	data := pattern(6 * mib)
 	path := t.TempDir() + "/input.bin"
 	writeFile(t, path, data)
@@ -167,19 +182,10 @@ func TestStorageUploadPeakBytes(t *testing.T) {
 	readBlob(t, q.store, ref, string(data))
 }
 
-// rivalTransport lets another sender of the same bytes finish the upload
-// just before this sender's first PATCH, which then finds no session.
-type rivalTransport struct {
-	base  http.RoundTripper
-	rival func()
-	once  sync.Once
-}
+type rivalTransport func(*http.Request) (*http.Response, error)
 
-func (r *rivalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method == http.MethodPatch {
-		r.once.Do(r.rival)
-	}
-	return r.base.RoundTrip(req)
+func (r rivalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return r(req)
 }
 
 // Two attempts that write byte-identical outputs upload them at once; the
@@ -189,7 +195,20 @@ func TestUploadFinishedByAnotherSenderIsStored(t *testing.T) {
 	q := newQueueSide(t)
 	data := pattern(4096)
 	ref := refOf(data)
-	rival := &rivalTransport{base: q.srv.Client().Transport, rival: func() {
+	base := q.srv.Client().Transport.(*http.Transport).Clone()
+	base.MaxConnsPerHost = 1
+	base.ExpectContinueTimeout = maxRetransmit
+	t.Cleanup(base.CloseIdleConnections)
+	var resent atomic.Bool
+	var heads int
+	rival := rivalTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodHead && strings.HasPrefix(req.URL.Path, blobsPath) {
+			heads++
+		}
+		if req.Method != http.MethodPatch {
+			return base.RoundTrip(req)
+		}
+		// Finish after the offset check, before this PATCH reaches the queue.
 		if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
 			t.Errorf("rival create: %s", res.Status)
 		}
@@ -199,12 +218,17 @@ func TestUploadFinishedByAnotherSenderIsStored(t *testing.T) {
 		if res.StatusCode != http.StatusNoContent {
 			t.Errorf("rival patch: %s", res.Status)
 		}
-	}}
+		req.Body = takeoverBody{req.Body, func() { resent.Store(true) }}
+		return base.RoundTrip(req)
+	})
 	path := t.TempDir() + "/result.txt"
 	writeFile(t, path, data)
 	got, err := putPath(context.Background(), NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: rival}), path)
 	if err != nil || got != ref {
 		t.Fatalf("Put = %+v, %v", got, err)
+	}
+	if resent.Load() || heads != 2 {
+		t.Fatalf("lost PATCH race: resent body = %v, blob checks = %d", resent.Load(), heads)
 	}
 }
 
@@ -256,6 +280,8 @@ func TestJoiningUploadWaitsForProgressThenResumesStalledPrefix(t *testing.T) {
 	q := newQueueSide(t)
 	data := pattern(4096)
 	ref := refOf(data)
+	path := t.TempDir() + "/input.bin"
+	writeFile(t, path, data)
 	if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
 		t.Fatal(res.Status)
 	}
@@ -272,19 +298,23 @@ func TestJoiningUploadWaitsForProgressThenResumesStalledPrefix(t *testing.T) {
 		synctest.Wait()
 		// The transfer outlives the inactivity window. A second sender
 		// must neither take it over nor strand it after the last byte.
-		next := make(chan int64, 1)
+		var offsets []string
+		route := q.store.Handler()
+		next := rivalTransport(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPatch {
+				offsets = append(offsets, req.Header.Get("Upload-Offset"))
+			}
+			rec := httptest.NewRecorder()
+			route.ServeHTTP(rec, req)
+			return rec.Result(), nil
+		})
+		finished := make(chan struct{})
 		go func() {
-			_, release, err := q.store.acquire(t.Context(), ref.SHA256, true)
-			if err != nil {
-				t.Error(err)
-				return
+			defer close(finished)
+			got, err := putPath(t.Context(), NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: next}), path)
+			if err != nil || got != ref {
+				t.Errorf("joining sender = %+v, %v", got, err)
 			}
-			defer release()
-			st, err := q.store.readUpload(ref.SHA256)
-			if err != nil {
-				t.Error(err)
-			}
-			next <- st.Offset
 		}()
 		for i := 0; i < 2; i++ {
 			time.Sleep(3 * maxRetransmit / 4)
@@ -293,8 +323,9 @@ func TestJoiningUploadWaitsForProgressThenResumesStalledPrefix(t *testing.T) {
 			}
 			synctest.Wait()
 		}
-		if offset := <-next; offset != 200 {
-			t.Fatalf("resumed at %d", offset)
+		<-finished
+		if len(offsets) != 1 || offsets[0] != "200" {
+			t.Fatalf("resume offsets %v", offsets)
 		}
 		synctest.Wait()
 		if w.Code != http.StatusRequestTimeout {

@@ -287,9 +287,8 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 		return ref.SizeBytes, nil
 	}
 	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
-	tus := map[string]string{"Tus-Resumable": tusVersion}
 	res, done, err := t.do(ctx, p, http.MethodPost, uploadsPath, nil, 0, map[string]string{
-		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": meta,
+		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": meta, joinUpload: "1",
 	})
 	if err != nil {
 		return -1, err
@@ -300,10 +299,12 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 		return -1, err
 	}
 	placed := res.Header.Get(verifiedHead) == ref.SHA256
+	join := res.Header.Get(joinUpload) == "1"
 	done()
 	if placed {
 		return ref.SizeBytes, nil
 	}
+	tus := map[string]string{"Tus-Resumable": tusVersion}
 	res, done, err = t.do(ctx, p, http.MethodHead, uploadsPath+ref.SHA256, nil, 0, tus)
 	if err != nil {
 		return -1, err
@@ -323,20 +324,27 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 	if err1 != nil || err2 != nil || length != ref.SizeBytes || offset < 0 || offset > length {
 		return -1, fmt.Errorf("invalid upload offset or length: %w", ErrIntegrity)
 	}
-	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, io.NewSectionReader(f, offset, ref.SizeBytes-offset), ref.SizeBytes-offset, map[string]string{
-		"Tus-Resumable": tusVersion, "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": tusContent,
-	})
+	tus["Upload-Offset"] = strconv.FormatInt(offset, 10)
+	tus["Content-Type"] = tusContent
+	if join {
+		// Let a concurrent writer finish before sending the same bytes.
+		tus[joinUpload] = "1"
+		if offset < length {
+			tus["Expect"] = "100-continue"
+		}
+	}
+	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, io.NewSectionReader(f, offset, length-offset), length-offset, tus)
 	if err != nil {
 		return offset, err
 	}
-	defer done()
-	if res.StatusCode == http.StatusNotFound {
-		return t.sessionGone(ctx, p, ref, offset)
-	}
-	if res.StatusCode != http.StatusNoContent {
+	if res.StatusCode != http.StatusNoContent && res.StatusCode != http.StatusNotFound {
+		defer done()
 		return offset, apiError(res)
 	}
-	if res.Header.Get(verifiedHead) == ref.SHA256 {
+	// Release the PATCH connection before checking the winning blob.
+	placed = res.StatusCode == http.StatusNoContent && res.Header.Get(verifiedHead) == ref.SHA256
+	done()
+	if placed {
 		return ref.SizeBytes, nil
 	}
 	return t.sessionGone(ctx, p, ref, offset)
