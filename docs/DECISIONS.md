@@ -27,6 +27,13 @@ workflow after its last outstanding request. Give chat a defined idle window
 and release the model when no consumer still needs it. Smarter scheduling is
 desirable and secondary to portability and simple access.
 
+Zach, 2026-12-21: “i still want to deploy v8 so we can maximize utilization
+of our systems and improve on the intelligence of myce”.
+
+Implementer's reading: take the tested v8 work through the normal release
+process. Keep existing jobs running during the upgrade. A release does not
+approve individual workloads for production or change shared model defaults.
+
 ### Environment preparation and start windows
 
 - Zach, 2026-12-14: "why is there a 16gb limit? there shouldnt be a limit
