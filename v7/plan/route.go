@@ -935,8 +935,11 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 		return "worker does not support resident stages on this target"
 	case !ok:
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
-	case !jv.LegacyPlan && v.DeviceRequired && v.Cards == 0:
-		return "CPU cannot satisfy the GPU selection or device memory minimum"
+	case !jv.LegacyPlan && v.PlatformConflict:
+		if v.Cards == 0 {
+			return "CPU cannot satisfy the platform or device requirement"
+		}
+		return "needs.platform excludes " + v.Target.Platform
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
 		return "the locked Pixi Node layer does not cover this OS and architecture"
 	case v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:

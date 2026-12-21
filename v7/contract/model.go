@@ -462,9 +462,11 @@ type Variant struct {
 	Tools          []string           `json:"tools,omitempty"`
 	Sidecars       bool               `json:"sidecars,omitempty"`
 	CPUFallback    bool               `json:"cpu_fallback,omitempty"` // allowed by advanced.allow_cpu_fallback
-	DeviceRequired bool               `json:"-"`                      // derived on compilation, keeps persisted grant indexes stable
 
 	SidecarEnvironments []EnvironmentRecipe `json:"sidecar_environments,omitempty"`
+
+	// Keep incompatible variants in place for grants persisted by older queues.
+	PlatformConflict bool `json:"-"`
 }
 
 // Observation records one ended attempt or one completed background build.

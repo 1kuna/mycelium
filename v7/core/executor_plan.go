@@ -594,7 +594,7 @@ func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f
 		}
 		spec.SharedInputs[name] = shared
 	}
-	variants, err := q.cfg.Variants(spec, input.extension)
+	variants, err := q.compileVariants(spec, input.extension)
 	if err != nil {
 		p.refusal = err
 		return nil

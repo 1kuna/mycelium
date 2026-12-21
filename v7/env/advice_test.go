@@ -42,12 +42,13 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 	if err != nil || len(out.(ResolveReport).Resolved) != 1 || out.(ResolveReport).Resolved[0] != r.Resolved[0] {
 		t.Fatalf("device minimum bypassed: %+v, %v", out, err)
 	}
-	body, _ = json.Marshal(map[string]any{"spec": contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}}}})
+	needs.Platform.Required = []string{"cpu", "cuda"}
+	body, _ = json.Marshal(map[string]any{"spec": contract.Spec{Needs: needs}})
 	out, err = Resolve(t.Context(), body, fleet())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mac := out.(ResolveReport).Targets[1]; mac.Eligible || !strings.Contains(mac.Reason, "darwin/arm64 (cpu, metal)") || !strings.Contains(mac.Reason, "native build") {
+	if mac := out.(ResolveReport).Targets[1]; mac.Target.Platform != "cuda" || mac.Eligible || !strings.Contains(mac.Reason, "darwin/arm64 (cpu, metal)") || !strings.Contains(mac.Reason, "native build") {
 		t.Fatalf("missing implementation: %+v", mac)
 	}
 	// A pin folds as at submission; nothing fits a missing host.
@@ -258,6 +259,46 @@ func TestResolveRequiresRequestedVariantCores(t *testing.T) {
 	check(8, true, "eligible")
 	v.Policy.Allow = map[string][]string{"p": {"elsewhere"}}
 	check(8, false, "allow-list")
+}
+
+func TestExtensionKeepsJobMinimums(t *testing.T) {
+	v := fleet()
+	v.Machines = v.Machines[:1]
+	v.Machines[0].Inventory.Sandbox = []string{"bwrap"}
+	x := contract.Extension{Name: "demo", Version: "1", Variants: []contract.ExtensionVariant{
+		{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}},
+		{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Needs: contract.ResourceNeeds{MinDeviceMemoryGB: 8}},
+	}}
+	for _, c := range []struct {
+		needs contract.ResourceNeeds
+		want  int
+	}{
+		{contract.ResourceNeeds{MinDeviceMemoryGB: 64}, 0},
+		{contract.ResourceNeeds{MinDeviceMemoryGB: 16}, 1},
+		{contract.ResourceNeeds{MinCPUCores: 33}, 0},
+		{contract.ResourceNeeds{MinHostMemoryGB: 129}, 0},
+		{contract.ResourceNeeds{GPU: &contract.GPUSelection{Shardable: true}}, 1},
+		{contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"xpu"}}}, 0},
+		{contract.ResourceNeeds{Platform: contract.Platform{Any: true}}, 1},
+		{contract.ResourceNeeds{Platform: contract.Platform{Preferred: []string{"cpu"}}}, 2},
+		{contract.ResourceNeeds{}, 2},
+	} {
+		s := contract.Spec{Project: "p", Extension: "demo@1", Needs: c.needs}
+		body, _ := json.Marshal(resolveRequest{Spec: s, Recipe: &x})
+		out, err := Resolve(t.Context(), body, v)
+		if err != nil || len(out.(ResolveReport).Resolved) != c.want {
+			t.Errorf("job needs %+v got %+v, %v", c.needs, out, err)
+		}
+	}
+	for _, id := range []string{"cuda:0", "cuda:1"} {
+		s := contract.Spec{Project: "p", Extension: "demo@1", Needs: contract.ResourceNeeds{GPU: &contract.GPUSelection{Devices: []string{id}}},
+			RequirementReasons: map[string]string{"device": "architecture: tested card"}}
+		body, _ := json.Marshal(resolveRequest{Spec: s, Recipe: &x})
+		out, err := Resolve(t.Context(), body, v)
+		if err != nil || (len(out.(ResolveReport).Resolved) == 1) != (id == "cuda:0") {
+			t.Fatalf("device %s: %+v, %v", id, out, err)
+		}
+	}
 }
 
 func TestResolveDistinguishesUncheckedToolsFromMissingTools(t *testing.T) {

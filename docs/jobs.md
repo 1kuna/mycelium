@@ -67,6 +67,9 @@ myce spec check --resolve --entry NAME
 
 Platforms are `cuda`, `xpu`, `metal`, `cpu` and `fake` (laptop tests). A
 preference allows other platforms, so the command must support them.
+For a registered extension, a job may narrow the allowed platforms and
+raise the recipe's CPU, RAM, device memory and scratch space minimums.
+Only the implementation can declare that it supports sharding.
 Mycelium chooses the smallest card set that fits the model on one host.
 A first run uses its declared device size, or one card's reachable capacity
 when the size is unknown. Clean measurements let matching recipes and

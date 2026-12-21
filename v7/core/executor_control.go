@@ -576,11 +576,21 @@ func (p *plannerState) image(q *Queue) *planExecution {
 		}
 		j := *entry.job
 		image.rows[j.ID], q.jobs[j.ID] = &j, &j.Job
-		q.variants[j.ID] = entry.variants
-		if entry.refusal != nil {
-			q.specRefusals[j.ID] = entry.refusal
-		}
+		q.useCompiled(entry)
 	}
 	q.estimator = p.estimate
 	return image
+}
+
+func (q *Queue) useCompiled(entry *liveJob) {
+	j := entry.job
+	if q.legacyPlacement && entry.extension != nil && (j.Spec.Needs.MinCPUCores != 0 ||
+		j.Spec.Needs.MinHostMemoryGB != 0 || j.Spec.Needs.MinDeviceMemoryGB != 0 || j.Spec.Disk != nil) {
+		q.compile(j.ID, j.Spec)
+		return
+	}
+	q.variants[j.ID] = entry.variants
+	if entry.refusal != nil {
+		q.specRefusals[j.ID] = entry.refusal
+	}
 }

@@ -2258,6 +2258,17 @@ func TestDeliveryDeficits(t *testing.T) {
 	if st == nil {
 		t.Fatal("missing baseline start")
 	}
+	// A grant saved by an older queue may have reserved less than a
+	// job-level minimum. The hardware can fit it, but the grant cannot.
+	for _, floor := range []contract.Variant{{MinCPUCores: 3}, {MinHostBytes: 9 * gb}, {MinDeviceBytes: 9 * gb}} {
+		updated := j
+		updated.Variants = slices.Clone(j.Variants)
+		v := &updated.Variants[0]
+		v.MinCPUCores, v.MinHostBytes, v.MinDeviceBytes = floor.MinCPUCores, floor.MinHostBytes, floor.MinDeviceBytes
+		if got, _ := NewDelivery(s.Now, s.Policy, m, []contract.JobView{busy, updated}).Check(*st); got == "" {
+			t.Errorf("unfunded first offer for %+v", floor)
+		}
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(*contract.MachineView)

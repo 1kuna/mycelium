@@ -133,6 +133,11 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 	if job.ResidentStage {
 		variants = contract.ResidentVariants(variants)
 	}
+	// Saved grant indexes matter in the queue only. A CPU placeholder
+	// must not hide the missing accelerator implementation in a preview.
+	if slices.ContainsFunc(variants, func(v contract.Variant) bool { return !v.PlatformConflict }) {
+		variants = slices.DeleteFunc(variants, func(v contract.Variant) bool { return v.PlatformConflict })
+	}
 	// Plain variants share one lock. Explain an unavoidable private install
 	// once, without echoing the submitter's package sources or credentials.
 	if job.Ephemeral && len(variants) != 0 && variants[0].Extension == "" {

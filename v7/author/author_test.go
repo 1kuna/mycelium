@@ -194,6 +194,11 @@ func TestNarrowEntryToDeclaredCPU(t *testing.T) {
 		e := a.Entries["demo"]
 		e.Needs.GPU = &gpuSelection{Shardable: true}
 		a.Entries["demo"] = e
+		// A retry from another checkout must send the same authored list
+		// as the pre-upgrade client, even if one route cannot be placed.
+		if full, err := a.selectEntry("demo", ""); err != nil || !reflect.DeepEqual(full.Needs, e.Needs) {
+			t.Fatalf("changed submitted requirements for %s: %+v, %v", platforms, full.Needs, err)
+		}
 		if _, err := a.selectEntry("demo", "cpu"); !errors.As(err, new(*PlatformError)) {
 			t.Fatalf("narrow %s with a GPU selector to CPU: %v", platforms, err)
 		}

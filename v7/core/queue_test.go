@@ -2426,6 +2426,31 @@ func TestDeviceMinimumSurvivesQueueUpgrade(t *testing.T) {
 	}
 }
 
+func TestExtensionMinimumsDuringReplay(t *testing.T) {
+	x := contract.Extension{Digest: "ext", Platforms: []string{"cuda"}}
+	s := contract.Spec{ExtensionDigest: x.Digest, Needs: contract.ResourceNeeds{MinDeviceMemoryGB: 16, MinHostMemoryGB: 4, MinCPUCores: 2},
+		Disk: &contract.DiskNeeds{MinScratchBytes: 512}}
+	j := &pagedJob{}
+	j.ID, j.Spec = "job", s
+	vs, err := buildenv.Variants(s, &x)
+	must(t, err)
+	image := &liveJob{job: j, variants: vs, extension: &x}
+	for _, historical := range []bool{false, true, false} {
+		q := queueImage(Config{Variants: buildenv.Variants})
+		q.legacyPlacement, q.exts[x.Digest] = historical, x
+		q.useCompiled(image)
+		got := q.variants[j.ID][0]
+		scale := 1
+		if historical {
+			scale = 0
+		}
+		if got.MinCPUCores != 2*scale || got.MinHostBytes != uint64(scale)*4<<30 ||
+			got.MinDeviceBytes != uint64(scale)*16<<30 || got.MinScratch != uint64(scale)*512 {
+			t.Fatalf("historical=%t: %+v", historical, got)
+		}
+	}
+}
+
 func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 	for _, osName := range []string{"linux", "darwin"} {
 		t.Run(osName, func(t *testing.T) {

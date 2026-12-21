@@ -97,8 +97,7 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   tools and sharding, plus `disk` for storage. A device memory minimum or
   a GPU selector rules out CPU even if the command supports both.
   Use `memory_gb` for a size estimate that also applies on CPU.
-  Ordinary commands default to
-  CPU. Multiple matching native implementations offer the backends supplied
+  Ordinary commands default to CPU. Multiple matching native implementations offer the backends supplied
   by source and allowed by your requirements. Use `--gpu cuda` to require CUDA,
   or `--needs '{platform: [cuda, xpu]}'` to allow either accelerator.
   Use an adapter for explicit source selection, custom builds or production.
@@ -136,7 +135,8 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   Rolling back after a failed replacement also gets a fresh trial if
   neither version produced a comparison. For a repair Mycelium cannot
   observe, such as restoring an external service, use a new `--key`.
-  Update the queue before using automatic qualification with a new CLI.
+  Upgrade the queue first. Older queues can ignore a device requirement
+  on a mixed CPU and GPU list and lack automatic qualification support.
   For trials alone, add `--summary` for just the counts and job IDs on success.
   Failed comparisons still include the full report.
   In Python use `client.run_command(["python3", "measure.py"], mode="qualify", references={"result.txt": "../expected.txt"}, out="../accepted")`.

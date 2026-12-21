@@ -102,10 +102,10 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 			v.MinScratch = s.Disk.MinScratchBytes
 		}
 		if t.Platform == "cpu" {
+			v.PlatformConflict = n.RequiresDevice(s.AllowCPUFallback)
 			// CPU work's memory_gb is RAM; fallback work brings its device size to RAM.
 			v.FirstRunHost = max(v.FirstRunHost, gb(max(n.MemoryGB, s.SizeHint.MemoryGB)))
 			v.CPUFallback = !cpuOnly
-			v.DeviceRequired = n.RequiresDevice(s.AllowCPUFallback)
 		} else {
 			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(n.MinDeviceMemoryGB), gb(max(n.MemoryGB, s.SizeHint.MemoryGB))
 		}
@@ -245,6 +245,10 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 	var out []contract.Variant
 	var findings []error
 	var nodeTargetOK bool
+	var allowed []string
+	if p := s.Needs.Platform; p.Any || len(p.Required)+len(p.Preferred) > 0 {
+		allowed, _ = platformsOf(s.Needs)
+	}
 	for _, ev := range declared {
 		t := ev.Target
 		if len(s.Targets) > 0 && !slices.ContainsFunc(s.Targets, func(d contract.ExecutionTarget) bool {
@@ -267,13 +271,20 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 			}
 			findings = append(findings, LockFindings(r)...)
 		}
-		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, Extension: e.Digest, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
-			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}
+		// The recipe owns its implementation and sharding capability.
+		// A job may raise a hard minimum, never lower the recipe's.
+		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, Extension: e.Digest, CPUCores: max(1, n.CPUCores),
+			MinCPUCores: max(n.MinCPUCores, s.Needs.MinCPUCores), MinHostBytes: gb(max(n.MinHostMemoryGB, s.Needs.MinHostMemoryGB)),
+			FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}
+		if s.Disk != nil {
+			v.MinScratch = s.Disk.MinScratchBytes
+		}
+		v.PlatformConflict = allowed != nil && !slices.Contains(allowed, t.Platform)
 		if t.Platform == "cpu" {
+			v.PlatformConflict = v.PlatformConflict || n.RequiresDevice(false) || s.Needs.RequiresDevice(false)
 			v.FirstRunHost = max(v.FirstRunHost, gb(n.MemoryGB))
-			v.DeviceRequired = n.RequiresDevice(false) || s.Needs.RequiresDevice(false)
 		} else {
-			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(n.MinDeviceMemoryGB), gb(n.MemoryGB)
+			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(max(n.MinDeviceMemoryGB, s.Needs.MinDeviceMemoryGB)), gb(n.MemoryGB)
 		}
 		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
 		if r, ok := ev.Environments[ev.Execution.Main.Environment]; ok {

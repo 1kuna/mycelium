@@ -1109,10 +1109,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 			if entry == nil {
 				return paged.ErrCorrupt
 			}
-			q.variants[id] = entry.variants
-			if entry.refusal != nil {
-				q.specRefusals[id] = entry.refusal
-			}
+			q.useCompiled(entry)
 		} else {
 			q.compile(id, j.Spec)
 		}

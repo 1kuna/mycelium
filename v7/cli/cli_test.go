@@ -1024,7 +1024,8 @@ fs.readFile('a' + name, cb)
 			t.Fatalf("lost checkpoint or restart policy: %+v", spec)
 		}
 		n := spec.Needs
-		if !slices.Equal(n.Platform.Required, []string{"cuda", "xpu"}) || n.MinCPUCores != 3 || n.HostMemoryGB != 8 ||
+		// Keep the submitted platform list stable for keyed retries after upgrades.
+		if !slices.Equal(n.Platform.Required, []string{"cpu", "cuda", "xpu"}) || n.MinCPUCores != 3 || n.HostMemoryGB != 8 ||
 			n.MinDeviceMemoryGB != 16 || !slices.Equal(n.Tools, []string{"tar", "python3"}) || spec.Disk == nil || spec.Disk.MinScratchBytes != 2048 {
 			t.Fatalf("lost requirements: %+v %+v", n, spec.Disk)
 		}

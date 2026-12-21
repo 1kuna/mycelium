@@ -254,18 +254,7 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 		if err := p.native(name, e); err != nil {
 			return p, err
 		}
-	} else if n := &p.Needs; n.contract().RequiresDevice(p.AllowCPUFallback) {
-		// Exclude CPU before sending mixed-platform entries to older queues.
-		// Preserve an explicit CPU-only request so validation explains the conflict.
-		cpu := func(name string) bool { return name == "cpu" }
-		if len(n.Platform.Required) > 0 {
-			n.Platform.Required = slices.DeleteFunc(slices.Clone(n.Platform.Required), cpu)
-			if len(n.Platform.Required) == 0 {
-				n.Platform.Required = []string{"cpu"}
-			}
-		}
-		n.Platform.Preferred = slices.DeleteFunc(slices.Clone(n.Platform.Preferred), cpu)
-	} else if n.Platform.zero() && n.GPU == nil {
+	} else if n := &p.Needs; n.Platform.zero() && !n.contract().RequiresDevice(false) {
 		n.Platform = platform{Required: []string{"cpu"}}
 	}
 	if err := p.pieces(e.Pieces); err != nil {
@@ -381,6 +370,9 @@ func (p *selected) narrow(want string) error {
 		if p.Native != nil {
 			return slices.ContainsFunc(p.Native.Variants, func(v extensionVariant) bool { return v.Target.Platform == c })
 		}
+		if c == "cpu" && p.Needs.contract().RequiresDevice(p.AllowCPUFallback) {
+			return false
+		}
 		if !p.Needs.Platform.allows(c, p.AllowCPUFallback) {
 			return false
 		}
@@ -403,8 +395,7 @@ func (p *selected) narrow(want string) error {
 	} else {
 		p.Needs.Platform = platform{Required: []string{want}}
 		if want == "cpu" && p.AllowCPUFallback {
-			n := p.Needs.contract()
-			if field, _ := n.GPU.Invalid(); field == "" && !n.RequiresDevice(true) {
+			if field, _ := p.Needs.contract().GPU.Invalid(); field == "" {
 				p.Needs.GPU = nil
 			}
 		}

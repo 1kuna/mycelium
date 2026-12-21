@@ -464,7 +464,7 @@ func (q *Queue) load(tx *store.Tx) error {
 // submission (an extension since removed, an imported job missing what v7
 // needs) has no variants. The next tick settles the queued job as failed.
 func (q *Queue) compile(id string, s contract.Spec) {
-	v, err := q.cfg.Variants(s, q.extensionFor(s))
+	v, err := q.compileVariants(s, q.extensionFor(s))
 	if s.AuthoringOrigin == "pipeline_replica" {
 		v = contract.ResidentVariants(v)
 	}
@@ -478,6 +478,16 @@ func (q *Queue) compile(id string, s contract.Spec) {
 		}
 		q.specRefusals[id] = e
 	}
+}
+
+// Committed quorum decisions used only the extension's own minimums.
+// Current placement also enforces the minimums on the submitted job.
+func (q *Queue) compileVariants(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+	if q.legacyPlacement && x != nil {
+		s.Needs.MinCPUCores, s.Needs.MinHostMemoryGB, s.Needs.MinDeviceMemoryGB = 0, 0, 0
+		s.Disk = nil
+	}
+	return q.cfg.Variants(s, x)
 }
 
 func (q *Queue) extensionFor(s contract.Spec) *contract.Extension {
