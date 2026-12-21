@@ -209,6 +209,12 @@ Each group lists `machines`, a target string like `linux/arm64/cuda`,
 `eligible` and any `reason` or `resource_wait`. If no route is eligible,
 read the report in `EntryPreparationError.receipt`.
 
+Check `report["discovery"]["inferred"].get("unstaged_reads", [])` in a
+full preview for source lines that may read a missing file. The summary
+includes the same hints in `notes`. Check for optional or generated data
+before passing approved files in `inputs`. Discovery never opens those
+files or adds inputs on its own.
+
 `qualify` tests eligible unverified
 routes against the same fixture before submitting one verified job.
 `verified` requires existing matches and skips trials. Only the reference

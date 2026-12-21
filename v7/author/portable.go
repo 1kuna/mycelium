@@ -81,12 +81,13 @@ type Discovery struct {
 		Tools       []string `json:"declared_tools,omitempty"`
 	} `json:"observed"`
 	Inferred struct {
-		Tools   []string            `json:"tools,omitempty"`
-		Imports []string            `json:"imports,omitempty"`
-		Build   []string            `json:"native_build,omitempty"`
-		Builds  map[string][]string `json:"native_builds,omitempty"`
-		Network bool                `json:"network,omitempty"`
-		Partial bool                `json:"partial,omitempty"`
+		Tools         []string            `json:"tools,omitempty"`
+		Imports       []string            `json:"imports,omitempty"`
+		UnstagedReads []string            `json:"unstaged_reads,omitempty"`
+		Build         []string            `json:"native_build,omitempty"`
+		Builds        map[string][]string `json:"native_builds,omitempty"`
+		Network       bool                `json:"network,omitempty"`
+		Partial       bool                `json:"partial,omitempty"`
 	} `json:"inferred"`
 }
 

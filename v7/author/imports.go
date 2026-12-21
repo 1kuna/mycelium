@@ -3,8 +3,10 @@ package author
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 )
 
@@ -32,6 +34,48 @@ func (r scriptRange) read(f *os.File, size int64) ([]byte, error) {
 func (t *scriptTree) present(file string) bool {
 	_, staged := t.inputs[file]
 	return staged || t.files[file]
+}
+
+// Recognize ordinary literal reads only. A missing file could be optional
+// or generated at runtime. Report the call site, never the string argument.
+const fileLiteral = `\s*\(\s*['"]([^'"\\\r\n]+)['"]\s*`
+
+var pythonReads = []*regexp.Regexp{
+	regexp.MustCompile(`\bPath` + fileLiteral + `\)\.read_(?:bytes|text)\s*\(`),
+	regexp.MustCompile(`(?:^|[^.\w])open` + fileLiteral + `(?:\)|,\s*(?:(?:mode\s*=\s*)?['"]r[bt]?['"]\s*[,)]|encoding\s*=))`),
+}
+var nodeReads = []*regexp.Regexp{
+	regexp.MustCompile(`\breadFile(?:Sync)?` + fileLiteral + `[,)]`),
+}
+
+func (t *scriptTree) checkReads(d *Discovery, name, source string, node bool) {
+	reads, comment := pythonReads, "#"
+	if node {
+		reads, comment = nodeReads, "//"
+	}
+	line := 0
+lines:
+	for s := range strings.SplitSeq(source, "\n") {
+		line++
+		s, _, _ = strings.Cut(s, comment)
+		if !strings.Contains(s, "(") {
+			continue
+		}
+		for _, read := range reads {
+			for _, match := range read.FindAllStringSubmatch(s, -1) {
+				file := path.Clean(match[1])
+				if !inputName(file) || credentialFile(file) || t.present(file) {
+					continue
+				}
+				if len(d.Inferred.UnstagedReads) >= 8 {
+					d.Inferred.Partial = true
+					return
+				}
+				d.Inferred.UnstagedReads = append(d.Inferred.UnstagedReads, fmt.Sprintf("%s:%d", name, line))
+				continue lines
+			}
+		}
+	}
 }
 
 // Read reachable literal imports in a deterministic order, sharing the
@@ -73,8 +117,10 @@ func (t *scriptTree) scan(ctx context.Context, d *Discovery, entries []string, n
 		}
 		t.remaining -= int64(len(data))
 		d.Inferred.Network = d.Inferred.Network || bytes.Contains(data, []byte("https://")) || bytes.Contains(data, []byte("http://"))
+		source := string(data)
+		t.checkReads(d, name, source, node)
 		if node {
-			for _, m := range nodeImport.FindAllStringSubmatch(string(data), -1) {
+			for _, m := range nodeImport.FindAllStringSubmatch(source, -1) {
 				if !strings.HasPrefix(m[2], "./") && !strings.HasPrefix(m[2], "../") {
 					nodeDependency(t.imports, m[2])
 					continue
@@ -95,7 +141,7 @@ func (t *scriptTree) scan(ctx context.Context, d *Discovery, entries []string, n
 				}
 			}
 		} else {
-			t.pythonImports(name, string(data), add)
+			t.pythonImports(name, source, add)
 		}
 	}
 	return nil

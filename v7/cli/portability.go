@@ -222,6 +222,9 @@ func printResolveSummary(s stdio, r *env.ResolveReport, discovery *author.Discov
 	if discovery != nil && discovery.Inferred.Network {
 		result.Notes = append(result.Notes, "network use inferred, check --needs")
 	}
+	if discovery != nil && len(discovery.Inferred.UnstagedReads) != 0 {
+		result.Notes = append(result.Notes, "possible unstaged reads at "+strings.Join(discovery.Inferred.UnstagedReads, ", ")+". Check before adding --input DEST=PATH")
+	}
 	if discovery != nil && discovery.Inferred.Partial {
 		result.Notes = append(result.Notes, "partial dependency scan, omit --summary for discovery")
 	}

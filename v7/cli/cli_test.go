@@ -908,10 +908,13 @@ func TestPortableCommand(t *testing.T) {
 		"checks/__init__.py":      "import fractions",
 		"checks/start.py":         "from . import helper\nfrom .nested import parser as p",
 		"checks/helper.py":        "from . import start\nimport httpx\nurl = 'https://example.org/local-only'",
-		"checks/nested/parser.py": "from ..helper import url\nimport orjson",
+		"checks/nested/parser.py": "from ..helper import url\nimport orjson\nconfig = Path('private-name.json').read_text()",
 		"checks/plain.py":         "import helper",
 		"helper.py":               "import wrong_search_path",
-		"unused.py":               "import unrelated",
+		"unused.py":               "import unrelated\nopen('unused')",
+		"data.py":                 "open('measure.py')\nopen('report', 'w')\nopen(name)\nopen('/etc/hosts')\nopen('.env')\n# open('example')\nwith open('./private-name.json', 'rb') as f: pass",
+		"data.js":                 "require('./loader')",
+		"loader.js":               "fs.readFileSync('measure.py')\nfs.writeFileSync('out', '')\nfs.readFile('a' + name, cb)\nfs.promises.readFile('private-name.json', 'utf8')",
 	} {
 		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
 			t.Fatal(err)
@@ -1038,6 +1041,33 @@ func TestPortableCommand(t *testing.T) {
 			t.Fatalf("discovery %v: %d %q %s", tc.args, code, diagnostic, out)
 		}
 	}
+	t.Run("infer reads without disclosing paths or staging data", func(t *testing.T) {
+		for _, tc := range []struct{ command, site string }{
+			{"python3 -m checks.start", "checks/nested/parser.py:3"},
+			{"python3 data.py", "data.py:7"},
+			{"node data.js", "loader.js:4"},
+		} {
+			for _, args := range [][]string{nil, {"--input", "private-name.json=measure.py"}} {
+				cmd := append([]string{"run", "--resolve"}, args...)
+				cmd = append(append(cmd, "--"), strings.Fields(tc.command)...)
+				out, diagnostic, code := runCLI(t, url, "", cmd...)
+				var report struct{ Discovery author.Discovery }
+				if code != 0 || json.Unmarshal([]byte(out), &report) != nil {
+					t.Fatalf("%v: %d %s %s", cmd, code, diagnostic, out)
+				}
+				reads := report.Discovery.Inferred.UnstagedReads
+				if args == nil && !slices.Equal(reads, []string{tc.site}) || args != nil && len(reads) != 0 {
+					t.Fatalf("%s %v: %s", tc.command, args, out)
+				}
+				f.mu.Lock()
+				body := f.bodies["POST /api/resolve"]
+				f.mu.Unlock()
+				if strings.Contains(body, tc.site) || args == nil && strings.Contains(out+body, "private-name.json") {
+					t.Fatal("inferred input path disclosed or hint reached queue")
+				}
+			}
+		}
+	})
 	var defaultID string
 	for i := range 2 {
 		out, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--id-only", "--", "python3", "measure.py")
@@ -1119,10 +1149,11 @@ func TestPortableSummary(t *testing.T) {
 	var out bytes.Buffer
 	var d author.Discovery
 	d.Inferred.Network, d.Inferred.Partial = true, true
+	d.Inferred.UnstagedReads = []string{"lib.py:4"}
 	if err := printResolveSummary(stdio{out: &out}, &r, &d); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"machines":["a","b"]`, "linux/amd64/cuda", "waiting for RAM", "cuda:1", "mismatch", "wrong output", "private setup", "network", "partial"} {
+	for _, want := range []string{`"machines":["a","b"]`, "linux/amd64/cuda", "waiting for RAM", "cuda:1", "mismatch", "wrong output", "private setup", "network", "partial", "lib.py:4", "--input"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %q: %s", want, out.String())
 		}
