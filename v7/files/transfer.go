@@ -450,8 +450,8 @@ func (t *transfer) Get(ctx context.Context, ref contract.FileRef, dest string) e
 type sources struct {
 	looked   bool
 	holders  []contract.FileHolder
-	excluded map[string]bool // peer URLs this download stopped using
-	used     map[string]bool // peer URLs that wrote part of the file
+	excluded map[string]bool   // peer URLs this download stopped using
+	used     map[string]string // URL → machine whose bytes are still in the partial file
 }
 
 func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRef, dest string, peers bool) error {
@@ -464,7 +464,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 	part := dest + ".myce-part"
 	p := &pace{}
 	restarted := false
-	from := sources{excluded: map[string]bool{}, used: map[string]bool{}}
+	from := sources{excluded: map[string]bool{}, used: map[string]string{}}
 	for {
 		src := t.queue()
 		if peers {
@@ -474,10 +474,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if err != nil {
 			return fail("input_staging", "io_error", "", err)
 		}
-		got, err := t.fetch(ctx, p, src, endpoint, ref, f)
-		if got && src.peer != nil {
-			from.used[src.peer.URL] = true
-		}
+		got, err := t.fetch(ctx, p, src, endpoint, ref, f, from.used)
 		_, local := CauseOf(err)
 		// Sync even a prefix we intend to resume after a transport error.
 		// Reopening the file can lose evidence of a writeback failure.
@@ -495,15 +492,13 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 				return os.Rename(part, dest)
 			}
 			local = true
-			// Bytes that fail the digest never come from these peers again,
-			// and the queue stops counting them as copies until they check.
+		}
+		if local && errors.Is(err, ErrIntegrity) {
+			// A disconnected peer is excluded from further reads, but its
+			// prefix still needs a recheck if the completed file is corrupt.
 			var suspects contract.FileSuspects
-			for _, h := range from.holders {
-				if from.used[h.URL] && !from.excluded[h.URL] {
-					suspects.Machines = append(suspects.Machines, h.Machine)
-				}
-			}
-			for url := range from.used {
+			for url, machine := range from.used {
+				suspects.Machines = append(suspects.Machines, machine)
 				from.excluded[url] = true
 			}
 			t.suspect(ctx, ref, suspects)
@@ -643,7 +638,8 @@ func (t *transfer) pinned(pin string) *http.Client {
 
 // fetch appends the rest of the blob to f and reports whether any byte
 // arrived. File failures carry a cause so get can discard the partial.
-func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef, f *os.File) (bool, error) {
+func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint string, ref contract.FileRef,
+	f *os.File, used map[string]string) (bool, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return false, fail("input_staging", "io_error", "", err)
@@ -680,11 +676,17 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	if err := f.Truncate(offset); err != nil {
 		return false, fail("input_staging", "io_error", "", err)
 	}
+	if offset == 0 {
+		clear(used) // fresh file or a server that ignored Range
+	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return false, fail("input_staging", "io_error", "", err)
 	}
 	n, err := io.Copy(downloadWriter{t, f, newDrain(f, offset)}, io.LimitReader(res.Body, ref.SizeBytes-offset))
 	if src.peer != nil {
+		if n > 0 {
+			used[src.peer.URL] = src.peer.Machine
+		}
 		t.moved.peer.Add(n)
 	} else {
 		t.moved.queue.Add(n)

@@ -104,6 +104,7 @@ func TestGetResumesFromTheQueueWhenAPeerGoesAway(t *testing.T) {
 	}
 	// A holder that sends the first half and then drops the connection.
 	half := len(data) / 2
+	var corrupt atomic.Bool
 	cert, pin, err := sessionCertificate()
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +115,12 @@ func TestGetResumesFromTheQueueWhenAPeerGoesAway(t *testing.T) {
 		if r.Method == http.MethodHead {
 			return
 		}
-		w.Write(data[:half])
+		prefix := data[:half]
+		if corrupt.Load() {
+			prefix = bytes.Clone(prefix)
+			prefix[0] ^= 1
+		}
+		w.Write(prefix)
 		w.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	}))
@@ -134,6 +140,23 @@ func TestGetResumesFromTheQueueWhenAPeerGoesAway(t *testing.T) {
 	}
 	if served := q.store.index.served.Load() - before; served != int64(len(data)-half) {
 		t.Fatalf("queue served %d bytes, want the remaining %d", served, len(data)-half)
+	}
+	if len(q.store.Holders(ref.SHA256)) != 1 {
+		t.Fatal("a disconnect alone must not quarantine a verified prefix")
+	}
+
+	// The queue can supply a correct suffix to a bad prefix. Remember
+	// which peer supplied those bytes even after its socket is gone.
+	corrupt.Store(true)
+	dest = filepath.Join(t.TempDir(), "repaired")
+	if err := q.t.Get(t.Context(), ref, dest); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := hashFile(dest); err != nil || got != ref {
+		t.Fatalf("bad repair: %v, %v", got, err)
+	}
+	if holders := q.store.Holders(ref.SHA256); len(holders) != 0 {
+		t.Fatalf("still offering the peer that sent the bad prefix: %v", holders)
 	}
 }
 
