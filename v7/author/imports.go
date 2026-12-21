@@ -36,45 +36,49 @@ func (t *scriptTree) present(file string) bool {
 	return staged || t.files[file]
 }
 
-// Recognize ordinary literal reads only. A missing file could be optional
-// or generated at runtime. Report the call site, never the string argument.
-const fileLiteral = `\s*\(\s*['"]([^'"\\\r\n]+)['"]\s*`
+// Skip comments and quoted examples in the same pass as literal reads.
+// Only the file arguments have capture groups. No hint changes the job.
+const (
+	quoted      = `"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'`
+	fileLiteral = `[ \t]*\([ \t]*['"]([^'"\\\r\n]+)['"][ \t]*`
+)
 
-var pythonReads = []*regexp.Regexp{
-	regexp.MustCompile(`\bPath` + fileLiteral + `\)\.read_(?:bytes|text)\s*\(`),
-	regexp.MustCompile(`(?:^|[^.\w])open` + fileLiteral + `(?:\)|,\s*(?:(?:mode\s*=\s*)?['"]r[bt]?['"]\s*[,)]|encoding\s*=))`),
-}
-var nodeReads = []*regexp.Regexp{
-	regexp.MustCompile(`\breadFile(?:Sync)?` + fileLiteral + `[,)]`),
-}
+var pythonReads = regexp.MustCompile(`(?s)#[^\n]*|""".*?(?:"""|\z)|'''.*?(?:'''|\z)|` + quoted +
+	`|\bPath` + fileLiteral + `\)\.read_(?:bytes|text)[ \t]*\(` +
+	`|(?:^|[^.\w])open` + fileLiteral + `(?:\)|,[ \t]*(?:(?:mode[ \t]*=[ \t]*)?['"]r[bt]?['"][ \t]*[,)]|encoding[ \t]*=))`)
+var nodeReads = regexp.MustCompile(`(?s)//[^\n]*|/\*.*?(?:\*/|\z)|` + "`(?:[^`\\\\]|\\\\.)*`" + `|` + quoted +
+	`|\breadFile(?:Sync)?` + fileLiteral + `[,)]`)
 
 func (t *scriptTree) checkReads(d *Discovery, name, source string, node bool) {
-	reads, comment := pythonReads, "#"
+	reads := pythonReads
 	if node {
-		reads, comment = nodeReads, "//"
+		reads = nodeReads
 	}
-	line := 0
-lines:
-	for s := range strings.SplitSeq(source, "\n") {
-		line++
-		s, _, _ = strings.Cut(s, comment)
-		if !strings.Contains(s, "(") {
-			continue
+	line, last := 1, 0
+	for {
+		m := reads.FindStringSubmatchIndex(source)
+		if m == nil {
+			return
 		}
-		for _, read := range reads {
-			for _, match := range read.FindAllStringSubmatch(s, -1) {
-				file := path.Clean(match[1])
-				if !inputName(file) || credentialFile(file) || t.present(file) {
-					continue
-				}
-				if len(d.Inferred.UnstagedReads) >= 8 {
-					d.Inferred.Partial = true
-					return
-				}
-				d.Inferred.UnstagedReads = append(d.Inferred.UnstagedReads, fmt.Sprintf("%s:%d", name, line))
-				continue lines
+		line += strings.Count(source[:m[1]], "\n")
+		for i := 2; i < len(m) && line != last; i += 2 {
+			if m[i] < 0 {
+				continue
 			}
+			file := path.Clean(source[m[i]:m[i+1]])
+			if !inputName(file) || credentialFile(file) || t.present(file) {
+				continue
+			}
+			if len(d.Inferred.UnstagedReads) == 8 {
+				d.Inferred.Partial = true
+				return
+			}
+			// A read may be optional or generated. Show where to check it,
+			// never the literal itself.
+			d.Inferred.UnstagedReads = append(d.Inferred.UnstagedReads, fmt.Sprintf("%s:%d", name, line))
+			last = line
 		}
+		source = source[m[1]:]
 	}
 }
 

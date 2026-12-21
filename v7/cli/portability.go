@@ -226,7 +226,7 @@ func printResolveSummary(s stdio, r *env.ResolveReport, discovery *author.Discov
 		result.Notes = append(result.Notes, "possible unstaged reads at "+strings.Join(discovery.Inferred.UnstagedReads, ", ")+". Check before adding --input DEST=PATH")
 	}
 	if discovery != nil && discovery.Inferred.Partial {
-		result.Notes = append(result.Notes, "partial dependency scan, omit --summary for discovery")
+		result.Notes = append(result.Notes, "partial dependency scan, check for other required files and imports")
 	}
 	return printJSON(s.out, result)
 }

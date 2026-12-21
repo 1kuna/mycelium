@@ -912,9 +912,20 @@ func TestPortableCommand(t *testing.T) {
 		"checks/plain.py":         "import helper",
 		"helper.py":               "import wrong_search_path",
 		"unused.py":               "import unrelated\nopen('unused')",
-		"data.py":                 "open('measure.py')\nopen('report', 'w')\nopen(name)\nopen('/etc/hosts')\nopen('.env')\n# open('example')\nwith open('./private-name.json', 'rb') as f: pass",
-		"data.js":                 "require('./loader')",
-		"loader.js":               "fs.readFileSync('measure.py')\nfs.writeFileSync('out', '')\nfs.readFile('a' + name, cb)\nfs.promises.readFile('private-name.json', 'utf8')",
+		"data.py": "'''\n" + strings.Repeat("open('example')\n", 8) + `'''
+open('measure.py')
+open('report', 'w')
+open(name)
+open('/etc/hosts')
+open('.env')
+# open('example')
+with open('./private-name.json', 'rb') as f: pass`,
+		"data.js": "require('./loader')",
+		"loader.js": "let docs = `\n" + strings.Repeat("fs.readFile('example')\n", 8) + "`;" + `
+fs.readFileSync('measure.py')
+fs.writeFileSync('out', '')
+fs.readFile('a' + name, cb)
+/* fs.readFile('ignored') */ fs.promises.readFile('private-name.json', 'utf8')`,
 	} {
 		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
 			t.Fatal(err)
@@ -1044,8 +1055,8 @@ func TestPortableCommand(t *testing.T) {
 	t.Run("infer reads without disclosing paths or staging data", func(t *testing.T) {
 		for _, tc := range []struct{ command, site string }{
 			{"python3 -m checks.start", "checks/nested/parser.py:3"},
-			{"python3 data.py", "data.py:7"},
-			{"node data.js", "loader.js:4"},
+			{"python3 data.py", "data.py:17"},
+			{"node data.js", "loader.js:14"},
 		} {
 			for _, args := range [][]string{nil, {"--input", "private-name.json=measure.py"}} {
 				cmd := append([]string{"run", "--resolve"}, args...)
