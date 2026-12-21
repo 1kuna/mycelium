@@ -111,7 +111,10 @@ entries:
         # same shape: needs, execution, checks, baselines
 ```
 
-Record each baseline on hardware that runs the work natively. Use `exact`
+For a variant that uses installed tools and bundled scripts, list the
+executables in `needs.tools` and omit the environment. Mycelium still runs
+the qualification check. Record each baseline on hardware that runs the
+work natively. Use `exact`
 for bytes or `numeric` for equal-length, nonempty JSON arrays of finite
 numbers. A missing or quoted value fails the numeric check. Set tolerances
 from measured variation. See [install and qualify](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#install-and-qualify).

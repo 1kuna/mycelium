@@ -80,9 +80,10 @@ Record any hard placement pin as `advanced.pin`.
 ### Probe a software capability instead of pinning a host
 
 `needs.tools` checks that executables exist (and that `xcodebuild` and `xcrun`
-work, on supporting workers). For anything deeper, such as a library, SDK or
-rendering path, give the entry a variant with a qualification check and a
-recorded baseline; workers where the check fails stay unqualified for it:
+work, on supporting workers). If the command uses only installed tools and
+bundled scripts, omit the environment. For a library, SDK or rendering path,
+give the variant a qualification check and a recorded baseline. A worker
+where the check fails stays unqualified for that variant.
 
 ```yaml
 entries:

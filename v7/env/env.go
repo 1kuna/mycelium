@@ -410,12 +410,6 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if err := contract.ValidationErrors(LockFindings(recipe)...); err != nil {
 		return contract.Activation{}, invalidRecipe(err)
 	}
-	// A recovered launch may still carry a pre-upgrade npm key. Derive
-	// the current identity for every setup, leaving recovered running
-	// attempts' holds on their original cache paths.
-	if recipe.Key == "" || recipe.LockedNPM() {
-		recipe.Key = RecipeKey(recipe)
-	}
 	act, err := c.prepareRecipe(ctx, recipe, r, logs)
 	if err != nil {
 		return act, err
@@ -468,6 +462,25 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 }
 
 func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRecipe, r contract.EnvRequest, logs io.Writer) (contract.Activation, error) {
+	if recipe.LockFile == "" && recipe.Binary == "" && len(recipe.Build) == 0 {
+		// A native main command can use the host's tools directly. Keep
+		// setup, checks and eviction in a cache scoped to this exact bundle
+		// and target. Named environments still require an install recipe.
+		var v contract.ExtensionVariant
+		var ok bool
+		if r.Extension != nil && recipe.Key == "" {
+			v, ok = variantFor(r.Extension, r.Target)
+		}
+		if !ok || v.Execution.Main.Environment != "" {
+			return contract.Activation{}, invalidRecipe(invalid("job_environment_invalid", "recipe requires either a lock file or a binary/build"))
+		}
+		recipe.Key = hash([]string{"native", r.Extension.Digest, contract.VariantKey(contract.Variant{Target: r.Target})})
+		r.CacheOnly, r.ViewRoot = false, "" // image requirements still apply to the sidecars
+	} else if recipe.Key == "" || recipe.LockedNPM() {
+		// A recovered launch may carry a pre-upgrade npm key. Keep running
+		// attempts' holds on their original paths, derive new ones at setup.
+		recipe.Key = RecipeKey(recipe)
+	}
 	r.Recipe = recipe
 	switch {
 	case recipe.LockedWheels():

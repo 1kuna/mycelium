@@ -127,8 +127,6 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 		steps = append(steps, buildStep{argv: argv, pixi: name})
 	}
 	switch {
-	case r.LockFile == "" && r.Binary == "" && len(r.Build) == 0:
-		return nil, errors.New("recipe requires either a lock file or a binary/build")
 	case r.LockFile == "":
 	case r.Backend == "pixi":
 		name := r.Environment

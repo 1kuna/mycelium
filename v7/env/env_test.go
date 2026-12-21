@@ -814,6 +814,39 @@ func TestCheckRunsAsTheVariantsExecutionAfterSetup(t *testing.T) {
 	}
 }
 
+func TestNativeToolsWithoutInstallation(t *testing.T) {
+	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	c, runner, _ := newCache(t)
+	v := x.Variants[0]
+	req := contract.EnvRequest{Target: v.Target, Extension: x, JobEnv: attemptEnv(t, x)}
+	if _, err := c.Prepare(t.Context(), req); err == nil {
+		t.Fatal("missing named environment treated as native tools")
+	}
+	// An installed tool or a bundled script needs no package manager.
+	x.Variants[0].Execution.Main.Environment = ""
+	x.Variants[0].Environments = nil
+	var first string
+	for i := range 3 {
+		if i == 2 {
+			x.Digest = "changed"
+		}
+		act, err := c.Prepare(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Release(act.Key)
+		if i == 0 {
+			first = act.Key
+		}
+		if act.Key == "" || (act.Key == first) != (i < 2) || act.Env[contract.EnvExtensionCache] == "" {
+			t.Fatalf("extension cache lost its identity: %+v", act)
+		}
+	}
+	if cmd := runner.started(); len(cmd) != 2 || len(cmd[0].Command) != 2 || !strings.HasSuffix(cmd[0].Command[1], "check.sh") {
+		t.Fatalf("expected one check per digest and no install: %v", cmd)
+	}
+}
+
 func TestNumericBaseline(t *testing.T) {
 	for _, c := range []struct {
 		actual, expected string
