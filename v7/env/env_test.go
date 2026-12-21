@@ -814,6 +814,79 @@ func TestCheckRunsAsTheVariantsExecutionAfterSetup(t *testing.T) {
 	}
 }
 
+func TestNumericBaseline(t *testing.T) {
+	for _, c := range []struct {
+		actual, expected string
+		abs, rel         float64
+		pass             bool
+	}{
+		{"[null]", "[0]", 0, 0, false},
+		{"[0]", "[null]", 0, 0, false},
+		{`["0"]`, "[0]", 1, 1, false},
+		{"[1,2]", "[1]", 0, 0, false},
+		{"[]", "[]", 0, 0, false},
+		{"[0] []", "[0]", 0, 0, false},
+		{"[1e-999999999]", "[0]", 0, 0, false},
+		{"[9007199254740993]", "[9007199254740992]", 0, 0, false},
+		{"[1.7e308]", "[-1.7e308]", 0, 1.5, false},
+		{"[1.7e308]", "[-1.7e308]", 0, 2, true},
+		{"[1,-0,3e-1]", "[1.0,0,0.3]", 0, 0, true},
+		{"[-100.11]", "[-100]", 0.01, 0.001, true},
+		{"[-100.110000000000001]", "[-100]", 0.01, 0.001, false},
+	} {
+		b := contract.ExtensionBaseline{Measure: "numeric", Absolute: c.abs, Relative: c.rel}
+		if err := compareOutput([]byte(c.actual), []byte(c.expected), b); (err == nil) != c.pass {
+			t.Errorf("compare %+v: %v", c, err)
+		}
+	}
+}
+
+func TestQualificationRechecksOldPass(t *testing.T) {
+	x := fixtureExtension(t, `echo "$NUMBERS" > "$MYCE_CHECK_OUTPUT"`)
+	yaml := bytes.Replace(x.Files["extension.yaml"], []byte("platform: fake"), []byte("platform: cpu"), 1)
+	x.Files["extension.yaml"] = bytes.Replace(yaml, []byte("measure: exact"), []byte("measure: numeric"), 1)
+	x.Files["out.txt"] = []byte("[0]")
+	ext, err := Register(*x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := ext.Variants[0]
+	c, _, _ := newCache(t)
+	env := attemptEnv(t, &ext)
+	numbers := "[0.0]"
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: &ext, Check: true,
+		JobEnv: func(a contract.Activation) map[string]string {
+			e := env(a)
+			e["NUMBERS"] = numbers
+			return e
+		}}
+	pass, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Release(pass.Key)
+	ready := func() bool { return QualifiedExtensions(c.root, "cpu", "", contract.Inventory{})[ext.Digest] }
+	numbers, req.Check = "[null]", false // a warm launch must verify its own receipt
+	if _, err = c.Prepare(t.Context(), req); err != nil || !ready() {
+		t.Fatalf("current pass not reused: %v", err)
+	}
+	c.Release(pass.Key)
+	// Old receipts did not record the comparison revision.
+	key := contract.VariantKey(contract.Variant{Target: v.Target})
+	devices := map[string]string{}
+	old, _ := json.Marshal(check{Extension: ext.Digest, Variant: key, Devices: devices, At: time.Now()})
+	file := filepath.Join(pass.Dir, ".myce-checks", checkID(ext.Digest, key, devices, "")+".json")
+	if err = os.WriteFile(file, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ready() {
+		t.Error("old pass advertised as qualified")
+	}
+	if _, err = c.Prepare(t.Context(), req); !errors.Is(err, ErrQualification) || ready() {
+		t.Fatalf("accepted null as zero after upgrade: %v", err)
+	}
+}
+
 func TestFailedCheckDoesNotQualify(t *testing.T) {
 	x := fixtureExtension(t, `echo different > "$MYCE_CHECK_OUTPUT"`)
 	v := x.Variants[0]

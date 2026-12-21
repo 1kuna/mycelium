@@ -323,6 +323,10 @@ baselines:
     variation: Describe the repeated measurements supporting these allowances.
 ```
 
+`exact` compares bytes. For `numeric`, both files must be nonempty JSON
+arrays of equal length containing only numbers in the finite float64
+range. A missing measurement such as `null` fails the check. Each decimal
+must satisfy `|actual - expected| <= absolute + relative * |expected|`.
 `platform_baselines.PLATFORM.KEY` records a different baseline per backend.
 Never fabricate a baseline or widen an allowance to pass.
 
@@ -345,7 +349,10 @@ The check reads the baseline's `input` from the extension folder as
 `MYCE_CHECK_INPUT` and writes `MYCE_CHECK_OUTPUT`. When a job's first attempt
 on a machine runs the check, the check gets that job's models
 (`MYCE_MODEL_*`) and environment but not its inputs (`MYCE_INPUT_*`). Its
-verdict is reused for later jobs. A check job submitted with
+verdict is reused for later jobs. On upgrade, the worker reruns an
+unversioned pass at first use because the old receipt omitted which
+comparison ran. Earlier failures still require an explicit recheck.
+A check job submitted with
 `extension_check` keeps its own declared inputs as check data.
 `myce portability --extension NAME@VERSION` lists uncovered targets.
 

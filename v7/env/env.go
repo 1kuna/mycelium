@@ -24,11 +24,12 @@ import (
 	"io/fs"
 	"log"
 	"maps"
-	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -123,10 +124,11 @@ type marker struct {
 
 // check records one passed qualification and what it ran against.
 type check struct {
-	Extension string            `json:"extension"`      // digest
-	Variant   string            `json:"variant"`        // contract.VariantKey
-	Devices   map[string]string `json:"devices"`        // device ID -> fingerprint at check time
-	Host      string            `json:"host,omitempty"` // host fingerprint at check time
+	Revision  int               `json:"revision,omitempty"` // comparison rule used for a pass
+	Extension string            `json:"extension"`          // digest
+	Variant   string            `json:"variant"`            // contract.VariantKey
+	Devices   map[string]string `json:"devices"`            // device ID -> fingerprint at check time
+	Host      string            `json:"host,omitempty"`     // host fingerprint at check time
 	At        time.Time         `json:"at"`
 	Failed    string            `json:"failed,omitempty"` // a failed check's finding (failedDir)
 }
@@ -350,7 +352,7 @@ func (c *Cache) attemptCache(root string) *Cache {
 }
 
 // Prepare makes the recipe's environment present (building it from the
-// exact lock when missing) and qualifies GPU or explicitly requested variants
+// exact lock when missing) and verifies the selected variant's qualification
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
@@ -428,9 +430,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		var viewStartFailed bool
 		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
-			// A host-level warm hint can predate the grant or describe a
-			// sibling. Always consult the exact receipt for a GPU launch.
-			if err == nil && (r.Check || len(r.Devices) != 0) {
+			// A warm hint can predate an upgrade or describe a sibling.
+			// Consult the exact receipt even for a warm CPU launch.
+			if err == nil {
 				// A launch check's output belongs to its verdict. Capture it
 				// until that verdict is known so a refusal can carry it.
 				var output installerOutput
@@ -1531,7 +1533,7 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
-	} else if _, err := os.Stat(recorded); err == nil {
+	} else if _, ok := readPass(recorded); ok {
 		return nil
 	}
 	fail := func(err error) error {
@@ -1608,7 +1610,7 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	if err = compareOutput(actual, x.Files[b.Output], b); err != nil {
 		return fail(fmt.Errorf("qualification check: %w", err))
 	}
-	rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC()})
+	rec, _ := json.Marshal(check{Revision: checkRevision, Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC()})
 	if err = os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
 		return err
 	}
@@ -1629,6 +1631,19 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 // environment doesn't reopen a route whose check failed.
 const failedDir = "checks-failed-v2"
 
+// Unversioned passes could have compared null as zero. They did not
+// record the measure, so refresh them on demand. Failures remain binding.
+const checkRevision = 1
+
+func readPass(file string) (check, bool) {
+	var ch check
+	data, err := os.ReadFile(file)
+	if err != nil || json.Unmarshal(data, &ch) != nil || ch.Revision != checkRevision || ch.Failed != "" {
+		return check{}, false
+	}
+	return ch, filepath.Base(file) == checkID(ch.Extension, ch.Variant, ch.Devices, ch.Host)+".json"
+}
+
 func checkID(digest, variant string, devices map[string]string, host string) string {
 	return hash(struct {
 		Extension, Variant, Host string
@@ -1642,8 +1657,8 @@ func (c *Cache) changedDevices(dir, digest, variant string, now map[string]strin
 	files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))
 	var changed []string
 	for _, f := range files {
-		var old check
-		if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &old) != nil || old.Extension != digest || old.Variant != variant {
+		old, ok := readPass(f)
+		if !ok || old.Extension != digest || old.Variant != variant {
 			continue
 		}
 		for id, fp := range now {
@@ -1665,16 +1680,45 @@ func compareOutput(actual, expected []byte, b contract.ExtensionBaseline) error 
 		}
 		return nil
 	}
-	var a, w []float64
+	var a, w []json.RawMessage
 	if json.Unmarshal(actual, &a) != nil || json.Unmarshal(expected, &w) != nil || len(w) == 0 || len(a) != len(w) {
 		return errors.New("numeric outputs must be matching nonempty JSON arrays")
 	}
-	for i, v := range a {
-		if math.IsNaN(v) || math.IsInf(v, 0) || math.IsNaN(w[i]) || math.IsInf(w[i], 0) || math.Abs(v-w[i]) > b.Absolute+b.Relative*math.Abs(w[i]) {
+	// Compare the written decimals. Rounding the samples to float64 can
+	// merge distinct integers or overflow both sides of the inequality.
+	var abs, rel, got, want, limit big.Rat
+	abs.SetString(strconv.FormatFloat(b.Absolute, 'g', -1, 64))
+	rel.SetString(strconv.FormatFloat(b.Relative, 'g', -1, 64))
+	for i := range a {
+		if !baselineNumber(&got, a[i]) || !baselineNumber(&want, w[i]) {
+			return errors.New("numeric outputs must contain only finite JSON numbers in float64 range")
+		}
+		got.Sub(&got, &want)
+		limit.Mul(&rel, want.Abs(&want))
+		if got.Abs(&got).Cmp(limit.Add(&limit, &abs)) > 0 {
 			return errors.New("output exceeds declared native variation")
 		}
 	}
 	return nil
+}
+
+func baselineNumber(dst *big.Rat, token json.RawMessage) bool {
+	// Enforce the existing range before expanding exponents. ParseFloat
+	// silently rounds tiny nonzero inputs to zero.
+	s := string(token)
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return false
+	}
+	if f == 0 {
+		dst.SetInt64(0)
+		if i := strings.IndexAny(s, "eE"); i >= 0 {
+			s = s[:i]
+		}
+		return !strings.ContainsAny(s, "123456789")
+	}
+	_, ok := dst.SetString(s)
+	return ok
 }
 
 // extensionDir materializes an extension's files once per digest.
@@ -1776,8 +1820,8 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, bu
 		imageChecks, _ := filepath.Glob(filepath.Join(c.root, imageChecksDir, d.Name(), "*.json"))
 		files = append(files, imageChecks...)
 		for _, f := range files {
-			var ch check
-			if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &ch) != nil || !fingerprintsMatch(ch, inv) {
+			ch, ok := readPass(f)
+			if !ok || !fingerprintsMatch(ch, inv) {
 				continue
 			}
 			out = append(out, ch.readyKey("qualified:"))
