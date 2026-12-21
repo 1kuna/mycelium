@@ -15,7 +15,7 @@ On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/d
 
 On a v8 gateway, `--batch 'TASK'` keeps Codex and its local subagents in one workflow until exit. The `--idle-seconds` window starts after the last interactive chat turn. Workflow turns leave that deadline unchanged.
 
-In Python, import `Workflow` from `mycelium.workflow`. Use `async with Workflow.from_installed(model) as scope` across dispatches and `async with scope.chat(messages) as reply` per conversation. For explicit access use `Workflow.open(base_url, api_key, model)`. The client waits for admission and renews the lease. Close the scope after the last turn. [Workflow example](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-inference-for-a-workflow)
+In Python, import `Workflow` from `mycelium.workflow`. Use `async with Workflow.from_installed(model) as scope` across dispatches and `async with scope.chat(messages) as reply` per conversation. For explicit access use `Workflow.open(base_url, api_key, model)` with the verified HTTPS origin plus `/v1`. The client waits for admission and renews the lease. Close the scope after the last turn. [Workflow example](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-inference-for-a-workflow)
 
 The gateway chooses the largest ready window qualified for the turn's features and considers cold matches when needed. For long prompts, set `context` to the total window including tools and replies. Check that one `coverage` entry in `GET /v1/models` covers the window and all features together. On 409 `context_capacity` (above native) or `no_qualified_recipe` (missing coverage), check `max_context`. A 422 `context_overflow` means the rendered turn needs more room.
 

@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager, suppress
 import json
 from math import ceil
 from pathlib import Path
-import ssl
+from ssl import SSLContext, create_default_context
 
 import aiohttp
 from aiohttp import ClientError, web
@@ -12,6 +12,23 @@ from yarl import URL
 
 from .installed import _private
 from .serving import ADMISSION_HEADER, REQUEST_SECONDS, WORKFLOW_HEADER
+
+
+def _gateway_url(value, *, api=False):
+    """Check the destination before attaching any caller or lease credentials."""
+    try:
+        url = URL(value)
+        origin = url.origin()
+        if url != (origin / "v1" if api else origin):
+            raise ValueError
+        if api and url.scheme == "http" and url.host in {"127.0.0.1", "::1", "localhost"}:
+            return url  # Local development gateway.
+        if url.scheme != "https" or not url.host:
+            raise ValueError
+        return url
+    except (TypeError, ValueError):
+        suffix = " plus /v1" if api else ""
+        raise ValueError(f"Supply the gateway HTTPS origin{suffix} without credentials or query parameters.") from None
 
 
 def caller_access(origin=None, cert=None, key=None):
@@ -32,13 +49,8 @@ def caller_access(origin=None, cert=None, key=None):
         key = config.with_name("caller.token")
     elif not (origin and cert and key):
         raise ValueError("Supply --origin, --cert and --key together.")
-    try:
-        url = URL(origin)
-        if url.scheme != "https" or not url.host or url != url.origin():
-            raise ValueError
-    except ValueError:
-        raise ValueError("Supply the gateway HTTPS origin without a path or credentials.") from None
-    tls = ssl.create_default_context(cafile=str(cert))
+    url = _gateway_url(origin)
+    tls = create_default_context(cafile=str(cert))
     bearer = (_private(key) if installed else key.read_text()).strip()
     if not bearer or any(c.isspace() for c in bearer):
         raise ValueError("Expected a single gateway caller token in the key file.")
@@ -58,6 +70,8 @@ class Workflow:
     @asynccontextmanager
     async def open(cls, base_url, api_key, model, *, ssl=True):
         """Keep lease control independent even when all chat connections are busy."""
+        if ssl is False or (isinstance(ssl, SSLContext) and not ssl.check_hostname):
+            raise ValueError("Use verified HTTPS with a trusted gateway certificate.")
         async with (
             aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl)) as control,
             aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl)) as turns,
@@ -71,7 +85,8 @@ class Workflow:
             raise ValueError("Use separate connectors for workflow renewal and chat.")
         self.session = session
         self.turns = turns
-        self.base_url = base_url.rstrip("/")
+        # The Codex bridge uses sessions already bound to the checked origin.
+        self.base_url = "/v1" if base_url == "/v1" else str(_gateway_url(base_url.rstrip("/"), api=True))
         self.url = self.base_url + "/workflows"
         self.authorization = {"Authorization": "Bearer " + api_key}
         self.body = {"model": model}

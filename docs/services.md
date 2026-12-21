@@ -392,7 +392,8 @@ workflow. The client uses a separate connection pool for lease renewal.
 To supply access explicitly, use `Workflow.open(base_url, api_key, model)`
 with the gateway's HTTPS origin plus `/v1` and caller key. For a private
 certificate authority, add `ssl=ssl.create_default_context(cafile=path)`
-after importing `ssl`.
+after importing `ssl`. Keep certificate and hostname verification on.
+Only a local development gateway can use HTTP on loopback.
 
 Keep the coordinator's event loop free to renew the lease while a project
 command runs between turns. With an installed Python `Client` and an

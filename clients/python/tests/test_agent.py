@@ -700,6 +700,28 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                         self.fail("request crossed into a new workflow")
             self.assertEqual(len(self.calls), 5)
 
+    async def test_workflow_checks_destination_before_sending_caller_access(self):
+        from unittest.mock import patch
+        from aiohttp import ClientSession
+        from mycelium.workflow import Workflow
+
+        unchecked = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        unchecked.check_hostname = False
+        with patch.object(ClientSession, "post", side_effect=AssertionError("sent caller access")):
+            for address, verify in [
+                ("http://gateway.invalid/v1", True),
+                ("https://user:secret@gateway.invalid/v1", True),
+                ("https://gateway.invalid/v1?token=secret", True),
+                ("https://gateway.invalid:secret/v1", True),
+                ("https://gateway.invalid/v1", False),
+                ("https://gateway.invalid/v1", unchecked),
+            ]:
+                with self.subTest(address=address):
+                    with self.assertRaisesRegex(ValueError, "HTTPS") as error:
+                        async with Workflow.open(address, "fixture-caller", "Chat", ssl=verify):
+                            self.fail("unexpected lease")
+                    self.assertNotIn("secret", str(error.exception))
+
     async def test_workflow_shares_only_inflight_discovery(self):
         from mycelium.workflow import Workflow
 
