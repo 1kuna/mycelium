@@ -147,6 +147,9 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	model := filepath.Join(t.TempDir(), "model")
 	h.w.cfg.Stager = fakeStager{env: map[string]string{"MYCE_INPUT_FIXTURE": shared, "MYCE_MODEL_FIXTURE": model}}
 	d := start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })
+	// Check-ins while waiting for the supervisor must not record a main
+	// command start before the simulated runtime supplies its timestamp.
+	h.runner.waiting = true
 	h.api.drop = 1
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}}) // lost on the way back
 	h.cycle()
@@ -156,13 +159,13 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}}, contract.CheckinReply{Directives: []contract.Directive{d}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	// Put the simulated runtime stamp on the worker's fake clock.
-	began := h.clock.Now()
-	h.w.mu.Lock()
-	h.w.attempts[ref1].mainAt = &began
-	h.w.mu.Unlock()
+	h.cycle() // force a check-in after the supervisor starts
+	p := h.runner.proc(0)
+	p.mu.Lock()
+	p.started = h.clock.Now()
+	p.mu.Unlock()
 	h.clock.Advance(4 * time.Second)
-	h.cycle() // the queue re-sends start until it sees the report
+	h.cycle() // first report after the main command starts
 	if n := h.runner.count(); n != 1 {
 		t.Fatalf("started %d times", n)
 	}
