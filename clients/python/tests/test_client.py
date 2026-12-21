@@ -123,6 +123,9 @@ class FileTransferTimeoutTests(unittest.TestCase):
                 self.end_headers()
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        # Bound both sides. A large receive window can acknowledge most of
+        # the upload at once, then go silent while the handler drains it.
+        server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)

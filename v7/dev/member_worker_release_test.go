@@ -100,7 +100,10 @@ func (f *releaseWorkers) worker(ctx context.Context, name string, setup bool) *e
 		f.check(err)
 		f.write(l.Binary(), old, 0700)
 		f.write(l.Credentials(), []byte("MYCE_TOKEN=test\n"), 0600)
-		f.jsonFile(l.Config(), contract.NodeConfig{Host: name, Queue: f.queue, Credentials: l.Credentials(),
+		// A nested worker running as a macOS job account cannot own
+		// a fleet cache that denies access to that very group. Use the
+		// installed laptop's Seatbelt path in that environment.
+		f.jsonFile(l.Config(), contract.NodeConfig{Host: name, Queue: f.queue, Credentials: l.Credentials(), Personal: os.Geteuid() >= 1<<30,
 			StateRoot: l.State(), CacheRoot: filepath.Join(home, "cache"), Role: "node", StorageGB: 1})
 		f.write(l.Unit(), []byte((install.Setup{Layout: l}).UnitText()+"<!-- local change -->\n"), 0600)
 	}

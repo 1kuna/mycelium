@@ -1077,8 +1077,18 @@ func TestDarwinSearchGrantsWithPrivateACL(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		err := darwinCheckSearchGrants(grants, []string{private})
-		wantRefused := acl == "group:everyone allow search"
+		info, err := os.Stat(private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allows := acl == "group:everyone allow search"
+		if darwinACLCannotGrant(private, info) == allows {
+			t.Fatalf("unexpected effective grant for ACL %q", acl)
+		}
+		// Inside a fleet job the directory itself belongs to a job
+		// account. Even an owner-only directory cannot protect it.
+		err = darwinCheckSearchGrants(grants, []string{private})
+		wantRefused := allows || os.Geteuid() >= 1<<30
 		if (err != nil) != wantRefused {
 			t.Fatalf("private directory with ACL entry %q: %v", acl, err)
 		}
