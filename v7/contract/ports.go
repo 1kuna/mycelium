@@ -15,6 +15,13 @@ import (
 // resident settlement. File contents travel separately through the store.
 const RequestBodyLimit = 64 << 20
 
+// A command can also carry identity fields and framing. A worker that
+// materializes launch metadata for an eval receipt uses the same ceiling.
+const (
+	CommandFieldsLimit = 2 << 20
+	CommandRecordLimit = RequestBodyLimit + CommandFieldsLimit + 3200
+)
+
 // ---- Queue: implemented by package core, called by package api ---------
 
 // Queue is the queue authority. Every method is one short transaction or

@@ -20,7 +20,6 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/localfs"
 )
@@ -184,7 +183,7 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, ou
 	defer pin.Close()
 	var source *contract.FileRef
 	var inputs contract.FileManifest
-	if l.Class == "eval" && len(l.Sidecars) == 1 && l.Pin.Bytes <= command.MaxRecord {
+	if l.Class == "eval" && len(l.Sidecars) == 1 && l.Pin.Bytes <= contract.CommandRecordLimit {
 		inputs = make(contract.FileManifest)
 	}
 	_, err = launch.Read(pin, *l.Pin, func(name string, ref contract.FileRef) error {

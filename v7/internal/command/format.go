@@ -7,14 +7,16 @@ import (
 	"io"
 	"math"
 	"strings"
+
+	"mycelium/v7/contract"
 )
 
 const (
-	MaxBody   = 64 << 20
-	MaxFields = 2 << 20
+	MaxBody   = contract.RequestBodyLimit
+	MaxFields = contract.CommandFieldsLimit
 	Fragment  = 1<<20 - 4096
 	chunkSize = 4 * Fragment
-	MaxRecord = MaxBody + MaxFields + 3200
+	MaxRecord = contract.CommandRecordLimit
 	version   = 1
 	page      = 64 << 10
 )
