@@ -183,6 +183,36 @@ func TestVerifiedFirstTrials(t *testing.T) {
 	}
 }
 
+func TestVerifiedContentionTie(t *testing.T) {
+	// The busy card beats both idle cards on time within the spread.
+	// Breaking ties by peers only on its own host makes the winner
+	// depend on which host the planner visits first.
+	for _, id := range []string{"a", "z"} {
+		m := node("mixed", 8, 32, card{"one", "cuda", 16}, card{"two", "cuda", 16})
+		other := node(id, 8, 32, card{"one", "cuda", 16})
+		held := cardJob("held", "cuda", 1, 1, 2, 4)
+		run(&m, &held, t0, "two")
+		j := cardJob("verified", "cuda", 1, 1, 2, 4)
+		j.VerifiedOnly = true
+		for host, d := range map[string]time.Duration{m.ID: 100 * time.Millisecond, other.ID: 50 * time.Millisecond} {
+			known(&j, host, 0, d, d, 1)
+			k := contract.RouteKey{Machine: host}
+			e := j.Estimates[k]
+			e.Comparisons = contract.Comparisons{{Fingerprint: "fp", Matched: true, Devices: []string{"one"}}}
+			if host == m.ID {
+				busy := contract.DeviceTiming{Solo: time.Millisecond, Shared: 2 * time.Millisecond}
+				e.Comparisons = append(e.Comparisons, contract.Comparison{Fingerprint: "fp", Matched: true,
+					Devices: []string{"two"}, Timing: &contract.RunTiming{DeviceTiming: busy}})
+			}
+			j.Estimates[k] = e
+		}
+		p := planChecked(t, snapshot([]contract.MachineView{m, other}, held, j))
+		if got := startOf(p, j.ID); got == nil || got.Machine != id {
+			t.Fatalf("want cheaper idle card on %s, got %+v", id, got)
+		}
+	}
+}
+
 func TestColdHardRAMLimitEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -1268,18 +1268,21 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 	if c := compareBool(a.backfill, b.backfill); c != 0 {
 		return c, "avoids fenced room"
 	}
-	if a.m == b.m && a.vi == b.vi {
+	if c := cmp.Compare(a.m.scarcity, b.m.scarcity); c != 0 {
+		return c, "least scarce machine"
+	}
+	verified := a.j.v.VerifiedOnly && !a.j.v.LegacyPlan && a.startable()
+	// Apply contention in the same order across all verified choices.
+	// A host-local comparison followed by a global price can form a cycle.
+	if verified || a.m == b.m && a.vi == b.vi {
 		if c := cmp.Compare(a.peers, b.peers); c != 0 {
 			return c, "less measured device contention"
 		}
 	}
-	if c := cmp.Compare(a.m.scarcity, b.m.scarcity); c != 0 {
-		return c, "least scarce machine"
-	}
 	// First trials have overlapping spreads. Once rank and scarcity tie,
 	// compare the verified implementations before preferring a card just
 	// because the CPU implementation would also run on a card machine.
-	if a.j.v.VerifiedOnly && !a.j.v.LegacyPlan && a.startable() {
+	if verified {
 		if c := cmp.Compare(a.est.T(0), b.est.T(0)); c != 0 {
 			return c, "lower verified completion estimate"
 		}
