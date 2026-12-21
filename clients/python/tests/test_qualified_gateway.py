@@ -1261,6 +1261,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen, [1])
             self.assertEqual(cold.status, 503)
             self.assertEqual(cold.headers["X-Mycelium-Admission"], "waiting")
+            await asyncio.gather(*(task for _, task in gateway.pending.values()))
             child = "child-1"
             worker.update(fresh=False, silent=False)
             held = await self.launch(gateway, http, child)
@@ -1293,6 +1294,42 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.chat(http)).status, 503)
             self.assertEqual([j["machine"] for j in self.jobs.values()], ["worker", "peer"])
             self.client.cancel.assert_not_called()
+
+    async def test_concurrent_turn_can_use_peer_while_publication_waits_for_report(self):
+        worker = self.machines[0]
+        peer = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def election(*args, **kwargs):
+            parent = self.submit(*args, **kwargs)
+            if len(self.parents) == 1:
+                worker.update(fresh=False, silent=False)
+            else:
+                loop.call_soon_threadsafe(peer.set)
+            return parent
+
+        self.client.submit.side_effect = election
+        async with self.server() as (gateway, http):
+            body = {"model": "Chat"}
+            scope = (await (await http.post("/v1/workflows", json=body, headers=AUTH)).json())["id"]
+            scoped = {**AUTH, WORKFLOW_HEADER: scope}
+            first = asyncio.create_task(self.chat(http, headers=dict(scoped, Prefer="wait=8")))
+            try:
+                await asyncio.wait_for(peer.wait(), 2)
+                await asyncio.gather(*(task for (host, _), (_, task) in gateway.pending.items() if host == "peer"))
+                self.assertEqual((await self.chat(http, headers=scoped)).status, 503)
+                self.assertEqual([j["machine"] for j in self.jobs.values()], ["worker", "peer"])
+                self.assertEqual((await self.launch(gateway, http, "child-2")).status, 204)
+                async with self.worker(gateway, http, "child-2"):
+                    self.assertEqual((await asyncio.wait_for(first, 2)).status, 200)
+                    self.assertEqual((await self.chat(http, headers=scoped)).status, 200)
+            finally:
+                worker["fresh"] = True
+                await asyncio.gather(*(task for _, task in gateway.pending.values()))
+            self.assertEqual(gateway.demand("Chat").child(scope), "child-2")
+            self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+            self.assertEqual(self.jobs["child-2"]["state"], "running")
+            self.assertEqual((await http.delete("/v1/workflows/" + scope, json=body, headers=AUTH)).status, 204)
 
     async def test_election_can_use_verified_peer_before_resident_checks_in(self):
         async with self.server() as (gateway, http):
@@ -1832,9 +1869,9 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                     spawn = gateway.spawn
 
                     def launch(*args, **kwargs):
-                        task = spawn(*args, **kwargs)
+                        load, task = spawn(*args, **kwargs)
                         task.add_done_callback(lambda _: started.set())
-                        return task
+                        return load, task
 
                     gateway.spawn = launch
                     waiting = asyncio.create_task(self.chat(http, headers=dict(AUTH, Prefer="wait=5"), **short))

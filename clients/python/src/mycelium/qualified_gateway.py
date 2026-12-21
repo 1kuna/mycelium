@@ -285,6 +285,7 @@ class Load:
     queued: tuple[QualifiedPool, str] | None = None
     workflows: set[str] = field(default_factory=set)
     chat: bool = False
+    awaiting_report: asyncio.Future[dict[str, str | None]] = field(default_factory=asyncio.Future)
 
     def join(self, workflow):
         if workflow is None:
@@ -640,6 +641,12 @@ class QualifiedGateway:
         return [r for r in routes if not self.handing_back(r["machine"], r["device"])]
 
     def wanted(self, load, demand):
+        if load.awaiting_report.done():
+            # A verified peer can take ownership during recovery. A delayed
+            # publication must never move those leases back to this child.
+            for key, previous in load.awaiting_report.result().items():
+                if demand.child(key) != previous:
+                    load.workflows.discard(key)
         return (not self.closing and (load.chat or any(demand.lease(key) for key in load.workflows))
                 and self.store.generation == load.route["generation"]
                 and not self.handing_back(load.route["machine"], load.route["device"])
@@ -689,8 +696,13 @@ class QualifiedGateway:
             except WorkerReportPending:
                 # A keyed retry can recover the parent before the worker
                 # checks in. Keep launch fenced and reread the same child.
-                if time.monotonic() >= deadline or not self.wanted(load, demand):
+                if not self.wanted(load, demand):
+                    return
+                if time.monotonic() >= deadline:
                     raise
+                if not load.awaiting_report.done():
+                    load.awaiting_report.set_result({key: demand.child(key) for key in load.workflows})
+                    self.replan_waiters(pool.model)
                 await asyncio.sleep(0.5)
         async with self.lock:
             if not self.wanted(load, demand):
@@ -752,12 +764,12 @@ class QualifiedGateway:
         task = asyncio.create_task(run())
         self.pending[card] = load, task
         task.add_done_callback(lambda result: None if result.cancelled() else result.exception())
-        return task
+        return self.pending[card]
 
     async def capacity(self, model, context, demand, workflow, compatible, turn, ready):
         for load, _ in self.pending.values():
-            if (load.route["request"]["model"] == model and load.route["window"] >= context
-                    and turn.fits(load.route["cost"])):
+            if (not load.awaiting_report.done() and load.route["request"]["model"] == model
+                    and load.route["window"] >= context and turn.fits(load.route["cost"])):
                 load.join(workflow)
                 return
         queued = None
@@ -853,11 +865,16 @@ class QualifiedGateway:
             # models. Admission always checks the lease deadline itself.
             with suppress(OSError):
                 demand.expire()
+        self.replan_waiters()
+
+    def replan_waiters(self, model=None):
         # A queued launch can lose its worker or gain a faster peer without
         # a relay event. Reconsider one caller per compatible request group
-        # on the existing maintenance pass, keeping everyone in FIFO order.
+        # on recovery or maintenance, keeping everyone in FIFO order.
         seen = set()
         for waiter in self.waiting.values():
+            if model is not None and waiter.model != model:
+                continue
             group = waiter.model, waiter.context, waiter.turn.features
             if group not in seen:
                 seen.add(group)
@@ -1059,8 +1076,12 @@ class QualifiedGateway:
                     return expired_workflow()
                 demand.update(workflow, dict(current, used=True))
         if loading:
+            load, task = loading
+            # The shared submission outlives an individual caller. If the
+            # worker loses freshness, let the front waiter try a verified peer.
+            await asyncio.wait((task, load.awaiting_report), return_when=asyncio.FIRST_COMPLETED)
             try:
-                published = await asyncio.shield(loading)
+                published = task.done() and task.result()
             except Refusal as exc:
                 if not upgrade or exc.details["code"] != "artifact_unavailable":
                     raise
