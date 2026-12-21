@@ -112,12 +112,15 @@ class FileTransferTimeoutTests(unittest.TestCase):
                 remaining = int(self.headers["Content-Length"])
                 digest = hashlib.sha256()
                 while remaining:
-                    chunk = self.rfile.read(min(8192, remaining))
+                    # Pace 16 reads over the same nominal 2.56 s. Darwin
+                    # coalesces tiny sleeps in background workers. With 512
+                    # sleeps the already buffered tail alone exceeded idle.
+                    chunk = self.rfile.read(min(256 * 1024, remaining))
                     if not chunk:
                         return
                     digest.update(chunk)
                     remaining -= len(chunk)
-                    time.sleep(0.005)
+                    time.sleep(0.16)
                 received.append(digest.hexdigest())
                 self.send_response(204)
                 self.end_headers()
