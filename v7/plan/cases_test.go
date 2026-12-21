@@ -2244,6 +2244,46 @@ func TestSourceRecipePrefersColdIsolatedWorker(t *testing.T) {
 
 // Replay the same paired reports against the fixed grant and the planner.
 // The listed holder has materialized only part of its high-water charge.
+func TestDeviceFloorAcrossGrantUpgrade(t *testing.T) {
+	for _, layout := range []string{"unified", "discrete"} {
+		t.Run(layout, func(t *testing.T) {
+			m := node("a", 4, 32, card{"cuda:0", "cuda", 32})
+			if layout == "unified" {
+				m.Inventory.Kind.MemoryLayout = layout
+				m.Inventory.Devices[0].Unified = true
+				m.Sample.Pools = m.Sample.Pools[:1]
+			}
+			j := cardJob("next", "cuda", 1, 1, 1, 1)
+			j.Variants[0].Exclusive = true
+			known(&j, m.ID, 0, time.Minute, 0, 1)
+			plan := func() *contract.Start {
+				return startOf(planChecked(t, snapshot([]contract.MachineView{m}, j)), j.ID)
+			}
+			old := plan()
+			if old == nil {
+				t.Fatal("missing earlier grant")
+			}
+			j.Variants[0].MinDeviceBytes = 16 * gb
+			deliver := func(st *contract.Start) string {
+				why, _ := NewDelivery(t0, contract.Policy{}, m, []contract.JobView{j}).Check(*st)
+				return why
+			}
+			if deliver(old) == "" {
+				t.Errorf("underfunded first offer delivered: %+v", old)
+			}
+			next := plan()
+			if next == nil || deliver(next) != "" || layout == "unified" && next.Expected["ram"] != 16*gb ||
+				layout == "discrete" && next.WholePeaks["cuda:0"] != 16*gb {
+				t.Errorf("minimum lost after replanning: %+v", next)
+			}
+			j.LegacyPlan = true
+			if deliver(old) != "" {
+				t.Error("changed delivery during historical replay")
+			}
+		})
+	}
+}
+
 func TestDeliveryDeficits(t *testing.T) {
 	m := node("a", 4, 32, card{"cuda:0", "cuda", 16})
 	busy := cardJob("busy", "cuda", 1, 2, 4, 4)

@@ -106,7 +106,7 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	// reservation falls short, even when the hardware itself is big enough.
 	var cardMinimum uint64
 	if !j.v.LegacyPlan {
-		if st.Cores < float64(v.MinCPUCores) || st.Expected["ram"] < v.MinHostBytes {
+		if st.Cores < float64(v.MinCPUCores) || st.Expected["ram"] < r.minimumRAM() {
 			return "grant below CPU or RAM minimum", false
 		}
 		if v.MinDeviceBytes > 0 && r.width > 0 {
@@ -140,7 +140,12 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	lane, _ := m.v.Inventory.Lane(v.Target)
 	for _, dev := range m.devices {
 		if dev.off == "" && lane.DeviceFor(v, *dev.d, j.v.PinDevice) && slices.Contains(st.Devices, dev.d.ID) {
-			if dev.d.MemoryBytes < cardMinimum || !m.unified && st.Expected[dev.d.ID] < cardMinimum {
+			reserved := st.Expected[dev.d.ID]
+			if st.Whole && len(st.WholePeaks) != 0 {
+				// Expected holds the entire card, but admission checks its peak.
+				reserved = min(reserved, st.WholePeaks[dev.d.ID])
+			}
+			if dev.d.MemoryBytes < cardMinimum || !m.unified && reserved < cardMinimum {
 				return "grant below device memory minimum", false
 			}
 			if r.width == 1 && j.v.FailedDevice(v, m.v.Ready, dev.d.ID) {

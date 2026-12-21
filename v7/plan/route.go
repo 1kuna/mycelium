@@ -226,9 +226,22 @@ func (p *pass) routeNow(j *job, vi int, m *machine) *route {
 	return p.variantNow(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
 }
 
+// Both minimums constrain the same pool on a unified host, including
+// after measured peaks replace the first-run declaration.
+func (r *route) minimumRAM() uint64 {
+	if r.m.unified && r.v.Cards > 0 && !r.j.v.LegacyPlan {
+		return max(r.v.MinHostBytes, r.v.MinDeviceBytes)
+	}
+	return r.v.MinHostBytes
+}
+
 func (r *route) sizeHost() {
 	v := r.v
-	r.host = clampBytes(max(v.MinHostBytes, r.est.PeakHost))
+	minimum := r.minimumRAM()
+	if minimum > r.est.PeakHost && !r.j.v.LegacyPlan {
+		r.est.HostSource = contract.MemoryMinimum
+	}
+	r.host = clampBytes(max(minimum, r.est.PeakHost))
 	r.cores = max(r.est.Cores, float64(v.MinCPUCores))
 	if r.cores <= 0 {
 		r.cores = float64(v.CPUCores)
