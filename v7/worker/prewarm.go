@@ -327,10 +327,25 @@ func (w *worker) stopPreparation() {
 // its expected growth allowance. The builder's tree is limited to this room.
 // The caller holds w.mu.
 func (w *worker) preparationRAM(s contract.Sample) uint64 {
+	room, _ := w.buildHeadroom(s, false)
+	return room
+}
+
+// Only a running memory-limited build can wait for confirmation. Ignore
+// the first PSI pulse for that calculation alone, never the reserve or
+// remaining growth of other attempts.
+func (w *worker) buildHeadroom(s contract.Sample, firstPulse bool) (uint64, bool) {
 	for _, pool := range s.Pools {
+		if firstPulse {
+			if !pool.Pressure {
+				continue
+			}
+			pool.Pressure = false
+		}
 		if pool.Name != "ram" || pool.BlocksStart() {
 			continue
 		}
+		proven := !s.MemoryStale
 		free, ceiling := pool.FreeBytes-min(pool.FreeBytes, pool.AdmissionReserve()), pool.Ceiling()
 		for ref, a := range w.attempts {
 			if a.phase == contract.PhaseReleased || a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused {
@@ -343,13 +358,17 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 					break
 				}
 			}
-			commit, pending := reading.MemoryCharge("ram", a.launch.Expected["ram"])
+			expected := a.launch.Expected["ram"]
+			if reading.Incomplete || a.launch.InteractiveReserveGB > 0 || expected == 0 && reading.Footprint["ram"] == 0 {
+				proven = false
+			}
+			commit, pending := reading.MemoryCharge("ram", max(expected, a.reading.HighWater["ram"]))
 			free -= min(free, pending)
 			ceiling -= min(ceiling, commit)
 		}
-		return min(free, ceiling)
+		return min(free, ceiling), proven
 	}
-	return 0
+	return 0, false
 }
 
 // checkPreparation yields only the builder when resources get tight.
@@ -363,16 +382,18 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	// attempt in physical usage without its matching footprint. Keep
 	// responding to actual host pressure, and wait for paired evidence
 	// before using the attempt commitments to stop a build.
+	diskLow := !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
+		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
+	})
 	var reason string
 	if p.confirmPSI != nil {
 		// A renewed alert, lost evidence or competing work ends the grace
 		// period. Only a paired probe after the kernel window clears it.
+		room, proven := w.buildHeadroom(s, false)
 		switch {
 		case s.MemoryStale || !hasRAM:
 			reason = "missing_confirmation"
-		case len(w.attempts) != 0:
-			reason = "competing_attempt"
-		case w.preparationRAM(s) < p.admittedRAM:
+		case !proven || room == 0:
 			reason = "reduced_headroom"
 			if slices.ContainsFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" && pool.Pressure }) {
 				reason = "renewed_pressure"
@@ -389,7 +410,7 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 		}
 	} else if hasRAM && w.preparationRAM(s) == 0 {
 		reason = "ram"
-		if w.canConfirmPressure(s, p) {
+		if !diskLow && w.canConfirmPressure(s, p) {
 			timeout := w.clock.After(contract.LinuxPressureWindow + w.period)
 			p.confirmPSI = timeout
 			go func() {
@@ -410,26 +431,20 @@ func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
 	// write into backing allocated by the sweeper before they run.
 	if reason != "" {
 		w.interruptPreparation(p, s, reason, errPreparationPressure)
-	} else if !p.boundedDisk && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
-		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
-	}) {
+	} else if diskLow {
 		w.interruptPreparation(p, s, "disk", errPreparationPressure)
 	}
 }
 
-// A single Linux stall can occur with all the builder's original RAM
-// still available. Confirm it only for an already bounded, sole builder.
-// The pressure reading continues to block every new admission.
+// Both ordinary and isolated background installers run with the admitted
+// memory limit. A second pulse, missing evidence or lost room stops either.
 func (w *worker) canConfirmPressure(s contract.Sample, p *preparation) bool {
-	if !p.boundedDisk || p.admittedRAM == 0 || len(w.attempts) != 0 ||
-		w.inventory.Kind.OS != "linux" || w.cfg.Node.Role == "interactive" || !w.inventory.RetainsData(0) {
+	if p.admittedRAM == 0 || w.inventory.Kind.OS != "linux" || w.cfg.Node.Role == "interactive" || !w.inventory.RetainsData(0) {
 		return false
 	}
-	for _, pool := range s.Pools {
-		if pool.Name == "ram" {
-			free := pool.FreeBytes - min(pool.FreeBytes, pool.AdmissionReserve())
-			return pool.Pressure && min(free, pool.Ceiling()) >= p.admittedRAM
-		}
-	}
-	return false
+	room, proven := w.buildHeadroom(s, true)
+	// The memory limit was all spare RAM at admission. MemAvailable
+	// already accounts for the running build. Requiring the whole limit
+	// again would stop a build as soon as it used any of its own budget.
+	return proven && room > 0
 }
