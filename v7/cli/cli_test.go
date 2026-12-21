@@ -1459,7 +1459,7 @@ func TestPortableNativeVariants(t *testing.T) {
 	t.Chdir(dir)
 	for _, name := range []string{
 		"measure job.c", "measure job.cu", "measure job.sycl.cpp", "measure job.metal.mm",
-		"other.c", "other.cu", "ambiguous.c", "ambiguous.cc", "ambiguous.cu", "explicit.c", "explicit.cu",
+		"other.c", "other.cu", "ambiguous.c", "ambiguous.cc", "ambiguous.cu", "explicit.c", "explicit.cu", "solo.cpp",
 	} {
 		if err := os.WriteFile(name, []byte(name), 0644); err != nil {
 			t.Fatal(err)
@@ -1569,10 +1569,27 @@ func TestPortableNativeVariants(t *testing.T) {
 	}{
 		{[]string{"--gpu", "metal", "--", "./other"}, "leave no way to run"},
 		{[]string{"--gpu", "cuda", "--", "./ambiguous"}, "ambiguous build for ambiguous on cpu"},
+		{[]string{"--gpu", "cuda", "--", "./solo"}, "solo.cpp requires cpu"},
+		{[]string{"--needs", "{platform: any}", "--", "./solo"}, "solo.cpp requires cpu"},
+		{[]string{"--needs", "{platform: {preferred: [xpu]}}", "--", "./solo"}, "solo.cpp requires cpu"},
+		{[]string{"--needs", "{min_device_memory_gb: 2}", "--", "./solo"}, "CPU work cannot select a GPU"},
+		{[]string{"--needs", "{gpu: {shardable: true}}", "--", "./solo"}, "CPU work cannot select a GPU"},
 	} {
 		_, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, tc.args...)...)
 		if code != 64 || !strings.Contains(diagnostic, tc.want) {
 			t.Fatalf("incompatible %v: %d %s", tc.args, code, diagnostic)
+		}
+	}
+	// A broad request cannot turn a single CPU implementation into a GPU variant.
+	for _, needs := range []string{"{platform: [cpu, metal]}", "{platform: {preferred: [cpu]}}"} {
+		_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--needs", needs, "--", "./solo")
+		f.mu.Lock()
+		body := f.bodies["POST /api/resolve"]
+		f.mu.Unlock()
+		var request adviceRequest
+		if code != 0 || json.Unmarshal([]byte(body), &request) != nil || request.Spec == nil ||
+			!slices.Equal(request.Spec.Needs.Platform.Required, []string{"cpu"}) {
+			t.Fatalf("single CPU variant for %s: %d %s %s", needs, code, diagnostic, body)
 		}
 	}
 	if out, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "./explicit"); code != 0 || strings.Contains(out, "native_build") {

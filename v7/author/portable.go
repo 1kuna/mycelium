@@ -832,14 +832,11 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 func (d *Discovery) buildSingle(s *spec, name, source string) error {
 	suffix := strings.TrimPrefix(source, name)
 	compiler := compilers[suffix].command
-	platform := compilers[suffix].platform
-	if platform != "cpu" {
-		if allowed := s.Needs.Platform.Required; d.platformDeclared && len(allowed) > 0 && !slices.Contains(allowed, platform) {
-			return fmt.Errorf("%s requires %s, choose a compatible platform or supply another native implementation", source, platform)
-		}
-		s.Needs.Platform.Required = []string{platform}
-		s.Needs.Platform.Any, s.Needs.Platform.Preferred = false, nil
+	backend := compilers[suffix].platform
+	if d.platformDeclared && !s.Needs.Platform.allows(backend, false) {
+		return fmt.Errorf("%s requires %s, choose a compatible platform or supply another native implementation", source, backend)
 	}
+	s.Needs.Platform = platform{Required: []string{backend}}
 	requireTool(s, "sh")
 	requireTool(s, compiler[0])
 	d.Inferred.Build = append(slices.Clone(compiler), "-o", "./"+name, "./"+source)

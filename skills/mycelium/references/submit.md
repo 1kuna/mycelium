@@ -81,7 +81,10 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   `/opt/intel/oneapi`. Only attempts requesting the compiler get its
   extra paths. If `tool_path_conflict` names a tool, remove the job's
   PATH override or the conflicting command in its locked environment.
-  The resolve report lists inferred recipes under `discovery.inferred.native_builds`.
+  The resolve report lists a single recipe under `discovery.inferred.native_build`
+  or multiple recipes under `discovery.inferred.native_builds`. A CPU source
+  alone cannot satisfy a GPU request. Add the matching accelerator source
+  or select CPU if the job supports it.
   Competing units for one backend require an explicit implementation in an
   adapter. A committed executable takes precedence over matching source files.
   Use `--needs` for requirements the command cannot reveal. For example,

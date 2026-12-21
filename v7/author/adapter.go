@@ -354,6 +354,15 @@ func (p *selected) pieces(pieces []piece) error {
 	return nil
 }
 
+// Any and preferred leave the other accelerators available. CPU requires
+// an explicit choice or fallback.
+func (p platform) allows(want string, cpuFallback bool) bool {
+	if want == "cpu" {
+		return cpuFallback || slices.Contains(p.Required, want) || slices.Contains(p.Preferred, want)
+	}
+	return len(p.Required) == 0 || slices.Contains(p.Required, want)
+}
+
 // narrow keeps one allowed platform (myce run --platform), so variant and
 // plain entries share one boundary. Explicit targets stay constraints.
 func (p *selected) narrow(want string) error {
@@ -361,12 +370,7 @@ func (p *selected) narrow(want string) error {
 		if p.Native != nil {
 			return slices.ContainsFunc(p.Native.Variants, func(v extensionVariant) bool { return v.Target.Platform == c })
 		}
-		platform := p.Needs.Platform
-		if c == "cpu" {
-			if !slices.Contains(platform.Required, c) && !slices.Contains(platform.Preferred, c) && !p.AllowCPUFallback {
-				return false
-			}
-		} else if len(platform.Required) > 0 && !slices.Contains(platform.Required, c) {
+		if !p.Needs.Platform.allows(c, p.AllowCPUFallback) {
 			return false
 		}
 		return len(p.Targets) == 0 || slices.ContainsFunc(p.Targets, func(t target) bool { return t.Platform == "" || t.Platform == c })
