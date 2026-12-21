@@ -70,6 +70,18 @@ func TestCancelledReadsLeaveWALCheckpointable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// database/sql may still be rolling back the last cancelled reads.
+	// Take every reader back without closing any SQLite connection. A
+	// leaked transaction will still pin the WAL on its idle connection.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for range s.readers.Stats().MaxOpenConnections {
+		conn, err := s.readers.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+	}
 	var busy, frames, done int64
 	if err := s.db.QueryRow("PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &done); err != nil {
 		t.Fatal(err)
