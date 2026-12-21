@@ -86,14 +86,21 @@ def _ocr_label(case):
     return label.strip().casefold()
 
 
-def _ocr_prompt(messages):
-    # Check the text seen by the model, without searching the base64 image.
-    for message in messages:
+def _ocr_control(case, label):
+    # Hold everything the engine sees constant except the pixels. This
+    # also catches per-answer hints that don't spell out the literal label.
+    messages, text = [], []
+    for message in case["messages"]:
         content = message.get("content")
-        if isinstance(content, str):
-            yield content
-        elif isinstance(content, list):
-            yield from (part["text"] for part in content if part["type"] == "text")
+        if isinstance(content, list):
+            text.extend(part["text"] for part in content if part["type"] == "text")
+            content = [part if part["type"] == "text" else {"type": "image_url"} for part in content]
+        elif isinstance(content, str):
+            text.append(content)
+        messages.append(dict(message, content=content))
+    if label in "".join(text).casefold():
+        raise ValueError("keep the OCR answer out of the prompt")
+    return digest(dict(case, expected=None, messages=messages))
 
 
 def check_suite(manifest, candidate, suite, policy, hardware, screening=None):
@@ -132,7 +139,7 @@ def check_suite(manifest, candidate, suite, policy, hardware, screening=None):
         if len({digest(c["messages"]) for c in cases}) != len(cases) or len(cases) < width:
             raise ValueError("independent reference prompts required for simultaneous requests")
         labels = set()
-        images = set()
+        images, controls = set(), set()
         for case in cases:
             if screened and digest(case["messages"]) in screened:
                 raise ValueError("qualification prompts must be held out from screening")
@@ -142,9 +149,9 @@ def check_suite(manifest, candidate, suite, policy, hardware, screening=None):
                     raise ValueError("image differs from the declared workload")
                 label = _ocr_label(case)
                 if (case["finish"] != "stop" or case.get("retrieval") or case.get("response_format")
-                        or case.get("tools") or case.get("logit_bias")
-                        or any(label in text.casefold() for text in _ocr_prompt(case["messages"]))):
+                        or case.get("tools") or case.get("logit_bias")):
                     raise ValueError("OCR requires independent reference text and a natural stop")
+                controls.add(_ocr_control(case, label))
                 labels.add(label)
             if case["finish"] not in ("stop", "length", "tool_calls"):
                 raise ValueError("unknown stop condition")
@@ -175,6 +182,8 @@ def check_suite(manifest, candidate, suite, policy, hardware, screening=None):
             raise ValueError("OCR requires distinct images and reference text")
         if labels & pilot_labels or images & pilot_images:
             raise ValueError("OCR images and answers must be held out from screening")
+        if len(controls) > 1:
+            raise ValueError("only the OCR image may vary between requests in one workload")
     if positions != {"start", "middle", "end"}:
         raise ValueError("missing boundary retrieval coverage")
 

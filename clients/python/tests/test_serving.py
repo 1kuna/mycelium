@@ -948,10 +948,19 @@ class QualificationTests(unittest.TestCase):
                 self.manifest["suite"] = digest(plan["suite"])
                 check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, plan["screening"])
         disclosed = [dict(role="system", content="Reply with " + case["expected"]), *case["messages"]]
-        for change in (dict(messages=disclosed), dict(logit_bias={"22": 100})):
-            with patch.dict(case, change), self.assertRaisesRegex(ValueError, "OCR|feature set"):
+        split = self.photo(case["expected"])
+        split[0]["content"][1:] = [dict(type="text", text=piece) for piece in ("Join these", "185", "62")]
+        disguised = self.photo(case["expected"])
+        disguised[0]["content"][1]["text"] = "Report one eight five six two."
+        for change in (dict(messages=disclosed), dict(messages=split), dict(messages=disguised)):
+            with patch.dict(case, change), self.assertRaisesRegex(ValueError, "OCR"):
                 self.manifest["suite"] = digest(plan["suite"])
                 check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, plan["screening"])
+        for item in plan["suite"]["ocr"]:
+            item["logit_bias"] = {"22": 100}
+        self.manifest["suite"] = digest(plan["suite"])
+        with self.assertRaisesRegex(ValueError, "OCR"):
+            check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, plan["screening"])
         plan = self.plan()
         with self.assertRaisesRegex(ValueError, "screening"):
             check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], self.hardware, [])
