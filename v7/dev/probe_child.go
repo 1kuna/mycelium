@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"time"
@@ -18,8 +19,14 @@ const probeArg = "__myce_dev_volume_probe"
 type volumeProbe struct {
 	Runner   runtime.Config
 	UV       string
-	ViewRoot string
+	View     *env.ViewProbe
 	Deadline time.Time
+}
+
+type probeResult struct {
+	Cause           *contract.Cause
+	ViewUnavailable bool
+	Failure         string
 }
 
 // Pass through a caller deadline when present. Once started, let the child
@@ -44,14 +51,24 @@ func probeVolume(ctx context.Context, probe volumeProbe) error {
 	if err != nil {
 		return err
 	}
-	var failure *contract.Cause
-	if err := json.Unmarshal(output, &failure); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if failure != nil {
-		return &contract.CauseError{Cause: *failure}
+	var result probeResult
+	if err := json.Unmarshal(output, &result); err != nil {
+		return err
 	}
-	return nil
+	var viewErr error
+	if result.ViewUnavailable {
+		viewErr = contract.ErrPublicViewUnavailable
+	}
+	if result.Cause != nil {
+		return &contract.CauseError{Cause: *result.Cause, Err: viewErr}
+	}
+	if result.Failure != "" {
+		return errors.New(result.Failure)
+	}
+	return viewErr
 }
 
 // RunProbeChild handles the dev-only storage probe in binaries that run Session.
@@ -69,20 +86,23 @@ func RunProbeChild() {
 		ctx, cancel = context.WithDeadline(ctx, p.Deadline)
 	}
 	root, runner := p.Runner.EnvironmentCache, runtime.New(p.Runner)
-	var cause *contract.Cause
-	if p.ViewRoot != "" {
-		// Overlayfs creates mode-000 work directories. Own both probes
-		// through their normal cleanup even if the harness disappears.
-		cache := env.NewWithProjectWheels(root, nil, runner, nil, nil).(*env.Cache)
-		if err := cache.ProbeWheelViews(ctx, p.ViewRoot, func() {}); err != nil {
-			cause = &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: err.Error()}
+	var result probeResult
+	if p.View != nil {
+		// Own the mode-000 overlay workdir through cleanup even if the
+		// harness disappears during inventory or a cold build.
+		if err := p.View.Run(ctx, runner); err != nil {
+			result.ViewUnavailable = errors.Is(err, contract.ErrPublicViewUnavailable)
+			result.Cause = (contract.Cause{Operation: "environment"}).Headroom(err)
+			if !result.ViewUnavailable && result.Cause == nil {
+				result.Failure = err.Error()
+			}
 		}
 	} else {
-		cause = env.ProbeDevVolume(ctx, root, p.UV, runner)
+		result.Cause = env.ProbeDevVolume(ctx, root, p.UV, runner)
 	}
 	if cancel != nil {
 		cancel()
 	}
-	json.NewEncoder(os.Stdout).Encode(cause)
+	json.NewEncoder(os.Stdout).Encode(result)
 	os.Exit(0)
 }

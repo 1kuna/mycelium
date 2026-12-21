@@ -605,8 +605,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			return probeVolume(ctx, volumeProbe{Runner: native, UV: uv})
 		}
 		if goruntime.GOOS == "linux" {
-			cache.(*env.Cache).DevViewProbe = func(ctx context.Context, viewRoot string) error {
-				return probeVolume(ctx, volumeProbe{Runner: native, ViewRoot: viewRoot})
+			cache.(*env.Cache).DevViewProbe = func(ctx context.Context, view env.ViewProbe) error {
+				return probeVolume(ctx, volumeProbe{Runner: native, View: &view})
 			}
 		}
 	}

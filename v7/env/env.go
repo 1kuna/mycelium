@@ -51,7 +51,7 @@ type Cache struct {
 	// A disposable worker has no successor to clean up an interrupted
 	// mount. Its probe process owns the volume through detach and removal.
 	DevVolumeProbe func(context.Context, string) error
-	DevViewProbe   func(context.Context, string) error
+	DevViewProbe   func(context.Context, ViewProbe) error
 
 	root            string
 	run             contract.Runner
