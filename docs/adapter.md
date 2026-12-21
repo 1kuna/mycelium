@@ -69,10 +69,13 @@ name the OS and architecture. Production entries keep explicit targets until eac
 output parity (MY-19, MY-51).
 
 Before submitting, run `myce portability --entry NAME` for coverage and
-`myce spec check --resolve --entry NAME` for current eligibility. Both read
-`.mycelium/adapter.yaml` and check local variants before registration. To use
-another file, pass `--adapter FILE` to portability or append `FILE` to the
-resolve command. Record any hard placement pin as `advanced.pin`.
+`myce run --resolve --entry NAME` for current eligibility. Both read
+`.mycelium/adapter.yaml` and check local variants before registration.
+Pass `--adapter FILE` to either command for another file. Preview accepts
+the same `--input DEST=PATH`, scheduling flags and trailing arguments as a run.
+The queue receives arguments, input digests and lock data. Keep credentials
+out of arguments and exclude `.config/myce/` from source and inputs.
+Record any hard placement pin as `advanced.pin`.
 
 ### Probe a software capability instead of pinning a host
 

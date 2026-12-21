@@ -56,7 +56,21 @@ type plan struct {
 	sourceID   string
 }
 
+func identifyInput(ctx context.Context, root, dest, local string) (fileRef, error) {
+	ref, err := identifyFile(ctx, under(root, local))
+	if errors.Is(err, errMyceConfig) {
+		return fileRef{}, refusal(64, "entry_input_invalid: "+err.Error())
+	}
+	if err != nil {
+		return fileRef{}, refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+	}
+	return ref, nil
+}
+
 func newPlan(ctx context.Context, root string, p selected, o contract.Overrides) (*plan, error) {
+	if err := checkCredentialArgs(o.Args); err != nil {
+		return nil, refusal(64, "entry_invalid: "+err.Error())
+	}
 	if o.Supersedes != nil {
 		p.Supersedes = *o.Supersedes
 	}
@@ -96,9 +110,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		if _, ok := p.Inputs[dest]; ok {
 			return nil, refusal(64, "entry_input_invalid: destination overlaps an entry input")
 		}
-		ref, err := identifyFile(ctx, under(root, local))
+		ref, err := identifyInput(ctx, root, dest, local)
 		if err != nil {
-			return nil, refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+			return nil, err
 		}
 		pl.itemRefs[dest] = ref
 	}
@@ -264,8 +278,8 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 		if !inputName(dest) {
 			return "", refusal(64, "entry_invalid: invalid input name")
 		}
-		if pl.inputRefs[dest], err = identifyFile(ctx, under(root, local)); err != nil {
-			return "", refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+		if pl.inputRefs[dest], err = identifyInput(ctx, root, dest, local); err != nil {
+			return "", err
 		}
 		if !strings.HasPrefix(dest, piecePrefix) { // per-piece bytes differ by piece
 			pl.commonRefs[dest] = pl.inputRefs[dest]
@@ -332,6 +346,9 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	p, root := pl.selected, pl.root
 	tarPath := filepath.Join(stage, "source.tar")
 	ref, names, err := pl.freezeSource(ctx, tarPath)
+	if errors.Is(err, errMyceConfig) {
+		return frozen{}, refusal(64, "entry_source_invalid: "+err.Error())
+	}
 	if errors.Is(err, errInputOverlap) {
 		return frozen{}, refusal(64, "portable command: "+errInputOverlap.Error())
 	}

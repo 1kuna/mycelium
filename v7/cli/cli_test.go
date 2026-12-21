@@ -2313,12 +2313,44 @@ func TestEntryAdviceLeavesNoStagedReceipt(t *testing.T) {
 	f.requests = nil
 	f.resolveEligible = true
 	f.mu.Unlock()
-	t.Setenv("MYCE_NOTIFY", "inherited")
+	// Entry-specific flags must not forward the caller's own authority.
+	other := project(t)
+	private := filepath.Join(other, ".config", "myce")
+	if err := os.MkdirAll(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(private, "caller.token"), []byte("test-caller-only"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, other)
+	if alias := filepath.Join(t.TempDir(), "local"); os.Symlink(private, alias) == nil {
+		private = alias
+	}
+	for _, mode := range []string{"--resolve", "--id-only"} {
+		for _, extra := range [][]string{
+			{"--input", "data=" + filepath.Join(private, "caller.token")},
+			{"--", "key=" + token},
+			{"--", "--api-key=test-caller-only"},
+		} {
+			out, diag, code := runCLI(t, url, "", append([]string{"run", mode, "--entry", "report"}, extra...)...)
+			if code != 64 || out != "" || !strings.Contains(diag, "credential") ||
+				strings.Contains(diag, private) || strings.Contains(diag, token) || strings.Contains(diag, "test-caller-only") {
+				t.Errorf("%s accepted or disclosed a credential override (exit %d)", mode, code)
+			}
+		}
+	}
+	t.Run("source", func(t *testing.T) {
+		t.Chdir(other)
+		if _, diag, code := runCLI(t, url, "", "run", "--resolve", "--entry", "report"); code != 64 || !strings.Contains(diag, "credential") {
+			t.Fatalf("entry accepted reserved credentials from the archive (exit %d)", code)
+		}
+	})
 	args := []string{"run", "--resolve", "--summary", "--entry", "report", "--input", "payload=" + local,
 		"--priority", "low", "--preemptible", "--", "one argument"}
-	out, diag, code := runCLI(t, url, "", args...)
-	if code != 0 || diag != "" || !strings.Contains(out, `"machines":["m1"]`) {
-		t.Fatalf("entry preview: %d %s %s", code, out, diag)
+	t.Setenv("MYCE_NOTIFY", "inherited")
+	var out, diag bytes.Buffer
+	if code := Main(args, strings.NewReader(""), &out, &diag); code != 0 || diag.Len() != 0 || !strings.Contains(out.String(), `"machines":["m1"]`) {
+		t.Fatalf("entry preview: %d %s %s", code, &out, &diag)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

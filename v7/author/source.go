@@ -228,6 +228,9 @@ type bundle struct {
 
 func (b *bundle) name(n string) (string, error) {
 	n = strings.TrimPrefix(n, "./")
+	if myceConfig(n) {
+		return "", errMyceConfig
+	}
 	if !inputName(n) {
 		return "", errors.New("source requires clean relative file names")
 	}
@@ -474,6 +477,13 @@ func validNames(names map[string]bool, links, inputs map[string]string) error {
 	return nil
 }
 
+// The caller's local authority must stay out of both a preview and a job.
+var errMyceConfig = errors.New("keep Mycelium credentials out of source and inputs")
+
+func myceConfig(name string) bool {
+	return strings.Contains("/"+strings.ToLower(filepath.ToSlash(name)), "/.config/myce/")
+}
+
 // identifyFile hashes a regular file; its parent may be reached by symlink.
 func identifyFile(ctx context.Context, p string) (fileRef, error) {
 	f, err := openRegular(p)
@@ -490,6 +500,9 @@ func openRegular(p string) (*os.File, error) {
 		return nil, err
 	}
 	full := filepath.Join(parent, filepath.Base(p))
+	if myceConfig(p) || myceConfig(full) {
+		return nil, errMyceConfig
+	}
 	info, err := os.Lstat(full)
 	if err != nil {
 		return nil, err

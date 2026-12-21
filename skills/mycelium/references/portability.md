@@ -15,7 +15,9 @@ class, priority and arguments. For example,
 checks eligibility without uploading the files or creating a job. Use
 `client.run_entry("report", mode="resolve", inputs={"data": "orders.csv"}, args=["--month", "5"])`
 in Python. As with ordinary commands, the queue receives metadata, arguments
-and lock data. Leave out completion options and submission keys.
+and lock data. Keep credentials out of arguments and Mycelium's private
+caller files out of inputs and source. Leave out completion options and
+submission keys.
 
 The summary lists entries with identical advice together. Use `--all --json` for separate reports.
 If an entry reports a missing lock, check its path from the project root.
@@ -23,7 +25,9 @@ Run `uv lock` beside `pyproject.toml` or `pixi lock` beside `pixi.toml` as appro
 An invalid entry makes the command exit nonzero. Read its error on stderr and
 the other entries on stdout, then repeat `myce portability --all --summary`.
 
-These commands are read-only. The entry checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to portability or append `FILE` to the resolve command. Fix variant and lock gaps on machines the project permits. An owner can restrict classes such as `production` and `deadline` to approved machines while allowing experiments to use other eligible machines. Resolve reports the rule that excluded each host. Verify an entry with the project and class you intend to submit. [Project placement policy](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#job-priority-and-owner-policy)
+These checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to `myce portability` or `myce run --resolve`. Preview freezes a temporary local copy and removes it when the check finishes.
+
+Fix variant and lock gaps on machines the project permits. An owner can restrict classes such as `production` and `deadline` to approved machines while allowing experiments to use other eligible machines. Resolve reports the rule that excluded each host. Verify an entry with the project and class you intend to submit. [Project placement policy](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#job-priority-and-owner-policy)
 
 An eligible route meets the machine requirements. Check `targets[].resource_wait` for current limits on RAM, cores, cards or storage. For example, owner usage can leave less allocatable RAM than the operating system reports free. Resolve takes no reservation. A build, native check or higher-priority job can still delay launch. For a safe test input, run `myce run --entry NAME --platform PLATFORM --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
 

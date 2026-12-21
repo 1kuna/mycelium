@@ -191,7 +191,7 @@ func credentialFile(name string) bool {
 	case ".env", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", ".git-credentials", "credentials.json":
 		return true
 	}
-	if strings.Contains("/"+name, "/.config/myce/") || strings.HasSuffix(name, ".aws/credentials") || strings.HasSuffix(name, ".kube/config") {
+	if myceConfig(name) || strings.HasSuffix(name, ".aws/credentials") || strings.HasSuffix(name, ".kube/config") {
 		return true
 	}
 	return strings.HasPrefix(base, ".env.") && base != ".env.example" && base != ".env.sample"
@@ -199,12 +199,21 @@ func credentialFile(name string) bool {
 
 var credentialArg = regexp.MustCompile(`(?i)(^|[[:space:]])--?(password|token|api[-_]key|access[-_]token|secret)(=|[[:space:]]|$)|://[^/[:space:]]+@|[?&](signature|token|key|x-amz-signature)=|authorization:\s*(bearer|basic)\s`)
 
-func checkPortableArgs(cmd []string, inputs map[string]string) error {
+func checkCredentialArgs(cmd []string) error {
 	token := os.Getenv(contract.EnvToken)
 	for _, arg := range cmd {
 		if credentialArg.MatchString(arg) || token != "" && strings.Contains(arg, token) {
 			return errors.New("keep credentials local, use a project service or stage the authorized data with --input")
 		}
+	}
+	return nil
+}
+
+func checkPortableArgs(cmd []string, inputs map[string]string) error {
+	if err := checkCredentialArgs(cmd); err != nil {
+		return err
+	}
+	for _, arg := range cmd {
 		if _, value, ok := strings.Cut(arg, "="); ok && strings.HasPrefix(arg, "-") {
 			arg = value
 		}
