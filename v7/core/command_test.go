@@ -1068,7 +1068,7 @@ func compareJobFanout(t *testing.T, fileCount, pieceCount, minBytes int) {
 				collector.Wait()
 			}()
 			id := derivedID(f.Seed, "job", 0)
-			normalized, err := prepare(s)
+			normalized, err := s.PrepareJob()
 			if err != nil {
 				t.Fatal(err)
 			}

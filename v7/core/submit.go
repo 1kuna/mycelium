@@ -6,9 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -18,14 +15,7 @@ import (
 	"mycelium/v7/store"
 )
 
-var (
-	keyPattern   = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
-	piecePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	platforms    = []string{"cuda", "xpu", "metal", "cpu", "fake"}
-)
-
-// piecePrefix names a piece's own stored files in a fan-out spec.
-const piecePrefix = ".myce-pieces/"
+const piecePrefix = contract.PiecePrefix
 
 // Submit creates a job, or returns the one already bound to its
 // (project, submission_key). The binding is committed before the reply.
@@ -93,10 +83,7 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_spec_invalid", "replica_drain_seconds",
 			"drain requires non-saving replicas and 1 to 1800 seconds"))
 	}
-	var keyErr error
-	if submitted.SubmissionKey != "" && !keyPattern.MatchString(submitted.SubmissionKey) {
-		keyErr = &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
-	}
+	keyErr := submitted.ValidateSubmissionKey()
 	fp := submissionFingerprint(r, store.Fingerprint(submitted))
 	return &admission{request: r, submitted: submitted, fp: fp, foldErr: foldErr, keyErr: keyErr}
 }
@@ -121,7 +108,7 @@ func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
 
 func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	r, submitted, foldErr, keyErr := a.request, a.submitted, a.foldErr, a.keyErr
-	spec, specErr := prepare(submitted)
+	spec, specErr := submitted.PrepareJob()
 	q.mu.Lock()
 	ext, extErr := q.resolveExtension(&spec)
 	epoch := q.epoch
@@ -672,129 +659,6 @@ func declaredOutput(producer *store.Job, a *contract.PieceDependency, source str
 
 func undeclaredOutput(source string) error {
 	return fieldErr(contract.CodeRequestInvalid, "after", fmt.Sprintf("after output %q is not declared by the producer", source))
-}
-
-// ---- validation ------------------------------------------------------------
-
-// prepare normalizes and validates a folded spec. It reads nothing but the
-// spec.
-func prepare(s contract.Spec) (contract.Spec, error) {
-	s.FoldDiagnostics()
-	classErr := normalizeClass(&s)
-	return s, contract.ValidationErrors(classErr, s.ValidateSubmissionPriority(), validate(s))
-}
-
-func normalizeClass(s *contract.Spec) error {
-	if strings.TrimSpace(s.Project) == "" || strings.Contains(s.Project, "/") {
-		return fieldErr("job_project_invalid", "project", "project is required and cannot contain a slash")
-	}
-	return s.NormalizeClass()
-}
-
-func validate(s contract.Spec) error {
-	var findings []error
-	extension := s.Extension != "" || s.ExtensionDigest != ""
-	findings = append(findings, s.ValidateReferences())
-	hasRun, hasExec := len(s.Run.Command) > 0, s.Execution != nil && len(s.Execution.Main.Command) > 0
-	if hasRun && hasExec || !hasRun && !hasExec && !extension {
-		findings = append(findings, fieldErr("job_execution_invalid", "run", "run or execution must describe one command"))
-	}
-	workdirs := []string{s.Run.Workdir}
-	if s.Execution != nil {
-		workdirs = append(workdirs, s.Execution.Main.Workdir)
-	}
-	for _, wd := range workdirs {
-		if wd != "" && !filepath.IsAbs(wd) && !filepath.IsLocal(wd) {
-			findings = append(findings, fieldErr("workdir_invalid", "run.workdir", fmt.Sprintf("working directory %q leaves the staged source", wd)))
-		}
-	}
-	switch s.Isolation {
-	case "", "sandboxed", "ci":
-	case "unsandboxed":
-		if strings.TrimSpace(s.Reason) == "" {
-			findings = append(findings, fieldErr("job_execution_invalid", "isolation", "isolation: unsandboxed needs a reason"))
-		}
-	default:
-		findings = append(findings, fieldErr("job_execution_invalid", "isolation", "isolation must be sandboxed, ci or unsandboxed"))
-	}
-	findings = append(findings, s.ValidateRecovery())
-	p := s.Needs.Platform
-	for _, name := range append(slices.Clone(p.Required), p.Preferred...) {
-		if !slices.Contains(platforms, name) {
-			findings = append(findings, fieldErr("job_platform_invalid", "needs.platform", "unknown platform "+name))
-		}
-	}
-	if p.Any && len(p.Required) > 0 || len(p.Required) > 0 && len(p.Preferred) > 0 {
-		findings = append(findings, fieldErr("job_platform_invalid", "needs.platform", "needs.platform takes one of a platform, required, preferred or any"))
-	}
-	for _, tool := range s.Needs.Tools {
-		if strings.TrimSpace(tool) == "" {
-			findings = append(findings, fieldErr("job_platform_invalid", "needs.tools", "each required tool must have a name"))
-		}
-	}
-	if field, message := s.Needs.GPU.Invalid(); field != "" {
-		findings = append(findings, fieldErr("gpu_selector_invalid", "needs.gpu."+field, message))
-	}
-	if s.AllowCPUFallback && (extension || s.Needs.MinDeviceMemoryGB > 0 || s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0) {
-		findings = append(findings, fieldErr("job_placement_invalid", "allow_cpu_fallback", "allow_cpu_fallback applies to plain commands without a device minimum or device pin"))
-	}
-	for _, v := range []struct{ field, text string }{{"wall_time", s.WallTime}, {"checkpoint_grace", s.CheckpointGrace}, {"start_window", s.StartWindow}} {
-		field, text := v.field, v.text
-		if text == "" {
-			continue
-		}
-		d, err := time.ParseDuration(text)
-		if err != nil || d <= 0 {
-			findings = append(findings, fieldErr(contract.CodeRequestInvalid, field, field+" must be a positive duration"))
-		}
-	}
-	if s.MemoryLimitGB != nil && *s.MemoryLimitGB <= 0 {
-		findings = append(findings, fieldErr(contract.CodeRequestInvalid, "memory_limit_gb", "memory_limit_gb must be positive"))
-	}
-	if f := s.FanOut; f != nil {
-		// The persisted demand membership encodes the parent and up to
-		// 256 pieces. Concurrency can never exceed the pieces available.
-		if len(f.Pieces) == 0 || len(f.Pieces) > 256 {
-			findings = append(findings, fieldErr(contract.CodeRequestInvalid, "pieces", "pieces takes 1 to 256 pieces"))
-		}
-		if f.MaxConcurrency < 0 {
-			findings = append(findings, fieldErr(contract.CodeRequestInvalid, "max_concurrency", "max_concurrency must be nonnegative"))
-		}
-		seen := map[string]bool{}
-		for _, p := range f.Pieces {
-			if !piecePattern.MatchString(p.Key) || seen[p.Key] {
-				findings = append(findings, fieldErr(contract.CodeRequestInvalid, "pieces", "piece keys must be unique lowercase names"))
-			}
-			seen[p.Key] = true
-		}
-		for _, name := range slices.Sorted(maps.Keys(s.Files)) {
-			if rest, ok := strings.CutPrefix(name, piecePrefix); ok {
-				key, dest, _ := strings.Cut(rest, "/")
-				if !seen[key] || dest == "" {
-					findings = append(findings, fieldErr(contract.CodeRequestInvalid, "files", "stored piece file "+name+" must be "+piecePrefix+"KEY/DEST"))
-				}
-			}
-		}
-	}
-	if a := s.After; a != nil {
-		if a.Job == "" || len(a.Outputs) == 0 || s.FanOut != nil && a.Piece != "" {
-			findings = append(findings, fieldErr(contract.CodeRequestInvalid, "after", "after names one producer job and maps its outputs; a fan-out consumer takes the whole producer"))
-		}
-		for _, local := range slices.Sorted(maps.Keys(a.Outputs)) {
-			source := a.Outputs[local]
-			if !cleanName(local) || !cleanName(source) {
-				findings = append(findings, fieldErr(contract.CodeRequestInvalid, "after", fmt.Sprintf("after mapping %q -> %q needs clean relative names", local, source)))
-			}
-			if _, ok := s.Files[local]; ok {
-				findings = append(findings, fieldErr(contract.CodeRequestInvalid, "after", "after input "+local+" overlaps a job file"))
-			}
-		}
-	}
-	return contract.ValidationErrors(findings...)
-}
-
-func cleanName(name string) bool {
-	return name != "" && !path.IsAbs(name) && path.Clean(name) == name && name != "." && !strings.HasPrefix(name, "../") && name != ".."
 }
 
 func pinsOf(s contract.Spec) (host, device string) {

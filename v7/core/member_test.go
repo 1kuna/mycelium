@@ -280,6 +280,13 @@ func TestMemberFailover(t *testing.T) {
 			if !slices.ContainsFunc(view.Machines, func(m contract.MachineView) bool { return m.ID == report.Machine && m.Fresh }) {
 				t.Fatalf("checked-in machine not fresh in view: %+v", view.Machines)
 			}
+			pipeline := contract.Spec{Project: "p", SubmissionKey: "preview", Pipeline: &contract.PipelineSpec{
+				Stages: []contract.PipelineStage{{Name: "stage", Job: spec("app"), Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}},
+				Tasks:  []contract.PipelineTask{{Key: "one"}},
+			}}
+			if r := previewMemberPipeline(t, view, pipeline); len(r.Targets) != 0 || len(r.Findings) != 1 || !strings.Contains(r.Findings[0].Problem, "single-writer") {
+				t.Errorf("multi-member pipeline preview: %+v", r)
+			}
 		}
 		approval := contract.ParityApproval{Project: "sample", Work: "demo", Kind: "cpu", Evidence: "fixture"}
 		if round == 1 {

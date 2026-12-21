@@ -600,7 +600,7 @@ func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body
 	}
 	// Validate the bounded request once per opening of the verified spool.
 	// A bound key still wins over preflight errors in start.
-	s.spec, err = prepare(s.submitted)
+	s.spec, err = s.submitted.PrepareJob()
 	s.preflight = contract.ValidationErrors(s.preflight, err)
 	s.declared = slices.Sorted(maps.Keys(s.submitted.Outputs))
 	s.shared = slices.Sorted(maps.Keys(s.submitted.SharedInputs))

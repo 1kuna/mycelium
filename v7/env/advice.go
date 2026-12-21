@@ -78,15 +78,11 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	if err := decode(body, &req); err != nil {
 		return nil, err
 	}
-	return resolve(req, v), nil
-}
-
-func resolve(req resolveRequest, v contract.View) ResolveReport {
 	report := ResolveReport{ObservedAt: v.At, Resolved: []string{}, Targets: []ResolveTarget{}, Findings: []ResolveFinding{}, Notes: []string{}}
 	s := req.Spec
 	if err := s.FoldAdvanced(req.RequirementReasons); err != nil {
 		report.Findings = append(report.Findings, ResolveFinding{Field: "advanced", Side: "submitter", Problem: err.Error(), Fix: "correct the advanced section"})
-		return report
+		return report, nil
 	}
 	if req.SourceUnverified {
 		report.Notes = append(report.Notes, "source not verified locally; the frozen source is checked at submission")
@@ -100,19 +96,33 @@ func resolve(req resolveRequest, v contract.View) ResolveReport {
 	}
 	// Never offer a target or issue trial keys for choices admission refuses.
 	start := len(report.Findings)
-	for _, err := range []error{s.NormalizeClass(), s.ValidateSubmissionPriority(), s.ValidateReferences(), s.ValidateRecovery()} {
+	checks := []error{s.ValidateSubmissionKey(), s.NormalizeClass(), s.ValidateSubmissionPriority()}
+	// Coverage probes may ask about resources alone. An actual command
+	// can also be checked against admission's execution and file rules.
+	if s.Pipeline == nil && (s.Run.Command != nil || s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "") {
+		s.FoldDiagnostics()
+		checks = append(checks, s.ValidateJob())
+	} else {
+		checks = append(checks, s.ValidateReferences(), s.ValidateRecovery())
+	}
+	for _, err := range checks {
 		if err != nil {
 			report.Findings = append(report.Findings, finding(err))
 		}
 	}
 	if len(report.Findings) > start {
-		return report
+		return report, nil
 	}
 	if s.Pipeline != nil {
 		report.stages(&s, v)
-		return report
+	} else {
+		report.placements(s, req.Recipe, v)
 	}
-	variants, err := Variants(s, extensionFor(s, req.Recipe, v))
+	return report, nil
+}
+
+func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extension, v contract.View) {
+	variants, err := Variants(s, extensionFor(s, recipe, v))
 	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
 	}
@@ -210,33 +220,25 @@ func resolve(req resolveRequest, v contract.View) ResolveReport {
 		report.Hold = &contract.Hold{Kind: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou, Reason: "no machine in the fleet can run this spec now",
 			Clears: "a machine with a fitting variant joins, or the spec is relaxed", Next: "read targets[].reason; add a variant or relax a requirement"}
 	}
-	return report
 }
 
 // No worker runs the pipeline parent. A different worker may be needed for
 // each stage, and one missing stage blocks the whole pipeline.
 func (report *ResolveReport) stages(parent *contract.Spec, view contract.View) {
-	if err := parent.ValidatePipelineParent(); err != nil {
+	if view.PipelineRestriction != "" {
+		report.Findings = append(report.Findings, ResolveFinding{Field: "pipeline", Side: "queue",
+			Problem: view.PipelineRestriction, Fix: "use a single-writer queue for resident stages or submit ordinary jobs"})
+		return
+	}
+	pipeline, _, err := parent.PreparePipeline()
+	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
 		return
 	}
-	if !parent.Pipeline.ValidSize() {
-		report.Findings = append(report.Findings, ResolveFinding{Field: "pipeline", Side: "submitter",
-			Problem: "invalid pipeline size", Fix: "declare 1 to 256 total task-stage executions"})
-		return
-	}
-	for i, stage := range parent.Pipeline.Stages {
+	for i, stage := range pipeline.Stages {
 		field := fmt.Sprintf("pipeline.stages[%d].job", i)
-		job, err := stage.ResidentSpec(parent, field)
-		if err := contract.ValidationErrors(err, job.PipelineStartLimits(field), job.ValidateStageBindings(field)); err != nil {
-			f := finding(err)
-			if !strings.HasPrefix(f.Field, field) {
-				f.Field = field + "." + f.Field
-			}
-			report.Findings = append(report.Findings, f)
-			continue
-		}
-		r := resolve(resolveRequest{Spec: job}, view)
+		var r ResolveReport
+		r.placements(stage.Job, nil, view)
 		for _, t := range r.Targets {
 			t.Stage = stage.Name
 			report.Targets = append(report.Targets, t)
@@ -382,6 +384,9 @@ func finding(err error) ResolveFinding {
 	var api *contract.APIError
 	if errors.As(err, &api) {
 		f.Field = cmp.Or(api.Field, f.Field)
+		if api.Code == contract.CodeSubmissionInvalid {
+			f.Field = "submission_key"
+		}
 		f.Problem = api.Code + ": " + api.Message
 	}
 	return f

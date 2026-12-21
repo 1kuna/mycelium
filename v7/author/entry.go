@@ -8,7 +8,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,8 +20,6 @@ import (
 	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 )
-
-var keyRule = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 // readEntry reads the adapter (default .mycelium/adapter.yaml under the
 // working directory, which is the project root) and selects one entry.
@@ -214,7 +211,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 // Trials share one frozen snapshot and have independent queue keys. They
 // have no single job ID to record against the ordinary command's receipt.
 func trialInputs(ctx context.Context, root string, p selected, o contract.Overrides) (contract.Submission, func(), error) {
-	if o.Key != "" && !keyRule.MatchString(o.Key) {
+	if o.Key != "" && !contract.ValidSubmissionKey(o.Key) {
 		return contract.Submission{}, nil, refusal(64, "entry_invalid: invalid submission key")
 	}
 	pl, err := newPlan(ctx, root, p, o)
@@ -250,7 +247,7 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 		return contract.Submission{}, nil, err
 	}
 	key := o.Key
-	if key != "" && !keyRule.MatchString(key) {
+	if key != "" && !contract.ValidSubmissionKey(key) {
 		return contract.Submission{}, nil, refusal(64, "entry_invalid: invalid submission key")
 	}
 	receipts := filepath.Join(root, ".mycelium", "receipts")

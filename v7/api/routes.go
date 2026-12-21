@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -102,10 +101,6 @@ func (s *server) ping(w http.ResponseWriter, r *http.Request) {
 
 // ---- jobs ---------------------------------------------------------------
 
-var (
-	submissionKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
-)
-
 // validKey decodes a raw submission_key: absent is allowed; anything present
 // must be a string of the documented alphabet.
 func validKey(raw json.RawMessage) (string, bool) {
@@ -113,7 +108,7 @@ func validKey(raw json.RawMessage) (string, bool) {
 		return "", true
 	}
 	var key string
-	if json.Unmarshal(raw, &key) != nil || !submissionKeyPattern.MatchString(key) {
+	if json.Unmarshal(raw, &key) != nil || !contract.ValidSubmissionKey(key) {
 		return "", false
 	}
 	return key, true

@@ -242,7 +242,7 @@ func spec(ctx context.Context, s stdio, args []string) error {
 		fmt.Fprintln(s.err, "Checks YAML or JSON locally. Add --resolve for read-only queue eligibility checks.")
 		fmt.Fprintln(s.err, "Use --files-from DIR with inputs: {destination: relative/path} to check local files without uploading.")
 		fmt.Fprintln(s.err, "Add --smoke to run an explicit command against a frozen adapter entry locally.")
-		fmt.Fprintln(s.err, "Exit codes: 0 valid (or help; with --resolve, at least one eligible target); 1 failed check, failed smoke or no eligible target; 2 usage error.")
+		fmt.Fprintln(s.err, "Exit codes: 0 valid (or help; --resolve needs an eligible target for every stage); 1 failed check, failed smoke or no eligible target; 2 usage error.")
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		help()

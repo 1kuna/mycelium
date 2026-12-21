@@ -104,6 +104,8 @@ type Queue interface {
 
 // View is a consistent read of current facts and the latest plan.
 type View struct {
+	// A queue-level refusal precedes worker placement for resident stages.
+	PipelineRestriction string `json:"-"`
 	// Qualification waits for these workers' next inventory. A nonempty
 	// list also asks the worker to check specific executables.
 	ToolChecks map[string][]string `json:"-"`

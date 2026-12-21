@@ -72,6 +72,15 @@ func TestReturnedMemberPipelineMeasuredStaging(t *testing.T) {
 	must(t, err)
 }
 
+func previewMemberPipeline(t *testing.T, view contract.View, s contract.Spec) environment.ResolveReport {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"spec": s})
+	must(t, err)
+	out, err := environment.Resolve(t.Context(), b, view)
+	must(t, err)
+	return out.(environment.ResolveReport)
+}
+
 func TestReturnedMemberPipelineProductionRank(t *testing.T) {
 	e := newEnv(t)
 	open, generation := returnedMemberFixture(t, e.cfg)
@@ -92,6 +101,11 @@ func TestReturnedMemberPipelineProductionRank(t *testing.T) {
 			Stages: []contract.PipelineStage{{Name: "stage", Job: stage, Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}},
 			Tasks:  []contract.PipelineTask{{Key: "item"}},
 		}}
+	before, err := m.View(ctx)
+	must(t, err)
+	if r := previewMemberPipeline(t, before, pipeline); len(r.Resolved) != 1 || len(r.Findings) != 0 {
+		t.Fatalf("resident on single-writer queue: %+v", r)
+	}
 	parent, err := m.Submit(ctx, contract.SubmitRequest{Spec: pipeline})
 	must(t, err)
 	production := stage

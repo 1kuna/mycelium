@@ -103,7 +103,7 @@ func (q *Queue) CancelKey(ctx context.Context, project, key string) (contract.Ca
 }
 
 func (q decision) cancelKey(project, key string) (contract.Cancellation, error) {
-	if !keyPattern.MatchString(key) {
+	if !contract.ValidSubmissionKey(key) {
 		return contract.Cancellation{}, &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
 	}
 	if project == "" {

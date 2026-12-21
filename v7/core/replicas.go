@@ -137,7 +137,7 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 			return out, err
 		}
 		a := foldSubmission(contract.SubmitRequest{Spec: spec, Replicas: !request.Queued, QueueReplicas: request.Queued})
-		s, err := prepare(a.submitted)
+		s, err := a.submitted.PrepareJob()
 		if err := validateReplicas(s, contract.ValidationErrors(a.foldErr, a.keyErr, err)); err != nil {
 			return out, err
 		}

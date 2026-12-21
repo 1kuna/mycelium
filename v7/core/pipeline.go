@@ -526,7 +526,7 @@ func (d decision) checkPipelineSettlement(r contract.PipelineSettlement) error {
 	// Mapped outputs are explicit files. Optional additional folders or
 	// globs have already been checked by the worker's normal collector.
 	for name := range j.Spec.Outputs {
-		if pipelineInputName(name) {
+		if contract.PipelineInputName(name) {
 			if _, ok := r.Outputs[name]; !ok {
 				return pipelineField("outputs", "missing declared task output "+name)
 			}

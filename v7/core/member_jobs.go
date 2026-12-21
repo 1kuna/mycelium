@@ -731,7 +731,7 @@ func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest)
 
 func (m *Member) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
 	if r.Spec.Pipeline != nil && !m.exec.returned {
-		return contract.Job{}, apiErr(400, "pipeline_unavailable", "resident pipelines require a single-writer queue authority")
+		return contract.Job{}, apiErr(400, "pipeline_unavailable", pipelineRestriction)
 	}
 	req := command.Request{Op: command.Submit}
 	switch {

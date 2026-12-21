@@ -39,6 +39,9 @@ func (m *Member) View(ctx context.Context) (out contract.View, err error) {
 		q.heardFrom(contact)
 		q.mu.Lock()
 		out, err = q.view(q.clock.Now(), v.Root().Sequence)
+		if !m.exec.returned {
+			out.PipelineRestriction = pipelineRestriction
+		}
 		return err
 	})
 	return out, err

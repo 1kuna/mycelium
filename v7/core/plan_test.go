@@ -146,7 +146,7 @@ func TestPortableTrialRetryAfterRestart(t *testing.T) {
 	s.Reference = contract.FileManifest{"result": ref(1)}
 	s.SubmissionKey = "one-trial"
 	s.Trial = &contract.TrialIdentity{Scope: ref(3).SHA256, Revision: ref(2).SHA256}
-	if validate(s) == nil {
+	if s.ValidateJob() == nil {
 		t.Fatal("accepted an unpinned trial")
 	}
 	v, err := cpuVariants(s, nil)

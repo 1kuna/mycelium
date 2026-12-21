@@ -349,7 +349,7 @@ func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.Se
 		if err := decode(&key); err != nil {
 			return nil, err
 		}
-		if key.Project == "" || !keyPattern.MatchString(key.Key) {
+		if key.Project == "" || !contract.ValidSubmissionKey(key.Key) {
 			return nil, command.ErrFormat
 		}
 		a.value = store.Submission{Project: key.Project, Key: key.Key}
