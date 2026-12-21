@@ -20,6 +20,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/localfs"
 )
@@ -119,8 +120,11 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		return out, err
 	}
 	var findings []error
+	if l.Class == "eval" && len(l.Sidecars) == 1 && l.Source != nil && len(l.Inputs) != 0 {
+		out.Eval = &contract.EvalInputs{Source: *l.Source, Files: l.Inputs}
+	}
 	if l.Pin != nil {
-		n, err := s.stagePin(ctx, dir, l)
+		n, err := s.stagePin(ctx, dir, l, &out)
 		out.Bytes += n
 		if err != nil {
 			return out, err
@@ -166,8 +170,10 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 }
 
 // Verify the entire launch and locate the optional source before writing
-// any work file. Merge inputs on a second pass without retaining the dictionary.
-func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (uint64, error) {
+// any work file. Only a frozen eval sidecar needs a dictionary for its
+// launcher receipt. Keep that exception within one submission's metadata
+// budget. Larger merged jobs still stream and run without a receipt.
+func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, out *contract.Staged) (uint64, error) {
 	if l.Pin.Ref != l.Ref || len(l.Inputs) != 0 || l.Source != nil {
 		return 0, launch.ErrInvalid
 	}
@@ -177,9 +183,15 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (u
 	}
 	defer pin.Close()
 	var source *contract.FileRef
+	var inputs contract.FileManifest
+	if l.Class == "eval" && len(l.Sidecars) == 1 && l.Pin.Bytes <= command.MaxRecord {
+		inputs = make(contract.FileManifest)
+	}
 	_, err = launch.Read(pin, *l.Pin, func(name string, ref contract.FileRef) error {
 		if name == contract.SourceBundle {
 			source = &ref
+		} else if inputs != nil {
+			inputs[name] = ref
 		}
 		return ctx.Err()
 	})
@@ -191,6 +203,9 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch) (u
 		total, err = s.stageSource(ctx, *source, dir)
 		if err != nil {
 			return total, nameInput(fmt.Sprintf("source bundle %s", source.SHA256), err)
+		}
+		if len(inputs) != 0 {
+			out.Eval = &contract.EvalInputs{LaunchSHA256: l.Pin.Digest, Source: *source, Files: inputs}
 		}
 	}
 	_, err = launch.Read(pin, *l.Pin, func(dest string, ref contract.FileRef) error {

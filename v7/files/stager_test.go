@@ -252,8 +252,8 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		t.Fatalf("reserved manifest needs an actionable name: %v", err)
 	}
 	work := t.TempDir()
-	if _, err := s.Stage(ctx, launch, work); err != nil {
-		t.Fatal(err)
+	if staged, err := s.Stage(ctx, launch, work); err != nil || staged.Eval != nil {
+		t.Fatalf("ordinary stage: eval %v, err %v", staged.Eval, err)
 	}
 	if b, _ := os.ReadFile(work + "/data/in.csv"); string(b) != "a,b\n" {
 		t.Fatalf("input %q", b)
@@ -279,7 +279,8 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	}
 
 	t.Run("pinned overrides and dependencies", func(t *testing.T) {
-		desc := manifest.Header{Launch: contract.Launch{Ref: contract.AttemptRef{Job: "job", Attempt: 1}}}
+		desc := manifest.Header{Launch: contract.Launch{Ref: contract.AttemptRef{Job: "job", Attempt: 1},
+			Class: "eval", Sidecars: []contract.Sidecar{{Name: "engine"}}}}
 		var records bytes.Buffer
 		add := func(group int, name string, ref contract.FileRef) {
 			if err := desc.Files[group].Add(int64(len(name)), sha256.Sum256([]byte(name)), ref); err != nil {
@@ -305,8 +306,11 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		l := desc.Launch
 		l.Pin, l.InputFile = &version, file
 		dir := t.TempDir()
-		if _, err := s.Stage(ctx, l, dir); err != nil {
-			t.Fatal(err)
+		staged, err := s.Stage(ctx, l, dir)
+		eval := staged.Eval
+		if err != nil || eval == nil || eval.Source != *launch.Source || eval.LaunchSHA256 != version.Digest ||
+			len(eval.Files) != 2 || eval.Files["cfg.json"] != refOf([]byte("piece")) || eval.Files["data/in.csv"] != refOf([]byte("dependency")) {
+			t.Fatalf("witness did not use the final override and dependency: %+v, err %v", eval, err)
 		}
 		for name, want := range map[string]string{"cfg.json": "piece", "train.py": "print", "data/in.csv": "dependency"} {
 			if raw, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(raw) != want {

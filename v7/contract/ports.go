@@ -369,6 +369,7 @@ type Stager interface {
 type Staged struct {
 	Bytes uint64            // fetched to this machine for it (cache misses)
 	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
+	Eval  *EvalInputs       // source and resolved files for a frozen eval sidecar
 }
 
 // Sweeper evicts entries nobody is using until demand fits in the
@@ -432,6 +433,7 @@ type Runner interface {
 }
 
 type EvalInputs struct {
+	LaunchSHA256  string       `json:"launch_sha256,omitempty"` // verified launch pin on a replicated queue
 	Machine       string       `json:"machine"`
 	SessionSHA256 string       `json:"session_sha256"`
 	Inventory     string       `json:"inventory"`

@@ -434,6 +434,41 @@ def _match(field: str, actual: Any, expected: Any) -> None:
         raise ValueError(f"launch mismatch: {field}")
 
 
+def _custody_launch(directory, custody, allocation):
+    """Read the worker's inline launch or the verified header of its pin."""
+    launch = custody["launch"]
+    ref = dict(id=allocation["job"], attempt=allocation["attempt"])
+    _match("custody.ref", custody["ref"], ref)
+    _match("custody.session", custody["session"], allocation["session"])
+    _match("custody.launch.ref", launch["ref"], ref)
+    pin = custody.get("pin")
+    if pin is not None:
+        _match("pin.ref", pin["ref"], ref)
+        # v7/internal/launch hashes the length and header. The worker
+        # verifies and merges the file ranges committed by that header.
+        if not re.fullmatch("[0-9a-f]{64}", pin["digest"]):
+            raise ValueError("invalid launch pin")
+        path = Path(directory).parent / "launches" / pin["digest"]
+        with path.open("rb") as stream:
+            _match("pin.bytes", os.fstat(stream.fileno()).st_size, pin["bytes"])
+            prefix = stream.read(4)
+            size = int.from_bytes(prefix, "big")
+            if len(prefix) != 4 or not 0 < size <= (2 << 20) or size + 4 > pin["bytes"]:
+                raise ValueError("invalid launch header")
+            data = stream.read(size)
+        _match("pin.digest", hashlib.sha256(prefix + data).hexdigest(), pin["digest"])
+        header = _parse(data)
+        _match("pin.machine", header["Machine"], allocation["machine"])
+        _match("pin.session", header["Session"], allocation["session"])
+        launch = header["Launch"]
+        _match("pin.launch.ref", launch["ref"], ref)
+    _match("custody.project", launch["project"], allocation["project"])
+    _match("custody.class", launch["class"], "eval")
+    _match("custody.devices", launch.get("devices", []), allocation["devices"])
+    _match("custody.isolation", launch["variant"].get("isolation"), "sandboxed")
+    return launch
+
+
 def _verify_launch(launch: dict, allocation: dict, hardware: dict, candidate: dict, manifest: dict,
                    *, grid=False) -> None:
     if "sidecar" not in launch:
@@ -463,11 +498,15 @@ def _verify_launch(launch: dict, allocation: dict, hardware: dict, candidate: di
         if (name not in ("engine/archive", "relay.key")
                 and not re.fullmatch(r"(target|draft)/[\w.-]+\.gguf", name, re.ASCII | re.I)):
             raise ValueError(f"unexpected staged artifact: {name}")
+    selected = {"engine/archive", "relay.key"}
     for role, source in _sources(manifest, candidate).items():
         for part in source["files"]:
             path = role + "/" + part["name"]
+            selected.add(path)
             for field in ("size_bytes", "sha256"):
                 _match(f"{path}.{field}", files.get(path, {}).get(field), part[field])
+    if grid and files.keys() != selected:
+        raise ValueError("staged artifacts differ from the selected recipe")
     _positive(sidecar, "port")
     argv = sidecar["argv"]
     offset = 0
@@ -758,17 +797,10 @@ class QualificationStore:
         hardware, observation = self._execution_class(allocation, classes)
         custody_path = Path(custody_dir) / f"{job_id}-{job['attempt']}.json"
         custody = _parse(custody_path.read_bytes())
-        launch = custody["launch"]
+        launch = _custody_launch(custody_dir, custody, allocation)
         ref = dict(id=job_id, attempt=job["attempt"])
         supervisor = custody.get("custody") or {}
-        _match("custody.ref", custody["ref"], ref)
-        _match("custody.session", custody["session"], allocation["session"])
         _match("custody.supervisor.ref", supervisor.get("ref"), ref)
-        _match("custody.launch.ref", launch["ref"], ref)
-        _match("custody.project", launch["project"], allocation["project"])
-        _match("custody.class", launch["class"], "eval")
-        _match("custody.devices", launch["devices"], allocation["devices"])
-        _match("custody.isolation", launch["variant"].get("isolation"), "sandboxed")
         if not custody.get("started_at") or custody.get("released") or custody.get("result"):
             raise ValueError("worker custody is no longer running")
         if supervisor.get("eval") is not True:
@@ -780,14 +812,18 @@ class QualificationStore:
             raise ValueError("missing independent launcher receipt") from exc
         _match("supervisor", sidecar["leader"], supervisor["leader"])
         _match("cores", sidecar["cores"], launch["cores"])
-        _match("source", sidecar["source"], launch.get("source"))
-        _match("staged artifacts", sidecar["files"], launch.get("inputs"))
+        if custody.get("pin") is not None:
+            _match("launcher pin", sidecar.get("launch_sha256"), custody["pin"]["digest"])
+        else:
+            _match("source", sidecar["source"], launch.get("source"))
+            _match("staged artifacts", sidecar["files"], launch.get("inputs"))
         observation.update(allocation=allocation, sidecar=sidecar)
         _verify_launch(observation, allocation, hardware, candidate, manifest)
         yield job, observation, custody
         current = self.client.get(job_id)
         after = _parse(custody_path.read_bytes())
-        if (current["state"] != "running" or _allocation(current) != allocation
+        if (current["state"] != "running" or _allocation(current) != allocation or after.get("ref") != ref
+                or after.get("pin") != custody.get("pin") or after.get("launch") != custody["launch"]
                 or after.get("custody") != supervisor or after["session"] != allocation["session"]
                 or after.get("released") or after.get("result") or _parse(path.read_bytes()) != sidecar):
             raise ValueError("attempt changed during observation")

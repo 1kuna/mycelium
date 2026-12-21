@@ -402,6 +402,13 @@ class QualificationTests(unittest.TestCase):
                 self.observe()
         self.assertEqual(self.store.generation, 0)
 
+    def test_grid_refuses_a_spare_shard_outside_the_selected_recipe(self):
+        for i, name in enumerate(("target/Extra.gguf", "draft/Other.gguf", "TARGET/Extra.GGUF")):
+            self.job_id = f"extra-{i}"
+            with self.subTest(name=name), patch.dict(self.files, {name: "e" * 64}), self.assertRaisesRegex(
+                    ValueError, "staged artifact"):
+                self.grid_recipe(self.job_id)
+
     def test_staging_only_receipts_cannot_survive_upgrade_as_passes(self):
         from mycelium.qualification import digest
 
@@ -468,6 +475,40 @@ class QualificationTests(unittest.TestCase):
         self.accept()
         with self.assertRaisesRegex(ValueError, "independent launch"):
             self.store.record(self.manifest, self.hardware, self.job_id)
+
+    def test_pinned_witness_binds_the_header_and_launcher_to_one_attempt(self):
+        import hashlib
+
+        self.root = self.root / "custody"
+        self.root.mkdir()
+        with patch.object(self, "capture"):
+            self.observe()
+        path = self.root / f"{self.job_id}-1.json"
+        receipt = self.root / self.job_id / ".myce-eval.json"
+        record = json.loads(path.read_bytes())
+        launch = record.pop("launch")
+        launch.pop("inputs")
+        launch.pop("source")
+        raw = json.dumps(dict(Machine="worker", Session="session", Launch=launch)).encode()
+        header = len(raw).to_bytes(4, "big") + raw
+        sha = hashlib.sha256(header).hexdigest()
+        pins = self.root.parent / "launches"
+        pins.mkdir()
+        pin = pins / sha
+        pin.write_bytes(header)
+        record.update(pin=dict(ref=record["ref"], digest=sha, bytes=len(header)), launch=dict(ref=record["ref"]))
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "launcher pin"):
+            self.capture()
+        sidecar = json.loads(receipt.read_bytes())
+        receipt.write_text(json.dumps(dict(sidecar, launch_sha256=sha)))
+        self.capture()
+        pin.write_bytes(header.replace(b"worker", b"other!"))
+        with self.assertRaisesRegex(ValueError, "pin.digest"):
+            self.capture()
+        pin.write_bytes(header[:-1])
+        with self.assertRaisesRegex(ValueError, "pin.bytes"):
+            self.capture()
 
     def test_gguf_refuses_fake_backend(self):
         from mycelium.qualification_gguf import check_suite

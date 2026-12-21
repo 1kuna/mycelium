@@ -66,6 +66,7 @@ class ApprovedServingTests(unittest.TestCase):
                 "mycelium.qualification_run._aggregate", slower_shared_turns):
             self.wide = self.fixture.grid_recipe("wide", peak_bytes=2 << 30)
         self.fixture.candidate.update(slots=1, draft=None)
+        del self.fixture.files["draft/Draft-BF16.gguf"]
         self.fixture.job_id = "narrow-eval"
 
         def slower_cold_load(manifest, candidate, hardware, policy, rounds):

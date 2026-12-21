@@ -16,9 +16,9 @@ from threading import Event
 
 from .client import Client
 from .performance import summarize
-from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _artifact_pins, _canonical, _design_cells,
-                            _execution, _fields, _match, _memory_fields, _memory_needs, _parse, _positive, _queue_peaks,
-                            _verify_launch, digest, parse_manifest, sidecar_command)
+from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _artifact_pins, _canonical, _custody_launch,
+                            _design_cells, _execution, _fields, _match, _memory_fields, _memory_needs, _parse, _positive,
+                            _queue_peaks, _verify_launch, digest, parse_manifest, sidecar_command)
 from .qualification_gguf import Engine, check_counts, check_phases, check_suite, micros
 
 
@@ -273,11 +273,9 @@ def _competitor(store, job, spec, plan):
                       session=job["session"], project=job["spec"]["project"], devices=[])
     path = Path(plan["custody"]) / f"{job['id']}-{job['attempt']}.json"
     custody = _parse(path.read_bytes())
-    launch = custody["launch"]
+    launch = _custody_launch(plan["custody"], custody, allocation)
     if (job["state"] != "running" or job["machine"] != plan["machine"]
-            or launch["command"] != spec["run"]["command"] or launch["class"] != "eval"
-            or custody["session"] != job["session"] or custody.get("released") or custody.get("result")
-            or custody["ref"] != dict(id=job["id"], attempt=job["attempt"])):
+            or launch["command"] != spec["run"]["command"] or custody.get("released") or custody.get("result")):
         raise ValueError("wrong competing job")
     yield dict(allocation=allocation, command=digest(launch["command"])), custody
     if store.client.get(job["id"])["state"] != "running" or _parse(path.read_bytes()) != custody:

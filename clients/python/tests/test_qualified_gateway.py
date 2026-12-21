@@ -68,8 +68,9 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
 
     def write_artifacts(self):
         blobs = {}
-        for value in ("archive", "lock", *(p.split("/")[-1] for p in self.fixture.fixture.files
-                                           if p.startswith(("target/", "draft/")))):
+        manifest = self.fixture.fixture.manifest
+        sources = [manifest["target"]["reference"], *manifest["draft_sources"]]
+        for value in ("archive", "lock", *(part["name"] for src in sources for part in src["files"])):
             path = self.artifacts.parent / (digest(value) + ".blob")
             path.write_text(json.dumps(value))
             blobs[digest(value)] = path.name

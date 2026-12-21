@@ -26,6 +26,9 @@ myce dev --workers 2 -- env MYCE_TEST_SERVING=1 "$TEST_PYTHON" -m unittest test_
 
 Run the operator on the measured worker with the `qualification` extra,
 access to its private custody directory, and a queue client environment.
+On a replicated queue it also reads the matching header in the adjacent
+`launches` directory. Keep both directories private to the worker and
+operator. The launcher binds its verified file list to that exact header.
 
 ```sh
 python -m mycelium.qualification run manifest.json --plan plan.json --store records --scope team
