@@ -1131,6 +1131,11 @@ class QualificationStore:
                 if record["receipt"]["policy"]["compute"]:
                     choices[0]["host_costs"].append(_serving_cost(record, context, concurrency, competitor=True))
             return choices
+        # The scope binds this ID to one target across every approved recipe.
+        native = next(iter(recipes.values()))["manifest"]["target"]["native_window"]
+        if context > native:
+            raise Refusal(409, "context_capacity", "requested context exceeds the native limit",
+                          native_context=native, max_context=max_context)
         if not max_context or max_context < context or max_slots < concurrency:
             raise Refusal(409, "no_qualified_recipe", "approve a launchable recipe covering this context and occupancy",
                           max_context=max_context, available=max_slots)

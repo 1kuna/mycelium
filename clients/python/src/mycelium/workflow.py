@@ -204,9 +204,14 @@ async def complete(client, payload, workflow=None, *, lease=None):
                 yield reply
                 return
             if reply.status == 409:
+                error = (await reply.json()).get("error", {}) if reply.content_type == "application/json" else {}
+                if error.get("code") in {"context_capacity", "no_qualified_recipe"}:
+                    maximum = error.get("max_context")
+                    if type(maximum) is int and maximum > 0:
+                        raise ValueError(f"Use an approved context of at most {maximum} tokens.")
+                    raise ValueError("No approved recipe covers the requested context.")
                 if workflow is not None:
-                    if (reply.content_type == "application/json"
-                            and (await reply.json())["error"]["code"] == "workflow_conflict"):
+                    if error.get("code") == "workflow_conflict":
                         raise ValueError("Another workflow holds the required capacity. Retry after it closes.")
                     raise ValueError("Workflow or qualification changed. Start a fresh batch.")
                 raise ValueError("Allocation changed. Retry to refresh readiness.")

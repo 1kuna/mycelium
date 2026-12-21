@@ -176,8 +176,11 @@ approved window on a cold start.
 An unknown exact model returns HTTP 404 `model_not_found`. HTTP 422
 `unsupported_feature` can mean the requested combination lacks a tested
 recipe. Qualify a workload that exercises those features together. A context
-above the approved window returns HTTP 422 `context_too_large` with
-`max_context`. Unavailable proof or placement returns an error without
+above the model's native window returns HTTP 409 `context_capacity` with
+`native_context`. A window the model supports but no approved recipe covers
+returns HTTP 409 `no_qualified_recipe`. Both give the largest approved
+`max_context`. A prompt or output limit that exceeds the requested context
+returns HTTP 422 `context_overflow`. Unavailable proof or placement returns an error without
 substituting another model.
 
 Send `Prefer: wait=5` to let the gateway wait up to five seconds for

@@ -27,6 +27,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.rows = [self.row]
         self.calls = []
         self.status = 200
+        self.conflict = None
         self.reply_model = None
         self.leases = []
         self.lease_seconds = 120
@@ -68,6 +69,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 if len(self.scope_ids) == 1:
                     return web.Response(status=503, headers={"Retry-After": "1", "X-Mycelium-Admission": "waiting"})
             self.calls.append((request.headers.get("X-Mycelium-Resident-Only"), payload))
+            if self.status == 409 and self.conflict:
+                return web.json_response({"error": self.conflict}, status=409)
             if self.status != 200:
                 return web.Response(status=self.status, headers={"Location": "/redirect"})
             if payload.get("stream"):
@@ -575,6 +578,14 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     async with scope.chat(messages, context=262144):
                         self.fail("uncertain delivery")
                 self.assertEqual(len(self.calls), 2)
+                # The gateway's approved set can change after discovery.
+                self.status = 409
+                for code in ("no_qualified_recipe", "context_capacity"):
+                    self.conflict = dict(code=code, max_context=8192)
+                    with self.assertRaisesRegex(ValueError, "8192 tokens"):
+                        async with scope.chat(messages, context=262144):
+                            self.fail("exceeded the approved window")
+                self.assertEqual(len(self.calls), 4)
                 deferred = scope.chat(messages, context=262144)
             self.assertEqual(self.leases, ["POST", "DELETE"])
             with self.assertRaisesRegex(RuntimeError, "closed or expired"):
@@ -584,7 +595,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, "expired"):
                     async with deferred:
                         self.fail("request crossed into a new workflow")
-            self.assertEqual(len(self.calls), 2)
+            self.assertEqual(len(self.calls), 4)
 
     async def test_workflow_shares_only_inflight_discovery(self):
         from mycelium.workflow import Workflow

@@ -690,15 +690,8 @@ class QualifiedGateway:
         if loaded and not self.store.has_alternative(self.scope, model, loaded):
             return
         warm = self.busy_finish(compatible, turn) if occupied else None
-        try:
-            routes = await self.load_routes(model, context, turn=turn, occupied=occupied,
-                                            finish_by=warm["high_us"] if warm else None)
-        except Refusal as exc:
-            limit = exc.details.get("max_context", 0)
-            if exc.details["code"] == "no_qualified_recipe" and 0 < limit < context:
-                raise Refusal(422, "context_too_large", "requested context exceeds the approved window",
-                              max_context=limit) from None
-            raise
+        routes = await self.load_routes(model, context, turn=turn, occupied=occupied,
+                                        finish_by=warm["high_us"] if warm else None)
         if warm:
             routes = [r for r in routes if beats_resident(r, warm)]
             if not routes:

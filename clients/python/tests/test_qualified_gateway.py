@@ -533,7 +533,13 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         async with self.server() as (gateway, http):
             self.assertEqual((await self.chat(http, headers={})).status, 401)
             self.assertEqual((await self.chat(http, model="chat")).status, 404)
-            self.assertEqual((await self.chat(http, context=272001)).status, 422)
+            for window, code in ((272001, "no_qualified_recipe"), (1048576, "no_qualified_recipe"),
+                                 (1048577, "context_capacity")):
+                response = await self.chat(http, context=window)
+                reason = (await response.json())["error"]
+                self.assertEqual((response.status, reason["code"], reason["max_context"]), (409, code, 272000))
+                if code == "context_capacity":
+                    self.assertEqual(reason["native_context"], 1048576)
             self.assertEqual((await self.chat(http, headers=dict(AUTH, **{"X-Mycelium-Resident-Only": "old"}))).status,
                              409)
             self.assertEqual(self.submissions, [])
