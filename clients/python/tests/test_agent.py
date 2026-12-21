@@ -363,6 +363,56 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([level["description"] for level in model["supported_reasoning_levels"]],
                              [effort.title() for effort in agent.EFFORTS])
 
+    def install_caller(self, home, port, key):
+        path = home / ".config/mycelium/caller.json"
+        path.parent.mkdir(parents=True)
+        shutil.copyfile(self.root / "root.pem", path.parent / "gateway.pem")
+        path.write_text(json.dumps(dict(origin=f"https://localhost:{port}/", cert="gateway.pem", key=str(key))))
+        path.chmod(0o600)
+        return path
+
+    @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL")
+    async def test_installed_workflow_uses_only_private_caller_access(self):
+        from unittest.mock import patch
+        from aiohttp.test_utils import TestServer
+        from mycelium.workflow import Workflow, caller_access
+        from test_serving import certificates
+
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(await asyncio.to_thread(certificates, self.root), self.root / "localhost.key")
+        server = TestServer(self.gateway)
+        await server.start_server(ssl=tls)
+        self.addAsyncCleanup(server.close)
+        key = self.root / "caller.token"
+        key.write_text("fixture-caller\n")
+        model = self.row["model"]
+        with patch.object(Path, "home", return_value=self.root), patch.dict(os.environ, MYCE_TOKEN="queue-only"):
+            with self.assertRaisesRegex(ValueError, "caller.json"):
+                Workflow.from_installed(model)
+            path = self.install_caller(self.root, server.port, key)
+            key.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "private"):
+                Workflow.from_installed(model)
+            key.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "together"):
+                caller_access("https://other.invalid")
+            async with Workflow.from_installed(model) as scope:
+                async with scope.chat([dict(role="user", content="public")], context=1024) as response:
+                    self.assertEqual(response.status, 200)
+            self.assertEqual(self.leases, ["POST", "DELETE"])
+            self.assertEqual(len(self.calls), 1)
+            settings = json.loads(path.read_text())
+            for origin in ("http://example.org", "https://user:secret@example.org", "https://example.org/path",
+                           "https://example.org:secret", "https://example.org/?secret"):
+                path.write_text(json.dumps(dict(settings, origin=origin)))
+                with self.assertRaisesRegex(ValueError, "HTTPS origin") as error:
+                    Workflow.from_installed(model)
+                self.assertNotIn("secret", str(error.exception))
+            path.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "private"):
+                Workflow.from_installed(model)
+            self.assertEqual(self.leases, ["POST", "DELETE"])
+
     @unittest.skipUnless(shutil.which("codex") and shutil.which("openssl"), "requires Codex CLI and OpenSSL")
     async def test_batch_matches_native_permissions(self):
         from aiohttp.test_utils import TestServer
@@ -387,6 +437,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.close)
         key = root / "caller.key"
         key.write_text("fixture-caller")
+        key.chmod(0o600)
         launch = [sys.executable, "-m", "mycelium.agent", "--origin", f"https://localhost:{server.port}",
                   "--cert", root / "root.pem", "--key", key, "--batch", "test"]
         strict = 'sandbox_mode="read-only"\napproval_policy="never"\n'
@@ -434,13 +485,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     model, context = "local/Other", 64000
                     self.row.update(model=model, context=context, on_demand=True, state="not_loaded")
                     flags = ["--model", model, "--context", str(context)]
+                    # No credentials on the command line for a configured agent.
+                    self.install_caller(home, server.port, key)
                 if case in {"trusted", "explicit"}:
                     probe = 'test -z "$MYCE_SESSION_KEY$CALLER_KEY_FILE" && test ! -e "$CODEX_HOME/session"'
                     function = dict(name="exec_command", arguments=json.dumps(dict(cmd=probe)))
                     stream(dict(tool_calls=[dict(index=0, id="probe", function=function)]), "tool_calls")
                 stream(dict(content="ok"), "stop")
                 self.calls.clear()
-                events = await run(launch + flags)
+                cmd = [sys.executable, "-m", "mycelium.agent", "--batch", "test"] if case == "explicit" else launch
+                events = await run(cmd + flags)
                 self.assertIn("turn.completed", events)
                 if case in {"trusted", "explicit"}:
                     commands = [event["item"] for event in map(json.loads, events.splitlines())

@@ -1,16 +1,57 @@
 """Keep a shared chat model resident across an async workflow's dispatches."""
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import json
 from math import ceil
+from pathlib import Path
+import ssl
 
 import aiohttp
 from aiohttp import ClientError, web
+from yarl import URL
 
+from .installed import _private
 from .serving import ADMISSION_HEADER, REQUEST_SECONDS, WORKFLOW_HEADER
+
+
+def caller_access(origin=None, cert=None, key=None):
+    """Read one complete caller identity, separate from queue and operator access."""
+    installed = origin is None and cert is None and key is None
+    if installed:
+        config = Path.home() / ".config/mycelium/caller.json"
+        try:
+            settings = json.loads(_private(config))
+        except FileNotFoundError:
+            raise ValueError("Configure ~/.config/mycelium/caller.json or supply the gateway explicitly.") from None
+        if (not isinstance(settings, dict) or set(settings) != {"origin", "cert", "key"}
+                or not all(isinstance(v, str) and v.strip() for v in settings.values())):
+            raise ValueError("Expected origin, cert and key file settings in caller.json.")
+        origin = settings["origin"]
+        cert = config.parent / settings["cert"]
+        key = config.parent / settings["key"]
+    elif not (origin and cert and key):
+        raise ValueError("Supply --origin, --cert and --key together.")
+    try:
+        url = URL(origin)
+        if url.scheme != "https" or not url.host or url != url.origin():
+            raise ValueError
+    except ValueError:
+        raise ValueError("Supply the gateway HTTPS origin without a path or credentials.") from None
+    tls = ssl.create_default_context(cafile=str(cert))
+    bearer = (_private(key) if installed else key.read_text()).strip()
+    if not bearer or any(c.isspace() for c in bearer):
+        raise ValueError("Expected a single gateway caller token in the key file.")
+    return url.origin(), tls, key, bearer
 
 
 class Workflow:
     """Share a model across independent aiohttp turns and external clients."""
+
+    @classmethod
+    def from_installed(cls, model):
+        """Open a workflow using the coordinator's private gateway caller files."""
+        origin, tls, _, bearer = caller_access()
+        return cls.open(str(origin) + "/v1", bearer, model, ssl=tls)
 
     @classmethod
     @asynccontextmanager

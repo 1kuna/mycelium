@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import secrets
 import shutil
-import ssl
 import sys
 import tempfile
 from uuid import uuid4
@@ -16,10 +15,9 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import web
 import tomli_w
-from yarl import URL
 
 from .serving import REQUEST_SECONDS, unavailable
-from .workflow import Workflow, complete, deployment
+from .workflow import Workflow, caller_access, complete, deployment
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -380,12 +378,10 @@ def configure(home, source, servers, address, auth_file, model=MODEL, context=CO
 
 
 async def launch(args, home):
-    origin = URL(args.origin)
-    if origin.scheme != "https" or not origin.host or origin != origin.origin():
-        raise SystemExit("Supply the gateway HTTPS origin without a path or credentials.")
-    key = args.key.resolve(strict=True)
-    tls = ssl.create_default_context(cafile=str(args.cert))
-    bearer = key.read_text().strip()
+    try:
+        origin, tls, key, bearer = caller_access(args.origin, args.cert, args.key)
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error)) from None
     headers = {"Authorization": "Bearer " + bearer}
     token = secrets.token_urlsafe()
     async with (
@@ -415,9 +411,10 @@ async def launch(args, home):
             await web.TCPSite(runner, "127.0.0.1", 0).start()
             address = f"http://127.0.0.1:{runner.addresses[0][1]}/v1"
             source = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
+            private = {str(key), str(key.resolve()), bearer}
             env = {name: value for name, value in os.environ.items()
                    if not name.startswith(("OPENAI_", "CODEX_API_KEY", "CODEX_AUTH_", "ANTHROPIC_"))
-                   and value not in (str(args.key), str(key), bearer)}
+                   and value not in private}
             env["CODEX_HOME"] = str(home)
             # Codex may restart its auth command without inherited descriptors.
             # Only the loopback token goes in the private, session-lifetime file.
@@ -443,9 +440,10 @@ def main():
         print("model-status-v1")
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--origin", required=True)
-    parser.add_argument("--cert", required=True, type=Path)
-    parser.add_argument("--key", required=True, type=Path)
+    parser.add_argument("--origin", help="Gateway HTTPS origin. Omit all three access flags "
+                                         "to use ~/.config/mycelium/caller.json")
+    parser.add_argument("--cert", type=Path)
+    parser.add_argument("--key", type=Path)
     parser.add_argument("-m", "--model", default=MODEL, help="Exact gateway model alias")
     parser.add_argument("--context", type=int, default=CONTEXT, help="Context length in tokens")
     parser.add_argument("-c", "--config", type=effort_override, metavar="model_reasoning_effort=LEVEL")

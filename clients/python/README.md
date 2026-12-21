@@ -9,6 +9,9 @@ python -m pip install 'mycelium-client[yaml] @ git+https://github.com/OWNER/myce
 
 For an authenticated OpenAI-compatible endpoint, install
 `'./clients/python[serving]'` and follow the [chat gateway guide](../../docs/services.md#chat-gateway).
+After [configuring caller access](../../docs/services.md#configure-a-caller-once),
+use `async with Workflow.from_installed(model) as scope` across your dispatches.
+
 Run the serving tests from the repository root with Go, the serving and qualification extras and
 `myce` from this revision on your PATH. Set `TEST_PYTHON` to the absolute
 interpreter path in the test environment. On macOS run from an unactivated

@@ -9,9 +9,11 @@ Give Mycelium a command and its real requirements. Mycelium chooses the machine,
 
 ## Ask a shared local model
 
+With [caller access](https://github.com/1kuna/mycelium/blob/main/docs/services.md#configure-a-caller-once) configured, run `python -m mycelium.agent --model NAME --context TOKENS` or use `async with Workflow.from_installed(model) as scope`. Keep `~/.config/mycelium/caller.json` and its token outside the project and job inputs.
+
 On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat), use the gateway HTTPS origin plus `/v1` as your OpenAI base URL and the caller bearer as your API key. Discover aliases with `GET /v1/models`. Send independent prompts as separate `POST /v1/chat/completions` requests. They can arrive together and share a model load. On a v7 gateway, retry HTTP 503 `not_ready` after `Retry-After` seconds.
 
-In v8, send `context` with the total token window or launch `python -m mycelium.agent` with `--model NAME --context TOKENS`. Include room for tools and replies. On an on-demand gateway, `--batch 'TASK'` runs Codex and its local subagents under one workflow, waits for admission and closes the workflow on exit. Interactive chat stays warm for the gateway's idle window. Direct clients can send `Prefer: wait=60` to hold their place while the gateway checks for free slots and newly available cards. Retry a 503 only when `X-Mycelium-Admission: waiting` confirms the gateway has yet to dispatch the turn.
+In v8, send `context` with the total token window including tools and replies. On an on-demand gateway, `--batch 'TASK'` runs Codex and its local subagents under one workflow, waits for admission and closes the workflow on exit. Interactive chat stays warm for the gateway's idle window. Direct clients can send `Prefer: wait=60` to hold their place while the gateway checks for free slots and newly available cards. Retry a 503 only when `X-Mycelium-Admission: waiting` confirms the gateway has yet to dispatch the turn.
 
 On HTTP 409 `context_capacity` (above native) or `no_qualified_recipe` (missing coverage), check `max_context` before changing the window. HTTP 422 `context_overflow` means the rendered request needs more room for the reply.
 

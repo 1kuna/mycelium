@@ -325,6 +325,37 @@ else can reclaim an idle engine sooner, but only once its last turn is at
 least ten minutes old, or its measured reload time if longer: an agent
 between turns is still using it. The next ordinary chat can reload it.
 
+### Configure a caller once
+
+An authorized coordinator can use one gateway for Codex and Python workflows.
+Save the operator's HTTPS origin and paths to the trust certificate and
+caller token in `~/.config/mycelium/caller.json` outside your project.
+
+```json
+{"origin":"https://gateway.example","cert":"gateway-ca.pem","key":"caller.token"}
+```
+
+Relative paths start in the directory containing `caller.json`. Keep the
+token in its own file. Set both the JSON and token files to mode `600`.
+Use a caller token for the intended project and model scope. Keep the
+queue credential and gateway signing key separate. These clients never
+search the project for credentials.
+
+```sh
+python -m mycelium.agent --model qwen4-35b-a3b --context 262144
+```
+
+The same setup works for short-lived workers in a Python workflow.
+
+```python
+from mycelium.workflow import Workflow
+
+async def answer(model, messages):
+    async with Workflow.from_installed(model) as scope:
+        async with scope.chat(messages, context=262144) as reply:
+            return await reply.json()
+```
+
 ### Shared inference for a workflow
 
 Open one scope per workflow and model alias. Keep it open across dispatches.
@@ -453,7 +484,9 @@ relay. A change in pool membership or relay connections invalidates the pin.
 
 On macOS or Linux, install Codex CLI (tested with 0.179.0) and the Python client with
 `python -m pip install './clients/python[agent]'` from this checkout.
-From an authorized project's root, start an interactive session:
+From an authorized project's root, start `python -m mycelium.agent` with
+[saved caller access](#configure-a-caller-once), or supply all three
+connection flags together for this session.
 
 ```sh
 python -m mycelium.agent --origin "$HTTPS_ORIGIN" \
