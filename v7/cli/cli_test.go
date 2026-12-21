@@ -1803,7 +1803,13 @@ test "$(readlink "${PATH##*:}/python3.12")" = "$(readlink "$(dirname "$0")/pytho
 	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(checker), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// A project-local environment can precede both external tools.
+	for _, name := range []string{"python3.12", "uv"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", strings.Join([]string{dir, bin, os.Getenv("PATH")}, string(os.PathListSeparator)))
 	t.Setenv("MYCE_TOKEN", "local-test-credential")
 	const lock = "version = 1\n[[package]]\nname='report'\nversion='1'\nsource={virtual='.'}\n"
 	const project = "[project]\nname='report'\nversion='1'\nrequires-python='>=3.12'\n"

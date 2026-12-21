@@ -552,8 +552,17 @@ func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
 		rel, err := filepath.Rel(root, real)
 		return err == nil && !filepath.IsLocal(rel)
 	}
-	uv, err := exec.LookPath("uv")
-	if err != nil || !outside(uv) {
+	bins := slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(p string) bool { return !outside(p) })
+	tool := func(name string) string {
+		for _, bin := range bins {
+			if file, err := exec.LookPath(filepath.Join(bin, name)); err == nil && outside(file) {
+				return file
+			}
+		}
+		return ""
+	}
+	uv := tool("uv")
+	if uv == "" {
 		return errors.New("checking uv.lock needs uv on PATH outside the project, or use uv run --frozen to request the committed lock as-is")
 	}
 	dir, err := os.MkdirTemp("", "myce-uv-check-")
@@ -566,11 +575,10 @@ func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
 			return err
 		}
 	}
-	bins := slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(p string) bool { return !outside(p) })
 	// uv skips virtual environments on PATH. Offer the caller's external
 	// base Python as a last candidate, without exposing its other tools or
 	// overriding uv's choice when another compatible Python is available.
-	if python, err := exec.LookPath("python" + e.Python); err == nil && outside(filepath.Dir(python)) {
+	if python := tool("python" + e.Python); python != "" {
 		base, err := filepath.EvalSymlinks(python)
 		if err == nil && base != python && outside(base) && os.Symlink(base, filepath.Join(dir, filepath.Base(python))) == nil {
 			bins = append(bins, dir)
