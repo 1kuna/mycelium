@@ -933,6 +933,7 @@ class Client:
 
     def run_command(self, args: Sequence[str], *,
                     mode: Literal["run", "resolve", "verified", "qualify"] = "run",
+                    summary: bool = False,
                     needs: Mapping[str, Any] | None = None,
                     inputs: Mapping[str, str | Path] | None = None, outputs: Sequence[str] = (),
                     references: Mapping[str, str | Path] | None = None,
@@ -943,8 +944,9 @@ class Client:
         """Run an argv from a clean Git root with the CLI's portable command rules.
 
         'resolve' returns discovery and placement without uploading files or
-        submitting. 'run' submits once. 'verified' requires prior reference
-        matches. Only 'qualify' permits repeating a safe fixture on untested
+        submitting. With summary=True, 'resolve' groups equivalent targets
+        and omits file lists and trial keys. 'run' submits once. 'verified'
+        requires prior reference matches. Only 'qualify' permits repeating a safe fixture on untested
         routes before submitting the verified job. references maps output
         names to local files and implies those outputs. A failed preview or
         comparison keeps the report in EntryPreparationError.receipt.
@@ -957,11 +959,15 @@ class Client:
             raise ValueError("run_command needs a nonempty argv and a sequence of output names")
         if mode not in ("run", "resolve", "verified", "qualify"):
             raise ValueError("mode must be run, resolve, verified or qualify")
+        if summary and mode != "resolve":
+            raise ValueError("summary is for mode='resolve'")
         if mode != "resolve" and wait and (outputs or references) and out is None:
             raise ValueError("run_command needs out=DIR to download outputs when wait=True")
         flags = ["--portable"]
         if mode == "resolve":
             flags += ["--resolve"]
+            if summary:
+                flags += ["--summary"]
         if mode == "qualify":
             flags += ["--qualify"]
         if mode in ("qualify", "verified"):

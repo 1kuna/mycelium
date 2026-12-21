@@ -605,7 +605,7 @@ func (c Comparison) Blocker(verifiedOnly bool) string {
 		return "output differed from the reference on this target, check the implementation or reference"
 	}
 	if verifiedOnly && !c.Matched {
-		return "no matching result on this target, run with --reference before requesting --verified"
+		return "no matching result on this target, use --qualify with --reference only for a repeatable test or run once with --reference"
 	}
 	return ""
 }

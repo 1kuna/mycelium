@@ -154,8 +154,13 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 			}
 		}
 		if !listed && len(variants) > 0 {
+			var lanes []string
+			for _, lane := range m.Inventory.ExecutionLanes() {
+				k := lane.Kind
+				lanes = append(lanes, k.OS+"/"+k.Arch+" ("+strings.Join(k.Platforms, ", ")+")")
+			}
 			report.Targets = append(report.Targets, ResolveTarget{Machine: m.ID, Target: concrete(variants[0].Target, m), Freshness: freshness(m),
-				Reason: "no variant for this machine's OS, architecture and devices"})
+				Reason: "no variant for " + strings.Join(lanes, " or ") + ", check the lock, required platform and native build"})
 		}
 	}
 	if report.TrialKeys {

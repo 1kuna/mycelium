@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -168,6 +169,63 @@ func showParity(report *env.PortabilityReport, project, work string, rows []cont
 
 func targetLabel(t contract.ExecutionTarget) string {
 	return cmpOr(t.OS, "*") + "/" + cmpOr(t.Arch, "*") + "/" + t.Platform
+}
+
+// Only group identical decisions. A different card, wait, cost or comparison
+// matters even when the machines offer the same platform.
+func printResolveSummary(s stdio, r *env.ResolveReport, discovery *author.Discovery) error {
+	type group struct {
+		Target     string   `json:"target"`
+		Machines   []string `json:"machines,omitempty"`
+		Devices    []string `json:"devices,omitempty"`
+		Eligible   bool     `json:"eligible"`
+		Freshness  string   `json:"freshness,omitempty"`
+		Comparison string   `json:"comparison,omitempty"`
+		Wait       string   `json:"resource_wait,omitempty"`
+		Reason     string   `json:"reason,omitempty"`
+		Cost       *float64 `json:"ready_cost_seconds,omitempty"`
+	}
+	groups := make(map[string]*group)
+	for _, t := range r.Targets {
+		g := group{Target: targetLabel(t.Target), Devices: t.Devices, Eligible: t.Eligible, Comparison: t.Comparison,
+			Wait: t.ResourceWait, Cost: t.ReadyCost}
+		if !t.Eligible || t.Reason != "eligible" {
+			g.Reason = t.Reason
+		}
+		if t.Freshness != "fresh" {
+			g.Freshness = t.Freshness
+		}
+		key, err := json.Marshal(g)
+		if err != nil {
+			return err
+		}
+		row := groups[string(key)]
+		if row == nil {
+			row = &g
+			groups[string(key)] = row
+		}
+		row.Machines = append(row.Machines, t.Machine)
+	}
+	result := struct {
+		Targets  []*group             `json:"targets"`
+		Findings []env.ResolveFinding `json:"findings,omitempty"`
+		Notes    []string             `json:"notes,omitempty"`
+	}{Targets: make([]*group, 0, len(groups)), Findings: r.Findings, Notes: r.Notes}
+	for _, key := range slices.Sorted(maps.Keys(groups)) {
+		row := groups[key]
+		slices.Sort(row.Machines)
+		result.Targets = append(result.Targets, row)
+	}
+	if len(groups) == 0 && len(r.Findings) == 0 {
+		result.Notes = append(result.Notes, "no targets reported, check available workers with myce status")
+	}
+	if discovery != nil && discovery.Inferred.Network {
+		result.Notes = append(result.Notes, "network use inferred, check --needs")
+	}
+	if discovery != nil && discovery.Inferred.Partial {
+		result.Notes = append(result.Notes, "partial dependency scan, omit --summary for discovery")
+	}
+	return printJSON(s.out, result)
 }
 
 // Keep qualification and preparation on the same host as the admission

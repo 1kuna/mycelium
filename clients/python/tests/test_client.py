@@ -807,6 +807,16 @@ else:
                 report = client.run_command(args, mode="resolve", **options)
                 self.assertTrue(report["reference_checked"])
                 self.assertEqual(report["discovery"]["observed"]["inputs"], ["number"])
+                preview = client.run_command(args, mode="resolve", summary=True, **options)
+                self.assertNotIn("discovery", preview)
+                self.assertTrue(any(t["eligible"] and t["machines"] and t["comparison"] == "unverified"
+                                    for t in preview["targets"]))
+                with self.assertRaises(EntryPreparationError) as blocked:
+                    client.run_command(args, mode="resolve", summary=True,
+                                       **{**options, "needs": {"host_memory_gb": 500}})
+                self.assertTrue(any("RAM" in t["reason"] for t in blocked.exception.receipt["targets"]))
+                with self.assertRaises(ValueError):
+                    client.run_command(args, mode="qualify", summary=True, **options)
                 self.assertEqual(client.list(project=project.name), [])
                 outcome = client.run_command(args, mode="qualify", key="example", timeout=60, out=home / "out", **options)
                 self.assertTrue(outcome.ok)

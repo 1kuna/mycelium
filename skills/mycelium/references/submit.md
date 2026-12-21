@@ -10,6 +10,12 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   same input, output and GPU requirements. This asks the queue about live
   targets without uploading the source archive, creating a job or running
   the command. The queue receives spec metadata, arguments and lock data.
+  Add `--summary` for a single JSON line grouping machines with the same
+  placement decision. Check `eligible`, `reason` and `resource_wait`.
+  An eligible route can still be waiting for resources. With a reference,
+  check `comparison` and any measured `ready_cost_seconds`. A missing cost
+  is unknown. Exit 1 means no eligible route when a report is present.
+  Omit `--summary` for file and tool discovery or individual trial details.
   Direct project executables are checked in the frozen archive. Linux ELF
   and thin macOS binaries narrow placement by OS and CPU architecture.
   A matching target still needs compatible libraries and drivers.

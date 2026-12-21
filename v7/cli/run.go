@@ -82,7 +82,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
 	idOnly := f.Bool("id-only", false, "print only the accepted job ID, ignore MYCE_NOTIFY and return")
 	waitFlag := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
-	summary := f.Bool("summary", false, "wait and report one outcome without streaming logs")
+	summary := f.Bool("summary", false, "wait for one outcome without logs, or group placement decisions with --resolve")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
 	f.Func("output", "inline command output NAME to keep for myce result or --out (repeatable)", func(v string) error {
@@ -112,7 +112,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		inputs[dest] = local
 	}
-	waiting := *waitFlag || *summary || *outDir != ""
+	waiting := *waitFlag || *outDir != "" || *summary && !*resolve
 	if *qualify {
 		if len(references) == 0 || *resolve || *idOnly || *detach || isSet(f, "notify") || isSet(f, "supersedes") {
 			return fail(exitUsage, "--qualify runs repeatable trials and waits for the results, use --reference OUTPUT=FILE with a safe test input")
@@ -223,7 +223,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 				t := sub.Spec.Targets[0]
 				label += " (" + t.OS + "/" + t.Arch + ")"
 			}
-			return resolveSubmission(ctx, s, a, sub, false, label, cmd.Discovery)
+			return resolveSubmission(ctx, s, a, sub, false, label, cmd.Discovery, *summary)
 		}
 		if *qualify {
 			// Standalone trials and retries using an existing upload pin

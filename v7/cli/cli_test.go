@@ -950,6 +950,15 @@ func TestPortableCommand(t *testing.T) {
 	if out, _, code := runCLI(t, url, "", "run", "--resolve", "--gpu", "cuda", "--", "./worker"); code != 1 || !strings.Contains(out, `"eligible": false`) {
 		t.Fatalf("missing target: %d %s", code, out)
 	}
+	if out, _, code := runCLI(t, url, "", "run", "--resolve", "--summary", "--gpu", "cuda", "--", "./worker"); code != 1 ||
+		!strings.Contains(out, `"eligible":false`) || strings.Contains(out, "discovery") {
+		t.Fatalf("blocked preview: %d %s", code, out)
+	}
+	for _, option := range []string{"--wait", "--out=preview", "--key=preview", "--detach", "--id-only", "--notify=auto"} {
+		if _, _, code := runCLI(t, url, "", "run", "--resolve", "--summary", option, "--", "./worker"); code != 64 {
+			t.Fatalf("preview accepted %q: %d", option, code)
+		}
+	}
 	f.mu.Lock()
 	body, jobs := f.bodies["POST /api/resolve"], len(f.keys)
 	f.mu.Unlock()
@@ -1096,6 +1105,34 @@ func TestPortableCommand(t *testing.T) {
 	})
 }
 
+func TestPortableSummary(t *testing.T) {
+	cost := 1.25
+	base := env.ResolveTarget{Machine: "b", Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+		Eligible: true, Reason: "eligible", Devices: []string{"cuda:0"}, Freshness: "fresh",
+		Comparison: "matched", ReadyCost: &cost, Revision: "omit", Scope: "omit", DeviceIdentity: "omit"}
+	r := env.ResolveReport{Targets: []env.ResolveTarget{base, base, base, base, base}, Notes: []string{"private setup"}}
+	r.Targets[1].Machine, r.Targets[1].Revision = "a", "different"
+	r.Targets[2].ResourceWait = "waiting for RAM"
+	r.Targets[3].ReadyCost = nil
+	r.Targets[4].Devices = []string{"cuda:1"}
+	r.Targets[4].Eligible, r.Targets[4].Reason, r.Targets[4].Comparison = false, "wrong output", "mismatch"
+	var out bytes.Buffer
+	var d author.Discovery
+	d.Inferred.Network, d.Inferred.Partial = true, true
+	if err := printResolveSummary(stdio{out: &out}, &r, &d); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"machines":["a","b"]`, "linux/amd64/cuda", "waiting for RAM", "cuda:1", "mismatch", "wrong output", "private setup", "network", "partial"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q: %s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), `"omit"`) || strings.Count(out.String(), `"target":`) != 4 ||
+		strings.Count(out.String(), `"ready_cost_seconds":1.25`) != 3 {
+		t.Fatalf("lost decision or printed evidence identity: %s", out.String())
+	}
+}
+
 func TestPortableReference(t *testing.T) {
 	f, url := newFake(t)
 	dir := t.TempDir()
@@ -1137,8 +1174,10 @@ func TestPortableReference(t *testing.T) {
 		}
 		if i == 0 {
 			f.resolveEligible = true
-			if out, diagnostic, code := call(want, "--resolve", "--verified"); code == 0 || out != "" || !strings.Contains(diagnostic, "v8 queue") {
-				t.Fatalf("accepted advice from an older queue: %d %q %q", code, out, diagnostic)
+			for _, args := range [][]string{{"--resolve", "--verified"}, {"--resolve", "--verified", "--summary"}} {
+				if out, diagnostic, code := call(want, args...); code == 0 || out != "" || !strings.Contains(diagnostic, "v8 queue") {
+					t.Fatalf("accepted advice from an older queue: %d %q %q", code, out, diagnostic)
+				}
 			}
 		}
 		for range 2 {

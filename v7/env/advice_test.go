@@ -34,6 +34,14 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 			t.Fatalf("gpu-box: %+v", target)
 		}
 	}
+	body, _ = json.Marshal(map[string]any{"spec": contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}}}})
+	out, err = Resolve(t.Context(), body, fleet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mac := out.(ResolveReport).Targets[1]; mac.Eligible || !strings.Contains(mac.Reason, "darwin/arm64 (cpu, metal)") || !strings.Contains(mac.Reason, "native build") {
+		t.Fatalf("missing implementation: %+v", mac)
+	}
 	// A pin folds as at submission; nothing fits a missing host.
 	body, _ = json.Marshal(map[string]any{"spec": map[string]any{"needs": map[string]any{"platform": map[string]any{"required": []string{"cpu"}}},
 		"advanced": map[string]any{"pin": map[string]any{"host": "elsewhere", "reason": "data_residency: stays"}}}})

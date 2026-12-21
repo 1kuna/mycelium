@@ -203,7 +203,13 @@ print(result.files["result.txt"])
 ```
 
 `resolve` sends metadata and lock data for placement advice. It uploads
-no source archive and starts no jobs. `qualify` tests eligible unverified
+no source archive and starts no jobs. For placement alone, pass
+`mode="resolve", summary=True` to group matching decisions in `targets`.
+Each group lists `machines`, a target string like `linux/arm64/cuda`,
+`eligible` and any `reason` or `resource_wait`. If no route is eligible,
+read the report in `EntryPreparationError.receipt`.
+
+`qualify` tests eligible unverified
 routes against the same fixture before submitting one verified job.
 `verified` requires existing matches and skips trials. Only the reference
 size and digest travel. Use `outputs=["result.txt"]` for an output without

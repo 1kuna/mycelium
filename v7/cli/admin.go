@@ -18,6 +18,7 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce host profile HOST --shared=true|false [flags]"
@@ -297,29 +298,24 @@ func spec(ctx context.Context, s stdio, args []string) error {
 	if err := batchInputs(&sub, *filesFrom); err != nil {
 		return err
 	}
-	return resolveSubmission(ctx, s, a, sub, *inspectNAS, path, nil)
+	return resolveSubmission(ctx, s, a, sub, *inspectNAS, path, nil, false)
 }
 
-func resolveSubmission(ctx context.Context, s stdio, a *authority, sub contract.Submission, inspectNAS bool, path string, discovery *author.Discovery) error {
+func resolveSubmission(ctx context.Context, s stdio, a *authority, sub contract.Submission, inspectNAS bool, path string, discovery *author.Discovery, summary bool) error {
 	sub.Spec.Inputs = nil // local paths belong only to the submitter
-	var report struct {
-		Targets []target `json:"targets"`
-	}
-	body := adviceRequest{Spec: &sub.Spec, Recipe: sub.Extension, InspectNAS: inspectNAS, Discovery: discovery}
+	var report env.ResolveReport
+	body := adviceRequest{Spec: &sub.Spec, Recipe: sub.Extension, InspectNAS: inspectNAS, Discovery: discovery, summary: summary}
 	if err := advise(ctx, s, a, "/api/resolve", body, &report); err != nil {
 		return err
 	}
-	if !slices.ContainsFunc(report.Targets, func(t target) bool { return t.Eligible }) {
+	if !slices.ContainsFunc(report.Targets, func(t env.ResolveTarget) bool { return t.Eligible }) {
 		return fmt.Errorf("%s: no eligible target; check targets[].reason and findings", path)
 	}
 	return nil
 }
 
-type target struct {
-	Eligible bool `json:"eligible"`
-}
-
 type adviceRequest struct {
+	summary    bool
 	Discovery  *author.Discovery   `json:"-"`
 	Coverage   bool                `json:"coverage,omitempty"`
 	Spec       *contract.Spec      `json:"spec,omitempty"`
@@ -329,8 +325,8 @@ type adviceRequest struct {
 	Project    string              `json:"project,omitempty"`
 }
 
-// advise posts a read-only advice request and prints its report indented.
-func advise(ctx context.Context, s stdio, a *authority, path string, body adviceRequest, report any) error {
+// advise posts a read-only request. Discovery and formatting stay local.
+func advise(ctx context.Context, s stdio, a *authority, path string, body adviceRequest, report *env.ResolveReport) error {
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -345,6 +341,14 @@ func advise(ctx context.Context, s stdio, a *authority, path string, body advice
 		}
 		if json.Unmarshal(raw, &support) != nil || !support.ReferenceChecked {
 			return errors.New("this queue did not check the reference, use a v8 queue")
+		}
+	}
+	if report != nil {
+		if err := json.Unmarshal(raw, &report); err != nil || report == nil {
+			return errors.New("invalid resolve response")
+		}
+		if body.summary {
+			return printResolveSummary(s, report, body.Discovery)
 		}
 	}
 	if body.Discovery != nil {
@@ -364,9 +368,6 @@ func advise(ctx context.Context, s stdio, a *authority, path string, body advice
 	out, err := json.MarshalIndent(raw, "", "  ")
 	if err == nil {
 		_, err = fmt.Fprintf(s.out, "%s\n", out)
-	}
-	if err == nil && report != nil {
-		err = json.Unmarshal(raw, report)
 	}
 	return err
 }
