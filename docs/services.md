@@ -83,8 +83,12 @@ python -m mycelium.serving --qualified-config gateway.json \
   --state-file gateway.state
 ```
 
-Keep one owner and the same explicit `--state-file` across restarts,
-upgrades and rollback. Keep its adjacent `.qualified` directory. Before
+Keep one owner and the same `--state-file` across restarts, upgrades
+and rollback. Keep its adjacent `.qualified` directory. On the first
+qualified launch supply the original gateway's recovery path, or a new
+private path for a new origin. Both launchers remember that path under
+`~/.local/state/mycelium/serving/origins` and lock the origin and file.
+Changing the configuration filename keeps the same recovery path. Before
 switching between job files and a qualified config, drain the previous
 gateway, finish releases and let outstanding leases and holds end.
 Rehearse on private copies offline. Preserve the old journals for rollback.
@@ -592,9 +596,11 @@ passed by later ones. Open-ended turns therefore decode together only when
 the pool holds a window for each. Raise `needs.memory_gb` to hold more.
 
 Keep the gateway's recovery file private. It contains the relay key and
-submission records. By default it lives under `~/.local/state/mycelium/serving`
-and is keyed by the absolute job file path. Use `--state-file PATH` for a
-stable location across releases. Run one gateway per file on Linux or macOS.
+submission records. On the first launch with a job file the default is
+`~/.local/state/mycelium/serving/<SHA-256 of the absolute job file path>.json`.
+The origin retains that path on later launches. To select a different
+location for a new origin, use `--state-file PATH`. Run one gateway per
+file on Linux or macOS.
 On the first upgrade from a permanent pool, finish existing turns before
 restarting. The gateway withdraws those older jobs and keeps their count
 as a ceiling. The next request loads an engine with drain support.

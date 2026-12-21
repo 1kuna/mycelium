@@ -1577,8 +1577,45 @@ async def restore(client, args, token):
             delay = min(10, delay * 2)
 
 
-def main():
+@contextlib.contextmanager
+def gateway_state(url, job, requested):
+    """Keep one recovery path per HTTPS origin, including switches between launchers."""
     import fcntl
+
+    root = (Path.home() / ".local/state/mycelium/serving").resolve()
+    origin = f"{url.hostname.rstrip('.')}:{url.port or 443}"
+    binding = root / "origins" / hashlib.sha256(origin.encode()).hexdigest()
+
+    @contextlib.contextmanager
+    def locked(path):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.with_name(path.name + ".lock").open("a+b") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("another gateway owns this origin or state file") from None
+            yield
+
+    with locked(binding):
+        if binding.exists():
+            path = Path(os.fsdecode(binding.read_bytes()))
+            if not path.is_absolute() or (requested and requested.resolve() != path):
+                raise ValueError("use the same --state-file previously registered for this origin")
+        elif requested:
+            path = requested.resolve()
+        elif job:
+            # Preserve the exact legacy default. A qualified config alone
+            # cannot identify a pre-upgrade job file or its outstanding keys.
+            path = root / (hashlib.sha256(os.fsencode(job.resolve())).hexdigest() + ".json")
+        else:
+            raise ValueError("supply --state-file on first qualified startup, using the prior gateway's recovery path")
+        with locked(path):
+            if not binding.exists():
+                _atomic_local(binding, os.fsencode(path))
+            yield path
+
+
+def main():
     from .agent_clients import check_clients
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1625,16 +1662,11 @@ def main():
     if not token:
         parser.error("empty access token")
     client = Client(timeout=60) if os.environ.get("MYCE_QUEUE") else Client.from_installed(timeout=60)
-    if args.state_file is None:
-        source = args.qualified_config or args.job
-        name = hashlib.sha256(os.fsencode(source.resolve())).hexdigest()
-        args.state_file = Path.home() / ".local/state/mycelium/serving" / (name + ".json")
-    args.state_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with args.state_file.with_name(args.state_file.name + ".lock").open("a+b") as lock:
+    with contextlib.ExitStack() as locks:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            parser.error("another gateway owns this state file")
+            args.state_file = locks.enter_context(gateway_state(url, args.job, args.state_file))
+        except ValueError as exc:
+            parser.error(str(exc))
         if args.qualified_config:
             from .qualified_gateway import QualifiedGateway
             gateway = QualifiedGateway(client, args, token)

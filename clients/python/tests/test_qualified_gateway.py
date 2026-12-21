@@ -152,6 +152,40 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
         async with TestClient(TestServer(gateway.app(), handler_cancellation=True)) as http:
             yield gateway, http
 
+    def test_both_launchers_lock_the_same_origin_and_recover_the_old_path(self):
+        from mycelium import serving
+
+        root = self.args.state_file.parent.resolve()
+        job = root / "legacy.json"
+        url = serving.urlsplit("https://gateway.example")
+        alternate = serving.urlsplit("https://GATEWAY.example:443")
+        private = root / ".local/state/mycelium/serving"
+        original = private / (sha256(bytes(job.resolve())).hexdigest() + ".json")
+        with patch.object(Path, "home", return_value=root):
+            with self.assertRaisesRegex(ValueError, "--state-file"):
+                with serving.gateway_state(url, None, None):
+                    self.fail("no record of previous launcher")
+            with serving.gateway_state(url, job, None) as state:
+                self.assertEqual(state, original)
+                serving.PoolState(state, self.client, "consumer").save(keys={"pending": None})
+                with self.assertRaisesRegex(ValueError, "another gateway"):
+                    with serving.gateway_state(alternate, None, root / "different"):
+                        self.fail("second writer")
+            with serving.gateway_state(alternate, None, None) as state:
+                self.assertEqual(state, original)
+                with self.assertRaisesRegex(ValueError, "drain.*legacy"):
+                    serving.check_cutover(state, self.client, "consumer", qualified=True)
+            with self.assertRaisesRegex(ValueError, "same --state-file"):
+                with serving.gateway_state(url, job, root / "different"):
+                    self.fail("orphaned the previous gateway")
+            other = serving.urlsplit("https://gateway.example:444")
+            with serving.gateway_state(other, None, root / "custom"):
+                with self.assertRaisesRegex(ValueError, "another gateway"):
+                    with serving.gateway_state(serving.urlsplit("https://gateway.example:445"), None, root / "custom"):
+                        self.fail("same file")
+            with serving.gateway_state(other, job, None) as state:
+                self.assertEqual(state, root / "custom")
+
     def test_switch_requires_quiescent_journals_in_both_directions(self):
         from mycelium import serving
 
