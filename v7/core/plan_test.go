@@ -460,6 +460,75 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	}
 }
 
+func TestPlacementPricesSnapshotTransfers(t *testing.T) {
+	e := newEnv(t)
+	const mb = 1 << 20
+	file := ref(1)
+	file.SizeBytes = 2 * mb
+	source := &store.Job{ID: "cold"}
+	source.Spec.Files = contract.FileManifest{"command": file}
+	source.Spec.ModelSnapshots = map[string]contract.ModelSnapshot{"a": {Repo: "a"}, "b": {Repo: "b"}}
+	keys := contract.InputKeys(nil, nil, source.Spec.ModelSnapshots)
+	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, FirstRunHost: 1 << 30}
+	m := contract.MachineView{ID: "worker", Inventory: inventory, Fresh: true, Lending: true, Role: "node", Sample: workerRound(1).Sample}
+	rate := contract.Observation{Work: "other", Machine: m.ID, Platform: inventory.Kind,
+		Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0,
+		Setup: time.Second, Staging: time.Second, StagedBytes: mb}
+	estimate := func(cached []string, bytes uint64, want time.Duration, history ...contract.Observation) {
+		t.Helper()
+		j := e.q.jobView(source, nil)
+		j.Class, j.Project, j.Ready, j.State, j.Variants = "experiment", "p", true, contract.StateQueued, []contract.Variant{v}
+		m.Cached = cached
+		s := contract.Snapshot{Now: t0, Jobs: []contract.JobView{j}, Machines: []contract.MachineView{m}}
+		fillEstimates(&s, learn.Build(nil, append([]contract.Observation{rate}, history...), t0))
+		got := s.Jobs[0].Estimates[contract.RouteKey{Machine: m.ID}]
+		if got.Setup != want || got.MissingBytes != bytes {
+			t.Errorf("setup %v for %d bytes, want %v for %d", got.Setup, got.MissingBytes, want, bytes)
+		}
+		quote := plan.PreviewReplicas(s, 1)[0]
+		if !quote.Ready || quote.MissingBytes != bytes || (quote.SetupUS == nil) != (want == contract.Unknown) ||
+			quote.SetupUS != nil && *quote.SetupUS != want.Microseconds() {
+			t.Errorf("serving preview disagrees with available transfer evidence: %+v", quote)
+		}
+		if p := plan.New().Plan(s); len(p.Starts) != 1 {
+			t.Errorf("available room must stay usable even without a forecast: %+v", p.Reasons)
+		} else if at := p.Starts[0].ForecastStart; want == contract.Unknown && !at.IsZero() || want != contract.Unknown && !at.Equal(t0.Add(want)) {
+			t.Errorf("grant advertised command start %v for setup %v", at, want)
+		}
+	}
+	// A measured transfer rate cannot turn the small command into a price
+	// for its two unknown snapshots. Cache hits are evidence only for shared work.
+	estimate(nil, 2*mb, contract.Unknown)
+	estimate(keys, 2*mb, 2*time.Second)
+	prior := rate
+	prior.Work = e.q.work(source)
+	prior.StagedBytes, prior.Staging, prior.Setup = 0, 0, 0
+	estimate(nil, 2*mb, contract.Unknown, prior) // a warm run says nothing about a cold transfer
+	prior.StagedBytes = mb
+	estimate([]string{contract.FileKey(file)}, 0, contract.Unknown, prior)
+	source.Spec.WorkerData = contract.WorkerDataEphemeral
+	estimate(keys, 2*mb, contract.Unknown)
+	prior.Work = e.q.work(source)
+	prior.StagedBytes, prior.Setup, prior.Staging = 22*mb, 22*time.Second, 22*time.Second
+	estimate(keys, 2*mb, 22*time.Second, prior)
+	// Two copies of the command and one aggregate model declaration.
+	source.Spec.Disk = &contract.DiskNeeds{InputBytes: 24 * mb}
+	estimate(keys, 22*mb, 22*time.Second)
+	source.Spec.WorkerData = ""
+	estimate(nil, 22*mb, 22*time.Second)
+	estimate(keys, 2*mb, 2*time.Second)
+	estimate(keys[:1], 2*mb, contract.Unknown)
+	source.PagedFileBytes = 3 * mb
+	estimate(nil, 19*mb, 19*time.Second)
+	estimate(keys, 5*mb, 5*time.Second)
+	source.PagedFileBytes = 0
+	source.Spec.Files, source.Spec.Disk = nil, nil
+	estimate(nil, 0, contract.Unknown)
+	estimate(keys, 0, 0)
+	source.Spec.ModelSnapshots, source.PagedFileBytes = nil, 7*mb
+	estimate(nil, 7*mb, 7*time.Second)
+}
+
 func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
 	source := &store.Job{}
 	source.Spec.SharedInputs = map[string]contract.SharedInput{"data": {

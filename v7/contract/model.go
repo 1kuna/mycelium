@@ -910,6 +910,7 @@ type EstimateInput struct {
 	Work, MemoryWork          WorkKey
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
+	UnsizedDownload           bool // a known cache miss needs transfer history, unlike a legacy estimate
 	Ephemeral                 bool
 	LegacyPlan                bool
 }
@@ -933,26 +934,39 @@ func (m *MachineView) TransferHints() map[string]bool {
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Ephemeral: j.PrivateSetup(), LegacyPlan: j.LegacyPlan}
 	d := j.SetupDisk
-	if !j.PriceInputs || d == nil {
+	if !j.PriceInputs {
 		return input
 	}
-	input.CompleteSizes = d.UnkeyedCache == 0
-	input.MissingBytes = d.RestoreBytes
+	if d == nil {
+		d = &SetupDisk{} // only snapshots without a byte declaration
+	}
+	// The paged manifest contributes one download, not its writable copy.
+	input.MissingBytes = AddBytes(d.RestoreBytes, d.UnkeyedCache-d.modelBytes)
+	var hit, miss bool
 	for _, key := range j.Inputs {
+		warm := !j.Ephemeral && cached[key]
 		size, known := d.Cache[key]
 		if !known {
-			input.CompleteSizes = false
+			hit, miss = hit || warm, miss || !warm
 			continue
 		}
 		if archive, ok := d.ArchiveBytes[key]; ok {
 			size = archive
 		}
-		if !j.Ephemeral && cached[key] {
+		if warm {
 			input.CachedBytes = AddBytes(input.CachedBytes, size)
 		} else {
 			input.MissingBytes = AddBytes(input.MissingBytes, size)
 		}
 	}
+	// An aggregate declaration prices all the snapshots together. Do
+	// not guess the share of a partially cached set.
+	if miss && !hit && d.modelBytes > 0 {
+		input.MissingBytes = AddBytes(input.MissingBytes, d.modelBytes)
+	} else if miss {
+		input.UnsizedDownload = true
+	}
+	input.CompleteSizes = !input.UnsizedDownload
 	return input
 }
 
@@ -1133,6 +1147,7 @@ type JobView struct {
 type SetupDisk struct {
 	RestoreBytes uint64            `json:"-"` // checkpoint download is outside the input cache
 	ArchiveBytes map[string]uint64 `json:"-"` // compressed transfer when the disk reservation includes expansion
+	modelBytes   uint64            // aggregate part of UnkeyedCache without per-snapshot sizes
 	UnkeyedCache uint64
 	Copies       uint64
 	Cache        map[string]uint64
@@ -1200,6 +1215,7 @@ func (s *Spec) StagingDisk(pagedBytes uint64, dependencies FileManifest, setup *
 			}
 		default:
 			// An aggregate declaration gives no per-model sizes.
+			setup.modelBytes = extra
 			setup.UnkeyedCache = AddBytes(setup.UnkeyedCache, extra)
 		}
 	}

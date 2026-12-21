@@ -438,7 +438,8 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		setDisk(&v, j)
 		v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
 	}
-	v.PriceInputs = !q.legacyPlacement && (len(v.Inputs) > 0 || j.Checkpoint != nil)
+	v.PriceInputs = !q.legacyPlacement && (len(s.ModelSnapshots) != 0 || j.PagedFileBytes != 0 ||
+		v.SetupDisk != nil && (len(v.Inputs) > 0 || j.Checkpoint != nil))
 	v.Entry, v.PortField = s.Name, "needs.platform"
 	if s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
 		v.PortField = "target-specific variant"

@@ -656,12 +656,18 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 	var staging time.Duration
 	bytes := float64(input.MissingBytes)
 	if !input.CompleteSizes {
-		if st := e.Staged[input.Work]; st.known() {
+		st := e.Staged[input.Work]
+		// A warm run or one whose entire measured volume is already
+		// cached cannot price a new, unsized cache miss.
+		if input.UnsizedDownload && (!st.known() || st.mean() <= float64(input.CachedBytes)) {
+			return contract.Unknown
+		}
+		if st.known() {
 			bytes = max(bytes, st.mean()-float64(input.CachedBytes))
 		}
 	}
 	r := e.Rate[m.ID]
-	if input.MissingBytes > 0 && (r == nil || r.Bytes <= 0 || r.Secs <= 0) {
+	if (input.MissingBytes > 0 || input.UnsizedDownload) && (r == nil || r.Bytes <= 0 || r.Secs <= 0) {
 		return contract.Unknown
 	}
 	if bytes > 0 && r != nil && r.Bytes > 0 {

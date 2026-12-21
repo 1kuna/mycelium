@@ -373,10 +373,15 @@ ledger. See [Windows isolation](https://github.com/1kuna/mycelium/blob/main/docs
 ## Models
 
 Declare the snapshot (`repo` and a full 40-character `revision`, optionally
-`files`) under `model_snapshots` and submit; never pre-download it. The worker
-that gets the job fetches and verifies it into `$MYCE_MODEL_NAME`, and hosts
-that already hold it are preferred. Gated or private repositories need the
-hub token as the worker's local secret `hf_token`; never put a token in a job.
+`files`) under `model_snapshots`. The worker fetches and verifies it into
+`$MYCE_MODEL_NAME`. Private staging downloads fresh copies on every attempt.
+If you know the total input footprint, `disk.input_bytes` includes the
+snapshots, uploaded files and their writable copies. When the missing
+portion cannot be sized or estimated from prior transfers, setup time
+stays unknown. The job can still start on available capacity.
+
+Gated or private repositories need the hub token as the worker's local
+secret `hf_token`. Never put a token in a job or pre-download its snapshot.
 
 ## Inputs
 
