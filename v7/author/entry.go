@@ -80,6 +80,16 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	return lockSelected(ctx, root, p, o, nil)
 }
 
+// PreviewEntry applies the same per-run arguments and inputs without
+// publishing a receipt or pinning the source for upload.
+func PreviewEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, error) {
+	p, root, err := readEntry(adapterPath, entry, o.Platform)
+	if err != nil {
+		return contract.Submission{}, err
+	}
+	return preview(ctx, root, p, o)
+}
+
 type PortableOptions struct {
 	References          map[string]string
 	VerifiedOnly        bool

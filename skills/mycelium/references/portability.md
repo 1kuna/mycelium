@@ -6,8 +6,16 @@ Detail for "Make the job portable" in [the guide](../SKILL.md#make-the-job-porta
 myce portability --all --summary          # every entry against observed fleet kinds
 myce portability --all --json             # detailed reports keyed by entry
 myce portability --entry NAME             # which machine kinds this entry covers
-myce spec check --resolve --entry NAME    # eligible targets and tools still to verify
+myce run --resolve --entry NAME --summary # eligible targets and tools still to verify
 ```
+
+Preview the intended run with the same `--input DEST=PATH`, `--platform`,
+class, priority and arguments. For example,
+`myce run --resolve --entry report --input data=orders.csv -- --month 5`
+checks eligibility without uploading the files or creating a job. Use
+`client.run_entry("report", mode="resolve", inputs={"data": "orders.csv"}, args=["--month", "5"])`
+in Python. As with ordinary commands, the queue receives metadata, arguments
+and lock data. Leave out completion options and submission keys.
 
 The summary lists entries with identical advice together. Use `--all --json` for separate reports.
 If an entry reports a missing lock, check its path from the project root.

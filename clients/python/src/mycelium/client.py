@@ -962,8 +962,6 @@ class Client:
             raise ValueError("run_command needs a nonempty argv and a sequence of output names")
         if mode not in ("run", "resolve", "verified", "qualify"):
             raise ValueError("mode must be run, resolve, verified or qualify")
-        if summary and mode != "resolve":
-            raise ValueError("summary is for mode='resolve'")
         if not isinstance(resumable, bool):
             raise ValueError("resumable needs a boolean")
         if mode != "resolve" and wait and (outputs or references) and out is None:
@@ -971,10 +969,6 @@ class Client:
         flags = ["--portable"]
         if resumable:
             flags += ["--resumable"]
-        if mode == "resolve":
-            flags += ["--resolve"]
-            if summary:
-                flags += ["--summary"]
         if mode == "qualify":
             flags += ["--qualify"]
         if mode in ("qualify", "verified"):
@@ -987,9 +981,10 @@ class Client:
             flags += ["--reference", f"{dest}={local}"]
         return self._run_project(flags, args, root=root, inputs=inputs, key=key, class_=class_,
                                  wait=wait, out=out, timeout=timeout, check=check, myce=myce,
-                                 resolve=mode == "resolve")
+                                 resolve=mode == "resolve", summary=summary)
 
     def run_entry(self, name: str | None = None, *, out: str | Path | None = None,
+                  mode: Literal["run", "resolve"] = "run", summary: bool = False,
                   wait: bool = True, args: Sequence[str] = (),
                   inputs: Mapping[str, str | Path] | None = None, key: str | None = None,
                   class_: str | None = None, root: str | Path | None = None,
@@ -997,6 +992,10 @@ class Client:
                   check: bool = True, myce: str | Path | None = None,
                   notify: str | None = None) -> Any:
         """Run a .mycelium/adapter.yaml entry: submit, wait, download and verify.
+
+        mode="resolve" previews the entry with these inputs and arguments.
+        It returns placement advice without uploading or starting a job.
+        Add summary=True to group identical placement decisions.
 
         Submission is myce run --entry itself, so source freezing, the key,
         environment locks and the local receipt match the CLI exactly: the same
@@ -1013,7 +1012,9 @@ class Client:
         detaches and raises EntryInterrupted (exit_code=126); the job continues.
         The CLI (myce on PATH, or myce=) uses this client's installed or environment authority.
         """
-        if wait and out is None:
+        if mode not in ("run", "resolve"):
+            raise ValueError("mode must be run or resolve")
+        if mode == "run" and wait and out is None:
             raise ValueError("run_entry needs out=DIR when wait=True")
         root = Path.cwd() if root is None else Path(root).absolute()
         adapter = root / ".mycelium" / "adapter.yaml" if adapter is None else Path(adapter).absolute()
@@ -1021,10 +1022,17 @@ class Client:
         if name:
             flags += ["--entry", name]
         return self._run_project(flags, args, root=root, inputs=inputs, key=key, class_=class_,
-                                 wait=wait, out=out, timeout=timeout, check=check, myce=myce, notify=notify)
+                                 wait=wait, out=out, timeout=timeout, check=check, myce=myce, notify=notify,
+                                 resolve=mode == "resolve", summary=summary)
 
     def _run_project(self, flags, args, *, root, inputs, key, class_, wait, out, timeout, check,
-                     myce, notify=None, resolve=False):
+                     myce, notify=None, resolve=False, summary=False):
+        if summary and not resolve:
+            raise ValueError("summary is for mode='resolve'")
+        if resolve:
+            flags += ["--resolve"]
+            if summary:
+                flags += ["--summary"]
         binary = str(myce) if myce is not None else shutil.which("myce")
         if not binary:
             raise FileNotFoundError("project commands need the installed myce CLI on PATH (or pass myce=)")

@@ -873,6 +873,15 @@ entries:
                                      "XDG_CACHE_HOME": str(home / ".cache")}):
             client = Client(self.client.url, poll_interval=0.05)
             myce = self.root / "myce"
+            opts = dict(root=project, myce=myce, args=["hello"], inputs={"sample": project / "source/README.txt"})
+            report = client.run_entry(mode="resolve", **opts)
+            self.assertTrue(any(t["eligible"] for t in report["targets"]))
+            summary = client.run_entry("write", mode="resolve", summary=True, **opts)
+            self.assertTrue(any(t["eligible"] and t["machines"] for t in summary["targets"]))
+            with self.assertRaisesRegex(ValueError, "mode"):
+                client.run_entry("write", mode="qualify", wait=False, **opts)
+            self.assertEqual(client.list(project="python-entry"), [])
+            self.assertFalse((project / ".mycelium/receipts").exists())
             outcome = client.run_entry(out=project / "accepted", root=project, args=["hello"],
                                        key="entry-ok", timeout=60, myce=myce)
             self.assertTrue(outcome.ok)

@@ -2296,7 +2296,7 @@ func TestExtensionPortabilityParity(t *testing.T) {
 }
 
 func TestEntryAdviceLeavesNoStagedReceipt(t *testing.T) {
-	_, url := newFake(t)
+	f, url := newFake(t)
 	t.Chdir(project(t))
 	adapter := filepath.Join(".mycelium", "adapter.yaml")
 	if _, stderr, code := runCLI(t, url, "", "spec", "check", "--resolve", "--entry", "report", adapter); code != 1 || !strings.Contains(stderr, "no eligible target") {
@@ -2304,6 +2304,31 @@ func TestEntryAdviceLeavesNoStagedReceipt(t *testing.T) {
 	}
 	if _, stderr, code := runCLI(t, url, "", "portability", "--adapter", adapter, "--entry", "report"); code != 0 {
 		t.Fatalf("portability exit %d: %s", code, stderr)
+	}
+	local := filepath.Join(t.TempDir(), "private.txt")
+	if err := os.WriteFile(local, []byte("only the digest may travel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.requests = nil
+	f.resolveEligible = true
+	f.mu.Unlock()
+	t.Setenv("MYCE_NOTIFY", "inherited")
+	args := []string{"run", "--resolve", "--summary", "--entry", "report", "--input", "payload=" + local,
+		"--priority", "low", "--preemptible", "--", "one argument"}
+	out, diag, code := runCLI(t, url, "", args...)
+	if code != 0 || diag != "" || !strings.Contains(out, `"machines":["m1"]`) {
+		t.Fatalf("entry preview: %d %s %s", code, out, diag)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var req adviceRequest
+	raw := f.bodies["POST /api/resolve"]
+	if !slices.Equal(f.requests, []string{"POST /api/resolve"}) || json.Unmarshal([]byte(raw), &req) != nil ||
+		req.Spec == nil || req.Spec.Files["payload"].SHA256 == "" || req.Spec.Files[SourceBundle].SHA256 == "" ||
+		!slices.Equal(req.Spec.Run.Command, []string{"sh", "-c", "echo report", "one argument"}) ||
+		req.Spec.JobPriority != "low" || !req.Spec.Preemptible || strings.Contains(raw, local) || strings.Contains(raw, "only the digest") {
+		t.Fatalf("preview changed the entry or sent local data: %v %s", f.requests, raw)
 	}
 	if _, err := os.Stat(filepath.Join(".mycelium", "receipts")); !os.IsNotExist(err) {
 		t.Fatalf("advice created receipt storage: %v", err)

@@ -59,7 +59,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	portable := f.Bool("portable", false, "run committed Git source with its native tools and project lock")
 	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
-	resolve := f.Bool("resolve", false, "check a portable project command against live targets without submitting")
+	resolve := f.Bool("resolve", false, "check a project command or entry against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
 	references := map[string]string{}
@@ -113,6 +113,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		inputs[dest] = local
 	}
+	useEntry := *adapter != "" || *entry != "" || f.NArg() == 0
 	waiting := *waitFlag || *outDir != "" || *summary && !*resolve
 	if *qualify {
 		if len(references) == 0 || *resolve || *idOnly || *detach || isSet(f, "notify") || isSet(f, "supersedes") {
@@ -124,7 +125,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if waiting || *detach || *idOnly || isSet(f, "notify") || isSet(f, "key") || isSet(f, "supersedes") {
 			return fail(exitUsage, "--resolve checks a project command without submission, completion or recovery options")
 		}
-		*portable = true
+		if !useEntry {
+			*portable = true
+		}
 		*target = ""
 	}
 	if (waiting || *idOnly) && !isSet(f, "notify") {
@@ -159,20 +162,28 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if *resumable && !*portable {
 		return fail(exitUsage, "use --portable --resumable for a checkpoint-aware project command, or set advanced.resumable and advanced.checkpoint in the adapter")
 	}
-	if *portable && (*adapter != "" || *entry != "" || *name != "" || f.NArg() == 0) {
+	if *portable && (useEntry || *name != "") {
 		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter, --entry or --name")
 	}
 	if isSet(f, "priority") {
 		o.JobPriority = *priority
 	}
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach, summary: *summary}
-	if *adapter != "" || *entry != "" || f.NArg() == 0 {
+	if useEntry {
 		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
 			if isSet(f, opt) {
 				return fmt.Errorf("--%s is not supported with an adapter entry", opt)
 			}
 		}
 		o.Platform, o.Args, o.Inputs = explicit(f, "platform", platform), f.Args(), inputs
+		if *resolve {
+			sub, err := author.PreviewEntry(ctx, *adapter, *entry, o)
+			if err != nil {
+				return err
+			}
+			applyPriority(&sub.Spec, o)
+			return resolveSubmission(ctx, s, a, sub, false, "project entry", nil, *summary)
+		}
 		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, opts)
 	}
 	switch {

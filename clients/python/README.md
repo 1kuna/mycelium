@@ -242,6 +242,11 @@ outcome = client.run_entry("train", out="accepted", key="train-2026-11-11", args
 print(outcome.files)  # {"model.bin": PosixPath(".../accepted/model.bin")}
 ```
 
+To check eligibility first, use `client.run_entry("train", mode="resolve", args=["--epochs", "3"], summary=True)`.
+Include the same `inputs` and `class_` you plan to run. The CLI equivalent
+is `myce run --entry train --resolve --summary -- --epochs 3`. Both return
+placement advice without uploading files or submitting a job.
+
 `run_entry` drives the installed `myce run --entry`, so the same entry and key
 from Python or the CLI is one job, and rerunning after a lost reply resumes
 it. It waits, downloads and verifies every output, and returns

@@ -31,7 +31,7 @@ const usage = `Usage: myce COMMAND [options]
   leave    Stop lending this machine
   init     Create a project entry
   portability --all --summary   Check every entry against the fleet
-  spec check --resolve --entry NAME   Explain target eligibility
+  run --resolve --entry NAME    Explain target eligibility
   run      Run a job
   priority Change a live job’s priority
   status   See jobs and machines
