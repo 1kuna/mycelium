@@ -51,6 +51,20 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 	if mac := out.(ResolveReport).Targets[1]; mac.Target.Platform != "cuda" || mac.Eligible || !strings.Contains(mac.Reason, "darwin/arm64 (cpu, metal)") || !strings.Contains(mac.Reason, "native build") {
 		t.Fatalf("missing implementation: %+v", mac)
 	}
+	// An incompatible machine needs a build for its own system, not the
+	// first architecture in a universal binary.
+	body, _ = json.Marshal(map[string]any{"spec": contract.Spec{Targets: []contract.ExecutionTarget{
+		{OS: "darwin", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"},
+	}}})
+	out, err = Resolve(t.Context(), body, fleet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := out.(ResolveReport).Targets
+	if len(targets) != 2 || targets[0].Eligible || targets[0].Target != (contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}) ||
+		!strings.Contains(targets[0].Reason, "linux/amd64") || !targets[1].Eligible {
+		t.Fatalf("missing Linux build: %+v", targets)
+	}
 	// A pin folds as at submission; nothing fits a missing host.
 	body, _ = json.Marshal(map[string]any{"spec": map[string]any{"needs": map[string]any{"platform": map[string]any{"required": []string{"cpu"}}},
 		"advanced": map[string]any{"pin": map[string]any{"host": "elsewhere", "reason": "data_residency: stays"}}}})

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"debug/macho"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1464,6 +1466,59 @@ func TestPortableQualification(t *testing.T) {
 				job.Spec.Needs.GPU != nil && !slices.Equal(failure.Devices, job.Spec.Needs.GPU.Devices) {
 				t.Fatalf("trial %s on wrong route or missing diagnosis: %+v", id, failure)
 			}
+		}
+	}
+}
+
+func TestPortableUniversalExecutable(t *testing.T) {
+	f, url := newFake(t)
+	f.resolveEligible = true
+	dir := t.TempDir()
+	t.Chdir(dir)
+	// The second image lies beyond discovery's initial read of the file.
+	const arm = 2 << 20
+	image := make([]byte, arm+4096)
+	binary.BigEndian.PutUint32(image, macho.MagicFat)
+	binary.BigEndian.PutUint32(image[4:], 2)
+	table := image[8:]
+	for _, slice := range []macho.FatArchHeader{
+		{Cpu: macho.CpuAmd64, SubCpu: 3, Offset: 4096, Size: 4096, Align: 12},
+		{Cpu: macho.CpuArm64, Offset: arm, Size: 4096, Align: 12},
+	} {
+		n, err := binary.Encode(table, binary.BigEndian, slice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		table = table[n:]
+		header := macho.FileHeader{Magic: macho.Magic64, Cpu: slice.Cpu, SubCpu: slice.SubCpu, Type: macho.TypeExec}
+		if _, err := binary.Encode(image[slice.Offset:], binary.LittleEndian, header); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, data := range map[string][]byte{"both": image, "truncated": image[:arm+64], "thin": image[arm:]} {
+		if err := os.WriteFile(name, data, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	binary.LittleEndian.PutUint32(image[arm+4:], uint32(macho.CpuAmd64))
+	if err := os.WriteFile("mismatched", image, 0755); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	arches := []contract.ExecutionTarget{{OS: "darwin", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
+	for name, want := range map[string][]contract.ExecutionTarget{"both": arches, "thin": arches[1:]} {
+		_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "./"+name)
+		f.mu.Lock()
+		body := f.bodies["POST /api/resolve"]
+		f.mu.Unlock()
+		var request adviceRequest
+		if code != 0 || json.Unmarshal([]byte(body), &request) != nil || request.Spec == nil || !slices.Equal(request.Spec.Targets, want) {
+			t.Fatalf("%s native targets: %d %s %s", name, code, diagnostic, body)
+		}
+	}
+	for _, name := range []string{"truncated", "mismatched"} {
+		if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--", "./"+name); code != 64 || !strings.Contains(diagnostic, "executable") {
+			t.Fatalf("accepted invalid universal image %s: %d %s", name, code, diagnostic)
 		}
 	}
 }

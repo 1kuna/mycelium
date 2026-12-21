@@ -726,7 +726,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		// Record offsets before reading any lock or executable bytes.
 		// Only a preview follows imports. Explicit Node entries may need
 		// the frozen package manifest during submission too.
-		if h.Typeflag == tar.TypeReg && (node && (d.preview || path.Base(h.Name) == "package.json") ||
+		if h.Typeflag == tar.TypeReg && (direct && h.Name == name || node && (d.preview || path.Base(h.Name) == "package.json") ||
 			d.preview && python && (h.Name == name || strings.HasSuffix(h.Name, ".py"))) {
 			offset, err := f.Seek(0, io.SeekCurrent)
 			if err != nil {
@@ -770,7 +770,8 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 			return errors.New("uv run cannot verify this script against uv.lock, move inline dependencies into the project and use python SCRIPT")
 		}
 		if direct {
-			if err := executableTarget(s, bytes.NewReader(data)); err != nil {
+			span := tree.index[name]
+			if err := executableTargets(s, data, io.NewSectionReader(f, span.offset, span.size)); err != nil {
 				return err
 			}
 			if scriptTool(data) != d.tool {
@@ -859,85 +860,73 @@ var compilers = map[string]struct {
 }
 
 func (d *Discovery) build(s *spec, name string, sources []string) error {
-	if len(sources) == 1 {
-		return d.buildSingle(s, name, sources[0])
+	type unit struct {
+		suffix         string
+		compiler, argv []string
 	}
-	byPlatform := map[string]string{}
+	units := map[string]unit{}
 	for _, source := range sources {
 		suffix := strings.TrimPrefix(source, name)
-		platform := compilers[suffix].platform
-		if previous, exists := byPlatform[platform]; exists {
-			return fmt.Errorf("ambiguous build for %s on %s (%s and %s), select an implementation in the project entry", name, platform, name+previous, source)
+		c := compilers[suffix]
+		if previous, exists := units[c.platform]; exists {
+			return fmt.Errorf("ambiguous build for %s on %s (%s and %s), select an implementation in the project entry", name, c.platform, name+previous.suffix, source)
 		}
-		byPlatform[platform] = suffix
+		units[c.platform] = unit{suffix, c.command, append(slices.Clone(c.command), "-o", "./"+name, "./"+source)}
+	}
+	backends := slices.Sorted(maps.Keys(units))
+	hardGPU := s.Needs.contract().RequiresDevice(false)
+	if !d.platformDeclared && !hardGPU {
+		s.Needs.Platform.Required = backends
+	}
+	requireTool(s, "sh")
+	// A single implementation has no runtime selector. Keep its original
+	// argv and tool list so retries still bind to the same submission.
+	if len(backends) == 1 {
+		backend := backends[0]
+		u := units[backend]
+		if d.platformDeclared && !s.Needs.Platform.allows(backend, false) {
+			return fmt.Errorf("%s requires %s, choose a compatible platform or supply another native implementation", name+u.suffix, backend)
+		}
+		s.Needs.Platform = platform{Required: backends}
+		requireTool(s, u.compiler[0])
+		d.Inferred.Build = u.argv
+		script := strings.Join(u.compiler, " ") + " -o \"$2\" \"$1\"\nshift\nexec \"$@\""
+		s.Run.Command = append([]string{"sh", "-ec", script, "myce-build", "./" + name + u.suffix, "./" + name}, s.Run.Command[1:]...)
+		return nil
 	}
 	// Keep every implementation in the command, even if the caller narrows
 	// placement. A trial and the original submission have the same recipe.
 	var script strings.Builder
 	script.WriteString("case \"${MYCE_PLATFORM:-}\" in\n")
-	d.Inferred.Builds = make(map[string][]string, len(byPlatform))
-	s.Run.PlatformTools = make(map[string][]string, len(byPlatform))
-	n := &s.Needs
-	hardGPU := n.contract().RequiresDevice(false)
-	for _, platform := range slices.Sorted(maps.Keys(byPlatform)) {
-		suffix := byPlatform[platform]
-		compiler := compilers[suffix].command
-		fmt.Fprintf(&script, "%s) %s -o \"$1\" \"$1\"%s ;;\n", platform, strings.Join(compiler, " "), suffix)
-		d.Inferred.Builds[platform] = append(slices.Clone(compiler), "-o", "./"+name, "./"+name+suffix)
-		s.Run.PlatformTools[platform] = []string{compiler[0]}
-		if platform != "cpu" || !hardGPU {
-			s.Targets = append(s.Targets, target{Platform: platform})
+	d.Inferred.Builds = make(map[string][]string, len(units))
+	s.Run.PlatformTools = make(map[string][]string, len(units))
+	for _, backend := range backends {
+		u := units[backend]
+		fmt.Fprintf(&script, "%s) %s -o \"$1\" \"$1\"%s ;;\n", backend, strings.Join(u.compiler, " "), u.suffix)
+		d.Inferred.Builds[backend] = u.argv
+		s.Run.PlatformTools[backend] = []string{u.compiler[0]}
+		if backend != "cpu" || !hardGPU {
+			s.Targets = append(s.Targets, target{Platform: backend})
 		}
 	}
-	// A source for each backend opts in to those backends when the normal
-	// resource grammar would have defaulted to CPU.
-	if !d.platformDeclared && !hardGPU {
-		n.Platform.Required = slices.Sorted(maps.Keys(byPlatform))
-	}
 	script.WriteString("*) echo 'no native implementation for the awarded platform' >&2; exit 1 ;;\nesac\nexec \"$@\"")
-	requireTool(s, "sh")
 	s.Run.Command = append([]string{"sh", "-ec", script.String(), "myce-build", "./" + name}, s.Run.Command[1:]...)
-	return nil
-}
-
-// Keep single-unit recipes compatible with the original command form.
-// File names and application arguments stay in argv.
-func (d *Discovery) buildSingle(s *spec, name, source string) error {
-	suffix := strings.TrimPrefix(source, name)
-	compiler := compilers[suffix].command
-	backend := compilers[suffix].platform
-	if d.platformDeclared && !s.Needs.Platform.allows(backend, false) {
-		return fmt.Errorf("%s requires %s, choose a compatible platform or supply another native implementation", source, backend)
-	}
-	s.Needs.Platform = platform{Required: []string{backend}}
-	requireTool(s, "sh")
-	requireTool(s, compiler[0])
-	d.Inferred.Build = append(slices.Clone(compiler), "-o", "./"+name, "./"+source)
-	script := fmt.Sprintf(`%s -o "$2" "$1"
-shift
-exec "$@"`, strings.Join(compiler, " "))
-	s.Run.Command = append([]string{"sh", "-ec", script, "myce-build", "./" + source, "./" + name}, s.Run.Command[1:]...)
 	return nil
 }
 
 // A header establishes a necessary machine kind, never proof of the
 // runtime libraries, accelerator support or production parity.
-func executableTarget(s *spec, r io.Reader) error {
-	var header [64]byte
-	n, err := io.ReadFull(r, header[:])
-	if n >= 2 && string(header[:2]) == "#!" {
+func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
+	if bytes.HasPrefix(header, []byte("#!")) {
 		return nil
 	}
 	unsupported := errors.New("unrecognized executable format or architecture, use an interpreter or declare native variants in an adapter")
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return err
+	if len(header) < 8 {
+		return unsupported
 	}
-	var t target
-	var linux elf.Header64
-	var mac macho.FileHeader
-	switch {
-	case string(header[:4]) == elf.ELFMAG:
-		if _, err := binary.Decode(header[:n], binary.LittleEndian, &linux); err != nil {
+	if string(header[:4]) == elf.ELFMAG {
+		var linux elf.Header64
+		if _, err := binary.Decode(header, binary.LittleEndian, &linux); err != nil {
 			return unsupported
 		}
 		// 64-bit little endian, System V or Linux ABI.
@@ -947,7 +936,7 @@ func executableTarget(s *spec, r io.Reader) error {
 			(abi != elf.ELFOSABI_NONE && abi != elf.ELFOSABI_LINUX) || (kind != elf.ET_EXEC && kind != elf.ET_DYN) {
 			return unsupported
 		}
-		t.OS = "linux"
+		t := target{OS: "linux"}
 		switch elf.Machine(linux.Machine) {
 		case elf.EM_X86_64:
 			t.Arch = "amd64"
@@ -956,11 +945,21 @@ func executableTarget(s *spec, r io.Reader) error {
 		default:
 			return unsupported
 		}
-	case binary.LittleEndian.Uint32(header[:]) == macho.Magic64:
-		if _, err := binary.Decode(header[:n], binary.LittleEndian, &mac); err != nil || mac.Type != macho.TypeExec {
+		s.Targets = []target{t}
+		return nil
+	}
+	// Read only the Mach-O headers, never symbol tables or code. Limit a
+	// universal image's index to the inspected prefix, but read each header
+	// at its actual offset inside this archive member.
+	addMac := func(data []byte, slice *macho.FatArchHeader) error {
+		var mac macho.FileHeader
+		if _, err := binary.Decode(data, binary.LittleEndian, &mac); err != nil || mac.Magic != macho.Magic64 || mac.Type != macho.TypeExec {
 			return unsupported
 		}
-		t.OS = "darwin"
+		if slice != nil && (mac.Cpu != slice.Cpu || mac.SubCpu != slice.SubCpu) {
+			return unsupported
+		}
+		t := target{OS: "darwin"}
 		switch mac.Cpu {
 		case macho.CpuAmd64:
 			t.Arch = "amd64"
@@ -969,9 +968,34 @@ func executableTarget(s *spec, r io.Reader) error {
 		default:
 			return unsupported
 		}
-	default:
+		if slices.Contains(s.Targets, t) {
+			return unsupported
+		}
+		s.Targets = append(s.Targets, t)
+		return nil
+	}
+	if binary.BigEndian.Uint32(header) != macho.MagicFat {
+		return addMac(header, nil)
+	}
+	count := binary.BigEndian.Uint32(header[4:])
+	tableEnd := 8 + int64(count)*int64(binary.Size(macho.FatArchHeader{}))
+	if count == 0 || tableEnd > int64(len(header)) {
 		return unsupported
 	}
-	s.Targets = []target{t}
+	table := bytes.NewReader(header[8:tableEnd])
+	for range count {
+		var slice macho.FatArchHeader
+		if err := binary.Read(table, binary.BigEndian, &slice); err != nil {
+			return unsupported
+		}
+		var data [32]byte // mach_header_64
+		offset := int64(slice.Offset)
+		if offset < tableEnd || slice.Size < uint32(len(data)) || offset+int64(slice.Size) > file.Size() {
+			return unsupported
+		}
+		if _, err := file.ReadAt(data[:], offset); err != nil || addMac(data[:], &slice) != nil {
+			return unsupported
+		}
+	}
 	return nil
 }

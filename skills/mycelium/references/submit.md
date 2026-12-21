@@ -17,8 +17,11 @@ Detail for "Submit" in [the guide](../SKILL.md#submit-and-get-the-result).
   is unknown. Exit 1 means no eligible route when a report is present.
   Omit `--summary` for file and tool discovery or individual trial details.
   Direct project executables are checked in the frozen archive. Linux ELF
-  and thin macOS binaries narrow placement by OS and CPU architecture.
-  A matching target still needs compatible libraries and drivers.
+  and macOS binaries narrow placement by OS and CPU architecture. For a
+  universal Mac executable, Mycelium checks the x86-64 and arm64 slices
+  against the file's architecture table. A matching target still needs
+  compatible libraries and drivers. If a worker has no matching build,
+  blocked rows name the worker OS, architecture and requested backend.
   Review `discovery.observed` for files, inputs and locks. The CLI infers
   tools, Python and Node imports, network hints and native builds from the command
   and frozen source. Python discovery follows interpreter flags such as

@@ -67,6 +67,8 @@ saved on this client. A later report also attempts delivery, or run
 
 ## Make the job portable
 
+Use `myce run --resolve -- ./program` to check a committed Linux or Mac binary. A universal Mac build can run on either matching Mac architecture. Incompatible workers show which build they need.
+
 For a command such as `./measure`, commit an executable script with `#!/usr/bin/env python3` or `#!/usr/bin/env node` to use its project lock. For native builds, commit one matching source per supported backend. For example, `measure.c` supplies CPU, `measure.cu` supplies CUDA, `measure.sycl.cpp` supplies XPU and `measure.metal.mm` supplies Metal. Use `myce run --resolve -- ./measure` to see the build and missing tools for each route. Use `--gpu` or `--needs` for hard accelerator requirements. [Native builds and references](references/submit.md#ways-to-submit)
 
 When repeating the command is safe, `myce run --qualify --reference result.txt=../expected.txt --summary --out ../accepted -- ./measure` tests unverified routes and runs once more on a verified route for the result. Omit `--out` for trials alone. In Python use `Client.from_installed().run_command(["./measure"], mode="qualify", references={"result.txt": "../expected.txt"}, out="../accepted")`. Use `mode="resolve"` to preview or omit the mode to run once.

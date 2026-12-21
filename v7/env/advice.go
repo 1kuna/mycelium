@@ -202,13 +202,27 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 			}
 		}
 		if !listed && len(variants) > 0 {
-			var lanes []string
+			// Name the missing build on the worker's actual execution
+			// lane. Several packaged architectures may request one backend.
+			seen := make(map[contract.ExecutionTarget]bool)
 			for _, lane := range m.Inventory.ExecutionLanes() {
 				k := lane.Kind
-				lanes = append(lanes, k.OS+"/"+k.Arch+" ("+strings.Join(k.Platforms, ", ")+")")
+				for _, variant := range variants {
+					t := contract.ExecutionTarget{OS: k.OS, Arch: k.Arch, Platform: variant.Target.Platform}
+					if seen[t] {
+						continue
+					}
+					seen[t] = true
+					fix := "provide a native build for " + t.Platform
+					if !slices.Contains(k.Platforms, t.Platform) {
+						fix = "this system lacks " + t.Platform + ", check the required platform and native build"
+					} else if s.Environment.LockFile != "" {
+						fix += " and check the environment lock"
+					}
+					report.Targets = append(report.Targets, ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m),
+						Reason: fmt.Sprintf("no variant for %s/%s (%s), %s", k.OS, k.Arch, strings.Join(k.Platforms, ", "), fix)})
+				}
 			}
-			report.Targets = append(report.Targets, ResolveTarget{Machine: m.ID, Target: concrete(variants[0].Target, m), Freshness: freshness(m),
-				Reason: "no variant for " + strings.Join(lanes, " or ") + ", check the lock, required platform and native build"})
 		}
 	}
 	if report.TrialKeys {
