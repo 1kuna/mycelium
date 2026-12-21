@@ -18,6 +18,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -35,6 +37,53 @@ import (
 	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
+
+func TestMemberForwardsUploadAdmission(t *testing.T) {
+	data := bytes.Repeat([]byte("x"), 512<<10)
+	store := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("stored") {
+			w.WriteHeader(http.StatusNotFound) // another sender already finished
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(body, data) {
+			t.Errorf("forwarded %d bytes: %v", len(body), err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer store.Close()
+	target, err := url.Parse(store.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := memberRoutes{local: 2, storage: 1, peers: map[uint64]*memberPeer{
+		1: {target: target, transport: store.Client().Transport.(*http.Transport)},
+	}}
+	member := httptest.NewServer(routes.handler(nil, http.NotFoundHandler()))
+	defer member.Close()
+	for _, stored := range []bool{true, false} {
+		path, want := contract.RouteUploads+"same", http.StatusNoContent
+		if stored {
+			path, want = path+"?stored", http.StatusNotFound
+		}
+		var grants atomic.Int32
+		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{Got100Continue: func() { grants.Add(1) }})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, member.URL+path, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Expect", "100-continue")
+		req.Header.Set("X-Myce-Join-Upload", "1")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want || stored && grants.Load() != 0 || !stored && grants.Load() != 1 {
+			t.Errorf("already stored %t: %s, %d upload grants", stored, res.Status, grants.Load())
+		}
+	}
+}
 
 func TestInstalledQueueMembers(t *testing.T) {
 	const release = "v7.2.0"

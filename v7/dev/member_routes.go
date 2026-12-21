@@ -17,6 +17,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/feedback"
+	"mycelium/v7/files"
 	"mycelium/v7/install"
 	"mycelium/v7/shared"
 )
@@ -116,7 +117,7 @@ func (r *memberRoutes) handler(n *QueueNode, h http.Handler) http.Handler {
 			pr.SetURL(p.target)
 			pr.SetXForwarded() // the file index records where a worker reports from
 		}}
-		proxy.ServeHTTP(w, req)
+		proxy.ServeHTTP(w, files.AwaitUpload(req))
 	})
 }
 

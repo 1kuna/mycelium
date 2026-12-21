@@ -308,7 +308,7 @@ func TestJoiningUploadWaitsForProgressThenResumesStalledPrefix(t *testing.T) {
 			if req.Method == http.MethodPatch {
 				offsets = append(offsets, req.Header.Get("Upload-Offset"))
 				// This in-process transport stands in for net/http.
-				httptrace.ContextClientTrace(req.Context()).Got100Continue()
+				httptrace.ContextClientTrace(req.Context()).Got1xxResponse(http.StatusContinue, nil)
 			}
 			rec := httptest.NewRecorder()
 			route.ServeHTTP(rec, req)

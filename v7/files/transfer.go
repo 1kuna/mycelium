@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -163,17 +164,8 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	if headers["Expect"] == "100-continue" {
-		// Go falls back to sending the body when ExpectContinueTimeout
-		// expires. Only the store can grant this sender the offset.
-		ready := make(chan struct{})
-		trace := &httptrace.ClientTrace{Got100Continue: sync.OnceFunc(func() { close(ready) })}
-		req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
-		wait, cancel := context.WithCancel(ctx)
-		req.Body = &joiningBody{req.Body, ready, wait, cancel}
-	}
 	started := time.Now()
-	res, err := src.hc.Do(req)
+	res, err := src.hc.Do(AwaitUpload(req))
 	if err != nil {
 		stop()
 		if context.Cause(ctx) == errStalled {
@@ -192,6 +184,29 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 		stop()
 	}
 	return res, done, nil
+}
+
+// AwaitUpload holds a cooperative PATCH body until the store grants its
+// offset. Go otherwise sends it on ExpectContinueTimeout, even on a proxy
+// where reading from the client would itself grant premature permission.
+func AwaitUpload(req *http.Request) *http.Request {
+	if req.Method != http.MethodPatch || req.Body == nil || req.Header.Get(joinUpload) != "1" ||
+		!strings.EqualFold(req.Header.Get("Expect"), "100-continue") || !strings.HasPrefix(req.URL.Path, uploadsPath) {
+		return req
+	}
+	ready := make(chan struct{})
+	grant := sync.OnceFunc(func() { close(ready) })
+	// ReverseProxy forwards the interim response before this hook runs.
+	trace := &httptrace.ClientTrace{Got1xxResponse: func(code int, _ textproto.MIMEHeader) error {
+		if code == http.StatusContinue {
+			grant()
+		}
+		return nil
+	}}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	wait, cancel := context.WithCancel(req.Context())
+	req.Body = &joiningBody{req.Body, ready, wait, cancel}
+	return req
 }
 
 type joiningBody struct {
