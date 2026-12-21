@@ -325,9 +325,12 @@ The row’s `state` is `not_loaded`, `loading`, `loaded` or `draining`.
 overflow at the engine. Clients that received a retry response still
 own their turns. `GET /v1/models` includes unloaded aliases.
 
-Every engine has the same idle window, two hours by default. Each turn
-resets it. An open turn keeps the whole engine resident through
-prefill and the end of streaming. Higher-ranked work that can run nowhere
+Every engine has the same idle window, two hours by default. Set it with
+`--idle-seconds`. The window starts when the last ordinary chat turn
+finishes. At expiry the gateway rechecks demand and starts releasing an
+unused engine. The worker still needs time to unload it. An open turn
+keeps the whole engine resident through prefill and the end of streaming.
+Higher-ranked work that can run nowhere
 else can reclaim an idle engine sooner, but only once its last turn is at
 least ten minutes old, or its measured reload time if longer: an agent
 between turns is still using it. The next ordinary chat can reload it.

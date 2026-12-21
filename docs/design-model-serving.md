@@ -400,10 +400,11 @@ holdout. These are proposed release thresholds.
   requests one engine through ordinary qualified placement and gets
   HTTP 503 with retry guidance until ready. Never start work for a read
   or a resident-only turn. Share pending starts across callers.
-- Use one idle window for all engines, two hours by default. Each request
-  counts as activity. Hold an engine while any slot has an open turn,
-  including prefill, pinned turns and streams. Start the full window
-  again at completion. Expose per-engine in-flight and stream counts.
+- Use one idle window for all engines, two hours by default. Hold an engine
+  while any slot has an open turn, including prefill, pinned turns and
+  streams. Restart the window when the last ordinary chat turn finishes.
+  Workflow leases protect their own demand without resetting that window.
+  Recheck demand at expiry. Expose per-engine in-flight and stream counts.
   A targeted drain closes admission atomically and waits for both counts
   to reach zero before requesting release. A conditional drain checks
   idleness and closes admission in the same operation. If busy, refuse

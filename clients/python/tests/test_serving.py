@@ -1860,6 +1860,37 @@ class QualificationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_deadlines_do_not_wait_for_periodic_maintenance(self):
+        from mycelium.serving import Gateway, PoolState, maintain
+
+        clock = asyncio.get_running_loop().time
+        client = self.one_worker()
+        with tempfile.TemporaryDirectory() as root:
+            state = PoolState(Path(root, "state"), client, "fixture")
+            state.keys = {"set": ["chat", "worker"]}
+            state.workflow_only = {"worker"}
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1, idle=8, clock=clock)
+            now = clock()
+            state.activity["chat"] = now - 7.9
+            pool.workflows.update("open", dict(model="demo", used=True, until=now + 0.2, child="worker"))
+            released = {}
+            done = asyncio.Event()
+            retire = pool.retire
+
+            async def observed(child):
+                released[child] = clock()
+                await retire(child)
+                if not pool.published:
+                    done.set()
+
+            pool.retire = observed
+            async with maintain(pool.admission, lambda: [pool], pool.wake, interval=30):
+                await asyncio.wait_for(done.wait(), 2)
+            self.assertGreaterEqual(released["chat"], now + 0.1)
+            self.assertGreaterEqual(released["worker"], now + 0.2)
+            client.get.assert_not_called()
+            client.status.assert_not_called()
+
     async def test_shutdown_during_initial_maintenance_wake(self):
         from mycelium.serving import maintain
 

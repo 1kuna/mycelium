@@ -1284,22 +1284,40 @@ async def handoff(pools):
             await pool.retire(job)
 
 
+def idle_delays(pools):
+    for pool in pools:
+        now = pool.clock()
+        for child in pool.published - pool.state.workflow_only:
+            yield pool.idle - (now - pool.state.activity[child])
+    # Backends for one alias share demand, including across engine changes.
+    for demand in {pool.workflows for pool in pools}:
+        now = demand.clock()
+        for lease in demand.users():
+            yield lease["until"] - now
+
+
 @contextlib.asynccontextmanager
 async def maintain(lock, pools, wake, *, interval=None, refresh=None):
     async def run():
         loop = asyncio.get_running_loop()
         period = min(30, pools()[0].idle) if interval is None else interval
-        next_check = loop.time() + period
+        next_check = next_idle = loop.time() + period
         while True:
             with contextlib.suppress(asyncio.TimeoutError):
                 # On Python 3.10/3.11 wait_for can swallow shutdown when the
                 # inner wait finishes concurrently. Keep the wait in this task.
-                async with timeout(max(0, next_check - loop.time())):
+                async with timeout(max(0, min(next_check, next_idle) - loop.time())):
                     await wake.wait()
             wake.clear()
             async with lock:
                 periodic = loop.time() >= next_check
-                for pool in pools():
+                current = pools()
+                # A deadline can pass during a slow queue call. Take the next
+                # timer before this pass and recheck custody at every wake.
+                # Already due but busy engines must not spin the event loop.
+                delays = (delay for delay in idle_delays(current) if delay > 0)
+                next_idle = loop.time() + min(delays, default=period)
+                for pool in current:
                     try:
                         if periodic:
                             await pool.expire()
