@@ -105,4 +105,7 @@ class Progress:
             self.per_byte = max(self.per_byte, elapsed / count)
 
     def window(self, count):
-        return 4 * max(self.gap, self.per_byte * count) or None
+        # Buffered readiness events can be microseconds apart. Allow a
+        # retransmission before declaring the next wire gap a stall.
+        measured = 4 * max(self.gap, self.per_byte * count)
+        return max(RECOVERY_PERIOD, measured) if measured else None

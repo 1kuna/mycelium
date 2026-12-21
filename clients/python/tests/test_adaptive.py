@@ -174,9 +174,13 @@ class AdaptiveTests(unittest.TestCase):
                     data = bytearray(256)
                     operation = transfer.sendall if writing else lambda data: transfer.read(sock.send, data)
                     operation(data)
+                    operation(data)
+                    # Two adjacent readiness events can belong to one burst.
+                    sock.period = .05
+                    operation(data)
                     clock.now += 1  # Buffered draining/consumer work between readiness edges.
                     operation(data)
-                    sock.period = .05
+                    sock.period = 2
                     operation(data)
 
 
