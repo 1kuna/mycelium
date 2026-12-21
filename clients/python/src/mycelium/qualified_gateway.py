@@ -146,7 +146,7 @@ class QualifiedPool(Gateway):
 
     def check_connection(self, child, custody):
         if (not custody[3] or not self.admits(child) or self.state.deployment.get("launch") != custody
-                or self.gateway.store.generation != self.route["generation"]):
+                or not self.gateway.store.approved(self.route)):
             raise custody_changed()
 
     async def launch(self, request):
@@ -157,7 +157,7 @@ class QualifiedPool(Gateway):
         custody, _ = await asyncio.to_thread(self.verify_attempt, child, attempt)
         self.verify_presenter(request, custody)
         previous = self.state.deployment.get("launch")
-        if (not self.admits(child) or self.gateway.store.generation != self.route["generation"]
+        if (not self.admits(child) or not self.gateway.store.approved(self.route)
                 or (previous is not None and custody != previous and attempt <= previous[1])):
             raise custody_changed()
         if previous != custody:
@@ -277,8 +277,7 @@ def faster_start(routes, pool, replica, turn, context):
         return None
     warm = turn.timing(pool.route["cost"], replica.active + 1)
     for route in routes:
-        if (not route["availability"]["enabled"] or route["window"] < context
-                or route["generation"] != pool.route["generation"]):
+        if not route["availability"]["enabled"] or route["window"] < context:
             continue
         if beats_resident(route, warm):
             return route
@@ -627,9 +626,8 @@ class QualifiedGateway:
                 verified.append((pool, child, replica))
                 pool.host_costs = route["host_costs"]
                 pool.route["cost"] = route["cost"]
-        generation = self.store.generation if verified else None
         return [(pool, child, replica) for pool, child, replica in verified
-                if pool.route["generation"] == generation and pool.admits(child)
+                if self.store.approved(pool.route) and pool.admits(child)
                 and pool.connected.get(child) is replica and replica.available]
 
     def staged_job(self, route, relay_key):
@@ -674,7 +672,7 @@ class QualifiedGateway:
                 if demand.child(key) != previous:
                     load.workflows.discard(key)
         return (not self.closing and (load.chat or any(demand.lease(key) for key in load.workflows))
-                and self.store.generation == load.route["generation"]
+                and self.store.approved(load.route)
                 and not self.handing_back(load.route["machine"], load.route["device"])
                 and not any(pool.reload_held() for pool in self.pools(demand.model)))
 
@@ -1099,8 +1097,9 @@ class QualifiedGateway:
             if available:
                 bound = demand.child(workflow) if demand else None
                 pool, child, replica = resident_choice(available, turn, bound)
-                if self.store.generation != pool.route["generation"]:
+                if not self.store.approved(pool.route):
                     raise custody_changed()
+                alternatives = [route for route in alternatives if self.store.approved(route)]
                 upgrade = faster_start(alternatives, pool, replica, turn, context)
                 if upgrade:
                     loading = self.spawn(upgrade, workflow, queue=not upgrade["availability"]["ready"])

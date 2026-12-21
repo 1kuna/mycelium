@@ -194,6 +194,58 @@ class ApprovedServingTests(unittest.TestCase):
         self.assertEqual(caught.exception.details["code"], "stale_qualification")
         self.client.upload_file.assert_called_once()
 
+    def test_only_its_own_withdrawal_invalidates_a_route(self):
+        wide, _ = self.select()
+        store, stale = self.store, self.store.generation
+        paths = {sha: sha for sha in wide["artifacts"].values()}
+        status = {"machines": self.machines}
+
+        def trial(name):
+            self.fixture.job_id = name + "-eval"
+            recipe = self.fixture.grid_recipe(name)
+            self.client.status.return_value = status
+            return recipe
+
+        dormant = trial("dormant")
+        changes = dict(
+            trial=lambda: trial("unapproved"),
+            other_scope=lambda: store.approve("other", dormant, store.generation),
+            sibling=lambda: store.approve("team", dormant, store.generation),
+            sibling_withdrawn=lambda: store.revoke(dormant),
+            failed_trial=lambda: store.failed_recheck("unrelated", "cuda:0"),
+        )
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                before = store.generation
+
+                def during_snapshot(**_):
+                    self.client.status.side_effect = None
+                    change()
+                    return status
+
+                # The change lands inside the recheck, after its first read.
+                self.client.status.side_effect = during_snapshot
+                current, = self.select(expected=wide)
+                self.assertGreater(store.generation, before)
+                self.assertEqual((current["recipe"], current["job"]), (wide["recipe"], wide["job"]))
+                self.client.upload_file.side_effect = lambda sha, **_: dict(sha256=sha, size_bytes=100)
+                store.stage_serving_artifacts(wide, paths)
+        # Index writers still compare the whole store.
+        with self.assertRaisesRegex(ValueError, "stale"):
+            store.approve("other", self.wide, stale)
+        store.approve("other", self.wide, store.generation)
+
+        store.revoke(self.wide)
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            store.approve("team", self.wide, store.generation)
+        fresh = trial("fresh")
+        store.approve("team", fresh, store.generation)
+        self.assertIn(fresh, {route["recipe"] for route in self.select(context=1024)})
+        self.assertFalse(store.approved(wide))
+        self.assert_refused("stale_qualification", expected=wide)
+        with self.assertRaises(Refusal):
+            store.stage_serving_artifacts(wide, paths)
+
     def test_resident_cost_uses_turn_size_and_post_admission_occupancy(self):
         wide_route, peer_route = self.select()
         wide = (SimpleNamespace(route=wide_route), "worker", SimpleNamespace(active=0))

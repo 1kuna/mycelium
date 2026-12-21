@@ -1463,6 +1463,41 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.chat(http, model="Other")).status, 404)
                 self.assertEqual([row["model"] for row in await self.status(http)], ["Chat"])
 
+    async def test_warm_engine_survives_unrelated_records_until_its_own_withdrawal(self):
+        store = self.fixture.store
+
+        async def serves(http):
+            reply = await self.chat(http)
+            self.assertEqual(reply.status, 200, await reply.text())
+            self.assertEqual(reply.headers["X-Mycelium-Recipe"], self.fixture.wide)
+            self.assertEqual(len(self.submissions), 1)
+            self.client.cancel.assert_not_called()
+
+        async with self.server() as (gateway, http):
+            self.assertEqual((await self.chat(http)).status, 503)
+            # An unapproved trial lands between submission and launch.
+            other = self.additional_recipe("Other")
+            self.assertEqual((await self.launch(gateway, http, "child-1")).status, 204)
+            async with self.worker(gateway, http, "child-1"):
+                await serves(http)
+                for change in (lambda: store.approve("private-scope", other, store.generation),
+                               lambda: store.approve("team", other, store.generation),
+                               lambda: store.revoke(other), lambda: store.revoke(self.fixture.narrow)):
+                    change()
+                    await gateway.pools()[0].expire()
+                    await serves(http)
+        # A restart adopts the engine under its journaled approval.
+        async with self.server() as (gateway, http):
+            async with self.worker(gateway, http, "child-1"):
+                await serves(http)
+                old = self.worker_headers(gateway, "child-1")
+                store.revoke(self.fixture.wide)
+                self.assertEqual((await self.chat(http)).status, 503)
+                self.assertEqual([job["allowed_machines"] for job in self.submissions], [["worker"], ["peer"]])
+                self.assertEqual((await http.post("/replica/child-1/1/launch", headers=old)).status, 409)
+                await next(p for p in gateway.pools() if p.route["recipe"] == self.fixture.wide).expire()
+                self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
+
     async def test_discovery_and_implicit_window_follow_allowed_placements(self):
         store = self.fixture.store
         small = self.additional_recipe("Chat", "worker", window=64000)

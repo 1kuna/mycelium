@@ -124,8 +124,9 @@ Drain older qualified replicas before switching gateway versions. The worker
 issues a fresh proof for each launch and reports its SHA-256 digest with
 the grant. The gateway verifies the proof before engine startup and on
 every relay connection, along with the approval, job, attempt, machine,
-exclusive device and worker session. A changed approval
-generation or missing execution proof closes admission against the old route.
+exclusive device and worker session. Withdrawing a route's recipe or a
+missing execution proof closes admission against that route. New trials and
+approvals leave other recipes' engines serving.
 Previously accepted turns can finish while the engine drains. A later
 request can load from the current approvals.
 

@@ -785,7 +785,13 @@ class QualificationStore:
 
     @property
     def generation(self):
+        """Fence index writers. A route only depends on its own approval."""
         return self._load()["generation"]
+
+    def approved(self, route):
+        """Withdrawal is permanent, so an active recipe was never revoked in between."""
+        request = route["request"]
+        return route["recipe"] in self._load()["active"].get(request["scope"], {}).get(request["model"], [])
 
     def _launch_path(self, job):
         return self.root / (digest([self.client.url, job["id"], job["attempt"]]) + ".launch")
@@ -1061,7 +1067,7 @@ class QualificationStore:
             self._withdraw(index, affected)
 
     def active(self, scope, model, *, only=None):
-        """Read one snapshot. Recheck its generation before publishing a route."""
+        """Read one snapshot. Recheck approval before publishing a route."""
         index = self._load()
         recipes = index["active"].get(scope, {}).get(model, [])
         return index["generation"], {recipe: record for recipe in recipes
@@ -1097,7 +1103,9 @@ class QualificationStore:
                                      coverage=[dict(features=list(f), context=w,
                                                     **({"max_image_pixels": pixels} if pixels else {}))
                                                for (f, pixels), w in sorted(windows.items())])
-        if self.generation != index["generation"]:
+        current = self._load()["active"].get(scope, {})
+        if any(not set(recipes) <= set(current.get(model, []))
+               for model, recipes in index["active"].get(scope, {}).items()):
             raise Refusal(409, "stale_qualification", "qualification changed during discovery")
         return models
 
@@ -1148,8 +1156,7 @@ class QualificationStore:
         generation, recipes = self.active(scope, model, only=expected["recipe"] if expected is not None else None)
         stale = "qualification changed, select an approved route again"
         if expected is not None:
-            if (expected["generation"] != generation or expected["request"] != request
-                    or expected["recipe"] not in recipes):
+            if expected["request"] != request or expected["recipe"] not in recipes:
                 raise Refusal(409, "stale_qualification", stale)
         if not recipes:
             raise Refusal(404, "model_not_found", "no approved recipe for this model in this scope")
@@ -1196,7 +1203,7 @@ class QualificationStore:
                 job=_serving_job(project, manifest, candidate, record, launch),
             ))
 
-        if self.generation != generation:
+        if not recipes.keys() <= set(self._load()["active"].get(scope, {}).get(model, [])):
             raise Refusal(409, "stale_qualification", stale)
         if not choices and awaiting_report:
             raise WorkerReportPending()
@@ -1262,7 +1269,7 @@ class QualificationStore:
         """Stage a trusted selection using local paths keyed by artifact SHA-256."""
         job = deepcopy(route["job"])
         pins = route["artifacts"]
-        if self.generation != route["generation"]:
+        if not self.approved(route):
             raise Refusal(409, "stale_qualification", "qualification changed, select an approved route again")
         for name, sha in pins.items():
             if sha not in artifacts:
@@ -1274,7 +1281,7 @@ class QualificationStore:
             _match(f"{name}.sha256", ref["sha256"], sha)
             job["files"][name] = ref
             # A single shard can take minutes. Recheck before touching the next one.
-            if self.generation != route["generation"]:
+            if not self.approved(route):
                 raise Refusal(409, "stale_qualification", "qualification changed during staging")
         return job
 

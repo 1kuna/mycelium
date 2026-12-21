@@ -3172,6 +3172,7 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
                      target="a" * 64, recipe="b" * 64, cost=cost,
                      placement_cost=quote, host_costs=[cost], availability=dict(enabled=True, ready=True))
         gateway.routes = lambda *a, **kw: [route]
+        gateway.store.approved = lambda candidate: candidate["recipe"] == route["recipe"]
         reason = "architecture: simulated device fixture"
         self.spec["needs"]["gpu"] = dict(devices=[card["id"]])
         self.spec.update(exclusive_device=True, allowed_machines=["fake-1"],
